@@ -1,0 +1,13 @@
+[package]
+name = "php-cli"
+description = "php-like command line front end"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "php-rs"
+path = "src/main.rs"
+
+[dependencies]
+php-lexer = { path = "../php-lexer" }

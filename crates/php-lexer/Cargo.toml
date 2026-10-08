@@ -1,0 +1,6 @@
+[package]
+name = "php-lexer"
+description = "PHP 8.5 lexer (mirrors Zend/zend_language_scanner.l)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

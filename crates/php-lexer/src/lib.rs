@@ -1,0 +1,985 @@
+//! PHP 8.5 lexer, modelled on `Zend/zend_language_scanner.l`.
+//!
+//! The lexer behaves like PHP's `token_get_all`: every byte of the input ends
+//! up in exactly one token (whitespace and comments included) and tokens are
+//! byte spans, so string values are decoded by the parser, not here.
+
+mod token;
+
+pub use token::{Token, TokenKind};
+
+use TokenKind as T;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Initial,
+    InScripting,
+    DoubleQuotes,
+    Backquote,
+    Heredoc,
+    Nowdoc,
+    EndHeredoc,
+    LookingForProperty,
+    VarOffset,
+    LookingForVarname,
+}
+
+struct HeredocLabel {
+    label: Vec<u8>,
+    indentation: usize,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LexError {
+    pub line: u32,
+    pub message: String,
+}
+
+pub struct Lexer<'a> {
+    src: &'a [u8],
+    pos: usize,
+    line: u32,
+    state: State,
+    stack: Vec<State>,
+    heredocs: Vec<HeredocLabel>,
+    short_tags: bool,
+    pub errors: Vec<LexError>,
+}
+
+fn is_label_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+fn is_label_char(b: u8) -> bool {
+    is_label_start(b) || b.is_ascii_digit()
+}
+
+fn is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\n' | b'\r' | b'\t')
+}
+
+/// Tokenize `src` the way `PhpToken::tokenize` does, including the
+/// `__halt_compiler` handling that turns the trailing data into inline HTML.
+pub fn tokenize(src: &[u8]) -> Vec<Token> {
+    tokenize_with(src, false)
+}
+
+/// Like [`tokenize`], with the `short_open_tag` setting chosen by the caller.
+pub fn tokenize_with(src: &[u8], short_tags: bool) -> Vec<Token> {
+    let mut lexer = Lexer::new(src).with_short_tags(short_tags);
+    let mut tokens = Vec::new();
+    let mut need_tokens: Option<u8> = None;
+    while let Some(tok) = lexer.next_token() {
+        tokens.push(tok);
+        match need_tokens {
+            Some(n) => {
+                if !matches!(tok.kind, T::Whitespace | T::OpenTag | T::Comment | T::DocComment) {
+                    if n == 1 {
+                        if tok.end < src.len() {
+                            tokens.push(Token {
+                                kind: T::InlineHtml,
+                                start: tok.end,
+                                end: src.len(),
+                                line: lexer.line,
+                            });
+                        }
+                        break;
+                    }
+                    need_tokens = Some(n - 1);
+                }
+            }
+            None if tok.kind == T::HaltCompiler => need_tokens = Some(3),
+            None => {}
+        }
+    }
+    tokens
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(src: &'a [u8]) -> Self {
+        Lexer {
+            src,
+            pos: 0,
+            line: 1,
+            state: State::Initial,
+            stack: Vec::new(),
+            heredocs: Vec::new(),
+            short_tags: false,
+            errors: Vec::new(),
+        }
+    }
+
+    /// Enable `<?` as an open tag (the `short_open_tag` INI setting).
+    pub fn with_short_tags(mut self, on: bool) -> Self {
+        self.short_tags = on;
+        self
+    }
+
+    fn at(&self, i: usize) -> u8 {
+        self.src.get(i).copied().unwrap_or(0)
+    }
+
+    fn starts_with(&self, i: usize, s: &[u8]) -> bool {
+        self.src.get(i..).is_some_and(|r| r.starts_with(s))
+    }
+
+    fn starts_with_ci(&self, i: usize, s: &[u8]) -> bool {
+        self.src
+            .get(i..i + s.len())
+            .is_some_and(|r| r.eq_ignore_ascii_case(s))
+    }
+
+    fn error(&mut self, message: &str) {
+        self.errors.push(LexError { line: self.line, message: message.to_string() });
+    }
+
+    fn push_state(&mut self, s: State) {
+        self.stack.push(self.state);
+        self.state = s;
+    }
+
+    fn pop_state(&mut self) {
+        if let Some(s) = self.stack.pop() {
+            self.state = s;
+        }
+    }
+
+    /// Advance the line counter over `src[start..end]` (`\n`, `\r\n` and lone `\r`).
+    fn count_lines(&mut self, start: usize, end: usize) {
+        let text = &self.src[start..end];
+        for (i, &b) in text.iter().enumerate() {
+            if b == b'\n' || (b == b'\r' && text.get(i + 1) != Some(&b'\n')) {
+                self.line += 1;
+            }
+        }
+    }
+
+    pub fn next_token(&mut self) -> Option<Token> {
+        if self.pos >= self.src.len() {
+            return None;
+        }
+        let start = self.pos;
+        let line = self.line;
+        let (kind, end) = loop {
+            let r = match self.state {
+                State::Initial => self.lex_initial(start),
+                State::InScripting => self.lex_scripting(start),
+                State::DoubleQuotes => self.lex_quoted(start, b'"'),
+                State::Backquote => self.lex_quoted(start, b'`'),
+                State::Heredoc => self.lex_heredoc(start),
+                State::Nowdoc => self.lex_nowdoc(start),
+                State::EndHeredoc => self.lex_end_heredoc(start),
+                State::LookingForProperty => self.lex_property(start),
+                State::VarOffset => self.lex_var_offset(start),
+                State::LookingForVarname => self.lex_varname(start),
+            };
+            if let Some(r) = r {
+                break r;
+            }
+        };
+        self.count_lines(start, end);
+        self.pos = end;
+        Some(Token { kind, start, end, line })
+    }
+
+    // ---- ST_INITIAL -------------------------------------------------------
+
+    fn lex_initial(&mut self, start: usize) -> Option<(TokenKind, usize)> {
+        let s = self.src;
+        if self.starts_with(start, b"<?=") {
+            self.state = State::InScripting;
+            return Some((T::OpenTagWithEcho, start + 3));
+        }
+        if self.starts_with_ci(start, b"<?php") {
+            let c = self.at(start + 5);
+            if start + 5 < s.len() && matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+                let len = if c == b'\r' && self.at(start + 6) == b'\n' { 7 } else { 6 };
+                self.state = State::InScripting;
+                return Some((T::OpenTag, start + len));
+            }
+            if start + 5 == s.len() {
+                self.state = State::InScripting;
+                return Some((T::OpenTag, start + 5));
+            }
+            if self.short_tags {
+                self.state = State::InScripting;
+                return Some((T::OpenTag, start + 2));
+            }
+        } else if self.short_tags && self.starts_with(start, b"<?") {
+            self.state = State::InScripting;
+            return Some((T::OpenTag, start + 2));
+        }
+        // inline HTML up to the next open tag
+        let mut cur = start + 1;
+        loop {
+            match s.get(cur..).and_then(|r| r.iter().position(|&b| b == b'<')) {
+                Some(off) => cur += off + 1,
+                None => {
+                    cur = s.len();
+                    break;
+                }
+            }
+            if cur >= s.len() {
+                break;
+            }
+            if s[cur] == b'?' {
+                let php = self.starts_with_ci(cur + 1, b"php")
+                    && (cur + 4 == s.len() || is_ws(s[cur + 4]) && s[cur + 4] != b'\0');
+                if self.short_tags || self.at(cur + 1) == b'=' || php {
+                    cur -= 1;
+                    break;
+                }
+            }
+        }
+        Some((T::InlineHtml, cur))
+    }
+
+    // ---- ST_IN_SCRIPTING --------------------------------------------------
+
+    fn scan_label(&self, mut p: usize) -> usize {
+        while p < self.src.len() && is_label_char(self.src[p]) {
+            p += 1;
+        }
+        p
+    }
+
+    /// `[0-9]+(_[0-9]+)*`-style run for the digit class `ok`; returns `p` if empty.
+    fn scan_digits(&self, p: usize, ok: fn(u8) -> bool) -> usize {
+        let mut q = p;
+        if !ok(self.at(q)) {
+            return p;
+        }
+        loop {
+            while ok(self.at(q)) {
+                q += 1;
+            }
+            if self.at(q) == b'_' && ok(self.at(q + 1)) {
+                q += 1;
+            } else {
+                return q;
+            }
+        }
+    }
+
+    /// Skip whitespace and *terminated* comments, as `WHITESPACE_OR_COMMENTS` does.
+    fn skip_ws_comments(&self, mut p: usize) -> usize {
+        loop {
+            let c = self.at(p);
+            if is_ws(c) && p < self.src.len() {
+                p += 1;
+            } else if self.starts_with(p, b"/*") {
+                match self.src[p + 2..].windows(2).position(|w| w == b"*/") {
+                    Some(i) => p += 2 + i + 2,
+                    None => return p,
+                }
+            } else if self.starts_with(p, b"//") || (c == b'#' && self.at(p + 1) != b'[') {
+                match self.src[p..].iter().position(|&b| b == b'\n' || b == b'\r') {
+                    Some(i) => p += i + 1,
+                    None => return p,
+                }
+            } else {
+                return p;
+            }
+        }
+    }
+
+    fn lex_scripting(&mut self, start: usize) -> Option<(TokenKind, usize)> {
+        let c = self.src[start];
+        let c1 = self.at(start + 1);
+        let c2 = self.at(start + 2);
+        let ok = |k: TokenKind, len: usize| Some((k, start + len));
+        match c {
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                let mut p = start;
+                while p < self.src.len() && is_ws(self.src[p]) {
+                    p += 1;
+                }
+                Some((T::Whitespace, p))
+            }
+            b'#' if c1 == b'[' => ok(T::Attribute, 2),
+            b'#' => Some(self.line_comment(start)),
+            b'/' if c1 == b'/' => Some(self.line_comment(start)),
+            b'/' if c1 == b'*' => Some(self.block_comment(start)),
+            b'/' if c1 == b'=' => ok(T::DivEqual, 2),
+            b'0'..=b'9' => Some(self.number(start)),
+            b'.' if c1.is_ascii_digit() => Some(self.number(start)),
+            b'.' if c1 == b'.' && c2 == b'.' => ok(T::Ellipsis, 3),
+            b'.' if c1 == b'=' => ok(T::ConcatEqual, 2),
+            b'$' if is_label_start(c1) => Some((T::Variable, self.scan_label(start + 1))),
+            b'\\' => Some(self.name(start)),
+            b'\'' => Some(self.single_quoted(start, 0)),
+            b'"' => Some(self.double_quoted(start, 0)),
+            b'`' => {
+                self.state = State::Backquote;
+                ok(T::Char(b'`'), 1)
+            }
+            b'b' | b'B' if c1 == b'\'' => Some(self.single_quoted(start, 1)),
+            b'b' | b'B' if c1 == b'"' => Some(self.double_quoted(start, 1)),
+            b'b' | b'B' if self.starts_with(start + 1, b"<<<") => self.heredoc_start(start, 1)
+                .map(Some)
+                .unwrap_or_else(|| Some(self.label_or_keyword(start))),
+            _ if is_label_start(c) => Some(self.label_or_keyword(start)),
+            b'<' if c1 == b'<' && c2 == b'<' => match self.heredoc_start(start, 0) {
+                Some(r) => Some(r),
+                None => ok(T::Sl, 2),
+            },
+            b'<' if c1 == b'<' && c2 == b'=' => ok(T::SlEqual, 3),
+            b'<' if c1 == b'<' => ok(T::Sl, 2),
+            b'<' if c1 == b'=' && c2 == b'>' => ok(T::Spaceship, 3),
+            b'<' if c1 == b'=' => ok(T::IsSmallerOrEqual, 2),
+            b'<' if c1 == b'>' => ok(T::IsNotEqual, 2),
+            b'>' if c1 == b'>' && c2 == b'=' => ok(T::SrEqual, 3),
+            b'>' if c1 == b'>' => ok(T::Sr, 2),
+            b'>' if c1 == b'=' => ok(T::IsGreaterOrEqual, 2),
+            b'=' if c1 == b'=' && c2 == b'=' => ok(T::IsIdentical, 3),
+            b'=' if c1 == b'=' => ok(T::IsEqual, 2),
+            b'=' if c1 == b'>' => ok(T::DoubleArrow, 2),
+            b'!' if c1 == b'=' && c2 == b'=' => ok(T::IsNotIdentical, 3),
+            b'!' if c1 == b'=' => ok(T::IsNotEqual, 2),
+            b'+' if c1 == b'+' => ok(T::Inc, 2),
+            b'+' if c1 == b'=' => ok(T::PlusEqual, 2),
+            b'-' if c1 == b'-' => ok(T::Dec, 2),
+            b'-' if c1 == b'=' => ok(T::MinusEqual, 2),
+            b'-' if c1 == b'>' => {
+                self.push_state(State::LookingForProperty);
+                ok(T::ObjectOperator, 2)
+            }
+            b'*' if c1 == b'*' && c2 == b'=' => ok(T::PowEqual, 3),
+            b'*' if c1 == b'*' => ok(T::Pow, 2),
+            b'*' if c1 == b'=' => ok(T::MulEqual, 2),
+            b'%' if c1 == b'=' => ok(T::ModEqual, 2),
+            b'^' if c1 == b'=' => ok(T::XorEqual, 2),
+            b'|' if c1 == b'=' => ok(T::OrEqual, 2),
+            b'|' if c1 == b'>' => ok(T::Pipe, 2),
+            b'|' if c1 == b'|' => ok(T::BooleanOr, 2),
+            b'&' if c1 == b'&' => ok(T::BooleanAnd, 2),
+            b'&' if c1 == b'=' => ok(T::AndEqual, 2),
+            b'&' => {
+                let p = self.skip_optional_ws_comments(start + 1);
+                if self.at(p) == b'$' || self.starts_with(p, b"...") {
+                    ok(T::AmpersandFollowedByVarOrVararg, 1)
+                } else {
+                    ok(T::AmpersandNotFollowedByVarOrVararg, 1)
+                }
+            }
+            b':' if c1 == b':' => ok(T::PaamayimNekudotayim, 2),
+            b'?' if c1 == b'-' && c2 == b'>' => {
+                self.push_state(State::LookingForProperty);
+                ok(T::NullsafeObjectOperator, 3)
+            }
+            b'?' if c1 == b'?' && c2 == b'=' => ok(T::CoalesceEqual, 3),
+            b'?' if c1 == b'?' => ok(T::Coalesce, 2),
+            b'?' if c1 == b'>' => {
+                self.state = State::Initial;
+                let len = match c2 {
+                    b'\n' => 3,
+                    b'\r' if self.at(start + 3) == b'\n' => 4,
+                    b'\r' => 3,
+                    _ => 2,
+                };
+                ok(T::CloseTag, len)
+            }
+            b'(' => match self.cast(start) {
+                Some(r) => Some(r),
+                None => ok(T::Char(b'('), 1),
+            },
+            b'{' => {
+                self.push_state(State::InScripting);
+                ok(T::Char(b'{'), 1)
+            }
+            b'}' => {
+                if !self.stack.is_empty() {
+                    self.pop_state();
+                }
+                ok(T::Char(b'}'), 1)
+            }
+            b';' | b':' | b',' | b'.' | b'|' | b'^' | b'+' | b'-' | b'/' | b'*' | b'=' | b'%'
+            | b'!' | b'~' | b'$' | b'<' | b'>' | b'?' | b'@' | b'[' | b']' | b')' => {
+                ok(T::Char(c), 1)
+            }
+            _ => ok(T::BadCharacter, 1),
+        }
+    }
+
+    fn skip_optional_ws_comments(&self, p: usize) -> usize {
+        self.skip_ws_comments(p)
+    }
+
+    fn line_comment(&self, start: usize) -> (TokenKind, usize) {
+        let mut p = start + if self.at(start) == b'#' { 1 } else { 2 };
+        while p < self.src.len() {
+            match self.src[p] {
+                b'\r' | b'\n' => break,
+                b'?' if self.at(p + 1) == b'>' => break,
+                _ => p += 1,
+            }
+        }
+        (T::Comment, p)
+    }
+
+    fn block_comment(&mut self, start: usize) -> (TokenKind, usize) {
+        let doc = self.at(start + 2) == b'*' && is_ws(self.at(start + 3)) && start + 3 < self.src.len();
+        let mut p = start + if doc { 4 } else { 2 };
+        loop {
+            if p >= self.src.len() {
+                self.error("Unterminated comment");
+                break;
+            }
+            if self.src[p] == b'*' && self.at(p + 1) == b'/' {
+                p += 2;
+                break;
+            }
+            p += 1;
+        }
+        (if doc { T::DocComment } else { T::Comment }, p)
+    }
+
+    fn number(&mut self, start: usize) -> (TokenKind, usize) {
+        let c1 = self.at(start + 1).to_ascii_lowercase();
+        if self.at(start) == b'0' {
+            let prefixed = match c1 {
+                b'x' => Some((16u32, (|b: u8| b.is_ascii_hexdigit()) as fn(u8) -> bool)),
+                b'b' => Some((2, (|b: u8| b == b'0' || b == b'1') as fn(u8) -> bool)),
+                b'o' => Some((8, (|b: u8| (b'0'..=b'7').contains(&b)) as fn(u8) -> bool)),
+                _ => None,
+            };
+            if let Some((radix, ok)) = prefixed {
+                let end = self.scan_digits(start + 2, ok);
+                if end > start + 2 {
+                    let digits: Vec<u8> =
+                        self.src[start + 2..end].iter().copied().filter(|&b| b != b'_').collect();
+                    return (Self::int_kind(&digits, radix), end);
+                }
+            }
+        }
+        let is_digit: fn(u8) -> bool = |b| b.is_ascii_digit();
+        let int_end = self.scan_digits(start, is_digit);
+        let mut end = int_end;
+        let mut float = false;
+        if self.at(end) == b'.' {
+            let frac = self.scan_digits(end + 1, is_digit);
+            // "1." is a float, but ".e3" / "." without digits is not a number
+            if int_end > start || frac > end + 1 {
+                end = if frac > end + 1 { frac } else { end + 1 };
+                float = true;
+            }
+        }
+        if matches!(self.at(end), b'e' | b'E') {
+            let mut q = end + 1;
+            if matches!(self.at(q), b'+' | b'-') {
+                q += 1;
+            }
+            let e = self.scan_digits(q, is_digit);
+            if e > q {
+                end = e;
+                float = true;
+            }
+        }
+        if float {
+            return (T::DNumber, end);
+        }
+        let mut digits: Vec<u8> =
+            self.src[start..end].iter().copied().filter(|&b| b != b'_').collect();
+        if digits[0] == b'0' {
+            if let Some(i) = digits.iter().position(|&b| b == b'8' || b == b'9') {
+                self.error("Invalid numeric literal");
+                digits.truncate(i);
+            }
+            return (Self::int_kind(&digits, 8), end);
+        }
+        (Self::int_kind(&digits, 10), end)
+    }
+
+    /// `T_LNUMBER` if the literal fits in an `i64`, otherwise `T_DNUMBER`.
+    fn int_kind(digits: &[u8], radix: u32) -> TokenKind {
+        let s = std::str::from_utf8(digits).unwrap_or("0");
+        if i64::from_str_radix(s, radix).is_ok() { T::LNumber } else { T::DNumber }
+    }
+
+    fn name(&mut self, start: usize) -> (TokenKind, usize) {
+        // leading backslash
+        if is_label_start(self.at(start + 1)) {
+            let mut p = self.scan_label(start + 1);
+            while self.at(p) == b'\\' && is_label_start(self.at(p + 1)) {
+                p = self.scan_label(p + 1);
+            }
+            (T::NameFullyQualified, p)
+        } else {
+            (T::NsSeparator, start + 1)
+        }
+    }
+
+    fn label_or_keyword(&mut self, start: usize) -> (TokenKind, usize) {
+        let end = self.scan_label(start);
+        let word = &self.src[start..end];
+        // qualified names: Foo\Bar and namespace\Foo
+        if self.at(end) == b'\\' && is_label_start(self.at(end + 1)) {
+            let mut p = end;
+            while self.at(p) == b'\\' && is_label_start(self.at(p + 1)) {
+                p = self.scan_label(p + 1);
+            }
+            let kind = if word.eq_ignore_ascii_case(b"namespace") {
+                T::NameRelative
+            } else {
+                T::NameQualified
+            };
+            return (kind, p);
+        }
+        let lower = word.to_ascii_lowercase();
+        match lower.as_slice() {
+            b"yield" => {
+                let p = self.skip_ws_comments(end);
+                if p > end && self.starts_with_ci(p, b"from") && !is_label_char(self.at(p + 4)) {
+                    return (T::YieldFrom, p + 4);
+                }
+                return (T::Yield, end);
+            }
+            b"enum" => {
+                let p = self.skip_ws_comments(end);
+                if p > end {
+                    if self.starts_with_ci(p, b"extends") || self.starts_with_ci(p, b"implements") {
+                        return (T::String, end);
+                    }
+                    if is_label_start(self.at(p)) {
+                        return (T::Enum, end);
+                    }
+                }
+                return (T::String, end);
+            }
+            b"public" | b"protected" | b"private" if self.starts_with_ci(end, b"(set)") => {
+                let kind = match lower.as_slice() {
+                    b"public" => T::PublicSet,
+                    b"protected" => T::ProtectedSet,
+                    _ => T::PrivateSet,
+                };
+                return (kind, end + 5);
+            }
+            _ => {}
+        }
+        (keyword(&lower).unwrap_or(T::String), end)
+    }
+
+    fn cast(&self, start: usize) -> Option<(TokenKind, usize)> {
+        let mut p = start + 1;
+        while matches!(self.at(p), b' ' | b'\t') {
+            p += 1;
+        }
+        let w = p;
+        while self.at(p).is_ascii_alphabetic() {
+            p += 1;
+        }
+        let word = self.src[w..p].to_ascii_lowercase();
+        while matches!(self.at(p), b' ' | b'\t') {
+            p += 1;
+        }
+        if self.at(p) != b')' {
+            return None;
+        }
+        let kind = match word.as_slice() {
+            b"int" | b"integer" => T::IntCast,
+            b"float" | b"double" | b"real" => T::DoubleCast,
+            b"string" | b"binary" => T::StringCast,
+            b"array" => T::ArrayCast,
+            b"object" => T::ObjectCast,
+            b"bool" | b"boolean" => T::BoolCast,
+            b"unset" => T::UnsetCast,
+            b"void" => T::VoidCast,
+            _ => return None,
+        };
+        Some((kind, p + 1))
+    }
+
+    // ---- strings ----------------------------------------------------------
+
+    fn single_quoted(&mut self, start: usize, prefix: usize) -> (TokenKind, usize) {
+        let mut p = start + prefix + 1;
+        while p < self.src.len() {
+            match self.src[p] {
+                b'\'' => return (T::ConstantEncapsedString, p + 1),
+                b'\\' => p += 2,
+                _ => p += 1,
+            }
+        }
+        (T::EncapsedAndWhitespace, self.src.len())
+    }
+
+    fn double_quoted(&mut self, start: usize, prefix: usize) -> (TokenKind, usize) {
+        let mut p = start + prefix + 1;
+        while p < self.src.len() {
+            match self.src[p] {
+                b'"' => return (T::ConstantEncapsedString, p + 1),
+                b'$' if is_label_start(self.at(p + 1)) || self.at(p + 1) == b'{' => break,
+                b'{' if self.at(p + 1) == b'$' => break,
+                b'\\' => p += 2,
+                _ => p += 1,
+            }
+        }
+        self.state = State::DoubleQuotes;
+        (T::Char(b'"'), start + prefix + 1)
+    }
+
+    /// `$var`, `${`, `{$` inside a double-quoted/backquoted/heredoc body.
+    fn interpolation(&mut self, start: usize) -> Option<(TokenKind, usize)> {
+        let c = self.src[start];
+        if c == b'$' && is_label_start(self.at(start + 1)) {
+            let end = self.scan_label(start + 1);
+            if self.at(end) == b'-' && self.at(end + 1) == b'>' && is_label_start(self.at(end + 2)) {
+                self.push_state(State::LookingForProperty);
+            } else if self.starts_with(end, b"?->") && is_label_start(self.at(end + 3)) {
+                self.push_state(State::LookingForProperty);
+            } else if self.at(end) == b'[' {
+                self.push_state(State::VarOffset);
+            }
+            return Some((T::Variable, end));
+        }
+        if c == b'$' && self.at(start + 1) == b'{' {
+            self.push_state(State::LookingForVarname);
+            return Some((T::DollarOpenCurlyBraces, start + 2));
+        }
+        if c == b'{' && self.at(start + 1) == b'$' {
+            self.push_state(State::InScripting);
+            return Some((T::CurlyOpen, start + 1));
+        }
+        None
+    }
+
+    fn lex_quoted(&mut self, start: usize, quote: u8) -> Option<(TokenKind, usize)> {
+        if let Some(r) = self.interpolation(start) {
+            return Some(r);
+        }
+        if self.src[start] == quote {
+            self.state = State::InScripting;
+            return Some((T::Char(quote), start + 1));
+        }
+        let mut p = start;
+        if self.src[p] == b'\\' && p + 1 < self.src.len() {
+            p += 1;
+        }
+        p += 1;
+        while p < self.src.len() {
+            let b = self.src[p];
+            if b == quote
+                || (b == b'$' && (is_label_start(self.at(p + 1)) || self.at(p + 1) == b'{'))
+                || (b == b'{' && self.at(p + 1) == b'$')
+            {
+                break;
+            }
+            p += if b == b'\\' { 2 } else { 1 };
+        }
+        Some((T::EncapsedAndWhitespace, p.min(self.src.len())))
+    }
+
+    // ---- heredoc / nowdoc -------------------------------------------------
+
+    /// Parse `<<<LABEL`, `<<<'LABEL'` or `<<<"LABEL"` plus newline at `start`.
+    fn heredoc_start(&mut self, start: usize, prefix: usize) -> Option<(TokenKind, usize)> {
+        let mut p = start + prefix + 3;
+        while matches!(self.at(p), b' ' | b'\t') {
+            p += 1;
+        }
+        let quote = match self.at(p) {
+            q @ (b'\'' | b'"') => {
+                p += 1;
+                Some(q)
+            }
+            _ => None,
+        };
+        if !is_label_start(self.at(p)) {
+            return None;
+        }
+        let label_start = p;
+        p = self.scan_label(p);
+        let label = self.src[label_start..p].to_vec();
+        if let Some(q) = quote {
+            if self.at(p) != q {
+                return None;
+            }
+            p += 1;
+        }
+        p += match self.at(p) {
+            b'\n' => 1,
+            b'\r' if self.at(p + 1) == b'\n' => 2,
+            b'\r' => 1,
+            _ => return None,
+        };
+        let nowdoc = quote == Some(b'\'');
+        self.state = if nowdoc { State::Nowdoc } else { State::Heredoc };
+        let mut label = HeredocLabel { label, indentation: 0 };
+
+        // closing label directly on the first body line?
+        let mut q = p;
+        let (mut spaces, mut tabs) = (false, false);
+        while matches!(self.at(q), b' ' | b'\t') && q < self.src.len() {
+            if self.src[q] == b'\t' { tabs = true } else { spaces = true }
+            q += 1;
+        }
+        if q < self.src.len()
+            && label.label.len() < self.src.len() - q
+            && self.starts_with(q, &label.label)
+            && !is_label_char(self.at(q + label.label.len()))
+        {
+            if spaces && tabs {
+                self.error("Invalid indentation - tabs and spaces cannot be mixed");
+            }
+            label.indentation = q - p;
+            self.state = State::EndHeredoc;
+        }
+        self.heredocs.push(label);
+        Some((T::StartHeredoc, p))
+    }
+
+    /// If the closing label follows the newline that ended at `p`, return the
+    /// indentation width.
+    fn heredoc_end_at(&mut self, p: usize) -> Option<usize> {
+        let label = &self.heredocs.last()?.label;
+        let mut q = p;
+        let (mut spaces, mut tabs) = (false, false);
+        while q < self.src.len() && matches!(self.src[q], b' ' | b'\t') {
+            if self.src[q] == b'\t' { tabs = true } else { spaces = true }
+            q += 1;
+        }
+        if q >= self.src.len() || !is_label_start(self.src[q]) {
+            return None;
+        }
+        if !(label.len() < self.src.len() - q && self.src[q..].starts_with(label)) {
+            return None;
+        }
+        if is_label_char(self.at(q + label.len())) {
+            return None;
+        }
+        if spaces && tabs {
+            self.error("Invalid indentation - tabs and spaces cannot be mixed");
+        }
+        Some(q - p)
+    }
+
+    /// Scan a heredoc/nowdoc body chunk. The returned span includes the newline
+    /// before the closing label, as PHP's tokenizer does.
+    fn lex_doc_body(&mut self, start: usize, interpolate: bool) -> Option<(TokenKind, usize)> {
+        if interpolate {
+            if let Some(r) = self.interpolation(start) {
+                return Some(r);
+            }
+        }
+        let mut p = start;
+        while p < self.src.len() {
+            let b = self.src[p];
+            p += 1;
+            match b {
+                b'\r' | b'\n' => {
+                    if b == b'\r' && self.at(p) == b'\n' {
+                        p += 1;
+                    }
+                    if let Some(indent) = self.heredoc_end_at(p) {
+                        self.heredocs.last_mut().unwrap().indentation = indent;
+                        self.state = State::EndHeredoc;
+                        return Some((T::EncapsedAndWhitespace, p));
+                    }
+                }
+                b'$' if interpolate && (is_label_start(self.at(p)) || self.at(p) == b'{') => {
+                    p -= 1;
+                    break;
+                }
+                b'{' if interpolate && self.at(p) == b'$' => {
+                    p -= 1;
+                    break;
+                }
+                b'\\' if interpolate => {
+                    if p < self.src.len() && self.src[p] != b'\n' && self.src[p] != b'\r' {
+                        p += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some((T::EncapsedAndWhitespace, p.max(start + 1).min(self.src.len())))
+    }
+
+    fn lex_heredoc(&mut self, start: usize) -> Option<(TokenKind, usize)> {
+        self.lex_doc_body(start, true)
+    }
+
+    fn lex_nowdoc(&mut self, start: usize) -> Option<(TokenKind, usize)> {
+        self.lex_doc_body(start, false)
+    }
+
+    fn lex_end_heredoc(&mut self, start: usize) -> Option<(TokenKind, usize)> {
+        let h = self.heredocs.pop()?;
+        self.state = State::InScripting;
+        Some((T::EndHeredoc, (start + h.indentation + h.label.len()).min(self.src.len())))
+    }
+
+    // ---- small states -----------------------------------------------------
+
+    fn lex_property(&mut self, start: usize) -> Option<(TokenKind, usize)> {
+        let c = self.src[start];
+        let c1 = self.at(start + 1);
+        if is_ws(c) {
+            let mut p = start;
+            while p < self.src.len() && is_ws(self.src[p]) {
+                p += 1;
+            }
+            return Some((T::Whitespace, p));
+        }
+        if c == b'-' && c1 == b'>' {
+            return Some((T::ObjectOperator, start + 2));
+        }
+        if c == b'?' && c1 == b'-' && self.at(start + 2) == b'>' {
+            return Some((T::NullsafeObjectOperator, start + 3));
+        }
+        if is_label_start(c) {
+            self.pop_state();
+            return Some((T::String, self.scan_label(start)));
+        }
+        if c == b'#' || (c == b'/' && c1 == b'/') {
+            return Some(self.line_comment(start));
+        }
+        if c == b'/' && c1 == b'*' {
+            return Some(self.block_comment(start));
+        }
+        self.pop_state();
+        None
+    }
+
+    fn lex_var_offset(&mut self, start: usize) -> Option<(TokenKind, usize)> {
+        let c = self.src[start];
+        match c {
+            b'$' if is_label_start(self.at(start + 1)) => {
+                Some((T::Variable, self.scan_label(start + 1)))
+            }
+            b']' => {
+                self.pop_state();
+                Some((T::Char(b']'), start + 1))
+            }
+            b'0'..=b'9' => {
+                let (kind, end) = self.number(start);
+                // only integer-looking text is an offset; floats stop at the digits
+                if matches!(kind, T::DNumber) && self.src[start..end].iter().any(|b| matches!(b, b'.' | b'e' | b'E'))
+                    && !self.src[start..end].starts_with(b"0x")
+                {
+                    let e = self.scan_digits(start, |b| b.is_ascii_digit());
+                    return Some((T::NumString, e));
+                }
+                Some((T::NumString, end))
+            }
+            _ if is_label_start(c) => Some((T::String, self.scan_label(start))),
+            b' ' | b'\n' | b'\r' | b'\t' | b'\\' | b'\'' | b'#' => {
+                self.pop_state();
+                Some((T::EncapsedAndWhitespace, start))
+            }
+            b';' | b':' | b',' | b'.' | b'|' | b'^' | b'&' | b'+' | b'-' | b'/' | b'*' | b'='
+            | b'%' | b'!' | b'~' | b'$' | b'<' | b'>' | b'?' | b'@' | b'[' | b'(' | b')' | b'{'
+            | b'}' | b'"' | b'`' => Some((T::Char(c), start + 1)),
+            _ => Some((T::BadCharacter, start + 1)),
+        }
+    }
+
+    fn lex_varname(&mut self, start: usize) -> Option<(TokenKind, usize)> {
+        if is_label_start(self.src[start]) {
+            let end = self.scan_label(start);
+            if matches!(self.at(end), b'[' | b'}') {
+                self.pop_state();
+                self.push_state(State::InScripting);
+                return Some((T::StringVarname, end));
+            }
+        }
+        self.pop_state();
+        self.push_state(State::InScripting);
+        None
+    }
+}
+
+impl Iterator for Lexer<'_> {
+    type Item = Token;
+    fn next(&mut self) -> Option<Token> {
+        self.next_token()
+    }
+}
+
+/// Keyword lookup; `word` must already be ASCII-lowercased (keywords are
+/// case-insensitive in PHP).
+fn keyword(word: &[u8]) -> Option<TokenKind> {
+    Some(match word {
+        b"exit" | b"die" => T::Exit,
+        b"fn" => T::Fn,
+        b"function" => T::Function,
+        b"const" => T::Const,
+        b"return" => T::Return,
+        b"try" => T::Try,
+        b"catch" => T::Catch,
+        b"finally" => T::Finally,
+        b"throw" => T::Throw,
+        b"if" => T::If,
+        b"elseif" => T::Elseif,
+        b"endif" => T::Endif,
+        b"else" => T::Else,
+        b"while" => T::While,
+        b"endwhile" => T::Endwhile,
+        b"do" => T::Do,
+        b"for" => T::For,
+        b"endfor" => T::Endfor,
+        b"foreach" => T::Foreach,
+        b"endforeach" => T::Endforeach,
+        b"declare" => T::Declare,
+        b"enddeclare" => T::Enddeclare,
+        b"instanceof" => T::Instanceof,
+        b"as" => T::As,
+        b"switch" => T::Switch,
+        b"match" => T::Match,
+        b"endswitch" => T::Endswitch,
+        b"case" => T::Case,
+        b"default" => T::Default,
+        b"break" => T::Break,
+        b"continue" => T::Continue,
+        b"goto" => T::Goto,
+        b"echo" => T::Echo,
+        b"print" => T::Print,
+        b"class" => T::Class,
+        b"interface" => T::Interface,
+        b"trait" => T::Trait,
+        b"extends" => T::Extends,
+        b"implements" => T::Implements,
+        b"new" => T::New,
+        b"clone" => T::Clone,
+        b"var" => T::Var,
+        b"eval" => T::Eval,
+        b"include" => T::Include,
+        b"include_once" => T::IncludeOnce,
+        b"require" => T::Require,
+        b"require_once" => T::RequireOnce,
+        b"namespace" => T::Namespace,
+        b"use" => T::Use,
+        b"insteadof" => T::Insteadof,
+        b"global" => T::Global,
+        b"isset" => T::Isset,
+        b"empty" => T::Empty,
+        b"__halt_compiler" => T::HaltCompiler,
+        b"static" => T::Static,
+        b"abstract" => T::Abstract,
+        b"final" => T::Final,
+        b"private" => T::Private,
+        b"protected" => T::Protected,
+        b"public" => T::Public,
+        b"readonly" => T::Readonly,
+        b"unset" => T::Unset,
+        b"list" => T::List,
+        b"array" => T::Array,
+        b"callable" => T::Callable,
+        b"or" => T::LogicalOr,
+        b"and" => T::LogicalAnd,
+        b"xor" => T::LogicalXor,
+        b"__class__" => T::ClassC,
+        b"__trait__" => T::TraitC,
+        b"__function__" => T::FuncC,
+        b"__property__" => T::PropertyC,
+        b"__method__" => T::MethodC,
+        b"__line__" => T::Line,
+        b"__file__" => T::File,
+        b"__dir__" => T::Dir,
+        b"__namespace__" => T::NsC,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests;
