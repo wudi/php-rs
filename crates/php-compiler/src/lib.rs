@@ -81,6 +81,7 @@ pub enum OpKind {
     CastFloat,
     CastBool,
     AssignDim,
+    MakeRef,
     UnsetOp,
     AssignStrDim,
     UnsetDim,

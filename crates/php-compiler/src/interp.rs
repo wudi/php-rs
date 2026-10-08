@@ -1,5 +1,6 @@
 //! The interpreter loop (zend_vm_execute-style) for the core opcode subset.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use php_vm::{Num, PhpArray, PhpStr, Value};
@@ -81,18 +82,27 @@ impl Interp {
                     let v = if let Some(func) = self.functions.get(&name).cloned() {
                         // userland function: new frame (Rust recursion; an
                         // explicit VM stack replaces this for generators later)
-                        let saved = std::mem::replace(
-                            &mut self.cvs,
-                            vec![Value::Null; func.ops.cv_names.len()],
-                        );
-                        // bind parameters by name to their CV slots,
-                        // falling back to compiled defaults
+                        // Prepare the callee's frame first, while self.cvs is
+                        // still the caller's (by-ref slots must alias it).
+                        let mut frame = vec![Value::Null; func.ops.cv_names.len()];
                         for (i, p) in func.params.iter().enumerate() {
-                            let val = argv.get(i).cloned().or_else(|| func.defaults.get(i).cloned().flatten());
-                            if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
-                                self.cvs[slot] = val.unwrap_or(Value::Null);
+                            let is_ref = func.by_ref.get(i).copied().unwrap_or(false);
+                            let slot = func.ops.cv_names.iter().position(|n| n == p);
+                            if is_ref {
+                                if let (Some(argop), Some(slot)) = (op.args.get(i), slot) {
+                                    let cur = self.load(argop, tmps);
+                                    let cell = Rc::new(RefCell::new(cur.deref_clone()));
+                                    let refv = Value::Ref(cell);
+                                    // alias the caller's slot to the shared cell
+                                    self.store(&Some(argop.clone()), refv.clone(), tmps);
+                                    frame[slot] = refv;
+                                }
+                            } else if let Some(slot) = slot {
+                                let val = argv.get(i).cloned().or_else(|| func.defaults.get(i).cloned().flatten());
+                                frame[slot] = val.unwrap_or(Value::Null);
                             }
                         }
+                        let saved = std::mem::replace(&mut self.cvs, frame);
                         let mut ftmps: Vec<Value> = Vec::new();
                         let ret = self.run_frame(&func.ops.ops, &mut ftmps);
                         self.cvs = saved;
@@ -101,6 +111,17 @@ impl Interp {
                         self.call(&name, &argv)
                     };
                     self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
+                crate::OpKind::MakeRef => {
+                    // op1 = destination slot, op2 = source slot: share one Ref cell
+                    let src_val = self.load(op.op2.as_ref().unwrap(), tmps);
+                    // box the source's current value into a shared cell
+                    let cell = Rc::new(RefCell::new(src_val.deref_clone()));
+                    let refv = Value::Ref(cell);
+                    // set BOTH slots to the same reference
+                    self.store(&op.op1, refv.clone(), tmps);
+                    self.store(&op.op2, refv, tmps);
                     pc += 1;
                 }
                 crate::OpKind::UnsetOp => {
@@ -338,15 +359,26 @@ impl Interp {
     fn load(&mut self, o: &crate::Operand, tmps: &mut Vec<Value>) -> Value {
         match o {
             crate::Operand::Const(v) => v.clone(),
-            crate::Operand::Cvs(i) => self.cvs[*i as usize].clone(),
-            crate::Operand::Tmp(i) => tmps.get(*i as usize).cloned().unwrap_or(Value::Null),
+            // loads dereference Ref cells (ZVAL_DEREF on read)
+            crate::Operand::Cvs(i) => self.cvs[*i as usize].deref_clone(),
+            crate::Operand::Tmp(i) => {
+                tmps.get(*i as usize).cloned().unwrap_or(Value::Null).deref_clone()
+            }
             crate::Operand::Lit(_i) => Value::Null,
         }
     }
 
     fn store(&mut self, o: &Option<crate::Operand>, v: Value, tmps: &mut Vec<Value>) {
         match o {
-            Some(crate::Operand::Cvs(i)) => self.cvs[*i as usize] = v,
+            Some(crate::Operand::Cvs(i)) => {
+                // write through Ref cells (ZEND_ASSIGN writes to the reference)
+                let slot = &mut self.cvs[*i as usize];
+                if let Value::Ref(cell) = slot {
+                    *cell.borrow_mut() = v;
+                } else {
+                    *slot = v;
+                }
+            }
             Some(crate::Operand::Tmp(i)) => {
                 if tmps.len() <= *i as usize {
                     tmps.resize(*i as usize + 1, Value::Null);

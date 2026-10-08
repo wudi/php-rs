@@ -22,6 +22,8 @@ pub struct Function {
     pub params: Vec<String>,
     /// Default values for trailing parameters (None = required).
     pub defaults: Vec<Option<Value>>,
+    /// By-reference parameter flags.
+    pub by_ref: Vec<bool>,
 }
 
 pub fn compile_program(program: &Program) -> Compiled {
@@ -275,6 +277,7 @@ impl Compiler {
                     .iter()
                     .map(|p| String::from_utf8_lossy(&p.name).into_owned())
                     .collect();
+                let by_ref = f.params.iter().map(|p| p.by_ref).collect();
                 let defaults = f
                     .params
                     .iter()
@@ -296,7 +299,7 @@ impl Compiler {
                     .collect();
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
-                self.functions.insert(name, Function { ops, params, defaults });
+                self.functions.insert(name, Function { ops, params, defaults, by_ref });
             }
             StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
                 self.break_stack.push(Vec::new());
@@ -524,6 +527,12 @@ impl Compiler {
                 let v = self.expr(value);
                 self.assign(target, v)
             }
+            ExprKind::AssignRef(target, value) => {
+                let t = self.assign_target(target);
+                let v = self.assign_target(value);
+                self.emit(OpKind::MakeRef, t, Some(v), None);
+                Operand::Const(Value::Null)
+            }
             ExprKind::Var(name) => self.cv(&String::from_utf8_lossy(name).into_owned()),
             ExprKind::Encaps(parts) => {
                 // interpolate: build concat chain of stringified parts
@@ -693,6 +702,11 @@ impl Compiler {
                 Operand::Const(Value::Null)
             }
         }
+    }
+
+    /// The assignable slot for `= &`: CV/TMP operands.
+    fn assign_target(&mut self, target: &Expr) -> Operand {
+        self.expr(target)
     }
 
     /// Store `value` back into `target` (for ++/-- sugar).
