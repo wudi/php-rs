@@ -83,6 +83,8 @@ pub enum OpKind {
     CastBool,
     AssignDim,
     MakeRef,
+    StaticInit,
+    BindGlobal,
     UnsetOp,
     AssignStrDim,
     UnsetDim,
@@ -117,6 +119,19 @@ impl OpArray {
         result: Option<Operand>,
     ) -> usize {
         self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), jump: None });
+        self.ops.len() - 1
+    }
+
+    /// Static declaration: op1 = CV slot, op2 = unique id, args = [init].
+    pub fn emit_static(&mut self, cv: Operand, id: u64, init: Option<Operand>) -> usize {
+        self.ops.push(Op {
+            kind: OpKind::StaticInit,
+            op1: Some(cv),
+            op2: Some(Operand::Const(Value::Int(id as i64))),
+            result: None,
+            args: init.into_iter().collect(),
+            jump: None,
+        });
         self.ops.len() - 1
     }
 

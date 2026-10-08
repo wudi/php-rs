@@ -41,6 +41,8 @@ struct Compiler {
     ops: OpArray,
     n_tmp: u32,
     cv: Vec<String>,
+    /// Unique id source for static declarations.
+    next_static_id: u64,
     functions: std::collections::HashMap<String, Function>,
     /// Jump sites needing the end-of-construct target (break), by depth.
     break_stack: Vec<Vec<usize>>,
@@ -56,6 +58,7 @@ impl Compiler {
             ops: OpArray::new(),
             n_tmp: 0,
             cv: Vec::new(),
+            next_static_id: 0,
             functions: std::collections::HashMap::new(),
             break_stack: Vec::new(),
             continue_stack: Vec::new(),
@@ -231,6 +234,26 @@ impl Compiler {
                     }
                 }
                 self.loop_headers.pop();
+            }
+            StmtKind::Static(vars) => {
+                for sv in vars {
+                    let cv = self.cv(&String::from_utf8_lossy(&sv.name).into_owned());
+                    let id = self.next_static_id;
+                    self.next_static_id += 1;
+                    let init = sv.init.as_ref().map(|e| self.expr(e));
+                    self.ops.emit_static(cv.clone(), id, init);
+                }
+            }
+            StmtKind::Global(vars) => {
+                for v in vars {
+                    let cv = match &v.kind {
+                        ExprKind::Var(n) => {
+                            self.cv(&String::from_utf8_lossy(n).into_owned())
+                        }
+                        _ => self.expr(v),
+                    };
+                    self.emit(OpKind::BindGlobal, cv, None, None);
+                }
             }
             StmtKind::Unset(vars) => {
                 for v in vars {
@@ -592,6 +615,20 @@ impl Compiler {
                     }
                 }
                 arr
+            }
+            ExprKind::PreInc(x) => {
+                let v = self.expr(x);
+                let t = self.tmp();
+                self.emit(OpKind::Add, v, Some(Operand::Const(Value::Int(1))), Some(t.clone()));
+                self.assign_back(x, t.clone());
+                t
+            }
+            ExprKind::PreDec(x) => {
+                let v = self.expr(x);
+                let t = self.tmp();
+                self.emit(OpKind::Sub, v, Some(Operand::Const(Value::Int(1))), Some(t.clone()));
+                self.assign_back(x, t.clone());
+                t
             }
             ExprKind::PostInc(x) => {
                 let v = self.expr(x);

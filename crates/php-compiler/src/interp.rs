@@ -11,6 +11,17 @@ pub struct Interp {
     pub cvs: Vec<Value>,
     pub output: Vec<u8>,
     functions: std::collections::HashMap<String, crate::Function>,
+    /// static $x values keyed by compile-time declaration id.
+    statics: std::collections::HashMap<u64, Value>,
+    /// The top-level (main) frame's CVs — `global` binds these by name.
+    globals: Vec<Value>,
+    global_names: Vec<String>,
+    /// CV index -> static id (per frame; reset on frame swap).
+    static_cvs: Vec<Option<u64>>,
+    /// CV index -> global slot (per frame; reset on frame swap).
+    global_cvs: Vec<Option<usize>>,
+    /// CV names of the running frame (for global name lookup).
+    current_cv_names: Vec<String>,
 }
 
 impl Interp {
@@ -19,6 +30,12 @@ impl Interp {
             cvs: vec![Value::Null; n_cvs],
             output: Vec::new(),
             functions: std::collections::HashMap::new(),
+            statics: std::collections::HashMap::new(),
+            globals: Vec::new(),
+            global_names: Vec::new(),
+            static_cvs: Vec::new(),
+            global_cvs: Vec::new(),
+            current_cv_names: Vec::new(),
         }
     }
 
@@ -26,7 +43,15 @@ impl Interp {
         self.functions = fns;
     }
 
-    pub fn run(&mut self, ops: &[crate::Op]) {
+    pub fn run(&mut self, ops: &[crate::Op], cv_names: &[String]) {
+        // The main frame's CVs become shared Ref cells so `global $x` in
+        // functions can alias the same storage.
+        for cv in &mut self.cvs {
+            let v = std::mem::replace(cv, Value::Null);
+            *cv = Value::Ref(Rc::new(RefCell::new(v)));
+        }
+        self.globals = self.cvs.clone();
+        self.global_names = cv_names.to_vec();
         let mut tmps: Vec<Value> = Vec::new();
         let _ = self.run_frame(ops, &mut tmps);
     }
@@ -111,14 +136,65 @@ impl Interp {
                             }
                         }
                         let saved = std::mem::replace(&mut self.cvs, frame);
+                        let saved_statics = std::mem::take(&mut self.static_cvs);
+                        let saved_globals = std::mem::take(&mut self.global_cvs);
+                        let saved_names =
+                            std::mem::replace(&mut self.current_cv_names, func.ops.cv_names.clone());
                         let mut ftmps: Vec<Value> = Vec::new();
                         let ret = self.run_frame(&func.ops.ops, &mut ftmps);
                         self.cvs = saved;
+                        self.static_cvs = saved_statics;
+                        self.global_cvs = saved_globals;
+                        self.current_cv_names = saved_names;
                         ret
                     } else {
                         self.call(&name, &argv)
                     };
                     self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
+                crate::OpKind::StaticInit => {
+                    let id = match op.op2.as_ref() {
+                        Some(crate::Operand::Const(Value::Int(i))) => *i as u64,
+                        _ => 0,
+                    };
+                    if !self.statics.contains_key(&id) {
+                        let init = op
+                            .args
+                            .first()
+                            .map(|o| self.load(o, tmps))
+                            .unwrap_or(Value::Null);
+                        self.statics.insert(id, init);
+                    }
+                    // bind the CV to the static's current value (by value;
+                    // write-back happens via StaticSet at function exit — for
+                    // the common patterns we copy through on every reference)
+                    let v = self.statics.get(&id).cloned().unwrap_or(Value::Null);
+                    self.store(&op.op1, v, tmps);
+                    // track which CVs are statics in this frame for write-back
+                    if let Some(crate::Operand::Cvs(i)) = &op.op1 {
+                        if self.static_cvs.len() <= *i as usize {
+                            self.static_cvs.resize(*i as usize + 1, None);
+                        }
+                        self.static_cvs[*i as usize] = Some(id);
+                    }
+                    pc += 1;
+                }
+                crate::OpKind::BindGlobal => {
+                    // global $x: share the main frame's Ref cell for the name
+                    if let Some(crate::Operand::Cvs(i)) = &op.op1 {
+                        let name = self.current_cv_names.get(*i as usize).cloned();
+                        if let Some(name) = name {
+                            if let Some(gslot) = self.global_names.iter().position(|n| *n == name) {
+                                // alias: copy the shared Ref cell into this frame
+                                self.cvs[*i as usize] = self.globals[gslot].clone();
+                                if self.global_cvs.len() <= *i as usize {
+                                    self.global_cvs.resize(*i as usize + 1, None);
+                                }
+                                self.global_cvs[*i as usize] = Some(gslot);
+                            }
+                        }
+                    }
                     pc += 1;
                 }
                 crate::OpKind::MakeRef => {
@@ -368,7 +444,15 @@ impl Interp {
         match o {
             crate::Operand::Const(v) => v.clone(),
             // loads dereference Ref cells (ZVAL_DEREF on read)
-            crate::Operand::Cvs(i) => self.cvs[*i as usize].deref_clone(),
+            crate::Operand::Cvs(i) => {
+                let idx = *i as usize;
+                if let Some(Some(id)) = self.static_cvs.get(idx) {
+                    if let Some(v) = self.statics.get(id) {
+                        return v.deref_clone();
+                    }
+                }
+                self.cvs[idx].deref_clone()
+            }
             crate::Operand::Tmp(i) => {
                 tmps.get(*i as usize).cloned().unwrap_or(Value::Null).deref_clone()
             }
@@ -379,6 +463,11 @@ impl Interp {
     fn store(&mut self, o: &Option<crate::Operand>, v: Value, tmps: &mut Vec<Value>) {
         match o {
             Some(crate::Operand::Cvs(i)) => {
+                // static/global bindings write through
+                if let Some(Some(id)) = self.static_cvs.get(*i as usize) {
+                    self.statics.insert(*id, v.clone());
+                }
+                let _ = &self.global_cvs;
                 // write through Ref cells (ZEND_ASSIGN writes to the reference)
                 let slot = &mut self.cvs[*i as usize];
                 if let Value::Ref(cell) = slot {
