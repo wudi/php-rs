@@ -1,0 +1,20 @@
+<?php
+echo 1 + "2", "\n";
+echo "3" + 4, "\n";
+echo 10 % 3, "\n";
+echo "abc" == 0 ? "eq" : "ne", "\n";
+echo 0 == "a" ? "eq" : "ne", "\n";
+echo 1 <=> 2, " ", 2 <=> 1, " ", 1 <=> 1, "\n";
+echo (int) "42abc", "\n";
+echo (int) 3.99, "\n";
+echo "a" . 1 . 2, "\n";
+echo 7 / 2, "\n";
+echo -5 % 3, "\n";
+echo 5 % -3, "\n";
+echo 2 ** -2, "\n";
+echo 1_000_000, "\n";
+echo 0x1A + 0b101 + 0o17, "\n";
+$a = 5; $a += 3; echo $a, "\n";
+$a -= 10; echo $a, "\n";
+$s = "ab"; $s .= "cd"; echo $s, "\n";
+echo PHP_INT_SIZE, "\n";

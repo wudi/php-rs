@@ -1,0 +1,1 @@
+<?php function g($a, $b = 10, $c = "x") { return $a + $b . $c; } echo g(1), "\n", g(1, 2), "\n", g(1, 2, 3);

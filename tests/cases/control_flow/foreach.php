@@ -1,0 +1,1 @@
+<?php foreach ([10, 20, 30] as $v) { echo $v, " "; } echo "\n"; foreach ([1 => "a", "x" => "b"] as $k => $v) { echo "$k=$v "; }
