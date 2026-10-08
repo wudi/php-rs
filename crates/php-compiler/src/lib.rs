@@ -195,7 +195,7 @@ mod tests {
         let compiled = compile_program(&prog);
         let mut interp = Interp::new(compiled.main.cv_names.len());
         interp.load_functions(compiled.functions);
-        interp.run(&compiled.main.ops);
+        interp.run(&compiled.main.ops, &compiled.main.cv_names);
         interp.output
     }
 

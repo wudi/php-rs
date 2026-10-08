@@ -725,7 +725,7 @@ impl Compiler {
             ExprKind::Match(subject, arms) => {
                 // Lowered to a cond chain in the interp via chained ternaries:
                 // match(s, arms) ≡ (s === c11 || s === c12) ? b1 : (s === c21 ? b2 : default)
-                let mut expr_tail: Option<&Expr> = None;
+                let expr_tail: Option<&Expr> = None;
                 // build from the last arm backwards
                 let mut acc: Option<php_ast::Expr> = None;
                 for arm in arms.iter().rev() {
