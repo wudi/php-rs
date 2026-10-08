@@ -1,0 +1,1 @@
+<?php $called = 0; function f() { global $called; return true; } $r = false && f(); echo $r ? "t" : "f"; $r2 = true || f(); echo $r2 ? "t" : "f"; echo 1 && 2, "|", 0 || "", "|"; echo (1 and 1) ? "y" : "n";

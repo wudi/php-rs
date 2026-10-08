@@ -71,6 +71,14 @@ impl Interp {
                         pc += 1;
                     }
                 }
+                crate::OpKind::JmpNzEx => {
+                    let v = self.load(op.op1.as_ref().unwrap(), tmps);
+                    if !v.is_falsy() {
+                        pc = op.jump.unwrap();
+                    } else {
+                        pc += 1;
+                    }
+                }
                 crate::OpKind::DoFcalls => {
                     let name = self.load(op.op1.as_ref().unwrap(), tmps);
                     let name = String::from_utf8_lossy(&to_string(&name)).into_owned();

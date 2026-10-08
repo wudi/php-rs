@@ -66,6 +66,7 @@ pub enum OpKind {
     Jmp,
     JmpZ,
     JmpNz,
+    JmpNzEx,
     JmpZEx,
     // arrays
     InitArray,

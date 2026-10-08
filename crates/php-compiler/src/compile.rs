@@ -492,14 +492,16 @@ impl Compiler {
                 t
             }
             ExprKind::Or(l, r) => {
+                // short-circuit: if a is truthy skip evaluating b
                 let a = self.expr(l);
                 let t = self.tmp();
                 self.emit(OpKind::Bool, a, None, Some(t.clone()));
-                let jz = self.emit(OpKind::JmpZEx, t.clone(), None, None);
+                // truthy -> jump past the b evaluation with t already true
+                let jnz = self.emit(OpKind::JmpNzEx, t.clone(), None, None);
                 let b = self.expr(r);
                 self.emit(OpKind::Bool, b, None, Some(t.clone()));
                 let next = self.ops.ops.len();
-                if let Some(op) = self.ops.ops.get_mut(jz) {
+                if let Some(op) = self.ops.ops.get_mut(jnz) {
                     op.jump = Some(next);
                 }
                 t
@@ -682,6 +684,57 @@ impl Compiler {
                 self.emit(opcode, cur, Some(v), Some(t.clone()));
                 self.assign_back(target, t.clone());
                 t
+            }
+            ExprKind::Match(subject, arms) => {
+                // Lowered to a cond chain in the interp via chained ternaries:
+                // match(s, arms) ≡ (s === c11 || s === c12) ? b1 : (s === c21 ? b2 : default)
+                let mut expr_tail: Option<&Expr> = None;
+                // build from the last arm backwards
+                let mut acc: Option<php_ast::Expr> = None;
+                for arm in arms.iter().rev() {
+                    let body = arm.body.clone();
+                    let arm_expr = match &arm.conds {
+                        Some(conds) => {
+                            // cond = c1 || c2 || ...
+                            let mut cond: Option<php_ast::Expr> = None;
+                            for c in conds {
+                                let cmp = php_ast::Expr {
+                                    kind: php_ast::ExprKind::Binary(
+                                        php_ast::BinOp::Identical,
+                                        subject.clone(),
+                                        Box::new(c.clone()),
+                                    ),
+                                    line: c.line,
+                                };
+                                cond = Some(match cond {
+                                    None => cmp,
+                                    Some(prev) => php_ast::Expr {
+                                        kind: php_ast::ExprKind::Or(Box::new(prev), Box::new(cmp)),
+                                        line: c.line,
+                                    },
+                                });
+                            }
+                            php_ast::Expr {
+                                kind: php_ast::ExprKind::Conditional(
+                                    Box::new(cond.unwrap()),
+                                    Some(Box::new(body.clone())),
+                                    Box::new(acc.unwrap_or_else(|| php_ast::Expr {
+                                        kind: php_ast::ExprKind::Const(php_ast::Name {
+                                            kind: php_ast::NameKind::Unqualified,
+                                            text: b"null".to_vec(),
+                                        }),
+                                        line: 0,
+                                    })),
+                                ),
+                                line: body.line,
+                            }
+                        }
+                        None => body, // default arm: replaces the tail
+                    };
+                    acc = Some(arm_expr);
+                    let _ = &expr_tail;
+                }
+                self.expr(&acc.unwrap())
             }
             ExprKind::Parenthesized(x) => self.expr(x),
             ExprKind::Const(name) => match &name.text[..] {
