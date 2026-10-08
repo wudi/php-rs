@@ -1,0 +1,223 @@
+//! Bytecode: opcode set modelled on `Zend/zend_vm_opcodes.h` (core subset).
+
+use php_vm::{Key, Value};
+
+/// A compiled operand.
+#[derive(Clone, Debug)]
+pub enum Operand {
+    Const(Value),
+    /// CV n: compiled variable slot (function-local).
+    Cvs(u32),
+    /// TMP/TMP/VAR n: expression temporary.
+    Tmp(u32),
+    /// LITERAL id: class constant / constant table (later milestone).
+    Lit(u32),
+}
+
+/// One instruction.
+#[derive(Clone, Debug)]
+pub struct Op {
+    pub kind: OpKind,
+    pub op1: Option<Operand>,
+    pub op2: Option<Operand>,
+    pub result: Option<Operand>,
+    /// Call arguments (DoFcalls).
+    pub args: Vec<Operand>,
+    /// Extended info (jump target for JMP* etc.).
+    pub jump: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    // data movement
+    Assign,
+    AssignRef,
+    // arithmetic / strings
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Concat,
+    Sl,
+    Sr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BoolNot,
+    BitNot,
+    UnaryMinus,
+    UnaryPlus,
+    // comparison
+    IsEqual,
+    IsNotEqual,
+    IsIdentical,
+    IsNotIdentical,
+    IsSmaller,
+    IsSmallerOrEqual,
+    IsGreater,
+    IsGreaterOrEqual,
+    Spaceship,
+    // logic
+    Bool,
+    BoolXor,
+    // jumps
+    Jmp,
+    JmpZ,
+    JmpNz,
+    JmpZEx,
+    // arrays
+    InitArray,
+    AddArrayElement,
+    AddArrayUnpack,
+    FetchDimR,
+    FetchDimW,
+    CastString,
+    CastInt,
+    CastFloat,
+    CastBool,
+    AssignDim,
+    UnsetDim,
+    Count,
+    // calls & returns (subset for now)
+    DoFcalls,
+    Return,
+    Echo,
+    Exit,
+    Nop,
+}
+
+/// A compiled function body.
+#[derive(Clone, Debug)]
+pub struct OpArray {
+    /// The instruction list.
+    pub ops: Vec<Op>,
+    /// CV name per slot (for run-time binding).
+    pub cv_names: Vec<String>,
+}
+
+impl OpArray {
+    pub fn new() -> OpArray {
+        OpArray { ops: Vec::new(), cv_names: Vec::new() }
+    }
+
+    pub fn emit(
+        &mut self,
+        kind: OpKind,
+        op1: Option<Operand>,
+        op2: Option<Operand>,
+        result: Option<Operand>,
+    ) -> usize {
+        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), jump: None });
+        self.ops.len() - 1
+    }
+
+    pub fn emit_call(
+        &mut self,
+        name: &str,
+        args: Vec<Operand>,
+        result: Option<Operand>,
+    ) -> usize {
+        self.ops.push(Op {
+            kind: OpKind::DoFcalls,
+            op1: Some(Operand::Const(Value::str(name))),
+            op2: None,
+            result,
+            args,
+            jump: None,
+        });
+        self.ops.len() - 1
+    }
+}
+
+pub use php_vm::{Num, PhpArray};
+
+mod compile;
+mod interp;
+
+pub use compile::{compile_program, Compiled, Function};
+pub use interp::Interp;
+
+/// Array key for a `Value` key expression (zend: array_key_to_index).
+pub fn value_key(v: &Value) -> Key {
+    let v = v.deref_clone();
+    match v {
+        Value::Str(s) => {
+            // canonical numeric strings become int keys
+            match std::str::from_utf8(&s.bytes).ok().and_then(|t| {
+                let t = t.trim();
+                if t.is_empty() || t.starts_with('0') && t.len() > 1 && t.chars().all(|c| c.is_ascii_digit()) {
+                    None
+                } else {
+                    t.parse::<i64>().ok()
+                }
+            }) {
+                Some(i) => Key::Int(i),
+                None => Key::Str(s),
+            }
+        }
+        Value::Int(i) => Key::Int(i),
+        Value::Float(f) => Key::Int(f as i64),
+        Value::Bool(_) | Value::Null => Key::Int(0),
+        _ => Key::Int(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &[u8]) -> Vec<u8> {
+        let prog = php_parser::parse(src).unwrap();
+        let compiled = compile_program(&prog);
+        let mut interp = Interp::new(compiled.main.cv_names.len());
+        interp.load_functions(compiled.functions);
+        interp.run(&compiled.main.ops);
+        interp.output
+    }
+
+    #[test]
+    fn arithmetic_and_echo() {
+        assert_eq!(run(b"<?php echo 1 + 2 * 3;"), b"7");
+        assert_eq!(run(b"<?php echo 7 % 3;"), b"1");
+        assert_eq!(run(b"<?php echo 10 / 4;"), b"2.5");
+        assert_eq!(run(b"<?php echo 2 ** 10;"), b"1024");
+    }
+
+    #[test]
+    fn strings_and_interpolation() {
+        assert_eq!(run(b"<?php $x = 5; echo \"x=$x\n\";"), b"x=5\n");
+        assert_eq!(run(b"<?php echo 'a' . 'b' . 1;"), b"ab1");
+    }
+
+    #[test]
+    fn control_flow() {
+        let out = run(b"<?php $n = 0; while ($n < 3) { echo $n; $n++; }");
+        assert_eq!(out, b"012");
+        let out = run(b"<?php for ($i = 0; $i < 2; $i++) { if ($i) echo 'x'; else echo 'y'; }");
+        assert_eq!(out, b"yx");
+    }
+
+    #[test]
+    fn arrays() {
+        let out = run(b"<?php $a = [1, 2]; $a[] = 3; echo $a[0], $a[2], count($a);");
+        assert_eq!(out, b"133");
+        let out = run(b"<?php $m = ['k' => 5]; echo $m['k'];");
+        assert_eq!(out, b"5");
+    }
+
+    #[test]
+    fn functions() {
+        let out = run(b"<?php function add($a, $b) { return $a + $b; } echo add(2, 3);");
+        assert_eq!(out, b"5");
+        let out = run(b"<?php function fib($n) { $a = 0; $b = 1; for ($i = 0; $i < $n; $i++) { $t = $a + $b; $a = $b; $b = $t; } return $a; } echo fib(10);");
+        assert_eq!(out, b"55");
+    }
+
+    #[test]
+    fn var_dump_format() {
+        let out = run(b"<?php var_dump([1, 'two' => 2]);");
+        assert_eq!(out, &b"array(2) {\n  [0]=>\n  int(1)\n  [\"two\"]=>\n  int(2)\n}\n"[..]);
+    }
+}

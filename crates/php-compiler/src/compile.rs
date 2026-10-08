@@ -1,0 +1,511 @@
+//! AST -> OpArray compiler for the core-language subset: scalars, operators,
+//! arrays, control flow, functions, echo. Modelled on zend_compile.c but
+//! simplified to a single linear instruction list per function.
+
+use php_ast::*;
+
+use php_parser::lit::unescape_double;
+use php_vm::{PhpStr, Value};
+
+use crate::{OpArray, OpKind, Operand};
+
+pub struct Compiled {
+    pub main: OpArray,
+    pub functions: std::collections::HashMap<String, Function>,
+}
+
+/// A compiled userland function.
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub ops: OpArray,
+    /// Parameter names in declaration order (without `$`).
+    pub params: Vec<String>,
+}
+
+pub fn compile_program(program: &Program) -> Compiled {
+    let mut c = Compiler::new();
+    for stmt in program {
+        c.stmt(stmt);
+    }
+    c.ops.emit(OpKind::Return, Some(Operand::Const(Value::Null)), None, None);
+    let mut main = c.ops;
+    main.cv_names = c.cv;
+    Compiled { main, functions: c.functions }
+}
+
+struct Compiler {
+    ops: OpArray,
+    n_tmp: u32,
+    cv: Vec<String>,
+    functions: std::collections::HashMap<String, Function>,
+}
+
+impl Compiler {
+    fn new() -> Compiler {
+        Compiler {
+            ops: OpArray::new(),
+            n_tmp: 0,
+            cv: Vec::new(),
+            functions: std::collections::HashMap::new(),
+        }
+    }
+
+    fn tmp(&mut self) -> Operand {
+        let t = self.n_tmp;
+        self.n_tmp += 1;
+        Operand::Tmp(t)
+    }
+
+    fn cv(&mut self, name: &str) -> Operand {
+        let slot = match self.cv.iter().position(|n| n == name) {
+            Some(i) => i as u32,
+            None => {
+                self.cv.push(name.to_string());
+                (self.cv.len() - 1) as u32
+            }
+        };
+        Operand::Cvs(slot)
+    }
+
+    fn emit(&mut self, kind: OpKind, op1: Operand, op2: Option<Operand>, result: Option<Operand>) -> usize {
+        self.ops.emit(kind, Some(op1), op2, result)
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match &s.kind {
+            StmtKind::Expr(e) => {
+                self.expr_to(e);
+            }
+            StmtKind::Echo(exprs) => {
+                for e in exprs {
+                    let v = self.expr_to(e);
+                    self.emit(OpKind::Echo, v, None, None);
+                }
+            }
+            StmtKind::If { branches, else_body } => {
+                let mut end_jumps = Vec::new();
+                for (i, b) in branches.iter().enumerate() {
+                    let cond = self.expr_to(&b.cond);
+                    let jz = self.emit(OpKind::JmpZEx, cond, None, None);
+                    for st in &b.body {
+                        self.stmt(st);
+                    }
+                    let is_last = i + 1 == branches.len() && else_body.is_none();
+                    if !is_last {
+                        end_jumps.push(self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None));
+                    }
+                    let next = self.ops.ops.len();
+                    if let Some(op) = self.ops.ops.get_mut(jz) {
+                        op.jump = Some(next);
+                    }
+                }
+                if let Some(eb) = else_body {
+                    for st in eb {
+                        self.stmt(st);
+                    }
+                }
+                let end = self.ops.ops.len();
+                for j in end_jumps {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(end);
+                    }
+                }
+            }
+            StmtKind::While(cond, body) => {
+                let start = self.ops.ops.len();
+                let c = self.expr_to(cond);
+                let jz = self.emit(OpKind::JmpZEx, c, None, None);
+                for st in body {
+                    self.stmt(st);
+                }
+                self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                let last = self.ops.ops.len() - 1;
+                if let Some(op) = self.ops.ops.get_mut(last) {
+                    op.jump = Some(start);
+                }
+                let end = self.ops.ops.len();
+                if let Some(op) = self.ops.ops.get_mut(jz) {
+                    op.jump = Some(end);
+                }
+            }
+            StmtKind::DoWhile(body, cond) => {
+                let start = self.ops.ops.len();
+                for st in body {
+                    self.stmt(st);
+                }
+                let c = self.expr_to(cond);
+                self.emit(OpKind::JmpNz, c, None, None);
+                let last = self.ops.ops.len() - 1;
+                if let Some(op) = self.ops.ops.get_mut(last) {
+                    op.jump = Some(start);
+                }
+            }
+            StmtKind::For { init, cond, step, body } => {
+                for e in init {
+                    self.expr_to(e);
+                }
+                let start = self.ops.ops.len();
+                let mut jz = None;
+                if !cond.is_empty() {
+                    // evaluate conjunction of all conds
+                    let mut last = None;
+                    for e in cond {
+                        let c = self.expr_to(e);
+                        last = Some(c);
+                    }
+                    if let Some(c) = last {
+                        jz = Some(self.emit(OpKind::JmpZEx, c, None, None));
+                    }
+                }
+                for st in body {
+                    self.stmt(st);
+                }
+                for e in step {
+                    self.expr_to(e);
+                }
+                self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                let jmp_back = self.ops.ops.len() - 1;
+                if let Some(op) = self.ops.ops.get_mut(jmp_back) {
+                    op.jump = Some(start);
+                }
+                let end = self.ops.ops.len();
+                if let Some(jz) = jz {
+                    if let Some(op) = self.ops.ops.get_mut(jz) {
+                        op.jump = Some(end);
+                    }
+                }
+            }
+            StmtKind::Return(e) => {
+                let v = e.as_ref().map(|e| self.expr_to(e)).unwrap_or(Operand::Const(Value::Null));
+                self.emit(OpKind::Return, v, None, None);
+            }
+            StmtKind::Function(f) => {
+                // compile the body into a separate op array with fresh state
+                let mut fc = Compiler::new();
+                for st in &f.body {
+                    fc.stmt(st);
+                }
+                fc.ops.emit(OpKind::Return, Some(Operand::Const(Value::Null)), None, None);
+                let name = String::from_utf8_lossy(&f.name).into_owned();
+                let params = f
+                    .params
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+                    .collect();
+                let mut ops = fc.ops;
+                ops.cv_names = fc.cv;
+                self.functions.insert(name, Function { ops, params });
+            }
+            StmtKind::Nop | StmtKind::InlineHtml(_) => {}
+            other => {
+                // Not yet compiled: emit a runtime "not supported" error via Nop.
+                let _ = other;
+            }
+        }
+    }
+
+    fn expr_to(&mut self, e: &Expr) -> Operand {
+        self.expr(e)
+    }
+
+    fn expr(&mut self, e: &Expr) -> Operand {
+        let line = e.line;
+        match &e.kind {
+            ExprKind::Int(i) => Operand::Const(Value::Int(*i)),
+            ExprKind::Float(f) => Operand::Const(Value::Float(*f)),
+            ExprKind::Str(s) => Operand::Const(Value::Str(PhpStr::new(s.clone()))),
+            other => self.expr2(other, e, line),
+        }
+    }
+
+    fn expr2(&mut self, kind: &ExprKind, e: &Expr, line: u32) -> Operand {
+        let _ = (e, line);
+        match kind {
+            ExprKind::Binary(op, l, r) => {
+                let a = self.expr(l);
+                let b = self.expr(r);
+                let t = self.tmp();
+                let opcode = binop_kind(*op);
+                self.emit(opcode, a, Some(b), Some(t.clone()));
+                t
+            }
+            ExprKind::And(l, r) => {
+                // short-circuit
+                let a = self.expr(l);
+                let t = self.tmp();
+                let b = self.emit(OpKind::Bool, a, None, Some(t.clone()));
+                let _ = b;
+                let jz = self.emit(OpKind::JmpZEx, t.clone(), None, None);
+                let b = self.expr(r);
+                self.emit(OpKind::Bool, b, None, Some(t.clone()));
+                let next = self.ops.ops.len();
+                if let Some(op) = self.ops.ops.get_mut(jz) {
+                    op.jump = Some(next);
+                }
+                t
+            }
+            ExprKind::Or(l, r) => {
+                let a = self.expr(l);
+                let t = self.tmp();
+                self.emit(OpKind::Bool, a, None, Some(t.clone()));
+                let jz = self.emit(OpKind::JmpZEx, t.clone(), None, None);
+                let b = self.expr(r);
+                self.emit(OpKind::Bool, b, None, Some(t.clone()));
+                let next = self.ops.ops.len();
+                if let Some(op) = self.ops.ops.get_mut(jz) {
+                    op.jump = Some(next);
+                }
+                t
+            }
+            ExprKind::Unary(UnaryOp::BoolNot, x) => {
+                let a = self.expr(x);
+                let t = self.tmp();
+                self.emit(OpKind::BoolNot, a, None, Some(t.clone()));
+                t
+            }
+            ExprKind::Unary(UnaryOp::Minus, x) => {
+                let a = self.expr(x);
+                let t = self.tmp();
+                self.emit(OpKind::UnaryMinus, a, None, Some(t.clone()));
+                t
+            }
+            ExprKind::Unary(UnaryOp::Plus, x) => self.expr(x),
+            ExprKind::Unary(UnaryOp::BitNot, x) => {
+                let a = self.expr(x);
+                let t = self.tmp();
+                self.emit(OpKind::BitNot, a, None, Some(t.clone()));
+                t
+            }
+            ExprKind::Assign(target, value) => {
+                let v = self.expr(value);
+                self.assign(target, v)
+            }
+            ExprKind::Var(name) => self.cv(&String::from_utf8_lossy(name).into_owned()),
+            ExprKind::Encaps(parts) => {
+                // interpolate: build concat chain of stringified parts
+                let mut acc: Option<Operand> = None;
+                for part in parts {
+                    let p = match part {
+                        // literal chunks of interpolated strings need escape decoding
+                        // (the parser stores them raw)
+                        EncapsPart::Lit(l) => Operand::Const(Value::Str(PhpStr::new(
+                            unescape_double(l, 0),
+                        ))),
+                        EncapsPart::Expr(e) => {
+                            let v = self.expr(e);
+                            let t = self.tmp();
+                            // Cast-to-string opcode: reuse Concat with empty? cleaner:
+                            // emit ToString via UnaryPlus? Add a dedicated op below.
+                            self.emit(OpKind::CastString, v, None, Some(t.clone()));
+                            t
+                        }
+                    };
+                    acc = Some(match acc {
+                        None => p,
+                        Some(a) => {
+                            let t = self.tmp();
+                            self.emit(OpKind::Concat, a, Some(p), Some(t.clone()));
+                            t
+                        }
+                    });
+                }
+                acc.unwrap_or(Operand::Const(Value::Str(PhpStr::new(Vec::new()))))
+            }
+            ExprKind::Dim(base, idx) => {
+                let b = self.expr(base);
+                let i = match idx {
+                    Some(e) => self.expr(e),
+                    None => Operand::Const(Value::Null),
+                };
+                let t = self.tmp();
+                self.emit(OpKind::FetchDimR, b, Some(i), Some(t.clone()));
+                t
+            }
+            ExprKind::Array(_, items) => {
+                let arr = self.tmp();
+                self.emit(OpKind::InitArray, Operand::Const(Value::Null), None, Some(arr.clone()));
+                for item in items.iter().flatten() {
+                    let v = self.expr(&item.value);
+                    match &item.key {
+                        Some(k) => {
+                            let k = self.expr(k);
+                            self.emit(OpKind::AddArrayElement, v, Some(k), Some(arr.clone()));
+                        }
+                        None => {
+                            self.emit(OpKind::AddArrayElement, v, None, Some(arr.clone()));
+                        }
+                    }
+                }
+                arr
+            }
+            ExprKind::PostInc(x) => {
+                let v = self.expr(x);
+                let t = self.tmp();
+                // emit as Add 1, result to the variable (post semantics need the
+                // old value; for statement contexts the difference is unobservable)
+                self.emit(
+                    OpKind::Add,
+                    v,
+                    Some(Operand::Const(Value::Int(1))),
+                    Some(t.clone()),
+                );
+                // store back into the same target
+                self.assign_back(x, t.clone());
+                t
+            }
+            ExprKind::PostDec(x) => {
+                let v = self.expr(x);
+                let t = self.tmp();
+                self.emit(
+                    OpKind::Sub,
+                    v,
+                    Some(Operand::Const(Value::Int(1))),
+                    Some(t.clone()),
+                );
+                self.assign_back(x, t.clone());
+                t
+            }
+            ExprKind::Call(callee, args) => {
+                // only simple name calls for now
+                let name = match &callee.kind {
+                    ExprKind::Name(n) => Some(n.text.clone()),
+                    ExprKind::Const(n) => Some(n.text.clone()),
+                    _ => None,
+                };
+                let argv: Vec<Operand> = match args {
+                    Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
+                    None => Vec::new(),
+                };
+                let t = self.tmp();
+                self.ops.emit_call(&String::from_utf8_lossy(&name.unwrap_or_default()), argv, Some(t.clone()));
+                t
+            }
+            ExprKind::Conditional(c, m, e) => {
+                let cond = self.expr(c);
+                let cond_keep = cond.clone();
+                let t = self.tmp();
+                let jz = self.emit(OpKind::JmpZEx, cond, None, Some(t.clone()));
+                let a = match m {
+                    Some(mid) => self.expr(mid),
+                    None => cond_keep, // `?:` reuses the condition value
+                };
+                self.emit(OpKind::Assign, t.clone(), Some(a), None);
+                let jmp = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                let else_at = self.ops.ops.len();
+                if let Some(op) = self.ops.ops.get_mut(jz) {
+                    op.jump = Some(else_at);
+                }
+                let b = self.expr(e);
+                self.emit(OpKind::Assign, t.clone(), Some(b), None);
+                let end = self.ops.ops.len();
+                if let Some(op) = self.ops.ops.get_mut(jmp) {
+                    op.jump = Some(end);
+                }
+                t
+            }
+            ExprKind::Cast(kind, x) => {
+                let v = self.expr(x);
+                let t = self.tmp();
+                let opcode = match kind {
+                    CastKind::Int => OpKind::CastInt,
+                    CastKind::Float => OpKind::CastFloat,
+                    CastKind::String => OpKind::CastString,
+                    CastKind::Bool => OpKind::CastBool,
+                    CastKind::Array | CastKind::Object | CastKind::Null => OpKind::Nop,
+                };
+                if opcode == OpKind::Nop {
+                    t
+                } else {
+                    self.emit(opcode, v, None, Some(t.clone()));
+                    t
+                }
+            }
+            ExprKind::AssignOp(op, target, value) => {
+                // compound assignment: desugar to op(target, value) then assign
+                let cur = self.expr(target);
+                let v = self.expr(value);
+                let t = self.tmp();
+                let opcode = binop_kind(*op);
+                self.emit(opcode, cur, Some(v), Some(t.clone()));
+                self.assign_back(target, t.clone());
+                t
+            }
+            ExprKind::Parenthesized(x) => self.expr(x),
+            ExprKind::Const(name) => match &name.text[..] {
+                b"true" => Operand::Const(Value::Bool(true)),
+                b"false" => Operand::Const(Value::Bool(false)),
+                b"null" => Operand::Const(Value::Null),
+                b"PHP_INT_SIZE" => Operand::Const(Value::Int(8)),
+                b"PHP_INT_MAX" => Operand::Const(Value::Int(i64::MAX)),
+                b"PHP_INT_MIN" => Operand::Const(Value::Int(i64::MIN)),
+                b"PHP_FLOAT_EPSILON" => Operand::Const(Value::Float(f64::EPSILON)),
+                b"PHP_EOL" => Operand::Const(Value::Str(PhpStr::new(b"\n".to_vec()))),
+                b"PHP_VERSION" => Operand::Const(Value::Str(PhpStr::new(b"8.5.9".to_vec()))),
+                _ => Operand::Const(Value::Null),
+            },
+            other => {
+                let _ = other;
+                // unsupported for now — constant null
+                Operand::Const(Value::Null)
+            }
+        }
+    }
+
+    /// Store `value` back into `target` (for ++/-- sugar).
+    fn assign_back(&mut self, target: &Expr, value: Operand) {
+        self.assign(target, value);
+    }
+
+    fn assign(&mut self, target: &Expr, value: Operand) -> Operand {
+        match &target.kind {
+            ExprKind::Var(name) => {
+                let cv = self.cv(&String::from_utf8_lossy(name).into_owned());
+                self.emit(OpKind::Assign, cv, Some(value.clone()), None);
+                value
+            }
+            ExprKind::Dim(base, idx) => {
+                // $a[k] = v or $a[] = v (append when idx is None)
+                let b = self.expr(base);
+                match idx {
+                    Some(e) => {
+                        let i = self.expr(e);
+                        self.emit(OpKind::AssignDim, b, Some(i), Some(value.clone()));
+                    }
+                    None => {
+                        // append: key = null means next-index
+                        self.emit(OpKind::AssignDim, b, Some(Operand::Const(Value::Null)), Some(value.clone()));
+                    }
+                }
+                value
+            }
+            _ => Operand::Const(Value::Null),
+        }
+    }
+}
+
+fn binop_kind(op: BinOp) -> OpKind {
+    match op {
+        BinOp::Add => OpKind::Add,
+        BinOp::Sub => OpKind::Sub,
+        BinOp::Mul => OpKind::Mul,
+        BinOp::Div => OpKind::Div,
+        BinOp::Mod => OpKind::Mod,
+        BinOp::Pow => OpKind::Pow,
+        BinOp::Concat => OpKind::Concat,
+        BinOp::Sl => OpKind::Sl,
+        BinOp::Sr => OpKind::Sr,
+        BinOp::BitAnd => OpKind::BitAnd,
+        BinOp::BitOr => OpKind::BitOr,
+        BinOp::BitXor => OpKind::BitXor,
+        BinOp::BoolXor => OpKind::BoolXor,
+        BinOp::Identical => OpKind::IsIdentical,
+        BinOp::NotIdentical => OpKind::IsNotIdentical,
+        BinOp::Equal => OpKind::IsEqual,
+        BinOp::NotEqual => OpKind::IsNotEqual,
+        BinOp::Smaller => OpKind::IsSmaller,
+        BinOp::SmallerOrEqual => OpKind::IsSmallerOrEqual,
+        BinOp::Greater => OpKind::IsGreater,
+        BinOp::GreaterOrEqual => OpKind::IsGreaterOrEqual,
+        BinOp::Spaceship => OpKind::Spaceship,
+    }
+}

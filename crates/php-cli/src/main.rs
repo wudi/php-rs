@@ -34,6 +34,31 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        [flag, path] if flag == "--run" => match std::fs::read(path) {
+            Ok(src) => {
+                match php_parser::parse(&src)
+                    .map_err(|e| format!("Parse error: {} on line {}", e.message, e.line))
+                    .map(|prog| php_compiler::compile_program(&prog))
+                {
+                    Ok(compiled) => {
+                        let mut interp = php_compiler::Interp::new(compiled.main.cv_names.len());
+                        interp.load_functions(compiled.functions);
+                        interp.run(&compiled.main.ops);
+                        use std::io::Write;
+                        std::io::stdout().write_all(&interp.output).unwrap();
+                        ExitCode::SUCCESS
+                    }
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        ExitCode::from(255)
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Could not open input file: {path} ({e})");
+                ExitCode::from(1)
+            }
+        },
         [flag, path] if flag == "--check" => match std::fs::read(path) {
             Ok(src) => match php_parser::check(&src) {
                 Ok(()) => {

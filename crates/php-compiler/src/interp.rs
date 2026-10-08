@@ -1,0 +1,639 @@
+//! The interpreter loop (zend_vm_execute-style) for the core opcode subset.
+
+use std::rc::Rc;
+
+use php_vm::{Num, PhpArray, PhpStr, Value};
+
+
+pub struct Interp {
+    /// CV slots for the (single, top-level) frame for now.
+    pub cvs: Vec<Value>,
+    pub output: Vec<u8>,
+    functions: std::collections::HashMap<String, crate::Function>,
+}
+
+impl Interp {
+    pub fn new(n_cvs: usize) -> Interp {
+        Interp {
+            cvs: vec![Value::Null; n_cvs],
+            output: Vec::new(),
+            functions: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn load_functions(&mut self, fns: std::collections::HashMap<String, crate::Function>) {
+        self.functions = fns;
+    }
+
+    pub fn run(&mut self, ops: &[crate::Op]) {
+        let mut tmps: Vec<Value> = Vec::new();
+        let _ = self.run_frame(ops, &mut tmps);
+    }
+
+    /// Execute one frame; returns the value passed to `return`.
+    fn run_frame(&mut self, ops: &[crate::Op], tmps: &mut Vec<Value>) -> Value {
+        let mut pc = 0usize;
+        while pc < ops.len() {
+            let op = &ops[pc];
+            match op.kind {
+                crate::OpKind::Echo => {
+                    let v = self.load(op.op1.as_ref().unwrap(), tmps);
+                    self.echo(&v);
+                    pc += 1;
+                }
+                crate::OpKind::Assign => {
+                    // op1 = destination (CV/TMP), op2 = value, result = value copy target
+                    let v = self.load(op.op2.as_ref().unwrap(), tmps);
+                    self.store(&op.op1, v.clone(), tmps);
+                    self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
+                crate::OpKind::Return => {
+                    return self.load(op.op1.as_ref().unwrap(), tmps);
+                }
+                crate::OpKind::Jmp => {
+                    pc = op.jump.unwrap();
+                }
+                crate::OpKind::JmpZEx => {
+                    let v = self.load(op.op1.as_ref().unwrap(), tmps);
+                    if v.is_falsy() {
+                        pc = op.jump.unwrap();
+                    } else {
+                        pc += 1;
+                    }
+                }
+                crate::OpKind::JmpNz => {
+                    let v = self.load(op.op1.as_ref().unwrap(), tmps);
+                    if !v.is_falsy() {
+                        pc = op.jump.unwrap();
+                    } else {
+                        pc += 1;
+                    }
+                }
+                crate::OpKind::DoFcalls => {
+                    let name = self.load(op.op1.as_ref().unwrap(), tmps);
+                    let name = String::from_utf8_lossy(&to_string(&name)).into_owned();
+                    let argv: Vec<Value> = op
+                        .args
+                        .iter()
+                        .map(|o| self.load(o, tmps))
+                        .collect();
+                    let v = if let Some(func) = self.functions.get(&name).cloned() {
+                        // userland function: new frame (Rust recursion; an
+                        // explicit VM stack replaces this for generators later)
+                        let saved = std::mem::replace(
+                            &mut self.cvs,
+                            vec![Value::Null; func.ops.cv_names.len()],
+                        );
+                        // bind parameters by name to their CV slots
+                        for (i, p) in func.params.iter().enumerate() {
+                            if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+                                self.cvs[slot] = argv.get(i).cloned().unwrap_or(Value::Null);
+                            }
+                        }
+                        let mut ftmps: Vec<Value> = Vec::new();
+                        let ret = self.run_frame(&func.ops.ops, &mut ftmps);
+                        self.cvs = saved;
+                        ret
+                    } else {
+                        self.call(&name, &argv)
+                    };
+                    self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
+                crate::OpKind::AssignDim => {
+                    // op1 = array CV/TMP, op2 = key (Null = append), result/value in result
+                    let key = self.load(op.op2.as_ref().unwrap(), tmps);
+                    let val = self.load(op.result.as_ref().unwrap(), tmps);
+                    let mut arr = self.load(op.op1.as_ref().unwrap(), tmps);
+                    if let Value::Array(a) = &mut arr {
+                        let a = Rc::make_mut(a);
+                        match key {
+                            Value::Null => a.push(val),
+                            k => a.insert(crate::value_key(&k), val),
+                        }
+                    }
+                    // store back into the base (CV) slot
+                    self.store(&op.op1, arr, tmps);
+                    pc += 1;
+                }
+                crate::OpKind::AddArrayElement => {
+                    // result holds the array under construction
+                    let mut arr = op
+                        .result
+                        .as_ref()
+                        .map(|o| self.load(o, tmps))
+                        .unwrap_or(Value::Array(PhpArray::packed(Vec::new())));
+                    let val = self.load(op.op1.as_ref().unwrap(), tmps);
+                    let key = op.op2.as_ref().map(|o| self.load(o, tmps));
+                    if let Value::Array(a) = &mut arr {
+                        let a = Rc::make_mut(a);
+                        match key {
+                            Some(k) => a.insert(crate::value_key(&k), val),
+                            None => a.push(val),
+                        }
+                    }
+                    self.store(&op.result, arr, tmps);
+                    pc += 1;
+                }
+                kind => {
+                    let a = op.op1.as_ref().map(|o| self.load(o, tmps));
+                    let b = op.op2.as_ref().map(|o| self.load(o, tmps));
+                    let v = self.execute(kind, a, b);
+                    if let Some(res) = &op.result {
+                        self.store(&Some(res.clone()), v, tmps);
+                    }
+                    pc += 1;
+                }
+            }
+        }
+        Value::Null
+    }
+
+    fn execute(&mut self, kind: crate::OpKind, a: Option<Value>, b: Option<Value>) -> Value {
+        use crate::OpKind::*;
+        let a = a.unwrap_or(Value::Null);
+        match &kind {
+            Add | Sub | Mul | Div | Mod | Pow | Sl | Sr | BitAnd | BitOr | BitXor => {
+                arith(kind, &a, b.as_ref().unwrap_or(&Value::Null))
+            }
+            Concat => {
+                let l = to_string(&a);
+                let r = to_string(b.as_ref().unwrap_or(&Value::Null));
+                let mut s = l;
+                s.extend(r);
+                Value::Str(PhpStr::new(s))
+            }
+            IsEqual => Value::Bool(a.loose_eq(b.as_ref().unwrap_or(&Value::Null))),
+            IsNotEqual => Value::Bool(!a.loose_eq(b.as_ref().unwrap_or(&Value::Null))),
+            IsIdentical => Value::Bool(strict_eq(&a, b.as_ref().unwrap_or(&Value::Null))),
+            IsNotIdentical => Value::Bool(!strict_eq(&a, b.as_ref().unwrap_or(&Value::Null))),
+            IsSmaller => Value::Bool(compare(&a, b.as_ref().unwrap_or(&Value::Null), true) < 0),
+            IsSmallerOrEqual => Value::Bool(compare(&a, b.as_ref().unwrap_or(&Value::Null), true) <= 0),
+            IsGreater => Value::Bool(compare(&a, b.as_ref().unwrap_or(&Value::Null), false) > 0),
+            IsGreaterOrEqual => Value::Bool(compare(&a, b.as_ref().unwrap_or(&Value::Null), false) >= 0),
+            Spaceship => Value::Int(compare(&a, b.as_ref().unwrap_or(&Value::Null), true) as i64),
+            Bool | BoolXor => Value::Bool(a.is_falsy() ^ b.as_ref().unwrap_or(&Value::Null).is_falsy()),
+            BoolNot => Value::Bool(!a.is_falsy()),
+            UnaryMinus => match a {
+                Value::Int(i) => Value::Int(-i),
+                Value::Float(f) => Value::Float(-f),
+                Value::Null => Value::Int(0),
+                v => Value::Float(-to_num(&v).as_f64()),
+            },
+            BitNot => match a {
+                Value::Int(i) => Value::Int(!i),
+                Value::Str(s) => {
+                    Value::Str(PhpStr::new(s.bytes.iter().map(|b| !b).collect()))
+                }
+                v => Value::Int(!to_num(&v).as_i64()),
+            },
+            CastString => Value::Str(PhpStr::new(to_string(&a))),
+            CastInt => match &a {
+                Value::Null => Value::Int(0),
+                Value::Bool(b) => Value::Int(*b as i64),
+                Value::Int(i) => Value::Int(*i),
+                Value::Float(f) => Value::Int(*f as i64),
+                Value::Str(_) => Value::Int(to_num(&a).as_i64()),
+                _ => Value::Int(1),
+            },
+            CastFloat => Value::Float(to_num(&a).as_f64()),
+            CastBool => Value::Bool(!a.is_falsy()),
+            FetchDimR => {
+                let key = b.unwrap_or(Value::Null);
+                match &a {
+                    Value::Array(arr) => arr
+                        .get(&crate::value_key(&key))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    Value::Null => Value::Null,
+                    _ => Value::Null,
+                }
+            }
+            InitArray => Value::Array(PhpArray::packed(Vec::new())),
+            _ => Value::Null,
+        }
+    }
+
+    fn load(&mut self, o: &crate::Operand, tmps: &mut Vec<Value>) -> Value {
+        match o {
+            crate::Operand::Const(v) => v.clone(),
+            crate::Operand::Cvs(i) => self.cvs[*i as usize].clone(),
+            crate::Operand::Tmp(i) => tmps.get(*i as usize).cloned().unwrap_or(Value::Null),
+            crate::Operand::Lit(_i) => Value::Null,
+        }
+    }
+
+    fn store(&mut self, o: &Option<crate::Operand>, v: Value, tmps: &mut Vec<Value>) {
+        match o {
+            Some(crate::Operand::Cvs(i)) => self.cvs[*i as usize] = v,
+            Some(crate::Operand::Tmp(i)) => {
+                if tmps.len() <= *i as usize {
+                    tmps.resize(*i as usize + 1, Value::Null);
+                }
+                tmps[*i as usize] = v;
+            }
+            _ => {}
+        }
+    }
+
+    /// Builtin function dispatch (a real function table lands with the
+    /// userland-functions milestone).
+    fn call(&mut self, name: &str, argv: &[Value]) -> Value {
+        match name {
+            "count" => match argv.first() {
+                Some(Value::Array(a)) => Value::Int(a.len() as i64),
+                _ => Value::Int(0),
+            },
+            "strlen" => match argv.first() {
+                Some(Value::Str(s)) => Value::Int(s.bytes.len() as i64),
+                _ => Value::Int(0),
+            },
+            "var_dump" => {
+                for v in argv {
+                    self.var_dump(v, 0);
+                }
+                Value::Null
+            }
+            _ => Value::Null,
+        }
+    }
+
+    /// var_dump output (ext/standard/var.c format).
+    fn var_dump(&mut self, v: &Value, indent: usize) {
+        let pad = "  ".repeat(indent);
+        let pad2 = "  ".repeat(indent + 1);
+        match v {
+            Value::Null => self.output.extend_from_slice(b"NULL\n"),
+            Value::Bool(b) => {
+                self.output.extend_from_slice(if *b { b"bool(true)\n" } else { b"bool(false)\n" })
+            }
+            Value::Int(i) => self.output.extend_from_slice(format!("int({i})\n").as_bytes()),
+            Value::Float(f) => self.output.extend_from_slice(format!("float({})\n", format_float(*f)).as_bytes()),
+            Value::Str(s) => self.output.extend_from_slice(
+                format!("string({}) \"{}\"\n", s.bytes.len(), String::from_utf8_lossy(&s.bytes)).as_bytes(),
+            ),
+            Value::Array(a) => {
+                self.output.extend_from_slice(format!("array({}) {{\n", a.len()).as_bytes());
+                for (k, v) in a.iter() {
+                    let ks = match k {
+                        php_vm::Key::Int(i) => format!("[{i}]=>\n"),
+                        php_vm::Key::Str(s) => format!("[\"{}\"]=>\n", String::from_utf8_lossy(&s.bytes)),
+                    };
+                    self.output.extend_from_slice(pad2.as_bytes());
+                    self.output.extend_from_slice(ks.as_bytes());
+                    // value lines share the element indentation
+                    self.var_dump_elem(v, indent + 1);
+                }
+                self.output.extend_from_slice(format!("{pad}}}\n").as_bytes());
+            }
+            Value::Object(_) => self.output.extend_from_slice(b"object(stdClass)#1 (0) {}\n"),
+            Value::Ref(_) => self.var_dump(&v.deref_clone(), indent),
+        }
+    }
+
+    /// var_dump for an array element: scalars print at the element indent,
+    /// nested arrays open at the element indent and close one level out
+    /// (matching ext/standard's output).
+    fn var_dump_elem(&mut self, v: &Value, indent: usize) {
+        match v {
+            Value::Array(a) => {
+                let pad = "  ".repeat(indent);
+                let pad2 = "  ".repeat(indent + 1);
+                self.output.extend_from_slice(format!("array({}) {{\n", a.len()).as_bytes());
+                for (k, w) in a.iter() {
+                    let ks = match k {
+                        php_vm::Key::Int(i) => format!("[{i}]=>\n"),
+                        php_vm::Key::Str(s) => format!("[\"{}\"]=>\n", String::from_utf8_lossy(&s.bytes)),
+                    };
+                    self.output.extend_from_slice(pad2.as_bytes());
+                    self.output.extend_from_slice(ks.as_bytes());
+                    self.var_dump_elem(w, indent + 1);
+                }
+                self.output.extend_from_slice(format!("{pad}}}\n").as_bytes());
+            }
+            _ => {
+                let pad = "  ".repeat(indent);
+                self.output.extend_from_slice(pad.as_bytes());
+                self.var_dump(v, 0);
+            }
+        }
+    }
+
+    fn echo(&mut self, v: &Value) {
+        let s = to_string(v);
+        self.output.extend(s);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// runtime helpers (zend_operators.c semantics)
+// ---------------------------------------------------------------------------
+
+pub enum NumVal {
+    Int(i64),
+    Float(f64),
+}
+
+impl NumVal {
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            NumVal::Int(i) => *i as f64,
+            NumVal::Float(f) => *f,
+        }
+    }
+
+    pub fn as_i64(&self) -> i64 {
+        match self {
+            NumVal::Int(i) => *i,
+            NumVal::Float(f) => *f as i64,
+        }
+    }
+}
+
+fn to_num(v: &Value) -> NumVal {
+    match v {
+        Value::Int(i) => NumVal::Int(*i),
+        Value::Float(f) => NumVal::Float(*f),
+        Value::Bool(b) => NumVal::Int(*b as i64),
+        Value::Null => NumVal::Int(0),
+        Value::Str(s) => match leading_num(&s.bytes) {
+            Some(n) => n,
+            None => NumVal::Int(0),
+        },
+        Value::Array(a) => {
+            if a.is_empty() {
+                NumVal::Int(0)
+            } else {
+                NumVal::Int(1)
+            }
+        }
+        Value::Object(_) => NumVal::Int(1),
+        Value::Ref(_) => NumVal::Int(0),
+    }
+}
+
+/// Leading numeric part of a string (PHP 8: non-numeric -> 0 with TypeError
+/// in strict comparisons; arithmetic uses 0 + warning).
+fn leading_num(b: &[u8]) -> Option<NumVal> {
+    let t = std::str::from_utf8(b).ok()?.trim_start();
+    let mut end = 0;
+    let bytes = t.as_bytes();
+    if end < bytes.len() && (bytes[end] == b'-' || bytes[end] == b'+') {
+        end += 1;
+    }
+    let mut seen_digit = false;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+        seen_digit = true;
+    }
+    if end < bytes.len() && bytes[end] == b'.' {
+        end += 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+            seen_digit = true;
+        }
+    }
+    if seen_digit && end < bytes.len() && (bytes[end] == b'e' || bytes[end] == b'E') {
+        let save = end;
+        end += 1;
+        if end < bytes.len() && (bytes[end] == b'-' || bytes[end] == b'+') {
+            end += 1;
+        }
+        let mut seen_exp = false;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+            seen_exp = true;
+        }
+        if !seen_exp {
+            end = save;
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    let text = &t[..end];
+    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+        if let Ok(i) = text.parse::<i64>() {
+            return Some(NumVal::Int(i));
+        }
+    }
+    Some(NumVal::Float(text.parse::<f64>().unwrap_or(0.0)))
+}
+
+fn arith(kind: crate::OpKind, a: &Value, b: &Value) -> Value {
+    use crate::OpKind::*;
+    // int op int stays int unless overflow or division
+    match kind {
+        Add => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => match x.checked_add(*y) {
+                Some(v) => Value::Int(v),
+                None => Value::Float(*x as f64 + *y as f64),
+            },
+            _ => Value::Float(to_num(a).as_f64() + to_num(b).as_f64()),
+        },
+        Sub => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => match x.checked_sub(*y) {
+                Some(v) => Value::Int(v),
+                None => Value::Float(*x as f64 - *y as f64),
+            },
+            _ => Value::Float(to_num(a).as_f64() - to_num(b).as_f64()),
+        },
+        Mul => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => match x.checked_mul(*y) {
+                Some(v) => Value::Int(v),
+                None => Value::Float(*x as f64 * *y as f64),
+            },
+            _ => Value::Float(to_num(a).as_f64() * to_num(b).as_f64()),
+        },
+        Div => {
+            let d = to_num(b).as_f64();
+            if d == 0.0 {
+                Value::Bool(false) // DivisionByZeroError comes with exceptions milestone
+            } else {
+                Value::Float(to_num(a).as_f64() / d)
+            }
+        }
+        Mod => {
+            let (x, y) = (to_num(a).as_i64(), to_num(b).as_i64());
+            if y == 0 {
+                Value::Bool(false)
+            } else {
+                Value::Int(x.wrapping_rem(y))
+            }
+        }
+        Pow => match (a, b) {
+            (Value::Int(x), Value::Int(y)) if *y >= 0 && *y <= u32::MAX as i64 => {
+                // zend: int ** int stays int unless it overflows (then float)
+                match x.checked_pow(*y as u32) {
+                    Some(v) => Value::Int(v),
+                    None => Value::Float((*x as f64).powi(*y as i32)),
+                }
+            }
+            _ => Value::Float(to_num(a).as_f64().powf(to_num(b).as_f64())),
+        },
+        Sl => match (a, b) {
+            (Value::Int(x), Value::Int(y)) if (0..64).contains(y) => Value::Int(x << y),
+            _ => Value::Int(0),
+        },
+        Sr => match (a, b) {
+            (Value::Int(x), Value::Int(y)) if (0..64).contains(y) => Value::Int(x >> y),
+            _ => Value::Int(0),
+        },
+        BitAnd => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => Value::Int(x & y),
+            _ => Value::Int(0),
+        },
+        BitOr => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => Value::Int(x | y),
+            _ => Value::Int(0),
+        },
+        BitXor => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => Value::Int(x ^ y),
+            _ => Value::Int(0),
+        },
+        _ => Value::Null,
+    }
+}
+
+/// `zend_compare`: -1/0/1.
+fn compare(a: &Value, b: &Value, or_equal_swap: bool) -> i32 {
+    let _ = or_equal_swap;
+    let (a, b) = (a.deref_clone(), b.deref_clone());
+    match (&a, &b) {
+        (Value::Int(x), Value::Int(y)) => (*x).cmp(y) as i32,
+        (Value::Str(x), Value::Str(y)) => match (php_vm::num_str(&x.bytes), php_vm::num_str(&y.bytes)) {
+            (Some(nx), Some(ny)) => num_cmp(&nx, &ny),
+            _ => cmp_bytes(&x.bytes, &y.bytes),
+        },
+        (Value::Str(_), Value::Int(y)) => {
+            let n = to_num(&a);
+            num_cmp_i(&n, *y)
+        }
+        (Value::Int(x), Value::Str(_)) => {
+            let n = to_num(&b);
+            num_cmp_i2(*x, &n)
+        }
+        _ => {
+            let (x, y) = (to_num(&a), to_num(&b));
+            num_cmp_f(&x, &y)
+        }
+    }
+}
+
+fn num_cmp(a: &Num, b: &Num) -> i32 {
+    match (a, b) {
+        (Num::Int(x), Num::Int(y)) => (*x).cmp(y) as i32,
+        _ => {
+            let (x, y) = (num_f(a), num_f(b));
+            if x < y {
+                -1
+            } else if x > y {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn num_f(n: &Num) -> f64 {
+    match n {
+        Num::Int(i) => *i as f64,
+        Num::Float(f) => *f,
+    }
+}
+
+fn num_cmp_i(n: &NumVal, y: i64) -> i32 {
+    let x = n.as_f64();
+    if x < y as f64 {
+        -1
+    } else if x > y as f64 {
+        1
+    } else {
+        0
+    }
+}
+
+fn num_cmp_i2(x: i64, n: &NumVal) -> i32 {
+    -num_cmp_i(n, x)
+}
+
+fn num_cmp_f(x: &NumVal, y: &NumVal) -> i32 {
+    let (x, y) = (x.as_f64(), y.as_f64());
+    if x < y {
+        -1
+    } else if x > y {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmp_bytes(a: &[u8], b: &[u8]) -> i32 {
+    match a.cmp(b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+fn strict_eq(a: &Value, b: &Value) -> bool {
+    let (a, b) = (a.deref_clone(), b.deref_clone());
+    match (&a, &b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Float(x), Value::Float(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x.bytes == y.bytes,
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len()
+                && x.iter().zip(y.iter()).all(|((ka, va), (kb, vb))| ka == kb && strict_eq(va, vb))
+        }
+        _ => false,
+    }
+}
+
+/// `zend_std_cast_to_string`.
+pub fn to_string(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Null => Vec::new(),
+        Value::Bool(true) => b"1".to_vec(),
+        Value::Bool(false) => Vec::new(),
+        Value::Int(i) => i.to_string().into_bytes(),
+        Value::Float(f) => {
+            let s = format_float(*f);
+            s.into_bytes()
+        }
+        Value::Str(s) => s.bytes.clone(),
+        Value::Array(_) => b"Array".to_vec(),
+        Value::Object(_) => b"Object".to_vec(),
+        Value::Ref(_) => to_string(&v.deref_clone()),
+    }
+}
+
+/// PHP float-to-string for echo/interpolation: `precision=14` in `%G` style.
+pub fn format_float(f: f64) -> String {
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0".to_string() } else { "0".to_string() };
+    }
+    // PHP's %G with 14 significant digits: uses scientific notation when the
+    // exponent is < -4 or >= precision.
+    let exp = f.abs().log10().floor() as i32;
+    if !(-4..14).contains(&exp) {
+        // scientific: 1 mantissa digit, strip trailing zeros
+        let s = format!("{:.13E}", f);
+        // "9.2233720368548E18" -> insert '+' for positive exponents
+        let (m, e) = s.split_once('E').unwrap();
+        let m = m.trim_end_matches('0').trim_end_matches('.');
+        format!("{m}E+{e}")
+    } else if f == f.trunc() && f.abs() < 1e15 {
+        format!("{}", f as i64)
+    } else {
+        let mut s = format!("{:.14}", f);
+        if s.contains('.') {
+            s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+        }
+        s
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "php-vm"
+description = "PHP values, heap and interpreter loop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+php-ast = { path = "../php-ast" }
