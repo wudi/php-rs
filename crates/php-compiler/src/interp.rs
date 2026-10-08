@@ -189,6 +189,52 @@ impl Interp {
                 v => Value::Int(!to_num(&v).as_i64()),
             },
             CastString => Value::Str(PhpStr::new(to_string(&a))),
+            FetchElem => {
+                // foreach iterator: op1 = array, op2 = position; Null when exhausted
+                let key = b.unwrap_or(Value::Null);
+                let pos = match key {
+                    Value::Int(i) => i,
+                    _ => 0,
+                };
+                match &a {
+                    Value::Array(arr) => {
+                        let items: Vec<_> = arr.iter().collect();
+                        if (pos as usize) < items.len() {
+                            items[pos as usize].1.clone()
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    _ => Value::Null,
+                }
+            }
+            FetchKey => {
+                let key = b.unwrap_or(Value::Null);
+                let pos = match key {
+                    Value::Int(i) => i,
+                    _ => 0,
+                };
+                match &a {
+                    Value::Array(arr) => {
+                        let items: Vec<_> = arr.iter().collect();
+                        if (pos as usize) < items.len() {
+                            match items[pos as usize].0.clone() {
+                                php_vm::Key::Int(i) => Value::Int(i),
+                                php_vm::Key::Str(s) => Value::Str(s),
+                            }
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    _ => Value::Null,
+                }
+            }
+            PostIncOp => {
+                match a {
+                    Value::Int(i) => Value::Int(i + 1),
+                    v => Value::Int(to_num(&v).as_i64() + 1),
+                }
+            }
             CastInt => match &a {
                 Value::Null => Value::Int(0),
                 Value::Bool(b) => Value::Int(*b as i64),

@@ -38,6 +38,12 @@ struct Compiler {
     n_tmp: u32,
     cv: Vec<String>,
     functions: std::collections::HashMap<String, Function>,
+    /// Jump sites needing the end-of-construct target (break), by depth.
+    break_stack: Vec<Vec<usize>>,
+    /// Jump sites needing the loop-continue target, by depth.
+    continue_stack: Vec<Vec<usize>>,
+    /// Loop-header positions per depth (for continue).
+    loop_headers: Vec<usize>,
 }
 
 impl Compiler {
@@ -47,6 +53,9 @@ impl Compiler {
             n_tmp: 0,
             cv: Vec::new(),
             functions: std::collections::HashMap::new(),
+            break_stack: Vec::new(),
+            continue_stack: Vec::new(),
+            loop_headers: Vec::new(),
         }
     }
 
@@ -113,6 +122,9 @@ impl Compiler {
             }
             StmtKind::While(cond, body) => {
                 let start = self.ops.ops.len();
+                self.loop_headers.push(start);
+                self.break_stack.push(Vec::new());
+                self.continue_stack.push(Vec::new());
                 let c = self.expr_to(cond);
                 let jz = self.emit(OpKind::JmpZEx, c, None, None);
                 for st in body {
@@ -127,9 +139,23 @@ impl Compiler {
                 if let Some(op) = self.ops.ops.get_mut(jz) {
                     op.jump = Some(end);
                 }
+                for j in self.break_stack.pop().unwrap() {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(end);
+                    }
+                }
+                for j in self.continue_stack.pop().unwrap() {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(start);
+                    }
+                }
+                self.loop_headers.pop();
             }
             StmtKind::DoWhile(body, cond) => {
                 let start = self.ops.ops.len();
+                self.loop_headers.push(start);
+                self.break_stack.push(Vec::new());
+                self.continue_stack.push(Vec::new());
                 for st in body {
                     self.stmt(st);
                 }
@@ -139,12 +165,27 @@ impl Compiler {
                 if let Some(op) = self.ops.ops.get_mut(last) {
                     op.jump = Some(start);
                 }
+                let end = self.ops.ops.len();
+                for j in self.break_stack.pop().unwrap() {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(end);
+                    }
+                }
+                for j in self.continue_stack.pop().unwrap() {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(start);
+                    }
+                }
+                self.loop_headers.pop();
             }
             StmtKind::For { init, cond, step, body } => {
                 for e in init {
                     self.expr_to(e);
                 }
                 let start = self.ops.ops.len();
+                self.loop_headers.push(start);
+                self.break_stack.push(Vec::new());
+                self.continue_stack.push(Vec::new());
                 let mut jz = None;
                 if !cond.is_empty() {
                     // evaluate conjunction of all conds
@@ -160,6 +201,7 @@ impl Compiler {
                 for st in body {
                     self.stmt(st);
                 }
+                let cont_at = self.ops.ops.len();
                 for e in step {
                     self.expr_to(e);
                 }
@@ -173,6 +215,29 @@ impl Compiler {
                     if let Some(op) = self.ops.ops.get_mut(jz) {
                         op.jump = Some(end);
                     }
+                }
+                for j in self.break_stack.pop().unwrap() {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(end);
+                    }
+                }
+                for j in self.continue_stack.pop().unwrap() {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(cont_at);
+                    }
+                }
+                self.loop_headers.pop();
+            }
+            StmtKind::Break(_) => {
+                let j = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                if let Some(depth) = self.break_stack.last_mut() {
+                    depth.push(j);
+                }
+            }
+            StmtKind::Continue(_) => {
+                let j = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                if let Some(depth) = self.continue_stack.last_mut() {
+                    depth.push(j);
                 }
             }
             StmtKind::Return(e) => {
@@ -195,6 +260,148 @@ impl Compiler {
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
                 self.functions.insert(name, Function { ops, params });
+            }
+            StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
+                self.break_stack.push(Vec::new());
+                self.continue_stack.push(Vec::new());
+                // FE_RESET / FE_FETCH pattern: iterator state lives in a TMP
+                // holding the array (position via a second counter TMP).
+                let subj = self.expr(subject);
+                let arr = self.tmp();
+                self.emit(OpKind::Assign, arr.clone(), Some(subj), None);
+                let pos = self.tmp();
+                self.emit(
+                    OpKind::Assign,
+                    pos.clone(),
+                    Some(Operand::Const(Value::Int(0))),
+                    None,
+                );
+                let start = self.ops.ops.len();
+                // FetchElem: value = arr[pos]; jumps to end when exhausted
+                let t = self.tmp();
+                self.emit(OpKind::FetchElem, arr.clone(), Some(pos.clone()), Some(t.clone()));
+                let jz = self.emit(OpKind::JmpZEx, t.clone(), None, None);
+                // bind key/value CVs
+                if let Some(k) = key {
+                    let kidx = self.expr(k);
+                    self.emit(OpKind::FetchKey, arr.clone(), Some(pos.clone()), Some(kidx));
+                }
+                let v = self.expr(value);
+                self.emit(OpKind::Assign, v, Some(t), None);
+                for st in body {
+                    self.stmt(st);
+                }
+                // pos++
+                let cont_at = self.ops.ops.len();
+                self.emit(OpKind::PostIncOp, pos.clone(), None, Some(pos.clone()));
+                self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                let back = self.ops.ops.len() - 1;
+                if let Some(op) = self.ops.ops.get_mut(back) {
+                    op.jump = Some(start);
+                }
+                let end = self.ops.ops.len();
+                if let Some(op) = self.ops.ops.get_mut(jz) {
+                    op.jump = Some(end);
+                }
+                for j in self.break_stack.pop().unwrap() {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(end);
+                    }
+                }
+                for j in self.continue_stack.pop().unwrap() {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(cont_at);
+                    }
+                }
+            }
+            StmtKind::Switch(subject, cases) => {
+                // Layout: for each case, `t == cond`; JmpZ(next test); Jmp(body_i).
+                // All tests precede all bodies; failure falls to default/end.
+                self.break_stack.push(Vec::new());
+                let subj = self.expr(subject);
+                let t = self.tmp();
+                self.emit(OpKind::Assign, t.clone(), Some(subj), None);
+                let mut jzs: Vec<usize> = Vec::new();      // failure jumps
+                let mut to_body: Vec<Option<usize>> = Vec::new(); // success jumps
+                let mut default_idx = None;
+                for (ci, c) in cases.iter().enumerate() {
+                    match &c.cond {
+                        Some(cond) => {
+                            let cv = self.expr(cond);
+                            let eq = self.tmp();
+                            self.emit(OpKind::IsEqual, t.clone(), Some(cv), Some(eq.clone()));
+                            jzs.push(self.emit(OpKind::JmpZEx, eq, None, None));
+                            to_body.push(Some(self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None)));
+                        }
+                        None => {
+                            default_idx = Some(ci);
+                            jzs.push(usize::MAX); // never patched via jzs
+                            to_body.push(None);
+                        }
+                    }
+                }
+                // all tests failed: default body or end
+                let fail_end = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                // bodies
+                let mut body_at: Vec<Option<usize>> = Vec::new();
+                for c in cases {
+                    body_at.push(Some(self.ops.ops.len()));
+                    for st in &c.body {
+                        self.stmt(st);
+                    }
+                }
+                let end = self.ops.ops.len();
+                // patch success jumps
+                for (i, j) in to_body.iter().enumerate() {
+                    if let Some(j) = j {
+                        let target = body_at[i].unwrap_or(end);
+                        if let Some(op) = self.ops.ops.get_mut(*j) {
+                            op.jump = Some(target);
+                        }
+                    }
+                }
+                // patch failure jumps: test i fails -> test i+1 (jzs[i+1]-1 == its JmpZEx,
+                // whose IsEqual is one before); simpler: point at the next test's JmpZEx
+                for (i, j) in jzs.iter().enumerate() {
+                    if *j == usize::MAX {
+                        continue;
+                    }
+                    let target = if i + 1 < jzs.len() {
+                        // next real test: find next non-MAX jz, its IsEqual index
+                        let mut k = i + 1;
+                        while k < jzs.len() && jzs[k] == usize::MAX {
+                            k += 1;
+                        }
+                        if k < jzs.len() { jzs[k] - 1 } else { usize::MAX }
+                    } else {
+                        usize::MAX
+                    };
+                    let target = if target == usize::MAX {
+                        // no further test: default body if any, else end
+                        match default_idx {
+                            Some(di) => body_at[di].unwrap_or(end),
+                            None => end,
+                        }
+                    } else {
+                        target
+                    };
+                    if let Some(op) = self.ops.ops.get_mut(*j) {
+                        op.jump = Some(target);
+                    }
+                }
+                // last failure jump target
+                if let Some(op) = self.ops.ops.get_mut(fail_end) {
+                    let target = match default_idx {
+                        Some(di) => body_at[di].unwrap_or(end),
+                        None => end,
+                    };
+                    op.jump = Some(target);
+                }
+                for j in self.break_stack.pop().unwrap() {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(end);
+                    }
+                }
             }
             StmtKind::Nop | StmtKind::InlineHtml(_) => {}
             other => {
