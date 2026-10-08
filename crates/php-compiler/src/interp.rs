@@ -103,17 +103,68 @@ impl Interp {
                     self.store(&op.result, v, tmps);
                     pc += 1;
                 }
+                crate::OpKind::UnsetOp => {
+                    match (op.op1.as_ref(), op.op2.as_ref()) {
+                        // unset($a[k]): op1 = array base, op2 = key
+                        (Some(base), Some(key)) => {
+                            let k = self.load(key, tmps);
+                            let mut arr = self.load(base, tmps);
+                            if let Value::Array(a) = &mut arr {
+                                Rc::make_mut(a).unset(&crate::value_key(&k));
+                            }
+                            self.store(&Some(base.clone()), arr, tmps);
+                        }
+                        // unset($v)
+                        (Some(crate::Operand::Cvs(i)), None) => {
+                            self.cvs[*i as usize] = Value::Null;
+                        }
+                        (Some(crate::Operand::Tmp(i)), None) => {
+                            if tmps.len() > *i as usize {
+                                tmps[*i as usize] = Value::Null;
+                            }
+                        }
+                        _ => {}
+                    }
+                    pc += 1;
+                }
                 crate::OpKind::AssignDim => {
                     // op1 = array CV/TMP, op2 = key (Null = append), result/value in result
                     let key = self.load(op.op2.as_ref().unwrap(), tmps);
                     let val = self.load(op.result.as_ref().unwrap(), tmps);
                     let mut arr = self.load(op.op1.as_ref().unwrap(), tmps);
-                    if let Value::Array(a) = &mut arr {
-                        let a = Rc::make_mut(a);
-                        match key {
-                            Value::Null => a.push(val),
-                            k => a.insert(crate::value_key(&k), val),
+                    match &mut arr {
+                        Value::Array(a) => {
+                            let a = Rc::make_mut(a);
+                            match key {
+                                Value::Null => a.push(val),
+                                k => a.insert(crate::value_key(&k), val),
+                            }
                         }
+                        Value::Str(s) => {
+                            // string offset write: $s[0] = 'H'
+                            let idx = match &key {
+                                Value::Int(i) => Some(*i),
+                                Value::Str(sk) => match php_vm::num_str(&sk.bytes) {
+                                    Some(php_vm::Num::Int(i)) => Some(i),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(i) = idx {
+                                let rep = match &val {
+                                    Value::Str(b) if b.bytes.len() == 1 => b.bytes[0],
+                                    Value::Int(n) => *n as u8,
+                                    _ => continue,
+                                };
+                                let s = Rc::make_mut(s);
+                                if (i as usize) == s.bytes.len() {
+                                    s.bytes.push(rep);
+                                } else if (i as usize) < s.bytes.len() {
+                                    s.bytes[i as usize] = rep;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                     // store back into the base (CV) slot
                     self.store(&op.op1, arr, tmps);
@@ -191,6 +242,10 @@ impl Interp {
                 v => Value::Int(!to_num(&v).as_i64()),
             },
             CastString => Value::Str(PhpStr::new(to_string(&a))),
+            UnsetOp => {
+                // handled in run() for CVs (needs &mut cvs); scalar form here is a no-op
+                Value::Null
+            }
             FetchElem => {
                 // foreach iterator: op1 = array, op2 = position; Null when exhausted
                 let key = b.unwrap_or(Value::Null);
@@ -254,6 +309,23 @@ impl Interp {
                         .get(&crate::value_key(&key))
                         .cloned()
                         .unwrap_or(Value::Null),
+                    Value::Str(s) => {
+                        // string offset: numeric-string key -> byte
+                        let idx = match key {
+                            Value::Int(i) => Some(i),
+                            Value::Str(sk) => match php_vm::num_str(&sk.bytes) {
+                                Some(php_vm::Num::Int(i)) => Some(i),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        match idx {
+                            Some(i) if i >= 0 && (i as usize) < s.bytes.len() => {
+                                Value::Str(PhpStr::new(vec![s.bytes[i as usize]]))
+                            }
+                            _ => Value::Str(PhpStr::new(Vec::new())),
+                        }
+                    }
                     Value::Null => Value::Null,
                     _ => Value::Null,
                 }

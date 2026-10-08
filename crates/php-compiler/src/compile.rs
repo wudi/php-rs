@@ -230,6 +230,22 @@ impl Compiler {
                 }
                 self.loop_headers.pop();
             }
+            StmtKind::Unset(vars) => {
+                for v in vars {
+                    match &v.kind {
+                        // unset($a[k]): base + key operands
+                        ExprKind::Dim(base, Some(k)) => {
+                            let b = self.expr(base);
+                            let ki = self.expr(k);
+                            self.emit(OpKind::UnsetOp, b, Some(ki), None);
+                        }
+                        _ => {
+                            let target = self.expr(v);
+                            self.emit(OpKind::UnsetOp, target, None, None);
+                        }
+                    }
+                }
+            }
             StmtKind::Break(_) => {
                 let j = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
                 if let Some(depth) = self.break_stack.last_mut() {

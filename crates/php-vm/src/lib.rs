@@ -25,7 +25,7 @@ pub enum Value {
 }
 
 /// Shared string with an interned hash (lazy, computed once).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PhpStr {
     pub bytes: Str,
     hash: std::cell::Cell<u32>,

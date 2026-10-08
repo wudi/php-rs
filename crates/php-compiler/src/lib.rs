@@ -81,6 +81,8 @@ pub enum OpKind {
     CastFloat,
     CastBool,
     AssignDim,
+    UnsetOp,
+    AssignStrDim,
     UnsetDim,
     Count,
     // calls & returns (subset for now)
