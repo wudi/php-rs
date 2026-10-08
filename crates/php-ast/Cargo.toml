@@ -1,0 +1,6 @@
+[package]
+name = "php-ast"
+description = "PHP 8.5 abstract syntax tree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

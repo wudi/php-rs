@@ -34,8 +34,64 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        [flag, path] if flag == "--check" => match std::fs::read(path) {
+            Ok(src) => match php_parser::check(&src) {
+                Ok(()) => {
+                    println!("No syntax errors detected in {path}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    println!("Parse error: {} in {path} on line {}", e.message, e.line);
+                    ExitCode::from(255)
+                }
+            },
+            Err(e) => {
+                eprintln!("Could not open input file: {path} ({e})");
+                ExitCode::from(1)
+            }
+        },
+        [flag, path] if flag == "--ast" => match std::fs::read(path) {
+            Ok(src) => match php_parser::parse(&src) {
+                Ok(prog) => {
+                    println!("{prog:#?}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    println!("Parse error: {} in {path} on line {}", e.message, e.line);
+                    ExitCode::from(255)
+                }
+            },
+            Err(e) => {
+                eprintln!("Could not open input file: {path} ({e})");
+                ExitCode::from(1)
+            }
+        },
+        [flag, paths @ ..] if flag == "--parse-all" => {
+            // parse every file; report failures (used for corpus regression runs)
+            let mut ok = 0;
+            let mut bad = 0;
+            for path in paths {
+                let r = std::panic::catch_unwind(|| {
+                    let src = std::fs::read(path).ok()?;
+                    php_parser::parse(&src).ok()
+                });
+                match r {
+                    Ok(Some(_)) => ok += 1,
+                    Ok(None) => {
+                        bad += 1;
+                        println!("FAIL {path}");
+                    }
+                    Err(_) => {
+                        bad += 1;
+                        println!("PANIC {path}");
+                    }
+                }
+            }
+            println!("accepted {ok}, rejected {bad}");
+            ExitCode::SUCCESS
+        }
         _ => {
-            eprintln!("Usage: php-rs --tokens <file>");
+            eprintln!("Usage: php-rs --tokens <file> | php-rs --check <file> | php-rs --ast <file> | php-rs --parse-all <files...>");
             ExitCode::from(1)
         }
     }

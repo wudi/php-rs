@@ -1,0 +1,2694 @@
+//! Build the php-ast from lrpar's generic parse tree of the Zend grammar.
+//!
+//! The grammar stays action-free (regenerable from
+//! `Zend/zend_language_parser.y` via `scripts/strip_zend_grammar.py`);
+//! this module is the single place mapping productions to AST nodes, following
+//! the semantic actions of the original grammar and `zend_compile.c`.
+
+use lrlex::DefaultLexeme;
+use lrpar::parser::_deprecated_moved_::Node;
+
+use php_ast::*;
+
+use crate::zend_y;
+
+type PNode = Node<DefaultLexeme<u32>, u32>;
+
+/// Parse-tree walker with access to the original source bytes.
+pub struct Ctx<'a> {
+    pub src: &'a [u8],
+    /// Byte offsets where each line starts (line 1 = offset 0).
+    line_starts: Vec<usize>,
+}
+
+fn boxed(e: Expr) -> Box<Expr> {
+    Box::new(e)
+}
+
+fn expr(kind: ExprKind, line: u32) -> Expr {
+    Expr { kind, line }
+}
+
+fn stmt(kind: StmtKind, line: u32) -> Stmt {
+    Stmt { kind, line }
+}
+
+// ---------------------------------------------------------------------------
+// node inspection helpers
+// ---------------------------------------------------------------------------
+
+/// Terminal text of the first token in the subtree.
+fn first_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
+    let mut stack = vec![n];
+    while let Some(x) = stack.pop() {
+        match x {
+            Node::Term { lexeme } => return Some(lexeme),
+            Node::Nonterm { nodes, .. } => stack.extend(nodes.iter().rev()),
+        }
+    }
+    None
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(src: &'a [u8]) -> Ctx<'a> {
+        let mut line_starts = vec![0usize];
+        for (i, b) in src.iter().enumerate() {
+            if *b == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
+        Ctx { src, line_starts }
+    }
+
+    /// Line of the first terminal in the subtree.
+    fn line_of(&self, n: &PNode) -> u32 {
+        first_tok(n).map_or(0, |l| self.line_of_byte(crate::lexeme_span(l).start()))
+    }
+
+    /// 1-based line containing byte offset `at`.
+    fn line_of_byte(&self, at: usize) -> u32 {
+        match self.line_starts.binary_search(&at) {
+            Ok(i) => i as u32 + 1,
+            Err(i) => i as u32,
+        }
+    }
+
+    /// Source text of a terminal node.
+    fn tok_text(&self, n: &PNode) -> &[u8] {
+        match n {
+            Node::Term { lexeme } => &self.src[crate::lexeme_span(lexeme).start()..crate::lexeme_span(lexeme).end()],
+            Node::Nonterm { .. } => &[],
+        }
+    }
+
+    /// Terminal text of the first token in the subtree.
+    fn text(&self, n: &PNode) -> &[u8] {
+        first_tok(n).map_or(&[], |l| &self.src[crate::lexeme_span(l).start()..crate::lexeme_span(l).end()])
+    }
+
+    /// First terminal of a subtree is the given character token?
+    fn is_tok(&self, n: &PNode, ch: u8) -> bool {
+        first_tok(n).is_some_and(|l| self.src[crate::lexeme_span(l).start()] == ch && crate::lexeme_span(l).len() == 1)
+    }
+
+    fn is_kw(&self, n: &PNode, kw: &str) -> bool {
+        self.text(n) == kw.as_bytes()
+    }}
+
+/// Children of a nonterminal (empty for terminals).
+fn children(n: &PNode) -> &[PNode] {
+    match n {
+        Node::Nonterm { nodes, .. } => nodes,
+        Node::Term { .. } => &[],
+    }
+}
+
+fn ridx_if(n: &PNode) -> Option<u32> {
+    match n {
+        Node::Nonterm { ridx, .. } => Some((*ridx).into()),
+        Node::Term { .. } => None,
+    }
+}
+
+fn ridx(n: &PNode) -> u32 {
+    match n {
+        Node::Nonterm { ridx, .. } => (*ridx).into(),
+        Node::Term { .. } => u32::MAX,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// lists: right-recursion collapsed into Vec by the left-recursive productions
+// ---------------------------------------------------------------------------
+
+/// `list: list ',' item | item` -> Vec<item>, preserving order.
+// ---------------------------------------------------------------------------
+// entry point
+// ---------------------------------------------------------------------------
+
+pub fn program(ctx: &Ctx, tree: &PNode) -> Program {
+    // start: top_statement_list
+    let tsl = &children(tree)[0];
+    let mut out = Vec::new();
+    top_statement_list(ctx, tsl, &mut out);
+    out
+}
+
+fn top_statement_list(ctx: &Ctx, n: &PNode, out: &mut Vec<Stmt>) {
+    // top_statement_list / inner_statement_list:
+    //   list list-continued item | <empty>
+    // The item is a top_statement at file level and an inner_statement inside
+    // bodies; both dispatch to the same statement/declaration forms.
+    if let Node::Nonterm { nodes, .. } = n {
+        if nodes.len() == 2 {
+            top_statement_list(ctx, &nodes[0], out);
+            // item is a top_statement / inner_statement; dispatch on its first child
+            let item = &nodes[1];
+            let inner = &children(item)[0];
+            if matches!(inner, Node::Term { .. }) {
+                out.push(keyword_top_statement(ctx, item));
+            } else if ridx(inner) == zend_y::R_STATEMENT {
+                out.push(statement(ctx, inner));
+            } else if ridx(inner) == zend_y::R_ATTRIBUTES {
+                // attributes attributed_top_statement
+                let attrs = attributes(ctx, inner);
+                let mut s = attributed_top_statement_from(&children(item)[1], ctx);
+                attach_attrs(attrs, &mut s);
+                out.push(s);
+            } else {
+                out.push(attributed_top_statement(ctx, inner));
+            }
+        }
+    }
+}
+
+/// Dispatch the non-attribute child of an `attributes attributed_top_statement`.
+fn attributed_top_statement_from(n: &PNode, ctx: &Ctx) -> Stmt {
+    attributed_top_statement(ctx, &children(n)[0])
+}
+
+fn attributed_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
+    // `n` is the first child of a top_statement / inner_statement: either a
+    // terminal (keyword-led statement) or a nonterminal wrapper.
+    if matches!(n, Node::Term { .. }) {
+        // A bare terminal wrapped directly (e.g. T_INLINE_HTML inside statement)
+        return statement(ctx, n);
+    }
+    let c = children(n);
+    let inner = &c[0];
+    if ridx(inner) == zend_y::R_ATTRIBUTES {
+        // attributes attributed_top_statement
+        let attrs = attributes(ctx, inner);
+        let mut s = attributed_top_statement(ctx, &c[1]);
+        attach_attrs(attrs, &mut s);
+        return s;
+    }
+    if ridx(inner) == zend_y::R_ATTRIBUTED_STATEMENT {
+        return attributed_statement(ctx, inner);
+    }
+    match ridx(inner) {
+        zend_y::R_ATTRIBUTED_STATEMENT => attributed_statement(ctx, inner),
+        zend_y::R_FUNCTION_DECLARATION_STATEMENT
+        | zend_y::R_CLASS_DECLARATION_STATEMENT
+        | zend_y::R_TRAIT_DECLARATION_STATEMENT
+        | zend_y::R_INTERFACE_DECLARATION_STATEMENT
+        | zend_y::R_ENUM_DECLARATION_STATEMENT => attributed_statement(ctx, n),
+        _ => statement(ctx, inner),
+    }
+}
+
+/// Keyword-led top-level statement: `kw` is the first terminal of `n`, whose
+/// children (including the keyword) are `n`'s own children.
+fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
+    let line = ctx.line_of(n);
+    let c = children(n);
+    let kw = ctx.tok_text(&c[0]);
+    match kw {
+        b"const" => {
+            // T_CONST const_list ';'
+            stmt(StmtKind::Const(const_list(ctx, &c[1])), line)
+        }
+        b"use" => {
+            // T_USE mixed_group_use_declaration ';'
+            //   | T_USE use_type group_use_declaration ';'
+            //   | T_USE use_declarations ';'
+            //   | T_USE use_type use_declarations ';'
+            let (kind, decls) = match ridx(&c[1]) {
+                zend_y::R_MIXED_GROUP_USE_DECLARATION => (None, group_use(ctx, &c[1])),
+                zend_y::R_GROUP_USE_DECLARATION => (None, group_use(ctx, &c[1])),
+                zend_y::R_USE_TYPE => (Some(use_type_kind(ctx, &c[1])), plain_use(ctx, &c[2])),
+                _ => (None, plain_use(ctx, &c[1])),
+            };
+            stmt(StmtKind::Use(apply_use_kind(decls, kind)), line)
+        }
+        b"namespace" => {
+            // T_NAMESPACE namespace_declaration_name ';'
+            // T_NAMESPACE namespace_declaration_name '{' top_statement_list '}'
+            // T_NAMESPACE '{' top_statement_list '}'
+            let name = c
+                .get(1)
+                .filter(|x| ridx_if(x) == Some(zend_y::R_NAMESPACE_DECLARATION_NAME))
+                .map(|nd| name_from_tok(ctx, &children(nd)[0]));
+            if c.len() == 3 {
+                stmt(StmtKind::Namespace { name, body: None }, line)
+            } else {
+                let body_idx = if name.is_some() { 3 } else { 2 };
+                let mut body = Vec::new();
+                top_statement_list(ctx, &c[body_idx], &mut body);
+                stmt(StmtKind::Namespace { name, body: Some(body) }, line)
+            }
+        }
+        b"__halt_compiler" => {
+            let end = first_tok(&c[0]).map_or(0, |l| crate::lexeme_span(l).end());
+            stmt(StmtKind::HaltCompiler(end), line)
+        }
+        _ if kw.eq_ignore_ascii_case(b"__halt_compiler") => {
+            let end = first_tok(&c[0]).map_or(0, |l| crate::lexeme_span(l).end());
+            stmt(StmtKind::HaltCompiler(end), line)
+        }
+        _ => statement(ctx, n),
+    }
+}
+
+/// use_declarations: use_declaration (',')...
+fn plain_use(ctx: &Ctx, n: &PNode) -> Vec<RawUse> {
+    // use_declarations: use_declarations ',' use_declaration | use_declaration
+    comma_list(ctx, n, |ctx, u| {
+        // use_declaration: legacy_namespace_name | legacy_namespace_name T_AS T_STRING
+        let uc = children(u);
+        let name = name_from_use(ctx, &uc[0]);
+        let alias = uc.len().eq(&3).then(|| ctx.text(&uc[2]).to_vec());
+        (None, name, alias)
+    })
+}
+
+/// mixed_group_use_declaration / group_use_declaration bodies.
+fn group_use(ctx: &Ctx, n: &PNode) -> Vec<RawUse> {
+    // legacy_namespace_name T_NS_SEPARATOR '{' ... '}' — the prefix
+    let c = children(n);
+    let prefix = name_from_use(ctx, &c[0]);
+    // find the inline/unprefixed declarations list
+    let list = c
+        .iter()
+        .find(|x| matches!(ridx_if(x), Some(zend_y::R_INLINE_USE_DECLARATIONS | zend_y::R_UNPREFIXED_USE_DECLARATIONS)));
+    let mut items = match list {
+        Some(l) => comma_list(ctx, l, |ctx, u| inline_use(ctx, u)),
+        None => Vec::new(),
+    };
+    for u in &mut items {
+        let mut text = prefix.text.clone();
+        text.push(b'\\');
+        text.extend(u.1.text.iter().copied());
+        u.1 = Name { kind: NameKind::Unqualified, text };
+    }
+    items
+}
+
+/// inline_use_declaration: unprefixed_use_declaration | use_type unprefixed_use_declaration
+fn inline_use(ctx: &Ctx, n: &PNode) -> RawUse {
+    let c = children(n);
+    if ridx_if(&c[0]) == Some(zend_y::R_USE_TYPE) {
+        let kind = use_type_kind(ctx, &c[0]);
+        let u = unprefixed_use(ctx, &c[1]);
+        (Some(kind), u.1, u.2)
+    } else {
+        unprefixed_use(ctx, &c[0])
+    }
+}
+
+fn use_type_kind(ctx: &Ctx, n: &PNode) -> UseKind {
+    match ctx.text(n) {
+        b"function" => UseKind::Function,
+        b"const" => UseKind::Const,
+        _ => UseKind::Class,
+    }
+}
+
+fn unprefixed_use(ctx: &Ctx, n: &PNode) -> RawUse {
+    // unprefixed_use_declaration: namespace_name | namespace_name T_AS T_STRING
+    let c = children(n);
+    let name = name_from_use(ctx, &c[0]);
+    let alias = (c.len() == 3).then(|| ctx.text(&c[2]).to_vec());
+    (None, name, alias)
+}
+
+fn name_from_use(ctx: &Ctx, n: &PNode) -> Name {
+    // legacy_namespace_name: namespace_name | T_NAME_FULLY_QUALIFIED ; namespace_name: T_STRING | T_NAME_QUALIFIED
+    let t = ctx.text(n);
+    if t.starts_with(b"\\") {
+        Name { kind: NameKind::FullyQualified, text: t[1..].to_vec() }
+    } else {
+        Name { kind: NameKind::Unqualified, text: t.to_vec() }
+    }
+}
+
+type RawUse = (Option<UseKind>, Name, Option<Bytes>);
+
+fn apply_use_kind(items: Vec<RawUse>, kind: Option<UseKind>) -> Vec<UseItem> {
+    items
+        .into_iter()
+        .map(|(k, name, alias)| UseItem { kind: k.or(kind).unwrap_or(UseKind::Class), name, alias })
+        .collect()
+}
+
+fn attributed_statement(ctx: &Ctx, n: &PNode) -> Stmt {
+    // attributed_statement: function/class/trait/interface/enum declaration
+    let inner = &children(n)[0];
+    let line = ctx.line_of(inner);
+    let kind = match ridx(inner) {
+        zend_y::R_FUNCTION_DECLARATION_STATEMENT => StmtKind::Function(function_decl(ctx, inner)),
+        zend_y::R_CLASS_DECLARATION_STATEMENT | zend_y::R_TRAIT_DECLARATION_STATEMENT
+        | zend_y::R_INTERFACE_DECLARATION_STATEMENT | zend_y::R_ENUM_DECLARATION_STATEMENT => {
+            StmtKind::Class(class_decl(ctx, inner))
+        }
+        _ => panic!("unexpected attributed_statement child"),
+    };
+    stmt(kind, line)
+}
+
+fn attach_attrs(attrs: Vec<Attribute>, s: &mut Stmt) {
+    match &mut s.kind {
+        StmtKind::Function(f) => f.attrs = attrs,
+        StmtKind::Class(c) => c.attrs = attrs,
+        _ => {}
+    }
+}
+
+fn attributes(ctx: &Ctx, n: &PNode) -> Vec<Attribute> {
+    // attributes: attribute | attributes attribute (left-recursive)
+    let mut out = Vec::new();
+    attributes_rec(ctx, n, &mut out);
+    out
+}
+
+fn attributes_rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Attribute>) {
+    let c = children(n);
+    if c.len() == 2 {
+        attributes_rec(ctx, &c[0], out);
+    }
+    out.push(attribute(ctx, c.last().unwrap()));
+}
+
+fn attribute(ctx: &Ctx, n: &PNode) -> Attribute {
+    // attribute: T_ATTRIBUTE backup_doc_comment attribute_group possible_comma ']'
+    let group = &children(n)[2];
+    attribute_decl_into(ctx, group, None)
+}
+
+/// attribute_decl: class_name | class_name argument_list
+fn attribute_decl_into(ctx: &Ctx, n: &PNode, base: Option<Attribute>) -> Attribute {
+    let c = children(n);
+    let name = name_from_class_name(ctx, &c[0]);
+    match base {
+        Some(a) if c.len() == 1 => a, // group continuation — unreachable this way
+        _ => Attribute {
+            name,
+            args: if c.len() == 2 { argument_list(ctx, &c[1]) } else { Vec::new() },
+        },
+    }
+}
+
+fn name_from_class_name(ctx: &Ctx, n: &PNode) -> Name {
+    // class_name: T_STATIC | name
+    let c = children(n);
+    if c.is_empty() {
+        return Name { kind: NameKind::Unqualified, text: Vec::new() };
+    }
+    if matches!(c[0], Node::Term { .. }) {
+        // `static` as class name (late static binding)
+        return Name { kind: NameKind::Unqualified, text: ctx.text(&c[0]).to_vec() };
+    }
+    name_from_tok(ctx, &c[0])
+}
+
+fn name_from_tok(ctx: &Ctx, n: &PNode) -> Name {
+    // name: T_STRING | T_NAME_QUALIFIED | T_NAME_FULLY_QUALIFIED | T_NAME_RELATIVE
+    let t = ctx.text(n);
+    if t.starts_with(b"\\") {
+        Name { kind: NameKind::FullyQualified, text: t[1..].to_vec() }
+    } else if t.starts_with(b"namespace\\") {
+        Name { kind: NameKind::Relative, text: t["namespace\\".len()..].to_vec() }
+    } else {
+        Name { kind: NameKind::Unqualified, text: t.to_vec() }
+    }
+}
+
+// ... to be continued (lists, statements, expressions)
+
+// ---------------------------------------------------------------------------
+// comma lists (various left-recursive list rules; children = [list, ',', item])
+// ---------------------------------------------------------------------------
+
+fn comma_list_rec<T>(ctx: &Ctx, n: &PNode, out: &mut Vec<T>, f: impl Fn(&Ctx, &PNode) -> T + Copy) {
+    let c = children(n);
+    if c.len() == 3 {
+        comma_list_rec(ctx, &c[0], out, f);
+        out.push(f(ctx, &c[2]));
+    } else if c.len() == 1 {
+        // base production `item` — the single child is the item itself
+        out.push(f(ctx, &c[0]));
+    } else {
+        out.push(f(ctx, n));
+    }
+}
+
+fn comma_list<T>(ctx: &Ctx, n: &PNode, f: impl Fn(&Ctx, &PNode) -> T + Copy) -> Vec<T> {
+    let mut out = Vec::new();
+    comma_list_rec(ctx, n, &mut out, f);
+    out
+}
+
+/// `const_list: const_list ',' const_decl | const_decl`
+fn const_list(ctx: &Ctx, n: &PNode) -> Vec<ConstItem> {
+    comma_list(ctx, n, |ctx, c| {
+        // const_decl: T_STRING '=' expr backup_doc_comment
+        let cc = children(c);
+        ConstItem {
+            name: ctx.text(&cc[0]).to_vec(),
+            value: expr_node(ctx, &cc[2]),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// statements
+// ---------------------------------------------------------------------------
+
+fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
+    let c = children(n);
+    let line = ctx.line_of(n);
+    if c.is_empty() {
+        return stmt(StmtKind::Nop, line);
+    }
+    let kind = match ctx.text(&c[0]) {
+        b"{" => {
+            // '{' inner_statement_list '}'
+            let mut body = Vec::new();
+            top_statement_list(ctx, &c[1], &mut body);
+            StmtKind::Block(body)
+        }
+        b"if" => {
+            return if_stmt(ctx, &c[0]);
+        }
+        b"while" => {
+            // T_WHILE '(' expr ')' while_statement
+            let cond = expr_node(ctx, &c[2]);
+            let body = loop_body(ctx, &c[4], zend_y::R_WHILE_STATEMENT, b"endwhile");
+            StmtKind::While(cond, body)
+        }
+        b"do" => {
+            // T_DO statement T_WHILE '(' expr ')' ';'
+            let body = body_stmts(ctx, &c[1]);
+            let cond = expr_node(ctx, &c[4]);
+            StmtKind::DoWhile(body, cond)
+        }
+        b"for" => {
+            // T_FOR '(' for_exprs ';' for_cond_exprs ';' for_exprs ')' for_statement
+            let init = for_exprs(ctx, &c[2]);
+            let cond = for_cond_exprs(ctx, &c[4]);
+            let step = for_exprs(ctx, &c[6]);
+            let body = loop_body(ctx, &c[8], zend_y::R_FOR_STATEMENT, b"endfor");
+            StmtKind::For { init, cond, step, body }
+        }
+        b"switch" => {
+            // T_SWITCH '(' expr ')' switch_case_list
+            let subject = expr_node(ctx, &c[2]);
+            let cases = switch_case_list(ctx, &c[4]);
+            StmtKind::Switch(subject, cases)
+        }
+        b"break" => {
+            // T_BREAK optional_expr ';'
+            StmtKind::Break(optional_expr(ctx, &c[1]))
+        }
+        b"continue" => StmtKind::Continue(optional_expr(ctx, &c[1])),
+        b"return" => StmtKind::Return(optional_expr(ctx, &c[1])),
+        b"global" => {
+            // T_GLOBAL global_var_list ';'
+            let vars = comma_list(ctx, &c[1], |ctx, g| {
+                // global_var: simple_variable
+                expr_from_simple_variable(ctx, &children(g)[0])
+            });
+            StmtKind::Global(vars)
+        }
+        b"static" if ridx(&c[1]) == zend_y::R_STATIC_VAR_LIST => {
+            // T_STATIC static_var_list ';'
+            let vars = comma_list(ctx, &c[1], |ctx, sv| {
+                // static_var: T_VARIABLE | T_VARIABLE '=' expr
+                let sc = children(sv);
+                StaticVar {
+                    name: var_name(ctx, &sc[0]),
+                    init: (sc.len() == 3).then(|| expr_node(ctx, &sc[2])),
+                }
+            });
+            StmtKind::Static(vars)
+        }
+        b"echo" => {
+            // T_ECHO echo_expr_list ';'
+            let exprs = comma_list(ctx, &c[1], |ctx, e| expr_node(ctx, &children(e)[0]));
+            StmtKind::Echo(exprs)
+        }
+        b"<?=" => {
+            // T_OPEN_TAG_WITH_ECHO (lexed as T_ECHO) echo_expr_list T_CLOSE_TAG
+            let exprs = comma_list(ctx, &c[1], |ctx, e| expr_node(ctx, &children(e)[0]));
+            StmtKind::Echo(exprs)
+        }
+        b"unset" => {
+            // T_UNSET '(' unset_variables possible_comma ')' ';'
+            let vars = unset_variables(ctx, &c[2]);
+            StmtKind::Unset(vars)
+        }
+        b"foreach" => {
+            // T_FOREACH '(' expr T_AS foreach_variable [T_DOUBLE_ARROW foreach_variable] ')' foreach_statement
+            let subject = expr_node(ctx, &c[2]);
+            let (key, value, by_ref) = if c.len() == 9 {
+                let (k, _) = foreach_variable(ctx, &c[4]);
+                let (v, vr) = foreach_variable(ctx, &c[6]);
+                (Some(k), v, vr)
+            } else {
+                let (v, vr) = foreach_variable(ctx, &c[4]);
+                (None, v, vr)
+            };
+            let body = loop_body(ctx, c.last().unwrap(), zend_y::R_FOREACH_STATEMENT, b"endforeach");
+            StmtKind::Foreach { subject, key, value, by_ref, body }
+        }
+        b"declare" => {
+            // T_DECLARE '(' const_list ')' declare_statement
+            let directives = const_list(ctx, &c[2]);
+            let body = declare_body(ctx, &c[4]);
+            StmtKind::Declare(directives, body)
+        }
+        b"try" => {
+            // T_TRY '{' inner_statement_list '}' catch_list finally_statement
+            let mut body = Vec::new();
+            top_statement_list(ctx, &c[2], &mut body);
+            let mut catches = Vec::new();
+            let mut finally_body = None;
+            for x in &c[4..] {
+                match ridx(x) {
+                    zend_y::R_CATCH_LIST => catch_list(ctx, x, &mut catches),
+                    zend_y::R_FINALLY_STATEMENT if !children(x).is_empty() => {
+                        // T_FINALLY '{' inner_statement_list '}'
+                        let mut fb = Vec::new();
+                        top_statement_list(ctx, &children(x)[2], &mut fb);
+                        finally_body = Some(fb);
+                    }
+                    _ => {}
+                }
+            }
+            StmtKind::Try { body, catches, finally: finally_body }
+        }
+        b"goto" => {
+            // T_GOTO T_STRING ';'
+            StmtKind::Goto(ctx.text(&c[1]).to_vec())
+        }
+        b"__halt_compiler" => {
+            // T_HALT_COMPILER '(' ')' ';'
+            let end = first_tok(&c[0]).map_or(0, |l| crate::lexeme_span(l).end());
+            StmtKind::HaltCompiler(end)
+        }
+        _ if ridx(&c[0]) == zend_y::R_IF_STMT => return if_stmt(ctx, &c[0]),
+        _ if ridx(&c[0]) == zend_y::R_ALT_IF_STMT => return alt_if_stmt(ctx, &c[0]),
+        _ if ridx(&c[0]) == zend_y::R_EXPR => {
+            // expr ';'
+            StmtKind::Expr(expr_node(ctx, &c[0]))
+        }
+        _ if ridx(&c[0]) == zend_y::R_STATEMENT && c.len() == 4 && ctx.is_tok(&c[1], b':') => {
+            // T_STRING ':' label
+            StmtKind::Label(ctx.text(&c[0]).to_vec())
+        }
+        _ if c.len() == 2 && ctx.is_tok(&c[1], b':') && ridx(&c[0]) == zend_y::R_IDENTIFIER => {
+            StmtKind::Label(ctx.text(&c[0]).to_vec())
+        }
+        _ if is_void_cast_stmt(ctx, c) => {
+            // T_VOID_CAST expr ';'
+            StmtKind::Expr(expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[1]))), line))
+        }
+        _ if c.len() == 1 => {
+            // statement: expr ';' | expr reached via single non-expr child is invalid;
+            // T_INLINE_HTML comes here as a terminal child
+            let t = ctx.text(&c[0]);
+            if t == b";" {
+                StmtKind::Nop
+            } else {
+                StmtKind::InlineHtml(t.to_vec())
+            }
+        }
+        _ => {
+            // expr ';' / label / inline-html / ';'
+            match c.len() {
+                1 if matches!(c[0], Node::Term { .. }) => {
+                    let t = ctx.tok_text(&c[0]);
+                    if t == b";" || t == b"?>" {
+                        StmtKind::Nop
+                    } else {
+                        // T_INLINE_HTML
+                        StmtKind::InlineHtml(t.to_vec())
+                    }
+                }
+                2 if matches!(c[0], Node::Term { .. }) && ctx.is_tok(&c[1], b':') => {
+                    // T_STRING ':' label
+                    StmtKind::Label(ctx.tok_text(&c[0]).to_vec())
+                }
+                2 => {
+                    // expr ';' / expr '?>'
+                    StmtKind::Expr(expr_node(ctx, &c[0]))
+                }
+                _ => panic!("unhandled statement shape"),
+            }
+        }
+    };
+    stmt(kind, line)
+}
+
+fn is_void_cast_stmt(ctx: &Ctx, c: &[PNode]) -> bool {
+    ctx.text(c.first().unwrap()) == b"(void)"
+}
+
+/// Helper used to mark rule constants not generated (placeholder removed below).
+fn var_name(ctx: &Ctx, n: &PNode) -> Bytes {
+    let t = ctx.text(n);
+    t.strip_prefix(b"$").unwrap_or(t).to_vec()
+}
+
+fn optional_expr(ctx: &Ctx, n: &PNode) -> Option<Expr> {
+    // optional_expr: <empty> | expr
+    let c = children(n);
+    if c.is_empty() {
+        return None;
+    }
+    (ridx(&c[0]) == zend_y::R_EXPR).then(|| expr_node(ctx, &c[0]))
+}
+
+/// for_exprs: <empty> | non_empty_for_exprs — a list of expr / void-cast items.
+fn for_exprs(ctx: &Ctx, n: &PNode) -> Vec<Expr> {
+    // for_exprs: <empty> | non_empty_for_exprs
+    // non_empty_for_exprs: ... ',' expr | ... ',' T_VOID_CAST expr | T_VOID_CAST expr | expr
+    let c = children(n);
+    if c.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    fn rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Expr>) {
+        let c = children(n);
+        match c.len() {
+            3 => {
+                // non_empty_for_exprs ',' expr
+                rec(ctx, &c[0], out);
+                out.push(expr_node(ctx, &c[2]));
+            }
+            4 => {
+                // non_empty_for_exprs ',' T_VOID_CAST expr
+                rec(ctx, &c[0], out);
+                let line = ctx.line_of(&c[2]);
+                out.push(expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[3]))), line));
+            }
+            5 => {
+                // non_empty_for_exprs ',' expr T_INC / T_DEC
+                rec(ctx, &c[0], out);
+                let line = ctx.line_of(&c[2]);
+                let lhs = expr_node(ctx, &c[2]);
+                let kind = match ctx.tok_text(&c[4]) {
+                    b"++" => ExprKind::PostInc(boxed(lhs)),
+                    _ => ExprKind::PostDec(boxed(lhs)),
+                };
+                out.push(expr(kind, line));
+            }
+            _ => {
+                // base: [expr] or [T_VOID_CAST expr]
+                out.push(tail_for_children(ctx, c));
+            }
+        }
+    }
+    rec(ctx, &c[0], &mut out);
+    out
+}
+
+/// A base `non_empty_for_exprs` item from its children:
+/// `expr` | `T_VOID_CAST expr` | `expr T_INC` | `expr T_DEC`.
+fn tail_for_children(ctx: &Ctx, c: &[PNode]) -> Expr {
+    if c.len() == 2 {
+        let line = ctx.line_of(&c[0]);
+        let t = ctx.tok_text(&c[0]);
+        if t == b"(void)" {
+            return expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[1]))), line);
+        }
+        // expr T_INC / T_DEC (post-increment/decrement)
+        let lhs = expr_node(ctx, &c[0]);
+        let kind = match ctx.tok_text(&c[1]) {
+            b"++" => ExprKind::PostInc(boxed(lhs)),
+            _ => ExprKind::PostDec(boxed(lhs)),
+        };
+        return expr(kind, line);
+    } else if c.len() == 1 {
+        expr_node(ctx, &c[0])
+    } else {
+        expr(ExprKind::Int(0), 0)
+    }
+}
+
+/// for_cond_exprs: <empty> | non_empty_for_exprs ',' expr | expr
+fn for_cond_exprs(ctx: &Ctx, n: &PNode) -> Vec<Expr> {
+    // for_cond_exprs: <empty> | non_empty_for_exprs ',' expr | expr
+    let c = children(n);
+    if c.is_empty() {
+        return Vec::new();
+    }
+    if c.len() == 3 {
+        let mut out = for_exprs(ctx, &c[0]);
+        out.push(expr_node(ctx, &c[2]));
+        out
+    } else {
+        // single expr
+        vec![expr_node(ctx, &c[0])]
+    }
+}
+
+fn unset_variables(ctx: &Ctx, n: &PNode) -> Vec<Expr> {
+    // unset_variables: unset_variable ',' ... ; unset_variable: variable
+    comma_list(ctx, n, |ctx, u| expr_from_variable(ctx, &children(u)[0]))
+}
+
+fn isset_variables(ctx: &Ctx, n: &PNode) -> Vec<Expr> {
+    // isset_variables: isset_variable ',' ... ; isset_variable: expr
+    comma_list(ctx, n, |ctx, u| {
+        let uc = children(u);
+        if uc.len() == 1 { expr_node(ctx, &uc[0]) } else { expr_node(ctx, u) }
+    })
+}
+
+fn foreach_variable(ctx: &Ctx, n: &PNode) -> (Expr, bool) {
+    // foreach_variable: variable | ampersand variable | T_LIST(...) | [...]
+    let c = children(n);
+    match ridx(&c[0]) {
+        zend_y::R_VARIABLE => (expr_from_variable(ctx, &c[0]), false),
+        zend_y::R_AMPERSAND => (expr_from_variable(ctx, &c[1]), true),
+        _ => {
+            // T_LIST '(' array_pair_list ')' | '[' array_pair_list ']'
+            let (syntax, list) = if ctx.is_kw(&c[0], "list") {
+                (ArraySyntax::List, &c[2])
+            } else {
+                (ArraySyntax::Short, &c[1])
+            };
+            let items = array_pair_list(ctx, list);
+            (expr(ExprKind::Array(syntax, items), ctx.line_of(&c[0])), false)
+        }
+    }
+}
+
+/// Loop bodies: `statement` or `':' inner_statement_list T_ENDxxx ';'`.
+fn loop_body(ctx: &Ctx, n: &PNode, _alt_ridx: u32, _kw: &[u8]) -> Vec<Stmt> {
+    let c = children(n);
+    if c.len() == 1 {
+        body_stmts(ctx, &c[0])
+    } else {
+        let mut out = Vec::new();
+        top_statement_list(ctx, &c[1], &mut out);
+        out
+    }
+}
+
+fn body_stmts(ctx: &Ctx, s: &PNode) -> Vec<Stmt> {
+    // a statement used as a body: '{ ... }' flattens, ';' is empty
+    match statement(ctx, s).kind {
+        StmtKind::Block(v) => v,
+        StmtKind::Nop => vec![],
+        other => vec![stmt(other, ctx.line_of(s))],
+    }
+}
+
+fn switch_case_list(ctx: &Ctx, n: &PNode) -> Vec<SwitchCase> {
+    // switch_case_list: '{' case_list '}' | '{' ';' case_list '}' | ':' case_list T_ENDSWITCH ';' | ':' ';' case_list T_ENDSWITCH ';'
+    let c = children(n);
+    let cl = c.iter().find(|x| ridx(x) == zend_y::R_CASE_LIST).unwrap();
+    let mut out = Vec::new();
+    case_list(ctx, cl, &mut out);
+    out
+}
+
+fn case_list(ctx: &Ctx, n: &PNode, out: &mut Vec<SwitchCase>) {
+    // case_list: <empty> | case_list T_CASE expr ':'/';' inner_statement_list | case_list T_DEFAULT ...
+    let c = children(n);
+    if c.is_empty() {
+        return;
+    }
+    case_list(ctx, &c[0], out);
+    if ctx.is_kw(&c[1], "case") {
+        let cond = expr_node(ctx, &c[2]);
+        let mut body = Vec::new();
+        top_statement_list(ctx, c.last().unwrap(), &mut body);
+        out.push(SwitchCase { cond: Some(cond), body });
+    } else {
+        let mut body = Vec::new();
+        top_statement_list(ctx, c.last().unwrap(), &mut body);
+        out.push(SwitchCase { cond: None, body });
+    }
+}
+
+fn declare_body(ctx: &Ctx, n: &PNode) -> Option<Vec<Stmt>> {
+    // declare_statement: statement | ':' inner_statement_list T_ENDDECLARE ';'
+    let c = children(n);
+    if c.len() == 1 {
+        match statement(ctx, &c[0]).kind {
+            StmtKind::Nop => None,
+            StmtKind::Block(v) => Some(v),
+            other => Some(vec![stmt(other, ctx.line_of(&c[0]))]),
+        }
+    } else {
+        let mut out = Vec::new();
+        top_statement_list(ctx, &c[1], &mut out);
+        Some(out)
+    }
+}
+
+fn catch_list(ctx: &Ctx, n: &PNode, out: &mut Vec<CatchClause>) {
+    // catch_list: <empty> | catch_list T_CATCH '(' catch_name_list optional_variable ')' '{' inner_statement_list '}'
+    let c = children(n);
+    if c.is_empty() {
+        return;
+    }
+    if c.len() == 9 {
+        catch_list(ctx, &c[0], out);
+    }
+    let (name_list, var, body_list) = if c.len() == 9 {
+        (&c[3], &c[4], &c[7])
+    } else {
+        (&c[2], &c[3], &c[6])
+    };
+    let types = catch_name_list(ctx, name_list);
+    let var = children(var).first().and_then(|v| {
+        // optional_variable: <empty> | T_VARIABLE
+        match v {
+            Node::Term { .. } if ctx.tok_text(v)[0] == b'$' => Some(var_name(ctx, v)),
+            _ => None,
+        }
+    });
+    let mut body = Vec::new();
+    top_statement_list(ctx, body_list, &mut body);
+    out.push(CatchClause { types, var, body });
+}
+
+fn catch_name_list(ctx: &Ctx, n: &PNode) -> Vec<Name> {
+    comma_list(ctx, n, |ctx, c| name_from_class_name(ctx, c))
+}
+
+// if_stmt: if_stmt_without_else %prec T_NOELSE | if_stmt_without_else T_ELSE statement
+// if_stmt_without_else: T_IF '(' expr ')' statement | if_stmt_without_else T_ELSEIF '(' expr ')' statement
+fn if_stmt(ctx: &Ctx, n: &PNode) -> Stmt {
+    let c = children(n);
+    let inner = &c[0]; // if_stmt_without_else
+    let (branches, else_body) = if_stmt_without_else(ctx, inner);
+    let else_body = if c.len() == 3 {
+        Some(body_stmts(ctx, &c[2]))
+    } else {
+        else_body
+    };
+    let line = branches.first().map_or(0, |b| line_of_expr(&b.cond));
+    stmt(StmtKind::If { branches, else_body }, line)
+}
+
+fn if_stmt_without_else(ctx: &Ctx, n: &PNode) -> (Vec<IfBranch>, Option<Vec<Stmt>>) {
+    let c = children(n);
+    // base: T_IF '(' expr ')' statement — the first child is a terminal
+    if matches!(c[0], Node::Term { .. }) {
+        (
+            vec![IfBranch { cond: expr_node(ctx, &c[2]), body: body_stmts(ctx, &c[4]) }],
+            None,
+        )
+    } else {
+        // if_stmt_without_else T_ELSEIF '(' expr ')' statement
+        let (mut branches, else_body) = if_stmt_without_else(ctx, &c[0]);
+        branches.push(IfBranch { cond: expr_node(ctx, &c[3]), body: body_stmts(ctx, &c[5]) });
+        (branches, else_body)
+    }
+}
+
+fn line_of_expr(e: &Expr) -> u32 {
+    e.line
+}
+
+// alt_if_stmt: alt_if_stmt_without_else T_ENDIF ';'
+//            | alt_if_stmt_without_else T_ELSE ':' inner_statement_list T_ENDIF ';'
+fn alt_if_stmt(ctx: &Ctx, n: &PNode) -> Stmt {
+    let c = children(n);
+    let (branches, _) = alt_if_stmt_without_else(ctx, &c[0]);
+    let else_body = if c.len() == 3 {
+        None
+    } else {
+        let mut out = Vec::new();
+        top_statement_list(ctx, &c[3], &mut out);
+        Some(out)
+    };
+    let line = branches.first().map_or(0, |b| b.cond.line);
+    stmt(StmtKind::If { branches, else_body }, line)
+}
+
+fn alt_if_stmt_without_else(ctx: &Ctx, n: &PNode) -> (Vec<IfBranch>, Option<Vec<Stmt>>) {
+    let c = children(n);
+    if matches!(c[0], Node::Term { .. }) {
+        // T_IF '(' expr ')' ':' inner_statement_list
+        let mut body = Vec::new();
+        top_statement_list(ctx, &c[5], &mut body);
+        (vec![IfBranch { cond: expr_node(ctx, &c[2]), body }], None)
+    } else {
+        let (mut branches, else_body) = alt_if_stmt_without_else(ctx, &c[0]);
+        let mut body = Vec::new();
+        top_statement_list(ctx, &c[5], &mut body);
+        branches.push(IfBranch { cond: expr_node(ctx, &c[3]), body });
+        (branches, else_body)
+    }
+}
+
+
+
+// ---------------------------------------------------------------------------
+// declarations
+// ---------------------------------------------------------------------------
+
+fn function_decl(ctx: &Ctx, n: &PNode) -> FuncDecl {
+    // function_declaration_statement:
+    //   function returns_ref function_name backup_doc_comment '(' parameter_list ')' return_type backup_fn_flags '{' inner_statement_list '}' backup_fn_flags
+    let c = children(n);
+    let by_ref = returns_ref(ctx, &c[1]);
+    let name = ctx.text(&c[2]).to_vec();
+    let params = parameter_list(ctx, &c[5]);
+    let return_type = return_type(ctx, &c[7]);
+    let mut body = Vec::new();
+    top_statement_list(ctx, &c[10], &mut body);
+    FuncDecl { attrs: Vec::new(), by_ref, name, params, return_type, body }
+}
+
+fn returns_ref(_ctx: &Ctx, n: &PNode) -> bool {
+    // returns_ref: <empty> | ampersand
+    !children(n).is_empty()
+}
+
+fn parameter_list(ctx: &Ctx, n: &PNode) -> Vec<Param> {
+    // parameter_list: non_empty_parameter_list possible_comma | <empty>
+    let c = children(n);
+    if c.is_empty() {
+        return Vec::new();
+    }
+    non_empty_parameter_list(ctx, &c[0])
+}
+
+fn non_empty_parameter_list(ctx: &Ctx, n: &PNode) -> Vec<Param> {
+    comma_list(ctx, n, attributed_parameter)
+}
+
+fn attributed_parameter(ctx: &Ctx, n: &PNode) -> Param {
+    // attributed_parameter: attributes parameter | parameter
+    let c = children(n);
+    if ridx(&c[0]) == zend_y::R_ATTRIBUTES {
+        let mut p = parameter(ctx, &c[1]);
+        p.attrs = attributes(ctx, &c[0]);
+        p
+    } else {
+        parameter(ctx, &c[0])
+    }
+}
+
+fn parameter(ctx: &Ctx, n: &PNode) -> Param {
+    // parameter: optional_cpp_modifiers optional_type_without_static is_reference is_variadic
+    //           T_VARIABLE backup_doc_comment [ '=' expr ] optional_property_hook_list
+    let c = children(n);
+    let mut modifiers = Modifiers::default();
+    if !children(&c[0]).is_empty() {
+        // optional_cpp_modifiers: non_empty_member_modifiers
+        apply_member_modifiers(ctx, &children(&c[0])[0], &mut modifiers);
+    }
+    let ty = optional_type(ctx, &c[1]);
+    let by_ref = !children(&c[2]).is_empty();
+    let variadic = !children(&c[3]).is_empty();
+    let name = var_name(ctx, &c[4]);
+    // find '=' expr and hooks among the tail
+    let mut default = None;
+    let mut hooks = None;
+    for x in &c[5..] {
+        if ridx_if(x) == Some(zend_y::R_EXPR) {
+            default = Some(expr_node(ctx, x));
+        } else if ridx_if(x) == Some(zend_y::R_OPTIONAL_PROPERTY_HOOK_LIST) {
+            // optional_property_hook_list: <empty> | '{' property_hook_list '}'
+            let hc = children(x);
+            if !hc.is_empty() {
+                hooks = Some(property_hook_list(ctx, &hc[1]));
+            }
+        }
+    }
+    Param { attrs: Vec::new(), modifiers, ty, by_ref, variadic, name, default, hooks }
+}
+
+fn property_hook_list(ctx: &Ctx, n: &PNode) -> Vec<PropertyHook> {
+    // property_hook_list: <empty> | property_hook_list property_hook | property_hook_list attributes property_hook
+    let c = children(n);
+    if c.is_empty() {
+        return Vec::new();
+    }
+    let mut out = property_hook_list(ctx, &c[0]);
+    if c.len() == 3 {
+        let mut h = property_hook(ctx, &c[2]);
+        h.attrs = attributes(ctx, &c[1]);
+        out.push(h);
+    } else {
+        out.push(property_hook(ctx, &c[1]));
+    }
+    out
+}
+
+fn property_hook(ctx: &Ctx, n: &PNode) -> PropertyHook {
+    // property_hook: property_hook_modifiers returns_ref T_STRING backup_doc_comment optional_parameter_list backup_fn_flags property_hook_body backup_fn_flags
+    let c = children(n);
+    let mut modifiers = Modifiers::default();
+    if !children(&c[0]).is_empty() {
+        apply_member_modifiers(ctx, &children(&c[0])[0], &mut modifiers);
+    }
+    let by_ref = returns_ref(ctx, &c[1]);
+    let name = ctx.text(&c[2]).to_vec();
+    let params = {
+        // optional_parameter_list: <empty> | '(' parameter_list ')'
+        let opc = children(&c[4]);
+        if opc.is_empty() { None } else { Some(parameter_list(ctx, &opc[1])) }
+    };
+    let body = {
+        // property_hook_body: ';' | '{' inner_statement_list '}' | T_DOUBLE_ARROW expr ';'
+        let bc = children(&c[6]);
+        if bc.len() == 1 {
+            HookBody::None
+        } else if ctx.is_tok(&bc[0], b'{') {
+            let mut body = Vec::new();
+            top_statement_list(ctx, &bc[1], &mut body);
+            HookBody::Block(body)
+        } else {
+            HookBody::Short(expr_node(ctx, &bc[1]))
+        }
+    };
+    PropertyHook { attrs: Vec::new(), modifiers, by_ref, name, params, body }
+}
+
+fn apply_member_modifiers(ctx: &Ctx, n: &PNode, m: &mut Modifiers) {
+    // non_empty_member_modifiers: member_modifier | non_empty_member_modifiers member_modifier
+    let c = children(n);
+    if c.len() == 2 {
+        apply_member_modifiers(ctx, &c[0], m);
+    }
+    let kw = ctx.text(c.last().unwrap());
+    let slot = match kw {
+        b"public" => &mut m.public,
+        b"protected" => &mut m.protected,
+        b"private" => &mut m.private,
+        b"public(set)" => &mut m.public_set,
+        b"protected(set)" => &mut m.protected_set,
+        b"private(set)" => &mut m.private_set,
+        b"static" => &mut m.is_static,
+        b"abstract" => &mut m.is_abstract,
+        b"final" => &mut m.is_final,
+        b"readonly" => &mut m.readonly,
+        _ => return,
+    };
+    *slot = true;
+}
+
+fn class_decl(ctx: &Ctx, n: &PNode) -> ClassDecl {
+    let c = children(n);
+    let line = ctx.line_of(n);
+    match ctx.text(&c[0]) {
+        b"trait" => class_like(ctx, n, ClassKind::Trait, line),
+        b"interface" => class_like(ctx, n, ClassKind::Interface, line),
+        b"enum" => class_like(ctx, n, ClassKind::Enum, line),
+        _ => class_like(ctx, n, ClassKind::Class, line),
+    }
+}
+
+fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
+    let c = children(n);
+    let mut attrs = Vec::new();
+    let mut is_abstract = false;
+    let mut is_final = false;
+    let mut readonly = false;
+    let mut name: Option<Bytes> = None;
+    let mut extends = Vec::new();
+    let mut implements = Vec::new();
+    let mut backing_type = None;
+    let mut members = Vec::new();
+
+    let mut i = 0;
+    // Optional leading class_modifiers (named classes only).
+    if !c.is_empty() && ridx(&c[0]) == zend_y::R_CLASS_MODIFIERS {
+        for m in children(&c[0]) {
+            match ctx.text(m) {
+                b"abstract" => is_abstract = true,
+                b"final" => is_final = true,
+                b"readonly" => readonly = true,
+                _ => {}
+            }
+        }
+        i = 1;
+    }
+    // The class-kind keyword terminal.
+    i += 1;
+    if i < c.len() {
+        if let Node::Term { .. } = c[i] {
+            name = Some(ctx.tok_text(&c[i]).to_vec());
+            i += 1;
+        }
+    }
+    // enum_backing_type: ':' type_expr
+    if kind == ClassKind::Enum && i < c.len() && ctx.is_tok(&c[i], b':') {
+        backing_type = Some(type_expr(ctx, &c[i + 1]));
+        i += 2;
+    }
+    while i < c.len() {
+        let x = &c[i];
+        if let Node::Nonterm { nodes, .. } = x {
+            if nodes.is_empty() {
+                i += 1;
+                continue;
+            }
+            match ridx(x) {
+                zend_y::R_EXTENDS_FROM => {
+                    // T_EXTENDS class_name
+                    extends.push(name_from_class_name(ctx, &children(x)[1]));
+                }
+                zend_y::R_INTERFACE_EXTENDS_LIST => {
+                    // T_EXTENDS class_name_list
+                    extends.extend(class_name_list(ctx, &children(x)[1]));
+                }
+                zend_y::R_IMPLEMENTS_LIST => {
+                    implements.extend(class_name_list(ctx, &children(x)[1]));
+                }
+                zend_y::R_CLASS_STATEMENT_LIST => {
+                    class_statement_list(ctx, x, &mut members);
+                }
+                zend_y::R_ATTRIBUTES => {
+                    attrs = attributes(ctx, x);
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    ClassDecl {
+        attrs,
+        kind,
+        name,
+        is_abstract,
+        is_final,
+        readonly,
+        extends,
+        implements,
+        backing_type,
+        members,
+        line,
+    }
+}
+
+fn class_name_list(ctx: &Ctx, n: &PNode) -> Vec<Name> {
+    comma_list(ctx, n, |ctx, x| name_from_class_name(ctx, x))
+}
+
+fn class_statement_list(ctx: &Ctx, n: &PNode, out: &mut Vec<Member>) {
+    // class_statement_list: class_statement_list class_statement | <empty>
+    let c = children(n);
+    if c.len() == 2 {
+        class_statement_list(ctx, &c[0], out);
+        out.push(class_statement(ctx, &c[1]));
+    }
+}
+
+fn class_statement(ctx: &Ctx, n: &PNode) -> Member {
+    // class_statement: attributed_class_statement | attributes attributed_class_statement | T_USE class_name_list trait_adaptations
+    let c = children(n);
+    if ctx.is_kw(&c[0], "use") {
+        let traits = class_name_list(ctx, &c[1]);
+        let adaptations = trait_adaptations(ctx, &c[2]);
+        return Member::UseTrait { traits, adaptations };
+    }
+    let (acs, attrs) = if ridx(&c[0]) == zend_y::R_ATTRIBUTES {
+        (&c[1], attributes(ctx, &c[0]))
+    } else {
+        (&c[0], Vec::new())
+    };
+    attributed_class_statement(ctx, acs, attrs)
+}
+
+fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Member {
+    let c = children(n);
+    match ridx(&c[0]) {
+        zend_y::R_PROPERTY_MODIFIERS => {
+            let mut modifiers = Modifiers::default();
+            let pc = children(&c[0]);
+            if pc.len() == 1 && ctx.is_kw(&pc[0], "var") {
+                modifiers.public = true;
+            } else {
+                apply_member_modifiers(ctx, &pc[0], &mut modifiers);
+            }
+            let ty = optional_type(ctx, &c[1]);
+            if ridx(&c[2]) == zend_y::R_PROPERTY_LIST {
+                let props = comma_list(ctx, &c[2], |ctx, p| {
+                    // property: T_VARIABLE backup_doc_comment | T_VARIABLE '=' expr backup_doc_comment
+                    let pc = children(p);
+                    PropDecl {
+                        name: var_name(ctx, &pc[0]),
+                        default: (pc.len() > 2).then(|| expr_node(ctx, &pc[2])),
+                        hooks: None,
+                    }
+                });
+                Member::Properties { attrs, modifiers, ty, props }
+            } else {
+                // hooked_property: T_VARIABLE ['=' expr] '{' property_hook_list '}'
+                let hc = children(&c[2]);
+                let name = var_name(ctx, &hc[0]);
+                let default = hc
+                    .iter()
+                    .position(|y| ridx_if(y) == Some(zend_y::R_EXPR))
+                    .map(|p| expr_node(ctx, &hc[p]));
+                let hooks = property_hook_list(ctx, hc.last().unwrap());
+                Member::Properties {
+                    attrs,
+                    modifiers,
+                    ty,
+                    props: vec![PropDecl { name, default, hooks: Some(hooks) }],
+                }
+            }
+        }
+        zend_y::R_CLASS_CONST_MODIFIERS => {
+            let mut modifiers = Modifiers::default();
+            let cc0 = children(&c[0]);
+            if !cc0.is_empty() {
+                apply_member_modifiers(ctx, &cc0[0], &mut modifiers);
+            }
+            // class_const_modifiers T_CONST [type_expr] class_const_list ';'
+            let (ty, ccl) = if ridx(&c[2]) == zend_y::R_CLASS_CONST_LIST {
+                (None, &c[2])
+            } else {
+                (Some(type_expr(ctx, &c[2])), &c[3])
+            };
+            let consts = comma_list(ctx, ccl, |ctx, d| {
+                // class_const_decl: T_STRING '=' expr backup_doc_comment | semi_reserved '=' expr backup_doc_comment
+                let dc = children(d);
+                ClassConstDecl { name: ctx.text(&dc[0]).to_vec(), value: expr_node(ctx, &dc[2]) }
+            });
+            Member::Consts { attrs, modifiers, ty, consts }
+        }
+        zend_y::R_METHOD_MODIFIERS => {
+            let mut modifiers = Modifiers::default();
+            let mc = children(&c[0]);
+            if !mc.is_empty() {
+                apply_member_modifiers(ctx, &mc[0], &mut modifiers);
+            }
+            // method_modifiers function returns_ref identifier backup_doc_comment '(' parameter_list ')' return_type backup_fn_flags method_body backup_fn_flags
+            let by_ref = returns_ref(ctx, &c[2]);
+            let name = ctx.text(&c[3]).to_vec();
+            let params = parameter_list(ctx, &c[6]);
+            let return_type = return_type(ctx, &c[8]);
+            let (body, mline) = {
+                // method_body: ';' | '{' inner_statement_list '}'
+                let bc = children(&c[10]);
+                if bc.len() == 1 {
+                    (None, ctx.line_of(&c[1]))
+                } else {
+                    let mut body = Vec::new();
+                    top_statement_list(ctx, &bc[1], &mut body);
+                    (Some(body), ctx.line_of(&c[1]))
+                }
+            };
+            Member::Method(Method { attrs, modifiers, by_ref, name, params, return_type, body, line: mline })
+        }
+        _ => {
+            // enum_case: T_CASE backup_doc_comment identifier enum_case_expr ';'
+            let case = &c[0]; // enum_case node
+            let ec = children(case);
+            let name_idx = ec.iter().position(|x| ridx_if(x) == Some(zend_y::R_IDENTIFIER)).unwrap();
+            let value = ec
+                .iter()
+                .position(|x| ridx_if(x) == Some(zend_y::R_ENUM_CASE_EXPR))
+                .and_then(|p| {
+                    // enum_case_expr: <empty> | '=' expr
+                    let xc = children(&ec[p]);
+                    if xc.is_empty() { None } else { Some(expr_node(ctx, &xc[1])) }
+                });
+            Member::EnumCase { attrs, name: ctx.text(&ec[name_idx]).to_vec(), value }
+        }
+    }
+}
+
+fn trait_adaptations(ctx: &Ctx, n: &PNode) -> Vec<TraitAdaptation> {
+    // trait_adaptations: ';' | '{' '}' | '{' trait_adaptation_list '}'
+    let c = children(n);
+    if c.len() < 3 {
+        return Vec::new();
+    }
+    trait_adaptation_list(ctx, &c[1])
+}
+
+fn trait_adaptation_list(ctx: &Ctx, n: &PNode) -> Vec<TraitAdaptation> {
+    // trait_adaptation_list: trait_adaptation | trait_adaptation_list trait_adaptation
+    let c = children(n);
+    if c.len() == 2 {
+        let mut out = trait_adaptation_list(ctx, &c[0]);
+        out.push(trait_adaptation(ctx, &c[1]));
+        out
+    } else {
+        vec![trait_adaptation(ctx, &c[0])]
+    }
+}
+
+fn trait_adaptation(ctx: &Ctx, n: &PNode) -> TraitAdaptation {
+    // trait_adaptation: trait_precedence ';' | trait_alias ';'
+    let inner = &children(n)[0];
+    let c = children(inner);
+    if ridx(inner) == zend_y::R_TRAIT_PRECEDENCE {
+        // absolute_trait_method_reference T_INSTEADOF class_name_list
+        let (tname, method) = absolute_trait_method_reference(ctx, &c[0]);
+        let instead_of = class_name_list(ctx, &c[2]);
+        TraitAdaptation::Precedence { trait_name: tname, method, instead_of }
+    } else {
+        // trait_alias: trait_method_reference T_AS ...
+        let (tname, method) = trait_method_reference(ctx, &c[0]);
+        let mut modifiers = Modifiers::default();
+        let mut alias: Option<Bytes> = None;
+        match &c[2] {
+            x if ridx_if(x) == Some(zend_y::R_MEMBER_MODIFIER) => {
+                apply_member_modifiers(ctx, x, &mut modifiers);
+                if c.len() > 3 {
+                    alias = Some(ctx.text(&c[3]).to_vec());
+                }
+            }
+            x => {
+                // T_STRING or reserved_non_modifiers used as alias name
+                alias = Some(ctx.text(x).to_vec());
+            }
+        }
+        TraitAdaptation::Alias { trait_name: tname, method, modifiers, alias }
+    }
+}
+
+fn absolute_trait_method_reference(ctx: &Ctx, n: &PNode) -> (Name, Bytes) {
+    // class_name T_DOUBLE_COLON identifier
+    let c = children(n);
+    (name_from_class_name(ctx, &c[0]), ctx.text(&c[2]).to_vec())
+}
+
+fn trait_method_reference(ctx: &Ctx, n: &PNode) -> (Option<Name>, Bytes) {
+    // trait_method_reference: identifier | absolute_trait_method_reference
+    if ridx(n) == zend_y::R_ABSOLUTE_TRAIT_METHOD_REFERENCE {
+        let (t, m) = absolute_trait_method_reference(ctx, n);
+        (Some(t), m)
+    } else {
+        (None, ctx.text(n).to_vec())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// types
+// ---------------------------------------------------------------------------
+
+fn optional_type(ctx: &Ctx, n: &PNode) -> Option<Type> {
+    // optional_type_without_static: <empty> | type_expr_without_static
+    let c = children(n);
+    if c.is_empty() {
+        return None;
+    }
+    Some(type_like(ctx, &c[0], false))
+}
+
+fn type_expr(ctx: &Ctx, n: &PNode) -> Type {
+    type_like(ctx, n, true)
+}
+
+/// type_expr / type_expr_without_static: type | '?' type | union | intersection
+fn type_like(ctx: &Ctx, n: &PNode, allow_static: bool) -> Type {
+    let c = children(n);
+    if c.is_empty() {
+        return Type::Named(Name { kind: NameKind::Unqualified, text: Vec::new() });
+    }
+    if ctx.is_tok(&c[0], b'?') {
+        return Type::Nullable(boxed_type(type_like(ctx, &c[1], allow_static)));
+    }
+    if c.len() > 1 {
+        // union_type / intersection_type — left-leaning chains
+        let mut parts = Vec::new();
+        flatten_type(ctx, n, allow_static, &mut parts);
+        if parts.len() == 1 {
+            return parts.pop().unwrap();
+        }
+        // union vs intersection by the operator between children
+        let is_intersection = c.iter().any(|x| ctx.is_tok(x, b'&'));
+        let is_union = c.iter().any(|x| ctx.is_tok(x, b'|'));
+        if is_intersection {
+            return Type::Intersection(parts);
+        }
+        if is_union {
+            return Type::Union(parts);
+        }
+        return Type::Union(parts);
+    }
+    // single child: type / type_without_static / '(' intersection ')'
+    let inner = &c[0];
+    if ctx.is_tok(inner, b'(') {
+        // '(' intersection_type ')'
+        let mut parts = Vec::new();
+        flatten_type(ctx, &children(inner)[1], allow_static, &mut parts);
+        return Type::Intersection(parts);
+    }
+    type_atom(ctx, inner, allow_static)
+}
+
+fn flatten_type(ctx: &Ctx, n: &PNode, allow_static: bool, out: &mut Vec<Type>) {
+    // union: union '|' element | element; intersection likewise with '&'
+    let c = children(n);
+    if c.len() == 3 {
+        flatten_type(ctx, &c[0], allow_static, out);
+        out.push(union_element(ctx, &c[2], allow_static));
+    } else {
+        out.push(union_element(ctx, n, allow_static));
+    }
+}
+
+fn union_element(ctx: &Ctx, n: &PNode, allow_static: bool) -> Type {
+    // union_type_element: type | '(' intersection_type ')'
+    let c = children(n);
+    if !c.is_empty() && ctx.is_tok(&c[0], b'(') {
+        let mut parts = Vec::new();
+        flatten_type(ctx, &c[1], allow_static, &mut parts);
+        return Type::Intersection(parts);
+    }
+    type_atom(ctx, n, allow_static)
+}
+
+fn type_atom(ctx: &Ctx, n: &PNode, allow_static: bool) -> Type {
+    // type: type_without_static | T_STATIC
+    // type_without_static: T_ARRAY | T_CALLABLE | name
+    let c = children(n);
+    let target = if c.len() == 1 && matches!(c[0], Node::Nonterm { .. }) && ridx(&c[0]) == zend_y::R_TYPE_WITHOUT_STATIC {
+        &c[0]
+    } else if c.is_empty() {
+        n
+    } else if c.len() == 1 {
+        return type_atom(ctx, &c[0], allow_static);
+    } else {
+        n
+    };
+    let t = ctx.text(target);
+    let name = match t {
+        b"array" => "array",
+        b"callable" => "callable",
+        b"static" if allow_static => "static",
+        b"void" => "void",
+        b"never" => "never",
+        b"iterable" => "iterable",
+        b"mixed" => "mixed",
+        _ => {
+            // a general name
+            return Type::Named(name_from_tok(ctx, target));
+        }
+    };
+    Type::Named(Name { kind: NameKind::Unqualified, text: name.as_bytes().to_vec() })
+}
+
+fn boxed_type(t: Type) -> Box<Type> {
+    Box::new(t)
+}
+
+fn return_type(ctx: &Ctx, n: &PNode) -> Option<Type> {
+    // return_type: <empty> | ':' type_expr
+    let c = children(n);
+    if c.is_empty() {
+        return None;
+    }
+    Some(type_expr(ctx, &c[1]))
+}
+
+// ---------------------------------------------------------------------------
+// expressions
+// ---------------------------------------------------------------------------
+
+fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
+    // expr: <all the alternatives>
+    let c = children(n);
+    let line = ctx.line_of(n);
+    let first = &c[0];
+
+    // Cases by leading symbol:
+    if let Node::Term { lexeme } = first {
+        let t = ctx.tok_text(first);
+        let n_terms = c.len();
+        let _ = lexeme;
+        return match (t, n_terms) {
+            (b"list", _) => {
+                // T_LIST '(' array_pair_list ')' '=' expr
+                let items = array_pair_list(ctx, &c[2]);
+                let target = expr(ExprKind::Array(ArraySyntax::List, items), line);
+                let value = expr_node(ctx, &c[5]);
+                return expr(ExprKind::Assign(boxed(target), boxed(value)), line);
+            }
+            (b"[", 5) => {
+                // '[' array_pair_list ']' '=' expr
+                let items = array_pair_list(ctx, &c[1]);
+                let target = expr(ExprKind::Array(ArraySyntax::Short, items), line);
+                let value = expr_node(ctx, &c[4]);
+                return expr(ExprKind::Assign(boxed(target), boxed(value)), line);
+            }
+            (b"clone", 2) => {
+                // T_CLONE clone_argument_list | T_CLONE expr
+                if ridx(&c[1]) == zend_y::R_CLONE_ARGUMENT_LIST {
+                    return clone_with(ctx, &c[1], line);
+                }
+                return expr(ExprKind::Clone(boxed(expr_node(ctx, &c[1]))), line);
+            }
+            (b"++", 2) => expr(ExprKind::PreInc(boxed(expr_from_variable(ctx, &c[1]))), line),
+            (b"--", 2) => expr(ExprKind::PreDec(boxed(expr_from_variable(ctx, &c[1]))), line),
+            (b"!", 2) => expr(ExprKind::Unary(UnaryOp::BoolNot, boxed(expr_node(ctx, &c[1]))), line),
+            (b"~", 2) => expr(ExprKind::Unary(UnaryOp::BitNot, boxed(expr_node(ctx, &c[1]))), line),
+            (b"+", 2) => expr(ExprKind::Unary(UnaryOp::Plus, boxed(expr_node(ctx, &c[1]))), line),
+            (b"-", 2) => expr(ExprKind::Unary(UnaryOp::Minus, boxed(expr_node(ctx, &c[1]))), line),
+            (b"(", 3) => expr(ExprKind::Parenthesized(boxed(expr_node(ctx, &c[1]))), line),
+            (b"@", 2) => expr(ExprKind::Silence(boxed(expr_node(ctx, &c[1]))), line),
+            (b"`", 3) => {
+                let parts = backticks_parts(ctx, &c[1]);
+                expr(ExprKind::ShellExec(parts), line)
+            }
+            (b"print", 2) => expr(ExprKind::Print(boxed(expr_node(ctx, &c[1]))), line),
+            (b"yield", 1) => expr(ExprKind::Yield(None, None), line),
+            (b"yield", 2) => expr(ExprKind::Yield(Some(boxed(expr_node(ctx, &c[1]))), None), line),
+            (b"yield", 4) => {
+                // T_YIELD expr T_DOUBLE_ARROW expr
+                let k = expr_node(ctx, &c[1]);
+                let v = expr_node(ctx, &c[3]);
+                expr(ExprKind::Yield(Some(boxed(v)), Some(boxed(k))), line)
+            }
+            (t, 2) if is_yield_from(t) => {
+                expr(ExprKind::YieldFrom(boxed(expr_node(ctx, &c[1]))), line)
+            }
+            (b"throw", 2) => expr(ExprKind::Throw(boxed(expr_node(ctx, &c[1]))), line),
+            (b"isset", 5) => expr(ExprKind::Isset(unset_variables(ctx, &c[2])), line),
+            (b"empty", 4) => expr(ExprKind::Empty(boxed(expr_node(ctx, &c[2]))), line),
+            (b"include", 2) => expr(ExprKind::Include(IncludeKind::Include, boxed(expr_node(ctx, &c[1]))), line),
+            (b"include_once", 2) => expr(ExprKind::Include(IncludeKind::IncludeOnce, boxed(expr_node(ctx, &c[1]))), line),
+            (b"eval", 4) => expr(ExprKind::Include(IncludeKind::Eval, boxed(expr_node(ctx, &c[2]))), line),
+            (b"require", 2) => expr(ExprKind::Include(IncludeKind::Require, boxed(expr_node(ctx, &c[1]))), line),
+            (b"require_once", 2) => expr(ExprKind::Include(IncludeKind::RequireOnce, boxed(expr_node(ctx, &c[1]))), line),
+            (b"(int)", 2) | (b"(integer)", 2) => {
+                expr(ExprKind::Cast(CastKind::Int, boxed(expr_node(ctx, &c[1]))), line)
+            }
+            (b"(float)", 2) | (b"(double)", 2) | (b"(real)", 2) => {
+                expr(ExprKind::Cast(CastKind::Float, boxed(expr_node(ctx, &c[1]))), line)
+            }
+            (b"(string)", 2) | (b"(binary)", 2) => {
+                expr(ExprKind::Cast(CastKind::String, boxed(expr_node(ctx, &c[1]))), line)
+            }
+            (b"(array)", 2) => expr(ExprKind::Cast(CastKind::Array, boxed(expr_node(ctx, &c[1]))), line),
+            (b"(object)", 2) => expr(ExprKind::Cast(CastKind::Object, boxed(expr_node(ctx, &c[1]))), line),
+            (b"(bool)", 2) | (b"(boolean)", 2) => {
+                expr(ExprKind::Cast(CastKind::Bool, boxed(expr_node(ctx, &c[1]))), line)
+            }
+            (b"(unset)", 2) => expr(ExprKind::Cast(CastKind::Null, boxed(expr_node(ctx, &c[1]))), line),
+            (b"exit", 2) | (b"die", 2) => {
+                // T_EXIT ctor_arguments
+                let arg = ctor_arguments(ctx, &c[1]);
+                expr(ExprKind::Exit(arg.map(boxed)), line)
+            }
+            (b"fn", _) | (b"function", _) if is_inline_function(ctx, n) => {
+                return inline_function(ctx, n, line, Vec::new(), false)
+            }
+            (b"static", _) => {
+                // T_STATIC inline_function (attributes handled at start)
+                if c.len() == 3 && ridx(&c[0]) == zend_y::R_ATTRIBUTES {
+                    let attrs = attributes(ctx, &c[0]);
+                    return inline_function(ctx, &c[2], line, attrs, true);
+                }
+                return inline_function(ctx, &c[1], line, Vec::new(), true);
+            }
+            _ => {
+                // fall through to nonterminal dispatch below
+                expr_from_nonterm(ctx, n, line)
+            }
+        };
+    }
+
+    // attributes inline_function / attributes T_STATIC inline_function
+    if ridx(first) == zend_y::R_ATTRIBUTES {
+        let attrs = attributes(ctx, first);
+        if c.len() == 3 {
+            // T_STATIC inline_function
+            return inline_function(ctx, &c[2], line, attrs, true);
+        }
+        return inline_function(ctx, &c[1], line, attrs, false);
+    }
+
+    expr_from_nonterm(ctx, n, line)
+}
+
+/// `yield from` token text, allowing arbitrary whitespace between the words.
+fn is_yield_from(t: &[u8]) -> bool {
+    t.starts_with(b"yield")
+        && t[t.len() - 4..].eq_ignore_ascii_case(b"from")
+        && t[5..t.len() - 4].iter().all(u8::is_ascii_whitespace)
+}
+
+fn is_inline_function(ctx: &Ctx, n: &PNode) -> bool {
+    // inline_function: function ... | fn ...
+    let c = children(n);
+    matches!(ctx.text(&c[0]), b"fn" | b"function")
+}
+
+/// internal_functions_in_yacc:
+///   T_ISSET '(' isset_variables possible_comma ')' | T_EMPTY '(' expr ')'
+///   T_INCLUDE/T_INCLUDE_ONCE/T_REQUIRE/T_REQUIRE_ONCE expr | T_EVAL '(' expr ')'
+fn internal_functions(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let c = children(n);
+    let kw = ctx.text(&c[0]);
+    match kw {
+        b"isset" => expr(ExprKind::Isset(isset_variables(ctx, &c[2])), line),
+        b"empty" => expr(ExprKind::Empty(boxed(expr_node(ctx, &c[2]))), line),
+        b"eval" => expr(ExprKind::Include(IncludeKind::Eval, boxed(expr_node(ctx, &c[2]))), line),
+        b"include" => expr(ExprKind::Include(IncludeKind::Include, boxed(expr_node(ctx, &c[1]))), line),
+        b"include_once" => {
+            expr(ExprKind::Include(IncludeKind::IncludeOnce, boxed(expr_node(ctx, &c[1]))), line)
+        }
+        b"require" => expr(ExprKind::Include(IncludeKind::Require, boxed(expr_node(ctx, &c[1]))), line),
+        b"require_once" => {
+            expr(ExprKind::Include(IncludeKind::RequireOnce, boxed(expr_node(ctx, &c[1]))), line)
+        }
+        _ => panic!("unhandled internal function {kw:?}"),
+    }
+}
+
+/// expr alternatives whose first child is a nonterminal.
+fn expr_from_nonterm(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let c = children(n);
+    let first = &c[0];
+    match ridx(first) {
+        zend_y::R_VARIABLE => variable_or_assign(ctx, n, line),
+        zend_y::R_CALLABLE_VARIABLE => callable_variable(ctx, first, line),
+        zend_y::R_SCALAR => scalar(ctx, first, line),
+        zend_y::R_INTERNAL_FUNCTIONS_IN_YACC => internal_functions(ctx, first, line),
+        zend_y::R_NEW_DEREFERENCEABLE | zend_y::R_NEW_NON_DEREFERENCEABLE => {
+            new_expr(ctx, first, line)
+        }
+        zend_y::R_MATCH => match_expr(ctx, first, line),
+        zend_y::R_INLINE_FUNCTION => inline_function(ctx, first, line, Vec::new(), false),
+        zend_y::R_ATTRIBUTES => {
+            let attrs = attributes(ctx, first);
+            let rest = &c[1];
+            if ctx.is_kw(rest, "static") {
+                inline_function(ctx, &children(rest)[0], line, attrs, true)
+            } else {
+                inline_function(ctx, rest, line, attrs, false)
+            }
+        }
+        _ => {
+            // infix operator chain: expr OP expr (OP is a terminal)
+            if c.len() == 3 {
+                if let Node::Term { .. } = &c[1] {
+                    let op = ctx.tok_text(&c[1]);
+                    let lhs = expr_node(ctx, first);
+                    if op.eq_ignore_ascii_case(b"instanceof") {
+                        // expr T_INSTANCEOF class_name_reference
+                        let class = class_name_reference(ctx, &c[2]);
+                        return expr(ExprKind::Instanceof(boxed(lhs), boxed(class)), line);
+                    }
+                    let rhs = expr_node(ctx, &c[2]);
+                    if let Some(kind) = binary_kind(op) {
+                        return expr(kind(lhs, rhs), line);
+                    }
+                }
+            }
+            // post-increment/decrement: expr T_INC / expr T_DEC (2 children)
+            if c.len() == 2 && matches!(c[1], Node::Term { .. }) {
+                let op = ctx.tok_text(&c[1]);
+                let lhs = expr_node(ctx, first);
+                let kind = match op {
+                    b"++" => ExprKind::PostInc(boxed(lhs)),
+                    b"--" => ExprKind::PostDec(boxed(lhs)),
+                    _ => panic!("unhandled 2-child expr op {op:?}"),
+                };
+                return expr(kind, line);
+            }
+            // expr '?' ... ':' forms
+            if c.len() == 5 && ctx.is_tok(&c[1], b'?') && ctx.is_tok(&c[3], b':') {
+                let cond = expr_node(ctx, first);
+                let mid = expr_node(ctx, &c[2]);
+                let els = expr_node(ctx, &c[4]);
+                return expr(ExprKind::Conditional(boxed(cond), Some(boxed(mid)), boxed(els)), line);
+            }
+            if c.len() == 4 && ctx.is_tok(&c[1], b'?') && ctx.is_tok(&c[2], b':') {
+                let cond = expr_node(ctx, first);
+                let els = expr_node(ctx, &c[3]);
+                return expr(ExprKind::Conditional(boxed(cond), None, boxed(els)), line);
+            }
+            panic!(
+                "unhandled expr shape: first child rule {:?}",
+                crate::RULE_NAMES.get(ridx(first) as usize).copied().unwrap_or("?")
+            );
+        }
+    }
+}
+
+
+/// variable-led alternatives: plain variable, assignment, compound assign, inc/dec
+fn variable_or_assign(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let c = children(n);
+    let lhs = expr_from_variable(ctx, &c[0]);
+    if c.len() == 1 {
+        return lhs;
+    }
+    let op = ctx.text(&c[1]);
+    match (op, c.len()) {
+        (b"=", 3) => expr(ExprKind::Assign(boxed(lhs), boxed(expr_node(ctx, &c[2]))), line),
+        (b"=", 4) => {
+            // variable '=' ampersand variable
+            expr(ExprKind::AssignRef(boxed(lhs), boxed(expr_from_variable(ctx, &c[3]))), line)
+        }
+        (b"++", 2) => expr(ExprKind::PostInc(boxed(lhs)), line),
+        (b"--", 2) => expr(ExprKind::PostDec(boxed(lhs)), line),
+        (b"+=", 3) => assign_op(ctx, n, BinOp::Add, lhs, line),
+        (b"-=", 3) => assign_op(ctx, n, BinOp::Sub, lhs, line),
+        (b"*=", 3) => assign_op(ctx, n, BinOp::Mul, lhs, line),
+        (b"/=", 3) => assign_op(ctx, n, BinOp::Div, lhs, line),
+        (b".=", 3) => assign_op(ctx, n, BinOp::Concat, lhs, line),
+        (b"%=", 3) => assign_op(ctx, n, BinOp::Mod, lhs, line),
+        (b"&=", 3) => assign_op(ctx, n, BinOp::BitAnd, lhs, line),
+        (b"|=", 3) => assign_op(ctx, n, BinOp::BitOr, lhs, line),
+        (b"^=", 3) => assign_op(ctx, n, BinOp::BitXor, lhs, line),
+        (b"<<=", 3) => assign_op(ctx, n, BinOp::Sl, lhs, line),
+        (b">>=", 3) => assign_op(ctx, n, BinOp::Sr, lhs, line),
+        (b"**=", 3) => assign_op(ctx, n, BinOp::Pow, lhs, line),
+        (b"??=", 3) => {
+            let rhs = expr_node(ctx, &c[2]);
+            expr(ExprKind::AssignCoalesce(boxed(lhs), boxed(rhs)), line)
+        }
+        _ => panic!("unhandled variable-led expr: op={:?}", String::from_utf8_lossy(op)),
+    }
+}
+
+fn assign_op(ctx: &Ctx, n: &PNode, op: BinOp, lhs: Expr, line: u32) -> Expr {
+    let rhs = expr_node(ctx, &children(n)[2]);
+    expr(ExprKind::AssignOp(op, boxed(lhs), boxed(rhs)), line)
+}
+
+/// Binary operators + assignment/special dispatch for `expr OP expr`.
+fn binary_kind(op: &[u8]) -> Option<fn(Expr, Expr) -> ExprKind> {
+    Some(match op {
+        t if t.eq_ignore_ascii_case(b"||") || t.eq_ignore_ascii_case(b"or") => {
+            |l, r| ExprKind::Or(boxed(l), boxed(r))
+        }
+        t if t.eq_ignore_ascii_case(b"&&") || t.eq_ignore_ascii_case(b"and") => {
+            |l, r| ExprKind::And(boxed(l), boxed(r))
+        }
+        t if t.eq_ignore_ascii_case(b"xor") => {
+            |l, r| ExprKind::Binary(BinOp::BoolXor, boxed(l), boxed(r))
+        }
+        b"|" => |l, r| ExprKind::Binary(BinOp::BitOr, boxed(l), boxed(r)),
+        b"&" => |l, r| ExprKind::Binary(BinOp::BitAnd, boxed(l), boxed(r)),
+        b"^" => |l, r| ExprKind::Binary(BinOp::BitXor, boxed(l), boxed(r)),
+        b"." => |l, r| ExprKind::Binary(BinOp::Concat, boxed(l), boxed(r)),
+        b"+" => |l, r| ExprKind::Binary(BinOp::Add, boxed(l), boxed(r)),
+        b"-" => |l, r| ExprKind::Binary(BinOp::Sub, boxed(l), boxed(r)),
+        b"*" => |l, r| ExprKind::Binary(BinOp::Mul, boxed(l), boxed(r)),
+        b"**" => |l, r| ExprKind::Binary(BinOp::Pow, boxed(l), boxed(r)),
+        b"/" => |l, r| ExprKind::Binary(BinOp::Div, boxed(l), boxed(r)),
+        b"%" => |l, r| ExprKind::Binary(BinOp::Mod, boxed(l), boxed(r)),
+        b"<<" => |l, r| ExprKind::Binary(BinOp::Sl, boxed(l), boxed(r)),
+        b">>" => |l, r| ExprKind::Binary(BinOp::Sr, boxed(l), boxed(r)),
+        b"===" => |l, r| ExprKind::Binary(BinOp::Identical, boxed(l), boxed(r)),
+        b"!==" => |l, r| ExprKind::Binary(BinOp::NotIdentical, boxed(l), boxed(r)),
+        b"==" => |l, r| ExprKind::Binary(BinOp::Equal, boxed(l), boxed(r)),
+        b"!=" | b"<>" => |l, r| ExprKind::Binary(BinOp::NotEqual, boxed(l), boxed(r)),
+        b"|>" => |l, r| ExprKind::Pipe(boxed(l), boxed(r)),
+        b"<" => |l, r| ExprKind::Binary(BinOp::Smaller, boxed(l), boxed(r)),
+        b"<=" => |l, r| ExprKind::Binary(BinOp::SmallerOrEqual, boxed(l), boxed(r)),
+        b">" => |l, r| ExprKind::Binary(BinOp::Greater, boxed(l), boxed(r)),
+        b">=" => |l, r| ExprKind::Binary(BinOp::GreaterOrEqual, boxed(l), boxed(r)),
+        b"<=>" => |l, r| ExprKind::Binary(BinOp::Spaceship, boxed(l), boxed(r)),
+        b"??" => |l, r| ExprKind::Coalesce(boxed(l), boxed(r)),
+        _ => return None,
+    })
+}
+
+
+// ---------------------------------------------------------------------------
+// new / clone / match / closures / scalar / variable
+// ---------------------------------------------------------------------------
+
+fn new_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // new_dereferenceable: T_NEW class_name_reference argument_list | T_NEW anonymous_class | T_NEW attributes anonymous_class
+    // new_non_dereferenceable: T_NEW class_name_reference
+    let c = children(n);
+    match ridx(n) {
+        zend_y::R_NEW_NON_DEREFERENCEABLE => {
+            // T_NEW class_name_reference
+            let class = class_name_reference(ctx, &c[1]);
+            expr(ExprKind::New(boxed(class), Vec::new()), line)
+        }
+        _ => {
+            let i = 1;
+            if ridx(&c[i]) == zend_y::R_ANONYMOUS_CLASS {
+                let decl = anonymous_class(ctx, &c[i]);
+                return expr(ExprKind::NewAnon(Box::new(decl), Vec::new()), line);
+            }
+            if ridx(&c[i]) == zend_y::R_ATTRIBUTES {
+                let mut decl = anonymous_class(ctx, &c[i + 1]);
+                decl.attrs = attributes(ctx, &c[i]);
+                return expr(ExprKind::NewAnon(Box::new(decl), Vec::new()), line);
+            }
+            // T_NEW class_name_reference argument_list
+            let class = class_name_reference(ctx, &c[i]);
+            let args = argument_list(ctx, &c[i + 1]);
+            expr(ExprKind::New(boxed(class), args), line)
+        }
+    }
+}
+
+/// class_name_reference: class_name | new_variable | '(' expr ')'
+fn class_name_reference(ctx: &Ctx, n: &PNode) -> Expr {
+    let c = children(n);
+    match &c[0] {
+        x if ridx_if(x) == Some(zend_y::R_CLASS_NAME) => {
+            let name = name_from_class_name(ctx, x);
+            expr(ExprKind::Name(name), ctx.line_of(x))
+        }
+        x if ridx_if(x) == Some(zend_y::R_NEW_VARIABLE) => new_variable_chain(ctx, x),
+        _ => expr_node(ctx, &c[1]), // '(' expr ')'
+    }
+}
+
+/// non_empty_clone_argument_list: expr ',' argument | argument_no_expr | list ',' argument
+fn clone_list_rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Arg>) {
+    let c = children(n);
+    if c.len() == 3 && ridx_if(&c[0]) == Some(zend_y::R_NON_EMPTY_CLONE_ARGUMENT_LIST) {
+        // list ',' argument
+        clone_list_rec(ctx, &c[0], out);
+        out.push(argument(ctx, &c[2]));
+    } else if c.len() == 3 {
+        // base `expr ',' argument`
+        out.push(Arg { name: None, unpack: false, value: expr_node(ctx, &c[0]) });
+        out.push(argument(ctx, &c[2]));
+    } else if c.len() == 1 {
+        // argument_no_expr
+        out.push(argument(ctx, n));
+    }
+}
+
+fn clone_with(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // clone_argument_list: '(' ')' | '(' non_empty_clone_argument_list possible_comma ')'
+    //                    | '(' expr ',' ')' | '(' T_ELLIPSIS ')'
+    let c = children(n);
+    // find the object expr: non_empty_clone_argument_list starts with `expr ','`
+    for x in &c[1..c.len() - 1] {
+        if ridx_if(x) == Some(zend_y::R_NON_EMPTY_CLONE_ARGUMENT_LIST) {
+            let mut items = Vec::new();
+            clone_list_rec(ctx, x, &mut items);
+            let mut iter = items.into_iter();
+            let obj = iter.next().map(|a| a.value).unwrap_or_else(|| expr(ExprKind::Int(0), line));
+            let mut all = vec![Arg { name: None, unpack: false, value: obj }];
+            all.extend(iter);
+            return expr(ExprKind::CloneWith(all), line);
+        }
+    }
+    // '(' expr ',' ')' — clone with a single trailing-comma argument
+    if c.len() == 4 && matches!(c[1], Node::Nonterm { .. }) && ridx(&c[1]) == zend_y::R_EXPR {
+        let obj = expr_node(ctx, &c[1]);
+        return expr(ExprKind::CloneWith(vec![Arg { name: None, unpack: false, value: obj }]), line);
+    }
+    expr(ExprKind::CloneWith(Vec::new()), line)
+}
+
+fn ctor_arguments(ctx: &Ctx, n: &PNode) -> Option<Expr> {
+    // ctor_arguments: <empty> | argument_list
+    let c = children(n);
+    if c.is_empty() {
+        return None;
+    }
+    // exit/die: a single optional positional argument
+    let al = children(&c[0]);
+    // argument_list: '(' ')' | '(' non_empty_argument_list possible_comma ')' | '(' T_ELLIPSIS ')'
+    for x in &al[1..al.len() - 1] {
+        if ridx_if(x) == Some(zend_y::R_NON_EMPTY_ARGUMENT_LIST) {
+            let args = comma_list(ctx, x, argument);
+            return args.into_iter().next().map(|a| a.value);
+        }
+    }
+    None
+}
+
+/// argument_list node -> Vec<Arg> including first-class-callable `(...)` as None.
+fn argument_list(ctx: &Ctx, n: &PNode) -> Vec<Arg> {
+    argument_list_node(ctx, n).unwrap_or_default()
+}
+
+fn argument_list_node(ctx: &Ctx, n: &PNode) -> Option<Vec<Arg>> {
+    // argument_list: '(' ')' | '(' non_empty_argument_list possible_comma ')' | '(' T_ELLIPSIS ')'
+    let c = children(n);
+    for x in &c[1..c.len() - 1] {
+        if ridx_if(x) == Some(zend_y::R_NON_EMPTY_CLONE_ARGUMENT_LIST) {
+            // not for us
+        }
+        if ridx_if(x) == Some(zend_y::R_NON_EMPTY_ARGUMENT_LIST) {
+            return Some(comma_list(ctx, x, argument));
+        }
+        if ctx.is_kw(x, "...") {
+            // first-class callable — caller represents via None; encode empty here
+            return Some(Vec::new());
+        }
+    }
+    Some(Vec::new())
+}
+
+fn argument(ctx: &Ctx, n: &PNode) -> Arg {
+    // argument: expr | argument_no_expr
+    // argument_no_expr: identifier ':' expr | T_ELLIPSIS expr
+    let c = children(n);
+    match ridx(&c[0]) {
+        zend_y::R_ARGUMENT_NO_EXPR => {
+            let nc = children(&c[0]);
+            if ctx.is_kw(&nc[0], "...") {
+                Arg { name: None, unpack: true, value: expr_node(ctx, &nc[1]) }
+            } else {
+                Arg { name: Some(ctx.text(&nc[0]).to_vec()), unpack: false, value: expr_node(ctx, &nc[2]) }
+            }
+        }
+        _ => Arg { name: None, unpack: false, value: expr_node(ctx, &c[0]) },
+    }
+}
+
+fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
+    // anonymous_class: anonymous_class_modifiers_optional T_CLASS ctor_arguments extends_from implements_list backup_doc_comment '{' class_statement_list '}'
+    let c = children(n);
+    let mut is_final = false;
+    let mut readonly = false;
+    let mut is_abstract = false;
+    let mut i = 0;
+    if !c.is_empty() && ridx(&c[0]) == zend_y::R_ANONYMOUS_CLASS_MODIFIERS_OPTIONAL {
+        let oc = children(&c[0]);
+        if !oc.is_empty() {
+            // anonymous_class_modifiers: class_modifier | anonymous_class_modifiers class_modifier
+            for m in ctx.flatten_modifiers(&oc[0]) {
+                match m {
+                    b"abstract" => is_abstract = true,
+                    b"final" => is_final = true,
+                    b"readonly" => readonly = true,
+                    _ => {}
+                }
+            }
+        }
+        i = 1;
+    }
+    // skip T_CLASS
+    i += 1;
+    let mut args = Vec::new();
+    if i < c.len() && ridx_if(&c[i]) == Some(zend_y::R_CTOR_ARGUMENTS) {
+        let ac = children(&c[i]);
+        if !ac.is_empty() {
+            args = argument_list(ctx, &ac[0]);
+        }
+        i += 1;
+    }
+    let _ctor_args = args;
+    let mut extends = Vec::new();
+    let mut implements = Vec::new();
+    let mut members = Vec::new();
+    while i < c.len() {
+        let x = &c[i];
+        if let Node::Nonterm { nodes, .. } = x {
+            if !nodes.is_empty() {
+                match ridx(x) {
+                    zend_y::R_EXTENDS_FROM => extends.push(name_from_class_name(ctx, &children(x)[1])),
+                    zend_y::R_IMPLEMENTS_LIST => implements.extend(class_name_list(ctx, &children(x)[1])),
+                    zend_y::R_CLASS_STATEMENT_LIST => class_statement_list(ctx, x, &mut members),
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    ClassDecl {
+        attrs: Vec::new(),
+        kind: ClassKind::Class,
+        name: None,
+        is_abstract,
+        is_final,
+        readonly,
+        extends,
+        implements,
+        backing_type: None,
+        members,
+        line: ctx.line_of(n),
+    }
+}
+
+impl Ctx<'_> {
+    fn flatten_modifiers(&self, n: &PNode) -> Vec<&[u8]> {
+        let c = children(n);
+        if c.len() == 2 {
+            let mut out = self.flatten_modifiers(&c[0]);
+            out.push(self.text(&c[1]));
+            out
+        } else {
+            vec![self.text(n)]
+        }
+    }
+}
+
+fn match_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // match: T_MATCH '(' expr ')' '{' match_arm_list '}'
+    let c = children(n);
+    let subject = expr_node(ctx, &c[2]);
+    let arms = match_arm_list(ctx, &c[5]);
+    expr(ExprKind::Match(boxed(subject), arms), line)
+}
+
+fn match_arm_list(ctx: &Ctx, n: &PNode) -> Vec<MatchArm> {
+    // match_arm_list: <empty> | non_empty_match_arm_list possible_comma
+    let c = children(n);
+    if c.is_empty() {
+        return Vec::new();
+    }
+    // non_empty_match_arm_list: match_arm | non_empty_match_arm_list ',' match_arm
+    let mut out = Vec::new();
+    fn rec(ctx: &Ctx, n: &PNode, out: &mut Vec<MatchArm>) {
+        let c = children(n);
+        if c.len() == 3 {
+            rec(ctx, &c[0], out);
+            out.push(match_arm(ctx, &c[2]));
+        } else {
+            out.push(match_arm(ctx, &c[0]));
+        }
+    }
+    rec(ctx, &c[0], &mut out);
+    out
+}
+
+fn match_arm(ctx: &Ctx, n: &PNode) -> MatchArm {
+    // match_arm: match_arm_cond_list possible_comma T_DOUBLE_ARROW expr | T_DEFAULT possible_comma T_DOUBLE_ARROW expr
+    let c = children(n);
+    if ctx.is_kw(&c[0], "default") {
+        MatchArm { conds: None, body: expr_node(ctx, c.last().unwrap()) }
+    } else {
+        // match_arm_cond_list: expr | match_arm_cond_list ',' expr
+        let mut conds = Vec::new();
+        fn rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Expr>) {
+            let c = children(n);
+            if c.len() == 3 {
+                rec(ctx, &c[0], out);
+                out.push(expr_node(ctx, &c[2]));
+            } else {
+                out.push(expr_node(ctx, &c[0]));
+            }
+        }
+        rec(ctx, &c[0], &mut conds);
+        MatchArm { conds: Some(conds), body: expr_node(ctx, c.last().unwrap()) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// inline functions (closures / arrow fns)
+// ---------------------------------------------------------------------------
+
+fn inline_function(ctx: &Ctx, n: &PNode, line: u32, attrs: Vec<Attribute>, is_static: bool) -> Expr {
+    // inline_function:
+    //   function returns_ref backup_doc_comment '(' parameter_list ')' lexical_vars return_type backup_fn_flags '{' inner_statement_list '}' backup_fn_flags
+    //   fn returns_ref backup_doc_comment '(' parameter_list ')' return_type T_DOUBLE_ARROW backup_fn_flags backup_lex_pos expr backup_fn_flags
+    let c = children(n);
+    let by_ref = returns_ref(ctx, &c[1]);
+    let params = parameter_list(ctx, &c[4]);
+    if ctx.is_kw(&c[0], "fn") {
+        // arrow function: find return_type, then the body expr
+        let return_type = return_type(ctx, &c[6]);
+        // body expr is the R_EXPR child
+        let body = c
+            .iter()
+            .find(|x| ridx_if(x) == Some(zend_y::R_EXPR))
+            .map(|x| expr_node(ctx, x))
+            .unwrap_or_else(|| expr(ExprKind::Int(0), line));
+        expr(
+            ExprKind::ArrowFn(Box::new(ArrowFn {
+                is_static,
+                by_ref,
+                params,
+                return_type,
+                body: boxed(body),
+                attrs,
+            })),
+            line,
+        )
+    } else {
+        // closure: lexical_vars return_type '{' ... '}'
+        let uses = lexical_vars(ctx, &c[7]);
+        let return_type = return_type(ctx, &c[8]);
+        let mut body = Vec::new();
+        top_statement_list(ctx, &c[10], &mut body);
+        expr(
+            ExprKind::Closure(Box::new(Closure {
+                is_static,
+                by_ref,
+                params,
+                uses,
+                return_type,
+                body,
+                attrs,
+            })),
+            line,
+        )
+    }
+}
+
+fn lexical_vars(ctx: &Ctx, n: &PNode) -> Vec<ClosureUse> {
+    // lexical_vars: <empty> | T_USE '(' lexical_var_list possible_comma ')'
+    let c = children(n);
+    if c.is_empty() || c.len() < 3 {
+        return Vec::new();
+    }
+    // lexical_var_list: lexical_var_list ',' lexical_var | lexical_var
+    let mut out = Vec::new();
+    fn rec(ctx: &Ctx, n: &PNode, out: &mut Vec<ClosureUse>) {
+        let c = children(n);
+        if c.len() == 3 {
+            rec(ctx, &c[0], out);
+            out.push(lexical_var(ctx, &c[2]));
+        } else if c.len() == 1 {
+            out.push(lexical_var(ctx, &c[0]));
+        }
+    }
+    rec(ctx, &c[2], &mut out);
+    out
+}
+
+fn lexical_var(ctx: &Ctx, n: &PNode) -> ClosureUse {
+    // lexical_var: T_VARIABLE | ampersand T_VARIABLE
+    let c = children(n);
+    if c.len() == 2 {
+        ClosureUse { name: var_name(ctx, &c[1]), by_ref: true }
+    } else {
+        ClosureUse { name: var_name(ctx, &c[0]), by_ref: false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// scalars
+// ---------------------------------------------------------------------------
+
+fn scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // scalar: T_LNUMBER | T_DNUMBER | heredoc/nowdoc | dereferenceable_scalar | constant | class_constant
+    let c = children(n);
+    let first = &c[0];
+    if let Node::Term { .. } = first {
+        let t = ctx.tok_text(first);
+        if t.starts_with(b"<<<") {
+            // T_START_HEREDOC ... T_END_HEREDOC
+            return heredoc(ctx, n, line);
+        }
+        // number literal
+        return crate::build_num(ctx.src, t, line);
+    }
+    match ridx(first) {
+        zend_y::R_DEREFERENCEABLE_SCALAR => dereferenceable_scalar(ctx, first, line),
+        zend_y::R_CONSTANT => constant(ctx, first, line),
+        zend_y::R_CLASS_CONSTANT => class_constant(ctx, first, line),
+        _ => panic!("unhandled scalar"),
+    }
+}
+
+fn dereferenceable_scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // T_ARRAY '(' array_pair_list ')' | '[' array_pair_list ']' | T_CONSTANT_ENCAPSED_STRING | '"' encaps_list '"'
+    let c = children(n);
+    let first = &c[0];
+    if let Node::Term { .. } = first {
+        let t = ctx.tok_text(first);
+        if t == b"array" {
+            let items = array_pair_list(ctx, &c[2]);
+            return expr(ExprKind::Array(ArraySyntax::Long, items), line);
+        }
+        if t == b"[" {
+            let items = array_pair_list(ctx, &c[1]);
+            return expr(ExprKind::Array(ArraySyntax::Short, items), line);
+        }
+        if t == b"\"" || t == b"b\"" {
+            let parts = encaps_list(ctx, &c[1]);
+            return crate::encaps_to_expr(parts, line);
+        }
+        // T_CONSTANT_ENCAPSED_STRING
+        return crate::build_const_string(ctx.src, t, line);
+    }
+    panic!("unhandled dereferenceable_scalar")
+}
+
+fn constant(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // constant: name | magic constants
+    let c = children(n);
+    let first = &c[0];
+    if let Node::Term { .. } = first {
+        return expr(ExprKind::Magic(magic_const(ctx.tok_text(first))), line);
+    }
+    expr(ExprKind::Const(name_from_tok(ctx, first)), line)
+}
+
+fn magic_const(t: &[u8]) -> MagicConst {
+    match t {
+        b"__LINE__" => MagicConst::Line,
+        b"__FILE__" => MagicConst::File,
+        b"__DIR__" => MagicConst::Dir,
+        b"__TRAIT__" => MagicConst::Trait,
+        b"__METHOD__" => MagicConst::Method,
+        b"__FUNCTION__" => MagicConst::Function,
+        b"__PROPERTY__" => MagicConst::Property,
+        b"__NAMESPACE__" => MagicConst::Namespace,
+        _ => MagicConst::Class, // __CLASS__
+    }
+}
+
+fn class_constant(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // class_constant: (class_name|variable_class_name) T_DOUBLE_COLON (identifier | '{' expr '}')
+    let c = children(n);
+    let class = if ridx(&c[0]) == zend_y::R_CLASS_NAME {
+        let name = name_from_class_name(ctx, &c[0]);
+        expr(ExprKind::Name(name), line)
+    } else {
+        // variable_class_name: fully_dereferenceable
+        fully_dereferenceable(ctx, &children(&c[0])[0], line)
+    };
+    let member = if ctx.is_tok(&c[2], b'{') {
+        MemberName::Expr(boxed(expr_node(ctx, &c[3])))
+    } else {
+        MemberName::Ident(ctx.text(&c[2]).to_vec())
+    };
+    expr(ExprKind::ClassConst(boxed(class), member), line)
+}
+
+fn fully_dereferenceable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // fully_dereferenceable: variable | '(' expr ')' | dereferenceable_scalar | class_constant | new_dereferenceable
+    let c = children(n);
+    match ridx(&c[0]) {
+        zend_y::R_VARIABLE => expr_from_variable(ctx, &c[0]),
+        zend_y::R_DEREFERENCEABLE_SCALAR => dereferenceable_scalar(ctx, &c[0], line),
+        zend_y::R_CLASS_CONSTANT => class_constant(ctx, &c[0], line),
+        zend_y::R_NEW_DEREFERENCEABLE => new_expr(ctx, &c[0], line),
+        _ => expr_node(ctx, &c[1]), // '(' expr ')'
+    }
+}
+
+// ---------------------------------------------------------------------------
+// variables and member access
+// ---------------------------------------------------------------------------
+
+fn expr_from_variable(ctx: &Ctx, n: &PNode) -> Expr {
+    let line = ctx.line_of(n);
+    variable_forms(ctx, n, line)
+}
+
+fn expr_from_simple_variable(ctx: &Ctx, n: &PNode) -> Expr {
+    // simple_variable: T_VARIABLE | '$' '{' expr '}' | '$' simple_variable
+    let c = children(n);
+    let line = ctx.line_of(n);
+    match c.len() {
+        1 => expr(ExprKind::Var(var_name(ctx, &c[0])), line),
+        4 => expr(ExprKind::VarVar(boxed(expr_node(ctx, &c[2]))), line),
+        _ => {
+            let inner = expr_from_simple_variable(ctx, &c[1]);
+            expr(ExprKind::VarVar(boxed(inner)), line)
+        }
+    }
+}
+
+/// variable: callable_variable | static_member | array_object_dereferenceable (->|?->) property_name
+/// callable_variable: simple_variable | aod '[' expr ']' | aod (->|?->) property_name argument_list | function_call
+fn variable_forms(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let c = children(n);
+    match ridx(&c[0]) {
+        zend_y::R_CALLABLE_VARIABLE => callable_variable(ctx, &c[0], line),
+        zend_y::R_STATIC_MEMBER => {
+            // static_member: class_name '::' simple_variable | variable_class_name '::' simple_variable
+            let sc = children(&c[0]);
+            let class = if ridx(&sc[0]) == zend_y::R_CLASS_NAME {
+                let name = name_from_class_name(ctx, &sc[0]);
+                expr(ExprKind::Name(name), line)
+            } else {
+                fully_dereferenceable(ctx, &children(&sc[0])[0], line)
+            };
+            let prop = expr_from_simple_variable(ctx, &sc[2]);
+            expr(ExprKind::StaticProp(boxed(class), boxed(prop)), line)
+        }
+        _ => {
+            // array_object_dereferenceable T_OBJECT_OPERATOR property_name
+            // array_object_dereferenceable T_NULLSAFE_OBJECT_OPERATOR property_name
+            let obj = array_object_dereferenceable(ctx, &c[0], line);
+            let (nullsafe, name_node) = if ctx.is_kw(&c[1], "?->") {
+                (true, &c[2])
+            } else {
+                (false, &c[2])
+            };
+            let name = property_name(ctx, name_node);
+            let kind = if nullsafe { ExprKind::NullsafeProp } else { ExprKind::Prop };
+            expr(kind(boxed(obj), name), line)
+        }
+    }
+}
+
+fn property_name(ctx: &Ctx, n: &PNode) -> MemberName {
+    // property_name: T_STRING | '{' expr '}' | simple_variable
+    let c = children(n);
+    if c.len() == 1 {
+        if ridx_if(&c[0]) == Some(zend_y::R_SIMPLE_VARIABLE) {
+            return MemberName::Expr(boxed(expr_from_simple_variable(ctx, &c[0])));
+        }
+        return MemberName::Ident(ctx.text(&c[0]).to_vec());
+    }
+    MemberName::Expr(boxed(expr_node(ctx, &c[1])))
+}
+
+fn array_object_dereferenceable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // array_object_dereferenceable: fully_dereferenceable | constant
+    let c = children(n);
+    if ridx(&c[0]) == zend_y::R_CONSTANT {
+        constant(ctx, &c[0], line)
+    } else {
+        fully_dereferenceable(ctx, &c[0], line)
+    }
+}
+
+fn callable_variable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let c = children(n);
+    match ridx(&c[0]) {
+        zend_y::R_SIMPLE_VARIABLE => expr_from_simple_variable(ctx, &c[0]),
+        zend_y::R_FUNCTION_CALL => function_call(ctx, &c[0], line),
+        _ => {
+            // array_object_dereferenceable '[' optional_expr ']'
+            // array_object_dereferenceable (->|?->) property_name argument_list
+            let base = array_object_dereferenceable(ctx, &c[0], line);
+            if ctx.is_tok(&c[1], b'[') {
+                let idx = optional_expr(ctx, &c[2]);
+                expr(ExprKind::Dim(boxed(base), idx.map(boxed)), line)
+            } else {
+                let nullsafe = ctx.is_kw(&c[1], "?->");
+                let name = property_name(ctx, &c[2]);
+                let args = argument_list_node(ctx, &c[3]);
+                match (nullsafe, args) {
+                    (false, None) => expr(ExprKind::MethodCall(boxed(base), name, None), line),
+                    (true, None) => expr(ExprKind::NullsafeMethodCall(boxed(base), name, None), line),
+                    (false, Some(a)) => expr(ExprKind::MethodCall(boxed(base), name, Some(a)), line),
+                    (true, Some(a)) => expr(ExprKind::NullsafeMethodCall(boxed(base), name, Some(a)), line),
+                }
+            }
+        }
+    }
+}
+
+fn function_call(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // function_call: name argument_list | T_READONLY argument_list
+    //              | class_name '::' member_name argument_list | variable_class_name '::' member_name argument_list
+    //              | callable_expr argument_list
+    let c = children(n);
+    // Find argument_list (last child).
+    let al = c.last().unwrap();
+    let args = if ridx_if(al) == Some(zend_y::R_ARGUMENT_LIST) {
+        argument_list_node(ctx, al)
+    } else {
+        None
+    };
+    // name argument_list
+    if ridx(&c[0]) == zend_y::R_NAME && c.len() == 2 {
+        let name = name_from_tok(ctx, &c[0]);
+        let callee = expr(ExprKind::Name(name), line);
+        return make_call(callee, args, line);
+    }
+    // T_READONLY argument_list
+    if ctx.is_kw(&c[0], "readonly") && c.len() == 2 {
+        let callee = expr(ExprKind::Const(Name { kind: NameKind::Unqualified, text: b"readonly".to_vec() }), line);
+        return make_call(callee, args, line);
+    }
+    // class_name '::' member_name argument_list
+    if c.len() == 4 && ridx_if(&c[1]).is_none() && ctx.is_kw(&c[1], "::") {
+        let class = if ridx(&c[0]) == zend_y::R_CLASS_NAME {
+            let name = name_from_class_name(ctx, &c[0]);
+            expr(ExprKind::Name(name), line)
+        } else {
+            fully_dereferenceable(ctx, &children(&c[0])[0], line)
+        };
+        let member = member_name(ctx, &c[2]);
+        return expr(ExprKind::StaticCall(boxed(class), member, args), line);
+    }
+    // callable_expr argument_list
+    let callee = callable_expr(ctx, &c[0], line);
+    make_call(callee, args, line)
+}
+
+fn make_call(callee: Expr, args: Option<Vec<Arg>>, line: u32) -> Expr {
+    let kind = match callee.kind {
+        ExprKind::Prop(o, m) => ExprKind::MethodCall(o, m, args),
+        ExprKind::NullsafeProp(o, m) => ExprKind::NullsafeMethodCall(o, m, args),
+        ExprKind::ClassConst(c, m) => ExprKind::StaticCall(c, m, args),
+        ExprKind::StaticProp(c, p) => ExprKind::StaticCall(c, MemberName::Expr(p), args),
+        other => ExprKind::Call(Box::new(Expr { kind: other, line }), args),
+    };
+    expr(kind, line)
+}
+
+fn member_name(ctx: &Ctx, n: &PNode) -> MemberName {
+    // member_name: identifier | '{' expr '}' | simple_variable
+    let c = children(n);
+    match &c[0] {
+        x if ridx_if(x) == Some(zend_y::R_SIMPLE_VARIABLE) => {
+            MemberName::Expr(boxed(expr_from_simple_variable(ctx, x)))
+        }
+        _ => {
+            if c.len() == 3 {
+                MemberName::Expr(boxed(expr_node(ctx, &c[1])))
+            } else {
+                MemberName::Ident(ctx.text(&c[0]).to_vec())
+            }
+        }
+    }
+}
+
+fn callable_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // callable_expr: callable_variable | '(' expr ')' | dereferenceable_scalar | new_dereferenceable
+    let c = children(n);
+    match ridx(&c[0]) {
+        zend_y::R_CALLABLE_VARIABLE => callable_variable(ctx, &c[0], line),
+        zend_y::R_DEREFERENCEABLE_SCALAR => dereferenceable_scalar(ctx, &c[0], line),
+        zend_y::R_NEW_DEREFERENCEABLE => new_expr(ctx, &c[0], line),
+        _ => expr_node(ctx, &c[1]),
+    }
+}
+
+fn new_variable_chain(ctx: &Ctx, n: &PNode) -> Expr {
+    // new_variable: simple_variable | new_variable '[' optional_expr ']'
+    //             | new_variable (->|?->) property_name | class_name '::' simple_variable
+    //             | new_variable '::' simple_variable
+    let c = children(n);
+    let line = ctx.line_of(n);
+    if ctx.is_kw(&c[0], "static") || ridx_if(&c[0]) == Some(zend_y::R_CLASS_NAME) && c.len() == 3 && ctx.is_kw(&c[1], "::") {
+        let class = if ridx(&c[0]) == zend_y::R_CLASS_NAME {
+            let name = name_from_class_name(ctx, &c[0]);
+            expr(ExprKind::Name(name), line)
+        } else {
+            expr(ExprKind::Const(Name { kind: NameKind::Unqualified, text: b"static".to_vec() }), line)
+        };
+        let prop = expr_from_simple_variable(ctx, &c[2]);
+        return expr(ExprKind::StaticProp(boxed(class), boxed(prop)), line);
+    }
+    if ridx(&c[0]) == zend_y::R_SIMPLE_VARIABLE && c.len() == 1 {
+        return expr_from_simple_variable(ctx, &c[0]);
+    }
+    // chains
+    let base = new_variable_chain(ctx, &c[0]);
+    if ctx.is_tok(&c[1], b'[') {
+        let idx = optional_expr(ctx, &c[2]);
+        return expr(ExprKind::Dim(boxed(base), idx.map(boxed)), line);
+    }
+    if ctx.is_kw(&c[1], "::") {
+        let prop = expr_from_simple_variable(ctx, &c[2]);
+        return expr(ExprKind::StaticProp(boxed(base), boxed(prop)), line);
+    }
+    let name = property_name(ctx, &c[2]);
+    let kind = if ctx.is_kw(&c[1], "?->") { ExprKind::NullsafeProp } else { ExprKind::Prop };
+    expr(kind(boxed(base), name), line)
+}
+
+// ---------------------------------------------------------------------------
+// array pairs / encapsulated strings / heredocs
+// ---------------------------------------------------------------------------
+
+fn array_pair_list(ctx: &Ctx, n: &PNode) -> Vec<Option<ArrayItem>> {
+    // array_pair_list: non_empty_array_pair_list
+    let c = children(n);
+    // non_empty_array_pair_list: non_empty_array_pair_list ',' possible_array_pair | possible_array_pair
+    let mut out: Vec<Option<ArrayItem>> = Vec::new();
+    fn rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Option<ArrayItem>>) {
+        let c = children(n);
+        if c.len() == 3 {
+            rec(ctx, &c[0], out);
+            out.push(possible_array_pair(ctx, &c[2]));
+        } else if c.len() == 1 {
+            out.push(possible_array_pair(ctx, &c[0]));
+        }
+    }
+    rec(ctx, &c[0], &mut out);
+    out
+}
+
+fn possible_array_pair(ctx: &Ctx, n: &PNode) -> Option<ArrayItem> {
+    // possible_array_pair: <empty> | array_pair
+    let c = children(n);
+    if c.is_empty() {
+        return None;
+    }
+    Some(array_pair(ctx, &c[0]))
+}
+
+fn array_pair(ctx: &Ctx, n: &PNode) -> ArrayItem {
+    // array_pair: expr T_DOUBLE_ARROW expr | expr | expr T_DOUBLE_ARROW ampersand variable
+    //           | ampersand variable | T_ELLIPSIS expr
+    //           | expr T_DOUBLE_ARROW T_LIST '(' array_pair_list ')' | T_LIST '(' array_pair_list ')'
+    let c = children(n);
+    let line = ctx.line_of(n);
+    if ctx.is_kw(&c[0], "...") {
+        return ArrayItem { key: None, value: expr_node(ctx, &c[1]), by_ref: false, unpack: true };
+    }
+    // array_pair: ampersand variable — ampersand is a nonterminal here
+    if ridx_if(&c[0]) == Some(zend_y::R_AMPERSAND) {
+        return ArrayItem { key: None, value: expr_from_variable(ctx, &c[1]), by_ref: true, unpack: false };
+    }
+    if matches!(c[0], Node::Term { .. }) && ctx.is_kw(&c[0], "list") {
+        // nested list in array literal: T_LIST '(' array_pair_list ')'
+        let items = array_pair_list(ctx, &c[2]);
+        return ArrayItem {
+            key: None,
+            value: expr(ExprKind::Array(ArraySyntax::List, items), line),
+            by_ref: false,
+            unpack: false,
+        };
+    }
+    // expr-led
+    let value = expr_node(ctx, &c[0]);
+    if c.len() == 1 {
+        return ArrayItem { key: None, value, by_ref: false, unpack: false };
+    }
+    // T_DOUBLE_ARROW …
+    if ridx_if(&c[2]) == Some(zend_y::R_AMPERSAND) {
+        return ArrayItem { key: Some(value), value: expr_from_variable(ctx, &c[3]), by_ref: true, unpack: false };
+    }
+    if matches!(c[2], Node::Term { .. }) && ctx.is_kw(&c[2], "list") {
+        // expr T_DOUBLE_ARROW T_LIST '(' array_pair_list ')'
+        let items = array_pair_list(ctx, &c[4]);
+        return ArrayItem {
+            key: Some(value),
+            value: expr(ExprKind::Array(ArraySyntax::List, items), line),
+            by_ref: false,
+            unpack: false,
+        };
+    }
+    ArrayItem { key: Some(value), value: expr_node(ctx, &c[2]), by_ref: false, unpack: false }
+}
+
+fn encaps_list(ctx: &Ctx, n: &PNode) -> Vec<EncapsPart> {
+    // encaps_list: encaps_list encaps_var | encaps_list T_ENCAPSED_AND_WHITESPACE
+    //            | encaps_var | T_ENCAPSED_AND_WHITESPACE encaps_var
+    let _c = children(n);
+    let mut out = Vec::new();
+    fn rec(ctx: &Ctx, n: &PNode, out: &mut Vec<EncapsPart>) {
+        let c = children(n);
+        match c.len() {
+            2 if matches!(c[0], Node::Nonterm { .. }) => {
+                // encaps_list encaps_var | encaps_list T_ENCAPSED_AND_WHITESPACE
+                rec(ctx, &c[0], out);
+                push_encaps_child(ctx, &c[1], out);
+            }
+            2 => {
+                // T_ENCAPSED_AND_WHITESPACE encaps_var
+                push_encaps_child(ctx, &c[0], out);
+                push_encaps_child(ctx, &c[1], out);
+            }
+            1 => push_encaps_child(ctx, &c[0], out),
+            _ => {}
+        }
+    }
+    rec(ctx, n, &mut out);
+    out
+}
+
+fn push_encaps_child(ctx: &Ctx, n: &PNode, out: &mut Vec<EncapsPart>) {
+    match n {
+        Node::Term { .. } => out.push(EncapsPart::Lit(ctx.tok_text(n).to_vec())),
+        Node::Nonterm { .. } if ridx(n) == zend_y::R_ENCAPS_VAR => {
+            out.push(EncapsPart::Expr(encaps_var(ctx, n)));
+        }
+        _ => {}
+    }
+}
+
+fn encaps_var(ctx: &Ctx, n: &PNode) -> Expr {
+    // encaps_var: T_VARIABLE | T_VARIABLE '[' encaps_var_offset ']' | T_VARIABLE (->|?->) T_STRING
+    //           | T_DOLLAR_OPEN_CURLY_BRACES expr '}' | T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '}'
+    //           | T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '[' expr ']' '}'
+    //           | T_CURLY_OPEN variable '}'
+    let c = children(n);
+    let line = ctx.line_of(n);
+    match c.len() {
+        1 => expr(ExprKind::Var(var_name(ctx, &c[0])), line),
+        4 => {
+            // T_VARIABLE '[' encaps_var_offset ']'
+            let base = expr(ExprKind::Var(var_name(ctx, &c[0])), line);
+            let idx = encaps_var_offset(ctx, &c[2]);
+            expr(ExprKind::Dim(boxed(base), Some(boxed(idx))), line)
+        }
+        3 => {
+            if ridx_if(&c[1]) == Some(zend_y::R_VARIABLE) {
+                // T_CURLY_OPEN variable '}'
+                expr_from_variable(ctx, &c[1])
+            } else {
+                // T_VARIABLE (->|?->) T_STRING
+                let base = expr(ExprKind::Var(var_name(ctx, &c[0])), line);
+                let name = ctx.text(&c[2]).to_vec();
+                let kind = if ctx.is_kw(&c[1], "?->") { ExprKind::NullsafeProp } else { ExprKind::Prop };
+                expr(kind(boxed(base), MemberName::Ident(name)), line)
+            }
+        }
+        7 => {
+            // T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '[' expr ']' '}'
+            let base = expr(ExprKind::Var(ctx.text(&c[1]).to_vec()), line);
+            let idx = expr_node(ctx, &c[3]);
+            expr(ExprKind::Dim(boxed(base), Some(boxed(idx))), line)
+        }
+        _ => {
+            // T_DOLLAR_OPEN_CURLY_BRACES expr '}' | T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '}'
+            if ridx_if(&c[1]) == Some(zend_y::R_EXPR) {
+                expr(ExprKind::VarVar(boxed(expr_node(ctx, &c[1]))), line)
+            } else {
+                expr(ExprKind::Var(ctx.text(&c[1]).to_vec()), line)
+            }
+        }
+    }
+}
+
+fn encaps_var_offset(ctx: &Ctx, n: &PNode) -> Expr {
+    // encaps_var_offset: T_STRING | T_NUM_STRING | '-' T_NUM_STRING | T_VARIABLE
+    let c = children(n);
+    let line = ctx.line_of(n);
+    if c.len() == 2 {
+        let neg = b"-".to_vec();
+        let mut text = neg;
+        text.extend_from_slice(ctx.text(&c[1]));
+        return crate::build_num_offset(&text, line);
+    }
+    let t = ctx.text(&c[0]);
+    if t.first() == Some(&b'$') {
+        expr(ExprKind::Var(var_name(ctx, &c[0])), line)
+    } else if t.iter().all(u8::is_ascii_digit) {
+        crate::build_num_offset(t, line)
+    } else {
+        expr(ExprKind::Str(t.to_vec()), line)
+    }
+}
+
+fn backticks_parts(ctx: &Ctx, n: &PNode) -> Vec<EncapsPart> {
+    // backticks_expr: <empty> | T_ENCAPSED_AND_WHITESPACE | encaps_list
+    let c = children(n);
+    if c.is_empty() {
+        return Vec::new();
+    }
+    if c.len() == 1 && matches!(c[0], Node::Term { .. }) {
+        return vec![EncapsPart::Lit(ctx.tok_text(&c[0]).to_vec())];
+    }
+    encaps_list(ctx, &c[0])
+}
+
+fn heredoc(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    // scalar heredoc productions:
+    //   T_START_HEREDOC T_ENCAPSED_AND_WHITESPACE T_END_HEREDOC
+    //   T_START_HEREDOC T_END_HEREDOC
+    //   T_START_HEREDOC encaps_list T_END_HEREDOC
+    let c = children(n);
+    let start = ctx.tok_text(&c[0]);
+    let end = ctx.tok_text(c.last().unwrap());
+    let nowdoc = start.contains(&b'\'');
+    let indent = end.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    let raw: Vec<EncapsPart> = if c.len() == 3 && matches!(c[1], Node::Term { .. }) {
+        vec![EncapsPart::Lit(ctx.tok_text(&c[1]).to_vec())]
+    } else if c.len() == 3 {
+        encaps_list(ctx, &c[1])
+    } else {
+        Vec::new()
+    };
+    let parts = crate::heredoc_parts(start, end, raw, indent, nowdoc);
+    crate::encaps_to_expr(parts, line)
+}

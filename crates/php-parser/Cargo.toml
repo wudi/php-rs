@@ -1,0 +1,19 @@
+[package]
+name = "php-parser"
+description = "PHP 8.5 parser (Zend yacc grammar via lrpar, driven by the php-lexer token stream)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+php-lexer = { path = "../php-lexer" }
+php-ast = { path = "../php-ast" }
+cfgrammar = "0.15.0"
+lrlex = "0.15.0"
+lrpar = "0.15.0"
+
+[build-dependencies]
+cfgrammar = "0.15.0"
+lrlex = "0.15.0"
+lrpar = "0.15.0"

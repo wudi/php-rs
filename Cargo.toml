@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/php-lexer", "crates/php-cli"]
+members = ["crates/php-lexer", "crates/php-ast", "crates/php-parser", "crates/php-cli"]
 
 [workspace.package]
 version = "0.1.0"

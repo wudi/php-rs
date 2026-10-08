@@ -1,0 +1,240 @@
+use crate::{Arg, Expr};
+
+pub type Bytes = Vec<u8>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NameKind {
+    /// `Foo\Bar`
+    Unqualified,
+    /// `\Foo\Bar`
+    FullyQualified,
+    /// `namespace\Foo`
+    Relative,
+}
+
+/// A possibly-qualified name; `parts` holds the text without a leading `\` or `namespace\`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Name {
+    pub kind: NameKind,
+    pub text: Bytes,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Type {
+    /// A class name, or a builtin such as `int`, `static`, `array`, `callable`.
+    Named(Name),
+    Nullable(Box<Type>),
+    Union(Vec<Type>),
+    Intersection(Vec<Type>),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Attribute {
+    pub name: Name,
+    pub args: Vec<Arg>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Modifiers {
+    pub public: bool,
+    pub protected: bool,
+    pub private: bool,
+    pub public_set: bool,
+    pub protected_set: bool,
+    pub private_set: bool,
+    pub is_static: bool,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    pub readonly: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Param {
+    pub attrs: Vec<Attribute>,
+    /// Constructor-promotion modifiers.
+    pub modifiers: Modifiers,
+    pub ty: Option<Type>,
+    pub by_ref: bool,
+    pub variadic: bool,
+    pub name: Bytes,
+    pub default: Option<Expr>,
+    pub hooks: Option<Vec<PropertyHook>>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum HookBody {
+    /// `;` (abstract / interface hook)
+    None,
+    Block(Vec<Stmt>),
+    /// `=> expr;`
+    Short(Expr),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct PropertyHook {
+    pub attrs: Vec<Attribute>,
+    pub modifiers: Modifiers,
+    pub by_ref: bool,
+    pub name: Bytes,
+    pub params: Option<Vec<Param>>,
+    pub body: HookBody,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub line: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UseKind {
+    Class,
+    Function,
+    Const,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct UseItem {
+    pub kind: UseKind,
+    pub name: Name,
+    pub alias: Option<Bytes>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ConstItem {
+    pub name: Bytes,
+    pub value: Expr,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct IfBranch {
+    pub cond: Expr,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct SwitchCase {
+    /// `None` is `default`.
+    pub cond: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct CatchClause {
+    pub types: Vec<Name>,
+    pub var: Option<Bytes>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct StaticVar {
+    pub name: Bytes,
+    pub init: Option<Expr>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct FuncDecl {
+    pub attrs: Vec<Attribute>,
+    pub by_ref: bool,
+    pub name: Bytes,
+    pub params: Vec<Param>,
+    pub return_type: Option<Type>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClassKind {
+    Class,
+    Interface,
+    Trait,
+    Enum,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ClassDecl {
+    pub attrs: Vec<Attribute>,
+    pub kind: ClassKind,
+    /// `None` for anonymous classes.
+    pub name: Option<Bytes>,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    pub readonly: bool,
+    pub extends: Vec<Name>,
+    pub implements: Vec<Name>,
+    pub backing_type: Option<Type>,
+    pub members: Vec<Member>,
+    pub line: u32,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct PropDecl {
+    pub name: Bytes,
+    pub default: Option<Expr>,
+    pub hooks: Option<Vec<PropertyHook>>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ClassConstDecl {
+    pub name: Bytes,
+    pub value: Expr,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum TraitAdaptation {
+    Precedence { trait_name: Name, method: Bytes, instead_of: Vec<Name> },
+    Alias { trait_name: Option<Name>, method: Bytes, modifiers: Modifiers, alias: Option<Bytes> },
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Method {
+    pub attrs: Vec<Attribute>,
+    pub modifiers: Modifiers,
+    pub by_ref: bool,
+    pub name: Bytes,
+    pub params: Vec<Param>,
+    pub return_type: Option<Type>,
+    /// `None` for abstract/interface methods.
+    pub body: Option<Vec<Stmt>>,
+    pub line: u32,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Member {
+    Properties { attrs: Vec<Attribute>, modifiers: Modifiers, ty: Option<Type>, props: Vec<PropDecl> },
+    Consts { attrs: Vec<Attribute>, modifiers: Modifiers, ty: Option<Type>, consts: Vec<ClassConstDecl> },
+    Method(Method),
+    UseTrait { traits: Vec<Name>, adaptations: Vec<TraitAdaptation> },
+    EnumCase { attrs: Vec<Attribute>, name: Bytes, value: Option<Expr> },
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum StmtKind {
+    Expr(Expr),
+    Echo(Vec<Expr>),
+    InlineHtml(Bytes),
+    Block(Vec<Stmt>),
+    If { branches: Vec<IfBranch>, else_body: Option<Vec<Stmt>> },
+    While(Expr, Vec<Stmt>),
+    DoWhile(Vec<Stmt>, Expr),
+    For { init: Vec<Expr>, cond: Vec<Expr>, step: Vec<Expr>, body: Vec<Stmt> },
+    Foreach { subject: Expr, key: Option<Expr>, value: Expr, by_ref: bool, body: Vec<Stmt> },
+    Switch(Expr, Vec<SwitchCase>),
+    Break(Option<Expr>),
+    Continue(Option<Expr>),
+    Return(Option<Expr>),
+    /// `global $a, $$b;` — variables (usually simple).
+    Global(Vec<Expr>),
+    Static(Vec<StaticVar>),
+    Unset(Vec<Expr>),
+    Try { body: Vec<Stmt>, catches: Vec<CatchClause>, finally: Option<Vec<Stmt>> },
+    Declare(Vec<ConstItem>, Option<Vec<Stmt>>),
+    Goto(Bytes),
+    Label(Bytes),
+    Function(FuncDecl),
+    Class(ClassDecl),
+    Const(Vec<ConstItem>),
+    Namespace { name: Option<Name>, body: Option<Vec<Stmt>> },
+    Use(Vec<UseItem>),
+    HaltCompiler(usize),
+    Nop,
+}

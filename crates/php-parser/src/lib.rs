@@ -1,0 +1,366 @@
+//! PHP 8.5 parser: the `php-lexer` token stream feeds a Zend-derived yacc
+//! grammar compiled by lrpar (`src/zend.y`, generated from
+//! `Zend/zend_language_parser.y` with actions stripped). The generic parse
+//! tree is then converted into a `php_ast` program in `tree.rs`.
+
+use std::collections::HashMap;
+
+use cfgrammar::TIdx;
+use lrlex::{DefaultLexeme, DefaultLexerTypes, LRNonStreamingLexer};
+use lrpar::Lexeme;
+use php_lexer::TokenKind as K;
+
+lrpar::lrpar_mod!("zend.y");
+include!(concat!(env!("OUT_DIR"), "/token_map.rs"));
+include!(concat!(env!("OUT_DIR"), "/rule_map.rs"));
+
+pub mod lit;
+pub(crate) mod tree;
+
+use lit::Num;
+
+/// Numeric literal token text -> expression.
+pub(crate) fn build_num(src: &[u8], t: &[u8], line: u32) -> php_ast::Expr {
+    let _ = src;
+    let kind = match lit::parse_number(t) {
+        Num::Int(v) => php_ast::ExprKind::Int(v),
+        Num::Float(v) => php_ast::ExprKind::Float(v),
+    };
+    php_ast::Expr { kind, line }
+}
+
+/// `T_NUM_STRING` / `-T_NUM_STRING` array offset inside an interpolated string.
+pub(crate) fn build_num_offset(t: &[u8], line: u32) -> php_ast::Expr {
+    let negative = t.first() == Some(&b'-');
+    let digits = if negative { &t[1..] } else { t };
+    let canonical = digits == b"0" || (digits.first() != Some(&b'0') && digits.iter().all(u8::is_ascii_digit));
+    if canonical {
+        if let Ok(v) = std::str::from_utf8(digits).unwrap().parse::<i64>() {
+            if !(negative && v == 0) {
+                let v = if negative { -v } else { v };
+                return php_ast::Expr { kind: php_ast::ExprKind::Int(v), line };
+            }
+        }
+    }
+    php_ast::Expr { kind: php_ast::ExprKind::Str(t.to_vec()), line }
+}
+
+/// A `'...'` / `"..."` constant string token (with optional `b` prefix).
+pub(crate) fn build_const_string(src: &[u8], tok: &[u8], line: u32) -> php_ast::Expr {
+    let _ = src;
+    let raw = if matches!(tok.first(), Some(b'b' | b'B')) { &tok[1..] } else { tok };
+    let body = &raw[1..raw.len() - 1];
+    // note: b"..." tokens arrive here only when there is no interpolation
+    let value = if raw[0] == b'\'' {
+        lit::unescape_single(body)
+    } else {
+        lit::unescape_double(body, b'"')
+    };
+    php_ast::Expr { kind: php_ast::ExprKind::Str(value), line }
+}
+
+/// Collapse a part list: all-literal becomes a plain string.
+pub(crate) fn encaps_to_expr(parts: Vec<php_ast::EncapsPart>, line: u32) -> php_ast::Expr {
+    if parts.iter().all(|p| matches!(p, php_ast::EncapsPart::Lit(_))) {
+        let mut s = Vec::new();
+        for p in parts {
+            if let php_ast::EncapsPart::Lit(l) = p {
+                s.extend(l);
+            }
+        }
+        return php_ast::Expr { kind: php_ast::ExprKind::Str(s), line };
+    }
+    php_ast::Expr { kind: php_ast::ExprKind::Encaps(parts), line }
+}
+
+/// Remove `indent` leading whitespace bytes from every line start inside `text`.
+fn strip_indent(text: &[u8], indent: usize, at_line_start: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    let mut line_start = at_line_start;
+    while i < text.len() {
+        if line_start {
+            let mut k = 0;
+            while k < indent && matches!(text.get(i), Some(b' ' | b'\t')) {
+                i += 1;
+                k += 1;
+            }
+            line_start = false;
+            continue;
+        }
+        let b = text[i];
+        out.push(b);
+        i += 1;
+        if b == b'\n' || (b == b'\r' && text.get(i) != Some(&b'\n')) {
+            line_start = true;
+        }
+    }
+    out
+}
+
+/// Heredoc/nowdoc body: strip the closing label's indentation and the final
+/// newline, then decode escapes (heredoc only). `start`/`end` are the
+/// `<<<LABEL` and closing-label token texts.
+pub(crate) fn heredoc_parts(
+    start: &[u8],
+    _end: &[u8],
+    raw: Vec<php_ast::EncapsPart>,
+    indent: usize,
+    nowdoc: bool,
+) -> Vec<php_ast::EncapsPart> {
+    let _ = start;
+    let n = raw.len();
+    let mut at_line_start = true;
+    let mut out = Vec::new();
+    for (i, p) in raw.into_iter().enumerate() {
+        match p {
+            php_ast::EncapsPart::Expr(e) => {
+                at_line_start = false;
+                out.push(php_ast::EncapsPart::Expr(e));
+            }
+            php_ast::EncapsPart::Lit(l) => {
+                let mut text: &[u8] = &l;
+                if i + 1 == n {
+                    // the newline before the closing label is not part of the string
+                    text = text
+                        .strip_suffix(b"\r\n")
+                        .or_else(|| text.strip_suffix(b"\n"))
+                        .or_else(|| text.strip_suffix(b"\r"))
+                        .unwrap_or(text);
+                }
+                let stripped = strip_indent(text, indent, at_line_start);
+                at_line_start = text.last().is_some_and(|b| *b == b'\n' || *b == b'\r');
+                out.push(php_ast::EncapsPart::Lit(if nowdoc {
+                    stripped
+                } else {
+                    lit::unescape_double(&stripped, 0)
+                }));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ParseError {
+    pub line: u32,
+    pub message: String,
+}
+
+type LT = DefaultLexerTypes;
+
+/// Grammar terminal name for a lexer token kind (None: dropped before the parser).
+fn terminal(k: K) -> Option<String> {
+    Some(match k {
+        K::Whitespace | K::Comment | K::DocComment | K::OpenTag => return None,
+        K::CloseTag => ";".into(),
+        K::OpenTagWithEcho => "T_ECHO".into(),
+        K::Char(c) => format!("{}", c as char),
+        other => other.name().into_owned(),
+    })
+}
+
+/// Turn the token stream into lrpar lexemes. Returns Err on a grammar terminal
+/// with no token id (a lexer/parser naming mismatch).
+fn lexemes(ids: &HashMap<String, u32>, src: &[u8]) -> Result<Vec<DefaultLexeme<u32>>, String> {
+    let mut out = Vec::new();
+    for t in php_lexer::tokenize_with(src, true) {
+        let Some(name) = terminal(t.kind) else { continue };
+        let Some(&id) = ids.get(&name) else { return Err(name) };
+        out.push(DefaultLexeme::new(id, t.start, t.end - t.start));
+    }
+    Ok(out)
+}
+
+fn lexeme_span(l: &DefaultLexeme<u32>) -> lrpar::Span {
+    l.span()
+}
+
+fn parse_tree(src: &[u8]) -> Result<lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>, ParseError> {
+    let ids: HashMap<String, u32> = TOKENS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    let lexemes = lexemes(&ids, src)
+        .map_err(|name| ParseError { line: 0, message: format!("no grammar terminal for {name}") })?;
+    let text = String::from_utf8_lossy(src).into_owned();
+    let mut nl = cfgrammar::NewlineCache::new();
+    nl.feed(&text);
+    let lexer: LRNonStreamingLexer<LT> = LRNonStreamingLexer::new(&text, lexemes.into_iter().map(Ok).collect(), nl);
+    let (tree, errs) = zend_y::parse(&lexer);
+    match errs.first() {
+        None => tree.ok_or_else(|| ParseError { line: 0, message: "empty parse".into() }),
+        Some(e) => {
+            let start = match e {
+                lrpar::LexParseError::ParseError(p) => p.lexeme().span().start(),
+                lrpar::LexParseError::LexError(_) => 0,
+            };
+            let line = 1 + src[..start.min(src.len())].iter().filter(|&&b| b == b'\n').count() as u32;
+            let message = if std::str::from_utf8(src).is_ok() {
+                e.pp(&lexer, &|t: TIdx<u32>| zend_y::token_epp(t))
+            } else {
+                // pp() slices the lossy string and can panic on replacement chars
+                format!("syntax error near byte {}", start)
+            };
+            Err(ParseError { line, message })
+        }
+    }
+}
+
+/// Syntax-check a PHP source file (byte string, `<?php` prolog required).
+pub fn check(src: &[u8]) -> Result<(), ParseError> {
+    parse_tree(src).map(|_| ())
+}
+
+/// Parse a PHP source file into an AST.
+pub fn parse(src: &[u8]) -> Result<php_ast::Program, ParseError> {
+    let tree = parse_tree(src)?;
+    Ok(tree::program(&tree::Ctx::new(src), &tree))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_core_syntax() {
+        check(b"<?php echo 1 + 2 * 3;").unwrap();
+        check(
+            b"<?php
+            function fib(int $n): int { return $n < 2 ? $n : fib($n - 1) + fib($n - 2); }
+            class P { public function __construct(private int $x) {} }
+            $p = new P(1);
+            foreach ([1, 2] as $k => $v) { echo $k, $v; }
+            ",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn accepts_php85_syntax() {
+        check(b"<?php $f = fn($x) => $x ** 2; echo $a?->b(...); $y = $x ??= 1 + 2;").unwrap();
+        check(b"<?php enum S: string { case H = 'h'; } #[Attr] abstract class A extends B implements C {}").unwrap();
+        check(b"<?php $s = <<<EOT\nheredoc $x line\nEOT; $n = <<<'EOT'\nnowdoc\nEOT;").unwrap();
+        check(b"<?php $q = \"interp {$a[0]} {$b->p} done\"; $t = `cmd $x`;").unwrap();
+        check(b"<?php match ($x) { 1 => 'a', default => 'b' }; goto end; end: echo 1;").unwrap();
+    }
+
+    #[test]
+    fn rejects_broken_syntax() {
+        assert!(check(b"<?php echo ;").is_err());
+        assert!(check(b"<?php function foo($arg1 string) {}").is_err());
+        assert!(check(b"<?php $x = 0o0 2;").is_err());
+        assert!(check(b"<?php echo \"$arr['foo']\";").is_err());
+    }
+}
+
+#[cfg(test)]
+mod ast_tests {
+    use super::*;
+    use php_ast::*;
+
+    #[test]
+    fn arithmetic_precedence_into_ast() {
+        let prog = parse(b"<?php echo 1 + 2 * 3;").unwrap();
+        let StmtKind::Echo(exprs) = &prog[0].kind else { panic!("{prog:?}") };
+        let ExprKind::Binary(BinOp::Add, l, r) = &exprs[0].kind else { panic!("{exprs:?}") };
+        assert!(matches!(l.kind, ExprKind::Int(1)));
+        assert!(matches!(r.kind, ExprKind::Binary(BinOp::Mul, _, _)));
+    }
+
+    #[test]
+    fn function_and_call_into_ast() {
+        let prog = parse(b"<?php function f($a, int $b = 2): int { return $a + $b; } f(1, b: 3);").unwrap();
+        let StmtKind::Function(f) = &prog[0].kind else { panic!("{prog:?}") };
+        assert_eq!(f.name, b"f");
+        assert_eq!(f.params.len(), 2);
+        assert!(matches!(f.params[1].default.as_ref().unwrap().kind, ExprKind::Int(2)));
+        let StmtKind::Expr(call) = &prog[1].kind else { panic!("{prog:?}") };
+        let ExprKind::Call(callee, Some(args)) = &call.kind else { panic!("{call:?}") };
+        assert!(matches!(callee.kind, ExprKind::Name(_)));
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[1].name.as_deref(), Some(&b"b"[..]));
+    }
+
+    #[test]
+    fn class_members_into_ast() {
+        let prog = parse(
+            b"<?php class A extends B implements C {
+                public int $x = 1;
+                const FOO = 'f';
+                public function m(?string $s): void { echo $s; }
+            }",
+        )
+        .unwrap();
+        let StmtKind::Class(c) = &prog[0].kind else { panic!("{prog:?}") };
+        assert_eq!(c.name.as_deref(), Some(&b"A"[..]));
+        assert_eq!(c.extends[0].text, b"B");
+        assert_eq!(c.implements[0].text, b"C");
+        assert!(matches!(
+            &c.members[0],
+            Member::Properties { modifiers, props, .. } if modifiers.public && props[0].name == b"x"
+        ));
+        assert!(matches!(&c.members[1], Member::Consts { consts, .. } if consts[0].name == b"FOO"));
+        assert!(matches!(&c.members[2], Member::Method(m) if m.name == b"m"));
+    }
+
+    #[test]
+    fn strings_and_interpolation() {
+        let prog = parse(b"<?php $a = 'it\\'s'; $b = \"v={$a[0]} end\";").unwrap();
+        let StmtKind::Expr(a1) = &prog[0].kind else { panic!() };
+        let ExprKind::Assign(_, rhs) = &a1.kind else { panic!() };
+        assert!(matches!(&rhs.kind, ExprKind::Str(s) if s == b"it's"));
+        let StmtKind::Expr(a2) = &prog[1].kind else { panic!() };
+        let ExprKind::Assign(_, rhs) = &a2.kind else { panic!() };
+        let ExprKind::Encaps(parts) = &rhs.kind else { panic!("{rhs:?}") };
+        assert!(parts.len() >= 3); // "v=", expr, " end"
+    }
+
+    #[test]
+    fn control_flow_into_ast() {
+        let prog = parse(b"<?php if ($a) { echo 1; } elseif ($b) echo 2; else echo 3;").unwrap();
+        let StmtKind::If { branches, else_body } = &prog[0].kind else { panic!("{prog:?}") };
+        assert_eq!(branches.len(), 2);
+        assert!(else_body.is_some());
+    }
+}
+
+
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+    use lrpar::parser::_deprecated_moved_::Node;
+    use std::collections::HashMap;
+
+    fn dump(src: &[u8]) -> String {
+        let names: HashMap<u32, &str> =
+            RULE_NAMES.iter().enumerate().map(|(i, n)| (i as u32, *n)).collect();
+        let t = parse_tree(src).unwrap();
+        let mut out = String::new();
+        fn walk(n: &Node<DefaultLexeme<u32>, u32>, d: usize, names: &HashMap<u32, &str>, src: &[u8], out: &mut String) {
+            let pad = "  ".repeat(d);
+            match n {
+                Node::Term { lexeme } => {
+                    let sp = crate::lexeme_span(lexeme);
+                    out.push_str(&format!("{pad}T {:?}\n", String::from_utf8_lossy(&src[sp.start()..sp.end()])));
+                }
+                Node::Nonterm { ridx, nodes } => {
+                    out.push_str(&format!("{pad}{}\n", names.get(&(*ridx).into()).copied().unwrap_or("?")));
+                    for c in nodes {
+                        walk(c, d + 1, names, src, out);
+                    }
+                }
+            }
+        }
+        walk(&t, 0, &names, src, &mut out);
+        out
+    }
+
+    #[test]
+    fn probe() {
+        let src = std::env::var("DUMP_SRC").unwrap_or_else(|_| "<?php echo 1;".into());
+        if std::env::var("DUMP_PARSE").is_ok() {
+            println!("{:?}", super::parse(src.as_bytes()).map(|p| p.len()));
+            return;
+        }
+        println!("{}", dump(src.as_bytes()));
+    }
+}
