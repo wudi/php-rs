@@ -85,10 +85,12 @@ impl Interp {
                             &mut self.cvs,
                             vec![Value::Null; func.ops.cv_names.len()],
                         );
-                        // bind parameters by name to their CV slots
+                        // bind parameters by name to their CV slots,
+                        // falling back to compiled defaults
                         for (i, p) in func.params.iter().enumerate() {
+                            let val = argv.get(i).cloned().or_else(|| func.defaults.get(i).cloned().flatten());
                             if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
-                                self.cvs[slot] = argv.get(i).cloned().unwrap_or(Value::Null);
+                                self.cvs[slot] = val.unwrap_or(Value::Null);
                             }
                         }
                         let mut ftmps: Vec<Value> = Vec::new();
@@ -301,6 +303,172 @@ impl Interp {
                 }
                 Value::Null
             }
+            "print_r" => {
+                if let Some(v) = argv.first() {
+                    self.print_r(v, true);
+                }
+                Value::Bool(true)
+            }
+            "strrev" => match argv.first() {
+                Some(Value::Str(s)) => {
+                    Value::Str(PhpStr::new(s.bytes.iter().rev().copied().collect()))
+                }
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "strtolower" => match argv.first() {
+                Some(Value::Str(s)) => {
+                    Value::Str(PhpStr::new(s.bytes.to_ascii_lowercase()))
+                }
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "strtoupper" => match argv.first() {
+                Some(Value::Str(s)) => Value::Str(PhpStr::new(s.bytes.to_ascii_uppercase())),
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "substr" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(s)), Some(Value::Int(start))) => {
+                    let len = s.bytes.len() as i64;
+                    let start = if *start < 0 { (*start + len).max(0) } else { *start };
+                    let end = match argv.get(2) {
+                        Some(Value::Int(l)) => {
+                            if *l < 0 {
+                                (len + *l).max(start)
+                            } else {
+                                (start + *l).min(len)
+                            }
+                        }
+                        _ => len,
+                    };
+                    if start >= len {
+                        Value::Str(PhpStr::new(Vec::new()))
+                    } else {
+                        Value::Str(PhpStr::new(s.bytes[start as usize..end as usize].to_vec()))
+                    }
+                }
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "implode" => {
+                // implode(glue, arr) | implode(arr)
+                match (argv.first(), argv.get(1)) {
+                    (Some(Value::Str(glue)), Some(Value::Array(arr))) => {
+                        let parts: Vec<Vec<u8>> = arr.iter().map(|(_, v)| to_string(v)).collect();
+                        let mut out = Vec::new();
+                        for (i, p) in parts.iter().enumerate() {
+                            if i > 0 {
+                                out.extend(glue.bytes.iter().copied());
+                            }
+                            out.extend(p.iter().copied());
+                        }
+                        Value::Str(PhpStr::new(out))
+                    }
+                    (Some(Value::Array(arr)), None) | (None, Some(Value::Array(arr))) => {
+                        let mut out = Vec::new();
+                        for (_, v) in arr.iter() {
+                            out.extend(to_string(v));
+                        }
+                        Value::Str(PhpStr::new(out))
+                    }
+                    _ => Value::Str(PhpStr::new(Vec::new())),
+                }
+            }
+            "explode" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(sep)), Some(Value::Str(s))) => {
+                    if sep.bytes.is_empty() {
+                        return Value::Bool(false);
+                    }
+                    let mut arr = PhpArray::new();
+                    let mut start = 0usize;
+                    let b = &s.bytes;
+                    let mut i = 0usize;
+                    while i + sep.bytes.len() <= b.len() {
+                        if &b[i..i + sep.bytes.len()] == &sep.bytes[..] {
+                            arr.push(Value::Str(PhpStr::new(b[start..i].to_vec())));
+                            i += sep.bytes.len();
+                            start = i;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    arr.push(Value::Str(PhpStr::new(b[start..].to_vec())));
+                    Value::Array(Rc::new(arr))
+                }
+                _ => Value::Bool(false),
+            },
+            "trim" => match argv.first() {
+                Some(Value::Str(s)) => {
+                    let chars: &[u8] = match argv.get(1) {
+                        Some(Value::Str(c)) => &c.bytes,
+                        _ => b" \t\n\r\0\x0B",
+                    };
+                    let b = &s.bytes;
+                    let start = b.iter().position(|c| !chars.contains(c)).unwrap_or(b.len());
+                    let end = b.iter().rposition(|c| !chars.contains(c)).map(|i| i + 1).unwrap_or(start);
+                    Value::Str(PhpStr::new(b[start..end.max(start)].to_vec()))
+                }
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "in_array" => match (argv.first(), argv.get(1)) {
+                (Some(needle), Some(Value::Array(arr))) => {
+                    let strict = argv.get(2).map(|v| !v.is_falsy()).unwrap_or(false);
+                    let found = arr.iter().any(|(_, v)| {
+                        if strict { strict_eq(needle, v) } else { needle.loose_eq(v) }
+                    });
+                    Value::Bool(found)
+                }
+                _ => Value::Bool(false),
+            },
+            "array_keys" => match argv.first() {
+                Some(Value::Array(arr)) => {
+                    let mut out = PhpArray::new();
+                    for (k, _) in arr.iter() {
+                        out.push(match k {
+                            php_vm::Key::Int(i) => Value::Int(i),
+                            php_vm::Key::Str(s) => Value::Str(s),
+                        });
+                    }
+                    Value::Array(Rc::new(out))
+                }
+                _ => Value::Bool(false),
+            },
+            "array_values" => match argv.first() {
+                Some(Value::Array(arr)) => {
+                    Value::Array(PhpArray::packed(arr.iter().map(|(_, v)| v.clone()).collect()))
+                }
+                _ => Value::Bool(false),
+            },
+            "abs" => match argv.first() {
+                Some(Value::Int(i)) => Value::Int(i.abs()),
+                Some(Value::Float(f)) => Value::Float(f.abs()),
+                _ => Value::Int(0),
+            },
+            "max" => {
+                let vals: Vec<&Value> = if argv.len() == 1 {
+                    match &argv[0] {
+                        Value::Array(a) => a.iter().map(|(_, v)| v).collect(),
+                        _ => vec![&argv[0]],
+                    }
+                } else {
+                    argv.iter().collect()
+                };
+                vals.into_iter()
+                    .reduce(|a, b| if compare(b, a, true) > 0 { b } else { a })
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            }
+            "min" => {
+                let vals: Vec<&Value> = if argv.len() == 1 {
+                    match &argv[0] {
+                        Value::Array(a) => a.iter().map(|(_, v)| v).collect(),
+                        _ => vec![&argv[0]],
+                    }
+                } else {
+                    argv.iter().collect()
+                };
+                vals.into_iter()
+                    .reduce(|a, b| if compare(b, a, true) < 0 { b } else { a })
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            }
             _ => Value::Null,
         }
     }
@@ -364,6 +532,45 @@ impl Interp {
                 self.var_dump(v, 0);
             }
         }
+    }
+
+    /// print_r (ext/standard format; $return variant).
+    fn print_r(&mut self, v: &Value, _top: bool) {
+        match v {
+            Value::Array(a) => {
+                self.output.extend_from_slice(b"Array\n");
+                self.print_r_array(a, 0);
+            }
+            other => {
+                let s = to_string(other);
+                self.output.extend_from_slice(&s);
+            }
+        }
+    }
+
+    /// Prints an array's `(` header, elements and `)` closer.
+    fn print_r_array(&mut self, a: &PhpArray, indent: usize) {
+        let pad = "    ".repeat(indent + 1);
+        let close = "    ".repeat(indent);
+        self.output.extend_from_slice(b"(\n");
+        for (k, v) in a.iter() {
+            let ks = match k {
+                php_vm::Key::Int(i) => format!("[{i}] => "),
+                php_vm::Key::Str(s) => format!("[{}] => ", String::from_utf8_lossy(&s.bytes)),
+            };
+            self.output.extend_from_slice(pad.as_bytes());
+            self.output.extend_from_slice(ks.as_bytes());
+            match v {
+                Value::Array(inner) => self.print_r_array(inner, indent + 1),
+                other => {
+                    let s = to_string(other);
+                    self.output.extend_from_slice(&s);
+                    self.output.push(b'\n');
+                }
+            }
+        }
+        self.output.extend_from_slice(close.as_bytes());
+        self.output.extend_from_slice(b")\n");
     }
 
     fn echo(&mut self, v: &Value) {

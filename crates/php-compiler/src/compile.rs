@@ -20,6 +20,8 @@ pub struct Function {
     pub ops: OpArray,
     /// Parameter names in declaration order (without `$`).
     pub params: Vec<String>,
+    /// Default values for trailing parameters (None = required).
+    pub defaults: Vec<Option<Value>>,
 }
 
 pub fn compile_program(program: &Program) -> Compiled {
@@ -257,9 +259,28 @@ impl Compiler {
                     .iter()
                     .map(|p| String::from_utf8_lossy(&p.name).into_owned())
                     .collect();
+                let defaults = f
+                    .params
+                    .iter()
+                    .map(|p| match &p.default {
+                        Some(d) => match &d.kind {
+                            ExprKind::Int(i) => Some(Value::Int(*i)),
+                            ExprKind::Float(x) => Some(Value::Float(*x)),
+                            ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
+                            ExprKind::Const(n) => match &n.text[..] {
+                                b"true" => Some(Value::Bool(true)),
+                                b"false" => Some(Value::Bool(false)),
+                                b"null" => Some(Value::Null),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        None => None,
+                    })
+                    .collect();
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
-                self.functions.insert(name, Function { ops, params });
+                self.functions.insert(name, Function { ops, params, defaults });
             }
             StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
                 self.break_stack.push(Vec::new());
