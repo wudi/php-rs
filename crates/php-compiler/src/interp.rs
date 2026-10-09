@@ -2552,12 +2552,13 @@ impl Interp {
                         .cloned()
                         .unwrap_or(Value::Null),
                     Value::Str(s) => {
-                        // string offset: numeric-string key -> byte
+                        // string offset: numeric-string key -> byte; a
+                        // non-numeric key reads offset 0 (php 8 warns)
                         let idx = match key {
                             Value::Int(i) => Some(i),
                             Value::Str(sk) => match php_vm::num_str(&sk.bytes) {
                                 Some(php_vm::Num::Int(i)) => Some(i),
-                                _ => None,
+                                _ => Some(0),
                             },
                             _ => None,
                         };
