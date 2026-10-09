@@ -264,6 +264,8 @@ pub struct Interp {
     // dir of each file in the include chain (php resolves nested relative
     // includes against the including file's directory, then cwd)
     include_dirs: Vec<String>,
+    // internal array cursors keyed by Rc<PhpArray> address (current/next…)
+    array_cursors: std::collections::HashMap<usize, usize>,
     // Closure::bind receivers keyed by closure id.
     closure_this: std::collections::HashMap<u64, Value>,
     // Closure::bind scopes (class names) keyed by closure id.
@@ -344,6 +346,7 @@ impl Interp {
             exception_handlers: Vec::new(),
             live_objects: Vec::new(),
             include_dirs: Vec::new(),
+            array_cursors: std::collections::HashMap::new(),
             closure_this: std::collections::HashMap::new(),
             closure_scope: std::collections::HashMap::new(),
             fcc_targets: std::collections::HashMap::new(),
@@ -2229,6 +2232,7 @@ impl Interp {
                     b"PHP_ZTS" => Value::Bool(false),
                     b"PHP_SAPI" => Value::Str(PhpStr::new(b"cli".to_vec())),
                     b"PATH_SEPARATOR" => Value::Str(PhpStr::new(b":".to_vec())),
+                    b"DIRECTORY_SEPARATOR" => Value::Str(PhpStr::new(b"/".to_vec())),
                     b"M_SQRT2" => Value::Float(std::f64::consts::SQRT_2),
                     b"INF" => Value::Float(f64::INFINITY),
                     b"NAN" => Value::Float(f64::NAN),
@@ -3465,6 +3469,42 @@ impl Interp {
                 }
                 _ => Value::Bool(false),
             },
+            "current" => match argv.first() {
+                Some(Value::Array(a)) => {
+                    let pos = self.array_cursors.get(&(Rc::as_ptr(a) as usize)).copied().unwrap_or(0);
+                    let items: Vec<Value> = a.iter().map(|(_, v)| v.clone()).collect();
+                    items.get(pos).cloned().unwrap_or(Value::Bool(false))
+                }
+                _ => Value::Bool(false),
+            },
+            "key" => match argv.first() {
+                Some(Value::Array(a)) => {
+                    let pos = self.array_cursors.get(&(Rc::as_ptr(a) as usize)).copied().unwrap_or(0);
+                    let items: Vec<php_vm::Key> = a.iter().map(|(k, _)| k).collect();
+                    match items.get(pos) {
+                        Some(php_vm::Key::Int(i)) => Value::Int(*i),
+                        Some(php_vm::Key::Str(s)) => Value::Str(s.clone()),
+                        None => Value::Null,
+                    }
+                }
+                _ => Value::Null,
+            },
+            "next" | "prev" | "reset" | "end" => match argv.first() {
+                Some(Value::Array(a)) => {
+                    let key = Rc::as_ptr(a) as usize;
+                    let len = a.len();
+                    let pos = match name {
+                        "next" => self.array_cursors.get(&key).copied().unwrap_or(0) + 1,
+                        "prev" => self.array_cursors.get(&key).copied().unwrap_or(0).saturating_sub(1),
+                        "reset" => 0,
+                        _ => len.saturating_sub(1),
+                    };
+                    self.array_cursors.insert(key, pos);
+                    let items: Vec<Value> = a.iter().map(|(_, v)| v.clone()).collect();
+                    items.get(pos).cloned().unwrap_or(Value::Bool(false))
+                }
+                _ => Value::Bool(false),
+            },
             "array_search" => match (argv.first(), argv.get(1)) {
                 (Some(needle), Some(Value::Array(arr))) => {
                     for (k, v) in arr.iter() {
@@ -3534,6 +3574,18 @@ impl Interp {
                 }
             }
             "fclose" => Value::Bool(true),
+            "ob_flush" => match self.ob_stack.last_mut() {
+                Some((buf, _)) => {
+                    let data = std::mem::take(buf);
+                    let data = self.filter_ob_data(data, None);
+                    self.write_ob_output(&data);
+                    Value::Bool(true)
+                }
+                None => Value::Bool(false),
+            },
+            "date_default_timezone_set" => Value::Bool(true),
+            "date_default_timezone_get" => Value::Str(PhpStr::new(b"UTC".to_vec())),
+            "ob_implicit_flush" => Value::Bool(true),
             "set_exception_handler" => {
                 if let Some(h) = argv.first() {
                     self.exception_handlers.push(h.clone());
