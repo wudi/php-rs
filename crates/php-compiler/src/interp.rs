@@ -29,7 +29,7 @@ fn remap_cvs(ops: &[crate::Op], map: &[Option<usize>]) -> Vec<crate::Op> {
                 .iter()
                 .map(|a| remap(&Some(a.clone()), map).unwrap())
                 .collect(),
-            arg_names: op.arg_names.clone(), spread: op.spread.clone(),
+            arg_names: op.arg_names.clone(), arg_refs: Vec::new(), spread: op.spread.clone(),
             jump: op.jump,
             line: op.line,
             discard: op.discard,
@@ -731,7 +731,24 @@ impl Interp {
                     let loaded: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
                     let (argv, arg_names) = self.expand_spread(&loaded, &op.spread, &op.arg_names);
                     if let Value::Closure(cl) = &callee_val.clone() {
+                        let cfn = self.closures.get(&cl.id).map(|(f, _)| f.clone());
+                        let (argv, settle) = if let Some(f) = cfn {
+                            if !op.spread.iter().any(|&s| s)
+                                && arg_names.iter().all(|n| n.is_none())
+                                && f.by_ref.iter().any(|&b| b)
+                            {
+                                self.lift_ref_args(&f, op, tmps)
+                            } else {
+                                (argv, Vec::new())
+                            }
+                        } else {
+                            (argv, Vec::new())
+                        };
+                        let mut argv = argv;
                         let v = self.invoke_closure(cl, &argv);
+                        if let Some(f) = self.closures.get(&cl.id).map(|(f, _)| f.clone()) {
+                            self.settle_ref_args(&f, op, &settle, tmps, &mut argv);
+                        }
                         let v = match v {
                             Ok(v) => v,
                             Err(ex) => match self.catch_in_frame(ops, pc, &ex) {
@@ -1047,7 +1064,18 @@ impl Interp {
                         }
                         // named arguments bind by parameter name
                         let argv = self.reorder_named(&argv, &arg_names, &func.params, &func.defaults);
+                        // by-ref params without spread/named: re-load the
+                        // operands keeping Ref cells so they alias the caller
+                        let (mut argv, settle) = if !op.spread.iter().any(|&s| s)
+                            && arg_names.iter().all(|n| n.is_none())
+                            && func.by_ref.iter().any(|&b| b)
+                        {
+                            self.lift_ref_args(&func, op, tmps)
+                        } else {
+                            (argv, Vec::new())
+                        };
                         let v = self.invoke_with_class_and_this(&func, &argv, None, None);
+                        self.settle_ref_args(&func, op, &settle, tmps, &mut argv);
                         self.caller_fn_name = saved_fname;
                         let v = match v {
                             Ok(v) => v,
@@ -2318,6 +2346,125 @@ impl Interp {
                 tmps.get(*i as usize).cloned().unwrap_or(Value::Null).deref_clone()
             }
             crate::Operand::Lit(_i) => Value::Null,
+        }
+    }
+
+    /// Rewrite argv for a by-ref-signature function: lift ref-taking slots.
+    /// Returns argv plus the settle list: (arg index, array was shared) —
+    /// after the call, unshared array cells dematerialize back to plain
+    /// values (zend does this in SEND/FREE of the by-ref send).
+    #[track_caller]
+    fn lift_ref_args(
+        &mut self,
+        func: &crate::Function,
+        op: &crate::Op,
+        tmps: &mut Vec<Value>,
+    ) -> (Vec<Value>, Vec<(usize, bool)>) {
+        let mut argv = Vec::with_capacity(op.args.len());
+        let mut settle = Vec::new();
+        for (i, o) in op.args.iter().enumerate() {
+            if !func.by_ref.get(i).copied().unwrap_or(false) {
+                argv.push(self.load(o, tmps));
+                continue;
+            }
+            let origin = op.arg_refs.get(i).cloned().flatten();
+            match (o, origin) {
+                // array/prop arg: convert the element at its origin to a Ref
+                (crate::Operand::Tmp(_), Some((base, key))) => {
+                    let b = self.load(&base, tmps);
+                    let k = self.load(&key, tmps);
+                    if let Value::Array(a) = &b {
+                        // cells persist only when the array itself is aliased
+                        // by another by-ref argument of this same call (zend
+                        // materializes them just for FETCH_DIM_W on refs);
+                        // everything else folds back after the call
+                        let shared = argv.iter().any(|other| {
+                            if let Value::Ref(ocell) = other {
+                                if let Value::Array(oa) = &ocell.borrow().deref_clone() {
+                                    return Rc::ptr_eq(a, oa);
+                                }
+                            }
+                            false
+                        });
+                        let mut a = (**a).clone();
+                        let existing = match a.get(&crate::value_key(&k)) {
+                            Some(Value::Ref(_)) => a.get(&crate::value_key(&k)).cloned(),
+                            _ => None,
+                        };
+                        match existing {
+                            // an explicit alias ($r = &$a[0]) already lives
+                            // there — reuse its cell, never fold it back
+                            Some(r @ Value::Ref(_)) => argv.push(r),
+                            _ => {
+                                let cur = a
+                                    .get(&crate::value_key(&k))
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                                let cell = Rc::new(RefCell::new(cur.deref_clone()));
+                                a.insert(crate::value_key(&k), Value::Ref(cell.clone()));
+                                self.store(&Some(base.clone()), Value::Array(Rc::new(a)), tmps);
+                                settle.push((i, shared));
+                                argv.push(Value::Ref(cell));
+                            }
+                        }
+                        continue;
+                    }
+                    argv.push(self.load(o, tmps));
+                }
+                (crate::Operand::Cvs(idx), _) => {
+                    let idx = *idx as usize;
+                    match self.cvs[idx].clone() {
+                        Value::Ref(_) => argv.push(self.cvs[idx].clone()),
+                        v => {
+                            let cell = Rc::new(RefCell::new(v));
+                            self.cvs[idx] = Value::Ref(cell.clone());
+                            argv.push(Value::Ref(cell));
+                        }
+                    }
+                }
+                _ => argv.push(self.load(o, tmps)),
+            }
+        }
+        (argv, settle)
+    }
+
+    /// After a by-ref call: dematerialize cells that ended up unshared —
+    /// a plain-value array element or CV must not stay (or print as) a ref.
+    fn settle_ref_args(&mut self, func: &crate::Function, op: &crate::Op, settle: &[(usize, bool)], tmps: &mut Vec<Value>, argv: &mut Vec<Value>) {
+        // release our arg handles first so refcounts tell the truth below
+        for v in argv.iter_mut() {
+            *v = Value::Null;
+        }
+        for &(i, shared) in settle {
+            if shared {
+                continue;
+            }
+            if let Some(Some((base, key))) = op.arg_refs.get(i).map(|o| o.clone()) {
+                let b = self.load(&base, tmps);
+                let k = self.load(&key, tmps);
+                if let Value::Array(a) = &b {
+                    let mut a = (**a).clone();
+                    if let Some(Value::Ref(cell)) = a.get(&crate::value_key(&k)).cloned() {
+                        // only the cell we created in the lift: fold it back
+                        // to its plain value now that the call is over
+                        let v = cell.borrow().clone();
+                        a.insert(crate::value_key(&k), v);
+                        self.store(&Some(base.clone()), Value::Array(Rc::new(a)), tmps);
+                    }
+                }
+            }
+        }
+        let _ = func;
+        // CV args: fold back when the callee was the only other holder
+        for o in op.args.iter() {
+            if let crate::Operand::Cvs(idx) = o {
+                if let Value::Ref(cell) = &self.cvs[*idx as usize].clone() {
+                    if Rc::strong_count(cell) == 1 {
+                        let v = cell.borrow().clone();
+                        self.cvs[*idx as usize] = v;
+                    }
+                }
+            }
         }
     }
 
@@ -3909,7 +4056,6 @@ impl Interp {
                     };
                     self.output.extend_from_slice(pad2.as_bytes());
                     self.output.extend_from_slice(ks.as_bytes());
-                    // value lines share the element indentation
                     self.var_dump_elem(v, indent + 1);
                 }
                 self.output.extend_from_slice(format!("{pad}}}\n").as_bytes());
@@ -4017,6 +4163,40 @@ impl Interp {
                     self.var_dump_elem(w, indent + 1);
                 }
                 self.output.extend_from_slice(format!("{pad}}}\n").as_bytes());
+            }
+            Value::Ref(cell) => {
+                // reference element: "&" directly before the value, after indent
+                let inner = cell.borrow().clone();
+                let pad = "  ".repeat(indent);
+                self.output.extend_from_slice(pad.as_bytes());
+                self.output.push(b'&');
+                // scalars: re-render at the same indent without their pad
+                match &inner {
+                    Value::Array(a) => {
+                        self.output.extend_from_slice(format!("array({}) {{\n", a.len()).as_bytes());
+                        for (k, w) in a.iter() {
+                            let ks = match k {
+                                php_vm::Key::Int(i) => format!("[{i}]=>\n"),
+                                php_vm::Key::Str(s) => format!("[\"{}\"]=>\n", String::from_utf8_lossy(&s.bytes)),
+                            };
+                            self.output.extend_from_slice("  ".repeat(indent + 1).as_bytes());
+                            self.output.extend_from_slice(ks.as_bytes());
+                            self.var_dump_elem(w, indent + 1);
+                        }
+                        self.output.extend_from_slice(format!("{pad}}}\n").as_bytes());
+                    }
+                    _ => {
+                        let mut buf = Vec::new();
+                        std::mem::swap(&mut buf, &mut self.output);
+                        self.var_dump(&inner, 0);
+                        std::mem::swap(&mut buf, &mut self.output);
+                        // strip the value's own leading pad (we added it)
+                        if buf.starts_with(pad.as_bytes()) {
+                            buf.drain(0..pad.len());
+                        }
+                        self.output.extend_from_slice(&buf);
+                    }
+                }
             }
             _ => {
                 // nested objects print their closing brace at the element
@@ -4749,6 +4929,22 @@ impl Interp {
         }
         for (i, p) in func.params.iter().enumerate() {
             if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+                // by-ref parameter: the caller passed a Ref cell (the call
+                // site lifts the operand) — bind it without coercion
+                if func.by_ref.get(i).copied().unwrap_or(false) {
+                    match argv.get(i) {
+                        Some(Value::Ref(_)) => frame[slot] = argv[i].clone(),
+                        _ => {
+                            let m = format!(
+                                "{fname}(): Argument #{n} (${p}) could not be passed by reference",
+                                fname = func.name,
+                                n = i + 1
+                            );
+                            return Err(self.error_value(&m));
+                        }
+                    }
+                    continue;
+                }
                 // variadic parameter: collect the remaining arguments
                 if func.variadic_idx == Some(i) {
                     let rest: Vec<Value> = argv.iter().skip(i).cloned().collect();
@@ -5144,37 +5340,92 @@ impl Interp {
         match op.kind {
             crate::OpKind::DoFcalls => {
                 let callee_val = self.load(op.op1.as_ref().unwrap(), tmps);
-                let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
                 if let Value::Closure(cl) = &callee_val {
-                    return self.invoke_closure(cl, &argv).unwrap_or(Value::Null);
+                    let f = self.closures.get(&cl.id).map(|(f, _)| f.clone());
+                    let (argv, settle) = match &f {
+                        Some(f) => self.lift_ref_args(f, op, tmps),
+                        None => (
+                            op.args.iter().map(|o| self.load(o, tmps)).collect(),
+                            Vec::new(),
+                        ),
+                    };
+                    let mut argv = argv;
+                    let v = self.invoke_closure(cl, &argv).unwrap_or(Value::Null);
+                    if let Some(f) = &f {
+                        self.settle_ref_args(f, op, &settle, tmps, &mut argv);
+                    }
+                    return v;
                 }
                 let name = String::from_utf8_lossy(&to_string(&callee_val)).into_owned();
                 match self.functions.get(&name).cloned() {
-                    Some(func) if func.is_generator => self.start_generator(&func, &argv),
-                    Some(func) => self.invoke_with_class(&func, &argv, None).unwrap_or(Value::Null),
-                    None => self.call(&name, &argv),
+                    Some(func) if func.is_generator => {
+                        let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
+                        self.start_generator(&func, &argv)
+                    }
+                    Some(func) => {
+                        let (mut argv, settle) = self.lift_ref_args(&func, op, tmps);
+                        let v = self.invoke_with_class(&func, &argv, None).unwrap_or(Value::Null);
+                        self.settle_ref_args(&func, op, &settle, tmps, &mut argv);
+                        v
+                    }
+                    None => {
+                        let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
+                        self.call(&name, &argv)
+                    }
                 }
             }
             crate::OpKind::MethodCall => {
                 let obj = self.load(op.op1.as_ref().unwrap(), tmps);
                 let mname = String::from_utf8_lossy(&to_string(&self.load(op.op2.as_ref().unwrap(), tmps))).into_owned();
-                let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
-                self.call_method(&obj, &mname, &argv).unwrap_or(Value::Null)
+                let cls = match &obj {
+                    Value::Object(o) => o.class.to_string(),
+                    _ => String::new(),
+                };
+                let f = if cls.is_empty() { None } else { self.find_method(&cls, &mname) };
+                let (argv, settle) = match &f {
+                    Some(f) => self.lift_ref_args(f, op, tmps),
+                    None => (
+                        op.args.iter().map(|o| self.load(o, tmps)).collect(),
+                        Vec::new(),
+                    ),
+                };
+                let mut argv = argv;
+                let v = self.call_method(&obj, &mname, &argv).unwrap_or(Value::Null);
+                if let Some(f) = &f {
+                    self.settle_ref_args(f, op, &settle, tmps, &mut argv);
+                }
+                v
             }
             crate::OpKind::StaticCallOp => {
                 let word = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
                 let mname = String::from_utf8_lossy(&to_string(&self.load(op.op2.as_ref().unwrap(), tmps))).into_owned();
-                let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
                 let target = self.resolve_class_word(&word);
                 match self.find_method(&target, &mname) {
-                    Some(f) => self.invoke_with_class(&f, &argv, Some(target)).unwrap_or(Value::Null),
+                    Some(f) => {
+                        let (mut argv, settle) = self.lift_ref_args(&f, op, tmps);
+                        let v = self.invoke_with_class(&f, &argv, Some(target)).unwrap_or(Value::Null);
+                        self.settle_ref_args(&f, op, &settle, tmps, &mut argv);
+                        v
+                    }
                     None => Value::Null,
                 }
             }
             crate::OpKind::New => {
                 let cname = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
-                let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
-                self.construct(&cname, &argv).unwrap_or(Value::Null)
+                let ctor = self.find_method(&cname, "__construct");
+                let (argv, settle) = match &ctor {
+                    Some(f) => self.lift_ref_args(f, op, tmps),
+                    None => (
+                        op.args.iter().map(|o| self.load(o, tmps)).collect(),
+                        Vec::new(),
+                    ),
+                };
+                let mut argv = argv;
+                let v = self.construct(&cname, &argv).unwrap_or(Value::Null);
+                if let Some(f) = &ctor {
+                    self.settle_ref_args(f, op, &settle, tmps, &mut argv);
+                }
+                v
             }
             crate::OpKind::Inc => {
                 let path = self.load(op.op1.as_ref().unwrap(), tmps);
@@ -5943,6 +6194,8 @@ impl Interp {
                                 *d = Some(Value::Null);
                             }
                             Some(crate::Function {
+                                name: mname.clone(),
+                                ret_by_ref: false,
                                 ops: crate::OpArray::new(),
                                 params: vec!["arg".to_string(); nparams],
                                 types: vec![None; nparams],

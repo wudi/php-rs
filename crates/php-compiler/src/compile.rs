@@ -216,7 +216,7 @@ fn to_const_bytes(v: &Value) -> Vec<u8> {
 }
 
 /// Compile an argument list, rejecting positional-after-named (php fatal).
-fn compile_args(c: &mut Compiler, list: &[Arg]) -> Vec<Operand> {
+fn compile_args(c: &mut Compiler, list: &[Arg]) -> (Vec<Operand>, Vec<Option<(Operand, Operand)>>) {
     let mut saw_named = false;
     for a in list {
         if a.name.is_some() {
@@ -230,7 +230,31 @@ fn compile_args(c: &mut Compiler, list: &[Arg]) -> Vec<Operand> {
             std::process::exit(255);
         }
     }
-    list.iter().map(|a| c.expr(&a.value)).collect()
+    let mut argv = Vec::with_capacity(list.len());
+    let mut arg_refs = Vec::with_capacity(list.len());
+    for a in list {
+        // record the last Dim chain of a variable arg (base, index) so the
+        // call site can convert it to a Ref when the callee needs it
+        // (zend's FETCH_DIM_FUNC_ARG trick)
+        let mut origin = None;
+        let v = match &a.value.kind {
+            ExprKind::Dim(base, idx) => {
+                let b = c.expr(base);
+                let i = match idx {
+                    Some(e) => c.expr(e),
+                    None => Operand::Const(Value::Null),
+                };
+                let t = c.tmp();
+                c.emit(OpKind::FetchDimR, b.clone(), Some(i.clone()), Some(t.clone()));
+                origin = Some((b, i));
+                t
+            }
+            _ => c.expr(&a.value),
+        };
+        argv.push(v);
+        arg_refs.push(origin);
+    }
+    (argv, arg_refs)
 }
 
 /// Normalize attribute name (strip a leading `\`) and evaluate constant args,
@@ -789,7 +813,8 @@ impl Compiler {
                 let ret_ty = param_type(&f.return_type);
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
-                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx, attrs: compile_attrs(self, &f.attrs) });
+                let fname = String::from_utf8_lossy(&f.name).into_owned();
+                self.functions.insert(name, crate::Function { name: fname, ret_by_ref: f.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx, attrs: compile_attrs(self, &f.attrs) });
             }
             StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
                 self.break_stack.push(Vec::new());
@@ -1122,28 +1147,30 @@ impl Compiler {
             ExprKind::PostInc(x) => {
                 let v = self.expr(x);
                 let t = self.tmp();
-                // emit as Add 1, result to the variable (post semantics need the
-                // old value; for statement contexts the difference is unobservable)
+                // post semantics: the expression yields the OLD value
+                self.emit(OpKind::Assign, t.clone(), Some(v), None);
+                let t2 = self.tmp();
                 self.emit(
                     OpKind::Add,
-                    v,
+                    t.clone(),
                     Some(Operand::Const(Value::Int(1))),
-                    Some(t.clone()),
+                    Some(t2.clone()),
                 );
-                // store back into the same target
-                self.assign_back(x, t.clone());
+                self.assign_back(x, t2);
                 t
             }
             ExprKind::PostDec(x) => {
                 let v = self.expr(x);
                 let t = self.tmp();
+                self.emit(OpKind::Assign, t.clone(), Some(v), None);
+                let t2 = self.tmp();
                 self.emit(
                     OpKind::Sub,
-                    v,
+                    t.clone(),
                     Some(Operand::Const(Value::Int(1))),
-                    Some(t.clone()),
+                    Some(t2.clone()),
                 );
-                self.assign_back(x, t.clone());
+                self.assign_back(x, t2);
                 t
             }
             ExprKind::Call(callee, args) => {
@@ -1158,9 +1185,9 @@ impl Compiler {
                     self.emit(OpKind::MakeFcc, callee_op, Some(Operand::Const(Value::str(String::new()))), Some(t.clone()));
                     return t;
                 }
-                let argv: Vec<Operand> = match args {
+                let (argv, arg_refs): (Vec<Operand>, _) = match args {
                     Some(list) => compile_args(self, list),
-                    None => Vec::new(),
+                    None => (Vec::new(), Vec::new()),
                 };
                 let arg_names: Vec<Option<String>> = match args {
                     Some(list) => list
@@ -1193,6 +1220,7 @@ impl Compiler {
                     result: Some(t.clone()),
                     args: argv,
                     arg_names,
+                    arg_refs,
                     spread,
                     jump: None,
                     line: self.current_line,
@@ -1329,9 +1357,9 @@ impl Compiler {
                     ExprKind::Name(n) => String::from_utf8_lossy(&n.text).into_owned(),
                     _ => String::new(),
                 };
-                let argv: Vec<Operand> = args.iter().map(|a| self.expr(&a.value)).collect();
+                let (argv, arg_refs): (Vec<Operand>, _) = compile_args(self, args);
                 let t = self.tmp();
-                let i = self.ops.emit_new(&cname, argv, Some(t.clone()));
+                let i = self.ops.emit_new(&cname, argv, Some(t.clone()), arg_refs);
                 if let Some(op) = self.ops.ops.get_mut(i) {
                     op.line = self.current_line;
                 }
@@ -1343,9 +1371,9 @@ impl Compiler {
                 let ok = self.tmp();
                 self.emit(OpKind::IsNotNull, o.clone(), None, Some(ok.clone()));
                 let jz = self.emit(OpKind::JmpZEx, ok, None, None);
-                let argv: Vec<Operand> = match args {
+                let (argv, arg_refs): (Vec<Operand>, _) = match args {
                     Some(list) => compile_args(self, list),
-                    None => Vec::new(),
+                    None => (Vec::new(), Vec::new()),
                 };
                 let mname = match name {
                     MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
@@ -1363,7 +1391,7 @@ impl Compiler {
                     Some(list) => list.iter().map(|a| a.unpack).collect(),
                     None => Vec::new(),
                 };
-                self.ops.emit_method_call(o, &mname, argv, Some(t.clone()), self.current_line, names, spreads);
+                self.ops.emit_method_call(o, &mname, argv, Some(t.clone()), self.current_line, names, arg_refs, spreads);
                 let jmp = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
                 let null_at = self.ops.ops.len();
                 if let Some(op) = self.ops.ops.get_mut(jz) {
@@ -1393,9 +1421,9 @@ impl Compiler {
                     );
                     return t;
                 }
-                let argv: Vec<Operand> = match args {
+                let (argv, arg_refs): (Vec<Operand>, _) = match args {
                     Some(list) => compile_args(self, list),
-                    None => Vec::new(),
+                    None => (Vec::new(), Vec::new()),
                 };
                 let names: Vec<Option<String>> = match args {
                     Some(list) => list
@@ -1416,6 +1444,7 @@ impl Compiler {
                     Some(t.clone()),
                     self.current_line,
                     names,
+                    arg_refs,
                     spreads,
                 );
                 t
@@ -1477,9 +1506,9 @@ impl Compiler {
                     },
                     _ => String::new(),
                 };
-                let argv: Vec<Operand> = match args {
+                let (argv, arg_refs): (Vec<Operand>, _) = match args {
                     Some(list) => compile_args(self, list),
-                    None => Vec::new(),
+                    None => (Vec::new(), Vec::new()),
                 };
                 let mname = match name {
                     MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
@@ -1497,7 +1526,7 @@ impl Compiler {
                     None => Vec::new(),
                 };
                 let t = self.tmp();
-                self.ops.emit_static_call(&cname, &mname, argv, Some(t.clone()), self.current_line, names, spreads);
+                self.ops.emit_static_call(&cname, &mname, argv, Some(t.clone()), self.current_line, names, arg_refs, spreads);
                 t
             }
             ExprKind::ClassConst(class, name) => {
@@ -1610,7 +1639,7 @@ impl Compiler {
                 let ret_ty = param_type(&a.return_type);
                 self.closures.insert(
                     my_id,
-                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx: a.params.iter().position(|p| p.variadic), attrs: compile_attrs(self, &a.attrs) },
+                    crate::Function { name: "{closure}".into(), ret_by_ref: a.by_ref, ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx: a.params.iter().position(|p| p.variadic), attrs: compile_attrs(self, &a.attrs) },
                 );
                 self.closure_uses.insert(my_id, all_uses);
                 // make the transitive names visible in THIS frame too so an
@@ -1678,7 +1707,7 @@ impl Compiler {
                 for (nid, nu) in fc.closure_uses {
                     self.closure_uses.insert(nid, nu);
                 }
-                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx: c.params.iter().position(|p| p.variadic), attrs: compile_attrs(self, &c.attrs) });
+                self.closures.insert(id, crate::Function { name: "{closure}".into(), ret_by_ref: c.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx: c.params.iter().position(|p| p.variadic), attrs: compile_attrs(self, &c.attrs) });
                 self.closure_uses.insert(id, uses.clone());
                 let t = self.tmp();
                 self.emit(
@@ -2012,7 +2041,8 @@ impl Compiler {
                     let mut ops = fc.ops;
                     ops.cv_names = fc.cv;
                     let vis = if meth.modifiers.private { 2u8 } else if meth.modifiers.protected { 1u8 } else { 0u8 };
-                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, variadic_idx, attrs: compile_attrs(self, &meth.attrs) });
+                    let full_name = format!("{name}::{}", mname);
+                    methods.insert(mname, crate::Function { name: full_name, ret_by_ref: meth.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, variadic_idx, attrs: compile_attrs(self, &meth.attrs) });
                 }
                 Member::Properties { modifiers, props: plist, ty, .. } => {
                     let pty = param_type(ty);
@@ -2062,8 +2092,10 @@ impl Compiler {
                                     ops.cv_names = fc.cv;
                                     let fname = format!("__hookSet_{}", String::from_utf8_lossy(&p.name));
                                     methods.insert(
-                                        fname,
+                                        fname.clone(),
                                         crate::Function {
+                                            name: fname,
+                                            ret_by_ref: false,
                                             ops,
                                             params: vec![String::from_utf8_lossy(
                                                 &h.params.as_ref().map(|ps| ps[0].name.clone()).unwrap_or_default(),
@@ -2102,8 +2134,10 @@ impl Compiler {
                                     ops.cv_names = fc.cv;
                                     let fname = format!("__hookGet_{}", String::from_utf8_lossy(&p.name));
                                     methods.insert(
-                                        fname,
+                                        fname.clone(),
                                         crate::Function {
+                                            name: fname,
+                                            ret_by_ref: false,
                                             ops,
                                             params: vec![],
                                             types: vec![],

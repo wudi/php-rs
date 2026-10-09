@@ -25,6 +25,10 @@ pub struct Op {
     pub args: Vec<Operand>,
     /// Named-argument labels parallel to `args` (None = positional).
     pub arg_names: Vec<Option<String>>,
+    /// For by-ref callable args: (base, index) operands of the last Dim in
+    /// the arg expression, so the call site can convert the element to a Ref
+    /// cell only when the runtime callee needs it (FETCH_DIM_FUNC_ARG).
+    pub arg_refs: Vec<Option<(Operand, Operand)>>,
     /// Spread flags parallel to `args` (true = `...$arr` at the call).
     pub spread: Vec<bool>,
     /// Extended info (jump target for JMP* etc.).
@@ -156,12 +160,12 @@ impl OpArray {
         op2: Option<Operand>,
         result: Option<Operand>,
     ) -> usize {
-        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), arg_names: Vec::new(), spread: Vec::new(), jump: None, line: 0, discard: false });
+        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), arg_names: Vec::new(), arg_refs: Vec::new(), spread: Vec::new(), jump: None, line: 0, discard: false });
         self.ops.len() - 1
     }
 
     /// Object construction: op1 = class name const, args = argv.
-    pub fn emit_new(&mut self, class: &str, args: Vec<Operand>, result: Option<Operand>) -> usize {
+    pub fn emit_new(&mut self, class: &str, args: Vec<Operand>, result: Option<Operand>, arg_refs: Vec<Option<(Operand, Operand)>>) -> usize {
         let i = self.ops.len();
         self.ops.push(Op {
             kind: OpKind::New,
@@ -169,7 +173,7 @@ impl OpArray {
             op2: None,
             result,
             args,
-            arg_names: Vec::new(), spread: Vec::new(),
+            arg_names: Vec::new(), arg_refs, spread: Vec::new(),
             jump: None,
             line: 0,
             discard: false,
@@ -187,6 +191,7 @@ impl OpArray {
         result: Option<Operand>,
         line: u32,
         arg_names: Vec<Option<String>>,
+        arg_refs: Vec<Option<(Operand, Operand)>>,
         spread: Vec<bool>,
     ) -> usize {
         let i = self.ops.len();
@@ -197,6 +202,7 @@ impl OpArray {
             result,
             args,
             arg_names,
+            arg_refs,
             spread,
             jump: None,
             line,
@@ -214,6 +220,7 @@ impl OpArray {
         result: Option<Operand>,
         line: u32,
         arg_names: Vec<Option<String>>,
+        arg_refs: Vec<Option<(Operand, Operand)>>,
         spread: Vec<bool>,
     ) -> usize {
         let i = self.ops.len();
@@ -224,6 +231,7 @@ impl OpArray {
             result,
             args,
             arg_names,
+            arg_refs,
             spread,
             jump: None,
             line,
@@ -241,7 +249,7 @@ impl OpArray {
             op2: Some(Operand::Const(Value::Int(id as i64))),
             result: None,
             args: init.into_iter().collect(),
-            arg_names: Vec::new(), spread: Vec::new(),
+            arg_names: Vec::new(), arg_refs: Vec::new(), spread: Vec::new(),
             jump: None,
             line: 0,
             discard: false,
@@ -262,7 +270,7 @@ impl OpArray {
             op2: None,
             result,
             args,
-            arg_names: Vec::new(), spread: Vec::new(),
+            arg_names: Vec::new(), arg_refs: Vec::new(), spread: Vec::new(),
             jump: None,
             line: 0,
             discard: false,
@@ -293,6 +301,10 @@ pub enum ParamType {
 /// A compiled userland function.
 #[derive(Clone, Debug)]
 pub struct Function {
+    /// Declared name ("f", "C::m" for methods, "{closure}" for closures).
+    pub name: String,
+    /// Declared `&` on the function — returns by reference.
+    pub ret_by_ref: bool,
     pub ops: OpArray,
     /// Parameter names in declaration order (without `$`).
     pub params: Vec<String>,
