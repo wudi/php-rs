@@ -415,6 +415,28 @@ impl Interp {
                     }
                 }
                 crate::OpKind::DoFcalls => {
+                    // __invoke objects
+                    {
+                        let cv = self.load(op.op1.as_ref().unwrap(), tmps);
+                        if let Value::Object(_) = &cv {
+                            let argv_pre: Vec<Value> =
+                                op.args.iter().map(|o| self.load(o, tmps)).collect();
+                            let v = match self.call_method(&cv, "__invoke", &argv_pre) {
+                                Ok(v) => v,
+                                Err(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                                    Some(h) => {
+                                        self.pending_exception = Some(ex);
+                                        pc = h;
+                                        continue;
+                                    }
+                                    None => return Err(ex),
+                                },
+                            };
+                            self.store(&op.result, v, tmps);
+                            pc += 1;
+                            continue;
+                        }
+                    }
                     // closure call when op1 is the callee value directly:
                     // the compiler marks it via a `first-class callee` const name;
                     // for `Call(callee_expr, args)` with non-Name callee the
@@ -936,8 +958,31 @@ impl Interp {
                     let name = self.load(op.op2.as_ref().unwrap(), tmps);
                     let val = self.load(op.result.as_ref().unwrap(), tmps);
                     if let Value::Object(o) = &obj {
-                        // declared type check (weak mode)
                         let class = o.class.to_string();
+                        let prop_str = String::from_utf8_lossy(&to_string(&name)).into_owned();
+                        let declared_exists = o.props.borrow().get(&crate::value_key(&name)).is_some()
+                            || self
+                                .classes
+                                .get(&class)
+                                .map(|d| find_prop_meta(&class, d, &prop_str, self).is_some())
+                                .unwrap_or(false);
+                        if !declared_exists && self.find_method(&class, "__set").is_some() {
+                            let argv2 = vec![Value::Str(PhpStr::new(to_string(&name))), val.clone()];
+                            let v = self.call_method(&obj, "__set", &argv2);
+                            if let Err(ex) = v {
+                                match self.catch_in_frame(ops, pc, &ex) {
+                                    Some(h) => {
+                                        self.pending_exception = Some(ex);
+                                        pc = h;
+                                        continue;
+                                    }
+                                    None => return Err(ex),
+                                }
+                            }
+                            pc += 1;
+                            continue;
+                        }
+                        // declared type check (weak mode)
                         let prop_name = String::from_utf8_lossy(&to_string(&name)).into_owned();
                         let declared = self
                             .classes
@@ -1094,8 +1139,8 @@ impl Interp {
                 arith(kind, &a, b.as_ref().unwrap_or(&Value::Null))
             }
             Concat => {
-                let l = to_string(&a);
-                let r = to_string(b.as_ref().unwrap_or(&Value::Null));
+                let l = self.stringify(&a);
+                let r = self.stringify(b.as_ref().unwrap_or(&Value::Null));
                 let mut s = l;
                 s.extend(r);
                 Value::Str(PhpStr::new(s))
@@ -1124,8 +1169,26 @@ impl Interp {
                 }
                 v => Value::Int(!to_num(&v).as_i64()),
             },
-            CastString => Value::Str(PhpStr::new(to_string(&a))),
+            CastString => Value::Str(PhpStr::new(self.stringify(&a))),
             CoalesceOp => Value::Bool(!matches!(a, Value::Null)),
+            CloneOp => {
+                // deep-ish copy: new Rc with cloned props, then __clone
+                if let Value::Object(o) = &a {
+                    let props = o.props.borrow().clone();
+                    let newobj = Value::Object(Rc::new(ObjRef {
+                        class: o.class.clone(),
+                        props: RefCell::new(props),
+                    }));
+                    let class = o.class.to_string();
+                    if self.find_method(&class, "__clone").is_some() {
+                        if let Ok(_) = self.call_method(&newobj, "__clone", &[]) {
+                            return newobj;
+                        }
+                    }
+                    return newobj;
+                }
+                a.clone()
+            }
             FetchConst => {
                 let name = to_string(&a);
                 if let Some(v) = self.constants.get(&name) {
@@ -1195,6 +1258,17 @@ impl Interp {
             }
             FetchPropR => {
                 let name = to_string(b.as_ref().unwrap_or(&Value::Null));
+                // __get fallback for missing declared properties
+                if let Value::Object(o) = &a {
+                    let class = o.class.to_string();
+                    let has = o.props.borrow().get(&crate::value_key(b.as_ref().unwrap_or(&Value::Null))).is_some()
+                        || find_prop_meta(&class, self.classes.get(&class).unwrap_or(&dummy_def()), &String::from_utf8_lossy(&name), self).is_some();
+                    if !has && self.find_method(&class, "__get").is_some() {
+                        if let Ok(v) = self.call_method(&a, "__get", &[Value::Str(PhpStr::new(name.clone()))]) {
+                            return v;
+                        }
+                    }
+                }
                 if let Value::EnumCase(ec) = &a {
                     return if name == b"value" {
                         ec.value.clone()
@@ -3325,8 +3399,22 @@ impl Interp {
         );
     }
 
+    /// Convert a value to its string form, invoking __toString on objects.
+    fn stringify(&mut self, v: &Value) -> Vec<u8> {
+        if let Value::Object(o) = v {
+            let class = o.class.to_string();
+            if self.find_method(&class, "__toString").is_some() {
+                if let Ok(s) = self.call_method(v, "__toString", &[]) {
+                    return to_string(&s);
+                }
+            }
+            return b"Object".to_vec();
+        }
+        to_string(v)
+    }
+
     fn echo(&mut self, v: &Value) {
-        let s = to_string(v);
+        let s = self.stringify(v);
         self.output.extend(s);
     }
 }
@@ -3828,6 +3916,17 @@ fn find_prop_meta(
     }
 }
 
+fn dummy_def() -> crate::ClassDef {
+    crate::ClassDef {
+        name: String::new(),
+        extends: None,
+        interfaces: Vec::new(),
+        methods: Default::default(),
+        props: Vec::new(),
+        consts: Default::default(),
+    }
+}
+
 fn type_name(t: &crate::ParamType) -> &'static str {
     use crate::ParamType::*;
     match t {
@@ -4108,6 +4207,10 @@ fn strict_eq(a: &Value, b: &Value) -> bool {
 
 /// `zend_std_cast_to_string`.
 pub fn to_string(v: &Value) -> Vec<u8> {
+    if let Value::Object(o) = v {
+        // __toString handled by the caller (needs interp); guard here is not
+        // possible in a free fn — the interp converts before calling.
+    }
     match v {
         Value::Null => Vec::new(),
         Value::Bool(true) => b"1".to_vec(),

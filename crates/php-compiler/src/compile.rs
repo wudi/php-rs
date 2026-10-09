@@ -1371,6 +1371,12 @@ impl Compiler {
                 self.emit(OpKind::ThrowOp, v, None, None);
                 Operand::Const(Value::Null)
             }
+            ExprKind::Clone(x) => {
+                let v = self.expr(x);
+                let t = self.tmp();
+                self.emit(OpKind::CloneOp, v, None, Some(t.clone()));
+                t
+            }
             ExprKind::Include(kind, path) => {
                 let v = self.expr(path);
                 let t = self.tmp();
