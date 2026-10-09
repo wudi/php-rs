@@ -100,6 +100,7 @@ pub enum OpKind {
     CatchBind,
     RethrowPending,
     MakeClosure,
+    CoalesceOp,
     StaticInit,
     BindGlobal,
     UnsetOp,

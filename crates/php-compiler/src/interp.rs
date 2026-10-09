@@ -837,6 +837,7 @@ impl Interp {
                 v => Value::Int(!to_num(&v).as_i64()),
             },
             CastString => Value::Str(PhpStr::new(to_string(&a))),
+            CoalesceOp => Value::Bool(!matches!(a, Value::Null)),
             InstanceofOp => {
                 let cname = String::from_utf8_lossy(&to_string(b.as_ref().unwrap_or(&Value::Null))).into_owned();
                 match &a {

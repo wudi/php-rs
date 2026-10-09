@@ -1092,6 +1092,29 @@ impl Compiler {
                 );
                 t
             }
+            ExprKind::Coalesce(l, r) => {
+                // l ?? r: evaluate l; if null (unset/missing count as null),
+                // yield r without a warning
+                let a = self.expr(l);
+                let t = self.tmp();
+                // CoalesceOp: null -> false
+                self.emit(OpKind::CoalesceOp, a.clone(), None, Some(t.clone()));
+                let jz = self.emit(OpKind::JmpZEx, t.clone(), None, None);
+                // reuse a's value: store into t
+                self.emit(OpKind::Assign, t.clone(), Some(a), None);
+                let jmp = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                let else_at = self.ops.ops.len();
+                if let Some(op) = self.ops.ops.get_mut(jz) {
+                    op.jump = Some(else_at);
+                }
+                let b = self.expr(r);
+                self.emit(OpKind::Assign, t.clone(), Some(b), None);
+                let end = self.ops.ops.len();
+                if let Some(op) = self.ops.ops.get_mut(jmp) {
+                    op.jump = Some(end);
+                }
+                t
+            }
             ExprKind::Throw(x) => {
                 let v = self.expr(x);
                 self.emit(OpKind::ThrowOp, v, None, None);

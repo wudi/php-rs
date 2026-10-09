@@ -1,0 +1,1 @@
+<?php $a = null; echo $a ?? "d"; echo PHP_EOL; $x = ["a" => 1]; echo $x["b"] ?? 9; echo PHP_EOL; $y = 0; echo $y ?? "z";
