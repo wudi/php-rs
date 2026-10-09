@@ -169,6 +169,8 @@ pub struct Interp {
     error_handlers: Vec<Value>,
     // Closure::bind receivers keyed by closure id.
     closure_this: std::collections::HashMap<u64, Value>,
+    // preg matches to write into the third argument's CV (by-ref emulation).
+    pending_matches: Option<PhpArray>,
     next_gen_id: u64,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
@@ -219,6 +221,7 @@ impl Interp {
             error_reporting_level: 30719, // E_ALL
             error_handlers: Vec::new(),
             closure_this: std::collections::HashMap::new(),
+            pending_matches: None,
             statics: std::collections::HashMap::new(),
             class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
@@ -694,6 +697,26 @@ impl Interp {
                     } else {
                         self.call(&name, &argv)
                     };
+                    // preg_* fills $matches by reference; find the first CV
+                    // argument after the pattern/subject
+                    if let Some(m) = self.pending_matches.take() {
+                        let target = op
+                            .args
+                            .iter()
+                            .skip(1)
+                            .find_map(|a| match a {
+                                crate::Operand::Cvs(i) => Some(*i),
+                                _ => None,
+                            });
+                        if let Some(i) = target {
+                            let slot = &mut self.cvs[i as usize];
+                            if let Value::Ref(cell) = slot {
+                                *cell.borrow_mut() = Value::Array(Rc::new(m));
+                            } else {
+                                *slot = Value::Array(Rc::new(m));
+                            }
+                        }
+                    }
                     // a callback inside the builtin threw
                     if let Some(ex) = self.builtin_error.take() {
                         match self.catch_in_frame(ops, pc, &ex) {
@@ -2311,15 +2334,72 @@ impl Interp {
                     let re = pcre_to_regex(&pat.bytes);
                     if let Ok(re) = re {
                         if let Some(caps) = re.captures(&String::from_utf8_lossy(&subj.bytes)) {
-                            // fills $matches by reference — core subset: return count
-                            let _ = caps;
+                            // fill $matches (arg 2) via the pending-matches channel
+                            let m = captures_to_array(&caps);
+                            self.pending_matches = Some(m);
                             return Value::Int(1);
                         }
+                        self.pending_matches = Some((*PhpArray::packed(Vec::new())).clone());
                         return Value::Int(0);
                     }
                     return Value::Bool(false);
                 }
                 Value::Bool(false)
+            }
+            "preg_match_all" => {
+                if let (Some(Value::Str(pat)), Some(Value::Str(subj))) = (argv.first(), argv.get(1)) {
+                    let re = pcre_to_regex(&pat.bytes);
+                    if let Ok(re) = re {
+                        let subj_s = String::from_utf8_lossy(&subj.bytes).into_owned();
+                        let cap_count = re.captures_len();
+                        let mut groups: Vec<Vec<Value>> = vec![Vec::new(); cap_count];
+                        for caps in re.captures_iter(&subj_s) {
+                            for gi in 0..cap_count {
+                                groups[gi].push(match caps.get(gi) {
+                                    Some(m) => Value::Str(PhpStr::new(m.as_str().as_bytes().to_vec())),
+                                    None => Value::Str(PhpStr::new(Vec::new())),
+                                });
+                            }
+                        }
+                        let mut out = PhpArray::new();
+                        let total = groups.first().map(|g| g.len()).unwrap_or(0);
+                        if total > 0 {
+                            for g in groups {
+                                out.push(Value::Array(PhpArray::packed(g)));
+                            }
+                        }
+                        self.pending_matches = Some(out);
+                        return Value::Int(total as i64);
+                    }
+                    return Value::Bool(false);
+                }
+                Value::Bool(false)
+            }
+            "preg_replace_callback" => {
+                if let (Some(Value::Str(pat)), Some(cb), Some(Value::Str(subj))) =
+                    (argv.first(), argv.get(1), argv.get(2))
+                {
+                    let re = pcre_to_regex(&pat.bytes);
+                    if let Ok(re) = re {
+                        let cb = cb.clone();
+                        let subj_s = String::from_utf8_lossy(&subj.bytes).into_owned();
+                        let mut out = String::new();
+                        let mut last = 0;
+                        for caps in re.captures_iter(&subj_s) {
+                            let m = caps.get(0).unwrap();
+                            out.push_str(&subj_s[last..m.start()]);
+                            last = m.end();
+                            let marr = captures_to_array(&caps);
+                            if let Ok(r) = self.call_callback(&cb, &[Value::Array(Rc::new(marr))]) {
+                                out.push_str(&String::from_utf8_lossy(&to_string(&r)));
+                            }
+                        }
+                        out.push_str(&subj_s[last..]);
+                        return Value::Str(PhpStr::new(out.into_bytes()));
+                    }
+                    return Value::Null;
+                }
+                Value::Null
             }
             "preg_replace" => {
                 if let (Some(Value::Str(pat)), Some(rep), Some(Value::Str(subj))) =
@@ -2526,19 +2606,30 @@ impl Interp {
     }
 
     /// Prints an array's `(` header, elements and `)` closer.
+    /// print_r's array block: top-level (indent 0) brackets at column 0,
+    /// nested blocks indent by one level per depth; element lines one deeper
+    /// than their brackets; nested blocks end with a blank line.
     fn print_r_array(&mut self, a: &PhpArray, indent: usize) {
-        let pad = "    ".repeat(indent + 1);
-        let close = "    ".repeat(indent);
+        // indent = nesting depth: brackets at indent*4, elements at (indent+1)*4;
+        // nested arrays print "Array" then recurse at indent+1 + a blank line
+        let elem_pad = "    ".repeat(indent + 1);
+        let close_pad = "    ".repeat(indent);
+        self.output.extend_from_slice(close_pad.as_bytes());
         self.output.extend_from_slice(b"(\n");
         for (k, v) in a.iter() {
             let ks = match k {
                 php_vm::Key::Int(i) => format!("[{i}] => "),
                 php_vm::Key::Str(s) => format!("[{}] => ", String::from_utf8_lossy(&s.bytes)),
             };
-            self.output.extend_from_slice(pad.as_bytes());
+            self.output.extend_from_slice(elem_pad.as_bytes());
             self.output.extend_from_slice(ks.as_bytes());
             match v {
-                Value::Array(inner) => self.print_r_array(inner, indent + 1),
+                Value::Array(inner) => {
+                    self.output.extend_from_slice(b"Array\n");
+                    self.print_r_array(inner, indent + 2);
+                    // blank line after each nested block
+                    self.output.push(b'\n');
+                }
                 other => {
                     let s = to_string(other);
                     self.output.extend_from_slice(&s);
@@ -2546,7 +2637,7 @@ impl Interp {
                 }
             }
         }
-        self.output.extend_from_slice(close.as_bytes());
+        self.output.extend_from_slice(close_pad.as_bytes());
         self.output.extend_from_slice(b")\n");
     }
 
@@ -4435,6 +4526,18 @@ fn pcre_to_regex(pat: &[u8]) -> Result<regex::Regex, regex::Error> {
     body = body.replace("++", "+").replace("*+", "*").replace("?+", "?");
     pattern.push_str(&body);
     regex::Regex::new(&pattern)
+}
+
+/// Build the $matches array from a regex Captures.
+fn captures_to_array(caps: &regex::Captures<'_>) -> PhpArray {
+    let mut m = PhpArray::new();
+    for i in 0..caps.len() {
+        match caps.get(i) {
+            Some(g) => m.push(Value::Str(PhpStr::new(g.as_str().as_bytes().to_vec()))),
+            None => m.push(Value::Str(PhpStr::new(Vec::new()))),
+        }
+    }
+    m
 }
 
 fn to_num(v: &Value) -> NumVal {
