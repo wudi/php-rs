@@ -1241,7 +1241,11 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                     .iter()
                     .position(|y| ridx_if(y) == Some(zend_y::R_EXPR))
                     .map(|p| expr_node(ctx, &hc[p]));
-                let hooks = property_hook_list(ctx, hc.last().unwrap());
+                let hooks = hc
+                    .iter()
+                    .find(|y| ridx_if(y) == Some(zend_y::R_PROPERTY_HOOK_LIST))
+                    .map(|hl| property_hook_list(ctx, hl))
+                    .unwrap_or_default();
                 Member::Properties {
                     attrs,
                     modifiers,

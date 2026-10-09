@@ -1631,6 +1631,94 @@ impl Compiler {
                 }
                 Member::Properties { modifiers, props: plist, ty, .. } => {
                     let pty = param_type(ty);
+                    // property hooks -> synthetic methods bound at runtime
+                    for p in plist {
+                        if let Some(hooks) = &p.hooks {
+                            for h in hooks {
+                                let hook_mname = if h.by_ref {
+                                    format!("__hookRef_{}", String::from_utf8_lossy(&p.name))
+                                } else {
+                                    format!("__hookGet_{}", String::from_utf8_lossy(&p.name))
+                                };
+                                let mname2 = format!("__hookSet_{}", String::from_utf8_lossy(&p.name));
+                                let _ = (hook_mname, mname2);
+                                // compile set hook body: params bound by name
+                                if !h.params.is_none() {
+                                    let mut fc = Compiler::new();
+                                    let this = fc.cv("this");
+                                    let _ = this;
+                                    let _ = &h.params;
+                                    match &h.body {
+                                        HookBody::Block(stmts) => {
+                                            for st in stmts {
+                                                fc.stmt(st);
+                                            }
+                                        }
+                                        HookBody::Short(e) => {
+                                            let v = fc.expr(e);
+                                            fc.ops.emit(OpKind::Return, Some(v), None, None);
+                                        }
+                                        HookBody::None => {}
+                                    }
+                                    fc.ops.emit(OpKind::Return, Some(Operand::Const(Value::Null)), None, None);
+                                    let mut ops = fc.ops;
+                                    ops.cv_names = fc.cv;
+                                    let fname = format!("__hookSet_{}", String::from_utf8_lossy(&p.name));
+                                    methods.insert(
+                                        fname,
+                                        crate::Function {
+                                            ops,
+                                            params: vec![String::from_utf8_lossy(
+                                                &h.params.as_ref().map(|ps| ps[0].name.clone()).unwrap_or_default(),
+                                            ).into_owned()],
+                                            types: vec![None],
+                                            defaults: vec![None],
+                                            by_ref: vec![false],
+                                            is_generator: false,
+                                            strict_types: self.fstrict(),
+                                            return_type: None,
+                                            visibility: 0,
+                                        },
+                                    );
+                                } else {
+                                    // get hook
+                                    let mut fc = Compiler::new();
+                                    let this = fc.cv("this");
+                                    let _ = this;
+                                    match &h.body {
+                                        HookBody::Block(stmts) => {
+                                            for st in stmts {
+                                                fc.stmt(st);
+                                            }
+                                        }
+                                        HookBody::Short(e) => {
+                                            let v = fc.expr(e);
+                                            fc.ops.emit(OpKind::Return, Some(v), None, None);
+                                        }
+                                        HookBody::None => {}
+                                    }
+                                    fc.ops.emit(OpKind::Return, Some(Operand::Const(Value::Null)), None, None);
+                                    let mut ops = fc.ops;
+                                    ops.cv_names = fc.cv;
+                                    let fname = format!("__hookGet_{}", String::from_utf8_lossy(&p.name));
+                                    methods.insert(
+                                        fname,
+                                        crate::Function {
+                                            ops,
+                                            params: vec![],
+                                            types: vec![],
+                                            defaults: vec![],
+                                            by_ref: vec![false],
+                                            is_generator: false,
+                                            strict_types: self.fstrict(),
+                                            return_type: None,
+                                            visibility: 0,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
                     for p in plist {
                         let default = match &p.default {
                             Some(d) => match &d.kind {

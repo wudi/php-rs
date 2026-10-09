@@ -171,6 +171,9 @@ pub struct Interp {
     closure_this: std::collections::HashMap<u64, Value>,
     // preg matches to write into the third argument's CV (by-ref emulation).
     pending_matches: Option<PhpArray>,
+    // property hooks currently executing (class, prop) — inner accesses
+    // bypass the hooks and use the backing storage.
+    active_hooks: std::collections::HashSet<(String, String)>,
     next_gen_id: u64,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
@@ -222,6 +225,7 @@ impl Interp {
             error_handlers: Vec::new(),
             closure_this: std::collections::HashMap::new(),
             pending_matches: None,
+            active_hooks: std::collections::HashSet::new(),
             statics: std::collections::HashMap::new(),
             class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
@@ -1020,6 +1024,19 @@ impl Interp {
                     if let Value::Object(o) = &obj {
                         let class = o.class.to_string();
                         let prop_str = String::from_utf8_lossy(&to_string(&name)).into_owned();
+                        // property hooks: set hook intercepts writes
+                        let set_hook = format!("__hookSet_{prop_str}");
+                        let key = (class.clone(), prop_str.clone());
+                        if !self.active_hooks.contains(&key)
+                            && self.find_method(&class, &set_hook).is_some()
+                        {
+                            self.active_hooks.insert(key);
+                            let argv2 = vec![val.clone()];
+                            let _ = self.call_method(&obj, &set_hook, &argv2);
+                            self.active_hooks.remove(&(class, prop_str));
+                            pc += 1;
+                            continue;
+                        }
                         let declared_exists = o.props.borrow().get(&crate::value_key(&name)).is_some()
                             || self
                                 .classes
@@ -1318,6 +1335,23 @@ impl Interp {
             }
             FetchPropR => {
                 let name = to_string(b.as_ref().unwrap_or(&Value::Null));
+                // property hooks: get hook intercepts reads
+                if let Value::Object(o) = &a {
+                    let class = o.class.to_string();
+                    let prop = String::from_utf8_lossy(&name).into_owned();
+                    let key = (class.clone(), prop.clone());
+                    let hook = format!("__hookGet_{prop}");
+                    if !self.active_hooks.contains(&key)
+                        && self.find_method(&class, &hook).is_some()
+                    {
+                        self.active_hooks.insert(key);
+                        let v = self.call_method(&a, &hook, &[]);
+                        self.active_hooks.remove(&(class, prop));
+                        if let Ok(v) = v {
+                            return v;
+                        }
+                    }
+                }
                 // __get fallback for missing declared properties
                 if let Value::Object(o) = &a {
                     let class = o.class.to_string();
