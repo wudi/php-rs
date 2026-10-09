@@ -1831,10 +1831,25 @@ impl Interp {
                 Some(v) => Value::Str(PhpStr::new(json_encode(v))),
                 None => Value::Bool(false),
             },
-            "json_decode" => match argv.first() {
-                Some(Value::Str(s)) => Value::Str(PhpStr::new(s.bytes.clone())),
-                _ => Value::Null,
-            },
+            "json_decode" => {
+                // json_decode(json, associative=false, depth=512, flags=0)
+                if let Some(Value::Str(s)) = argv.first() {
+                    let assoc = argv.get(1).map(|v| !v.is_falsy()).unwrap_or(false);
+                    let mut p = JsonParser { b: &s.bytes, i: 0 };
+                    p.ws();
+                    if p.i >= p.b.len() {
+                        return Value::Null;
+                    }
+                    let v = p.value(assoc);
+                    p.ws();
+                    if p.i != p.b.len() {
+                        // trailing garbage: PHP returns null
+                        return Value::Null;
+                    }
+                    return v.unwrap_or(Value::Null);
+                }
+                Value::Null
+            }
             "range" => match (argv.first(), argv.get(1)) {
                 (Some(Value::Int(a)), Some(Value::Int(b))) => {
                     let mut out = PhpArray::new();
@@ -3456,6 +3471,205 @@ fn json_encode(v: &Value) -> Vec<u8> {
             out
         }
         Value::Closure(_) | Value::Generator(_) | Value::Ref(_) | Value::EnumCase(_) => b"null".to_vec(),
+    }
+}
+
+/// Minimal JSON parser for json_decode.
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn ws(&mut self) {
+        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    fn value(&mut self, assoc: bool) -> Option<Value> {
+        match self.b.get(self.i)? {
+            b'n' => self.lit(b"null", Value::Null),
+            b't' => self.lit(b"true", Value::Bool(true)),
+            b'f' => self.lit(b"false", Value::Bool(false)),
+            b'"' => self.string().map(|s| Value::Str(PhpStr::new(s))),
+            b'[' => self.array(assoc),
+            b'{' => self.object(assoc),
+            _ => self.number(),
+        }
+    }
+
+    fn lit(&mut self, word: &[u8], v: Value) -> Option<Value> {
+        if self.b[self.i..].starts_with(word) {
+            self.i += word.len();
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    fn string(&mut self) -> Option<Vec<u8>> {
+        if self.b.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        self.i += 1;
+        let mut out = Vec::new();
+        while let Some(&c) = self.b.get(self.i) {
+            self.i += 1;
+            match c {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let e = *self.b.get(self.i)?;
+                    self.i += 1;
+                    match e {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0c),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let hex = self.b.get(self.i..self.i + 4)?;
+                            self.i += 4;
+                            let cp = u32::from_str_radix(&String::from_utf8_lossy(hex), 16).ok()?;
+                            // handle surrogate pairs
+                            let cp = if (0xd800..0xdc00).contains(&cp) {
+                                if self.b.get(self.i) == Some(&b'\\')
+                                    && self.b.get(self.i + 1) == Some(&b'u')
+                                {
+                                    let hex2 = self.b.get(self.i + 2..self.i + 6)?;
+                                    self.i += 6;
+                                    let lo =
+                                        u32::from_str_radix(&String::from_utf8_lossy(hex2), 16)
+                                            .ok()?;
+                                    0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
+                                } else {
+                                    0xfffd
+                                }
+                            } else {
+                                cp
+                            };
+                            let mut buf = [0u8; 4];
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    fn number(&mut self) -> Option<Value> {
+        let start = self.i;
+        if matches!(self.b.get(self.i), Some(b'-')) {
+            self.i += 1;
+        }
+        let mut is_float = false;
+        while let Some(&c) = self.b.get(self.i) {
+            match c {
+                b'0'..=b'9' => self.i += 1,
+                b'.' | b'e' | b'E' | b'+' | b'-' => {
+                    is_float = true;
+                    self.i += 1;
+                }
+                _ => break,
+            }
+        }
+        if self.i == start {
+            return None;
+        }
+        let text = &self.b[start..self.i];
+        if is_float || text.contains(&b'e') || text.contains(&b'E') {
+            Some(Value::Float(
+                std::str::from_utf8(text).ok()?.parse::<f64>().ok()?,
+            ))
+        } else {
+            match std::str::from_utf8(text).ok()?.parse::<i64>() {
+                Ok(v) => Some(Value::Int(v)),
+                Err(_) => Some(Value::Float(
+                    std::str::from_utf8(text).ok()?.parse::<f64>().ok()?,
+                )),
+            }
+        }
+    }
+
+    fn array(&mut self, assoc: bool) -> Option<Value> {
+        self.i += 1; // [
+        let mut out = PhpArray::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Some(Value::Array(Rc::new(out)));
+        }
+        loop {
+            self.ws();
+            let v = self.value(assoc)?;
+            out.push(v);
+            self.ws();
+            match self.b.get(self.i)? {
+                b',' => self.i += 1,
+                b']' => {
+                    self.i += 1;
+                    return Some(Value::Array(Rc::new(out)));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn object(&mut self, assoc: bool) -> Option<Value> {
+        self.i += 1; // {
+        self.ws();
+        let mut props = PhpArray::new();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            return Some(if assoc {
+                Value::Array(Rc::new(props))
+            } else {
+                Value::Object(Rc::new(ObjRef {
+                    class: Rc::from("stdClass"),
+                    props: RefCell::new(props),
+                }))
+            });
+        }
+        loop {
+            self.ws();
+            let k = self.string()?;
+            self.ws();
+            if self.b.get(self.i) != Some(&b':') {
+                return None;
+            }
+            self.i += 1;
+            self.ws();
+            let v = self.value(assoc)?;
+            if assoc {
+                props.insert(php_vm::Key::Str(PhpStr::new(k)), v);
+            } else {
+                props.insert(php_vm::Key::Str(PhpStr::new(k)), v);
+            }
+            self.ws();
+            match self.b.get(self.i)? {
+                b',' => self.i += 1,
+                b'}' => {
+                    self.i += 1;
+                    return Some(if assoc {
+                        Value::Array(Rc::new(props))
+                    } else {
+                        Value::Object(Rc::new(ObjRef {
+                            class: Rc::from("stdClass"),
+                            props: RefCell::new(props),
+                        }))
+                    });
+                }
+                _ => return None,
+            }
+        }
     }
 }
 
