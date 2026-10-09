@@ -244,7 +244,7 @@ impl Interp {
         for (name, def) in classes {
             let mut def = def;
             def.name = name.clone();
-            for (pname, default, is_static) in &def.props {
+            for (pname, default, is_static, _pty) in &def.props {
                 if *is_static {
                     self.class_statics
                         .entry((name.clone(), pname.clone()))
@@ -936,6 +936,35 @@ impl Interp {
                     let name = self.load(op.op2.as_ref().unwrap(), tmps);
                     let val = self.load(op.result.as_ref().unwrap(), tmps);
                     if let Value::Object(o) = &obj {
+                        // declared type check (weak mode)
+                        let class = o.class.to_string();
+                        let declared = self
+                            .classes
+                            .get(&class)
+                            .and_then(|d| {
+                            find_prop_type(&class, d, &String::from_utf8_lossy(&to_string(&name)), self)
+                        })
+                            .flatten();
+                        if let Some(t) = declared {
+                            if self.coerce_arg(&val, &Some(t.clone())).is_err() {
+                                let m = format!(
+                                    "Cannot assign {} to property {}::${} of type {}",
+                                    get_type_name(&val),
+                                    class,
+                                    String::from_utf8_lossy(&to_string(&name)),
+                                    type_name(&t)
+                                );
+                                let ex = self.type_error(&m);
+                                match self.catch_in_frame(ops, pc, &ex) {
+                                    Some(h) => {
+                                        self.pending_exception = Some(ex);
+                                        pc = h;
+                                        continue;
+                                    }
+                                    None => return Err(ex),
+                                }
+                            }
+                        }
                         o.props.borrow_mut().insert(crate::value_key(&name), val);
                     }
                     pc += 1;
@@ -2354,7 +2383,7 @@ impl Interp {
         // include inherited declared properties
         let chain = self.class_chain(&def);
         for d in &chain {
-            for (name, default, _static) in &d.props {
+            for (name, default, _static, _pty) in &d.props {
                 props.insert(
                     php_vm::Key::Str(PhpStr::new(name.as_bytes().to_vec())),
                     default.clone().unwrap_or(Value::Null),
@@ -2617,6 +2646,8 @@ impl Interp {
         let saved_globals = std::mem::take(&mut self.global_cvs);
         let saved_names = std::mem::replace(&mut self.current_cv_names, func.ops.cv_names.clone());
         let saved_class = std::mem::replace(&mut self.current_class, class_ctx);
+        let fname = self.caller_fn_name.clone();
+        let _ = std::mem::replace(&mut self.caller_fn_name, fname.clone());
         let mut ftmps: Vec<Value> = Vec::new();
         let ret = self.run_frame(&func.ops.ops, &mut ftmps);
         self.cvs = saved;
@@ -2624,6 +2655,22 @@ impl Interp {
         self.global_cvs = saved_globals;
         self.current_cv_names = saved_names;
         self.current_class = saved_class;
+        // declared return type: coerce (weak) or fail with TypeError
+        let rt = func.return_type.clone();
+        let v_owned;
+        if let (Ok(v), Some(t)) = (&ret, &rt) {
+            v_owned = v.clone();
+            if let Ok(cv) = self.coerce_arg(&v_owned, &Some(t.clone())) {
+                return Ok(cv);
+            }
+            let fname = self.caller_fn_name.clone();
+            let m = format!(
+                "Return value of {fname}() must be of type {}, {} returned",
+                type_name(&t),
+                get_type_name(v)
+            );
+            return Err(self.type_error(&m));
+        }
         ret
     }
 
@@ -3700,6 +3747,58 @@ impl<'a> JsonParser<'a> {
                 _ => return None,
             }
         }
+    }
+}
+
+/// Find a declared property type by walking the class chain.
+fn find_prop_type(
+    class: &str,
+    def: &crate::ClassDef,
+    prop: &str,
+    interp: &Interp,
+) -> Option<Option<crate::ParamType>> {
+    for (name, _, _, ty) in &def.props {
+        if name == prop {
+            return Some(ty.clone());
+        }
+    }
+    match &def.extends {
+        Some(p) => interp.classes.get(p).and_then(|d| find_prop_type(p, d, prop, interp)),
+        None => None,
+    }
+}
+
+fn type_name(t: &crate::ParamType) -> &'static str {
+    use crate::ParamType::*;
+    match t {
+        Int => "int",
+        Float => "float",
+        String => "string",
+        Bool => "bool",
+        Named(_) => "class",
+    }
+}
+
+fn get_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Int(_) => "int",
+        Value::Float(_) => "float",
+        Value::Str(_) => "string",
+        Value::Array(_) => "array",
+        _ => "object",
+    }
+}
+
+fn type_matches(v: &Value, t: &crate::ParamType) -> bool {
+    use crate::ParamType::*;
+    match t {
+        Int => matches!(v, Value::Int(_)),
+        Float => matches!(v, Value::Float(_) | Value::Int(_)),
+        String => matches!(v, Value::Str(_)),
+        Bool => matches!(v, Value::Bool(_)),
+        Named(_) => true,
     }
 }
 

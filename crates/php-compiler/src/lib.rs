@@ -269,6 +269,8 @@ pub struct Function {
     pub is_generator: bool,
     /// Declared with strict_types=1 in the defining file.
     pub strict_types: bool,
+    /// Declared return type (None = none).
+    pub return_type: Option<ParamType>,
 }
 
 /// Array key for a `Value` key expression (zend: array_key_to_index).
