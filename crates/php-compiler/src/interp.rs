@@ -31,6 +31,7 @@ fn remap_cvs(ops: &[crate::Op], map: &[Option<usize>]) -> Vec<crate::Op> {
                 .collect(),
             jump: op.jump,
             line: op.line,
+            discard: op.discard,
         })
         .collect()
 }
@@ -202,6 +203,8 @@ pub struct Interp {
     ob_stack: Vec<Vec<u8>>,
     // error_reporting() level (E_ALL & ~E_NOTICE etc. bitmask).
     error_reporting_level: i64,
+    // `@` suppression nesting depth.
+    silence_depth: u32,
     // stack of user error handlers (set_error_handler).
     error_handlers: Vec<Value>,
     // Closure::bind receivers keyed by closure id.
@@ -210,6 +213,8 @@ pub struct Interp {
     closure_scope: std::collections::HashMap<u64, String>,
     // preg matches to write into the third argument's CV (by-ref emulation).
     pending_matches: Option<PhpArray>,
+    // preg_replace replacement count to write into the 5th argument's CV.
+    pending_count: Option<i64>,
     // property hooks currently executing (class, prop) — inner accesses
     // bypass the hooks and use the backing storage.
     active_hooks: std::collections::HashSet<(String, String)>,
@@ -262,10 +267,12 @@ impl Interp {
             next_obj_handle: 0,
             ob_stack: Vec::new(),
             error_reporting_level: 30719, // E_ALL
+            silence_depth: 0,
             error_handlers: Vec::new(),
             closure_this: std::collections::HashMap::new(),
             closure_scope: std::collections::HashMap::new(),
             pending_matches: None,
+            pending_count: None,
             active_hooks: std::collections::HashSet::new(),
             statics: std::collections::HashMap::new(),
             class_statics: std::collections::HashMap::new(),
@@ -308,6 +315,7 @@ impl Interp {
             methods: Default::default(),
             props: Vec::new(),
             consts: Default::default(),
+            attrs: Vec::new(),
         };
         for n in ["Closure", "stdClass", "WeakMap", "ArrayObject", "ArrayIterator",
                   "Iterator", "IteratorAggregate", "Countable", "ArrayAccess",
@@ -463,6 +471,14 @@ impl Interp {
                             }
                         }
                     }
+                    pc += 1;
+                }
+                crate::OpKind::BeginSilence => {
+                    self.silence_depth += 1;
+                    pc += 1;
+                }
+                crate::OpKind::EndSilence => {
+                    self.silence_depth = self.silence_depth.saturating_sub(1);
                     pc += 1;
                 }
                 crate::OpKind::Jmp => {
@@ -678,6 +694,12 @@ impl Interp {
                     }
                     let v = if let Some(func) = self.functions.get(&name).cloned() {
                         let saved_fname = std::mem::replace(&mut self.caller_fn_name, name.clone());
+                        // #[\Deprecated] notice / #[\NoDiscard] warning
+                        if func.attrs.iter().any(|(n, _)| n == "Deprecated") {
+                            self.deprecation_notice(&func, None, &name);
+                        } else if op.discard && func.attrs.iter().any(|(n, _)| n == "NoDiscard") {
+                            self.nodiscard_warning("function", &name);
+                        }
                         let v = self.invoke_with_class_and_this(&func, &argv, None, None);
                         self.caller_fn_name = saved_fname;
                         let v = match v {
@@ -762,6 +784,25 @@ impl Interp {
                             }
                         }
                     }
+                    // preg_replace's &$count argument (last arg)
+                    if let Some(n) = self.pending_count.take() {
+                        let target = op
+                            .args
+                            .iter()
+                            .rev()
+                            .find_map(|a| match a {
+                                crate::Operand::Cvs(i) => Some(*i),
+                                _ => None,
+                            });
+                        if let Some(i) = target {
+                            let slot = &mut self.cvs[i as usize];
+                            if let Value::Ref(cell) = slot {
+                                *cell.borrow_mut() = Value::Int(n);
+                            } else {
+                                *slot = Value::Int(n);
+                            }
+                        }
+                    }
                     // a callback inside the builtin threw
                     if let Some(ex) = self.builtin_error.take() {
                         match self.catch_in_frame(ops, pc, &ex) {
@@ -817,6 +858,19 @@ impl Interp {
                         .iter()
                         .map(|o| self.load(o, tmps))
                         .collect();
+                    // #[\NoDiscard]: warn when the statement discards the result
+                    if op.discard {
+                        if let Value::Object(o) = &obj {
+                            let class = o.class.to_string();
+                            if self
+                                .find_method(&class, &mname)
+                                .map(|f| f.attrs.iter().any(|(n, _)| n == "NoDiscard"))
+                                .unwrap_or(false)
+                            {
+                                self.nodiscard_warning("method", &format!("{class}::{mname}"));
+                            }
+                        }
+                    }
                     let v = match self.call_method(&obj, &mname, &argv) {
                         Ok(v) => v,
                         Err(ex) => match self.catch_in_frame(ops, pc, &ex) {
@@ -900,6 +954,15 @@ impl Interp {
                     }
                     let target_class = self.resolve_class_word(&word);
                     let func = self.find_method(&target_class, &mname);
+                    // #[\Deprecated] notice / #[\NoDiscard] warning
+                    if let Some(f) = &func {
+                        if f.attrs.iter().any(|(n, _)| n == "Deprecated") {
+                            let f = f.clone();
+                            self.deprecation_notice(&f, Some(&target_class), &mname);
+                        } else if op.discard && f.attrs.iter().any(|(n, _)| n == "NoDiscard") {
+                            self.nodiscard_warning("method", &format!("{target_class}::{mname}"));
+                        }
+                    }
                     let v = match (func, &this) {
                         (Some(f), Some(obj)) => {
                             // parent::method() with $this: receiver keeps $this,
@@ -2676,20 +2739,100 @@ impl Interp {
                 Value::Null
             }
             "preg_replace" => {
-                if let (Some(Value::Str(pat)), Some(rep), Some(Value::Str(subj))) =
-                    (argv.first(), argv.get(1), argv.get(2))
-                {
-                    let re = pcre_to_regex(&pat.bytes);
-                    if let Ok(re) = re {
-                        let rep = String::from_utf8_lossy(&to_string(rep)).into_owned();
-                        let out = re
-                            .replace_all(&String::from_utf8_lossy(&subj.bytes), rep.as_str())
-                            .into_owned();
-                        return Value::Str(PhpStr::new(out.into_bytes()));
+                // count arg: preg_replace(pat, rep, subj, limit, &$count)
+                let limit = argv.get(3).map(|v| to_num(v).as_i64()).unwrap_or(-1);
+                let mut total: i64 = 0;
+                let result = match (argv.first(), argv.get(1), argv.get(2)) {
+                    // array subject: map over elements
+                    (pat, rep, Some(Value::Array(subjects))) => {
+                        let pats: Vec<Vec<u8>> = match pat {
+                            Some(Value::Array(ps)) => ps
+                                .iter()
+                                .map(|(_, v)| to_string(v))
+                                .collect(),
+                            Some(p) => vec![to_string(p)],
+                            None => vec![Vec::new()],
+                        };
+                        let reps: Vec<Vec<u8>> = match rep {
+                            Some(Value::Array(rs)) => rs
+                                .iter()
+                                .map(|(_, v)| to_string(v))
+                                .collect(),
+                            Some(r) => vec![to_string(r)],
+                            None => vec![Vec::new()],
+                        };
+                        let mut out = PhpArray::new();
+                        for (_, subj) in subjects.iter() {
+                            if matches!(subj, Value::Array(_)) {
+                                self.warn("Array to string conversion");
+                            }
+                            let s = String::from_utf8_lossy(&to_string(subj)).into_owned();
+                            let mut result = s.clone();
+                            for (pi, pb) in pats.iter().enumerate() {
+                                let rep_s = reps
+                                    .get(pi)
+                                    .or_else(|| reps.first())
+                                    .map(|r| String::from_utf8_lossy(r).into_owned())
+                                    .unwrap_or_default();
+                                if let Ok(re) = pcre_to_regex(pb) {
+                                    total += count_matches(&re, &result);
+                                    result = re
+                                        .replace_all(&result, rep_s.as_str())
+                                        .into_owned();
+                                }
+                            }
+                            out.push(Value::Str(PhpStr::new(result.into_bytes())));
+                        }
+                        Value::Array(Rc::new(out))
                     }
-                    return Value::Null;
+                    // string subject, possibly array of patterns
+                    (Some(Value::Array(ps)), rep, Some(subj)) => {
+                        let s = String::from_utf8_lossy(&to_string(subj)).into_owned();
+                        let reps: Vec<Vec<u8>> = match rep {
+                            Some(Value::Array(rs)) => rs
+                                .iter()
+                                .map(|(_, v)| to_string(v))
+                                .collect(),
+                            Some(r) => vec![to_string(r)],
+                            None => vec![Vec::new()],
+                        };
+                        let mut result = s.clone();
+                        for (pi, (_, pv)) in ps.iter().enumerate() {
+                            let rep_s = reps
+                                .get(pi)
+                                .or_else(|| reps.first())
+                                .map(|r| String::from_utf8_lossy(r).into_owned())
+                                .unwrap_or_default();
+                            if let Ok(re) = pcre_to_regex(&to_string(pv)) {
+                                total += count_matches(&re, &result);
+                                result = re
+                                    .replace_all(&result, rep_s.as_str())
+                                    .into_owned();
+                            }
+                        }
+                        Value::Str(PhpStr::new(result.into_bytes()))
+                    }
+                    (Some(Value::Str(pat)), Some(rep), Some(Value::Str(subj))) => {
+                        let re = pcre_to_regex(&pat.bytes);
+                        if let Ok(re) = re {
+                            let rep = String::from_utf8_lossy(&to_string(rep)).into_owned();
+                            let s = String::from_utf8_lossy(&subj.bytes).into_owned();
+                            total += count_matches(&re, &s);
+                            let out = re
+                                .replace_all(&s, rep.as_str())
+                                .into_owned();
+                            Value::Str(PhpStr::new(out.into_bytes()))
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    _ => Value::Null,
+                };
+                let _ = limit;
+                if argv.len() >= 5 {
+                    self.pending_count = Some(total);
                 }
-                Value::Null
+                result
             }
             "preg_split" => {
                 if let (Some(Value::Str(pat)), Some(Value::Str(subj))) = (argv.first(), argv.get(1)) {
@@ -2999,12 +3142,17 @@ impl Interp {
                     .extend_from_slice(format!("enum({}::{})\n", ec.enum_name, ec.name).as_bytes());
             },
             Value::Object(o) => {
-                let n = o.props.borrow().len();
+                // internal classes (Reflection, Generator…) hide their props
+                let internal = o.class.starts_with("Reflection");
+                let n = if internal { 0 } else { o.props.borrow().len() };
                 self.output
                     .extend_from_slice(format!("object({})#{} ({}) {{\n", o.class, o.handle, n).as_bytes());
                 let mut lines: Vec<Vec<u8>> = Vec::new();
                 let class_name = o.class.to_string();
                 for (k, v) in o.props.borrow().iter() {
+                    if internal {
+                        break;
+                    }
                     let ks = match k {
                         php_vm::Key::Int(i) => format!("[{i}]=>\n"),
                         php_vm::Key::Str(s) => {
@@ -3230,6 +3378,50 @@ impl Interp {
 
     /// Instantiate a class (declared props + defaults), run the constructor.
     fn construct(&mut self, class: &str, argv: &[Value]) -> Result<Value, Value> {
+        // Reflection API: reflectees recorded in props
+        if matches!(class, "ReflectionClass" | "ReflectionMethod" | "ReflectionFunction" | "ReflectionObject" | "ReflectionProperty") {
+            let mut props = PhpArray::new();
+            let target = argv.first().cloned().unwrap_or(Value::Null);
+            match class {
+                "ReflectionClass" | "ReflectionObject" => {
+                    let name = match &target {
+                        Value::Object(o) => Value::Str(PhpStr::new(o.class.as_bytes().to_vec())),
+                        _ => target.clone(),
+                    };
+                    props.insert(php_vm::Key::Str(PhpStr::new(b"target".to_vec())), name);
+                    props.insert(php_vm::Key::Str(PhpStr::new(b"object".to_vec())), target);
+                }
+                "ReflectionMethod" | "ReflectionFunction" => {
+                    // (class|closure, method) | (name)
+                    if class == "ReflectionMethod" {
+                        props.insert(
+                            php_vm::Key::Str(PhpStr::new(b"class".to_vec())),
+                            target.clone(),
+                        );
+                        props.insert(
+                            php_vm::Key::Str(PhpStr::new(b"name".to_vec())),
+                            argv.get(1).cloned().unwrap_or(Value::Null),
+                        );
+                    } else {
+                        props.insert(php_vm::Key::Str(PhpStr::new(b"name".to_vec())), target.clone());
+                    }
+                }
+                "ReflectionProperty" => {
+                    props.insert(php_vm::Key::Str(PhpStr::new(b"class".to_vec())), target.clone());
+                    props.insert(
+                        php_vm::Key::Str(PhpStr::new(b"name".to_vec())),
+                        argv.get(1).cloned().unwrap_or(Value::Null),
+                    );
+                }
+                _ => {}
+            }
+            self.next_obj_handle += 1;
+            return Ok(Value::Object(Rc::new(ObjRef {
+                class: Rc::from(class),
+                handle: self.next_obj_handle,
+                props: RefCell::new(props),
+            })));
+        }
         // SPL array containers: store the source array as the "storage" prop
         if class == "ArrayObject" || class == "ArrayIterator" {
             let storage = match argv.first() {
@@ -3316,6 +3508,14 @@ impl Interp {
             chain.insert(0, d);
         }
         chain
+    }
+
+    /// class_chain by class name (empty when the class is unknown).
+    fn class_chain_of(&self, class: &str) -> Vec<crate::ClassDef> {
+        match self.classes.get(class) {
+            Some(d) => self.class_chain(d),
+            None => Vec::new(),
+        }
     }
 
     /// Find a method by name walking the inheritance chain.
@@ -3450,6 +3650,12 @@ impl Interp {
                 return Ok(v);
             }
         }
+        // Reflection API
+        if class.starts_with("Reflection") {
+            if let Some(v) = self.reflection_method(obj, method, argv) {
+                return Ok(v);
+            }
+        }
         // builtin exception methods
         if is_builtin_exception(&class) {
             if let Some(v) = builtin_exception_method(obj, method) {
@@ -3459,6 +3665,10 @@ impl Interp {
         let Some(func) = self.find_method(&class, method) else {
             return Ok(Value::Null);
         };
+        // #[\Deprecated] notice
+        if func.attrs.iter().any(|(n, _)| n == "Deprecated") {
+            self.deprecation_notice(&func, Some(&class), method);
+        }
         // visibility: private = same class only; protected = same or subclass
         if func.visibility > 0 {
             let caller_class = self.current_class.clone();
@@ -3511,6 +3721,41 @@ impl Interp {
         class_ctx: Option<String>,
     ) -> Result<Value, Value> {
         self.invoke_with_class_and_this(func, argv, class_ctx, None)
+    }
+
+    /// Emit the `#[\NoDiscard]` warning for a discarded call result.
+    fn nodiscard_warning(&mut self, kind: &str, name: &str) {
+        let msg = format!(
+            "The return value of {kind} {name}() should either be used or intentionally ignored by casting it as (void)"
+        );
+        self.raise_error(2, &msg);
+    }
+
+    /// Emit the `#[\Deprecated]` notice for a function or method.
+    fn deprecation_notice(&mut self, func: &crate::Function, class: Option<&str>, name: &str) {
+        let args = func
+            .attrs
+            .iter()
+            .find(|(n, _)| n == "Deprecated")
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default();
+        let message = args.iter().find_map(|v| match v {
+            Value::Str(s) => Some(String::from_utf8_lossy(&s.bytes).into_owned()),
+            _ => None,
+        });
+        let msg = match (message, class) {
+            (Some(m), Some(c)) => format!(
+                "Method {c}::{name}() is deprecated{}, {m}",
+                deprecated_since(&args)
+            ),
+            (Some(m), None) => format!("Function {name}() is deprecated{}, {m}", deprecated_since(&args)),
+            (None, Some(c)) => format!(
+                "Method {c}::{name}() is deprecated{}",
+                deprecated_since(&args)
+            ),
+            (None, None) => format!("Function {name}() is deprecated{}", deprecated_since(&args)),
+        };
+        self.raise_error(8192, &msg);
     }
 
     /// Try to deliver `ex` to an enclosing try in THIS frame at/above `at`.
@@ -4213,6 +4458,10 @@ impl Interp {
 
     /// Raise a user notice/warning (trigger_error) or internal warning.
     fn raise_error(&mut self, level: i64, msg: &str) {
+        // `@` suppresses diagnostics entirely
+        if self.silence_depth > 0 {
+            return;
+        }
         // handlers suppress the default output when they return true
         if let Some(h) = self.error_handlers.last().cloned() {
             let argv = vec![
@@ -4247,6 +4496,10 @@ impl Interp {
 
     /// Emit a PHP-format warning into the output stream.
     fn warn(&mut self, msg: &str) {
+        // `@` suppresses diagnostics entirely
+        if self.silence_depth > 0 {
+            return;
+        }
         // PHP interleaves warnings with output; match the reference format
         let msg = format!("\nWarning: {msg} in {file} on line {line}\n", file = self.entry_file, line = self.current_line);
         match self.ob_stack.last_mut() {
@@ -4263,6 +4516,15 @@ impl Interp {
                 if let Ok(s) = self.call_method(v, "__toString", &[]) {
                     return to_string(&s);
                 }
+            }
+            // internal classes with a __toString surface
+            if class.starts_with("Reflection") {
+                if let Ok(s) = self.call_method(v, "__toString", &[]) {
+                    return to_string(&s);
+                }
+            }
+            if class == "Generator" {
+                return b"Generator".to_vec();
             }
             return b"Object".to_vec();
         }
@@ -4289,6 +4551,325 @@ impl Interp {
     }
 
     /// ArrayObject/ArrayIterator method surface (storage in "storage").
+    /// Build a Reflection* object value carrying props. Internal objects share
+    /// the next handle without consuming it (matches PHP's var_dump numbering).
+    fn reflection_obj(&mut self, class: &str, props: Vec<(&[u8], Value)>) -> Value {
+        // internalized type objects (ReflectionNamedType) share the next
+        // handle without consuming it (zend internals aren't stored objects)
+        let internalized = class == "ReflectionNamedType";
+        if !internalized {
+            self.next_obj_handle += 1;
+        }
+        let mut p = PhpArray::new();
+        for (k, v) in props {
+            p.insert(php_vm::Key::Str(PhpStr::new(k.to_vec())), v);
+        }
+        let handle = if internalized { self.next_obj_handle + 1 } else { self.next_obj_handle };
+        Value::Object(Rc::new(ObjRef {
+            class: Rc::from(class),
+            handle,
+            props: RefCell::new(p),
+        }))
+    }
+
+    fn prop_of<'a>(&self, obj: &'a Value, key: &[u8]) -> Option<Value> {
+        if let Value::Object(o) = obj {
+            o.props
+                .borrow()
+                .get(&php_vm::Key::Str(PhpStr::new(key.to_vec())))
+                .cloned()
+        } else {
+            None
+        }
+    }
+
+    /// Reflection API method surface.
+    fn reflection_method(&mut self, obj: &Value, method: &str, argv: &[Value]) -> Option<Value> {
+        let class = match obj {
+            Value::Object(o) => o.class.to_string(),
+            _ => return None,
+        };
+        let str_of = |v: &Value| -> String { String::from_utf8_lossy(&to_string(v)).into_owned() };
+        match class.as_str() {
+            "ReflectionClass" | "ReflectionObject" => {
+                let target = self.prop_of(obj, b"target")?;
+                let tname = str_of(&target);
+                let def = self.classes.get(&tname).cloned();
+                match method {
+                    "getName" => Some(Value::Str(PhpStr::new(tname.into_bytes()))),
+                    "hasMethod" => {
+                        let m = str_of(argv.first()?);
+                        Some(Value::Bool(self.find_method(&tname, &m).is_some()))
+                    }
+                    "hasProperty" => {
+                        let p = str_of(argv.first()?);
+                        Some(Value::Bool(
+                            self.class_chain_of(&tname)
+                                .iter()
+                                .any(|d| d.props.iter().any(|(n, ..)| n == &p)),
+                        ))
+                    }
+                    "hasConstant" => {
+                        let c = str_of(argv.first()?);
+                        let via_chain = self
+                            .class_chain_of(&tname)
+                            .iter()
+                            .any(|d| d.consts.contains_key(&c));
+                        Some(Value::Bool(via_chain))
+                    }
+                    "getMethod" => {
+                        let m = str_of(argv.first()?);
+                        if self.find_method(&tname, &m).is_some() {
+                            Some(self.reflection_obj(
+                                "ReflectionMethod",
+                                vec![(b"class", target.clone()), (b"name", Value::Str(PhpStr::new(m.into_bytes())))],
+                            ))
+                        } else {
+                            Some(Value::Null)
+                        }
+                    }
+                    "getProperty" => {
+                        let p = str_of(argv.first()?);
+                        Some(self.reflection_obj(
+                            "ReflectionProperty",
+                            vec![(b"class", target.clone()), (b"name", Value::Str(PhpStr::new(p.into_bytes())))],
+                        ))
+                    }
+                    "getConstants" => {
+                        // child constants first, then inherited (PHP merges
+                        // with the child's declarations winning order)
+                        let mut out = PhpArray::new();
+                        for d in self.class_chain_of(&tname).iter().rev() {
+                            for (k, v) in &d.consts {
+                                out.insert(php_vm::Key::Str(PhpStr::new(k.as_bytes().to_vec())), v.clone());
+                            }
+                        }
+                        Some(Value::Array(Rc::new(out)))
+                    }
+                    "getProperties" | "getMethods" => {
+                        let mut out = PhpArray::new();
+                        let chain = self.class_chain_of(&tname);
+                        if method == "getProperties" {
+                            for d in &chain {
+                                for (n, ..) in &d.props {
+                                    out.push(self.reflection_obj(
+                                        "ReflectionProperty",
+                                        vec![(b"class", target.clone()), (b"name", Value::Str(PhpStr::new(n.as_bytes().to_vec())))],
+                                    ));
+                                }
+                            }
+                        } else {
+                            for d in &chain {
+                                for (n, _) in &d.methods {
+                                    out.push(self.reflection_obj(
+                                        "ReflectionMethod",
+                                        vec![(b"class", target.clone()), (b"name", Value::Str(PhpStr::new(n.as_bytes().to_vec())))],
+                                    ));
+                                }
+                            }
+                        }
+                        Some(Value::Array(Rc::new(out)))
+                    }
+                    "newInstance" => {
+                        // (re)construct an instance of the class
+                        match self.construct(&tname, argv) {
+                            Ok(v) => Some(v),
+                            Err(_) => Some(Value::Null),
+                        }
+                    }
+                    "isInstantiable" => Some(Value::Bool(def.map(|d| !d.methods.is_empty()).unwrap_or(false))),
+                    "getParentClass" => match def.as_ref().and_then(|d| d.extends.clone()) {
+                        Some(p) => Some(self.reflection_obj("ReflectionClass", vec![(b"target", Value::Str(PhpStr::new(p.into_bytes())))])),
+                        None => Some(Value::Bool(false)),
+                    },
+                    "__toString" => Some(Value::Str(PhpStr::new(tname.into_bytes()))),
+                    _ => None,
+                }
+            }
+            "ReflectionMethod" | "ReflectionFunction" => {
+                let cname_v = self.prop_of(obj, b"class");
+                let mname = str_of(&self.prop_of(obj, b"name")?);
+                let func = if class == "ReflectionMethod" {
+                    let cname = str_of(&cname_v.clone()?);
+                    self.find_method(&cname, &mname)
+                } else {
+                    match self.functions.get(&mname).cloned() {
+                        Some(f) => Some(f),
+                        None => {
+                            // builtin function: synthesize a param signature
+                            let nparams = match mname.as_str() {
+                                "strlen" | "count" | "strrev" | "ucfirst" | "lcfirst"
+                                | "strtolower" | "strtoupper" | "array_keys" | "array_values"
+                                | "abs" | "intval" | "strval" | "floatval" => 1,
+                                "strpos" | "str_repeat" | "number_format" | "round" | "max" | "min" => 2,
+                                "str_replace" | "substr" | "implode" | "sprintf" => 3,
+                                _ => 0,
+                            };
+                            Some(crate::Function {
+                                ops: crate::OpArray::new(),
+                                params: vec!["arg".to_string(); nparams],
+                                types: vec![None; nparams],
+                                defaults: vec![None; nparams],
+                                by_ref: vec![false; nparams],
+                                is_generator: false,
+                                strict_types: false,
+                                return_type: None,
+                                visibility: 0,
+                                attrs: Vec::new(),
+                            })
+                        }
+                    }
+                }?;
+                match method {
+                    "getName" => Some(Value::Str(PhpStr::new(mname.into_bytes()))),
+                    "isPublic" => Some(Value::Bool(func.visibility == 0)),
+                    "isPrivate" => Some(Value::Bool(func.visibility == 2)),
+                    "isProtected" => Some(Value::Bool(func.visibility == 1)),
+                    "isStatic" => Some(Value::Bool(false)),
+                    "getNumberOfParameters" => Some(Value::Int(func.params.len() as i64)),
+                    "getNumberOfRequiredParameters" => Some(Value::Int(
+                        func.defaults
+                            .iter()
+                            .take_while(|d| d.is_none())
+                            .count() as i64,
+                    )),
+                    "getParameters" => {
+                        let mut out = PhpArray::new();
+                        for (i, p) in func.params.iter().enumerate() {
+                            let ty = func
+                                .types
+                                .get(i)
+                                .and_then(|t| t.as_ref())
+                                .map(|t| type_name(t).to_string());
+                            out.push(self.reflection_obj(
+                                "ReflectionParameter",
+                                vec![
+                                    (b"class", cname_v.clone().unwrap_or(Value::Null)),
+                                    (b"function", Value::Str(PhpStr::new(mname.as_bytes().to_vec()))),
+                                    (b"name", Value::Str(PhpStr::new(p.as_bytes().to_vec()))),
+                                    (
+                                        b"type",
+                                        ty.map(|t| Value::Str(PhpStr::new(t.into_bytes())))
+                                            .unwrap_or(Value::Null),
+                                    ),
+                                    (
+                                        b"default",
+                                        func.defaults.get(i).cloned().flatten().unwrap_or(Value::Null),
+                                    ),
+                                ],
+                            ));
+                        }
+                        Some(Value::Array(Rc::new(out)))
+                    }
+                    "getReturnType" => match &func.return_type {
+                        Some(t) => Some(self.reflection_obj(
+                            "ReflectionNamedType",
+                            vec![(b"name", Value::Str(PhpStr::new(type_name(t).as_bytes().to_vec())))],
+                        )),
+                        None => Some(Value::Null),
+                    },
+                    "invoke" => {
+                        // method: invoke(obj, ...args); static: obj may be null
+                        if class == "ReflectionMethod" {
+                            let this = argv.first().cloned()?;
+                            let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                            let result = if matches!(this, Value::Null) {
+                                // static call through the reflected class
+                                let cname = str_of(&self.prop_of(obj, b"class")?);
+                                match self.find_method(&cname, &mname) {
+                                    Some(f) => self
+                                        .invoke_with_class(&f, &rest, Some(cname))
+                                        .unwrap_or(Value::Null),
+                                    None => Value::Null,
+                                }
+                            } else {
+                                self.call_method(&this, &mname, &rest).unwrap_or(Value::Null)
+                            };
+                            Some(result)
+                        } else {
+                            match self.functions.get(&mname).cloned() {
+                                Some(f) => {
+                                    let v = self
+                                        .invoke_with_class_and_this(&f, argv, None, None)
+                                        .unwrap_or(Value::Null);
+                                    Some(v)
+                                }
+                                None => Some(self.call(&mname, argv)),
+                            }
+                        }
+                    }
+                    "__toString" => Some(Value::Str(PhpStr::new(mname.into_bytes()))),
+                    _ => None,
+                }
+            }
+            "ReflectionParameter" => {
+                let name = str_of(&self.prop_of(obj, b"name")?);
+                let ty = self.prop_of(obj, b"type")?;
+                let default = self.prop_of(obj, b"default")?;
+                match method {
+                    "getName" => Some(Value::Str(PhpStr::new(name.into_bytes()))),
+                    "getType" => {
+                        if matches!(ty, Value::Null) {
+                            Some(Value::Null)
+                        } else {
+                            let tn = str_of(&ty);
+                            Some(self.reflection_obj(
+                                "ReflectionNamedType",
+                                vec![(b"name", Value::Str(PhpStr::new(tn.into_bytes())))],
+                            ))
+                        }
+                    }
+                    "isDefaultValueAvailable" => Some(Value::Bool(!matches!(default, Value::Null))),
+                    "getDefaultValue" => Some(default),
+                    "hasType" => Some(Value::Bool(!matches!(ty, Value::Null))),
+                    "__toString" => Some(Value::Str(PhpStr::new(name.into_bytes()))),
+                    _ => None,
+                }
+            }
+            "ReflectionNamedType" => {
+                let name = str_of(&self.prop_of(obj, b"name")?);
+                match method {
+                    "__toString" => Some(Value::Str(PhpStr::new(name.into_bytes()))),
+                    "getName" => Some(Value::Str(PhpStr::new(name.into_bytes()))),
+                    "allowsNull" => Some(Value::Bool(false)),
+                    "isBuiltin" => Some(Value::Bool(matches!(
+                        name.as_str(),
+                        "int" | "float" | "string" | "bool" | "array" | "callable" | "iterable" | "mixed" | "void" | "null" | "false" | "true"
+                    ))),
+                    _ => None,
+                }
+            }
+            "ReflectionProperty" => {
+                let cname = str_of(&self.prop_of(obj, b"class")?);
+                let pname = str_of(&self.prop_of(obj, b"name")?);
+                match method {
+                    "getName" => Some(Value::Str(PhpStr::new(pname.clone().into_bytes()))),
+                    "isPublic" | "isPrivate" | "isProtected" => {
+                        let vis = self
+                            .class_chain_of(&cname)
+                            .iter()
+                            .find_map(|d| d.props.iter().find(|(n, ..)| n == &pname).map(|(_, _, _, _, v, _)| *v))
+                            .unwrap_or(0);
+                        Some(Value::Bool(
+                            (method == "isPublic" && vis == 0)
+                                || (method == "isPrivate" && vis == 2)
+                                || (method == "isProtected" && vis == 1),
+                        ))
+                    }
+                    "getValue" => {
+                        let o = argv.first().cloned().unwrap_or(Value::Null);
+                        match self.call_method(&o, "__get", &[Value::Str(PhpStr::new(pname.into_bytes()))]) {
+                            Ok(v) => Some(v),
+                            Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn spl_array_method(&mut self, obj: &Value, method: &str, argv: &[Value]) -> Option<Value> {
         let storage = |o: &Value| -> Option<Rc<PhpArray>> {
             if let Value::Object(o) = o {
@@ -4583,6 +5164,30 @@ fn php_sprintf(fmt: &[u8], args: &[Value]) -> Vec<u8> {
 }
 
 /// If the value is an internal error-signal object, return it for throwing.
+/// The `since:` clause text of a `#[\Deprecated]` attribute's args.
+fn deprecated_since(args: &[Value]) -> String {
+    // Args are positional in our compile; `since` is the second string arg.
+    let strs: Vec<&str> = args
+        .iter()
+        .filter_map(|v| match v {
+            Value::Str(s) => Some(std::str::from_utf8(&s.bytes).unwrap_or("")),
+            _ => None,
+        })
+        .collect();
+    // message=..., since=... → take the last string as `since` when >1
+    if strs.len() > 1 {
+        format!(" since {}", strs[strs.len() - 1])
+    } else {
+        String::new()
+    }
+}
+
+/// Count matches of a compiled pattern in `s` (replacement count for
+/// preg_replace's `&$count`).
+fn count_matches(re: &regex::Regex, s: &str) -> i64 {
+    re.find_iter(s).count() as i64
+}
+
 fn is_runtime_error_value(v: &Value) -> Option<Value> {
     match v {
         Value::Object(o)
@@ -4941,6 +5546,7 @@ fn dummy_def() -> crate::ClassDef {
         methods: Default::default(),
         props: Vec::new(),
         consts: Default::default(),
+        attrs: Vec::new(),
     }
 }
 

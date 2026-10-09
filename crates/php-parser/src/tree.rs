@@ -372,7 +372,15 @@ fn attributes_rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Attribute>) {
 fn attribute(ctx: &Ctx, n: &PNode) -> Attribute {
     // attribute: T_ATTRIBUTE backup_doc_comment attribute_group possible_comma ']'
     let group = &children(n)[2];
-    attribute_decl_into(ctx, group, None)
+    // attribute_group: attribute_decl | attribute_group ',' attribute_decl
+    // base production: the group's single child is the attribute_decl itself
+    let gc = children(group);
+    let decl = if gc.len() == 1 && ridx(&gc[0]) == zend_y::R_ATTRIBUTE_DECL {
+        &gc[0]
+    } else {
+        group
+    };
+    attribute_decl_into(ctx, decl, None)
 }
 
 /// attribute_decl: class_name | class_name argument_list

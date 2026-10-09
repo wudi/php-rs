@@ -42,6 +42,8 @@ pub struct ClassDef {
     pub props: Vec<(String, Option<Value>, bool, Option<crate::ParamType>, u8, u8)>,
     /// Class constants.
     pub consts: std::collections::HashMap<String, Value>,
+    /// Declared attributes (name, args).
+    pub attrs: Vec<(String, Vec<Value>)>,
 }
 
 impl Compiler {
@@ -78,6 +80,44 @@ fn param_type(t: &Option<php_ast::Type>) -> Option<crate::ParamType> {
         },
         _ => None,
     }
+}
+
+/// Compile a constant expression to a Value (attribute args, defaults).
+fn const_expr_value(e: &Expr) -> Option<Value> {
+    match &e.kind {
+        ExprKind::Int(i) => Some(Value::Int(*i)),
+        ExprKind::Float(x) => Some(Value::Float(*x)),
+        ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
+        ExprKind::Const(n) => match &n.text[..] {
+            b"true" => Some(Value::Bool(true)),
+            b"false" => Some(Value::Bool(false)),
+            b"null" => Some(Value::Null),
+            _ => None,
+        },
+        ExprKind::Unary(php_ast::UnaryOp::Minus, x) => match const_expr_value(x) {
+            Some(Value::Int(i)) => Some(Value::Int(-i)),
+            Some(Value::Float(f)) => Some(Value::Float(-f)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Normalize attribute name (strip a leading `\`) and evaluate constant args.
+fn compile_attrs(attrs: &[Attribute]) -> Vec<(String, Vec<Value>)> {
+    attrs
+        .iter()
+        .map(|a| {
+            let name = String::from_utf8_lossy(&a.name.text).into_owned();
+            let name = name.trim_start_matches('\\').to_string();
+            let args = a
+                .args
+                .iter()
+                .filter_map(|arg| const_expr_value(&arg.value))
+                .collect();
+            (name, args)
+        })
+        .collect()
 }
 
 pub fn compile_program(program: &Program) -> Compiled {
@@ -191,7 +231,29 @@ impl Compiler {
         self.current_line = s.line;
         match &s.kind {
             StmtKind::Expr(e) => {
-                self.expr_to(e);
+                // calls whose result is discarded can trigger #[\NoDiscard]
+                let v = self.expr_to(e);
+                let is_call = matches!(
+                    e.kind,
+                    ExprKind::Call(..)
+                        | ExprKind::MethodCall(..)
+                        | ExprKind::NullsafeMethodCall(..)
+                        | ExprKind::StaticCall(..)
+                );
+                if is_call {
+                    if let crate::Operand::Tmp(i) = v {
+                        // find the trailing call op writing this tmp
+                        for op in self.ops.ops.iter_mut().rev() {
+                            match op.result {
+                                Some(crate::Operand::Tmp(j)) if j == i => {
+                                    op.discard = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
             }
             StmtKind::Echo(exprs) => {
                 for e in exprs {
@@ -542,7 +604,7 @@ impl Compiler {
                 let ret_ty = param_type(&f.return_type);
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
-                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0 });
+                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, attrs: compile_attrs(&f.attrs) });
             }
             StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
                 self.break_stack.push(Vec::new());
@@ -921,6 +983,7 @@ impl Compiler {
                     args: argv,
                     jump: None,
                     line: self.current_line,
+                    discard: false,
                 });
                 t
             }
@@ -963,6 +1026,13 @@ impl Compiler {
                     self.emit(opcode, v, None, Some(t.clone()));
                     t
                 }
+            }
+            ExprKind::Silence(inner) => {
+                // @expr: suppress diagnostics while evaluating expr
+                self.emit(OpKind::BeginSilence, Operand::Const(Value::Null), None, None);
+                let v = self.expr(inner);
+                self.emit(OpKind::EndSilence, Operand::Const(Value::Null), None, None);
+                v
             }
             ExprKind::AssignOp(op, target, value) => {
                 // compound assignment: desugar to op(target, value) then assign
@@ -1054,7 +1124,6 @@ impl Compiler {
             ExprKind::NullsafeMethodCall(obj, name, args) => {
                 // obj?->m(...): a null obj short-circuits the call, yielding null
                 let o = self.expr(obj);
-                let t = self.tmp();
                 let ok = self.tmp();
                 self.emit(OpKind::IsNotNull, o.clone(), None, Some(ok.clone()));
                 let jz = self.emit(OpKind::JmpZEx, ok, None, None);
@@ -1066,7 +1135,8 @@ impl Compiler {
                     MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
                     MemberName::Expr(_) => String::new(),
                 };
-                self.ops.emit_method_call(o, &mname, argv, Some(t.clone()));
+                let t = self.tmp();
+                self.ops.emit_method_call(o, &mname, argv, Some(t.clone()), self.current_line);
                 let jmp = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
                 let null_at = self.ops.ops.len();
                 if let Some(op) = self.ops.ops.get_mut(jz) {
@@ -1095,6 +1165,7 @@ impl Compiler {
                     &mname,
                     argv,
                     Some(t.clone()),
+                    self.current_line,
                 );
                 t
             }
@@ -1144,7 +1215,7 @@ impl Compiler {
                     MemberName::Expr(_) => String::new(),
                 };
                 let t = self.tmp();
-                self.ops.emit_static_call(&cname, &mname, argv, Some(t.clone()));
+                self.ops.emit_static_call(&cname, &mname, argv, Some(t.clone()), self.current_line);
                 t
             }
             ExprKind::ClassConst(class, name) => {
@@ -1265,7 +1336,7 @@ impl Compiler {
                 let ret_ty = param_type(&a.return_type);
                 self.closures.insert(
                     my_id,
-                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0 },
+                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, attrs: Vec::new() },
                 );
                 self.closure_uses.insert(my_id, all_uses);
                 // make the transitive names visible in THIS frame too so an
@@ -1341,7 +1412,7 @@ impl Compiler {
                 for (nid, nu) in fc.closure_uses {
                     self.closure_uses.insert(nid, nu);
                 }
-                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0 });
+                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, attrs: Vec::new() });
                 self.closure_uses.insert(id, uses.clone());
                 let t = self.tmp();
                 self.emit(
@@ -1676,7 +1747,7 @@ impl Compiler {
                     let mut ops = fc.ops;
                     ops.cv_names = fc.cv;
                     let vis = if meth.modifiers.private { 2u8 } else if meth.modifiers.protected { 1u8 } else { 0u8 };
-                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis });
+                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, attrs: compile_attrs(&meth.attrs) });
                 }
                 Member::Properties { modifiers, props: plist, ty, .. } => {
                     let pty = param_type(ty);
@@ -1739,6 +1810,7 @@ impl Compiler {
                                             strict_types: self.fstrict(),
                                             return_type: None,
                                             visibility: 0,
+                                            attrs: Vec::new(),
                                         },
                                     );
                                 } else {
@@ -1774,6 +1846,7 @@ impl Compiler {
                                             strict_types: self.fstrict(),
                                             return_type: None,
                                             visibility: 0,
+                                            attrs: Vec::new(),
                                         },
                                     );
                                 }
@@ -1816,7 +1889,7 @@ impl Compiler {
             .collect();
         self.classes.insert(
             name,
-            ClassDef { name: String::new(), extends, interfaces, methods, props, consts },
+            ClassDef { name: String::new(), extends, interfaces, methods, props, consts, attrs: compile_attrs(&c.attrs) },
         );
     }
 

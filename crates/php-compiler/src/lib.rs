@@ -27,6 +27,9 @@ pub struct Op {
     pub jump: Option<usize>,
     /// Source line (for diagnostics).
     pub line: u32,
+    /// The result of this call op is discarded (expression statement) —
+    /// enables `#[\NoDiscard]` warnings.
+    pub discard: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +119,8 @@ pub enum OpKind {
     AssignStrDim,
     UnsetDim,
     Count,
+    BeginSilence,
+    EndSilence,
     // calls & returns (subset for now)
     DoFcalls,
     Return,
@@ -145,12 +150,13 @@ impl OpArray {
         op2: Option<Operand>,
         result: Option<Operand>,
     ) -> usize {
-        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), jump: None, line: 0 });
+        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), jump: None, line: 0, discard: false });
         self.ops.len() - 1
     }
 
     /// Object construction: op1 = class name const, args = argv.
     pub fn emit_new(&mut self, class: &str, args: Vec<Operand>, result: Option<Operand>) -> usize {
+        let i = self.ops.len();
         self.ops.push(Op {
             kind: OpKind::New,
             op1: Some(Operand::Const(Value::str(class))),
@@ -159,18 +165,22 @@ impl OpArray {
             args,
             jump: None,
             line: 0,
+            discard: false,
         });
-        self.ops.len() - 1
+        i
     }
 
     /// Instance method call: op1 = object, op2 = method name, args = argv.
+    /// `line` fills the op's source line (0 = unknown).
     pub fn emit_method_call(
         &mut self,
         obj: Operand,
         method: &str,
         args: Vec<Operand>,
         result: Option<Operand>,
+        line: u32,
     ) -> usize {
+        let i = self.ops.len();
         self.ops.push(Op {
             kind: OpKind::MethodCall,
             op1: Some(obj),
@@ -178,9 +188,10 @@ impl OpArray {
             result,
             args,
             jump: None,
-            line: 0,
+            line,
+            discard: false,
         });
-        self.ops.len() - 1
+        i
     }
 
     /// Static method call: op1 = class word, op2 = method name, args = argv.
@@ -190,7 +201,9 @@ impl OpArray {
         method: &str,
         args: Vec<Operand>,
         result: Option<Operand>,
+        line: u32,
     ) -> usize {
+        let i = self.ops.len();
         self.ops.push(Op {
             kind: OpKind::StaticCallOp,
             op1: Some(Operand::Const(Value::str(class))),
@@ -198,13 +211,15 @@ impl OpArray {
             result,
             args,
             jump: None,
-            line: 0,
+            line,
+            discard: false,
         });
-        self.ops.len() - 1
+        i
     }
 
     /// Static declaration: op1 = CV slot, op2 = unique id, args = [init].
     pub fn emit_static(&mut self, cv: Operand, id: u64, init: Option<Operand>) -> usize {
+        let i = self.ops.len();
         self.ops.push(Op {
             kind: OpKind::StaticInit,
             op1: Some(cv),
@@ -213,8 +228,9 @@ impl OpArray {
             args: init.into_iter().collect(),
             jump: None,
             line: 0,
+            discard: false,
         });
-        self.ops.len() - 1
+        i
     }
 
     pub fn emit_call(
@@ -223,6 +239,7 @@ impl OpArray {
         args: Vec<Operand>,
         result: Option<Operand>,
     ) -> usize {
+        let i = self.ops.len();
         self.ops.push(Op {
             kind: OpKind::DoFcalls,
             op1: Some(Operand::Const(Value::str(name))),
@@ -231,8 +248,9 @@ impl OpArray {
             args,
             jump: None,
             line: 0,
+            discard: false,
         });
-        self.ops.len() - 1
+        i
     }
 }
 
@@ -275,6 +293,8 @@ pub struct Function {
     pub return_type: Option<ParamType>,
     /// Method visibility: 0 public, 1 protected, 2 private.
     pub visibility: u8,
+    /// Declared attributes (name, args) — `\Deprecated`, `\NoDiscard`…
+    pub attrs: Vec<(String, Vec<Value>)>,
 }
 
 /// Array key for a `Value` key expression (zend: array_key_to_index).
