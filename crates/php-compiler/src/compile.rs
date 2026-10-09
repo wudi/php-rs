@@ -854,7 +854,7 @@ impl Compiler {
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
                 let fname = String::from_utf8_lossy(&f.name).into_owned();
-                self.functions.insert(name, crate::Function { name: fname, ret_by_ref: f.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx, attrs: compile_attrs(self, &f.attrs) });
+                self.functions.insert(name, crate::Function { name: fname, file: self.filename.clone(), ret_by_ref: f.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx, attrs: compile_attrs(self, &f.attrs) });
             }
             StmtKind::Foreach { subject, key, value, by_ref, body } => {
                 self.break_stack.push(Vec::new());
@@ -1717,7 +1717,7 @@ impl Compiler {
                 let ret_ty = param_type(&a.return_type);
                 self.closures.insert(
                     my_id,
-                    crate::Function { name: "{closure}".into(), ret_by_ref: a.by_ref, ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx: a.params.iter().position(|p| p.variadic), attrs: compile_attrs(self, &a.attrs) },
+                    crate::Function { name: "{closure}".into(), file: self.filename.clone(), ret_by_ref: a.by_ref, ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx: a.params.iter().position(|p| p.variadic), attrs: compile_attrs(self, &a.attrs) },
                 );
                 self.closure_uses.insert(my_id, all_uses);
                 // make the transitive names visible in THIS frame too so an
@@ -1785,7 +1785,7 @@ impl Compiler {
                 for (nid, nu) in fc.closure_uses {
                     self.closure_uses.insert(nid, nu);
                 }
-                self.closures.insert(id, crate::Function { name: "{closure}".into(), ret_by_ref: c.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx: c.params.iter().position(|p| p.variadic), attrs: compile_attrs(self, &c.attrs) });
+                self.closures.insert(id, crate::Function { name: "{closure}".into(), file: self.filename.clone(), ret_by_ref: c.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx: c.params.iter().position(|p| p.variadic), attrs: compile_attrs(self, &c.attrs) });
                 self.closure_uses.insert(id, uses.clone());
                 let t = self.tmp();
                 self.emit(
@@ -2120,7 +2120,7 @@ impl Compiler {
                     ops.cv_names = fc.cv;
                     let vis = if meth.modifiers.private { 2u8 } else if meth.modifiers.protected { 1u8 } else { 0u8 };
                     let full_name = format!("{name}::{}", mname);
-                    methods.insert(mname, crate::Function { name: full_name, ret_by_ref: meth.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, variadic_idx, attrs: compile_attrs(self, &meth.attrs) });
+                    methods.insert(mname, crate::Function { name: full_name, file: self.filename.clone(), ret_by_ref: meth.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, variadic_idx, attrs: compile_attrs(self, &meth.attrs) });
                 }
                 Member::Properties { modifiers, props: plist, ty, .. } => {
                     let pty = param_type(ty);
@@ -2173,6 +2173,7 @@ impl Compiler {
                                         fname.clone(),
                                         crate::Function {
                                             name: fname,
+                                            file: self.filename.clone(),
                                             ret_by_ref: false,
                                             ops,
                                             params: vec![String::from_utf8_lossy(
@@ -2215,6 +2216,7 @@ impl Compiler {
                                         fname.clone(),
                                         crate::Function {
                                             name: fname,
+                                            file: self.filename.clone(),
                                             ret_by_ref: false,
                                             ops,
                                             params: vec![],
@@ -2236,12 +2238,7 @@ impl Compiler {
                     }
                     for p in plist {
                         let default = match &p.default {
-                            Some(d) => match &d.kind {
-                                ExprKind::Int(i) => Some(Value::Int(*i)),
-                                ExprKind::Float(x) => Some(Value::Float(*x)),
-                                ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
-                                _ => None,
-                            },
+                            Some(d) => default_value(self, d),
                             None => None,
                         };
                         let is_static = modifiers.is_static;
@@ -2251,12 +2248,8 @@ impl Compiler {
                 }
                 Member::Consts { consts: clist, .. } => {
                     for cn in clist {
-                        let v = match &cn.value.kind {
-                            ExprKind::Int(i) => Value::Int(*i),
-                            ExprKind::Float(x) => Value::Float(*x),
-                            ExprKind::Str(s) => Value::Str(PhpStr::new(s.clone())),
-                            _ => Value::Null,
-                        };
+                        let v = default_value(self, &cn.value)
+                            .unwrap_or(Value::Null);
                         consts.insert(String::from_utf8_lossy(&cn.name).into_owned(), v);
                     }
                 }

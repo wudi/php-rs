@@ -306,6 +306,8 @@ pub enum ParamType {
 pub struct Function {
     /// Declared name ("f", "C::m" for methods, "{closure}" for closures).
     pub name: String,
+    /// Source file (nested relative includes resolve against its dir).
+    pub file: String,
     /// Declared `&` on the function — returns by reference.
     pub ret_by_ref: bool,
     pub ops: OpArray,

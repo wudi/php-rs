@@ -261,6 +261,9 @@ pub struct Interp {
     exception_handlers: Vec<Value>,
     // all user-class objects ever constructed, for shutdown __destruct.
     live_objects: Vec<Rc<ObjRef>>,
+    // dir of each file in the include chain (php resolves nested relative
+    // includes against the including file's directory, then cwd)
+    include_dirs: Vec<String>,
     // Closure::bind receivers keyed by closure id.
     closure_this: std::collections::HashMap<u64, Value>,
     // Closure::bind scopes (class names) keyed by closure id.
@@ -340,6 +343,7 @@ impl Interp {
             error_handlers: Vec::new(),
             exception_handlers: Vec::new(),
             live_objects: Vec::new(),
+            include_dirs: Vec::new(),
             closure_this: std::collections::HashMap::new(),
             closure_scope: std::collections::HashMap::new(),
             fcc_targets: std::collections::HashMap::new(),
@@ -4649,7 +4653,13 @@ impl Interp {
             }
             _ => {
                 // include/require [once]
-                let file = cwd.join(String::from_utf8_lossy(&to_string(path)).into_owned());
+                let rel = String::from_utf8_lossy(&to_string(path)).into_owned();
+                let file = self
+                    .include_dirs
+                    .last()
+                    .map(|d| std::path::PathBuf::from(d).join(&rel))
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| cwd.join(&rel));
                 let once = flag == 1 || flag == 3;
                 let canon = file.canonicalize().unwrap_or_else(|_| file.clone());
                 let key = format!("{canon:?}");
@@ -4691,8 +4701,13 @@ impl Interp {
                 }
                 // rewrite the compiled ops' CV operands through the map
                 let ops = remap_cvs(&compiled.main.ops, &slot_map);
+                // nested relative includes resolve against this file's dir
+                if let Some(d) = file.parent() {
+                    self.include_dirs.push(d.to_string_lossy().into_owned());
+                }
                 let mut etmps: Vec<Value> = Vec::new();
                 let ret = self.run_frame(&ops, &mut etmps);
+                self.include_dirs.pop();
                 // drop only the appended slots (new variables persist per PHP:
                 // actually include-scope vars persist in the parent too, so
                 // keep them; just restore the names list state)
@@ -5356,6 +5371,15 @@ impl Interp {
         let saved_names = std::mem::replace(&mut self.current_cv_names, func.ops.cv_names.clone());
         let saved_class = std::mem::replace(&mut self.current_class, class_ctx);
         let saved_ret_by_ref = std::mem::replace(&mut self.cur_ret_by_ref, func.ret_by_ref);
+        // functions carry their source file: relative includes inside them
+        // resolve against that file's directory (php include semantics)
+        let pushed_dir = std::path::Path::new(&func.file)
+            .parent()
+            .map(|d| d.to_string_lossy().into_owned())
+            .filter(|d| !d.is_empty());
+        if let Some(d) = pushed_dir.clone() {
+            self.include_dirs.push(d);
+        }
         let fname = self.caller_fn_name.clone();
         let _ = std::mem::replace(&mut self.caller_fn_name, fname.clone());
         // stack trace: record the caller's line at this call
@@ -5381,6 +5405,9 @@ impl Interp {
         self.current_cv_names = saved_names;
         self.current_class = saved_class;
         self.cur_ret_by_ref = saved_ret_by_ref;
+        if pushed_dir.is_some() {
+            self.include_dirs.pop();
+        }
         // declared return type: coerce (weak) or fail with TypeError
         let rt = func.return_type.clone();
         let v_owned;
@@ -6617,6 +6644,7 @@ impl Interp {
                             }
                             Some(crate::Function {
                                 name: mname.clone(),
+                                file: self.entry_file.clone(),
                                 ret_by_ref: false,
                                 ops: crate::OpArray::new(),
                                 params: vec!["arg".to_string(); nparams],
