@@ -5704,16 +5704,35 @@ impl Interp {
     }
 
     fn call_callback_inner(&mut self, cb: &Value, argv: &[Value]) -> Result<Value, Value> {
-        match cb {
-            Value::Closure(cl) => self.invoke_closure(cl, argv),
-            Value::Str(name) => {
-                let name = String::from_utf8_lossy(&name.bytes).into_owned();
-                match self.functions.get(&name).cloned() {
-                    Some(f) => self.invoke_frame(&f, argv, None, None, false),
-                    None => Ok(Value::Null),
+        if let Value::Closure(cl) = cb {
+            return self.invoke_closure(cl, argv);
+        }
+        // every other callable form goes through resolve_callable
+        // ("fn", "Cls::m", [obj, "m"], [Class, "m"], __invoke objects)
+        match self.resolve_callable(Some(cb)) {
+            Some(Callable::Direct(v)) => match &v {
+                Value::Object(_) => self.call_method(&v, "__invoke", argv),
+                Value::Closure(cl) => self.invoke_closure(cl, argv),
+                Value::Str(name) => {
+                    let name = String::from_utf8_lossy(&name.bytes).into_owned();
+                    match self.functions.get(&name).cloned() {
+                        Some(f) => self.invoke_frame(&f, argv, None, None, false),
+                        None => Ok(Value::Null),
+                    }
                 }
-            }
-            _ => Ok(Value::Null),
+                _ => Ok(Value::Null),
+            },
+            Some(Callable::Method(class, method, this)) => match this {
+                Some(o) => self.call_method(&o, &method, argv),
+                None => {
+                    let target = self.resolve_class_word(&class);
+                    match self.find_method(&target, &method) {
+                        Some(f) => self.invoke_frame(&f, argv, Some(target), None, false),
+                        None => Ok(Value::Null),
+                    }
+                }
+            },
+            None => Ok(Value::Null),
         }
     }
 
