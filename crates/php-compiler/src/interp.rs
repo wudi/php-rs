@@ -1948,6 +1948,10 @@ impl Interp {
                         pc += 1;
                         continue;
                     }
+                    // null auto-vivifies into an array ($b[0] = x on unset $b)
+                    if matches!(arr, Value::Null) {
+                        arr = Value::Array(Rc::new(PhpArray::new()));
+                    }
                     match &mut arr {
                         Value::Array(a) => {
                             let a = Rc::make_mut(a);

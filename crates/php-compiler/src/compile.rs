@@ -913,13 +913,11 @@ impl Compiler {
                         }
                     }
                     _ => {
-                        let v = self.expr(value);
-                        if ref_base.is_some() {
+                        let v = self.assign(value, t.clone());
+                        if ref_base.is_some() && matches!(v, Operand::Cvs(_)) {
                             // by-ref value: alias the element cell (a plain
                             // Assign would deref the tmp through load())
                             self.emit(OpKind::MakeRef, v, Some(t), None);
-                        } else {
-                            self.emit(OpKind::Assign, v, Some(t), None);
                         }
                     }
                 }
