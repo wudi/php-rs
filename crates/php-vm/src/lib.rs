@@ -20,6 +20,8 @@ pub enum Value {
     Str(Rc<PhpStr>),
     Array(Rc<PhpArray>),
     Object(Rc<ObjRef>),
+    /// Anonymous function with captured variables.
+    Closure(Rc<ClosureVal>),
     /// A `&$var` reference.
     Ref(Rc<RefCell<Value>>),
 }
@@ -60,6 +62,20 @@ fn hash_str(bytes: &[u8]) -> u32 {
         h = h.wrapping_mul(33).wrapping_add(b as u32);
     }
     h
+}
+
+/// A closure: userland function + captured variables.
+pub struct ClosureVal {
+    /// Unique compile-time id (key into the compiler's closure table).
+    pub id: u64,
+    /// Captured variable values by name.
+    pub bound: std::cell::RefCell<std::collections::HashMap<String, Value>>,
+}
+
+impl std::fmt::Debug for ClosureVal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClosureVal").field("id", &self.id).finish()
+    }
 }
 
 pub struct ObjRef {
@@ -162,7 +178,7 @@ impl Value {
             Value::Float(f) => *f == 0.0,
             Value::Str(s) => s.bytes.is_empty() || s.bytes == b"0",
             Value::Array(a) => a.len() == 0,
-            Value::Object(_) => false,
+            Value::Object(_) | Value::Closure(_) => false,
             Value::Ref(_) => unreachable!(),
         }
     }

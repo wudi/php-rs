@@ -13,6 +13,8 @@ pub struct Compiled {
     pub main: OpArray,
     pub functions: std::collections::HashMap<String, Function>,
     pub classes: std::collections::HashMap<String, ClassDef>,
+    /// Closures by id: (function, captured variable names).
+    pub closures: std::collections::HashMap<u64, (Function, Vec<String>)>,
 }
 
 /// A compiled class: method functions plus declared property defaults.
@@ -54,7 +56,15 @@ pub fn compile_program_in(program: &Program, filename: &str) -> Compiled {
     c.ops.emit(OpKind::Return, Some(Operand::Const(Value::Null)), None, None);
     let mut main = c.ops;
     main.cv_names = c.cv;
-    Compiled { main, functions: c.functions, classes: c.classes }
+    let functions = c.functions;
+    let classes = c.classes;
+    let closure_uses = c.closure_uses;
+    let closures: std::collections::HashMap<u64, (Function, Vec<String>)> = c
+        .closures
+        .into_iter()
+        .map(|(id, f)| (id, (f, closure_uses.get(&id).cloned().unwrap_or_default())))
+        .collect();
+    Compiled { main, functions, classes, closures }
 }
 
 struct Compiler {
@@ -65,6 +75,10 @@ struct Compiler {
     filename: String,
     /// Unique id source for static declarations.
     next_static_id: u64,
+    /// Unique id source for closures.
+    next_closure_id: u64,
+    closures: std::collections::HashMap<u64, Function>,
+    closure_uses: std::collections::HashMap<u64, Vec<String>>,
     functions: std::collections::HashMap<String, Function>,
     classes: std::collections::HashMap<String, ClassDef>,
     /// Jump sites needing the end-of-construct target (break), by depth.
@@ -83,6 +97,9 @@ impl Compiler {
             cv: Vec::new(),
             filename: String::new(),
             next_static_id: 0,
+            next_closure_id: 0,
+            closures: std::collections::HashMap::new(),
+            closure_uses: std::collections::HashMap::new(),
             functions: std::collections::HashMap::new(),
             classes: std::collections::HashMap::new(),
             break_stack: Vec::new(),
@@ -758,18 +775,27 @@ impl Compiler {
                 t
             }
             ExprKind::Call(callee, args) => {
-                // only simple name calls for now
-                let name = match &callee.kind {
-                    ExprKind::Name(n) => Some(n.text.clone()),
-                    ExprKind::Const(n) => Some(n.text.clone()),
-                    _ => None,
-                };
                 let argv: Vec<Operand> = match args {
                     Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
                     None => Vec::new(),
                 };
                 let t = self.tmp();
-                self.ops.emit_call(&String::from_utf8_lossy(&name.unwrap_or_default()), argv, Some(t.clone()));
+                // simple name call vs dynamic callee (closure variable)
+                let callee_op = match &callee.kind {
+                    ExprKind::Name(n) => {
+                        Operand::Const(Value::Str(PhpStr::new(n.text.clone())))
+                    }
+                    ExprKind::Const(n) => Operand::Const(Value::Str(PhpStr::new(n.text.clone()))),
+                    _ => self.expr(callee),
+                };
+                self.ops.ops.push(crate::Op {
+                    kind: OpKind::DoFcalls,
+                    op1: Some(callee_op),
+                    op2: None,
+                    result: Some(t.clone()),
+                    args: argv,
+                    jump: None,
+                });
                 t
             }
             ExprKind::Conditional(c, m, e) => {
@@ -996,6 +1022,72 @@ impl Compiler {
                     OpKind::InstanceofOp,
                     o,
                     Some(Operand::Const(Value::str(cname))),
+                    Some(t.clone()),
+                );
+                t
+            }
+            ExprKind::Closure(c) => {
+                // allocate THIS closure's id before compiling the body so that
+                // nested closures continue the sequence
+                let my_id = self.next_closure_id;
+                self.next_closure_id += 1;
+                let mut fc = Compiler::new();
+                fc.filename = self.filename.clone();
+                fc.next_closure_id = self.next_closure_id;
+                // `use` variables are CVs of the enclosing (this) frame too,
+                // so nested closures can capture them by name
+                for u in &c.uses {
+                    fc.cv(&String::from_utf8_lossy(&u.name).into_owned());
+                }
+                // parameters are always CVs, even when unused in the body
+                for p in &c.params {
+                    fc.cv(&String::from_utf8_lossy(&p.name).into_owned());
+                }
+                for st in &c.body {
+                    fc.stmt(st);
+                }
+                fc.ops.emit(OpKind::Return, Some(Operand::Const(Value::Null)), None, None);
+                let params = c
+                    .params
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+                    .collect();
+                let defaults = c
+                    .params
+                    .iter()
+                    .map(|p| match &p.default {
+                        Some(d) => match &d.kind {
+                            ExprKind::Int(i) => Some(Value::Int(*i)),
+                            ExprKind::Float(x) => Some(Value::Float(*x)),
+                            ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
+                            _ => None,
+                        },
+                        None => None,
+                    })
+                    .collect();
+                let by_ref = c.params.iter().map(|p| p.by_ref).collect();
+                let uses: Vec<String> = c
+                    .uses
+                    .iter()
+                    .map(|u| String::from_utf8_lossy(&u.name).into_owned())
+                    .collect();
+                let mut ops = fc.ops;
+                ops.cv_names = fc.cv;
+                let id = my_id;
+                self.next_closure_id = fc.next_closure_id;
+                for (nid, nf) in fc.closures {
+                    self.closures.insert(nid, nf);
+                }
+                for (nid, nu) in fc.closure_uses {
+                    self.closure_uses.insert(nid, nu);
+                }
+                self.closures.insert(id, crate::Function { ops, params, defaults, by_ref });
+                self.closure_uses.insert(id, uses.clone());
+                let t = self.tmp();
+                self.emit(
+                    OpKind::MakeClosure,
+                    Operand::Const(Value::Int(id as i64)),
+                    None,
                     Some(t.clone()),
                 );
                 t

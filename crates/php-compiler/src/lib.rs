@@ -99,6 +99,7 @@ pub enum OpKind {
     TryEnd,
     CatchBind,
     RethrowPending,
+    MakeClosure,
     StaticInit,
     BindGlobal,
     UnsetOp,
@@ -326,6 +327,32 @@ mod tests {
         let compiled = compile_program(&prog);
         for (i, op) in compiled.main.ops.iter().enumerate() {
             println!("{i}: {:?} jump={:?}", op.kind, op.jump);
+        }
+    }
+
+    #[test]
+    fn closure_uses_dbg() {
+        let src = b"<?php $mk = function ($x) { return function ($y) use ($x) { return $x + $y; }; }; ".to_vec();
+        let prog = php_parser::parse(&src).unwrap();
+        let compiled = compile_program(&prog);
+        for (id, (f, uses)) in &compiled.closures {
+            println!("closure {id}: uses={uses:?} cv_names={:?}", f.ops.cv_names);
+        }
+        println!("raw check: cl3 has inner closure using $x");
+    }
+
+    #[test]
+    fn closure_dbg() {
+        let src = std::fs::read("/tmp/cl6.php").unwrap(); let prog = php_parser::parse(&src).unwrap();
+        let compiled = compile_program(&prog);
+        for (id, (f, uses)) in &compiled.closures {
+            println!("closure {id}: cv_names={:?} params={:?} uses={:?}", f.ops.cv_names, f.params, uses);
+            for (i, op) in f.ops.ops.iter().enumerate() {
+                println!("  {i}: {:?} op1={:?} result={:?}", op.kind, op.op1, op.result);
+            }
+        }
+        for (i, op) in compiled.main.ops.iter().enumerate() {
+            println!("main {i}: {:?}", op.kind);
         }
     }
 

@@ -2112,9 +2112,10 @@ fn inline_function(ctx: &Ctx, n: &PNode, line: u32, attrs: Vec<Attribute>, is_st
             line,
         )
     } else {
-        // closure: lexical_vars return_type '{' ... '}'
-        let uses = lexical_vars(ctx, &c[7]);
-        let return_type = return_type(ctx, &c[8]);
+        // closure: function returns_ref backup_doc_comment '(' parameter_list ')'
+        //           lexical_vars return_type backup_fn_flags '{' inner_statement_list '}' backup_fn_flags
+        let uses = lexical_vars(ctx, &c[6]);
+        let return_type = return_type(ctx, &c[7]);
         let mut body = Vec::new();
         top_statement_list(ctx, &c[10], &mut body);
         expr(

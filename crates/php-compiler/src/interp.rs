@@ -113,6 +113,7 @@ pub struct Interp {
     pub output: Vec<u8>,
     functions: std::collections::HashMap<String, crate::Function>,
     classes: std::collections::HashMap<String, crate::ClassDef>,
+    closures: std::collections::HashMap<u64, (crate::Function, Vec<String>)>,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
     /// Class static properties keyed by (class, prop name).
@@ -149,6 +150,7 @@ impl Interp {
             output: Vec::new(),
             functions: std::collections::HashMap::new(),
             classes: std::collections::HashMap::new(),
+            closures: std::collections::HashMap::new(),
             statics: std::collections::HashMap::new(),
             class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
@@ -168,6 +170,13 @@ impl Interp {
 
     pub fn load_functions(&mut self, fns: std::collections::HashMap<String, crate::Function>) {
         self.functions = fns;
+    }
+
+    pub fn load_closures(
+        &mut self,
+        closures: std::collections::HashMap<u64, (crate::Function, Vec<String>)>,
+    ) {
+        self.closures = closures;
     }
 
     pub fn load_classes(&mut self, classes: std::collections::HashMap<String, crate::ClassDef>) {
@@ -254,6 +263,31 @@ impl Interp {
                     self.try_stack.pop();
                     pc += 1;
                 }
+                crate::OpKind::MakeClosure => {
+                    let id = match op.op1.as_ref() {
+                        Some(crate::Operand::Const(Value::Int(i))) => *i as u64,
+                        _ => 0,
+                    };
+                    // capture current values of the use variables by name
+                    let uses = self.closures.get(&id).map(|(_, u)| u.clone()).unwrap_or_default();
+                    let mut bound = std::collections::HashMap::new();
+                    for name in uses {
+                        let v = self
+                            .current_cv_names
+                            .iter()
+                            .position(|n| *n == name)
+                            .and_then(|i| self.cvs.get(i))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        bound.insert(name, v);
+                    }
+                    let cv = Value::Closure(Rc::new(php_vm::ClosureVal {
+                        id,
+                        bound: RefCell::new(bound),
+                    }));
+                    self.store(&op.result, cv, tmps);
+                    pc += 1;
+                }
                 crate::OpKind::RethrowPending => {
                     if let Some(ex) = self.pending_exception.clone() {
                         // locate the try this finally belongs to; search strictly
@@ -320,13 +354,99 @@ impl Interp {
                     }
                 }
                 crate::OpKind::DoFcalls => {
-                    let name = self.load(op.op1.as_ref().unwrap(), tmps);
-                    let name = String::from_utf8_lossy(&to_string(&name)).into_owned();
+                    // closure call when op1 is the callee value directly:
+                    // the compiler marks it via a `first-class callee` const name;
+                    // for `Call(callee_expr, args)` with non-Name callee the
+                    // operand holds the closure value
+                    let callee_val = self.load(op.op1.as_ref().unwrap(), tmps);
                     let argv: Vec<Value> = op
                         .args
                         .iter()
                         .map(|o| self.load(o, tmps))
                         .collect();
+                    if let Value::Closure(cl) = &callee_val.clone() {
+                        let v = self.invoke_closure(cl, &argv);
+                        let v = match v {
+                            Ok(v) => v,
+                            Err(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                                Some(h) => {
+                                    self.pending_exception = Some(ex);
+                                    pc = h;
+                                    continue;
+                                }
+                                None => return Err(ex),
+                            },
+                        };
+                        self.store(&op.result, v, tmps);
+                        pc += 1;
+                        continue;
+                    }
+                    let name = String::from_utf8_lossy(&to_string(&callee_val)).into_owned();
+                    if name == "usort" {
+                        // in-place sort: arg0's operand is rewritten afterwards
+                        let (sorted, err) = match argv.first() {
+                            Some(Value::Array(arr)) => {
+                                let mut items: Vec<Value> =
+                                    arr.iter().map(|(_, v)| v.clone()).collect();
+                                let cb = argv.get(1).cloned().unwrap_or(Value::Null);
+                                let mut err = None;
+                                for i in 1..items.len() {
+                                    let mut j = i;
+                                    while j > 0 {
+                                        match self.call_callback(
+                                            &cb,
+                                            &[items[j - 1].clone(), items[j].clone()],
+                                        ) {
+                                            Ok(v) => {
+                                                if to_num(&v).as_i64() > 0 {
+                                                    items.swap(j - 1, j);
+                                                    j -= 1;
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if err.is_some() {
+                                        break;
+                                    }
+                                }
+                                (items, err)
+                            }
+                            _ => (Vec::new(), None),
+                        };
+                        if let Some(e) = err {
+                            return Err(e);
+                        }
+                        // store the sorted array back into arg0's slot
+                        if let Some(a0) = op.args.first() {
+                            match a0 {
+                                crate::Operand::Cvs(i) => {
+                                    let slot = &mut self.cvs[*i as usize];
+                                    if let Value::Ref(cell) = slot {
+                                        *cell.borrow_mut() =
+                                            Value::Array(PhpArray::packed(sorted));
+                                    } else {
+                                        *slot = Value::Array(PhpArray::packed(sorted));
+                                    }
+                                }
+                                crate::Operand::Tmp(i) => {
+                                    if tmps.len() <= *i as usize {
+                                        tmps.resize(*i as usize + 1, Value::Null);
+                                    }
+                                    tmps[*i as usize] = Value::Array(PhpArray::packed(sorted));
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.store(&op.result, Value::Bool(true), tmps);
+                        pc += 1;
+                        continue;
+                    }
                     let v = if let Some(func) = self.functions.get(&name).cloned() {
                         // userland function: new frame (Rust recursion; an
                         // explicit VM stack replaces this for generators later)
@@ -1139,6 +1259,9 @@ impl Interp {
                 }
                 self.output.extend_from_slice(format!("{pad}}}\n").as_bytes());
             }
+            Value::Closure(_) => self.output.extend_from_slice(
+                "Closure(0) {\n  [0]=>\n\n}\n".as_bytes(),
+            ),
             Value::Object(o) => {
                 let n = o.props.borrow().len();
                 self.output
@@ -1435,6 +1558,42 @@ impl Interp {
         Value::Null
     }
 
+    /// Invoke a closure: bind params and captured variables.
+    fn invoke_closure(&mut self, cl: &Rc<php_vm::ClosureVal>, argv: &[Value]) -> Result<Value, Value> {
+        let Some((func, _uses)) = self.closures.get(&cl.id).cloned() else {
+            return Ok(Value::Null);
+        };
+        let mut frame = vec![Value::Null; func.ops.cv_names.len()];
+        for (i, p) in func.params.iter().enumerate() {
+            if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+                frame[slot] = argv
+                    .get(i)
+                    .cloned()
+                    .or_else(|| func.defaults.get(i).cloned().flatten())
+                    .unwrap_or(Value::Null);
+            }
+        }
+        // captured variables (by value; by-ref capture lands later)
+        for (name, v) in cl.bound.borrow().iter() {
+            if let Some(slot) = func.ops.cv_names.iter().position(|n| n == name) {
+                frame[slot] = v.clone();
+            }
+        }
+        let saved = std::mem::replace(&mut self.cvs, frame);
+        let saved_statics = std::mem::take(&mut self.static_cvs);
+        let saved_globals = std::mem::take(&mut self.global_cvs);
+        let saved_names = std::mem::replace(&mut self.current_cv_names, func.ops.cv_names.clone());
+        let saved_class = std::mem::replace(&mut self.current_class, None);
+        let mut ftmps: Vec<Value> = Vec::new();
+        let ret = self.run_frame(&func.ops.ops, &mut ftmps);
+        self.cvs = saved;
+        self.static_cvs = saved_statics;
+        self.global_cvs = saved_globals;
+        self.current_cv_names = saved_names;
+        self.current_class = saved_class;
+        ret
+    }
+
     /// Call a method on an object, binding $this.
     fn call_method(&mut self, obj: &Value, method: &str, argv: &[Value]) -> Result<Value, Value> {
         let class = match obj {
@@ -1655,6 +1814,21 @@ impl Interp {
         false
     }
 
+    /// Call a PHP callback (closure or "name" string) from a builtin.
+    fn call_callback(&mut self, cb: &Value, argv: &[Value]) -> Result<Value, Value> {
+        match cb {
+            Value::Closure(cl) => self.invoke_closure(cl, argv),
+            Value::Str(name) => {
+                let name = String::from_utf8_lossy(&name.bytes).into_owned();
+                match self.functions.get(&name).cloned() {
+                    Some(f) => self.invoke_with_class(&f, argv, None),
+                    None => Ok(Value::Null),
+                }
+            }
+            _ => Ok(Value::Null),
+        }
+    }
+
     fn echo(&mut self, v: &Value) {
         let s = to_string(v);
         self.output.extend(s);
@@ -1688,6 +1862,7 @@ impl NumVal {
 
 fn to_num(v: &Value) -> NumVal {
     match v {
+        Value::Closure(_) => NumVal::Int(1),
         Value::Int(i) => NumVal::Int(*i),
         Value::Float(f) => NumVal::Float(*f),
         Value::Bool(b) => NumVal::Int(*b as i64),
@@ -1943,6 +2118,7 @@ pub fn to_string(v: &Value) -> Vec<u8> {
         Value::Str(s) => s.bytes.clone(),
         Value::Array(_) => b"Array".to_vec(),
         Value::Object(_) => b"Object".to_vec(),
+        Value::Closure(_) => b"Closure".to_vec(),
         Value::Ref(_) => to_string(&v.deref_clone()),
     }
 }
