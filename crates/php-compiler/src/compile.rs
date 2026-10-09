@@ -31,6 +31,21 @@ pub struct ClassDef {
     pub consts: std::collections::HashMap<String, Value>,
 }
 
+/// Map a declared parameter type to a coercion target.
+fn param_type(t: &Option<php_ast::Type>) -> Option<crate::ParamType> {
+    use crate::ParamType::*;
+    match t {
+        Some(php_ast::Type::Named(n)) => match &n.text[..] {
+            b"int" => Some(Int),
+            b"float" => Some(Float),
+            b"string" => Some(String),
+            b"bool" => Some(Bool),
+            other => Some(Named(::std::string::String::from_utf8_lossy(other).into_owned())),
+        },
+        _ => None,
+    }
+}
+
 pub fn compile_program(program: &Program) -> Compiled {
     compile_program_in(program, "")
 }
@@ -408,6 +423,7 @@ impl Compiler {
                     .iter()
                     .map(|p| String::from_utf8_lossy(&p.name).into_owned())
                     .collect();
+                let types = f.params.iter().map(|p| param_type(&p.ty)).collect();
                 let by_ref = f.params.iter().map(|p| p.by_ref).collect();
                 let defaults = f
                     .params
@@ -431,7 +447,7 @@ impl Compiler {
                 let saw_yield = fc.saw_yield;
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
-                self.functions.insert(name, crate::Function { ops, params, defaults, by_ref, is_generator: saw_yield });
+                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield });
             }
             StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
                 self.break_stack.push(Vec::new());
@@ -1047,6 +1063,7 @@ impl Compiler {
                     .iter()
                     .map(|p| String::from_utf8_lossy(&p.name).into_owned())
                     .collect();
+                let types = c.params.iter().map(|p| param_type(&p.ty)).collect();
                 let defaults = c
                     .params
                     .iter()
@@ -1077,7 +1094,7 @@ impl Compiler {
                 for (nid, nu) in fc.closure_uses {
                     self.closure_uses.insert(nid, nu);
                 }
-                self.closures.insert(id, crate::Function { ops, params, defaults, by_ref, is_generator: saw_yield });
+                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield });
                 self.closure_uses.insert(id, uses.clone());
                 let t = self.tmp();
                 self.emit(
@@ -1239,6 +1256,7 @@ impl Compiler {
                         .iter()
                         .map(|p| String::from_utf8_lossy(&p.name).into_owned())
                         .collect();
+                    let types = meth.params.iter().map(|p| param_type(&p.ty)).collect();
                     let defaults = meth
                         .params
                         .iter()
@@ -1263,7 +1281,7 @@ impl Compiler {
                     let saw_yield = fc.saw_yield;
                     let mut ops = fc.ops;
                     ops.cv_names = fc.cv;
-                    methods.insert(mname, crate::Function { ops, params, defaults, by_ref, is_generator: saw_yield });
+                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield });
                 }
                 Member::Properties { modifiers, props: plist, .. } => {
                     for p in plist {

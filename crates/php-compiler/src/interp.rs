@@ -147,6 +147,8 @@ pub struct Interp {
     functions: std::collections::HashMap<String, crate::Function>,
     classes: std::collections::HashMap<String, crate::ClassDef>,
     closures: std::collections::HashMap<u64, (crate::Function, Vec<String>)>,
+    // name of the function being invoked (for error messages)
+    caller_fn_name: String,
     // generator frames keyed by a counter id
     gens: std::collections::HashMap<u64, GenFrame>,
     // the key most recently yielded per generator (foreach key binding)
@@ -189,6 +191,7 @@ impl Interp {
             functions: std::collections::HashMap::new(),
             classes: std::collections::HashMap::new(),
             closures: std::collections::HashMap::new(),
+            caller_fn_name: String::new(),
             gens: std::collections::HashMap::new(),
             next_gen_id: 0,
             last_gen_key: RefCell::new(std::collections::HashMap::new()),
@@ -497,6 +500,24 @@ impl Interp {
                         }
                     }
                     let v = if let Some(func) = self.functions.get(&name).cloned() {
+                        let saved_fname = std::mem::replace(&mut self.caller_fn_name, name.clone());
+                        let v = self.invoke_with_class_and_this(&func, &argv, None, None);
+                        self.caller_fn_name = saved_fname;
+                        let v = match v {
+                            Ok(v) => v,
+                            Err(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                                Some(h) => {
+                                    self.pending_exception = Some(ex);
+                                    pc = h;
+                                    continue;
+                                }
+                                None => return Err(ex),
+                            },
+                        };
+                        self.store(&op.result, v, tmps);
+                        pc += 1;
+                        continue;
+                        #[allow(unreachable_code)]
                         // userland function: new frame (Rust recursion; an
                         // explicit VM stack replaces this for generators later)
                         // Prepare the callee's frame first, while self.cvs is
@@ -1642,11 +1663,14 @@ impl Interp {
         let mut frame = vec![Value::Null; func.ops.cv_names.len()];
         for (i, p) in func.params.iter().enumerate() {
             if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
-                frame[slot] = argv
+                let raw = argv
                     .get(i)
                     .cloned()
                     .or_else(|| func.defaults.get(i).cloned().flatten())
                     .unwrap_or(Value::Null);
+                frame[slot] = self
+                    .coerce_arg(&raw, func.types.get(i).unwrap_or(&None))
+                    .unwrap_or(raw);
             }
         }
         // captured variables (by value; by-ref capture lands later)
@@ -1783,11 +1807,22 @@ impl Interp {
         }
         for (i, p) in func.params.iter().enumerate() {
             if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
-                frame[slot] = argv
+                let raw = argv
                     .get(i)
                     .cloned()
                     .or_else(|| func.defaults.get(i).cloned().flatten())
                     .unwrap_or(Value::Null);
+                match self.coerce_arg(&raw, func.types.get(i).unwrap_or(&None)) {
+                    Ok(v) => frame[slot] = v,
+                    Err(msg) => {
+                        let m = format!(
+                            "Argument #{n} (${p}) of {fname}() {msg}",
+                            n = i + 1,
+                            fname = self.caller_fn_name
+                        );
+                        return Err(self.type_error(&m));
+                    }
+                }
             }
         }
         let saved = std::mem::replace(&mut self.cvs, frame);
@@ -1984,11 +2019,14 @@ impl Interp {
         let mut frame = vec![Value::Null; func.ops.cv_names.len()];
         for (i, p) in func.params.iter().enumerate() {
             if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
-                frame[slot] = argv
+                let raw = argv
                     .get(i)
                     .cloned()
                     .or_else(|| func.defaults.get(i).cloned().flatten())
                     .unwrap_or(Value::Null);
+                frame[slot] = self
+                    .coerce_arg(&raw, func.types.get(i).unwrap_or(&None))
+                    .unwrap_or(raw);
             }
         }
         let id = self.next_gen_id;
@@ -2230,6 +2268,68 @@ impl Interp {
             }
             _ => {}
         }
+    }
+
+    /// Coerce an argument to its declared parameter type (weak mode).
+    fn coerce_arg(&self, v: &Value, t: &Option<crate::ParamType>) -> Result<Value, String> {
+        use crate::ParamType::*;
+        match t {
+            None => Ok(v.clone()),
+            Some(Int) => match v {
+                Value::Int(_) => Ok(v.clone()),
+                Value::Float(f) => Ok(Value::Int(*f as i64)),
+                Value::Str(s) => match php_vm::num_str(&s.bytes) {
+                    Some(php_vm::Num::Int(i)) => Ok(Value::Int(i)),
+                    Some(php_vm::Num::Float(f)) => Ok(Value::Int(f as i64)),
+                    _ => Err("must be of type int".into()),
+                },
+                Value::Bool(b) => Ok(Value::Int(*b as i64)),
+                _ => Err("must be of type int".into()),
+            },
+            Some(Float) => match v {
+                Value::Int(i) => Ok(Value::Float(*i as f64)),
+                Value::Float(_) => Ok(v.clone()),
+                Value::Str(s) => match php_vm::num_str(&s.bytes) {
+                    Some(n) => Ok(Value::Float(match n {
+                        php_vm::Num::Int(i) => i as f64,
+                        php_vm::Num::Float(f) => f,
+                    })),
+                    _ => Err("must be of type float".into()),
+                },
+                Value::Bool(b) => Ok(Value::Float(*b as i64 as f64)),
+                _ => Err("must be of type float".into()),
+            },
+            Some(String) => match v {
+                Value::Str(_) => Ok(v.clone()),
+                Value::Null => Ok(Value::Str(PhpStr::new(Vec::new()))),
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) => {
+                    Ok(Value::Str(PhpStr::new(to_string(v))))
+                }
+                _ => Err("must be of type string".into()),
+            },
+            Some(Bool) => Ok(Value::Bool(!v.is_falsy())),
+            Some(Named(_)) => Ok(v.clone()),
+        }
+    }
+
+    fn fname_of(&self, func: &crate::Function) -> Vec<u8> {
+        // functions don't carry their name; use the first param or empty —
+        // the error message detail is refined when names land on Function
+        let _ = func;
+        Vec::new()
+    }
+
+    fn type_error(&self, msg: &str) -> Value {
+        // TypeError object
+        let mut props = PhpArray::new();
+        props.insert(
+            php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+            Value::Str(PhpStr::new(msg.as_bytes().to_vec())),
+        );
+        Value::Object(Rc::new(ObjRef {
+            class: Rc::from("TypeError"),
+            props: RefCell::new(props),
+        }))
     }
 
     fn echo(&mut self, v: &Value) {

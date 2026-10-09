@@ -233,12 +233,25 @@ mod interp;
 pub use compile::{compile_program, compile_program_in, Compiled, ClassDef};
 pub use interp::Interp;
 
+/// A builtin-ish scalar type name for parameter coercion.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParamType {
+    Int,
+    Float,
+    String,
+    Bool,
+    /// Class/interface name or unenforced type (nullable forms not yet).
+    Named(String),
+}
+
 /// A compiled userland function.
 #[derive(Clone, Debug)]
 pub struct Function {
     pub ops: OpArray,
     /// Parameter names in declaration order (without `$`).
     pub params: Vec<String>,
+    /// Declared parameter types (None when untyped).
+    pub types: Vec<Option<ParamType>>,
     /// Default values for trailing parameters (None = required).
     pub defaults: Vec<Option<Value>>,
     /// By-reference parameter flags.
