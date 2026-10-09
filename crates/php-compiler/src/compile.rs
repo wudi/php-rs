@@ -1909,6 +1909,14 @@ impl Compiler {
                 self.emit(OpKind::Echo, v, None, None);
                 Operand::Const(Value::Int(1))
             }
+            ExprKind::Empty(x) => {
+                let v = self.expr(x);
+                let t = self.tmp();
+                self.emit(OpKind::CastBool, v, None, Some(t.clone()));
+                let t2 = self.tmp();
+                self.emit(OpKind::BoolNot, t, None, Some(t2.clone()));
+                t2
+            }
             ExprKind::Isset(vars) => {
                 // isset($a, $b, $a[k]): all operands must be set and non-null
                 let t = self.tmp();

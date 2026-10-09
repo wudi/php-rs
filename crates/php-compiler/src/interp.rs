@@ -2098,7 +2098,7 @@ impl Interp {
             IsGreaterOrEqual => Value::Bool(compare(&a, b.as_ref().unwrap_or(&Value::Null), false) >= 0),
             Spaceship => Value::Int(compare(&a, b.as_ref().unwrap_or(&Value::Null), true) as i64),
             Bool | BoolXor => Value::Bool(a.is_falsy() ^ b.as_ref().unwrap_or(&Value::Null).is_falsy()),
-            BoolNot => Value::Bool(!a.is_falsy()),
+            BoolNot => Value::Bool(a.is_falsy()),
             UnaryMinus => match a {
                 Value::Int(i) => Value::Int(-i),
                 Value::Float(f) => Value::Float(-f),
