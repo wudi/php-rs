@@ -93,6 +93,7 @@ pub enum OpKind {
     InstanceofOp,
     FetchStaticProp,
     AssignStaticProp,
+    AssignDimProp,
     StaticInit,
     BindGlobal,
     UnsetOp,

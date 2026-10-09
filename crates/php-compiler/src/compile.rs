@@ -982,7 +982,37 @@ impl Compiler {
         let mut methods = std::collections::HashMap::new();
         let mut props = Vec::new();
         let mut consts = std::collections::HashMap::new();
+        // flatten trait uses first
+        let mut members: Vec<Member> = Vec::new();
         for m in &c.members {
+            match m {
+                Member::UseTrait { traits, adaptations } => {
+                    for tname in traits {
+                        let tn = String::from_utf8_lossy(&tname.text).into_owned();
+                        if let Some(t) = self.classes.get(&tn) {
+                            for (pname, default, is_static) in &t.props {
+                                props.push((pname.clone(), default.clone(), *is_static));
+                            }
+                            for (mname, f) in &t.methods {
+                                methods.insert(mname.clone(), f.clone());
+                            }
+                        }
+                    }
+                    // trait adaptations: alias/insteadof (subset: aliases)
+                    for a in adaptations {
+                        if let TraitAdaptation::Alias { method, alias, .. } = a {
+                            let src_name = String::from_utf8_lossy(method).into_owned();
+                            let f = methods.get(&src_name).cloned();
+                            if let (Some(f), Some(alias)) = (f, alias) {
+                                methods.insert(String::from_utf8_lossy(alias).into_owned(), f);
+                            }
+                        }
+                    }
+                }
+                other => members.push(other.clone()),
+            }
+        }
+        for m in &members {
             match m {
                 Member::Method(meth) => {
                     let mut fc = Compiler::new();
@@ -1109,6 +1139,42 @@ impl Compiler {
                     Some(Operand::Const(Value::str(pname))),
                     Some(value.clone()),
                 );
+                value
+            }
+            ExprKind::Dim(base, idx) if matches!(&base.kind, ExprKind::Prop(..)) => {
+                let ExprKind::Prop(obj, pname) = &base.kind else { unreachable!() };
+                // $obj->prop[k] = v — write back into the object property
+                let o = self.expr(obj);
+                let prop = match pname {
+                    MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
+                    MemberName::Expr(_) => String::new(),
+                };
+                match idx {
+                    Some(e) => {
+                        let i = self.expr(e);
+                        self.emit(
+                            OpKind::AssignDimProp,
+                            o,
+                            Some(i),
+                            Some(value.clone()),
+                        );
+                        // prop name rides in args
+                        if let Some(op) = self.ops.ops.last_mut() {
+                            op.args.push(Operand::Const(Value::str(prop)));
+                        }
+                    }
+                    None => {
+                        self.emit(
+                            OpKind::AssignDimProp,
+                            o,
+                            Some(Operand::Const(Value::Null)),
+                            Some(value.clone()),
+                        );
+                        if let Some(op) = self.ops.ops.last_mut() {
+                            op.args.push(Operand::Const(Value::str(prop)));
+                        }
+                    }
+                }
                 value
             }
             ExprKind::Dim(base, idx) => {

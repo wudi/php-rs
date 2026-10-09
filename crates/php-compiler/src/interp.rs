@@ -366,6 +366,45 @@ impl Interp {
                     self.class_statics.insert((target, pname), val);
                     pc += 1;
                 }
+                crate::OpKind::AssignDimProp => {
+                    // op1 = object, op2 = key (Null = append), value in result,
+                    // args[0] = property name
+                    let obj = self.load(op.op1.as_ref().unwrap(), tmps);
+                    let key = self.load(op.op2.as_ref().unwrap(), tmps);
+                    let val = self.load(op.result.as_ref().unwrap(), tmps);
+                    let pname = op.args.first().map(|o| self.load(o, tmps)).unwrap_or(Value::Null);
+                    if let Value::Object(o) = &obj {
+                        let mut props = o.props.borrow().clone();
+                        if let Some(slot) =
+                            props.get_mut(&crate::value_key(&pname))
+                        {
+                            if let Value::Array(a) = slot {
+                                let a = Rc::make_mut(a);
+                                match key {
+                                    Value::Null => a.push(val),
+                                    k => a.insert(crate::value_key(&k), val),
+                                }
+                            } else {
+                                // auto-vivify: property becomes an array
+                                let mut a = PhpArray::new();
+                                match key {
+                                    Value::Null => a.push(val),
+                                    k => a.insert(crate::value_key(&k), val),
+                                }
+                                *slot = Value::Array(Rc::new(a));
+                            }
+                        } else {
+                            let mut a = PhpArray::new();
+                            match key {
+                                Value::Null => a.push(val),
+                                k => a.insert(crate::value_key(&k), val),
+                            }
+                            props.insert(crate::value_key(&pname), Value::Array(Rc::new(a)));
+                        }
+                        *o.props.borrow_mut() = props;
+                    }
+                    pc += 1;
+                }
                 crate::OpKind::AssignProp => {
                     // op1 = object, op2 = prop name, value in result
                     let obj = self.load(op.op1.as_ref().unwrap(), tmps);
@@ -525,6 +564,11 @@ impl Interp {
                 let const_name = to_string(b.as_ref().unwrap_or(&Value::Null));
                 let cname = String::from_utf8_lossy(&cname).into_owned();
                 let const_name = String::from_utf8_lossy(&const_name).into_owned();
+                if const_name == "class" {
+                    // Foo::class (case-insensitive keyword)
+                    let resolved = self.resolve_class_word(&cname);
+                    return Value::Str(PhpStr::new(resolved.into_bytes()));
+                }
                 self.lookup_class_const(&cname, &const_name)
             }
             UnsetOp => {
@@ -817,6 +861,32 @@ impl Interp {
                 }
                 _ => Value::Bool(false),
             },
+            "get_class" => match argv.first() {
+                Some(Value::Object(o)) => Value::Str(PhpStr::new(o.class.as_bytes().to_vec())),
+                _ => Value::Bool(false),
+            },
+            "get_parent_class" => match argv.first() {
+                Some(Value::Object(o)) => {
+                    let c = o.class.to_string();
+                    match self.classes.get(&c).and_then(|d| d.extends.clone()) {
+                        Some(p) => Value::Str(PhpStr::new(p.into_bytes())),
+                        None => Value::Bool(false),
+                    }
+                }
+                _ => Value::Bool(false),
+            },
+            "method_exists" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Object(o)), Some(Value::Str(m))) => {
+                    Value::Bool(self.find_method(&o.class.to_string(), &String::from_utf8_lossy(&m.bytes)).is_some())
+                }
+                _ => Value::Bool(false),
+            },
+            "property_exists" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Object(o)), Some(Value::Str(m))) => Value::Bool(
+                    o.props.borrow().get(&crate::value_key(&Value::Str(m.clone()))).is_some(),
+                ),
+                _ => Value::Bool(false),
+            },
             "abs" => match argv.first() {
                 Some(Value::Int(i)) => Value::Int(i.abs()),
                 Some(Value::Float(f)) => Value::Float(f.abs()),
@@ -882,7 +952,31 @@ impl Interp {
                 }
                 self.output.extend_from_slice(format!("{pad}}}\n").as_bytes());
             }
-            Value::Object(_) => self.output.extend_from_slice(b"object(stdClass)#1 (0) {}\n"),
+            Value::Object(o) => {
+                let n = o.props.borrow().len();
+                self.output
+                    .extend_from_slice(format!("object({})#1 ({}) {{\n", o.class, n).as_bytes());
+                let mut lines: Vec<Vec<u8>> = Vec::new();
+                for (k, v) in o.props.borrow().iter() {
+                    let ks = match k {
+                        php_vm::Key::Int(i) => format!("[{i}]=>\n"),
+                        php_vm::Key::Str(s) => format!("[\"{}\"]=>\n", String::from_utf8_lossy(&s.bytes)),
+                    };
+                    let mut entry = b"  ".to_vec();
+                    entry.extend_from_slice(ks.as_bytes());
+                    lines.push(entry);
+                    // value at the same indent as the key line
+                    let mut buf = Vec::new();
+                    std::mem::swap(&mut buf, &mut self.output);
+                    self.var_dump_elem(v, 1);
+                    std::mem::swap(&mut buf, &mut self.output);
+                    lines.last_mut().unwrap().extend(buf);
+                }
+                for l in lines {
+                    self.output.extend_from_slice(&l);
+                }
+                self.output.extend_from_slice(b"}\n");
+            }
             Value::Ref(_) => self.var_dump(&v.deref_clone(), indent),
         }
     }
