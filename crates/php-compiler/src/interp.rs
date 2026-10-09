@@ -3322,6 +3322,15 @@ impl Interp {
                 }
                 Value::Array(Rc::new(out))
             }
+            "get_declared_classes" => {
+                let mut names: Vec<String> = self.classes.keys().cloned().collect();
+                names.sort();
+                Value::Array(PhpArray::packed(
+                    names.into_iter().map(|n| Value::Str(PhpStr::new(n.into_bytes()))).collect(),
+                ))
+            }
+            "zend_version" => Value::Str(PhpStr::new(b"8.5.13-dev".to_vec())),
+            "set_time_limit" => Value::Bool(true),
             "define" => {
                 // define(name, value) — top-level constants table
                 if let (Some(Value::Str(n)), Some(v)) = (argv.first(), argv.get(1)) {
@@ -4309,6 +4318,12 @@ impl Interp {
             Value::Array(a) => {
                 self.output.extend_from_slice(b"Array\n");
                 self.print_r_array(a, 0);
+            }
+            Value::Object(o) => {
+                let class = o.class.to_string();
+                self.output
+                    .extend_from_slice(format!("{class} Object\n").as_bytes());
+                self.print_r_array(&o.props.borrow(), 0);
             }
             other => {
                 let s = to_string(other);
