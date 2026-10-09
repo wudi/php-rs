@@ -2431,6 +2431,18 @@ impl Interp {
                 }
                 Value::Bool(false)
             }
+            "serialize" => match argv.first() {
+                Some(v) => Value::Str(PhpStr::new(php_serialize(v))),
+                None => Value::Bool(false),
+            },
+            "unserialize" => match argv.first() {
+                Some(Value::Str(s)) => {
+                    let mut p = SerParser { b: &s.bytes, i: 0 };
+                    let v = p.value();
+                    v.unwrap_or(Value::Bool(false))
+                }
+                _ => Value::Bool(false),
+            },
             "ob_start" => {
                 self.ob_stack.push(Vec::new());
                 Value::Bool(true)
@@ -4538,6 +4550,167 @@ fn captures_to_array(caps: &regex::Captures<'_>) -> PhpArray {
         }
     }
     m
+}
+
+/// PHP serialize() format.
+fn php_serialize(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Null => b"N;".to_vec(),
+        Value::Bool(b) => if *b { b"b:1;".to_vec() } else { b"b:0;".to_vec() },
+        Value::Int(i) => format!("i:{i};").into_bytes(),
+        Value::Float(f) => {
+            // PHP writes floats as d:<precision 17>;
+            format!("d:{};", format!("{f}")).into_bytes()
+        }
+        Value::Str(s) => format!("s:{}:\"{}\";", s.bytes.len(), String::from_utf8_lossy(&s.bytes)).into_bytes(),
+        Value::Array(a) => {
+            let mut out = format!("a:{}:{{", a.len()).into_bytes();
+            for (k, val) in a.iter() {
+                match k {
+                    php_vm::Key::Int(i) => out.extend_from_slice(&format!("i:{i};").into_bytes()),
+                    php_vm::Key::Str(s) => out.extend_from_slice(
+                        &format!("s:{}:\"{}\";", s.bytes.len(), String::from_utf8_lossy(&s.bytes))
+                            .into_bytes(),
+                    ),
+                }
+                out.extend_from_slice(&php_serialize(val));
+            }
+            out.push(b'}');
+            out
+        }
+        Value::Object(o) => {
+            let n = o.props.borrow().len();
+            let mut out = format!("O:{}:\"{}\":{}:{{", o.class.len(), o.class, n).into_bytes();
+            for (k, val) in o.props.borrow().iter() {
+                match k {
+                    php_vm::Key::Int(i) => out.extend_from_slice(&format!("i:{i};").into_bytes()),
+                    php_vm::Key::Str(s) => out.extend_from_slice(
+                        &format!("s:{}:\"{}\";", s.bytes.len(), String::from_utf8_lossy(&s.bytes))
+                            .into_bytes(),
+                    ),
+                }
+                out.extend_from_slice(&php_serialize(val));
+            }
+            out.push(b'}');
+            out
+        }
+        _ => b"N;".to_vec(),
+    }
+}
+
+/// unserialize() parser.
+struct SerParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> SerParser<'a> {
+    fn value(&mut self) -> Option<Value> {
+        let t = *self.b.get(self.i)?;
+        self.i += 1; // consume the type char
+        match t {
+            b'N' => {
+                self.expect(b";")?;
+                Some(Value::Null)
+            }
+            b'b' => {
+                self.expect(b":")?;
+                let v = self.b.get(self.i)?;
+                self.i += 1;
+                self.expect(b";")?;
+                Some(Value::Bool(v == &b'1'))
+            }
+            b'i' => {
+                self.expect(b":")?;
+                let n = self.int_until(b';')?;
+                self.expect(b";")?;
+                Some(Value::Int(n))
+            }
+            b'd' => {
+                self.expect(b":")?;
+                let n = self.num_until(b';')?;
+                self.expect(b";")?;
+                Some(Value::Float(n))
+            }
+            b's' => {
+                let s = self.str_value()?;
+                self.expect(b";")?;
+                Some(Value::Str(PhpStr::new(s)))
+            }
+            b'a' => {
+                self.expect(b":")?;
+                let n = self.int_until(b':')? as usize;
+                self.expect(b":{")?;
+                let mut arr = PhpArray::new();
+                for _ in 0..n {
+                    let k = self.value()?;
+                    let v = self.value()?;
+                    arr.insert(crate::value_key(&k), v);
+                }
+                self.expect(b"}")?;
+                Some(Value::Array(Rc::new(arr)))
+            }
+            b'O' => {
+                // O:LEN:"Name":count:{ key; value; ... }
+                self.expect(b":")?;
+                let cn = self.int_until(b':')? as usize;
+                self.expect(b":\"")?;
+                let cname = self.b.get(self.i..self.i + cn)?.to_vec();
+                self.i += cn;
+                self.expect(b"\";")?;
+                let n = self.int_until(b':')? as usize;
+                self.expect(b":{")?;
+                let mut props = PhpArray::new();
+                for _ in 0..n {
+                    let k = self.value()?;
+                    let v = self.value()?;
+                    props.insert(crate::value_key(&k), v);
+                }
+                self.expect(b"}")?;
+                Some(Value::Object(Rc::new(ObjRef {
+                    class: Rc::from(String::from_utf8_lossy(&cname).into_owned()),
+                    props: RefCell::new(props),
+                })))
+            }
+            _ => None,
+        }
+    }
+
+    fn expect(&mut self, lit: &[u8]) -> Option<()> {
+        if self.b[self.i..].starts_with(lit) {
+            self.i += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn int_until(&mut self, stop: u8) -> Option<i64> {
+        let start = self.i;
+        while self.i < self.b.len() && self.b[self.i] != stop {
+            self.i += 1;
+        }
+        std::str::from_utf8(&self.b[start..self.i]).ok()?.parse().ok()
+    }
+
+    fn num_until(&mut self, stop: u8) -> Option<f64> {
+        let start = self.i;
+        while self.i < self.b.len() && self.b[self.i] != stop {
+            self.i += 1;
+        }
+        std::str::from_utf8(&self.b[start..self.i]).ok()?.parse().ok()
+    }
+
+    fn str_value(&mut self) -> Option<Vec<u8>> {
+        // s:LEN:"...";
+        self.expect(b":")?;
+        let n = self.int_until(b':')? as usize;
+        self.expect(b":\"")?;
+        let s = self.b.get(self.i..self.i + n)?.to_vec();
+        self.i += n;
+        self.expect(b"\"")?;
+        Some(s)
+    }
 }
 
 fn to_num(v: &Value) -> NumVal {

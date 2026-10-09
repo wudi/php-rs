@@ -1443,17 +1443,6 @@ impl Compiler {
                 b"false" => Operand::Const(Value::Bool(false)),
                 b"null" => Operand::Const(Value::Null),
                 b"PHP_INT_SIZE" => Operand::Const(Value::Int(8)),
-                // unknown names resolve at runtime (define() + E_ALL etc.)
-                _ => {
-                    let t = self.tmp();
-                    self.emit(
-                        OpKind::FetchConst,
-                        Operand::Const(Value::Str(PhpStr::new(name.text.clone()))),
-                        None,
-                        Some(t.clone()),
-                    );
-                    t
-                }
                 b"PHP_INT_MAX" => Operand::Const(Value::Int(i64::MAX)),
                 b"PHP_INT_MIN" => Operand::Const(Value::Int(i64::MIN)),
                 b"PHP_FLOAT_EPSILON" => Operand::Const(Value::Float(f64::EPSILON)),
@@ -1468,6 +1457,17 @@ impl Compiler {
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     Operand::Const(Value::Str(PhpStr::new(dir.into_bytes())))
+                }
+                // unknown names resolve at runtime (define() + E_ALL etc.)
+                _ => {
+                    let t = self.tmp();
+                    self.emit(
+                        OpKind::FetchConst,
+                        Operand::Const(Value::Str(PhpStr::new(name.text.clone()))),
+                        None,
+                        Some(t.clone()),
+                    );
+                    t
                 }
             },
             other => {
