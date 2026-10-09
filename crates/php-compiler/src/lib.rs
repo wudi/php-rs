@@ -293,6 +293,8 @@ pub struct Function {
     pub return_type: Option<ParamType>,
     /// Method visibility: 0 public, 1 protected, 2 private.
     pub visibility: u8,
+    /// Method declared static.
+    pub is_static: bool,
     /// Declared attributes (name, args) — `\Deprecated`, `\NoDiscard`…
     pub attrs: Vec<(String, Vec<(Option<String>, Value)>)>,
 }

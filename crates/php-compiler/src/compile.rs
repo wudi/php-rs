@@ -614,7 +614,7 @@ impl Compiler {
                 let ret_ty = param_type(&f.return_type);
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
-                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, attrs: compile_attrs(&f.attrs) });
+                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(&f.attrs) });
             }
             StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
                 self.break_stack.push(Vec::new());
@@ -1346,7 +1346,7 @@ impl Compiler {
                 let ret_ty = param_type(&a.return_type);
                 self.closures.insert(
                     my_id,
-                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, attrs: Vec::new() },
+                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(&a.attrs) },
                 );
                 self.closure_uses.insert(my_id, all_uses);
                 // make the transitive names visible in THIS frame too so an
@@ -1422,7 +1422,7 @@ impl Compiler {
                 for (nid, nu) in fc.closure_uses {
                     self.closure_uses.insert(nid, nu);
                 }
-                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, attrs: Vec::new() });
+                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(&c.attrs) });
                 self.closure_uses.insert(id, uses.clone());
                 let t = self.tmp();
                 self.emit(
@@ -1757,7 +1757,7 @@ impl Compiler {
                     let mut ops = fc.ops;
                     ops.cv_names = fc.cv;
                     let vis = if meth.modifiers.private { 2u8 } else if meth.modifiers.protected { 1u8 } else { 0u8 };
-                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, attrs: compile_attrs(&meth.attrs) });
+                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, attrs: compile_attrs(&meth.attrs) });
                 }
                 Member::Properties { modifiers, props: plist, ty, .. } => {
                     let pty = param_type(ty);
@@ -1820,6 +1820,7 @@ impl Compiler {
                                             strict_types: self.fstrict(),
                                             return_type: None,
                                             visibility: 0,
+                                            is_static: false,
                                             attrs: Vec::new(),
                                         },
                                     );
@@ -1856,6 +1857,7 @@ impl Compiler {
                                             strict_types: self.fstrict(),
                                             return_type: None,
                                             visibility: 0,
+                                            is_static: false,
                                             attrs: Vec::new(),
                                         },
                                     );

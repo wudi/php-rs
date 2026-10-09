@@ -53,3 +53,13 @@ echo (new Child2())->old(), "\n";
 function thrower2() { throw new Exception("x"); }
 try { @thrower2(); } catch (Exception $e) { echo "caught\n"; }
 trigger_error("still shown", E_USER_WARNING);
+
+// @ still calls the user error handler (PHP 8 semantics)
+function h2($errno, $errstr) { echo "handler: $errstr\n"; return true; }
+set_error_handler('h2');
+echo @trigger_error("suppressed-call", E_USER_WARNING), "\n";
+restore_error_handler();
+
+// deprecated closure
+$old = #[\Deprecated("old closure")] function () { return 9; };
+echo $old(), "\n";

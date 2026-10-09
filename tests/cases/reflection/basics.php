@@ -39,3 +39,24 @@ try { (new ReflectionClass("T3"))->newInstance(); } catch (RuntimeException $e) 
 // user classes with a Reflection* name prefix are NOT internal
 class ReflectionHelper { public $a = 1; }
 var_dump(new ReflectionHelper());
+
+// getConstants: child overrides win
+class GA { const GX = 1; const GY = 2; }
+class GB extends GA { const GX = 10; }
+var_dump((new ReflectionClass('GB'))->getConstants());
+// getValue reads real props
+class GP { public int $x = 5; }
+$rp = new ReflectionProperty("GP", "x");
+var_dump($rp->getValue(new GP()));
+// isStatic / isInstantiable
+class GS {
+    static function sm() {}
+    private function __construct() {}
+}
+var_dump((new ReflectionMethod("GS", "sm"))->isStatic());
+var_dump((new ReflectionClass("GS"))->isInstantiable());
+var_dump((new ReflectionClass("GB"))->isInstantiable());
+// getProperty on missing prop throws ReflectionException
+try { (new ReflectionClass("GB"))->getProperty("nope"); } catch (ReflectionException $e) { echo "caught: ", $e->getMessage(), "\n"; }
+// ReflectionClass accepts an object
+var_dump((new ReflectionClass(new GP()))->getName());

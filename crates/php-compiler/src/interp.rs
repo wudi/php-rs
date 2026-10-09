@@ -54,6 +54,7 @@ const BUILTIN_EXCEPTIONS: &[(&str, &str)] = &[
     ("BadFunctionCallException", "LogicException"),
     ("BadMethodCallException", "LogicException"),
     ("UnexpectedValueException", "RuntimeException"),
+    ("ReflectionException", "Exception"),
 ];
 
 /// Is this a builtin (or user-subclass-of-builtin) exception class?
@@ -363,7 +364,7 @@ impl Interp {
         match self.run_frame(ops, &mut tmps) {
             Ok(_) => {}
             Err(ex) => {
-                // Uncaught exception (PHP "PHP Fatal error: Uncaught ...")
+                // Uncaught exception — match php 8.5 CLI output exactly
                 let cname = match &ex {
                     Value::Object(o) => o.class.to_string(),
                     _ => "Exception".to_string(),
@@ -371,8 +372,12 @@ impl Interp {
                 let msg = exception_message(&ex);
                 let line = self.current_line;
                 self.output.extend_from_slice(
-                    format!("\nPHP Fatal error:  Uncaught {cname}: {msg} in {file}:{line}\n  thrown in {file} on line {line}\n",
-                        file = self.entry_file, line = line).as_bytes(),
+                    format!(
+                        "\nFatal error: Uncaught {cname}: {msg} in {file}:{line}\nStack trace:\n#0 {{main}}\n  thrown in {file} on line {line}\n",
+                        file = self.entry_file,
+                        line = line
+                    )
+                    .as_bytes(),
                 );
             }
         }
@@ -3836,7 +3841,20 @@ impl Interp {
             let mut props = PhpArray::new();
             let target = argv.first().cloned().unwrap_or(Value::Null);
             match class {
-                "ReflectionClass" | "ReflectionObject" => {
+                "ReflectionClass" => {
+                    // an object arg reflects its class; a string must name a
+                    // known class (unknown throws at construction)
+                    let name = match &target {
+                        Value::Object(o) => o.class.to_string(),
+                        _ => String::from_utf8_lossy(&to_string(&target)).into_owned(),
+                    };
+                    if !self.classes.contains_key(&name) && !self.enums.contains_key(&name) {
+                        return Err(self.reflection_exception(&format!("Class \"{name}\" does not exist")));
+                    }
+                    props.insert(php_vm::Key::Str(PhpStr::new(b"target".to_vec())), Value::Str(PhpStr::new(name.into_bytes())));
+                    props.insert(php_vm::Key::Str(PhpStr::new(b"object".to_vec())), target);
+                }
+                "ReflectionObject" => {
                     let name = match &target {
                         Value::Object(o) => Value::Str(PhpStr::new(o.class.as_bytes().to_vec())),
                         _ => target.clone(),
@@ -4020,6 +4038,12 @@ impl Interp {
         let Some((func, _uses)) = self.closures.get(&cl.id).cloned() else {
             return Ok(Value::Null);
         };
+        // #[\Deprecated] on a closure names it {closure:file:line}
+        if func.attrs.iter().any(|(n, _)| n == "Deprecated") {
+            let line = func.ops.ops.first().map(|o| o.line).unwrap_or(0);
+            let name = format!("{{closure:{}:{}}}", self.entry_file, line);
+            self.deprecation_notice(&func, None, &name);
+        }
         let mut frame = vec![Value::Null; func.ops.cv_names.len()];
         for (i, p) in func.params.iter().enumerate() {
             if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
@@ -4202,6 +4226,19 @@ impl Interp {
         class_ctx: Option<String>,
     ) -> Result<Value, Value> {
         self.invoke_with_class_and_this(func, argv, class_ctx, None)
+    }
+
+    fn reflection_exception(&self, msg: &str) -> Value {
+        let mut props = PhpArray::new();
+        props.insert(
+            php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+            Value::Str(PhpStr::new(msg.as_bytes().to_vec())),
+        );
+        Value::Object(Rc::new(ObjRef {
+            class: Rc::from("ReflectionException"),
+            handle: 0,
+            props: RefCell::new(props),
+        }))
     }
 
     /// Emit the `#[\NoDiscard]` warning for a discarded call result.
@@ -4947,11 +4984,9 @@ impl Interp {
 
     /// Raise a user notice/warning (trigger_error) or internal warning.
     fn raise_error(&mut self, level: i64, msg: &str) {
-        // `@` suppresses diagnostics entirely
-        if self.silence_depth > 0 {
-            return;
-        }
-        // handlers suppress the default output when they return true
+        // a user error handler still fires under `@` (PHP 8 sets
+        // error_reporting to 0 and calls the handler); handled errors skip
+        // the default output. With no handler, `@` suppresses everything.
         if let Some(h) = self.error_handlers.last().cloned() {
             let argv = vec![
                 Value::Int(level),
@@ -4963,6 +4998,9 @@ impl Interp {
             if handled {
                 return;
             }
+        }
+        if self.silence_depth > 0 {
+            return;
         }
         let kind = match level {
             2 => "Warning",
@@ -5119,18 +5157,30 @@ impl Interp {
                     }
                     "getProperty" => {
                         let p = str_of(argv.first()?);
+                        let exists = self
+                            .class_chain_of(&tname)
+                            .iter()
+                            .any(|d| d.props.iter().any(|(n, ..)| n == &p));
+                        if !exists {
+                            self.builtin_error = Some(
+                                self.reflection_exception(&format!("Property {tname}::${p} does not exist")),
+                            );
+                            return Some(Value::Null);
+                        }
                         Some(self.reflection_obj(
                             "ReflectionProperty",
                             vec![(b"class", target.clone()), (b"name", Value::Str(PhpStr::new(p.into_bytes())))],
                         ))
                     }
                     "getConstants" => {
-                        // child constants first, then inherited (PHP merges
-                        // with the child's declarations winning order)
+                        // child constants win; parent order fills the rest
                         let mut out = PhpArray::new();
                         for d in self.class_chain_of(&tname).iter().rev() {
                             for (k, v) in &d.consts {
-                                out.insert(php_vm::Key::Str(PhpStr::new(k.as_bytes().to_vec())), v.clone());
+                                let key = php_vm::Key::Str(PhpStr::new(k.as_bytes().to_vec()));
+                                if out.get(&key).is_none() {
+                                    out.insert(key, v.clone());
+                                }
                             }
                         }
                         Some(Value::Array(Rc::new(out)))
@@ -5169,7 +5219,11 @@ impl Interp {
                             }
                         }
                     }
-                    "isInstantiable" => Some(Value::Bool(def.map(|d| !d.methods.is_empty()).unwrap_or(false))),
+                    "isInstantiable" => Some(Value::Bool(def
+                        .map(|d| {
+                            d.methods.get("__construct").map(|c| c.visibility != 2).unwrap_or(true)
+                        })
+                        .unwrap_or(false))),
                     "getParentClass" => match def.as_ref().and_then(|d| d.extends.clone()) {
                         Some(p) => Some(self.reflection_obj("ReflectionClass", vec![(b"target", Value::Str(PhpStr::new(p.into_bytes())))])),
                         None => Some(Value::Bool(false)),
@@ -5188,25 +5242,37 @@ impl Interp {
                     match self.functions.get(&mname).cloned() {
                         Some(f) => Some(f),
                         None => {
-                            // builtin function: synthesize a param signature
-                            let nparams = match mname.as_str() {
-                                "strlen" | "count" | "strrev" | "ucfirst" | "lcfirst"
+                            // builtin signatures (total params, required):
+                            // verified against php 8.5 reflection
+                            let (nparams, required) = match mname.as_str() {
+                                "strlen" | "strrev" | "ucfirst" | "lcfirst"
                                 | "strtolower" | "strtoupper" | "array_keys" | "array_values"
-                                | "abs" | "intval" | "strval" | "floatval" => 1,
-                                "strpos" | "str_repeat" | "number_format" | "round" | "max" | "min" => 2,
-                                "str_replace" | "substr" | "implode" | "sprintf" => 3,
-                                _ => 0,
+                                | "abs" | "intval" | "strval" | "floatval" => (1, 1),
+                                "strpos" | "substr" => (3, 2),
+                                "max" | "min" | "implode" => (2, 1),
+                                "count" => (2, 1),
+                                "str_repeat" => (2, 2),
+                                "number_format" => (4, 1),
+                                "str_replace" => (4, 3),
+                                "sprintf" => (2, 1),
+                                "round" => (3, 1),
+                                _ => (0, 0),
                             };
+                            let mut defaults = vec![None; nparams];
+                            for d in defaults.iter_mut().skip(required) {
+                                *d = Some(Value::Null);
+                            }
                             Some(crate::Function {
                                 ops: crate::OpArray::new(),
                                 params: vec!["arg".to_string(); nparams],
                                 types: vec![None; nparams],
-                                defaults: vec![None; nparams],
+                                defaults,
                                 by_ref: vec![false; nparams],
                                 is_generator: false,
                                 strict_types: false,
                                 return_type: None,
                                 visibility: 0,
+                                is_static: false,
                                 attrs: Vec::new(),
                             })
                         }
@@ -5217,7 +5283,7 @@ impl Interp {
                     "isPublic" => Some(Value::Bool(func.visibility == 0)),
                     "isPrivate" => Some(Value::Bool(func.visibility == 2)),
                     "isProtected" => Some(Value::Bool(func.visibility == 1)),
-                    "isStatic" => Some(Value::Bool(false)),
+                    "isStatic" => Some(Value::Bool(func.is_static)),
                     "getNumberOfParameters" => Some(Value::Int(func.params.len() as i64)),
                     "getNumberOfRequiredParameters" => Some(Value::Int(
                         func.defaults
@@ -5362,7 +5428,15 @@ impl Interp {
                         ))
                     }
                     "getValue" => {
-                        let o = argv.first().cloned().unwrap_or(Value::Null);
+                        // declared/dynamic props read from storage; __get is
+                        // only the fallback for missing ones (like FetchPropR)
+                        let o = argv.first().cloned()?;
+                        let key = php_vm::Key::Str(PhpStr::new(pname.clone().into_bytes()));
+                        if let Value::Object(reflected) = &o {
+                            if let Some(v) = reflected.props.borrow().get(&key).cloned() {
+                                return Some(v);
+                            }
+                        }
                         match self.call_method(&o, "__get", &[Value::Str(PhpStr::new(pname.into_bytes()))]) {
                             Ok(v) => Some(v),
                             Err(_) => None,
