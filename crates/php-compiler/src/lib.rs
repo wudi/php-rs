@@ -352,6 +352,10 @@ mod tests {
         let compiled = compile_program(&prog);
         let mut interp = Interp::new(compiled.main.cv_names.len());
         interp.load_functions(compiled.functions);
+        interp.load_closures(compiled.closures);
+        interp.load_enums(compiled.enums);
+        interp.load_classes(compiled.classes);
+        interp.load_builtin_classes();
         interp.run(&compiled.main.ops, &compiled.main.cv_names);
         interp.output
     }
@@ -565,18 +569,17 @@ mod tests {
         assert_eq!(out, b"0,1,1,2,3,5,8,13,21,34");
     }
 
-    // TODO: 失败案例，待解决
-    // #[test]
-    // fn fibonacci_closure_memo() {
-    //     // 闭包 + use 引用捕获 + 静态缓存
-    //     let out = run(b"<?php
-    //     $fib = function ($n) use (&$fib) {
-    //         return $n < 2 ? $n : $fib($n - 1) + $fib($n - 2);
-    //     };
-    //     echo $fib(15);
-    // ");
-    //     assert_eq!(out, b"610");
-    // }
+    #[test]
+    fn fibonacci_closure_memo() {
+        // 闭包 + use 引用捕获 + 静态缓存
+        let out = run(b"<?php
+        $fib = function ($n) use (&$fib) {
+            return $n < 2 ? $n : $fib($n - 1) + $fib($n - 2);
+        };
+        echo $fib(15);
+    ");
+        assert_eq!(out, b"610");
+    }
 
     #[test]
     fn fib_benchmark() {
