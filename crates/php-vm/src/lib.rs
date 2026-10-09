@@ -102,6 +102,8 @@ impl std::fmt::Debug for ClosureVal {
 
 pub struct ObjRef {
     pub class: Rc<str>,
+    /// Object handle number (var_dump/print_r decoration).
+    pub handle: u64,
     /// Declared + dynamic properties, insertion-ordered.
     pub props: RefCell<PhpArray>,
 }

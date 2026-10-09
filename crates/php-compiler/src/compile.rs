@@ -1431,6 +1431,16 @@ impl Compiler {
                 self.emit(OpKind::CloneOp, v, None, Some(t.clone()));
                 t
             }
+            ExprKind::CloneWith(args) => {
+                // args[0] = object, args[1] = overrides array expression
+                let mut it = args.iter();
+                let obj = it.next().map(|a| self.expr(&a.value));
+                let overrides = it.next().map(|a| self.expr(&a.value));
+                let obj = obj.unwrap_or(Operand::Const(Value::Null));
+                let t = self.tmp();
+                self.emit(OpKind::CloneOp, obj, overrides, Some(t.clone()));
+                t
+            }
             ExprKind::Include(kind, path) => {
                 let v = self.expr(path);
                 let t = self.tmp();
@@ -1459,7 +1469,7 @@ impl Compiler {
                 b"PHP_INT_MIN" => Operand::Const(Value::Int(i64::MIN)),
                 b"PHP_FLOAT_EPSILON" => Operand::Const(Value::Float(f64::EPSILON)),
                 b"PHP_EOL" => Operand::Const(Value::Str(PhpStr::new(b"\n".to_vec()))),
-                b"PHP_VERSION" => Operand::Const(Value::Str(PhpStr::new(b"8.5.9".to_vec()))),
+                b"PHP_VERSION" => Operand::Const(Value::Str(PhpStr::new(b"8.5.11".to_vec()))),
                 b"__FILE__" => {
                     Operand::Const(Value::Str(PhpStr::new(self.filename.as_bytes().to_vec())))
                 }

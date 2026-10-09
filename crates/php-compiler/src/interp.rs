@@ -196,6 +196,8 @@ pub struct Interp {
     builtin_error: Option<Value>,
     // user-defined constants (define()).
     constants: std::collections::HashMap<Vec<u8>, Value>,
+    // object handle counter for var_dump/print_r numbering.
+    next_obj_handle: u64,
     // output buffer stack; echo appends to the innermost buffer when active.
     ob_stack: Vec<Vec<u8>>,
     // error_reporting() level (E_ALL & ~E_NOTICE etc. bitmask).
@@ -257,6 +259,7 @@ impl Interp {
             last_gen_current: RefCell::new(std::collections::HashMap::new()),
             builtin_error: None,
             constants: std::collections::HashMap::new(),
+            next_obj_handle: 0,
             ob_stack: Vec::new(),
             error_reporting_level: 30719, // E_ALL
             error_handlers: Vec::new(),
@@ -861,6 +864,7 @@ impl Interp {
                                         );
                                         return Err(Value::Object(Rc::new(ObjRef {
                                             class: Rc::from("ValueError"),
+                                            handle: 0,
                                             props: RefCell::new(props),
                                         })));
                                     }
@@ -1334,11 +1338,76 @@ impl Interp {
             CoalesceOp => Value::Bool(!matches!(a, Value::Null)),
             IssetOp => Value::Bool(!matches!(a, Value::Null)),
             CloneOp => {
-                // deep-ish copy: new Rc with cloned props, then __clone
+                // deep-ish copy: new Rc with cloned props, then __clone;
+                // op2 (when present) holds the clone-with overrides array
                 if let Value::Object(o) = &a {
-                    let props = o.props.borrow().clone();
+                    let mut props = o.props.borrow().clone();
+                    if let Some(Value::Array(ov)) = &b {
+                        let class = o.class.to_string();
+                        for (k, v) in ov.iter() {
+                            let key = k.clone();
+                            let pname = match &key {
+                                php_vm::Key::Int(i) => i.to_string(),
+                                php_vm::Key::Str(s) => String::from_utf8_lossy(&s.bytes).into_owned(),
+                            };
+                            // write-visibility rules (set-vis), like AssignProp
+                            if let Some(def) = self.classes.get(&class) {
+                                if let Some((_, _, set_vis)) =
+                                    find_prop_meta(&class, def, &pname, self)
+                                {
+                                    if set_vis > 0 {
+                                        let caller = self.current_class.clone();
+                                        let allowed = match &caller {
+                                            Some(c) => {
+                                                if set_vis == 2 {
+                                                    c == &class
+                                                } else {
+                                                    self.class_is_a(c, &class)
+                                                }
+                                            }
+                                            None => false,
+                                        };
+                                        if !allowed {
+                                            let m = if set_vis == 2 {
+                                                format!(
+                                                    "Cannot modify private(set) property {class}::${pname} from {}",
+                                                    caller.unwrap_or_else(|| "global scope".into())
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Cannot access protected property {class}::${pname}"
+                                                )
+                                            };
+                                            return self.error_value(&m);
+                                        }
+                                    }
+                                }
+                            }
+                            // unknown key -> dynamic property (deprecation)
+                            if self.classes.get(&class).map(|d| find_prop_meta(&class, d, &pname, self).is_none()).unwrap_or(true)
+                                && props.get(&crate::value_key(&Value::Str(PhpStr::new(pname.as_bytes().to_vec())))).is_none()
+                            {
+                                let msg = format!(
+                                    "Creation of dynamic property {}::${} is deprecated",
+                                    class, pname
+                                );
+                                let out = format!(
+                                    "\nDeprecated: {msg} in {file} on line {line}\n",
+                                    file = self.entry_file,
+                                    line = self.current_line
+                                );
+                                match self.ob_stack.last_mut() {
+                                    Some(buf) => buf.extend_from_slice(out.as_bytes()),
+                                    None => self.output.extend_from_slice(out.as_bytes()),
+                                }
+                            }
+                            props.insert(key, v.clone());
+                        }
+                    }
+                    self.next_obj_handle += 1;
                     let newobj = Value::Object(Rc::new(ObjRef {
                         class: o.class.clone(),
+                        handle: self.next_obj_handle,
                         props: RefCell::new(props),
                     }));
                     let class = o.class.to_string();
@@ -1373,7 +1442,7 @@ impl Interp {
                     b"PHP_INT_SIZE" => Value::Int(8),
                     b"PHP_FLOAT_EPSILON" => Value::Float(f64::EPSILON),
                     b"PHP_EOL" => Value::Str(PhpStr::new(b"\n".to_vec())),
-                    b"PHP_VERSION" => Value::Str(PhpStr::new(b"8.5.9".to_vec())),
+                    b"PHP_VERSION" => Value::Str(PhpStr::new(b"8.5.11".to_vec())),
                     b"PHP_OS" => Value::Str(PhpStr::new(b"Darwin".to_vec())),
                     b"PHP_OS_FAMILY" => Value::Str(PhpStr::new(b"Darwin".to_vec())),
                     _ => {
@@ -1387,6 +1456,7 @@ impl Interp {
                         );
                         return Value::Object(Rc::new(ObjRef {
                             class: Rc::from("Error"),
+                            handle: 0,
                             props: RefCell::new(props),
                         }));
                     }
@@ -1954,6 +2024,7 @@ impl Interp {
                         );
                         return Value::Object(Rc::new(ObjRef {
                             class: Rc::from("ArgumentCountError"),
+                            handle: 0,
                             props: RefCell::new(props),
                         }));
                     }
@@ -2399,6 +2470,7 @@ impl Interp {
                         );
                         Value::Object(Rc::new(ObjRef {
                             class: Rc::from("DivisionByZeroError"),
+                            handle: 0,
                             props: RefCell::new(props),
                         }))
                     } else {
@@ -2908,12 +2980,27 @@ impl Interp {
             Value::Object(o) => {
                 let n = o.props.borrow().len();
                 self.output
-                    .extend_from_slice(format!("object({})#1 ({}) {{\n", o.class, n).as_bytes());
+                    .extend_from_slice(format!("object({})#{} ({}) {{\n", o.class, o.handle, n).as_bytes());
                 let mut lines: Vec<Vec<u8>> = Vec::new();
+                let class_name = o.class.to_string();
                 for (k, v) in o.props.borrow().iter() {
                     let ks = match k {
                         php_vm::Key::Int(i) => format!("[{i}]=>\n"),
-                        php_vm::Key::Str(s) => format!("[\"{}\"]=>\n", String::from_utf8_lossy(&s.bytes)),
+                        php_vm::Key::Str(s) => {
+                            let n = String::from_utf8_lossy(&s.bytes);
+                            // declared visibility decorations
+                            let decl = self
+                                .classes
+                                .get(&class_name)
+                                .and_then(|d| find_prop_meta(&class_name, d, &n, self));
+                            match decl {
+                                Some((_, 1, _)) => format!("[\"{n}\":protected]=>\n"),
+                                Some((_, 2, _)) => {
+                                    format!("[\"{n}\":\"{class_name}\":private]=>\n")
+                                }
+                                _ => format!("[\"{n}\"]=>\n"),
+                            }
+                        }
                     };
                     let mut entry = b"  ".to_vec();
                     entry.extend_from_slice(ks.as_bytes());
@@ -3135,6 +3222,7 @@ impl Interp {
             );
             return Value::Object(Rc::new(ObjRef {
                 class: Rc::from(class),
+                handle: 0,
                 props: RefCell::new(props),
             }));
         }
@@ -3151,8 +3239,10 @@ impl Interp {
             );
             props.insert(php_vm::Key::Str(PhpStr::new(b"file".to_vec())), Value::Str(PhpStr::new(self.entry_file.as_bytes().to_vec())));
             props.insert(php_vm::Key::Str(PhpStr::new(b"line".to_vec())), Value::Int(0));
+            self.next_obj_handle += 1;
             return Value::Object(Rc::new(ObjRef {
                 class: Rc::from(class),
+                handle: self.next_obj_handle,
                 props: RefCell::new(props),
             }));
         }
@@ -3170,8 +3260,10 @@ impl Interp {
                 );
             }
         }
+        self.next_obj_handle += 1;
         let obj = Value::Object(Rc::new(ObjRef {
             class: Rc::from(class),
+            handle: self.next_obj_handle,
             props: RefCell::new(props),
         }));
         // constructor
@@ -4071,6 +4163,19 @@ impl Interp {
         Vec::new()
     }
 
+    fn error_value(&self, msg: &str) -> Value {
+        let mut props = PhpArray::new();
+        props.insert(
+            php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+            Value::Str(PhpStr::new(msg.as_bytes().to_vec())),
+        );
+        Value::Object(Rc::new(ObjRef {
+            class: Rc::from("Error"),
+            handle: 0,
+            props: RefCell::new(props),
+        }))
+    }
+
     fn type_error(&self, msg: &str) -> Value {
         // TypeError object
         let mut props = PhpArray::new();
@@ -4080,6 +4185,7 @@ impl Interp {
         );
         Value::Object(Rc::new(ObjRef {
             class: Rc::from("TypeError"),
+            handle: 0,
             props: RefCell::new(props),
         }))
     }
@@ -4745,6 +4851,7 @@ impl<'a> JsonParser<'a> {
             } else {
                 Value::Object(Rc::new(ObjRef {
                     class: Rc::from("stdClass"),
+                    handle: 0,
                     props: RefCell::new(props),
                 }))
             });
@@ -4774,6 +4881,7 @@ impl<'a> JsonParser<'a> {
                     } else {
                         Value::Object(Rc::new(ObjRef {
                             class: Rc::from("stdClass"),
+                            handle: 0,
                             props: RefCell::new(props),
                         }))
                     });
@@ -5191,6 +5299,7 @@ impl<'a> SerParser<'a> {
                 self.expect(b"}")?;
                 Some(Value::Object(Rc::new(ObjRef {
                     class: Rc::from(String::from_utf8_lossy(&cname).into_owned()),
+                    handle: 0,
                     props: RefCell::new(props),
                 })))
             }
