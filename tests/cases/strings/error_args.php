@@ -1,0 +1,1 @@
+<?php try { sprintf("%s-%s", "a"); } catch (ArgumentCountError $e) { echo "caught"; }

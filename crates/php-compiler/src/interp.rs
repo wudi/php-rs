@@ -565,6 +565,18 @@ impl Interp {
                     } else {
                         self.call(&name, &argv)
                     };
+                    // builtins signal errors via typed exception objects
+                    let v = match is_runtime_error_value(&v) {
+                        Some(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                                continue;
+                            }
+                            None => return Err(ex),
+                        },
+                        None => v,
+                    };
                     self.store(&op.result, v, tmps);
                     pc += 1;
                 }
@@ -1338,6 +1350,158 @@ impl Interp {
                     acc
                 }
                 _ => Value::Int(0),
+            },
+            "sprintf" => {
+                if let Some(Value::Str(fmt)) = argv.first() {
+                    let args: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                    let need = count_conversions(&fmt.bytes);
+                    if need > args.len() {
+                        let g = args.len();
+                        let mut props = PhpArray::new();
+                        props.insert(
+                            php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+                            Value::Str(PhpStr::new(
+                                format!("{need} arguments are required, {g} given").into_bytes(),
+                            )),
+                        );
+                        return Value::Object(Rc::new(ObjRef {
+                            class: Rc::from("ArgumentCountError"),
+                            props: RefCell::new(props),
+                        }));
+                    }
+                    return Value::Str(PhpStr::new(php_sprintf(&fmt.bytes, &args)));
+                }
+                Value::Str(PhpStr::new(Vec::new()))
+            }
+            "printf" => {
+                if let Some(Value::Str(fmt)) = argv.first() {
+                    let args: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                    let out = php_sprintf(&fmt.bytes, &args);
+                    self.output.extend_from_slice(&out);
+                    return Value::Int(out.len() as i64);
+                }
+                Value::Int(0)
+            }
+            "number_format" => {
+                // number_format(num, decimals=0, dec_point='.', thousands_sep=',')
+                let num = argv.first().map(|v| to_num(v).as_f64()).unwrap_or(0.0);
+                let decimals = match argv.get(1) {
+                    Some(Value::Int(d)) => *d,
+                    _ => 0,
+                };
+                let dec_point = match argv.get(2) {
+                    Some(Value::Str(s)) if !s.bytes.is_empty() => s.bytes[0],
+                    _ => b'.',
+                };
+                let sep = match argv.get(3) {
+                    Some(Value::Str(s)) if !s.bytes.is_empty() => s.bytes[0],
+                    _ => b',',
+                };
+                let s = format!("{:.*}", decimals as usize, num.abs());
+                let (int_part, frac) = match s.split_once('.') {
+                    Some((i, f)) => (i.to_string(), f.to_string()),
+                    None => (s, String::new()),
+                };
+                // group integer part in 3s
+                let mut grouped = String::new();
+                let bytes = int_part.as_bytes();
+                let n = bytes.len();
+                for (i, b) in bytes.iter().enumerate() {
+                    if i > 0 && (n - i) % 3 == 0 {
+                        grouped.push(sep as char);
+                    }
+                    grouped.push(*b as char);
+                }
+                let mut out = grouped.into_bytes();
+                if decimals > 0 {
+                    out.push(dec_point);
+                    out.extend_from_slice(frac.as_bytes());
+                }
+                if num < 0.0 {
+                    let mut neg = vec![b'-'];
+                    neg.extend_from_slice(&out);
+                    out = neg;
+                }
+                Value::Str(PhpStr::new(out))
+            }
+            "str_repeat" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(s)), Some(Value::Int(n))) => {
+                    let mut out = Vec::with_capacity(s.bytes.len() * *n as usize);
+                    for _ in 0..*n {
+                        out.extend_from_slice(&s.bytes);
+                    }
+                    Value::Str(PhpStr::new(out))
+                }
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "str_pad" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(s)), Some(Value::Int(len))) => {
+                    let pad = match argv.get(2) {
+                        Some(Value::Str(p)) if !p.bytes.is_empty() => p.bytes.clone(),
+                        _ => b" ".to_vec(),
+                    };
+                    let typ = match argv.get(3) {
+                        Some(Value::Int(t)) => *t,
+                        _ => 0, // STR_PAD_RIGHT
+                    };
+                    let target = *len as usize;
+                    let mut out = s.bytes.clone();
+                    if out.len() < target {
+                        let total = target - out.len();
+                        let mut rep = |n: usize| -> Vec<u8> {
+                            let mut v = Vec::with_capacity(n);
+                            let mut i = 0;
+                            while v.len() < n {
+                                v.push(pad[i % pad.len()]);
+                                i += 1;
+                            }
+                            v
+                        };
+                        match typ {
+                            2 => {
+                                // STR_PAD_LEFT
+                                let mut left = rep(total);
+                                left.extend_from_slice(&out);
+                                out = left;
+                            }
+                            4 => {
+                                // STR_PAD_BOTH
+                                let half = total / 2;
+                                let mut left = rep(half);
+                                let right = rep(total - half);
+                                left.extend_from_slice(&out);
+                                left.extend_from_slice(&right);
+                                out = left;
+                            }
+                            _ => {
+                                // STR_PAD_RIGHT (default / 1)
+                                out.extend(rep(total));
+                            }
+                        }
+                    }
+                    Value::Str(PhpStr::new(out))
+                }
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "ucfirst" => match argv.first() {
+                Some(Value::Str(s)) => {
+                    let mut b = s.bytes.clone();
+                    if let Some(first) = b.first_mut() {
+                        first.make_ascii_uppercase();
+                    }
+                    Value::Str(PhpStr::new(b))
+                }
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "lcfirst" => match argv.first() {
+                Some(Value::Str(s)) => {
+                    let mut b = s.bytes.clone();
+                    if let Some(first) = b.first_mut() {
+                        first.make_ascii_lowercase();
+                    }
+                    Value::Str(PhpStr::new(b))
+                }
+                _ => Value::Str(PhpStr::new(Vec::new())),
             },
             "abs" => match argv.first() {
                 Some(Value::Int(i)) => Value::Int(i.abs()),
@@ -2411,6 +2575,142 @@ impl NumVal {
             NumVal::Int(i) => *i,
             NumVal::Float(f) => *f as i64,
         }
+    }
+}
+
+/// Count format conversions (excluding %%).
+fn count_conversions(fmt: &[u8]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < fmt.len() {
+        if fmt[i] == b'%' {
+            if i + 1 < fmt.len() && fmt[i + 1] == b'%' {
+                i += 2;
+                continue;
+            }
+            // skip to the conversion char
+            let mut j = i + 1;
+            while j < fmt.len() && !fmt[j].is_ascii_alphanumeric() && fmt[j] != b'%' {
+                j += 1;
+            }
+            if j < fmt.len() {
+                n += 1;
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+/// sprintf/printf with %s %d %f %.Nf %x %o %b %% %'c patterns (subset).
+fn php_sprintf(fmt: &[u8], args: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut ai = 0usize;
+    let mut i = 0usize;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 < fmt.len() && fmt[i + 1] == b'%' {
+            out.push(b'%');
+            i += 2;
+            continue;
+        }
+        // parse: % [0-' ']width? (.prec)? conv
+        let mut j = i + 1;
+        let mut pad_char = b' ';
+        let mut left_align = false;
+        if j < fmt.len() && fmt[j] == b'-' {
+            left_align = true;
+            j += 1;
+        }
+        // %'c — custom pad character
+        if j < fmt.len() && fmt[j] == b'\'' {
+            if j + 1 < fmt.len() {
+                pad_char = fmt[j + 1];
+                j += 2;
+            }
+        }
+        if j < fmt.len() && fmt[j] == b'0' {
+            pad_char = b'0';
+            j += 1;
+        }
+        let mut width = 0usize;
+        while j < fmt.len() && fmt[j].is_ascii_digit() {
+            width = width * 10 + (fmt[j] - b'0') as usize;
+            j += 1;
+        }
+        let mut prec: Option<usize> = None;
+        if j < fmt.len() && fmt[j] == b'.' {
+            j += 1;
+            let mut p = 0usize;
+            while j < fmt.len() && fmt[j].is_ascii_digit() {
+                p = p * 10 + (fmt[j] - b'0') as usize;
+                j += 1;
+            }
+            prec = Some(p);
+        }
+        if j >= fmt.len() {
+            break;
+        }
+        let conv = fmt[j];
+        j += 1;
+        let arg = args.get(ai).cloned().unwrap_or(Value::Null);
+        ai += 1;
+        let mut piece: Vec<u8> = match conv {
+            b'd' => to_num(&arg).as_i64().to_string().into_bytes(),
+            b'u' => (to_num(&arg).as_i64().max(0) as u64).to_string().into_bytes(),
+            b'f' => {
+                let p = prec.unwrap_or(6);
+                format!("{:.*}", p, to_num(&arg).as_f64()).into_bytes()
+            }
+            b's' => {
+                let mut s = to_string(&arg);
+                if let Some(p) = prec {
+                    s.truncate(p);
+                }
+                s
+            }
+            b'x' => format!("{:x}", to_num(&arg).as_i64() as u64).into_bytes(),
+            b'X' => format!("{:X}", to_num(&arg).as_i64() as u64).into_bytes(),
+            b'o' => format!("{:o}", to_num(&arg).as_i64() as u64).into_bytes(),
+            b'b' => format!("{:b}", to_num(&arg).as_i64() as u64).into_bytes(),
+            b'e' => format!("{:e}", to_num(&arg).as_f64()).into_bytes(),
+            _ => vec![conv],
+        };
+        // width padding
+        if piece.len() < width {
+            let pad = width - piece.len();
+            if left_align {
+                piece.extend(std::iter::repeat(pad_char).take(pad));
+            } else {
+                let mut padded = vec![pad_char; pad];
+                padded.extend_from_slice(&piece);
+                piece = padded;
+            }
+        }
+        out.extend_from_slice(&piece);
+        i = j;
+    }
+    out
+}
+
+/// If the value is an internal error-signal object, return it for throwing.
+fn is_runtime_error_value(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(o)
+            if matches!(
+                o.class.to_string().as_str(),
+                "ArgumentCountError" | "ValueError" | "TypeError"
+            ) =>
+        {
+            Some(v.clone())
+        }
+        _ => None,
     }
 }
 
