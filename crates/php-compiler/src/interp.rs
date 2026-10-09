@@ -2664,6 +2664,144 @@ impl Interp {
                 }
                 _ => Value::Str(PhpStr::new(Vec::new())),
             },
+            "array_combine" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Array(keys)), Some(Value::Array(vals))) => {
+                    let mut out = PhpArray::new();
+                    for (i, (_, keyval)) in keys.iter().enumerate() {
+                        if let Some((_, v)) = vals.iter().nth(i) {
+                            // the keys array's ELEMENTS are the key names
+                            out.insert(crate::value_key(keyval), v.clone());
+                        }
+                    }
+                    Value::Array(Rc::new(out))
+                }
+                _ => Value::Bool(false),
+            },
+            "array_flip" => match argv.first() {
+                Some(Value::Array(arr)) => {
+                    let mut out = PhpArray::new();
+                    for (k, v) in arr.iter() {
+                        // key <-> value swap
+                        let new_val = match k {
+                            php_vm::Key::Int(i) => Value::Int(i),
+                            php_vm::Key::Str(s) => Value::Str(s.clone()),
+                        };
+                        out.insert(crate::value_key(v), new_val);
+                    }
+                    Value::Array(Rc::new(out))
+                }
+                _ => Value::Bool(false),
+            },
+            "array_column" => {
+                // array_column(rows, key [, index_key])
+                if let Some(Value::Array(rows)) = argv.first() {
+                    let col = argv.get(1).cloned().unwrap_or(Value::Null);
+                    let idx = argv.get(2).cloned();
+                    let mut out = PhpArray::new();
+                    for (_, row) in rows.iter() {
+                        if let Value::Array(r) = row {
+                            let v = r
+                                .get(&crate::value_key(&col))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            let key = match &idx {
+                                Some(ik) => r.get(&crate::value_key(ik)).cloned(),
+                                None => None,
+                            };
+                            match key {
+                                Some(k) => out.insert(crate::value_key(&k), v),
+                                None => out.push(v),
+                            }
+                        }
+                    }
+                    return Value::Array(Rc::new(out));
+                }
+                Value::Array(Rc::new(PhpArray::new()))
+            }
+            "array_unique" => match argv.first() {
+                Some(Value::Array(arr)) => {
+                    let mut seen: Vec<Value> = Vec::new();
+                    let mut out = PhpArray::new();
+                    for (k, v) in arr.iter() {
+                        if !seen.iter().any(|s| strict_eq(s, v)) {
+                            seen.push(v.clone());
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Value::Array(Rc::new(out))
+                }
+                _ => Value::Bool(false),
+            },
+            "array_diff" => {
+                if let Some(Value::Array(a)) = argv.first() {
+                    let others: Vec<Rc<PhpArray>> = argv
+                        .iter()
+                        .skip(1)
+                        .filter_map(|v| match v {
+                            Value::Array(x) => Some(x.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut out = PhpArray::new();
+                    for (k, v) in a.iter() {
+                        let present = others.iter().any(|o| {
+                            o.iter().any(|(_, w)| v.loose_eq(w))
+                        });
+                        if !present {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    return Value::Array(Rc::new(out));
+                }
+                Value::Bool(false)
+            },
+            "array_intersect" => {
+                if let Some(Value::Array(a)) = argv.first() {
+                    let others: Vec<Rc<PhpArray>> = argv
+                        .iter()
+                        .skip(1)
+                        .filter_map(|v| match v {
+                            Value::Array(x) => Some(x.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut out = PhpArray::new();
+                    for (k, v) in a.iter() {
+                        let present = others.iter().all(|o| {
+                            o.iter().any(|(_, w)| v.loose_eq(w))
+                        });
+                        if present {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    return Value::Array(Rc::new(out));
+                }
+                Value::Bool(false)
+            },
+            "array_chunk" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Array(arr)), Some(Value::Int(size))) => {
+                    let keep_keys = argv.get(2).map(|v| !v.is_falsy()).unwrap_or(false);
+                    let items: Vec<(php_vm::Key, Value)> =
+                        arr.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let mut out = PhpArray::new();
+                    let mut chunk = PhpArray::new();
+                    for (k, v) in items {
+                        if chunk.len() as i64 >= *size {
+                            out.push(Value::Array(Rc::new(std::mem::replace(&mut chunk, PhpArray::new()))));
+                        }
+                        if keep_keys {
+                            chunk.insert(k, v);
+                        } else {
+                            chunk.push(v);
+                        }
+                    }
+                    if chunk.len() > 0 {
+                        out.push(Value::Array(Rc::new(chunk)));
+                    }
+                    Value::Array(Rc::new(out))
+                }
+                _ => Value::Bool(false),
+            },
             "ob_start" => {
                 self.ob_stack.push(Vec::new());
                 Value::Bool(true)
