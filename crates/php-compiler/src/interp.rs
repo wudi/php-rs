@@ -2443,6 +2443,46 @@ impl Interp {
                 }
                 _ => Value::Bool(false),
             },
+            "mb_strlen" => match argv.first() {
+                Some(Value::Str(s)) => Value::Int(
+                    std::str::from_utf8(&s.bytes).map(|t| t.chars().count() as i64).unwrap_or(s.bytes.len() as i64),
+                ),
+                _ => Value::Int(0),
+            },
+            "mb_strtoupper" => match argv.first() {
+                Some(Value::Str(s)) => Value::Str(PhpStr::new(
+                    std::str::from_utf8(&s.bytes)
+                        .map(|t| t.to_uppercase().into_bytes())
+                        .unwrap_or_else(|_| s.bytes.clone()),
+                )),
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "mb_strtolower" => match argv.first() {
+                Some(Value::Str(s)) => Value::Str(PhpStr::new(
+                    std::str::from_utf8(&s.bytes)
+                        .map(|t| t.to_lowercase().into_bytes())
+                        .unwrap_or_else(|_| s.bytes.clone()),
+                )),
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "mb_substr" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(s)), Some(Value::Int(start))) => {
+                    let chars: Vec<char> = std::str::from_utf8(&s.bytes)
+                        .map(|t| t.chars().collect())
+                        .unwrap_or_default();
+                    let len = chars.len() as i64;
+                    let start = if *start < 0 { (*start + len).max(0) } else { *start };
+                    let end = match argv.get(2) {
+                        Some(Value::Int(l)) => {
+                            if *l < 0 { (len + *l).max(start) } else { (start + *l).min(len) }
+                        }
+                        _ => len,
+                    };
+                    let out: String = chars[start as usize..end as usize].iter().collect();
+                    Value::Str(PhpStr::new(out.into_bytes()))
+                }
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
             "ob_start" => {
                 self.ob_stack.push(Vec::new());
                 Value::Bool(true)
