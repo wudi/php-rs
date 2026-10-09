@@ -958,11 +958,22 @@ impl Compiler {
                         }
                     }
                     _ => {
-                        let v = self.assign(value, t.clone());
-                        if ref_base.is_some() && matches!(v, Operand::Cvs(_)) {
+                        match (&value.kind, ref_base.is_some()) {
                             // by-ref value: alias the element cell (a plain
                             // Assign would deref the tmp through load())
-                            self.emit(OpKind::MakeRef, v, Some(t), None);
+                            (_, true) => {
+                                let v = self.expr(value);
+                                self.emit(OpKind::MakeRef, v, Some(t), None);
+                            }
+                            // plain variable target
+                            (ExprKind::Var(_), false) => {
+                                let v = self.expr(value);
+                                self.emit(OpKind::Assign, v, Some(t), None);
+                            }
+                            // lvalue targets like $b[0] receive each element
+                            _ => {
+                                self.assign(value, t);
+                            }
                         }
                     }
                 }
