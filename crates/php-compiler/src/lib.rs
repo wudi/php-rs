@@ -93,6 +93,9 @@ pub enum OpKind {
     PostIncOp,
     FetchDimR,
     FetchDimW,
+    /// Variable-variable read: ${expr} / $$expr — resolve the name at
+    /// runtime against the current variable table (creating the slot).
+    FetchVar,
     CastString,
     CastInt,
     CastFloat,

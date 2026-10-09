@@ -625,6 +625,21 @@ impl Interp {
             let op = &ops[pc];
             self.current_line = op.line;
             match op.kind {
+                crate::OpKind::FetchVar => {
+                    // ${expr}: resolve a runtime-named variable; unknown
+                    // names grow the current variable table
+                    let name = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
+                    let v = match self.current_cv_names.iter().position(|n| *n == name) {
+                        Some(i) => self.cvs.get(i).cloned().unwrap_or(Value::Null).deref_clone(),
+                        None => {
+                            self.current_cv_names.push(name.clone());
+                            self.cvs.push(Value::Null);
+                            Value::Null
+                        }
+                    };
+                    self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
                 crate::OpKind::FetchDimW => {
                     // writable dim fetch: base[key] becomes a Ref cell in
                     // the base's own array; AssignDim then writes through

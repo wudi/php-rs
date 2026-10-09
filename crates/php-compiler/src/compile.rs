@@ -1186,6 +1186,12 @@ impl Compiler {
                 Operand::Const(Value::Null)
             }
             ExprKind::Var(name) => self.cv(&String::from_utf8_lossy(name).into_owned()),
+            ExprKind::VarVar(inner) => {
+                let n = self.expr(inner);
+                let t = self.tmp();
+                self.emit(OpKind::FetchVar, n, None, Some(t.clone()));
+                t
+            }
             ExprKind::Encaps(parts) => {
                 // interpolate: build concat chain of stringified parts
                 let mut acc: Option<Operand> = None;
