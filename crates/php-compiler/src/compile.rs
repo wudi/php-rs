@@ -2340,6 +2340,27 @@ impl Compiler {
         self.assign(target, value);
     }
 
+    /// A writable operand for dim-assignment bases: plain CVs pass through
+    /// (AssignDim writes the slot); a nested Dim fetches a writable Ref cell
+    /// (FetchDimW) so the outer AssignDim writes through to the original
+    /// container ($a[0][1] = v).
+    fn writable(&mut self, base: &Expr) -> Operand {
+        match &base.kind {
+            ExprKind::Var(_) => self.expr(base),
+            ExprKind::Dim(inner_base, inner_idx) => {
+                let ib = self.writable(inner_base);
+                let ii = match inner_idx {
+                    Some(e) => self.expr(e),
+                    None => Operand::Const(Value::Null),
+                };
+                let t = self.tmp();
+                self.emit(OpKind::FetchDimW, ib, Some(ii), Some(t.clone()));
+                t
+            }
+            _ => self.expr(base),
+        }
+    }
+
     fn assign(&mut self, target: &Expr, value: Operand) -> Operand {
         match &target.kind {
             ExprKind::Var(name) => {
@@ -2443,7 +2464,7 @@ impl Compiler {
             }
             ExprKind::Dim(base, idx) => {
                 // $a[k] = v or $a[] = v (append when idx is None)
-                let b = self.expr(base);
+                let b = self.writable(base);
                 match idx {
                     Some(e) => {
                         let i = self.expr(e);

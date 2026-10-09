@@ -625,6 +625,37 @@ impl Interp {
             let op = &ops[pc];
             self.current_line = op.line;
             match op.kind {
+                crate::OpKind::FetchDimW => {
+                    // writable dim fetch: base[key] becomes a Ref cell in
+                    // the base's own array; AssignDim then writes through
+                    let key = self.load(op.op2.as_ref().unwrap(), tmps);
+                    let mut arr = self.load(op.op1.as_ref().unwrap(), tmps);
+                    if matches!(arr, Value::Null) {
+                        arr = Value::Array(Rc::new(PhpArray::new()));
+                    }
+                    if let Value::Array(a) = &arr {
+                        let mut a = (**a).clone();
+                        let k = crate::value_key(&key);
+                        let existing = match a.get(&k).cloned() {
+                            Some(Value::Ref(r)) => Some(Value::Ref(r)),
+                            _ => None,
+                        };
+                        let cell = match existing {
+                            Some(Value::Ref(r)) => r,
+                            _ => {
+                                let cur = a.get(&k).cloned().unwrap_or(Value::Null);
+                                let r = Rc::new(RefCell::new(cur));
+                                a.insert(k, Value::Ref(r.clone()));
+                                self.store(&op.op1, Value::Array(Rc::new(a)), tmps);
+                                r
+                            }
+                        };
+                        self.store(&op.result, Value::Ref(cell), tmps);
+                    } else {
+                        self.store(&op.result, Value::Null, tmps);
+                    }
+                    pc += 1;
+                }
                 crate::OpKind::FetchElemRef => {
                     // foreach by-ref: op1 = base CV, op2 = position;
                     // convert that element of the CV's array into a Ref cell
@@ -2025,8 +2056,25 @@ impl Interp {
                         }
                         _ => {}
                     }
-                    // store back into the base (CV) slot
-                    self.store(&op.op1, arr, tmps);
+                    // store back: through a Ref cell base (chained writes)
+                    // or into the plain (CV) slot
+                    match op.op1.as_ref().unwrap() {
+                        crate::Operand::Cvs(i) => {
+                            if let Value::Ref(cell) = &self.cvs[*i as usize] {
+                                *cell.borrow_mut() = arr;
+                            } else {
+                                self.store(&op.op1, arr, tmps);
+                            }
+                        }
+                        crate::Operand::Tmp(i) => {
+                            if let Some(Value::Ref(cell)) = tmps.get(*i as usize) {
+                                *cell.borrow_mut() = arr;
+                            } else {
+                                self.store(&op.op1, arr, tmps);
+                            }
+                        }
+                        _ => self.store(&op.op1, arr, tmps),
+                    }
                     pc += 1;
                 }
                 crate::OpKind::AddArrayElement => {
