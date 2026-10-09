@@ -106,12 +106,16 @@ fn builtin_exception_method(obj: &Value, method: &str) -> Option<Value> {
                         let args = match f.get(&php_vm::Key::Str(PhpStr::new(b"args".to_vec()))) {
                             Some(Value::Array(a)) => a
                                 .iter()
-                                .map(|(_, v)| String::from_utf8_lossy(&to_string(v)).into_owned())
+                                .map(|(_, v)| trace_arg(v))
                                 .collect::<Vec<_>>()
                                 .join(", "),
                             _ => String::new(),
                         };
-                        out.push_str(&format!("#{i} {file}({line}): {func}({args})\n"));
+                        if file == "[internal function]" {
+                            out.push_str(&format!("#{i} {file}: {func}({args})\n"));
+                        } else {
+                            out.push_str(&format!("#{i} {file}({line}): {func}({args})\n"));
+                        }
                     }
                 }
             }
@@ -424,16 +428,66 @@ impl Interp {
                     _ => "Exception".to_string(),
                 };
                 let msg = exception_message(&ex);
-                let line = self.current_line;
+                // the exception's own line (captured at construction)
+                let line = match &ex {
+                    Value::Object(o) => o
+                        .props
+                        .borrow()
+                        .get(&php_vm::Key::Str(PhpStr::new(b"line".to_vec())))
+                        .and_then(|v| match v {
+                            Value::Int(i) if *i > 0 => Some(*i as u32),
+                            _ => None,
+                        })
+                        .unwrap_or(self.current_line),
+                    _ => self.current_line,
+                };
                 let mut trace = String::new();
-                // frames innermost-first, then {main}
-                let frames = &self.call_stack;
-                let n = frames.len();
-                for (i, (f, l, desc, _)) in frames.iter().enumerate().rev() {
-                    trace.push_str(&format!("#{i} {f}({l}): {desc}\n", i = frames.len() - 1 - i, f = f, l = l, desc = desc));
-                }
-                let _ = n;
-                trace.push_str(&format!("#{} {{main}}\n", frames.len()));
+                // prefer the trace captured at construction; fall back to
+                // the live call stack (non-Exception throwables)
+                let captured = match &ex {
+                    Value::Object(o) => o
+                        .props
+                        .borrow()
+                        .get(&php_vm::Key::Str(PhpStr::new(b"trace".to_vec())))
+                        .cloned(),
+                    _ => None,
+                };
+                let n = if let Some(Value::Array(t)) = captured {
+                    let items: Vec<Value> = t.iter().map(|(_, v)| v.clone()).collect();
+                    for (i, item) in items.iter().enumerate() {
+                        if let Value::Array(f) = item {
+                            let g = |k: &str| -> Option<String> {
+                                f.get(&php_vm::Key::Str(PhpStr::new(k.as_bytes().to_vec())))
+                                    .map(|v| String::from_utf8_lossy(&to_string(v)).into_owned())
+                            };
+                            let file = g("file").unwrap_or_default();
+                            let ln = g("line").unwrap_or_default();
+                            let func = g("function").unwrap_or_default();
+                            let args = match f.get(&php_vm::Key::Str(PhpStr::new(b"args".to_vec()))) {
+                                Some(Value::Array(a)) => a
+                                    .iter()
+                                    .map(|(_, v)| trace_arg(v))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                _ => String::new(),
+                            };
+                            if file == "[internal function]" {
+                                trace.push_str(&format!("#{i} {file}: {func}({args})\n"));
+                            } else {
+                                trace.push_str(&format!("#{i} {file}({ln}): {func}({args})\n"));
+                            }
+                        }
+                    }
+                    items.len()
+                } else {
+                    // frames innermost-first, then {main}
+                    let frames = &self.call_stack;
+                    for (i, (f, l, desc, _)) in frames.iter().enumerate().rev() {
+                        trace.push_str(&format!("#{i} {f}({l}): {desc}\n", i = frames.len() - 1 - i, f = f, l = l, desc = desc));
+                    }
+                    frames.len()
+                };
+                trace.push_str(&format!("#{n} {{main}}\n"));
                 self.output.extend_from_slice(
                     format!(
                         "\nFatal error: Uncaught {cname}: {msg} in {file}:{line}\nStack trace:\n{trace}  thrown in {file} on line {line}\n",
@@ -896,6 +950,12 @@ impl Interp {
                     }
                     if name == "usort" {
                         // in-place sort: arg0's operand is rewritten afterwards
+                        self.call_stack.push((
+                            self.entry_file.clone(),
+                            self.current_line,
+                            format!("usort({})", argv.iter().map(|v| trace_arg(v)).collect::<Vec<_>>().join(", ")),
+                            argv.clone(),
+                        ));
                         let (sorted, err) = match argv.first() {
                             Some(Value::Array(arr)) => {
                                 let mut items: Vec<Value> =
@@ -932,8 +992,17 @@ impl Interp {
                             _ => (Vec::new(), None),
                         };
                         if let Some(e) = err {
-                            return Err(e);
+                            self.call_stack.pop();
+                            match self.catch_in_frame(ops, pc, &e) {
+                                Some(h) => {
+                                    self.pending_exception = Some(e);
+                                    pc = h;
+                                }
+                                None => return Err(e),
+                            }
+                            continue;
                         }
+                        self.call_stack.pop();
                         // store the sorted array back into arg0's slot
                         if let Some(a0) = op.args.first() {
                             match a0 {
@@ -1040,7 +1109,30 @@ impl Interp {
                             },
                         }
                     } else {
-                        self.call(&name, &argv)
+                        // callback-taking builtins get a trace frame for
+                        // the builtin call itself (php shows array_map(...))
+                        let cb_builtin = matches!(
+                            name.as_str(),
+                            "array_map" | "array_filter" | "array_walk"
+                                | "usort" | "uasort" | "uksort" | "preg_replace_callback"
+                        );
+                        if cb_builtin {
+                            let desc = format!(
+                                "{name}({})",
+                                argv.iter().map(|v| trace_arg(v)).collect::<Vec<_>>().join(", ")
+                            );
+                            self.call_stack.push((
+                                self.entry_file.clone(),
+                                self.current_line,
+                                desc,
+                                argv.clone(),
+                            ));
+                        }
+                        let v = self.call(&name, &argv);
+                        if cb_builtin {
+                            self.call_stack.pop();
+                        }
+                        v
                     };
                     // preg_* fills $matches by reference; find the first CV
                     // argument after the pattern/subject
@@ -3346,8 +3438,15 @@ impl Interp {
                             out.push_str(&subj_s[last..m.start()]);
                             last = m.end();
                             let marr = captures_to_array(&caps);
-                            if let Ok(r) = self.call_callback(&cb, &[Value::Array(Rc::new(marr))]) {
-                                out.push_str(&String::from_utf8_lossy(&to_string(&r)));
+                            match self.call_callback(&cb, &[Value::Array(Rc::new(marr))]) {
+                                Ok(r) => {
+                                    out.push_str(&String::from_utf8_lossy(&to_string(&r)));
+                                }
+                                Err(e) => {
+                                    // callback exception propagates
+                                    self.builtin_error = Some(e);
+                                    return Value::Null;
+                                }
                             }
                         }
                         out.push_str(&subj_s[last..]);
@@ -4593,6 +4692,20 @@ impl Interp {
         class_ctx: Option<String>,
         this: Option<Value>,
     ) -> Result<Value, Value> {
+        self.invoke_frame(func, argv, class_ctx, this, true)
+    }
+
+    /// invoke_with_class_and_this with control over trace-frame recording
+    /// (callback invocations from builtins record their own [internal
+    /// function] frame instead).
+    fn invoke_frame(
+        &mut self,
+        func: &crate::Function,
+        argv: &[Value],
+        class_ctx: Option<String>,
+        this: Option<Value>,
+        trace_frame: bool,
+    ) -> Result<Value, Value> {
         let mut frame = vec![Value::Null; func.ops.cv_names.len()];
         // bind $this into its reserved slot
         if let (Some(slot), Some(obj)) = (func.ops.cv_names.iter().position(|n| n == "this"), this) {
@@ -4626,17 +4739,19 @@ impl Interp {
         let fname = self.caller_fn_name.clone();
         let _ = std::mem::replace(&mut self.caller_fn_name, fname.clone());
         // stack trace: record the caller's line at this call
-        let call_desc = format!(
-            "{fname}({})",
-            argv.iter().map(|v| trace_arg(v)).collect::<Vec<_>>().join(", ")
-        );
-        let caller_line = self.current_line;
-        self.call_stack.push((self.entry_file.clone(), caller_line, call_desc, argv.to_vec()));
+        if trace_frame {
+            let call_desc = format!(
+                "{fname}({})",
+                argv.iter().map(|v| trace_arg(v)).collect::<Vec<_>>().join(", ")
+            );
+            let caller_line = self.current_line;
+            self.call_stack.push((self.entry_file.clone(), caller_line, call_desc, argv.to_vec()));
+        }
         let mut ftmps: Vec<Value> = Vec::new();
         let ret = self.run_frame(&func.ops.ops, &mut ftmps);
         // on throw the frames stay (the trace must survive unwinding);
         // CatchBind / frame exit restore the base depth
-        if ret.is_ok() {
+        if ret.is_ok() && trace_frame {
             self.call_stack.pop();
         }
         self.cvs = saved;
@@ -4899,12 +5014,43 @@ impl Interp {
     }
 
     fn call_callback(&mut self, cb: &Value, argv: &[Value]) -> Result<Value, Value> {
+        // builtin invoking a user callback: record an [internal function]
+        // trace frame (php traces show the callback under [internal function])
+        let fname = match cb {
+            Value::Str(name) => String::from_utf8_lossy(&name.bytes).into_owned(),
+            Value::Closure(_) => "{closure}".to_string(),
+            _ => String::new(),
+        };
+        let r = self.call_callback_inner(cb, argv);
+        if r.is_ok() {
+            return r;
+        }
+        // on throw, keep the frame only long enough to rebuild the trace:
+        // the exception was constructed BEFORE this frame was pushed, so
+        // prepend it into the captured trace
+        if let Value::Object(o) = r.as_ref().err().unwrap() {
+            let mut props = o.props.borrow_mut();
+            if let Some(Value::Array(t)) = props.get_mut(&php_vm::Key::Str(PhpStr::new(b"trace".to_vec()))) {
+                let mut frame = PhpArray::new();
+                frame.insert(php_vm::Key::Str(PhpStr::new(b"file".to_vec())), Value::Str(PhpStr::new(b"[internal function]".to_vec())));
+                frame.insert(php_vm::Key::Str(PhpStr::new(b"line".to_vec())), Value::Int(0));
+                frame.insert(php_vm::Key::Str(PhpStr::new(b"function".to_vec())), Value::Str(PhpStr::new(fname.as_bytes().to_vec())));
+                frame.insert(php_vm::Key::Str(PhpStr::new(b"args".to_vec())), Value::Array(PhpArray::packed(argv.to_vec())));
+                let mut items: Vec<Value> = t.iter().map(|(_, v)| v.clone()).collect();
+                items.insert(0, Value::Array(Rc::new(frame)));
+                *t = PhpArray::packed(items);
+            }
+        }
+        r
+    }
+
+    fn call_callback_inner(&mut self, cb: &Value, argv: &[Value]) -> Result<Value, Value> {
         match cb {
             Value::Closure(cl) => self.invoke_closure(cl, argv),
             Value::Str(name) => {
                 let name = String::from_utf8_lossy(&name.bytes).into_owned();
                 match self.functions.get(&name).cloned() {
-                    Some(f) => self.invoke_with_class(&f, argv, None),
+                    Some(f) => self.invoke_frame(&f, argv, None, None, false),
                     None => Ok(Value::Null),
                 }
             }
