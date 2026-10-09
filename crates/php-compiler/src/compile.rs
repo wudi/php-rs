@@ -685,6 +685,7 @@ impl Compiler {
                     .collect();
                 let types = f.params.iter().map(|p| param_type(&p.ty)).collect();
                 let by_ref = f.params.iter().map(|p| p.by_ref).collect();
+                let variadic_idx = f.params.iter().position(|p| p.variadic);
                 let defaults = f
                     .params
                     .iter()
@@ -708,7 +709,7 @@ impl Compiler {
                 let ret_ty = param_type(&f.return_type);
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
-                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(self, &f.attrs) });
+                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx, attrs: compile_attrs(self, &f.attrs) });
             }
             StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
                 self.break_stack.push(Vec::new());
@@ -1092,6 +1093,10 @@ impl Compiler {
                         .collect(),
                     None => Vec::new(),
                 };
+                let spread: Vec<bool> = match args {
+                    Some(list) => list.iter().map(|a| a.unpack).collect(),
+                    None => Vec::new(),
+                };
                 let t = self.tmp();
                 // simple name call vs dynamic callee (closure variable)
                 let callee_op = match &callee.kind {
@@ -1108,6 +1113,7 @@ impl Compiler {
                     result: Some(t.clone()),
                     args: argv,
                     arg_names,
+                    spread,
                     jump: None,
                     line: self.current_line,
                     discard: false,
@@ -1273,7 +1279,11 @@ impl Compiler {
                         .collect(),
                     None => Vec::new(),
                 };
-                self.ops.emit_method_call(o, &mname, argv, Some(t.clone()), self.current_line, names);
+                let spreads: Vec<bool> = match args {
+                    Some(list) => list.iter().map(|a| a.unpack).collect(),
+                    None => Vec::new(),
+                };
+                self.ops.emit_method_call(o, &mname, argv, Some(t.clone()), self.current_line, names, spreads);
                 let jmp = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
                 let null_at = self.ops.ops.len();
                 if let Some(op) = self.ops.ops.get_mut(jz) {
@@ -1315,6 +1325,10 @@ impl Compiler {
                     None => Vec::new(),
                 };
                 let t = self.tmp();
+                let spreads: Vec<bool> = match args {
+                    Some(list) => list.iter().map(|a| a.unpack).collect(),
+                    None => Vec::new(),
+                };
                 self.ops.emit_method_call(
                     o,
                     &mname,
@@ -1322,6 +1336,7 @@ impl Compiler {
                     Some(t.clone()),
                     self.current_line,
                     names,
+                    spreads,
                 );
                 t
             }
@@ -1390,8 +1405,19 @@ impl Compiler {
                     MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
                     MemberName::Expr(_) => String::new(),
                 };
+                let names: Vec<Option<String>> = match args {
+                    Some(list) => list
+                        .iter()
+                        .map(|a| a.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let spreads: Vec<bool> = match args {
+                    Some(list) => list.iter().map(|a| a.unpack).collect(),
+                    None => Vec::new(),
+                };
                 let t = self.tmp();
-                self.ops.emit_static_call(&cname, &mname, argv, Some(t.clone()), self.current_line);
+                self.ops.emit_static_call(&cname, &mname, argv, Some(t.clone()), self.current_line, names, spreads);
                 t
             }
             ExprKind::ClassConst(class, name) => {
@@ -1512,7 +1538,7 @@ impl Compiler {
                 let ret_ty = param_type(&a.return_type);
                 self.closures.insert(
                     my_id,
-                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(self, &a.attrs) },
+                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx: a.params.iter().position(|p| p.variadic), attrs: compile_attrs(self, &a.attrs) },
                 );
                 self.closure_uses.insert(my_id, all_uses);
                 // make the transitive names visible in THIS frame too so an
@@ -1588,7 +1614,7 @@ impl Compiler {
                 for (nid, nu) in fc.closure_uses {
                     self.closure_uses.insert(nid, nu);
                 }
-                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(self, &c.attrs) });
+                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx: c.params.iter().position(|p| p.variadic), attrs: compile_attrs(self, &c.attrs) });
                 self.closure_uses.insert(id, uses.clone());
                 let t = self.tmp();
                 self.emit(
@@ -1927,13 +1953,14 @@ impl Compiler {
                         })
                         .collect();
                     let by_ref = meth.params.iter().map(|p| p.by_ref).collect();
+                    let variadic_idx = meth.params.iter().position(|p| p.variadic);
                     let mname = String::from_utf8_lossy(&meth.name).into_owned();
                     let saw_yield = fc.saw_yield;
                     let ret_ty = param_type(&meth.return_type);
                     let mut ops = fc.ops;
                     ops.cv_names = fc.cv;
                     let vis = if meth.modifiers.private { 2u8 } else if meth.modifiers.protected { 1u8 } else { 0u8 };
-                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, attrs: compile_attrs(self, &meth.attrs) });
+                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, variadic_idx, attrs: compile_attrs(self, &meth.attrs) });
                 }
                 Member::Properties { modifiers, props: plist, ty, .. } => {
                     let pty = param_type(ty);
@@ -1997,6 +2024,7 @@ impl Compiler {
                                             return_type: None,
                                             visibility: 0,
                                             is_static: false,
+                                            variadic_idx: None,
                                             attrs: Vec::new(),
                                         },
                                     );
@@ -2034,6 +2062,7 @@ impl Compiler {
                                             return_type: None,
                                             visibility: 0,
                                             is_static: false,
+                                            variadic_idx: None,
                                             attrs: Vec::new(),
                                         },
                                     );

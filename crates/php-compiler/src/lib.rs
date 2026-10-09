@@ -25,6 +25,8 @@ pub struct Op {
     pub args: Vec<Operand>,
     /// Named-argument labels parallel to `args` (None = positional).
     pub arg_names: Vec<Option<String>>,
+    /// Spread flags parallel to `args` (true = `...$arr` at the call).
+    pub spread: Vec<bool>,
     /// Extended info (jump target for JMP* etc.).
     pub jump: Option<usize>,
     /// Source line (for diagnostics).
@@ -154,7 +156,7 @@ impl OpArray {
         op2: Option<Operand>,
         result: Option<Operand>,
     ) -> usize {
-        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), arg_names: Vec::new(), jump: None, line: 0, discard: false });
+        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), arg_names: Vec::new(), spread: Vec::new(), jump: None, line: 0, discard: false });
         self.ops.len() - 1
     }
 
@@ -167,7 +169,7 @@ impl OpArray {
             op2: None,
             result,
             args,
-            arg_names: Vec::new(),
+            arg_names: Vec::new(), spread: Vec::new(),
             jump: None,
             line: 0,
             discard: false,
@@ -185,6 +187,7 @@ impl OpArray {
         result: Option<Operand>,
         line: u32,
         arg_names: Vec<Option<String>>,
+        spread: Vec<bool>,
     ) -> usize {
         let i = self.ops.len();
         self.ops.push(Op {
@@ -194,6 +197,7 @@ impl OpArray {
             result,
             args,
             arg_names,
+            spread,
             jump: None,
             line,
             discard: false,
@@ -209,6 +213,8 @@ impl OpArray {
         args: Vec<Operand>,
         result: Option<Operand>,
         line: u32,
+        arg_names: Vec<Option<String>>,
+        spread: Vec<bool>,
     ) -> usize {
         let i = self.ops.len();
         self.ops.push(Op {
@@ -217,7 +223,8 @@ impl OpArray {
             op2: Some(Operand::Const(Value::str(method))),
             result,
             args,
-            arg_names: Vec::new(),
+            arg_names,
+            spread,
             jump: None,
             line,
             discard: false,
@@ -234,7 +241,7 @@ impl OpArray {
             op2: Some(Operand::Const(Value::Int(id as i64))),
             result: None,
             args: init.into_iter().collect(),
-            arg_names: Vec::new(),
+            arg_names: Vec::new(), spread: Vec::new(),
             jump: None,
             line: 0,
             discard: false,
@@ -255,7 +262,7 @@ impl OpArray {
             op2: None,
             result,
             args,
-            arg_names: Vec::new(),
+            arg_names: Vec::new(), spread: Vec::new(),
             jump: None,
             line: 0,
             discard: false,
@@ -305,6 +312,8 @@ pub struct Function {
     pub visibility: u8,
     /// Method declared static.
     pub is_static: bool,
+    /// Index of the variadic parameter (...$rest), if any.
+    pub variadic_idx: Option<usize>,
     /// Declared attributes (name, args) — `\Deprecated`, `\NoDiscard`…
     pub attrs: Vec<(String, Vec<(Option<String>, Value)>)>,
 }

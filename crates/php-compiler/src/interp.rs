@@ -29,7 +29,7 @@ fn remap_cvs(ops: &[crate::Op], map: &[Option<usize>]) -> Vec<crate::Op> {
                 .iter()
                 .map(|a| remap(&Some(a.clone()), map).unwrap())
                 .collect(),
-            arg_names: op.arg_names.clone(),
+            arg_names: op.arg_names.clone(), spread: op.spread.clone(),
             jump: op.jump,
             line: op.line,
             discard: op.discard,
@@ -725,11 +725,8 @@ impl Interp {
                     // for `Call(callee_expr, args)` with non-Name callee the
                     // operand holds the closure value
                     let callee_val = self.load(op.op1.as_ref().unwrap(), tmps);
-                    let argv: Vec<Value> = op
-                        .args
-                        .iter()
-                        .map(|o| self.load(o, tmps))
-                        .collect();
+                    let loaded: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
+                    let (argv, arg_names) = self.expand_spread(&loaded, &op.spread, &op.arg_names);
                     if let Value::Closure(cl) = &callee_val.clone() {
                         let v = self.invoke_closure(cl, &argv);
                         let v = match v {
@@ -1046,7 +1043,7 @@ impl Interp {
                             self.nodiscard_warning("function", &name);
                         }
                         // named arguments bind by parameter name
-                        let argv = self.reorder_named(&argv, &op.arg_names, &func.params, &func.defaults);
+                        let argv = self.reorder_named(&argv, &arg_names, &func.params, &func.defaults);
                         let v = self.invoke_with_class_and_this(&func, &argv, None, None);
                         self.caller_fn_name = saved_fname;
                         let v = match v {
@@ -1215,11 +1212,8 @@ impl Interp {
                 crate::OpKind::MethodCall => {
                     let obj = self.load(op.op1.as_ref().unwrap(), tmps);
                     let mname = String::from_utf8_lossy(&to_string(&self.load(op.op2.as_ref().unwrap(), tmps))).into_owned();
-                    let argv: Vec<Value> = op
-                        .args
-                        .iter()
-                        .map(|o| self.load(o, tmps))
-                        .collect();
+                    let loaded: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
+                    let (argv, arg_names) = self.expand_spread(&loaded, &op.spread, &op.arg_names);
                     // #[\NoDiscard]: warn when the statement discards the result
                     if op.discard {
                         if let Value::Object(o) = &obj {
@@ -1238,7 +1232,7 @@ impl Interp {
                         Value::Object(o) => {
                             let class = o.class.to_string();
                             match self.find_method(&class, &mname) {
-                                Some(f) => self.reorder_named(&argv, &op.arg_names, &f.params, &f.defaults),
+                                Some(f) => self.reorder_named(&argv, &arg_names, &f.params, &f.defaults),
                                 None => argv,
                             }
                         }
@@ -1284,11 +1278,8 @@ impl Interp {
                 crate::OpKind::StaticCallOp => {
                     let word = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
                     let mname = String::from_utf8_lossy(&to_string(&self.load(op.op2.as_ref().unwrap(), tmps))).into_owned();
-                    let argv: Vec<Value> = op
-                        .args
-                        .iter()
-                        .map(|o| self.load(o, tmps))
-                        .collect();
+                    let loaded: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
+                    let (argv, arg_names) = self.expand_spread(&loaded, &op.spread, &op.arg_names);
                     // resolve parent/self/static against the running frame's $this
                     let this_slot = self.current_cv_names.iter().position(|n| n == "this");
                     let this = this_slot.and_then(|i| self.cvs.get(i)).cloned();
@@ -1369,6 +1360,7 @@ impl Interp {
                         (Some(f), Some(obj)) => {
                             // parent::method() with $this: receiver keeps $this,
                             // class context is the resolved target
+                            let argv = self.reorder_named(&argv, &arg_names, &f.params, &f.defaults);
                             self.invoke_with_class_and_this(
                                 &f,
                                 &argv,
@@ -1378,6 +1370,7 @@ impl Interp {
                         }
                         (Some(f), None) => {
                             // static call: class context = resolved target class
+                            let argv = self.reorder_named(&argv, &arg_names, &f.params, &f.defaults);
                             self.invoke_with_class(&f, &argv, Some(target_class.clone()))
                         }
                         (None, _) => {
@@ -4404,6 +4397,11 @@ impl Interp {
         let mut frame = vec![Value::Null; func.ops.cv_names.len()];
         for (i, p) in func.params.iter().enumerate() {
             if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+                if func.variadic_idx == Some(i) {
+                    let rest: Vec<Value> = argv.iter().skip(i).cloned().collect();
+                    frame[slot] = Value::Array(PhpArray::packed(rest));
+                    continue;
+                }
                 let raw = argv
                     .get(i)
                     .cloned()
@@ -4713,6 +4711,12 @@ impl Interp {
         }
         for (i, p) in func.params.iter().enumerate() {
             if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+                // variadic parameter: collect the remaining arguments
+                if func.variadic_idx == Some(i) {
+                    let rest: Vec<Value> = argv.iter().skip(i).cloned().collect();
+                    frame[slot] = Value::Array(PhpArray::packed(rest));
+                    continue;
+                }
                 let raw = argv
                     .get(i)
                     .cloned()
@@ -4986,6 +4990,43 @@ impl Interp {
             .collect()
     }
 
+    /// Expand `...$arr` spread arguments at a call site. Named labels
+    /// repeat per expanded element (spread args are positional in php —
+    /// a named label after a spread just follows the expanded positions).
+    fn expand_spread(
+        &self,
+        argv: &[Value],
+        spread: &[bool],
+        names: &[Option<String>],
+    ) -> (Vec<Value>, Vec<Option<String>>) {
+        if spread.iter().all(|s| !s) {
+            return (argv.to_vec(), names.to_vec());
+        }
+        let mut out = Vec::new();
+        let mut out_names = Vec::new();
+        for (i, v) in argv.iter().enumerate() {
+            let label = names.get(i).cloned().flatten();
+            if spread.get(i).copied().unwrap_or(false) {
+                match v {
+                    Value::Array(a) => {
+                        for (_, x) in a.iter() {
+                            out.push(x.clone());
+                            out_names.push(None);
+                        }
+                    }
+                    _ => {
+                        out.push(v.clone());
+                        out_names.push(label);
+                    }
+                }
+            } else {
+                out.push(v.clone());
+                out_names.push(label);
+            }
+        }
+        (out, out_names)
+    }
+
     fn invoke_callback(&mut self, cb: &Callable, argv: &[Value]) -> Result<Value, Value> {
         match cb {
             Callable::Direct(v) => match v {
@@ -5112,6 +5153,11 @@ impl Interp {
         let mut frame = vec![Value::Null; func.ops.cv_names.len()];
         for (i, p) in func.params.iter().enumerate() {
             if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+                if func.variadic_idx == Some(i) {
+                    let rest: Vec<Value> = argv.iter().skip(i).cloned().collect();
+                    frame[slot] = Value::Array(PhpArray::packed(rest));
+                    continue;
+                }
                 let raw = argv
                     .get(i)
                     .cloned()
@@ -5854,6 +5900,7 @@ impl Interp {
                                 return_type: None,
                                 visibility: 0,
                                 is_static: false,
+                                variadic_idx: None,
                                 attrs: Vec::new(),
                             })
                         }
