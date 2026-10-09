@@ -296,6 +296,80 @@ impl Compiler {
                     }
                 }
             }
+            StmtKind::Try { body, catches, finally: fin } => {
+                // Compile as: TryBegin(handlers); body; TryEnd; Jmp(finally/end);
+                //   per catch: [handler target] bind var; body; Jmp(after);
+                //   finally; end.
+                self.break_stack.push(Vec::new());
+                // handler targets are patched after bodies are known
+                let mut handler_placeholders: Vec<usize> = Vec::new();
+                let try_begin = self.emit(OpKind::TryBegin, Operand::Const(Value::Null), None, None);
+                for st in body {
+                    self.stmt(st);
+                }
+                self.emit(OpKind::TryEnd, Operand::Const(Value::Null), None, None);
+                let skip_catches = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                let mut catch_info: Vec<(String, Vec<String>)> = Vec::new();
+                for c in catches {
+                    // bind exception to the catch var via CatchBind
+                    let vname = c
+                        .var
+                        .as_ref()
+                        .map(|n| String::from_utf8_lossy(n).into_owned())
+                        .unwrap_or_default();
+                    let types: Vec<String> = c
+                        .types
+                        .iter()
+                        .map(|t| String::from_utf8_lossy(&t.text).into_owned())
+                        .collect();
+                    catch_info.push((vname.clone(), types));
+                    let h = self.emit(OpKind::CatchBind, Operand::Const(Value::str(vname.clone())), None, None);
+                    handler_placeholders.push(h);
+                    for st in &c.body {
+                        self.stmt(st);
+                    }
+                    // fall to finally/end
+                }
+                let after_catches = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                let finally_at = self.ops.ops.len();
+                if let Some(fin) = fin {
+                    for st in fin {
+                        self.stmt(st);
+                    }
+                    // after finally: rethrow any pending exception
+                    self.emit(OpKind::RethrowPending, Operand::Const(Value::Null), None, None);
+                }
+                let end = self.ops.ops.len();
+                // record the finally location on the TryBegin op (op2)
+                let has_finally = fin.is_some();
+                if let Some(op) = self.ops.ops.get_mut(try_begin) {
+                    if has_finally {
+                        op.op2 = Some(Operand::Const(Value::Int(finally_at as i64)));
+                    }
+                }
+                if let Some(op) = self.ops.ops.get_mut(skip_catches) {
+                    op.jump = Some(finally_at);
+                }
+                if let Some(op) = self.ops.ops.get_mut(after_catches) {
+                    op.jump = Some(end);
+                }
+                // patch TryBegin's jump to the first CatchBind handler
+                if let Some(op) = self.ops.ops.get_mut(try_begin) {
+                    op.jump = Some(handler_placeholders.first().copied().unwrap_or(end));
+                }
+                // CatchBind ops carry type lists via args
+                for (i, h) in handler_placeholders.iter().enumerate() {
+                    let types = catch_info[i].1.clone();
+                    if let Some(op) = self.ops.ops.get_mut(*h) {
+                        op.args = types.into_iter().map(|t| Operand::Const(Value::str(t))).collect();
+                    }
+                }
+                for j in self.break_stack.pop().unwrap() {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(end);
+                    }
+                }
+            }
             StmtKind::Break(_) => {
                 let j = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
                 if let Some(depth) = self.break_stack.last_mut() {
@@ -925,6 +999,11 @@ impl Compiler {
                     Some(t.clone()),
                 );
                 t
+            }
+            ExprKind::Throw(x) => {
+                let v = self.expr(x);
+                self.emit(OpKind::ThrowOp, v, None, None);
+                Operand::Const(Value::Null)
             }
             ExprKind::Include(kind, path) => {
                 let v = self.expr(path);

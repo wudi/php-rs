@@ -34,6 +34,79 @@ fn remap_cvs(ops: &[crate::Op], map: &[Option<usize>]) -> Vec<crate::Op> {
         .collect()
 }
 
+/// The PHP builtin exception class hierarchy (SPL + core subset).
+const BUILTIN_EXCEPTIONS: &[(&str, &str)] = &[
+    ("Exception", ""),
+    ("Error", ""),
+    ("TypeError", "Error"),
+    ("ValueError", "Error"),
+    ("ArgumentCountError", "TypeError"),
+    ("ArithmeticError", "Error"),
+    ("DivisionByZeroError", "ArithmeticError"),
+    ("RuntimeException", "Exception"),
+    ("LogicException", "Exception"),
+    ("InvalidArgumentException", "LogicException"),
+    ("OutOfBoundsException", "LogicException"),
+    ("DomainException", "LogicException"),
+    ("LengthException", "LogicException"),
+    ("BadFunctionCallException", "LogicException"),
+    ("BadMethodCallException", "LogicException"),
+    ("UnexpectedValueException", "RuntimeException"),
+];
+
+/// Is this a builtin (or user-subclass-of-builtin) exception class?
+fn is_builtin_exception(class: &str) -> bool {
+    BUILTIN_EXCEPTIONS.iter().any(|(n, _)| *n == class)
+}
+
+fn builtin_exception_parent(class: &str) -> Option<&'static str> {
+    BUILTIN_EXCEPTIONS
+        .iter()
+        .find(|(n, _)| *n == class)
+        .and_then(|(_, p)| if p.is_empty() { None } else { Some(*p) })
+}
+
+/// Methods every builtin exception supports (subset).
+fn builtin_exception_method(obj: &Value, method: &str) -> Option<Value> {
+    let o = match obj {
+        Value::Object(o) => o,
+        _ => return None,
+    };
+    let prop = |name: &[u8]| {
+        o.props
+            .borrow()
+            .get(&php_vm::Key::Str(PhpStr::new(name.to_vec())))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    match method {
+        "getMessage" => Some(prop(b"message")),
+        "getCode" => Some(prop(b"code")),
+        "getFile" => Some(prop(b"file")),
+        "getLine" => Some(prop(b"line")),
+        "getPrevious" => Some(Value::Null),
+        "__toString" => Some(Value::Str(PhpStr::new(
+            format!(
+                "{}: {}",
+                o.class,
+                exception_message(obj)
+            )
+            .into_bytes(),
+        ))),
+        _ => None,
+    }
+}
+
+/// Read an exception object's "message" property.
+fn exception_message(ex: &Value) -> String {
+    if let Value::Object(o) = ex {
+        if let Some(Value::Str(m)) = o.props.borrow().get(&php_vm::Key::Str(PhpStr::new(b"message".to_vec()))) {
+            return String::from_utf8_lossy(&m.bytes).into_owned();
+        }
+    }
+    String::new()
+}
+
 pub struct Interp {
     /// CV slots for the (single, top-level) frame for now.
     pub cvs: Vec<Value>,
@@ -55,6 +128,14 @@ pub struct Interp {
     current_cv_names: Vec<String>,
     /// The class context of the running frame (for self::/parent::).
     current_class: Option<String>,
+    /// Indices of active TryBegin opcodes in the running frame.
+    try_stack: Vec<usize>,
+    /// Exception being delivered to a catch handler.
+    pending_exception: Option<Value>,
+    /// Entry script name (for fatal error output).
+    pub entry_file: String,
+    /// Last executed op's line (approximation until op lines land).
+    current_line: u32,
     /// Working directory for resolving include paths.
     pub cwd: String,
     /// Canonical paths already included (for *_once).
@@ -76,6 +157,10 @@ impl Interp {
             global_cvs: Vec::new(),
             current_cv_names: Vec::new(),
             current_class: None,
+            try_stack: Vec::new(),
+            pending_exception: None,
+            entry_file: String::new(),
+            current_line: 0,
             cwd: std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             included: std::collections::HashSet::new(),
         }
@@ -112,11 +197,26 @@ impl Interp {
         self.global_names = cv_names.to_vec();
         self.current_cv_names = cv_names.to_vec();
         let mut tmps: Vec<Value> = Vec::new();
-        let _ = self.run_frame(ops, &mut tmps);
+        match self.run_frame(ops, &mut tmps) {
+            Ok(_) => {}
+            Err(ex) => {
+                // Uncaught exception (PHP "PHP Fatal error: Uncaught ...")
+                let cname = match &ex {
+                    Value::Object(o) => o.class.to_string(),
+                    _ => "Exception".to_string(),
+                };
+                let msg = exception_message(&ex);
+                let line = self.current_line;
+                self.output.extend_from_slice(
+                    format!("\nPHP Fatal error:  Uncaught {cname}: {msg} in {file}:{line}\n  thrown in {file} on line {line}\n",
+                        file = self.entry_file, line = line).as_bytes(),
+                );
+            }
+        }
     }
 
-    /// Execute one frame; returns the value passed to `return`.
-    fn run_frame(&mut self, ops: &[crate::Op], tmps: &mut Vec<Value>) -> Value {
+    /// Execute one frame; Err carries a thrown exception value.
+    fn run_frame(&mut self, ops: &[crate::Op], tmps: &mut Vec<Value>) -> Result<Value, Value> {
         let mut pc = 0usize;
         while pc < ops.len() {
             let op = &ops[pc];
@@ -134,7 +234,63 @@ impl Interp {
                     pc += 1;
                 }
                 crate::OpKind::Return => {
-                    return self.load(op.op1.as_ref().unwrap(), tmps);
+                    return Ok(self.load(op.op1.as_ref().unwrap(), tmps));
+                }
+                crate::OpKind::ThrowOp => {
+                    let ex = self.load(op.op1.as_ref().unwrap(), tmps);
+                    match self.catch_in_frame(ops, pc, &ex) {
+                        Some(h) => {
+                            self.pending_exception = Some(ex);
+                            pc = h;
+                        }
+                        None => return Err(ex),
+                    }
+                }
+                crate::OpKind::TryBegin => {
+                    self.try_stack.push(pc);
+                    pc += 1;
+                }
+                crate::OpKind::TryEnd => {
+                    self.try_stack.pop();
+                    pc += 1;
+                }
+                crate::OpKind::RethrowPending => {
+                    if let Some(ex) = self.pending_exception.clone() {
+                        // locate the try this finally belongs to; search strictly
+                        // outside it so we do not loop back into the same finally
+                        let mut t = pc;
+                        let mut floor = 0usize;
+                        while t > 0 {
+                            t -= 1;
+                            if ops[t].kind == crate::OpKind::TryBegin {
+                                floor = t;
+                                break;
+                            }
+                        }
+                        match self.catch_in_frame_from(ops, floor, &ex, 0) {
+                            Some(h) => {
+                                pc = h;
+                            }
+                            None => return Err(ex),
+                        }
+                    } else {
+                        pc += 1;
+                    }
+                }
+                crate::OpKind::CatchBind => {
+                    if let Some(ex) = self.pending_exception.take() {
+                        let vname = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
+                        if !vname.is_empty() {
+                            if let Some(slot) = self.current_cv_names.iter().position(|n| *n == vname) {
+                                self.cvs[slot] = ex;
+                            } else {
+                                // the var was not otherwise used in this frame — append
+                                self.current_cv_names.push(vname.clone());
+                                self.cvs.push(ex);
+                            }
+                        }
+                    }
+                    pc += 1;
                 }
                 crate::OpKind::Jmp => {
                     pc = op.jump.unwrap();
@@ -205,7 +361,17 @@ impl Interp {
                         self.static_cvs = saved_statics;
                         self.global_cvs = saved_globals;
                         self.current_cv_names = saved_names;
-                        ret
+                        match ret {
+                            Ok(v) => v,
+                            Err(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                                Some(h) => {
+                                    self.pending_exception = Some(ex);
+                                    pc = h;
+                                    continue;
+                                }
+                                None => return Err(ex),
+                            },
+                        }
                     } else {
                         self.call(&name, &argv)
                     };
@@ -231,7 +397,17 @@ impl Interp {
                         .iter()
                         .map(|o| self.load(o, tmps))
                         .collect();
-                    let v = self.call_method(&obj, &mname, &argv);
+                    let v = match self.call_method(&obj, &mname, &argv) {
+                        Ok(v) => v,
+                        Err(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                                continue;
+                            }
+                            None => return Err(ex),
+                        },
+                    };
                     self.store(&op.result, v, tmps);
                     pc += 1;
                 }
@@ -263,7 +439,18 @@ impl Interp {
                             // static call: class context = resolved target class
                             self.invoke_with_class(&f, &argv, Some(target_class.clone()))
                         }
-                        _ => Value::Null,
+                        _ => Ok(Value::Null),
+                    };
+                    let v = match v {
+                        Ok(v) => v,
+                        Err(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                                continue;
+                            }
+                            None => return Err(ex),
+                        },
                     };
                     self.store(&op.result, v, tmps);
                     pc += 1;
@@ -488,7 +675,7 @@ impl Interp {
                 }
             }
         }
-        Value::Null
+        Ok(Value::Null)
     }
 
     fn execute(&mut self, kind: crate::OpKind, a: Option<Value>, b: Option<Value>) -> Value {
@@ -1089,8 +1276,9 @@ impl Interp {
                 self.current_cv_names
                     .extend(compiled.main.cv_names.iter().cloned().filter(|n| !old_names.contains(n)));
                 match ret {
-                    Value::Null => Value::Bool(true),
-                    v => v,
+                    Ok(Value::Null) => Value::Bool(true),
+                    Ok(v) => v,
+                    Err(_) => Value::Bool(false),
                 }
             }
             _ => {
@@ -1147,8 +1335,9 @@ impl Interp {
                     compiled.main.cv_names.iter().cloned().filter(|n| !old_names.contains(n)),
                 );
                 match ret {
-                    Value::Null => Value::Int(1),
-                    v => v,
+                    Ok(Value::Null) => Value::Int(1),
+                    Ok(v) => v,
+                    Err(_) => Value::Bool(false),
                 }
             }
         }
@@ -1156,6 +1345,24 @@ impl Interp {
 
     /// Instantiate a class (declared props + defaults), run the constructor.
     fn construct(&mut self, class: &str, argv: &[Value]) -> Value {
+        // built-in exception hierarchy
+        if is_builtin_exception(class) || self.builtin_exception(class, "Exception") || self.builtin_exception(class, "Error") {
+            let mut props = PhpArray::new();
+            props.insert(
+                php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+                argv.first().cloned().unwrap_or(Value::Str(PhpStr::new(Vec::new()))),
+            );
+            props.insert(
+                php_vm::Key::Str(PhpStr::new(b"code".to_vec())),
+                argv.get(1).cloned().unwrap_or(Value::Int(0)),
+            );
+            props.insert(php_vm::Key::Str(PhpStr::new(b"file".to_vec())), Value::Str(PhpStr::new(self.entry_file.as_bytes().to_vec())));
+            props.insert(php_vm::Key::Str(PhpStr::new(b"line".to_vec())), Value::Int(0));
+            return Value::Object(Rc::new(ObjRef {
+                class: Rc::from(class),
+                props: RefCell::new(props),
+            }));
+        }
         let Some(def) = self.classes.get(class).cloned() else {
             return Value::Null;
         };
@@ -1179,6 +1386,19 @@ impl Interp {
             self.invoke_method(&obj, &ctor, argv);
         }
         obj
+    }
+
+    /// Is `class` an unknown subclass of the builtin exception base `base`?
+    fn builtin_exception(&self, class: &str, base: &str) -> bool {
+        let mut cur = self.classes.get(class);
+        while let Some(d) = cur {
+            match &d.extends {
+                Some(p) if p == base => return true,
+                Some(p) => cur = self.classes.get(p),
+                None => return false,
+            }
+        }
+        false
     }
 
     /// The class + its ancestors, root first.
@@ -1216,15 +1436,26 @@ impl Interp {
     }
 
     /// Call a method on an object, binding $this.
-    fn call_method(&mut self, obj: &Value, method: &str, argv: &[Value]) -> Value {
+    fn call_method(&mut self, obj: &Value, method: &str, argv: &[Value]) -> Result<Value, Value> {
         let class = match obj {
             Value::Object(o) => o.class.to_string(),
-            _ => return Value::Null,
+            _ => return Ok(Value::Null),
         };
+        // builtin exception methods
+        if is_builtin_exception(&class) {
+            if let Some(v) = builtin_exception_method(obj, method) {
+                return Ok(v);
+            }
+        }
         let Some(func) = self.find_method(&class, method) else {
-            return Value::Null;
+            return Ok(Value::Null);
         };
-        self.invoke_method(obj, &func, argv)
+        self.invoke_with_class_and_this(
+            &func,
+            argv,
+            Some(class),
+            Some(obj.clone()),
+        )
     }
 
     fn invoke_method(&mut self, obj: &Value, func: &crate::Function, argv: &[Value]) -> Value {
@@ -1232,10 +1463,8 @@ impl Interp {
             Value::Object(o) => Some(o.class.to_string()),
             _ => None,
         };
-        // bind $this into a fresh frame through the shared setup
-        let mut fargv = argv.to_vec();
-        let _ = &mut fargv;
         self.invoke_with_class_and_this(func, argv, class_ctx, Some(obj.clone()))
+            .unwrap_or(Value::Null)
     }
 
     /// Common frame setup; `class_ctx` sets the self::/parent:: context.
@@ -1244,8 +1473,39 @@ impl Interp {
         func: &crate::Function,
         argv: &[Value],
         class_ctx: Option<String>,
-    ) -> Value {
+    ) -> Result<Value, Value> {
         self.invoke_with_class_and_this(func, argv, class_ctx, None)
+    }
+
+    /// Try to deliver `ex` to an enclosing try in THIS frame at/above `at`.
+    /// Returns the handler pc, or None to propagate.
+    fn catch_in_frame(&self, ops: &[crate::Op], at: usize, ex: &Value) -> Option<usize> {
+        self.catch_in_frame_from(ops, at, ex, 0)
+    }
+
+    /// Search for an enclosing try strictly below `floor`.
+    fn catch_in_frame_from(
+        &self,
+        ops: &[crate::Op],
+        at: usize,
+        ex: &Value,
+        floor: usize,
+    ) -> Option<usize> {
+        let mut t = at;
+        while t > floor {
+            t -= 1;
+            if ops[t].kind == crate::OpKind::TryBegin {
+                if let Some(h) = self.match_handler(ops, t, ex) {
+                    return Some(h);
+                }
+                // no matching handler: run this try's finally (if any) first
+                if let Some(crate::Operand::Const(Value::Int(f))) = &ops[t].op2 {
+                    return Some(*f as usize);
+                }
+                break;
+            }
+        }
+        None
     }
 
     /// Frame setup with an optional `$this` receiver.
@@ -1255,7 +1515,7 @@ impl Interp {
         argv: &[Value],
         class_ctx: Option<String>,
         this: Option<Value>,
-    ) -> Value {
+    ) -> Result<Value, Value> {
         let mut frame = vec![Value::Null; func.ops.cv_names.len()];
         // bind $this into its reserved slot
         if let (Some(slot), Some(obj)) = (func.ops.cv_names.iter().position(|n| n == "this"), this) {
@@ -1283,6 +1543,85 @@ impl Interp {
         self.current_cv_names = saved_names;
         self.current_class = saved_class;
         ret
+    }
+
+    /// Find the first catch handler of the try at `try_idx` matching `ex`'s
+    /// class; returns the CatchBind op index to jump to.
+    ///
+    /// Compiled shape per try:
+    ///   [TryBegin] body.. [TryEnd] [Jmp skip] ([CatchBind t1,t2] body [Jmp])* finally? end
+    fn match_handler(&self, ops: &[crate::Op], try_idx: usize, ex: &Value) -> Option<usize> {
+        let ex_class = match ex {
+            Value::Object(o) => o.class.to_string(),
+            _ => return None,
+        };
+        // find OUR TryEnd: the first TryEnd at depth 0 relative to try_idx
+        let mut i = try_idx + 1;
+        let mut depth = 0usize;
+        while i < ops.len() {
+            match ops[i].kind {
+                crate::OpKind::TryBegin => depth += 1,
+                crate::OpKind::TryEnd => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if i >= ops.len() {
+            return None;
+        }
+        // past our TryEnd: skip the jump, then the handler chain begins
+        i += 2;
+        while i < ops.len() {
+            if ops[i].kind != crate::OpKind::CatchBind {
+                break;
+            }
+            let types: Vec<String> = ops[i]
+                .args
+                .iter()
+                .map(|o| match o {
+                    crate::Operand::Const(Value::Str(s)) => {
+                        String::from_utf8_lossy(&s.bytes).into_owned()
+                    }
+                    _ => String::new(),
+                })
+                .collect();
+            let matches = types.is_empty() || types.iter().any(|t| self.exception_is_a(&ex_class, t));
+            if matches {
+                return Some(i);
+            }
+            // skip this handler's body up to its terminating Jmp
+            let mut j = i + 1;
+            while j < ops.len() && ops[j].kind != crate::OpKind::Jmp {
+                j += 1;
+            }
+            i = j + 1;
+        }
+        None
+    }
+
+    /// Is the exception class `ex` an instanceof catch type `t`?
+    fn exception_is_a(&self, ex: &str, t: &str) -> bool {
+        if ex == t {
+            return true;
+        }
+        // walk user class chain first
+        if self.class_is_a(ex, t) {
+            return true;
+        }
+        // walk the builtin exception hierarchy
+        let mut cur = ex;
+        while let Some(p) = builtin_exception_parent(cur) {
+            if p == t {
+                return true;
+            }
+            cur = p;
+        }
+        t == "Throwable"
     }
 
     /// Resolve self/static/parent words against the frame's class context.

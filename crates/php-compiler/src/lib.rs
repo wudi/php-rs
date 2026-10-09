@@ -94,6 +94,11 @@ pub enum OpKind {
     FetchStaticProp,
     AssignStaticProp,
     AssignDimProp,
+    ThrowOp,
+    TryBegin,
+    TryEnd,
+    CatchBind,
+    RethrowPending,
     StaticInit,
     BindGlobal,
     UnsetOp,
@@ -253,7 +258,7 @@ mod tests {
     use super::*;
 
     fn run(src: &[u8]) -> Vec<u8> {
-        let prog = php_parser::parse(src).unwrap();
+        let prog = php_parser::parse(&src).unwrap();
         let compiled = compile_program(&prog);
         let mut interp = Interp::new(compiled.main.cv_names.len());
         interp.load_functions(compiled.functions);
@@ -311,6 +316,16 @@ mod tests {
         let f = c.methods.get("f").unwrap();
         for (i, op) in f.ops.ops.iter().enumerate() {
             println!("{i}: {:?}", op.kind);
+        }
+    }
+
+    #[test]
+    fn try_opcode_dump() {
+        let src = std::fs::read("/tmp/f2.php").unwrap();
+        let prog = php_parser::parse(&src).unwrap();
+        let compiled = compile_program(&prog);
+        for (i, op) in compiled.main.ops.iter().enumerate() {
+            println!("{i}: {:?} jump={:?}", op.kind, op.jump);
         }
     }
 
