@@ -1175,6 +1175,18 @@ impl Interp {
                             None => return Err(ex),
                         }
                     }
+                    // methods signal errors via typed exception objects too
+                    let v = match is_runtime_error_value(&v) {
+                        Some(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                                continue;
+                            }
+                            None => return Err(ex),
+                        },
+                        None => v,
+                    };
                     self.store(&op.result, v, tmps);
                     pc += 1;
                 }
@@ -1277,7 +1289,22 @@ impl Interp {
                             // static call: class context = resolved target class
                             self.invoke_with_class(&f, &argv, Some(target_class.clone()))
                         }
-                        _ => Ok(Value::Null),
+                        (None, _) => {
+                            // __callStatic fallback for undefined static methods
+                            match self.find_method(&target_class, "__callStatic") {
+                                Some(f) => self.invoke_with_class(
+                                    &f,
+                                    &[
+                                        Value::Str(PhpStr::new(mname.as_bytes().to_vec())),
+                                        Value::Array(PhpArray::packed(argv.clone())),
+                                    ],
+                                    Some(target_class.clone()),
+                                ),
+                                None => Ok(self.error_value(&format!(
+                                    "Call to undefined method {target_class}::{mname}()"
+                                ))),
+                            }
+                        }
                     };
                     let v = match v {
                         Ok(v) => v,
@@ -1289,6 +1316,18 @@ impl Interp {
                             }
                             None => return Err(ex),
                         },
+                    };
+                    // static calls signal errors via typed objects too
+                    let v = match is_runtime_error_value(&v) {
+                        Some(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                                continue;
+                            }
+                            None => return Err(ex),
+                        },
+                        None => v,
                     };
                     self.store(&op.result, v, tmps);
                     pc += 1;
@@ -3713,7 +3752,10 @@ impl Interp {
                     .cloned()
                     .unwrap_or(Value::Null)
             }
-            _ => Value::Null,
+            _ => {
+                // unknown function: Error per php
+                self.error_value(&format!("Call to undefined function {name}()"))
+            }
         }
     }
 
@@ -4388,7 +4430,19 @@ impl Interp {
             }
         }
         let Some((decl_class, func)) = self.find_method_in(&class, method) else {
-            return Ok(Value::Null);
+            // __call fallback for undefined methods
+            if let Some(call_magic) = self.find_method(&class, "__call") {
+                return self.invoke_with_class_and_this(
+                    &call_magic,
+                    &[
+                        Value::Str(PhpStr::new(method.as_bytes().to_vec())),
+                        Value::Array(PhpArray::packed(argv.to_vec())),
+                    ],
+                    Some(class),
+                    Some(obj.clone()),
+                );
+            }
+            return Ok(self.error_value(&format!("Call to undefined method {class}::{method}()")));
         };
         // #[\Deprecated] notice names the DECLARING class
         if func.attrs.iter().any(|(n, _)| n == "Deprecated") {
@@ -6102,11 +6156,12 @@ impl Interp {
             }
             "current" => {
                 let it = obj_iter_ensure(obj);
-                storage(obj).and_then(|a| {
+                // out-of-range is a defined result (null), not "unsupported"
+                Some(storage(obj).and_then(|a| {
                     let pos = *it.position.borrow() as usize;
                     let items: Vec<Value> = a.iter().map(|(_, v)| v.clone()).collect();
                     items.into_iter().nth(pos)
-                })
+                }).unwrap_or(Value::Null))
             }
             "key" => {
                 let it = obj_iter_ensure(obj);
