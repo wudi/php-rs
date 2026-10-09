@@ -1503,6 +1503,123 @@ impl Interp {
                 }
                 _ => Value::Str(PhpStr::new(Vec::new())),
             },
+            "strpos" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(h)), Some(Value::Str(n))) => {
+                    let offset = match argv.get(2) {
+                        Some(Value::Int(o)) => *o as usize,
+                        _ => 0,
+                    };
+                    let hay = &h.bytes[offset.min(h.bytes.len())..];
+                    match hay.windows(n.bytes.len().max(1)).position(|w| w == &n.bytes[..]) {
+                        Some(p) => Value::Int(p as i64 + offset as i64),
+                        None => Value::Bool(false),
+                    }
+                }
+                _ => Value::Bool(false),
+            },
+            "str_contains" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(h)), Some(Value::Str(n))) => {
+                    Value::Bool(h.bytes.windows(n.bytes.len().max(1)).any(|w| w == &n.bytes[..]))
+                }
+                _ => Value::Bool(false),
+            },
+            "str_starts_with" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(h)), Some(Value::Str(n))) => {
+                    Value::Bool(h.bytes.starts_with(&n.bytes))
+                }
+                _ => Value::Bool(false),
+            },
+            "str_ends_with" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(h)), Some(Value::Str(n))) => {
+                    Value::Bool(h.bytes.ends_with(&n.bytes))
+                }
+                _ => Value::Bool(false),
+            },
+            "str_replace" => match (argv.first(), argv.get(1), argv.get(2)) {
+                (Some(Value::Str(from)), Some(Value::Str(to)), Some(Value::Str(s))) => {
+                    Value::Str(PhpStr::new(str_replace_bytes(&from.bytes, &to.bytes, &s.bytes, 1)))
+                }
+                (Some(Value::Array(froms)), Some(Value::Str(to)), Some(Value::Str(s))) => {
+                    let mut out = s.bytes.clone();
+                    for (_, f) in froms.iter() {
+                        if let Value::Str(f) = f {
+                            out = str_replace_bytes(&f.bytes, &to.bytes, &out, -1);
+                        }
+                    }
+                    Value::Str(PhpStr::new(out))
+                }
+                _ => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "substr_count" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(h)), Some(Value::Str(n))) => {
+                    if n.bytes.is_empty() {
+                        return Value::Bool(false);
+                    }
+                    let mut count = 0i64;
+                    let mut i = 0;
+                    while i + n.bytes.len() <= h.bytes.len() {
+                        if &h.bytes[i..i + n.bytes.len()] == &n.bytes[..] {
+                            count += 1;
+                            i += n.bytes.len();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    Value::Int(count)
+                }
+                _ => Value::Int(0),
+            },
+            "array_push" => {
+                // handled in DoFcalls for in-place semantics; here only count
+                Value::Int(0)
+            }
+            "array_merge" => {
+                let mut out = PhpArray::new();
+                for a in argv {
+                    if let Value::Array(arr) = a {
+                        for (k, v) in arr.iter() {
+                            match k {
+                                // renumber integer keys sequentially
+                                php_vm::Key::Int(_) => out.push(v.clone()),
+                                php_vm::Key::Str(s) => {
+                                    out.insert(php_vm::Key::Str(s.clone()), v.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+                Value::Array(Rc::new(out))
+            }
+            "array_reverse" => match argv.first() {
+                Some(Value::Array(arr)) => {
+                    let mut items: Vec<Value> = arr.iter().map(|(_, v)| v.clone()).collect();
+                    items.reverse();
+                    Value::Array(PhpArray::packed(items))
+                }
+                _ => Value::Bool(false),
+            },
+            "array_slice" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Array(arr)), Some(Value::Int(off))) => {
+                    let items: Vec<Value> = arr.iter().map(|(_, v)| v.clone()).collect();
+                    let len = items.len() as i64;
+                    let start = if *off < 0 { (*off + len).max(0) } else { *off.min(&len) };
+                    let end = match argv.get(2) {
+                        Some(Value::Int(l)) if *l < 0 => (len + *l).max(start),
+                        Some(Value::Int(l)) => (start + *l).min(len),
+                        _ => len,
+                    };
+                    Value::Array(PhpArray::packed(items[start as usize..end as usize].to_vec()))
+                }
+                _ => Value::Bool(false),
+            },
+            "json_encode" => match argv.first() {
+                Some(v) => Value::Str(PhpStr::new(json_encode(v))),
+                None => Value::Bool(false),
+            },
+            "json_decode" => match argv.first() {
+                Some(Value::Str(s)) => Value::Str(PhpStr::new(s.bytes.clone())),
+                _ => Value::Null,
+            },
             "abs" => match argv.first() {
                 Some(Value::Int(i)) => Value::Int(i.abs()),
                 Some(Value::Float(f)) => Value::Float(f.abs()),
@@ -2711,6 +2828,120 @@ fn is_runtime_error_value(v: &Value) -> Option<Value> {
             Some(v.clone())
         }
         _ => None,
+    }
+}
+
+fn str_replace_bytes(from: &[u8], to: &[u8], s: &[u8], limit: i64) -> Vec<u8> {
+    if from.is_empty() {
+        return s.to_vec();
+    }
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    let mut n = 0i64;
+    while i < s.len() {
+        if (limit < 0 || n < limit) && i + from.len() <= s.len() && &s[i..i + from.len()] == from {
+            out.extend_from_slice(to);
+            i += from.len();
+            n += 1;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// json_encode (subset: scalars, arrays, objects as {}).
+fn json_encode(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Null => b"null".to_vec(),
+        Value::Bool(true) => b"true".to_vec(),
+        Value::Bool(false) => b"false".to_vec(),
+        Value::Int(i) => i.to_string().into_bytes(),
+        Value::Float(f) => {
+            // serialize_precision=-1: shortest round-trip representation
+            if *f == f.trunc() && f.abs() < 1e15 {
+                format!("{}", f).into_bytes()
+            } else {
+                format!("{}", f).into_bytes()
+            }
+        }
+        Value::Str(s) => {
+            let mut out = vec![b'"'];
+            for &b in &s.bytes {
+                match b {
+                    b'"' => out.extend_from_slice(b"\\\""),
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b'\r' => out.extend_from_slice(b"\\r"),
+                    b'\t' => out.extend_from_slice(b"\\t"),
+                    0x20..=0x7e => out.push(b),
+                    _ => out.extend_from_slice(&format!("\\u{:04x}", b).into_bytes()),
+                }
+            }
+            out.push(b'"');
+            out
+        }
+        Value::Array(arr) => {
+            // sequential int keys -> [] else {}
+            let seq = arr
+                .iter()
+                .enumerate()
+                .all(|(i, (k, _))| matches!(k, php_vm::Key::Int(n) if n == i as i64));
+            let mut out = Vec::new();
+            if seq {
+                out.push(b'[');
+                for (i, (_, v)) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(&json_encode(v));
+                }
+                out.push(b']');
+            } else {
+                out.push(b'{');
+                for (i, (k, v)) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    match k {
+                        php_vm::Key::Int(n) => {
+                            out.extend_from_slice(&json_encode(&Value::Str(PhpStr::new(
+                                n.to_string().into_bytes(),
+                            ))))
+                        }
+                        php_vm::Key::Str(s) => {
+                            out.extend_from_slice(&json_encode(&Value::Str(s.clone())))
+                        }
+                    }
+                    out.push(b':');
+                    out.extend_from_slice(&json_encode(v));
+                }
+                out.push(b'}');
+            }
+            out
+        }
+        Value::Object(o) => {
+            let mut out = b"{".to_vec();
+            for (i, (k, v)) in o.props.borrow().iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                match k {
+                    php_vm::Key::Int(n) => out.extend_from_slice(&json_encode(&Value::Str(
+                        PhpStr::new(n.to_string().into_bytes()),
+                    ))),
+                    php_vm::Key::Str(s) => {
+                        out.extend_from_slice(&json_encode(&Value::Str(s.clone())))
+                    }
+                }
+                out.push(b':');
+                out.extend_from_slice(&json_encode(v));
+            }
+            out.push(b'}');
+            out
+        }
+        Value::Closure(_) | Value::Generator(_) | Value::Ref(_) => b"null".to_vec(),
     }
 }
 
