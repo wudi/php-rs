@@ -328,6 +328,7 @@ dependencies = [
  "php-ast",
  "php-parser",
  "php-vm",
+ "regex",
 ]
 
 [[package]]

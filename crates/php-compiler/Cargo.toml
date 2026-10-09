@@ -9,3 +9,4 @@ license.workspace = true
 php-ast = { path = "../php-ast" }
 php-vm = { path = "../php-vm" }
 php-parser = { path = "../php-parser" }
+regex = "1.13.1"

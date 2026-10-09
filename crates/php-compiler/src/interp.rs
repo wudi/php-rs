@@ -2306,6 +2306,51 @@ impl Interp {
                 }
                 Value::Bool(true)
             }
+            "preg_match" => {
+                if let (Some(Value::Str(pat)), Some(Value::Str(subj))) = (argv.first(), argv.get(1)) {
+                    let re = pcre_to_regex(&pat.bytes);
+                    if let Ok(re) = re {
+                        if let Some(caps) = re.captures(&String::from_utf8_lossy(&subj.bytes)) {
+                            // fills $matches by reference — core subset: return count
+                            let _ = caps;
+                            return Value::Int(1);
+                        }
+                        return Value::Int(0);
+                    }
+                    return Value::Bool(false);
+                }
+                Value::Bool(false)
+            }
+            "preg_replace" => {
+                if let (Some(Value::Str(pat)), Some(rep), Some(Value::Str(subj))) =
+                    (argv.first(), argv.get(1), argv.get(2))
+                {
+                    let re = pcre_to_regex(&pat.bytes);
+                    if let Ok(re) = re {
+                        let rep = String::from_utf8_lossy(&to_string(rep)).into_owned();
+                        let out = re
+                            .replace_all(&String::from_utf8_lossy(&subj.bytes), rep.as_str())
+                            .into_owned();
+                        return Value::Str(PhpStr::new(out.into_bytes()));
+                    }
+                    return Value::Null;
+                }
+                Value::Null
+            }
+            "preg_split" => {
+                if let (Some(Value::Str(pat)), Some(Value::Str(subj))) = (argv.first(), argv.get(1)) {
+                    let re = pcre_to_regex(&pat.bytes);
+                    if let Ok(re) = re {
+                        let parts: Vec<Value> = re
+                            .split(&String::from_utf8_lossy(&subj.bytes))
+                            .map(|p| Value::Str(PhpStr::new(p.as_bytes().to_vec())))
+                            .collect();
+                        return Value::Array(PhpArray::packed(parts));
+                    }
+                    return Value::Bool(false);
+                }
+                Value::Bool(false)
+            }
             "ob_start" => {
                 self.ob_stack.push(Vec::new());
                 Value::Bool(true)
@@ -4339,6 +4384,57 @@ fn parse_datetime(t: &str) -> Option<i64> {
         }
     }
     Some(php_mktime(h, mi, s, m, d, y))
+}
+
+/// Translate a PCRE pattern ("/pat/flags") to a regex crate Regex.
+fn pcre_to_regex(pat: &[u8]) -> Result<regex::Regex, regex::Error> {
+    let s = String::from_utf8_lossy(pat).into_owned();
+    if s.len() < 2 {
+        return regex::Regex::new(&regex::escape(&s));
+    }
+    let delim = s.as_bytes()[0];
+    // find the closing delimiter (skip escaped ones)
+    let bytes = s.as_bytes();
+    let mut close = None;
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == delim {
+            close = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let (body, flags) = match close {
+        Some(c) => (&s[1..c], &s[c + 1..]),
+        None => (s.as_str(), ""),
+    };
+    // translate possessive/atomic constructs the regex crate lacks
+    let mut body = body.to_string();
+    // (?P<name>...) works as-is; \d \w \s same; inline (?i) same
+    let mut pattern = String::new();
+    if flags.contains('i') {
+        pattern.push_str("(?i)");
+    }
+    if flags.contains('m') {
+        pattern.push_str("(?m)");
+    }
+    if flags.contains('s') {
+        pattern.push_str("(?s)");
+    }
+    if flags.contains('x') {
+        pattern.push_str("(?x)");
+    }
+    if flags.contains('u') {
+        pattern.push_str("(?u)");
+    }
+    // strip possessive quantifiers (++ -> +, *+ -> *, ?+ -> ?) — approximation
+    body = body.replace("++", "+").replace("*+", "*").replace("?+", "?");
+    pattern.push_str(&body);
+    regex::Regex::new(&pattern)
 }
 
 fn to_num(v: &Value) -> NumVal {
