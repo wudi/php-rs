@@ -2599,7 +2599,7 @@ impl Interp {
                     .cloned()
                     .or_else(|| func.defaults.get(i).cloned().flatten())
                     .unwrap_or(Value::Null);
-                match self.coerce_arg(&raw, func.types.get(i).unwrap_or(&None)) {
+                match self.coerce_arg_strict(&raw, func.types.get(i).unwrap_or(&None), func.strict_types) {
                     Ok(v) => frame[slot] = v,
                     Err(msg) => {
                         let m = format!(
@@ -3120,6 +3120,36 @@ impl Interp {
             }
             _ => {}
         }
+    }
+
+    /// Coerce an argument to its declared parameter type.
+    /// `strict`: no numeric-string conversion — exact types only.
+    fn coerce_arg_strict(&self, v: &Value, t: &Option<crate::ParamType>, strict: bool) -> Result<Value, String> {
+        if strict {
+            use crate::ParamType::*;
+            return match t {
+                None => Ok(v.clone()),
+                Some(Int) => match v {
+                    Value::Int(_) => Ok(v.clone()),
+                    _ => Err("must be of type int".into()),
+                },
+                Some(Float) => match v {
+                    Value::Int(i) => Ok(Value::Float(*i as f64)),
+                    Value::Float(_) => Ok(v.clone()),
+                    _ => Err("must be of type float".into()),
+                },
+                Some(String) => match v {
+                    Value::Str(_) => Ok(v.clone()),
+                    _ => Err("must be of type string".into()),
+                },
+                Some(Bool) => match v {
+                    Value::Bool(_) => Ok(v.clone()),
+                    _ => Err("must be of type bool".into()),
+                },
+                Some(Named(_)) => Ok(v.clone()),
+            };
+        }
+        self.coerce_arg(v, t)
     }
 
     /// Coerce an argument to its declared parameter type (weak mode).

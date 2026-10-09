@@ -20,6 +20,8 @@ pub struct EnumDef {
 
 pub struct Compiled {
     pub main: OpArray,
+    /// strict_types=1 declared by this file.
+    pub strict_types: bool,
     pub functions: std::collections::HashMap<String, crate::Function>,
     pub classes: std::collections::HashMap<String, crate::ClassDef>,
     pub enums: std::collections::HashMap<String, EnumDef>,
@@ -39,6 +41,12 @@ pub struct ClassDef {
     pub props: Vec<(String, Option<Value>, bool)>,
     /// Class constants.
     pub consts: std::collections::HashMap<String, Value>,
+}
+
+impl Compiler {
+    fn fstrict(&self) -> bool {
+        self.strict_types
+    }
 }
 
 /// Is this array literal a destructuring target (not a value)?
@@ -93,7 +101,8 @@ pub fn compile_program_in(program: &Program, filename: &str) -> Compiled {
         .map(|(id, f)| (id, (f, closure_uses.get(&id).cloned().unwrap_or_default())))
         .collect();
     let enums = c.enums;
-    Compiled { main, functions, classes, enums, closures }
+    let strict_types = c.strict_types;
+    Compiled { main, strict_types, functions, classes, enums, closures }
 }
 
 struct Compiler {
@@ -104,6 +113,8 @@ struct Compiler {
     saw_yield: bool,
     /// Line of the statement/expression being compiled.
     current_line: u32,
+    /// strict_types=1 declared in this file.
+    strict_types: bool,
     /// The compiled file's path (for __FILE__/__DIR__).
     filename: String,
     /// Unique id source for static declarations.
@@ -131,6 +142,7 @@ impl Compiler {
             cv: Vec::new(),
             saw_yield: false,
             current_line: 0,
+            strict_types: false,
             filename: String::new(),
             next_static_id: 0,
             next_closure_id: 0,
@@ -443,6 +455,16 @@ impl Compiler {
                 let v = e.as_ref().map(|e| self.expr_to(e)).unwrap_or(Operand::Const(Value::Null));
                 self.emit(OpKind::Return, v, None, None);
             }
+            StmtKind::Declare(directives, _) => {
+                for d in directives {
+                    if d.name == b"strict_types" {
+                        // the value is Int(1)/Int(0)
+                        if let ExprKind::Int(v) = &d.value.kind {
+                            self.strict_types = *v == 1;
+                        }
+                    }
+                }
+            }
             StmtKind::Class(c) if c.kind == ClassKind::Enum => self.compile_enum(c),
             StmtKind::Class(c) => self.compile_class(c),
             StmtKind::Function(f) => {
@@ -482,7 +504,7 @@ impl Compiler {
                 let saw_yield = fc.saw_yield;
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
-                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield });
+                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict() });
             }
             StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
                 self.break_stack.push(Vec::new());
@@ -1204,7 +1226,7 @@ impl Compiler {
                 }
                 self.closures.insert(
                     my_id,
-                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield },
+                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict() },
                 );
                 self.closure_uses.insert(my_id, all_uses);
                 // make the transitive names visible in THIS frame too so an
@@ -1279,7 +1301,7 @@ impl Compiler {
                 for (nid, nu) in fc.closure_uses {
                     self.closure_uses.insert(nid, nu);
                 }
-                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield });
+                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict() });
                 self.closure_uses.insert(id, uses.clone());
                 let t = self.tmp();
                 self.emit(
@@ -1552,7 +1574,7 @@ impl Compiler {
                     let saw_yield = fc.saw_yield;
                     let mut ops = fc.ops;
                     ops.cv_names = fc.cv;
-                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield });
+                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict() });
                 }
                 Member::Properties { modifiers, props: plist, .. } => {
                     for p in plist {

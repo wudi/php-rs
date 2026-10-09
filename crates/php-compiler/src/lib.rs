@@ -267,6 +267,8 @@ pub struct Function {
     pub by_ref: Vec<bool>,
     /// The body contains yield — calling returns a generator.
     pub is_generator: bool,
+    /// Declared with strict_types=1 in the defining file.
+    pub strict_types: bool,
 }
 
 /// Array key for a `Value` key expression (zend: array_key_to_index).
