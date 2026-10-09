@@ -1371,6 +1371,12 @@ impl Compiler {
                 self.emit(OpKind::ThrowOp, v, None, None);
                 Operand::Const(Value::Null)
             }
+            ExprKind::Print(x) => {
+                // print expr: emit the value then yield 1
+                let v = self.expr(x);
+                self.emit(OpKind::Echo, v, None, None);
+                Operand::Const(Value::Int(1))
+            }
             ExprKind::Clone(x) => {
                 let v = self.expr(x);
                 let t = self.tmp();

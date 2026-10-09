@@ -161,6 +161,8 @@ pub struct Interp {
     builtin_error: Option<Value>,
     // user-defined constants (define()).
     constants: std::collections::HashMap<Vec<u8>, Value>,
+    // output buffer stack; echo appends to the innermost buffer when active.
+    ob_stack: Vec<Vec<u8>>,
     next_gen_id: u64,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
@@ -207,6 +209,7 @@ impl Interp {
             last_gen_current: RefCell::new(std::collections::HashMap::new()),
             builtin_error: None,
             constants: std::collections::HashMap::new(),
+            ob_stack: Vec::new(),
             statics: std::collections::HashMap::new(),
             class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
@@ -2242,6 +2245,34 @@ impl Interp {
                 Value::Int(php_mktime(hr, min, sec, mon, day, yr))
             }
             "time" => Value::Int(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)),
+            "ob_start" => {
+                self.ob_stack.push(Vec::new());
+                Value::Bool(true)
+            }
+            "ob_get_clean" => match self.ob_stack.pop() {
+                Some(buf) => Value::Str(PhpStr::new(buf)),
+                None => Value::Bool(false),
+            },
+            "ob_get_contents" => match self.ob_stack.last() {
+                Some(buf) => Value::Str(PhpStr::new(buf.clone())),
+                None => Value::Bool(false),
+            },
+            "ob_end_clean" => {
+                self.ob_stack.pop();
+                Value::Bool(true)
+            }
+            "ob_get_level" => Value::Int(self.ob_stack.len() as i64),
+            "print" => match argv.first() {
+                Some(v) => {
+                    let s = self.stringify(v);
+                    match self.ob_stack.last_mut() {
+                        Some(buf) => buf.extend(s.clone()),
+                        None => self.output.extend(s.clone()),
+                    }
+                    Value::Int(s.len() as i64)
+                }
+                None => Value::Int(0),
+            },
             "abs" => match argv.first() {
                 Some(Value::Int(i)) => Value::Int(i.abs()),
                 Some(Value::Float(f)) => Value::Float(f.abs()),
@@ -3456,9 +3487,11 @@ impl Interp {
     /// Emit a PHP-format warning into the output stream.
     fn warn(&mut self, msg: &str) {
         // PHP interleaves warnings with output; match the reference format
-        self.output.extend_from_slice(
-            format!("\nWarning: {msg} in {file} on line {line}\n", file = self.entry_file, line = self.current_line).as_bytes(),
-        );
+        let msg = format!("\nWarning: {msg} in {file} on line {line}\n", file = self.entry_file, line = self.current_line);
+        match self.ob_stack.last_mut() {
+            Some(buf) => buf.extend_from_slice(msg.as_bytes()),
+            None => self.output.extend_from_slice(msg.as_bytes()),
+        }
     }
 
     /// Convert a value to its string form, invoking __toString on objects.
@@ -3477,7 +3510,10 @@ impl Interp {
 
     fn echo(&mut self, v: &Value) {
         let s = self.stringify(v);
-        self.output.extend(s);
+        match self.ob_stack.last_mut() {
+            Some(buf) => buf.extend(s),
+            None => self.output.extend(s),
+        }
     }
 }
 
