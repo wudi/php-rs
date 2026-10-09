@@ -205,6 +205,9 @@ pub struct Interp {
     error_reporting_level: i64,
     // `@` suppression nesting depth.
     silence_depth: u32,
+    // silence depth saved at each TryBegin: jumping to a catch handler
+    // unwinds any `@` opened inside the try body (EndSilence was skipped).
+    try_silence: Vec<u32>,
     // stack of user error handlers (set_error_handler).
     error_handlers: Vec<Value>,
     // Closure::bind receivers keyed by closure id.
@@ -270,6 +273,7 @@ impl Interp {
             ob_stack: Vec::new(),
             error_reporting_level: 30719, // E_ALL
             silence_depth: 0,
+            try_silence: Vec::new(),
             error_handlers: Vec::new(),
             closure_this: std::collections::HashMap::new(),
             closure_scope: std::collections::HashMap::new(),
@@ -377,6 +381,15 @@ impl Interp {
     /// Execute one frame; Err carries a thrown exception value.
     fn run_frame(&mut self, ops: &[crate::Op], tmps: &mut Vec<Value>) -> Result<Value, Value> {
         let mut pc = 0usize;
+        // silence depth at frame entry; a throw unwinding out of this frame
+        // must not leak an elevated depth (EndSilence never ran)
+        let entry_silence = self.silence_depth;
+        let r = self.run_frame_body(ops, tmps, pc);
+        self.silence_depth = entry_silence;
+        r
+    }
+
+    fn run_frame_body(&mut self, ops: &[crate::Op], tmps: &mut Vec<Value>, mut pc: usize) -> Result<Value, Value> {
         while pc < ops.len() {
             let op = &ops[pc];
             self.current_line = op.line;
@@ -408,10 +421,12 @@ impl Interp {
                 }
                 crate::OpKind::TryBegin => {
                     self.try_stack.push(pc);
+                    self.try_silence.push(self.silence_depth);
                     pc += 1;
                 }
                 crate::OpKind::TryEnd => {
                     self.try_stack.pop();
+                    self.try_silence.pop();
                     pc += 1;
                 }
                 crate::OpKind::MakeClosure => {
@@ -463,6 +478,10 @@ impl Interp {
                     }
                 }
                 crate::OpKind::CatchBind => {
+                    // entering a handler unwinds `@`s opened inside the try
+                    if let Some(d) = self.try_silence.pop() {
+                        self.silence_depth = d;
+                    }
                     if let Some(ex) = self.pending_exception.take() {
                         let vname = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
                         if !vname.is_empty() {
@@ -841,7 +860,8 @@ impl Interp {
                         // #[\Deprecated] notice / #[\NoDiscard] warning
                         if func.attrs.iter().any(|(n, _)| n == "Deprecated") {
                             self.deprecation_notice(&func, None, &name);
-                        } else if op.discard && func.attrs.iter().any(|(n, _)| n == "NoDiscard") {
+                        }
+                        if op.discard && func.attrs.iter().any(|(n, _)| n == "NoDiscard") {
                             self.nodiscard_warning("function", &name);
                         }
                         let v = self.invoke_with_class_and_this(&func, &argv, None, None);
@@ -928,18 +948,10 @@ impl Interp {
                             }
                         }
                     }
-                    // preg_replace's &$count argument (last arg)
+                    // preg_replace's &$count: exactly the 5th argument slot
                     if let Some(n) = self.pending_count.take() {
-                        let target = op
-                            .args
-                            .iter()
-                            .rev()
-                            .find_map(|a| match a {
-                                crate::Operand::Cvs(i) => Some(*i),
-                                _ => None,
-                            });
-                        if let Some(i) = target {
-                            let slot = &mut self.cvs[i as usize];
+                        if let Some(crate::Operand::Cvs(i)) = op.args.get(4) {
+                            let slot = &mut self.cvs[*i as usize];
                             if let Value::Ref(cell) = slot {
                                 *cell.borrow_mut() = Value::Int(n);
                             } else {
@@ -1026,6 +1038,17 @@ impl Interp {
                             None => return Err(ex),
                         },
                     };
+                    // a builtin method (reflection invoke) threw
+                    if let Some(ex) = self.builtin_error.take() {
+                        match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                                continue;
+                            }
+                            None => return Err(ex),
+                        }
+                    }
                     self.store(&op.result, v, tmps);
                     pc += 1;
                 }
@@ -1102,8 +1125,14 @@ impl Interp {
                     if let Some(f) = &func {
                         if f.attrs.iter().any(|(n, _)| n == "Deprecated") {
                             let f = f.clone();
-                            self.deprecation_notice(&f, Some(&target_class), &mname);
-                        } else if op.discard && f.attrs.iter().any(|(n, _)| n == "NoDiscard") {
+                            // name the DECLARING class
+                            let decl = self
+                                .find_method_in(&target_class, &mname)
+                                .map(|(c, _)| c)
+                                .unwrap_or_else(|| target_class.clone());
+                            self.deprecation_notice(&f, Some(&decl), &mname);
+                        }
+                        if op.discard && f.attrs.iter().any(|(n, _)| n == "NoDiscard") {
                             self.nodiscard_warning("method", &format!("{target_class}::{mname}"));
                         }
                     }
@@ -3091,9 +3120,31 @@ impl Interp {
                 Value::Null
             }
             "preg_replace" => {
-                // count arg: preg_replace(pat, rep, subj, limit, &$count)
+                // preg_replace(pat, rep, subj, limit = -1, &$count = null)
                 let limit = argv.get(3).map(|v| to_num(v).as_i64()).unwrap_or(-1);
                 let mut total: i64 = 0;
+                // replace at most `limit` matches (limit < 0 = all)
+                let replace_limited = |re: &regex::Regex, s: &str, rep: &str, limit: i64| -> (String, i64) {
+                    if limit < 0 {
+                        let n = re.find_iter(s).count() as i64;
+                        (re.replace_all(s, rep).into_owned(), n)
+                    } else {
+                        let mut n = 0i64;
+                        let mut out = String::new();
+                        let mut last = 0;
+                        for m in re.find_iter(s) {
+                            if n >= limit {
+                                break;
+                            }
+                            out.push_str(&s[last..m.start()]);
+                            out.push_str(rep);
+                            last = m.end();
+                            n += 1;
+                        }
+                        out.push_str(&s[last..]);
+                        (out, n)
+                    }
+                };
                 let result = match (argv.first(), argv.get(1), argv.get(2)) {
                     // array subject: map over elements
                     (pat, rep, Some(Value::Array(subjects))) => {
@@ -3105,32 +3156,39 @@ impl Interp {
                             Some(p) => vec![to_string(p)],
                             None => vec![Vec::new()],
                         };
+                        // scalar replacement applies to every pattern; array
+                        // replacement is positional (missing entry = "")
+                        let rep_scalar = match rep {
+                            Some(v) if !matches!(v, Value::Array(_)) => {
+                                Some(String::from_utf8_lossy(&to_string(v)).into_owned())
+                            }
+                            _ => None,
+                        };
                         let reps: Vec<Vec<u8>> = match rep {
                             Some(Value::Array(rs)) => rs
                                 .iter()
                                 .map(|(_, v)| to_string(v))
                                 .collect(),
-                            Some(r) => vec![to_string(r)],
-                            None => vec![Vec::new()],
+                            _ => Vec::new(),
                         };
                         let mut out = PhpArray::new();
                         for (_, subj) in subjects.iter() {
                             if matches!(subj, Value::Array(_)) {
                                 self.warn("Array to string conversion");
                             }
-                            let s = String::from_utf8_lossy(&to_string(subj)).into_owned();
-                            let mut result = s.clone();
+                            let mut result = String::from_utf8_lossy(&to_string(subj)).into_owned();
                             for (pi, pb) in pats.iter().enumerate() {
-                                let rep_s = reps
-                                    .get(pi)
-                                    .or_else(|| reps.first())
-                                    .map(|r| String::from_utf8_lossy(r).into_owned())
-                                    .unwrap_or_default();
+                                let rep_s = rep_scalar
+                                    .clone()
+                                    .unwrap_or_else(|| {
+                                        reps.get(pi)
+                                            .map(|r| String::from_utf8_lossy(r).into_owned())
+                                            .unwrap_or_default()
+                                    });
                                 if let Ok(re) = pcre_to_regex(pb) {
-                                    total += count_matches(&re, &result);
-                                    result = re
-                                        .replace_all(&result, rep_s.as_str())
-                                        .into_owned();
+                                    let (r2, n) = replace_limited(&re, &result, &rep_s, limit);
+                                    result = r2;
+                                    total += n;
                                 }
                             }
                             out.push(Value::Str(PhpStr::new(result.into_bytes())));
@@ -3139,27 +3197,34 @@ impl Interp {
                     }
                     // string subject, possibly array of patterns
                     (Some(Value::Array(ps)), rep, Some(subj)) => {
-                        let s = String::from_utf8_lossy(&to_string(subj)).into_owned();
+                        let mut result = String::from_utf8_lossy(&to_string(subj)).into_owned();
+                        // scalar replacement applies to every pattern; array
+                        // replacement is positional (missing entry = "")
+                        let rep_scalar = match rep {
+                            Some(v) if !matches!(v, Value::Array(_)) => {
+                                Some(String::from_utf8_lossy(&to_string(v)).into_owned())
+                            }
+                            _ => None,
+                        };
                         let reps: Vec<Vec<u8>> = match rep {
                             Some(Value::Array(rs)) => rs
                                 .iter()
                                 .map(|(_, v)| to_string(v))
                                 .collect(),
-                            Some(r) => vec![to_string(r)],
-                            None => vec![Vec::new()],
+                            _ => Vec::new(),
                         };
-                        let mut result = s.clone();
                         for (pi, (_, pv)) in ps.iter().enumerate() {
-                            let rep_s = reps
-                                .get(pi)
-                                .or_else(|| reps.first())
-                                .map(|r| String::from_utf8_lossy(r).into_owned())
-                                .unwrap_or_default();
+                            let rep_s = rep_scalar
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    reps.get(pi)
+                                        .map(|r| String::from_utf8_lossy(r).into_owned())
+                                        .unwrap_or_default()
+                                });
                             if let Ok(re) = pcre_to_regex(&to_string(pv)) {
-                                total += count_matches(&re, &result);
-                                result = re
-                                    .replace_all(&result, rep_s.as_str())
-                                    .into_owned();
+                                let (r2, n) = replace_limited(&re, &result, &rep_s, limit);
+                                result = r2;
+                                total += n;
                             }
                         }
                         Value::Str(PhpStr::new(result.into_bytes()))
@@ -3169,10 +3234,8 @@ impl Interp {
                         if let Ok(re) = re {
                             let rep = String::from_utf8_lossy(&to_string(rep)).into_owned();
                             let s = String::from_utf8_lossy(&subj.bytes).into_owned();
-                            total += count_matches(&re, &s);
-                            let out = re
-                                .replace_all(&s, rep.as_str())
-                                .into_owned();
+                            let (out, n) = replace_limited(&re, &s, &rep, limit);
+                            total += n;
                             Value::Str(PhpStr::new(out.into_bytes()))
                         } else {
                             Value::Null
@@ -3180,7 +3243,6 @@ impl Interp {
                     }
                     _ => Value::Null,
                 };
-                let _ = limit;
                 if argv.len() >= 5 {
                     self.pending_count = Some(total);
                 }
@@ -3495,7 +3557,7 @@ impl Interp {
             },
             Value::Object(o) => {
                 // internal classes (Reflection, Generator…) hide their props
-                let internal = o.class.starts_with("Reflection");
+                let internal = is_reflection_class(&o.class);
                 // WeakMap dumps its entry rows, not the storage prop
                 if o.class.to_string().as_str() == "WeakMap" {
                     let rows: Vec<Value> = o
@@ -3806,10 +3868,11 @@ impl Interp {
                 }
                 _ => {}
             }
-            self.next_obj_handle += 1;
+            // reflection objects are engine-internal: they display the next
+            // handle but never consume it (matches PHP's var_dump numbering)
             return Ok(Value::Object(Rc::new(ObjRef {
                 class: Rc::from(class),
-                handle: self.next_obj_handle,
+                handle: self.next_obj_handle + 1,
                 props: RefCell::new(props),
             })));
         }
@@ -3925,10 +3988,16 @@ impl Interp {
 
     /// Find a method by name walking the inheritance chain.
     fn find_method(&self, class: &str, method: &str) -> Option<crate::Function> {
+        self.find_method_in(class, method).map(|(_, m)| m)
+    }
+
+    /// find_method plus the DECLARING class name (deprecation notices and
+    /// error messages must name where the method is declared, zend-style).
+    fn find_method_in(&self, class: &str, method: &str) -> Option<(String, crate::Function)> {
         let mut cur = self.classes.get(class).cloned();
         while let Some(d) = cur {
             if let Some(m) = d.methods.get(method) {
-                return Some(m.clone());
+                return Some((d.name.clone(), m.clone()));
             }
             cur = d.extends.as_ref().and_then(|p| self.classes.get(p).cloned());
         }
@@ -4063,7 +4132,7 @@ impl Interp {
             }
         }
         // Reflection API
-        if class.starts_with("Reflection") {
+        if is_reflection_class(&class) {
             if let Some(v) = self.reflection_method(obj, method, argv) {
                 return Ok(v);
             }
@@ -4074,12 +4143,12 @@ impl Interp {
                 return Ok(v);
             }
         }
-        let Some(func) = self.find_method(&class, method) else {
+        let Some((decl_class, func)) = self.find_method_in(&class, method) else {
             return Ok(Value::Null);
         };
-        // #[\Deprecated] notice
+        // #[\Deprecated] notice names the DECLARING class
         if func.attrs.iter().any(|(n, _)| n == "Deprecated") {
-            self.deprecation_notice(&func, Some(&class), method);
+            self.deprecation_notice(&func, Some(&decl_class), method);
         }
         // visibility: private = same class only; protected = same or subclass
         if func.visibility > 0 {
@@ -4151,21 +4220,29 @@ impl Interp {
             .find(|(n, _)| n == "Deprecated")
             .map(|(_, a)| a.clone())
             .unwrap_or_default();
-        let message = args.iter().find_map(|v| match v {
-            Value::Str(s) => Some(String::from_utf8_lossy(&s.bytes).into_owned()),
-            _ => None,
+        // named args win: message:/since:; positional fallback: first = message
+        let named = |key: &str| -> Option<String> {
+            args.iter().find_map(|(n, v)| match (n, v) {
+                (Some(n), Value::Str(s)) if n == key => {
+                    Some(String::from_utf8_lossy(&s.bytes).into_owned())
+                }
+                _ => None,
+            })
+        };
+        let message = named("message").or_else(|| {
+            args.iter().find_map(|(n, v)| match (n, v) {
+                (None, Value::Str(s)) => Some(String::from_utf8_lossy(&s.bytes).into_owned()),
+                _ => None,
+            })
         });
-        let msg = match (message, class) {
-            (Some(m), Some(c)) => format!(
-                "Method {c}::{name}() is deprecated{}, {m}",
-                deprecated_since(&args)
-            ),
-            (Some(m), None) => format!("Function {name}() is deprecated{}, {m}", deprecated_since(&args)),
-            (None, Some(c)) => format!(
-                "Method {c}::{name}() is deprecated{}",
-                deprecated_since(&args)
-            ),
-            (None, None) => format!("Function {name}() is deprecated{}", deprecated_since(&args)),
+        let since = named("since");
+        let kind = class.map(|_| "Method").unwrap_or("Function");
+        let scope = class.map(|c| format!("{c}::{name}")).unwrap_or_else(|| name.to_string());
+        let msg = match (since, message) {
+            (Some(s), Some(m)) => format!("{kind} {scope}() is deprecated since {s}, {m}"),
+            (Some(s), None) => format!("{kind} {scope}() is deprecated since {s}"),
+            (None, Some(m)) => format!("{kind} {scope}() is deprecated, {m}"),
+            (None, None) => format!("{kind} {scope}() is deprecated"),
         };
         self.raise_error(8192, &msg);
     }
@@ -4930,7 +5007,7 @@ impl Interp {
                 }
             }
             // internal classes with a __toString surface
-            if class.starts_with("Reflection") {
+            if is_reflection_class(&class) {
                 if let Ok(s) = self.call_method(v, "__toString", &[]) {
                     return to_string(&s);
                 }
@@ -5083,10 +5160,13 @@ impl Interp {
                         Some(Value::Array(Rc::new(out)))
                     }
                     "newInstance" => {
-                        // (re)construct an instance of the class
+                        // (re)construct; ctor exceptions propagate
                         match self.construct(&tname, argv) {
                             Ok(v) => Some(v),
-                            Err(_) => Some(Value::Null),
+                            Err(e) => {
+                                self.builtin_error = Some(e);
+                                Some(Value::Null)
+                            }
                         }
                     }
                     "isInstantiable" => Some(Value::Bool(def.map(|d| !d.methods.is_empty()).unwrap_or(false))),
@@ -5181,30 +5261,43 @@ impl Interp {
                         None => Some(Value::Null),
                     },
                     "invoke" => {
-                        // method: invoke(obj, ...args); static: obj may be null
+                        // method: invoke(obj, ...args); static: obj may be null.
+                        // Exceptions propagate via the builtin_error channel.
                         if class == "ReflectionMethod" {
                             let this = argv.first().cloned()?;
                             let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
                             let result = if matches!(this, Value::Null) {
-                                // static call through the reflected class
                                 let cname = str_of(&self.prop_of(obj, b"class")?);
                                 match self.find_method(&cname, &mname) {
-                                    Some(f) => self
-                                        .invoke_with_class(&f, &rest, Some(cname))
-                                        .unwrap_or(Value::Null),
+                                    Some(f) => match self.invoke_with_class(&f, &rest, Some(cname)) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            self.builtin_error = Some(e);
+                                            Value::Null
+                                        }
+                                    },
                                     None => Value::Null,
                                 }
                             } else {
-                                self.call_method(&this, &mname, &rest).unwrap_or(Value::Null)
+                                match self.call_method(&this, &mname, &rest) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        self.builtin_error = Some(e);
+                                        Value::Null
+                                    }
+                                }
                             };
                             Some(result)
                         } else {
                             match self.functions.get(&mname).cloned() {
                                 Some(f) => {
-                                    let v = self
-                                        .invoke_with_class_and_this(&f, argv, None, None)
-                                        .unwrap_or(Value::Null);
-                                    Some(v)
+                                    match self.invoke_with_class_and_this(&f, argv, None, None) {
+                                        Ok(v) => Some(v),
+                                        Err(e) => {
+                                            self.builtin_error = Some(e);
+                                            Some(Value::Null)
+                                        }
+                                    }
                                 }
                                 None => Some(self.call(&mname, argv)),
                             }
@@ -5729,24 +5822,6 @@ fn php_sprintf(fmt: &[u8], args: &[Value]) -> Vec<u8> {
 }
 
 /// If the value is an internal error-signal object, return it for throwing.
-/// The `since:` clause text of a `#[\Deprecated]` attribute's args.
-fn deprecated_since(args: &[Value]) -> String {
-    // Args are positional in our compile; `since` is the second string arg.
-    let strs: Vec<&str> = args
-        .iter()
-        .filter_map(|v| match v {
-            Value::Str(s) => Some(std::str::from_utf8(&s.bytes).unwrap_or("")),
-            _ => None,
-        })
-        .collect();
-    // message=..., since=... → take the last string as `since` when >1
-    if strs.len() > 1 {
-        format!(" since {}", strs[strs.len() - 1])
-    } else {
-        String::new()
-    }
-}
-
 /// Count matches of a compiled pattern in `s` (replacement count for
 /// preg_replace's `&$count`).
 fn count_matches(re: &regex::Regex, s: &str) -> i64 {
@@ -5765,6 +5840,23 @@ fn runtime_error(class: &str, msg: &str) -> Value {
         handle: 0,
         props: RefCell::new(props),
     }))
+}
+
+/// The Reflection classes are engine-internal: userland classes sharing the
+/// name prefix must not be treated as them.
+fn is_reflection_class(class: &str) -> bool {
+    matches!(
+        class,
+        "ReflectionClass"
+            | "ReflectionObject"
+            | "ReflectionMethod"
+            | "ReflectionFunction"
+            | "ReflectionParameter"
+            | "ReflectionNamedType"
+            | "ReflectionProperty"
+            | "ReflectionAttribute"
+            | "ReflectionException"
+    )
 }
 
 fn is_runtime_error_value(v: &Value) -> Option<Value> {    match v {

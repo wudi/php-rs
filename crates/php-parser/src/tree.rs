@@ -366,21 +366,39 @@ fn attributes_rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Attribute>) {
     if c.len() == 2 {
         attributes_rec(ctx, &c[0], out);
     }
-    out.push(attribute(ctx, c.last().unwrap()));
+    out.extend(attribute(ctx, c.last().unwrap()));
 }
 
-fn attribute(ctx: &Ctx, n: &PNode) -> Attribute {
+/// All attributes in one `#[...]` group (comma-separated declarations).
+fn attribute(ctx: &Ctx, n: &PNode) -> Vec<Attribute> {
     // attribute: T_ATTRIBUTE backup_doc_comment attribute_group possible_comma ']'
     let group = &children(n)[2];
-    // attribute_group: attribute_decl | attribute_group ',' attribute_decl
-    // base production: the group's single child is the attribute_decl itself
-    let gc = children(group);
-    let decl = if gc.len() == 1 && ridx(&gc[0]) == zend_y::R_ATTRIBUTE_DECL {
-        &gc[0]
-    } else {
-        group
-    };
-    attribute_decl_into(ctx, decl, None)
+    group_decls(ctx, group)
+        .into_iter()
+        .map(|d| attribute_decl_into(ctx, d, None))
+        .collect()
+}
+
+/// Flatten the left-recursive attribute_group into its attribute_decl nodes.
+fn group_decls<'a>(ctx: &Ctx, n: &'a PNode) -> Vec<&'a PNode> {
+    let c = children(n);
+    match c.len() {
+        1 => {
+            // base production: the group's single child is the decl itself
+            if ridx(&c[0]) == zend_y::R_ATTRIBUTE_DECL {
+                vec![&c[0]]
+            } else {
+                vec![n]
+            }
+        }
+        3 => {
+            // group ',' decl
+            let mut out = group_decls(ctx, &c[0]);
+            out.push(&c[2]);
+            out
+        }
+        _ => vec![n],
+    }
 }
 
 /// attribute_decl: class_name | class_name argument_list

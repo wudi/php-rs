@@ -43,7 +43,7 @@ pub struct ClassDef {
     /// Class constants.
     pub consts: std::collections::HashMap<String, Value>,
     /// Declared attributes (name, args).
-    pub attrs: Vec<(String, Vec<Value>)>,
+    pub attrs: Vec<(String, Vec<(Option<String>, Value)>)>,
 }
 
 impl Compiler {
@@ -103,8 +103,9 @@ fn const_expr_value(e: &Expr) -> Option<Value> {
     }
 }
 
-/// Normalize attribute name (strip a leading `\`) and evaluate constant args.
-fn compile_attrs(attrs: &[Attribute]) -> Vec<(String, Vec<Value>)> {
+/// Normalize attribute name (strip a leading `\`) and evaluate constant args,
+/// keeping the named-argument label so `message:`/`since:` resolve correctly.
+fn compile_attrs(attrs: &[Attribute]) -> Vec<(String, Vec<(Option<String>, Value)>)> {
     attrs
         .iter()
         .map(|a| {
@@ -113,7 +114,16 @@ fn compile_attrs(attrs: &[Attribute]) -> Vec<(String, Vec<Value>)> {
             let args = a
                 .args
                 .iter()
-                .filter_map(|arg| const_expr_value(&arg.value))
+                .filter_map(|arg| {
+                    const_expr_value(&arg.value).map(|v| {
+                        (
+                            arg.name
+                                .as_ref()
+                                .map(|n| String::from_utf8_lossy(n).into_owned()),
+                            v,
+                        )
+                    })
+                })
                 .collect();
             (name, args)
         })

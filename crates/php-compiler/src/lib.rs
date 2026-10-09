@@ -294,7 +294,7 @@ pub struct Function {
     /// Method visibility: 0 public, 1 protected, 2 private.
     pub visibility: u8,
     /// Declared attributes (name, args) — `\Deprecated`, `\NoDiscard`…
-    pub attrs: Vec<(String, Vec<Value>)>,
+    pub attrs: Vec<(String, Vec<(Option<String>, Value)>)>,
 }
 
 /// Array key for a `Value` key expression (zend: array_key_to_index).

@@ -29,3 +29,13 @@ var_dump($f->getName(), $f->getNumberOfParameters());
 
 $consts = $r->getConstants();
 var_dump($consts);
+
+// exceptions propagate through reflection invoke/newInstance
+function thrower3() { throw new Exception("boom"); }
+try { (new ReflectionFunction("thrower3"))->invoke(); } catch (Exception $e) { echo "caught fn\n"; }
+class T3 { function __construct() { throw new RuntimeException("ctor"); } }
+try { (new ReflectionClass("T3"))->newInstance(); } catch (RuntimeException $e) { echo "caught ctor\n"; }
+
+// user classes with a Reflection* name prefix are NOT internal
+class ReflectionHelper { public $a = 1; }
+var_dump(new ReflectionHelper());

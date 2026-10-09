@@ -32,3 +32,24 @@ echo $w->n(), "\n";
 echo Widget::s(), "\n";
 $y = $w->n();
 echo $y, "\n";
+
+// multi-attribute group + named args (regression: args were dropped)
+#[\Deprecated(message: "gone", since: "8.5"), \NoDiscard]
+function combo(): int { return 6; }
+combo();
+#[\Deprecated(since: "8.1")]
+function since_only() { return 7; }
+echo since_only(), "\n";
+
+// inherited deprecated method names the DECLARING class
+class Base2 {
+    #[\Deprecated("use next()")]
+    public function old() { return 8; }
+}
+class Child2 extends Base2 {}
+echo (new Child2())->old(), "\n";
+
+// @ around a throwing call must not leak suppression
+function thrower2() { throw new Exception("x"); }
+try { @thrower2(); } catch (Exception $e) { echo "caught\n"; }
+trigger_error("still shown", E_USER_WARNING);
