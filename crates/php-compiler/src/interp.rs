@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use php_vm::{Num, ObjRef, PhpArray, PhpStr, Value};
+use php_vm::{Key, Num, ObjRef, PhpArray, PhpStr, Value};
 
 
 /// Rewrite CV slot operands in a copied op list through a slot map
@@ -620,6 +620,146 @@ impl Interp {
                             }
                         }
                         self.store(&op.result, result, tmps);
+                        pc += 1;
+                        continue;
+                    }
+                    if name == "array_multisort" {
+                        // args: array, [order|flag]…, array, … — flags follow
+                        // the array they apply to
+                        let mut arrays: Vec<(Vec<Value>, Vec<Key>)> = Vec::new();
+                        let mut err = None;
+                        for a in argv.iter() {
+                            match a {
+                                Value::Array(arr) => arrays.push((
+                                    arr.iter().map(|(_, v)| v.clone()).collect(),
+                                    arr.iter().map(|(k, _)| k.clone()).collect(),
+                                )),
+                                Value::Int(_) => {}
+                                _ => {
+                                    err = Some(runtime_error(
+                                        "TypeError",
+                                        "array_multisort(): Argument #1 ($array) must be an array or a sort flag",
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if err.is_none() && arrays.is_empty() {
+                            err = Some(runtime_error(
+                                "ArgumentCountError",
+                                "array_multisort() expects at least 1 argument, 0 given",
+                            ));
+                        }
+                        if err.is_none() {
+                            let n = arrays[0].0.len();
+                            if arrays.iter().any(|(v, _)| v.len() != n) {
+                                err = Some(runtime_error(
+                                    "ValueError",
+                                    "Array sizes are inconsistent",
+                                ));
+                            }
+                        }
+                        if err.is_none() {
+                            // per-array (order, flag) from the args that follow it
+                            let mut specs: Vec<(i64, i64)> = Vec::new();
+                            let (mut cur_order, mut cur_flag) = (4i64, 0i64);
+                            let mut arr_idx = 0usize;
+                            for a in argv.iter() {
+                                match a {
+                                    Value::Array(_) => {
+                                        if arr_idx > 0 {
+                                            specs.push((cur_order, cur_flag));
+                                        }
+                                        arr_idx += 1;
+                                        (cur_order, cur_flag) = (4, 0);
+                                    }
+                                    Value::Int(v) if *v == 3 || *v == 4 => cur_order = *v,
+                                    Value::Int(v) => cur_flag = *v,
+                                    _ => {}
+                                }
+                            }
+                            specs.push((cur_order, cur_flag));
+                            let n = arrays[0].0.len();
+                            let mut idx: Vec<usize> = (0..n).collect();
+                            let vals: Vec<Vec<Value>> =
+                                arrays.iter().map(|(v, _)| v.clone()).collect();
+                            // stable multi-key sort: later arrays break ties of
+                            // earlier ones (zend applies arrays in order)
+                            idx.sort_by(|&x, &y| {
+                                for (ai, (ord, fl)) in specs.iter().enumerate() {
+                                    let av = &vals[ai][x];
+                                    let bv = &vals[ai][y];
+                                    let c = match fl {
+                                        1 => compare_num(av, bv), // SORT_NUMERIC
+                                        2 => cmp_bytes(&to_string(av), &to_string(bv)), // SORT_STRING
+                                        _ => compare(av, bv, true), // SORT_REGULAR
+                                    };
+                                    let c = if *ord == 3 { -c } else { c };
+                                    if c != 0 {
+                                        return c.cmp(&0);
+                                    }
+                                }
+                                std::cmp::Ordering::Equal
+                            });
+                            // rebuild: int keys reindex, string keys are kept
+                            let new_arrays: Vec<PhpArray> = arrays
+                                .iter()
+                                .map(|(v, keys)| {
+                                    let mut out = PhpArray::new();
+                                    let all_str =
+                                        keys.iter().all(|k| matches!(k, Key::Str(_)));
+                                    for &i in &idx {
+                                        if all_str {
+                                            out.insert(keys[i].clone(), v[i].clone());
+                                        } else {
+                                            out.push(v[i].clone());
+                                        }
+                                    }
+                                    out
+                                })
+                                .collect();
+                            // write each array back to its argument operand
+                            // (operands holding flags — constants — are skipped
+                            // by matching on the loaded value)
+                            let mut ai = 0usize;
+                            for a0 in op.args.iter() {
+                                if !matches!(self.load(a0, tmps), Value::Array(_)) {
+                                    continue;
+                                }
+                                match a0 {
+                                    crate::Operand::Cvs(i) => {
+                                        let slot = &mut self.cvs[*i as usize];
+                                        let v = Value::Array(Rc::new(new_arrays[ai].clone()));
+                                        if let Value::Ref(cell) = slot {
+                                            *cell.borrow_mut() = v;
+                                        } else {
+                                            *slot = v;
+                                        }
+                                        ai += 1;
+                                    }
+                                    crate::Operand::Tmp(i) => {
+                                        if tmps.len() <= *i as usize {
+                                            tmps.resize(*i as usize + 1, Value::Null);
+                                        }
+                                        tmps[*i as usize] =
+                                            Value::Array(Rc::new(new_arrays[ai].clone()));
+                                        ai += 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if let Some(e) = err {
+                            match self.catch_in_frame(ops, pc, &e) {
+                                Some(h) => {
+                                    self.pending_exception = Some(e);
+                                    pc = h;
+                                }
+                                None => return Err(e),
+                            }
+                            continue;
+                        }
+                        self.store(&op.result, Value::Bool(true), tmps);
                         pc += 1;
                         continue;
                     }
@@ -3410,6 +3550,7 @@ impl Interp {
             Value::Array(a) => {
                 let pad = "  ".repeat(indent);
                 let pad2 = "  ".repeat(indent + 1);
+                self.output.extend_from_slice(pad.as_bytes());
                 self.output.extend_from_slice(format!("array({}) {{\n", a.len()).as_bytes());
                 for (k, w) in a.iter() {
                     let ks = match k {
@@ -6345,9 +6486,33 @@ fn arith(kind: crate::OpKind, a: &Value, b: &Value) -> Value {
 }
 
 /// `zend_compare`: -1/0/1.
+/// SORT_NUMERIC comparison: coerce both to numbers.
+fn compare_num(a: &Value, b: &Value) -> i32 {
+    let (x, y) = (to_num(a).as_f64(), to_num(b).as_f64());
+    if x < y {
+        -1
+    } else if x > y {
+        1
+    } else {
+        0
+    }
+}
+
 fn compare(a: &Value, b: &Value, or_equal_swap: bool) -> i32 {
     let _ = or_equal_swap;
     let (a, b) = (a.deref_clone(), b.deref_clone());
+    if let (Value::Array(x), Value::Array(y)) = (&a, &b) {
+        // zend_compare_arrays: element-wise, keys ignored
+        let xi: Vec<&Value> = x.iter().map(|(_, v)| v).collect();
+        let yi: Vec<&Value> = y.iter().map(|(_, v)| v).collect();
+        for (xv, yv) in xi.iter().zip(yi.iter()) {
+            let c = compare(xv, yv, true);
+            if c != 0 {
+                return c;
+            }
+        }
+        return (xi.len() as i32).cmp(&(yi.len() as i32)) as i32;
+    }
     match (&a, &b) {
         (Value::Int(x), Value::Int(y)) => (*x).cmp(y) as i32,
         (Value::Str(x), Value::Str(y)) => match (php_vm::num_str(&x.bytes), php_vm::num_str(&y.bytes)) {
