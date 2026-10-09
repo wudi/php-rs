@@ -9,10 +9,20 @@ use php_vm::{PhpStr, Value};
 
 use crate::{OpArray, OpKind, Operand};
 
+/// A compiled enum: case names and backing values.
+#[derive(Clone, Debug)]
+pub struct EnumDef {
+    /// case name -> backing value (Null for pure enums).
+    pub consts: std::collections::HashMap<String, Value>,
+    /// Case names in declaration order.
+    pub cases: Vec<String>,
+}
+
 pub struct Compiled {
     pub main: OpArray,
     pub functions: std::collections::HashMap<String, crate::Function>,
     pub classes: std::collections::HashMap<String, crate::ClassDef>,
+    pub enums: std::collections::HashMap<String, EnumDef>,
     /// Closures by id: (function, captured variable names).
     pub closures: std::collections::HashMap<u64, (crate::Function, Vec<String>)>,
 }
@@ -82,7 +92,8 @@ pub fn compile_program_in(program: &Program, filename: &str) -> Compiled {
         .into_iter()
         .map(|(id, f)| (id, (f, closure_uses.get(&id).cloned().unwrap_or_default())))
         .collect();
-    Compiled { main, functions, classes, closures }
+    let enums = c.enums;
+    Compiled { main, functions, classes, enums, closures }
 }
 
 struct Compiler {
@@ -101,6 +112,7 @@ struct Compiler {
     closure_uses: std::collections::HashMap<u64, Vec<String>>,
     functions: std::collections::HashMap<String, crate::Function>,
     classes: std::collections::HashMap<String, crate::ClassDef>,
+    enums: std::collections::HashMap<String, EnumDef>,
     /// Jump sites needing the end-of-construct target (break), by depth.
     break_stack: Vec<Vec<usize>>,
     /// Jump sites needing the loop-continue target, by depth.
@@ -123,6 +135,7 @@ impl Compiler {
             closure_uses: std::collections::HashMap::new(),
             functions: std::collections::HashMap::new(),
             classes: std::collections::HashMap::new(),
+            enums: std::collections::HashMap::new(),
             break_stack: Vec::new(),
             continue_stack: Vec::new(),
             loop_headers: Vec::new(),
@@ -424,6 +437,7 @@ impl Compiler {
                 let v = e.as_ref().map(|e| self.expr_to(e)).unwrap_or(Operand::Const(Value::Null));
                 self.emit(OpKind::Return, v, None, None);
             }
+            StmtKind::Class(c) if c.kind == ClassKind::Enum => self.compile_enum(c),
             StmtKind::Class(c) => self.compile_class(c),
             StmtKind::Function(f) => {
                 // compile the body into a separate op array with fresh state
@@ -1371,6 +1385,35 @@ impl Compiler {
                 Operand::Const(Value::Null)
             }
         }
+    }
+
+    /// Compile an enum: cases become class constants holding EnumCase values;
+    /// ->value/->name and ::from/tryFrom/cases work at runtime.
+    fn compile_enum(&mut self, c: &ClassDecl) {
+        let name = String::from_utf8_lossy(c.name.as_ref().unwrap()).into_owned();
+        let mut consts = std::collections::HashMap::new();
+        let mut cases: Vec<String> = Vec::new();
+        let backing_is_string = matches!(&c.backing_type, Some(php_ast::Type::Named(n)) if &n.text[..] == b"string");
+        for m in &c.members {
+            if let Member::EnumCase { name: case_name, value, .. } = m {
+                let cname = String::from_utf8_lossy(case_name).into_owned();
+                let v = match &value {
+                    Some(e) => match &e.kind {
+                        ExprKind::Int(i) => Some(Value::Int(*i)),
+                        ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                consts.insert(cname.clone(), v.unwrap_or(Value::Null));
+                cases.push(cname);
+            }
+        }
+        let _ = backing_is_string;
+        self.enums.insert(
+            name,
+            EnumDef { consts, cases },
+        );
     }
 
     /// Compile a class declaration into the class table.

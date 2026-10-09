@@ -146,6 +146,7 @@ pub struct Interp {
     pub output: Vec<u8>,
     functions: std::collections::HashMap<String, crate::Function>,
     classes: std::collections::HashMap<String, crate::ClassDef>,
+    enums: std::collections::HashMap<String, crate::compile::EnumDef>,
     closures: std::collections::HashMap<u64, (crate::Function, Vec<String>)>,
     // name of the function being invoked (for error messages)
     caller_fn_name: String,
@@ -194,6 +195,7 @@ impl Interp {
             output: Vec::new(),
             functions: std::collections::HashMap::new(),
             classes: std::collections::HashMap::new(),
+            enums: std::collections::HashMap::new(),
             closures: std::collections::HashMap::new(),
             caller_fn_name: String::new(),
             gens: std::collections::HashMap::new(),
@@ -227,6 +229,10 @@ impl Interp {
         closures: std::collections::HashMap<u64, (crate::Function, Vec<String>)>,
     ) {
         self.closures = closures;
+    }
+
+    pub fn load_enums(&mut self, enums: std::collections::HashMap<String, crate::compile::EnumDef>) {
+        self.enums = enums;
     }
 
     pub fn load_classes(&mut self, classes: std::collections::HashMap<String, crate::ClassDef>) {
@@ -641,6 +647,54 @@ impl Interp {
                     // resolve parent/self/static against the running frame's $this
                     let this_slot = self.current_cv_names.iter().position(|n| n == "this");
                     let this = this_slot.and_then(|i| self.cvs.get(i)).cloned();
+                    // enum static methods: from, tryFrom, cases
+                    if let Some(def) = self.enums.get(&word).cloned() {
+                        let v = match mname.as_str() {
+                            "from" | "tryFrom" => {
+                                let needle = argv.first().cloned().unwrap_or(Value::Null);
+                                let found = def.cases.iter().find(|c| {
+                                    def.consts.get(*c).map(|v| v.loose_eq(&needle)).unwrap_or(false)
+                                });
+                                match (found, mname.as_str()) {
+                                    (Some(c), _) => Value::EnumCase(Rc::new(php_vm::EnumCaseVal {
+                                        enum_name: word.clone(),
+                                        name: c.clone(),
+                                        value: def.consts.get(c).cloned().unwrap_or(Value::Null),
+                                    })),
+                                    (None, "from") => {
+                                        // ValueError
+                                        let mut props = PhpArray::new();
+                                        props.insert(
+                                            php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+                                            Value::Str(PhpStr::new(
+                                                format!("\"{}\" is not a valid backing value for enum {word}", String::from_utf8_lossy(&to_string(&needle))).into_bytes(),
+                                            )),
+                                        );
+                                        return Err(Value::Object(Rc::new(ObjRef {
+                                            class: Rc::from("ValueError"),
+                                            props: RefCell::new(props),
+                                        })));
+                                    }
+                                    (None, _) => Value::Null,
+                                }
+                            }
+                            "cases" => {
+                                let mut out = PhpArray::new();
+                                for c in &def.cases {
+                                    out.push(Value::EnumCase(Rc::new(php_vm::EnumCaseVal {
+                                        enum_name: word.clone(),
+                                        name: c.clone(),
+                                        value: def.consts.get(c).cloned().unwrap_or(Value::Null),
+                                    })));
+                                }
+                                Value::Array(Rc::new(out))
+                            }
+                            _ => Value::Null,
+                        };
+                        self.store(&op.result, v, tmps);
+                        pc += 1;
+                        continue;
+                    }
                     let target_class = self.resolve_class_word(&word);
                     let func = self.find_method(&target_class, &mname);
                     let v = match (func, &this) {
@@ -949,6 +1003,7 @@ impl Interp {
                 let cname = String::from_utf8_lossy(&to_string(b.as_ref().unwrap_or(&Value::Null))).into_owned();
                 match &a {
                     Value::Object(o) => Value::Bool(self.class_is_a(&o.class.to_string(), &cname)),
+                    Value::EnumCase(ec) => Value::Bool(self.class_is_a(&ec.enum_name, &cname)),
                     Value::Null => Value::Bool(false),
                     _ => Value::Bool(false),
                 }
@@ -964,6 +1019,15 @@ impl Interp {
             }
             FetchPropR => {
                 let name = to_string(b.as_ref().unwrap_or(&Value::Null));
+                if let Value::EnumCase(ec) = &a {
+                    return if name == b"value" {
+                        ec.value.clone()
+                    } else if name == b"name" {
+                        Value::Str(PhpStr::new(ec.name.as_bytes().to_vec()))
+                    } else {
+                        Value::Null
+                    };
+                }
                 match &a {
                     Value::Object(o) => o
                         .props
@@ -979,6 +1043,17 @@ impl Interp {
                 let const_name = to_string(b.as_ref().unwrap_or(&Value::Null));
                 let cname = String::from_utf8_lossy(&cname).into_owned();
                 let const_name = String::from_utf8_lossy(&const_name).into_owned();
+                // enum case access: Suit::Hearts
+                if let Some(def) = self.enums.get(&cname) {
+                    if let Some(v) = def.consts.get(&const_name) {
+                        return Value::EnumCase(Rc::new(php_vm::EnumCaseVal {
+                            enum_name: cname.clone(),
+                            name: const_name.clone(),
+                            value: v.clone(),
+                        }));
+                    }
+                    // ::from / ::tryFrom / ::cases handled via class-word calls
+                }
                 if const_name == "class" {
                     // Foo::class (case-insensitive keyword)
                     let resolved = self.resolve_class_word(&cname);
@@ -1747,6 +1822,10 @@ impl Interp {
             Value::Generator(_) => {
                 self.output.extend_from_slice(b"Generator(0) {}\n")
             },
+            Value::EnumCase(ec) => {
+                self.output
+                    .extend_from_slice(format!("enum({}::{})\n", ec.enum_name, ec.name).as_bytes());
+            },
             Value::Object(o) => {
                 let n = o.props.borrow().len();
                 self.output
@@ -2346,6 +2425,16 @@ impl Interp {
     fn class_is_a(&self, class: &str, ancestor: &str) -> bool {
         if class == ancestor {
             return true;
+        }
+        // enums implement UnitEnum / BackedEnum
+        if let Some(def) = self.enums.get(class) {
+            let backed = def.consts.values().any(|v| !matches!(v, Value::Null));
+            if ancestor == "UnitEnum" {
+                return true;
+            }
+            if ancestor == "BackedEnum" {
+                return backed;
+            }
         }
         let mut cur = self.classes.get(class);
         while let Some(d) = cur {
@@ -3075,13 +3164,13 @@ fn json_encode(v: &Value) -> Vec<u8> {
             out.push(b'}');
             out
         }
-        Value::Closure(_) | Value::Generator(_) | Value::Ref(_) => b"null".to_vec(),
+        Value::Closure(_) | Value::Generator(_) | Value::Ref(_) | Value::EnumCase(_) => b"null".to_vec(),
     }
 }
 
 fn to_num(v: &Value) -> NumVal {
     match v {
-        Value::Closure(_) | Value::Generator(_) => NumVal::Int(1),
+        Value::Closure(_) | Value::Generator(_) | Value::EnumCase(_) => NumVal::Int(1),
         Value::Int(i) => NumVal::Int(*i),
         Value::Float(f) => NumVal::Float(*f),
         Value::Bool(b) => NumVal::Int(*b as i64),
@@ -3339,6 +3428,7 @@ pub fn to_string(v: &Value) -> Vec<u8> {
         Value::Object(_) => b"Object".to_vec(),
         Value::Closure(_) => b"Closure".to_vec(),
         Value::Generator(_) => b"Generator".to_vec(),
+        Value::EnumCase(ec) => format!("enum {}::{}", ec.enum_name, ec.name).into_bytes(),
         Value::Ref(_) => to_string(&v.deref_clone()),
     }
 }

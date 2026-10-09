@@ -24,6 +24,8 @@ pub enum Value {
     Closure(Rc<ClosureVal>),
     /// A suspended generator (opaque to php-vm; interp owns the state).
     Generator(Rc<RefCell<GeneratorState>>),
+    /// An enum case instance.
+    EnumCase(Rc<EnumCaseVal>),
 
     /// A `&$var` reference.
     Ref(Rc<RefCell<Value>>),
@@ -65,6 +67,14 @@ fn hash_str(bytes: &[u8]) -> u32 {
         h = h.wrapping_mul(33).wrapping_add(b as u32);
     }
     h
+}
+
+/// An enum case: owning enum class, case name, backing value.
+#[derive(Debug)]
+pub struct EnumCaseVal {
+    pub enum_name: String,
+    pub name: String,
+    pub value: Value,
 }
 
 /// Generator resume state. `id` keys the interp's generator-frame table.
@@ -207,7 +217,7 @@ impl Value {
             Value::Float(f) => *f == 0.0,
             Value::Str(s) => s.bytes.is_empty() || s.bytes == b"0",
             Value::Array(a) => a.len() == 0,
-            Value::Object(_) | Value::Closure(_) | Value::Generator(_) => false,
+            Value::Object(_) | Value::Closure(_) | Value::Generator(_) | Value::EnumCase(_) => false,
             Value::Ref(_) => unreachable!(),
         }
     }
