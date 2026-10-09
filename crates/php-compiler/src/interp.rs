@@ -415,6 +415,39 @@ impl Interp {
     }
 
     pub fn run(&mut self, ops: &[crate::Op], cv_names: &[String]) {
+        // superglobals ($_SERVER…) exist even when the script never names
+        // them; add slots so `global $_SERVER` / `$_SERVER['x']` work
+        for sg in ["_SERVER", "_GET", "_POST", "_COOKIE", "_FILES", "_REQUEST", "_ENV"] {
+            if !cv_names.iter().any(|n| n == sg) {
+                self.cvs.push(Value::Array(Rc::new(PhpArray::new())));
+            }
+        }
+        let mut cv_names: Vec<String> = cv_names.to_vec();
+        for sg in ["_SERVER", "_GET", "_POST", "_COOKIE", "_FILES", "_REQUEST", "_ENV"] {
+            if !cv_names.iter().any(|n| n == sg) {
+                cv_names.push(sg.to_string());
+            }
+        }
+        // $_SERVER basics (argv-ish entries other code tests for)
+        {
+            let mut server = PhpArray::new();
+            for (k, v) in [
+                ("SCRIPT_NAME", self.entry_file.as_str()),
+                ("PHP_SELF", self.entry_file.as_str()),
+                ("REQUEST_TIME", ""),
+            ] {
+                server.insert(
+                    php_vm::Key::Str(PhpStr::new(k.as_bytes().to_vec())),
+                    if v.is_empty() {
+                        Value::Int(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0))
+                    } else {
+                        Value::Str(PhpStr::new(v.as_bytes().to_vec()))
+                    },
+                );
+            }
+            let slot = cv_names.iter().position(|n| n == "_SERVER").unwrap();
+            self.cvs[slot] = Value::Array(Rc::new(server));
+        }
         // The main frame's CVs become shared Ref cells so `global $x` in
         // functions can alias the same storage.
         for cv in &mut self.cvs {
@@ -5024,6 +5057,16 @@ impl Interp {
         // bind $this into its reserved slot
         if let (Some(slot), Some(obj)) = (func.ops.cv_names.iter().position(|n| n == "this"), this) {
             frame[slot] = obj;
+        }
+        // superglobals auto-bind in every scope: share the main-frame cells
+        const SUPERGLOBALS: [&str; 7] =
+            ["_SERVER", "_GET", "_POST", "_COOKIE", "_FILES", "_REQUEST", "_ENV"];
+        for (slot, name) in func.ops.cv_names.iter().enumerate() {
+            if SUPERGLOBALS.contains(&name.as_str()) {
+                if let Some(gslot) = self.global_names.iter().position(|n| n == name) {
+                    frame[slot] = self.globals[gslot].clone();
+                }
+            }
         }
         for (i, p) in func.params.iter().enumerate() {
             if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {

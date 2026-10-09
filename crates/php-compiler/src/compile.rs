@@ -1383,16 +1383,28 @@ impl Compiler {
                 Operand::Const(v)
             }
             ExprKind::New(class, args) => {
-                // only simple class names for now
+                // `new $expr` evaluates the class name at runtime
                 let cname = match &class.kind {
                     ExprKind::Name(n) => String::from_utf8_lossy(&n.text).into_owned(),
                     _ => String::new(),
                 };
                 let (argv, arg_refs): (Vec<Operand>, _) = compile_args(self, args);
                 let t = self.tmp();
+                // dynamic class: evaluate the expression into the name slot
+                let class_op = if cname.is_empty() {
+                    let c = self.expr(class);
+                    let t2 = self.tmp();
+                    self.emit(OpKind::CastString, c, None, Some(t2.clone()));
+                    Some(t2)
+                } else {
+                    None
+                };
                 let i = self.ops.emit_new(&cname, argv, Some(t.clone()), arg_refs);
                 if let Some(op) = self.ops.ops.get_mut(i) {
                     op.line = self.current_line;
+                    if let Some(c) = class_op {
+                        op.op1 = Some(c);
+                    }
                 }
                 t
             }
