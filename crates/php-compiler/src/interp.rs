@@ -1531,6 +1531,29 @@ impl Interp {
                         continue;
                     }
                     let target_class = self.resolve_class_word(&word);
+                    // parent::__construct on builtin exception bases
+                    if mname == "__construct"
+                        && (is_builtin_exception(&target_class)
+                            || self.builtin_exception(&target_class, "Exception")
+                            || self.builtin_exception(&target_class, "Error"))
+                        && this.is_some()
+                    {
+                        if let Some(Value::Object(o)) = &this {
+                            let mut props = o.props.borrow_mut();
+                            if let Some(m) = argv.first() {
+                                props.insert(
+                                    php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+                                    m.clone(),
+                                );
+                            }
+                            if let Some(c) = argv.get(1) {
+                                props.insert(php_vm::Key::Str(PhpStr::new(b"code".to_vec())), c.clone());
+                            }
+                        }
+                        self.store(&op.result, Value::Null, tmps);
+                        pc += 1;
+                        continue;
+                    }
                     let func = self.find_method(&target_class, &mname);
                     // #[\Deprecated] notice / #[\NoDiscard] warning
                     if let Some(f) = &func {
@@ -3483,6 +3506,30 @@ impl Interp {
             }
             "zend_version" => Value::Str(PhpStr::new(b"8.5.13-dev".to_vec())),
             "set_time_limit" => Value::Bool(true),
+            "fopen" => {
+                // minimal fopen: 'r' modes on readable files work; anything
+                // else fails with php's warning (drives error handlers)
+                let path = argv
+                    .first()
+                    .map(|v| String::from_utf8_lossy(&to_string(v)).into_owned())
+                    .unwrap_or_default();
+                let mode = argv
+                    .get(1)
+                    .map(|v| String::from_utf8_lossy(&to_string(v)).into_owned())
+                    .unwrap_or_else(|| "r".into());
+                let readable = std::fs::File::open(&path).is_ok();
+                if readable && (mode.starts_with('r') || mode.starts_with('w') || mode.starts_with('a')) {
+                    Value::Str(PhpStr::new(format!("Resource id #{n}", n = self.next_obj_handle + 1).into_bytes()))
+                } else {
+                    self.raise_error_from(
+                        "fopen",
+                        2,
+                        &format!("fopen({path}): Failed to open stream: No such file or directory"),
+                    );
+                    Value::Bool(false)
+                }
+            }
+            "fclose" => Value::Bool(true),
             "set_exception_handler" => {
                 if let Some(h) = argv.first() {
                     self.exception_handlers.push(h.clone());
@@ -4960,6 +5007,29 @@ impl Interp {
 
     /// Call a method on an object, binding $this.
     fn call_method(&mut self, obj: &Value, method: &str, argv: &[Value]) -> Result<Value, Value> {
+        // parent::__construct on builtin exception bases: set message/code
+        // (file/line/trace stay from construction)
+        if method == "__construct" {
+            if let Value::Object(o) = obj {
+                let base = o.class.to_string();
+                if is_builtin_exception(&base)
+                    || self.builtin_exception(&base, "Exception")
+                    || self.builtin_exception(&base, "Error")
+                {
+                    let mut props = o.props.borrow_mut();
+                    if let Some(m) = argv.first() {
+                        props.insert(
+                            php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+                            m.clone(),
+                        );
+                    }
+                    if let Some(c) = argv.get(1) {
+                        props.insert(php_vm::Key::Str(PhpStr::new(b"code".to_vec())), c.clone());
+                    }
+                    return Ok(Value::Null);
+                }
+            }
+        }
         // Generator methods
         if let Value::Generator(g) = obj {
             let gid = g.borrow().id;
@@ -5031,8 +5101,11 @@ impl Interp {
                 return Ok(v);
             }
         }
-        // builtin exception methods
-        if is_builtin_exception(&class) {
+        // builtin exception methods (incl. user subclasses of them)
+        if is_builtin_exception(&class)
+            || self.builtin_exception(&class, "Exception")
+            || self.builtin_exception(&class, "Error")
+        {
             if let Some(v) = builtin_exception_method(obj, method) {
                 return Ok(v);
             }
@@ -6184,6 +6257,19 @@ impl Interp {
     }
 
     /// Raise a user notice/warning (trigger_error) or internal warning.
+    /// raise_error naming the builtin that caused it (fopen etc.) — the
+    /// handler's thrown exceptions get that frame in their trace.
+    fn raise_error_from(&mut self, origin: &str, level: i64, msg: &str) {
+        self.call_stack.push((
+            "[internal function]".to_string(),
+            self.current_line,
+            format!("{origin}()"),
+            Vec::new(),
+        ));
+        self.raise_error(level, msg);
+        self.call_stack.pop();
+    }
+
     fn raise_error(&mut self, level: i64, msg: &str) {
         // a user error handler still fires under `@` (PHP 8 sets
         // error_reporting to 0 and calls the handler); handled errors skip
@@ -6195,9 +6281,17 @@ impl Interp {
                 Value::Str(PhpStr::new(self.entry_file.as_bytes().to_vec())),
                 Value::Int(self.current_line as i64),
             ];
-            let handled = matches!(self.call_callback(&h, &argv), Ok(v) if !v.is_falsy());
-            if handled {
-                return;
+            match self.call_callback(&h, &argv) {
+                // handler threw — the error becomes that exception (thrown
+                // at the builtin's call site via the builtin_error channel)
+                Err(ex) => {
+                    if self.builtin_error.is_none() {
+                        self.builtin_error = Some(ex);
+                    }
+                    return;
+                }
+                Ok(v) if !v.is_falsy() => return,
+                Ok(_) => {}
             }
         }
         if self.silence_depth > 0 {

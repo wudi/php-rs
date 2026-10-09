@@ -686,6 +686,7 @@ impl Compiler {
                 self.emit(OpKind::TryEnd, Operand::Const(Value::Null), None, None);
                 let skip_catches = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
                 let mut catch_info: Vec<(String, Vec<String>)> = Vec::new();
+                let mut catch_end_jmps: Vec<usize> = Vec::new();
                 for c in catches {
                     // bind exception to the catch var via CatchBind
                     let vname = c
@@ -704,7 +705,10 @@ impl Compiler {
                     for st in &c.body {
                         self.stmt(st);
                     }
-                    // fall to finally/end
+                    // end of a matched catch body: jump past the remaining
+                    // handlers (falling through would re-dispatch them)
+                    let end_of_catch = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                    catch_end_jmps.push(end_of_catch);
                 }
                 let after_catches = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
                 let finally_at = self.ops.ops.len();
@@ -728,6 +732,11 @@ impl Compiler {
                 }
                 if let Some(op) = self.ops.ops.get_mut(after_catches) {
                     op.jump = Some(end);
+                }
+                for j in catch_end_jmps {
+                    if let Some(op) = self.ops.ops.get_mut(j) {
+                        op.jump = Some(end);
+                    }
                 }
                 // patch TryBegin's jump to the first CatchBind handler
                 if let Some(op) = self.ops.ops.get_mut(try_begin) {
