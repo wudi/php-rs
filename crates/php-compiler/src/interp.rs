@@ -159,6 +159,8 @@ pub struct Interp {
     last_gen_current: RefCell<std::collections::HashMap<u64, Value>>,
     // exception raised inside a builtin's callback (thrown at the callsite)
     builtin_error: Option<Value>,
+    // user-defined constants (define()).
+    constants: std::collections::HashMap<Vec<u8>, Value>,
     next_gen_id: u64,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
@@ -204,6 +206,7 @@ impl Interp {
             last_gen_key: RefCell::new(std::collections::HashMap::new()),
             last_gen_current: RefCell::new(std::collections::HashMap::new()),
             builtin_error: None,
+            constants: std::collections::HashMap::new(),
             statics: std::collections::HashMap::new(),
             class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
@@ -440,6 +443,66 @@ impl Interp {
                         continue;
                     }
                     let name = String::from_utf8_lossy(&to_string(&callee_val)).into_owned();
+                    if matches!(name.as_str(), "array_push" | "array_pop" | "array_shift" | "array_unshift" | "sort" | "rsort") {
+                        // in-place array mutations: read arg0's slot, mutate, write back
+                        let arr = argv.first().cloned().unwrap_or(Value::Null);
+                        let (result, new_arr) = match (name.as_str(), &arr) {
+                            ("array_push", Value::Array(a)) => {
+                                let mut a2 = (**a).clone();
+                                for v in argv.iter().skip(1) {
+                                    a2.push(v.clone());
+                                }
+                                (Value::Int(a2.len() as i64), Value::Array(Rc::new(a2)))
+                            }
+                            ("array_pop", Value::Array(a)) => {
+                                let mut items: Vec<Value> = a.iter().map(|(_, v)| v.clone()).collect();
+                                let last = items.pop().unwrap_or(Value::Null);
+                                (last, Value::Array(PhpArray::packed(items)))
+                            }
+                            ("array_shift", Value::Array(a)) => {
+                                let mut items: Vec<Value> = a.iter().map(|(_, v)| v.clone()).collect();
+                                let first = if items.is_empty() { Value::Null } else { items.remove(0) };
+                                (first, Value::Array(PhpArray::packed(items)))
+                            }
+                            ("array_unshift", Value::Array(a)) => {
+                                let mut items: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                                items.extend(a.iter().map(|(_, v)| v.clone()));
+                                (Value::Int(items.len() as i64), Value::Array(PhpArray::packed(items)))
+                            }
+                            ("sort" | "rsort", Value::Array(a)) => {
+                                let mut items: Vec<Value> = a.iter().map(|(_, v)| v.clone()).collect();
+                                if name == "sort" {
+                                    items.sort_by(|x, y| compare(x, y, true).cmp(&0));
+                                } else {
+                                    items.sort_by(|x, y| compare(y, x, true).cmp(&0));
+                                }
+                                (Value::Bool(true), Value::Array(PhpArray::packed(items)))
+                            }
+                            _ => (Value::Bool(false), arr.clone()),
+                        };
+                        if let Some(a0) = op.args.first() {
+                            match a0 {
+                                crate::Operand::Cvs(i) => {
+                                    let slot = &mut self.cvs[*i as usize];
+                                    if let Value::Ref(cell) = slot {
+                                        *cell.borrow_mut() = new_arr;
+                                    } else {
+                                        *slot = new_arr;
+                                    }
+                                }
+                                crate::Operand::Tmp(i) => {
+                                    if tmps.len() <= *i as usize {
+                                        tmps.resize(*i as usize + 1, Value::Null);
+                                    }
+                                    tmps[*i as usize] = new_arr;
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.store(&op.result, result, tmps);
+                        pc += 1;
+                        continue;
+                    }
                     if name == "usort" {
                         // in-place sort: arg0's operand is rewritten afterwards
                         let (sorted, err) = match argv.first() {
@@ -943,6 +1006,18 @@ impl Interp {
                     let a = op.op1.as_ref().map(|o| self.load(o, tmps));
                     let b = op.op2.as_ref().map(|o| self.load(o, tmps));
                     let v = self.execute(kind, a, b);
+                    // runtime error signals (undefined constants etc.) throw
+                    let v = match is_runtime_error_value(&v) {
+                        Some(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                                continue;
+                            }
+                            None => return Err(ex),
+                        },
+                        None => v,
+                    };
                     if let Some(res) = &op.result {
                         self.store(&Some(res.clone()), v, tmps);
                     }
@@ -993,6 +1068,47 @@ impl Interp {
             },
             CastString => Value::Str(PhpStr::new(to_string(&a))),
             CoalesceOp => Value::Bool(!matches!(a, Value::Null)),
+            FetchConst => {
+                let name = to_string(&a);
+                if let Some(v) = self.constants.get(&name) {
+                    return v.clone();
+                }
+                match name.as_slice() {
+                    b"E_ALL" => Value::Int(30719),
+                    b"E_ERROR" | b"E_PARSE" | b"E_CORE_ERROR" | b"E_COMPILE_ERROR" => Value::Int(1),
+                    b"E_WARNING" | b"E_CORE_WARNING" | b"E_COMPILE_WARNING" => Value::Int(2),
+                    b"E_NOTICE" => Value::Int(8),
+                    b"E_STRICT" => Value::Int(2048),
+                    b"E_DEPRECATED" | b"E_USER_DEPRECATED" => Value::Int(8192),
+                    b"E_USER_ERROR" => Value::Int(256),
+                    b"E_USER_WARNING" => Value::Int(512),
+                    b"E_USER_NOTICE" => Value::Int(1024),
+                    b"M_PI" => Value::Float(std::f64::consts::PI),
+                    b"M_E" => Value::Float(std::f64::consts::E),
+                    b"PHP_INT_MAX" => Value::Int(i64::MAX),
+                    b"PHP_INT_MIN" => Value::Int(i64::MIN),
+                    b"PHP_INT_SIZE" => Value::Int(8),
+                    b"PHP_FLOAT_EPSILON" => Value::Float(f64::EPSILON),
+                    b"PHP_EOL" => Value::Str(PhpStr::new(b"\n".to_vec())),
+                    b"PHP_VERSION" => Value::Str(PhpStr::new(b"8.5.9".to_vec())),
+                    b"PHP_OS" => Value::Str(PhpStr::new(b"Darwin".to_vec())),
+                    b"PHP_OS_FAMILY" => Value::Str(PhpStr::new(b"Darwin".to_vec())),
+                    _ => {
+                        // PHP 8: undefined constant is an Error
+                        let mut props = PhpArray::new();
+                        props.insert(
+                            php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+                            Value::Str(PhpStr::new(
+                                format!("Undefined constant \"{}\"", String::from_utf8_lossy(&name)).into_bytes(),
+                            )),
+                        );
+                        return Value::Object(Rc::new(ObjRef {
+                            class: Rc::from("Error"),
+                            props: RefCell::new(props),
+                        }));
+                    }
+                }
+            }
             IsNotNull => Value::Bool(!matches!(a, Value::Null)),
             GenValid => {
                 // op1 = subject (array or generator), op2 = last fetched value
@@ -1836,6 +1952,42 @@ impl Interp {
                     }
                 }
                 Value::Array(Rc::new(out))
+            }
+            "define" => {
+                // define(name, value) — top-level constants table
+                if let (Some(Value::Str(n)), Some(v)) = (argv.first(), argv.get(1)) {
+                    self.constants
+                        .insert(n.bytes.clone(), v.clone());
+                    return Value::Bool(true);
+                }
+                Value::Bool(false)
+            }
+            "constant" => match argv.first() {
+                Some(Value::Str(n)) => self
+                    .constants
+                    .get(&n.bytes)
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                _ => Value::Null,
+            },
+            "defined" => match argv.first() {
+                Some(Value::Str(n)) => Value::Bool(self.constants.contains_key(&n.bytes)),
+                _ => Value::Bool(false),
+            },
+            "time" => Value::Int(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)),
+            "microtime" => {
+                let as_float = argv.first().map(|v| !v.is_falsy()).unwrap_or(false);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                if as_float {
+                    Value::Float(now.as_secs_f64())
+                } else {
+                    // "usec sec"
+                    Value::Str(PhpStr::new(
+                        format!("{} {}", now.subsec_micros(), now.as_secs()).into_bytes(),
+                    ))
+                }
             }
             "abs" => match argv.first() {
                 Some(Value::Int(i)) => Value::Int(i.abs()),
@@ -3139,7 +3291,7 @@ fn is_runtime_error_value(v: &Value) -> Option<Value> {
         Value::Object(o)
             if matches!(
                 o.class.to_string().as_str(),
-                "ArgumentCountError" | "ValueError" | "TypeError"
+                "ArgumentCountError" | "ValueError" | "TypeError" | "Error"
             ) =>
         {
             Some(v.clone())

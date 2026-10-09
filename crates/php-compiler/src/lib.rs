@@ -104,6 +104,7 @@ pub enum OpKind {
     MakeClosure,
     CoalesceOp,
     GenValid,
+    FetchConst,
     IsNotNull,
     YieldOp,
     GetReturnOp,
