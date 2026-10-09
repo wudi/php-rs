@@ -1,0 +1,2 @@
+<?php echo floor(3.7), "|", ceil(3.2), "|", round(2.567, 2), "|", intdiv(7, 2), "|", sqrt(16), "|", pow(2, 10), "|", fmod(7, 3), "
+"; try { intdiv(1, 0); } catch (DivisionByZeroError $e) { echo "dz"; }

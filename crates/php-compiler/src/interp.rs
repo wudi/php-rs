@@ -1989,6 +1989,50 @@ impl Interp {
                     ))
                 }
             }
+            "floor" => Value::Float(argv.first().map(|v| to_num(v).as_f64().floor()).unwrap_or(0.0)),
+            "ceil" => Value::Float(argv.first().map(|v| to_num(v).as_f64().ceil()).unwrap_or(0.0)),
+            "round" => {
+                let v = argv.first().map(|v| to_num(v).as_f64()).unwrap_or(0.0);
+                let prec = match argv.get(1) {
+                    Some(Value::Int(p)) => *p,
+                    _ => 0,
+                } as i32;
+                let m = 10f64.powi(prec);
+                Value::Float((v * m).round() / m)
+            }
+            "intdiv" => match (argv.first(), argv.get(1)) {
+                (Some(a), Some(b)) => {
+                    let (x, y) = (to_num(a).as_i64(), to_num(b).as_i64());
+                    if y == 0 {
+                        let mut props = PhpArray::new();
+                        props.insert(
+                            php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+                            Value::Str(PhpStr::new(b"Division by zero".to_vec())),
+                        );
+                        Value::Object(Rc::new(ObjRef {
+                            class: Rc::from("DivisionByZeroError"),
+                            props: RefCell::new(props),
+                        }))
+                    } else {
+                        Value::Int(x / y)
+                    }
+                }
+                _ => Value::Int(0),
+            },
+            "sqrt" => Value::Float(argv.first().map(|v| to_num(v).as_f64().sqrt()).unwrap_or(0.0)),
+            "pow" => match (argv.first(), argv.get(1)) {
+                (Some(a), Some(b)) => {
+                    arith(crate::OpKind::Pow, a, b)
+                }
+                _ => Value::Int(1),
+            },
+            "fmod" => match (argv.first(), argv.get(1)) {
+                (Some(a), Some(b)) => {
+                    let (x, y) = (to_num(a).as_f64(), to_num(b).as_f64());
+                    Value::Float(x % y)
+                }
+                _ => Value::Float(0.0),
+            },
             "abs" => match argv.first() {
                 Some(Value::Int(i)) => Value::Int(i.abs()),
                 Some(Value::Float(f)) => Value::Float(f.abs()),
@@ -3292,6 +3336,7 @@ fn is_runtime_error_value(v: &Value) -> Option<Value> {
             if matches!(
                 o.class.to_string().as_str(),
                 "ArgumentCountError" | "ValueError" | "TypeError" | "Error"
+                    | "DivisionByZeroError"
             ) =>
         {
             Some(v.clone())
