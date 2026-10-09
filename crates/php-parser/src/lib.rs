@@ -358,7 +358,7 @@ mod probe {
     fn probe() {
         let src = std::env::var("DUMP_SRC").unwrap_or_else(|_| "<?php echo 1;".into());
         if std::env::var("DUMP_PARSE").is_ok() {
-            println!("{:?}", super::parse(src.as_bytes()).map(|p| p.len()));
+            println!("{:#?}", super::parse(src.as_bytes()));
             return;
         }
         println!("{}", dump(src.as_bytes()));

@@ -494,6 +494,10 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
             StmtKind::Block(body)
         }
         b"if" => {
+            // alt syntax `if (...): ... endif;` is a different nonterminal
+            if ridx(&c[0]) == zend_y::R_ALT_IF_STMT {
+                return alt_if_stmt(ctx, &c[0]);
+            }
             return if_stmt(ctx, &c[0]);
         }
         b"while" => {

@@ -154,6 +154,56 @@ fn const_expr_value(e: &Expr) -> Option<Value> {
     }
 }
 
+/// const_expr_value with class-constant resolution (default parameters).
+fn default_value(c: &Compiler, e: &Expr) -> Option<Value> {
+    match &e.kind {
+        // self::X / static::X / ClassName::X
+        ExprKind::ClassConst(class, m) => {
+            let cname = match &class.kind {
+                ExprKind::Name(n) => match &n.text[..] {
+                    b"self" | b"static" => c.current_class_name.clone(),
+                    other => String::from_utf8_lossy(other).into_owned(),
+                },
+                _ => return None,
+            };
+            match m {
+                MemberName::Ident(b) => {
+                    c.const_env.get(&cname)?.get(&String::from_utf8_lossy(b).into_owned()).cloned()
+                }
+                _ => None,
+            }
+        }
+        ExprKind::Binary(op, a, b) => {
+            let (x, y) = (default_value(c, a), default_value(c, b));
+            let (Some(x), Some(y)) = (x, y) else { return None };
+            match op {
+                BinOp::Add => match (x, y) {
+                    (Value::Int(i), Value::Int(j)) => Some(Value::Int(i + j)),
+                    _ => None,
+                },
+                BinOp::Sub => match (x, y) {
+                    (Value::Int(i), Value::Int(j)) => Some(Value::Int(i - j)),
+                    _ => None,
+                },
+                BinOp::Mul => match (x, y) {
+                    (Value::Int(i), Value::Int(j)) => Some(Value::Int(i * j)),
+                    _ => None,
+                },
+                BinOp::Concat => Some(Value::Str(PhpStr::new(
+                    [to_const_bytes(&x), to_const_bytes(&y)].concat(),
+                ))),
+                _ => None,
+            }
+        }
+        other => {
+            // reuse the plain folding on a synthesized reference — the
+            // simple cases are shared
+            let _ = other;
+            const_expr_value(e)
+        }
+    }
+}
+
 fn to_const_bytes(v: &Value) -> Vec<u8> {
     match v {
         Value::Str(s) => s.bytes.clone(),
@@ -231,6 +281,29 @@ pub fn compile_program(program: &Program) -> Compiled {
 pub fn compile_program_in(program: &Program, filename: &str) -> Compiled {
     let mut c = Compiler::new();
     c.filename = filename.to_string();
+    // pre-pass: collect class constant literal values so default-parameter
+    // expressions referencing them fold at compile time
+    for stmt in program {
+        if let StmtKind::Class(decl) = &stmt.kind {
+            if let Some(name) = &decl.name {
+                let cname = String::from_utf8_lossy(name).into_owned();
+                let mut consts = std::collections::HashMap::new();
+                for m in &decl.members {
+                    if let Member::Consts { consts: list, .. } = m {
+                        for cn in list {
+                            if let Some(v) = const_expr_value(&cn.value) {
+                                consts.insert(
+                                    String::from_utf8_lossy(&cn.name).into_owned(),
+                                    v,
+                                );
+                            }
+                        }
+                    }
+                }
+                c.const_env.insert(cname, consts);
+            }
+        }
+    }
     for stmt in program {
         c.stmt(stmt);
     }
@@ -281,6 +354,10 @@ struct Compiler {
     continue_stack: Vec<Vec<usize>>,
     /// Loop-header positions per depth (for continue).
     loop_headers: Vec<usize>,
+    /// Class constant values collected pre-pass: class -> (const -> value).
+    const_env: std::collections::HashMap<String, std::collections::HashMap<String, Value>>,
+    /// The class whose members are being compiled (self:: resolution).
+    current_class_name: String,
 }
 
 impl Compiler {
@@ -305,6 +382,8 @@ impl Compiler {
             break_stack: Vec::new(),
             continue_stack: Vec::new(),
             loop_headers: Vec::new(),
+            const_env: std::collections::HashMap::new(),
+            current_class_name: String::new(),
         }
     }
 
@@ -642,16 +721,31 @@ impl Compiler {
                     }
                 }
             }
-            StmtKind::Break(_) => {
+            StmtKind::Break(n) => {
                 let j = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
-                if let Some(depth) = self.break_stack.last_mut() {
-                    depth.push(j);
+                // break N targets the Nth enclosing loop (default 1)
+                let depth = n.as_ref().map(|e| match &e.kind {
+                    ExprKind::Int(i) => (*i).max(1) as usize,
+                    _ => 1,
+                }).unwrap_or(1);
+                let idx = self.break_stack.len().checked_sub(depth).unwrap_or(0);
+                if let Some(level) = self.break_stack.get_mut(idx) {
+                    level.push(j);
+                } else if let Some(level) = self.break_stack.last_mut() {
+                    level.push(j);
                 }
             }
-            StmtKind::Continue(_) => {
+            StmtKind::Continue(n) => {
                 let j = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
-                if let Some(depth) = self.continue_stack.last_mut() {
-                    depth.push(j);
+                let depth = n.as_ref().map(|e| match &e.kind {
+                    ExprKind::Int(i) => (*i).max(1) as usize,
+                    _ => 1,
+                }).unwrap_or(1);
+                let idx = self.continue_stack.len().checked_sub(depth).unwrap_or(0);
+                if let Some(level) = self.continue_stack.get_mut(idx) {
+                    level.push(j);
+                } else if let Some(level) = self.continue_stack.last_mut() {
+                    level.push(j);
                 }
             }
             StmtKind::Return(e) => {
@@ -689,21 +783,7 @@ impl Compiler {
                 let defaults = f
                     .params
                     .iter()
-                    .map(|p| match &p.default {
-                        Some(d) => match &d.kind {
-                            ExprKind::Int(i) => Some(Value::Int(*i)),
-                            ExprKind::Float(x) => Some(Value::Float(*x)),
-                            ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
-                            ExprKind::Const(n) => match &n.text[..] {
-                                b"true" => Some(Value::Bool(true)),
-                                b"false" => Some(Value::Bool(false)),
-                                b"null" => Some(Value::Null),
-                                _ => None,
-                            },
-                            _ => None,
-                        },
-                        None => None,
-                    })
+                    .map(|p| p.default.as_ref().and_then(|d| default_value(self, d)))
                     .collect();
                 let saw_yield = fc.saw_yield;
                 let ret_ty = param_type(&f.return_type);
@@ -1480,15 +1560,7 @@ impl Compiler {
                 let defaults: Vec<Option<Value>> = a
                     .params
                     .iter()
-                    .map(|p| match &p.default {
-                        Some(d) => match &d.kind {
-                            ExprKind::Int(i) => Some(Value::Int(*i)),
-                            ExprKind::Float(x) => Some(Value::Float(*x)),
-                            ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
-                            _ => None,
-                        },
-                        None => None,
-                    })
+                    .map(|p| p.default.as_ref().and_then(|d| default_value(self, d)))
                     .collect();
                 let by_ref: Vec<bool> = a.params.iter().map(|p| p.by_ref).collect();
                 // auto-capture: every CV used in the body but not a parameter
@@ -1585,15 +1657,7 @@ impl Compiler {
                 let defaults = c
                     .params
                     .iter()
-                    .map(|p| match &p.default {
-                        Some(d) => match &d.kind {
-                            ExprKind::Int(i) => Some(Value::Int(*i)),
-                            ExprKind::Float(x) => Some(Value::Float(*x)),
-                            ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
-                            _ => None,
-                        },
-                        None => None,
-                    })
+                    .map(|p| p.default.as_ref().and_then(|d| default_value(self, d)))
                     .collect();
                 let by_ref = c.params.iter().map(|p| p.by_ref).collect();
                 let uses: Vec<String> = c
@@ -1805,6 +1869,8 @@ impl Compiler {
     /// Compile a class declaration into the class table.
     fn compile_class(&mut self, c: &ClassDecl) {
         let name = String::from_utf8_lossy(c.name.as_ref().unwrap()).into_owned();
+        // self:: in default parameter values resolves against this class
+        let saved_cname = std::mem::replace(&mut self.current_class_name, name.clone());
         // php fatals: Cannot apply #[\Deprecated] to class X
         if c.attrs.iter().any(|a| a.name.text.ends_with(b"Deprecated")) {
             // compile-time fatal: no "thrown in" tail (matches php exactly)
@@ -1936,21 +2002,7 @@ impl Compiler {
                     let defaults = meth
                         .params
                         .iter()
-                        .map(|p| match &p.default {
-                            Some(d) => match &d.kind {
-                                ExprKind::Int(i) => Some(Value::Int(*i)),
-                                ExprKind::Float(x) => Some(Value::Float(*x)),
-                                ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
-                                ExprKind::Const(n) => match &n.text[..] {
-                                    b"true" => Some(Value::Bool(true)),
-                                    b"false" => Some(Value::Bool(false)),
-                                    b"null" => Some(Value::Null),
-                                    _ => None,
-                                },
-                                _ => None,
-                            },
-                            None => None,
-                        })
+                        .map(|p| p.default.as_ref().and_then(|d| default_value(self, d)))
                         .collect();
                     let by_ref = meth.params.iter().map(|p| p.by_ref).collect();
                     let variadic_idx = meth.params.iter().position(|p| p.variadic);
@@ -2104,6 +2156,7 @@ impl Compiler {
             .iter()
             .map(|n| String::from_utf8_lossy(&n.text).into_owned())
             .collect();
+        self.current_class_name = saved_cname;
         self.classes.insert(
             name,
             ClassDef { name: String::new(), extends, interfaces, methods, props, consts, attrs: compile_attrs(self, &c.attrs) },
