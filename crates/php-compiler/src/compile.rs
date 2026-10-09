@@ -11,10 +11,10 @@ use crate::{OpArray, OpKind, Operand};
 
 pub struct Compiled {
     pub main: OpArray,
-    pub functions: std::collections::HashMap<String, Function>,
-    pub classes: std::collections::HashMap<String, ClassDef>,
+    pub functions: std::collections::HashMap<String, crate::Function>,
+    pub classes: std::collections::HashMap<String, crate::ClassDef>,
     /// Closures by id: (function, captured variable names).
-    pub closures: std::collections::HashMap<u64, (Function, Vec<String>)>,
+    pub closures: std::collections::HashMap<u64, (crate::Function, Vec<String>)>,
 }
 
 /// A compiled class: method functions plus declared property defaults.
@@ -24,23 +24,11 @@ pub struct ClassDef {
     pub extends: Option<String>,
     /// Implemented interface names (transitively via parents at runtime).
     pub interfaces: Vec<String>,
-    pub methods: std::collections::HashMap<String, Function>,
+    pub methods: std::collections::HashMap<String, crate::Function>,
     /// Typed property declarations: name -> (default, is_static, visibility).
     pub props: Vec<(String, Option<Value>, bool)>,
     /// Class constants.
     pub consts: std::collections::HashMap<String, Value>,
-}
-
-/// A compiled userland function.
-#[derive(Clone, Debug)]
-pub struct Function {
-    pub ops: OpArray,
-    /// Parameter names in declaration order (without `$`).
-    pub params: Vec<String>,
-    /// Default values for trailing parameters (None = required).
-    pub defaults: Vec<Option<Value>>,
-    /// By-reference parameter flags.
-    pub by_ref: Vec<bool>,
 }
 
 pub fn compile_program(program: &Program) -> Compiled {
@@ -59,7 +47,7 @@ pub fn compile_program_in(program: &Program, filename: &str) -> Compiled {
     let functions = c.functions;
     let classes = c.classes;
     let closure_uses = c.closure_uses;
-    let closures: std::collections::HashMap<u64, (Function, Vec<String>)> = c
+    let closures: std::collections::HashMap<u64, (crate::Function, Vec<String>)> = c
         .closures
         .into_iter()
         .map(|(id, f)| (id, (f, closure_uses.get(&id).cloned().unwrap_or_default())))
@@ -71,16 +59,18 @@ struct Compiler {
     ops: OpArray,
     n_tmp: u32,
     cv: Vec<String>,
+    /// Set when the compiled body contains yield.
+    saw_yield: bool,
     /// The compiled file's path (for __FILE__/__DIR__).
     filename: String,
     /// Unique id source for static declarations.
     next_static_id: u64,
     /// Unique id source for closures.
     next_closure_id: u64,
-    closures: std::collections::HashMap<u64, Function>,
+    closures: std::collections::HashMap<u64, crate::Function>,
     closure_uses: std::collections::HashMap<u64, Vec<String>>,
-    functions: std::collections::HashMap<String, Function>,
-    classes: std::collections::HashMap<String, ClassDef>,
+    functions: std::collections::HashMap<String, crate::Function>,
+    classes: std::collections::HashMap<String, crate::ClassDef>,
     /// Jump sites needing the end-of-construct target (break), by depth.
     break_stack: Vec<Vec<usize>>,
     /// Jump sites needing the loop-continue target, by depth.
@@ -95,6 +85,7 @@ impl Compiler {
             ops: OpArray::new(),
             n_tmp: 0,
             cv: Vec::new(),
+            saw_yield: false,
             filename: String::new(),
             next_static_id: 0,
             next_closure_id: 0,
@@ -437,9 +428,10 @@ impl Compiler {
                         None => None,
                     })
                     .collect();
+                let saw_yield = fc.saw_yield;
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
-                self.functions.insert(name, Function { ops, params, defaults, by_ref });
+                self.functions.insert(name, crate::Function { ops, params, defaults, by_ref, is_generator: saw_yield });
             }
             StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
                 self.break_stack.push(Vec::new());
@@ -457,10 +449,13 @@ impl Compiler {
                     None,
                 );
                 let start = self.ops.ops.len();
-                // FetchElem: value = arr[pos]; jumps to end when exhausted
+                // FetchElem: value = arr[pos] (or one generator step)
                 let t = self.tmp();
                 self.emit(OpKind::FetchElem, arr.clone(), Some(pos.clone()), Some(t.clone()));
-                let jz = self.emit(OpKind::JmpZEx, t.clone(), None, None);
+                // validity probe: arrays end at null; generators end when done
+                let valid = self.tmp();
+                self.emit(OpKind::GenValid, arr.clone(), Some(t.clone()), Some(valid.clone()));
+                let jz = self.emit(OpKind::JmpZEx, valid, None, None);
                 // bind key/value CVs
                 if let Some(k) = key {
                     let kidx = self.expr(k);
@@ -1071,6 +1066,7 @@ impl Compiler {
                     .iter()
                     .map(|u| String::from_utf8_lossy(&u.name).into_owned())
                     .collect();
+                let saw_yield = fc.saw_yield;
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
                 let id = my_id;
@@ -1081,7 +1077,7 @@ impl Compiler {
                 for (nid, nu) in fc.closure_uses {
                     self.closure_uses.insert(nid, nu);
                 }
-                self.closures.insert(id, crate::Function { ops, params, defaults, by_ref });
+                self.closures.insert(id, crate::Function { ops, params, defaults, by_ref, is_generator: saw_yield });
                 self.closure_uses.insert(id, uses.clone());
                 let t = self.tmp();
                 self.emit(
@@ -1090,6 +1086,27 @@ impl Compiler {
                     None,
                     Some(t.clone()),
                 );
+                t
+            }
+            ExprKind::Yield(value, key) => {
+                self.saw_yield = true;
+                let v = match value {
+                    Some(e) => self.expr(e),
+                    None => Operand::Const(Value::Null),
+                };
+                let k = match key {
+                    Some(e) => self.expr(e),
+                    None => Operand::Const(Value::Null),
+                };
+                let t = self.tmp();
+                self.emit(OpKind::YieldOp, v, Some(k), Some(t.clone()));
+                t
+            }
+            ExprKind::YieldFrom(x) => {
+                self.saw_yield = true;
+                let v = self.expr(x);
+                let t = self.tmp();
+                self.emit(OpKind::YieldOp, v, Some(Operand::Const(Value::Bool(true))), Some(t.clone()));
                 t
             }
             ExprKind::Coalesce(l, r) => {
@@ -1243,9 +1260,10 @@ impl Compiler {
                         .collect();
                     let by_ref = meth.params.iter().map(|p| p.by_ref).collect();
                     let mname = String::from_utf8_lossy(&meth.name).into_owned();
+                    let saw_yield = fc.saw_yield;
                     let mut ops = fc.ops;
                     ops.cv_names = fc.cv;
-                    methods.insert(mname, Function { ops, params, defaults, by_ref });
+                    methods.insert(mname, crate::Function { ops, params, defaults, by_ref, is_generator: saw_yield });
                 }
                 Member::Properties { modifiers, props: plist, .. } => {
                     for p in plist {

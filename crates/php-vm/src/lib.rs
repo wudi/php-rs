@@ -22,6 +22,9 @@ pub enum Value {
     Object(Rc<ObjRef>),
     /// Anonymous function with captured variables.
     Closure(Rc<ClosureVal>),
+    /// A suspended generator (opaque to php-vm; interp owns the state).
+    Generator(Rc<RefCell<GeneratorState>>),
+
     /// A `&$var` reference.
     Ref(Rc<RefCell<Value>>),
 }
@@ -64,6 +67,15 @@ fn hash_str(bytes: &[u8]) -> u32 {
     h
 }
 
+/// Generator resume state. `id` keys the interp's generator-frame table.
+#[derive(Debug)]
+pub struct GeneratorState {
+    pub done: bool,
+    pub id: u64,
+    /// Auto-incrementing key counter for keyless yields.
+    pub key_counter: i64,
+}
+
 /// A closure: userland function + captured variables.
 pub struct ClosureVal {
     /// Unique compile-time id (key into the compiler's closure table).
@@ -91,6 +103,23 @@ impl std::fmt::Debug for ObjRef {
 }
 
 impl Value {
+    /// Attach a generator frame id to a fresh Generator value.
+    pub fn with_gen_id(self, id: u64) -> Value {
+        if let Value::Generator(g) = &self {
+            g.borrow_mut().id = id;
+        }
+        self
+    }
+
+    /// The generator frame id.
+    pub fn gen_id(&self) -> u64 {
+        if let Value::Generator(g) = self {
+            g.borrow().id
+        } else {
+            u64::MAX
+        }
+    }
+
     pub fn str(bytes: impl Into<Str>) -> Value {
         Value::Str(PhpStr::new(bytes.into()))
     }
@@ -178,7 +207,7 @@ impl Value {
             Value::Float(f) => *f == 0.0,
             Value::Str(s) => s.bytes.is_empty() || s.bytes == b"0",
             Value::Array(a) => a.len() == 0,
-            Value::Object(_) | Value::Closure(_) => false,
+            Value::Object(_) | Value::Closure(_) | Value::Generator(_) => false,
             Value::Ref(_) => unreachable!(),
         }
     }

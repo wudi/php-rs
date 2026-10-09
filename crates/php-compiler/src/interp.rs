@@ -107,6 +107,39 @@ fn exception_message(ex: &Value) -> String {
     String::new()
 }
 
+/// A suspended generator frame.
+pub struct GenFrame {
+    ops: Vec<crate::Op>,
+    pc: usize,
+    cvs: Vec<Value>,
+    tmps: Vec<Value>,
+    cv_names: Vec<String>,
+    class_ctx: Option<String>,
+    /// The generator's return value (set when the body returns).
+    ret: Option<Value>,
+    /// Pending `yield from` source iterator, if resuming inside one.
+    from: Option<Value>,
+    /// Cursor when the from-source is an array.
+    from_pos: i64,
+}
+
+impl GenFrame {
+    fn from_pos(&self) -> Option<i64> {
+        Some(self.from_pos)
+    }
+
+    fn set_from_pos(&mut self, p: i64) {
+        self.from_pos = p;
+    }
+}
+
+/// One step of generator execution.
+enum GenStep {
+    Yielded(Value, Value),
+    Returned(Value),
+    Threw(Value),
+}
+
 pub struct Interp {
     /// CV slots for the (single, top-level) frame for now.
     pub cvs: Vec<Value>,
@@ -114,6 +147,11 @@ pub struct Interp {
     functions: std::collections::HashMap<String, crate::Function>,
     classes: std::collections::HashMap<String, crate::ClassDef>,
     closures: std::collections::HashMap<u64, (crate::Function, Vec<String>)>,
+    // generator frames keyed by a counter id
+    gens: std::collections::HashMap<u64, GenFrame>,
+    // the key most recently yielded per generator (foreach key binding)
+    last_gen_key: RefCell<std::collections::HashMap<u64, Value>>,
+    next_gen_id: u64,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
     /// Class static properties keyed by (class, prop name).
@@ -151,6 +189,9 @@ impl Interp {
             functions: std::collections::HashMap::new(),
             classes: std::collections::HashMap::new(),
             closures: std::collections::HashMap::new(),
+            gens: std::collections::HashMap::new(),
+            next_gen_id: 0,
+            last_gen_key: RefCell::new(std::collections::HashMap::new()),
             statics: std::collections::HashMap::new(),
             class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
@@ -446,6 +487,14 @@ impl Interp {
                         self.store(&op.result, Value::Bool(true), tmps);
                         pc += 1;
                         continue;
+                    }
+                    if let Some(func) = self.functions.get(&name).cloned() {
+                        if func.is_generator {
+                            let v = self.start_generator(&func, &argv);
+                            self.store(&op.result, v, tmps);
+                            pc += 1;
+                            continue;
+                        }
                     }
                     let v = if let Some(func) = self.functions.get(&name).cloned() {
                         // userland function: new frame (Rust recursion; an
@@ -838,6 +887,13 @@ impl Interp {
             },
             CastString => Value::Str(PhpStr::new(to_string(&a))),
             CoalesceOp => Value::Bool(!matches!(a, Value::Null)),
+            GenValid => {
+                // op1 = subject (array or generator), op2 = last fetched value
+                match &a {
+                    Value::Generator(g) => Value::Bool(!g.borrow().done),
+                    _ => Value::Bool(!matches!(b, Some(Value::Null))),
+                }
+            }
             InstanceofOp => {
                 let cname = String::from_utf8_lossy(&to_string(b.as_ref().unwrap_or(&Value::Null))).into_owned();
                 match &a {
@@ -885,6 +941,17 @@ impl Interp {
             }
             FetchElem => {
                 // foreach iterator: op1 = array, op2 = position; Null when exhausted
+                // generators: advance one step and yield the value
+                if let Value::Generator(_) = &a {
+                    let gid = a.gen_id();
+                    return match self.gen_step(&a) {
+                        GenStep::Yielded(k, v) => {
+                            self.last_gen_key.borrow_mut().insert(gid, k);
+                            v
+                        }
+                        GenStep::Returned(_) | GenStep::Threw(_) => Value::Null,
+                    };
+                }
                 let key = b.unwrap_or(Value::Null);
                 let pos = match key {
                     Value::Int(i) => i,
@@ -903,6 +970,11 @@ impl Interp {
                 }
             }
             FetchKey => {
+                // generators: the step was already advanced by FetchElem in the
+                // same iteration; cache the last key per generator id
+                if let Value::Generator(_) = &a {
+                    return self.last_gen_key.borrow().get(&a.gen_id()).cloned().unwrap_or(Value::Null);
+                }
                 let key = b.unwrap_or(Value::Null);
                 let pos = match key {
                     Value::Int(i) => i,
@@ -1263,6 +1335,9 @@ impl Interp {
             Value::Closure(_) => self.output.extend_from_slice(
                 "Closure(0) {\n  [0]=>\n\n}\n".as_bytes(),
             ),
+            Value::Generator(_) => {
+                self.output.extend_from_slice(b"Generator(0) {}\n")
+            },
             Value::Object(o) => {
                 let n = o.props.borrow().len();
                 self.output
@@ -1597,6 +1672,31 @@ impl Interp {
 
     /// Call a method on an object, binding $this.
     fn call_method(&mut self, obj: &Value, method: &str, argv: &[Value]) -> Result<Value, Value> {
+        // Generator methods
+        if let Value::Generator(g) = obj {
+            let gid = g.borrow().id;
+            return Ok(match method {
+                "getReturn" => self
+                    .gens
+                    .get(&gid)
+                    .and_then(|f| f.ret.clone())
+                    .unwrap_or(Value::Null),
+                "current" => match self.gen_step(obj) {
+                    GenStep::Yielded(_, v) => {
+                        self.last_gen_key.borrow_mut().insert(gid, Value::Null);
+                        v
+                    }
+                    _ => Value::Null,
+                },
+                "valid" => {
+                    let done = g.borrow().done;
+                    Value::Bool(!done)
+                }
+                "key" => self.last_gen_key.borrow().get(&gid).cloned().unwrap_or(Value::Null),
+                "rewind" => Value::Null,
+                _ => Value::Null,
+            });
+        }
         let class = match obj {
             Value::Object(o) => o.class.to_string(),
             _ => return Ok(Value::Null),
@@ -1830,6 +1930,308 @@ impl Interp {
         }
     }
 
+    /// Run a call-shaped op using the recursive machinery (self.cvs set up).
+    fn run_call_op(&mut self, op: &crate::Op, tmps: &mut Vec<Value>) -> Value {
+        match op.kind {
+            crate::OpKind::DoFcalls => {
+                let callee_val = self.load(op.op1.as_ref().unwrap(), tmps);
+                let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
+                if let Value::Closure(cl) = &callee_val {
+                    return self.invoke_closure(cl, &argv).unwrap_or(Value::Null);
+                }
+                let name = String::from_utf8_lossy(&to_string(&callee_val)).into_owned();
+                match self.functions.get(&name).cloned() {
+                    Some(func) if func.is_generator => self.start_generator(&func, &argv),
+                    Some(func) => self.invoke_with_class(&func, &argv, None).unwrap_or(Value::Null),
+                    None => self.call(&name, &argv),
+                }
+            }
+            crate::OpKind::MethodCall => {
+                let obj = self.load(op.op1.as_ref().unwrap(), tmps);
+                let mname = String::from_utf8_lossy(&to_string(&self.load(op.op2.as_ref().unwrap(), tmps))).into_owned();
+                let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
+                self.call_method(&obj, &mname, &argv).unwrap_or(Value::Null)
+            }
+            crate::OpKind::StaticCallOp => {
+                let word = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
+                let mname = String::from_utf8_lossy(&to_string(&self.load(op.op2.as_ref().unwrap(), tmps))).into_owned();
+                let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
+                let target = self.resolve_class_word(&word);
+                match self.find_method(&target, &mname) {
+                    Some(f) => self.invoke_with_class(&f, &argv, Some(target)).unwrap_or(Value::Null),
+                    None => Value::Null,
+                }
+            }
+            crate::OpKind::New => {
+                let cname = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
+                let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
+                self.construct(&cname, &argv)
+            }
+            crate::OpKind::Inc => {
+                let path = self.load(op.op1.as_ref().unwrap(), tmps);
+                let flag = match op.op2.as_ref() {
+                    Some(crate::Operand::Const(Value::Int(i))) => *i,
+                    _ => 0,
+                };
+                self.do_include(&path, flag as u8, tmps)
+            }
+            _ => Value::Null,
+        }
+    }
+
+    /// Start a generator: build the frame (params bound), register it.
+    fn start_generator(&mut self, func: &crate::Function, argv: &[Value]) -> Value {
+        let mut frame = vec![Value::Null; func.ops.cv_names.len()];
+        for (i, p) in func.params.iter().enumerate() {
+            if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+                frame[slot] = argv
+                    .get(i)
+                    .cloned()
+                    .or_else(|| func.defaults.get(i).cloned().flatten())
+                    .unwrap_or(Value::Null);
+            }
+        }
+        let id = self.next_gen_id;
+        self.next_gen_id += 1;
+        self.gens.insert(
+            id,
+            GenFrame {
+                ops: func.ops.ops.clone(),
+                pc: 0,
+                cvs: frame,
+                tmps: Vec::new(),
+                cv_names: func.ops.cv_names.clone(),
+                class_ctx: None,
+                ret: None,
+                from: None,
+                from_pos: 0,
+            },
+        );
+        Value::Generator(Rc::new(RefCell::new(php_vm::GeneratorState { done: false, id: 0, key_counter: 0 })))
+            .with_gen_id(id)
+    }
+
+    /// Advance a generator by one step.
+    fn gen_step(&mut self, generator: &Value) -> GenStep {
+        let id = generator.gen_id();
+        let Some(frame) = self.gens.get_mut(&id) else {
+            return GenStep::Returned(Value::Null);
+        };
+        // resuming inside `yield from`
+        let from_src = frame.from.clone();
+        let resume_pc = frame.pc;
+        if let Some(srcv) = from_src {
+            return self.gen_yield_from(id, &srcv, resume_pc.saturating_sub(1));
+        }
+        // run the frame's ops until YieldOp / Return / throw
+        let mut pc = frame.pc;
+        let ops = frame.ops.clone();
+        let mut cvs = std::mem::take(&mut frame.cvs);
+        let mut tmps = std::mem::take(&mut frame.tmps);
+        loop {
+            let Some(op) = ops.get(pc) else {
+                break;
+            };
+            match op.kind {
+                crate::OpKind::YieldOp => {
+                    // key=Bool(true) marks `yield from $src`
+                    let k0 = self.gload(op.op2.as_ref().unwrap(), &cvs, &tmps);
+                    if matches!(k0, Value::Bool(true)) {
+                        let srcv = self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps);
+                        let frame = self.gens.get_mut(&id).unwrap();
+                        frame.cvs = cvs;
+                        frame.tmps = tmps;
+                        frame.from = Some(srcv.clone());
+                        return self.gen_yield_from(id, &srcv, pc);
+                    }
+                    let v = self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps);
+                    let mut k = k0;
+                    // keyless yield: sequential integer keys
+                    if let Value::Generator(g) = generator {
+                        if matches!(k, Value::Null) {
+                            let c = g.borrow().key_counter;
+                            g.borrow_mut().key_counter += 1;
+                            k = Value::Int(c);
+                        }
+                    }
+                    let frame = self.gens.get_mut(&id).unwrap();
+                    frame.pc = pc + 1;
+                    frame.cvs = cvs;
+                    frame.tmps = tmps;
+                    return GenStep::Yielded(k, v);
+                }
+                crate::OpKind::Return => {
+                    let v = self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps);
+                    let frame = self.gens.get_mut(&id).unwrap();
+                    frame.pc = ops.len();
+                    frame.cvs = cvs;
+                    frame.tmps = tmps;
+                    frame.ret = Some(v.clone());
+                    if let Value::Generator(g) = generator {
+                        g.borrow_mut().done = true;
+                    }
+                    return GenStep::Returned(v);
+                }
+                crate::OpKind::Echo => {
+                    let v = self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps);
+                    self.echo(&v);
+                    pc += 1;
+                }
+                crate::OpKind::Jmp => pc = op.jump.unwrap(),
+                crate::OpKind::JmpZEx => {
+                    let v = self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps);
+                    if v.is_falsy() {
+                        pc = op.jump.unwrap();
+                    } else {
+                        pc += 1;
+                    }
+                }
+                crate::OpKind::JmpNz | crate::OpKind::JmpNzEx => {
+                    let v = self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps);
+                    if !v.is_falsy() {
+                        pc = op.jump.unwrap();
+                    } else {
+                        pc += 1;
+                    }
+                }
+                crate::OpKind::Assign => {
+                    let v = self.gload(op.op2.as_ref().unwrap(), &cvs, &tmps);
+                    self.gstore(&op.op1, v.clone(), &mut cvs, &mut tmps);
+                    self.gstore(&op.result, v, &mut cvs, &mut tmps);
+                    pc += 1;
+                }
+                crate::OpKind::DoFcalls | crate::OpKind::MethodCall | crate::OpKind::StaticCallOp | crate::OpKind::New | crate::OpKind::Inc => {
+                    // calls inside a generator body run through the recursive
+                    // machinery with this frame's cvs swapped in
+                    let saved_cvs = std::mem::replace(&mut self.cvs, cvs);
+                    let saved_statics = std::mem::take(&mut self.static_cvs);
+                    let saved_globals = std::mem::take(&mut self.global_cvs);
+                    let saved_names = std::mem::replace(
+                        &mut self.current_cv_names,
+                        self.gens.get(&id).map(|f| f.cv_names.clone()).unwrap_or_default(),
+                    );
+                    let saved_class = self.current_class.clone();
+                    let v = self.run_call_op(op, &mut tmps);
+                    self.current_class = saved_class;
+                    self.current_cv_names = saved_names;
+                    self.global_cvs = saved_globals;
+                    self.static_cvs = saved_statics;
+                    cvs = std::mem::replace(&mut self.cvs, saved_cvs);
+                    if let Some(res) = &op.result {
+                        self.gstore(&Some(res.clone()), v, &mut cvs, &mut tmps);
+                    }
+                    pc += 1;
+                }
+                kind => {
+                    let a = op.op1.as_ref().map(|o| self.gload(o, &cvs, &tmps));
+                    let b = op.op2.as_ref().map(|o| self.gload(o, &cvs, &tmps));
+                    let v = self.execute(kind, a, b);
+                    if let Some(res) = &op.result {
+                        self.gstore(&Some(res.clone()), v, &mut cvs, &mut tmps);
+                    }
+                    pc += 1;
+                }
+            }
+        }
+        let frame = self.gens.get_mut(&id).unwrap();
+        frame.cvs = cvs;
+        frame.tmps = tmps;
+        frame.pc = ops.len();
+        if let Value::Generator(g) = generator {
+            g.borrow_mut().done = true;
+        }
+        GenStep::Returned(Value::Null)
+    }
+
+    /// Yield-from driver: pulls one element from the source per step.
+    /// When the source is exhausted, continues the generator body past the
+    /// yield-from op.
+    fn gen_yield_from(&mut self, id: u64, srcv: &Value, yield_pc: usize) -> GenStep {
+        loop {
+            match srcv {
+                Value::Generator(_) => match self.gen_step(srcv) {
+                    GenStep::Yielded(k, v) => return GenStep::Yielded(k, v),
+                    GenStep::Returned(_) | GenStep::Threw(_) => break,
+                },
+                Value::Array(arr) => {
+                    // position tracked via the frame's from cursor: store in gens
+                    let pos = self
+                        .gens
+                        .get(&id)
+                        .and_then(|f| f.from_pos())
+                        .unwrap_or(0);
+                    let items: Vec<_> = arr.iter().collect();
+                    if (pos as usize) < items.len() {
+                        let (k, v) = items[pos as usize].clone();
+                        if let Some(f) = self.gens.get_mut(&id) {
+                            f.set_from_pos(pos + 1);
+                        }
+                        return GenStep::Yielded(
+                            match k {
+                                php_vm::Key::Int(i) => Value::Int(i),
+                                php_vm::Key::Str(s) => Value::Str(s),
+                            },
+                            v.clone(),
+                        );
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        // source exhausted: resume the body after the yield-from
+        let frame = self.gens.get_mut(&id).unwrap();
+        frame.from = None;
+        frame.pc = yield_pc + 1;
+        // continue executing this frame (recursive tail step)
+        let generator = self.gen_value_of(id);
+        self.gen_step(&generator)
+    }
+
+    fn gen_value_of(&self, id: u64) -> Value {
+        // reconstruct a Generator handle for id
+        Value::Generator(Rc::new(RefCell::new(php_vm::GeneratorState {
+            done: false,
+            id,
+            key_counter: 0,
+        })))
+    }
+
+    fn gload(&mut self, o: &crate::Operand, cvs: &[Value], tmps: &[Value]) -> Value {
+        match o {
+            crate::Operand::Const(v) => v.clone(),
+            crate::Operand::Cvs(i) => cvs[*i as usize].deref_clone(),
+            crate::Operand::Tmp(i) => tmps.get(*i as usize).cloned().unwrap_or(Value::Null).deref_clone(),
+            crate::Operand::Lit(_) => Value::Null,
+        }
+    }
+
+    fn gstore(
+        &mut self,
+        o: &Option<crate::Operand>,
+        v: Value,
+        cvs: &mut [Value],
+        tmps: &mut Vec<Value>,
+    ) {
+        match o {
+            Some(crate::Operand::Cvs(i)) => {
+                let slot = &mut cvs[*i as usize];
+                if let Value::Ref(cell) = slot {
+                    *cell.borrow_mut() = v;
+                } else {
+                    *slot = v;
+                }
+            }
+            Some(crate::Operand::Tmp(i)) => {
+                if tmps.len() <= *i as usize {
+                    tmps.resize(*i as usize + 1, Value::Null);
+                }
+                tmps[*i as usize] = v;
+            }
+            _ => {}
+        }
+    }
+
     fn echo(&mut self, v: &Value) {
         let s = to_string(v);
         self.output.extend(s);
@@ -1863,7 +2265,7 @@ impl NumVal {
 
 fn to_num(v: &Value) -> NumVal {
     match v {
-        Value::Closure(_) => NumVal::Int(1),
+        Value::Closure(_) | Value::Generator(_) => NumVal::Int(1),
         Value::Int(i) => NumVal::Int(*i),
         Value::Float(f) => NumVal::Float(*f),
         Value::Bool(b) => NumVal::Int(*b as i64),
@@ -2120,6 +2522,7 @@ pub fn to_string(v: &Value) -> Vec<u8> {
         Value::Array(_) => b"Array".to_vec(),
         Value::Object(_) => b"Object".to_vec(),
         Value::Closure(_) => b"Closure".to_vec(),
+        Value::Generator(_) => b"Generator".to_vec(),
         Value::Ref(_) => to_string(&v.deref_clone()),
     }
 }

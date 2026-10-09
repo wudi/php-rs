@@ -101,6 +101,9 @@ pub enum OpKind {
     RethrowPending,
     MakeClosure,
     CoalesceOp,
+    GenValid,
+    YieldOp,
+    GetReturnOp,
     StaticInit,
     BindGlobal,
     UnsetOp,
@@ -227,8 +230,22 @@ pub use php_vm::{Num, PhpArray};
 mod compile;
 mod interp;
 
-pub use compile::{compile_program, compile_program_in, Compiled, Function, ClassDef};
+pub use compile::{compile_program, compile_program_in, Compiled, ClassDef};
 pub use interp::Interp;
+
+/// A compiled userland function.
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub ops: OpArray,
+    /// Parameter names in declaration order (without `$`).
+    pub params: Vec<String>,
+    /// Default values for trailing parameters (None = required).
+    pub defaults: Vec<Option<Value>>,
+    /// By-reference parameter flags.
+    pub by_ref: Vec<bool>,
+    /// The body contains yield — calling returns a generator.
+    pub is_generator: bool,
+}
 
 /// Array key for a `Value` key expression (zend: array_key_to_index).
 pub fn value_key(v: &Value) -> Key {
@@ -328,6 +345,18 @@ mod tests {
         let compiled = compile_program(&prog);
         for (i, op) in compiled.main.ops.iter().enumerate() {
             println!("{i}: {:?} jump={:?}", op.kind, op.jump);
+        }
+    }
+
+    #[test]
+    fn generator_dbg() {
+        let prog = php_parser::parse(b"<?php function gen($n) { for ($i = 0; $i < $n; $i++) { yield $i; } }").unwrap();
+        let compiled = compile_program(&prog);
+        for (n, f) in &compiled.functions {
+            println!("fn {n}: is_generator={}", f.is_generator);
+            for (i, op) in f.ops.ops.iter().enumerate() {
+                println!("  {i}: {:?}", op.kind);
+            }
         }
     }
 
