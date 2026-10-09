@@ -42,11 +42,13 @@ fn main() -> ExitCode {
                         let abs = std::fs::canonicalize(path)
                             .map(|p| p.to_string_lossy().into_owned())
                             .unwrap_or_else(|_| path.to_string());
-                        php_compiler::compile_program_in(&prog, &abs)
+                        (prog, abs)
                     })
+                    .map(|(prog, abs)| php_compiler::compile_program_in(&prog, &abs))
                 {
                     Ok(compiled) => {
                         let mut interp = php_compiler::Interp::new(compiled.main.cv_names.len());
+                        interp.entry_file = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
                         interp.load_functions(compiled.functions);
                         interp.load_classes(compiled.classes);
                         interp.load_enums(compiled.enums);

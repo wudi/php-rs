@@ -102,6 +102,8 @@ struct Compiler {
     cv: Vec<String>,
     /// Set when the compiled body contains yield.
     saw_yield: bool,
+    /// Line of the statement/expression being compiled.
+    current_line: u32,
     /// The compiled file's path (for __FILE__/__DIR__).
     filename: String,
     /// Unique id source for static declarations.
@@ -128,6 +130,7 @@ impl Compiler {
             n_tmp: 0,
             cv: Vec::new(),
             saw_yield: false,
+            current_line: 0,
             filename: String::new(),
             next_static_id: 0,
             next_closure_id: 0,
@@ -160,10 +163,13 @@ impl Compiler {
     }
 
     fn emit(&mut self, kind: OpKind, op1: Operand, op2: Option<Operand>, result: Option<Operand>) -> usize {
-        self.ops.emit(kind, Some(op1), op2, result)
+        let i = self.ops.emit(kind, Some(op1), op2, result);
+        self.ops.ops[i].line = self.current_line;
+        i
     }
 
     fn stmt(&mut self, s: &Stmt) {
+        self.current_line = s.line;
         match &s.kind {
             StmtKind::Expr(e) => {
                 self.expr_to(e);
@@ -655,6 +661,7 @@ impl Compiler {
 
     fn expr(&mut self, e: &Expr) -> Operand {
         let line = e.line;
+        self.current_line = line;
         match &e.kind {
             ExprKind::Int(i) => Operand::Const(Value::Int(*i)),
             ExprKind::Float(f) => Operand::Const(Value::Float(*f)),
@@ -853,6 +860,7 @@ impl Compiler {
                     result: Some(t.clone()),
                     args: argv,
                     jump: None,
+                    line: self.current_line,
                 });
                 t
             }

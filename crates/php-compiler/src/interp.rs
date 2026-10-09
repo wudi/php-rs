@@ -30,6 +30,7 @@ fn remap_cvs(ops: &[crate::Op], map: &[Option<usize>]) -> Vec<crate::Op> {
                 .map(|a| remap(&Some(a.clone()), map).unwrap())
                 .collect(),
             jump: op.jump,
+            line: op.line,
         })
         .collect()
 }
@@ -285,6 +286,7 @@ impl Interp {
         let mut pc = 0usize;
         while pc < ops.len() {
             let op = &ops[pc];
+            self.current_line = op.line;
             match op.kind {
                 crate::OpKind::Echo => {
                     let v = self.load(op.op1.as_ref().unwrap(), tmps);
@@ -1751,6 +1753,90 @@ impl Interp {
                 }
                 _ => Value::Bool(false),
             },
+            "gettype" => match argv.first() {
+                Some(v) => Value::Str(PhpStr::new(
+                    match v.deref_clone() {
+                        Value::Null => b"NULL".to_vec(),
+                        Value::Bool(_) => b"boolean".to_vec(),
+                        Value::Int(_) => b"integer".to_vec(),
+                        Value::Float(_) => b"double".to_vec(),
+                        Value::Str(_) => b"string".to_vec(),
+                        Value::Array(_) => b"array".to_vec(),
+                        Value::Object(_) => b"object".to_vec(),
+                        Value::Closure(_) | Value::Generator(_) => b"object".to_vec(),
+                        Value::EnumCase(_) => b"enum".to_vec(),
+                        Value::Ref(_) => b"NULL".to_vec(),
+                    },
+                )),
+                None => Value::Str(PhpStr::new(b"NULL".to_vec())),
+            },
+            "is_null" => Value::Bool(matches!(argv.first().map(|v| v.deref_clone()), Some(Value::Null))),
+            "is_bool" => Value::Bool(matches!(argv.first().map(|v| v.deref_clone()), Some(Value::Bool(_)))),
+            "is_int" => Value::Bool(matches!(argv.first().map(|v| v.deref_clone()), Some(Value::Int(_)))),
+            "is_float" => Value::Bool(matches!(argv.first().map(|v| v.deref_clone()), Some(Value::Float(_)))),
+            "is_string" => Value::Bool(matches!(argv.first().map(|v| v.deref_clone()), Some(Value::Str(_)))),
+            "is_array" => Value::Bool(matches!(argv.first().map(|v| v.deref_clone()), Some(Value::Array(_)))),
+            "is_object" => Value::Bool(matches!(argv.first().map(|v| v.deref_clone()), Some(Value::Object(_) | Value::Closure(_) | Value::Generator(_)))),
+            "is_numeric" => Value::Bool(match argv.first() {
+                Some(Value::Int(_)) | Some(Value::Float(_)) => true,
+                Some(Value::Str(s)) => php_vm::num_str(&s.bytes).is_some(),
+                _ => false,
+            }),
+            "is_callable" => Value::Bool(match argv.first() {
+                Some(Value::Closure(_)) => true,
+                Some(Value::Str(s)) => self
+                    .functions
+                    .contains_key(&String::from_utf8_lossy(&s.bytes).into_owned()),
+                Some(Value::Object(_)) => true,
+                _ => false,
+            }),
+            "isset" => {
+                // isset() as a builtin is never called — the parser turns it
+                // into Isset; kept for completeness
+                Value::Bool(true)
+            }
+            "array_key_exists" => match (argv.first(), argv.get(1)) {
+                (Some(k), Some(Value::Array(arr))) => {
+                    Value::Bool(arr.get(&crate::value_key(k)).is_some())
+                }
+                _ => Value::Bool(false),
+            },
+            "array_search" => match (argv.first(), argv.get(1)) {
+                (Some(needle), Some(Value::Array(arr))) => {
+                    for (k, v) in arr.iter() {
+                        if needle.loose_eq(v) {
+                            return match k {
+                                php_vm::Key::Int(i) => Value::Int(i),
+                                php_vm::Key::Str(s) => Value::Str(s),
+                            };
+                        }
+                    }
+                    Value::Bool(false)
+                }
+                _ => Value::Bool(false),
+            },
+            "array_keys_exists" => Value::Bool(false),
+            "compact" => {
+                let mut out = PhpArray::new();
+                for name in argv {
+                    if let Value::Str(n) = name {
+                        let name = String::from_utf8_lossy(&n.bytes).into_owned();
+                        match self.current_cv_names.iter().position(|c| *c == name) {
+                            Some(slot) => {
+                                let v = self.cvs.get(slot).cloned().unwrap_or(Value::Null);
+                                out.insert(
+                                    php_vm::Key::Str(PhpStr::new(n.bytes.clone())),
+                                    v.deref_clone(),
+                                );
+                            }
+                            None => {
+                                self.warn(&format!("compact(): Undefined variable ${name}"));
+                            }
+                        }
+                    }
+                }
+                Value::Array(Rc::new(out))
+            }
             "abs" => match argv.first() {
                 Some(Value::Int(i)) => Value::Int(i.abs()),
                 Some(Value::Float(f)) => Value::Float(f.abs()),
@@ -2885,6 +2971,14 @@ impl Interp {
             class: Rc::from("TypeError"),
             props: RefCell::new(props),
         }))
+    }
+
+    /// Emit a PHP-format warning into the output stream.
+    fn warn(&mut self, msg: &str) {
+        // PHP interleaves warnings with output; match the reference format
+        self.output.extend_from_slice(
+            format!("\nWarning: {msg} in {file} on line {line}\n", file = self.entry_file, line = self.current_line).as_bytes(),
+        );
     }
 
     fn echo(&mut self, v: &Value) {

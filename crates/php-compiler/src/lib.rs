@@ -25,6 +25,8 @@ pub struct Op {
     pub args: Vec<Operand>,
     /// Extended info (jump target for JMP* etc.).
     pub jump: Option<usize>,
+    /// Source line (for diagnostics).
+    pub line: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +142,7 @@ impl OpArray {
         op2: Option<Operand>,
         result: Option<Operand>,
     ) -> usize {
-        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), jump: None });
+        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), jump: None, line: 0 });
         self.ops.len() - 1
     }
 
@@ -153,6 +155,7 @@ impl OpArray {
             result,
             args,
             jump: None,
+            line: 0,
         });
         self.ops.len() - 1
     }
@@ -172,6 +175,7 @@ impl OpArray {
             result,
             args,
             jump: None,
+            line: 0,
         });
         self.ops.len() - 1
     }
@@ -191,6 +195,7 @@ impl OpArray {
             result,
             args,
             jump: None,
+            line: 0,
         });
         self.ops.len() - 1
     }
@@ -204,6 +209,7 @@ impl OpArray {
             result: None,
             args: init.into_iter().collect(),
             jump: None,
+            line: 0,
         });
         self.ops.len() - 1
     }
@@ -221,6 +227,7 @@ impl OpArray {
             result,
             args,
             jump: None,
+            line: 0,
         });
         self.ops.len() - 1
     }
