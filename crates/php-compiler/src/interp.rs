@@ -246,6 +246,8 @@ pub struct Interp {
     pub cwd: String,
     /// Canonical paths already included (for *_once).
     included: std::collections::HashSet<String>,
+    /// Per-category locale names (LC_COLLATE..LC_MESSAGES), index = category.
+    locales: [String; 6],
 }
 
 impl Interp {
@@ -288,6 +290,8 @@ impl Interp {
             current_line: 0,
             cwd: std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             included: std::collections::HashSet::new(),
+            // macOS default: C everywhere except LC_CTYPE=C.UTF-8
+            locales: ["C".into(), "C.UTF-8".into(), "C".into(), "C".into(), "C".into(), "C".into()],
         }
     }
 
@@ -1529,6 +1533,70 @@ impl Interp {
                     b"PHP_VERSION" => Value::Str(PhpStr::new(b"8.5.11".to_vec())),
                     b"PHP_OS" => Value::Str(PhpStr::new(b"Darwin".to_vec())),
                     b"PHP_OS_FAMILY" => Value::Str(PhpStr::new(b"Darwin".to_vec())),
+                    b"PHP_EXTRA_VERSION" => Value::Str(PhpStr::new(Vec::new())),
+                    b"PHP_MAJOR_VERSION" => Value::Int(8),
+                    b"PHP_MINOR_VERSION" => Value::Int(5),
+                    b"PHP_RELEASE_VERSION" => Value::Int(11),
+                    b"PHP_VERSION_ID" => Value::Int(80511),
+                    b"PHP_DEBUG" => Value::Bool(false),
+                    b"PHP_ZTS" => Value::Bool(false),
+                    b"PHP_SAPI" => Value::Str(PhpStr::new(b"cli".to_vec())),
+                    b"PATH_SEPARATOR" => Value::Str(PhpStr::new(b":".to_vec())),
+                    b"M_SQRT2" => Value::Float(std::f64::consts::SQRT_2),
+                    b"INF" => Value::Float(f64::INFINITY),
+                    b"NAN" => Value::Float(f64::NAN),
+                    b"LC_ALL" => Value::Int(0),
+                    b"LC_COLLATE" => Value::Int(1),
+                    b"LC_CTYPE" => Value::Int(2),
+                    b"LC_MONETARY" => Value::Int(3),
+                    b"LC_NUMERIC" => Value::Int(4),
+                    b"LC_TIME" => Value::Int(5),
+                    b"LC_MESSAGES" => Value::Int(6),
+                    b"SORT_ASC" => Value::Int(4),
+                    b"SORT_DESC" => Value::Int(3),
+                    b"SORT_REGULAR" => Value::Int(0),
+                    b"SORT_NUMERIC" => Value::Int(1),
+                    b"SORT_STRING" => Value::Int(2),
+                    b"SORT_LOCALE_STRING" => Value::Int(5),
+                    b"SORT_NATURAL" => Value::Int(6),
+                    b"SORT_FLAG_CASE" => Value::Int(8),
+                    b"STR_PAD_RIGHT" => Value::Int(1),
+                    b"STR_PAD_LEFT" => Value::Int(0),
+                    b"STR_PAD_BOTH" => Value::Int(2),
+                    b"ARRAY_FILTER_USE_KEY" => Value::Int(2),
+                    b"ARRAY_FILTER_USE_BOTH" => Value::Int(1),
+                    b"COUNT_NORMAL" => Value::Int(0),
+                    b"COUNT_RECURSIVE" => Value::Int(1),
+                    b"ENT_COMPAT" => Value::Int(2),
+                    b"ENT_QUOTES" => Value::Int(3),
+                    b"ENT_NOQUOTES" => Value::Int(0),
+                    b"ENT_IGNORE" => Value::Int(4),
+                    b"ENT_SUBSTITUTE" => Value::Int(8),
+                    b"ENT_DISALLOWED" => Value::Int(128),
+                    b"ENT_HTML401" => Value::Int(0),
+                    b"ENT_XML1" => Value::Int(16),
+                    b"ENT_XHTML" => Value::Int(32),
+                    b"ENT_HTML5" => Value::Int(48),
+                    b"PHP_ROUND_HALF_UP" => Value::Int(1),
+                    b"PHP_ROUND_HALF_DOWN" => Value::Int(2),
+                    b"PHP_ROUND_HALF_EVEN" => Value::Int(3),
+                    b"PHP_ROUND_HALF_ODD" => Value::Int(4),
+                    b"JSON_ERROR_NONE" => Value::Int(0),
+                    b"JSON_ERROR_SYNTAX" => Value::Int(4),
+                    b"JSON_FORCE_OBJECT" => Value::Int(16),
+                    b"JSON_PRETTY_PRINT" => Value::Int(128),
+                    b"JSON_UNESCAPED_SLASHES" => Value::Int(64),
+                    b"JSON_UNESCAPED_UNICODE" => Value::Int(256),
+                    b"JSON_THROW_ON_ERROR" => Value::Int(4194304),
+                    b"PREG_PATTERN_ORDER" => Value::Int(1),
+                    b"PREG_SET_ORDER" => Value::Int(2),
+                    b"PREG_SPLIT_NO_EMPTY" => Value::Int(1),
+                    b"PREG_OFFSET_CAPTURE" => Value::Int(256),
+                    b"FILE_APPEND" => Value::Int(8),
+                    b"LOCK_EX" => Value::Int(2),
+                    b"SEEK_SET" => Value::Int(0),
+                    b"SEEK_CUR" => Value::Int(1),
+                    b"SEEK_END" => Value::Int(2),
                     _ => {
                         // PHP 8: undefined constant is an Error
                         let mut props = PhpArray::new();
@@ -2639,6 +2707,150 @@ impl Interp {
                 Value::Int(php_mktime(hr, min, sec, mon, day, yr))
             }
             "time" => Value::Int(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)),
+            "is_finite" => match argv.first() {
+                Some(v) => Value::Bool(to_num(v).as_f64().is_finite()),
+                None => Value::Bool(false),
+            },
+            "is_infinite" => match argv.first() {
+                Some(v) => Value::Bool(to_num(v).as_f64().is_infinite()),
+                None => Value::Bool(false),
+            },
+            "is_nan" => match argv.first() {
+                Some(v) => Value::Bool(to_num(v).as_f64().is_nan()),
+                None => Value::Bool(false),
+            },
+            "ctype_digit" | "ctype_alpha" | "ctype_alnum" | "ctype_upper" | "ctype_lower"
+            | "ctype_punct" | "ctype_space" | "ctype_print" | "ctype_graph" | "ctype_xdigit"
+            | "ctype_cntrl" => {
+                // shortcut: ASCII-only ctype semantics, as in the C locale
+                match argv.first() {
+                    Some(v) => {
+                        // ints -128..255 are treated as their codepoint; other
+                        // ints raise a deprecation and use their decimal digits
+                        let s: Vec<u8> = match v {
+                            Value::Int(i) if (-128..=255).contains(i) => {
+                                self.raise_error(
+                                    8192,
+                                    &format!(
+                                        "ctype_{}(): Argument of type int will be interpreted as string in the future",
+                                        &name[6..]
+                                    ),
+                                );
+                                vec![*i as u8]
+                            }
+                            Value::Int(i) => i.to_string().into_bytes(),
+                            _ => to_string(v),
+                        };
+                        let ok = !s.is_empty()
+                            && s.iter().all(|&c| match name {
+                                "ctype_digit" => c.is_ascii_digit(),
+                                "ctype_alpha" => c.is_ascii_alphabetic(),
+                                "ctype_alnum" => c.is_ascii_alphanumeric(),
+                                "ctype_upper" => c.is_ascii_uppercase(),
+                                "ctype_lower" => c.is_ascii_lowercase(),
+                                "ctype_punct" => c.is_ascii_punctuation(),
+                                "ctype_space" => {
+                                    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+                                }
+                                "ctype_print" => (0x20..0x7F).contains(&c),
+                                "ctype_graph" => (0x21..0x7F).contains(&c),
+                                "ctype_xdigit" => c.is_ascii_hexdigit(),
+                                _ => c < 0x20 || c == 0x7F, // cntrl
+                            });
+                        Value::Bool(ok)
+                    }
+                    None => Value::Bool(false),
+                }
+            }
+            "setlocale" => {
+                let cat = match argv.first() {
+                    Some(v) => to_num(v).as_i64(),
+                    None => {
+                        return runtime_error(
+                            "ArgumentCountError",
+                            "setlocale() expects at least 2 arguments, 1 given",
+                        )
+                    }
+                };
+                // query form: setlocale(cat, 0)
+                let query = matches!(argv.get(1), Some(Value::Int(0)));
+                // valid categories: LC_ALL(0), LC_COLLATE(1)..LC_MESSAGES(6)
+                let mask_ok = (0..=6).contains(&cat);
+                if query {
+                    if !mask_ok {
+                        return Value::Bool(false);
+                    }
+                    if cat == 0 {
+                        // libc returns the single name when all categories match
+                        if self.locales.iter().all(|l| l == &self.locales[0]) {
+                            return Value::Str(PhpStr::new(self.locales[0].clone().into_bytes()));
+                        }
+                        let joined = self.locales.join("/");
+                        return Value::Str(PhpStr::new(joined.into_bytes()));
+                    }
+                    return Value::Str(PhpStr::new(
+                        self.locales[(cat - 1) as usize].clone().into_bytes(),
+                    ));
+                }
+                // candidate list: string or array of strings
+                let mut candidates: Vec<String> = Vec::new();
+                match argv.get(1) {
+                    Some(Value::Str(s)) => {
+                        candidates.push(String::from_utf8_lossy(&s.bytes).into_owned())
+                    }
+                    Some(Value::Array(arr)) => {
+                        for (_, v) in arr.iter() {
+                            candidates.push(String::from_utf8_lossy(&to_string(v)).into_owned());
+                        }
+                    }
+                    _ => {
+                        return runtime_error(
+                            "TypeError",
+                            "setlocale(): Argument #2 ($locale) must be of type array|string|null",
+                        )
+                    }
+                }
+                if !mask_ok {
+                    return Value::Bool(false);
+                }
+                // shortcut: no libc locale data; accept C/POSIX and
+                // lang_REGION[.codeset] shapes by name only (case-sensitive)
+                let known = |s: &str| {
+                    s == "C" || s == "POSIX" || s.starts_with("C.")
+                        || (s.len() >= 5
+                            && s.as_bytes()[0].is_ascii_lowercase()
+                            && s.as_bytes()[1].is_ascii_lowercase()
+                            && s.as_bytes()[2] == b'_'
+                            && s.as_bytes()[3].is_ascii_uppercase()
+                            && s.as_bytes()[4].is_ascii_uppercase()
+                            && s[5..]
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || ".@-_".contains(c)))
+                };
+                let Some(name) = candidates.into_iter().find(|c| c.is_empty() || known(c)) else {
+                    return Value::Bool(false);
+                };
+                // "" asks libc to derive the locale from the environment
+                let name = if name.is_empty() {
+                    match std::env::var("LC_ALL")
+                        .or_else(|_| std::env::var("LC_CTYPE"))
+                        .or_else(|_| std::env::var("LANG"))
+                    {
+                        Ok(v) if known(&v) => v,
+                        _ => return Value::Bool(false),
+                    }
+                } else {
+                    name
+                };
+                if cat == 0 {
+                    for l in self.locales.iter_mut() {
+                        *l = name.clone();
+                    }
+                } else {
+                    self.locales[(cat - 1) as usize] = name.clone();
+                }
+                Value::Str(PhpStr::new(name.into_bytes()))
+            }
             "error_reporting" => {
                 let old = self.error_reporting_level;
                 if let Some(v) = argv.first() {
@@ -3113,7 +3325,7 @@ impl Interp {
                 self.output.extend_from_slice(if *b { b"bool(true)\n" } else { b"bool(false)\n" })
             }
             Value::Int(i) => self.output.extend_from_slice(format!("int({i})\n").as_bytes()),
-            Value::Float(f) => self.output.extend_from_slice(format!("float({})\n", format_float(*f)).as_bytes()),
+            Value::Float(f) => self.output.extend_from_slice(format!("float({})\n", format_float_prec(*f, 17, true)).as_bytes()),
             Value::Str(s) => self.output.extend_from_slice(
                 format!("string({}) \"{}\"\n", s.bytes.len(), String::from_utf8_lossy(&s.bytes)).as_bytes(),
             ),
@@ -5188,8 +5400,21 @@ fn count_matches(re: &regex::Regex, s: &str) -> i64 {
     re.find_iter(s).count() as i64
 }
 
-fn is_runtime_error_value(v: &Value) -> Option<Value> {
-    match v {
+/// Build a typed exception value for builtins to signal runtime errors.
+fn runtime_error(class: &str, msg: &str) -> Value {
+    let mut props = PhpArray::new();
+    props.insert(
+        php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+        Value::Str(PhpStr::new(msg.as_bytes().to_vec())),
+    );
+    Value::Object(Rc::new(ObjRef {
+        class: Rc::from(class),
+        handle: 0,
+        props: RefCell::new(props),
+    }))
+}
+
+fn is_runtime_error_value(v: &Value) -> Option<Value> {    match v {
         Value::Object(o)
             if matches!(
                 o.class.to_string().as_str(),
@@ -6243,27 +6468,76 @@ pub fn to_string(v: &Value) -> Vec<u8> {
 }
 
 /// PHP float-to-string for echo/interpolation: `precision=14` in `%G` style.
-pub fn format_float(f: f64) -> String {
+/// zend_gcvt: format `f` with `ndigit` significant digits (PHP layout rules).
+/// `shortest` = mode 0 (serialize_precision=-1): round-trip digits, E-style
+/// only when decpt > 17 or decpt < -3. Otherwise mode 2 with ndigit digits
+/// (precision=14), E-style when decpt > ndigit or decpt < -3.
+pub fn format_float_prec(f: f64, ndigit: i32, shortest: bool) -> String {
     if f == 0.0 {
         return if f.is_sign_negative() { "-0".to_string() } else { "0".to_string() };
     }
-    // PHP's %G with 14 significant digits: uses scientific notation when the
-    // exponent is < -4 or >= precision.
-    let exp = f.abs().log10().floor() as i32;
-    if !(-4..14).contains(&exp) {
-        // scientific: 1 mantissa digit, strip trailing zeros
-        let s = format!("{:.13E}", f);
-        // "9.2233720368548E18" -> insert '+' for positive exponents
-        let (m, e) = s.split_once('E').unwrap();
-        let m = m.trim_end_matches('0').trim_end_matches('.');
-        format!("{m}E+{e}")
-    } else if f == f.trunc() && f.abs() < 1e15 {
-        format!("{}", f as i64)
-    } else {
-        let mut s = format!("{:.14}", f);
-        if s.contains('.') {
-            s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-        }
-        s
+    if f.is_infinite() {
+        return if f > 0.0 { "INF".into() } else { "-INF".into() };
     }
+    if f.is_nan() {
+        return "NAN".into();
+    }
+    // shortest digits via {:e}; fixed-precision digits via {:.prec}e
+    let sci = if shortest {
+        format!("{f:e}")
+    } else {
+        format!("{:.*e}", (ndigit - 1).max(0) as usize, f)
+    };
+    let (mant, exp) = sci.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let neg = mant.starts_with('-');
+    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
+    // dtoa strips trailing zeros
+    let digits = digits.trim_end_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let decpt = exp + 1;
+    let limit = if shortest { 17 } else { ndigit };
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if decpt > limit || decpt < -3 {
+        // E-style: d[.ddd]E±d+
+        out.push_str(&digits[..1]);
+        out.push('.');
+        if digits.len() == 1 {
+            out.push('0');
+        } else {
+            out.push_str(&digits[1..]);
+        }
+        out.push('E');
+        let e = decpt - 1;
+        out.push(if e < 0 { '-' } else { '+' });
+        out.push_str(&e.abs().to_string());
+    } else if decpt <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-decpt) {
+            out.push('0');
+        }
+        out.push_str(digits);
+    } else {
+        let int_len = decpt as usize;
+        if digits.len() >= int_len {
+            out.push_str(&digits[..int_len]);
+            if digits.len() > int_len {
+                out.push('.');
+                out.push_str(&digits[int_len..]);
+            }
+        } else {
+            out.push_str(digits);
+            for _ in 0..(int_len - digits.len()) {
+                out.push('0');
+            }
+        }
+    }
+    out
+}
+
+pub fn format_float(f: f64) -> String {
+    format_float_prec(f, 14, false)
 }
