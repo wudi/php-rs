@@ -1,0 +1,1 @@
+<?php $x = "old"; include "inc_h.php"; echo $x;

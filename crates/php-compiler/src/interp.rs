@@ -6,6 +6,34 @@ use std::rc::Rc;
 use php_vm::{Num, PhpArray, PhpStr, Value};
 
 
+/// Rewrite CV slot operands in a copied op list through a slot map
+/// (for running included code in the caller's variable scope).
+fn remap_cvs(ops: &[crate::Op], map: &[Option<usize>]) -> Vec<crate::Op> {
+    fn remap(o: &Option<crate::Operand>, map: &[Option<usize>]) -> Option<crate::Operand> {
+        match o {
+            Some(crate::Operand::Cvs(i)) => map
+                .get(*i as usize)
+                .and_then(|m| *m)
+                .map(|new_i| crate::Operand::Cvs(new_i as u32)),
+            other => other.clone(),
+        }
+    }
+    ops.iter()
+        .map(|op| crate::Op {
+            kind: op.kind,
+            op1: remap(&op.op1, map),
+            op2: remap(&op.op2, map),
+            result: remap(&op.result, map),
+            args: op
+                .args
+                .iter()
+                .map(|a| remap(&Some(a.clone()), map).unwrap())
+                .collect(),
+            jump: op.jump,
+        })
+        .collect()
+}
+
 pub struct Interp {
     /// CV slots for the (single, top-level) frame for now.
     pub cvs: Vec<Value>,
@@ -22,6 +50,10 @@ pub struct Interp {
     global_cvs: Vec<Option<usize>>,
     /// CV names of the running frame (for global name lookup).
     current_cv_names: Vec<String>,
+    /// Working directory for resolving include paths.
+    pub cwd: String,
+    /// Canonical paths already included (for *_once).
+    included: std::collections::HashSet<String>,
 }
 
 impl Interp {
@@ -36,6 +68,8 @@ impl Interp {
             static_cvs: Vec::new(),
             global_cvs: Vec::new(),
             current_cv_names: Vec::new(),
+            cwd: std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            included: std::collections::HashSet::new(),
         }
     }
 
@@ -52,6 +86,7 @@ impl Interp {
         }
         self.globals = self.cvs.clone();
         self.global_names = cv_names.to_vec();
+        self.current_cv_names = cv_names.to_vec();
         let mut tmps: Vec<Value> = Vec::new();
         let _ = self.run_frame(ops, &mut tmps);
     }
@@ -150,6 +185,16 @@ impl Interp {
                     } else {
                         self.call(&name, &argv)
                     };
+                    self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
+                crate::OpKind::Inc => {
+                    let path = self.load(op.op1.as_ref().unwrap(), tmps);
+                    let flag = match op.op2.as_ref() {
+                        Some(crate::Operand::Const(Value::Int(i))) => *i,
+                        _ => 0,
+                    };
+                    let v = self.do_include(&path, flag as u8, tmps);
                     self.store(&op.result, v, tmps);
                     pc += 1;
                 }
@@ -772,6 +817,103 @@ impl Interp {
         }
         self.output.extend_from_slice(close.as_bytes());
         self.output.extend_from_slice(b")\n");
+    }
+
+    /// include/require/eval: run another script's code in the current
+    /// variable scope (shared CVs), returning 1 or the included value.
+    fn do_include(&mut self, path: &Value, flag: u8, _tmps: &mut Vec<Value>) -> Value {
+        let cwd = std::path::PathBuf::from(&self.cwd);
+        match flag {
+            4 => {
+                // eval: compile and run the string in the current scope
+                let code = to_string(path);
+                let code = if code.starts_with(b"<?") {
+                    code
+                } else {
+                    // eval without tags: treat as inline PHP (zend behavior)
+                    let mut c = b"<?php ".to_vec();
+                    c.extend(code);
+                    c
+                };
+                let Some(prog) = php_parser::parse(&code).ok() else {
+                    return Value::Bool(false);
+                };
+                let compiled = crate::compile_program(&prog);
+                // eval'd code shares the calling scope: remap slots by name
+                let old_names = self.current_cv_names.clone();
+                let mut slot_map: Vec<Option<usize>> = Vec::with_capacity(compiled.main.cv_names.len());
+                for name in &compiled.main.cv_names {
+                    let slot = match old_names.iter().position(|n| n == name) {
+                        Some(i) => i,
+                        None => {
+                            self.cvs.push(Value::Null);
+                            self.current_cv_names.push(name.clone());
+                            self.cvs.len() - 1
+                        }
+                    };
+                    slot_map.push(Some(slot));
+                }
+                let ops = remap_cvs(&compiled.main.ops, &slot_map);
+                let mut etmps: Vec<Value> = Vec::new();
+                let ret = self.run_frame(&ops, &mut etmps);
+                self.current_cv_names = old_names.clone();
+                self.current_cv_names
+                    .extend(compiled.main.cv_names.iter().cloned().filter(|n| !old_names.contains(n)));
+                match ret {
+                    Value::Null => Value::Bool(true),
+                    v => v,
+                }
+            }
+            _ => {
+                // include/require [once]
+                let file = cwd.join(String::from_utf8_lossy(&to_string(path)).into_owned());
+                let once = flag == 1 || flag == 3;
+                let canon = file.canonicalize().unwrap_or_else(|_| file.clone());
+                let key = format!("{canon:?}");
+                if once && self.included.contains(&key) {
+                    return Value::Bool(true);
+                }
+                let Ok(code) = std::fs::read(&file) else {
+                    // PHP warning + false for include; fatal for require
+                    return Value::Bool(false);
+                };
+                self.included.insert(key);
+                let Some(prog) = php_parser::parse(&code).ok() else {
+                    return Value::Bool(false);
+                };
+                let compiled = crate::compile_program(&prog);
+                // run in the CURRENT variable scope: map the included code's
+                // CV slots onto this frame's slots by name, adding new ones.
+                let old_names = self.current_cv_names.clone();
+                let mut slot_map: Vec<Option<usize>> = Vec::with_capacity(compiled.main.cv_names.len());
+                for name in &compiled.main.cv_names {
+                    let slot = match old_names.iter().position(|n| n == name) {
+                        Some(i) => i,
+                        None => {
+                            self.cvs.push(Value::Null);
+                            self.current_cv_names.push(name.clone());
+                            self.cvs.len() - 1
+                        }
+                    };
+                    slot_map.push(Some(slot));
+                }
+                // rewrite the compiled ops' CV operands through the map
+                let ops = remap_cvs(&compiled.main.ops, &slot_map);
+                let mut etmps: Vec<Value> = Vec::new();
+                let ret = self.run_frame(&ops, &mut etmps);
+                // drop only the appended slots (new variables persist per PHP:
+                // actually include-scope vars persist in the parent too, so
+                // keep them; just restore the names list state)
+                self.current_cv_names = old_names.clone();
+                self.current_cv_names.extend(
+                    compiled.main.cv_names.iter().cloned().filter(|n| !old_names.contains(n)),
+                );
+                match ret {
+                    Value::Null => Value::Int(1),
+                    v => v,
+                }
+            }
+        }
     }
 
     fn echo(&mut self, v: &Value) {

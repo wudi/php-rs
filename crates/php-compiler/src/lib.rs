@@ -83,6 +83,7 @@ pub enum OpKind {
     CastBool,
     AssignDim,
     MakeRef,
+    Inc,
     StaticInit,
     BindGlobal,
     UnsetOp,

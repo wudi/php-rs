@@ -773,6 +773,24 @@ impl Compiler {
                 }
                 self.expr(&acc.unwrap())
             }
+            ExprKind::Include(kind, path) => {
+                let v = self.expr(path);
+                let t = self.tmp();
+                let flag = match kind {
+                    IncludeKind::Include => 0i64,
+                    IncludeKind::IncludeOnce => 1,
+                    IncludeKind::Require => 2,
+                    IncludeKind::RequireOnce => 3,
+                    IncludeKind::Eval => 4,
+                };
+                self.emit(
+                    OpKind::Inc,
+                    v,
+                    Some(Operand::Const(Value::Int(flag))),
+                    Some(t.clone()),
+                );
+                t
+            }
             ExprKind::Parenthesized(x) => self.expr(x),
             ExprKind::Const(name) => match &name.text[..] {
                 b"true" => Operand::Const(Value::Bool(true)),
