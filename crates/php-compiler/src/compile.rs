@@ -5,7 +5,7 @@
 use php_ast::*;
 
 use php_parser::lit::unescape_double;
-use php_vm::{PhpStr, Value};
+use php_vm::{PhpArray, PhpStr, Value};
 
 use crate::{OpArray, OpKind, Operand};
 
@@ -92,14 +92,76 @@ fn const_expr_value(e: &Expr) -> Option<Value> {
             b"true" => Some(Value::Bool(true)),
             b"false" => Some(Value::Bool(false)),
             b"null" => Some(Value::Null),
-            _ => None,
+            // other named constants are valid constant expressions; their
+            // value resolves at reflection time (placeholder here)
+            _ => Some(Value::Str(PhpStr::new(n.text.clone()))),
         },
+        // class-constant references are valid constant expressions
+        ExprKind::ClassConst(c, m) => {
+            let _ = c;
+            match m {
+                MemberName::Ident(b) => Some(Value::Str(PhpStr::new(b.clone()))),
+                _ => None,
+            }
+        }
         ExprKind::Unary(php_ast::UnaryOp::Minus, x) => match const_expr_value(x) {
             Some(Value::Int(i)) => Some(Value::Int(-i)),
             Some(Value::Float(f)) => Some(Value::Float(-f)),
             _ => None,
         },
+        // constant folding for the common operators
+        ExprKind::Binary(op, a, b) => {
+            let (Some(x), Some(y)) = (const_expr_value(a), const_expr_value(b)) else {
+                return None;
+            };
+            match op {
+                BinOp::Add => match (x, y) {
+                    (Value::Int(i), Value::Int(j)) => Some(Value::Int(i + j)),
+                    _ => None,
+                },
+                BinOp::Sub => match (x, y) {
+                    (Value::Int(i), Value::Int(j)) => Some(Value::Int(i - j)),
+                    _ => None,
+                },
+                BinOp::Mul => match (x, y) {
+                    (Value::Int(i), Value::Int(j)) => Some(Value::Int(i * j)),
+                    _ => None,
+                },
+                BinOp::Concat => Some(Value::Str(PhpStr::new(
+                    [to_const_bytes(&x), to_const_bytes(&y)].concat(),
+                ))),
+                _ => None,
+            }
+        }
+        ExprKind::Array(_, items) => {
+            // constant array literal
+            let mut out = PhpArray::new();
+            for it in items {
+                let Some(v) = it.as_ref().and_then(|i| const_expr_value(&i.value)) else {
+                    return None;
+                };
+                match &it.as_ref().unwrap().key {
+                    Some(k) => {
+                        let Some(kv) = const_expr_value(k) else { return None };
+                        out.insert(crate::value_key(&kv), v);
+                    }
+                    None => out.push(v),
+                }
+            }
+            Some(Value::Array(std::rc::Rc::new(out)))
+        }
         _ => None,
+    }
+}
+
+fn to_const_bytes(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Str(s) => s.bytes.clone(),
+        Value::Int(i) => i.to_string().into_bytes(),
+        Value::Float(f) => f.to_string().into_bytes(),
+        Value::Bool(b) => if *b { b"1".to_vec() } else { Vec::new() },
+        Value::Null => Vec::new(),
+        _ => Vec::new(),
     }
 }
 
@@ -123,7 +185,10 @@ fn compile_args(c: &mut Compiler, list: &[Arg]) -> Vec<Operand> {
 
 /// Normalize attribute name (strip a leading `\`) and evaluate constant args,
 /// keeping the named-argument label so `message:`/`since:` resolve correctly.
-fn compile_attrs(attrs: &[Attribute]) -> Vec<(String, Vec<(Option<String>, Value)>)> {
+fn compile_attrs(
+    c: &Compiler,
+    attrs: &[Attribute],
+) -> Vec<(String, Vec<(Option<String>, Value)>)> {
     attrs
         .iter()
         .map(|a| {
@@ -132,15 +197,26 @@ fn compile_attrs(attrs: &[Attribute]) -> Vec<(String, Vec<(Option<String>, Value
             let args = a
                 .args
                 .iter()
-                .filter_map(|arg| {
-                    const_expr_value(&arg.value).map(|v| {
-                        (
-                            arg.name
-                                .as_ref()
-                                .map(|n| String::from_utf8_lossy(n).into_owned()),
-                            v,
-                        )
-                    })
+                .map(|arg| {
+                    let v = match const_expr_value(&arg.value) {
+                        Some(v) => v,
+                        None => {
+                            // non-constant attribute arguments are a fatal
+                            // error, like php's constant-expression checker
+                            eprintln!(
+                                "\nFatal error: Constant expression contains invalid operations in {file} on line {line}\nStack trace:\n#0 {{main}}",
+                                file = c.filename,
+                                line = c.current_line
+                            );
+                            std::process::exit(255);
+                        }
+                    };
+                    (
+                        arg.name
+                            .as_ref()
+                            .map(|n| String::from_utf8_lossy(n).into_owned()),
+                        v,
+                    )
                 })
                 .collect();
             (name, args)
@@ -632,7 +708,7 @@ impl Compiler {
                 let ret_ty = param_type(&f.return_type);
                 let mut ops = fc.ops;
                 ops.cv_names = fc.cv;
-                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(&f.attrs) });
+                self.functions.insert(name, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(self, &f.attrs) });
             }
             StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
                 self.break_stack.push(Vec::new());
@@ -1436,7 +1512,7 @@ impl Compiler {
                 let ret_ty = param_type(&a.return_type);
                 self.closures.insert(
                     my_id,
-                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(&a.attrs) },
+                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(self, &a.attrs) },
                 );
                 self.closure_uses.insert(my_id, all_uses);
                 // make the transitive names visible in THIS frame too so an
@@ -1512,7 +1588,7 @@ impl Compiler {
                 for (nid, nu) in fc.closure_uses {
                     self.closure_uses.insert(nid, nu);
                 }
-                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(&c.attrs) });
+                self.closures.insert(id, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, attrs: compile_attrs(self, &c.attrs) });
                 self.closure_uses.insert(id, uses.clone());
                 let t = self.tmp();
                 self.emit(
@@ -1857,7 +1933,7 @@ impl Compiler {
                     let mut ops = fc.ops;
                     ops.cv_names = fc.cv;
                     let vis = if meth.modifiers.private { 2u8 } else if meth.modifiers.protected { 1u8 } else { 0u8 };
-                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, attrs: compile_attrs(&meth.attrs) });
+                    methods.insert(mname, crate::Function { ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, attrs: compile_attrs(self, &meth.attrs) });
                 }
                 Member::Properties { modifiers, props: plist, ty, .. } => {
                     let pty = param_type(ty);
@@ -2001,7 +2077,7 @@ impl Compiler {
             .collect();
         self.classes.insert(
             name,
-            ClassDef { name: String::new(), extends, interfaces, methods, props, consts, attrs: compile_attrs(&c.attrs) },
+            ClassDef { name: String::new(), extends, interfaces, methods, props, consts, attrs: compile_attrs(self, &c.attrs) },
         );
     }
 

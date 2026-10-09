@@ -69,3 +69,10 @@ foreach ($ga as $a) { echo $a->getName(), " "; var_dump($a->getArguments()); }
 // method attributes
 $gm = (new ReflectionMethod('C', 'foo'))->getAttributes();
 echo count($gm), "\n";
+
+// ReflectionObject shares the ReflectionClass surface
+class RO { public $x = 1; private $y = 2; function m() { return 3; } }
+$ro = new RO();
+$ro_r = new ReflectionObject($ro);
+var_dump($ro_r->getName(), $ro_r->hasProperty("x"), $ro_r->getMethod("m")->invoke($ro), $ro_r->getProperty("x")->getValue($ro));
+echo count($ro_r->getProperties()), "\n";

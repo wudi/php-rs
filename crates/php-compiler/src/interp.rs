@@ -259,8 +259,9 @@ pub struct Interp {
     closure_scope: std::collections::HashMap<u64, String>,
     // First-class-callable targets keyed by synthetic closure id (10M+).
     fcc_targets: std::collections::HashMap<u64, Callable>,
-    // User call stack for stack traces: (file, line, call description).
-    call_stack: Vec<(String, u32, String)>,
+    // User call stack for stack traces:
+    // (file, line, call description, raw argv).
+    call_stack: Vec<(String, u32, String, Vec<Value>)>,
     // call_stack depth at each running frame's entry.
     frame_stack_base: Vec<usize>,
     next_fcc_id: u64,
@@ -428,9 +429,7 @@ impl Interp {
                 // frames innermost-first, then {main}
                 let frames = &self.call_stack;
                 let n = frames.len();
-                for (i, (f, l, desc)) in frames.iter().enumerate().rev() {
-                    // frame i was pushed by the frame below it; the throw
-                    // line of frame i is where IT called the next frame
+                for (i, (f, l, desc, _)) in frames.iter().enumerate().rev() {
                     trace.push_str(&format!("#{i} {f}({l}): {desc}\n", i = frames.len() - 1 - i, f = f, l = l, desc = desc));
                 }
                 let _ = n;
@@ -4178,20 +4177,17 @@ impl Interp {
             // capture the trace at construction (php semantics: trace is
             // recorded when the exception object is created, not thrown)
             let mut trace = PhpArray::new();
-            for (f, l, desc) in self.call_stack.iter().rev() {
+            for (f, l, desc, raw) in self.call_stack.iter().rev() {
                 let mut frame = PhpArray::new();
                 frame.insert(php_vm::Key::Str(PhpStr::new(b"file".to_vec())), Value::Str(PhpStr::new(f.as_bytes().to_vec())));
                 frame.insert(php_vm::Key::Str(PhpStr::new(b"line".to_vec())), Value::Int(*l as i64));
-                // split "fn(args)" back into function + args
-                let (fname, args_str) = desc.split_once('(').unwrap_or((desc.as_str(), ")"));
-                let mut args = PhpArray::new();
-                let inner_args = args_str.strip_suffix(')').unwrap_or(args_str);
-                // args were rendered php-style; recover the raw strings as
-                // string values (trace args are approximations)
-                for a in split_trace_args(inner_args) {
-                    args.push(Value::Str(PhpStr::new(a.into_bytes())));
-                }
+                let fname = desc.split_once('(').map(|(n, _)| n).unwrap_or(desc.as_str());
                 frame.insert(php_vm::Key::Str(PhpStr::new(b"function".to_vec())), Value::Str(PhpStr::new(fname.as_bytes().to_vec())));
+                // real argument values, not rendered strings
+                let mut args = PhpArray::new();
+                for v in raw {
+                    args.push(v.clone());
+                }
                 frame.insert(php_vm::Key::Str(PhpStr::new(b"args".to_vec())), Value::Array(Rc::new(args)));
                 trace.push(Value::Array(Rc::new(frame)));
             }
@@ -4635,7 +4631,7 @@ impl Interp {
             argv.iter().map(|v| trace_arg(v)).collect::<Vec<_>>().join(", ")
         );
         let caller_line = self.current_line;
-        self.call_stack.push((self.entry_file.clone(), caller_line, call_desc));
+        self.call_stack.push((self.entry_file.clone(), caller_line, call_desc, argv.to_vec()));
         let mut ftmps: Vec<Value> = Vec::new();
         let ret = self.run_frame(&func.ops.ops, &mut ftmps);
         // on throw the frames stay (the trace must survive unwinding);
@@ -6382,30 +6378,6 @@ fn is_reflection_class(class: &str) -> bool {
             | "ReflectionAttribute"
             | "ReflectionException"
     )
-}
-
-/// Split a rendered "a, 'b,c', Array" arg list back into parts.
-fn split_trace_args(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_str = false;
-    for ch in s.chars() {
-        match ch {
-            '\'' => {
-                in_str = !in_str;
-                cur.push(ch);
-            }
-            ',' if !in_str => {
-                out.push(cur.trim().to_string());
-                cur = String::new();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
-    }
-    out
 }
 
 /// Compact argument rendering for stack traces (php trace_arg style).

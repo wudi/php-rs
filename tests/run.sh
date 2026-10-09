@@ -6,7 +6,8 @@ BIN="$ROOT/target/release/php-rs"
 REF="${REF_PHP:-/opt/homebrew/bin/php}"
 pass=0; fail=0
 while IFS= read -r f; do
-  if diff -q <(timeout 10 "$BIN" --run "$f" 2>/dev/null) <(timeout 10 "$REF" -n "$f" 2>/dev/null) >/dev/null; then
+  # compare stdout+stderr merged (php CLI writes fatals to stderr)
+  if diff -q <(timeout 10 "$BIN" --run "$f" 2>&1) <(timeout 10 "$REF" -n "$f" 2>&1) >/dev/null; then
     pass=$((pass+1))
   else
     echo "FAIL $f"
