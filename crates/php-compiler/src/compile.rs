@@ -396,6 +396,8 @@ struct Compiler {
     filename: String,
     /// Unique id source for static declarations.
     next_static_id: u64,
+    /// static var names already hoisted to the function prologue
+    hoisted_statics: std::collections::HashSet<String>,
     /// Unique id source for closures.
     next_closure_id: u64,
     closures: std::collections::HashMap<u64, crate::Function>,
@@ -428,6 +430,7 @@ impl Compiler {
             goto_fixups: Vec::new(),
             filename: String::new(),
             next_static_id: 0,
+            hoisted_statics: std::collections::HashSet::new(),
             next_closure_id: 0,
             closures: std::collections::HashMap::new(),
             closure_uses: std::collections::HashMap::new(),
@@ -446,6 +449,33 @@ impl Compiler {
         let t = self.n_tmp;
         self.n_tmp += 1;
         Operand::Tmp(t)
+    }
+
+    /// Pre-emit static initializations at the top of a function body: php
+    /// binds statics at function entry, so statements before the `static`
+    /// declaration already see the static variable.
+    fn hoist_statics(&mut self, body: &[Stmt]) {
+        fn collect(stmts: &[Stmt], out: &mut Vec<StaticVar>) {
+            for st in stmts {
+                if let StmtKind::Static(vars) = &st.kind {
+                    out.extend(vars.iter().cloned());
+                }
+            }
+        }
+        let mut vars = Vec::new();
+        collect(body, &mut vars);
+        for sv in vars {
+            let name = String::from_utf8_lossy(&sv.name).into_owned();
+            if self.hoisted_statics.contains(&name) {
+                continue;
+            }
+            self.hoisted_statics.insert(name.clone());
+            let cv = self.cv(&name);
+            let id = self.next_static_id;
+            self.next_static_id += 1;
+            let init = sv.init.as_ref().map(|e| self.expr(e));
+            self.ops.emit_static(cv, id, init);
+        }
     }
 
     fn cv(&mut self, name: &str) -> Operand {
@@ -638,7 +668,11 @@ impl Compiler {
             }
             StmtKind::Static(vars) => {
                 for sv in vars {
-                    let cv = self.cv(&String::from_utf8_lossy(&sv.name).into_owned());
+                    let name = String::from_utf8_lossy(&sv.name).into_owned();
+                    if self.hoisted_statics.contains(&name) {
+                        continue;
+                    }
+                    let cv = self.cv(&name);
                     let id = self.next_static_id;
                     self.next_static_id += 1;
                     let init = sv.init.as_ref().map(|e| self.expr(e));
@@ -831,9 +865,11 @@ impl Compiler {
             StmtKind::Function(f) => {
                 // compile the body into a separate op array with fresh state
                 let mut fc = Compiler::new();
+                fc.next_static_id = self.next_static_id;
                 for st in &f.body {
                     fc.stmt(st);
                 }
+                self.next_static_id = fc.next_static_id;
                 fc.ops.emit(OpKind::Return, Some(Operand::Const(Value::Null)), None, None);
                 let name = String::from_utf8_lossy(&f.name).into_owned();
                 let params = f
@@ -1651,6 +1687,7 @@ impl Compiler {
                 let mut fc = Compiler::new();
                 fc.filename = self.filename.clone();
                 fc.next_closure_id = self.next_closure_id;
+                fc.next_static_id = self.next_static_id;
                 for p in &a.params {
                     fc.cv(&String::from_utf8_lossy(&p.name).into_owned());
                 }
@@ -1693,6 +1730,7 @@ impl Compiler {
                 let mut ops = fc.ops;
                 ops.cv_names = cv_names;
                 self.next_closure_id = fc.next_closure_id;
+                self.next_static_id = fc.next_static_id;
                 let inner_uses: Vec<String> = fc
                     .closure_uses
                     .values()
@@ -1742,6 +1780,7 @@ impl Compiler {
                 let mut fc = Compiler::new();
                 fc.filename = self.filename.clone();
                 fc.next_closure_id = self.next_closure_id;
+                fc.next_static_id = self.next_static_id;
                 // `use` variables are CVs of the enclosing (this) frame too,
                 // so nested closures can capture them by name
                 for u in &c.uses {
@@ -1778,6 +1817,7 @@ impl Compiler {
                 ops.cv_names = fc.cv;
                 let id = my_id;
                 self.next_closure_id = fc.next_closure_id;
+                self.next_static_id = fc.next_static_id;
                 let inner_uses_snapshot = fc.closure_uses.clone();
                 for (nid, nf) in fc.closures {
                     self.closures.insert(nid, nf);
@@ -2065,6 +2105,8 @@ impl Compiler {
                         }
                     }
                     let mut fc = Compiler::new();
+                    fc.filename = self.filename.clone();
+                    fc.next_static_id = self.next_static_id;
                     // $this occupies a reserved CV slot (name "this")
                     let this = fc.cv("this");
                     let _ = this;
@@ -2119,6 +2161,7 @@ impl Compiler {
                     let mut ops = fc.ops;
                     ops.cv_names = fc.cv;
                     let vis = if meth.modifiers.private { 2u8 } else if meth.modifiers.protected { 1u8 } else { 0u8 };
+                    self.next_static_id = fc.next_static_id;
                     let full_name = format!("{name}::{}", mname);
                     methods.insert(mname, crate::Function { name: full_name, file: self.filename.clone(), ret_by_ref: meth.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, variadic_idx, attrs: compile_attrs(self, &meth.attrs) });
                 }
