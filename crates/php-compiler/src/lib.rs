@@ -121,6 +121,8 @@ pub enum OpKind {
     Count,
     BeginSilence,
     EndSilence,
+    /// First-class callable: op1 = callee value, op2 = method name ("" = plain fn).
+    MakeFcc,
     // calls & returns (subset for now)
     DoFcalls,
     Return,

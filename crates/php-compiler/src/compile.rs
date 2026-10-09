@@ -972,6 +972,17 @@ impl Compiler {
                 t
             }
             ExprKind::Call(callee, args) => {
+                // first-class callable `add(...)` → MakeFcc
+                if args.is_none() {
+                    let callee_op = match &callee.kind {
+                        ExprKind::Name(n) => Operand::Const(Value::Str(PhpStr::new(n.text.clone()))),
+                        ExprKind::Const(n) => Operand::Const(Value::Str(PhpStr::new(n.text.clone()))),
+                        _ => self.expr(callee),
+                    };
+                    let t = self.tmp();
+                    self.emit(OpKind::MakeFcc, callee_op, Some(Operand::Const(Value::str(String::new()))), Some(t.clone()));
+                    return t;
+                }
                 let argv: Vec<Operand> = match args {
                     Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
                     None => Vec::new(),
@@ -1161,13 +1172,24 @@ impl Compiler {
             }
             ExprKind::MethodCall(obj, name, args) => {
                 let o = self.expr(obj);
-                let argv: Vec<Operand> = match args {
-                    Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
-                    None => Vec::new(),
-                };
                 let mname = match name {
                     MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
                     MemberName::Expr(_) => String::new(),
+                };
+                // first-class callable `$o->m(...)`
+                if args.is_none() {
+                    let t = self.tmp();
+                    self.emit(
+                        OpKind::MakeFcc,
+                        o,
+                        Some(Operand::Const(Value::str(mname))),
+                        Some(t.clone()),
+                    );
+                    return t;
+                }
+                let argv: Vec<Operand> = match args {
+                    Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
+                    None => Vec::new(),
                 };
                 let t = self.tmp();
                 self.ops.emit_method_call(
@@ -1205,6 +1227,26 @@ impl Compiler {
                 };
                 let t = self.tmp();
                 self.emit(OpKind::FetchPropR, o, Some(Operand::Const(Value::str(mname))), Some(t.clone()));
+                t
+            }
+            ExprKind::StaticCall(class, name, args) if args.is_none() => {
+                // first-class callable `Cls::m(...)` / `$obj::m(...)`
+                let cname = match &class.kind {
+                    ExprKind::Name(n) => String::from_utf8_lossy(&n.text).into_owned(),
+                    _ => String::new(),
+                };
+                let mname = match name {
+                    MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
+                    MemberName::Expr(_) => String::new(),
+                };
+                // encode as a synthetic "Class::method" callee with empty name
+                let t = self.tmp();
+                self.emit(
+                    OpKind::MakeFcc,
+                    Operand::Const(Value::str(format!("{cname}::{mname}"))),
+                    Some(Operand::Const(Value::str(String::new()))),
+                    Some(t.clone()),
+                );
                 t
             }
             ExprKind::StaticCall(class, name, args) => {

@@ -1957,8 +1957,8 @@ fn argument_list_node(ctx: &Ctx, n: &PNode) -> Option<Vec<Arg>> {
             return Some(comma_list(ctx, x, argument));
         }
         if ctx.is_kw(x, "...") {
-            // first-class callable — caller represents via None; encode empty here
-            return Some(Vec::new());
+            // first-class callable f(...) — represented by args == None
+            return None;
         }
     }
     Some(Vec::new())

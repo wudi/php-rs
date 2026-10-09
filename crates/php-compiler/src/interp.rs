@@ -178,6 +178,7 @@ enum GenStep {
     Threw(Value),
 }
 
+#[derive(Clone)]
 enum Callable {
     Direct(Value),
     Method(String, String, Option<Value>),
@@ -220,6 +221,13 @@ pub struct Interp {
     closure_this: std::collections::HashMap<u64, Value>,
     // Closure::bind scopes (class names) keyed by closure id.
     closure_scope: std::collections::HashMap<u64, String>,
+    // First-class-callable targets keyed by synthetic closure id (10M+).
+    fcc_targets: std::collections::HashMap<u64, Callable>,
+    // User call stack for stack traces: (file, line, call description).
+    call_stack: Vec<(String, u32, String)>,
+    // call_stack depth at each running frame's entry.
+    frame_stack_base: Vec<usize>,
+    next_fcc_id: u64,
     // preg matches to write into the third argument's CV (by-ref emulation).
     pending_matches: Option<PhpArray>,
     // preg_replace replacement count to write into the 5th argument's CV.
@@ -283,6 +291,10 @@ impl Interp {
             error_handlers: Vec::new(),
             closure_this: std::collections::HashMap::new(),
             closure_scope: std::collections::HashMap::new(),
+            fcc_targets: std::collections::HashMap::new(),
+            call_stack: Vec::new(),
+            frame_stack_base: Vec::new(),
+            next_fcc_id: 10_000_000,
             pending_matches: None,
             pending_count: None,
             active_hooks: std::collections::HashSet::new(),
@@ -376,9 +388,20 @@ impl Interp {
                 };
                 let msg = exception_message(&ex);
                 let line = self.current_line;
+                let mut trace = String::new();
+                // frames innermost-first, then {main}
+                let frames = &self.call_stack;
+                let n = frames.len();
+                for (i, (f, l, desc)) in frames.iter().enumerate().rev() {
+                    // frame i was pushed by the frame below it; the throw
+                    // line of frame i is where IT called the next frame
+                    trace.push_str(&format!("#{i} {f}({l}): {desc}\n", i = frames.len() - 1 - i, f = f, l = l, desc = desc));
+                }
+                let _ = n;
+                trace.push_str(&format!("#{} {{main}}\n", frames.len()));
                 self.output.extend_from_slice(
                     format!(
-                        "\nFatal error: Uncaught {cname}: {msg} in {file}:{line}\nStack trace:\n#0 {{main}}\n  thrown in {file} on line {line}\n",
+                        "\nFatal error: Uncaught {cname}: {msg} in {file}:{line}\nStack trace:\n{trace}  thrown in {file} on line {line}\n",
                         file = self.entry_file,
                         line = line
                     )
@@ -400,6 +423,17 @@ impl Interp {
     }
 
     fn run_frame_body(&mut self, ops: &[crate::Op], tmps: &mut Vec<Value>, mut pc: usize) -> Result<Value, Value> {
+        // trace entries pushed by calls in THIS frame unwind with it
+        let base = self.call_stack.len();
+        self.frame_stack_base.push(base);
+        let r = self.run_frame_ops(ops, tmps, pc);
+        self.frame_stack_base.pop();
+        // frames unwound by a throw keep their entries until the trace is
+        // consumed (uncaught print) or a catch handler truncates
+        r
+    }
+
+    fn run_frame_ops(&mut self, ops: &[crate::Op], tmps: &mut Vec<Value>, mut pc: usize) -> Result<Value, Value> {
         while pc < ops.len() {
             let op = &ops[pc];
             self.current_line = op.line;
@@ -437,6 +471,35 @@ impl Interp {
                 crate::OpKind::TryEnd => {
                     self.try_stack.pop();
                     self.try_silence.pop();
+                    pc += 1;
+                }
+                crate::OpKind::MakeFcc => {
+                    // op1 = callee (fn name / object / "Cls::m"), op2 = method name
+                    let callee = self.load(op.op1.as_ref().unwrap(), tmps);
+                    let mname = String::from_utf8_lossy(&to_string(&self.load(op.op2.as_ref().unwrap(), tmps))).into_owned();
+                    let target = if !mname.is_empty() {
+                        Callable::Method(String::new(), mname, Some(callee))
+                    } else {
+                        match &callee {
+                            Value::Str(s) => {
+                                let t = String::from_utf8_lossy(&s.bytes).into_owned();
+                                if let Some((cls, m)) = t.split_once("::") {
+                                    Callable::Method(cls.to_string(), m.to_string(), None)
+                                } else {
+                                    Callable::Direct(callee.clone())
+                                }
+                            }
+                            _ => Callable::Direct(callee.clone()),
+                        }
+                    };
+                    let id = self.next_fcc_id;
+                    self.next_fcc_id += 1;
+                    self.fcc_targets.insert(id, target);
+                    let cv = Value::Closure(Rc::new(php_vm::ClosureVal {
+                        id,
+                        bound: RefCell::new(std::collections::HashMap::new()),
+                    }));
+                    self.store(&op.result, cv, tmps);
                     pc += 1;
                 }
                 crate::OpKind::MakeClosure => {
@@ -491,6 +554,10 @@ impl Interp {
                     // entering a handler unwinds `@`s opened inside the try
                     if let Some(d) = self.try_silence.pop() {
                         self.silence_depth = d;
+                    }
+                    // and discards trace entries from unwound frames
+                    if let Some(base) = self.frame_stack_base.last().copied() {
+                        self.call_stack.truncate(base);
                     }
                     if let Some(ex) = self.pending_exception.take() {
                         let vname = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
@@ -2284,13 +2351,44 @@ impl Interp {
                 _ => Value::Bool(false),
             },
             "array_map" => {
-                // array_map(callback, array) (single-array form)
-                if let (Some(cb), Some(Value::Array(arr))) = (argv.first(), argv.get(1)) {
-                    let cb = cb.clone();
+                // array_map(callback, ...arrays) — multiple arrays call the
+                // callback with one element from each, keyed by the FIRST array
+                if let Some(cb) = argv.first().cloned() {
+                    let arrays: Vec<Rc<PhpArray>> = argv
+                        .iter()
+                        .skip(1)
+                        .filter_map(|v| match v {
+                            Value::Array(a) => Some(a.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if arrays.is_empty() {
+                        return Value::Array(Rc::new(PhpArray::new()));
+                    }
+                    if arrays.len() == 1 {
+                        let arr = arrays[0].clone();
+                        let mut out = PhpArray::new();
+                        for (k, v) in arr.iter() {
+                            match self.call_callback(&cb, &[v.clone()]) {
+                                Ok(r) => out.insert(k.clone(), r),
+                                Err(e) => {
+                                    self.builtin_error = Some(e);
+                                    return Value::Null;
+                                }
+                            }
+                        }
+                        return Value::Array(Rc::new(out));
+                    }
+                    // multiple arrays: parallel iteration, int keys from 0
+                    let len = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
                     let mut out = PhpArray::new();
-                    for (k, v) in arr.iter() {
-                        match self.call_callback(&cb, &[v.clone()]) {
-                            Ok(r) => out.insert(k.clone(), r),
+                    for i in 0..len {
+                        let elems: Vec<Value> = arrays
+                            .iter()
+                            .map(|a| a.iter().nth(i).map(|(_, v)| v.clone()).unwrap_or(Value::Null))
+                            .collect();
+                        match self.call_callback(&cb, &elems) {
+                            Ok(r) => out.push(r),
                             Err(e) => {
                                 self.builtin_error = Some(e);
                                 return Value::Null;
@@ -4083,6 +4181,10 @@ impl Interp {
 
     /// Invoke a closure: bind params and captured variables.
     fn invoke_closure(&mut self, cl: &Rc<php_vm::ClosureVal>, argv: &[Value]) -> Result<Value, Value> {
+        // first-class callable: dispatch to the recorded target
+        if let Some(target) = self.fcc_targets.get(&cl.id).cloned() {
+            return self.invoke_callback(&target, argv);
+        }
         let Some((func, _uses)) = self.closures.get(&cl.id).cloned() else {
             return Ok(Value::Null);
         };
@@ -4403,8 +4505,20 @@ impl Interp {
         let saved_class = std::mem::replace(&mut self.current_class, class_ctx);
         let fname = self.caller_fn_name.clone();
         let _ = std::mem::replace(&mut self.caller_fn_name, fname.clone());
+        // stack trace: record the caller's line at this call
+        let call_desc = format!(
+            "{fname}({})",
+            argv.iter().map(|v| trace_arg(v)).collect::<Vec<_>>().join(", ")
+        );
+        let caller_line = self.current_line;
+        self.call_stack.push((self.entry_file.clone(), caller_line, call_desc));
         let mut ftmps: Vec<Value> = Vec::new();
         let ret = self.run_frame(&func.ops.ops, &mut ftmps);
+        // on throw the frames stay (the trace must survive unwinding);
+        // CatchBind / frame exit restore the base depth
+        if ret.is_ok() {
+            self.call_stack.pop();
+        }
         self.cvs = saved;
         self.static_cvs = saved_statics;
         self.global_cvs = saved_globals;
@@ -6091,6 +6205,20 @@ fn is_reflection_class(class: &str) -> bool {
             | "ReflectionAttribute"
             | "ReflectionException"
     )
+}
+
+/// Compact argument rendering for stack traces (php trace_arg style).
+fn trace_arg(v: &Value) -> String {
+    match v {
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => format!("{f}"),
+        Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Value::Null => "null".to_string(),
+        Value::Str(s) => format!("'{}'", String::from_utf8_lossy(&s.bytes)),
+        Value::Array(_) => "Array".to_string(),
+        Value::Object(o) => format!("Object({})", o.class),
+        _ => "null".to_string(),
+    }
 }
 
 fn is_runtime_error_value(v: &Value) -> Option<Value> {    match v {
