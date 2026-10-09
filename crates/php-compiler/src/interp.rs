@@ -908,6 +908,7 @@ impl Interp {
             },
             CastString => Value::Str(PhpStr::new(to_string(&a))),
             CoalesceOp => Value::Bool(!matches!(a, Value::Null)),
+            IsNotNull => Value::Bool(!matches!(a, Value::Null)),
             GenValid => {
                 // op1 = subject (array or generator), op2 = last fetched value
                 match &a {

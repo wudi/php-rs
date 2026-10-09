@@ -969,6 +969,34 @@ impl Compiler {
                 self.ops.emit_new(&cname, argv, Some(t.clone()));
                 t
             }
+            ExprKind::NullsafeMethodCall(obj, name, args) => {
+                // obj?->m(...): a null obj short-circuits the call, yielding null
+                let o = self.expr(obj);
+                let t = self.tmp();
+                let ok = self.tmp();
+                self.emit(OpKind::IsNotNull, o.clone(), None, Some(ok.clone()));
+                let jz = self.emit(OpKind::JmpZEx, ok, None, None);
+                let argv: Vec<Operand> = match args {
+                    Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
+                    None => Vec::new(),
+                };
+                let mname = match name {
+                    MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
+                    MemberName::Expr(_) => String::new(),
+                };
+                self.ops.emit_method_call(o, &mname, argv, Some(t.clone()));
+                let jmp = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                let null_at = self.ops.ops.len();
+                if let Some(op) = self.ops.ops.get_mut(jz) {
+                    op.jump = Some(null_at);
+                }
+                self.emit(OpKind::Assign, t.clone(), Some(Operand::Const(Value::Null)), None);
+                let end = self.ops.ops.len();
+                if let Some(op) = self.ops.ops.get_mut(jmp) {
+                    op.jump = Some(end);
+                }
+                t
+            }
             ExprKind::MethodCall(obj, name, args) => {
                 let o = self.expr(obj);
                 let argv: Vec<Operand> = match args {
