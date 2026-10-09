@@ -163,6 +163,10 @@ pub struct Interp {
     constants: std::collections::HashMap<Vec<u8>, Value>,
     // output buffer stack; echo appends to the innermost buffer when active.
     ob_stack: Vec<Vec<u8>>,
+    // error_reporting() level (E_ALL & ~E_NOTICE etc. bitmask).
+    error_reporting_level: i64,
+    // stack of user error handlers (set_error_handler).
+    error_handlers: Vec<Value>,
     next_gen_id: u64,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
@@ -210,6 +214,8 @@ impl Interp {
             builtin_error: None,
             constants: std::collections::HashMap::new(),
             ob_stack: Vec::new(),
+            error_reporting_level: 30719, // E_ALL
+            error_handlers: Vec::new(),
             statics: std::collections::HashMap::new(),
             class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
@@ -2245,6 +2251,33 @@ impl Interp {
                 Value::Int(php_mktime(hr, min, sec, mon, day, yr))
             }
             "time" => Value::Int(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)),
+            "error_reporting" => {
+                let old = self.error_reporting_level;
+                if let Some(v) = argv.first() {
+                    self.error_reporting_level = to_num(v).as_i64();
+                }
+                Value::Int(old)
+            }
+            "set_error_handler" => {
+                let old = self.error_handlers.last().cloned().unwrap_or(Value::Null);
+                if let Some(cb) = argv.first() {
+                    self.error_handlers.push(cb.clone());
+                }
+                old
+            }
+            "restore_error_handler" => {
+                self.error_handlers.pop();
+                Value::Bool(true)
+            }
+            "trigger_error" | "user_error" => {
+                let msg = argv.first().map(|v| to_string(v)).unwrap_or_default();
+                let level = argv.get(1).map(|v| to_num(v).as_i64()).unwrap_or(1024); // E_USER_NOTICE
+                // honor the reporting level
+                if self.error_reporting_level & level != 0 {
+                    self.raise_error(level, &String::from_utf8_lossy(&msg));
+                }
+                Value::Bool(true)
+            }
             "ob_start" => {
                 self.ob_stack.push(Vec::new());
                 Value::Bool(true)
@@ -3482,6 +3515,40 @@ impl Interp {
             class: Rc::from("TypeError"),
             props: RefCell::new(props),
         }))
+    }
+
+    /// Raise a user notice/warning (trigger_error) or internal warning.
+    fn raise_error(&mut self, level: i64, msg: &str) {
+        // handlers suppress the default output when they return true
+        if let Some(h) = self.error_handlers.last().cloned() {
+            let argv = vec![
+                Value::Int(level),
+                Value::Str(PhpStr::new(msg.as_bytes().to_vec())),
+                Value::Str(PhpStr::new(self.entry_file.as_bytes().to_vec())),
+                Value::Int(self.current_line as i64),
+            ];
+            let handled = matches!(self.call_callback(&h, &argv), Ok(v) if !v.is_falsy());
+            if handled {
+                return;
+            }
+        }
+        let kind = match level {
+            2 => "Warning",
+            8 => "Notice",
+            512 => "Warning",
+            1024 => "Notice",
+            8192 => "Deprecated",
+            _ => "Warning",
+        };
+        let out = format!(
+            "\n{kind}: {msg} in {file} on line {line}\n",
+            file = self.entry_file,
+            line = self.current_line
+        );
+        match self.ob_stack.last_mut() {
+            Some(buf) => buf.extend_from_slice(out.as_bytes()),
+            None => self.output.extend_from_slice(out.as_bytes()),
+        }
     }
 
     /// Emit a PHP-format warning into the output stream.
