@@ -1037,6 +1037,107 @@ impl Compiler {
                 );
                 t
             }
+            ExprKind::ArrowFn(a) => {
+                let my_id = self.next_closure_id;
+                self.next_closure_id += 1;
+                let param_names: Vec<String> = a
+                    .params
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+                    .collect();
+                let mut fc = Compiler::new();
+                fc.filename = self.filename.clone();
+                fc.next_closure_id = self.next_closure_id;
+                for p in &a.params {
+                    fc.cv(&String::from_utf8_lossy(&p.name).into_owned());
+                }
+                // body: return <expr>;
+                let ret = fc.expr(&a.body);
+                fc.ops.emit(OpKind::Return, Some(ret), None, None);
+                let params: Vec<String> = a
+                    .params
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+                    .collect();
+                let types: Vec<Option<crate::ParamType>> =
+                    a.params.iter().map(|p| param_type(&p.ty)).collect();
+                let defaults: Vec<Option<Value>> = a
+                    .params
+                    .iter()
+                    .map(|p| match &p.default {
+                        Some(d) => match &d.kind {
+                            ExprKind::Int(i) => Some(Value::Int(*i)),
+                            ExprKind::Float(x) => Some(Value::Float(*x)),
+                            ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
+                            _ => None,
+                        },
+                        None => None,
+                    })
+                    .collect();
+                let by_ref: Vec<bool> = a.params.iter().map(|p| p.by_ref).collect();
+                // auto-capture: every CV used in the body but not a parameter
+                let param_set: std::collections::HashSet<&String> = params.iter().collect();
+                let uses: Vec<String> = fc
+                    .cv
+                    .iter()
+                    .filter(|n| !param_set.contains(*n))
+                    .cloned()
+                    .collect();
+                // transitive captures must be CVs of THIS closure frame too
+                let mut cv_names = fc.cv.clone();
+                let inner_names: Vec<String> = fc
+                    .closure_uses
+                    .values()
+                    .flatten()
+                    .filter(|n| !param_names.contains(*n) && !cv_names.contains(*n))
+                    .cloned()
+                    .collect();
+                for n in &inner_names {
+                    cv_names.push(n.clone());
+                }
+                let mut ops = fc.ops;
+                ops.cv_names = cv_names;
+                self.next_closure_id = fc.next_closure_id;
+                let inner_uses: Vec<String> = fc
+                    .closure_uses
+                    .values()
+                    .flatten()
+                    .filter(|n| !param_names.contains(*n))
+                    .cloned()
+                    .collect();
+                let saw_yield = fc.saw_yield;
+                for (nid, nf) in fc.closures {
+                    self.closures.insert(nid, nf);
+                }
+                for (nid, nu) in fc.closure_uses {
+                    self.closure_uses.insert(nid, nu);
+                }
+                // arrow fn auto-capture: own body CVs + transitive inner uses
+                let mut all_uses = uses;
+                for n in &inner_uses {
+                    if !all_uses.contains(n) {
+                        all_uses.push(n.clone());
+                    }
+                }
+                self.closures.insert(
+                    my_id,
+                    crate::Function { ops, params, types, defaults, by_ref, is_generator: fc.saw_yield },
+                );
+                self.closure_uses.insert(my_id, all_uses);
+                // make the transitive names visible in THIS frame too so an
+                // enclosing closure/arrow chain can capture them
+                for n in &inner_uses {
+                    self.cv(&n);
+                }
+                let t = self.tmp();
+                self.emit(
+                    OpKind::MakeClosure,
+                    Operand::Const(Value::Int(my_id as i64)),
+                    None,
+                    Some(t.clone()),
+                );
+                t
+            }
             ExprKind::Closure(c) => {
                 // allocate THIS closure's id before compiling the body so that
                 // nested closures continue the sequence
@@ -1088,6 +1189,7 @@ impl Compiler {
                 ops.cv_names = fc.cv;
                 let id = my_id;
                 self.next_closure_id = fc.next_closure_id;
+                let inner_uses_snapshot = fc.closure_uses.clone();
                 for (nid, nf) in fc.closures {
                     self.closures.insert(nid, nf);
                 }

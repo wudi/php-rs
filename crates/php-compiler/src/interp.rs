@@ -1288,6 +1288,56 @@ impl Interp {
                 ),
                 _ => Value::Bool(false),
             },
+            "array_map" => {
+                // array_map(callback, array) (single-array form)
+                if let (Some(cb), Some(Value::Array(arr))) = (argv.first(), argv.get(1)) {
+                    let cb = cb.clone();
+                    let mut out = PhpArray::new();
+                    for (k, v) in arr.iter() {
+                        if let Ok(r) = self.call_callback(&cb, &[v.clone()]) {
+                            out.insert(k.clone(), r);
+                        }
+                    }
+                    return Value::Array(Rc::new(out));
+                }
+                Value::Array(Rc::new(PhpArray::new()))
+            }
+            "array_filter" => {
+                if let (Some(Value::Array(arr)), cb) = (argv.first(), argv.get(1)) {
+                    let cb = cb.cloned();
+                    let mut out = PhpArray::new();
+                    for (k, v) in arr.iter() {
+                        let keep = match &cb {
+                            Some(f) => self
+                                .call_callback(f, &[v.clone()])
+                                .map(|r| !r.is_falsy())
+                                .unwrap_or(true),
+                            None => !v.is_falsy(),
+                        };
+                        if keep {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    return Value::Array(Rc::new(out));
+                }
+                Value::Array(Rc::new(PhpArray::new()))
+            }
+            "array_sum" => match argv.first() {
+                Some(Value::Array(arr)) => {
+                    let mut acc = Value::Int(0);
+                    for (_, v) in arr.iter() {
+                        acc = match (acc, v.clone()) {
+                            (Value::Int(a), Value::Int(b)) => match a.checked_add(b) {
+                                Some(s) => Value::Int(s),
+                                None => Value::Float(a as f64 + b as f64),
+                            },
+                            (a, b) => Value::Float(to_num(&a).as_f64() + to_num(&b).as_f64()),
+                        };
+                    }
+                    acc
+                }
+                _ => Value::Int(0),
+            },
             "abs" => match argv.first() {
                 Some(Value::Int(i)) => Value::Int(i.abs()),
                 Some(Value::Float(f)) => Value::Float(f.abs()),

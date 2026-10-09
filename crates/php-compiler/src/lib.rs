@@ -362,6 +362,16 @@ mod tests {
     }
 
     #[test]
+    fn arrow_uses_dbg() {
+        let src = std::fs::read("/tmp/af4.php").unwrap();
+        let prog = php_parser::parse(&src).unwrap();
+        let compiled = compile_program(&prog);
+        for (id, (f, uses)) in &compiled.closures {
+            println!("closure {id}: uses={uses:?} cv_names={:?}", f.ops.cv_names);
+        }
+    }
+
+    #[test]
     fn generator_dbg() {
         let prog = php_parser::parse(b"<?php function gen($n) { for ($i = 0; $i < $n; $i++) { yield $i; } }").unwrap();
         let compiled = compile_program(&prog);
