@@ -31,6 +31,21 @@ pub struct ClassDef {
     pub consts: std::collections::HashMap<String, Value>,
 }
 
+/// Is this array literal a destructuring target (not a value)?
+fn is_destructure_target(items: &[Option<ArrayItem>]) -> bool {
+    items.iter().all(|it| match it {
+        None => true,
+        Some(it) => {
+            matches!(it.unpack, false)
+                && match &it.value.kind {
+                    ExprKind::Var(_) => true,
+                    ExprKind::Array(_, inner) => is_destructure_target(inner),
+                    _ => false,
+                }
+        }
+    })
+}
+
 /// Map a declared parameter type to a coercion target.
 fn param_type(t: &Option<php_ast::Type>) -> Option<crate::ParamType> {
     use crate::ParamType::*;
@@ -477,8 +492,26 @@ impl Compiler {
                     let kidx = self.expr(k);
                     self.emit(OpKind::FetchKey, arr.clone(), Some(pos.clone()), Some(kidx));
                 }
-                let v = self.expr(value);
-                self.emit(OpKind::Assign, v, Some(t), None);
+                // value binding; a list literal destructure the element
+                match &value.kind {
+                    ExprKind::Array(_, items) if is_destructure_target(items) => {
+                        // bind each target from t[key]
+                        for (idx, item) in items.iter().enumerate() {
+                            let Some(it) = item else { continue };
+                            let key = match &it.key {
+                                Some(k) => self.expr(k),
+                                None => Operand::Const(Value::Int(idx as i64)),
+                            };
+                            let elem = self.tmp();
+                            self.emit(OpKind::FetchDimR, t.clone(), Some(key), Some(elem.clone()));
+                            self.assign(&it.value, elem);
+                        }
+                    }
+                    _ => {
+                        let v = self.expr(value);
+                        self.emit(OpKind::Assign, v, Some(t), None);
+                    }
+                }
                 for st in body {
                     self.stmt(st);
                 }
@@ -1471,6 +1504,33 @@ impl Compiler {
                     Some(Operand::Const(Value::str(pname))),
                     Some(value.clone()),
                 );
+                value
+            }
+            ExprKind::Array(_, items) if is_destructure_target(items) => {
+                // list()/[] destructuring: store the RHS once, then bind each
+                // nameable element by its key
+                let rhs = self.tmp();
+                self.emit(OpKind::Assign, rhs.clone(), Some(value.clone()), None);
+                for (idx, item) in items.iter().enumerate() {
+                    let Some(it) = item else { continue }; // holes are skipped
+                    let key = match &it.key {
+                        Some(k) => self.expr(k),
+                        None => Operand::Const(Value::Int(idx as i64)),
+                    };
+                    // element value: rhs[key]
+                    let elem = self.tmp();
+                    self.emit(OpKind::FetchDimR, rhs.clone(), Some(key), Some(elem.clone()));
+                    // bind nested targets or plain variables
+                    match &it.value.kind {
+                        ExprKind::Var(_) => {
+                            self.assign(&it.value, elem);
+                        }
+                        ExprKind::Array(_, inner) if is_destructure_target(inner) => {
+                            self.assign(&it.value, elem);
+                        }
+                        _ => {}
+                    }
+                }
                 value
             }
             ExprKind::Dim(base, idx) if matches!(&base.kind, ExprKind::Prop(..)) => {
