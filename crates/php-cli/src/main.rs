@@ -48,6 +48,7 @@ fn main() -> ExitCode {
                     Ok(compiled) => {
                         let mut interp = php_compiler::Interp::new(compiled.main.cv_names.len());
                         interp.load_functions(compiled.functions);
+                        interp.load_classes(compiled.classes);
                         interp.run(&compiled.main.ops, &compiled.main.cv_names);
                         use std::io::Write;
                         std::io::stdout().write_all(&interp.output).unwrap();

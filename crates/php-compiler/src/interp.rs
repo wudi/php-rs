@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use php_vm::{Num, PhpArray, PhpStr, Value};
+use php_vm::{Num, ObjRef, PhpArray, PhpStr, Value};
 
 
 /// Rewrite CV slot operands in a copied op list through a slot map
@@ -39,8 +39,11 @@ pub struct Interp {
     pub cvs: Vec<Value>,
     pub output: Vec<u8>,
     functions: std::collections::HashMap<String, crate::Function>,
+    classes: std::collections::HashMap<String, crate::ClassDef>,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
+    /// Class static properties keyed by (class, prop name).
+    class_statics: std::collections::HashMap<(String, String), Value>,
     /// The top-level (main) frame's CVs — `global` binds these by name.
     globals: Vec<Value>,
     global_names: Vec<String>,
@@ -50,6 +53,8 @@ pub struct Interp {
     global_cvs: Vec<Option<usize>>,
     /// CV names of the running frame (for global name lookup).
     current_cv_names: Vec<String>,
+    /// The class context of the running frame (for self::/parent::).
+    current_class: Option<String>,
     /// Working directory for resolving include paths.
     pub cwd: String,
     /// Canonical paths already included (for *_once).
@@ -62,12 +67,15 @@ impl Interp {
             cvs: vec![Value::Null; n_cvs],
             output: Vec::new(),
             functions: std::collections::HashMap::new(),
+            classes: std::collections::HashMap::new(),
             statics: std::collections::HashMap::new(),
+            class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
             global_names: Vec::new(),
             static_cvs: Vec::new(),
             global_cvs: Vec::new(),
             current_cv_names: Vec::new(),
+            current_class: None,
             cwd: std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             included: std::collections::HashSet::new(),
         }
@@ -75,6 +83,22 @@ impl Interp {
 
     pub fn load_functions(&mut self, fns: std::collections::HashMap<String, crate::Function>) {
         self.functions = fns;
+    }
+
+    pub fn load_classes(&mut self, classes: std::collections::HashMap<String, crate::ClassDef>) {
+        // fill in each def's own name; seed static properties
+        for (name, def) in classes {
+            let mut def = def;
+            def.name = name.clone();
+            for (pname, default, is_static) in &def.props {
+                if *is_static {
+                    self.class_statics
+                        .entry((name.clone(), pname.clone()))
+                        .or_insert_with(|| default.clone().unwrap_or(Value::Null));
+                }
+            }
+            self.classes.insert(name, def);
+        }
     }
 
     pub fn run(&mut self, ops: &[crate::Op], cv_names: &[String]) {
@@ -188,6 +212,62 @@ impl Interp {
                     self.store(&op.result, v, tmps);
                     pc += 1;
                 }
+                crate::OpKind::New => {
+                    let cname = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
+                    let argv: Vec<Value> = op
+                        .args
+                        .iter()
+                        .map(|o| self.load(o, tmps))
+                        .collect();
+                    let v = self.construct(&cname, &argv);
+                    self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
+                crate::OpKind::MethodCall => {
+                    let obj = self.load(op.op1.as_ref().unwrap(), tmps);
+                    let mname = String::from_utf8_lossy(&to_string(&self.load(op.op2.as_ref().unwrap(), tmps))).into_owned();
+                    let argv: Vec<Value> = op
+                        .args
+                        .iter()
+                        .map(|o| self.load(o, tmps))
+                        .collect();
+                    let v = self.call_method(&obj, &mname, &argv);
+                    self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
+                crate::OpKind::StaticCallOp => {
+                    let word = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
+                    let mname = String::from_utf8_lossy(&to_string(&self.load(op.op2.as_ref().unwrap(), tmps))).into_owned();
+                    let argv: Vec<Value> = op
+                        .args
+                        .iter()
+                        .map(|o| self.load(o, tmps))
+                        .collect();
+                    // resolve parent/self/static against the running frame's $this
+                    let this_slot = self.current_cv_names.iter().position(|n| n == "this");
+                    let this = this_slot.and_then(|i| self.cvs.get(i)).cloned();
+                    let target_class = self.resolve_class_word(&word);
+                    let func = self.find_method(&target_class, &mname);
+                    let v = match (func, &this) {
+                        (Some(f), Some(obj)) => {
+                            // parent::method() with $this: receiver keeps $this,
+                            // class context is the resolved target
+                            self.invoke_with_class_and_this(
+                                &f,
+                                &argv,
+                                Some(target_class.clone()),
+                                Some(obj.clone()),
+                            )
+                        }
+                        (Some(f), None) => {
+                            // static call: class context = resolved target class
+                            self.invoke_with_class(&f, &argv, Some(target_class.clone()))
+                        }
+                        _ => Value::Null,
+                    };
+                    self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
                 crate::OpKind::Inc => {
                     let path = self.load(op.op1.as_ref().unwrap(), tmps);
                     let flag = match op.op2.as_ref() {
@@ -274,6 +354,25 @@ impl Interp {
                             }
                         }
                         _ => {}
+                    }
+                    pc += 1;
+                }
+                crate::OpKind::AssignStaticProp => {
+                    // op1 = class word, op2 = prop name, value in result
+                    let word = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
+                    let pname = String::from_utf8_lossy(&to_string(&self.load(op.op2.as_ref().unwrap(), tmps))).into_owned();
+                    let val = self.load(op.result.as_ref().unwrap(), tmps);
+                    let target = self.resolve_class_word(&word);
+                    self.class_statics.insert((target, pname), val);
+                    pc += 1;
+                }
+                crate::OpKind::AssignProp => {
+                    // op1 = object, op2 = prop name, value in result
+                    let obj = self.load(op.op1.as_ref().unwrap(), tmps);
+                    let name = self.load(op.op2.as_ref().unwrap(), tmps);
+                    let val = self.load(op.result.as_ref().unwrap(), tmps);
+                    if let Value::Object(o) = &obj {
+                        o.props.borrow_mut().insert(crate::value_key(&name), val);
                     }
                     pc += 1;
                 }
@@ -392,6 +491,42 @@ impl Interp {
                 v => Value::Int(!to_num(&v).as_i64()),
             },
             CastString => Value::Str(PhpStr::new(to_string(&a))),
+            InstanceofOp => {
+                let cname = String::from_utf8_lossy(&to_string(b.as_ref().unwrap_or(&Value::Null))).into_owned();
+                match &a {
+                    Value::Object(o) => Value::Bool(self.class_is_a(&o.class.to_string(), &cname)),
+                    Value::Null => Value::Bool(false),
+                    _ => Value::Bool(false),
+                }
+            }
+            FetchStaticProp => {
+                let cname = String::from_utf8_lossy(&to_string(&a)).into_owned();
+                let pname = String::from_utf8_lossy(&to_string(b.as_ref().unwrap_or(&Value::Null))).into_owned();
+                let target = self.resolve_class_word(&cname);
+                self.class_statics
+                    .get(&(target, pname))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            }
+            FetchPropR => {
+                let name = to_string(b.as_ref().unwrap_or(&Value::Null));
+                match &a {
+                    Value::Object(o) => o
+                        .props
+                        .borrow()
+                        .get(&php_vm::Key::Str(PhpStr::new(name)))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                }
+            }
+            FetchClassConst => {
+                let cname = to_string(&a);
+                let const_name = to_string(b.as_ref().unwrap_or(&Value::Null));
+                let cname = String::from_utf8_lossy(&cname).into_owned();
+                let const_name = String::from_utf8_lossy(&const_name).into_owned();
+                self.lookup_class_const(&cname, &const_name)
+            }
             UnsetOp => {
                 // handled in run() for CVs (needs &mut cvs); scalar form here is a no-op
                 Value::Null
@@ -882,6 +1017,15 @@ impl Interp {
                     return Value::Bool(false);
                 };
                 let compiled = crate::compile_program_in(&prog, &file.to_string_lossy());
+                // merge functions/classes into the global tables
+                for (n, f) in &compiled.functions {
+                    self.functions.entry(n.clone()).or_insert_with(|| f.clone());
+                }
+                for (n, c) in &compiled.classes {
+                    let mut c = c.clone();
+                    c.name = n.clone();
+                    self.classes.entry(n.clone()).or_insert(c);
+                }
                 // run in the CURRENT variable scope: map the included code's
                 // CV slots onto this frame's slots by name, adding new ones.
                 let old_names = self.current_cv_names.clone();
@@ -914,6 +1058,168 @@ impl Interp {
                 }
             }
         }
+    }
+
+    /// Instantiate a class (declared props + defaults), run the constructor.
+    fn construct(&mut self, class: &str, argv: &[Value]) -> Value {
+        let Some(def) = self.classes.get(class).cloned() else {
+            return Value::Null;
+        };
+        let mut props = PhpArray::new();
+        // include inherited declared properties
+        let chain = self.class_chain(&def);
+        for d in &chain {
+            for (name, default, _static) in &d.props {
+                props.insert(
+                    php_vm::Key::Str(PhpStr::new(name.as_bytes().to_vec())),
+                    default.clone().unwrap_or(Value::Null),
+                );
+            }
+        }
+        let obj = Value::Object(Rc::new(ObjRef {
+            class: Rc::from(class),
+            props: RefCell::new(props),
+        }));
+        // constructor
+        if let Some(ctor) = chain.iter().rev().find_map(|d| d.methods.get("__construct").cloned()) {
+            self.invoke_method(&obj, &ctor, argv);
+        }
+        obj
+    }
+
+    /// The class + its ancestors, root first.
+    fn class_chain(&self, def: &crate::ClassDef) -> Vec<crate::ClassDef> {
+        let mut chain = vec![def.clone()];
+        let mut cur = def.extends.as_ref().and_then(|p| self.classes.get(p).cloned());
+        while let Some(d) = cur {
+            cur = d.extends.as_ref().and_then(|p| self.classes.get(p).cloned());
+            chain.insert(0, d);
+        }
+        chain
+    }
+
+    /// Find a method by name walking the inheritance chain.
+    fn find_method(&self, class: &str, method: &str) -> Option<crate::Function> {
+        let mut cur = self.classes.get(class).cloned();
+        while let Some(d) = cur {
+            if let Some(m) = d.methods.get(method) {
+                return Some(m.clone());
+            }
+            cur = d.extends.as_ref().and_then(|p| self.classes.get(p).cloned());
+        }
+        None
+    }
+
+    fn lookup_class_const(&self, class: &str, name: &str) -> Value {
+        let mut cur = self.classes.get(class).cloned();
+        while let Some(d) = cur {
+            if let Some(v) = d.consts.get(name) {
+                return v.clone();
+            }
+            cur = d.extends.as_ref().and_then(|p| self.classes.get(p).cloned());
+        }
+        Value::Null
+    }
+
+    /// Call a method on an object, binding $this.
+    fn call_method(&mut self, obj: &Value, method: &str, argv: &[Value]) -> Value {
+        let class = match obj {
+            Value::Object(o) => o.class.to_string(),
+            _ => return Value::Null,
+        };
+        let Some(func) = self.find_method(&class, method) else {
+            return Value::Null;
+        };
+        self.invoke_method(obj, &func, argv)
+    }
+
+    fn invoke_method(&mut self, obj: &Value, func: &crate::Function, argv: &[Value]) -> Value {
+        let class_ctx = match obj {
+            Value::Object(o) => Some(o.class.to_string()),
+            _ => None,
+        };
+        // bind $this into a fresh frame through the shared setup
+        let mut fargv = argv.to_vec();
+        let _ = &mut fargv;
+        self.invoke_with_class_and_this(func, argv, class_ctx, Some(obj.clone()))
+    }
+
+    /// Common frame setup; `class_ctx` sets the self::/parent:: context.
+    fn invoke_with_class(
+        &mut self,
+        func: &crate::Function,
+        argv: &[Value],
+        class_ctx: Option<String>,
+    ) -> Value {
+        self.invoke_with_class_and_this(func, argv, class_ctx, None)
+    }
+
+    /// Frame setup with an optional `$this` receiver.
+    fn invoke_with_class_and_this(
+        &mut self,
+        func: &crate::Function,
+        argv: &[Value],
+        class_ctx: Option<String>,
+        this: Option<Value>,
+    ) -> Value {
+        let mut frame = vec![Value::Null; func.ops.cv_names.len()];
+        // bind $this into its reserved slot
+        if let (Some(slot), Some(obj)) = (func.ops.cv_names.iter().position(|n| n == "this"), this) {
+            frame[slot] = obj;
+        }
+        for (i, p) in func.params.iter().enumerate() {
+            if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+                frame[slot] = argv
+                    .get(i)
+                    .cloned()
+                    .or_else(|| func.defaults.get(i).cloned().flatten())
+                    .unwrap_or(Value::Null);
+            }
+        }
+        let saved = std::mem::replace(&mut self.cvs, frame);
+        let saved_statics = std::mem::take(&mut self.static_cvs);
+        let saved_globals = std::mem::take(&mut self.global_cvs);
+        let saved_names = std::mem::replace(&mut self.current_cv_names, func.ops.cv_names.clone());
+        let saved_class = std::mem::replace(&mut self.current_class, class_ctx);
+        let mut ftmps: Vec<Value> = Vec::new();
+        let ret = self.run_frame(&func.ops.ops, &mut ftmps);
+        self.cvs = saved;
+        self.static_cvs = saved_statics;
+        self.global_cvs = saved_globals;
+        self.current_cv_names = saved_names;
+        self.current_class = saved_class;
+        ret
+    }
+
+    /// Resolve self/static/parent words against the frame's class context.
+    fn resolve_class_word(&self, word: &str) -> String {
+        match word {
+            "self" | "static" => self.current_class.clone().unwrap_or_else(|| word.to_string()),
+            "parent" => {
+                let c = self.current_class.clone().unwrap_or_else(|| word.to_string());
+                self.classes.get(&c).and_then(|d| d.extends.clone()).unwrap_or(c)
+            }
+            other => other.to_string(),
+        }
+    }
+
+    /// Is `class` a (transitive) subclass-or-self of `ancestor`?
+    fn class_is_a(&self, class: &str, ancestor: &str) -> bool {
+        if class == ancestor {
+            return true;
+        }
+        let mut cur = self.classes.get(class);
+        while let Some(d) = cur {
+            if d.interfaces.iter().any(|i| i == ancestor) {
+                return true;
+            }
+            match &d.extends {
+                Some(p) if p == ancestor => return true,
+                Some(p) => cur = self.classes.get(p),
+                None => return false,
+            }
+        }
+        false
     }
 
     fn echo(&mut self, v: &Value) {

@@ -84,6 +84,15 @@ pub enum OpKind {
     AssignDim,
     MakeRef,
     Inc,
+    New,
+    MethodCall,
+    FetchPropR,
+    AssignProp,
+    FetchClassConst,
+    StaticCallOp,
+    InstanceofOp,
+    FetchStaticProp,
+    AssignStaticProp,
     StaticInit,
     BindGlobal,
     UnsetOp,
@@ -123,6 +132,57 @@ impl OpArray {
         self.ops.len() - 1
     }
 
+    /// Object construction: op1 = class name const, args = argv.
+    pub fn emit_new(&mut self, class: &str, args: Vec<Operand>, result: Option<Operand>) -> usize {
+        self.ops.push(Op {
+            kind: OpKind::New,
+            op1: Some(Operand::Const(Value::str(class))),
+            op2: None,
+            result,
+            args,
+            jump: None,
+        });
+        self.ops.len() - 1
+    }
+
+    /// Instance method call: op1 = object, op2 = method name, args = argv.
+    pub fn emit_method_call(
+        &mut self,
+        obj: Operand,
+        method: &str,
+        args: Vec<Operand>,
+        result: Option<Operand>,
+    ) -> usize {
+        self.ops.push(Op {
+            kind: OpKind::MethodCall,
+            op1: Some(obj),
+            op2: Some(Operand::Const(Value::str(method))),
+            result,
+            args,
+            jump: None,
+        });
+        self.ops.len() - 1
+    }
+
+    /// Static method call: op1 = class word, op2 = method name, args = argv.
+    pub fn emit_static_call(
+        &mut self,
+        class: &str,
+        method: &str,
+        args: Vec<Operand>,
+        result: Option<Operand>,
+    ) -> usize {
+        self.ops.push(Op {
+            kind: OpKind::StaticCallOp,
+            op1: Some(Operand::Const(Value::str(class))),
+            op2: Some(Operand::Const(Value::str(method))),
+            result,
+            args,
+            jump: None,
+        });
+        self.ops.len() - 1
+    }
+
     /// Static declaration: op1 = CV slot, op2 = unique id, args = [init].
     pub fn emit_static(&mut self, cv: Operand, id: u64, init: Option<Operand>) -> usize {
         self.ops.push(Op {
@@ -159,7 +219,7 @@ pub use php_vm::{Num, PhpArray};
 mod compile;
 mod interp;
 
-pub use compile::{compile_program, compile_program_in, Compiled, Function};
+pub use compile::{compile_program, compile_program_in, Compiled, Function, ClassDef};
 pub use interp::Interp;
 
 /// Array key for a `Value` key expression (zend: array_key_to_index).
@@ -236,6 +296,31 @@ mod tests {
         assert_eq!(out, b"5");
         let out = run(b"<?php function fib($n) { $a = 0; $b = 1; for ($i = 0; $i < $n; $i++) { $t = $a + $b; $a = $b; $b = $t; } return $a; } echo fib(10);");
         assert_eq!(out, b"55");
+    }
+
+    #[test]
+    fn static_assign_opcodes() {
+        let prog = php_parser::parse(
+            b"<?php class C { static function f() { self::$n = 5; } }",
+        )
+        .unwrap();
+        println!("AST: {:#?}", prog);
+        let compiled = compile_program(&prog);
+        let c = compiled.classes.get("C").unwrap();
+        let f = c.methods.get("f").unwrap();
+        for (i, op) in f.ops.ops.iter().enumerate() {
+            println!("{i}: {:?}", op.kind);
+        }
+    }
+
+    #[test]
+    fn class_collection_dbg() {
+        let prog = php_parser::parse(b"<?php class P { function __construct() { $this->x = 1; } }").unwrap();
+        let compiled = compile_program(&prog);
+        println!("classes: {:?}", compiled.classes.keys().collect::<Vec<_>>());
+        for (n, c) in &compiled.classes {
+            println!("{n} methods: {:?}", c.methods.keys().collect::<Vec<_>>());
+        }
     }
 
     #[test]

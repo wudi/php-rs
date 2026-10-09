@@ -12,6 +12,21 @@ use crate::{OpArray, OpKind, Operand};
 pub struct Compiled {
     pub main: OpArray,
     pub functions: std::collections::HashMap<String, Function>,
+    pub classes: std::collections::HashMap<String, ClassDef>,
+}
+
+/// A compiled class: method functions plus declared property defaults.
+#[derive(Clone, Debug)]
+pub struct ClassDef {
+    pub name: String,
+    pub extends: Option<String>,
+    /// Implemented interface names (transitively via parents at runtime).
+    pub interfaces: Vec<String>,
+    pub methods: std::collections::HashMap<String, Function>,
+    /// Typed property declarations: name -> (default, is_static, visibility).
+    pub props: Vec<(String, Option<Value>, bool)>,
+    /// Class constants.
+    pub consts: std::collections::HashMap<String, Value>,
 }
 
 /// A compiled userland function.
@@ -39,7 +54,7 @@ pub fn compile_program_in(program: &Program, filename: &str) -> Compiled {
     c.ops.emit(OpKind::Return, Some(Operand::Const(Value::Null)), None, None);
     let mut main = c.ops;
     main.cv_names = c.cv;
-    Compiled { main, functions: c.functions }
+    Compiled { main, functions: c.functions, classes: c.classes }
 }
 
 struct Compiler {
@@ -51,6 +66,7 @@ struct Compiler {
     /// Unique id source for static declarations.
     next_static_id: u64,
     functions: std::collections::HashMap<String, Function>,
+    classes: std::collections::HashMap<String, ClassDef>,
     /// Jump sites needing the end-of-construct target (break), by depth.
     break_stack: Vec<Vec<usize>>,
     /// Jump sites needing the loop-continue target, by depth.
@@ -68,6 +84,7 @@ impl Compiler {
             filename: String::new(),
             next_static_id: 0,
             functions: std::collections::HashMap::new(),
+            classes: std::collections::HashMap::new(),
             break_stack: Vec::new(),
             continue_stack: Vec::new(),
             loop_headers: Vec::new(),
@@ -295,6 +312,7 @@ impl Compiler {
                 let v = e.as_ref().map(|e| self.expr_to(e)).unwrap_or(Operand::Const(Value::Null));
                 self.emit(OpKind::Return, v, None, None);
             }
+            StmtKind::Class(c) => self.compile_class(c),
             StmtKind::Function(f) => {
                 // compile the body into a separate op array with fresh state
                 let mut fc = Compiler::new();
@@ -796,6 +814,118 @@ impl Compiler {
                 };
                 Operand::Const(v)
             }
+            ExprKind::New(class, args) => {
+                // only simple class names for now
+                let cname = match &class.kind {
+                    ExprKind::Name(n) => String::from_utf8_lossy(&n.text).into_owned(),
+                    _ => String::new(),
+                };
+                let argv: Vec<Operand> = args.iter().map(|a| self.expr(&a.value)).collect();
+                let t = self.tmp();
+                self.ops.emit_new(&cname, argv, Some(t.clone()));
+                t
+            }
+            ExprKind::MethodCall(obj, name, args) => {
+                let o = self.expr(obj);
+                let argv: Vec<Operand> = match args {
+                    Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
+                    None => Vec::new(),
+                };
+                let mname = match name {
+                    MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
+                    MemberName::Expr(_) => String::new(),
+                };
+                let t = self.tmp();
+                self.ops.emit_method_call(
+                    o,
+                    &mname,
+                    argv,
+                    Some(t.clone()),
+                );
+                t
+            }
+            ExprKind::StaticProp(class, prop) => {
+                let cname = match &class.kind {
+                    ExprKind::Name(n) => String::from_utf8_lossy(&n.text).into_owned(),
+                    _ => String::new(),
+                };
+                let pname = match &prop.kind {
+                    ExprKind::Var(n) => String::from_utf8_lossy(n).into_owned(),
+                    _ => String::new(),
+                };
+                let t = self.tmp();
+                self.emit(
+                    OpKind::FetchStaticProp,
+                    Operand::Const(Value::str(cname)),
+                    Some(Operand::Const(Value::str(pname))),
+                    Some(t.clone()),
+                );
+                t
+            }
+            ExprKind::Prop(obj, name) => {
+                let o = self.expr(obj);
+                let mname = match name {
+                    MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
+                    MemberName::Expr(_) => String::new(),
+                };
+                let t = self.tmp();
+                self.emit(OpKind::FetchPropR, o, Some(Operand::Const(Value::str(mname))), Some(t.clone()));
+                t
+            }
+            ExprKind::StaticCall(class, name, args) => {
+                // class name: parent/self/static resolved at runtime
+                let cname = match &class.kind {
+                    ExprKind::Name(n) => match &n.text[..] {
+                        b"parent" | b"self" | b"static" => String::from_utf8_lossy(&n.text).into_owned(),
+                        _ => String::from_utf8_lossy(&n.text).into_owned(),
+                    },
+                    _ => String::new(),
+                };
+                let argv: Vec<Operand> = match args {
+                    Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
+                    None => Vec::new(),
+                };
+                let mname = match name {
+                    MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
+                    MemberName::Expr(_) => String::new(),
+                };
+                let t = self.tmp();
+                self.ops.emit_static_call(&cname, &mname, argv, Some(t.clone()));
+                t
+            }
+            ExprKind::ClassConst(class, name) => {
+                let cname = match &class.kind {
+                    ExprKind::Name(n) => String::from_utf8_lossy(&n.text).into_owned(),
+                    _ => String::new(),
+                };
+                let const_name = match name {
+                    MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
+                    MemberName::Expr(_) => String::new(),
+                };
+                let t = self.tmp();
+                self.emit(
+                    OpKind::FetchClassConst,
+                    Operand::Const(Value::str(cname)),
+                    Some(Operand::Const(Value::str(const_name))),
+                    Some(t.clone()),
+                );
+                t
+            }
+            ExprKind::Instanceof(obj, class) => {
+                let o = self.expr(obj);
+                let cname = match &class.kind {
+                    ExprKind::Name(n) => String::from_utf8_lossy(&n.text).into_owned(),
+                    _ => String::new(),
+                };
+                let t = self.tmp();
+                self.emit(
+                    OpKind::InstanceofOp,
+                    o,
+                    Some(Operand::Const(Value::str(cname))),
+                    Some(t.clone()),
+                );
+                t
+            }
             ExprKind::Include(kind, path) => {
                 let v = self.expr(path);
                 let t = self.tmp();
@@ -845,6 +975,94 @@ impl Compiler {
         }
     }
 
+    /// Compile a class declaration into the class table.
+    fn compile_class(&mut self, c: &ClassDecl) {
+        let name = String::from_utf8_lossy(c.name.as_ref().unwrap()).into_owned();
+        let extends = c.extends.first().map(|n| String::from_utf8_lossy(&n.text).into_owned());
+        let mut methods = std::collections::HashMap::new();
+        let mut props = Vec::new();
+        let mut consts = std::collections::HashMap::new();
+        for m in &c.members {
+            match m {
+                Member::Method(meth) => {
+                    let mut fc = Compiler::new();
+                    // $this occupies a reserved CV slot (name "this")
+                    let this = fc.cv("this");
+                    let _ = this;
+                    for st in meth.body.iter().flatten() {
+                        fc.stmt(st);
+                    }
+                    fc.ops.emit(OpKind::Return, Some(Operand::Const(Value::Null)), None, None);
+                    let params = meth
+                        .params
+                        .iter()
+                        .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+                        .collect();
+                    let defaults = meth
+                        .params
+                        .iter()
+                        .map(|p| match &p.default {
+                            Some(d) => match &d.kind {
+                                ExprKind::Int(i) => Some(Value::Int(*i)),
+                                ExprKind::Float(x) => Some(Value::Float(*x)),
+                                ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
+                                ExprKind::Const(n) => match &n.text[..] {
+                                    b"true" => Some(Value::Bool(true)),
+                                    b"false" => Some(Value::Bool(false)),
+                                    b"null" => Some(Value::Null),
+                                    _ => None,
+                                },
+                                _ => None,
+                            },
+                            None => None,
+                        })
+                        .collect();
+                    let by_ref = meth.params.iter().map(|p| p.by_ref).collect();
+                    let mname = String::from_utf8_lossy(&meth.name).into_owned();
+                    let mut ops = fc.ops;
+                    ops.cv_names = fc.cv;
+                    methods.insert(mname, Function { ops, params, defaults, by_ref });
+                }
+                Member::Properties { modifiers, props: plist, .. } => {
+                    for p in plist {
+                        let default = match &p.default {
+                            Some(d) => match &d.kind {
+                                ExprKind::Int(i) => Some(Value::Int(*i)),
+                                ExprKind::Float(x) => Some(Value::Float(*x)),
+                                ExprKind::Str(s) => Some(Value::Str(PhpStr::new(s.clone()))),
+                                _ => None,
+                            },
+                            None => None,
+                        };
+                        let is_static = modifiers.is_static;
+                        props.push((String::from_utf8_lossy(&p.name).into_owned(), default, is_static));
+                    }
+                }
+                Member::Consts { consts: clist, .. } => {
+                    for cn in clist {
+                        let v = match &cn.value.kind {
+                            ExprKind::Int(i) => Value::Int(*i),
+                            ExprKind::Float(x) => Value::Float(*x),
+                            ExprKind::Str(s) => Value::Str(PhpStr::new(s.clone())),
+                            _ => Value::Null,
+                        };
+                        consts.insert(String::from_utf8_lossy(&cn.name).into_owned(), v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let interfaces = c
+            .implements
+            .iter()
+            .map(|n| String::from_utf8_lossy(&n.text).into_owned())
+            .collect();
+        self.classes.insert(
+            name,
+            ClassDef { name: String::new(), extends, interfaces, methods, props, consts },
+        );
+    }
+
     /// The assignable slot for `= &`: CV/TMP operands.
     fn assign_target(&mut self, target: &Expr) -> Operand {
         self.expr(target)
@@ -860,6 +1078,37 @@ impl Compiler {
             ExprKind::Var(name) => {
                 let cv = self.cv(&String::from_utf8_lossy(name).into_owned());
                 self.emit(OpKind::Assign, cv, Some(value.clone()), None);
+                value
+            }
+            ExprKind::Prop(obj, name) => {
+                let o = self.expr(obj);
+                let mname = match name {
+                    MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
+                    MemberName::Expr(_) => String::new(),
+                };
+                self.emit(
+                    OpKind::AssignProp,
+                    o,
+                    Some(Operand::Const(Value::str(mname))),
+                    Some(value.clone()),
+                );
+                value
+            }
+            ExprKind::StaticProp(class, prop) => {
+                let cname = match &class.kind {
+                    ExprKind::Name(n) => String::from_utf8_lossy(&n.text).into_owned(),
+                    _ => String::new(),
+                };
+                let pname = match &prop.kind {
+                    ExprKind::Var(n) => String::from_utf8_lossy(n).into_owned(),
+                    _ => String::new(),
+                };
+                self.emit(
+                    OpKind::AssignStaticProp,
+                    Operand::Const(Value::str(cname)),
+                    Some(Operand::Const(Value::str(pname))),
+                    Some(value.clone()),
+                );
                 value
             }
             ExprKind::Dim(base, idx) => {

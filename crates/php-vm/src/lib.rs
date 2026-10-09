@@ -19,7 +19,7 @@ pub enum Value {
     Float(f64),
     Str(Rc<PhpStr>),
     Array(Rc<PhpArray>),
-    Object(ObjRef),
+    Object(Rc<ObjRef>),
     /// A `&$var` reference.
     Ref(Rc<RefCell<Value>>),
 }
@@ -62,10 +62,16 @@ fn hash_str(bytes: &[u8]) -> u32 {
     h
 }
 
-#[derive(Clone, Debug)]
 pub struct ObjRef {
     pub class: Rc<str>,
-    // properties etc. land with object support
+    /// Declared + dynamic properties, insertion-ordered.
+    pub props: RefCell<PhpArray>,
+}
+
+impl std::fmt::Debug for ObjRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjRef").field("class", &self.class).finish()
+    }
 }
 
 impl Value {
