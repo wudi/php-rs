@@ -29,6 +29,7 @@ fn remap_cvs(ops: &[crate::Op], map: &[Option<usize>]) -> Vec<crate::Op> {
                 .iter()
                 .map(|a| remap(&Some(a.clone()), map).unwrap())
                 .collect(),
+            arg_names: op.arg_names.clone(),
             jump: op.jump,
             line: op.line,
             discard: op.discard,
@@ -88,6 +89,41 @@ fn builtin_exception_method(obj: &Value, method: &str) -> Option<Value> {
         "getFile" => Some(prop(b"file")),
         "getLine" => Some(prop(b"line")),
         "getPrevious" => Some(Value::Null),
+        "getTrace" => Some(prop(b"trace")),
+        "getTraceAsString" => {
+            // rebuild "#i file(line): fn(args)" from the stored trace
+            let mut out = String::new();
+            if let Value::Array(t) = prop(b"trace") {
+                for (i, (_, frame)) in t.iter().enumerate() {
+                    if let Value::Array(f) = frame {
+                        let g = |k: &str| -> Option<String> {
+                            f.get(&php_vm::Key::Str(PhpStr::new(k.as_bytes().to_vec())))
+                                .map(|v| String::from_utf8_lossy(&to_string(v)).into_owned())
+                        };
+                        let file = g("file").unwrap_or_default();
+                        let line = g("line").unwrap_or_default();
+                        let func = g("function").unwrap_or_default();
+                        let args = match f.get(&php_vm::Key::Str(PhpStr::new(b"args".to_vec()))) {
+                            Some(Value::Array(a)) => a
+                                .iter()
+                                .map(|(_, v)| String::from_utf8_lossy(&to_string(v)).into_owned())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            _ => String::new(),
+                        };
+                        out.push_str(&format!("#{i} {file}({line}): {func}({args})\n"));
+                    }
+                }
+            }
+            out.push_str(&format!("#{} {{main}}", {
+                // count frames
+                match prop(b"trace") {
+                    Value::Array(t) => t.len(),
+                    _ => 0,
+                }
+            }));
+            Some(Value::Str(PhpStr::new(out.into_bytes())))
+        }
         "__toString" => Some(Value::Str(PhpStr::new(
             format!(
                 "{}: {}",
@@ -941,6 +977,8 @@ impl Interp {
                         if op.discard && func.attrs.iter().any(|(n, _)| n == "NoDiscard") {
                             self.nodiscard_warning("function", &name);
                         }
+                        // named arguments bind by parameter name
+                        let argv = self.reorder_named(&argv, &op.arg_names, &func.params, &func.defaults);
                         let v = self.invoke_with_class_and_this(&func, &argv, None, None);
                         self.caller_fn_name = saved_fname;
                         let v = match v {
@@ -1104,6 +1142,17 @@ impl Interp {
                             }
                         }
                     }
+                    // named arguments bind by the method's parameter names
+                    let argv = match &obj {
+                        Value::Object(o) => {
+                            let class = o.class.to_string();
+                            match self.find_method(&class, &mname) {
+                                Some(f) => self.reorder_named(&argv, &op.arg_names, &f.params, &f.defaults),
+                                None => argv,
+                            }
+                        }
+                        _ => argv,
+                    };
                     let v = match self.call_method(&obj, &mname, &argv) {
                         Ok(v) => v,
                         Err(ex) => match self.catch_in_frame(ops, pc, &ex) {
@@ -4083,7 +4132,28 @@ impl Interp {
                 argv.get(1).cloned().unwrap_or(Value::Int(0)),
             );
             props.insert(php_vm::Key::Str(PhpStr::new(b"file".to_vec())), Value::Str(PhpStr::new(self.entry_file.as_bytes().to_vec())));
-            props.insert(php_vm::Key::Str(PhpStr::new(b"line".to_vec())), Value::Int(0));
+            props.insert(php_vm::Key::Str(PhpStr::new(b"line".to_vec())), Value::Int(self.current_line as i64));
+            // capture the trace at construction (php semantics: trace is
+            // recorded when the exception object is created, not thrown)
+            let mut trace = PhpArray::new();
+            for (f, l, desc) in self.call_stack.iter().rev() {
+                let mut frame = PhpArray::new();
+                frame.insert(php_vm::Key::Str(PhpStr::new(b"file".to_vec())), Value::Str(PhpStr::new(f.as_bytes().to_vec())));
+                frame.insert(php_vm::Key::Str(PhpStr::new(b"line".to_vec())), Value::Int(*l as i64));
+                // split "fn(args)" back into function + args
+                let (fname, args_str) = desc.split_once('(').unwrap_or((desc.as_str(), ")"));
+                let mut args = PhpArray::new();
+                let inner_args = args_str.strip_suffix(')').unwrap_or(args_str);
+                // args were rendered php-style; recover the raw strings as
+                // string values (trace args are approximations)
+                for a in split_trace_args(inner_args) {
+                    args.push(Value::Str(PhpStr::new(a.into_bytes())));
+                }
+                frame.insert(php_vm::Key::Str(PhpStr::new(b"function".to_vec())), Value::Str(PhpStr::new(fname.as_bytes().to_vec())));
+                frame.insert(php_vm::Key::Str(PhpStr::new(b"args".to_vec())), Value::Array(Rc::new(args)));
+                trace.push(Value::Array(Rc::new(frame)));
+            }
+            props.insert(php_vm::Key::Str(PhpStr::new(b"trace".to_vec())), Value::Array(Rc::new(trace)));
             self.next_obj_handle += 1;
             return Ok(Value::Object(Rc::new(ObjRef {
                 class: Rc::from(class),
@@ -4697,6 +4767,58 @@ impl Interp {
             }
             _ => None,
         }
+    }
+
+    /// Reorder call arguments so named labels bind to the parameter list.
+    /// Unbound slots fall back to the declared defaults.
+    fn reorder_named(
+        &self,
+        argv: &[Value],
+        names: &[Option<String>],
+        params: &[String],
+        defaults: &[Option<Value>],
+    ) -> Vec<Value> {
+        if names.iter().all(|n| n.is_none()) || params.is_empty() {
+            return argv.to_vec();
+        }
+        let mut out: Vec<Option<Value>> = vec![None; params.len()];
+        let mut extra: Vec<Value> = Vec::new();
+        // positional args fill slots by their positional index (skipping
+        // slots already claimed by a named arg), php-style
+        let mut used: Vec<bool> = vec![false; params.len()];
+        for (i, v) in argv.iter().enumerate() {
+            if let Some(name) = names.get(i).and_then(|n| n.as_ref()) {
+                if let Some(slot) = params.iter().position(|p| p == name) {
+                    out[slot] = Some(v.clone());
+                    used[slot] = true;
+                } else {
+                    extra.push(v.clone());
+                }
+            }
+        }
+        let mut pos = 0usize;
+        for (i, v) in argv.iter().enumerate() {
+            if names.get(i).and_then(|n| n.as_ref()).is_none() {
+                while pos < used.len() && used[pos] {
+                    pos += 1;
+                }
+                if pos < out.len() {
+                    out[pos] = Some(v.clone());
+                    used[pos] = true;
+                    pos += 1;
+                } else {
+                    extra.push(v.clone());
+                }
+            }
+        }
+        out.into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                s.or_else(|| defaults.get(i).cloned().flatten())
+                    .unwrap_or(Value::Null)
+            })
+            .chain(extra)
+            .collect()
     }
 
     fn invoke_callback(&mut self, cb: &Callable, argv: &[Value]) -> Result<Value, Value> {
@@ -6205,6 +6327,30 @@ fn is_reflection_class(class: &str) -> bool {
             | "ReflectionAttribute"
             | "ReflectionException"
     )
+}
+
+/// Split a rendered "a, 'b,c', Array" arg list back into parts.
+fn split_trace_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    for ch in s.chars() {
+        match ch {
+            '\'' => {
+                in_str = !in_str;
+                cur.push(ch);
+            }
+            ',' if !in_str => {
+                out.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
 }
 
 /// Compact argument rendering for stack traces (php trace_arg style).

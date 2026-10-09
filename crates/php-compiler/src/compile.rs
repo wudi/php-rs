@@ -103,6 +103,24 @@ fn const_expr_value(e: &Expr) -> Option<Value> {
     }
 }
 
+/// Compile an argument list, rejecting positional-after-named (php fatal).
+fn compile_args(c: &mut Compiler, list: &[Arg]) -> Vec<Operand> {
+    let mut saw_named = false;
+    for a in list {
+        if a.name.is_some() {
+            saw_named = true;
+        } else if saw_named {
+            eprintln!(
+                "\nFatal error: Cannot use positional argument after named argument in {file} on line {line}\nStack trace:\n#0 {{main}}",
+                file = c.filename,
+                line = c.current_line
+            );
+            std::process::exit(255);
+        }
+    }
+    list.iter().map(|a| c.expr(&a.value)).collect()
+}
+
 /// Normalize attribute name (strip a leading `\`) and evaluate constant args,
 /// keeping the named-argument label so `message:`/`since:` resolve correctly.
 fn compile_attrs(attrs: &[Attribute]) -> Vec<(String, Vec<(Option<String>, Value)>)> {
@@ -984,7 +1002,18 @@ impl Compiler {
                     return t;
                 }
                 let argv: Vec<Operand> = match args {
-                    Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
+                    Some(list) => compile_args(self, list),
+                    None => Vec::new(),
+                };
+                let arg_names: Vec<Option<String>> = match args {
+                    Some(list) => list
+                        .iter()
+                        .map(|a| {
+                            a.name
+                                .as_ref()
+                                .map(|n| String::from_utf8_lossy(n).into_owned())
+                        })
+                        .collect(),
                     None => Vec::new(),
                 };
                 let t = self.tmp();
@@ -1002,6 +1031,7 @@ impl Compiler {
                     op2: None,
                     result: Some(t.clone()),
                     args: argv,
+                    arg_names,
                     jump: None,
                     line: self.current_line,
                     discard: false,
@@ -1139,7 +1169,10 @@ impl Compiler {
                 };
                 let argv: Vec<Operand> = args.iter().map(|a| self.expr(&a.value)).collect();
                 let t = self.tmp();
-                self.ops.emit_new(&cname, argv, Some(t.clone()));
+                let i = self.ops.emit_new(&cname, argv, Some(t.clone()));
+                if let Some(op) = self.ops.ops.get_mut(i) {
+                    op.line = self.current_line;
+                }
                 t
             }
             ExprKind::NullsafeMethodCall(obj, name, args) => {
@@ -1149,7 +1182,7 @@ impl Compiler {
                 self.emit(OpKind::IsNotNull, o.clone(), None, Some(ok.clone()));
                 let jz = self.emit(OpKind::JmpZEx, ok, None, None);
                 let argv: Vec<Operand> = match args {
-                    Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
+                    Some(list) => compile_args(self, list),
                     None => Vec::new(),
                 };
                 let mname = match name {
@@ -1157,7 +1190,14 @@ impl Compiler {
                     MemberName::Expr(_) => String::new(),
                 };
                 let t = self.tmp();
-                self.ops.emit_method_call(o, &mname, argv, Some(t.clone()), self.current_line);
+                let names: Vec<Option<String>> = match args {
+                    Some(list) => list
+                        .iter()
+                        .map(|a| a.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                self.ops.emit_method_call(o, &mname, argv, Some(t.clone()), self.current_line, names);
                 let jmp = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
                 let null_at = self.ops.ops.len();
                 if let Some(op) = self.ops.ops.get_mut(jz) {
@@ -1188,7 +1228,14 @@ impl Compiler {
                     return t;
                 }
                 let argv: Vec<Operand> = match args {
-                    Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
+                    Some(list) => compile_args(self, list),
+                    None => Vec::new(),
+                };
+                let names: Vec<Option<String>> = match args {
+                    Some(list) => list
+                        .iter()
+                        .map(|a| a.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()))
+                        .collect(),
                     None => Vec::new(),
                 };
                 let t = self.tmp();
@@ -1198,6 +1245,7 @@ impl Compiler {
                     argv,
                     Some(t.clone()),
                     self.current_line,
+                    names,
                 );
                 t
             }
@@ -1259,7 +1307,7 @@ impl Compiler {
                     _ => String::new(),
                 };
                 let argv: Vec<Operand> = match args {
-                    Some(list) => list.iter().map(|a| self.expr(&a.value)).collect(),
+                    Some(list) => compile_args(self, list),
                     None => Vec::new(),
                 };
                 let mname = match name {
