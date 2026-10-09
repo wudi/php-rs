@@ -204,6 +204,8 @@ pub struct Interp {
     error_handlers: Vec<Value>,
     // Closure::bind receivers keyed by closure id.
     closure_this: std::collections::HashMap<u64, Value>,
+    // Closure::bind scopes (class names) keyed by closure id.
+    closure_scope: std::collections::HashMap<u64, String>,
     // preg matches to write into the third argument's CV (by-ref emulation).
     pending_matches: Option<PhpArray>,
     // property hooks currently executing (class, prop) — inner accesses
@@ -259,6 +261,7 @@ impl Interp {
             error_reporting_level: 30719, // E_ALL
             error_handlers: Vec::new(),
             closure_this: std::collections::HashMap::new(),
+            closure_scope: std::collections::HashMap::new(),
             pending_matches: None,
             active_hooks: std::collections::HashSet::new(),
             statics: std::collections::HashMap::new(),
@@ -316,7 +319,7 @@ impl Interp {
         for (name, def) in classes {
             let mut def = def;
             def.name = name.clone();
-            for (pname, default, is_static, _pty, _vis) in &def.props {
+            for (pname, default, is_static, _pty, _vis, _svis) in &def.props {
                 if *is_static {
                     self.class_statics
                         .entry((name.clone(), pname.clone()))
@@ -1106,7 +1109,38 @@ impl Interp {
                             .classes
                             .get(&class)
                             .and_then(|d| find_prop_meta(&class, d, &prop_name, self));
-                        if let Some((t, vis)) = declared {
+                        if let Some((t, vis, set_vis)) = declared {
+                            // asymmetric write visibility takes precedence on writes
+                            if set_vis > 0 {
+                                let caller_class = self.current_class.clone();
+                                let allowed = match &caller_class {
+                                    Some(c) => {
+                                        if set_vis == 2 {
+                                            c == &class
+                                        } else {
+                                            self.class_is_a(c, &class)
+                                        }
+                                    }
+                                    None => false,
+                                };
+                                if !allowed {
+                                    let m = format!(
+                                        "Cannot access {} property {}::${}",
+                                        if set_vis == 2 { "private" } else { "protected" },
+                                        class,
+                                        prop_name
+                                    );
+                                    let ex = self.type_error(&m);
+                                    match self.catch_in_frame(ops, pc, &ex) {
+                                        Some(h) => {
+                                            self.pending_exception = Some(ex);
+                                            pc = h;
+                                            continue;
+                                        }
+                                        None => return Err(ex),
+                                    }
+                                }
+                            }
                             // visibility check
                             if vis > 0 {
                                 let caller_class = self.current_class.clone();
@@ -1138,22 +1172,24 @@ impl Interp {
                                     }
                                 }
                             }
-                            if self.coerce_arg(&val, &Some(t.clone())).is_err() {
-                                let m = format!(
-                                    "Cannot assign {} to property {}::${} of type {}",
-                                    get_type_name(&val),
-                                    class,
-                                    String::from_utf8_lossy(&to_string(&name)),
-                                    type_name(&t)
-                                );
-                                let ex = self.type_error(&m);
-                                match self.catch_in_frame(ops, pc, &ex) {
-                                    Some(h) => {
-                                        self.pending_exception = Some(ex);
-                                        pc = h;
-                                        continue;
+                            if let Some(pt) = &t {
+                                if self.coerce_arg(&val, &Some(pt.clone())).is_err() {
+                                    let m = format!(
+                                        "Cannot assign {} to property {}::${} of type {}",
+                                        get_type_name(&val),
+                                        class,
+                                        String::from_utf8_lossy(&to_string(&name)),
+                                        type_name(pt)
+                                    );
+                                    let ex = self.type_error(&m);
+                                    match self.catch_in_frame(ops, pc, &ex) {
+                                        Some(h) => {
+                                            self.pending_exception = Some(ex);
+                                            pc = h;
+                                            continue;
+                                        }
+                                        None => return Err(ex),
                                     }
-                                    None => return Err(ex),
                                 }
                             }
                         }
@@ -1388,6 +1424,37 @@ impl Interp {
             }
             FetchPropR => {
                 let name = to_string(b.as_ref().unwrap_or(&Value::Null));
+                // read visibility for declared properties
+                if let Value::Object(o) = &a {
+                    let class = o.class.to_string();
+                    let prop_str = String::from_utf8_lossy(&name).into_owned();
+                    if let Some(def) = self.classes.get(&class) {
+                        if let Some((_, vis, _)) = find_prop_meta(&class, def, &prop_str, self) {
+                            if vis > 0 {
+                                let caller_class = self.current_class.clone();
+                                let allowed = match &caller_class {
+                                    Some(c) => {
+                                        if vis == 2 {
+                                            c == &class
+                                        } else {
+                                            self.class_is_a(c, &class)
+                                        }
+                                    }
+                                    None => false,
+                                };
+                                if !allowed {
+                                    let m = format!(
+                                        "Cannot access {} property {}::${}",
+                                        if vis == 2 { "private" } else { "protected" },
+                                        class,
+                                        prop_str
+                                    );
+                                    return self.type_error(&m);
+                                }
+                            }
+                        }
+                    }
+                }
                 // property hooks: get hook intercepts reads
                 if let Value::Object(o) = &a {
                     let class = o.class.to_string();
@@ -2958,7 +3025,7 @@ impl Interp {
         // include inherited declared properties
         let chain = self.class_chain(&def);
         for d in &chain {
-            for (name, default, _static, _pty, _vis) in &d.props {
+            for (name, default, _static, _pty, _vis, _svis) in &d.props {
                 props.insert(
                     php_vm::Key::Str(PhpStr::new(name.as_bytes().to_vec())),
                     default.clone().unwrap_or(Value::Null),
@@ -3059,7 +3126,9 @@ impl Interp {
         let saved_statics = std::mem::take(&mut self.static_cvs);
         let saved_globals = std::mem::take(&mut self.global_cvs);
         let saved_names = std::mem::replace(&mut self.current_cv_names, func.ops.cv_names.clone());
-        let saved_class = std::mem::replace(&mut self.current_class, None);
+        // Closure::bind scope becomes the class context (visibility)
+        let bound_scope = self.closure_scope.get(&cl.id).cloned();
+        let saved_class = std::mem::replace(&mut self.current_class, bound_scope);
         let mut ftmps: Vec<Value> = Vec::new();
         let ret = self.run_frame(&func.ops.ops, &mut ftmps);
         self.cvs = saved;
@@ -3945,6 +4014,10 @@ impl Interp {
                 bound: RefCell::new(cl.bound.borrow().clone()),
             });
             self.closure_this.insert(id, bound_this);
+            if let Some(Value::Str(scope)) = argv.get(2) {
+                self.closure_scope
+                    .insert(id, String::from_utf8_lossy(&scope.bytes).into_owned());
+            }
             return Value::Closure(new_cl);
         }
         Value::Null
@@ -4579,14 +4652,10 @@ fn find_prop_meta(
     def: &crate::ClassDef,
     prop: &str,
     interp: &Interp,
-) -> Option<(crate::ParamType, u8)> {
-    for (name, _, _, ty, vis) in &def.props {
+) -> Option<(Option<crate::ParamType>, u8, u8)> {
+    for (name, _, _, ty, vis, set_vis) in &def.props {
         if name == prop {
-            // typed props may be None (untyped); untyped typed-check skips
-            if let Some(t) = ty {
-                return Some((t.clone(), *vis));
-            }
-            return Some((crate::ParamType::Named(String::new()), *vis));
+            return Some((ty.clone(), *vis, *set_vis));
         }
     }
     match &def.extends {

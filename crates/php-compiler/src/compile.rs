@@ -37,8 +37,9 @@ pub struct ClassDef {
     /// Implemented interface names (transitively via parents at runtime).
     pub interfaces: Vec<String>,
     pub methods: std::collections::HashMap<String, crate::Function>,
-    /// Typed property declarations: name, default, is_static, type, visibility.
-    pub props: Vec<(String, Option<Value>, bool, Option<crate::ParamType>, u8)>,
+    /// Typed property declarations: name, default, is_static, type, get-vis,
+    /// set-vis (asymmetric visibility).
+    pub props: Vec<(String, Option<Value>, bool, Option<crate::ParamType>, u8, u8)>,
     /// Class constants.
     pub consts: std::collections::HashMap<String, Value>,
 }
@@ -1533,8 +1534,8 @@ impl Compiler {
                     for tname in traits {
                         let tn = String::from_utf8_lossy(&tname.text).into_owned();
                         if let Some(t) = self.classes.get(&tn) {
-                            for (pname, default, is_static, pty, vis) in &t.props {
-                                props.push((pname.clone(), default.clone(), *is_static, pty.clone(), *vis));
+                            for (pname, default, is_static, pty, vis, svis) in &t.props {
+                                props.push((pname.clone(), default.clone(), *is_static, pty.clone(), *vis, *svis));
                             }
                             for (mname, f) in &t.methods {
                                 methods.insert(mname.clone(), f.clone());
@@ -1566,7 +1567,7 @@ impl Compiler {
                                 || p.modifiers.private
                                 || p.modifiers.readonly
                             {
-                                props.push((String::from_utf8_lossy(&p.name).into_owned(), None, false, param_type(&p.ty), 0));
+                                props.push((String::from_utf8_lossy(&p.name).into_owned(), None, false, param_type(&p.ty), 0, 0));
                             }
                         }
                     }
@@ -1642,6 +1643,18 @@ impl Compiler {
                 }
                 Member::Properties { modifiers, props: plist, ty, .. } => {
                     let pty = param_type(ty);
+                    // asymmetric visibility: read from the main modifiers,
+                    // write from the (set) modifiers when present
+                    let set_vis = if modifiers.private_set {
+                        2u8
+                    } else if modifiers.protected_set {
+                        1u8
+                    } else if modifiers.public_set {
+                        0u8
+                    } else {
+                        // inherit the main visibility
+                        if modifiers.private { 2u8 } else if modifiers.protected { 1u8 } else { 0u8 }
+                    };
                     // property hooks -> synthetic methods bound at runtime
                     for p in plist {
                         if let Some(hooks) = &p.hooks {
@@ -1742,7 +1755,7 @@ impl Compiler {
                         };
                         let is_static = modifiers.is_static;
                         let vis = if modifiers.private { 2u8 } else if modifiers.protected { 1u8 } else { 0u8 };
-                        props.push((String::from_utf8_lossy(&p.name).into_owned(), default, is_static, pty.clone(), vis));
+                        props.push((String::from_utf8_lossy(&p.name).into_owned(), default, is_static, pty.clone(), vis, set_vis));
                     }
                 }
                 Member::Consts { consts: clist, .. } => {
