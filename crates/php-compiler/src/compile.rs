@@ -847,14 +847,14 @@ impl Compiler {
                 let fname = String::from_utf8_lossy(&f.name).into_owned();
                 self.functions.insert(name, crate::Function { name: fname, ret_by_ref: f.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx, attrs: compile_attrs(self, &f.attrs) });
             }
-            StmtKind::Foreach { subject, key, value, by_ref: _, body } => {
+            StmtKind::Foreach { subject, key, value, by_ref, body } => {
                 self.break_stack.push(Vec::new());
                 self.continue_stack.push(Vec::new());
                 // FE_RESET / FE_FETCH pattern: iterator state lives in a TMP
                 // holding the array (position via a second counter TMP).
                 let subj = self.expr(subject);
                 let arr = self.tmp();
-                self.emit(OpKind::Assign, arr.clone(), Some(subj), None);
+                self.emit(OpKind::Assign, arr.clone(), Some(subj.clone()), None);
                 let pos = self.tmp();
                 self.emit(
                     OpKind::Assign,
@@ -863,9 +863,31 @@ impl Compiler {
                     None,
                 );
                 let start = self.ops.ops.len();
+                // by-ref value over a plain variable: fetch the element as a
+                // Ref cell of the subject's own array (writes alias back)
+                let ref_base = if *by_ref
+                    && matches!(value.kind, ExprKind::Var(_))
+                    && matches!(&subj, Operand::Cvs(_))
+                {
+                    Some(subj.clone())
+                } else {
+                    None
+                };
                 // FetchElem: value = arr[pos] (or one generator step)
                 let t = self.tmp();
-                self.emit(OpKind::FetchElem, arr.clone(), Some(pos.clone()), Some(t.clone()));
+                match (&ref_base, &value.kind) {
+                    (Some(base), ExprKind::Var(_)) => {
+                        self.emit(
+                            OpKind::FetchElemRef,
+                            base.clone(),
+                            Some(pos.clone()),
+                            Some(t.clone()),
+                        );
+                    }
+                    _ => {
+                        self.emit(OpKind::FetchElem, arr.clone(), Some(pos.clone()), Some(t.clone()));
+                    }
+                }
                 // validity probe: arrays end at null; generators end when done
                 let valid = self.tmp();
                 self.emit(OpKind::GenValid, arr.clone(), Some(t.clone()), Some(valid.clone()));
@@ -892,7 +914,13 @@ impl Compiler {
                     }
                     _ => {
                         let v = self.expr(value);
-                        self.emit(OpKind::Assign, v, Some(t), None);
+                        if ref_base.is_some() {
+                            // by-ref value: alias the element cell (a plain
+                            // Assign would deref the tmp through load())
+                            self.emit(OpKind::MakeRef, v, Some(t), None);
+                        } else {
+                            self.emit(OpKind::Assign, v, Some(t), None);
+                        }
                     }
                 }
                 for st in body {

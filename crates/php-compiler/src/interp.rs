@@ -618,6 +618,54 @@ impl Interp {
             let op = &ops[pc];
             self.current_line = op.line;
             match op.kind {
+                crate::OpKind::FetchElemRef => {
+                    // foreach by-ref: op1 = base CV, op2 = position;
+                    // convert that element of the CV's array into a Ref cell
+                    // and return the cell (body writes then alias the element)
+                    let pos = self
+                        .load(op.op2.as_ref().unwrap(), tmps)
+                        .deref_clone();
+                    let pos = match pos {
+                        Value::Int(i) => i,
+                        _ => 0,
+                    };
+                    let v = match op.op1.as_ref().unwrap() {
+                        o @ crate::Operand::Cvs(_) => {
+                            let base = self.load(o, tmps);
+                            match base {
+                                Value::Array(arr) => {
+                                    let mut arr2 = (*arr).clone();
+                                    let items: Vec<php_vm::Key> =
+                                        arr2.iter().map(|(k, _)| k).collect();
+                                    if (pos as usize) >= items.len() {
+                                        Value::Null
+                                    } else {
+                                        let key = items[pos as usize].clone();
+                                        let cur = arr2.get(&key).cloned().unwrap_or(Value::Null);
+                                        let cell = match cur {
+                                            Value::Ref(r) => r,
+                                            v => {
+                                                let r = Rc::new(RefCell::new(v));
+                                                arr2.insert(key, Value::Ref(r.clone()));
+                                                self.store(
+                                                    &Some(o.clone()),
+                                                    Value::Array(Rc::new(arr2)),
+                                                    tmps,
+                                                );
+                                                r
+                                            }
+                                        };
+                                        Value::Ref(cell)
+                                    }
+                                }
+                                _ => Value::Null,
+                            }
+                        }
+                        _ => Value::Null,
+                    };
+                    self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
                 crate::OpKind::Echo => {
                     let v = self.load(op.op1.as_ref().unwrap(), tmps);
                     self.echo(&v);
@@ -1903,9 +1951,18 @@ impl Interp {
                     match &mut arr {
                         Value::Array(a) => {
                             let a = Rc::make_mut(a);
-                            match key {
-                                Value::Null => a.push(val),
-                                k => a.insert(crate::value_key(&k), val),
+                            // writing over a Ref element goes through the cell
+                            // (the element is aliased, e.g. foreach &$v)
+                            if let k @ Value::Null = key {
+                                let _ = k;
+                                a.push(val);
+                            } else {
+                                let k = crate::value_key(&key);
+                                if let Some(Value::Ref(cell)) = a.get(&k).cloned() {
+                                    *cell.borrow_mut() = val;
+                                } else {
+                                    a.insert(k, val);
+                                }
                             }
                         }
                         Value::Str(s) => {

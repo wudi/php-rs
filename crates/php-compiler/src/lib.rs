@@ -87,6 +87,9 @@ pub enum OpKind {
     AddArrayUnpack,
     FetchElem,
     FetchKey,
+    /// foreach by-ref element fetch: convert element at pos (int index in
+    /// insertion order) of the base CV's array into a Ref cell and return it.
+    FetchElemRef,
     PostIncOp,
     FetchDimR,
     FetchDimW,
