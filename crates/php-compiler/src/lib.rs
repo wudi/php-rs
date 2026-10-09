@@ -106,6 +106,7 @@ pub enum OpKind {
     GenValid,
     FetchConst,
     CloneOp,
+    IssetOp,
     IsNotNull,
     YieldOp,
     GetReturnOp,

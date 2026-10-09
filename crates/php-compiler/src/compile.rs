@@ -594,9 +594,9 @@ impl Compiler {
                 for st in body {
                     self.stmt(st);
                 }
-                // pos++
+                // pos++ (op2 = subject so iterator objects can advance)
                 let cont_at = self.ops.ops.len();
-                self.emit(OpKind::PostIncOp, pos.clone(), None, Some(pos.clone()));
+                self.emit(OpKind::PostIncOp, pos.clone(), Some(arr.clone()), Some(pos.clone()));
                 self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
                 let back = self.ops.ops.len() - 1;
                 if let Some(op) = self.ops.ops.get_mut(back) {
@@ -1412,6 +1412,17 @@ impl Compiler {
                 let v = self.expr(x);
                 self.emit(OpKind::Echo, v, None, None);
                 Operand::Const(Value::Int(1))
+            }
+            ExprKind::Isset(vars) => {
+                // isset($a, $b, $a[k]): all operands must be set and non-null
+                let t = self.tmp();
+                // start with true; each operand re-binds t
+                self.emit(OpKind::Assign, t.clone(), Some(Operand::Const(Value::Bool(true))), None);
+                for v in vars {
+                    let is = self.expr(v);
+                    self.emit(OpKind::IssetOp, is, None, Some(t.clone()));
+                }
+                t
             }
             ExprKind::Clone(x) => {
                 let v = self.expr(x);

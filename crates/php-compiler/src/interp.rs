@@ -98,6 +98,41 @@ fn builtin_exception_method(obj: &Value, method: &str) -> Option<Value> {
     }
 }
 
+/// The iterator cursor object attached to ArrayObject/ArrayIterator.
+struct ObjIter {
+    position: RefCell<i64>,
+}
+
+fn obj_iter(obj: &Value) -> Option<Rc<ObjIter>> {
+    // position rides as an Rc'd value in props; store as Int prop mutated in place
+    // (PhpArray stores values, so keep position in a side table keyed by ptr)
+    if let Value::Object(o) = obj {
+        let ptr = Rc::as_ptr(o) as usize;
+        return SPL_ITERS.with(|m| m.borrow().get(&ptr).cloned());
+    }
+    None
+}
+
+fn obj_iter_mut(obj: &Value) -> Option<Rc<ObjIter>> {
+    obj_iter(obj)
+}
+
+thread_local! {
+    static SPL_ITERS: RefCell<std::collections::HashMap<usize, Rc<ObjIter>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn obj_iter_ensure(obj: &Value) -> Rc<ObjIter> {
+    if let Value::Object(o) = obj {
+        let ptr = Rc::as_ptr(o) as usize;
+        return SPL_ITERS.with(|m| {
+            let mut m = m.borrow_mut();
+            m.entry(ptr).or_insert_with(|| Rc::new(ObjIter { position: RefCell::new(0) })).clone()
+        });
+    }
+    unreachable!()
+}
+
 /// Read an exception object's "message" property.
 fn exception_message(ex: &Value) -> String {
     if let Value::Object(o) = ex {
@@ -950,6 +985,12 @@ impl Interp {
                         (Some(base), Some(key)) => {
                             let k = self.load(key, tmps);
                             let mut arr = self.load(base, tmps);
+                            // ArrayAccess objects
+                            if let Value::Object(_) = &arr {
+                                let _ = self.call_method(&arr, "offsetUnset", &[k]);
+                                pc += 1;
+                                continue;
+                            }
                             if let Value::Array(a) = &mut arr {
                                 Rc::make_mut(a).unset(&crate::value_key(&k));
                             }
@@ -1125,6 +1166,13 @@ impl Interp {
                     let key = self.load(op.op2.as_ref().unwrap(), tmps);
                     let val = self.load(op.result.as_ref().unwrap(), tmps);
                     let mut arr = self.load(op.op1.as_ref().unwrap(), tmps);
+                    // ArrayAccess objects: append uses [] -> offsetSet(null, v)
+                    if let Value::Object(_) = &arr {
+                        let k = if matches!(key, Value::Null) { Value::Null } else { key };
+                        let _ = self.call_method(&arr, "offsetSet", &[k, val]);
+                        pc += 1;
+                        continue;
+                    }
                     match &mut arr {
                         Value::Array(a) => {
                             let a = Rc::make_mut(a);
@@ -1248,6 +1296,7 @@ impl Interp {
             },
             CastString => Value::Str(PhpStr::new(self.stringify(&a))),
             CoalesceOp => Value::Bool(!matches!(a, Value::Null)),
+            IssetOp => Value::Bool(!matches!(a, Value::Null)),
             CloneOp => {
                 // deep-ish copy: new Rc with cloned props, then __clone
                 if let Value::Object(o) = &a {
@@ -1309,9 +1358,13 @@ impl Interp {
             }
             IsNotNull => Value::Bool(!matches!(a, Value::Null)),
             GenValid => {
-                // op1 = subject (array or generator), op2 = last fetched value
+                // op1 = subject (array/generator/iterator object), op2 = last fetched
                 match &a {
                     Value::Generator(g) => Value::Bool(!g.borrow().done),
+                    Value::Object(_) => match self.call_method(&a, "valid", &[]) {
+                        Ok(v) => v,
+                        Err(_) => Value::Bool(false),
+                    },
                     _ => Value::Bool(!matches!(b, Some(Value::Null))),
                 }
             }
@@ -1410,7 +1463,12 @@ impl Interp {
                 Value::Null
             }
             FetchElem => {
-                // foreach iterator: op1 = array, op2 = position; Null when exhausted
+                // foreach over ArrayAccess/iterator objects: current value
+                if let Value::Object(_) = &a {
+                    if let Ok(v) = self.call_method(&a, "current", &[]) {
+                        return v;
+                    }
+                }
                 // generators: advance one step and yield the value
                 if let Value::Generator(_) = &a {
                     let gid = a.gen_id();
@@ -1441,6 +1499,12 @@ impl Interp {
                 }
             }
             FetchKey => {
+                // foreach over objects: current key
+                if let Value::Object(_) = &a {
+                    if let Ok(k) = self.call_method(&a, "key", &[]) {
+                        return k;
+                    }
+                }
                 // generators: the step was already advanced by FetchElem in the
                 // same iteration; cache the last key per generator id
                 if let Value::Generator(_) = &a {
@@ -1467,6 +1531,12 @@ impl Interp {
                 }
             }
             PostIncOp => {
+                // foreach cursor advance; op2 may carry the subject (objects)
+                let subject = b.or(Some(a.clone())).unwrap_or(Value::Null);
+                if let Value::Object(_) = &subject {
+                    let _ = self.call_method(&subject, "next", &[]);
+                    return Value::Int(0);
+                }
                 match a {
                     Value::Int(i) => Value::Int(i + 1),
                     v => Value::Int(to_num(&v).as_i64() + 1),
@@ -1484,6 +1554,12 @@ impl Interp {
             CastBool => Value::Bool(!a.is_falsy()),
             FetchDimR => {
                 let key = b.unwrap_or(Value::Null);
+                // ArrayAccess objects
+                if let Value::Object(_) = &a {
+                    if let Ok(v) = self.call_method(&a, "offsetGet", &[key.clone()]) {
+                        return v;
+                    }
+                }
                 match &a {
                     Value::Array(arr) => arr
                         .get(&crate::value_key(&key))
@@ -1565,8 +1641,12 @@ impl Interp {
     /// userland-functions milestone).
     fn call(&mut self, name: &str, argv: &[Value]) -> Value {
         match name {
-            "count" => match argv.first() {
+            "count" | "sizeof" => match argv.first() {
                 Some(Value::Array(a)) => Value::Int(a.len() as i64),
+                Some(v @ Value::Object(_)) => match self.call_method(v, "count", &[]) {
+                    Ok(n) => n,
+                    Err(_) => Value::Int(0),
+                },
                 _ => Value::Int(0),
             },
             "strlen" => match argv.first() {
@@ -2837,6 +2917,22 @@ impl Interp {
 
     /// Instantiate a class (declared props + defaults), run the constructor.
     fn construct(&mut self, class: &str, argv: &[Value]) -> Value {
+        // SPL array containers: store the source array as the "storage" prop
+        if class == "ArrayObject" || class == "ArrayIterator" {
+            let storage = match argv.first() {
+                Some(v @ Value::Array(_)) => v.clone(),
+                _ => Value::Array(Rc::new(PhpArray::new())),
+            };
+            let mut props = PhpArray::new();
+            props.insert(
+                php_vm::Key::Str(PhpStr::new(b"storage".to_vec())),
+                storage,
+            );
+            return Value::Object(Rc::new(ObjRef {
+                class: Rc::from(class),
+                props: RefCell::new(props),
+            }));
+        }
         // built-in exception hierarchy
         if is_builtin_exception(class) || self.builtin_exception(class, "Exception") || self.builtin_exception(class, "Error") {
             let mut props = PhpArray::new();
@@ -3028,6 +3124,12 @@ impl Interp {
             Value::Object(o) => o.class.to_string(),
             _ => return Ok(Value::Null),
         };
+        // SPL container methods
+        if class == "ArrayObject" || class == "ArrayIterator" {
+            if let Some(v) = self.spl_array_method(obj, method, argv) {
+                return Ok(v);
+            }
+        }
         // builtin exception methods
         if is_builtin_exception(&class) {
             if let Some(v) = builtin_exception_method(obj, method) {
@@ -3846,6 +3948,145 @@ impl Interp {
             return Value::Closure(new_cl);
         }
         Value::Null
+    }
+
+    /// ArrayObject/ArrayIterator method surface (storage in "storage").
+    fn spl_array_method(&mut self, obj: &Value, method: &str, argv: &[Value]) -> Option<Value> {
+        let storage = |o: &Value| -> Option<Rc<PhpArray>> {
+            if let Value::Object(o) = o {
+                if let Some(Value::Array(a)) =
+                    o.props.borrow().get(&php_vm::Key::Str(PhpStr::new(b"storage".to_vec())))
+                {
+                    return Some(a.clone());
+                }
+            }
+            None
+        };
+        let set_storage = |o: &Value, a: Rc<PhpArray>| {
+            if let Value::Object(o) = o {
+                o.props
+                    .borrow_mut()
+                    .insert(php_vm::Key::Str(PhpStr::new(b"storage".to_vec())), Value::Array(a));
+            }
+        };
+        let key = argv.first().map(|v| crate::value_key(v));
+        match method {
+            "count" | "sizeof" => storage(obj).map(|a| Value::Int(a.len() as i64)),
+            "offsetExists" | "__isset" => storage(obj)
+                .zip(key)
+                .map(|(a, k)| Value::Bool(a.get(&k).is_some())),
+            "offsetGet" | "__get" => storage(obj)
+                .zip(key)
+                .map(|(a, k)| a.get(&k).cloned().unwrap_or(Value::Null)),
+            "offsetSet" | "__set" => {
+                if let (Some(a), Some(k)) = (storage(obj), key) {
+                    let mut a2 = (*a).clone();
+                    a2.insert(k, argv.get(1).cloned().unwrap_or(Value::Null));
+                    set_storage(obj, Rc::new(a2));
+                    Some(Value::Null)
+                } else {
+                    Some(Value::Null)
+                }
+            }
+            "offsetUnset" | "__unset" => {
+                if let (Some(a), Some(k)) = (storage(obj), key) {
+                    let mut a2 = (*a).clone();
+                    a2.unset(&k);
+                    set_storage(obj, Rc::new(a2));
+                    Some(Value::Null)
+                } else {
+                    Some(Value::Null)
+                }
+            }
+            "getArrayCopy" => storage(obj).map(|a| Value::Array(a)),
+            "append" => storage(obj).map(|a| {
+                let mut a2 = (*a).clone();
+                a2.push(argv.first().cloned().unwrap_or(Value::Null));
+                set_storage(obj, Rc::new(a2));
+                Value::Null
+            }),
+            "asort" | "ksort" | "uasort" | "sort" => storage(obj).map(|a| {
+                let mut a2 = (*a).clone();
+                match method {
+                    "asort" | "uasort" | "sort" => {
+                        // stable sort by value
+                        let mut items: Vec<(php_vm::Key, Value)> =
+                            a2.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                        if method == "uasort" {
+                            if let Some(cb) = argv.first().cloned() {
+                                items.sort_by(|x, y| {
+                                    let r = self
+                                        .call_callback(&cb, &[x.1.clone(), y.1.clone()])
+                                        .unwrap_or(Value::Int(0));
+                                    to_num(&r).as_i64().cmp(&0)
+                                });
+                            }
+                        } else {
+                            items.sort_by(|x, y| compare(&x.1, &y.1, true).cmp(&0));
+                        }
+                        a2 = PhpArray::new();
+                        for (k, v) in items {
+                            a2.insert(k, v);
+                        }
+                    }
+                    "ksort" => {
+                        let mut items: Vec<(php_vm::Key, Value)> =
+                            a2.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                        items.sort_by(|x, y| match (&x.0, &y.0) {
+                            (php_vm::Key::Int(a), php_vm::Key::Int(b)) => a.cmp(b),
+                            (php_vm::Key::Str(a), php_vm::Key::Str(b)) => a.bytes.cmp(&b.bytes),
+                            (php_vm::Key::Int(_), _) => std::cmp::Ordering::Less,
+                            _ => std::cmp::Ordering::Greater,
+                        });
+                        a2 = PhpArray::new();
+                        for (k, v) in items {
+                            a2.insert(k, v);
+                        }
+                    }
+                    _ => {}
+                }
+                set_storage(obj, Rc::new(a2.clone()));
+                Value::Bool(true)
+            }),
+            // iterator protocol (rewind/valid/current/key/next below)
+            "valid" => {
+                let it = obj_iter_ensure(obj);
+                storage(obj).map(|a| Value::Bool((*it.position.borrow() as usize) < a.len()))
+            }
+            "current" => {
+                let it = obj_iter_ensure(obj);
+                storage(obj).and_then(|a| {
+                    let pos = *it.position.borrow() as usize;
+                    let items: Vec<Value> = a.iter().map(|(_, v)| v.clone()).collect();
+                    items.into_iter().nth(pos)
+                })
+            }
+            "key" => {
+                let it = obj_iter_ensure(obj);
+                storage(obj).and_then(|a| {
+                    let pos = *it.position.borrow() as usize;
+                    let items: Vec<Value> = a
+                        .iter()
+                        .map(|(k, _)| match k {
+                            php_vm::Key::Int(i) => Value::Int(i),
+                            php_vm::Key::Str(s) => Value::Str(s.clone()),
+                        })
+                        .collect();
+                    items.into_iter().nth(pos)
+                })
+            }
+            "rewind" => {
+                let it = obj_iter_ensure(obj);
+                *it.position.borrow_mut() = 0;
+                Some(Value::Null)
+            }
+            "next" => {
+                let it = obj_iter_ensure(obj);
+                *it.position.borrow_mut() += 1;
+                Some(Value::Null)
+            }
+            _ => None,
+        }
     }
 
     fn echo(&mut self, v: &Value) {
