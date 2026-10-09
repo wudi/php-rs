@@ -4785,11 +4785,21 @@ impl Interp {
             }
             props.insert(php_vm::Key::Str(PhpStr::new(b"trace".to_vec())), Value::Array(Rc::new(trace)));
             self.next_obj_handle += 1;
-            return Ok(Value::Object(Rc::new(ObjRef {
+            let obj = Value::Object(Rc::new(ObjRef {
                 class: Rc::from(class),
                 handle: self.next_obj_handle,
                 props: RefCell::new(props),
-            })));
+            }));
+            // a user subclass with its own __construct runs it (promoted
+            // params, parent::__construct chaining) instead of the shortcut
+            if let Some(ctor) = self
+                .classes
+                .get(class)
+                .and_then(|d| d.methods.get("__construct").cloned())
+            {
+                self.invoke_with_class_and_this(&ctor, argv, Some(class.to_string()), Some(obj.clone()))?;
+            }
+            return Ok(obj);
         }
         let Some(def) = self.classes.get(class).cloned() else {
             return Ok(Value::Null);
