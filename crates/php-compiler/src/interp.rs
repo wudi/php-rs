@@ -259,6 +259,8 @@ pub struct Interp {
     error_handlers: Vec<Value>,
     // stack of user exception handlers (set_exception_handler).
     exception_handlers: Vec<Value>,
+    // all user-class objects ever constructed, for shutdown __destruct.
+    live_objects: Vec<Rc<ObjRef>>,
     // Closure::bind receivers keyed by closure id.
     closure_this: std::collections::HashMap<u64, Value>,
     // Closure::bind scopes (class names) keyed by closure id.
@@ -337,6 +339,7 @@ impl Interp {
             try_silence: Vec::new(),
             error_handlers: Vec::new(),
             exception_handlers: Vec::new(),
+            live_objects: Vec::new(),
             closure_this: std::collections::HashMap::new(),
             closure_scope: std::collections::HashMap::new(),
             fcc_targets: std::collections::HashMap::new(),
@@ -547,20 +550,44 @@ impl Interp {
                 );
             }
         }
+        // shutdown: run destructors on objects still alive, LIFO
+        // (an entry holding the last Rc was dropped earlier — skip it)
+        let mut seen = std::collections::HashSet::new();
+        while let Some(o) = self.live_objects.pop() {
+            // one __destruct per handle even if constructed twice via refs
+            if !seen.insert(o.handle) {
+                continue;
+            }
+            let class = o.class.to_string();
+            if self.find_method(&class, "__destruct").is_some() {
+                let v = Value::Object(o);
+                let _ = self.call_method(&v, "__destruct", &[]);
+            }
+        }
         // script end: flush any remaining ob buffers, innermost first,
         // running each buffer's filter callback
         while let Some((buf, cb)) = self.ob_stack.pop() {
-            let data = match cb {
-                Some(h) => self
-                    .call_callback(&h, &[Value::Str(PhpStr::new(buf))])
-                    .map(|v| to_string(&v))
-                    .unwrap_or_default(),
-                None => buf,
-            };
-            match self.ob_stack.last_mut() {
-                Some((parent, _)) => parent.extend_from_slice(&data),
-                None => self.output.extend_from_slice(&data),
-            }
+            let data = self.filter_ob_data(buf, cb);
+            self.write_ob_output(&data);
+        }
+    }
+
+    /// Run an ob buffer's filter callback over its data.
+    fn filter_ob_data(&mut self, buf: Vec<u8>, cb: Option<Value>) -> Vec<u8> {
+        match cb {
+            Some(h) => self
+                .call_callback(&h, &[Value::Str(PhpStr::new(buf))])
+                .map(|v| to_string(&v))
+                .unwrap_or_default(),
+            None => buf,
+        }
+    }
+
+    /// Flushed ob data goes to the enclosing buffer or the real output.
+    fn write_ob_output(&mut self, data: &[u8]) {
+        match self.ob_stack.last_mut() {
+            Some((parent, _)) => parent.extend_from_slice(data),
+            None => self.output.extend_from_slice(data),
         }
     }
 
@@ -4143,6 +4170,26 @@ impl Interp {
                 Some((buf, _)) => Value::Str(PhpStr::new(buf)),
                 None => Value::Bool(false),
             },
+            "ob_get_flush" => match self.ob_stack.pop() {
+                Some((buf, cb)) => {
+                    // returns the UNfiltered contents; flush applies the filter
+                    let raw = buf.clone();
+                    let data = self.filter_ob_data(buf, cb);
+                    self.write_ob_output(&data);
+                    Value::Str(PhpStr::new(raw))
+                }
+                None => Value::Bool(false),
+            },
+            "ob_end_flush" => {
+                match self.ob_stack.pop() {
+                    Some((buf, cb)) => {
+                        let data = self.filter_ob_data(buf, cb);
+                        self.write_ob_output(&data);
+                    }
+                    None => return Value::Bool(false),
+                }
+                Value::Bool(true)
+            }
             "ob_get_contents" => match self.ob_stack.last() {
                 Some((buf, _)) => Value::Str(PhpStr::new(buf.clone())),
                 None => Value::Bool(false),
@@ -4698,11 +4745,14 @@ impl Interp {
             }
         }
         self.next_obj_handle += 1;
-        let obj = Value::Object(Rc::new(ObjRef {
+        let obj_rc = Rc::new(ObjRef {
             class: Rc::from(class),
             handle: self.next_obj_handle,
             props: RefCell::new(props),
-        }));
+        });
+        let obj = Value::Object(obj_rc.clone());
+        // register for shutdown destructors (cycle GC is a known gap)
+        self.live_objects.push(obj_rc);
         // constructor (exceptions propagate to `new`)
         if let Some(ctor) = chain.iter().rev().find_map(|d| d.methods.get("__construct").cloned()) {
             self.invoke_with_class_and_this(&ctor, argv, Some(class.to_string()), Some(obj.clone()))?;
