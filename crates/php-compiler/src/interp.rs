@@ -247,7 +247,7 @@ pub struct Interp {
     // object handle counter for var_dump/print_r numbering.
     next_obj_handle: u64,
     // output buffer stack; echo appends to the innermost buffer when active.
-    ob_stack: Vec<Vec<u8>>,
+    ob_stack: Vec<(Vec<u8>, Option<Value>)>,
     // error_reporting() level (E_ALL & ~E_NOTICE etc. bitmask).
     error_reporting_level: i64,
     // `@` suppression nesting depth.
@@ -257,6 +257,8 @@ pub struct Interp {
     try_silence: Vec<u32>,
     // stack of user error handlers (set_error_handler).
     error_handlers: Vec<Value>,
+    // stack of user exception handlers (set_exception_handler).
+    exception_handlers: Vec<Value>,
     // Closure::bind receivers keyed by closure id.
     closure_this: std::collections::HashMap<u64, Value>,
     // Closure::bind scopes (class names) keyed by closure id.
@@ -334,6 +336,7 @@ impl Interp {
             silence_depth: 0,
             try_silence: Vec::new(),
             error_handlers: Vec::new(),
+            exception_handlers: Vec::new(),
             closure_this: std::collections::HashMap::new(),
             closure_scope: std::collections::HashMap::new(),
             fcc_targets: std::collections::HashMap::new(),
@@ -460,6 +463,13 @@ impl Interp {
         let mut tmps: Vec<Value> = Vec::new();
         match self.run_frame(ops, &mut tmps) {
             Ok(_) => {}
+            Err(ex) if !self.exception_handlers.is_empty() => {
+                // set_exception_handler: the handler replaces the fatal
+                // output entirely (php calls it with the exception, after
+                // the script is unwound)
+                let h = self.exception_handlers.last().cloned().unwrap();
+                let _ = self.call_callback(&h, &[ex]);
+            }
             Err(ex) => {
                 // Uncaught exception — match php 8.5 CLI output exactly
                 let cname = match &ex {
@@ -535,6 +545,21 @@ impl Interp {
                     )
                     .as_bytes(),
                 );
+            }
+        }
+        // script end: flush any remaining ob buffers, innermost first,
+        // running each buffer's filter callback
+        while let Some((buf, cb)) = self.ob_stack.pop() {
+            let data = match cb {
+                Some(h) => self
+                    .call_callback(&h, &[Value::Str(PhpStr::new(buf))])
+                    .map(|v| to_string(&v))
+                    .unwrap_or_default(),
+                None => buf,
+            };
+            match self.ob_stack.last_mut() {
+                Some((parent, _)) => parent.extend_from_slice(&data),
+                None => self.output.extend_from_slice(&data),
             }
         }
     }
@@ -2032,7 +2057,7 @@ impl Interp {
                                     line = self.current_line
                                 );
                                 match self.ob_stack.last_mut() {
-                                    Some(buf) => buf.extend_from_slice(out.as_bytes()),
+                                    Some((buf, _)) => buf.extend_from_slice(out.as_bytes()),
                                     None => self.output.extend_from_slice(out.as_bytes()),
                                 }
                             }
@@ -2247,8 +2272,14 @@ impl Interp {
                     let has = o.props.borrow().get(&crate::value_key(b.as_ref().unwrap_or(&Value::Null))).is_some()
                         || find_prop_meta(&class, self.classes.get(&class).unwrap_or(&dummy_def()), &String::from_utf8_lossy(&name), self).is_some();
                     if !has && self.find_method(&class, "__get").is_some() {
-                        if let Ok(v) = self.call_method(&a, "__get", &[Value::Str(PhpStr::new(name.clone()))]) {
-                            return v;
+                        match self.call_method(&a, "__get", &[Value::Str(PhpStr::new(name.clone()))]) {
+                            Ok(v) => return v,
+                            Err(ex) => {
+                                // __get threw — surface via the builtin error
+                                // channel (execute() can't propagate Err)
+                                self.builtin_error = Some(ex);
+                                return Value::Null;
+                            }
                         }
                     }
                 }
@@ -3364,6 +3395,18 @@ impl Interp {
             }
             "zend_version" => Value::Str(PhpStr::new(b"8.5.13-dev".to_vec())),
             "set_time_limit" => Value::Bool(true),
+            "set_exception_handler" => {
+                if let Some(h) = argv.first() {
+                    self.exception_handlers.push(h.clone());
+                    Value::Null
+                } else {
+                    Value::Null
+                }
+            }
+            "restore_exception_handler" => {
+                self.exception_handlers.pop();
+                Value::Null
+            }
             "define" => {
                 // define(name, value) — top-level constants table
                 if let (Some(Value::Str(n)), Some(v)) = (argv.first(), argv.get(1)) {
@@ -4091,15 +4134,17 @@ impl Interp {
                 _ => Value::Bool(false),
             },
             "ob_start" => {
-                self.ob_stack.push(Vec::new());
+                // optional output-filter callback (chunk size ignored)
+                let cb = argv.first().cloned();
+                self.ob_stack.push((Vec::new(), cb));
                 Value::Bool(true)
             }
             "ob_get_clean" => match self.ob_stack.pop() {
-                Some(buf) => Value::Str(PhpStr::new(buf)),
+                Some((buf, _)) => Value::Str(PhpStr::new(buf)),
                 None => Value::Bool(false),
             },
             "ob_get_contents" => match self.ob_stack.last() {
-                Some(buf) => Value::Str(PhpStr::new(buf.clone())),
+                Some((buf, _)) => Value::Str(PhpStr::new(buf.clone())),
                 None => Value::Bool(false),
             },
             "ob_end_clean" => {
@@ -4111,7 +4156,7 @@ impl Interp {
                 Some(v) => {
                     let s = self.stringify(v);
                     match self.ob_stack.last_mut() {
-                        Some(buf) => buf.extend(s.clone()),
+                        Some((buf, _)) => buf.extend(s.clone()),
                         None => self.output.extend(s.clone()),
                     }
                     Value::Int(s.len() as i64)
@@ -6051,7 +6096,7 @@ impl Interp {
             line = self.current_line
         );
         match self.ob_stack.last_mut() {
-            Some(buf) => buf.extend_from_slice(out.as_bytes()),
+            Some((buf, _)) => buf.extend_from_slice(out.as_bytes()),
             None => self.output.extend_from_slice(out.as_bytes()),
         }
     }
@@ -6065,7 +6110,7 @@ impl Interp {
         // PHP interleaves warnings with output; match the reference format
         let msg = format!("\nWarning: {msg} in {file} on line {line}\n", file = self.entry_file, line = self.current_line);
         match self.ob_stack.last_mut() {
-            Some(buf) => buf.extend_from_slice(msg.as_bytes()),
+            Some((buf, _)) => buf.extend_from_slice(msg.as_bytes()),
             None => self.output.extend_from_slice(msg.as_bytes()),
         }
     }
@@ -6832,7 +6877,7 @@ impl Interp {
     fn echo(&mut self, v: &Value) {
         let s = self.stringify(v);
         match self.ob_stack.last_mut() {
-            Some(buf) => buf.extend(s),
+            Some((buf, _)) => buf.extend(s),
             None => self.output.extend(s),
         }
     }
