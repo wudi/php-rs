@@ -440,6 +440,19 @@ mod tests {
     }
 
     #[test]
+    fn promoted_ctor_dbg() {
+        let src = std::fs::read("/tmp/prom8.php").unwrap();
+        let prog = php_parser::parse(&src).unwrap();
+        let compiled = compile_program(&prog);
+        let b = compiled.classes.get("B").unwrap();
+        let ctor = b.methods.get("__construct").unwrap();
+        println!("B ctor cv_names={:?} params={:?}", ctor.ops.cv_names, ctor.params);
+        for (i, op) in ctor.ops.ops.iter().enumerate() {
+            println!("{i}: {:?} op1={:?} op2={:?} result={:?}", op.kind, op.op1, op.op2, op.result);
+        }
+    }
+
+    #[test]
     fn class_collection_dbg() {
         let prog = php_parser::parse(b"<?php class P { function __construct() { $this->x = 1; } }").unwrap();
         let compiled = compile_program(&prog);

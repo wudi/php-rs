@@ -1569,15 +1569,42 @@ impl Compiler {
         for m in &members {
             match m {
                 Member::Method(meth) => {
-                    // constructor promotion declares properties too
+                    // constructor promotion declares properties too; visibility
+                    // (incl. asymmetric set) from the parameter modifiers
                     if String::from_utf8_lossy(&meth.name).into_owned() == "__construct" {
                         for p in &meth.params {
                             if p.modifiers.public
                                 || p.modifiers.protected
                                 || p.modifiers.private
                                 || p.modifiers.readonly
+                                || p.modifiers.public_set
+                                || p.modifiers.protected_set
+                                || p.modifiers.private_set
                             {
-                                props.push((String::from_utf8_lossy(&p.name).into_owned(), None, false, param_type(&p.ty), 0, 0));
+                                let vis = if p.modifiers.private {
+                                    2u8
+                                } else if p.modifiers.protected {
+                                    1u8
+                                } else {
+                                    0u8
+                                };
+                                let set_vis = if p.modifiers.private_set {
+                                    2u8
+                                } else if p.modifiers.protected_set {
+                                    1u8
+                                } else if p.modifiers.public_set {
+                                    0u8
+                                } else {
+                                    vis
+                                };
+                                props.push((
+                                    String::from_utf8_lossy(&p.name).into_owned(),
+                                    None,
+                                    false,
+                                    param_type(&p.ty),
+                                    vis,
+                                    set_vis,
+                                ));
                             }
                         }
                     }

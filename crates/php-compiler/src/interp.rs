@@ -795,9 +795,19 @@ impl Interp {
                         .iter()
                         .map(|o| self.load(o, tmps))
                         .collect();
-                    let v = self.construct(&cname, &argv);
-                    self.store(&op.result, v, tmps);
-                    pc += 1;
+                    match self.construct(&cname, &argv) {
+                        Ok(v) => {
+                            self.store(&op.result, v, tmps);
+                            pc += 1;
+                        }
+                        Err(ex) => match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                            }
+                            None => return Err(ex),
+                        },
+                    }
                 }
                 crate::OpKind::MethodCall => {
                     let obj = self.load(op.op1.as_ref().unwrap(), tmps);
@@ -1113,28 +1123,39 @@ impl Interp {
                             .classes
                             .get(&class)
                             .and_then(|d| find_prop_meta(&class, d, &prop_name, self));
-                        if let Some((t, vis, set_vis)) = declared {
-                            // asymmetric write visibility takes precedence on writes
+                        if let Some((t, vis, set_vis, defc)) = declared {
+                            // asymmetric write visibility takes precedence on
+                            // writes; scope check is against the DEFINING class
                             if set_vis > 0 {
                                 let caller_class = self.current_class.clone();
                                 let allowed = match &caller_class {
                                     Some(c) => {
                                         if set_vis == 2 {
-                                            c == &class
+                                            c == &defc
                                         } else {
-                                            self.class_is_a(c, &class)
+                                            self.class_is_a(c, &defc)
                                         }
                                     }
                                     None => false,
                                 };
                                 if !allowed {
-                                    let m = format!(
-                                        "Cannot access {} property {}::${}",
-                                        if set_vis == 2 { "private" } else { "protected" },
-                                        class,
-                                        prop_name
-                                    );
-                                    let ex = self.type_error(&m);
+                                    let scope = caller_class.clone().unwrap_or_else(|| "global scope".into());
+                                    let m = if set_vis != vis {
+                                        format!(
+                                            "Cannot modify {}(set) property {}::${} from {scope}",
+                                            if set_vis == 2 { "private" } else { "protected" },
+                                            defc,
+                                            prop_name
+                                        )
+                                    } else {
+                                        format!(
+                                            "Cannot access {} property {}::${}",
+                                            if set_vis == 2 { "private" } else { "protected" },
+                                            defc,
+                                            prop_name
+                                        )
+                                    };
+                                    let ex = self.error_value(&m);
                                     match self.catch_in_frame(ops, pc, &ex) {
                                         Some(h) => {
                                             self.pending_exception = Some(ex);
@@ -1145,15 +1166,15 @@ impl Interp {
                                     }
                                 }
                             }
-                            // visibility check
+                            // visibility check (against the defining class)
                             if vis > 0 {
                                 let caller_class = self.current_class.clone();
                                 let allowed = match &caller_class {
                                     Some(c) => {
                                         if vis == 2 {
-                                            c == &class
+                                            c == &defc
                                         } else {
-                                            self.class_is_a(c, &class)
+                                            self.class_is_a(c, &defc)
                                         }
                                     }
                                     None => false,
@@ -1162,10 +1183,10 @@ impl Interp {
                                     let m = format!(
                                         "Cannot access {} property {}::${}",
                                         if vis == 2 { "private" } else { "protected" },
-                                        class,
+                                        defc,
                                         prop_name
                                     );
-                                    let ex = self.type_error(&m);
+                                    let ex = self.error_value(&m);
                                     match self.catch_in_frame(ops, pc, &ex) {
                                         Some(h) => {
                                             self.pending_exception = Some(ex);
@@ -1352,7 +1373,7 @@ impl Interp {
                             };
                             // write-visibility rules (set-vis), like AssignProp
                             if let Some(def) = self.classes.get(&class) {
-                                if let Some((_, _, set_vis)) =
+                                if let Some((_, _, set_vis, _defc)) =
                                     find_prop_meta(&class, def, &pname, self)
                                 {
                                     if set_vis > 0 {
@@ -1499,7 +1520,7 @@ impl Interp {
                     let class = o.class.to_string();
                     let prop_str = String::from_utf8_lossy(&name).into_owned();
                     if let Some(def) = self.classes.get(&class) {
-                        if let Some((_, vis, _)) = find_prop_meta(&class, def, &prop_str, self) {
+                        if let Some((_, vis, _, _)) = find_prop_meta(&class, def, &prop_str, self) {
                             if vis > 0 {
                                 let caller_class = self.current_class.clone();
                                 let allowed = match &caller_class {
@@ -2994,9 +3015,9 @@ impl Interp {
                                 .get(&class_name)
                                 .and_then(|d| find_prop_meta(&class_name, d, &n, self));
                             match decl {
-                                Some((_, 1, _)) => format!("[\"{n}\":protected]=>\n"),
-                                Some((_, 2, _)) => {
-                                    format!("[\"{n}\":\"{class_name}\":private]=>\n")
+                                Some((_, 1, _, _)) => format!("[\"{n}\":protected]=>\n"),
+                                Some((_, 2, _, defc)) => {
+                                    format!("[\"{n}\":\"{defc}\":private]=>\n")
                                 }
                                 _ => format!("[\"{n}\"]=>\n"),
                             }
@@ -3208,7 +3229,7 @@ impl Interp {
     }
 
     /// Instantiate a class (declared props + defaults), run the constructor.
-    fn construct(&mut self, class: &str, argv: &[Value]) -> Value {
+    fn construct(&mut self, class: &str, argv: &[Value]) -> Result<Value, Value> {
         // SPL array containers: store the source array as the "storage" prop
         if class == "ArrayObject" || class == "ArrayIterator" {
             let storage = match argv.first() {
@@ -3220,11 +3241,11 @@ impl Interp {
                 php_vm::Key::Str(PhpStr::new(b"storage".to_vec())),
                 storage,
             );
-            return Value::Object(Rc::new(ObjRef {
+            return Ok(Value::Object(Rc::new(ObjRef {
                 class: Rc::from(class),
-                handle: 0,
+                handle: self.next_obj_handle + 1,
                 props: RefCell::new(props),
-            }));
+            })));
         }
         // built-in exception hierarchy
         if is_builtin_exception(class) || self.builtin_exception(class, "Exception") || self.builtin_exception(class, "Error") {
@@ -3240,14 +3261,14 @@ impl Interp {
             props.insert(php_vm::Key::Str(PhpStr::new(b"file".to_vec())), Value::Str(PhpStr::new(self.entry_file.as_bytes().to_vec())));
             props.insert(php_vm::Key::Str(PhpStr::new(b"line".to_vec())), Value::Int(0));
             self.next_obj_handle += 1;
-            return Value::Object(Rc::new(ObjRef {
+            return Ok(Value::Object(Rc::new(ObjRef {
                 class: Rc::from(class),
                 handle: self.next_obj_handle,
                 props: RefCell::new(props),
-            }));
+            })));
         }
         let Some(def) = self.classes.get(class).cloned() else {
-            return Value::Null;
+            return Ok(Value::Null);
         };
         let mut props = PhpArray::new();
         // include inherited declared properties
@@ -3266,11 +3287,11 @@ impl Interp {
             handle: self.next_obj_handle,
             props: RefCell::new(props),
         }));
-        // constructor
+        // constructor (exceptions propagate to `new`)
         if let Some(ctor) = chain.iter().rev().find_map(|d| d.methods.get("__construct").cloned()) {
-            self.invoke_method(&obj, &ctor, argv);
+            self.invoke_with_class_and_this(&ctor, argv, Some(class.to_string()), Some(obj.clone()))?;
         }
-        obj
+        Ok(obj)
     }
 
     /// Is `class` an unknown subclass of the builtin exception base `base`?
@@ -3759,7 +3780,7 @@ impl Interp {
             crate::OpKind::New => {
                 let cname = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
                 let argv: Vec<Value> = op.args.iter().map(|o| self.load(o, tmps)).collect();
-                self.construct(&cname, &argv)
+                self.construct(&cname, &argv).unwrap_or(Value::Null)
             }
             crate::OpKind::Inc => {
                 let path = self.load(op.op1.as_ref().unwrap(), tmps);
@@ -4892,16 +4913,18 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-/// Find a declared property's (type, visibility) by walking the class chain.
+/// Find a declared property's (type, get-vis, set-vis, defining class) by
+/// walking the class chain. Visibility is checked against the DEFINING
+/// class's scope, per zend's property_info->ce.
 fn find_prop_meta(
     class: &str,
     def: &crate::ClassDef,
     prop: &str,
     interp: &Interp,
-) -> Option<(Option<crate::ParamType>, u8, u8)> {
+) -> Option<(Option<crate::ParamType>, u8, u8, String)> {
     for (name, _, _, ty, vis, set_vis) in &def.props {
         if name == prop {
-            return Some((ty.clone(), *vis, *set_vis));
+            return Some((ty.clone(), *vis, *set_vis, class.to_string()));
         }
     }
     match &def.extends {
