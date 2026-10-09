@@ -115,6 +115,10 @@ struct Compiler {
     current_line: u32,
     /// strict_types=1 declared in this file.
     strict_types: bool,
+    /// label name -> op index.
+    labels: std::collections::HashMap<String, usize>,
+    /// forward goto fixups (label, placeholder op index).
+    goto_fixups: Vec<(String, usize)>,
     /// The compiled file's path (for __FILE__/__DIR__).
     filename: String,
     /// Unique id source for static declarations.
@@ -143,6 +147,8 @@ impl Compiler {
             saw_yield: false,
             current_line: 0,
             strict_types: false,
+            labels: std::collections::HashMap::new(),
+            goto_fixups: Vec::new(),
             filename: String::new(),
             next_static_id: 0,
             next_closure_id: 0,
@@ -436,6 +442,36 @@ impl Compiler {
                 for j in self.break_stack.pop().unwrap() {
                     if let Some(op) = self.ops.ops.get_mut(j) {
                         op.jump = Some(end);
+                    }
+                }
+            }
+            StmtKind::Goto(name) => {
+                let lname = String::from_utf8_lossy(name).into_owned();
+                // always emit a Jmp; patch now (backward) or later (forward)
+                let i = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
+                if let Some(&t) = self.labels.get(&lname) {
+                    if let Some(op) = self.ops.ops.get_mut(i) {
+                        op.jump = Some(t);
+                    }
+                } else {
+                    self.goto_fixups.push((lname, i));
+                }
+            }
+            StmtKind::Label(name) => {
+                let here = self.ops.ops.len();
+                let lname = String::from_utf8_lossy(name).into_owned();
+                self.labels.insert(lname.clone(), here);
+                // backpatch forward gotos to this label
+                let idxs: Vec<usize> = self
+                    .goto_fixups
+                    .iter()
+                    .filter(|(n, _)| *n == lname)
+                    .map(|(_, i)| *i)
+                    .collect();
+                self.goto_fixups.retain(|(n, _)| *n != lname);
+                for idx in idxs {
+                    if let Some(op) = self.ops.ops.get_mut(idx) {
+                        op.jump = Some(here);
                     }
                 }
             }
