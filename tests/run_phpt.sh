@@ -14,8 +14,10 @@ for f in "$DIR"/*.phpt; do
   printf '%s' "$file_body" > "$SB/case.php"
   (cd "$SB" && timeout 5 "$BIN" --run case.php) > /tmp/phpt_actual.txt 2>&1
   rm -rf "$SB"
-  # phpt compare ignores trailing-newline differences
-  if [ "$(cat /tmp/phpt_actual.txt)" = "$(cat /tmp/phpt_expected.txt)" ]; then
+  # run-tests normalizes CRLF to LF and ignores trailing-newline differences
+  tr -d '\r' < /tmp/phpt_actual.txt > /tmp/phpt_actual_lf.txt
+  tr -d '\r' < /tmp/phpt_expected.txt > /tmp/phpt_expected_lf.txt
+  if [ "$(cat /tmp/phpt_actual_lf.txt)" = "$(cat /tmp/phpt_expected_lf.txt)" ]; then
     pass=$((pass+1))
   else
     fail=$((fail+1)); xfail="$xfail $f"
