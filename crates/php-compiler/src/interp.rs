@@ -244,7 +244,7 @@ impl Interp {
         for (name, def) in classes {
             let mut def = def;
             def.name = name.clone();
-            for (pname, default, is_static, _pty) in &def.props {
+            for (pname, default, is_static, _pty, _vis) in &def.props {
                 if *is_static {
                     self.class_statics
                         .entry((name.clone(), pname.clone()))
@@ -938,14 +938,43 @@ impl Interp {
                     if let Value::Object(o) = &obj {
                         // declared type check (weak mode)
                         let class = o.class.to_string();
+                        let prop_name = String::from_utf8_lossy(&to_string(&name)).into_owned();
                         let declared = self
                             .classes
                             .get(&class)
-                            .and_then(|d| {
-                            find_prop_type(&class, d, &String::from_utf8_lossy(&to_string(&name)), self)
-                        })
-                            .flatten();
-                        if let Some(t) = declared {
+                            .and_then(|d| find_prop_meta(&class, d, &prop_name, self));
+                        if let Some((t, vis)) = declared {
+                            // visibility check
+                            if vis > 0 {
+                                let caller_class = self.current_class.clone();
+                                let allowed = match &caller_class {
+                                    Some(c) => {
+                                        if vis == 2 {
+                                            c == &class
+                                        } else {
+                                            self.class_is_a(c, &class)
+                                        }
+                                    }
+                                    None => false,
+                                };
+                                if !allowed {
+                                    let m = format!(
+                                        "Cannot access {} property {}::${}",
+                                        if vis == 2 { "private" } else { "protected" },
+                                        class,
+                                        prop_name
+                                    );
+                                    let ex = self.type_error(&m);
+                                    match self.catch_in_frame(ops, pc, &ex) {
+                                        Some(h) => {
+                                            self.pending_exception = Some(ex);
+                                            pc = h;
+                                            continue;
+                                        }
+                                        None => return Err(ex),
+                                    }
+                                }
+                            }
                             if self.coerce_arg(&val, &Some(t.clone())).is_err() {
                                 let m = format!(
                                     "Cannot assign {} to property {}::${} of type {}",
@@ -2383,7 +2412,7 @@ impl Interp {
         // include inherited declared properties
         let chain = self.class_chain(&def);
         for d in &chain {
-            for (name, default, _static, _pty) in &d.props {
+            for (name, default, _static, _pty, _vis) in &d.props {
                 props.insert(
                     php_vm::Key::Str(PhpStr::new(name.as_bytes().to_vec())),
                     default.clone().unwrap_or(Value::Null),
@@ -2550,6 +2579,33 @@ impl Interp {
         let Some(func) = self.find_method(&class, method) else {
             return Ok(Value::Null);
         };
+        // visibility: private = same class only; protected = same or subclass
+        if func.visibility > 0 {
+            let caller_class = self.current_class.clone();
+            let allowed = match &caller_class {
+                Some(c) => {
+                    if func.visibility == 2 {
+                        c == &class
+                    } else {
+                        self.class_is_a(c, &class)
+                    }
+                }
+                None => false,
+            };
+            if !allowed {
+                let m = format!(
+                    "Call to {} method {}::{}() from {}",
+                    if func.visibility == 2 { "private" } else { "protected" },
+                    class,
+                    method,
+                    match &caller_class {
+                        Some(c) => format!("scope {c}"),
+                        None => "global scope".to_string(),
+                    }
+                );
+                return Err(self.type_error(&m));
+            }
+        }
         self.invoke_with_class_and_this(
             &func,
             argv,
@@ -3750,20 +3806,24 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-/// Find a declared property type by walking the class chain.
-fn find_prop_type(
+/// Find a declared property's (type, visibility) by walking the class chain.
+fn find_prop_meta(
     class: &str,
     def: &crate::ClassDef,
     prop: &str,
     interp: &Interp,
-) -> Option<Option<crate::ParamType>> {
-    for (name, _, _, ty) in &def.props {
+) -> Option<(crate::ParamType, u8)> {
+    for (name, _, _, ty, vis) in &def.props {
         if name == prop {
-            return Some(ty.clone());
+            // typed props may be None (untyped); untyped typed-check skips
+            if let Some(t) = ty {
+                return Some((t.clone(), *vis));
+            }
+            return Some((crate::ParamType::Named(String::new()), *vis));
         }
     }
     match &def.extends {
-        Some(p) => interp.classes.get(p).and_then(|d| find_prop_type(p, d, prop, interp)),
+        Some(p) => interp.classes.get(p).and_then(|d| find_prop_meta(p, d, prop, interp)),
         None => None,
     }
 }

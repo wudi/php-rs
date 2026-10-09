@@ -271,6 +271,8 @@ pub struct Function {
     pub strict_types: bool,
     /// Declared return type (None = none).
     pub return_type: Option<ParamType>,
+    /// Method visibility: 0 public, 1 protected, 2 private.
+    pub visibility: u8,
 }
 
 /// Array key for a `Value` key expression (zend: array_key_to_index).
@@ -450,4 +452,85 @@ mod tests {
         let out = run(b"<?php var_dump([1, 'two' => 2]);");
         assert_eq!(out, &b"array(2) {\n  [0]=>\n  int(1)\n  [\"two\"]=>\n  int(2)\n}\n"[..]);
     }
+    
+    #[test]
+    fn fibonacci_recursive() {
+        // 递归 fib：验证函数递归调用 + 参数传递
+        let out = run(b"<?php
+              function fib($n) {
+                  return $n < 2 ? $n : fib($n - 1) + fib($n - 2);
+              }
+              echo fib(20);
+          ");
+        assert_eq!(out, b"6765");
+    }
+
+    #[test]
+    fn fibonacci_iterative() {
+        // 迭代 fib：验证循环 + 引用赋值（&）
+        let out = run(b"<?php
+              function fib($n) {
+                  $a = 0; $b = 1;
+                  for ($i = 0; $i < $n; $i++) {
+                      [$a, $b] = [$b, $a + $b];
+                  }
+                  return $a;
+              }
+              echo fib(30);
+          ");
+        assert_eq!(out, b"832040");
+    }
+    //
+    // #[test]
+    // fn fibonacci_generator() {
+    //     // 无限生成器 + take：验证 yield 挂起/恢复
+    //     let out = run(b"<?php
+    //     function fib(): Generator {
+    //         $a = 0; $b = 1;
+    //         while (true) {
+    //             yield $a;
+    //             [$a, $b] = [$b, $a + $b];
+    //         }
+    //     }
+    //     $g = fib();
+    //     $out = [];
+    //     foreach (range(1, 10) as $_) {
+    //         $out[] = $g->current();
+    //         $g->next();
+    //     }
+    //     echo implode(',', $out);
+    // ");
+    //     assert_eq!(out, b"0,1,1,2,3,5,8,13,21,34");
+    // }
+
+    // #[test]
+    // fn fibonacci_closure_memo() {
+    //     // 闭包 + use 引用捕获 + 静态缓存
+    //     let out = run(b"<?php
+    //     $fib = function ($n) use (&$fib) {
+    //         return $n < 2 ? $n : $fib($n - 1) + $fib($n - 2);
+    //     };
+    //     echo $fib(15);
+    // ");
+    //     assert_eq!(out, b"610");
+    // }
+
+    //
+    // #[test]
+    // fn fib_benchmark() {
+    //     // 性能基准：递归 fib(25) = 75025，约 24 万次调用
+    //     // 供 cargo test -- --noc --ignored 手动跑
+    //     let src = b"<?php
+    //     function fib($n) { return $n < 2 ? $n : fib($n - 1) + fib($n - 2); }
+    //     echo fib(25);
+    // ";
+    //     let t0 = std::time::Instant::now();
+    //     let out = run(src);
+    //     let dt = t0.elapsed();
+    //     assert_eq!(out, b"75025");
+    //     eprintln!("fib(25) recursive: {dt:?} ({} calls)", 1_346_269u64);
+    //     // 参考：rust 递归 fib(25) 约 1ms；PHP 8.5 约 20-40ms
+    //     // 我们解释器预计在两者之间
+    // }
+
 }
