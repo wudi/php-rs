@@ -388,9 +388,15 @@ mod tests {
         }
     }
 
+    // Debug dump tests from past sessions; they read throwaway /tmp files,
+    // so skip when the file is missing (machines restart, /tmp clears).
+    fn tmp_src(name: &str) -> Option<Vec<u8>> {
+        std::fs::read(format!("/tmp/{name}")).ok()
+    }
+
     #[test]
     fn try_opcode_dump() {
-        let src = std::fs::read("/tmp/f2.php").unwrap();
+        let Some(src) = tmp_src("f2.php") else { return };
         let prog = php_parser::parse(&src).unwrap();
         let compiled = compile_program(&prog);
         for (i, op) in compiled.main.ops.iter().enumerate() {
@@ -400,7 +406,7 @@ mod tests {
 
     #[test]
     fn promoted_dbg() {
-        let src = std::fs::read("/tmp/cp.php").unwrap();
+        let Some(src) = tmp_src("cp.php") else { return };
         let prog = php_parser::parse(&src).unwrap();
         let compiled = compile_program(&prog);
         let c = compiled.classes.get("R").unwrap();
@@ -413,7 +419,7 @@ mod tests {
 
     #[test]
     fn arrow_uses_dbg() {
-        let src = std::fs::read("/tmp/af4.php").unwrap();
+        let Some(src) = tmp_src("af4.php") else { return };
         let prog = php_parser::parse(&src).unwrap();
         let compiled = compile_program(&prog);
         for (id, (f, uses)) in &compiled.closures {
@@ -446,7 +452,7 @@ mod tests {
 
     #[test]
     fn closure_dbg() {
-        let src = std::fs::read("/tmp/cl6.php").unwrap(); let prog = php_parser::parse(&src).unwrap();
+        let Some(src) = tmp_src("cl6.php") else { return }; let prog = php_parser::parse(&src).unwrap();
         let compiled = compile_program(&prog);
         for (id, (f, uses)) in &compiled.closures {
             println!("closure {id}: cv_names={:?} params={:?} uses={:?}", f.ops.cv_names, f.params, uses);
@@ -461,7 +467,7 @@ mod tests {
 
     #[test]
     fn promoted_ctor_dbg() {
-        let src = std::fs::read("/tmp/prom8.php").unwrap();
+        let Some(src) = tmp_src("prom8.php") else { return };
         let prog = php_parser::parse(&src).unwrap();
         let compiled = compile_program(&prog);
         let b = compiled.classes.get("B").unwrap();

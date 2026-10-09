@@ -3496,6 +3496,30 @@ impl Interp {
             Value::Object(o) => {
                 // internal classes (Reflection, Generator…) hide their props
                 let internal = o.class.starts_with("Reflection");
+                // WeakMap dumps its entry rows, not the storage prop
+                if o.class.to_string().as_str() == "WeakMap" {
+                    let rows: Vec<Value> = o
+                        .props
+                        .borrow()
+                        .get(&php_vm::Key::Str(PhpStr::new(b"storage".to_vec())))
+                        .and_then(|v| match v {
+                            Value::Array(a) => {
+                                Some(a.iter().map(|(_, x)| x.clone()).collect())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    self.output.extend_from_slice(
+                        format!("object(WeakMap)#{} ({}) {{\n", o.handle, rows.len()).as_bytes(),
+                    );
+                    for (i, row) in rows.iter().enumerate() {
+                        self.output
+                            .extend_from_slice(format!("  [{i}]=>\n").as_bytes());
+                        self.var_dump_elem(row, 1);
+                    }
+                    self.output.extend_from_slice(b"}\n");
+                    return;
+                }
                 let n = if internal { 0 } else { o.props.borrow().len() };
                 self.output
                     .extend_from_slice(format!("object({})#{} ({}) {{\n", o.class, o.handle, n).as_bytes());
@@ -3564,9 +3588,23 @@ impl Interp {
                 self.output.extend_from_slice(format!("{pad}}}\n").as_bytes());
             }
             _ => {
-                let pad = "  ".repeat(indent);
-                self.output.extend_from_slice(pad.as_bytes());
+                // nested objects print their closing brace at the element
+                // indent — dump into a scratch buffer and re-indent the "}"
+                let mut buf = Vec::new();
+                std::mem::swap(&mut buf, &mut self.output);
                 self.var_dump(v, 0);
+                std::mem::swap(&mut buf, &mut self.output);
+                // indent every line of the nested dump (header and closer)
+                let pad = "  ".repeat(indent);
+                for (i, line) in buf.split(|&b| b == b'\n').enumerate() {
+                    if i > 0 {
+                        self.output.push(b'\n');
+                    }
+                    if !line.is_empty() {
+                        self.output.extend_from_slice(pad.as_bytes());
+                        self.output.extend_from_slice(line);
+                    }
+                }
             }
         }
     }
@@ -3771,6 +3809,20 @@ impl Interp {
             self.next_obj_handle += 1;
             return Ok(Value::Object(Rc::new(ObjRef {
                 class: Rc::from(class),
+                handle: self.next_obj_handle,
+                props: RefCell::new(props),
+            })));
+        }
+        // WeakMap starts with empty entries
+        if class == "WeakMap" {
+            let mut props = PhpArray::new();
+            props.insert(
+                php_vm::Key::Str(PhpStr::new(b"storage".to_vec())),
+                Value::Array(Rc::new(PhpArray::new())),
+            );
+            self.next_obj_handle += 1;
+            return Ok(Value::Object(Rc::new(ObjRef {
+                class: Rc::from("WeakMap"),
                 handle: self.next_obj_handle,
                 props: RefCell::new(props),
             })));
@@ -4000,6 +4052,13 @@ impl Interp {
         // SPL container methods
         if class == "ArrayObject" || class == "ArrayIterator" {
             if let Some(v) = self.spl_array_method(obj, method, argv) {
+                return Ok(v);
+            }
+        }
+        // WeakMap: entries live in the "storage" prop as a list of
+        // [key => object, value => v] rows (matching zend's var_dump shape)
+        if class == "WeakMap" {
+            if let Some(v) = self.weakmap_method(obj, method, argv) {
                 return Ok(v);
             }
         }
@@ -5218,6 +5277,159 @@ impl Interp {
                     }
                     _ => None,
                 }
+            }
+            _ => None,
+        }
+    }
+
+    /// WeakMap methods: offset* API plus Iterator (current/key/next/valid)
+    /// and Countable. Entries are [key, value] rows in the "storage" prop.
+    /// shortcut: strong object refs — entries do NOT vanish when the key
+    /// object is destroyed (no weak references in the Rc value model).
+    fn weakmap_method(&mut self, obj: &Value, method: &str, argv: &[Value]) -> Option<Value> {
+        let storage = |o: &Value| -> Option<Rc<PhpArray>> {
+            if let Value::Object(o) = o {
+                if let Some(Value::Array(a)) =
+                    o.props.borrow().get(&php_vm::Key::Str(PhpStr::new(b"storage".to_vec())))
+                {
+                    return Some(a.clone());
+                }
+            }
+            None
+        };
+        let set_storage = |o: &Value, a: Rc<PhpArray>| {
+            if let Value::Object(o) = o {
+                o.props
+                    .borrow_mut()
+                    .insert(php_vm::Key::Str(PhpStr::new(b"storage".to_vec())), Value::Array(a));
+            }
+        };
+        // find the row index whose key object is identical (Rc ptr eq)
+        let find_row = |a: &PhpArray, k: &Value| -> Option<usize> {
+            if let Value::Object(ko) = k {
+                for (i, (_, row)) in a.iter().enumerate() {
+                    if let Value::Array(r) = row {
+                        if let Some(Value::Object(ro)) = r
+                            .get(&php_vm::Key::Str(PhpStr::new(b"key".to_vec())))
+                        {
+                            if Rc::ptr_eq(ko, ro) {
+                                return Some(i);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let row_for = |k: &Value, v: &Value| -> Value {
+            let mut row = PhpArray::new();
+            row.insert(php_vm::Key::Str(PhpStr::new(b"key".to_vec())), k.clone());
+            row.insert(php_vm::Key::Str(PhpStr::new(b"value".to_vec())), v.clone());
+            Value::Array(Rc::new(row))
+        };
+        let key_obj = argv.first();
+        match method {
+            "count" => storage(obj).map(|a| Value::Int(a.len() as i64)),
+            "offsetExists" => storage(obj)
+                .zip(key_obj)
+                .map(|(a, k)| Value::Bool(find_row(&a, k).is_some())),
+            "offsetGet" => {
+                let (a, k) = (storage(obj)?, key_obj?);
+                match find_row(&a, k) {
+                    Some(i) => {
+                        let row = a.iter().nth(i).map(|(_, v)| v.clone());
+                        if let Some(Value::Array(r)) = row {
+                            return Some(
+                                r.get(&php_vm::Key::Str(PhpStr::new(b"value".to_vec())))
+                                    .cloned()
+                                    .unwrap_or(Value::Null),
+                            );
+                        }
+                        Some(Value::Null)
+                    }
+                    // shortcut: missing key returns null instead of the
+                    // reference's Error — isset() needs a null here and the
+                    // FetchDimR path has no isset context
+                    None => Some(Value::Null),
+                }
+            }
+            "offsetSet" => {
+                let (a, k) = (storage(obj)?, key_obj?);
+                let val = argv.get(1).cloned().unwrap_or(Value::Null);
+                if matches!(k, Value::Null) {
+                    return Some(runtime_error("Error", "Cannot append to WeakMap"));
+                }
+                if !matches!(k, Value::Object(_)) {
+                    return Some(runtime_error("TypeError", "WeakMap key must be an object"));
+                }
+                let mut a2 = (*a).clone();
+                match find_row(&a, k) {
+                    Some(i) => {
+                        // replace the row at its existing key
+                        let rk = a.iter().nth(i).map(|(k, _)| k.clone());
+                        if let Some(rk) = rk {
+                            a2.insert(rk, row_for(k, &val));
+                        }
+                    }
+                    None => a2.push(row_for(k, &val)),
+                }
+                set_storage(obj, Rc::new(a2));
+                Some(Value::Null)
+            }
+            "offsetUnset" => {
+                let (a, k) = (storage(obj)?, key_obj?);
+                let mut a2 = (*a).clone();
+                if let Some(i) = find_row(&a, k) {
+                    let rk = a.iter().nth(i).map(|(k, _)| k.clone());
+                    if let Some(rk) = rk {
+                        a2.unset(&rk);
+                    }
+                    set_storage(obj, Rc::new(a2));
+                }
+                Some(Value::Null)
+            }
+            // Iterator: position tracked per object (same scheme as SPL)
+            "valid" => {
+                let it = obj_iter_ensure(obj);
+                storage(obj).map(|a| Value::Bool((*it.position.borrow() as usize) < a.len()))
+            }
+            "current" => {
+                let it = obj_iter_ensure(obj);
+                let a = storage(obj)?;
+                let pos = *it.position.borrow() as usize;
+                let row = a.iter().map(|(_, v)| v.clone()).nth(pos);
+                match row {
+                    Some(Value::Array(r)) => Some(
+                        r.get(&php_vm::Key::Str(PhpStr::new(b"value".to_vec())))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    ),
+                    _ => Some(Value::Null),
+                }
+            }
+            "key" => {
+                let it = obj_iter_ensure(obj);
+                let a = storage(obj)?;
+                let pos = *it.position.borrow() as usize;
+                let row = a.iter().map(|(_, v)| v.clone()).nth(pos);
+                match row {
+                    Some(Value::Array(r)) => Some(
+                        r.get(&php_vm::Key::Str(PhpStr::new(b"key".to_vec())))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    ),
+                    _ => Some(Value::Null),
+                }
+            }
+            "next" => {
+                let it = obj_iter_ensure(obj);
+                *it.position.borrow_mut() += 1;
+                Some(Value::Null)
+            }
+            "rewind" => {
+                let it = obj_iter_ensure(obj);
+                *it.position.borrow_mut() = 0;
+                Some(Value::Null)
             }
             _ => None,
         }
