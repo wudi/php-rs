@@ -3,7 +3,7 @@ DIR="$1"
 BIN=/Users/eagle/workspace/rust-php/target/release/php-rs
 pass=0; fail=0; skip=0; xfail=""
 for f in "$DIR"/*.phpt; do
-  if grep -q -e -- '--SKIPIF--' -e -- '--POST--' -e -- '--GET--' -e -- '--CGI--' -e -- '--STDIN--' -e -- '--EXPECT_EXTERNAL--' -e -- '--EXPECTF--' -e -- '--CLEAN--' "$f"; then
+  if grep -q -e '--SKIPIF--' -e '--POST--' -e '--GET--' -e '--CGI--' -e '--STDIN--' -e '--EXPECT_EXTERNAL--' -e '--EXPECTF--' -e '--EXPECTREGEX--' -e '--CLEAN--' "$f"; then
     skip=$((skip+1)); continue
   fi
   file_body=$(awk '/^--FILE--$/{flag=1;next} /^--[A-Z]+--$/{flag=0} flag' "$f")

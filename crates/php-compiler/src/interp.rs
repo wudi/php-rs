@@ -268,6 +268,8 @@ pub struct Interp {
     call_stack: Vec<(String, u32, String, Vec<Value>)>,
     // call_stack depth at each running frame's entry.
     frame_stack_base: Vec<usize>,
+    // raw argv of each running user frame (func_get_args/arg/num_args).
+    frame_argvs: Vec<Vec<Value>>,
     next_fcc_id: u64,
     // preg matches to write into the third argument's CV (by-ref emulation).
     pending_matches: Option<PhpArray>,
@@ -335,6 +337,7 @@ impl Interp {
             fcc_targets: std::collections::HashMap::new(),
             call_stack: Vec::new(),
             frame_stack_base: Vec::new(),
+            frame_argvs: Vec::new(),
             next_fcc_id: 10_000_000,
             pending_matches: None,
             pending_count: None,
@@ -3001,6 +3004,39 @@ impl Interp {
                     None => Value::Null,
                 }
             }
+            "func_num_args" => match self.frame_argvs.last() {
+                Some(a) => Value::Int(a.len() as i64),
+                None => self.value_error("func_num_args() must be called from a function context"),
+            },
+            "func_get_args" => match self.frame_argvs.last() {
+                Some(a) => Value::Array(PhpArray::packed(a.clone())),
+                None => self.value_error("func_get_args() cannot be called from the global scope"),
+            },
+            "func_get_arg" => {
+                let pos = match argv.first().map(|v| v.deref_clone()) {
+                    Some(Value::Int(i)) => i,
+                    Some(Value::Str(s)) => String::from_utf8_lossy(&s.bytes)
+                        .trim()
+                        .parse::<i64>()
+                        .unwrap_or(0),
+                    Some(Value::Float(f)) => f as i64,
+                    Some(Value::Bool(b)) => b as i64,
+                    _ => 0,
+                };
+                if pos < 0 {
+                    self.value_error(
+                        "func_get_arg(): Argument #1 ($position) must be greater than or equal to 0",
+                    )
+                } else {
+                    match self.frame_argvs.last() {
+                        Some(a) if (pos as usize) < a.len() => a[pos as usize].clone(),
+                        Some(_) => self.value_error(
+                            "func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function",
+                        ),
+                        None => self.value_error("func_get_arg() cannot be called from the global scope"),
+                    }
+                }
+            }
             "is_callable" => Value::Bool(match argv.first() {
                 Some(Value::Closure(_)) => true,
                 Some(Value::Str(s)) => self
@@ -4427,6 +4463,7 @@ impl Interp {
             }
         }
         let saved = std::mem::replace(&mut self.cvs, frame);
+        self.frame_argvs.push(argv.to_vec());
         let saved_statics = std::mem::take(&mut self.static_cvs);
         let saved_globals = std::mem::take(&mut self.global_cvs);
         let saved_names = std::mem::replace(&mut self.current_cv_names, func.ops.cv_names.clone());
@@ -4436,6 +4473,7 @@ impl Interp {
         let mut ftmps: Vec<Value> = Vec::new();
         let ret = self.run_frame(&func.ops.ops, &mut ftmps);
         self.cvs = saved;
+        self.frame_argvs.pop();
         self.static_cvs = saved_statics;
         self.global_cvs = saved_globals;
         self.current_cv_names = saved_names;
@@ -4736,6 +4774,7 @@ impl Interp {
             }
         }
         let saved = std::mem::replace(&mut self.cvs, frame);
+        self.frame_argvs.push(argv.to_vec());
         let saved_statics = std::mem::take(&mut self.static_cvs);
         let saved_globals = std::mem::take(&mut self.global_cvs);
         let saved_names = std::mem::replace(&mut self.current_cv_names, func.ops.cv_names.clone());
@@ -4759,6 +4798,7 @@ impl Interp {
             self.call_stack.pop();
         }
         self.cvs = saved;
+        self.frame_argvs.pop();
         self.static_cvs = saved_statics;
         self.global_cvs = saved_globals;
         self.current_cv_names = saved_names;
@@ -5565,6 +5605,19 @@ impl Interp {
         );
         Value::Object(Rc::new(ObjRef {
             class: Rc::from("TypeError"),
+            handle: 0,
+            props: RefCell::new(props),
+        }))
+    }
+
+    fn value_error(&self, msg: &str) -> Value {
+        let mut props = PhpArray::new();
+        props.insert(
+            php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+            Value::Str(PhpStr::new(msg.as_bytes().to_vec())),
+        );
+        Value::Object(Rc::new(ObjRef {
+            class: Rc::from("ValueError"),
             handle: 0,
             props: RefCell::new(props),
         }))
