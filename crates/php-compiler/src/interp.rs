@@ -2435,6 +2435,24 @@ impl Interp {
             let origin = op.arg_refs.get(i).cloned().flatten();
             match (o, origin) {
                 // array/prop arg: convert the element at its origin to a Ref
+                (crate::Operand::Tmp(_), Some((base, crate::Operand::Lit(_)))) => {
+                    // snapshot of a plain variable (earlier side-effecting
+                    // arg forced the copy): by-ref lifts the CV itself
+                    match &base {
+                        crate::Operand::Cvs(i) => {
+                            let idx = *i as usize;
+                            match self.cvs[idx].clone() {
+                                Value::Ref(_) => argv.push(self.cvs[idx].clone()),
+                                v => {
+                                    let cell = Rc::new(RefCell::new(v));
+                                    self.cvs[idx] = Value::Ref(cell.clone());
+                                    argv.push(Value::Ref(cell));
+                                }
+                            }
+                        }
+                        _ => argv.push(self.load(o, tmps)),
+                    }
+                }
                 (crate::Operand::Tmp(_), Some((base, key))) => {
                     let b = self.load(&base, tmps);
                     let k = self.load(&key, tmps);

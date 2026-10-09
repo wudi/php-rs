@@ -216,6 +216,21 @@ fn to_const_bytes(v: &Value) -> Vec<u8> {
 }
 
 /// Compile an argument list, rejecting positional-after-named (php fatal).
+/// Does evaluating this expression have side effects (assignment, call,
+/// increment, new)? Conservative: unknown shapes count as side-effecting.
+fn expr_has_side_effect(e: &Expr) -> bool {
+    use ExprKind::*;
+    match &e.kind {
+        Int(_) | Float(_) | Str(_) | Encaps(_) | Const(_) | Magic(_) | Var(_) | VarVar(_)
+        | Name(_) | ClassConst(_, _) | StaticProp(_, _) => false,
+        Array(_, items) => items.iter().flatten().any(|it| expr_has_side_effect(&it.value)),
+        Dim(b, i) => expr_has_side_effect(b) || i.as_deref().is_some_and(expr_has_side_effect),
+        Closure(_) | ArrowFn(_) => false,
+        Prop(b, _) | NullsafeProp(b, _) => expr_has_side_effect(b),
+        _ => true,
+    }
+}
+
 fn compile_args(c: &mut Compiler, list: &[Arg]) -> (Vec<Operand>, Vec<Option<(Operand, Operand)>>) {
     let mut saw_named = false;
     for a in list {
@@ -232,12 +247,28 @@ fn compile_args(c: &mut Compiler, list: &[Arg]) -> (Vec<Operand>, Vec<Option<(Op
     }
     let mut argv = Vec::with_capacity(list.len());
     let mut arg_refs = Vec::with_capacity(list.len());
-    for a in list {
+    // php evaluates args left-to-right: a plain-variable arg must read its
+    // value BEFORE a later side-effecting arg (e.g. f($x, $x, $x = 1)) runs.
+    // Our loads happen at the call op, so snapshot variable args to tmps
+    // when any LATER arg has side effects.
+    let side_effect_later = |idx: usize| -> bool {
+        list.iter().skip(idx + 1).any(|a| expr_has_side_effect(&a.value))
+    };
+    for (ai, a) in list.iter().enumerate() {
         // record the last Dim chain of a variable arg (base, index) so the
         // call site can convert it to a Ref when the callee needs it
         // (zend's FETCH_DIM_FUNC_ARG trick)
         let mut origin = None;
         let v = match &a.value.kind {
+            ExprKind::Var(name) if side_effect_later(ai) => {
+                let cv = c.cv(&String::from_utf8_lossy(name).into_owned());
+                let t = c.tmp();
+                c.emit(OpKind::Assign, t.clone(), Some(cv.clone()), None);
+                // by-ref lift needs the CV (not the snapshot): origin base
+                // with the Lit-sentinel key marks a plain variable arg
+                origin = Some((cv, Operand::Lit(0)));
+                t
+            }
             ExprKind::Dim(base, idx) => {
                 let b = c.expr(base);
                 let i = match idx {
