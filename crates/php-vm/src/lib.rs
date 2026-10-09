@@ -206,6 +206,20 @@ impl Value {
                 // element-wise == — implemented with the array module
                 array_loose_eq(a, b)
             }
+            (Object(x), Object(y)) => {
+                // standard compare handler: same class + same props (loose)
+                if x.class != y.class {
+                    return false;
+                }
+                let (px, py) = (x.props.borrow(), y.props.borrow());
+                if px.len() != py.len() {
+                    return false;
+                }
+                px.iter().all(|(k, v)| match py.get(&k.clone()) {
+                    Some(w) => v.loose_eq(w),
+                    None => false,
+                })
+            }
             _ => false,
         }
     }
