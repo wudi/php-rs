@@ -159,7 +159,7 @@ pub use php_vm::{Num, PhpArray};
 mod compile;
 mod interp;
 
-pub use compile::{compile_program, Compiled, Function};
+pub use compile::{compile_program, compile_program_in, Compiled, Function};
 pub use interp::Interp;
 
 /// Array key for a `Value` key expression (zend: array_key_to_index).

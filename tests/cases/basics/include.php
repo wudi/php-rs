@@ -1,1 +1,4 @@
-<?php $x = "old"; include "inc_h.php"; echo $x;
+<?php
+$x = "old";
+include __DIR__ . "/inc_helper.php";
+echo $x;

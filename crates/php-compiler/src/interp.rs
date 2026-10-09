@@ -881,7 +881,7 @@ impl Interp {
                 let Some(prog) = php_parser::parse(&code).ok() else {
                     return Value::Bool(false);
                 };
-                let compiled = crate::compile_program(&prog);
+                let compiled = crate::compile_program_in(&prog, &file.to_string_lossy());
                 // run in the CURRENT variable scope: map the included code's
                 // CV slots onto this frame's slots by name, adding new ones.
                 let old_names = self.current_cv_names.clone();

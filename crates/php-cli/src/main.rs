@@ -38,7 +38,12 @@ fn main() -> ExitCode {
             Ok(src) => {
                 match php_parser::parse(&src)
                     .map_err(|e| format!("Parse error: {} on line {}", e.message, e.line))
-                    .map(|prog| php_compiler::compile_program(&prog))
+                    .map(|prog| {
+                        let abs = std::fs::canonicalize(path)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| path.to_string());
+                        php_compiler::compile_program_in(&prog, &abs)
+                    })
                 {
                     Ok(compiled) => {
                         let mut interp = php_compiler::Interp::new(compiled.main.cv_names.len());

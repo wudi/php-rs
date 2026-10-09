@@ -1,1 +1,2 @@
-<?php $x = "set"; echo "in:" . $x;
+<?php
+$x = "set";

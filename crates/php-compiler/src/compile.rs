@@ -27,7 +27,12 @@ pub struct Function {
 }
 
 pub fn compile_program(program: &Program) -> Compiled {
+    compile_program_in(program, "")
+}
+
+pub fn compile_program_in(program: &Program, filename: &str) -> Compiled {
     let mut c = Compiler::new();
+    c.filename = filename.to_string();
     for stmt in program {
         c.stmt(stmt);
     }
@@ -41,6 +46,8 @@ struct Compiler {
     ops: OpArray,
     n_tmp: u32,
     cv: Vec<String>,
+    /// The compiled file's path (for __FILE__/__DIR__).
+    filename: String,
     /// Unique id source for static declarations.
     next_static_id: u64,
     functions: std::collections::HashMap<String, Function>,
@@ -58,6 +65,7 @@ impl Compiler {
             ops: OpArray::new(),
             n_tmp: 0,
             cv: Vec::new(),
+            filename: String::new(),
             next_static_id: 0,
             functions: std::collections::HashMap::new(),
             break_stack: Vec::new(),
@@ -773,6 +781,21 @@ impl Compiler {
                 }
                 self.expr(&acc.unwrap())
             }
+            ExprKind::Magic(m) => {
+                let v = match m {
+                    MagicConst::File => Value::Str(PhpStr::new(self.filename.as_bytes().to_vec())),
+                    MagicConst::Dir => {
+                        let dir = std::path::Path::new(&self.filename)
+                            .parent()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        Value::Str(PhpStr::new(dir.into_bytes()))
+                    }
+                    MagicConst::Line => Value::Int(e_line_placeholder()),
+                    _ => Value::Str(PhpStr::new(Vec::new())),
+                };
+                Operand::Const(v)
+            }
             ExprKind::Include(kind, path) => {
                 let v = self.expr(path);
                 let t = self.tmp();
@@ -802,6 +825,16 @@ impl Compiler {
                 b"PHP_FLOAT_EPSILON" => Operand::Const(Value::Float(f64::EPSILON)),
                 b"PHP_EOL" => Operand::Const(Value::Str(PhpStr::new(b"\n".to_vec()))),
                 b"PHP_VERSION" => Operand::Const(Value::Str(PhpStr::new(b"8.5.9".to_vec()))),
+                b"__FILE__" => {
+                    Operand::Const(Value::Str(PhpStr::new(self.filename.as_bytes().to_vec())))
+                }
+                b"__DIR__" => {
+                    let dir = std::path::Path::new(&self.filename)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    Operand::Const(Value::Str(PhpStr::new(dir.into_bytes())))
+                }
                 _ => Operand::Const(Value::Null),
             },
             other => {
@@ -847,6 +880,10 @@ impl Compiler {
             _ => Operand::Const(Value::Null),
         }
     }
+}
+
+fn e_line_placeholder() -> i64 {
+    0
 }
 
 fn binop_kind(op: BinOp) -> OpKind {
