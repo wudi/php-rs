@@ -167,6 +167,8 @@ pub struct Interp {
     error_reporting_level: i64,
     // stack of user error handlers (set_error_handler).
     error_handlers: Vec<Value>,
+    // Closure::bind receivers keyed by closure id.
+    closure_this: std::collections::HashMap<u64, Value>,
     next_gen_id: u64,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
@@ -216,6 +218,7 @@ impl Interp {
             ob_stack: Vec::new(),
             error_reporting_level: 30719, // E_ALL
             error_handlers: Vec::new(),
+            closure_this: std::collections::HashMap::new(),
             statics: std::collections::HashMap::new(),
             class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
@@ -246,6 +249,24 @@ impl Interp {
 
     pub fn load_enums(&mut self, enums: std::collections::HashMap<String, crate::compile::EnumDef>) {
         self.enums = enums;
+    }
+
+    /// Register builtin classes that exist as names without user code.
+    pub fn load_builtin_classes(&mut self) {
+        let def = |name: &str| crate::ClassDef {
+            name: name.to_string(),
+            extends: None,
+            interfaces: Vec::new(),
+            methods: Default::default(),
+            props: Vec::new(),
+            consts: Default::default(),
+        };
+        for n in ["Closure", "stdClass", "WeakMap", "ArrayObject", "ArrayIterator",
+                  "Iterator", "IteratorAggregate", "Countable", "ArrayAccess",
+                  "Stringable", "Traversable", "Throwable", "UnitEnum", "BackedEnum",
+                  "Stringable", "JsonSerializable", "Generator", "Attribute"] {
+            self.classes.entry(n.to_string()).or_insert_with(|| def(n));
+        }
     }
 
     pub fn load_classes(&mut self, classes: std::collections::HashMap<String, crate::ClassDef>) {
@@ -743,6 +764,13 @@ impl Interp {
                     // resolve parent/self/static against the running frame's $this
                     let this_slot = self.current_cv_names.iter().position(|n| n == "this");
                     let this = this_slot.and_then(|i| self.cvs.get(i)).cloned();
+                    // Closure::bind
+                    if word == "Closure" && (mname == "bind" || mname == "fromCallable") {
+                        let v = self.closure_bind(&argv);
+                        self.store(&op.result, v, tmps);
+                        pc += 1;
+                        continue;
+                    }
                     // enum static methods: from, tryFrom, cases
                     if let Some(def) = self.enums.get(&word).cloned() {
                         let v = match mname.as_str() {
@@ -2701,6 +2729,14 @@ impl Interp {
                 frame[slot] = v.clone();
             }
         }
+        // Closure::bind receiver fills a "this" CV
+        if func.ops.cv_names.iter().any(|n| n == "this") {
+            if let Some(t) = self.closure_this.get(&cl.id) {
+                if let Some(slot) = func.ops.cv_names.iter().position(|n| n == "this") {
+                    frame[slot] = t.clone();
+                }
+            }
+        }
         let saved = std::mem::replace(&mut self.cvs, frame);
         let saved_statics = std::mem::take(&mut self.static_cvs);
         let saved_globals = std::mem::take(&mut self.global_cvs);
@@ -3573,6 +3609,21 @@ impl Interp {
             return b"Object".to_vec();
         }
         to_string(v)
+    }
+
+    /// Closure::bind(closure, newThis, scope) — rebind $this.
+    fn closure_bind(&mut self, argv: &[Value]) -> Value {
+        if let Some(Value::Closure(cl)) = argv.first() {
+            let bound_this = argv.get(1).cloned().unwrap_or(Value::Null);
+            let id = cl.id;
+            let new_cl = Rc::new(php_vm::ClosureVal {
+                id,
+                bound: RefCell::new(cl.bound.borrow().clone()),
+            });
+            self.closure_this.insert(id, bound_this);
+            return Value::Closure(new_cl);
+        }
+        Value::Null
     }
 
     fn echo(&mut self, v: &Value) {

@@ -52,6 +52,7 @@ fn main() -> ExitCode {
                         interp.load_functions(compiled.functions);
                         interp.load_classes(compiled.classes);
                         interp.load_enums(compiled.enums);
+                        interp.load_builtin_classes();
                         interp.load_closures(compiled.closures);
                         interp.run(&compiled.main.ops, &compiled.main.cv_names);
                         use std::io::Write;
