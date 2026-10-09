@@ -504,6 +504,7 @@ mod tests {
         assert_eq!(out, b"0,1,1,2,3,5,8,13,21,34");
     }
 
+    // TODO: 失败案例，待解决
     // #[test]
     // fn fibonacci_closure_memo() {
     //     // 闭包 + use 引用捕获 + 静态缓存
@@ -516,7 +517,6 @@ mod tests {
     //     assert_eq!(out, b"610");
     // }
 
-    
     #[test]
     fn fib_benchmark() {
         // 性能基准：递归 fib(25) = 75025，约 24 万次调用
