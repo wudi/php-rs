@@ -153,6 +153,10 @@ pub struct Interp {
     gens: std::collections::HashMap<u64, GenFrame>,
     // the key most recently yielded per generator (foreach key binding)
     last_gen_key: RefCell<std::collections::HashMap<u64, Value>>,
+    // the value most recently yielded per generator (current())
+    last_gen_current: RefCell<std::collections::HashMap<u64, Value>>,
+    // exception raised inside a builtin's callback (thrown at the callsite)
+    builtin_error: Option<Value>,
     next_gen_id: u64,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
@@ -195,6 +199,8 @@ impl Interp {
             gens: std::collections::HashMap::new(),
             next_gen_id: 0,
             last_gen_key: RefCell::new(std::collections::HashMap::new()),
+            last_gen_current: RefCell::new(std::collections::HashMap::new()),
+            builtin_error: None,
             statics: std::collections::HashMap::new(),
             class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
@@ -565,6 +571,17 @@ impl Interp {
                     } else {
                         self.call(&name, &argv)
                     };
+                    // a callback inside the builtin threw
+                    if let Some(ex) = self.builtin_error.take() {
+                        match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                                continue;
+                            }
+                            None => return Err(ex),
+                        }
+                    }
                     // builtins signal errors via typed exception objects
                     let v = match is_runtime_error_value(&v) {
                         Some(ex) => match self.catch_in_frame(ops, pc, &ex) {
@@ -981,6 +998,7 @@ impl Interp {
                     return match self.gen_step(&a) {
                         GenStep::Yielded(k, v) => {
                             self.last_gen_key.borrow_mut().insert(gid, k);
+                            self.last_gen_current.borrow_mut().insert(gid, v.clone());
                             v
                         }
                         GenStep::Returned(_) | GenStep::Threw(_) => Value::Null,
@@ -1307,8 +1325,12 @@ impl Interp {
                     let cb = cb.clone();
                     let mut out = PhpArray::new();
                     for (k, v) in arr.iter() {
-                        if let Ok(r) = self.call_callback(&cb, &[v.clone()]) {
-                            out.insert(k.clone(), r);
+                        match self.call_callback(&cb, &[v.clone()]) {
+                            Ok(r) => out.insert(k.clone(), r),
+                            Err(e) => {
+                                self.builtin_error = Some(e);
+                                return Value::Null;
+                            }
                         }
                     }
                     return Value::Array(Rc::new(out));
@@ -1619,6 +1641,40 @@ impl Interp {
             "json_decode" => match argv.first() {
                 Some(Value::Str(s)) => Value::Str(PhpStr::new(s.bytes.clone())),
                 _ => Value::Null,
+            },
+            "range" => match (argv.first(), argv.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => {
+                    let mut out = PhpArray::new();
+                    if a <= b {
+                        for i in *a..=*b {
+                            out.push(Value::Int(i));
+                        }
+                    } else {
+                        let mut i = *a;
+                        while i >= *b {
+                            out.push(Value::Int(i));
+                            i -= 1;
+                        }
+                    }
+                    Value::Array(Rc::new(out))
+                }
+                (Some(Value::Str(a)), Some(Value::Str(b))) if a.bytes.len() == 1 && b.bytes.len() == 1 => {
+                    let mut out = PhpArray::new();
+                    let (x, y) = (a.bytes[0], b.bytes[0]);
+                    if x <= y {
+                        for c in x..=y {
+                            out.push(Value::Str(PhpStr::new(vec![c])));
+                        }
+                    } else {
+                        let mut c = x;
+                        while c >= y {
+                            out.push(Value::Str(PhpStr::new(vec![c])));
+                            c -= 1;
+                        }
+                    }
+                    Value::Array(Rc::new(out))
+                }
+                _ => Value::Bool(false),
             },
             "abs" => match argv.first() {
                 Some(Value::Int(i)) => Value::Int(i.abs()),
@@ -2037,19 +2093,42 @@ impl Interp {
                     .get(&gid)
                     .and_then(|f| f.ret.clone())
                     .unwrap_or(Value::Null),
-                "current" => match self.gen_step(obj) {
-                    GenStep::Yielded(_, v) => {
-                        self.last_gen_key.borrow_mut().insert(gid, Value::Null);
-                        v
+                "current" => {
+                    // rewind-on-first-read: step once if no value yet
+                    if !self.last_gen_current.borrow().contains_key(&gid) {
+                        if let GenStep::Yielded(k, v) = self.gen_step(obj) {
+                            self.last_gen_key.borrow_mut().insert(gid, k);
+                            self.last_gen_current.borrow_mut().insert(gid, v);
+                        }
                     }
-                    _ => Value::Null,
-                },
+                    self.last_gen_current.borrow().get(&gid).cloned().unwrap_or(Value::Null)
+                }
                 "valid" => {
                     let done = g.borrow().done;
                     Value::Bool(!done)
                 }
                 "key" => self.last_gen_key.borrow().get(&gid).cloned().unwrap_or(Value::Null),
                 "rewind" => Value::Null,
+                "next" => {
+                    let step = self.gen_step(obj);
+                    match step {
+                        GenStep::Yielded(k, v) => {
+                            self.last_gen_key.borrow_mut().insert(gid, k);
+                            self.last_gen_current.borrow_mut().insert(gid, v);
+                        }
+                        _ => {
+                            self.last_gen_current.borrow_mut().remove(&gid);
+                        }
+                    }
+                    Value::Null
+                }
+                "send" => {
+                    // send returns the next yielded value (subset: ignore the sent value)
+                    match self.gen_step(obj) {
+                        GenStep::Yielded(_, v) => v,
+                        _ => Value::Null,
+                    }
+                }
                 _ => Value::Null,
             });
         }
@@ -2468,6 +2547,61 @@ impl Interp {
                     let v = self.gload(op.op2.as_ref().unwrap(), &cvs, &tmps);
                     self.gstore(&op.op1, v.clone(), &mut cvs, &mut tmps);
                     self.gstore(&op.result, v, &mut cvs, &mut tmps);
+                    pc += 1;
+                }
+                crate::OpKind::AddArrayElement => {
+                    // result holds the array under construction
+                    let mut arr = self.gload(op.result.as_ref().unwrap(), &cvs, &tmps);
+                    let val = self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps);
+                    let key = op.op2.as_ref().map(|o| self.gload(o, &cvs, &tmps));
+                    if let Value::Array(a) = &mut arr {
+                        let a = Rc::make_mut(a);
+                        match key {
+                            Some(k) => a.insert(crate::value_key(&k), val),
+                            None => a.push(val),
+                        }
+                    }
+                    self.gstore(&op.result, arr, &mut cvs, &mut tmps);
+                    pc += 1;
+                }
+                crate::OpKind::AssignDim => {
+                    let key = self.gload(op.op2.as_ref().unwrap(), &cvs, &tmps);
+                    let val = self.gload(op.result.as_ref().unwrap(), &cvs, &tmps);
+                    let mut arr = self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps);
+                    if let Value::Array(a) = &mut arr {
+                        let a = Rc::make_mut(a);
+                        match key {
+                            Value::Null => a.push(val),
+                            k => a.insert(crate::value_key(&k), val),
+                        }
+                    }
+                    self.gstore(&op.op1, arr, &mut cvs, &mut tmps);
+                    pc += 1;
+                }
+                crate::OpKind::AssignProp => {
+                    let obj = self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps);
+                    let name = self.gload(op.op2.as_ref().unwrap(), &cvs, &tmps);
+                    let val = self.gload(op.result.as_ref().unwrap(), &cvs, &tmps);
+                    if let Value::Object(o) = &obj {
+                        o.props.borrow_mut().insert(crate::value_key(&name), val);
+                    }
+                    pc += 1;
+                }
+                crate::OpKind::StaticInit => {
+                    let id = match op.op2.as_ref() {
+                        Some(crate::Operand::Const(Value::Int(i))) => *i as u64,
+                        _ => 0,
+                    };
+                    if !self.statics.contains_key(&id) {
+                        let init = op
+                            .args
+                            .first()
+                            .map(|o| self.gload(o, &cvs, &tmps))
+                            .unwrap_or(Value::Null);
+                        self.statics.insert(id, init);
+                    }
+                    let v = self.statics.get(&id).cloned().unwrap_or(Value::Null);
+                    self.gstore(&op.op1, v, &mut cvs, &mut tmps);
                     pc += 1;
                 }
                 crate::OpKind::DoFcalls | crate::OpKind::MethodCall | crate::OpKind::StaticCallOp | crate::OpKind::New | crate::OpKind::Inc => {

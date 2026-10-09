@@ -1,0 +1,1 @@
+<?php class R { public function __construct(private float $w, private float $h) {} public function a() { return $this->w * $this->h; } } $r = new R(3, 4); echo $r->a();

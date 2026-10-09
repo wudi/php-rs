@@ -363,6 +363,19 @@ mod tests {
     }
 
     #[test]
+    fn promoted_dbg() {
+        let src = std::fs::read("/tmp/cp.php").unwrap();
+        let prog = php_parser::parse(&src).unwrap();
+        let compiled = compile_program(&prog);
+        let c = compiled.classes.get("R").unwrap();
+        let ctor = c.methods.get("__construct").unwrap();
+        println!("ctor cv_names={:?}", ctor.ops.cv_names);
+        for (i, op) in ctor.ops.ops.iter().enumerate() {
+            println!("{i}: {:?} op1={:?} op2={:?} result={:?}", op.kind, op.op1, op.op2, op.result);
+        }
+    }
+
+    #[test]
     fn arrow_uses_dbg() {
         let src = std::fs::read("/tmp/af4.php").unwrap();
         let prog = php_parser::parse(&src).unwrap();

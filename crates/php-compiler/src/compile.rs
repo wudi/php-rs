@@ -1312,6 +1312,13 @@ impl Compiler {
                 }
                 t
             }
+            ExprKind::Throw(x) if matches!(&x.kind, ExprKind::New(..)) => {
+                // throw expression: evaluate to a sentinel after throwing;
+                // the interp aborts the frame before using the result anyway
+                let v = self.expr(x);
+                self.emit(OpKind::ThrowOp, v, None, None);
+                Operand::Const(Value::Null)
+            }
             ExprKind::Throw(x) => {
                 let v = self.expr(x);
                 self.emit(OpKind::ThrowOp, v, None, None);
@@ -1406,10 +1413,50 @@ impl Compiler {
         for m in &members {
             match m {
                 Member::Method(meth) => {
+                    // constructor promotion declares properties too
+                    if String::from_utf8_lossy(&meth.name).into_owned() == "__construct" {
+                        for p in &meth.params {
+                            if p.modifiers.public
+                                || p.modifiers.protected
+                                || p.modifiers.private
+                                || p.modifiers.readonly
+                            {
+                                props.push((String::from_utf8_lossy(&p.name).into_owned(), None, false));
+                            }
+                        }
+                    }
                     let mut fc = Compiler::new();
                     // $this occupies a reserved CV slot (name "this")
                     let this = fc.cv("this");
                     let _ = this;
+                    // constructor promotion: `public float $w` params assign
+                    // themselves to properties at the top of __construct
+                    let promoted: Vec<String> = meth
+                        .params
+                        .iter()
+                        .filter(|p| {
+                            p.modifiers.public
+                                || p.modifiers.protected
+                                || p.modifiers.private
+                                || p.modifiers.readonly
+                        })
+                        .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+                        .collect();
+                    if !promoted.is_empty() {
+                        // emit $this->prop = $prop for each promoted param, in
+                        // declaration order, before the body (prepend later by
+                        // compiling first — body stmts follow)
+                        for pname in &promoted {
+                            let cv = fc.cv(pname);
+                            let this_cv = fc.cv("this");
+                            fc.emit(
+                                OpKind::AssignProp,
+                                this_cv,
+                                Some(Operand::Const(Value::str(pname.clone()))),
+                                Some(cv),
+                            );
+                        }
+                    }
                     for st in meth.body.iter().flatten() {
                         fc.stmt(st);
                     }

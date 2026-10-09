@@ -1,0 +1,1 @@
+<?php function g() { yield 1; yield 2; } $x = g(); echo $x->current(); $x->next(); echo $x->current(); $x->next(); echo $x->current();
