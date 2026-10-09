@@ -294,6 +294,8 @@ pub struct Interp {
     current_cv_names: Vec<String>,
     /// The class context of the running frame (for self::/parent::).
     current_class: Option<String>,
+    /// Whether the running function declares `&` (returns by reference).
+    cur_ret_by_ref: bool,
     /// Indices of active TryBegin opcodes in the running frame.
     try_stack: Vec<usize>,
     /// Exception being delivered to a catch handler.
@@ -350,6 +352,7 @@ impl Interp {
             global_cvs: Vec::new(),
             current_cv_names: Vec::new(),
             current_class: None,
+            cur_ret_by_ref: false,
             try_stack: Vec::new(),
             pending_exception: None,
             entry_file: String::new(),
@@ -543,7 +546,31 @@ impl Interp {
                     pc += 1;
                 }
                 crate::OpKind::Return => {
-                    return Ok(self.load(op.op1.as_ref().unwrap(), tmps));
+                    let v = self.load(op.op1.as_ref().unwrap(), tmps);
+                    // `function &f() { return $x; }` — a CV operand returns
+                    // its Ref cell (aliasing); anything else notices and
+                    // returns by value
+                    if self.cur_ret_by_ref {
+                        match op.op1.as_ref().unwrap() {
+                            crate::Operand::Cvs(i) => {
+                                let idx = *i as usize;
+                                if !matches!(self.cvs.get(idx), Some(Value::Ref(_))) {
+                                    let cur = self.cvs.get(idx).cloned().unwrap_or(Value::Null);
+                                    let cell = Rc::new(RefCell::new(cur));
+                                    self.cvs[idx] = Value::Ref(cell.clone());
+                                    return Ok(Value::Ref(cell));
+                                }
+                                return Ok(self.cvs[idx].clone());
+                            }
+                            _ => {
+                                self.raise_error(
+                                    8,
+                                    "Only variable references should be returned by reference",
+                                );
+                            }
+                        }
+                    }
+                    return Ok(v);
                 }
                 crate::OpKind::ThrowOp => {
                     let ex = self.load(op.op1.as_ref().unwrap(), tmps);
@@ -1504,12 +1531,50 @@ impl Interp {
                 crate::OpKind::MakeRef => {
                     // op1 = destination slot, op2 = source slot: share one Ref cell
                     let src_val = self.load(op.op2.as_ref().unwrap(), tmps);
-                    // box the source's current value into a shared cell
-                    let cell = Rc::new(RefCell::new(src_val.deref_clone()));
-                    let refv = Value::Ref(cell);
-                    // set BOTH slots to the same reference
-                    self.store(&op.op1, refv.clone(), tmps);
-                    self.store(&op.op2, refv, tmps);
+                    // tmps hold call results — alias when that call returned
+                    // by ref; load() would deref, so read the slot directly
+                    let raw = match op.op2.as_ref().unwrap() {
+                        crate::Operand::Tmp(i) => tmps.get(*i as usize).cloned(),
+                        crate::Operand::Cvs(i) => self.cvs.get(*i as usize).cloned(),
+                        _ => None,
+                    };
+                    let src = raw.unwrap_or_else(|| src_val.clone());
+                    let mut set_slot = |o: &Option<crate::Operand>, v: Value| {
+                        // slot REPLACE, not store-through: `$b =& ...` makes
+                        // $b the reference itself (run() pre-wraps main CVs
+                        // in cells, so store() would nest into them)
+                        match o {
+                            Some(crate::Operand::Cvs(i)) => self.cvs[*i as usize] = v,
+                            Some(crate::Operand::Tmp(i)) => {
+                                if tmps.len() <= *i as usize {
+                                    tmps.resize(*i as usize + 1, Value::Null);
+                                }
+                                tmps[*i as usize] = v;
+                            }
+                            _ => {}
+                        }
+                    };
+                    match (op.op2.as_ref().unwrap(), src) {
+                        // source already IS a reference — alias the same cell
+                        (_, Value::Ref(cell)) => {
+                            let refv = Value::Ref(cell);
+                            set_slot(&op.op1, refv.clone());
+                            set_slot(&op.op2, refv);
+                        }
+                        // plain variable: box it, both slots share the cell
+                        (crate::Operand::Cvs(_), v) => {
+                            let cell = Rc::new(RefCell::new(v.deref_clone()));
+                            let refv = Value::Ref(cell);
+                            set_slot(&op.op1, refv.clone());
+                            set_slot(&op.op2, refv);
+                        }
+                        // not a variable (constant, value-returning call):
+                        // php assigns by value + a notice
+                        (_, v) => {
+                            self.raise_error(8, "Only variables should be assigned by reference");
+                            self.store(&op.op1, v, tmps);
+                        }
+                    }
                     pc += 1;
                 }
                 crate::OpKind::UnsetOp => {
@@ -4975,6 +5040,7 @@ impl Interp {
         let saved_globals = std::mem::take(&mut self.global_cvs);
         let saved_names = std::mem::replace(&mut self.current_cv_names, func.ops.cv_names.clone());
         let saved_class = std::mem::replace(&mut self.current_class, class_ctx);
+        let saved_ret_by_ref = std::mem::replace(&mut self.cur_ret_by_ref, func.ret_by_ref);
         let fname = self.caller_fn_name.clone();
         let _ = std::mem::replace(&mut self.caller_fn_name, fname.clone());
         // stack trace: record the caller's line at this call
@@ -4999,6 +5065,7 @@ impl Interp {
         self.global_cvs = saved_globals;
         self.current_cv_names = saved_names;
         self.current_class = saved_class;
+        self.cur_ret_by_ref = saved_ret_by_ref;
         // declared return type: coerce (weak) or fail with TypeError
         let rt = func.return_type.clone();
         let v_owned;
