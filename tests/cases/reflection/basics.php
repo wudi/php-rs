@@ -60,3 +60,12 @@ var_dump((new ReflectionClass("GB"))->isInstantiable());
 try { (new ReflectionClass("GB"))->getProperty("nope"); } catch (ReflectionException $e) { echo "caught: ", $e->getMessage(), "\n"; }
 // ReflectionClass accepts an object
 var_dump((new ReflectionClass(new GP()))->getName());
+
+// getAttributes: named args become string keys, positional stay ints
+#[\Attr1, \Attr2(5, name: "x")]
+class GA2 { }
+$ga = (new ReflectionClass('GA2'))->getAttributes();
+foreach ($ga as $a) { echo $a->getName(), " "; var_dump($a->getArguments()); }
+// method attributes
+$gm = (new ReflectionMethod('C', 'foo'))->getAttributes();
+echo count($gm), "\n";

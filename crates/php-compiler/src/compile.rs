@@ -1613,6 +1613,16 @@ impl Compiler {
     /// Compile a class declaration into the class table.
     fn compile_class(&mut self, c: &ClassDecl) {
         let name = String::from_utf8_lossy(c.name.as_ref().unwrap()).into_owned();
+        // php fatals: Cannot apply #[\Deprecated] to class X
+        if c.attrs.iter().any(|a| a.name.text.ends_with(b"Deprecated")) {
+            // compile-time fatal: no "thrown in" tail (matches php exactly)
+            eprintln!(
+                "\nFatal error: Cannot apply #[\\Deprecated] to class {name} in {file} on line {line}\nStack trace:\n#0 {{main}}",
+                file = self.filename,
+                line = c.line
+            );
+            std::process::exit(255);
+        }
         let extends = c.extends.first().map(|n| String::from_utf8_lossy(&n.text).into_owned());
         let mut methods = std::collections::HashMap::new();
         let mut props = Vec::new();

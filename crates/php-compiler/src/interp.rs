@@ -178,6 +178,11 @@ enum GenStep {
     Threw(Value),
 }
 
+enum Callable {
+    Direct(Value),
+    Method(String, String, Option<Value>),
+}
+
 pub struct Interp {
     /// CV slots for the (single, top-level) frame for now.
     pub cvs: Vec<Value>,
@@ -2113,8 +2118,9 @@ impl Interp {
                 _ => Value::Int(0),
             },
             "strlen" => match argv.first() {
-                Some(Value::Str(s)) => Value::Int(s.bytes.len() as i64),
-                _ => Value::Int(0),
+                // non-string args coerce silently (weak typing)
+                Some(v) => Value::Int(to_string(v).len() as i64),
+                None => Value::Int(0),
             },
             "var_dump" => {
                 for v in argv {
@@ -2129,20 +2135,16 @@ impl Interp {
                 Value::Bool(true)
             }
             "strrev" => match argv.first() {
-                Some(Value::Str(s)) => {
-                    Value::Str(PhpStr::new(s.bytes.iter().rev().copied().collect()))
-                }
-                _ => Value::Str(PhpStr::new(Vec::new())),
+                Some(v) => Value::Str(PhpStr::new(to_string(v).iter().rev().copied().collect())),
+                None => Value::Str(PhpStr::new(Vec::new())),
             },
             "strtolower" => match argv.first() {
-                Some(Value::Str(s)) => {
-                    Value::Str(PhpStr::new(s.bytes.to_ascii_lowercase()))
-                }
-                _ => Value::Str(PhpStr::new(Vec::new())),
+                Some(v) => Value::Str(PhpStr::new(to_string(v).to_ascii_lowercase())),
+                None => Value::Str(PhpStr::new(Vec::new())),
             },
             "strtoupper" => match argv.first() {
-                Some(Value::Str(s)) => Value::Str(PhpStr::new(s.bytes.to_ascii_uppercase())),
-                _ => Value::Str(PhpStr::new(Vec::new())),
+                Some(v) => Value::Str(PhpStr::new(to_string(v).to_ascii_uppercase())),
+                None => Value::Str(PhpStr::new(Vec::new())),
             },
             "substr" => match (argv.first(), argv.get(1)) {
                 (Some(Value::Str(s)), Some(Value::Int(start))) => {
@@ -2410,10 +2412,24 @@ impl Interp {
                 Value::Str(PhpStr::new(out))
             }
             "str_repeat" => match (argv.first(), argv.get(1)) {
-                (Some(Value::Str(s)), Some(Value::Int(n))) => {
-                    let mut out = Vec::with_capacity(s.bytes.len() * *n as usize);
-                    for _ in 0..*n {
-                        out.extend_from_slice(&s.bytes);
+                (Some(v), Some(count)) => {
+                    let s = to_string(v);
+                    let n = match count {
+                        Value::Int(i) => *i,
+                        Value::Float(f) => {
+                            // implicit float→int with deprecation notice
+                            if *f != f.trunc() {
+                                self.raise_error(8192, &format!(
+                                    "Implicit conversion from float {f} to int loses precision"
+                                ));
+                            }
+                            *f as i64
+                        }
+                        _ => 0,
+                    };
+                    let mut out = Vec::with_capacity(s.len() * n.max(0) as usize);
+                    for _ in 0..n {
+                        out.extend_from_slice(&s);
                     }
                     Value::Str(PhpStr::new(out))
                 }
@@ -2469,24 +2485,24 @@ impl Interp {
                 _ => Value::Str(PhpStr::new(Vec::new())),
             },
             "ucfirst" => match argv.first() {
-                Some(Value::Str(s)) => {
-                    let mut b = s.bytes.clone();
+                Some(v) => {
+                    let mut b = to_string(v);
                     if let Some(first) = b.first_mut() {
                         first.make_ascii_uppercase();
                     }
                     Value::Str(PhpStr::new(b))
                 }
-                _ => Value::Str(PhpStr::new(Vec::new())),
+                None => Value::Str(PhpStr::new(Vec::new())),
             },
             "lcfirst" => match argv.first() {
-                Some(Value::Str(s)) => {
-                    let mut b = s.bytes.clone();
+                Some(v) => {
+                    let mut b = to_string(v);
                     if let Some(first) = b.first_mut() {
                         first.make_ascii_lowercase();
                     }
                     Value::Str(PhpStr::new(b))
                 }
-                _ => Value::Str(PhpStr::new(Vec::new())),
+                None => Value::Str(PhpStr::new(Vec::new())),
             },
             "strpos" => match (argv.first(), argv.get(1)) {
                 (Some(Value::Str(h)), Some(Value::Str(n))) => {
@@ -2683,6 +2699,38 @@ impl Interp {
                 Some(Value::Str(s)) => php_vm::num_str(&s.bytes).is_some(),
                 _ => false,
             }),
+            "call_user_func" => {
+                // callable forms: "fn", Closure, [obj|class, method], "Cls::m"
+                match self.resolve_callable(argv.first()) {
+                    Some(cb) => {
+                        let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                        match self.invoke_callback(&cb, &rest) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.builtin_error = Some(e);
+                                Value::Null
+                            }
+                        }
+                    }
+                    None => Value::Null,
+                }
+            }
+            "call_user_func_array" => {
+                let args = match argv.get(1) {
+                    Some(Value::Array(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
+                    _ => Vec::new(),
+                };
+                match self.resolve_callable(argv.first()) {
+                    Some(cb) => match self.invoke_callback(&cb, &args) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.builtin_error = Some(e);
+                            Value::Null
+                        }
+                    },
+                    None => Value::Null,
+                }
+            }
             "is_callable" => Value::Bool(match argv.first() {
                 Some(Value::Closure(_)) => true,
                 Some(Value::Str(s)) => self
@@ -4502,6 +4550,68 @@ impl Interp {
     }
 
     /// Call a PHP callback (closure or "name" string) from a builtin.
+    /// Normalize the callable forms PHP accepts into an enum the interpreter
+    /// can invoke: "fn", Closure, [obj|class, method], "Cls::m", object with
+    /// __invoke.
+    fn resolve_callable(&self, v: Option<&Value>) -> Option<Callable> {
+        match v {
+            Some(Value::Closure(_)) | Some(Value::Object(_)) => Some(Callable::Direct(v.cloned()?)),
+            Some(Value::Str(s)) => {
+                let t = String::from_utf8_lossy(&s.bytes).into_owned();
+                if let Some((cls, m)) = t.split_once("::") {
+                    Some(Callable::Method(cls.to_string(), m.to_string(), None))
+                } else if self.functions.contains_key(&t) {
+                    Some(Callable::Direct(v.cloned()?))
+                } else {
+                    None
+                }
+            }
+            Some(Value::Array(a)) => {
+                let items: Vec<&Value> = a.iter().map(|(_, x)| x).collect();
+                match (items.first(), items.get(1)) {
+                    (Some(Value::Str(c)), Some(Value::Str(m))) => {
+                        let cname = String::from_utf8_lossy(&c.bytes).into_owned();
+                        let mname = String::from_utf8_lossy(&m.bytes).into_owned();
+                        Some(Callable::Method(cname, mname, None))
+                    }
+                    (Some(o @ Value::Object(_)), Some(Value::Str(m))) => {
+                        let mname = String::from_utf8_lossy(&m.bytes).into_owned();
+                        Some(Callable::Method(String::new(), mname, Some((*o).clone())))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn invoke_callback(&mut self, cb: &Callable, argv: &[Value]) -> Result<Value, Value> {
+        match cb {
+            Callable::Direct(v) => match v {
+                Value::Closure(cl) => self.invoke_closure(cl, argv),
+                Value::Object(_) => self.call_method(v, "__invoke", argv),
+                Value::Str(name) => {
+                    let name = String::from_utf8_lossy(&name.bytes).into_owned();
+                    match self.functions.get(&name).cloned() {
+                        Some(f) => self.invoke_with_class(&f, argv, None),
+                        None => Ok(self.call(&name, argv)),
+                    }
+                }
+                _ => Ok(Value::Null),
+            },
+            Callable::Method(class, method, this) => match this {
+                Some(o) => self.call_method(o, method, argv),
+                None => {
+                    let target = self.resolve_class_word(class);
+                    match self.find_method(&target, method) {
+                        Some(f) => self.invoke_with_class(&f, argv, Some(target)),
+                        None => Ok(Value::Null),
+                    }
+                }
+            },
+        }
+    }
+
     fn call_callback(&mut self, cb: &Value, argv: &[Value]) -> Result<Value, Value> {
         match cb {
             Value::Closure(cl) => self.invoke_closure(cl, argv),
@@ -5099,6 +5209,34 @@ impl Interp {
         }))
     }
 
+    /// Vec of ReflectionAttribute objects from compiled (name, args) attrs.
+    fn reflection_attributes(
+        &mut self,
+        attrs: &[(String, Vec<(Option<String>, Value)>)],
+    ) -> Value {
+        let mut out = PhpArray::new();
+        for (name, args) in attrs {
+            // args → array (named keys become string keys, positional = ints)
+            let mut arg_arr = PhpArray::new();
+            for (label, v) in args {
+                match label {
+                    Some(n) => {
+                        arg_arr.insert(php_vm::Key::Str(PhpStr::new(n.as_bytes().to_vec())), v.clone());
+                    }
+                    None => arg_arr.push(v.clone()),
+                }
+            }
+            out.push(self.reflection_obj(
+                "ReflectionAttribute",
+                vec![
+                    (b"name", Value::Str(PhpStr::new(name.as_bytes().to_vec()))),
+                    (b"args", Value::Array(Rc::new(arg_arr))),
+                ],
+            ));
+        }
+        Value::Array(Rc::new(out))
+    }
+
     fn prop_of<'a>(&self, obj: &'a Value, key: &[u8]) -> Option<Value> {
         if let Value::Object(o) = obj {
             o.props
@@ -5187,7 +5325,9 @@ impl Interp {
                     }
                     "getProperties" | "getMethods" => {
                         let mut out = PhpArray::new();
-                        let chain = self.class_chain_of(&tname);
+                        // the reflected class's own members come first
+                        let mut chain = self.class_chain_of(&tname);
+                        chain.reverse();
                         if method == "getProperties" {
                             for d in &chain {
                                 for (n, ..) in &d.props {
@@ -5228,6 +5368,15 @@ impl Interp {
                         Some(p) => Some(self.reflection_obj("ReflectionClass", vec![(b"target", Value::Str(PhpStr::new(p.into_bytes())))])),
                         None => Some(Value::Bool(false)),
                     },
+                    "getAttributes" => {
+                        // class-level attributes → ReflectionAttribute objects
+                        let attrs = self
+                            .classes
+                            .get(&tname)
+                            .map(|d| d.attrs.clone())
+                            .unwrap_or_default();
+                        Some(self.reflection_attributes(&attrs))
+                    }
                     "__toString" => Some(Value::Str(PhpStr::new(tname.into_bytes()))),
                     _ => None,
                 }
@@ -5369,6 +5518,7 @@ impl Interp {
                             }
                         }
                     }
+                    "getAttributes" => Some(self.reflection_attributes(&func.attrs)),
                     "__toString" => Some(Value::Str(PhpStr::new(mname.into_bytes()))),
                     _ => None,
                 }
@@ -5407,6 +5557,16 @@ impl Interp {
                         name.as_str(),
                         "int" | "float" | "string" | "bool" | "array" | "callable" | "iterable" | "mixed" | "void" | "null" | "false" | "true"
                     ))),
+                    _ => None,
+                }
+            }
+            "ReflectionAttribute" => {
+                let name = str_of(&self.prop_of(obj, b"name")?);
+                let args = self.prop_of(obj, b"args")?;
+                match method {
+                    "getName" => Some(Value::Str(PhpStr::new(name.into_bytes()))),
+                    "getArguments" => Some(args),
+                    "__toString" => Some(Value::Str(PhpStr::new(name.into_bytes()))),
                     _ => None,
                 }
             }
