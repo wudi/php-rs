@@ -3819,7 +3819,22 @@ impl Interp {
                 None => self.value_error("func_num_args() must be called from a function context"),
             },
             "func_get_args" => match self.frame_argvs.last() {
-                Some(a) => Value::Array(PhpArray::packed(a.clone())),
+                Some(a) => {
+                    // PHP 8: current parameter values (mutations visible)
+                    let func = self.caller_fn_name.clone();
+                    let vals: Vec<Value> = (|| {
+                        let f = self.functions.get(&func)?;
+                        let mut out = Vec::with_capacity(a.len());
+                        for (i, _) in a.iter().enumerate() {
+                            let p = f.params.get(i)?;
+                            let idx = f.ops.cv_names.iter().position(|n| n == p)?;
+                            out.push(self.cvs.get(idx).cloned().unwrap_or(Value::Null));
+                        }
+                        Some(out)
+                    })()
+                    .unwrap_or_else(|| a.clone());
+                    Value::Array(PhpArray::packed(vals))
+                }
                 None => self.value_error("func_get_args() cannot be called from the global scope"),
             },
             "func_get_arg" => {
@@ -3839,7 +3854,21 @@ impl Interp {
                     )
                 } else {
                     match self.frame_argvs.last() {
-                        Some(a) if (pos as usize) < a.len() => a[pos as usize].clone(),
+                        Some(a) if (pos as usize) < a.len() => {
+                            // PHP 8: returns the CURRENT value of the
+                            // parameter (mutations are visible). The running
+                            // function's name sits in caller_fn_name.
+                            let func = self.caller_fn_name.clone();
+                            match (|| {
+                                let f = self.functions.get(&func)?;
+                                let p = f.params.get(pos as usize)?;
+                                let idx = f.ops.cv_names.iter().position(|n| n == p)?;
+                                self.cvs.get(idx).cloned()
+                            })() {
+                                Some(v) => v,
+                                None => a[pos as usize].clone(),
+                            }
+                        }
                         Some(_) => self.value_error(
                             "func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function",
                         ),
