@@ -1115,7 +1115,17 @@ impl Compiler {
                     }
                 }
             }
-            StmtKind::Nop | StmtKind::InlineHtml(_) => {}
+            StmtKind::InlineHtml(b) => {
+                // raw output between code blocks (also handles the `?>` EOL
+                // chunk: the lexer strips the newline directly after ?>)
+                self.emit(
+                    OpKind::Echo,
+                    Operand::Const(Value::Str(PhpStr::new(b.clone()))),
+                    None,
+                    None,
+                );
+            }
+            StmtKind::Nop => {}
             other => {
                 // Not yet compiled: emit a runtime "not supported" error via Nop.
                 let _ = other;

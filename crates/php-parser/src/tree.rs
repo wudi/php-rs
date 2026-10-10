@@ -635,9 +635,12 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
         }
         _ if c.len() == 1 => {
             // statement: expr ';' | expr reached via single non-expr child is invalid;
-            // T_INLINE_HTML comes here as a terminal child
+            // T_INLINE_HTML comes here as a terminal child. The close tag maps
+            // to the ';' terminal but keeps its `?>` text.
             let t = ctx.text(&c[0]);
-            if t == b";" {
+            // the close tag maps to the ';' terminal; its text is `?>`
+            // plus the swallowed trailing newline
+            if t == b";" || t.starts_with(b"?>") {
                 StmtKind::Nop
             } else {
                 StmtKind::InlineHtml(t.to_vec())
@@ -648,7 +651,7 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
             match c.len() {
                 1 if matches!(c[0], Node::Term { .. }) => {
                     let t = ctx.tok_text(&c[0]);
-                    if t == b";" || t == b"?>" {
+                    if t == b";" || t.starts_with(b"?>") {
                         StmtKind::Nop
                     } else {
                         // T_INLINE_HTML
