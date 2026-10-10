@@ -288,9 +288,23 @@ fn compile_args(c: &mut Compiler, list: &[Arg]) -> (Vec<Operand>, Vec<Option<(Op
                 origin = Some((cv, Operand::Lit(0)));
                 t
             }
+            // f($x = expr): the assignment result is a VALUE (not a
+            // variable) — must not pass by reference
+            ExprKind::Assign(..) | ExprKind::AssignOp(..) | ExprKind::AssignCoalesce(..) => {
+                let v = c.expr(&a.value.clone());
+                // force the result into a tmp so by-ref lift can't mistake
+                // it for a plain variable operand
+                if let cv @ crate::Operand::Cvs(_) = v {
+                    let t = c.tmp();
+                    c.emit(OpKind::Assign, t.clone(), Some(cv), None);
+                    t
+                } else {
+                    v
+                }
+            }
+            // evaluate the dim chain bottom-up, collecting index operands
+            // so the by-ref lift can auto-vivify/write through every level
             ExprKind::Dim(base, idx) => {
-                // evaluate the dim chain bottom-up, collecting index operands
-                // so the by-ref lift can auto-vivify/write through every level
                 let mut path = Vec::new();
                 let mut root = base;
                 let mut idx_expr = idx;
@@ -1292,8 +1306,10 @@ impl Compiler {
             ExprKind::AssignRef(target, value) => {
                 let t = self.assign_target(target);
                 let v = self.assign_target(value);
-                self.emit(OpKind::MakeRef, t, Some(v), None);
-                Operand::Const(Value::Null)
+                self.emit(OpKind::MakeRef, t.clone(), Some(v), None);
+                // the expression yields the target variable (a reference):
+                // `f($b =& $a)` passes it by ref
+                t
             }
             ExprKind::Var(name) => self.cv(&String::from_utf8_lossy(name).into_owned()),
             ExprKind::VarVar(inner) => {
