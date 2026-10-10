@@ -495,6 +495,8 @@ struct Compiler {
     /// > 0 while compiling isset()/empty() operands — their dim reads are
     /// silent (BP_VAR_IS).
     silent_dims: u32,
+    /// The enclosing function/method name (for __FUNCTION__/__METHOD__).
+    fn_name: String,
 }
 
 impl Compiler {
@@ -525,6 +527,7 @@ impl Compiler {
             idx_cache: Vec::new(),
             pending_ref_paths: Vec::new(),
             silent_dims: 0,
+            fn_name: String::new(),
         }
     }
 
@@ -959,6 +962,7 @@ impl Compiler {
                 // compile the body into a separate op array with fresh state
                 let mut fc = Compiler::new();
                 fc.next_static_id = self.next_static_id;
+                fc.fn_name = String::from_utf8_lossy(&f.name).into_owned();
                 for st in &f.body {
                     fc.stmt(st);
                 }
@@ -1620,6 +1624,9 @@ impl Compiler {
                         Value::Str(PhpStr::new(dir.into_bytes()))
                     }
                     MagicConst::Line => Value::Int(e_line_placeholder()),
+                    MagicConst::Function => Value::Str(PhpStr::new(self.fn_name.as_bytes().to_vec())),
+                    MagicConst::Method => Value::Str(PhpStr::new(self.fn_name.as_bytes().to_vec())),
+                    MagicConst::Class => Value::Str(PhpStr::new(self.current_class_name.as_bytes().to_vec())),
                     _ => Value::Str(PhpStr::new(Vec::new())),
                 };
                 Operand::Const(v)
@@ -2313,6 +2320,7 @@ impl Compiler {
                     let mut fc = Compiler::new();
                     fc.filename = self.filename.clone();
                     fc.next_static_id = self.next_static_id;
+                    fc.fn_name = format!("{}::{}", name, String::from_utf8_lossy(&meth.name));
                     // $this occupies a reserved CV slot (name "this")
                     let this = fc.cv("this");
                     let _ = this;
