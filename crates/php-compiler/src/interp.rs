@@ -2715,10 +2715,21 @@ let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
                 // op1 = subject (array/generator/iterator object), op2 = last fetched
                 match &a {
                     Value::Generator(g) => Value::Bool(!g.borrow().done),
-                    Value::Object(_) => match self.call_method(&a, "valid", &[]) {
-                        Ok(v) => v,
-                        Err(_) => Value::Bool(false),
-                    },
+                    Value::Object(o) => {
+                        let has_valid = self.find_method(&o.class.to_string(), "valid").is_some()
+                            || matches!(o.class.to_string().as_str(), "ArrayObject" | "ArrayIterator" | "Generator");
+                        if has_valid {
+                            match self.call_method(&a, "valid", &[]) {
+                                Ok(v) => v,
+                                Err(_) => Value::Bool(false),
+                            }
+                        } else {
+                            // plain object: the fetch beyond the last prop
+                            // yields null, which ends the loop
+                            let _ = o;
+                            Value::Bool(!matches!(b, Some(Value::Null)))
+                        }
+                    }
                     _ => Value::Bool(!matches!(b, Some(Value::Null))),
                 }
             }
@@ -2881,10 +2892,52 @@ let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
             }
             FetchElem => {
                 // foreach over ArrayAccess/iterator objects: current value
-                if let Value::Object(_) = &a {
-                    if let Ok(v) = self.call_method(&a, "current", &[]) {
-                        return v;
+                if let Value::Object(o) = &a {
+                    // builtin iterator methods (SPL ArrayObject etc.) dispatch
+                    // through call_method; user iterators via find_method
+                    let has_current = self.find_method(&o.class.to_string(), "current").is_some()
+                        || matches!(o.class.to_string().as_str(), "ArrayObject" | "ArrayIterator" | "Generator");
+                    if has_current {
+                        if let Ok(v) = self.call_method(&a, "current", &[]) {
+                            return v;
+                        }
                     }
+                    // plain object: iterate props visible from the calling
+                    // scope (global: public only)
+                    let pos = match &b {
+                        Some(Value::Int(i)) => *i,
+                        _ => 0,
+                    };
+                    let class = o.class.to_string();
+                    let visible = |k: &php_vm::Key| -> bool {
+                        match k {
+                            php_vm::Key::Str(s) => {
+                                let name = String::from_utf8_lossy(&s.bytes).into_owned();
+                                match self.classes.get(&class) {
+                                    Some(def) => match find_prop_meta(&class, def, &name, self) {
+                                        Some((_, vis, _, _)) => {
+                                            vis == 0
+                                                || self.current_class.is_some()
+                                        }
+                                        None => true, // dynamic prop
+                                    },
+                                    None => true,
+                                }
+                            }
+                            _ => true,
+                        }
+                    };
+                    let props: Vec<_> = o
+                        .props
+                        .borrow()
+                        .iter()
+                        .filter(|(k, _)| visible(k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    if (pos as usize) < props.len() {
+                        return props[pos as usize].1.clone();
+                    }
+                    return Value::Null;
                 }
                 // generators: advance one step and yield the value
                 if let Value::Generator(_) = &a {
@@ -2917,10 +2970,27 @@ let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
             }
             FetchKey => {
                 // foreach over objects: current key
-                if let Value::Object(_) = &a {
-                    if let Ok(k) = self.call_method(&a, "key", &[]) {
-                        return k;
+                if let Value::Object(o) = &a {
+                    let has_key = self.find_method(&o.class.to_string(), "key").is_some()
+                        || matches!(o.class.to_string().as_str(), "ArrayObject" | "ArrayIterator");
+                    if has_key {
+                        if let Ok(k) = self.call_method(&a, "key", &[]) {
+                            return k;
+                        }
                     }
+                    // plain object: prop name at pos
+                    let pos = match &b {
+                        Some(Value::Int(i)) => *i,
+                        _ => 0,
+                    };
+                    let props: Vec<_> = o.props.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    if (pos as usize) < props.len() {
+                        return match props[pos as usize].0 {
+                            php_vm::Key::Int(i) => Value::Int(i),
+                            php_vm::Key::Str(ref s) => Value::Str(s.clone()),
+                        };
+                    }
+                    return Value::Null;
                 }
                 // generators: the step was already advanced by FetchElem in the
                 // same iteration; cache the last key per generator id
@@ -2950,9 +3020,15 @@ let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
             PostIncOp => {
                 // foreach cursor advance; op2 may carry the subject (objects)
                 let subject = b.or(Some(a.clone())).unwrap_or(Value::Null);
-                if let Value::Object(_) = &subject {
-                    let _ = self.call_method(&subject, "next", &[]);
-                    return Value::Int(0);
+                if let Value::Object(o) = &subject {
+                    let has_next = self.find_method(&o.class.to_string(), "next").is_some()
+                        || matches!(o.class.to_string().as_str(), "ArrayObject" | "ArrayIterator");
+                    if has_next {
+                        let _ = self.call_method(&subject, "next", &[]);
+                        return Value::Int(0);
+                    }
+                    // plain object: advance the pos counter (op1)
+                    return Value::Int(to_num(&a).as_i64() + 1);
                 }
                 match a {
                     Value::Int(i) => Value::Int(i + 1),
