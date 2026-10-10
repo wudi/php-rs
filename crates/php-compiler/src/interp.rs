@@ -887,8 +887,10 @@ impl Interp {
                     // foreach over an object at loop start: resolve
                     // IteratorAggregate chains to the inner iterator, then
                     // rewind() it
+                    let mut jumped_to_handler = false;
                     let mut subj = self.load(op.op1.as_ref().unwrap(), tmps);
                     // IteratorAggregate::getIterator (possibly chained)
+                    let mut agg_class = String::new();
                     for _ in 0..8 {
                         let Value::Object(o) = &subj else { break };
                         let class = o.class.to_string();
@@ -903,8 +905,56 @@ impl Interp {
                             || self
                                 .class_is_a(&class, "IteratorAggregate");
                         if aggregates {
+                            agg_class = class.clone();
                             match self.call_method(&subj, "getIterator", &[]) {
                                 Ok(inner) => {
+                                    // must be traversable
+                                    let ok = match &inner {
+                                        Value::Generator(_)
+                                        | Value::Array(_) => false,
+                                        Value::Object(io) => {
+                                            let ic = io.class.to_string();
+                                            self.class_is_a(&ic, "Iterator")
+                                                || self.class_is_a(&ic, "Traversable")
+                                                || self.class_is_a(&ic, "IteratorAggregate")
+                                                || matches!(
+                                                    ic.as_str(),
+                                                    "ArrayObject" | "ArrayIterator" | "Generator"
+                                                )
+                                        }
+                                        _ => false,
+                                    };
+                                    if !ok && !agg_class.is_empty() {
+                                        // zend throws a plain Exception here
+                                        let mut props = PhpArray::new();
+                                        props.insert(
+                                            php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+                                            Value::Str(PhpStr::new(
+                                                format!(
+                                                    "Objects returned by {agg_class}::getIterator() must be traversable or implement interface Iterator"
+                                                )
+                                                .into_bytes(),
+                                            )),
+                                        );
+                                        props.insert(
+                                            php_vm::Key::Str(PhpStr::new(b"line".to_vec())),
+                                            Value::Int(op.line as i64),
+                                        );
+                                        let ex = Value::Object(Rc::new(ObjRef {
+                                            class: Rc::from("Exception"),
+                                            handle: 0,
+                                            props: RefCell::new(props),
+                                        }));
+                                        match self.catch_in_frame(ops, pc, &ex) {
+                                            Some(h) => {
+                                                self.pending_exception = Some(ex);
+                                                pc = h;
+                                                jumped_to_handler = true;
+                                                break;
+                                            }
+                                            None => return Err(ex),
+                                        }
+                                    }
                                     subj = inner;
                                     continue;
                                 }
@@ -913,17 +963,19 @@ impl Interp {
                         }
                         break;
                     }
-                    if let Value::Object(o) = &subj {
-                        let class = o.class.to_string();
-                        let has_rewind = self.find_method(&class, "rewind").is_some()
-                            || matches!(class.as_str(), "ArrayObject" | "ArrayIterator" | "Generator");
-                        if has_rewind {
-                            let _ = self.call_method(&subj, "rewind", &[]);
+                    if !jumped_to_handler {
+                        if let Value::Object(o) = &subj {
+                            let class = o.class.to_string();
+                            let has_rewind = self.find_method(&class, "rewind").is_some()
+                                || matches!(class.as_str(), "ArrayObject" | "ArrayIterator" | "Generator");
+                            if has_rewind {
+                                let _ = self.call_method(&subj, "rewind", &[]);
+                            }
                         }
+                        // the resolved iterator feeds the loop
+                        self.store(&op.op1, subj, tmps);
+                        pc += 1;
                     }
-                    // the resolved iterator feeds the loop
-                    self.store(&op.op1, subj, tmps);
-                    pc += 1;
                 }
                 crate::OpKind::FoldCells => {
                     // fold unaliased Ref cells of the base CV's array
