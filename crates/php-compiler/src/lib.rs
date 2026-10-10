@@ -101,6 +101,10 @@ pub enum OpKind {
     CastFloat,
     CastBool,
     AssignDim,
+    /// Deep dim write: op1 = root container, op2 = value, args = index path
+    /// (outermost first). Walks the chain with copy-on-write and writes
+    /// through Ref element cells ($a[0][1] = v without left-behind cells).
+    AssignDimDeep,
     MakeRef,
     Inc,
     New,

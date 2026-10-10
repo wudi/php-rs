@@ -598,6 +598,85 @@ impl Interp {
         }
     }
 
+    /// Deep dim-path write: `root` walked along `keys` (already-resolved
+    /// values) with copy-on-write, writing `val` at the leaf. Ref element
+    /// cells (foreach &$v, explicit &$a[0]) are written through, never
+    /// created — no leftover cells to fold. Returns the new root value.
+    fn deep_dim_write(&mut self, root: Value, keys: &[Value], val: Value) -> Value {
+        let Some((last, parents)) = keys.split_last() else {
+            return root;
+        };
+        // clone each intermediate level (COW) so we can write back up
+        let mut levels: Vec<(Rc<PhpArray>, crate::Key)> = Vec::new();
+        let mut cur = root;
+        for k in parents {
+            if matches!(cur, Value::Null) {
+                cur = Value::Array(Rc::new(PhpArray::new()));
+            }
+            let Value::Array(a) = cur else {
+                return Value::Null; // scalar intermediate: not an array — ignore
+            };
+            let key = crate::value_key(k);
+            levels.push((a.clone(), key.clone()));
+            cur = a.get(&key).cloned().unwrap_or(Value::Null);
+        }
+        // write the leaf into cur (auto-vivify null)
+        match &mut cur {
+            Value::Array(a) => {
+                let a = Rc::make_mut(a);
+                let key = crate::value_key(last);
+                if let Some(Value::Ref(cell)) = a.get(&key).cloned() {
+                    *cell.borrow_mut() = val;
+                } else {
+                    a.insert(key, val);
+                }
+            }
+            // string offset write: $s[0] = 'H' (single-level only)
+            Value::Str(s) if parents.is_empty() => {
+                let idx = match last {
+                    Value::Int(i) => Some(*i),
+                    Value::Str(sk) => match php_vm::num_str(&sk.bytes) {
+                        Some(php_vm::Num::Int(i)) => Some(i),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(i) = idx {
+                    let rep = match &val {
+                        Value::Str(b) if b.bytes.len() == 1 => b.bytes[0],
+                        Value::Int(n) => *n as u8,
+                        _ => 0,
+                    };
+                    let s = Rc::make_mut(s);
+                    if (i as usize) == s.bytes.len() {
+                        s.bytes.push(rep);
+                    } else if (i as usize) < s.bytes.len() {
+                        s.bytes[i as usize] = rep;
+                    }
+                }
+            }
+            Value::Null => {
+                let mut a = PhpArray::new();
+                a.insert(crate::value_key(last), val);
+                cur = Value::Array(Rc::new(a));
+            }
+            _ => return Value::Null,
+        }
+        // propagate back up the chain
+        for (a, key) in levels.into_iter().rev() {
+            let mut a2 = (*a).clone();
+            // keep shared Ref cells (aliases) intact
+            let v = if let Some(Value::Ref(r)) = a2.get(&key).cloned() {
+                Value::Ref(r)
+            } else {
+                cur.clone()
+            };
+            a2.insert(key, v);
+            cur = Value::Array(Rc::new(a2));
+        }
+        cur
+    }
+
     /// Execute one frame; Err carries a thrown exception value.
     fn run_frame(&mut self, ops: &[crate::Op], tmps: &mut Vec<Value>) -> Result<Value, Value> {
         let mut pc = 0usize;
@@ -2010,6 +2089,47 @@ impl Interp {
                         }
                         o.props.borrow_mut().insert(crate::value_key(&name), val);
                     }
+                    pc += 1;
+                }
+                crate::OpKind::AssignDimDeep => {
+                    // op1 = root, op2 = value, args = index path (outermost
+                    // first; Null marks an append `[]`)
+                    let val = self.load(op.op2.as_ref().unwrap(), tmps);
+                    let root = self.load(op.op1.as_ref().unwrap(), tmps);
+                    if let Value::Object(_) = &root {
+                        let k0 = op
+                            .args
+                            .first()
+                            .map(|o| self.load(o, tmps))
+                            .unwrap_or(Value::Null);
+                        let _ = self.call_method(&root, "offsetSet", &[k0, val]);
+                        pc += 1;
+                        continue;
+                    }
+                    // resolve append keys (Null) against each level's next_free
+                    let mut resolved: Vec<Value> = Vec::with_capacity(op.args.len());
+                    let mut cur = root.clone();
+                    for o in &op.args {
+                        let k = self.load(o, tmps);
+                        let k = if matches!(k, Value::Null) {
+                            match &cur {
+                                Value::Array(a) => Value::Int(a.next_index()),
+                                _ => Value::Int(0),
+                            }
+                        } else {
+                            k
+                        };
+                        match &cur {
+                            Value::Array(a) => {
+                                let key = crate::value_key(&k);
+                                cur = a.get(&key).cloned().unwrap_or(Value::Null);
+                            }
+                            _ => cur = Value::Null,
+                        }
+                        resolved.push(k);
+                    }
+                    let new_root = self.deep_dim_write(root, &resolved, val);
+                    self.store(&op.op1, new_root, tmps);
                     pc += 1;
                 }
                 crate::OpKind::AssignDim => {
@@ -6125,6 +6245,44 @@ impl Interp {
                         }
                     }
                     self.gstore(&op.result, arr, &mut cvs, &mut tmps);
+                    pc += 1;
+                }
+                crate::OpKind::AssignDimDeep => {
+                    let val = self.gload(op.op2.as_ref().unwrap(), &cvs, &tmps);
+                    let root = self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps);
+                    if let Value::Object(_) = &root {
+                        let k0 = op
+                            .args
+                            .first()
+                            .map(|o| self.gload(o, &cvs, &tmps))
+                            .unwrap_or(Value::Null);
+                        let _ = self.call_method(&root, "offsetSet", &[k0, val]);
+                        pc += 1;
+                        continue;
+                    }
+                    let mut resolved: Vec<Value> = Vec::with_capacity(op.args.len());
+                    let mut cur = root.clone();
+                    for o in &op.args {
+                        let k = self.gload(o, &cvs, &tmps);
+                        let k = if matches!(k, Value::Null) {
+                            match &cur {
+                                Value::Array(a) => Value::Int(a.next_index()),
+                                _ => Value::Int(0),
+                            }
+                        } else {
+                            k
+                        };
+                        match &cur {
+                            Value::Array(a) => {
+                                let key = crate::value_key(&k);
+                                cur = a.get(&key).cloned().unwrap_or(Value::Null);
+                            }
+                            _ => cur = Value::Null,
+                        }
+                        resolved.push(k);
+                    }
+                    let new_root = self.deep_dim_write(root, &resolved, val);
+                    self.gstore(&op.op1, new_root, &mut cvs, &mut tmps);
                     pc += 1;
                 }
                 crate::OpKind::AssignDim => {

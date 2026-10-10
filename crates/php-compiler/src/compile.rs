@@ -67,6 +67,23 @@ fn is_destructure_target(items: &[Option<ArrayItem>]) -> bool {
     })
 }
 
+/// Like is_destructure_target but the element targets may be any writable
+/// expression (dim/prop), not just variables.
+fn is_destructure_target_lvalue(items: &[Option<ArrayItem>]) -> bool {
+    items.iter().all(|it| match it {
+        None => true,
+        Some(it) => {
+            matches!(it.unpack, false)
+                && match &it.value.kind {
+                    ExprKind::Var(_) => true,
+                    ExprKind::Array(_, inner) => is_destructure_target_lvalue(inner),
+                    ExprKind::Dim(..) | ExprKind::Prop(..) => true,
+                    _ => false,
+                }
+        }
+    })
+}
+
 /// Map a declared parameter type to a coercion target.
 fn param_type(t: &Option<php_ast::Type>) -> Option<crate::ParamType> {
     use crate::ParamType::*;
@@ -415,6 +432,11 @@ struct Compiler {
     const_env: std::collections::HashMap<String, std::collections::HashMap<String, Value>>,
     /// The class whose members are being compiled (self:: resolution).
     current_class_name: String,
+    /// Assignment-LHS index cache: prepare_lhs pre-evaluates dim indices /
+    /// prop object expressions (zend: they compile before the RHS), and
+    /// assign() consumes the recorded operands instead of re-evaluating.
+    /// Keyed by Expr node address (AST nodes compile once otherwise).
+    idx_cache: Vec<(usize, Operand)>,
 }
 
 impl Compiler {
@@ -442,6 +464,7 @@ impl Compiler {
             loop_headers: Vec::new(),
             const_env: std::collections::HashMap::new(),
             current_class_name: String::new(),
+            idx_cache: Vec::new(),
         }
     }
 
@@ -1176,8 +1199,14 @@ impl Compiler {
                 t
             }
             ExprKind::Assign(target, value) => {
+                // zend: dim indices / prop object expressions evaluate before
+                // the RHS; cached so assign() doesn't re-evaluate them.
+                let mark = self.idx_cache.len();
+                self.prepare_lhs(target);
                 let v = self.expr(value);
-                self.assign(target, v)
+                let r = self.assign(target, v);
+                self.idx_cache.truncate(mark);
+                r
             }
             ExprKind::AssignRef(target, value) => {
                 let t = self.assign_target(target);
@@ -1223,9 +1252,9 @@ impl Compiler {
                 acc.unwrap_or(Operand::Const(Value::Str(PhpStr::new(Vec::new()))))
             }
             ExprKind::Dim(base, idx) => {
-                let b = self.expr(base);
+                let b = self.expr_cached(base);
                 let i = match idx {
-                    Some(e) => self.expr(e),
+                    Some(e) => self.expr_cached(e),
                     None => Operand::Const(Value::Null),
                 };
                 let t = self.tmp();
@@ -1250,20 +1279,28 @@ impl Compiler {
                 arr
             }
             ExprKind::PreInc(x) => {
+                let mark = self.idx_cache.len();
+                self.prepare_lhs(x);
                 let v = self.expr(x);
                 let t = self.tmp();
                 self.emit(OpKind::Add, v, Some(Operand::Const(Value::Int(1))), Some(t.clone()));
                 self.assign_back(x, t.clone());
+                self.idx_cache.truncate(mark);
                 t
             }
             ExprKind::PreDec(x) => {
+                let mark = self.idx_cache.len();
+                self.prepare_lhs(x);
                 let v = self.expr(x);
                 let t = self.tmp();
                 self.emit(OpKind::Sub, v, Some(Operand::Const(Value::Int(1))), Some(t.clone()));
                 self.assign_back(x, t.clone());
+                self.idx_cache.truncate(mark);
                 t
             }
             ExprKind::PostInc(x) => {
+                let mark = self.idx_cache.len();
+                self.prepare_lhs(x);
                 let v = self.expr(x);
                 let t = self.tmp();
                 // post semantics: the expression yields the OLD value
@@ -1276,9 +1313,12 @@ impl Compiler {
                     Some(t2.clone()),
                 );
                 self.assign_back(x, t2);
+                self.idx_cache.truncate(mark);
                 t
             }
             ExprKind::PostDec(x) => {
+                let mark = self.idx_cache.len();
+                self.prepare_lhs(x);
                 let v = self.expr(x);
                 let t = self.tmp();
                 self.emit(OpKind::Assign, t.clone(), Some(v), None);
@@ -1290,6 +1330,7 @@ impl Compiler {
                     Some(t2.clone()),
                 );
                 self.assign_back(x, t2);
+                self.idx_cache.truncate(mark);
                 t
             }
             ExprKind::Call(callee, args) => {
@@ -1395,13 +1436,18 @@ impl Compiler {
                 v
             }
             ExprKind::AssignOp(op, target, value) => {
-                // compound assignment: desugar to op(target, value) then assign
+                // compound assignment: desugar to op(target, value) then assign.
+                // RW: the container fetch and the store share one index
+                // evaluation (zend FETCH_DIM_RW + ASSIGN_DIM_OP).
+                let mark = self.idx_cache.len();
+                self.prepare_lhs(target);
                 let cur = self.expr(target);
                 let v = self.expr(value);
                 let t = self.tmp();
                 let opcode = binop_kind(*op);
                 self.emit(opcode, cur, Some(v), Some(t.clone()));
                 self.assign_back(target, t.clone());
+                self.idx_cache.truncate(mark);
                 t
             }
             ExprKind::Match(subject, arms) => {
@@ -2346,24 +2392,41 @@ impl Compiler {
         self.assign(target, value);
     }
 
-    /// A writable operand for dim-assignment bases: plain CVs pass through
-    /// (AssignDim writes the slot); a nested Dim fetches a writable Ref cell
-    /// (FetchDimW) so the outer AssignDim writes through to the original
-    /// container ($a[0][1] = v).
-    fn writable(&mut self, base: &Expr) -> Operand {
-        match &base.kind {
-            ExprKind::Var(_) => self.expr(base),
-            ExprKind::Dim(inner_base, inner_idx) => {
-                let ib = self.writable(inner_base);
-                let ii = match inner_idx {
-                    Some(e) => self.expr(e),
-                    None => Operand::Const(Value::Null),
-                };
-                let t = self.tmp();
-                self.emit(OpKind::FetchDimW, ib, Some(ii), Some(t.clone()));
-                t
+    /// Evaluate an expression once and cache the result operand by node
+    /// address. Assignment targets and RW uses (`$a[i()]++`) consume the
+    /// cache so side effects fire exactly once.
+    fn expr_cached(&mut self, e: &Expr) -> Operand {
+        let key = e as *const _ as usize;
+        if let Some(op) = self.idx_cache.iter().rev().find(|(k, _)| *k == key) {
+            return op.1.clone();
+        }
+        let op = self.expr(e);
+        self.idx_cache.push((key, op.clone()));
+        op
+    }
+
+    /// Evaluate the LHS of an assignment ahead of the RHS (zend: dim
+    /// indices / prop object expressions compile before the value).
+    fn prepare_lhs(&mut self, target: &Expr) {
+        match &target.kind {
+            ExprKind::Dim(base, idx) => {
+                self.prepare_lhs(base);
+                if let Some(e) = idx {
+                    self.expr_cached(e);
+                }
             }
-            _ => self.expr(base),
+            ExprKind::Array(_, items) if is_destructure_target_lvalue(items) => {
+                for it in items.iter().flatten() {
+                    self.prepare_lhs(&it.value);
+                    if let Some(k) = &it.key {
+                        self.expr_cached(k);
+                    }
+                }
+            }
+            ExprKind::Prop(obj, _) => {
+                self.expr_cached(obj);
+            }
+            _ => {}
         }
     }
 
@@ -2375,7 +2438,7 @@ impl Compiler {
                 value
             }
             ExprKind::Prop(obj, name) => {
-                let o = self.expr(obj);
+                let o = self.expr_cached(obj);
                 let mname = match name {
                     MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
                     MemberName::Expr(_) => String::new(),
@@ -2405,81 +2468,76 @@ impl Compiler {
                 );
                 value
             }
-            ExprKind::Array(_, items) if is_destructure_target(items) => {
+            ExprKind::Array(_, items) if is_destructure_target_lvalue(items) => {
                 // list()/[] destructuring: store the RHS once, then bind each
-                // nameable element by its key
+                // element by its key (target indices were pre-evaluated by
+                // prepare_lhs and come back through the cache)
                 let rhs = self.tmp();
                 self.emit(OpKind::Assign, rhs.clone(), Some(value.clone()), None);
                 for (idx, item) in items.iter().enumerate() {
                     let Some(it) = item else { continue }; // holes are skipped
                     let key = match &it.key {
-                        Some(k) => self.expr(k),
+                        Some(k) => self.expr_cached(k),
                         None => Operand::Const(Value::Int(idx as i64)),
                     };
                     // element value: rhs[key]
                     let elem = self.tmp();
                     self.emit(OpKind::FetchDimR, rhs.clone(), Some(key), Some(elem.clone()));
-                    // bind nested targets or plain variables
-                    match &it.value.kind {
-                        ExprKind::Var(_) => {
-                            self.assign(&it.value, elem);
-                        }
-                        ExprKind::Array(_, inner) if is_destructure_target(inner) => {
-                            self.assign(&it.value, elem);
-                        }
-                        _ => {}
-                    }
+                    self.assign(&it.value, elem);
                 }
                 value
             }
             ExprKind::Dim(base, idx) if matches!(&base.kind, ExprKind::Prop(..)) => {
                 let ExprKind::Prop(obj, pname) = &base.kind else { unreachable!() };
                 // $obj->prop[k] = v — write back into the object property
-                let o = self.expr(obj);
+                let o = self.expr_cached(obj);
                 let prop = match pname {
                     MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
                     MemberName::Expr(_) => String::new(),
                 };
-                match idx {
-                    Some(e) => {
-                        let i = self.expr(e);
-                        self.emit(
-                            OpKind::AssignDimProp,
-                            o,
-                            Some(i),
-                            Some(value.clone()),
-                        );
-                        // prop name rides in args
-                        if let Some(op) = self.ops.ops.last_mut() {
-                            op.args.push(Operand::Const(Value::str(prop)));
-                        }
-                    }
-                    None => {
-                        self.emit(
-                            OpKind::AssignDimProp,
-                            o,
-                            Some(Operand::Const(Value::Null)),
-                            Some(value.clone()),
-                        );
-                        if let Some(op) = self.ops.ops.last_mut() {
-                            op.args.push(Operand::Const(Value::str(prop)));
-                        }
-                    }
+                let i = match idx {
+                    Some(e) => self.expr_cached(e),
+                    None => Operand::Const(Value::Null),
+                };
+                self.emit(
+                    OpKind::AssignDimProp,
+                    o,
+                    Some(i),
+                    Some(value.clone()),
+                );
+                // prop name rides in args
+                if let Some(op) = self.ops.ops.last_mut() {
+                    op.args.push(Operand::Const(Value::str(prop)));
                 }
                 value
             }
             ExprKind::Dim(base, idx) => {
-                // $a[k] = v or $a[] = v (append when idx is None)
-                let b = self.writable(base);
-                match idx {
-                    Some(e) => {
-                        let i = self.expr(e);
-                        self.emit(OpKind::AssignDim, b, Some(i), Some(value.clone()));
-                    }
-                    None => {
-                        // append: key = null means next-index
-                        self.emit(OpKind::AssignDim, b, Some(Operand::Const(Value::Null)), Some(value.clone()));
-                    }
+                // $a[k] = v — deep chain walk; indices come from the LHS
+                // cache (evaluated before the RHS) where present.
+                let i = match idx {
+                    Some(e) => self.expr_cached(e),
+                    None => Operand::Const(Value::Null),
+                };
+                let mut path = vec![i];
+                let mut root = base;
+                while let ExprKind::Dim(inner, inner_idx) = &root.kind {
+                    let ii = match inner_idx {
+                        Some(e) => self.expr_cached(e),
+                        None => Operand::Const(Value::Null),
+                    };
+                    path.push(ii);
+                    root = inner;
+                }
+                path.reverse();
+                let base_op = self.expr(root);
+                let op = self.emit(
+                    OpKind::AssignDimDeep,
+                    base_op,
+                    Some(value.clone()),
+                    None,
+                );
+                if let Some(op) = self.ops.ops.last_mut() {
+                    op.args = path;
                 }
                 value
             }

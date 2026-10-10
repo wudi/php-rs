@@ -372,6 +372,11 @@ impl PhpArray {
         self.len
     }
 
+    /// Next auto-index for `[]` appends (nNextFreeElement).
+    pub fn next_index(&self) -> i64 {
+        self.next_free
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
