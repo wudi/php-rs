@@ -643,16 +643,31 @@ impl Interp {
                     a.insert(key, val);
                 }
             }
-            // string offset write: $s[0] = 'H' (single-level only)
-            Value::Str(s) if parents.is_empty() => {
+            // string offset write: $s[0] = 'H'. Numeric AND leading-numeric
+            // offsets both index ("0idx" → 0); fully non-numeric keys are a
+            // TypeError. Applies at any chain depth (the path targets the
+            // string element itself).
+            Value::Str(s) => {
                 let idx = match last {
                     Value::Int(i) => Some(*i),
                     Value::Str(sk) => match php_vm::num_str(&sk.bytes) {
                         Some(php_vm::Num::Int(i)) => Some(i),
-                        _ => None,
+                        _ => match leading_num(&sk.bytes) {
+                            Some(NumVal::Int(i)) => Some(i),
+                            Some(NumVal::Float(f)) => Some(f as i64),
+                            None => None,
+                        },
                     },
                     _ => None,
                 };
+                if idx.is_none() {
+                    if let Value::Str(sk) = last {
+                        let _ = sk;
+                        return self.type_error(
+                            "Cannot access offset of type string on string",
+                        );
+                    }
+                }
                 if let Some(i) = idx {
                     let rep = match &val {
                         Value::Str(b) if b.bytes.len() == 1 => b.bytes[0],
