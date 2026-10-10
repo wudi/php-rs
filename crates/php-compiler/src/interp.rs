@@ -306,6 +306,9 @@ pub struct Interp {
     global_cvs: Vec<Option<usize>>,
     /// CV names of the running frame (for global name lookup).
     current_cv_names: Vec<String>,
+    /// Whether each CV of the running frame was ever assigned (for
+    /// undefined-variable warnings).
+    defined_cvs: Vec<bool>,
     /// The class context of the running frame (for self::/parent::).
     current_class: Option<String>,
     /// Whether the running function declares `&` (returns by reference).
@@ -371,6 +374,7 @@ impl Interp {
             static_cvs: Vec::new(),
             global_cvs: Vec::new(),
             current_cv_names: Vec::new(),
+            defined_cvs: Vec::new(),
             current_class: None,
             cur_ret_by_ref: false,
             try_stack: Vec::new(),
@@ -898,6 +902,7 @@ impl Interp {
                     pc += 1;
                 }
                 crate::OpKind::Echo => {
+                    self.warn_undefined(op.op1.as_ref());
                     let v = self.load(op.op1.as_ref().unwrap(), tmps);
                     self.echo(&v);
                     pc += 1;
@@ -1506,6 +1511,22 @@ impl Interp {
                             }
                         }
                         let saved = std::mem::replace(&mut self.cvs, frame);
+        // defined: parameters and $this bind at entry; locals start undefined
+let mut dfl = vec![false; func.ops.cv_names.len()];
+for (i, p) in func.params.iter().enumerate() {
+    if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+        dfl[slot] = true;
+    }
+}
+if let Some(slot) = func.ops.cv_names.iter().position(|n| n == "this") {
+    dfl[slot] = true;
+}
+for (slot, name) in func.ops.cv_names.iter().enumerate() {
+    if ["_SERVER", "_GET", "_POST", "_COOKIE", "_FILES", "_REQUEST", "_ENV"].contains(&name.as_str()) {
+        dfl[slot] = true;
+    }
+}
+let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
                         let saved_statics = std::mem::take(&mut self.static_cvs);
                         let saved_globals = std::mem::take(&mut self.global_cvs);
                         let saved_names =
@@ -1513,6 +1534,7 @@ impl Interp {
                         let mut ftmps: Vec<Value> = Vec::new();
                         let ret = self.run_frame(&func.ops.ops, &mut ftmps);
                         self.cvs = saved;
+        self.defined_cvs = saved_defined;
                         self.static_cvs = saved_statics;
                         self.global_cvs = saved_globals;
                         self.current_cv_names = saved_names;
@@ -1978,7 +2000,13 @@ impl Interp {
                         // $b the reference itself (run() pre-wraps main CVs
                         // in cells, so store() would nest into them)
                         match o {
-                            Some(crate::Operand::Cvs(i)) => self.cvs[*i as usize] = v,
+                            Some(crate::Operand::Cvs(i)) => {
+                                if self.defined_cvs.len() <= *i as usize {
+                                    self.defined_cvs.resize(*i as usize + 1, false);
+                                }
+                                self.defined_cvs[*i as usize] = true;
+                                self.cvs[*i as usize] = v;
+                            }
                             Some(crate::Operand::Tmp(i)) => {
                                 if tmps.len() <= *i as usize {
                                     tmps.resize(*i as usize + 1, Value::Null);
@@ -2388,6 +2416,18 @@ impl Interp {
                     pc += 1;
                 }
                 kind => {
+                    // undefined-variable warning on reads of never-assigned
+                    // CVs (PHP 8 E_WARNING); array-fetch and string ops read
+                    // their bases through this path
+                    if matches!(
+                        kind,
+                        crate::OpKind::FetchDimR
+                            | crate::OpKind::Concat
+                            | crate::OpKind::CastString
+                            | crate::OpKind::CoalesceOp
+                    ) {
+                        self.warn_undefined(op.op1.as_ref());
+                    }
                     let a = op.op1.as_ref().map(|o| self.load(o, tmps));
                     let b = op.op2.as_ref().map(|o| self.load(o, tmps));
                     let v = self.execute(kind, a, b);
@@ -3000,6 +3040,19 @@ impl Interp {
         }
     }
 
+    /// E_WARNING for reading a never-assigned CV (PHP 8 semantics).
+    fn warn_undefined(&mut self, o: Option<&crate::Operand>) {
+        if let Some(crate::Operand::Cvs(i)) = o {
+            let idx = *i as usize;
+            // run() pre-wraps main CVs in Ref cells, so the value check is
+            // unreliable — the defined_cvs flag is the source of truth
+            if !self.defined_cvs.get(idx).copied().unwrap_or(false) {
+                let name = self.current_cv_names.get(idx).cloned().unwrap_or_default();
+                self.raise_error(2, &format!("Undefined variable ${name}"));
+            }
+        }
+    }
+
     fn load(&mut self, o: &crate::Operand, tmps: &mut Vec<Value>) -> Value {
         match o {
             crate::Operand::Const(v) => v.clone(),
@@ -3362,6 +3415,10 @@ impl Interp {
                 }
                 let _ = &self.global_cvs;
                 // write through Ref cells (ZEND_ASSIGN writes to the reference)
+                if self.defined_cvs.len() <= *i as usize {
+                    self.defined_cvs.resize(*i as usize + 1, false);
+                }
+                self.defined_cvs[*i as usize] = true;
                 let slot = &mut self.cvs[*i as usize];
                 if let Value::Ref(cell) = slot {
                     *cell.borrow_mut() = v;
@@ -5820,6 +5877,22 @@ impl Interp {
             }
         }
         let saved = std::mem::replace(&mut self.cvs, frame);
+        // defined: parameters and $this bind at entry; locals start undefined
+let mut dfl = vec![false; func.ops.cv_names.len()];
+for (i, p) in func.params.iter().enumerate() {
+    if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+        dfl[slot] = true;
+    }
+}
+if let Some(slot) = func.ops.cv_names.iter().position(|n| n == "this") {
+    dfl[slot] = true;
+}
+for (slot, name) in func.ops.cv_names.iter().enumerate() {
+    if ["_SERVER", "_GET", "_POST", "_COOKIE", "_FILES", "_REQUEST", "_ENV"].contains(&name.as_str()) {
+        dfl[slot] = true;
+    }
+}
+let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
         self.frame_argvs.push(argv.to_vec());
         let saved_statics = std::mem::take(&mut self.static_cvs);
         let saved_globals = std::mem::take(&mut self.global_cvs);
@@ -5830,6 +5903,7 @@ impl Interp {
         let mut ftmps: Vec<Value> = Vec::new();
         let ret = self.run_frame(&func.ops.ops, &mut ftmps);
         self.cvs = saved;
+        self.defined_cvs = saved_defined;
         self.frame_argvs.pop();
         self.static_cvs = saved_statics;
         self.global_cvs = saved_globals;
@@ -6183,6 +6257,22 @@ impl Interp {
             }
         }
         let saved = std::mem::replace(&mut self.cvs, frame);
+        // defined: parameters and $this bind at entry; locals start undefined
+let mut dfl = vec![false; func.ops.cv_names.len()];
+for (i, p) in func.params.iter().enumerate() {
+    if let Some(slot) = func.ops.cv_names.iter().position(|n| n == p) {
+        dfl[slot] = true;
+    }
+}
+if let Some(slot) = func.ops.cv_names.iter().position(|n| n == "this") {
+    dfl[slot] = true;
+}
+for (slot, name) in func.ops.cv_names.iter().enumerate() {
+    if ["_SERVER", "_GET", "_POST", "_COOKIE", "_FILES", "_REQUEST", "_ENV"].contains(&name.as_str()) {
+        dfl[slot] = true;
+    }
+}
+let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
         self.frame_argvs.push(argv.to_vec());
         let saved_statics = std::mem::take(&mut self.static_cvs);
         let saved_globals = std::mem::take(&mut self.global_cvs);
@@ -6217,6 +6307,7 @@ impl Interp {
             self.call_stack.pop();
         }
         self.cvs = saved;
+        self.defined_cvs = saved_defined;
         self.frame_argvs.pop();
         self.static_cvs = saved_statics;
         self.global_cvs = saved_globals;
@@ -7204,11 +7295,17 @@ impl Interp {
                     }
                     return;
                 }
-                Ok(v) if !v.is_falsy() => return,
-                Ok(_) => {}
+                // zend: only an explicit `false` return falls through to the
+                // default handler; any other value (incl. null/void) suppresses
+                Ok(Value::Bool(false)) => {}
+                Ok(_) => return,
             }
         }
         if self.silence_depth > 0 {
+            return;
+        }
+        // error_reporting(): masked levels produce no default output
+        if self.error_reporting_level & level == 0 {
             return;
         }
         let kind = match level {
