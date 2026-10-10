@@ -731,6 +731,16 @@ impl Compiler {
                             let ki = self.expr(k);
                             self.emit(OpKind::UnsetOp, b, Some(ki), None);
                         }
+                        // unset($$x / ${'i'}): resolve the name, null the slot
+                        ExprKind::VarVar(inner) => {
+                            let n = self.expr(inner);
+                            self.emit(
+                                OpKind::StoreVar,
+                                n,
+                                Some(Operand::Const(Value::Null)),
+                                None,
+                            );
+                        }
                         _ => {
                             let target = self.expr(v);
                             self.emit(OpKind::UnsetOp, target, None, None);
@@ -1684,7 +1694,7 @@ impl Compiler {
                 t
             }
             ExprKind::Prop(obj, name) => {
-                let o = self.expr(obj);
+                let o = self.expr_cached(obj);
                 let mname = match name {
                     MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
                     MemberName::Expr(_) => String::new(),
@@ -2585,15 +2595,50 @@ impl Compiler {
                     root = inner;
                 }
                 path.reverse();
+                // Non-variable roots (C::$p[k]=v, $o->a[k][j]=v deep chains):
+                // read the root into a tmp, deep-write, store back.
                 let base_op = self.expr(root);
-                let op = self.emit(
+                self.emit(
                     OpKind::AssignDimDeep,
-                    base_op,
+                    base_op.clone(),
                     Some(value.clone()),
                     None,
                 );
                 if let Some(op) = self.ops.ops.last_mut() {
                     op.args = path;
+                }
+                // persist the written value back into property roots
+                match &root.kind {
+                    ExprKind::StaticProp(class, prop) => {
+                        let cname = match &class.kind {
+                            ExprKind::Name(n) => String::from_utf8_lossy(&n.text).into_owned(),
+                            _ => String::new(),
+                        };
+                        let pname = match &prop.kind {
+                            ExprKind::Var(n) => String::from_utf8_lossy(n).into_owned(),
+                            _ => String::new(),
+                        };
+                        self.emit(
+                            OpKind::AssignStaticProp,
+                            Operand::Const(Value::str(cname)),
+                            Some(Operand::Const(Value::str(pname))),
+                            Some(base_op.clone()),
+                        );
+                    }
+                    ExprKind::Prop(pobj, pname) => {
+                        let o = self.expr_cached(pobj);
+                        let mname = match pname {
+                            MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
+                            MemberName::Expr(_) => String::new(),
+                        };
+                        self.emit(
+                            OpKind::AssignProp,
+                            o,
+                            Some(Operand::Const(Value::str(mname))),
+                            Some(base_op.clone()),
+                        );
+                    }
+                    _ => {}
                 }
                 value
             }
