@@ -1852,6 +1852,17 @@ impl Interp {
                         _ => 0,
                     };
                     let v = self.do_include(&path, flag as u8, tmps);
+                    // an exception thrown inside the included/eval'd code
+                    if let Some(ex) = self.builtin_error.take() {
+                        match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                                continue;
+                            }
+                            None => return Err(ex),
+                        }
+                    }
                     self.store(&op.result, v, tmps);
                     pc += 1;
                 }
@@ -5041,7 +5052,14 @@ impl Interp {
                 match ret {
                     Ok(Value::Null) => Value::Bool(true),
                     Ok(v) => v,
-                    Err(_) => Value::Bool(false),
+                    Err(ex) => {
+                        // a throw inside eval'd code propagates at the call
+                        // site through the builtin_error channel
+                        if self.builtin_error.is_none() {
+                            self.builtin_error = Some(ex);
+                        }
+                        Value::Bool(false)
+                    }
                 }
             }
             _ => {
@@ -5111,7 +5129,14 @@ impl Interp {
                 match ret {
                     Ok(Value::Null) => Value::Int(1),
                     Ok(v) => v,
-                    Err(_) => Value::Bool(false),
+                    Err(ex) => {
+                        // a throw inside an included file propagates to the
+                        // includer's try/catch
+                        if self.builtin_error.is_none() {
+                            self.builtin_error = Some(ex);
+                        }
+                        Value::Bool(false)
+                    }
                 }
             }
         }
