@@ -984,7 +984,9 @@ impl Compiler {
                 // bind key/value CVs
                 if let Some(k) = key {
                     let kidx = self.expr(k);
-                    self.emit(OpKind::FetchKey, arr.clone(), Some(pos.clone()), Some(kidx));
+                    // by-ref loops read the live CV (the body may append)
+                    let ksrc = ref_base.clone().unwrap_or_else(|| arr.clone());
+                    self.emit(OpKind::FetchKey, ksrc, Some(pos.clone()), Some(kidx));
                 }
                 // value binding; a list literal destructure the element
                 match &value.kind {
