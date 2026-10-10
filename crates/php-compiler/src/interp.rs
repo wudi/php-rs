@@ -46,6 +46,7 @@ const BUILTIN_EXCEPTIONS: &[(&str, &str)] = &[
     ("ArgumentCountError", "TypeError"),
     ("ArithmeticError", "Error"),
     ("DivisionByZeroError", "ArithmeticError"),
+    ("AssertionError", "Error"),
     ("RuntimeException", "Exception"),
     ("LogicException", "Exception"),
     ("InvalidArgumentException", "LogicException"),
@@ -4123,6 +4124,22 @@ impl Interp {
                     }
                 }
             }
+            "assert" => match argv.first() {
+                // zend.assertions default: evaluate, throw on falsy
+                Some(v) if v.is_falsy() => {
+                    let mut props = PhpArray::new();
+                    props.insert(
+                        php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+                        Value::Str(PhpStr::new(b"assert(): assert(false) failed".to_vec())),
+                    );
+                    Value::Object(Rc::new(ObjRef {
+                        class: Rc::from("AssertionError"),
+                        handle: 0,
+                        props: RefCell::new(props),
+                    }))
+                }
+                _ => Value::Bool(true),
+            },
             "is_callable" => Value::Bool(match argv.first() {
                 Some(Value::Closure(_)) => true,
                 Some(Value::Str(s)) => self
@@ -8150,7 +8167,7 @@ fn is_runtime_error_value(v: &Value) -> Option<Value> {    match v {
             if matches!(
                 o.class.to_string().as_str(),
                 "ArgumentCountError" | "ValueError" | "TypeError" | "Error"
-                    | "DivisionByZeroError"
+                    | "DivisionByZeroError" | "AssertionError"
             ) =>
         {
             Some(v.clone())
