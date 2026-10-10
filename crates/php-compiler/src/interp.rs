@@ -883,6 +883,48 @@ impl Interp {
                     self.store(&op.result, v, tmps);
                     pc += 1;
                 }
+                crate::OpKind::ObjRewind => {
+                    // foreach over an object at loop start: resolve
+                    // IteratorAggregate chains to the inner iterator, then
+                    // rewind() it
+                    let mut subj = self.load(op.op1.as_ref().unwrap(), tmps);
+                    // IteratorAggregate::getIterator (possibly chained)
+                    for _ in 0..8 {
+                        let Value::Object(o) = &subj else { break };
+                        let class = o.class.to_string();
+                        let aggregates = self
+                            .classes
+                            .get(&class)
+                            .map(|d| {
+                                d.interfaces.iter().any(|i| i == "IteratorAggregate")
+                                    || d.interfaces.iter().any(|i| i == "Traversable")
+                            })
+                            .unwrap_or(false)
+                            || self
+                                .class_is_a(&class, "IteratorAggregate");
+                        if aggregates {
+                            match self.call_method(&subj, "getIterator", &[]) {
+                                Ok(inner) => {
+                                    subj = inner;
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        break;
+                    }
+                    if let Value::Object(o) = &subj {
+                        let class = o.class.to_string();
+                        let has_rewind = self.find_method(&class, "rewind").is_some()
+                            || matches!(class.as_str(), "ArrayObject" | "ArrayIterator" | "Generator");
+                        if has_rewind {
+                            let _ = self.call_method(&subj, "rewind", &[]);
+                        }
+                    }
+                    // the resolved iterator feeds the loop
+                    self.store(&op.op1, subj, tmps);
+                    pc += 1;
+                }
                 crate::OpKind::FoldCells => {
                     // fold unaliased Ref cells of the base CV's array
                     if let Some(o @ crate::Operand::Cvs(_)) = op.op1.as_ref() {
@@ -1977,6 +2019,10 @@ let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
                     if let Some(crate::Operand::Cvs(i)) = &op.op1 {
                         let name = self.current_cv_names.get(*i as usize).cloned();
                         if let Some(name) = name {
+                            if self.defined_cvs.len() <= *i as usize {
+                                self.defined_cvs.resize(*i as usize + 1, false);
+                            }
+                            self.defined_cvs[*i as usize] = true;
                             if let Some(gslot) = self.global_names.iter().position(|n| *n == name) {
                                 // alias: copy the shared Ref cell into this frame
                                 self.cvs[*i as usize] = self.globals[gslot].clone();
@@ -2711,23 +2757,72 @@ let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
                 }
             }
             IsNotNull => Value::Bool(!matches!(a, Value::Null)),
+            GenAlive => {
+                // generator exhausted probe: false when the subject is a
+                // generator AND the last fetch yielded null (frame returned)
+                match &a {
+                    Value::Generator(g) => {
+                        let null = matches!(b, Some(Value::Null) | None);
+                        Value::Bool(!(null && g.borrow().done))
+                    }
+                    _ => Value::Bool(true),
+                }
+            }
             GenValid => {
-                // op1 = subject (array/generator/iterator object), op2 = last fetched
+                // op1 = subject, op2 = pos (array/plain-object) or last
+                // fetched (legacy); validity precedes the fetch
+                let pos = match &b {
+                    Some(Value::Int(i)) => Some(*i),
+                    _ => None,
+                };
                 match &a {
                     Value::Generator(g) => Value::Bool(!g.borrow().done),
+                    Value::Array(arr) => match pos {
+                        Some(p) => Value::Bool((p as usize) < arr.len()),
+                        None => Value::Bool(!matches!(b, Some(Value::Null))),
+                    },
                     Value::Object(o) => {
-                        let has_valid = self.find_method(&o.class.to_string(), "valid").is_some()
-                            || matches!(o.class.to_string().as_str(), "ArrayObject" | "ArrayIterator" | "Generator");
+                        let class = o.class.to_string();
+                        let has_valid = self.find_method(&class, "valid").is_some()
+                            || matches!(class.as_str(), "ArrayObject" | "ArrayIterator" | "Generator");
                         if has_valid {
                             match self.call_method(&a, "valid", &[]) {
                                 Ok(v) => v,
                                 Err(_) => Value::Bool(false),
                             }
                         } else {
-                            // plain object: the fetch beyond the last prop
-                            // yields null, which ends the loop
-                            let _ = o;
-                            Value::Bool(!matches!(b, Some(Value::Null)))
+                            // plain object: pos < visible-prop count
+                            let n = o.props.borrow().len();
+                            let _ = n;
+                            let props = o
+                                .props
+                                .borrow()
+                                .iter()
+                                .filter(|(k, _)| {
+                                    // visibility from the current scope
+                                    match k {
+                                        php_vm::Key::Str(s) => {
+                                            let name =
+                                                String::from_utf8_lossy(&s.bytes).into_owned();
+                                            match self.classes.get(&class) {
+                                                Some(def) => {
+                                                    match find_prop_meta(&class, def, &name, self)
+                                                    {
+                                                        Some((_, vis, _, _)) => {
+                                                            vis == 0 || self.current_class.is_some()
+                                                        }
+                                                        None => true,
+                                                    }
+                                                }
+                                                None => true,
+                                            }
+                                        }
+                                        _ => true,
+                                    }
+                                })
+                                .count();
+                            let p = pos.unwrap_or(0);
+                            Value::Bool((p as usize) < props)
                         }
                     }
                     _ => Value::Bool(!matches!(b, Some(Value::Null))),

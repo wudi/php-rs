@@ -98,6 +98,12 @@ pub enum OpKind {
     /// alias holds anymore back to plain values (break skips the per-fetch
     /// fold).
     FoldCells,
+    /// foreach over an object: call rewind() once at loop start (no-op on
+    /// arrays/plain objects).
+    ObjRewind,
+    /// Generator-alive probe after FetchElem: false when the subject is a
+    /// generator whose frame just returned (null fetch = exhausted).
+    GenAlive,
     PostIncOp,
     FetchDimR,
     /// Silent dim fetch (BP_VAR_IS): like FetchDimR but never warns —

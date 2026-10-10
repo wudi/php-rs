@@ -1009,6 +1009,8 @@ impl Compiler {
                 let subj = self.expr(subject);
                 let arr = self.tmp();
                 self.emit(OpKind::Assign, arr.clone(), Some(subj.clone()), None);
+                // FE_RESET over an object calls rewind() once
+                self.emit(OpKind::ObjRewind, arr.clone(), None, None);
                 let pos = self.tmp();
                 self.emit(
                     OpKind::Assign,
@@ -1027,6 +1029,11 @@ impl Compiler {
                 } else {
                     None
                 };
+                // validity probe FIRST (iterator valid() precedes current());
+                // op1 = subject, op2 = pos
+                let valid = self.tmp();
+                self.emit(OpKind::GenValid, arr.clone(), Some(pos.clone()), Some(valid.clone()));
+                let jz = self.emit(OpKind::JmpZEx, valid, None, None);
                 // FetchElem: value = arr[pos] (or one generator step)
                 let t = self.tmp();
                 match (&ref_base, &value.kind) {
@@ -1042,10 +1049,11 @@ impl Compiler {
                         self.emit(OpKind::FetchElem, arr.clone(), Some(pos.clone()), Some(t.clone()));
                     }
                 }
-                // validity probe: arrays end at null; generators end when done
-                let valid = self.tmp();
-                self.emit(OpKind::GenValid, arr.clone(), Some(t.clone()), Some(valid.clone()));
-                let jz = self.emit(OpKind::JmpZEx, valid, None, None);
+                // generators: a null fetch means the frame returned — skip
+                // the body (matches the pre-reorder element-based validity)
+                let alive = self.tmp();
+                self.emit(OpKind::GenAlive, arr.clone(), Some(t.clone()), Some(alive.clone()));
+                let jz2 = self.emit(OpKind::JmpZEx, alive, None, None);
                 // bind key/value CVs
                 if let Some(k) = key {
                     let kidx = self.expr(k);
@@ -1107,6 +1115,9 @@ impl Compiler {
                     self.emit(OpKind::FoldCells, base, None, None);
                 }
                 if let Some(op) = self.ops.ops.get_mut(jz) {
+                    op.jump = Some(end);
+                }
+                if let Some(op) = self.ops.ops.get_mut(jz2) {
                     op.jump = Some(end);
                 }
                 for j in self.break_stack.pop().unwrap() {
