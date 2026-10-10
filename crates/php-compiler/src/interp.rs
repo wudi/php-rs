@@ -776,7 +776,34 @@ impl Interp {
                             let base = self.load(o, tmps);
                             match base {
                                 Value::Array(arr) => {
-                                    let mut arr2 = (*arr).clone();
+                                    // unbox Ref cells no longer aliased by the
+                                    // loop variable (their only holder is the
+                                    // array itself) — PHP folds these back.
+                                    // Must run before the clone below, which
+                                    // would bump every cell's refcount.
+                                    let fold_keys: Vec<php_vm::Key> = arr
+                                        .iter()
+                                        .filter(|(_, v)| matches!(v, Value::Ref(r) if Rc::strong_count(r) == 1))
+                                        .map(|(k, _)| k)
+                                        .collect();
+                                    let need_fold = !fold_keys.is_empty();
+                                    let mut arr2 = if need_fold {
+                                        let mut a2 = (*arr).clone();
+                                        for k in fold_keys {
+                                            if let Some(Value::Ref(r)) = a2.get(&k).cloned() {
+                                                let v = r.borrow().clone();
+                                                a2.insert(k, v);
+                                            }
+                                        }
+                                        self.store(
+                                            &Some(o.clone()),
+                                            Value::Array(Rc::new(a2.clone())),
+                                            tmps,
+                                        );
+                                        a2
+                                    } else {
+                                        (*arr).clone()
+                                    };
                                     let items: Vec<php_vm::Key> =
                                         arr2.iter().map(|(k, _)| k).collect();
                                     if (pos as usize) >= items.len() {

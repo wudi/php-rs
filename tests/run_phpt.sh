@@ -6,7 +6,7 @@ for f in "$DIR"/*.phpt; do
   if grep -q -e '--SKIPIF--' -e '--POST--' -e '--GET--' -e '--CGI--' -e '--STDIN--' -e '--EXPECT_EXTERNAL--' -e '--EXPECTF--' -e '--EXPECTREGEX--' -e '--CLEAN--' "$f"; then
     skip=$((skip+1)); continue
   fi
-  file_body=$(awk '/^--FILE--$/{flag=1;next} /^--[A-Z]+--$/{flag=0} flag' "$f")
+  file_body=$(awk '/^--FILE--$|^--FILEEOF--$/{flag=1;next} /^--[A-Z]+--$/{flag=0} flag' "$f")
   awk '/^--EXPECT--$/{flag=1;next} flag' "$f" > /tmp/phpt_expected.txt
   SB=$(mktemp -d)
   cp "$DIR"/*.php "$DIR"/*.inc "$DIR"/*.txt "$DIR"/*.dat "$SB"/ 2>/dev/null
