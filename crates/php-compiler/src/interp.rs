@@ -1500,7 +1500,7 @@ impl Interp {
                                     frame[slot] = refv;
                                 }
                             } else if let Some(slot) = slot {
-                                let val = argv.get(i).cloned().or_else(|| func.defaults.get(i).cloned().flatten());
+                                let val = argv.get(i).cloned().or_else(|| func.defaults.get(i).cloned().flatten().map(|d| self.resolve_const_default(&d)));
                                 frame[slot] = val.unwrap_or(Value::Null);
                             }
                         }
@@ -3267,6 +3267,39 @@ impl Interp {
                     }
                 }
             }
+        }
+    }
+
+    /// Default parameter values may reference constants (f($a = CONST)):
+    /// the compiler folds the NAME as a string placeholder; resolve it
+    /// against the runtime constant table (recursing into array defaults).
+    /// Literal string defaults equal to a constant name are rare collateral.
+    fn resolve_const_default(&self, v: &Value) -> Value {
+        match v {
+            Value::Str(s) => self
+                .constants
+                .get(&s.bytes)
+                .cloned()
+                .unwrap_or_else(|| v.clone()),
+            Value::Array(a) => {
+                let mut out = PhpArray::new();
+                for (k, val) in a.iter() {
+                    // keys resolve too: array(THE_CONST => ...) → int key
+                    let k = match k {
+                        php_vm::Key::Str(s) => {
+                            if let Some(cv) = self.constants.get(&s.bytes).cloned() {
+                                crate::value_key(&cv)
+                            } else {
+                                php_vm::Key::Str(s.clone())
+                            }
+                        }
+                        _ => k.clone(),
+                    };
+                    out.insert(k, self.resolve_const_default(val));
+                }
+                Value::Array(Rc::new(out))
+            }
+            _ => v.clone(),
         }
     }
 
@@ -5699,7 +5732,7 @@ impl Interp {
                 let raw = argv
                     .get(i)
                     .cloned()
-                    .or_else(|| func.defaults.get(i).cloned().flatten())
+                    .or_else(|| func.defaults.get(i).cloned().flatten().map(|d| self.resolve_const_default(&d)))
                     .unwrap_or(Value::Null);
                 frame[slot] = self
                     .coerce_arg(&raw, func.types.get(i).unwrap_or(&None))
@@ -6068,7 +6101,7 @@ impl Interp {
                 let raw = argv
                     .get(i)
                     .cloned()
-                    .or_else(|| func.defaults.get(i).cloned().flatten())
+                    .or_else(|| func.defaults.get(i).cloned().flatten().map(|d| self.resolve_const_default(&d)))
                     .unwrap_or(Value::Null);
                 match self.coerce_arg_strict(&raw, func.types.get(i).unwrap_or(&None), func.strict_types) {
                     Ok(v) => frame[slot] = v,
@@ -6599,7 +6632,7 @@ impl Interp {
                 let raw = argv
                     .get(i)
                     .cloned()
-                    .or_else(|| func.defaults.get(i).cloned().flatten())
+                    .or_else(|| func.defaults.get(i).cloned().flatten().map(|d| self.resolve_const_default(&d)))
                     .unwrap_or(Value::Null);
                 frame[slot] = self
                     .coerce_arg(&raw, func.types.get(i).unwrap_or(&None))
