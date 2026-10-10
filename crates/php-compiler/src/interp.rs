@@ -2920,10 +2920,24 @@ impl Interp {
                     }
                 }
                 match &a {
-                    Value::Array(arr) => arr
-                        .get(&crate::value_key(&key))
-                        .cloned()
-                        .unwrap_or(Value::Null),
+                    Value::Array(arr) => {
+                        let k = crate::value_key(&key);
+                        match arr.get(&k) {
+                            Some(v) => v.clone(),
+                            None => {
+                                // PHP 8: "Undefined array key" warning
+                                let kdesc = match &k {
+                                    php_vm::Key::Int(i) => format!("{i}"),
+                                    php_vm::Key::Str(s) => format!(
+                                        "\"{}\"",
+                                        String::from_utf8_lossy(&s.bytes)
+                                    ),
+                                };
+                                self.raise_error(2, &format!("Undefined array key {kdesc}"));
+                                Value::Null
+                            }
+                        }
+                    }
                     Value::Str(s) => {
                         // string offset: numeric-string key -> byte; a
                         // non-numeric key reads offset 0 (php 8 warns)
@@ -2942,7 +2956,42 @@ impl Interp {
                             _ => Value::Str(PhpStr::new(Vec::new())),
                         }
                     }
-                    Value::Null => Value::Null,
+                    Value::Null => {
+                        self.raise_error(2, "Trying to access array offset on null");
+                        Value::Null
+                    }
+                    _ => Value::Null,
+                }
+            }
+            FetchDimIs => {
+                // BP_VAR_IS fetch: no warnings (the ?? left operand)
+                let key = b.unwrap_or(Value::Null);
+                if let Value::Object(_) = &a {
+                    if let Ok(v) = self.call_method(&a, "offsetGet", &[key.clone()]) {
+                        return v;
+                    }
+                }
+                match &a {
+                    Value::Array(arr) => arr
+                        .get(&crate::value_key(&key))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    Value::Str(s) => {
+                        let idx = match key {
+                            Value::Int(i) => Some(i),
+                            Value::Str(sk) => match php_vm::num_str(&sk.bytes) {
+                                Some(php_vm::Num::Int(i)) => Some(i),
+                                _ => Some(0),
+                            },
+                            _ => None,
+                        };
+                        match idx {
+                            Some(i) if i >= 0 && (i as usize) < s.bytes.len() => {
+                                Value::Str(PhpStr::new(vec![s.bytes[i as usize]]))
+                            }
+                            _ => Value::Str(PhpStr::new(Vec::new())),
+                        }
+                    }
                     _ => Value::Null,
                 }
             }

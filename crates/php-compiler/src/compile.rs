@@ -323,12 +323,13 @@ fn compile_args(c: &mut Compiler, list: &[Arg]) -> (Vec<Operand>, Vec<Option<(Op
                 }
                 path.reverse();
                 let b = c.expr(root);
-                // rebuild the read chain: FetchDimR per level
+                // rebuild the read chain: FetchDimIs per level (FUNC_ARG
+                // fetches are silent; the by-ref lift may vivify later)
                 let mut cur = b.clone();
                 for (n, i) in path.iter().enumerate() {
                     let t = c.tmp();
                     // last level's result is the arg value
-                    c.emit(OpKind::FetchDimR, cur.clone(), Some(i.clone()), Some(t.clone()));
+                    c.emit(OpKind::FetchDimIs, cur.clone(), Some(i.clone()), Some(t.clone()));
                     cur = t;
                     let _ = n;
                 }
@@ -491,6 +492,9 @@ struct Compiler {
     idx_cache: Vec<(usize, Operand)>,
     /// compile_args scratch: by-ref dim-chain arg paths (arg idx → path).
     pending_ref_paths: Vec<(usize, Vec<Operand>)>,
+    /// > 0 while compiling isset()/empty() operands — their dim reads are
+    /// silent (BP_VAR_IS).
+    silent_dims: u32,
 }
 
 impl Compiler {
@@ -520,6 +524,7 @@ impl Compiler {
             current_class_name: String::new(),
             idx_cache: Vec::new(),
             pending_ref_paths: Vec::new(),
+            silent_dims: 0,
         }
     }
 
@@ -1355,7 +1360,12 @@ impl Compiler {
                     None => Operand::Const(Value::Null),
                 };
                 let t = self.tmp();
-                self.emit(OpKind::FetchDimR, b, Some(i), Some(t.clone()));
+                let kind = if self.silent_dims > 0 {
+                    OpKind::FetchDimIs
+                } else {
+                    OpKind::FetchDimR
+                };
+                self.emit(kind, b, Some(i), Some(t.clone()));
                 t
             }
             ExprKind::Array(_, items) => {
@@ -2032,8 +2042,19 @@ impl Compiler {
             }
             ExprKind::Coalesce(l, r) => {
                 // l ?? r: evaluate l; if null (unset/missing count as null),
-                // yield r without a warning
-                let a = self.expr(l);
+                // yield r without a warning (BP_VAR_IS semantics)
+                let a = if let ExprKind::Dim(base, idx) = &l.kind {
+                    let b = self.expr(base);
+                    let i = match idx {
+                        Some(e) => self.expr(e),
+                        None => Operand::Const(Value::Null),
+                    };
+                    let t = self.tmp();
+                    self.emit(OpKind::FetchDimIs, b, Some(i), Some(t.clone()));
+                    t
+                } else {
+                    self.expr(l)
+                };
                 let t = self.tmp();
                 // CoalesceOp: null -> false
                 self.emit(OpKind::CoalesceOp, a.clone(), None, Some(t.clone()));
@@ -2072,7 +2093,9 @@ impl Compiler {
                 Operand::Const(Value::Int(1))
             }
             ExprKind::Empty(x) => {
+                self.silent_dims += 1;
                 let v = self.expr(x);
+                self.silent_dims -= 1;
                 let t = self.tmp();
                 self.emit(OpKind::CastBool, v, None, Some(t.clone()));
                 let t2 = self.tmp();
@@ -2084,10 +2107,12 @@ impl Compiler {
                 let t = self.tmp();
                 // start with true; each operand re-binds t
                 self.emit(OpKind::Assign, t.clone(), Some(Operand::Const(Value::Bool(true))), None);
+                self.silent_dims += 1;
                 for v in vars {
                     let is = self.expr(v);
                     self.emit(OpKind::IssetOp, is, None, Some(t.clone()));
                 }
+                self.silent_dims -= 1;
                 t
             }
             ExprKind::Clone(x) => {

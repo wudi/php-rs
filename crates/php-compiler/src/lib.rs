@@ -100,6 +100,9 @@ pub enum OpKind {
     FoldCells,
     PostIncOp,
     FetchDimR,
+    /// Silent dim fetch (BP_VAR_IS): like FetchDimR but never warns —
+    /// `??` reads of unset keys/offsets are quiet.
+    FetchDimIs,
     FetchDimW,
     /// Variable-variable read: ${expr} / $$expr — resolve the name at
     /// runtime against the current variable table (creating the slot).
