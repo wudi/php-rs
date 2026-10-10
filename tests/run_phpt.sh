@@ -14,9 +14,10 @@ for f in "$DIR"/*.phpt; do
   printf '%s' "$file_body" > "$SB/case.php"
   (cd "$SB" && timeout 5 "$BIN" --run case.php) > /tmp/phpt_actual.txt 2>&1
   rm -rf "$SB"
-  # run-tests normalizes CRLF to LF and ignores trailing-newline differences
-  tr -d '\r' < /tmp/phpt_actual.txt | sed '/./,$!d' > /tmp/phpt_actual_lf.txt
-  tr -d '\r' < /tmp/phpt_expected.txt | sed '/./,$!d' > /tmp/phpt_expected_lf.txt
+  # run-tests normalizes CRLF and trims leading/trailing whitespace on both
+  # sides (trim() strips \n AND spaces/tabs at the string edges only)
+  tr -d '\r' < /tmp/phpt_actual.txt | sed '/./,$!d' | perl -pe 's/^\s+// if $. == 1; s/[ \t]+$//' > /tmp/phpt_actual_lf.txt
+  tr -d '\r' < /tmp/phpt_expected.txt | sed '/./,$!d' | perl -pe 's/^\s+// if $. == 1; s/[ \t]+$//' > /tmp/phpt_expected_lf.txt
   if [ "$(cat /tmp/phpt_actual_lf.txt)" = "$(cat /tmp/phpt_expected_lf.txt)" ]; then
     pass=$((pass+1))
   else

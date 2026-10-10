@@ -29,7 +29,7 @@ fn remap_cvs(ops: &[crate::Op], map: &[Option<usize>]) -> Vec<crate::Op> {
                 .iter()
                 .map(|a| remap(&Some(a.clone()), map).unwrap())
                 .collect(),
-            arg_names: op.arg_names.clone(), arg_refs: Vec::new(), spread: op.spread.clone(),
+            arg_names: op.arg_names.clone(), arg_refs: Vec::new(), arg_paths: Vec::new(), spread: op.spread.clone(),
             jump: op.jump,
             line: op.line,
             discard: op.discard,
@@ -1596,13 +1596,22 @@ impl Interp {
                 }
                 crate::OpKind::New => {
                     let cname = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
-                    let argv: Vec<Value> = op
-                        .args
-                        .iter()
-                        .map(|o| self.load(o, tmps))
-                        .collect();
+                    // by-ref ctor params: lift Ref cells at the call site
+                    let ctor = self.find_method(&cname, "__construct");
+                    let (mut argv, settle): (Vec<Value>, Vec<(usize, bool)>) = match &ctor {
+                        Some(f) if !op.spread.iter().any(|&s| s) && f.by_ref.iter().any(|&b| b) => {
+                            self.lift_ref_args(f, op, tmps)
+                        }
+                        _ => (
+                            op.args.iter().map(|o| self.load(o, tmps)).collect(),
+                            Vec::new(),
+                        ),
+                    };
                     match self.construct(&cname, &argv) {
                         Ok(v) => {
+                            if let Some(f) = &ctor {
+                                self.settle_ref_args(f, op, &settle, tmps, &mut argv);
+                            }
                             self.store(&op.result, v, tmps);
                             pc += 1;
                         }
@@ -1634,15 +1643,28 @@ impl Interp {
                         }
                     }
                     // named arguments bind by the method's parameter names
-                    let argv = match &obj {
+                    let (argv, mfunc): (Vec<Value>, Option<crate::Function>) = match &obj {
                         Value::Object(o) => {
                             let class = o.class.to_string();
                             match self.find_method(&class, &mname) {
-                                Some(f) => self.reorder_named(&argv, &arg_names, &f.params, &f.defaults),
-                                None => argv,
+                                Some(f) => {
+                                    let argv = self.reorder_named(&argv, &arg_names, &f.params, &f.defaults);
+                                    (argv, Some(f))
+                                }
+                                None => (argv, None),
                             }
                         }
-                        _ => argv,
+                        _ => (argv, None),
+                    };
+                    // by-ref params: lift Ref cells at the call site
+                    let (mut argv, settle) = match &mfunc {
+                        Some(f) if !op.spread.iter().any(|&s| s)
+                            && arg_names.iter().all(|n| n.is_none())
+                            && f.by_ref.iter().any(|&b| b) =>
+                        {
+                            self.lift_ref_args(f, op, tmps)
+                        }
+                        _ => (argv, Vec::new()),
                     };
                     let v = match self.call_method(&obj, &mname, &argv) {
                         Ok(v) => v,
@@ -1655,6 +1677,9 @@ impl Interp {
                             None => return Err(ex),
                         },
                     };
+                    if let Some(f) = &mfunc {
+                        self.settle_ref_args(f, op, &settle, tmps, &mut argv);
+                    }
                     // a builtin method (reflection invoke) threw
                     if let Some(ex) = self.builtin_error.take() {
                         match self.catch_in_frame(ops, pc, &ex) {
@@ -1800,7 +1825,18 @@ impl Interp {
                         (Some(f), None) => {
                             // static call: class context = resolved target class
                             let argv = self.reorder_named(&argv, &arg_names, &f.params, &f.defaults);
-                            self.invoke_with_class(&f, &argv, Some(target_class.clone()))
+                            // by-ref params: lift Ref cells at the call site
+                            let (mut argv, settle) = if !op.spread.iter().any(|&s| s)
+                                && arg_names.iter().all(|n| n.is_none())
+                                && f.by_ref.iter().any(|&b| b)
+                            {
+                                self.lift_ref_args(&f, op, tmps)
+                            } else {
+                                (argv, Vec::new())
+                            };
+                            let r = self.invoke_with_class(&f, &argv, Some(target_class.clone()));
+                            self.settle_ref_args(&f, op, &settle, tmps, &mut argv);
+                            r
                         }
                         (None, _) => {
                             // __callStatic fallback for undefined static methods
@@ -2924,6 +2960,89 @@ impl Interp {
     /// after the call, unshared array cells dematerialize back to plain
     /// values (zend does this in SEND/FREE of the by-ref send).
     #[track_caller]
+    /// Auto-vivify base[key0][key1]… and return the leaf's Ref cell (creating
+    /// it) for by-ref dim-chain args. Returns None when a level isn't an
+    /// array and can't be vivified (scalar base).
+    fn dim_path_cell(
+        &mut self,
+        base: &crate::Operand,
+        path: &[Value],
+        tmps: &mut Vec<Value>,
+    ) -> Option<Rc<RefCell<Value>>> {
+        let mut cur = self.load(base, tmps);
+        if matches!(cur, Value::Null) {
+            cur = Value::Array(Rc::new(PhpArray::new()));
+        }
+        let Value::Array(a) = cur else {
+            return None;
+        };
+        let mut levels: Vec<(Rc<PhpArray>, php_vm::Key)> = Vec::new();
+        let mut arr = a;
+        for k in &path[..path.len() - 1] {
+            let key = crate::value_key(k);
+            levels.push((arr.clone(), key.clone()));
+            let next = match arr.get(&key).cloned() {
+                Some(Value::Ref(r)) => Value::Ref(r),
+                Some(Value::Array(_)) | None => {
+                    let child = arr.get(&key).cloned().unwrap_or(Value::Null);
+                    if matches!(child, Value::Null) {
+                        Value::Array(Rc::new(PhpArray::new()))
+                    } else {
+                        child
+                    }
+                }
+                _ => return None,
+            };
+            match next {
+                Value::Array(a2) => arr = a2,
+                Value::Ref(r) => match r.borrow().clone() {
+                    Value::Array(a2) => {
+                        // keep the ref; write-through continues inside
+                        let a2 = a2.clone();
+                        // future levels read through cells; simplest: convert
+                        arr = a2;
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        // leaf: ensure a cell at path.last() in arr
+        let lkey = crate::value_key(path.last()?);
+        let cell = match arr.get(&lkey).cloned() {
+            Some(Value::Ref(r)) => r,
+            Some(v) => {
+                let r = Rc::new(RefCell::new(v.deref_clone()));
+                let mut a2 = (*arr).clone();
+                a2.insert(lkey.clone(), Value::Ref(r.clone()));
+                arr = Rc::new(a2);
+                r
+            }
+            None => {
+                let r = Rc::new(RefCell::new(Value::Null));
+                let mut a2 = (*arr).clone();
+                a2.insert(lkey.clone(), Value::Ref(r.clone()));
+                arr = Rc::new(a2);
+                r
+            }
+        };
+        // write back up the levels
+        let mut cur_val = Value::Array(arr);
+        for (a, key) in levels.into_iter().rev() {
+            let mut a2 = (*a).clone();
+            let v = if let Some(Value::Ref(r)) = a2.get(&key).cloned() {
+                *r.borrow_mut() = cur_val;
+                Value::Ref(r)
+            } else {
+                cur_val.clone()
+            };
+            a2.insert(key, v);
+            cur_val = Value::Array(Rc::new(a2));
+        }
+        self.store(&Some(base.clone()), cur_val, tmps);
+        Some(cell)
+    }
+
     fn lift_ref_args(
         &mut self,
         func: &crate::Function,
@@ -2940,7 +3059,7 @@ impl Interp {
             let origin = op.arg_refs.get(i).cloned().flatten();
             match (o, origin) {
                 // array/prop arg: convert the element at its origin to a Ref
-                (crate::Operand::Tmp(_), Some((base, crate::Operand::Lit(_)))) => {
+                (crate::Operand::Tmp(_), Some((base, crate::Operand::Lit(0)))) => {
                     // snapshot of a plain variable (earlier side-effecting
                     // arg forced the copy): by-ref lifts the CV itself
                     match &base {
@@ -2958,8 +3077,33 @@ impl Interp {
                         _ => argv.push(self.load(o, tmps)),
                     }
                 }
+                (crate::Operand::Tmp(_), Some((base, crate::Operand::Lit(depth)))) if depth >= 1 => {
+                    // deep dim chain (Lit marker): walk the recorded path,
+                    // auto-vivifying nulls, converting the leaf into a cell
+                    let path: Vec<Value> = op
+                        .arg_paths
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|o| self.load(o, tmps))
+                        .collect();
+                    if !path.is_empty() {
+                        let cell = self.dim_path_cell(&base, &path, tmps);
+                        if let Some(c) = cell {
+                            settle.push((i, false));
+                            argv.push(Value::Ref(c));
+                            continue;
+                        }
+                    }
+                    argv.push(self.load(o, tmps));
+                }
                 (crate::Operand::Tmp(_), Some((base, key))) => {
-                    let b = self.load(&base, tmps);
+                    let mut b = self.load(&base, tmps);
+                    // unset/null base auto-vivifies (refs($u1[0]) creates it)
+                    if matches!(b, Value::Null) {
+                        b = Value::Array(Rc::new(PhpArray::new()));
+                    }
                     let k = self.load(&key, tmps);
                     if let Value::Array(a) = &b {
                         // cells persist only when the array itself is aliased
@@ -3027,18 +3171,73 @@ impl Interp {
             if shared {
                 continue;
             }
-            if let Some(Some((base, key))) = op.arg_refs.get(i).map(|o| o.clone()) {
-                let b = self.load(&base, tmps);
-                let k = self.load(&key, tmps);
-                if let Value::Array(a) = &b {
-                    let mut a = (**a).clone();
-                    if let Some(Value::Ref(cell)) = a.get(&crate::value_key(&k)).cloned() {
-                        // only the cell we created in the lift: fold it back
-                        // to its plain value now that the call is over
-                        let v = cell.borrow().clone();
-                        a.insert(crate::value_key(&k), v);
-                        self.store(&Some(base.clone()), Value::Array(Rc::new(a)), tmps);
+            let Some(Some((base, key))) = op.arg_refs.get(i).map(|o| o.clone()) else {
+                continue;
+            };
+            if let crate::Operand::Lit(depth) = &key {
+                // deep dim chain: fold the leaf cell back through the path
+                if *depth >= 1 {
+                    let path: Vec<Value> = op
+                        .arg_paths
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|o| self.load(o, tmps))
+                        .collect();
+                    if !path.is_empty() {
+                        // walk to the leaf's parent, folding the leaf cell
+                        let mut cur = self.load(&base, tmps);
+                        let mut levels: Vec<(Rc<PhpArray>, php_vm::Key)> = Vec::new();
+                        for k in &path[..path.len() - 1] {
+                            if let Value::Array(a) = &cur {
+                                levels.push((a.clone(), crate::value_key(k)));
+                                cur = a.get(&crate::value_key(k)).cloned().unwrap_or(Value::Null);
+                            } else {
+                                levels.clear();
+                                break;
+                            }
+                        }
+                        if let (Value::Array(a), Some(last)) = (&cur, path.last()) {
+                            let mut a2 = (**a).clone();
+                            let lkey = crate::value_key(last);
+                            if let Some(Value::Ref(cell)) = a2.get(&lkey).cloned() {
+                                // the walk's own clone keeps the count at 2
+                                // count: array + a2's copy + this clone; an
+                                // explicit & alias adds its own holder
+                                if Rc::strong_count(&cell) <= 3 {
+                                    let v = cell.borrow().clone();
+                                    a2.insert(lkey, v);
+                                }
+                            }
+                            let mut cur_val = Value::Array(Rc::new(a2));
+                            for (a, key) in levels.into_iter().rev() {
+                                let mut a2 = (*a).clone();
+                                let v = if let Some(Value::Ref(r)) = a2.get(&key).cloned() {
+                                    *r.borrow_mut() = cur_val;
+                                    Value::Ref(r)
+                                } else {
+                                    cur_val.clone()
+                                };
+                                a2.insert(key, v);
+                                cur_val = Value::Array(Rc::new(a2));
+                            }
+                            self.store(&Some(base.clone()), cur_val, tmps);
+                        }
                     }
+                }
+                continue;
+            }
+            let b = self.load(&base, tmps);
+            let k = self.load(&key, tmps);
+            if let Value::Array(a) = &b {
+                let mut a = (**a).clone();
+                if let Some(Value::Ref(cell)) = a.get(&crate::value_key(&k)).cloned() {
+                    // only the cell we created in the lift: fold it back
+                    // to its plain value now that the call is over
+                    let v = cell.borrow().clone();
+                    a.insert(crate::value_key(&k), v);
+                    self.store(&Some(base.clone()), Value::Array(Rc::new(a)), tmps);
                 }
             }
         }

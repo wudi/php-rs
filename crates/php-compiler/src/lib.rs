@@ -29,6 +29,10 @@ pub struct Op {
     /// the arg expression, so the call site can convert the element to a Ref
     /// cell only when the runtime callee needs it (FETCH_DIM_FUNC_ARG).
     pub arg_refs: Vec<Option<(Operand, Operand)>>,
+    /// Deep dim chains for by-ref args: index path per arg (outermost
+    /// first), parallel to args; empty = not a deep chain. arg_refs' index
+    /// operand is a Lit(depth) marker when a path is present.
+    pub arg_paths: Vec<Vec<Operand>>,
     /// Spread flags parallel to `args` (true = `...$arr` at the call).
     pub spread: Vec<bool>,
     /// Extended info (jump target for JMP* etc.).
@@ -176,7 +180,7 @@ impl OpArray {
         op2: Option<Operand>,
         result: Option<Operand>,
     ) -> usize {
-        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), arg_names: Vec::new(), arg_refs: Vec::new(), spread: Vec::new(), jump: None, line: 0, discard: false });
+        self.ops.push(Op { kind, op1, op2, result, args: Vec::new(), arg_names: Vec::new(), arg_refs: Vec::new(), arg_paths: Vec::new(), spread: Vec::new(), jump: None, line: 0, discard: false });
         self.ops.len() - 1
     }
 
@@ -189,7 +193,7 @@ impl OpArray {
             op2: None,
             result,
             args,
-            arg_names: Vec::new(), arg_refs, spread: Vec::new(),
+            arg_names: Vec::new(), arg_refs, arg_paths: Vec::new(), spread: Vec::new(),
             jump: None,
             line: 0,
             discard: false,
@@ -219,6 +223,7 @@ impl OpArray {
             args,
             arg_names,
             arg_refs,
+            arg_paths: Vec::new(),
             spread,
             jump: None,
             line,
@@ -248,6 +253,7 @@ impl OpArray {
             args,
             arg_names,
             arg_refs,
+            arg_paths: Vec::new(),
             spread,
             jump: None,
             line,
@@ -265,7 +271,7 @@ impl OpArray {
             op2: Some(Operand::Const(Value::Int(id as i64))),
             result: None,
             args: init.into_iter().collect(),
-            arg_names: Vec::new(), arg_refs: Vec::new(), spread: Vec::new(),
+            arg_names: Vec::new(), arg_refs: Vec::new(), arg_paths: Vec::new(), spread: Vec::new(),
             jump: None,
             line: 0,
             discard: false,
@@ -286,7 +292,7 @@ impl OpArray {
             op2: None,
             result,
             args,
-            arg_names: Vec::new(), arg_refs: Vec::new(), spread: Vec::new(),
+            arg_names: Vec::new(), arg_refs: Vec::new(), arg_paths: Vec::new(), spread: Vec::new(),
             jump: None,
             line: 0,
             discard: false,

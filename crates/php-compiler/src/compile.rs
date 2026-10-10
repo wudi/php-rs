@@ -250,7 +250,7 @@ fn expr_has_side_effect(e: &Expr) -> bool {
     }
 }
 
-fn compile_args(c: &mut Compiler, list: &[Arg]) -> (Vec<Operand>, Vec<Option<(Operand, Operand)>>) {
+fn compile_args(c: &mut Compiler, list: &[Arg]) -> (Vec<Operand>, Vec<Option<(Operand, Operand)>>, Vec<Vec<Operand>>) {
     let mut saw_named = false;
     for a in list {
         if a.name.is_some() {
@@ -289,22 +289,51 @@ fn compile_args(c: &mut Compiler, list: &[Arg]) -> (Vec<Operand>, Vec<Option<(Op
                 t
             }
             ExprKind::Dim(base, idx) => {
-                let b = c.expr(base);
-                let i = match idx {
-                    Some(e) => c.expr(e),
-                    None => Operand::Const(Value::Null),
-                };
-                let t = c.tmp();
-                c.emit(OpKind::FetchDimR, b.clone(), Some(i.clone()), Some(t.clone()));
-                origin = Some((b, i));
-                t
+                // evaluate the dim chain bottom-up, collecting index operands
+                // so the by-ref lift can auto-vivify/write through every level
+                let mut path = Vec::new();
+                let mut root = base;
+                let mut idx_expr = idx;
+                loop {
+                    match idx_expr {
+                        Some(e) => path.push(c.expr(e)),
+                        None => path.push(Operand::Const(Value::Null)),
+                    }
+                    match &root.kind {
+                        ExprKind::Dim(inner, inner_idx) => {
+                            root = inner;
+                            idx_expr = inner_idx;
+                        }
+                        _ => break,
+                    }
+                }
+                path.reverse();
+                let b = c.expr(root);
+                // rebuild the read chain: FetchDimR per level
+                let mut cur = b.clone();
+                for (n, i) in path.iter().enumerate() {
+                    let t = c.tmp();
+                    // last level's result is the arg value
+                    c.emit(OpKind::FetchDimR, cur.clone(), Some(i.clone()), Some(t.clone()));
+                    cur = t;
+                    let _ = n;
+                }
+                origin = Some((b, Operand::Lit(path.len() as u32)));
+                c.pending_ref_paths.push((ai, path));
+                cur
             }
             _ => c.expr(&a.value),
         };
         argv.push(v);
         arg_refs.push(origin);
     }
-    (argv, arg_refs)
+    let arg_paths = std::mem::take(&mut c.pending_ref_paths);
+    // order by arg index
+    let mut paths: Vec<Vec<Operand>> = vec![Vec::new(); list.len()];
+    for (ai, p) in arg_paths {
+        paths[ai] = p;
+    }
+    (argv, arg_refs, paths)
 }
 
 /// Normalize attribute name (strip a leading `\`) and evaluate constant args,
@@ -446,6 +475,8 @@ struct Compiler {
     /// assign() consumes the recorded operands instead of re-evaluating.
     /// Keyed by Expr node address (AST nodes compile once otherwise).
     idx_cache: Vec<(usize, Operand)>,
+    /// compile_args scratch: by-ref dim-chain arg paths (arg idx → path).
+    pending_ref_paths: Vec<(usize, Vec<Operand>)>,
 }
 
 impl Compiler {
@@ -474,6 +505,7 @@ impl Compiler {
             const_env: std::collections::HashMap::new(),
             current_class_name: String::new(),
             idx_cache: Vec::new(),
+            pending_ref_paths: Vec::new(),
         }
     }
 
@@ -1394,9 +1426,9 @@ impl Compiler {
                     self.emit(OpKind::MakeFcc, callee_op, Some(Operand::Const(Value::str(String::new()))), Some(t.clone()));
                     return t;
                 }
-                let (argv, arg_refs): (Vec<Operand>, _) = match args {
+                let (argv, arg_refs, arg_paths): (Vec<Operand>, _, _) = match args {
                     Some(list) => compile_args(self, list),
-                    None => (Vec::new(), Vec::new()),
+                    None => (Vec::new(), Vec::new(), Vec::new()),
                 };
                 let arg_names: Vec<Option<String>> = match args {
                     Some(list) => list
@@ -1430,6 +1462,7 @@ impl Compiler {
                     args: argv,
                     arg_names,
                     arg_refs,
+                    arg_paths,
                     spread,
                     jump: None,
                     line: self.current_line,
@@ -1571,7 +1604,7 @@ impl Compiler {
                     ExprKind::Name(n) => String::from_utf8_lossy(&n.text).into_owned(),
                     _ => String::new(),
                 };
-                let (argv, arg_refs): (Vec<Operand>, _) = compile_args(self, args);
+                let (argv, arg_refs, arg_paths): (Vec<Operand>, _, _) = compile_args(self, args);
                 let t = self.tmp();
                 // dynamic class: evaluate the expression into the name slot
                 let class_op = if cname.is_empty() {
@@ -1583,6 +1616,9 @@ impl Compiler {
                     None
                 };
                 let i = self.ops.emit_new(&cname, argv, Some(t.clone()), arg_refs);
+                if let Some(op) = self.ops.ops.get_mut(i) {
+                    op.arg_paths = arg_paths;
+                }
                 if let Some(op) = self.ops.ops.get_mut(i) {
                     op.line = self.current_line;
                     if let Some(c) = class_op {
@@ -1597,9 +1633,9 @@ impl Compiler {
                 let ok = self.tmp();
                 self.emit(OpKind::IsNotNull, o.clone(), None, Some(ok.clone()));
                 let jz = self.emit(OpKind::JmpZEx, ok, None, None);
-                let (argv, arg_refs): (Vec<Operand>, _) = match args {
+                let (argv, arg_refs, arg_paths): (Vec<Operand>, _, _) = match args {
                     Some(list) => compile_args(self, list),
-                    None => (Vec::new(), Vec::new()),
+                    None => (Vec::new(), Vec::new(), Vec::new()),
                 };
                 let mname = match name {
                     MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
@@ -1617,7 +1653,10 @@ impl Compiler {
                     Some(list) => list.iter().map(|a| a.unpack).collect(),
                     None => Vec::new(),
                 };
-                self.ops.emit_method_call(o, &mname, argv, Some(t.clone()), self.current_line, names, arg_refs, spreads);
+                let mi = self.ops.emit_method_call(o, &mname, argv, Some(t.clone()), self.current_line, names, arg_refs, spreads);
+                if let Some(op) = self.ops.ops.get_mut(mi) {
+                    op.arg_paths = arg_paths;
+                }
                 let jmp = self.emit(OpKind::Jmp, Operand::Const(Value::Null), None, None);
                 let null_at = self.ops.ops.len();
                 if let Some(op) = self.ops.ops.get_mut(jz) {
@@ -1647,9 +1686,9 @@ impl Compiler {
                     );
                     return t;
                 }
-                let (argv, arg_refs): (Vec<Operand>, _) = match args {
+                let (argv, arg_refs, arg_paths): (Vec<Operand>, _, _) = match args {
                     Some(list) => compile_args(self, list),
-                    None => (Vec::new(), Vec::new()),
+                    None => (Vec::new(), Vec::new(), Vec::new()),
                 };
                 let names: Vec<Option<String>> = match args {
                     Some(list) => list
@@ -1663,7 +1702,7 @@ impl Compiler {
                     Some(list) => list.iter().map(|a| a.unpack).collect(),
                     None => Vec::new(),
                 };
-                self.ops.emit_method_call(
+                let mi = self.ops.emit_method_call(
                     o,
                     &mname,
                     argv,
@@ -1673,6 +1712,9 @@ impl Compiler {
                     arg_refs,
                     spreads,
                 );
+                if let Some(op) = self.ops.ops.get_mut(mi) {
+                    op.arg_paths = arg_paths;
+                }
                 t
             }
             ExprKind::StaticProp(class, prop) => {
@@ -1732,9 +1774,9 @@ impl Compiler {
                     },
                     _ => String::new(),
                 };
-                let (argv, arg_refs): (Vec<Operand>, _) = match args {
+                let (argv, arg_refs, arg_paths): (Vec<Operand>, _, _) = match args {
                     Some(list) => compile_args(self, list),
-                    None => (Vec::new(), Vec::new()),
+                    None => (Vec::new(), Vec::new(), Vec::new()),
                 };
                 let mname = match name {
                     MemberName::Ident(b) => String::from_utf8_lossy(b).into_owned(),
@@ -1752,7 +1794,10 @@ impl Compiler {
                     None => Vec::new(),
                 };
                 let t = self.tmp();
-                self.ops.emit_static_call(&cname, &mname, argv, Some(t.clone()), self.current_line, names, arg_refs, spreads);
+                let si = self.ops.emit_static_call(&cname, &mname, argv, Some(t.clone()), self.current_line, names, arg_refs, spreads);
+                if let Some(op) = self.ops.ops.get_mut(si) {
+                    op.arg_paths = arg_paths;
+                }
                 t
             }
             ExprKind::ClassConst(class, name) => {
