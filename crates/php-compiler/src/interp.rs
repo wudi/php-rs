@@ -835,6 +835,29 @@ impl Interp {
                     self.store(&op.result, v, tmps);
                     pc += 1;
                 }
+                crate::OpKind::FoldCells => {
+                    // fold unaliased Ref cells of the base CV's array
+                    if let Some(o @ crate::Operand::Cvs(_)) = op.op1.as_ref() {
+                        if let Value::Array(arr) = self.load(o, tmps) {
+                            let fold: Vec<php_vm::Key> = arr
+                                .iter()
+                                .filter(|(_, v)| matches!(v, Value::Ref(r) if Rc::strong_count(r) == 1))
+                                .map(|(k, _)| k)
+                                .collect();
+                            if !fold.is_empty() {
+                                let mut a2 = (*arr).clone();
+                                for k in fold {
+                                    if let Some(Value::Ref(r)) = a2.get(&k).cloned() {
+                                        let v = r.borrow().clone();
+                                        a2.insert(k, v);
+                                    }
+                                }
+                                self.store(&Some(o.clone()), Value::Array(Rc::new(a2)), tmps);
+                            }
+                        }
+                    }
+                    pc += 1;
+                }
                 crate::OpKind::Echo => {
                     let v = self.load(op.op1.as_ref().unwrap(), tmps);
                     self.echo(&v);

@@ -1032,7 +1032,13 @@ impl Compiler {
                 if let Some(op) = self.ops.ops.get_mut(back) {
                     op.jump = Some(start);
                 }
+                // by-ref loop exit: fold the subject array's unaliased cells
+                // (a `break` skips the per-fetch fold in FetchElemRef).
+                // Emitted at `end` so the jz/break targets land on it.
                 let end = self.ops.ops.len();
+                if let Some(base) = ref_base {
+                    self.emit(OpKind::FoldCells, base, None, None);
+                }
                 if let Some(op) = self.ops.ops.get_mut(jz) {
                     op.jump = Some(end);
                 }
