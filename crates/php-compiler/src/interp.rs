@@ -309,6 +309,9 @@ pub struct Interp {
     /// Whether each CV of the running frame was ever assigned (for
     /// undefined-variable warnings).
     defined_cvs: Vec<bool>,
+    /// True while executing the main (top-level) frame — global slot
+    /// replacements (MakeRef) must sync into `globals`.
+    frame_is_main: bool,
     /// The class context of the running frame (for self::/parent::).
     current_class: Option<String>,
     /// Whether the running function declares `&` (returns by reference).
@@ -375,6 +378,7 @@ impl Interp {
             global_cvs: Vec::new(),
             current_cv_names: Vec::new(),
             defined_cvs: Vec::new(),
+            frame_is_main: false,
             current_class: None,
             cur_ret_by_ref: false,
             try_stack: Vec::new(),
@@ -485,6 +489,7 @@ impl Interp {
         }
         self.globals = self.cvs.clone();
         self.global_names = cv_names.to_vec();
+        self.frame_is_main = true;
         self.current_cv_names = cv_names.to_vec();
         let mut tmps: Vec<Value> = Vec::new();
         match self.run_frame(ops, &mut tmps) {
@@ -2005,7 +2010,20 @@ let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
                                     self.defined_cvs.resize(*i as usize + 1, false);
                                 }
                                 self.defined_cvs[*i as usize] = true;
-                                self.cvs[*i as usize] = v;
+                                self.cvs[*i as usize] = v.clone();
+                                // main-frame slot replacement must stay
+                                // visible through `global $x` (globals copy)
+                                if self.frame_is_main {
+                                    if let Some(gslot) = self
+                                        .global_names
+                                        .iter()
+                                        .position(|n| Some(n) == self.current_cv_names.get(*i as usize))
+                                    {
+                                        if self.globals.len() > gslot {
+                                            self.globals[gslot] = v;
+                                        }
+                                    }
+                                }
                             }
                             Some(crate::Operand::Tmp(i)) => {
                                 if tmps.len() <= *i as usize {
