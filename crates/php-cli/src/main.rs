@@ -49,6 +49,7 @@ fn main() -> ExitCode {
                     Ok(compiled) => {
                         let mut interp = php_compiler::Interp::new(compiled.main.cv_names.len());
                         interp.entry_file = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
+                        interp.set_static_base(compiled.next_static_id);
                         interp.load_functions(compiled.functions);
                         interp.load_classes(compiled.classes);
                         interp.load_enums(compiled.enums);

@@ -294,7 +294,7 @@ pub use php_vm::{Num, PhpArray};
 mod compile;
 mod interp;
 
-pub use compile::{compile_program, compile_program_in, Compiled, ClassDef};
+pub use compile::{compile_program, compile_program_in, compile_program_base, Compiled, ClassDef};
 pub use interp::Interp;
 
 /// A builtin-ish scalar type name for parameter coercion.

@@ -290,6 +290,8 @@ pub struct Interp {
     next_gen_id: u64,
     /// static $x values keyed by compile-time declaration id.
     statics: std::collections::HashMap<u64, Value>,
+    /// Next free static id — eval'd code compiles with fresh ids after it.
+    next_static_id: u64,
     /// Class static properties keyed by (class, prop name).
     class_statics: std::collections::HashMap<(String, String), Value>,
     /// The top-level (main) frame's CVs — `global` binds these by name.
@@ -358,6 +360,7 @@ impl Interp {
             pending_count: None,
             active_hooks: std::collections::HashSet::new(),
             statics: std::collections::HashMap::new(),
+            next_static_id: 0,
             class_statics: std::collections::HashMap::new(),
             globals: Vec::new(),
             global_names: Vec::new(),
@@ -379,6 +382,11 @@ impl Interp {
 
     pub fn load_functions(&mut self, fns: std::collections::HashMap<String, crate::Function>) {
         self.functions = fns;
+    }
+
+    /// Seed the eval static-id allocator after the program's own ids.
+    pub fn set_static_base(&mut self, base: u64) {
+        self.next_static_id = base;
     }
 
     pub fn load_closures(
@@ -4880,7 +4888,20 @@ impl Interp {
                 let Some(prog) = php_parser::parse(&code).ok() else {
                     return Value::Bool(false);
                 };
-                let compiled = crate::compile_program(&prog);
+                let compiled = crate::compile_program_base(&prog, "", self.next_static_id);
+                self.next_static_id = compiled.next_static_id;
+                // eval'd declarations register globally (eval('function ...'))
+                for (n, f) in &compiled.functions {
+                    self.functions.entry(n.clone()).or_insert_with(|| f.clone());
+                }
+                for (n, cl) in &compiled.classes {
+                    let mut cl = cl.clone();
+                    cl.name = n.clone();
+                    self.classes.entry(n.clone()).or_insert(cl);
+                }
+                for (id, (f, uses)) in &compiled.closures {
+                    self.closures.entry(*id).or_insert_with(|| (f.clone(), uses.clone()));
+                }
                 // eval'd code shares the calling scope: remap slots by name
                 let old_names = self.current_cv_names.clone();
                 let mut slot_map: Vec<Option<usize>> = Vec::with_capacity(compiled.main.cv_names.len());

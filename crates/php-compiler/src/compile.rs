@@ -27,6 +27,8 @@ pub struct Compiled {
     pub enums: std::collections::HashMap<String, EnumDef>,
     /// Closures by id: (function, captured variable names).
     pub closures: std::collections::HashMap<u64, (crate::Function, Vec<String>)>,
+    /// One past the highest allocated static id (eval compiles after it).
+    pub next_static_id: u64,
 }
 
 /// A compiled class: method functions plus declared property defaults.
@@ -351,8 +353,14 @@ pub fn compile_program(program: &Program) -> Compiled {
 }
 
 pub fn compile_program_in(program: &Program, filename: &str) -> Compiled {
+    compile_program_base(program, filename, 0)
+}
+
+/// `base` = first static id to allocate (eval'd code continues the id space).
+pub fn compile_program_base(program: &Program, filename: &str, base: u64) -> Compiled {
     let mut c = Compiler::new();
     c.filename = filename.to_string();
+    c.next_static_id = base;
     // pre-pass: collect class constant literal values so default-parameter
     // expressions referencing them fold at compile time
     for stmt in program {
@@ -392,7 +400,8 @@ pub fn compile_program_in(program: &Program, filename: &str) -> Compiled {
         .collect();
     let enums = c.enums;
     let strict_types = c.strict_types;
-    Compiled { main, strict_types, functions, classes, enums, closures }
+    let next_static_id = c.next_static_id;
+    Compiled { main, strict_types, functions, classes, enums, closures, next_static_id }
 }
 
 struct Compiler {
@@ -914,6 +923,18 @@ impl Compiler {
                 ops.cv_names = fc.cv;
                 let fname = String::from_utf8_lossy(&f.name).into_owned();
                 self.functions.insert(name, crate::Function { name: fname, file: self.filename.clone(), ret_by_ref: f.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: 0, is_static: false, variadic_idx, attrs: compile_attrs(self, &f.attrs) });
+                // nested declarations (function/class inside a body) register
+                // with the enclosing program: PHP binds them when execution
+                // reaches the declaration, compile-time binding is a superset
+                for (n, fun) in fc.functions {
+                    self.functions.entry(n).or_insert(fun);
+                }
+                for (n, cd) in fc.classes {
+                    self.classes.entry(n).or_insert(cd);
+                }
+                for (n, ed) in fc.enums {
+                    self.enums.entry(n).or_insert(ed);
+                }
             }
             StmtKind::Foreach { subject, key, value, by_ref, body } => {
                 self.break_stack.push(Vec::new());
@@ -2243,6 +2264,16 @@ impl Compiler {
                     ops.cv_names = fc.cv;
                     let vis = if meth.modifiers.private { 2u8 } else if meth.modifiers.protected { 1u8 } else { 0u8 };
                     self.next_static_id = fc.next_static_id;
+                    // declarations nested in method bodies register globally
+                    for (n, fun) in fc.functions {
+                        self.functions.entry(n).or_insert(fun);
+                    }
+                    for (n, cd) in fc.classes {
+                        self.classes.entry(n).or_insert(cd);
+                    }
+                    for (n, ed) in fc.enums {
+                        self.enums.entry(n).or_insert(ed);
+                    }
                     let full_name = format!("{name}::{}", mname);
                     methods.insert(mname, crate::Function { name: full_name, file: self.filename.clone(), ret_by_ref: meth.by_ref, ops, params, types, defaults, by_ref, is_generator: saw_yield, strict_types: self.fstrict(), return_type: ret_ty, visibility: vis, is_static: meth.modifiers.is_static, variadic_idx, attrs: compile_attrs(self, &meth.attrs) });
                 }
