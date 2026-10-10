@@ -3089,14 +3089,31 @@ impl Interp {
                 None => Value::Int(0),
             },
             "var_dump" => {
+                // dumps honor output buffering: swap output, then route the
+                // bytes into the active ob buffer (php_output_wrapper)
+                let swap = std::mem::take(&mut self.output);
                 for v in argv {
                     self.var_dump(v, 0);
+                }
+                let dump = std::mem::replace(&mut self.output, swap);
+                match self.ob_stack.last_mut() {
+                    Some((buf, _)) => buf.extend(dump),
+                    None => self.output.extend(dump),
                 }
                 Value::Null
             }
             "print_r" => {
                 if let Some(v) = argv.first() {
+                    let swap = std::mem::take(&mut self.output);
                     self.print_r(v, true);
+                    let dump = std::mem::replace(&mut self.output, swap);
+                    if matches!(argv.get(1), Some(Value::Bool(true))) {
+                        return Value::Str(PhpStr::new(dump));
+                    }
+                    match self.ob_stack.last_mut() {
+                        Some((buf, _)) => buf.extend(dump),
+                        None => self.output.extend(dump),
+                    }
                 }
                 Value::Bool(true)
             }
