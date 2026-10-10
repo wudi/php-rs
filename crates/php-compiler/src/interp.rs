@@ -294,6 +294,8 @@ pub struct Interp {
     next_static_id: u64,
     /// Class static properties keyed by (class, prop name).
     class_statics: std::collections::HashMap<(String, String), Value>,
+    /// Static props whose array-default keys were constant-resolved already.
+    static_defaults_resolved: std::collections::HashSet<(String, String)>,
     /// The top-level (main) frame's CVs — `global` binds these by name.
     globals: Vec<Value>,
     global_names: Vec<String>,
@@ -362,6 +364,7 @@ impl Interp {
             statics: std::collections::HashMap::new(),
             next_static_id: 0,
             class_statics: std::collections::HashMap::new(),
+            static_defaults_resolved: std::collections::HashSet::new(),
             globals: Vec::new(),
             global_names: Vec::new(),
             static_cvs: Vec::new(),
@@ -727,6 +730,26 @@ impl Interp {
                         }
                     };
                     self.store(&op.result, v, tmps);
+                    pc += 1;
+                }
+                crate::OpKind::StoreVar => {
+                    // ${expr} = v: resolve the name, store into that slot
+                    let name = String::from_utf8_lossy(&to_string(&self.load(op.op1.as_ref().unwrap(), tmps))).into_owned();
+                    let v = self.load(op.op2.as_ref().unwrap(), tmps);
+                    match self.current_cv_names.iter().position(|n| *n == name) {
+                        Some(i) => {
+                            // write through a Ref slot (main-frame pre-wrap)
+                            if let Value::Ref(cell) = &self.cvs[i] {
+                                *cell.borrow_mut() = v;
+                            } else {
+                                self.cvs[i] = v;
+                            }
+                        }
+                        None => {
+                            self.current_cv_names.push(name);
+                            self.cvs.push(v);
+                        }
+                    }
                     pc += 1;
                 }
                 crate::OpKind::FetchDimW => {
@@ -2591,6 +2614,32 @@ impl Interp {
                 let cname = String::from_utf8_lossy(&to_string(&a)).into_owned();
                 let pname = String::from_utf8_lossy(&to_string(b.as_ref().unwrap_or(&Value::Null))).into_owned();
                 let target = self.resolve_class_word(&cname);
+                // first access: resolve constant-named keys in array defaults
+                // (define("X",0) … array(X=>…) — the value folded as a string
+                // key at compile time; the constant may exist only at runtime)
+                if !self.static_defaults_resolved.contains(&(target.clone(), pname.clone())) {
+                    self.static_defaults_resolved.insert((target.clone(), pname.clone()));
+                    if let Some(v) = self.class_statics.get(&(target.clone(), pname.clone())) {
+                        if let Value::Array(arr) = v {
+                            let mut a2 = (**arr).clone();
+                            let keys: Vec<php_vm::Key> = a2.iter().map(|(k, _)| k).collect();
+                            let mut changed = false;
+                            for k in keys {
+                                if let php_vm::Key::Str(s) = &k {
+                                    if let Some(cv) = self.constants.get(&s.bytes).cloned() {
+                                        let val = a2.get(&k).cloned().unwrap_or(Value::Null);
+                                        a2.unset(&k);
+                                        a2.insert(crate::value_key(&cv), val);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if changed {
+                                self.class_statics.insert((target.clone(), pname.clone()), Value::Array(Rc::new(a2)));
+                            }
+                        }
+                    }
+                }
                 self.class_statics
                     .get(&(target, pname))
                     .cloned()
@@ -6374,6 +6423,18 @@ impl Interp {
                     }
                     let new_root = self.deep_dim_write(root, &resolved, val);
                     self.gstore(&op.op1, new_root, &mut cvs, &mut tmps);
+                    pc += 1;
+                }
+                crate::OpKind::StoreVar => {
+                    let name = String::from_utf8_lossy(&to_string(&self.gload(op.op1.as_ref().unwrap(), &cvs, &tmps))).into_owned();
+                    let v = self.gload(op.op2.as_ref().unwrap(), &cvs, &tmps);
+                    match self.current_cv_names.iter().position(|n| *n == name) {
+                        Some(i) => self.gstore(&Some(crate::Operand::Cvs(i as u32)), v, &mut cvs, &mut tmps),
+                        None => {
+                            self.current_cv_names.push(name.clone());
+                            cvs.push(v);
+                        }
+                    }
                     pc += 1;
                 }
                 crate::OpKind::AssignDim => {

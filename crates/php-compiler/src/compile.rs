@@ -2486,6 +2486,13 @@ impl Compiler {
                 self.emit(OpKind::Assign, cv, Some(value.clone()), None);
                 value
             }
+            ExprKind::VarVar(inner) => {
+                // ${expr} = v: resolve the name at runtime, store into (or
+                // create) that slot
+                let n = self.expr(inner);
+                self.emit(OpKind::StoreVar, n, Some(value.clone()), None);
+                value
+            }
             ExprKind::Prop(obj, name) => {
                 let o = self.expr_cached(obj);
                 let mname = match name {

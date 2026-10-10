@@ -100,6 +100,8 @@ pub enum OpKind {
     /// Variable-variable read: ${expr} / $$expr — resolve the name at
     /// runtime against the current variable table (creating the slot).
     FetchVar,
+    /// Variable-variable write: op1 = name value, op2 = value to store.
+    StoreVar,
     CastString,
     CastInt,
     CastFloat,
@@ -366,7 +368,8 @@ pub fn value_key(v: &Value) -> Key {
         }
         Value::Int(i) => Key::Int(i),
         Value::Float(f) => Key::Int(f as i64),
-        Value::Bool(_) | Value::Null => Key::Int(0),
+        Value::Bool(b) => Key::Int(b as i64),
+        Value::Null => Key::Int(0),
         _ => Key::Int(0),
     }
 }
