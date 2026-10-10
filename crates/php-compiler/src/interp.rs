@@ -3828,7 +3828,7 @@ impl Interp {
                         for (i, _) in a.iter().enumerate() {
                             let p = f.params.get(i)?;
                             let idx = f.ops.cv_names.iter().position(|n| n == p)?;
-                            out.push(self.cvs.get(idx).cloned().unwrap_or(Value::Null));
+                            out.push(self.cvs.get(idx).cloned().unwrap_or(Value::Null).deref_clone());
                         }
                         Some(out)
                     })()
@@ -3863,7 +3863,7 @@ impl Interp {
                                 let f = self.functions.get(&func)?;
                                 let p = f.params.get(pos as usize)?;
                                 let idx = f.ops.cv_names.iter().position(|n| n == p)?;
-                                self.cvs.get(idx).cloned()
+                                self.cvs.get(idx).cloned().map(|v| v.deref_clone())
                             })() {
                                 Some(v) => v,
                                 None => a[pos as usize].clone(),
