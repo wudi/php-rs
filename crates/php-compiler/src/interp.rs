@@ -614,7 +614,8 @@ impl Interp {
                 cur = Value::Array(Rc::new(PhpArray::new()));
             }
             let Value::Array(a) = cur else {
-                return Value::Null; // scalar intermediate: not an array — ignore
+                // scalar intermediate: "Cannot use a scalar value as an array"
+                return self.error_value("Cannot use a scalar value as an array");
             };
             let key = crate::value_key(k);
             levels.push((a.clone(), key.clone()));
@@ -660,7 +661,8 @@ impl Interp {
                 a.insert(crate::value_key(last), val);
                 cur = Value::Array(Rc::new(a));
             }
-            _ => return Value::Null,
+            // scalar leaf: "Cannot use a scalar value as an array"
+            _ => return self.error_value("Cannot use a scalar value as an array"),
         }
         // propagate back up the chain
         for (a, key) in levels.into_iter().rev() {
@@ -2129,6 +2131,16 @@ impl Interp {
                         resolved.push(k);
                     }
                     let new_root = self.deep_dim_write(root, &resolved, val);
+                    if let Some(ex) = is_runtime_error_value(&new_root) {
+                        match self.catch_in_frame(ops, pc, &ex) {
+                            Some(h) => {
+                                self.pending_exception = Some(ex);
+                                pc = h;
+                                continue;
+                            }
+                            None => return Err(ex),
+                        }
+                    }
                     self.store(&op.op1, new_root, tmps);
                     pc += 1;
                 }
@@ -2262,6 +2274,14 @@ impl Interp {
         let a = a.unwrap_or(Value::Null);
         match &kind {
             Add | Sub | Mul | Div | Mod | Pow | Sl | Sr | BitAnd | BitOr | BitXor => {
+                // leading-numeric string operand ("5x"): E_WARNING, prefix used
+                for v in [&a, b.as_ref().unwrap_or(&Value::Null)] {
+                    if let Value::Str(s) = v {
+                        if matches!(num_str_kind(&s.bytes), NumStrKind::Leading) {
+                            self.raise_error(2, "A non-numeric value encountered");
+                        }
+                    }
+                }
                 arith(kind, &a, b.as_ref().unwrap_or(&Value::Null))
             }
             Concat => {
@@ -8472,8 +8492,116 @@ fn leading_num(b: &[u8]) -> Option<NumVal> {
     Some(NumVal::Float(text.parse::<f64>().unwrap_or(0.0)))
 }
 
+/// zend `is_numeric_string_ex`: classify a string as fully-numeric,
+/// leading-numeric, or non-numeric.
+enum NumStrKind {
+    /// fully numeric (whitespace-trimmed)
+    Full,
+    /// leading numeric with trailing data ("5x") — warns, converts to prefix
+    Leading,
+    /// non-numeric ("", "abc") — arithmetic TypeError
+    None,
+}
+
+fn num_str_kind(b: &[u8]) -> NumStrKind {
+    let t = b
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .map(|s| &b[s..])
+        .unwrap_or(b);
+    let t = match t.iter().rposition(|c| !c.is_ascii_whitespace()) {
+        Some(e) => &t[..=e],
+        None => return NumStrKind::None,
+    };
+    if php_vm::num_str(t).is_some() {
+        NumStrKind::Full
+    } else if leading_num(t).is_some() {
+        NumStrKind::Leading
+    } else {
+        NumStrKind::None
+    }
+}
+
+/// TypeError "Unsupported operand types: string + int" — zend semantics:
+/// each operand converts via zendi_try_convert_scalar_to_number (null/bool
+/// → int, numeric/leading-numeric string → number, other strings/arrays/
+/// objects fail). Any failure is fatal.
+fn arith_operand_error(kind: crate::OpKind, a: &Value, b: &Value) -> Option<Value> {
+    use crate::OpKind::*;
+    if !matches!(kind, Add | Sub | Mul | Div | Mod | Pow | Sl | Sr | BitAnd | BitOr | BitXor) {
+        return None;
+    }
+    // array + array = union (handled by caller before arith)
+    if matches!((a, b), (Value::Array(_), Value::Array(_))) && kind == Add {
+        return None;
+    }
+    let convertible = |v: &Value| match v {
+        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null => true,
+        Value::Str(s) => !matches!(num_str_kind(&s.bytes), NumStrKind::None),
+        Value::Object(_) => false, // no cast_object support yet
+        _ => false,
+    };
+    if !convertible(a) || !convertible(b) {
+        return Some(unsupported_operands(kind, a, b));
+    }
+    None
+}
+
+/// "Unsupported operand types: string + int" TypeError object.
+fn unsupported_operands(kind: crate::OpKind, a: &Value, b: &Value) -> Value {
+    let op = match kind {
+        crate::OpKind::Add => "+",
+        crate::OpKind::Sub => "-",
+        crate::OpKind::Mul => "*",
+        crate::OpKind::Div => "/",
+        crate::OpKind::Mod => "%",
+        crate::OpKind::Pow => "**",
+        crate::OpKind::Sl => "<<",
+        crate::OpKind::Sr => ">>",
+        crate::OpKind::BitAnd => "&",
+        crate::OpKind::BitOr => "|",
+        crate::OpKind::BitXor => "^",
+        _ => "?",
+    };
+    let tn = |v: &Value| match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Int(_) => "int",
+        Value::Float(_) => "float",
+        Value::Str(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "stdClass",
+        Value::Closure(_) | Value::Generator(_) | Value::EnumCase(_) => "object",
+        Value::Ref(_) => "mixed",
+    };
+    let msg = format!("Unsupported operand types: {} {} {}", tn(a), op, tn(b));
+    let mut props = PhpArray::new();
+    props.insert(
+        php_vm::Key::Str(PhpStr::new(b"message".to_vec())),
+        Value::Str(PhpStr::new(msg.into_bytes())),
+    );
+    Value::Object(Rc::new(ObjRef {
+        class: Rc::from("TypeError"),
+        handle: 0,
+        props: RefCell::new(props),
+    }))
+}
+
 fn arith(kind: crate::OpKind, a: &Value, b: &Value) -> Value {
     use crate::OpKind::*;
+    if let Some(e) = arith_operand_error(kind, a, b) {
+        return e;
+    }
+    // array + array = union (op1 order preserved, op2 fills missing keys)
+    if let (Value::Array(x), Value::Array(y)) = (a, b) {
+        let mut u = (**x).clone();
+        for (k, v) in y.iter() {
+            if u.get(&k).is_none() {
+                u.insert(k.clone(), v.clone());
+            }
+        }
+        return Value::Array(Rc::new(u));
+    }
     // int op int stays int unless overflow or division
     match kind {
         Add => match (a, b) {
