@@ -3128,6 +3128,64 @@ impl Interp {
                 }
                 Value::Bool(true)
             }
+            "urlencode" => match argv.first() {
+                Some(v) => Value::Str(PhpStr::new(
+                    to_string(v)
+                        .iter()
+                        .flat_map(|c| match c {
+                            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => vec![*c],
+                            b' ' => vec![b'+'],
+                            _ => format!("%{:02X}", c).into_bytes(),
+                        })
+                        .collect(),
+                )),
+                None => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "rawurlencode" => match argv.first() {
+                Some(v) => Value::Str(PhpStr::new(
+                    to_string(v)
+                        .iter()
+                        .flat_map(|c| match c {
+                            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => vec![*c],
+                            _ => format!("%{:02X}", c).into_bytes(),
+                        })
+                        .collect(),
+                )),
+                None => Value::Str(PhpStr::new(Vec::new())),
+            },
+            "urldecode" | "rawurldecode" => match argv.first() {
+                Some(v) => {
+                    let b = to_string(v);
+                    let mut out = Vec::with_capacity(b.len());
+                    let mut i = 0;
+                    while i < b.len() {
+                        match b[i] {
+                            b'%' if i + 2 < b.len() + 1 && i + 2 < b.len() + 1 => {
+                                let hex = |c: u8| c.is_ascii_digit().then(|| c - b'0')
+                                    .or_else(|| (b'a'..=b'f').contains(&c).then(|| c - b'a' + 10))
+                                    .or_else(|| (b'A'..=b'F').contains(&c).then(|| c - b'A' + 10));
+                                if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                                    out.push(h * 16 + l);
+                                    i += 3;
+                                } else {
+                                    out.push(b[i]);
+                                    i += 1;
+                                }
+                            }
+                            b'+' if name == "urldecode" => {
+                                out.push(b' ');
+                                i += 1;
+                            }
+                            c => {
+                                out.push(c);
+                                i += 1;
+                            }
+                        }
+                    }
+                    Value::Str(PhpStr::new(out))
+                }
+                None => Value::Str(PhpStr::new(Vec::new())),
+            },
             "strrev" => match argv.first() {
                 Some(v) => Value::Str(PhpStr::new(to_string(v).iter().rev().copied().collect())),
                 None => Value::Str(PhpStr::new(Vec::new())),
@@ -8883,14 +8941,22 @@ fn compare(a: &Value, b: &Value, or_equal_swap: bool) -> i32 {
             (Some(nx), Some(ny)) => num_cmp(&nx, &ny),
             _ => cmp_bytes(&x.bytes, &y.bytes),
         },
-        (Value::Str(_), Value::Int(y)) => {
-            let n = to_num(&a);
-            num_cmp_i(&n, *y)
-        }
-        (Value::Int(x), Value::Str(_)) => {
-            let n = to_num(&b);
-            num_cmp_i2(*x, &n)
-        }
+        // PHP 8: number vs string compares numerically only when the string
+        // is FULLY numeric; leading-numeric/non-numeric strings compare as
+        // bytes with the number cast to string ("9.9." > 0 true, ".9." > 0
+        // false)
+        (Value::Str(x), Value::Int(y)) => match php_vm::num_str(&x.bytes) {
+            Some(Num::Int(i)) => i.cmp(y) as i32,
+            Some(Num::Float(f)) => f.partial_cmp(&(*y as f64)).map_or(1, |o| o as i32),
+            None => cmp_bytes(&x.bytes, y.to_string().as_bytes()),
+        },
+        (Value::Int(x), Value::Str(y)) => -compare(&Value::Str(y.clone()), &Value::Int(*x), false),
+        (Value::Str(x), Value::Float(y)) => match php_vm::num_str(&x.bytes) {
+            Some(Num::Int(i)) => (i as f64).partial_cmp(y).map_or(1, |o| o as i32),
+            Some(Num::Float(f)) => f.partial_cmp(y).map_or(1, |o| o as i32),
+            None => cmp_bytes(&x.bytes, &to_string(&Value::Float(*y))),
+        },
+        (Value::Float(x), Value::Str(y)) => -compare(&Value::Str(y.clone()), &Value::Float(*x), false),
         _ => {
             let (x, y) = (to_num(&a), to_num(&b));
             num_cmp_f(&x, &y)
