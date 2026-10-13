@@ -313,8 +313,10 @@ impl Vm {
             }
             let mut frame = ZArray::new();
             let mut filename: Option<ZStr> = None;
+            // after the main script returned (shutdown), it is no longer a caller
+            let main_done = self.main_finished;
             match prev {
-                Some(p) if p.is_user() => {
+                Some(p) if p.is_user() && !(main_done && p.flags & fflags::MAIN != 0) => {
                     let file = p.oa.as_ref().unwrap().filename.clone();
                     filename = Some(file.clone());
                     frame.set(Key::from("file"), Zval::Str(file));

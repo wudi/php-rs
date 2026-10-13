@@ -356,6 +356,9 @@ pub struct OpArray {
     pub is_generator: bool,
     /// `__halt_compiler()` offset for __COMPILER_HALT_OFFSET__
     pub halt_offset: Option<usize>,
+    /// CV slots naming superglobals ($_GET, $_SERVER, ...): bound to the
+    /// global symbol table on function entry
+    pub auto_globals: Vec<u32>,
 }
 
 impl OpArray {

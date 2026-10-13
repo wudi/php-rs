@@ -693,7 +693,11 @@ impl Vm {
         match &func.body {
             FuncBody::User(oa) => {
                 let oa = oa.clone();
-                let mut f = Frame::new(func.clone(), Some(oa));
+                let mut f = Frame::new(func.clone(), Some(oa.clone()));
+                for &i in &oa.auto_globals {
+                    let r = self.var_ref(0, oa.vars[i as usize].as_bytes());
+                    f.slots[i as usize] = Zval::Ref(r);
+                }
                 let nparams = func.num_params();
                 let n = call.args.len();
                 let mut args = std::mem::take(&mut call.args).into_iter();

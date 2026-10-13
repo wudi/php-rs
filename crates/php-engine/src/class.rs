@@ -149,6 +149,36 @@ impl std::fmt::Debug for ClassEntry {
 }
 
 impl ClassEntry {
+    fn placeholder(id: ClassId, name: ZStr) -> ClassEntry {
+        ClassEntry {
+            id,
+            lcname: name.to_ascii_lowercase(),
+            name,
+            flags: 0,
+            parent: None,
+            interfaces: Vec::new(),
+            direct_interfaces: Vec::new(),
+            traits: Vec::new(),
+            consts: IndexMap::new(),
+            props: IndexMap::new(),
+            slots: Vec::new(),
+            defaults: RefCell::new(Vec::new()),
+            defaults_ready: Cell::new(true),
+            statics: Vec::new(),
+            statics_ready: Cell::new(true),
+            methods: IndexMap::new(),
+            magic: Magic::default(),
+            enum_backing: 0,
+            attrs: Vec::new(),
+            doc: None,
+            filename: None,
+            line_start: 0,
+            line_end: 0,
+            builtin: None,
+            enum_cases: RefCell::new(IndexMap::new()),
+        }
+    }
+
     pub fn is_interface(&self) -> bool {
         self.flags & cflags::INTERFACE != 0
     }
@@ -222,16 +252,22 @@ thread_local! {
     static CLASSES: RefCell<Vec<Rc<ClassEntry>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Reserve the next class id (the entry is registered with `register_class`).
-pub fn next_class_id() -> ClassId {
-    CLASSES.with(|c| c.borrow().len() as ClassId)
+/// Reserve a class id for a class being linked. Until `register_class`
+/// fills it, the slot holds a name-only placeholder (so diagnostics raised
+/// while linking, or after a failed link, can still name the class).
+pub fn reserve_class_id(name: &ZStr) -> ClassId {
+    CLASSES.with(|c| {
+        let mut c = c.borrow_mut();
+        let id = c.len() as ClassId;
+        c.push(Rc::new(ClassEntry::placeholder(id, name.clone())));
+        id
+    })
 }
 
 pub fn register_class(ce: Rc<ClassEntry>) {
     CLASSES.with(|c| {
-        let mut c = c.borrow_mut();
-        assert_eq!(c.len() as ClassId, ce.id);
-        c.push(ce);
+        let id = ce.id as usize;
+        c.borrow_mut()[id] = ce;
     })
 }
 

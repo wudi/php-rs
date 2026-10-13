@@ -45,7 +45,7 @@ fn main() -> ExitCode {
             print!("{}", vm.dump_file(path));
             ExitCode::SUCCESS
         }
-        [path] if !path.starts_with("--") => {
+        [path, ..] if !path.starts_with("--") => {
             let mut vm = php_engine::Vm::new();
             vm.argv = args.iter().map(|a| php_engine::zval::ZStr::from(a.as_str())).collect();
             let status = vm.run_main(path);

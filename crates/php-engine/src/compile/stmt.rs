@@ -1034,6 +1034,14 @@ impl<'e> Compiler<'e> {
             let jmp = self.emit_jmp(Opcode::Jmp, Operand::Unused);
             let fin_start = self.next_op();
             self.cur().try_catch[try_idx as usize].finally_op = fin_start as u32;
+            // FAST_CALLs emitted by return/break/continue inside the try
+            // (zend_resolve_finally_calls)
+            for i in start as usize..fin_start {
+                let op = &mut self.cur().ops[i];
+                if op.code == Opcode::FastCall && op.ext == try_idx && op.jmp == 0 {
+                    op.jmp = fin_start as u32;
+                }
+            }
             self.patch_jmp(fcall, fin_start);
             self.cur().in_finally += 1;
             self.cur().cur_try = orig_try;
@@ -1042,7 +1050,9 @@ impl<'e> Compiler<'e> {
             let fin_end = self.next_op();
             self.cur().try_catch[try_idx as usize].finally_end = fin_end as u32;
             let r = self.emit(Opcode::FastRet, Operand::Tmp(fc), Operand::Unused, Operand::Unused);
-            self.cur().ops[r].ext = orig_try.map(|t| t + 1).unwrap_or(0);
+            // op2.num of ZEND_FAST_RET: this try; the dispatch helper walks
+            // outward from it by op ranges
+            self.cur().ops[r].ext = try_idx + 1;
             self.patch_to_here(jmp);
             self.cur().loop_vars.pop();
         }

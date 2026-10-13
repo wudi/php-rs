@@ -39,6 +39,8 @@ pub struct GeneratorData {
     pub advanced: bool,
     /// returned normally (getReturn allowed)
     pub returned: bool,
+    /// ZEND_GENERATOR_FORCED_CLOSE: running finally blocks from the dtor
+    pub forced_close: bool,
 }
 
 fn with_gen<R>(o: &ZObj, f: impl FnOnce(&mut GeneratorData) -> R) -> Option<R> {
@@ -73,8 +75,10 @@ impl Vm {
             delegate: None,
             advanced: false,
             returned: false,
+            forced_close: false,
         };
         let o = ZObj::new(ce, Vec::new(), Extra::Generator(Box::new(data)));
+        o.set_flag(crate::object::oflags::NATIVE_DTOR);
         f.generator = Some(o.downgrade());
         with_gen(&o, |g| g.frame = Some(Box::new(f)));
         if nested {
@@ -190,6 +194,10 @@ impl Vm {
         if self.exception.is_some() {
             return;
         }
+        if self.in_forced_close(fi) {
+            self.plain_error("Cannot yield from finally in a force-closed generator");
+            return;
+        }
         let f = self.frames.pop().unwrap();
         let Some(g) = Self::frame_gen(&f) else { return };
         let mut f = f;
@@ -218,6 +226,100 @@ impl Vm {
             gd.state = GenState::Suspended;
             gd.frame = Some(Box::new(f));
         });
+    }
+
+    /// `zend_generator_dtor_storage`: a suspended generator being destroyed
+    /// runs the finally block enclosing its current position.
+    pub(crate) fn generator_dtor(&mut self, o: &ZObj) {
+        let frame = with_gen(o, |g| {
+            g.delegate = None;
+            if g.state == GenState::Suspended { g.frame.take() } else { None }
+        })
+        .flatten();
+        let Some(mut frame) = frame else {
+            self.gen_close(o);
+            return;
+        };
+        let oa = frame.oa.clone().unwrap();
+        let op_num = frame.ip;
+        let mut cur: Option<usize> = None;
+        for (i, tc) in oa.try_catch.iter().enumerate() {
+            if op_num < tc.try_op {
+                break;
+            }
+            if op_num < tc.catch_op || op_num < tc.finally_end {
+                cur = Some(i);
+            }
+        }
+        while let Some(i) = cur {
+            let tc = oa.try_catch[i];
+            if op_num < tc.finally_op {
+                if let Operand::Tmp(t) = oa.ops[tc.finally_end as usize].op1 {
+                    frame.slots[t as usize] = Zval::Undef;
+                }
+                frame.ip = tc.finally_op;
+                with_gen(o, |g| {
+                    g.frame = Some(frame);
+                    g.forced_close = true;
+                    g.send_target = Operand::Unused;
+                });
+                let saved = self.exception.take();
+                self.gen_resume(o, None, None);
+                if let Some(prev) = saved {
+                    match self.exception.clone() {
+                        Some(cur) => super::errors::set_previous(&cur, &prev),
+                        None => self.exception = Some(prev),
+                    }
+                }
+                self.gen_close(o);
+                self.report_shutdown_exception();
+                return;
+            } else if op_num < tc.finally_end {
+                if let Operand::Tmp(t) = oa.ops[tc.finally_end as usize].op1 {
+                    frame.slots[t as usize] = Zval::Undef;
+                }
+            }
+            cur = i.checked_sub(1);
+        }
+        drop(frame);
+        self.gen_close(o);
+    }
+
+    fn report_shutdown_exception(&mut self) {
+        if self.exception.is_some() && self.frames.len() <= 1 && self.in_shutdown {
+            self.uncaught_exception();
+        }
+    }
+
+    /// `zend_generator_close`.
+    fn gen_close(&mut self, o: &ZObj) {
+        let f = with_gen(o, |g| {
+            g.state = GenState::Finished;
+            g.value = Zval::Null;
+            g.key = Zval::Null;
+            g.delegate = None;
+            g.frame.take()
+        })
+        .flatten();
+        drop(f);
+    }
+
+    /// FAST_RET with neither a return address nor an exception: a forced
+    /// close finished a finally block; continue outward or end the generator.
+    pub(crate) fn finish_forced_finally(&mut self, fi: usize, op: &Op, ip: u32) {
+        let oa = self.frames[fi].oa.clone().unwrap();
+        let outer = if op.ext == 0 { None } else { Some(op.ext as usize - 1) };
+        if !self.dispatch_try_catch_finally(fi, &oa, outer, ip) {
+            let f = self.frames.pop().unwrap();
+            self.generator_frame_unwound(f);
+        }
+    }
+
+    pub(crate) fn in_forced_close(&self, fi: usize) -> bool {
+        match Self::frame_gen(&self.frames[fi]) {
+            Some(g) => with_gen(&g, |gd| gd.forced_close).unwrap_or(false),
+            None => false,
+        }
     }
 
     /// GENERATOR_RETURN.
@@ -263,6 +365,10 @@ impl Vm {
         let Some(g) = Self::frame_gen(&self.frames[fi]) else { return };
         let has_delegate = with_gen(&g, |gd| gd.delegate.is_some()).unwrap();
         if !has_delegate {
+            if self.in_forced_close(fi) {
+                self.plain_error("Cannot use \"yield from\" in a force-closed generator");
+                return;
+            }
             let v = self.rd(fi, op.op1);
             let d = match v {
                 Zval::Arr(a) => Delegate::Array { arr: a, pos: 0 },

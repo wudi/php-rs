@@ -489,7 +489,15 @@ impl<'e> Compiler<'e> {
             fix(&mut op.op2);
             fix(&mut op.result);
         }
+        let auto_globals = f
+            .vars
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.as_bytes() != b"GLOBALS" && walk::is_auto_global(v.as_bytes()))
+            .map(|(i, _)| i as u32)
+            .collect();
         Ok(OpArray {
+            auto_globals,
             ops: f.ops,
             literals: f.literals,
             vars: f.vars,

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 
 use super::{Vm, E};
-use crate::class::{cflags, class_by_id, next_class_id, register_class, ClassConst, ClassEntry, Magic, PropInfo};
+use crate::class::{cflags, class_by_id, register_class, reserve_class_id, ClassConst, ClassEntry, Magic, PropInfo};
 use crate::compile::{ClassDecl, TraitRule};
 use crate::constexpr::CExpr;
 use crate::func::{acc, Func, FuncBody};
@@ -251,7 +251,7 @@ impl Vm {
             traits.push(tc);
         }
 
-        let id = next_class_id();
+        let id = reserve_class_id(&name);
         let mut b = Builder {
             props: IndexMap::new(),
             slots: Vec::new(),

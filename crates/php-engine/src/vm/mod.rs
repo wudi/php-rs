@@ -593,6 +593,7 @@ impl Vm {
                 let mut f = Frame::new(main, Some(oa));
                 f.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(f);
+                self.init_superglobals();
                 self.execute(0);
                 if self.exception.is_some() && !self.exiting {
                     self.uncaught_exception();
@@ -602,6 +603,39 @@ impl Vm {
         }
         self.shutdown();
         self.exit_status
+    }
+
+    /// php_hash_environment / php_register_server_variables for the CLI.
+    fn init_superglobals(&mut self) {
+        use crate::array::Key;
+        for n in [&b"_GET"[..], b"_POST", b"_COOKIE", b"_FILES"] {
+            *self.var_slot(0, n) = Zval::new_arr();
+        }
+        let mut env = ZArray::new();
+        for (k, v) in std::env::vars_os() {
+            use std::os::unix::ffi::OsStrExt;
+            env.set(Key::from_bytes(k.as_bytes()), Zval::Str(ZStr::from_slice(v.as_bytes())));
+        }
+        let mut server = env.clone();
+        let script = self.argv.first().cloned().unwrap_or_else(|| self.main_file.clone());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        server.set(Key::from_bytes(b"PHP_SELF"), Zval::Str(script.clone()));
+        server.set(Key::from_bytes(b"SCRIPT_NAME"), Zval::Str(script.clone()));
+        server.set(Key::from_bytes(b"SCRIPT_FILENAME"), Zval::Str(script.clone()));
+        server.set(Key::from_bytes(b"PATH_TRANSLATED"), Zval::Str(script));
+        server.set(Key::from_bytes(b"DOCUMENT_ROOT"), Zval::Str(ZStr::empty()));
+        server.set(Key::from_bytes(b"REQUEST_TIME_FLOAT"), Zval::Double(now.as_secs_f64()));
+        server.set(Key::from_bytes(b"REQUEST_TIME"), Zval::Long(now.as_secs() as i64));
+        let argv: Vec<Zval> = self.argv.iter().map(|a| Zval::Str(a.clone())).collect();
+        let argc = argv.len() as i64;
+        let argv = Zval::arr(ZArray::from_list(argv));
+        server.set(Key::from_bytes(b"argv"), argv.clone());
+        server.set(Key::from_bytes(b"argc"), Zval::Long(argc));
+        *self.var_slot(0, b"_ENV") = Zval::arr(env);
+        *self.var_slot(0, b"_REQUEST") = Zval::new_arr();
+        *self.var_slot(0, b"_SERVER") = Zval::arr(server);
+        *self.var_slot(0, b"argv") = argv;
+        *self.var_slot(0, b"argc") = Zval::Long(argc);
     }
 
     /// Compile a file and list its opcodes (debugging aid).
@@ -712,6 +746,14 @@ impl Vm {
         }
         // remaining objects in creation (handle) order
         for o in crate::object::live_objects() {
+            if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0 && o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+                self.generator_dtor(&o);
+                if self.bailout {
+                    return;
+                }
+                continue;
+            }
             if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0 {
                 if let Some(d) = o.ce().magic.dtor.clone() {
                     o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
@@ -736,7 +778,9 @@ impl Vm {
             let q = crate::object::take_dtor_queue();
             for rc in q {
                 let o = ZObj::from_rc(rc);
-                if let Some(d) = o.ce().magic.dtor.clone() {
+                if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
+                    self.generator_dtor(&o);
+                } else if let Some(d) = o.ce().magic.dtor.clone() {
                     self.call_destructor(&o, &d);
                 }
             }

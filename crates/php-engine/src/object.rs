@@ -24,6 +24,8 @@ pub mod oflags {
     /// set while a property guard (__get/__set recursion) is active is
     /// tracked separately per property name
     pub const IN_SHUTDOWN: u32 = 1 << 5;
+    /// native dtor_obj handler (generators run pending finally blocks)
+    pub const NATIVE_DTOR: u32 = 1 << 6;
 }
 
 /// Slot flag: readonly property initialized at least once.
@@ -81,7 +83,7 @@ impl Drop for ZObj {
     fn drop(&mut self) {
         if Rc::strong_count(&self.0) == 1
             && self.0.flags.get() & oflags::DESTRUCTOR_CALLED == 0
-            && self.0.ce.magic.dtor.is_some()
+            && (self.0.ce.magic.dtor.is_some() || self.0.flags.get() & oflags::NATIVE_DTOR != 0)
             && !NO_DTORS.with(|n| n.get())
         {
             self.0.flags.set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);

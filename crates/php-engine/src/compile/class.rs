@@ -870,6 +870,29 @@ impl<'e> Compiler<'e> {
         if m.modifiers.readonly {
             return err("Cannot use 'readonly' as method modifier", line);
         }
+        if flags & acc::PRIVATE != 0 && flags & acc::FINAL != 0 && lc != b"__construct" {
+            self.compile_warning(2, "Private methods cannot be final as they are never overridden by other classes", line);
+        }
+        if flags & acc::ABSTRACT != 0 && class.kind != ClassKind::Trait && !class.is_abstract {
+            // zend_begin_method_decl
+            return err(
+                if class.name.is_none() {
+                    format!("Anonymous class method {}() must not be abstract", String::from_utf8_lossy(&m.name))
+                } else if matches!(class.kind, ClassKind::Enum | ClassKind::Interface) {
+                    format!(
+                        "{} method {disp}() must not be abstract",
+                        if class.kind == ClassKind::Enum { "Enum" } else { "Interface" }
+                    )
+                } else {
+                    format!(
+                        "Class {} declares abstract method {}() and must therefore be declared abstract",
+                        cname.to_string_lossy(),
+                        String::from_utf8_lossy(&m.name)
+                    )
+                },
+                line,
+            );
+        }
         if is_interface {
             if flags & acc::PPP_MASK != acc::PUBLIC {
                 return err(format!("Access type for interface method {disp}() must be public"), line);
@@ -900,9 +923,6 @@ impl<'e> Compiler<'e> {
             }
         } else if !is_interface && m.body.is_none() {
             return err(format!("Non-abstract method {disp}() must contain body"), line);
-        }
-        if flags & acc::PRIVATE != 0 && flags & acc::FINAL != 0 && lc != b"__construct" {
-            self.compile_warning(2, "Private methods cannot be final as they are never overridden by other classes", line);
         }
         let is_ctor = lc == b"__construct";
         if is_ctor && flags & acc::STATIC != 0 {

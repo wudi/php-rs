@@ -701,7 +701,11 @@ impl Vm {
                             self.unwind_current_frame(fi);
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if self.frames[fi].flags & fflags::GENERATOR != 0 {
+                            self.finish_forced_finally(fi, op, ip as u32);
+                        }
+                    }
                 }
             }
             DiscardException => {
