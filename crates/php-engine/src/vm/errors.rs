@@ -397,7 +397,7 @@ impl Vm {
         let mut a = ZArray::new();
         if !f.is_user() {
             for v in &f.args {
-                a.push(v.clone());
+                a.push(v.deref());
             }
             return a;
         }
@@ -405,16 +405,17 @@ impl Vm {
         let n = f.num_args as usize;
         for i in 0..n.min(nparams) {
             let v = f.slots.get(i).cloned().unwrap_or(Zval::Undef);
-            a.push(if v.is_undef() { Zval::Null } else { v });
+            // args are dereferenced (`debug_backtrace_get_args`, func_get_args)
+            a.push(if v.is_undef() { Zval::Null } else { v.deref() });
         }
         if f.func.is_variadic() || n > nparams {
             for v in &f.args {
-                a.push(v.clone());
+                a.push(v.deref());
             }
         }
         if let Some(named) = &f.named_extra {
             for (k, v) in named.iter() {
-                a.set(k.clone(), v.clone());
+                a.set(k.clone(), v.deref());
             }
         }
         a

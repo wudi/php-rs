@@ -68,9 +68,21 @@ fn pad(out: &mut Vec<u8>, n: usize) {
     }
 }
 
-fn var_dump_into(vm: &mut Vm, d: &mut Dumper, out: &mut Vec<u8>, v: &Zval, level: usize) {
+fn var_dump_into(vm: &mut Vm, d: &mut Dumper, out: &mut Vec<u8>, v: &Zval, level: usize, amp: bool) {
     if level > 1 {
         pad(out, level - 1);
+    }
+    // `COMMON`: references shared by more than one holder print a '&'
+    // (not in front of *RECURSION*)
+    if amp && !matches!(v, Zval::Ref(_)) {
+        let recursive = match v {
+            Zval::Arr(a) => d.arrays.contains(&Rc::as_ptr(a)),
+            Zval::Obj(o) => !o.ce().is_enum() && d.objects.contains(&o.as_ptr()),
+            _ => false,
+        };
+        if !recursive {
+            out.push(b'&');
+        }
     }
     match v {
         Zval::Undef | Zval::Null => out.extend_from_slice(b"NULL\n"),
@@ -103,8 +115,9 @@ fn var_dump_into(vm: &mut Vm, d: &mut Dumper, out: &mut Vec<u8>, v: &Zval, level
                         out.extend_from_slice(b"\"]=>\n");
                     }
                 }
+                let amp = is_shared_ref(val);
                 let val = val.clone();
-                var_dump_value(vm, d, out, &val, level + 2);
+                var_dump_into(vm, d, out, &val, level + 2, amp);
             }
             if level > 1 {
                 pad(out, level - 1);
@@ -167,7 +180,11 @@ fn var_dump_into(vm: &mut Vm, d: &mut Dumper, out: &mut Vec<u8>, v: &Zval, level
                         pad(out, level + 1);
                         out.extend_from_slice(format!("uninitialized({t})\n").as_bytes());
                     }
-                    None => var_dump_value(vm, d, out, &val, level + 2),
+                    None => {
+                        // `props` holds one extra clone of each property value
+                        let amp = matches!(&val, Zval::Ref(r) if r.refcount() > 2);
+                        var_dump_into(vm, d, out, &val, level + 2, amp)
+                    }
                 }
             }
             if level > 1 {
@@ -182,19 +199,20 @@ fn var_dump_into(vm: &mut Vm, d: &mut Dumper, out: &mut Vec<u8>, v: &Zval, level
             if level > 1 {
                 out.truncate(out.len() - (level - 1));
             }
-            var_dump_into(vm, d, out, &x, level);
+            var_dump_into(vm, d, out, &x, level, amp);
         }
     }
 }
 
-fn var_dump_value(vm: &mut Vm, d: &mut Dumper, out: &mut Vec<u8>, v: &Zval, level: usize) {
-    var_dump_into(vm, d, out, v, level);
+/// `Z_REFCOUNT_P(struc) > 1` for an `IS_REFERENCE` element.
+fn is_shared_ref(v: &Zval) -> bool {
+    matches!(v, Zval::Ref(r) if r.refcount() > 1)
 }
 
 pub fn var_dump_bytes(vm: &mut Vm, v: &Zval) -> Vec<u8> {
     let mut d = Dumper { arrays: Vec::new(), objects: Vec::new() };
     let mut out = Vec::new();
-    var_dump_into(vm, &mut d, &mut out, v, 1);
+    var_dump_into(vm, &mut d, &mut out, v, 1, false);
     out
 }
 
@@ -360,7 +378,7 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
                 buf.extend_from_slice(l.to_string().as_bytes());
             }
         }
-        Zval::Double(f) => buf.extend_from_slice(fmt::format_double_zero_frac(*f, 17).as_bytes()),
+        Zval::Double(f) => buf.extend_from_slice(fmt::format_double_zero_frac(*f, vm.serialize_precision).as_bytes()),
         Zval::Str(s) => export_str(buf, s),
         Zval::Arr(a) => {
             let p = Rc::as_ptr(a);
@@ -402,7 +420,7 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
                 buf.extend_from_slice(b"NULL");
                 return true;
             }
-            if level > 1 && !ce.is_enum() {
+            if level > 1 {
                 buf.push(b'\n');
                 pad(buf, level - 1);
             }

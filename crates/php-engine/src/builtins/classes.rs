@@ -99,15 +99,27 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
 
 // ---- hook dispatch (all default to "not handled") -------------------------------------------
 
-pub fn read_property_hook(_vm: &mut Vm, _o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    if super::serialize::is_incomplete_obj(o) {
+        super::serialize::incomplete_access_warning(vm, o);
+        return Some(Zval::Null);
+    }
     None
 }
 
-pub fn write_property_hook(_vm: &mut Vm, _o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    if super::serialize::is_incomplete_obj(o) {
+        super::serialize::incomplete_throw(vm, o, "modify a property");
+        return Some(None);
+    }
     None
 }
 
-pub fn isset_property_hook(_vm: &mut Vm, _o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    if super::serialize::is_incomplete_obj(o) {
+        super::serialize::incomplete_access_warning(vm, o);
+        return Some(false);
+    }
     None
 }
 

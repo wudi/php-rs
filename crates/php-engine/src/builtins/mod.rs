@@ -13,6 +13,7 @@ pub mod lazy;
 pub mod math;
 pub mod output;
 pub mod parse_error;
+pub mod serialize;
 pub mod signature;
 pub mod string;
 pub mod stubs;
@@ -56,6 +57,12 @@ pub struct ExtState {
     pub clone_stack: Vec<*const crate::object::ZObject>,
     pub var_dump_depth: usize,
     pub serialize_nesting: usize,
+    /// `BG(serialize_lock)`: nested (un)serialize calls get a fresh context
+    pub serialize_lock: u32,
+    pub ser_level: u32,
+    pub ser_data: Option<Rc<std::cell::RefCell<serialize::SerState>>>,
+    pub unser_level: u32,
+    pub unser_data: Option<Rc<std::cell::RefCell<serialize::UnserState>>>,
     pub mt_seeded: bool,
 }
 
@@ -65,6 +72,7 @@ pub fn register(vm: &mut Vm) {
         string::FUNCS,
         array::FUNCS,
         var::FUNCS,
+        serialize::FUNCS,
         math::FUNCS,
         output::FUNCS,
         funcs::FUNCS,

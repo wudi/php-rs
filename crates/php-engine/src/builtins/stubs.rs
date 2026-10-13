@@ -18,6 +18,11 @@ pub fn class_stub(lcname: &[u8]) -> Option<&'static str> {
     CLASS_STUBS.binary_search_by(|(n, _)| (*n).cmp(k)).ok().map(|i| CLASS_STUBS[i].1)
 }
 
+/// Classes whose stub docblock says `@not-serializable`.
+pub fn is_not_serializable(lcname: &[u8]) -> bool {
+    std::str::from_utf8(lcname).is_ok_and(|k| NOT_SERIALIZABLE.binary_search(&k).is_ok())
+}
+
 /// Build the Func for a builtin function from its stub signature.
 pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<Func> {
     if let Some(src) = func_stub(lcname) {

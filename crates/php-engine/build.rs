@@ -38,6 +38,7 @@ fn main() {
     println!("cargo:rerun-if-changed=stubs");
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();
     let mut classes: BTreeMap<String, String> = BTreeMap::new();
+    let mut not_serializable: Vec<String> = Vec::new();
     let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
     for path in files {
@@ -96,6 +97,16 @@ fn main() {
                 }
                 let body = lines[attr_start..=j.min(lines.len() - 1)].join("\n");
                 let full = if ns.is_empty() { name.clone() } else { format!("{ns}\\{name}") };
+                // docblock directly above: `@not-serializable`
+                if attr_start > 0 && lines[attr_start - 1].trim_end().ends_with("*/") {
+                    let mut k = attr_start - 1;
+                    while k > 0 && !lines[k].trim_start().starts_with("/**") {
+                        k -= 1;
+                    }
+                    if lines[k..attr_start].iter().any(|l| l.contains("@not-serializable")) {
+                        not_serializable.push(full.to_ascii_lowercase());
+                    }
+                }
                 let snippet = if ns.is_empty() { body } else { format!("namespace {ns};\n{body}") };
                 classes.entry(full.to_ascii_lowercase()).or_insert(snippet);
                 i = j + 1;
@@ -115,6 +126,8 @@ fn main() {
         out.push_str(&format!("    ({k:?}, r####\"{v}\"####),\n"));
     }
     out.push_str("];\n");
+    not_serializable.sort();
+    out.push_str(&format!("pub static NOT_SERIALIZABLE: &[&str] = &{not_serializable:?};\n"));
     let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("stubs_gen.rs");
     fs::write(dest, out).unwrap();
 }

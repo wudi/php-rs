@@ -176,6 +176,8 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"html_errors" => "0",
         b"precision" => "14",
         b"serialize_precision" => "-1",
+        b"unserialize_max_depth" => "4096",
+        b"unserialize_callback_func" => "",
         b"memory_limit" => "128M",
         b"zend.assertions" => "1",
         b"assert.active" => "1",
