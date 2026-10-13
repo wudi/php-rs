@@ -26,6 +26,8 @@ pub mod oflags {
     pub const IN_SHUTDOWN: u32 = 1 << 5;
     /// native dtor_obj handler (generators run pending finally blocks)
     pub const NATIVE_DTOR: u32 = 1 << 6;
+    /// zend_create_graceful_exit(): unwinds through finally, never caught
+    pub const GRACEFUL_EXIT: u32 = 1 << 7;
 }
 
 /// Slot flag: readonly property initialized at least once.

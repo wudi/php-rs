@@ -22,6 +22,8 @@ static REGISTRY: &[&BuiltinClass] = &[
         &super::enums::UNIT_ENUM,
         &super::enums::BACKED_ENUM,
         &super::classobj::STDCLASS,
+        &super::fiber::FIBER,
+        &super::fiber::FIBER_ERROR,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {

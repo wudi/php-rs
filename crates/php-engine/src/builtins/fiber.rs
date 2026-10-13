@@ -1,0 +1,408 @@
+//! Fibers (`zend_fibers.c`).
+//!
+//! Each fiber runs on its own native stack (a `corosensei` coroutine), so
+//! suspension works at any depth, including inside callbacks of builtins.
+//! The VM frame stack is shared: while a fiber runs, `vm.frames` holds the
+//! main frame followed by the fiber's frames, and the resumer's frames above
+//! the main frame are parked in the fiber (`caller_frames`). Backtraces
+//! splice the parked frames back in, which mirrors Zend linking the fiber's
+//! bottom frame to the resumer (`stack_bottom->prev_execute_data`).
+
+use std::rc::Rc;
+
+use corosensei::stack::DefaultStack;
+use corosensei::{Coroutine, CoroutineResult, Yielder};
+
+use super::{arg, BuiltinClass};
+use crate::class::ClassEntry;
+use crate::object::{oflags, Extra, ZObj};
+use crate::vm::{fflags, Call, Frame, Vm};
+use crate::zval::Zval;
+
+const FIBER_STACK_SIZE: usize = 8 << 20;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Status {
+    Init,
+    Running,
+    Suspended,
+    Dead,
+}
+
+/// Value passed across a context switch (`zend_fiber_transfer`).
+pub struct Transfer {
+    value: Zval,
+    /// `value` is an exception object to throw on the other side
+    error: bool,
+}
+
+type Co = Coroutine<Transfer, Transfer, Transfer, DefaultStack>;
+
+pub struct FiberData {
+    status: Status,
+    call: Option<Call>,
+    constructed: bool,
+    co: Option<Co>,
+    yielder: *const Yielder<Transfer, Transfer>,
+    /// this fiber's frames (above main) while it is suspended
+    saved_frames: Vec<Frame>,
+    /// the resumer's frames (above main) while this fiber runs
+    pub caller_frames: Vec<Frame>,
+    result: Zval,
+    error_reporting: Option<i64>,
+    threw: bool,
+    bailout: bool,
+    destroyed: bool,
+}
+
+impl Drop for FiberData {
+    fn drop(&mut self) {
+        // A coroutine still suspended here (process teardown) would be
+        // force-unwound through VM code; leak its stack instead.
+        if let Some(co) = self.co.take() {
+            if co.started() && !co.done() {
+                std::mem::forget(co);
+            }
+        }
+    }
+}
+
+fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+    Extra::Native(Box::new(FiberData {
+        status: Status::Init,
+        call: None,
+        constructed: false,
+        co: None,
+        yielder: std::ptr::null(),
+        saved_frames: Vec::new(),
+        caller_frames: Vec::new(),
+        result: Zval::Null,
+        error_reporting: None,
+        threw: false,
+        bailout: false,
+        destroyed: false,
+    }))
+}
+
+pub fn with_fiber<R>(o: &ZObj, f: impl FnOnce(&mut FiberData) -> R) -> Option<R> {
+    match &mut *o.extra.borrow_mut() {
+        Extra::Native(b) => b.downcast_mut::<FiberData>().map(f),
+        _ => None,
+    }
+}
+
+pub fn is_fiber(o: &ZObj) -> bool {
+    match &*o.extra.borrow() {
+        Extra::Native(b) => b.is::<FiberData>(),
+        _ => false,
+    }
+}
+
+fn this_fiber(vm: &Vm) -> Option<ZObj> {
+    vm.this().filter(is_fiber)
+}
+
+fn status(o: &ZObj) -> Status {
+    with_fiber(o, |f| f.status).unwrap_or(Status::Dead)
+}
+
+fn fiber_error(vm: &mut Vm, msg: &str) -> Zval {
+    vm.throw_error("FiberError", msg);
+    Zval::Null
+}
+
+fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fiber(vm) else { return Zval::Null };
+    if status(&o) != Status::Init || with_fiber(&o, |f| f.constructed).unwrap_or(true) {
+        return fiber_error(vm, "Cannot call constructor twice");
+    }
+    // the callable is resolved in the constructing scope (Z_PARAM_FUNC)
+    let fi = vm.caller_frame_idx();
+    let cb = arg(args, 0);
+    let Some(call) = vm.callable_to_call(fi, &cb, false) else { return Zval::Null };
+    with_fiber(&o, |f| {
+        f.call = Some(call);
+        f.constructed = true;
+    });
+    Zval::Null
+}
+
+/// `zend_fiber_resume_internal` + `zend_fiber_delegate_transfer_result`.
+fn switch_into(vm: &mut Vm, o: &ZObj, input: Transfer) -> Zval {
+    switch_into_ex(vm, o, input, true)
+}
+
+fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval {
+    let Some(mut co) = with_fiber(o, |f| f.co.take()).flatten() else { return Zval::Null };
+    // park the resumer's frames, bring in the fiber's
+    let caller = vm.frames.split_off(1);
+    let saved = with_fiber(o, |f| {
+        f.caller_frames = caller;
+        f.status = Status::Running;
+        std::mem::take(&mut f.saved_frames)
+    })
+    .unwrap_or_default();
+    vm.frames.extend(saved);
+    if let Some(f) = vm.frames.get_mut(1) {
+        if f.flags & fflags::FIBER_ENTRY != 0 {
+            if linked {
+                f.flags &= !fflags::FIBER_UNLINKED;
+            } else {
+                f.flags |= fflags::FIBER_UNLINKED;
+            }
+        }
+    }
+    vm.ext.fiber_chain.push(o.clone());
+    // error_reporting is part of each fiber's VM state
+    let resumer_er = vm.error_reporting;
+    let fiber_er = with_fiber(o, |f| f.error_reporting).flatten();
+    vm.error_reporting = fiber_er.unwrap_or_else(|| vm.ext.ini_error_reporting.unwrap_or(crate::vm::E::ALL));
+
+    let r = co.resume(input);
+
+    let er = vm.error_reporting;
+    with_fiber(o, |f| f.error_reporting = Some(er));
+    vm.error_reporting = resumer_er;
+    vm.ext.fiber_chain.pop();
+    let mine = vm.frames.split_off(1);
+    let caller = with_fiber(o, |f| std::mem::take(&mut f.caller_frames)).unwrap_or_default();
+    vm.frames.extend(caller);
+    let t = match r {
+        CoroutineResult::Yield(t) => {
+            with_fiber(o, |f| {
+                f.saved_frames = mine;
+                f.status = Status::Suspended;
+                f.co = Some(co);
+            });
+            t
+        }
+        CoroutineResult::Return(t) => {
+            drop(mine);
+            with_fiber(o, |f| f.status = Status::Dead);
+            drop(co);
+            t
+        }
+    };
+    if t.error {
+        if let Zval::Obj(ex) = t.value {
+            vm.exception = Some(ex);
+        }
+        return Zval::Null;
+    }
+    t.value
+}
+
+fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fiber(vm) else { return Zval::Null };
+    if status(&o) != Status::Init {
+        return fiber_error(vm, "Cannot start a fiber that has already been started");
+    }
+    let Some(call) = with_fiber(&o, |f| f.call.take()).flatten() else {
+        return fiber_error(vm, "Cannot start a fiber that has already been started");
+    };
+    let args: Vec<Zval> = args.iter().cloned().collect();
+    let stack = match DefaultStack::new(FIBER_STACK_SIZE) {
+        Ok(s) => s,
+        Err(e) => {
+            vm.throw_error("Exception", format!("Fiber stack allocate failed: mmap failed: {e}"));
+            return Zval::Null;
+        }
+    };
+    let vm_ptr: *mut Vm = vm;
+    let weak = o.downgrade();
+    let co = Co::with_stack(stack, move |yielder: &Yielder<Transfer, Transfer>, _input: Transfer| {
+        // SAFETY: the VM outlives every fiber and is only used by the
+        // context currently running (switches are synchronous).
+        let vm = unsafe { &mut *vm_ptr };
+        // only a weak handle here: a suspended fiber must stay collectable
+        let fiber = || weak.upgrade().map(ZObj::from_rc);
+        if let Some(f) = fiber() {
+            with_fiber(&f, |f| f.yielder = yielder as *const _);
+        }
+        let mut entry = Frame::new(vm.dummy_func(), None);
+        entry.flags |= fflags::INTERNAL | fflags::FIBER_ENTRY;
+        vm.frames.push(entry);
+        let r = vm.invoke_call(call, args);
+        if vm.frames.last().is_some_and(|f| f.flags & fflags::FIBER_ENTRY != 0) {
+            vm.frames.pop();
+        }
+        let mut out = Transfer { value: Zval::Null, error: false };
+        let Some(me) = fiber() else { return out };
+        if vm.bailout || vm.exiting {
+            with_fiber(&me, |f| f.bailout = vm.bailout);
+            return out;
+        }
+        if let Some(ex) = vm.exception.take() {
+            let destroyed = with_fiber(&me, |f| f.destroyed).unwrap_or(false);
+            if !(destroyed && ex.flags() & oflags::GRACEFUL_EXIT != 0) {
+                with_fiber(&me, |f| f.threw = true);
+                out = Transfer { value: Zval::Obj(ex), error: true };
+            }
+        } else if let Some(v) = r {
+            with_fiber(&me, |f| f.result = v);
+        }
+        drop(me);
+        out
+    });
+    with_fiber(&o, |f| f.co = Some(co));
+    o.set_flag(oflags::NATIVE_DTOR);
+    switch_into(vm, &o, Transfer { value: Zval::Null, error: false })
+}
+
+fn suspend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = vm.ext.fiber_chain.last().cloned() else {
+        return fiber_error(vm, "Cannot suspend outside of a fiber");
+    };
+    if with_fiber(&o, |f| f.destroyed).unwrap_or(false) {
+        return fiber_error(vm, "Cannot suspend in a force-closed fiber");
+    }
+    let y = with_fiber(&o, |f| f.yielder).unwrap_or(std::ptr::null());
+    if y.is_null() {
+        return Zval::Null;
+    }
+    let value = arg(args, 0);
+    drop(o);
+    // SAFETY: the yielder lives on this fiber's stack, which is running.
+    let t = unsafe { &*y }.suspend(Transfer { value, error: false });
+    if t.error {
+        if let Zval::Obj(ex) = t.value {
+            vm.exception = Some(ex);
+        }
+        return Zval::Null;
+    }
+    t.value
+}
+
+fn resume(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fiber(vm) else { return Zval::Null };
+    if status(&o) != Status::Suspended {
+        return fiber_error(vm, "Cannot resume a fiber that is not suspended");
+    }
+    switch_into(vm, &o, Transfer { value: arg(args, 0), error: false })
+}
+
+fn throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fiber(vm) else { return Zval::Null };
+    if status(&o) != Status::Suspended {
+        return fiber_error(vm, "Cannot resume a fiber that is not suspended");
+    }
+    switch_into(vm, &o, Transfer { value: arg(args, 0), error: true })
+}
+
+fn is_started(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(o) = this_fiber(vm) else { return Zval::Null };
+    Zval::Bool(status(&o) != Status::Init)
+}
+fn is_suspended(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(o) = this_fiber(vm) else { return Zval::Null };
+    Zval::Bool(status(&o) == Status::Suspended)
+}
+fn is_running(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(o) = this_fiber(vm) else { return Zval::Null };
+    Zval::Bool(status(&o) == Status::Running)
+}
+fn is_terminated(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(o) = this_fiber(vm) else { return Zval::Null };
+    Zval::Bool(status(&o) == Status::Dead)
+}
+
+fn get_return(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(o) = this_fiber(vm) else { return Zval::Null };
+    let (st, threw, bailout, result) =
+        with_fiber(&o, |f| (f.status, f.threw, f.bailout, f.result.clone())).unwrap();
+    let msg = match st {
+        Status::Dead if threw => "The fiber threw an exception",
+        Status::Dead if bailout => "The fiber exited with a fatal error",
+        Status::Dead => return result.deref(),
+        Status::Init => "The fiber has not been started",
+        _ => "The fiber has not returned",
+    };
+    fiber_error(vm, &format!("Cannot get fiber return value: {msg}"))
+}
+
+fn get_current(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    match vm.ext.fiber_chain.last() {
+        Some(o) => Zval::Obj(o.clone()),
+        None => Zval::Null,
+    }
+}
+
+/// `zend_fiber_object_destroy`: unwind a suspended fiber with a graceful
+/// exit (finally blocks run, catch blocks don't).
+pub fn destroy(vm: &mut Vm, o: &ZObj) {
+    if status(o) != Status::Suspended {
+        return;
+    }
+    let prev = vm.exception.take();
+    let ge = vm.new_exception(b"Exception", b"", 0);
+    ge.set_flag(oflags::GRACEFUL_EXIT);
+    with_fiber(o, |f| f.destroyed = true);
+    switch_into_ex(vm, o, Transfer { value: Zval::Obj(ge), error: true }, false);
+    if let Some(prev) = prev {
+        match vm.exception.clone() {
+            Some(cur) => crate::vm::errors::set_previous(&cur, &prev),
+            None => vm.exception = Some(prev),
+        }
+    }
+}
+
+fn fiber_error_construct(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let name = vm.this().map(|o| o.ce().name.to_string_lossy()).unwrap_or_default();
+    vm.plain_error(format!("The \"{name}\" class is reserved for internal use and cannot be manually instantiated"));
+    Zval::Null
+}
+
+pub static FIBER: BuiltinClass = BuiltinClass {
+    name: "fiber",
+    methods: &[
+        ("__construct", construct),
+        ("start", start),
+        ("resume", resume),
+        ("throw", throw),
+        ("isstarted", is_started),
+        ("issuspended", is_suspended),
+        ("isrunning", is_running),
+        ("isterminated", is_terminated),
+        ("getreturn", get_return),
+        ("getcurrent", get_current),
+        ("suspend", suspend),
+    ],
+    create: Some(create),
+    no_new: false,
+    no_clone: true,
+    inherit_to_implementors: false,
+    on_inherit: None,
+};
+
+pub static FIBER_ERROR: BuiltinClass = BuiltinClass::new("fibererror", &[("__construct", fiber_error_construct)]);
+
+/// Temporarily rebuild the logical call stack (resumer frames below each
+/// running fiber's frames) for backtraces. Returns what `unsplice` needs.
+pub fn splice_frames(vm: &mut Vm) -> Vec<usize> {
+    if vm.ext.fiber_chain.is_empty() {
+        return Vec::new();
+    }
+    let cur = vm.frames.split_off(1);
+    let chain = vm.ext.fiber_chain.clone();
+    let mut lens = Vec::new();
+    for f in &chain {
+        let parked = with_fiber(f, |d| std::mem::take(&mut d.caller_frames)).unwrap_or_default();
+        lens.push(parked.len());
+        vm.frames.extend(parked);
+    }
+    vm.frames.extend(cur);
+    lens
+}
+
+pub fn unsplice_frames(vm: &mut Vm, lens: Vec<usize>) {
+    if lens.is_empty() {
+        return;
+    }
+    let mut rest = vm.frames.split_off(1).into_iter();
+    let chain = vm.ext.fiber_chain.clone();
+    for (f, n) in chain.iter().zip(lens) {
+        let parked: Vec<Frame> = rest.by_ref().take(n).collect();
+        with_fiber(f, |d| d.caller_frames = parked);
+    }
+    vm.frames.extend(rest);
+}

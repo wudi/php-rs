@@ -119,7 +119,7 @@ impl Vm {
     }
 
     /// Resolve a callable value into a pending call (`zend_init_dynamic_call_*`).
-    pub(crate) fn callable_to_call(&mut self, fi: usize, v: &Zval, for_dynamic_call: bool) -> Option<Call> {
+    pub fn callable_to_call(&mut self, fi: usize, v: &Zval, for_dynamic_call: bool) -> Option<Call> {
         match v {
             Zval::Str(s) => {
                 if let Some(p) = find_double_colon(s) {

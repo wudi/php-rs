@@ -64,7 +64,7 @@ pub fn set_ex_prop(o: &ZObj, slot: usize, v: Zval) {
 
 /// `zend_exception_set_previous`: append `prev` at the end of `ex`'s chain.
 pub fn set_previous(ex: &ZObj, prev: &ZObj) {
-    if ZObj::ptr_eq(ex, prev) {
+    if ZObj::ptr_eq(ex, prev) || prev.flags() & crate::object::oflags::GRACEFUL_EXIT != 0 {
         return;
     }
     let mut cur = ex.clone();
@@ -293,6 +293,13 @@ impl Vm {
 
     /// `zend_fetch_debug_backtrace`. `skip` drops that many innermost frames.
     pub fn debug_backtrace(&mut self, skip: usize, provide_object: bool, ignore_args: bool) -> ZArray {
+        let lens = crate::builtins::fiber::splice_frames(self);
+        let out = self.debug_backtrace_inner(skip, provide_object, ignore_args);
+        crate::builtins::fiber::unsplice_frames(self, lens);
+        out
+    }
+
+    fn debug_backtrace_inner(&mut self, skip: usize, provide_object: bool, ignore_args: bool) -> ZArray {
         let mut out = ZArray::new();
         let n = self.frames.len();
         if n == 0 {
@@ -307,6 +314,13 @@ impl Vm {
         let mut include_filename: Option<ZStr> = None;
         loop {
             let call = &self.frames[idx];
+            if call.flags & fflags::FIBER_ENTRY != 0 {
+                if call.flags & fflags::FIBER_UNLINKED != 0 || idx == 0 {
+                    break;
+                }
+                idx -= 1;
+                continue;
+            }
             let prev = if idx == 0 { None } else { Some(&self.frames[idx - 1]) };
             if prev.is_none() && call.flags & fflags::MAIN != 0 {
                 break;

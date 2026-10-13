@@ -52,6 +52,10 @@ pub mod fflags {
     pub const HOOK: u32 = 1 << 9;
     /// shutdown / destructor call: don't report as nested
     pub const DTOR: u32 = 1 << 10;
+    /// bottom frame of a fiber (`zend_fiber_function`)
+    pub const FIBER_ENTRY: u32 = 1 << 11;
+    /// ... whose resumer is not linked (fiber being destroyed)
+    pub const FIBER_UNLINKED: u32 = 1 << 12;
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.
@@ -748,7 +752,7 @@ impl Vm {
         for o in crate::object::live_objects() {
             if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0 && o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
                 o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
-                self.generator_dtor(&o);
+                self.native_dtor(&o);
                 if self.bailout {
                     return;
                 }
@@ -779,11 +783,23 @@ impl Vm {
             for rc in q {
                 let o = ZObj::from_rc(rc);
                 if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
-                    self.generator_dtor(&o);
+                    self.native_dtor(&o);
                 } else if let Some(d) = o.ce().magic.dtor.clone() {
                     self.call_destructor(&o, &d);
                 }
             }
+        }
+    }
+
+    /// dtor_obj of generators and fibers.
+    pub fn native_dtor(&mut self, o: &ZObj) {
+        if crate::builtins::fiber::is_fiber(o) {
+            crate::builtins::fiber::destroy(self, o);
+            if self.exception.is_some() && self.frames.len() <= 1 && self.in_shutdown {
+                self.uncaught_exception();
+            }
+        } else {
+            self.generator_dtor(o);
         }
     }
 

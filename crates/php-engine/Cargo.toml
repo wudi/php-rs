@@ -12,3 +12,4 @@ php-parser = { path = "../php-parser" }
 hashbrown = "0.17"
 libc = "0.2"
 indexmap = "2"
+corosensei = "0.3"

@@ -11,6 +11,7 @@ fn error_reporting(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let old = vm.error_reporting;
     if has_arg(a, 0) && !arg(a, 0).is_null() {
         vm.error_reporting = to_long(&arg(a, 0));
+        vm.ext.ini_error_reporting = Some(vm.error_reporting);
     }
     Zval::Long(old)
 }
@@ -242,7 +243,10 @@ fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     match n.as_slice() {
         b"precision" => vm.precision = to_long(&Zval::Str(vs.clone())) as i32,
         b"serialize_precision" => vm.serialize_precision = to_long(&Zval::Str(vs.clone())) as i32,
-        b"error_reporting" => vm.error_reporting = to_long(&Zval::Str(vs.clone())),
+        b"error_reporting" => {
+            vm.error_reporting = to_long(&Zval::Str(vs.clone()));
+            vm.ext.ini_error_reporting = Some(vm.error_reporting);
+        }
         b"zend.assertions" => {
             let nv = to_long(&Zval::Str(vs.clone()));
             if (vm.assertions == -1) != (nv == -1) {

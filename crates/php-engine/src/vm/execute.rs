@@ -274,6 +274,8 @@ impl Vm {
                 };
                 if let Zval::Obj(prev) = pending {
                     match &self.exception {
+                        // an unwinding graceful exit discards the pending exception
+                        Some(ex) if ex.flags() & crate::object::oflags::GRACEFUL_EXIT != 0 => {}
                         Some(ex) => {
                             let ex = ex.clone();
                             super::errors::set_previous(&ex, &prev);
@@ -876,10 +878,11 @@ impl Vm {
             _ => return,
         });
         let Zval::Str(cname) = cname else { return };
-        let matches = match self.find_class_noload(&cname) {
-            Some(ce) => ex.ce().instance_of(&ce),
-            None => false,
-        };
+        let matches = ex.flags() & crate::object::oflags::GRACEFUL_EXIT == 0
+            && match self.find_class_noload(&cname) {
+                Some(ce) => ex.ce().instance_of(&ce),
+                None => false,
+            };
         if !matches {
             if op.ext & 1 == 0 {
                 // try the next catch clause

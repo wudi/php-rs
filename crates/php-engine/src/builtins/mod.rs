@@ -8,6 +8,7 @@ pub mod constants;
 pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
+pub mod fiber;
 pub mod funcs;
 pub mod json;
 pub mod lazy;
@@ -64,6 +65,10 @@ pub struct ExtState {
     pub dump_objects: Vec<*const crate::object::ZObject>,
     pub serialize_nesting: usize,
     pub mt_seeded: bool,
+    /// running fibers, outermost first (`EG(active_fiber)` chain)
+    pub fiber_chain: Vec<ZObj>,
+    /// the error_reporting INI value (unaffected by `@`)
+    pub ini_error_reporting: Option<i64>,
 }
 
 /// Register every native function name.
