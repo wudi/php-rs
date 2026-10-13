@@ -1,0 +1,408 @@
+//! Opcodes and op arrays (`zend_vm_opcodes.h`, `zend_compile.h`).
+
+use std::rc::Rc;
+
+use crate::constexpr::CExpr;
+use crate::zval::{ZStr, Zval};
+
+/// An instruction operand. `Tmp` indexes the frame slot array directly
+/// (CVs occupy the first `vars.len()` slots).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Operand {
+    #[default]
+    Unused,
+    Const(u32),
+    Cv(u32),
+    Tmp(u32),
+    /// the write path built by the preceding PathBegin/PathDim/PathObj ops
+    Path,
+}
+
+impl Operand {
+    pub fn is_unused(self) -> bool {
+        matches!(self, Operand::Unused)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Opcode {
+    Nop,
+    // binary/unary operators (op1, op2 -> result)
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Sl,
+    Sr,
+    Concat,
+    BwOr,
+    BwAnd,
+    BwXor,
+    Pow,
+    BwNot,
+    BoolNot,
+    BoolXor,
+    IsIdentical,
+    IsNotIdentical,
+    IsEqual,
+    IsNotEqual,
+    IsSmaller,
+    IsSmallerOrEqual,
+    Spaceship,
+    /// `(bool)`/`!!` (op1 -> result)
+    Bool,
+    /// ext = cast kind (CastKind as u32)
+    Cast,
+    /// copy op1 to result
+    QmAssign,
+    /// copy a TMP without consuming it (memoized `??=` operands)
+    CopyTmp,
+    /// discard op1 (a TMP)
+    Free,
+
+    // assignment; op1 is a CV or the pending write path
+    Assign,
+    /// op1 = target (cv/path), op2 = value; ext = BinOp
+    AssignOp,
+    /// op1 = target, op2 = source (both cv/path); a reference bind
+    AssignRef,
+    /// op1 = container path/cv, op2 = dim (Unused = append), value in `ext` slot via OpData
+    AssignDim,
+    AssignDimOp,
+    AssignObj,
+    AssignObjOp,
+    AssignStaticProp,
+    AssignStaticPropOp,
+    /// operand carrier following AssignDim/AssignObj (op1 = value)
+    OpData,
+    PreInc,
+    PreDec,
+    PostInc,
+    PostDec,
+    PreIncObj,
+    PreDecObj,
+    PostIncObj,
+    PostDecObj,
+    PreIncStaticProp,
+    PreDecStaticProp,
+    PostIncStaticProp,
+    PostDecStaticProp,
+    /// `$a[x]++` forms: op1 = path, op2 = dim, ext = 0 pre-inc,1 pre-dec,2 post-inc,3 post-dec
+    IncDecDim,
+
+    // control flow (targets in `jmp`)
+    Jmp,
+    JmpZ,
+    JmpNz,
+    JmpZEx,
+    JmpNzEx,
+    /// `?:` short ternary: if op1 truthy, result = op1 and jump
+    JmpSet,
+    /// `??`: if op1 not null, result = op1 and jump
+    Coalesce,
+    /// nullsafe: if op1 is null, result = null and jump
+    JmpNull,
+    /// `switch` comparison: result = (op1 == op2), op1 kept
+    Case,
+    /// `match` strict comparison
+    CaseStrict,
+    MatchError,
+
+    // arrays
+    /// op1 = first value (or Unused), op2 = key; ext bit0 = by-ref
+    InitArray,
+    AddArrayElement,
+    AddArrayUnpack,
+
+    // strings
+    /// result = op1 converted to string (start of an interpolated string)
+    RopeInit,
+    /// result(=op1 tmp) .= string(op2)
+    RopeAdd,
+
+    // variable fetches
+    /// variable-variable read: op1 = name, ext = fetch mode
+    FetchR,
+    FetchIs,
+    FetchDimR,
+    FetchDimIs,
+    /// FETCH_DIM_FUNC_ARG: by-ref decided at runtime by the pending call
+    FetchDimFuncArg,
+    FetchObjR,
+    FetchObjIs,
+    FetchObjFuncArg,
+    FetchStaticPropR,
+    FetchStaticPropIs,
+    FetchStaticPropFuncArg,
+    /// list() element read: op1 = container, op2 = key
+    FetchListR,
+    FetchConstant,
+    FetchClassConstant,
+    /// `X::class` at runtime: op1 = class operand / fetch type
+    FetchClassName,
+    FetchThis,
+    /// `static::`/`self::`/`parent::` or dynamic class resolution → class value
+    FetchClass,
+
+    // write paths: build up a container path for the following write op
+    /// start a path: op1 = base (CV/TMP/const name for $$/global/static)
+    /// ext = PathBase kind
+    PathBegin,
+    /// op2 = dim (Unused = append)
+    PathDim,
+    /// op2 = property name
+    PathObj,
+
+    // unset / isset
+    UnsetCv,
+    UnsetVar,
+    UnsetDim,
+    UnsetObj,
+    UnsetStaticProp,
+    /// ext bit0 = empty() instead of isset()
+    IssetIsEmptyCv,
+    IssetIsEmptyVar,
+    IssetIsEmptyDimObj,
+    IssetIsEmptyPropObj,
+    IssetIsEmptyStaticProp,
+    IssetIsEmptyThis,
+
+    // calls
+    /// op2 = function name const (lowercased in literal+1 / ns fallback in +2)
+    InitFcallByName,
+    InitNsFcallByName,
+    /// op2 = callable value
+    InitDynamicCall,
+    /// op1 = object, op2 = method name
+    InitMethodCall,
+    /// op1 = class (const name / FetchClass tmp / Unused with ext fetch kind), op2 = method
+    InitStaticMethodCall,
+    /// op1 = class: creates the object; pending ctor call (or none)
+    New,
+    /// op1 = value, op2 = named-arg name (or Unused); ext = arg position (1-based)
+    SendVal,
+    SendVar,
+    SendRef,
+    /// by-ref when the callee wants it (otherwise by value)
+    SendVarEx,
+    /// the following fetch is for arg ext of the pending call
+    CheckFuncArg,
+    SendUnpack,
+    /// call_user_func_array-like spread of an array: op1 = array
+    SendArray,
+    CheckUndefArgs,
+    /// execute the pending call; result = return value
+    DoFcall,
+    /// first-class callable from the pending call: result = Closure
+    CallableConvert,
+
+    // function prologue / epilogue
+    /// op1 = arg number (1-based) -> CV result
+    Recv,
+    /// with default: op2 = literal or CExpr index (ext=1 when CExpr)
+    RecvInit,
+    RecvVariadic,
+    Return,
+    ReturnByRef,
+    VerifyReturnType,
+    GeneratorCreate,
+    GeneratorReturn,
+    Yield,
+    YieldFrom,
+    /// `static $x = init;` op1 = cv, op2 = static var index
+    BindStatic,
+    /// `global $x;` op1 = cv, op2 = name const
+    BindGlobal,
+    /// closure `use ($x)`: op1 = closure tmp, op2 = name; ext bit0 = by-ref
+    BindLexical,
+
+    // exceptions
+    Throw,
+    /// op1 = class name const, result = cv (or Unused); jmp = next catch
+    Catch,
+    /// finally entry: result = return-address tmp, jmp = finally start
+    FastCall,
+    /// return to op after FastCall (op1 = address tmp)
+    FastRet,
+    DiscardException,
+
+    // iteration
+    /// op1 = iterable -> result = iterator tmp; jmp = skip loop when empty
+    FeResetR,
+    FeResetRw,
+    /// op1 = iterator, result = value (or path for RW); op2 = key target;
+    /// jmp = loop exit
+    FeFetchR,
+    FeFetchRw,
+    FeFree,
+
+    // objects / classes
+    InstanceOf,
+    Clone,
+    /// op1 = class decl index
+    DeclareClass,
+    DeclareAnonClass,
+    DeclareFunction,
+    /// op1 = closure decl index -> result = Closure
+    DeclareLambdaFunction,
+    /// op1 = name const, op2 = value
+    DeclareConst,
+    GetClass,
+    GetCalledClass,
+    GetType,
+    FuncNumArgs,
+    FuncGetArgs,
+    Count,
+    Strlen,
+    /// ext = type mask to test (is_int() etc.)
+    TypeCheck,
+    Defined,
+
+    // misc
+    /// ext = IncludeKind
+    IncludeOrEval,
+    Echo,
+    Exit,
+    BeginSilence,
+    EndSilence,
+    /// op1 = list base for `[$a, $b] = ...` by-ref element fetch
+    MakeRef,
+    /// `assert()` guard: jmp past the call when assertions are disabled
+    AssertCheck,
+    /// declare(ticks) etc.: no-op
+    Ticks,
+}
+
+#[derive(Clone, Debug)]
+pub struct Op {
+    pub code: Opcode,
+    pub op1: Operand,
+    pub op2: Operand,
+    pub result: Operand,
+    pub ext: u32,
+    /// jump target for control-flow ops
+    pub jmp: u32,
+    pub line: u32,
+}
+
+impl Op {
+    pub fn new(code: Opcode, op1: Operand, op2: Operand, result: Operand, line: u32) -> Op {
+        Op { code, op1, op2, result, ext: 0, jmp: 0, line }
+    }
+}
+
+/// A try/catch/finally region (`zend_try_catch_element`), op indexes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TryCatch {
+    pub try_op: u32,
+    /// first Catch op (0 = none)
+    pub catch_op: u32,
+    /// start of finally block (0 = none)
+    pub finally_op: u32,
+    /// FastRet of the finally block (0 = none)
+    pub finally_end: u32,
+}
+
+/// Write-path base kinds for `PathBegin.ext`.
+pub mod path_base {
+    /// op1 is a CV / TMP holding the container
+    pub const VAR: u32 = 0;
+    /// `$this`
+    pub const THIS: u32 = 1;
+    /// static property: op1 = class operand, op2 = prop name
+    pub const STATIC_PROP: u32 = 2;
+    /// `$$name`: op1 = name value
+    pub const VAR_VAR: u32 = 3;
+    /// `$GLOBALS['name']`: op1 = name value
+    pub const GLOBAL: u32 = 4;
+}
+
+/// Class-reference kinds for `FetchClass`/static calls (`ZEND_FETCH_CLASS_*`).
+pub mod fetch_class {
+    pub const DEFAULT: u32 = 0;
+    pub const SELF: u32 = 1;
+    pub const PARENT: u32 = 2;
+    pub const STATIC: u32 = 3;
+}
+
+/// A static variable declared in a function body.
+#[derive(Clone, Debug)]
+pub struct StaticVarDecl {
+    pub name: ZStr,
+    /// Constant initializer (None = null or a runtime initializer).
+    pub init: Option<CExpr>,
+}
+
+/// Compiled code for a function, method, closure or file.
+#[derive(Debug, Default)]
+pub struct OpArray {
+    pub ops: Vec<Op>,
+    pub literals: Vec<Zval>,
+    pub vars: Vec<ZStr>,
+    pub num_slots: u32,
+    pub filename: ZStr,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub try_catch: Vec<TryCatch>,
+    pub statics: Vec<StaticVarDecl>,
+    /// constant expressions referenced by ops (RECV_INIT defaults, ...)
+    pub cexprs: Vec<CExpr>,
+    /// nested declarations referenced by Declare* ops
+    pub funcs: Vec<Rc<crate::func::Func>>,
+    pub classes: Vec<Rc<crate::compile::ClassDecl>>,
+    pub strict_types: bool,
+    pub is_generator: bool,
+    /// `__halt_compiler()` offset for __COMPILER_HALT_OFFSET__
+    pub halt_offset: Option<usize>,
+}
+
+impl OpArray {
+    pub fn var_index(&self, name: &[u8]) -> Option<u32> {
+        self.vars.iter().position(|v| v.as_bytes() == name).map(|i| i as u32)
+    }
+}
+
+/// Human-readable op array listing (`php-rs --opcodes`).
+pub fn dump(oa: &OpArray, name: &str, out: &mut String) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "{} ({}) vars={:?} slots={}", name, oa.filename.to_string_lossy(), oa.vars, oa.num_slots);
+    for (i, tc) in oa.try_catch.iter().enumerate() {
+        let _ = writeln!(out, "  try[{i}] try={} catch={} finally={} end={}", tc.try_op, tc.catch_op, tc.finally_op, tc.finally_end);
+    }
+    let fmt_op = |o: Operand| -> String {
+        match o {
+            Operand::Unused => "-".into(),
+            Operand::Const(i) => format!("{:?}", oa.literals[i as usize]),
+            Operand::Cv(i) => format!("${}", oa.vars[i as usize].to_string_lossy()),
+            Operand::Tmp(i) => format!("T{i}"),
+            Operand::Path => "PATH".into(),
+        }
+    };
+    for (i, op) in oa.ops.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  {i:4} L{:<4} {:?} {} {} -> {} ext={} jmp={}",
+            op.line,
+            op.code,
+            fmt_op(op.op1),
+            fmt_op(op.op2),
+            fmt_op(op.result),
+            op.ext,
+            op.jmp
+        );
+    }
+    for f in &oa.funcs {
+        if let Some(o) = f.op_array() {
+            dump(o, &f.name.to_string_lossy(), out);
+        }
+    }
+    for c in &oa.classes {
+        for m in &c.methods {
+            if let Some(o) = m.op_array() {
+                dump(o, &format!("{}::{}", c.name.to_string_lossy(), m.name.to_string_lossy()), out);
+            }
+        }
+    }
+}

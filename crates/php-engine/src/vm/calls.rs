@@ -1,0 +1,1405 @@
+//! Calls: INIT_*/SEND_*/DO_FCALL, RECV, RETURN, callables, and calling
+//! user code from builtins.
+
+use std::rc::Rc;
+
+use super::objects::MethodLookup;
+use super::{fflags, Call, Frame, Vm};
+use crate::array::{Key, ZArray};
+use crate::class::ClassEntry;
+use crate::compile::expr::{SEND_FROM_CALL, SEND_VAL_EX};
+use crate::func::{acc, Func, FuncBody};
+use crate::object::ZObj;
+use crate::opcode::{fetch_class, Op, Opcode, Operand};
+use crate::zval::{ZRef, ZStr, Zval};
+
+/// Maximum frame depth before "Maximum call stack size" (approximation of
+/// zend.max_allowed_stack_size).
+const MAX_FRAMES: usize = 50_000;
+
+impl Vm {
+    // ---- class operands ------------------------------------------------------------------------
+
+    /// Resolve a class operand: Unused + kind (self/parent/static), a
+    /// const name, or a dynamic value (string / object).
+    pub(crate) fn resolve_class_operand(&mut self, fi: usize, o: Operand, kind: u32) -> Option<Rc<ClassEntry>> {
+        match o {
+            Operand::Unused => match kind {
+                fetch_class::SELF => match self.frames[fi].scope.clone() {
+                    Some(s) => Some(s),
+                    None => {
+                        self.plain_error("Cannot access \"self\" when no class scope is active");
+                        None
+                    }
+                },
+                fetch_class::PARENT => match self.frames[fi].scope.clone() {
+                    Some(s) => match s.parent.clone() {
+                        Some(p) => Some(p),
+                        None => {
+                            self.plain_error("Cannot access \"parent\" when current class scope has no parent");
+                            None
+                        }
+                    },
+                    None => {
+                        self.plain_error("Cannot access \"parent\" when no class scope is active");
+                        None
+                    }
+                },
+                _ => match self.frames[fi].called_scope.clone() {
+                    Some(s) => Some(s),
+                    None => {
+                        self.plain_error("Cannot access \"static\" when no class scope is active");
+                        None
+                    }
+                },
+            },
+            Operand::Const(i) => {
+                let n = self.lit(fi, i);
+                let Zval::Str(name) = n else { return None };
+                self.lookup_class_or_error(&name)
+            }
+            o => {
+                let v = self.rd(fi, o);
+                match v {
+                    Zval::Obj(ob) => Some(ob.ce().clone()),
+                    Zval::Str(s) => self.lookup_class_or_error(&s),
+                    _ => {
+                        self.plain_error("Cannot use value of type ".to_string() + &v.value_name() + " as class name");
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn lookup_class_or_error(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
+        match self.find_class(name) {
+            Some(c) => Some(c),
+            None => {
+                if self.exception.is_none() {
+                    let mut m = b"Class \"".to_vec();
+                    m.extend_from_slice(name.strip_prefix(b"\\").unwrap_or(name));
+                    m.extend_from_slice(b"\" not found");
+                    self.throw_error_bytes("Error", &m);
+                }
+                None
+            }
+        }
+    }
+
+    // ---- INIT -------------------------------------------------------------------------------------
+
+    pub(crate) fn op_init_fcall(&mut self, fi: usize, op: &Op) {
+        let Operand::Const(i) = op.op2 else { return };
+        let Zval::Str(name) = self.lit(fi, i) else { return };
+        let mut f = self.find_function(&name);
+        if f.is_none() && op.code == Opcode::InitNsFcallByName {
+            if let Operand::Const(j) = op.op1 {
+                if let Zval::Str(fb) = self.lit(fi, j) {
+                    f = self.find_function(&fb);
+                }
+            }
+        }
+        match f {
+            Some(f) => self.frames[fi].calls.push(Call::new(f)),
+            None => {
+                let mut m = b"Call to undefined function ".to_vec();
+                m.extend_from_slice(&name);
+                m.extend_from_slice(b"()");
+                self.throw_error_bytes("Error", &m);
+            }
+        }
+    }
+
+    pub(crate) fn op_init_dynamic_call(&mut self, fi: usize, op: &Op) {
+        let v = self.rd(fi, op.op2);
+        if let Some(call) = self.callable_to_call(fi, &v, true) {
+            self.frames[fi].calls.push(call);
+        }
+    }
+
+    /// Resolve a callable value into a pending call (`zend_init_dynamic_call_*`).
+    pub(crate) fn callable_to_call(&mut self, fi: usize, v: &Zval, for_dynamic_call: bool) -> Option<Call> {
+        match v {
+            Zval::Str(s) => {
+                if let Some(p) = find_double_colon(s) {
+                    let cname = &s[..p];
+                    let mname = &s[p + 2..];
+                    let ce = self.lookup_class_or_error(cname)?;
+                    return self.static_call_for(fi, &ce, mname, None);
+                }
+                match self.find_function(s) {
+                    Some(f) => {
+                        let mut c = Call::new(f);
+                        c.dynamic = true;
+                        Some(c)
+                    }
+                    None => {
+                        let mut m = b"Call to undefined function ".to_vec();
+                        m.extend_from_slice(s.strip_prefix(b"\\").unwrap_or(s));
+                        m.extend_from_slice(b"()");
+                        self.throw_error_bytes("Error", &m);
+                        None
+                    }
+                }
+            }
+            Zval::Arr(a) => {
+                if a.len() != 2 {
+                    self.plain_error("Array callback must have exactly two elements");
+                    return None;
+                }
+                let (Some(target), Some(m)) = (a.get_int(0), a.get_int(1)) else {
+                    self.plain_error("Array callback has to contain indices 0 and 1");
+                    return None;
+                };
+                let target = target.deref();
+                let Zval::Str(mname) = m.deref() else {
+                    self.plain_error("Second array member is not a valid method");
+                    return None;
+                };
+                match target {
+                    Zval::Obj(o) => {
+                        if let Some(p) = find_double_colon(&mname) {
+                            // [$obj, 'Parent::method']
+                            let cname = &mname[..p];
+                            let ce = self.lookup_class_or_error(cname)?;
+                            let m2 = &mname[p + 2..];
+                            return self.static_call_for(fi, &ce, m2, Some(o.clone()));
+                        }
+                        self.method_call_for(fi, &o, &mname)
+                    }
+                    Zval::Str(cname) => {
+                        let ce = self.lookup_class_or_error(&cname)?;
+                        self.static_call_for(fi, &ce, &mname, None)
+                    }
+                    _ => {
+                        self.plain_error("First array member is not a valid class name or object");
+                        None
+                    }
+                }
+            }
+            Zval::Obj(o) => {
+                if let Some(c) = self.closure_call(o) {
+                    return Some(c);
+                }
+                match o.ce().magic.invoke.clone() {
+                    Some(f) => {
+                        let mut c = Call::new(f);
+                        c.this = Some(o.clone());
+                        c.called_scope = Some(o.ce().clone());
+                        Some(c)
+                    }
+                    None => {
+                        self.plain_error(format!("Object of type {} is not callable", o.class_name().to_string_lossy()));
+                        None
+                    }
+                }
+            }
+            Zval::Ref(r) => {
+                let v = r.get();
+                self.callable_to_call(fi, &v, for_dynamic_call)
+            }
+            other => {
+                self.plain_error(format!("Value of type {} is not callable", other.type_name()));
+                None
+            }
+        }
+    }
+
+    /// INIT_METHOD_CALL semantics for an object and method name.
+    pub(crate) fn method_call_for(&mut self, fi: usize, o: &ZObj, name: &[u8]) -> Option<Call> {
+        let scope = self.scope_of(fi);
+        let ce = o.ce().clone();
+        match self.find_method(&ce, name, scope.as_ref()) {
+            MethodLookup::Found(f) => {
+                let mut c = Call::new(f.clone());
+                if !f.is_static() {
+                    c.this = Some(o.clone());
+                }
+                c.called_scope = Some(ce);
+                Some(c)
+            }
+            MethodLookup::Magic(f) => {
+                let mut c = Call::new(f);
+                c.this = Some(o.clone());
+                c.called_scope = Some(ce);
+                c.magic_name = Some(ZStr::from_slice(name));
+                Some(c)
+            }
+            MethodLookup::NotFound => {
+                let mut m = b"Call to undefined method ".to_vec();
+                m.extend_from_slice(&ce.name);
+                m.extend_from_slice(b"::");
+                m.extend_from_slice(name);
+                m.extend_from_slice(b"()");
+                self.throw_error_bytes("Error", &m);
+                None
+            }
+            MethodLookup::Inaccessible(f) => {
+                self.method_access_error(&f, scope.as_ref());
+                None
+            }
+            MethodLookup::Abstract(f) => {
+                self.plain_error(format!("Cannot call abstract method {}()", super::errors::func_display_name(&f)));
+                None
+            }
+        }
+    }
+
+    /// INIT_STATIC_METHOD_CALL semantics (`zend_std_get_static_method`).
+    pub(crate) fn static_call_for(&mut self, fi: usize, ce: &Rc<ClassEntry>, name: &[u8], obj: Option<ZObj>) -> Option<Call> {
+        let scope = self.scope_of(fi);
+        let this = obj.or_else(|| self.frames[fi].this.clone());
+        let lc = name.to_ascii_lowercase();
+        let f = ce.methods.get(lc.as_slice()).cloned();
+        let f = match f {
+            Some(f) => {
+                // visibility
+                let lookup = if f.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {
+                    self.find_method(ce, name, scope.as_ref())
+                } else if f.is_abstract() {
+                    MethodLookup::Abstract(f.clone())
+                } else {
+                    MethodLookup::Found(f.clone())
+                };
+                match lookup {
+                    MethodLookup::Found(f) => f,
+                    MethodLookup::Magic(_) | MethodLookup::Inaccessible(_) => {
+                        // __callStatic/__call fallback for inaccessible methods
+                        if let Some(c) = self.magic_static_call(ce, name, this.as_ref()) {
+                            return Some(c);
+                        }
+                        self.method_access_error(&f, scope.as_ref());
+                        return None;
+                    }
+                    MethodLookup::Abstract(f) => {
+                        self.plain_error(format!("Cannot call abstract method {}()", super::errors::func_display_name(&f)));
+                        return None;
+                    }
+                    MethodLookup::NotFound => unreachable!(),
+                }
+            }
+            None => {
+                if let Some(c) = self.magic_static_call(ce, name, this.as_ref()) {
+                    return Some(c);
+                }
+                let mut m = b"Call to undefined method ".to_vec();
+                m.extend_from_slice(&ce.name);
+                m.extend_from_slice(b"::");
+                m.extend_from_slice(name);
+                m.extend_from_slice(b"()");
+                self.throw_error_bytes("Error", &m);
+                return None;
+            }
+        };
+        let mut c = Call::new(f.clone());
+        if f.is_static() {
+            c.called_scope = Some(ce.clone());
+        } else {
+            match this {
+                Some(t) if t.ce().instance_of(ce) => {
+                    c.called_scope = Some(t.ce().clone());
+                    c.this = Some(t);
+                }
+                _ => {
+                    self.plain_error(format!(
+                        "Non-static method {}() cannot be called statically",
+                        super::errors::func_display_name(&f)
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(c)
+    }
+
+    fn magic_static_call(&mut self, ce: &Rc<ClassEntry>, name: &[u8], this: Option<&ZObj>) -> Option<Call> {
+        if let (Some(callf), Some(t)) = (ce.magic.call.clone(), this) {
+            if t.ce().instance_of(ce) {
+                let mut c = Call::new(callf);
+                c.this = Some(t.clone());
+                c.called_scope = Some(t.ce().clone());
+                c.magic_name = Some(ZStr::from_slice(name));
+                return Some(c);
+            }
+        }
+        if let Some(cs) = ce.magic.callstatic.clone() {
+            let mut c = Call::new(cs);
+            c.called_scope = Some(ce.clone());
+            c.magic_name = Some(ZStr::from_slice(name));
+            return Some(c);
+        }
+        None
+    }
+
+    pub(crate) fn op_init_method_call(&mut self, fi: usize, op: &Op) {
+        let obj = match op.op1 {
+            Operand::Unused => match self.this_or_error(fi) {
+                Some(t) => Zval::Obj(t),
+                None => return,
+            },
+            o => self.rd(fi, o),
+        };
+        let n = self.rd(fi, op.op2);
+        let Zval::Str(name) = n else {
+            self.plain_error("Method name must be a string");
+            return;
+        };
+        let o = match obj {
+            Zval::Obj(o) => o,
+            other => {
+                let t = match &other {
+                    Zval::Undef | Zval::Null => "null".to_string(),
+                    v => v.value_name(),
+                };
+                let mut m = b"Call to a member function ".to_vec();
+                m.extend_from_slice(&name);
+                m.extend_from_slice(format!("() on {t}").as_bytes());
+                self.throw_error_bytes("Error", &m);
+                return;
+            }
+        };
+        if let Some(c) = self.method_call_for(fi, &o, &name) {
+            self.frames[fi].calls.push(c);
+        }
+    }
+
+    pub(crate) fn op_init_static_method_call(&mut self, fi: usize, op: &Op) {
+        let kind = op.ext & 0xff;
+        let Some(ce) = self.resolve_class_operand(fi, op.op1, kind) else { return };
+        let n = self.rd(fi, op.op2);
+        let Zval::Str(name) = n else {
+            self.plain_error("Method name must be a string");
+            return;
+        };
+        let Some(mut c) = self.static_call_for(fi, &ce, &name, None) else { return };
+        // parent::/self::/static:: forward the late static binding scope
+        if c.func.is_static() && matches!(op.op1, Operand::Unused) && kind != fetch_class::STATIC {
+            if let Some(cs) = self.frames[fi].called_scope.clone() {
+                if cs.instance_of(&ce) {
+                    c.called_scope = Some(cs);
+                }
+            }
+        } else if c.func.is_static() && matches!(op.op1, Operand::Unused) && kind == fetch_class::STATIC {
+            c.called_scope = Some(ce.clone());
+        }
+        self.frames[fi].calls.push(c);
+    }
+
+    pub(crate) fn op_new(&mut self, fi: usize, op: &Op) {
+        let kind = op.ext & 0xff;
+        let Some(ce) = self.resolve_class_operand(fi, op.op1, kind) else { return };
+        let Some(o) = self.instantiate(&ce) else { return };
+        self.set(fi, op.result, Zval::Obj(o.clone()));
+        match ce.magic.ctor.clone() {
+            None => {
+                self.frames[fi].ip = op.jmp;
+            }
+            Some(ctor) => {
+                if ctor.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {
+                    let scope = self.scope_of(fi);
+                    let ok = if ctor.flags & acc::PRIVATE != 0 {
+                        scope.as_ref().map(|s| s.id) == ctor.scope
+                    } else {
+                        ctor.scope.is_some_and(|s| super::objects::check_protected(&crate::class::class_by_id(s), scope.as_ref()))
+                    };
+                    if !ok {
+                        let from = match &scope {
+                            Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                            None => "global scope".into(),
+                        };
+                        self.plain_error(format!(
+                            "Call to {} {}() from {from}",
+                            super::objects::visibility_str(ctor.flags),
+                            super::errors::func_display_name(&ctor)
+                        ));
+                        return;
+                    }
+                }
+                let mut c = Call::new(ctor);
+                c.this = Some(o);
+                c.called_scope = Some(ce);
+                c.is_ctor = true;
+                self.frames[fi].calls.push(c);
+            }
+        }
+    }
+
+    // ---- SEND -------------------------------------------------------------------------------------
+
+    fn param_index(f: &Func, name: &[u8]) -> Option<usize> {
+        f.params.iter().position(|p| !p.variadic && p.name.as_bytes() == name)
+    }
+
+    pub(crate) fn op_send(&mut self, fi: usize, op: &Op) {
+        let argno = (op.ext & 0xff) as usize;
+        let named: Option<ZStr> = match op.op2 {
+            Operand::Const(i) => match self.lit(fi, i) {
+                Zval::Str(s) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(call) = self.frames[fi].calls.last() else { return };
+        let func = call.func.clone();
+        let is_magic = call.magic_name.is_some();
+        // the parameter this arg binds to (by-ref decision)
+        let pidx: Option<usize> = match &named {
+            Some(n) => {
+                if is_magic {
+                    None
+                } else {
+                    Self::param_index(&func, n)
+                }
+            }
+            None => Some(argno - 1),
+        };
+        let by_ref = !is_magic
+            && match pidx {
+                Some(i) => func.arg_by_ref(i),
+                None => named.is_some() && func.is_variadic() && func.params.last().is_some_and(|p| p.by_ref),
+            };
+        let v = match op.code {
+            Opcode::SendVal => {
+                let v = self.rd(fi, op.op1);
+                let prefer = pidx.is_some_and(|i| func.arg_prefer_ref(i));
+                if by_ref && !prefer && op.ext & SEND_VAL_EX != 0 {
+                    let pname = match pidx.and_then(|i| func.params.get(i)).or(func.params.last()) {
+                        Some(p) => format!(" (${})", p.name.to_string_lossy()),
+                        None => String::new(),
+                    };
+                    self.plain_error(format!(
+                        "{}(): Argument #{}{} could not be passed by reference",
+                        super::errors::func_display_name(&func),
+                        pidx.map(|i| i + 1).unwrap_or(argno),
+                        pname
+                    ));
+                    return;
+                }
+                v
+            }
+            _ => {
+                if op.ext & SEND_FROM_CALL != 0 {
+                    let v = self.rd_raw(fi, op.op1);
+                    if by_ref {
+                        match v {
+                            Zval::Ref(r) => Zval::Ref(r),
+                            v if pidx.is_some_and(|i| func.arg_prefer_ref(i)) => v,
+                            v => {
+                                self.notice("Only variables should be passed by reference");
+                                Zval::Ref(ZRef::new(v))
+                            }
+                        }
+                    } else {
+                        v.unref()
+                    }
+                } else if by_ref {
+                    match op.op1 {
+                        Operand::Cv(i) => Zval::Ref(super::make_ref(&mut self.frames[fi].slots[i as usize])),
+                        Operand::Path => match self.path_make_ref(fi) {
+                            Some(r) => Zval::Ref(r),
+                            None => return,
+                        },
+                        o => match self.rd_raw(fi, o) {
+                            Zval::Ref(r) => Zval::Ref(r),
+                            v => Zval::Ref(ZRef::new(v)),
+                        },
+                    }
+                } else {
+                    match op.op1 {
+                        Operand::Path => self.path_read(fi),
+                        o => self.rd(fi, o),
+                    }
+                }
+            }
+        };
+        if self.exception.is_some() {
+            return;
+        }
+        self.push_arg(fi, named, pidx, v);
+    }
+
+    fn push_arg(&mut self, fi: usize, named: Option<ZStr>, pidx: Option<usize>, v: Zval) {
+        let call = self.frames[fi].calls.last_mut().unwrap();
+        match named {
+            None => call.args.push(v),
+            Some(n) => {
+                call.has_named = true;
+                match pidx {
+                    Some(i) => {
+                        if i < call.args.len() && !call.args[i].is_undef() {
+                            let m = format!("Named parameter ${} overwrites previous argument", n.to_string_lossy());
+                            self.plain_error(m);
+                            return;
+                        }
+                        let call = self.frames[fi].calls.last_mut().unwrap();
+                        while call.args.len() <= i {
+                            call.args.push(Zval::Undef);
+                        }
+                        call.args[i] = v;
+                    }
+                    None => {
+                        let call = self.frames[fi].calls.last_mut().unwrap();
+                        let ok = call.magic_name.is_some() || call.func.is_variadic() || call.func.flags & acc::USER_ARG_INFO != 0;
+                        if !ok {
+                            let m = format!("Unknown named parameter ${}", n.to_string_lossy());
+                            self.plain_error(m);
+                            return;
+                        }
+                        let named = call.named.get_or_insert_with(|| Box::new(ZArray::new()));
+                        if named.contains_key(&Key::Str(n.clone())) {
+                            let m = format!("Named parameter ${} overwrites previous argument", n.to_string_lossy());
+                            self.plain_error(m);
+                            return;
+                        }
+                        named.set(Key::Str(n), v);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read the pending path with BP_VAR_R semantics (FUNC_ARG by value).
+    pub(crate) fn path_read(&mut self, fi: usize) -> Zval {
+        let path = std::mem::take(&mut self.frames[fi].path);
+        let mut cur = match path.base {
+            super::PathBase::Slot(i) => {
+                let v = self.frames[fi].slots[i as usize].clone();
+                if v.is_undef() {
+                    self.undefined_cv(fi, i);
+                    Zval::Null
+                } else {
+                    v.deref()
+                }
+            }
+            super::PathBase::Value(v) => v.unref(),
+            super::PathBase::This => match self.this_or_error(fi) {
+                Some(t) => Zval::Obj(t),
+                None => return Zval::Null,
+            },
+            super::PathBase::Static(cell, _) => cell.borrow().deref(),
+            super::PathBase::VarVar(n) => self.fetch_var_by_name(fi, &n, false),
+            super::PathBase::Global(n) => self.fetch_var_by_name(0, &n, false),
+            super::PathBase::None => return Zval::Null,
+        };
+        for seg in path.segs {
+            cur = match seg {
+                super::Seg::Dim(Some(k)) => self.fetch_dim_read(&cur, &k, false),
+                super::Seg::Dim(None) => {
+                    self.plain_error("Cannot use [] for reading");
+                    return Zval::Null;
+                }
+                super::Seg::Obj(n) => {
+                    let Some(name) = self.to_zstr(&n) else { return Zval::Null };
+                    self.fetch_obj_read(fi, &cur, &name, false)
+                }
+            };
+            if self.exception.is_some() {
+                return Zval::Null;
+            }
+        }
+        cur
+    }
+
+    pub(crate) fn op_send_unpack(&mut self, fi: usize, op: &Op) {
+        let v = self.rd(fi, op.op1);
+        let mut items: Vec<(Option<ZStr>, Zval)> = Vec::new();
+        match &v {
+            Zval::Arr(a) => {
+                for (k, v) in a.iter() {
+                    match k {
+                        Key::Int(_) => items.push((None, v.deref())),
+                        Key::Str(s) => items.push((Some(s.clone()), v.deref())),
+                    }
+                }
+            }
+            Zval::Obj(o) if o.ce().is_subclass_of_name(b"traversable") => {
+                let o = o.clone();
+                let mut bad = false;
+                self.iterate_object(&o, &mut |vm, k, v| {
+                    match k {
+                        Zval::Long(_) => items.push((None, v)),
+                        Zval::Str(s) => items.push((Some(s), v)),
+                        _ => {
+                            vm.plain_error("Keys must be of type int|string during argument unpacking");
+                            bad = true;
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if bad || self.exception.is_some() {
+                    return;
+                }
+            }
+            _ => {
+                self.type_error("Only arrays and Traversables can be unpacked");
+                return;
+            }
+        }
+        for (name, v) in items {
+            let Some(call) = self.frames[fi].calls.last() else { return };
+            let func = call.func.clone();
+            if name.is_none() && call.has_named {
+                self.plain_error("Cannot use positional argument after named argument during unpacking");
+                return;
+            }
+            let pidx = match &name {
+                Some(n) => Self::param_index(&func, n),
+                None => Some(call.args.len()),
+            };
+            let by_ref = call.magic_name.is_none() && pidx.is_some_and(|i| func.arg_by_ref(i));
+            let v = if by_ref { Zval::Ref(ZRef::new(v)) } else { v };
+            self.push_arg(fi, name, pidx, v);
+            if self.exception.is_some() {
+                return;
+            }
+        }
+    }
+
+    // ---- DO_FCALL -----------------------------------------------------------------------------------
+
+    pub(crate) fn op_do_fcall(&mut self, fi: usize, op: &Op) {
+        let Some(call) = self.frames[fi].calls.pop() else { return };
+        let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+        self.do_call(fi, call, op.result, unused, false);
+    }
+
+    /// Execute a prepared call. User functions push a frame (unless
+    /// `nested`, in which case the frame runs to completion here and the
+    /// result is returned via `nested_ret`).
+    pub(crate) fn do_call(&mut self, fi: usize, mut call: Call, ret: Operand, unused: bool, nested: bool) -> Option<Zval> {
+        if let Some(name) = call.magic_name.take() {
+            // __call / __callStatic trampoline
+            let mut arr = ZArray::from_list(std::mem::take(&mut call.args).into_iter().map(|v| if v.is_undef() { Zval::Null } else { v }).collect());
+            if let Some(named) = call.named.take() {
+                for (k, v) in named.iter() {
+                    arr.set(k.clone(), v.clone());
+                }
+            }
+            call.args = vec![Zval::Str(name), Zval::arr(arr)];
+        }
+        let func = call.func.clone();
+        if func.flags & (acc::DEPRECATED | acc::NODISCARD) != 0 {
+            self.function_attribute_diagnostics(&func, unused);
+            if self.exception.is_some() {
+                return None;
+            }
+        }
+        if self.frames.len() >= MAX_FRAMES {
+            self.plain_error("Maximum call stack size of 8339456 bytes reached. Infinite recursion?");
+            return None;
+        }
+        match &func.body {
+            FuncBody::User(oa) => {
+                let oa = oa.clone();
+                let mut f = Frame::new(func.clone(), Some(oa));
+                let nparams = func.num_params();
+                let n = call.args.len();
+                let mut args = std::mem::take(&mut call.args).into_iter();
+                for i in 0..n.min(nparams) {
+                    f.slots[i] = args.next().unwrap();
+                }
+                for v in args {
+                    f.args.push(v);
+                }
+                f.num_args = n as u32;
+                f.named_extra = call.named.take();
+                f.this = call.this.take();
+                f.called_scope = call.called_scope.take().or_else(|| f.scope.clone());
+                if let Some(c) = call.closure.take() {
+                    self.setup_closure_frame(&mut f, c);
+                }
+                f.ret_op = ret;
+                f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
+                if call.is_ctor {
+                    f.flags |= fflags::CTOR;
+                }
+                if unused {
+                    f.flags |= fflags::RESULT_UNUSED;
+                }
+                if nested {
+                    f.flags |= fflags::NESTED;
+                    let base = self.frames.len();
+                    self.frames.push(f);
+                    self.execute(base);
+                    if self.exception.is_some() || self.exiting || self.bailout {
+                        return None;
+                    }
+                    return Some(std::mem::take(&mut self.nested_ret));
+                }
+                self.frames.push(f);
+                None
+            }
+            FuncBody::Builtin(h) => {
+                let h = *h;
+                let strict = self.frame_strict(fi);
+                let mut args = std::mem::take(&mut call.args);
+                if !self.prepare_builtin_args(&func, &mut args, call.named.as_deref(), strict) {
+                    return None;
+                }
+                let mut f = Frame::new(func.clone(), None);
+                f.flags |= fflags::INTERNAL;
+                if strict {
+                    f.flags |= fflags::STRICT_CALLER;
+                }
+                f.this = call.this.take();
+                f.called_scope = call.called_scope.take().or_else(|| f.scope.clone());
+                if let Some(c) = call.closure.take() {
+                    f.closure = Some(c);
+                }
+                f.num_args = args.len() as u32;
+                f.args = args;
+                f.named_extra = call.named.take();
+                f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
+                self.frames.push(f);
+                let idx = self.frames.len() - 1;
+                let args_ptr: *mut [Zval] = &mut self.frames[idx].args[..];
+                let r = h(self, unsafe { &mut *args_ptr });
+                // pop the internal frame (it must be on top again)
+                let f = self.frames.pop();
+                drop(f);
+                if crate::object::dtors_pending() {
+                    self.run_dtors_safe();
+                }
+                if self.exception.is_some() || self.exiting || self.bailout {
+                    return None;
+                }
+                if nested {
+                    return Some(r);
+                }
+                if call.is_ctor {
+                    return None;
+                }
+                self.set(fi, ret, r);
+                None
+            }
+            FuncBody::None => {
+                self.plain_error(format!("Cannot call abstract method {}()", super::errors::func_display_name(&func)));
+                None
+            }
+        }
+    }
+
+    fn run_dtors_safe(&mut self) {
+        let saved = self.exception.take();
+        self.run_dtors();
+        if let Some(prev) = saved {
+            match self.exception.clone() {
+                Some(cur) => super::errors::set_previous(&cur, &prev),
+                None => self.exception = Some(prev),
+            }
+        }
+    }
+
+    /// #[\Deprecated] and #[\NoDiscard] handling at call time.
+    fn function_attribute_diagnostics(&mut self, func: &Rc<Func>, unused: bool) {
+        if func.flags & acc::DEPRECATED != 0 {
+            let (kind, name) = match func.scope {
+                Some(_) => ("Method", super::errors::func_display_name(func)),
+                None => ("Function", func.name.to_string_lossy()),
+            };
+            let attr = func.attrs.iter().find(|a| a.name.eq_ignore_ascii_case(b"Deprecated"));
+            let mut since = String::new();
+            let mut message = String::new();
+            if let Some(a) = attr {
+                for (i, (n, v)) in a.args.iter().enumerate() {
+                    let val = self.eval_const_expr(v, None, None).unwrap_or(Zval::Null);
+                    let s = String::from_utf8_lossy(&self.zval_to_bytes_silent(&val)).into_owned();
+                    let key = n.as_ref().map(|n| n.to_string_lossy());
+                    match (key.as_deref(), i) {
+                        (Some("message"), _) | (None, 0) => message = s,
+                        (Some("since"), _) | (None, 1) => since = s,
+                        _ => {}
+                    }
+                }
+            }
+            let mut msg = format!("{kind} {name}() is deprecated");
+            if !since.is_empty() {
+                msg.push_str(&format!(" since {since}"));
+            }
+            if !message.is_empty() {
+                msg.push_str(&format!(", {message}"));
+            }
+            let level = if func.is_user() { super::E::USER_DEPRECATED } else { super::E::DEPRECATED };
+            self.error(level, msg);
+        }
+        if func.flags & acc::NODISCARD != 0 && unused {
+            let attr = func.attrs.iter().find(|a| a.name.eq_ignore_ascii_case(b"NoDiscard"));
+            let mut message = String::new();
+            if let Some(a) = attr {
+                if let Some((_, v)) = a.args.first() {
+                    let val = self.eval_const_expr(v, None, None).unwrap_or(Zval::Null);
+                    message = String::from_utf8_lossy(&self.zval_to_bytes_silent(&val)).into_owned();
+                }
+            }
+            let (kind, name) = match func.scope {
+                Some(_) => ("method", super::errors::func_display_name(func)),
+                None => ("function", func.name.to_string_lossy()),
+            };
+            let mut msg = format!("The return value of {kind} {name}() should either be used or intentionally ignored by casting it as (void)");
+            if !message.is_empty() {
+                msg.push_str(&format!(", {message}"));
+            }
+            let level = if func.is_user() { super::E::USER_WARNING } else { super::E::WARNING };
+            self.error(level, msg);
+        }
+    }
+
+    /// ZPP for builtins: argument count, named-arg defaults, type coercion.
+    fn prepare_builtin_args(&mut self, func: &Rc<Func>, args: &mut Vec<Zval>, named: Option<&ZArray>, strict: bool) -> bool {
+        let nparams = func.num_params();
+        let variadic = func.is_variadic();
+        let required = func.required as usize;
+        let n = args.len();
+        let fname = super::errors::func_display_name(func);
+        if func.flags & acc::USER_ARG_INFO == 0 {
+            if n < required {
+                let exact = !variadic && required == nparams;
+                self.throw_error(
+                    "ArgumentCountError",
+                    format!(
+                        "{fname}() expects {} {required} argument{}, {n} given",
+                        if exact { "exactly" } else { "at least" },
+                        if required == 1 { "" } else { "s" }
+                    ),
+                );
+                return false;
+            }
+            if !variadic && n > nparams {
+                let exact = required == nparams;
+                self.throw_error(
+                    "ArgumentCountError",
+                    format!(
+                        "{fname}() expects {} {nparams} argument{}, {n} given",
+                        if exact { "exactly" } else { "at most" },
+                        if nparams == 1 { "" } else { "s" }
+                    ),
+                );
+                return false;
+            }
+        }
+        // named-arg gaps: defaults
+        for i in 0..n.min(nparams) {
+            if args[i].is_undef() {
+                let p = &func.params[i];
+                match &p.default {
+                    Some(d) => {
+                        let d = d.clone();
+                        let Some(v) = self.eval_const_expr(&d, None, None) else { return false };
+                        args[i] = v;
+                    }
+                    None => {
+                        self.throw_error(
+                            "ArgumentCountError",
+                            format!("{fname}(): Argument #{} (${}) not passed", i + 1, p.name.to_string_lossy()),
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+        let _ = named;
+        // coercion
+        for i in 0..args.len() {
+            let p = if i < nparams {
+                &func.params[i]
+            } else if variadic {
+                func.params.last().unwrap()
+            } else {
+                continue;
+            };
+            if p.by_ref {
+                continue;
+            }
+            if let Some(t) = &p.ty {
+                let t = t.clone();
+                let v = std::mem::take(&mut args[i]);
+                match self.coerce_arg(&v, &t, strict, true, func, i + 1) {
+                    Some(nv) => args[i] = nv,
+                    None => return false,
+                }
+            }
+        }
+        true
+    }
+
+    // ---- RECV / RETURN --------------------------------------------------------------------------------
+
+    pub(crate) fn op_recv(&mut self, fi: usize, op: &Op) {
+        let Operand::Const(li) = op.op1 else { return };
+        let argno = match self.lit(fi, li) {
+            Zval::Long(l) => l as usize,
+            _ => return,
+        };
+        let i = argno - 1;
+        let func = self.frames[fi].func.clone();
+        let num_args = self.frames[fi].num_args as usize;
+        let strict_caller = fi > 0 && self.frames[fi - 1].oa.as_ref().is_some_and(|o| o.strict_types);
+        match op.code {
+            Opcode::Recv => {
+                if i >= num_args {
+                    self.missing_arg_error(fi);
+                    return;
+                }
+                if self.frames[fi].slots[i].is_undef() {
+                    self.throw_error(
+                        "ArgumentCountError",
+                        format!(
+                            "{}(): Argument #{argno} (${}) not passed",
+                            super::errors::func_display_name(&func),
+                            func.params[i].name.to_string_lossy()
+                        ),
+                    );
+                    return;
+                }
+                if let Some(t) = func.params[i].ty.clone() {
+                    self.verify_recv(fi, &func, i, &t, strict_caller);
+                }
+            }
+            Opcode::RecvInit => {
+                let passed = i < num_args && !self.frames[fi].slots[i].is_undef();
+                if !passed {
+                    let v = match op.op2 {
+                        Operand::Const(j) => self.lit(fi, j),
+                        _ => {
+                            let oa = self.frames[fi].oa.clone().unwrap();
+                            let e = oa.cexprs[(op.ext - 1) as usize].clone();
+                            let scope = self.frames[fi].scope.clone();
+                            let called = self.frames[fi].called_scope.clone();
+                            let Some(v) = self.eval_const_expr(&e, scope.as_ref(), called.as_ref()) else { return };
+                            v
+                        }
+                    };
+                    self.frames[fi].slots[i] = v;
+                    if !matches!(op.op2, Operand::Const(_)) {
+                        if let Some(t) = func.params[i].ty.clone() {
+                            self.verify_recv(fi, &func, i, &t, false);
+                        }
+                    }
+                } else if let Some(t) = func.params[i].ty.clone() {
+                    self.verify_recv(fi, &func, i, &t, strict_caller);
+                }
+            }
+            _ => {
+                // variadic: collect the remaining args
+                let extra = std::mem::take(&mut self.frames[fi].args);
+                let named = self.frames[fi].named_extra.take();
+                let mut arr = ZArray::new();
+                let p = func.params[i].clone();
+                for (k, v) in extra.into_iter().enumerate() {
+                    let v = match &p.ty {
+                        Some(t) if !p.by_ref => {
+                            let t = t.clone();
+                            match self.coerce_user_arg(fi, &func, i + k, &t, v, strict_caller) {
+                                Some(v) => v,
+                                None => return,
+                            }
+                        }
+                        _ => v,
+                    };
+                    arr.push(v);
+                }
+                if let Some(named) = named {
+                    for (k, v) in named.iter() {
+                        let v = match &p.ty {
+                            Some(t) if !p.by_ref => {
+                                let t = t.clone();
+                                match self.coerce_user_arg(fi, &func, i, &t, v.clone(), strict_caller) {
+                                    Some(v) => v,
+                                    None => return,
+                                }
+                            }
+                            _ => v.clone(),
+                        };
+                        arr.set(k.clone(), v);
+                    }
+                }
+                self.frames[fi].slots[i] = Zval::arr(arr);
+            }
+        }
+    }
+
+    fn verify_recv(&mut self, fi: usize, func: &Rc<Func>, i: usize, t: &crate::types::TypeDecl, strict: bool) {
+        let v = self.frames[fi].slots[i].clone();
+        if let Zval::Ref(r) = &v {
+            let inner = r.get();
+            if let Some(nv) = self.coerce_user_arg(fi, func, i, t, inner, strict) {
+                r.set(nv);
+            }
+            return;
+        }
+        if let Some(nv) = self.coerce_user_arg(fi, func, i, t, v, strict) {
+            self.frames[fi].slots[i] = nv;
+        }
+    }
+
+    fn missing_arg_error(&mut self, fi: usize) {
+        let func = self.frames[fi].func.clone();
+        let n = self.frames[fi].num_args;
+        let req = func.required;
+        let exact = if req as usize == func.num_params() { "exactly" } else { "at least" };
+        let caller_user = fi > 0 && self.frames[fi - 1].is_user();
+        let msg = if caller_user {
+            let cf = &self.frames[fi - 1];
+            let file = cf.oa.as_ref().unwrap().filename.to_string_lossy();
+            let line = cf.line();
+            format!(
+                "Too few arguments to function {}(), {n} passed in {file} on line {line} and {exact} {req} expected",
+                super::errors::func_display_name(&func)
+            )
+        } else {
+            format!(
+                "Too few arguments to function {}(), {n} passed and {exact} {req} expected",
+                super::errors::func_display_name(&func)
+            )
+        };
+        self.throw_error("ArgumentCountError", msg);
+    }
+
+    pub(crate) fn op_return(&mut self, fi: usize, op: &Op) {
+        let by_ref = op.code == Opcode::ReturnByRef;
+        let v = if by_ref {
+            match self.rd_raw(fi, op.op1) {
+                Zval::Ref(r) => Zval::Ref(r),
+                v => {
+                    if !matches!(op.op1, Operand::Cv(_)) {
+                        self.notice("Only variable references should be returned by reference");
+                    }
+                    match op.op1 {
+                        Operand::Cv(i) => Zval::Ref(super::make_ref(&mut self.frames[fi].slots[i as usize])),
+                        _ => Zval::Ref(ZRef::new(v)),
+                    }
+                }
+            }
+        } else {
+            self.rd(fi, op.op1)
+        };
+        self.leave_frame(fi, v);
+    }
+
+    /// Pop frame `fi` (the top) and deliver its return value.
+    pub(crate) fn leave_frame(&mut self, fi: usize, v: Zval) {
+        debug_assert_eq!(fi + 1, self.frames.len());
+        if self.frames[fi].flags & fflags::MAIN != 0 {
+            self.main_finished = true;
+            self.nested_ret = v;
+            return;
+        }
+        let f = self.frames.pop().unwrap();
+        if f.flags & fflags::GENERATOR != 0 {
+            self.generator_returned(f, v);
+            return;
+        }
+        let flags = f.flags;
+        let ret = f.ret_op;
+        drop(f);
+        if flags & fflags::NESTED != 0 {
+            self.nested_ret = v;
+        } else if flags & fflags::CTOR == 0 {
+            if let Some(caller) = self.frames.last_mut() {
+                match ret {
+                    Operand::Tmp(i) | Operand::Cv(i) => caller.slots[i as usize] = v,
+                    _ => {}
+                }
+            }
+        }
+        if crate::object::dtors_pending() {
+            self.run_dtors_safe();
+        }
+    }
+
+    pub(crate) fn op_verify_return_type(&mut self, fi: usize, op: &Op) {
+        let func = self.frames[fi].func.clone();
+        let Some(t) = func.ret_type.clone() else {
+            let v = self.rd_raw(fi, op.op1);
+            self.set(fi, op.result, v);
+            return;
+        };
+        if op.op1.is_unused() {
+            // implicit return
+            if t.is_never() {
+                self.type_error(format!(
+                    "{}(): never-returning {} must not implicitly return",
+                    super::errors::func_display_name(&func),
+                    if func.scope.is_some() { "method" } else { "function" }
+                ));
+            } else if !t.is_void() && !t.allows_null() || (t.mask & crate::types::mask::NULL == 0 && !t.is_void()) {
+                self.type_error(format!(
+                    "{}(): Return value must be of type {}, none returned",
+                    super::errors::func_display_name(&func),
+                    self.type_display(&t, &func, fi)
+                ));
+            }
+            return;
+        }
+        let strict = self.frames[fi].oa.as_ref().is_some_and(|o| o.strict_types);
+        let raw = self.rd_raw(fi, op.op1);
+        let (is_ref, v) = match &raw {
+            Zval::Ref(r) => (Some(r.clone()), r.get()),
+            v => (None, v.clone()),
+        };
+        if let Some(nv) = self.coerce_return(fi, &func, &t, v, strict) {
+            match is_ref {
+                Some(r) => {
+                    r.set(nv);
+                    self.set(fi, op.result, Zval::Ref(r));
+                }
+                None => self.set(fi, op.result, nv),
+            }
+        }
+    }
+
+    // ---- calling from native code ---------------------------------------------------------------------
+
+    /// Call a callable value with arguments (`call_user_function`).
+    /// Returns None if an exception was thrown or the value isn't callable.
+    pub fn call_value(&mut self, cb: &Zval, args: Vec<Zval>) -> Option<Zval> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let fi = self.caller_frame_idx();
+        let call = self.callable_to_call(fi, cb, false)?;
+        self.invoke_call(call, args)
+    }
+
+    /// Call with named arguments (array with string keys = named).
+    pub fn call_value_named(&mut self, cb: &Zval, args: &ZArray) -> Option<Zval> {
+        let fi = self.caller_frame_idx();
+        let mut call = self.callable_to_call(fi, cb, false)?;
+        for (k, v) in args.iter() {
+            match k {
+                Key::Int(_) => {
+                    if call.has_named {
+                        self.plain_error("Cannot use positional argument after named argument");
+                        return None;
+                    }
+                    let i = call.args.len();
+                    let v = if call.magic_name.is_none() && call.func.arg_by_ref(i) {
+                        match v {
+                            Zval::Ref(r) => Zval::Ref(r.clone()),
+                            v => {
+                                let fname = super::errors::func_display_name(&call.func);
+                                self.warn(format!(
+                                    "{fname}(): Argument #{} (${}) must be passed by reference, value given",
+                                    i + 1,
+                                    call.func.params.get(i).or(call.func.params.last()).map(|p| p.name.to_string_lossy()).unwrap_or_default()
+                                ));
+                                Zval::Ref(ZRef::new(v.clone()))
+                            }
+                        }
+                    } else {
+                        v.deref()
+                    };
+                    call.args.push(v);
+                }
+                Key::Str(s) => {
+                    call.has_named = true;
+                    let pidx = if call.magic_name.is_some() { None } else { Self::param_index(&call.func, s) };
+                    match pidx {
+                        Some(i) => {
+                            if i < call.args.len() && !call.args[i].is_undef() {
+                                self.plain_error(format!("Named parameter ${} overwrites previous argument", s.to_string_lossy()));
+                                return None;
+                            }
+                            while call.args.len() <= i {
+                                call.args.push(Zval::Undef);
+                            }
+                            call.args[i] = v.deref();
+                        }
+                        None => {
+                            if call.magic_name.is_none() && !call.func.is_variadic() && call.func.flags & acc::USER_ARG_INFO == 0 {
+                                self.plain_error(format!("Unknown named parameter ${}", s.to_string_lossy()));
+                                return None;
+                            }
+                            call.named.get_or_insert_with(|| Box::new(ZArray::new())).set(Key::Str(s.clone()), v.deref());
+                        }
+                    }
+                }
+            }
+        }
+        let fi = self.frames.len() - 1;
+        self.do_call(fi, call, Operand::Unused, false, true)
+    }
+
+    /// Invoke a prepared call with positional args, running to completion.
+    pub fn invoke_call(&mut self, mut call: Call, args: Vec<Zval>) -> Option<Zval> {
+        for (i, v) in args.into_iter().enumerate() {
+            let by_ref = call.magic_name.is_none() && call.func.arg_by_ref(i);
+            let v = if by_ref {
+                match v {
+                    Zval::Ref(r) => Zval::Ref(r),
+                    v => Zval::Ref(ZRef::new(v)),
+                }
+            } else {
+                v.unref()
+            };
+            call.args.push(v);
+        }
+        let fi = self.frames.len() - 1;
+        self.do_call(fi, call, Operand::Unused, false, true)
+    }
+
+    /// Call a method function on an object (destructors, magic methods).
+    pub fn call_method_func(&mut self, o: ZObj, f: Rc<Func>, args: Vec<Zval>) -> Option<Zval> {
+        let mut call = Call::new(f.clone());
+        call.called_scope = Some(o.ce().clone());
+        if !f.is_static() {
+            call.this = Some(o);
+        }
+        self.invoke_call(call, args)
+    }
+
+    /// Call a method by name with normal visibility rules from the current scope.
+    pub fn call_method_by_name(&mut self, obj: &Zval, lcname: &[u8], args: Vec<Zval>) -> Option<Zval> {
+        let Zval::Obj(o) = obj else { return None };
+        let f = o.ce().methods.get(lcname).cloned();
+        match f {
+            Some(f) => self.call_method_func(o.clone(), f, args),
+            None => {
+                if let Some(c) = o.ce().magic.call.clone() {
+                    let mut call = Call::new(c);
+                    call.this = Some(o.clone());
+                    call.called_scope = Some(o.ce().clone());
+                    call.magic_name = Some(ZStr::from_slice(lcname));
+                    return self.invoke_call(call, args);
+                }
+                let mut m = b"Call to undefined method ".to_vec();
+                m.extend_from_slice(o.class_name());
+                m.extend_from_slice(b"::");
+                m.extend_from_slice(lcname);
+                m.extend_from_slice(b"()");
+                self.throw_error_bytes("Error", &m);
+                None
+            }
+        }
+    }
+
+    /// `zend_is_callable_ex` (syntax_only = false). Returns the callable
+    /// name for error messages via `name_out`.
+    pub fn is_callable(&mut self, v: &Zval, name_out: Option<&mut ZStr>) -> bool {
+        let fi = self.caller_frame_idx();
+        let scope = self.scope_of(fi);
+        let name = callable_name(v);
+        if let Some(n) = name_out {
+            *n = name;
+        }
+        match v {
+            Zval::Str(s) => {
+                if let Some(p) = find_double_colon(s) {
+                    let Some(ce) = self.find_class(&s[..p]) else { return false };
+                    return self.method_callable(&ce, &s[p + 2..], scope.as_ref(), None);
+                }
+                self.find_function(s).is_some()
+            }
+            Zval::Arr(a) => {
+                if a.len() != 2 {
+                    return false;
+                }
+                let (Some(t), Some(Zval::Str(m))) = (a.get_int(0).map(|v| v.deref()), a.get_int(1).map(|v| v.deref())) else {
+                    return false;
+                };
+                match t {
+                    Zval::Obj(o) => {
+                        let ce = o.ce().clone();
+                        self.method_callable(&ce, &m, scope.as_ref(), Some(&o))
+                    }
+                    Zval::Str(c) => match self.find_class(&c) {
+                        Some(ce) => self.method_callable(&ce, &m, scope.as_ref(), None),
+                        None => false,
+                    },
+                    _ => false,
+                }
+            }
+            Zval::Obj(o) => o.ce().lcname.as_bytes() == b"closure" || o.ce().magic.invoke.is_some(),
+            Zval::Ref(r) => {
+                let v = r.get();
+                self.is_callable(&v, None)
+            }
+            _ => false,
+        }
+    }
+
+    fn method_callable(&mut self, ce: &Rc<ClassEntry>, m: &[u8], scope: Option<&Rc<ClassEntry>>, obj: Option<&ZObj>) -> bool {
+        let m = match find_double_colon(m) {
+            Some(p) => &m[p + 2..],
+            None => m,
+        };
+        let lc = m.to_ascii_lowercase();
+        match ce.methods.get(lc.as_slice()).cloned() {
+            Some(f) => {
+                if f.is_abstract() {
+                    return false;
+                }
+                if obj.is_none() && !f.is_static() {
+                    // non-static method callable statically only with a compatible $this
+                    let fi = self.caller_frame_idx();
+                    match &self.frames[fi].this {
+                        Some(t) if t.ce().instance_of(ce) => {}
+                        _ => return false,
+                    }
+                }
+                match self.find_method(ce, m, scope) {
+                    MethodLookup::Found(_) => true,
+                    MethodLookup::Magic(_) => true,
+                    _ => false,
+                }
+            }
+            None => {
+                if obj.is_some() {
+                    ce.magic.call.is_some()
+                } else {
+                    ce.magic.callstatic.is_some()
+                }
+            }
+        }
+    }
+
+    pub(crate) fn op_callable_convert(&mut self, fi: usize, op: &Op) {
+        let Some(call) = self.frames[fi].calls.pop() else { return };
+        let c = self.closure_from_call(call);
+        if let Some(c) = c {
+            self.set(fi, op.result, Zval::Obj(c));
+        }
+    }
+}
+
+pub fn find_double_colon(s: &[u8]) -> Option<usize> {
+    s.windows(2).position(|w| w == b"::")
+}
+
+/// `zend_get_callable_name_ex`.
+pub fn callable_name(v: &Zval) -> ZStr {
+    match v {
+        Zval::Str(s) => s.clone(),
+        Zval::Arr(a) => {
+            let t = a.get_int(0).map(|v| v.deref());
+            let m = a.get_int(1).map(|v| v.deref());
+            match (t, m) {
+                (Some(Zval::Obj(o)), Some(Zval::Str(m))) => {
+                    let mut s = o.class_name().to_vec();
+                    s.extend_from_slice(b"::");
+                    s.extend_from_slice(&m);
+                    ZStr::new(s)
+                }
+                (Some(Zval::Str(c)), Some(Zval::Str(m))) => {
+                    let mut s = c.to_vec();
+                    s.extend_from_slice(b"::");
+                    s.extend_from_slice(&m);
+                    ZStr::new(s)
+                }
+                _ => ZStr::from("Array"),
+            }
+        }
+        Zval::Obj(o) => {
+            let mut s = o.class_name().to_vec();
+            s.extend_from_slice(b"::__invoke");
+            ZStr::new(s)
+        }
+        Zval::Ref(r) => callable_name(&r.borrow()),
+        _ => ZStr::from(match v {
+            Zval::Null | Zval::Undef => "",
+            _ => "",
+        }),
+    }
+}

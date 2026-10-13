@@ -1,0 +1,806 @@
+//! The executor (`zend_execute.c` / `zend_vm_def.h`).
+
+pub mod calls;
+pub mod classes;
+pub mod closure;
+pub mod consteval;
+pub mod errors;
+pub mod execute;
+pub mod fmt;
+pub mod generator;
+pub mod include;
+pub mod iter;
+pub mod objects;
+pub mod ops;
+pub mod output;
+pub mod paths;
+pub mod typecheck;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::array::ZArray;
+use crate::class::ClassEntry;
+use crate::func::{Func, FuncBody};
+use crate::object::ZObj;
+use crate::opcode::{OpArray, Operand};
+use crate::zval::{ZRef, ZStr, Zval};
+
+pub use errors::E;
+
+/// Frame flags.
+pub mod fflags {
+    /// return to native code (nested execute) instead of a caller op
+    pub const NESTED: u32 = 1 << 0;
+    /// constructor call: discard the return value
+    pub const CTOR: u32 = 1 << 1;
+    /// include/require frame (shares the caller's variables)
+    pub const INCLUDE: u32 = 1 << 2;
+    pub const EVAL: u32 = 1 << 3;
+    /// running generator body
+    pub const GENERATOR: u32 = 1 << 4;
+    /// the main script frame
+    pub const MAIN: u32 = 1 << 5;
+    /// called with strict_types caller (for internal functions)
+    pub const STRICT_CALLER: u32 = 1 << 6;
+    /// internal (builtin) function frame
+    pub const INTERNAL: u32 = 1 << 7;
+    /// the result of this call is unused (NoDiscard)
+    pub const RESULT_UNUSED: u32 = 1 << 8;
+    /// a property hook frame
+    pub const HOOK: u32 = 1 << 9;
+    /// shutdown / destructor call: don't report as nested
+    pub const DTOR: u32 = 1 << 10;
+}
+
+/// A call being prepared by INIT_* and SEND_* ops.
+pub struct Call {
+    pub func: Rc<Func>,
+    pub this: Option<ZObj>,
+    pub called_scope: Option<Rc<ClassEntry>>,
+    pub closure: Option<ZObj>,
+    pub args: Vec<Zval>,
+    /// named args not matching a parameter (collected by variadics)
+    pub named: Option<Box<ZArray>>,
+    pub has_named: bool,
+    /// `__call`/`__callStatic` trampoline: the original method name
+    pub magic_name: Option<ZStr>,
+    /// constructor call from NEW
+    pub is_ctor: bool,
+    /// the function was found via a dynamic callable (`$f()`, callbacks)
+    pub dynamic: bool,
+}
+
+impl Call {
+    pub fn new(func: Rc<Func>) -> Call {
+        Call {
+            func,
+            this: None,
+            called_scope: None,
+            closure: None,
+            args: Vec::new(),
+            named: None,
+            has_named: false,
+            magic_name: None,
+            is_ctor: false,
+            dynamic: false,
+        }
+    }
+}
+
+/// A write-path segment (FETCH_DIM_W / FETCH_OBJ_W chain).
+pub enum Seg {
+    /// `[key]`, `None` = append
+    Dim(Option<Zval>),
+    Obj(Zval),
+}
+
+#[derive(Default)]
+pub enum PathBase {
+    #[default]
+    None,
+    /// CV or TMP slot
+    Slot(u32),
+    /// an owned temporary value (call results)
+    Value(Zval),
+    This,
+    /// static property storage cell
+    Static(Rc<RefCell<Zval>>, Rc<crate::class::PropInfo>),
+    VarVar(ZStr),
+    Global(ZStr),
+}
+
+#[derive(Default)]
+pub struct Path {
+    pub base: PathBase,
+    pub segs: Vec<Seg>,
+}
+
+pub struct Frame {
+    pub func: Rc<Func>,
+    pub oa: Option<Rc<OpArray>>,
+    pub ip: u32,
+    pub slots: Vec<Zval>,
+    pub this: Option<ZObj>,
+    /// class scope for visibility checks (`EG(fake_scope)`/func scope)
+    pub scope: Option<Rc<ClassEntry>>,
+    /// late static binding class
+    pub called_scope: Option<Rc<ClassEntry>>,
+    pub calls: Vec<Call>,
+    /// builtins: all args; user functions: args beyond the declared params
+    pub args: Vec<Zval>,
+    pub num_args: u32,
+    pub ret_op: Operand,
+    pub flags: u32,
+    pub path: Path,
+    /// variables not in CVs (dynamic `$$x`, extract())
+    pub sym: Option<Box<ZArray>>,
+    pub closure: Option<ZObj>,
+    pub generator: Option<std::rc::Weak<crate::object::ZObject>>,
+    /// foreach iterators by TMP slot
+    pub iters: Vec<(u32, iter::FeIter)>,
+    pub named_extra: Option<Box<ZArray>>,
+    /// line of the op that called into this frame (for internal frames)
+    pub call_line: u32,
+    /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
+    /// like Zend's ZEND_LIVE_SILENCE live ranges
+    pub silence: Vec<(u32, i64)>,
+}
+
+impl Frame {
+    pub fn new(func: Rc<Func>, oa: Option<Rc<OpArray>>) -> Frame {
+        let n = oa.as_ref().map(|o| o.num_slots as usize).unwrap_or(0);
+        let scope = func.scope.map(crate::class::class_by_id);
+        Frame {
+            func,
+            oa,
+            ip: 0,
+            slots: vec![Zval::Undef; n],
+            this: None,
+            scope,
+            called_scope: None,
+            calls: Vec::new(),
+            silence: Vec::new(),
+            args: Vec::new(),
+            num_args: 0,
+            ret_op: Operand::Unused,
+            flags: 0,
+            path: Path::default(),
+            sym: None,
+            closure: None,
+            generator: None,
+            iters: Vec::new(),
+            named_extra: None,
+            call_line: 0,
+        }
+    }
+
+    pub fn is_user(&self) -> bool {
+        self.oa.is_some()
+    }
+
+    /// Current source line (line of the op being executed).
+    pub fn line(&self) -> u32 {
+        match &self.oa {
+            Some(oa) => {
+                let i = (self.ip as usize).saturating_sub(1);
+                oa.ops.get(i).map(|o| o.line).unwrap_or(oa.line_start)
+            }
+            None => self.call_line,
+        }
+    }
+}
+
+/// A defined constant.
+#[derive(Clone)]
+pub struct Constant {
+    pub value: Zval,
+    /// defined by the engine (persistent) vs user
+    pub internal: bool,
+}
+
+/// Output buffer level (`ob_start`).
+pub struct ObBuffer {
+    pub data: Vec<u8>,
+    pub callback: Option<Zval>,
+    pub chunk_size: usize,
+    pub flags: i64,
+    pub name: ZStr,
+}
+
+pub struct Vm {
+    pub frames: Vec<Frame>,
+    pub functions: HashMap<ZStr, Rc<Func>>,
+    /// user functions in declaration order (get_defined_functions)
+    pub user_function_order: Vec<ZStr>,
+    pub classes: HashMap<ZStr, Rc<ClassEntry>>,
+    pub class_order: Vec<ZStr>,
+    pub constants: HashMap<ZStr, Constant>,
+    pub constant_order: Vec<ZStr>,
+    pub exception: Option<ZObj>,
+    /// exit() was called: unwinding
+    pub exiting: bool,
+    pub exit_status: i32,
+    /// fatal error raised: stop executing
+    pub bailout: bool,
+    pub ob: Vec<ObBuffer>,
+    pub out: std::io::BufWriter<std::io::Stdout>,
+    /// bytes written to the real stdout so far
+    pub headers_sent: bool,
+    pub error_reporting: i64,
+    /// stack of (handler, mask)
+    pub error_handlers: Vec<(Zval, i64)>,
+    pub exception_handlers: Vec<Zval>,
+    pub in_error_handler: u32,
+    pub included: HashSet<ZStr>,
+    pub included_order: Vec<ZStr>,
+    pub ini: HashMap<ZStr, ZStr>,
+    pub precision: i32,
+    pub serialize_precision: i32,
+    pub main_file: ZStr,
+    pub shutdown_functions: Vec<(Zval, Vec<Zval>)>,
+    pub autoloaders: Vec<Zval>,
+    /// classes currently being autoloaded (recursion guard)
+    pub autoloading: HashSet<ZStr>,
+    /// return value handed back by a nested execute
+    pub nested_ret: Zval,
+    pub last_error: Option<(i64, String, ZStr, u32)>,
+    /// lowercase builtin function name -> handler
+    pub builtin_fns: HashMap<&'static [u8], crate::func::BuiltinFn>,
+    pub cwd: ZStr,
+    pub argv: Vec<ZStr>,
+    /// set_include_path
+    pub include_path: ZStr,
+    /// depth of nested native->VM calls (stack overflow guard)
+    pub depth: u32,
+    pub assertions: i64,
+    /// cached closures for first-class callables of builtin functions
+    pub rand: crate::builtins::math::RandState,
+    pub ext: crate::builtins::ExtState,
+    pub halt_offsets: HashMap<ZStr, usize>,
+    /// a fatal error stack trace collector (8.5 fatal_error_backtraces)
+    pub in_shutdown: bool,
+    pub strict_types_main: bool,
+    /// the main script returned (its frame stays as the global scope)
+    pub main_finished: bool,
+    /// native behavior for the builtin class being linked
+    pub pending_builtin: Option<&'static crate::builtins::BuiltinClass>,
+}
+
+pub(crate) struct Env<'a> {
+    pub vm: &'a Vm,
+}
+
+impl crate::compile::CompileEnv for Env<'_> {
+    fn class_exists(&self, lcname: &[u8]) -> bool {
+        self.vm.classes.contains_key(lcname) || crate::builtins::classes::is_builtin_class(lcname)
+    }
+    fn function_exists(&self, lcname: &[u8]) -> bool {
+        self.vm.functions.contains_key(lcname) || self.vm.builtin_fns.contains_key(lcname)
+    }
+}
+
+/// Compile environment for builtin stubs: nothing is "already declared".
+pub struct StubEnv;
+
+impl crate::compile::CompileEnv for StubEnv {
+    fn class_exists(&self, _: &[u8]) -> bool {
+        false
+    }
+    fn function_exists(&self, _: &[u8]) -> bool {
+        false
+    }
+}
+
+impl Vm {
+    pub fn new() -> Vm {
+        let mut vm = Vm {
+            frames: Vec::new(),
+            functions: HashMap::new(),
+            user_function_order: Vec::new(),
+            classes: HashMap::new(),
+            class_order: Vec::new(),
+            constants: HashMap::new(),
+            constant_order: Vec::new(),
+            exception: None,
+            exiting: false,
+            exit_status: 0,
+            bailout: false,
+            ob: Vec::new(),
+            out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
+            headers_sent: false,
+            error_reporting: E::ALL,
+            error_handlers: Vec::new(),
+            exception_handlers: Vec::new(),
+            in_error_handler: 0,
+            included: HashSet::new(),
+            included_order: Vec::new(),
+            ini: HashMap::new(),
+            precision: 14,
+            serialize_precision: -1,
+            main_file: ZStr::empty(),
+            shutdown_functions: Vec::new(),
+            autoloaders: Vec::new(),
+            autoloading: HashSet::new(),
+            nested_ret: Zval::Null,
+            last_error: None,
+            builtin_fns: HashMap::new(),
+            cwd: ZStr::empty(),
+            argv: Vec::new(),
+            include_path: ZStr::from(".:/usr/share/php"),
+            depth: 0,
+            assertions: 1,
+            rand: Default::default(),
+            ext: Default::default(),
+            halt_offsets: HashMap::new(),
+            in_shutdown: false,
+            strict_types_main: false,
+            main_finished: false,
+            pending_builtin: None,
+        };
+        // zend_reset_lc_ctype_locale()
+        unsafe {
+            if libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()).is_null() {
+                libc::setlocale(libc::LC_CTYPE, c"C".as_ptr());
+            }
+        }
+        vm.cwd = std::env::current_dir().map(|p| ZStr::from(p.to_string_lossy().into_owned())).unwrap_or_default();
+        crate::builtins::register(&mut vm);
+        vm
+    }
+
+    // ---- lookup -------------------------------------------------------------------------
+
+    /// Find a function by name (case-insensitive), materializing builtins.
+    pub fn find_function(&mut self, name: &[u8]) -> Option<Rc<Func>> {
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        let lc = name.to_ascii_lowercase();
+        if let Some(f) = self.functions.get(lc.as_slice()) {
+            return Some(f.clone());
+        }
+        let handler = *self.builtin_fns.get(lc.as_slice())?;
+        let f = crate::builtins::stubs::make_builtin_func(self, &lc, handler);
+        self.functions.insert(ZStr::new(lc), f.clone());
+        Some(f)
+    }
+
+    /// Find a declared class (no autoload).
+    pub fn find_class_noload(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        let lc = name.to_ascii_lowercase();
+        if let Some(c) = self.classes.get(lc.as_slice()) {
+            return Some(c.clone());
+        }
+        crate::builtins::classes::load_builtin_class(self, &lc)
+    }
+
+    /// `zend_lookup_class`: declared classes, then autoloaders.
+    pub fn find_class(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
+        if let Some(c) = self.find_class_noload(name) {
+            return Some(c);
+        }
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        if self.autoloaders.is_empty() || !crate::vm::classes::valid_class_name(name) {
+            return None;
+        }
+        let lc = ZStr::new(name.to_ascii_lowercase());
+        if self.autoloading.contains(&lc) {
+            return None;
+        }
+        self.autoloading.insert(lc.clone());
+        let loaders = self.autoloaders.clone();
+        for l in loaders {
+            let _ = self.call_value(&l, vec![Zval::Str(ZStr::from_slice(name))]);
+            if self.exception.is_some() {
+                break;
+            }
+            if let Some(c) = self.classes.get(&lc) {
+                let c = c.clone();
+                self.autoloading.remove(&lc);
+                return Some(c);
+            }
+        }
+        self.autoloading.remove(&lc);
+        self.classes.get(&lc).cloned()
+    }
+
+    pub fn lookup_constant(&mut self, name: &[u8]) -> Option<Zval> {
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        if let Some(c) = self.constants.get(name) {
+            return Some(c.value.clone());
+        }
+        // namespaced constants: namespace part is case-insensitive
+        if let Some(p) = name.iter().rposition(|&c| c == b'\\') {
+            let mut k = name[..p].to_ascii_lowercase();
+            k.extend_from_slice(&name[p..]);
+            if let Some(c) = self.constants.get(k.as_slice()) {
+                return Some(c.value.clone());
+            }
+        }
+        crate::builtins::constants::lazy_constant(self, name)
+    }
+
+    pub fn define_constant(&mut self, name: ZStr, value: Zval, internal: bool) -> bool {
+        let key = match name.iter().rposition(|&c| c == b'\\') {
+            Some(p) => {
+                let mut k = name[..p].to_ascii_lowercase();
+                k.extend_from_slice(&name[p..]);
+                ZStr::new(k)
+            }
+            None => name,
+        };
+        if self.constants.contains_key(&key) {
+            return false;
+        }
+        self.constant_order.push(key.clone());
+        self.constants.insert(key, Constant { value, internal });
+        true
+    }
+
+    // ---- frames / variables ------------------------------------------------------------
+
+    #[inline]
+    pub fn frame(&self) -> &Frame {
+        self.frames.last().unwrap()
+    }
+    #[inline]
+    pub fn frame_mut(&mut self) -> &mut Frame {
+        self.frames.last_mut().unwrap()
+    }
+
+    /// The innermost frame running user code.
+    pub fn user_frame_idx(&self) -> Option<usize> {
+        self.frames.iter().rposition(|f| f.is_user())
+    }
+
+    /// Current file and line (of the innermost user frame).
+    pub fn current_location(&self) -> (ZStr, u32) {
+        match self.user_frame_idx() {
+            Some(i) => {
+                let f = &self.frames[i];
+                (f.oa.as_ref().unwrap().filename.clone(), f.line())
+            }
+            None => (self.main_file.clone(), 0),
+        }
+    }
+
+    /// `$this` of the calling user code (for builtins that are methods, the
+    /// internal frame's this).
+    pub fn this(&self) -> Option<ZObj> {
+        self.frames.last().and_then(|f| f.this.clone())
+    }
+
+    /// The frame of the calling user code when inside a builtin.
+    pub fn caller_frame_idx(&self) -> usize {
+        let n = self.frames.len();
+        if n >= 2 && !self.frames[n - 1].is_user() {
+            n - 2
+        } else {
+            n - 1
+        }
+    }
+
+    /// Look up a variable of frame `fi` by name (no creation).
+    pub fn var_get(&self, fi: usize, name: &[u8]) -> Option<Zval> {
+        let f = &self.frames[fi];
+        if let Some(oa) = &f.oa {
+            if let Some(i) = oa.var_index(name) {
+                let v = &f.slots[i as usize];
+                return if v.is_undef() { None } else { Some(v.clone()) };
+            }
+        }
+        f.sym.as_ref().and_then(|s| s.get_str(name)).cloned()
+    }
+
+    /// Pointer to a variable slot of frame `fi`, creating it if needed.
+    pub fn var_slot(&mut self, fi: usize, name: &[u8]) -> &mut Zval {
+        let f = &mut self.frames[fi];
+        if let Some(oa) = &f.oa {
+            if let Some(i) = oa.var_index(name) {
+                return &mut f.slots[i as usize];
+            }
+        }
+        let sym = f.sym.get_or_insert_with(|| Box::new(ZArray::new()));
+        let k = crate::array::Key::Str(ZStr::from_slice(name));
+        let (p, _) = sym.lookup_or_insert(k, Zval::Undef);
+        sym.entry_at_pos_mut(p)
+    }
+
+    pub fn var_unset(&mut self, fi: usize, name: &[u8]) {
+        let f = &mut self.frames[fi];
+        if let Some(oa) = &f.oa {
+            if let Some(i) = oa.var_index(name) {
+                f.slots[i as usize] = Zval::Undef;
+                return;
+            }
+        }
+        if let Some(s) = &mut f.sym {
+            s.remove(&crate::array::Key::Str(ZStr::from_slice(name)));
+        }
+    }
+
+    /// The symbol table of frame `fi` as an array (get_defined_vars,
+    /// $GLOBALS): name => value (references preserved).
+    pub fn frame_symbols(&self, fi: usize) -> ZArray {
+        let f = &self.frames[fi];
+        let mut a = ZArray::new();
+        if let Some(oa) = &f.oa {
+            for (i, n) in oa.vars.iter().enumerate() {
+                let v = &f.slots[i];
+                if !v.is_undef() {
+                    a.set(crate::array::Key::Str(n.clone()), v.clone());
+                }
+            }
+        }
+        if let Some(s) = &f.sym {
+            for (k, v) in s.iter() {
+                if !v.is_undef() {
+                    a.set(k.clone(), v.clone());
+                }
+            }
+        }
+        a
+    }
+
+    /// Make variable `name` of frame `fi` a reference and return it.
+    pub fn var_ref(&mut self, fi: usize, name: &[u8]) -> ZRef {
+        let slot = self.var_slot(fi, name);
+        make_ref(slot)
+    }
+
+    // ---- running ---------------------------------------------------------------------------
+
+    /// Execute frames until the stack drops back to `base`.
+    pub fn run_until(&mut self, base: usize) {
+        self.execute(base);
+    }
+
+    /// Compile and run the main script.
+    pub fn run_main(&mut self, path: &str) -> i32 {
+        let abs = std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string());
+        let src = match std::fs::read(path) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("Could not open input file: {path}");
+                return 1;
+            }
+        };
+        self.main_file = ZStr::from(abs.clone());
+        self.included.insert(ZStr::from(abs.clone()));
+        self.included_order.push(ZStr::from(abs.clone()));
+        let src = strip_shebang(src);
+        match self.compile_source(&src, abs.as_bytes(), false) {
+            Some(oa) => {
+                let main = Rc::new(Func {
+                    name: ZStr::empty(),
+                    scope: None,
+                    flags: 0,
+                    params: Vec::new(),
+                    required: 0,
+                    ret_type: None,
+                    body: FuncBody::User(oa.clone()),
+                    attrs: Vec::new(),
+                    doc: None,
+                    line_start: 0,
+                    line_end: 0,
+                    trait_scope: None,
+                    hook: None,
+                    statics: Default::default(),
+                });
+                let mut f = Frame::new(main, Some(oa));
+                f.flags = fflags::MAIN | fflags::NESTED;
+                self.frames.push(f);
+                self.execute(0);
+                if self.exception.is_some() && !self.exiting {
+                    self.uncaught_exception();
+                }
+            }
+            None => {}
+        }
+        self.shutdown();
+        self.exit_status
+    }
+
+    /// Compile a file and list its opcodes (debugging aid).
+    pub fn dump_file(&mut self, path: &str) -> String {
+        let src = std::fs::read(path).unwrap_or_default();
+        let mut out = String::new();
+        let env = Env { vm: self };
+        match php_parser::parse(&src) {
+            Ok(prog) => match crate::compile::compile(&env, &prog, path.as_bytes(), &src, false) {
+                Ok((cf, _)) => {
+                    crate::opcode::dump(&cf.main, "main", &mut out);
+                    for f in &cf.functions {
+                        if let Some(o) = f.op_array() {
+                            crate::opcode::dump(o, &f.name.to_string_lossy(), &mut out);
+                        }
+                    }
+                    for c in &cf.classes {
+                        for m in &c.methods {
+                            if let Some(o) = m.op_array() {
+                                crate::opcode::dump(o, &format!("{}::{}", c.name.to_string_lossy(), m.name.to_string_lossy()), &mut out);
+                            }
+                        }
+                    }
+                }
+                Err(e) => out.push_str(&format!("compile error: {} line {}\n", e.msg, e.line)),
+            },
+            Err(e) => out.push_str(&format!("parse error: {} line {}\n", e.message, e.line)),
+        }
+        out
+    }
+
+    /// Request shutdown: shutdown functions, destructors, output flush.
+    pub fn shutdown(&mut self) {
+        let fatal = self.bailout;
+        self.bailout = false;
+        self.exiting = false;
+        self.run_shutdown_functions();
+        if !fatal && !self.bailout {
+            self.call_global_destructors();
+        }
+        self.ob_end_all();
+        use std::io::Write;
+        let _ = self.out.flush();
+    }
+
+    pub fn run_shutdown_functions(&mut self) {
+        let mut i = 0;
+        while i < self.shutdown_functions.len() {
+            let (cb, args) = self.shutdown_functions[i].clone();
+            self.exiting = false;
+            let _ = self.call_value(&cb, args);
+            if self.exception.is_some() && !self.exiting {
+                self.uncaught_exception();
+            }
+            if self.bailout {
+                return;
+            }
+            self.exiting = false;
+            i += 1;
+        }
+    }
+
+    /// `shutdown_destructors` + `zend_objects_store_call_destructors`.
+    pub fn call_global_destructors(&mut self) {
+        self.in_shutdown = true;
+        self.exiting = false;
+        // destroy globals (reverse order) whose only reference is the symbol table
+        if !self.frames.is_empty() {
+            loop {
+                let mut changed = false;
+                // dynamic symbols
+                let keys: Vec<crate::array::Key> = match &self.frames[0].sym {
+                    Some(sym) => sym.iter().map(|(k, _)| k.clone()).collect(),
+                    None => Vec::new(),
+                };
+                for k in keys.into_iter().rev() {
+                    let sole = match self.frames[0].sym.as_ref().and_then(|s| s.get(&k)) {
+                        Some(Zval::Obj(o)) => o.refcount() == 1,
+                        _ => false,
+                    };
+                    if sole {
+                        let removed = self.frames[0].sym.as_mut().and_then(|s| s.remove(&k));
+                        drop(removed);
+                        changed = true;
+                        self.run_dtors();
+                        if self.bailout {
+                            return;
+                        }
+                    }
+                }
+                let n = self.frames[0].slots.len();
+                for i in (0..n).rev() {
+                    let sole = matches!(&self.frames[0].slots[i], Zval::Obj(o) if o.refcount() == 1);
+                    if sole {
+                        let old = std::mem::take(&mut self.frames[0].slots[i]);
+                        drop(old);
+                        changed = true;
+                        self.run_dtors();
+                        if self.bailout {
+                            return;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        // remaining objects in creation (handle) order
+        for o in crate::object::live_objects() {
+            if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0 {
+                if let Some(d) = o.ce().magic.dtor.clone() {
+                    o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+                    self.call_destructor(&o, &d);
+                    if self.bailout {
+                        return;
+                    }
+                }
+            }
+        }
+        crate::object::set_no_dtors(true);
+    }
+
+    fn global_count(&self) -> usize {
+        let f = &self.frames[0];
+        f.slots.iter().filter(|v| !v.is_undef()).count() + f.sym.as_ref().map(|s| s.len()).unwrap_or(0)
+    }
+
+    /// Run queued destructors (objects whose last reference went away).
+    pub fn run_dtors(&mut self) {
+        while crate::object::dtors_pending() {
+            let q = crate::object::take_dtor_queue();
+            for rc in q {
+                let o = ZObj::from_rc(rc);
+                if let Some(d) = o.ce().magic.dtor.clone() {
+                    self.call_destructor(&o, &d);
+                }
+            }
+        }
+    }
+
+    pub fn call_destructor(&mut self, o: &ZObj, d: &Rc<Func>) {
+        if self.bailout {
+            return;
+        }
+        // a pending exception is preserved and chained like zend_objects_destroy_object
+        let saved = self.exception.take();
+        let saved_exiting = self.exiting;
+        if saved_exiting {
+            return;
+        }
+        let _ = self.call_method_func(o.clone(), d.clone(), Vec::new());
+        if let Some(prev) = saved {
+            match self.exception.clone() {
+                Some(cur) => {
+                    errors::set_previous(&cur, &prev);
+                }
+                None => self.exception = Some(prev),
+            }
+        }
+        if self.exception.is_some() && self.frames.len() <= 1 && self.in_shutdown {
+            self.uncaught_exception();
+        }
+    }
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Vm::new()
+    }
+}
+
+/// Turn a slot into a reference (ZVAL_MAKE_REF) and return it.
+pub fn make_ref(slot: &mut Zval) -> ZRef {
+    match slot {
+        Zval::Ref(r) => r.clone(),
+        v => {
+            let val = std::mem::take(v);
+            let val = if val.is_undef() { Zval::Null } else { val };
+            let r = ZRef::new(val);
+            *v = Zval::Ref(r.clone());
+            r
+        }
+    }
+}
+
+fn strip_shebang(src: Vec<u8>) -> Vec<u8> {
+    if src.starts_with(b"#!") {
+        // the CLI skips the shebang line; "<?php ?>\n" keeps line numbers
+        // without producing output (the close tag eats the newline)
+        match src.iter().position(|&c| c == b'\n') {
+            Some(p) => {
+                let mut v = b"<?php ?>".to_vec();
+                v.extend_from_slice(&src[p..]);
+                v
+            }
+            None => Vec::new(),
+        }
+    } else {
+        src
+    }
+}

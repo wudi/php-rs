@@ -1,0 +1,522 @@
+//! `HashTable` (`zend_hash.c`): an insertion-ordered map from int/string keys
+//! to zvals, with a packed mode for list-like arrays.
+//!
+//! Buckets live in `data` in insertion order; deleted entries become
+//! tombstones (`Zval::Undef`) until the table is compacted. In packed mode
+//! `data[i]` holds key `i` (holes are tombstones) and there is no index.
+
+use hashbrown::HashTable;
+
+use crate::zval::{ZStr, Zval};
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Key {
+    Int(i64),
+    Str(ZStr),
+}
+
+impl Key {
+    /// `ZEND_HANDLE_NUMERIC_STR`: canonical decimal integer strings become
+    /// int keys ("123", "-5"; not "0123", "-0", " 1", "1.0").
+    pub fn from_bytes(b: &[u8]) -> Key {
+        match numeric_key(b) {
+            Some(i) => Key::Int(i),
+            None => Key::Str(ZStr::from_slice(b)),
+        }
+    }
+    pub fn from_zstr(s: &ZStr) -> Key {
+        match numeric_key(s) {
+            Some(i) => Key::Int(i),
+            None => Key::Str(s.clone()),
+        }
+    }
+    pub fn to_zval(&self) -> Zval {
+        match self {
+            Key::Int(i) => Zval::Long(*i),
+            Key::Str(s) => Zval::Str(s.clone()),
+        }
+    }
+    pub fn is_int(&self) -> bool {
+        matches!(self, Key::Int(_))
+    }
+}
+
+impl From<i64> for Key {
+    fn from(i: i64) -> Key {
+        Key::Int(i)
+    }
+}
+impl From<&str> for Key {
+    fn from(s: &str) -> Key {
+        Key::from_bytes(s.as_bytes())
+    }
+}
+
+/// `_zend_handle_numeric_str_ex`.
+pub fn numeric_key(b: &[u8]) -> Option<i64> {
+    let (neg, digits) = match b.first()? {
+        b'-' => (true, &b[1..]),
+        b'0'..=b'9' => (false, b),
+        _ => return None,
+    };
+    if digits.is_empty() || digits.len() > 19 || !digits.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if digits[0] == b'0' && (digits.len() > 1 || neg) {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for &c in digits {
+        let d = (c - b'0') as i64;
+        v = if neg { v.checked_mul(10)?.checked_sub(d)? } else { v.checked_mul(10)?.checked_add(d)? };
+    }
+    Some(v)
+}
+
+#[inline]
+fn fold_mul(a: u64, b: u64) -> u64 {
+    let r = (a as u128).wrapping_mul(b as u128);
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+#[inline]
+fn hash_int(i: i64) -> u64 {
+    fold_mul(i as u64 ^ 0x243f_6a88_85a3_08d3, 0x9e37_79b9_7f4a_7c15)
+}
+
+#[inline]
+fn hash_bytes(b: &[u8]) -> u64 {
+    let mut h: u64 = 0x1319_8a2e_0370_7344 ^ b.len() as u64;
+    let mut chunks = b.chunks_exact(8);
+    for c in &mut chunks {
+        h = fold_mul(h ^ u64::from_le_bytes(c.try_into().unwrap()), 0x9e37_79b9_7f4a_7c15);
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..rest.len()].copy_from_slice(rest);
+        h = fold_mul(h ^ u64::from_le_bytes(buf), 0xa076_1d64_78bd_642f);
+    }
+    fold_mul(h, 0xe703_7ed1_a0b4_28db)
+}
+
+#[inline]
+fn hash_key(k: &Key) -> u64 {
+    match k {
+        Key::Int(i) => hash_int(*i),
+        Key::Str(s) => hash_bytes(s),
+    }
+}
+
+#[derive(Clone)]
+pub struct Bucket {
+    pub key: Key,
+    pub val: Zval,
+}
+
+#[derive(Clone)]
+pub struct ZArray {
+    data: Vec<Bucket>,
+    /// `None` = packed.
+    index: Option<HashTable<u32>>,
+    n_live: u32,
+    /// `nNextFreeElement`; `None` is ZEND_LONG_MIN (next append uses 0).
+    next_free: Option<i64>,
+    /// `nInternalPointer` (position into `data`).
+    ip: u32,
+    /// Bumped whenever positions move (compaction / rebuild).
+    generation: u32,
+}
+
+impl Default for ZArray {
+    fn default() -> Self {
+        ZArray::new()
+    }
+}
+
+impl ZArray {
+    pub fn new() -> ZArray {
+        ZArray { data: Vec::new(), index: None, n_live: 0, next_free: None, ip: 0, generation: 0 }
+    }
+
+    pub fn with_capacity(n: usize) -> ZArray {
+        ZArray { data: Vec::with_capacity(n), ..ZArray::new() }
+    }
+
+    /// A packed list `[v0, v1, ...]`.
+    pub fn from_list(vals: Vec<Zval>) -> ZArray {
+        let n = vals.len();
+        let data: Vec<Bucket> =
+            vals.into_iter().enumerate().map(|(i, v)| Bucket { key: Key::Int(i as i64), val: v }).collect();
+        ZArray {
+            data,
+            index: None,
+            n_live: n as u32,
+            next_free: if n > 0 { Some(n as i64) } else { None },
+            ip: 0,
+            generation: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.n_live as usize
+    }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.n_live == 0
+    }
+    /// The key the next `[]` append would use.
+    pub fn next_index(&self) -> i64 {
+        self.next_free.unwrap_or(0)
+    }
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+    pub fn is_packed(&self) -> bool {
+        self.index.is_none()
+    }
+
+    // ---- lookup -----------------------------------------------------------
+
+    #[inline]
+    pub fn find_pos(&self, k: &Key) -> Option<usize> {
+        match &self.index {
+            None => match k {
+                Key::Int(i) if *i >= 0 && (*i as usize) < self.data.len() => {
+                    let p = *i as usize;
+                    if self.data[p].val.is_undef() { None } else { Some(p) }
+                }
+                _ => None,
+            },
+            Some(ix) => {
+                let h = hash_key(k);
+                let data = &self.data;
+                ix.find(h, |&p| data[p as usize].key == *k).map(|&p| p as usize)
+            }
+        }
+    }
+
+    pub fn find_str_pos(&self, k: &[u8]) -> Option<usize> {
+        let ix = self.index.as_ref()?;
+        let h = hash_bytes(k);
+        let data = &self.data;
+        ix.find(h, |&p| matches!(&data[p as usize].key, Key::Str(s) if s.as_bytes() == k)).map(|&p| p as usize)
+    }
+
+    #[inline]
+    pub fn get(&self, k: &Key) -> Option<&Zval> {
+        self.find_pos(k).map(|p| &self.data[p].val)
+    }
+    #[inline]
+    pub fn get_int(&self, i: i64) -> Option<&Zval> {
+        self.get(&Key::Int(i))
+    }
+    /// Exact string-key lookup (no numeric normalization).
+    pub fn get_str(&self, k: &[u8]) -> Option<&Zval> {
+        self.find_str_pos(k).map(|p| &self.data[p].val)
+    }
+    pub fn contains_key(&self, k: &Key) -> bool {
+        self.find_pos(k).is_some()
+    }
+    #[inline]
+    pub fn get_mut(&mut self, k: &Key) -> Option<&mut Zval> {
+        let p = self.find_pos(k)?;
+        Some(&mut self.data[p].val)
+    }
+    pub fn get_str_mut(&mut self, k: &[u8]) -> Option<&mut Zval> {
+        let p = self.find_str_pos(k)?;
+        Some(&mut self.data[p].val)
+    }
+
+    // ---- insertion ----------------------------------------------------------
+
+    fn bump_next_free(&mut self, i: i64) {
+        if i >= self.next_free.unwrap_or(i64::MIN) {
+            self.next_free = Some(if i < i64::MAX { i + 1 } else { i64::MAX });
+        }
+    }
+
+    fn to_hash(&mut self) {
+        if self.index.is_some() {
+            return;
+        }
+        // drop holes while converting (zend_hash_packed_to_hash keeps
+        // them, but positions of live elements keep their relative order)
+        let had_holes = self.n_live as usize != self.data.len();
+        if had_holes {
+            let ip_key = self.data.get(self.ip as usize).map(|b| b.key.clone());
+            self.data.retain(|b| !b.val.is_undef());
+            self.generation = self.generation.wrapping_add(1);
+            self.ip = match ip_key {
+                Some(k) => self.data.iter().position(|b| b.key == k).unwrap_or(self.data.len()) as u32,
+                None => self.data.len() as u32,
+            };
+        }
+        let mut ix = HashTable::with_capacity(self.data.len().max(8));
+        for (p, b) in self.data.iter().enumerate() {
+            ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
+        }
+        // rehash closure above is never called because capacity suffices
+        self.index = Some(ix);
+    }
+
+    fn maybe_compact(&mut self) {
+        let dead = self.data.len() - self.n_live as usize;
+        if dead > 8 && dead * 2 > self.data.len() {
+            self.compact();
+        }
+    }
+
+    /// Remove tombstones (`zend_hash_rehash`), keeping the internal pointer.
+    pub fn compact(&mut self) {
+        if self.n_live as usize == self.data.len() {
+            return;
+        }
+        let ip = self.ip as usize;
+        let mut new_ip = None;
+        let mut out = Vec::with_capacity(self.n_live as usize);
+        for (p, b) in std::mem::take(&mut self.data).into_iter().enumerate() {
+            if p >= ip && new_ip.is_none() && !b.val.is_undef() {
+                new_ip = Some(out.len());
+            }
+            if !b.val.is_undef() {
+                out.push(b);
+            }
+        }
+        self.ip = new_ip.unwrap_or(out.len()) as u32;
+        self.data = out;
+        self.generation = self.generation.wrapping_add(1);
+        if self.index.is_some() {
+            self.index = None;
+            self.to_hash();
+        }
+    }
+
+    fn hash_insert_new(&mut self, key: Key, val: Zval) -> usize {
+        self.maybe_compact();
+        let p = self.data.len();
+        let h = hash_key(&key);
+        self.data.push(Bucket { key, val });
+        let data = &self.data;
+        self.index.as_mut().unwrap().insert_unique(h, p as u32, |&q| hash_key(&data[q as usize].key));
+        self.n_live += 1;
+        p
+    }
+
+    /// Insert or overwrite; returns the slot.
+    pub fn set(&mut self, k: Key, v: Zval) -> &mut Zval {
+        let p = self.lookup_or_insert(k, Zval::Null).0;
+        let slot = &mut self.data[p].val;
+        *slot = v;
+        slot
+    }
+
+    /// Find `k`, inserting `default` at the end when missing. Returns the
+    /// position and whether it was inserted.
+    pub fn lookup_or_insert(&mut self, k: Key, default: Zval) -> (usize, bool) {
+        if let Some(p) = self.find_pos(&k) {
+            return (p, false);
+        }
+        if let Key::Int(i) = k {
+            self.bump_next_free(i);
+            if self.index.is_none() && i >= 0 {
+                let len = self.data.len() as i64;
+                if i == len || (i > len && i - len <= 8 && i <= 2 * len + 8) {
+                    while (self.data.len() as i64) < i {
+                        let hole = self.data.len() as i64;
+                        self.data.push(Bucket { key: Key::Int(hole), val: Zval::Undef });
+                    }
+                    self.data.push(Bucket { key: Key::Int(i), val: default });
+                    self.n_live += 1;
+                    return (self.data.len() - 1, true);
+                }
+            }
+        }
+        self.to_hash();
+        (self.hash_insert_new(k, default), true)
+    }
+
+    /// `$a[] = v` (`zend_hash_next_index_insert`). `None` when the next
+    /// index is already occupied (ZEND_LONG_MAX was used).
+    pub fn push(&mut self, v: Zval) -> Option<&mut Zval> {
+        let k = self.next_index();
+        let (p, inserted) = self.lookup_or_insert(Key::Int(k), Zval::Null);
+        if !inserted {
+            return None;
+        }
+        let slot = &mut self.data[p].val;
+        *slot = v;
+        Some(slot)
+    }
+
+    pub fn entry_at_pos_mut(&mut self, p: usize) -> &mut Zval {
+        &mut self.data[p].val
+    }
+
+    // ---- removal ------------------------------------------------------------
+
+    pub fn remove(&mut self, k: &Key) -> Option<Zval> {
+        let p = self.find_pos(k)?;
+        Some(self.remove_at(p))
+    }
+
+    pub fn remove_at(&mut self, p: usize) -> Zval {
+        if let Some(ix) = &mut self.index {
+            let h = hash_key(&self.data[p].key);
+            if let Ok(e) = ix.find_entry(h, |&q| q as usize == p) {
+                e.remove();
+            }
+        }
+        let old = std::mem::replace(&mut self.data[p].val, Zval::Undef);
+        self.n_live -= 1;
+        // the internal pointer moves past a deleted current element
+        if self.ip as usize == p {
+            let mut q = p + 1;
+            while q < self.data.len() && self.data[q].val.is_undef() {
+                q += 1;
+            }
+            self.ip = q as u32;
+        }
+        // trailing tombstones are trimmed (nNumUsed shrinks)
+        if p + 1 == self.data.len() {
+            while let Some(b) = self.data.last() {
+                if !b.val.is_undef() {
+                    break;
+                }
+                self.data.pop();
+            }
+            if self.ip as usize > self.data.len() {
+                self.ip = self.data.len() as u32;
+            }
+        }
+        old
+    }
+
+    pub fn clear(&mut self) {
+        *self = ZArray::new();
+    }
+
+    // ---- iteration --------------------------------------------------------
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Key, &Zval)> {
+        self.data.iter().filter(|b| !b.val.is_undef()).map(|b| (&b.key, &b.val))
+    }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Key, &mut Zval)> {
+        self.data.iter_mut().filter(|b| !b.val.is_undef()).map(|b| (&b.key, &mut b.val))
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &Key> {
+        self.iter().map(|(k, _)| k)
+    }
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &Zval> {
+        self.iter().map(|(_, v)| v)
+    }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Zval> {
+        self.iter_mut().map(|(_, v)| v)
+    }
+    pub fn first(&self) -> Option<(&Key, &Zval)> {
+        self.iter().next()
+    }
+    pub fn last(&self) -> Option<(&Key, &Zval)> {
+        self.iter().next_back()
+    }
+
+    /// Number of bucket positions (including tombstones): `nNumUsed`.
+    #[inline]
+    pub fn used(&self) -> usize {
+        self.data.len()
+    }
+    /// First live position at or after `p` (or `used()`).
+    #[inline]
+    pub fn valid_pos(&self, mut p: usize) -> usize {
+        while p < self.data.len() && self.data[p].val.is_undef() {
+            p += 1;
+        }
+        p
+    }
+    /// Last live position strictly before `p`.
+    pub fn prev_pos(&self, p: usize) -> Option<usize> {
+        let mut q = p.min(self.data.len());
+        while q > 0 {
+            q -= 1;
+            if !self.data[q].val.is_undef() {
+                return Some(q);
+            }
+        }
+        None
+    }
+    #[inline]
+    pub fn entry_at(&self, p: usize) -> Option<(&Key, &Zval)> {
+        self.data.get(p).filter(|b| !b.val.is_undef()).map(|b| (&b.key, &b.val))
+    }
+    #[inline]
+    pub fn entry_at_mut(&mut self, p: usize) -> Option<(&Key, &mut Zval)> {
+        self.data.get_mut(p).filter(|b| !b.val.is_undef()).map(|b| (&b.key, &mut b.val))
+    }
+
+    // ---- internal pointer (current/next/reset/end) --------------------------
+
+    pub fn ip(&self) -> usize {
+        self.valid_pos(self.ip as usize)
+    }
+    pub fn set_ip(&mut self, p: usize) {
+        self.ip = p as u32;
+    }
+    pub fn reset_ip(&mut self) {
+        self.ip = self.valid_pos(0) as u32;
+    }
+    pub fn end_ip(&mut self) {
+        self.ip = self.prev_pos(self.data.len()).unwrap_or(self.data.len()) as u32;
+    }
+
+    // ---- misc ---------------------------------------------------------------
+
+    /// `zend_array_is_list`.
+    pub fn is_list(&self) -> bool {
+        let mut i = 0i64;
+        for (k, _) in self.iter() {
+            if *k != Key::Int(i) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Rebuild from (key, value) pairs in order (sorting helpers).
+    pub fn from_entries(entries: Vec<(Key, Zval)>) -> ZArray {
+        let mut a = ZArray::with_capacity(entries.len());
+        for (k, v) in entries {
+            a.set(k, v);
+        }
+        a
+    }
+
+    /// Take all live entries out, leaving the array empty.
+    pub fn take_entries(&mut self) -> Vec<(Key, Zval)> {
+        let data = std::mem::take(&mut self.data);
+        *self = ZArray::new();
+        data.into_iter().filter(|b| !b.val.is_undef()).map(|b| (b.key, b.val)).collect()
+    }
+
+    /// Reset `nNextFreeElement` after renumbering (array_values-like ops).
+    pub fn set_next_free(&mut self, n: i64) {
+        self.next_free = if n == 0 && self.n_live == 0 { None } else { Some(n) };
+    }
+}
+
+impl std::iter::FromIterator<Zval> for ZArray {
+    fn from_iter<I: IntoIterator<Item = Zval>>(it: I) -> Self {
+        ZArray::from_list(it.into_iter().collect())
+    }
+}
+
+impl std::iter::FromIterator<(Key, Zval)> for ZArray {
+    fn from_iter<I: IntoIterator<Item = (Key, Zval)>>(it: I) -> Self {
+        let mut a = ZArray::new();
+        for (k, v) in it {
+            a.set(k, v);
+        }
+        a
+    }
+}

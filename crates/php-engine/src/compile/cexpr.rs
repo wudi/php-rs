@@ -1,0 +1,284 @@
+//! Constant expressions: AST → `CExpr` (`zend_compile_const_expr`).
+
+use php_ast::{ArraySyntax, Expr, ExprKind, MagicConst, MemberName, NameKind, UnaryOp};
+
+use super::{err, CResult, Compiler, FnKind};
+use crate::constexpr::{CArrayItem, CClass, CExpr};
+use crate::zval::{ZStr, Zval};
+
+const INVALID: &str = "Constant expression contains invalid operations";
+
+impl<'e> Compiler<'e> {
+    pub(crate) fn compile_const_expr(&mut self, e: &Expr) -> CResult<CExpr> {
+        self.compile_const_expr_ex(e, true)
+    }
+
+    /// `allow_new`: `new` is permitted (params, globals, attributes,
+    /// static vars) vs class constants / property defaults.
+    pub(crate) fn compile_const_expr_ex(&mut self, e: &Expr, allow_new: bool) -> CResult<CExpr> {
+        if let Some(v) = Self::literal_value(e) {
+            return Ok(CExpr::Lit(v));
+        }
+        self.cexpr(e, allow_new)
+    }
+
+    /// Static var initializer: Some if it's a constant expression.
+    pub(crate) fn try_const_expr(&mut self, e: &Expr) -> CResult<Option<CExpr>> {
+        if !Self::is_const_expr_shape(e) {
+            return Ok(None);
+        }
+        match self.compile_const_expr_ex(e, true) {
+            Ok(c) => Ok(Some(c)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn is_const_expr_shape(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Const(_) | ExprKind::Magic(_) => true,
+            ExprKind::ClassConst(c, n) => {
+                matches!(c.kind, ExprKind::Name(_)) && matches!(n, MemberName::Ident(_))
+            }
+            ExprKind::Array(s, items) => {
+                *s != ArraySyntax::List
+                    && items.iter().all(|i| match i {
+                        Some(i) => {
+                            !i.by_ref
+                                && i.key.as_ref().is_none_or(Self::is_const_expr_shape)
+                                && Self::is_const_expr_shape(&i.value)
+                        }
+                        None => false,
+                    })
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::And(a, b) | ExprKind::Or(a, b) | ExprKind::Coalesce(a, b) => {
+                Self::is_const_expr_shape(a) && Self::is_const_expr_shape(b)
+            }
+            ExprKind::Unary(_, a) | ExprKind::Parenthesized(a) => Self::is_const_expr_shape(a),
+            ExprKind::Conditional(a, b, c) => {
+                Self::is_const_expr_shape(a)
+                    && b.as_ref().is_none_or(|b| Self::is_const_expr_shape(b))
+                    && Self::is_const_expr_shape(c)
+            }
+            ExprKind::Dim(a, Some(b)) => Self::is_const_expr_shape(a) && Self::is_const_expr_shape(b),
+            ExprKind::New(c, args) => {
+                matches!(c.kind, ExprKind::Name(_)) && args.iter().all(|a| !a.unpack && Self::is_const_expr_shape(&a.value))
+            }
+            _ => false,
+        }
+    }
+
+    fn cclass(&mut self, c: &Expr, line: u32, what: &str) -> CResult<CClass> {
+        match &c.kind {
+            ExprKind::Name(n) => {
+                if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
+                    match n.text.to_ascii_lowercase().as_slice() {
+                        b"self" => {
+                            self.check_class_scope("self", line)?;
+                            return Ok(CClass::SelfRef);
+                        }
+                        b"parent" => {
+                            self.check_class_scope("parent", line)?;
+                            return Ok(CClass::Parent);
+                        }
+                        b"static" => {
+                            return err("\"static::\" is not allowed in compile-time constants", line);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(CClass::Named(self.resolve_class_name(n, line)?))
+            }
+            _ => {
+                let _ = what;
+                err("Dynamic class names are not allowed in compile-time class constant references", line)
+            }
+        }
+    }
+
+    fn cexpr(&mut self, e: &Expr, allow_new: bool) -> CResult<CExpr> {
+        let line = e.line;
+        if let Some(v) = Self::literal_value(e) {
+            return Ok(CExpr::Lit(v));
+        }
+        let b = |x: CExpr| Box::new(x);
+        Ok(match &e.kind {
+            ExprKind::Int(i) => CExpr::Lit(Zval::Long(*i)),
+            ExprKind::Float(f) => CExpr::Lit(Zval::Double(*f)),
+            ExprKind::Str(s) => CExpr::Lit(Zval::Str(ZStr::from_slice(s))),
+            ExprKind::Const(n) | ExprKind::Name(n) => {
+                if n.text.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__") {
+                    if let Some(off) = self.halt_offset {
+                        return Ok(CExpr::Lit(Zval::Long(off as i64)));
+                    }
+                }
+                let (name, fallback) = self.resolve_const_name(n);
+                CExpr::Const { name, fallback }
+            }
+            ExprKind::Magic(m) => match m {
+                MagicConst::Class => match self.class_ctx.last() {
+                    Some(c) if c.is_trait => CExpr::TraitClass,
+                    Some(c) => CExpr::Lit(Zval::Str(c.name.clone())),
+                    None => {
+                        if self.fns.iter().any(|f| matches!(f.kind, FnKind::Closure | FnKind::Arrow)) {
+                            CExpr::TraitClass
+                        } else {
+                            CExpr::Lit(Zval::empty_str())
+                        }
+                    }
+                },
+                _ => {
+                    // evaluate like a runtime magic constant (all compile-time literals)
+                    let op = self.compile_expr(e)?;
+                    match op {
+                        crate::opcode::Operand::Const(i) => CExpr::Lit(self.cur().literals[i as usize].clone()),
+                        _ => return err(INVALID, line),
+                    }
+                }
+            },
+            ExprKind::ClassConst(c, n) => {
+                if let MemberName::Ident(id) = n {
+                    if id.eq_ignore_ascii_case(b"class") {
+                        let cc = match &c.kind {
+                            ExprKind::Name(nm)
+                                if nm.kind == NameKind::Unqualified
+                                    && nm.text.eq_ignore_ascii_case(b"static") =>
+                            {
+                                return err("static::class cannot be used for compile-time class name resolution", line);
+                            }
+                            _ => self.cclass(c, line, "class")?,
+                        };
+                        return Ok(match cc {
+                            CClass::Named(n) => CExpr::Lit(Zval::Str(n)),
+                            CClass::SelfRef => match self.class_ctx.last() {
+                                Some(ctx) if !ctx.is_trait && !matches!(self.cur_kind(), FnKind::Closure | FnKind::Arrow) => {
+                                    CExpr::Lit(Zval::Str(ctx.name.clone()))
+                                }
+                                _ => CExpr::ClassName(CClass::SelfRef),
+                            },
+                            other => CExpr::ClassName(other),
+                        });
+                    }
+                }
+                let class = self.cclass(c, line, "constant")?;
+                let name = match n {
+                    MemberName::Ident(i) => CExpr::Lit(Zval::Str(ZStr::from_slice(i))),
+                    MemberName::Expr(x) => self.cexpr(x, allow_new)?,
+                };
+                CExpr::ClassConst { class, name: b(name) }
+            }
+            ExprKind::Binary(op, l, r) => CExpr::Binary(*op, b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?)),
+            ExprKind::And(l, r) => CExpr::And(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?)),
+            ExprKind::Or(l, r) => CExpr::Or(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?)),
+            ExprKind::Unary(op, a) => {
+                let x = b(self.cexpr(a, allow_new)?);
+                match op {
+                    UnaryOp::BoolNot => CExpr::Not(x),
+                    UnaryOp::BitNot => CExpr::BitNot(x),
+                    UnaryOp::Minus => CExpr::Neg(x),
+                    UnaryOp::Plus => CExpr::Plus(x),
+                }
+            }
+            ExprKind::Conditional(c, t, f) => CExpr::Ternary(
+                b(self.cexpr(c, allow_new)?),
+                match t {
+                    Some(t) => Some(b(self.cexpr(t, allow_new)?)),
+                    None => None,
+                },
+                b(self.cexpr(f, allow_new)?),
+            ),
+            ExprKind::Coalesce(l, r) => CExpr::Coalesce(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?)),
+            ExprKind::Array(syntax, items) => {
+                if *syntax == ArraySyntax::List {
+                    return err(INVALID, line);
+                }
+                let mut out = Vec::new();
+                for it in items {
+                    let Some(it) = it else {
+                        return err("Cannot use empty array elements in arrays", line);
+                    };
+                    if it.by_ref {
+                        return err("Cannot use reference in constant expression", line).or(err(INVALID, line));
+                    }
+                    out.push(CArrayItem {
+                        key: match &it.key {
+                            Some(k) => Some(self.cexpr(k, allow_new)?),
+                            None => None,
+                        },
+                        val: self.cexpr(&it.value, allow_new)?,
+                        unpack: it.unpack,
+                    });
+                }
+                CExpr::Array(out)
+            }
+            ExprKind::Dim(a, Some(i)) => CExpr::Dim(b(self.cexpr(a, allow_new)?), b(self.cexpr(i, allow_new)?)),
+            ExprKind::New(c, args) => {
+                if !allow_new {
+                    return err("New expressions are not supported in this context", line);
+                }
+                let class = match &c.kind {
+                    ExprKind::Name(n) => {
+                        if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
+                            match n.text.to_ascii_lowercase().as_slice() {
+                                b"static" => {
+                                    return err("\"static\" is not allowed in compile-time constants", line);
+                                }
+                                b"self" => CClass::SelfRef,
+                                b"parent" => CClass::Parent,
+                                _ => CClass::Named(self.resolve_class_name(n, line)?),
+                            }
+                        } else {
+                            CClass::Named(self.resolve_class_name(n, line)?)
+                        }
+                    }
+                    _ => return err("Cannot use dynamic class name in constant expression", line),
+                };
+                let mut a = Vec::new();
+                for arg in args {
+                    if arg.unpack {
+                        return err("Argument unpacking in constant expressions is not supported", line);
+                    }
+                    a.push((arg.name.as_ref().map(|n| ZStr::from_slice(n)), self.cexpr(&arg.value, allow_new)?));
+                }
+                CExpr::New { class, args: a }
+            }
+            ExprKind::NewAnon(..) => return err("Cannot use anonymous class in constant expression", line),
+            ExprKind::Prop(o, n) | ExprKind::NullsafeProp(o, n) => CExpr::Prop {
+                obj: b(self.cexpr(o, allow_new)?),
+                name: b(match n {
+                    MemberName::Ident(i) => CExpr::Lit(Zval::Str(ZStr::from_slice(i))),
+                    MemberName::Expr(x) => self.cexpr(x, allow_new)?,
+                }),
+                nullsafe: matches!(e.kind, ExprKind::NullsafeProp(..)),
+            },
+            ExprKind::Cast(k, a) => CExpr::Cast(*k, b(self.cexpr(a, allow_new)?)),
+            ExprKind::Parenthesized(a) => return self.cexpr(a, allow_new),
+            ExprKind::Closure(c) => {
+                if !c.is_static {
+                    return err("Closures in constant expressions must be static", line);
+                }
+                if !c.uses.is_empty() {
+                    return err("Cannot use(...) variables in constant expression", line);
+                }
+                // compile into a throwaway context and lift the function out
+                let op = self.compile_closure_expr(c, line)?;
+                let _ = op;
+                let f = self.cur().funcs.last().unwrap().clone();
+                // remove the emitted DeclareLambdaFunction (unused here)
+                self.cur().ops.pop();
+                CExpr::Closure(f)
+            }
+            ExprKind::Call(callee, None) => match &callee.kind {
+                ExprKind::Name(n) => {
+                    let (name, fallback) = self.resolve_function_name(n);
+                    CExpr::FuncRef { name, fallback }
+                }
+                _ => return err(INVALID, line),
+            },
+            ExprKind::StaticCall(c, MemberName::Ident(m), None) => {
+                let class = self.cclass(c, line, "class")?;
+                CExpr::StaticMethodRef { class, method: ZStr::from_slice(m) }
+            }
+            _ => return err(INVALID, line),
+        })
+    }
+}

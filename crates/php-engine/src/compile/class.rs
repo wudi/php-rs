@@ -1,0 +1,1703 @@
+//! Functions, closures, parameters/types, and class declarations.
+
+use std::rc::Rc;
+
+use php_ast::{
+    ArrowFn, Attribute, ClassDecl as AstClass, ClassKind, Closure, Expr, ExprKind, FuncDecl, HookBody, Member, Method,
+    Modifiers, NameKind, Param, PropertyHook, Stmt, StmtKind, Type,
+};
+
+use super::expr::{BIND_IMPLICIT, BIND_REF};
+use super::walk;
+use super::{
+    err, CResult, CaseDecl, ClassCtx, ClassDecl, Compiler, ConstDecl, FnCtx, FnKind, LoopVar, PropDecl, TraitRule,
+};
+use crate::class::cflags;
+use crate::constexpr::CExpr;
+use crate::func::{acc, AttrDecl, Func, FuncBody, ParamInfo};
+use crate::opcode::{Opcode, Operand};
+use crate::types::{mask, TypeClass, TypeDecl};
+use crate::zval::{ZStr, Zval};
+
+const BUILTIN_TYPES: &[(&str, u32)] = &[
+    ("int", mask::LONG),
+    ("float", mask::DOUBLE),
+    ("string", mask::STRING),
+    ("bool", mask::BOOL),
+    ("false", mask::FALSE),
+    ("true", mask::TRUE),
+    ("null", mask::NULL),
+    ("array", mask::ARRAY),
+    ("object", mask::OBJECT),
+    ("callable", mask::CALLABLE),
+    ("iterable", mask::ITERABLE | mask::ARRAY),
+    ("mixed", mask::MIXED | mask::ANY),
+    ("void", mask::VOID),
+    ("never", mask::NEVER),
+];
+
+fn modifiers_to_flags(m: &Modifiers) -> u32 {
+    let mut f = 0;
+    if m.public {
+        f |= acc::PUBLIC;
+    }
+    if m.protected {
+        f |= acc::PROTECTED;
+    }
+    if m.private {
+        f |= acc::PRIVATE;
+    }
+    if m.public_set {
+        f |= acc::PUBLIC_SET;
+    }
+    if m.protected_set {
+        f |= acc::PROTECTED_SET;
+    }
+    if m.private_set {
+        f |= acc::PRIVATE_SET;
+    }
+    if m.is_static {
+        f |= acc::STATIC;
+    }
+    if m.is_abstract {
+        f |= acc::ABSTRACT;
+    }
+    if m.is_final {
+        f |= acc::FINAL;
+    }
+    if m.readonly {
+        f |= acc::READONLY;
+    }
+    f
+}
+
+fn has_ppp(m: &Modifiers) -> bool {
+    m.public || m.protected || m.private || m.public_set || m.protected_set || m.private_set || m.readonly
+}
+
+impl<'e> Compiler<'e> {
+    // ---- types ---------------------------------------------------------------------------
+
+    pub(crate) fn compile_type(&mut self, t: &Type, force_null: bool, line: u32) -> CResult<(TypeDecl, bool)> {
+        let mut forced = false;
+        let (mut td, marked_nullable) = match t {
+            Type::Nullable(inner) => (self.compile_type_inner(inner, line)?, true),
+            other => (self.compile_type_inner(other, line)?, false),
+        };
+        let m = td.mask;
+        if td.is_mixed() && marked_nullable {
+            return err("Type mixed cannot be marked as nullable since mixed already includes null", line);
+        }
+        if m & mask::NULL != 0 && marked_nullable {
+            return err("null cannot be marked as nullable", line);
+        }
+        if force_null && !marked_nullable && m & mask::NULL == 0 && !td.is_mixed() {
+            forced = true;
+        }
+        if marked_nullable || force_null {
+            if !td.is_mixed() {
+                td.mask |= mask::NULL;
+            }
+        }
+        let m = td.mask;
+        if m & mask::VOID != 0 && (!td.classes.is_empty() || m != mask::VOID) {
+            return err("Void can only be used as a standalone type", line);
+        }
+        if m & mask::NEVER != 0 && (!td.classes.is_empty() || m != mask::NEVER) {
+            return err("never can only be used as a standalone type", line);
+        }
+        Ok((td, forced))
+    }
+
+    fn compile_type_inner(&mut self, t: &Type, line: u32) -> CResult<TypeDecl> {
+        match t {
+            Type::Named(_) => self.compile_single_type(t, line),
+            Type::Nullable(inner) => {
+                let mut td = self.compile_type_inner(inner, line)?;
+                td.mask |= mask::NULL;
+                Ok(td)
+            }
+            Type::Union(parts) => {
+                let mut td = TypeDecl::default();
+                for p in parts {
+                    if let Type::Intersection(_) = p {
+                        let it = self.compile_type_inner(p, line)?;
+                        td.classes.extend(it.classes);
+                        continue;
+                    }
+                    let st = self.compile_single_type(p, line)?;
+                    if st.is_mixed() {
+                        return err("Type mixed can only be used as a standalone type", line);
+                    }
+                    let overlap = td.mask & st.mask & !mask::ITERABLE;
+                    if overlap != 0 || (td.mask & st.mask & mask::ITERABLE != 0) {
+                        let o = TypeDecl::simple(if overlap != 0 { overlap } else { mask::ITERABLE | mask::ARRAY });
+                        return err(format!("Duplicate type {} is redundant", o.to_string_plain()), line);
+                    }
+                    if (td.mask & mask::TRUE != 0 && st.mask == mask::FALSE)
+                        || (td.mask & mask::FALSE != 0 && st.mask == mask::TRUE)
+                    {
+                        return err("Type contains both true and false, bool must be used instead", line);
+                    }
+                    for c in &st.classes {
+                        if let TypeClass::Name(n) = c {
+                            if td.classes.iter().any(|x| matches!(x, TypeClass::Name(y) if y.eq_ignore_ascii_case(n))) {
+                                return err(format!("Duplicate type {} is redundant", n.to_string_lossy()), line);
+                            }
+                        }
+                    }
+                    td.mask |= st.mask;
+                    td.classes.extend(st.classes);
+                }
+                if td.mask & mask::OBJECT != 0 && (!td.classes.is_empty() || td.mask & mask::STATIC != 0) {
+                    return err(
+                        format!(
+                            "Type {} contains both object and a class type, which is redundant",
+                            td.to_string_plain()
+                        ),
+                        line,
+                    );
+                }
+                Ok(td)
+            }
+            Type::Intersection(parts) => {
+                let mut names = Vec::new();
+                for p in parts {
+                    let st = self.compile_single_type(p, line)?;
+                    if st.mask != 0 || st.classes.len() != 1 {
+                        return err(
+                            format!("Type {} cannot be part of an intersection type", st.to_string_plain()),
+                            line,
+                        );
+                    }
+                    if let TypeClass::Name(n) = &st.classes[0] {
+                        if let Type::Named(nm) = p {
+                            let lc = nm.text.to_ascii_lowercase();
+                            if lc == b"self" || lc == b"parent" || lc == b"static" {
+                                return err(
+                                    format!(
+                                        "Type {} cannot be part of an intersection type",
+                                        String::from_utf8_lossy(&nm.text)
+                                    ),
+                                    line,
+                                );
+                            }
+                        }
+                        if names.iter().any(|x: &ZStr| x.eq_ignore_ascii_case(n)) {
+                            return err(format!("Duplicate type {} is redundant", n.to_string_lossy()), line);
+                        }
+                        names.push(n.clone());
+                    }
+                }
+                Ok(TypeDecl { mask: 0, classes: vec![TypeClass::Inter(names)] })
+            }
+        }
+    }
+
+    fn compile_single_type(&mut self, t: &Type, line: u32) -> CResult<TypeDecl> {
+        let Type::Named(n) = t else {
+            return self.compile_type_inner(t, line);
+        };
+        let lc = n.text.to_ascii_lowercase();
+        if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
+            if lc == b"static" {
+                if self.class_ctx.is_empty() && !self.in_closure() {
+                    return err("Cannot use \"static\" when no class scope is active", line);
+                }
+                return Ok(TypeDecl::simple(mask::STATIC));
+            }
+            for (name, m) in BUILTIN_TYPES {
+                if name.as_bytes() == lc.as_slice() {
+                    return Ok(TypeDecl::simple(*m));
+                }
+            }
+            if lc == b"self" || lc == b"parent" {
+                if self.class_ctx.is_empty() {
+                    if !self.in_closure() {
+                        return err(
+                            format!(
+                                "Cannot use \"{}\" when no class scope is active",
+                                String::from_utf8_lossy(&lc)
+                            ),
+                            line,
+                        );
+                    }
+                    return Ok(TypeDecl { mask: 0, classes: vec![TypeClass::Name(ZStr::new(lc))] });
+                }
+                let c = self.class_ctx.last().unwrap();
+                if lc == b"parent" && !c.has_parent && !c.is_trait {
+                    return err("Cannot use \"parent\" when current class scope has no parent", line);
+                }
+                // substituted at compile time when the scope is known
+                if !c.is_trait && !c.name.starts_with(b"class@anonymous") && !c.name.contains(&0) {
+                    if lc == b"self" {
+                        return Ok(TypeDecl { mask: 0, classes: vec![TypeClass::Name(c.name.clone())] });
+                    }
+                    if let Some(p) = self.cur_parent_name.clone() {
+                        return Ok(TypeDecl { mask: 0, classes: vec![TypeClass::Name(p)] });
+                    }
+                }
+                return Ok(TypeDecl { mask: 0, classes: vec![TypeClass::Name(ZStr::new(lc))] });
+            }
+        } else if BUILTIN_TYPES.iter().any(|(b, _)| b.as_bytes() == lc.as_slice()) && n.kind != NameKind::FullyQualified {
+            return err(format!("Type declaration '{}' must be unqualified", String::from_utf8_lossy(&lc)), line);
+        } else if n.kind == NameKind::FullyQualified && BUILTIN_TYPES.iter().any(|(b, _)| b.as_bytes() == lc.as_slice()) {
+            return err(format!("Type declaration '{}' must be unqualified", String::from_utf8_lossy(&lc)), line);
+        }
+        let name = self.resolve_class_name(n, line)?;
+        let lcn = name.to_ascii_lowercase();
+        if lcn.as_bytes() == b"static" || lcn.as_bytes() == b"self" || lcn.as_bytes() == b"parent" {
+            return err(
+                format!("Cannot use '{}' as a type name as it is reserved", String::from_utf8_lossy(&n.text)),
+                line,
+            );
+        }
+        Ok(TypeDecl { mask: 0, classes: vec![TypeClass::Name(name)] })
+    }
+
+    fn in_closure(&self) -> bool {
+        self.fns.iter().any(|f| matches!(f.kind, FnKind::Closure | FnKind::Arrow))
+    }
+
+    // ---- attributes ------------------------------------------------------------------------
+
+    pub(crate) fn compile_attrs(&mut self, attrs: &[Attribute]) -> CResult<Vec<AttrDecl>> {
+        let mut out = Vec::new();
+        for a in attrs {
+            let name = self.resolve_class_name(&a.name, self.line)?;
+            let mut args = Vec::new();
+            let mut seen_named = false;
+            for arg in &a.args {
+                if arg.unpack {
+                    return err("Cannot use unpacking in attribute argument list", self.line);
+                }
+                let n = arg.name.as_ref().map(|n| ZStr::from_slice(n));
+                if n.is_some() {
+                    if args.iter().any(|(x, _): &(Option<ZStr>, CExpr)| x.as_ref() == n.as_ref()) {
+                        return err(
+                            format!("Duplicate named parameter ${}", n.unwrap().to_string_lossy()),
+                            self.line,
+                        );
+                    }
+                    seen_named = true;
+                } else if seen_named {
+                    return err("Cannot use positional argument after named argument", self.line);
+                }
+                // errors are reported on the declaration's line
+                let line = self.line;
+                let v = self.compile_const_expr_ex(&arg.value, true).map_err(|mut e| {
+                    e.line = line;
+                    e
+                })?;
+                args.push((n, v));
+            }
+            out.push(AttrDecl { name, args, line: self.line });
+        }
+        Ok(out)
+    }
+
+    // ---- functions -------------------------------------------------------------------------
+
+    /// Compile params into RECV ops and arginfo (`zend_compile_params`).
+    fn compile_params(
+        &mut self,
+        params: &[Param],
+        func_name: &str,
+        is_ctor: bool,
+        promoted_out: &mut Vec<PropDecl>,
+        class_name: Option<&ZStr>,
+    ) -> CResult<(Vec<ParamInfo>, u32, bool)> {
+        let mut infos = Vec::new();
+        let mut required = 0u32;
+        let mut variadic = false;
+        let last_required = params.iter().rposition(|p| p.default.is_none() && !p.variadic);
+        for (i, p) in params.iter().enumerate() {
+            let line = self.line;
+            if walk::is_auto_global(&p.name) {
+                return err(
+                    format!("Cannot re-assign auto-global variable {}", String::from_utf8_lossy(&p.name)),
+                    line,
+                );
+            }
+            if p.name == b"this" {
+                return err("Cannot use $this as parameter", line);
+            }
+            let cv = self.lookup_cv(&p.name);
+            if cv as usize != i {
+                return err(format!("Redefinition of parameter ${}", String::from_utf8_lossy(&p.name)), line);
+            }
+            if variadic {
+                return err("Only the last parameter can be variadic", line);
+            }
+            let promoted = has_ppp(&p.modifiers) || p.hooks.is_some();
+            let mut default_node: Option<CExpr> = None;
+            if p.variadic {
+                variadic = true;
+                if p.default.is_some() {
+                    return err("Variadic parameter cannot have a default value", line);
+                }
+            } else if let Some(d) = &p.default {
+                default_node = Some(self.compile_const_expr_ex(d, true)?);
+            } else {
+                required = i as u32 + 1;
+            }
+            let attrs = self.compile_attrs(&p.attrs)?;
+            let mut ty = None;
+            let mut forced = false;
+            if let Some(t) = &p.ty {
+                let default_is_null = matches!(&default_node, Some(CExpr::Lit(Zval::Null)));
+                let force_nullable = default_is_null && !promoted;
+                let (td, f) = self.compile_type(t, force_nullable, line)?;
+                forced = f;
+                if f {
+                    self.compile_warning(
+                        8192,
+                        format!(
+                            "{}(): Implicitly marking parameter ${} as nullable is deprecated, the explicit nullable type must be used instead",
+                            func_name,
+                            String::from_utf8_lossy(&p.name)
+                        ),
+                        line,
+                    );
+                }
+                if td.is_void() {
+                    return err("void cannot be used as a parameter type", line);
+                }
+                if td.is_never() {
+                    return err("never cannot be used as a parameter type", line);
+                }
+                if let Some(CExpr::Lit(Zval::Long(l))) = &default_node {
+                    if td.mask & mask::DOUBLE != 0 && td.mask & mask::LONG == 0 && !td.is_mixed() {
+                        default_node = Some(CExpr::Lit(Zval::Double(*l as f64)));
+                    }
+                }
+                if let Some(CExpr::Lit(v)) = &default_node {
+                    if !force_nullable && !default_valid_for(&td, v) {
+                        return err(
+                            format!(
+                                "Cannot use {} as default value for parameter ${} of type {}",
+                                lit_type_name(v),
+                                String::from_utf8_lossy(&p.name),
+                                td.to_string_plain()
+                            ),
+                            line,
+                        );
+                    }
+                }
+                ty = Some(td);
+            }
+            if let (Some(lr), Some(_)) = (last_required, &default_node) {
+                if i < lr {
+                    if !forced {
+                        let req = String::from_utf8_lossy(&params[lr].name).into_owned();
+                        self.compile_warning(
+                            8192,
+                            format!(
+                                "{}(): Optional parameter ${} declared before required parameter ${} is implicitly treated as a required parameter",
+                                func_name,
+                                String::from_utf8_lossy(&p.name),
+                                req
+                            ),
+                            line,
+                        );
+                    }
+                    default_node = None;
+                    required = i as u32 + 1;
+                    required = required.max(lr as u32 + 1);
+                }
+            }
+            // RECV ops
+            let argno = self.lit(Zval::Long(i as i64 + 1));
+            if p.variadic {
+                self.emit(Opcode::RecvVariadic, argno, Operand::Unused, Operand::Cv(cv));
+            } else if let Some(d) = &default_node {
+                match d {
+                    CExpr::Lit(v) => {
+                        let l = self.lit(v.clone());
+                        self.emit(Opcode::RecvInit, argno, l, Operand::Cv(cv));
+                    }
+                    other => {
+                        let idx = self.add_cexpr(other.clone());
+                        self.emit_ext(Opcode::RecvInit, argno, Operand::Unused, Operand::Cv(cv), idx + 1);
+                    }
+                }
+            } else {
+                self.emit(Opcode::Recv, argno, Operand::Unused, Operand::Cv(cv));
+            }
+            let mut promoted_flags = 0;
+            if promoted {
+                if !is_ctor {
+                    return err("Cannot declare promoted property outside a constructor", line);
+                }
+                if self.cur_method_abstract || self.class_ctx.last().is_some_and(|c| c.is_interface) {
+                    return err("Cannot declare promoted property in an abstract constructor", line);
+                }
+                if p.variadic {
+                    return err("Cannot declare variadic promoted property", line);
+                }
+                let cname = class_name.cloned().unwrap_or_default();
+                if promoted_out.iter().any(|x| x.name.as_bytes() == p.name.as_slice())
+                    || self.cur_class_props.iter().any(|x| x.as_bytes() == p.name.as_slice())
+                {
+                    return err(
+                        format!("Cannot redeclare {}::${}", cname.to_string_lossy(), String::from_utf8_lossy(&p.name)),
+                        line,
+                    );
+                }
+                let mut flags = modifiers_to_flags(&p.modifiers) | acc::PROMOTED;
+                if flags & acc::PPP_MASK == 0 {
+                    flags |= acc::PUBLIC;
+                }
+                if self.cur_class_readonly {
+                    flags |= acc::READONLY;
+                }
+                let pty = match &p.ty {
+                    Some(t) => Some(self.compile_type(t, false, line)?.0),
+                    None => None,
+                };
+                if let Some(t) = &pty {
+                    if t.mask & mask::CALLABLE != 0 {
+                        return err(
+                            format!(
+                                "Property {}::${} cannot have type {}",
+                                cname.to_string_lossy(),
+                                String::from_utf8_lossy(&p.name),
+                                t.to_string_plain()
+                            ),
+                            line,
+                        );
+                    }
+                }
+                if pty.is_none() && flags & acc::READONLY != 0 && p.hooks.is_none() {
+                    return err(
+                        format!(
+                            "Readonly property {}::${} must have type",
+                            cname.to_string_lossy(),
+                            String::from_utf8_lossy(&p.name)
+                        ),
+                        line,
+                    );
+                }
+                let default = if pty.is_some() || p.hooks.is_some() { None } else { Some(CExpr::Lit(Zval::Null)) };
+                let mut hooks = [None, None];
+                if let Some(hs) = &p.hooks {
+                    hooks = self.compile_hooks(hs, &ZStr::from_slice(&p.name), pty.as_ref(), &cname, line)?;
+                    flags |= acc::HAS_HOOKS;
+                }
+                promoted_flags = flags;
+                promoted_out.push(PropDecl {
+                    name: ZStr::from_slice(&p.name),
+                    flags,
+                    ty: pty,
+                    default,
+                    hooks,
+                    attrs: attrs.clone(),
+                    doc: None,
+                    line,
+                });
+            }
+            infos.push(ParamInfo {
+                name: ZStr::from_slice(&p.name),
+                ty,
+                by_ref: p.by_ref,
+                variadic: p.variadic,
+                default_text: p.default.as_ref().map(|d| super::export::export_expr(d)),
+                default: default_node,
+                attrs,
+                promoted: promoted_flags,
+                prefer_ref: false,
+            });
+        }
+        // `$this->prop = $prop` for promoted parameters
+        for (i, p) in params.iter().enumerate() {
+            if infos[i].promoted == 0 {
+                continue;
+            }
+            let n = self.lit_str(&p.name);
+            self.emit_ext(
+                if p.by_ref { Opcode::AssignObj } else { Opcode::AssignObj },
+                Operand::Unused,
+                n,
+                Operand::Unused,
+                if p.by_ref { 1 } else { 0 },
+            );
+            self.emit(Opcode::OpData, Operand::Cv(i as u32), Operand::Unused, Operand::Unused);
+        }
+        Ok((infos, required, variadic))
+    }
+
+    fn compile_return_type(&mut self, rt: Option<&Type>, by_ref: bool, fname: &str, line: u32) -> CResult<Option<TypeDecl>> {
+        let Some(t) = rt else { return Ok(None) };
+        let (td, _) = self.compile_type(t, false, line)?;
+        if td.is_void() && by_ref {
+            self.compile_warning(
+                8192,
+                format!("{fname}(): Returning by reference from a void function is deprecated"),
+                line,
+            );
+        }
+        Ok(Some(td))
+    }
+
+    /// Shared body for functions/methods/closures. Returns the Func.
+    #[allow(clippy::too_many_arguments)]
+    fn compile_function_body(
+        &mut self,
+        kind: FnKind,
+        name: ZStr,
+        display_name: String,
+        params: &[Param],
+        return_type: Option<&Type>,
+        by_ref: bool,
+        body: &[Stmt],
+        line: u32,
+        is_ctor: bool,
+        promoted_out: &mut Vec<PropDecl>,
+        uses: &[(ZStr, bool)],
+        arrow_body: Option<&Expr>,
+    ) -> CResult<Func> {
+        let mut ctx = FnCtx::new(kind, name.clone(), line);
+        ctx.returns_ref = by_ref;
+        ctx.is_generator = match arrow_body {
+            Some(e) => walk::expr_contains_yield(e),
+            None => walk::contains_yield(body),
+        };
+        self.fns.push(ctx);
+        let r = (|| -> CResult<Func> {
+            self.cur().loop_vars.push(LoopVar::Plain); // separator (ZEND_RETURN)
+            self.cur().loop_vars.pop();
+            let class_name = self.current_class_name();
+            let (params_info, required, variadic) =
+                self.compile_params(params, &display_name, is_ctor, promoted_out, class_name.as_ref())?;
+            let ret = self.compile_return_type(return_type, by_ref, &display_name, line)?;
+            if let Some(rt) = &ret {
+                if self.cur().is_generator {
+                    let ok = rt.is_mixed()
+                        || rt.mask & (mask::OBJECT | mask::ITERABLE) != 0
+                        || rt.classes.iter().any(|c| match c {
+                            TypeClass::Name(n) => {
+                                let l = n.to_ascii_lowercase();
+                                matches!(l.as_bytes(), b"traversable" | b"iterator" | b"generator")
+                            }
+                            _ => false,
+                        });
+                    if !ok || rt.mask & !(mask::OBJECT | mask::ITERABLE | mask::ARRAY | mask::MIXED | mask::ANY) != 0 && !rt.is_mixed() {
+                        return err(
+                            format!(
+                                "Generator return type must be a supertype of Generator, {} returned",
+                                rt.to_string_plain()
+                            ),
+                            line,
+                        );
+                    }
+                }
+                self.cur().has_return_type = true;
+                self.cur().return_type = Some(rt.clone());
+            }
+            if self.cur().is_generator {
+                self.emit(Opcode::GeneratorCreate, Operand::Unused, Operand::Unused, Operand::Unused);
+            }
+            // closure uses: bound via static slots
+            for (i, (u, by_ref_use)) in uses.iter().enumerate() {
+                let cv = self.lookup_cv(u);
+                let idx = self.cur().statics.len() as u32;
+                debug_assert_eq!(idx as usize, i);
+                self.cur().statics.push(crate::opcode::StaticVarDecl { name: u.clone(), init: None });
+                let flags = if kind == FnKind::Arrow {
+                    super::stmt::STATIC_BIND_IMPLICIT
+                } else if *by_ref_use {
+                    super::stmt::STATIC_BIND_REF
+                } else {
+                    0
+                };
+                self.emit_ext(Opcode::BindStatic, Operand::Cv(cv), Operand::Unused, Operand::Unused, idx | flags);
+            }
+            match arrow_body {
+                Some(e) => {
+                    self.line = e.line;
+                    let v = if by_ref && Self::is_variable(e) {
+                        self.compile_fetch_ref(e)?
+                    } else {
+                        self.compile_expr(e)?
+                    };
+                    let mut v = v;
+                    let is_gen = self.cur().is_generator;
+                    if self.cur().has_return_type && !is_gen {
+                        let rt = self.cur().return_type.clone().unwrap();
+                        if rt.is_void() {
+                            // arrow fn with void type: value discarded
+                        } else if !rt.is_mixed() {
+                            let t = self.new_tmp();
+                            self.emit(Opcode::VerifyReturnType, v, Operand::Unused, t);
+                            v = t;
+                        }
+                    }
+                    let code = if is_gen {
+                        Opcode::GeneratorReturn
+                    } else if by_ref {
+                        Opcode::ReturnByRef
+                    } else {
+                        Opcode::Return
+                    };
+                    self.emit(code, v, Operand::Unused, Operand::Unused);
+                }
+                None => {
+                    self.stmt_depth += 1;
+                    let r = self.compile_stmts(body);
+                    self.stmt_depth -= 1;
+                    r?;
+                    // implicit return
+                    let end_line = self.line;
+                    let f = self.cur();
+                    let needs_verify = f.has_return_type
+                        && !f.is_generator
+                        && f.return_type.as_ref().is_some_and(|t| !t.is_void() && !t.is_mixed() || t.is_never());
+                    if needs_verify {
+                        // falls off the end: VERIFY_RETURN_TYPE with no value
+                        let t = self.new_tmp();
+                        self.emit(Opcode::VerifyReturnType, Operand::Unused, Operand::Unused, t);
+                    }
+                    self.emit_return_null(end_line);
+                }
+            }
+            let mut flags = 0;
+            if by_ref {
+                flags |= acc::RETURN_REFERENCE;
+            }
+            if variadic {
+                flags |= acc::VARIADIC;
+            }
+            if self.cur().is_generator {
+                flags |= acc::GENERATOR;
+            }
+            if ret.is_some() {
+                flags |= acc::HAS_RETURN_TYPE;
+            }
+            Ok(Func {
+                name: name.clone(),
+                scope: None,
+                flags,
+                params: params_info,
+                required,
+                ret_type: ret,
+                body: FuncBody::None,
+                attrs: Vec::new(),
+                doc: None,
+                line_start: line,
+                line_end: self.line,
+                trait_scope: None,
+                hook: None,
+                statics: Default::default(),
+            })
+        })();
+        let ctx = self.fns.pop().unwrap();
+        let mut f = r?;
+        let oa = self.finish_op_array(ctx)?;
+        f.line_end = oa.line_end;
+        f.body = FuncBody::User(Rc::new(oa));
+        Ok(f)
+    }
+
+    pub(crate) fn compile_func_decl(&mut self, d: &FuncDecl, line: u32, _toplevel: bool) -> CResult<Rc<Func>> {
+        let name = self.join_ns_pub(&d.name);
+        let lc = d.name.to_ascii_lowercase();
+        if self.ns.is_none() && false {
+            let _ = lc;
+        }
+        // free functions don't see the enclosing class scope
+        let saved_classes = std::mem::take(&mut self.class_ctx);
+        let saved_parent = self.cur_parent_name.take();
+        let attrs = self.compile_attrs(&d.attrs);
+        let r = attrs.and_then(|attrs| {
+            let mut promoted = Vec::new();
+            let mut f = self.compile_function_body(
+                FnKind::Function,
+                name.clone(),
+                name.to_string_lossy(),
+                &d.params,
+                d.return_type.as_ref(),
+                d.by_ref,
+                &d.body,
+                line,
+                false,
+                &mut promoted,
+                &[],
+                None,
+            )?;
+            f.flags |= attrs_flags(&attrs);
+            f.attrs = attrs;
+            Ok(Rc::new(f))
+        });
+        self.class_ctx = saved_classes;
+        self.cur_parent_name = saved_parent;
+        r
+    }
+
+    /// The `{closure:...}` name for a closure declared here.
+    fn closure_name(&self, line: u32) -> ZStr {
+        let parent = self.fns.last().unwrap();
+        let s = match parent.kind {
+            FnKind::Main => format!("{{closure:{}:{}}}", self.filename.to_string_lossy(), line),
+            FnKind::Closure | FnKind::Arrow => format!("{{closure:{}:{}}}", parent.fn_name.to_string_lossy(), line),
+            FnKind::Method => {
+                let c = self.class_ctx.last().map(|c| c.name.to_string_lossy()).unwrap_or_default();
+                if c.is_empty() {
+                    format!("{{closure:{}():{}}}", parent.fn_name.to_string_lossy(), line)
+                } else {
+                    format!("{{closure:{}::{}():{}}}", c, parent.fn_name.to_string_lossy(), line)
+                }
+            }
+            FnKind::Function => format!("{{closure:{}():{}}}", parent.fn_name.to_string_lossy(), line),
+        };
+        ZStr::from(s)
+    }
+
+    pub(crate) fn compile_closure_expr(&mut self, c: &Closure, line: u32) -> CResult<Operand> {
+        let name = self.closure_name(line);
+        // validate uses
+        let mut uses: Vec<(ZStr, bool)> = Vec::new();
+        for u in &c.uses {
+            if u.name == b"this" {
+                return err("Cannot use $this as lexical variable", line);
+            }
+            if walk::is_auto_global(&u.name) {
+                return err(
+                    format!("Cannot use auto-global as lexical variable"),
+                    line,
+                );
+            }
+            if uses.iter().any(|(n, _)| n.as_bytes() == u.name.as_slice()) {
+                return err(format!("Cannot use variable ${} twice", String::from_utf8_lossy(&u.name)), line);
+            }
+            if c.params.iter().any(|p| p.name == u.name) {
+                return err(
+                    format!("Cannot use lexical variable ${} as a parameter name", String::from_utf8_lossy(&u.name)),
+                    line,
+                );
+            }
+            uses.push((ZStr::from_slice(&u.name), u.by_ref));
+        }
+        let attrs = self.compile_attrs(&c.attrs)?;
+        let mut promoted = Vec::new();
+        let mut f = self.compile_function_body(
+            FnKind::Closure,
+            name.clone(),
+            name.to_string_lossy(),
+            &c.params,
+            c.return_type.as_ref(),
+            c.by_ref,
+            &c.body,
+            line,
+            false,
+            &mut promoted,
+            &uses,
+            None,
+        )?;
+        f.flags |= acc::CLOSURE | attrs_flags(&attrs);
+        if c.is_static {
+            f.flags |= acc::STATIC | acc::STATIC_CLOSURE;
+        }
+        f.attrs = attrs;
+        let fidx = {
+            let fc = self.cur();
+            fc.funcs.push(Rc::new(f));
+            (fc.funcs.len() - 1) as u32
+        };
+        let t = self.new_tmp();
+        self.emit_ext(Opcode::DeclareLambdaFunction, Operand::Unused, Operand::Unused, t, fidx);
+        for (i, (u, by_ref)) in uses.iter().enumerate() {
+            let cv = self.lookup_cv(u);
+            let flags = if *by_ref { BIND_REF } else { 0 };
+            self.emit_ext(Opcode::BindLexical, t, Operand::Cv(cv), Operand::Unused, ((i as u32) << 2) | flags);
+        }
+        Ok(t)
+    }
+
+    pub(crate) fn compile_arrow_fn(&mut self, a: &ArrowFn, line: u32) -> CResult<Operand> {
+        let name = self.closure_name(line);
+        let mut names = Vec::new();
+        walk::arrow_fn_uses(&a.body, &mut names);
+        names.retain(|n| !a.params.iter().any(|p| &p.name == n));
+        let uses: Vec<(ZStr, bool)> = names.iter().map(|n| (ZStr::from_slice(n), false)).collect();
+        let attrs = self.compile_attrs(&a.attrs)?;
+        let mut promoted = Vec::new();
+        let mut f = self.compile_function_body(
+            FnKind::Arrow,
+            name.clone(),
+            name.to_string_lossy(),
+            &a.params,
+            a.return_type.as_ref(),
+            a.by_ref,
+            &[],
+            line,
+            false,
+            &mut promoted,
+            &uses,
+            Some(&a.body),
+        )?;
+        f.flags |= acc::CLOSURE | attrs_flags(&attrs);
+        if a.is_static {
+            f.flags |= acc::STATIC | acc::STATIC_CLOSURE;
+        }
+        f.attrs = attrs;
+        let fidx = {
+            let fc = self.cur();
+            fc.funcs.push(Rc::new(f));
+            (fc.funcs.len() - 1) as u32
+        };
+        let t = self.new_tmp();
+        self.emit_ext(Opcode::DeclareLambdaFunction, Operand::Unused, Operand::Unused, t, fidx);
+        for (i, (u, _)) in uses.iter().enumerate() {
+            let cv = self.lookup_cv(u);
+            self.emit_ext(Opcode::BindLexical, t, Operand::Cv(cv), Operand::Unused, ((i as u32) << 2) | BIND_IMPLICIT);
+        }
+        Ok(t)
+    }
+
+    // ---- classes -------------------------------------------------------------------------------
+
+    fn compile_method(&mut self, m: &Method, class: &AstClass, cname: &ZStr, promoted: &mut Vec<PropDecl>) -> CResult<Rc<Func>> {
+        let line = m.line;
+        self.line = line;
+        let mut flags = modifiers_to_flags(&m.modifiers);
+        let name = ZStr::from_slice(&m.name);
+        let lc = m.name.to_ascii_lowercase();
+        let disp = format!("{}::{}", cname.to_string_lossy(), String::from_utf8_lossy(&m.name));
+        let is_interface = class.kind == ClassKind::Interface;
+        if flags & acc::PPP_MASK == 0 {
+            flags |= acc::PUBLIC;
+        }
+        if m.modifiers.readonly {
+            return err("Cannot use 'readonly' as method modifier", line);
+        }
+        if is_interface {
+            if flags & acc::PPP_MASK != acc::PUBLIC {
+                return err(format!("Access type for interface method {disp}() must be public"), line);
+            }
+            if flags & acc::FINAL != 0 {
+                return err(format!("Interface method {disp}() must not be final"), line);
+            }
+            if flags & acc::ABSTRACT != 0 {
+                return err(format!("Interface method {disp}() must not be abstract"), line);
+            }
+            flags |= acc::ABSTRACT;
+            if m.body.is_some() {
+                return err(format!("Interface function {disp}() cannot contain body"), line);
+            }
+        }
+        if flags & acc::ABSTRACT != 0 && !is_interface {
+            if flags & acc::PRIVATE != 0 && class.kind != ClassKind::Trait {
+                return err(format!("Abstract function {disp}() cannot be declared private"), line);
+            }
+            if flags & acc::FINAL != 0 {
+                return err("Cannot use the final modifier on an abstract method", line);
+            }
+            if m.body.is_some() {
+                return err(format!("Abstract function {disp}() cannot contain body"), line);
+            }
+            if class.kind == ClassKind::Class && !class.is_abstract {
+                // reported at link time like Zend ("Class %s declares abstract method %s() and must therefore be declared abstract")
+            }
+        } else if !is_interface && m.body.is_none() {
+            return err(format!("Non-abstract method {disp}() must contain body"), line);
+        }
+        if flags & acc::PRIVATE != 0 && flags & acc::FINAL != 0 && lc != b"__construct" {
+            self.compile_warning(2, "Private methods cannot be final as they are never overridden by other classes", line);
+        }
+        let is_ctor = lc == b"__construct";
+        if is_ctor && flags & acc::STATIC != 0 {
+            return err(format!("Method {disp}() cannot be static"), line);
+        }
+        self.check_magic_method(&lc, m, &disp, flags, line)?;
+        let attrs = self.compile_attrs(&m.attrs)?;
+        self.cur_method_abstract = flags & acc::ABSTRACT != 0;
+        let body: Vec<Stmt> = m.body.clone().unwrap_or_default();
+        let mut f = self.compile_function_body(
+            FnKind::Method,
+            name.clone(),
+            disp.clone(),
+            &m.params,
+            m.return_type.as_ref(),
+            m.by_ref,
+            &body,
+            line,
+            is_ctor,
+            promoted,
+            &[],
+            None,
+        )?;
+        self.cur_method_abstract = false;
+        if lc == b"__tostring" && f.ret_type.is_none() {
+            f.ret_type = Some(TypeDecl::simple(mask::STRING));
+            f.flags |= acc::HAS_RETURN_TYPE;
+        }
+        f.flags |= flags | attrs_flags(&attrs);
+        if is_ctor {
+            f.flags |= acc::CTOR;
+        }
+        if m.body.is_none() {
+            f.body = FuncBody::None;
+        }
+        f.attrs = attrs;
+        Ok(Rc::new(f))
+    }
+
+    fn check_magic_method(&mut self, lc: &[u8], m: &Method, disp: &str, flags: u32, line: u32) -> CResult<()> {
+        let n = m.params.len();
+        let argc = |c: usize| -> CResult<()> {
+            if n != c {
+                return err(
+                    format!(
+                        "Method {disp}() must take exactly {c} argument{}",
+                        if c == 1 { "" } else { "s" }
+                    ),
+                    line,
+                );
+            }
+            Ok(())
+        };
+        let non_static = || -> CResult<()> {
+            if flags & acc::STATIC != 0 {
+                return err(format!("Method {disp}() cannot be static"), line);
+            }
+            Ok(())
+        };
+        match lc {
+            b"__destruct" | b"__clone" => {
+                non_static()?;
+                if n != 0 {
+                    return err(format!("Method {disp}() cannot take arguments"), line);
+                }
+            }
+            b"__get" | b"__isset" | b"__unset" => {
+                argc(1)?;
+                non_static()?;
+            }
+            b"__set" => {
+                argc(2)?;
+                non_static()?;
+            }
+            b"__call" => {
+                argc(2)?;
+                non_static()?;
+            }
+            b"__callstatic" => {
+                argc(2)?;
+                if flags & acc::STATIC == 0 {
+                    return err(format!("Method {disp}() must be static"), line);
+                }
+            }
+            b"__tostring" => {
+                non_static()?;
+                if n != 0 {
+                    return err(format!("Method {disp}() cannot take arguments"), line);
+                }
+            }
+            b"__debuginfo" | b"__serialize" | b"__sleep" | b"__wakeup" => {
+                non_static()?;
+                if n != 0 {
+                    return err(format!("Method {disp}() cannot take arguments"), line);
+                }
+            }
+            b"__unserialize" => {
+                argc(1)?;
+                non_static()?;
+            }
+            b"__set_state" => {
+                argc(1)?;
+                if flags & acc::STATIC == 0 {
+                    return err(format!("Method {disp}() must be static"), line);
+                }
+            }
+            _ => {}
+        }
+        if matches!(lc, b"__get" | b"__set" | b"__isset" | b"__unset" | b"__call" | b"__callstatic") {
+            if m.params.iter().any(|p| p.by_ref) {
+                return err(format!("Method {disp}() cannot take arguments by reference"), line);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn compile_hooks(
+        &mut self,
+        hooks: &[PropertyHook],
+        prop: &ZStr,
+        ty: Option<&TypeDecl>,
+        cname: &ZStr,
+        line: u32,
+    ) -> CResult<[Option<Rc<Func>>; 2]> {
+        let mut out: [Option<Rc<Func>>; 2] = [None, None];
+        let saved_prop = self.cur_hook_prop.replace(prop.clone());
+        for h in hooks {
+            let lc = h.name.to_ascii_lowercase();
+            let is_set = match lc.as_slice() {
+                b"get" => false,
+                b"set" => true,
+                _ => {
+                    self.cur_hook_prop = saved_prop;
+                    return err(format!("Unknown hook \"{}\" for property {}::${}", String::from_utf8_lossy(&h.name), cname.to_string_lossy(), prop.to_string_lossy()), line);
+                }
+            };
+            if out[is_set as usize].is_some() {
+                self.cur_hook_prop = saved_prop;
+                return err(format!("Cannot redeclare property hook \"{}\"", String::from_utf8_lossy(&lc)), line);
+            }
+            let name = ZStr::from(format!("${}::{}", prop.to_string_lossy(), String::from_utf8_lossy(&lc)));
+            let disp = format!("{}::{}", cname.to_string_lossy(), name.to_string_lossy());
+            let params: Vec<Param> = if is_set {
+                match &h.params {
+                    Some(p) => p.clone(),
+                    None => vec![Param {
+                        attrs: vec![],
+                        modifiers: Modifiers::default(),
+                        ty: None,
+                        by_ref: false,
+                        variadic: false,
+                        name: b"value".to_vec(),
+                        default: None,
+                        hooks: None,
+                    }],
+                }
+            } else {
+                if h.params.is_some() {
+                    self.cur_hook_prop = saved_prop;
+                    return err(format!("get hook of property {}::${} must not have a parameter list", cname.to_string_lossy(), prop.to_string_lossy()), line);
+                }
+                vec![]
+            };
+            let (body, short): (Vec<Stmt>, Option<Expr>) = match &h.body {
+                HookBody::None => (vec![], None),
+                HookBody::Block(b) => (b.clone(), None),
+                HookBody::Short(e) => {
+                    if is_set {
+                        // `set => expr;` assigns expr to the backing property
+                        let assign = Expr {
+                            kind: ExprKind::Assign(
+                                Box::new(Expr {
+                                    kind: ExprKind::Prop(
+                                        Box::new(Expr { kind: ExprKind::Var(b"this".to_vec()), line: e.line }),
+                                        php_ast::MemberName::Ident(prop.to_vec()),
+                                    ),
+                                    line: e.line,
+                                }),
+                                Box::new(e.clone()),
+                            ),
+                            line: e.line,
+                        };
+                        (vec![Stmt { kind: StmtKind::Expr(assign), line: e.line }], None)
+                    } else {
+                        (vec![Stmt { kind: StmtKind::Return(Some(e.clone())), line: e.line }], None)
+                    }
+                }
+            };
+            let _ = short;
+            let rt: Option<Type> = None;
+            let mut promoted = Vec::new();
+            let mut f = self.compile_function_body(
+                FnKind::Method,
+                name.clone(),
+                disp,
+                &params,
+                rt.as_ref(),
+                h.by_ref,
+                &body,
+                line,
+                false,
+                &mut promoted,
+                &[],
+                None,
+            )?;
+            if is_set {
+                f.ret_type = Some(TypeDecl::simple(mask::VOID));
+                if f.params.len() == 1 && f.params[0].ty.is_none() {
+                    f.params[0].ty = ty.cloned();
+                }
+            } else if let Some(t) = ty {
+                f.ret_type = Some(t.clone());
+            }
+            f.flags |= modifiers_to_flags(&h.modifiers) | acc::PUBLIC;
+            if matches!(h.body, HookBody::None) {
+                f.flags |= acc::ABSTRACT;
+                f.body = FuncBody::None;
+            }
+            f.hook = Some((prop.clone(), is_set));
+            f.attrs = self.compile_attrs(&h.attrs)?;
+            out[is_set as usize] = Some(Rc::new(f));
+        }
+        self.cur_hook_prop = saved_prop;
+        Ok(out)
+    }
+
+    /// Compile a class declaration. Top-level classes that can be early
+    /// bound are hoisted; others get a DECLARE_CLASS op. Anonymous classes
+    /// return the class-name operand.
+    pub(crate) fn compile_class_decl(&mut self, c: &AstClass, toplevel: bool) -> CResult<Option<Operand>> {
+        let line = c.line;
+        self.line = line;
+        let is_anon = c.name.is_none();
+        let name: ZStr = match &c.name {
+            Some(n) => {
+                let lc = n.to_ascii_lowercase();
+                let reserved = [
+                    "bool", "false", "float", "int", "null", "parent", "self", "static", "string", "true", "void",
+                    "never", "iterable", "object", "mixed", "array", "callable",
+                ];
+                if reserved.iter().any(|r| r.as_bytes() == lc.as_slice()) {
+                    let what = match c.kind {
+                        ClassKind::Interface => "interface",
+                        ClassKind::Trait => "trait",
+                        ClassKind::Enum => "enum",
+                        ClassKind::Class => "class",
+                    };
+                    return err(format!("Cannot use '{}' as {} name as it is reserved", String::from_utf8_lossy(n), what), line);
+                }
+                let full = self.join_ns_pub(n);
+                if let Some(imported) = self.use_class.get(&lc) {
+                    if imported.to_ascii_lowercase() != full.to_ascii_lowercase() {
+                        return err(
+                            format!(
+                                "Cannot declare {} {} because the name is already in use",
+                                kind_word(c.kind),
+                                full.to_string_lossy()
+                            ),
+                            line,
+                        );
+                    }
+                }
+                full
+            }
+            None => {
+                let prefix: Vec<u8> = if let Some(p) = c.extends.first() {
+                    self.resolve_class_name(p, line)?.to_vec()
+                } else if let Some(i) = c.implements.first() {
+                    self.resolve_class_name(i, line)?.to_vec()
+                } else {
+                    b"class".to_vec()
+                };
+                let mut v = prefix;
+                v.extend_from_slice(b"@anonymous\0");
+                v.extend_from_slice(&self.filename);
+                v.extend_from_slice(format!(":{}${:x}", line, crate::compile::next_rtd_key()).as_bytes());
+                ZStr::new(v)
+            }
+        };
+        if !is_anon && !toplevel && self.fns.len() > 1 && false {
+            return err("Class declarations may not be nested", line);
+        }
+        let mut flags = 0u32;
+        match c.kind {
+            ClassKind::Interface => flags |= cflags::INTERFACE,
+            ClassKind::Trait => flags |= cflags::TRAIT,
+            ClassKind::Enum => flags |= cflags::ENUM | cflags::FINAL,
+            ClassKind::Class => {}
+        }
+        if c.is_abstract {
+            flags |= cflags::ABSTRACT;
+        }
+        if c.is_final {
+            flags |= cflags::FINAL;
+        }
+        if c.readonly {
+            flags |= cflags::READONLY;
+        }
+        if c.is_abstract && c.is_final {
+            return err("Cannot use the final modifier on an abstract class", line);
+        }
+        if is_anon {
+            flags |= cflags::ANON | cflags::FINAL;
+        }
+        let parent = match (c.kind, c.extends.first()) {
+            (ClassKind::Class, Some(p)) => {
+                let lc = p.text.to_ascii_lowercase();
+                if p.kind == NameKind::Unqualified && Self::is_special_class(&lc) {
+                    return err(format!("Cannot use '{}' as class name, as it is reserved", String::from_utf8_lossy(&p.text)), line);
+                }
+                Some(self.resolve_class_name(p, line)?)
+            }
+            _ => None,
+        };
+        let mut interfaces = Vec::new();
+        let iface_names: &[php_ast::Name] = if c.kind == ClassKind::Interface { &c.extends } else { &c.implements };
+        for i in iface_names {
+            let lc = i.text.to_ascii_lowercase();
+            if i.kind == NameKind::Unqualified && Self::is_special_class(&lc) {
+                return err(format!("Cannot use '{}' as interface name, as it is reserved", String::from_utf8_lossy(&i.text)), line);
+            }
+            interfaces.push(self.resolve_class_name(i, line)?);
+        }
+        let mut enum_backing = 0;
+        if let Some(bt) = &c.backing_type {
+            let (td, _) = self.compile_type(bt, false, line)?;
+            if td.mask != mask::LONG && td.mask != mask::STRING || !td.classes.is_empty() {
+                return err(
+                    format!(
+                        "Enum backing type must be int or string, {} given",
+                        td.to_string_plain()
+                    ),
+                    line,
+                );
+            }
+            enum_backing = td.mask;
+            flags |= cflags::BACKED_ENUM;
+        }
+        let attrs = self.compile_attrs(&c.attrs)?;
+        if attrs.iter().any(|a| a.name.eq_ignore_ascii_case(b"AllowDynamicProperties")) {
+            if c.readonly {
+                return err(format!("Cannot apply #[\\AllowDynamicProperties] to readonly class {}", name.to_string_lossy()), line);
+            }
+            flags |= cflags::ALLOW_DYNAMIC_PROPERTIES;
+        }
+        if attrs.iter().any(|a| a.name.eq_ignore_ascii_case(b"Attribute")) {
+            flags |= cflags::ATTRIBUTE;
+        }
+
+        // members
+        self.class_ctx.push(ClassCtx {
+            name: name.clone(),
+            is_trait: c.kind == ClassKind::Trait,
+            is_interface: c.kind == ClassKind::Interface,
+            has_parent: parent.is_some(),
+            is_enum: c.kind == ClassKind::Enum,
+        });
+        let saved_parent = std::mem::replace(&mut self.cur_parent_name, parent.clone());
+        let saved_ro = std::mem::replace(&mut self.cur_class_readonly, c.readonly);
+        let saved_props = std::mem::take(&mut self.cur_class_props);
+        // nested function contexts don't see an enclosing class' loops etc.
+        let r = self.compile_class_members(c, &name, flags);
+        self.class_ctx.pop();
+        self.cur_parent_name = saved_parent;
+        self.cur_class_readonly = saved_ro;
+        self.cur_class_props = saved_props;
+        let (consts, props, methods, cases, traits, trait_rules) = r?;
+
+        let decl = Rc::new(ClassDecl {
+            name: name.clone(),
+            kind: c.kind,
+            flags,
+            parent: parent.clone(),
+            interfaces: interfaces.clone(),
+            traits: traits.clone(),
+            trait_rules,
+            consts,
+            props,
+            methods,
+            cases,
+            enum_backing,
+            attrs,
+            doc: None,
+            filename: self.filename.clone(),
+            line_start: line,
+            line_end: self.line,
+        });
+
+        if is_anon {
+            let f = self.cur();
+            f.classes.push(decl);
+            let idx = (f.classes.len() - 1) as u32;
+            let t = self.new_tmp();
+            self.emit_ext(Opcode::DeclareAnonClass, Operand::Unused, Operand::Unused, t, idx);
+            return Ok(Some(t));
+        }
+
+        let lc = name.to_ascii_lowercase().to_vec();
+        // early binding (zend_compile_class_decl, toplevel)
+        let can_early_bind = toplevel
+            && interfaces.is_empty()
+            && traits.is_empty()
+            && c.kind != ClassKind::Enum
+            && !self.is_eval
+            && match &parent {
+                None => true,
+                Some(p) => {
+                    let plc = p.to_ascii_lowercase().to_vec();
+                    self.env.class_exists(&plc) || self.bound_classes.contains(&plc)
+                }
+            };
+        if can_early_bind && !self.env.class_exists(&lc) && !self.bound_classes.contains(&lc) {
+            self.bound_classes.push(lc);
+            self.hoisted_classes.push(decl);
+            return Ok(None);
+        }
+        let f = self.cur();
+        f.classes.push(decl);
+        let idx = (f.classes.len() - 1) as u32;
+        let n = self.lit(Zval::Str(name));
+        self.emit_ext(Opcode::DeclareClass, n, Operand::Unused, Operand::Unused, idx);
+        Ok(None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn compile_class_members(
+        &mut self,
+        c: &AstClass,
+        cname: &ZStr,
+        _cflags: u32,
+    ) -> CResult<(Vec<ConstDecl>, Vec<PropDecl>, Vec<Rc<Func>>, Vec<CaseDecl>, Vec<ZStr>, Vec<TraitRule>)> {
+        let mut consts: Vec<ConstDecl> = Vec::new();
+        let mut props: Vec<PropDecl> = Vec::new();
+        let mut methods: Vec<Rc<Func>> = Vec::new();
+        let mut cases: Vec<CaseDecl> = Vec::new();
+        let mut traits: Vec<ZStr> = Vec::new();
+        let mut rules: Vec<TraitRule> = Vec::new();
+        let cn = cname.to_string_lossy();
+        // collect declared property names first (promotion conflict checks)
+        for m in &c.members {
+            if let Member::Properties { props: ps, .. } = m {
+                for p in ps {
+                    self.cur_class_props.push(ZStr::from_slice(&p.name));
+                }
+            }
+        }
+        for m in &c.members {
+            match m {
+                Member::Properties { attrs, modifiers, ty, props: ps } => {
+                    if c.kind == ClassKind::Interface && ps.iter().all(|p| p.hooks.is_none()) {
+                        return err("Interfaces may not include properties", self.line);
+                    }
+                    if c.kind == ClassKind::Enum {
+                        return err(format!("Enum {cn} cannot include properties"), self.line);
+                    }
+                    let mut flags = modifiers_to_flags(modifiers);
+                    if flags & acc::PPP_MASK == 0 {
+                        flags |= acc::PUBLIC;
+                    }
+                    if c.readonly && flags & acc::STATIC == 0 {
+                        flags |= acc::READONLY;
+                    }
+                    let attrs = self.compile_attrs(attrs)?;
+                    let td = match ty {
+                        Some(t) => Some(self.compile_type(t, false, self.line)?.0),
+                        None => None,
+                    };
+                    for p in ps {
+                        let pname = String::from_utf8_lossy(&p.name).into_owned();
+                        if let Some(t) = &td {
+                            if t.is_void() || t.is_never() || t.mask & mask::CALLABLE != 0 {
+                                return err(format!("Property {cn}::${pname} cannot have type {}", t.to_string_plain()), self.line);
+                            }
+                        }
+                        if flags & acc::ABSTRACT != 0 && p.hooks.is_none() {
+                            return err("Only hooked properties may be declared abstract", self.line);
+                        }
+                        if flags & acc::READONLY != 0 {
+                            if td.is_none() {
+                                return err(format!("Readonly property {cn}::${pname} must have type"), self.line);
+                            }
+                            if p.default.is_some() {
+                                return err(format!("Readonly property {cn}::${pname} cannot have default value"), self.line);
+                            }
+                            if flags & acc::STATIC != 0 {
+                                return err(format!("Static property {cn}::${pname} cannot be readonly"), self.line);
+                            }
+                        }
+                        if props.iter().any(|x| x.name.as_bytes() == p.name.as_slice()) {
+                            return err(format!("Cannot redeclare {cn}::${pname}"), self.line);
+                        }
+                        let default = match &p.default {
+                            Some(d) => {
+                                let mut ce = self.compile_const_expr_ex(d, false)?;
+                                if let (Some(t), CExpr::Lit(Zval::Long(l))) = (&td, &ce) {
+                                    if t.mask & mask::DOUBLE != 0 && t.mask & mask::LONG == 0 && !t.is_mixed() {
+                                        ce = CExpr::Lit(Zval::Double(*l as f64));
+                                    }
+                                }
+                                if let (Some(t), CExpr::Lit(v)) = (&td, &ce) {
+                                    if !default_valid_for(t, v) {
+                                        if matches!(v, Zval::Null) && !t.allows_null() {
+                                            return err(
+                                                format!(
+                                                    "Default value for property of type {} may not be null. Use the nullable type ?{} to allow null default value",
+                                                    t.to_string_plain(),
+                                                    t.to_string_plain()
+                                                ),
+                                                self.line,
+                                            );
+                                        }
+                                        return err(
+                                            format!(
+                                                "Cannot use {} as default value for property {cn}::${pname} of type {}",
+                                                lit_type_name(v),
+                                                t.to_string_plain()
+                                            ),
+                                            self.line,
+                                        );
+                                    }
+                                }
+                                Some(ce)
+                            }
+                            None => {
+                                if td.is_none() && p.hooks.is_none() {
+                                    Some(CExpr::Lit(Zval::Null))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        let mut hooks = [None, None];
+                        let mut pflags = flags;
+                        if let Some(hs) = &p.hooks {
+                            hooks = self.compile_hooks(hs, &ZStr::from_slice(&p.name), td.as_ref(), cname, self.line)?;
+                            pflags |= acc::HAS_HOOKS;
+                        }
+                        props.push(PropDecl {
+                            name: ZStr::from_slice(&p.name),
+                            flags: pflags,
+                            ty: td.clone(),
+                            default,
+                            hooks,
+                            attrs: attrs.clone(),
+                            doc: None,
+                            line: self.line,
+                        });
+                    }
+                }
+                Member::Consts { attrs, modifiers, ty, consts: cs } => {
+                    let mut flags = modifiers_to_flags(modifiers);
+                    if flags & acc::PPP_MASK == 0 {
+                        flags |= acc::PUBLIC;
+                    }
+                    if modifiers.is_static {
+                        return err("Cannot use 'static' as constant modifier", self.line);
+                    }
+                    if modifiers.is_abstract {
+                        return err("Cannot use 'abstract' as constant modifier", self.line);
+                    }
+                    if modifiers.readonly {
+                        return err("Cannot use 'readonly' as constant modifier", self.line);
+                    }
+                    if c.kind == ClassKind::Interface && flags & acc::PPP_MASK != acc::PUBLIC {
+                        return err(
+                            format!("Access type for interface constant {cn}::{} must be public", String::from_utf8_lossy(&cs[0].name)),
+                            self.line,
+                        );
+                    }
+                    let attrs = self.compile_attrs(attrs)?;
+                    let td = match ty {
+                        Some(t) => Some(self.compile_type(t, false, self.line)?.0),
+                        None => None,
+                    };
+                    for k in cs {
+                        let kname = String::from_utf8_lossy(&k.name).into_owned();
+                        if k.name.eq_ignore_ascii_case(b"class") {
+                            return err("A class constant must not be called 'class'; it is reserved for class name fetching", self.line);
+                        }
+                        if consts.iter().any(|x| x.name.as_bytes() == k.name.as_slice())
+                            || cases.iter().any(|x| x.name.as_bytes() == k.name.as_slice())
+                        {
+                            return err(format!("Cannot redefine class constant {cn}::{kname}"), self.line);
+                        }
+                        if flags & acc::PRIVATE != 0 && flags & acc::FINAL != 0 {
+                            return err(
+                                format!("Private constant {cn}::{kname} cannot be final as it is not visible to other classes"),
+                                self.line,
+                            );
+                        }
+                        let e = self.compile_const_expr_ex(&k.value, false)?;
+                        if let (Some(t), CExpr::Lit(v)) = (&td, &e) {
+                            if !default_valid_for(t, v) {
+                                return err(
+                                    format!(
+                                        "Cannot use {} as value for class constant {cn}::{kname} of type {}",
+                                        lit_type_name(v),
+                                        t.to_string_plain()
+                                    ),
+                                    self.line,
+                                );
+                            }
+                        }
+                        consts.push(ConstDecl {
+                            name: ZStr::from_slice(&k.name),
+                            expr: e,
+                            flags,
+                            ty: td.clone(),
+                            attrs: attrs.clone(),
+                            doc: None,
+                            line: self.line,
+                        });
+                    }
+                }
+                Member::Method(m) => {
+                    if methods.iter().any(|f| f.name.eq_ignore_ascii_case(&m.name)) {
+                        return err(
+                            format!("Cannot redeclare {cn}::{}()", String::from_utf8_lossy(&m.name)),
+                            m.line,
+                        );
+                    }
+                    let mut promoted = Vec::new();
+                    let f = self.compile_method(m, c, cname, &mut promoted)?;
+                    for p in promoted {
+                        if props.iter().any(|x| x.name == p.name) {
+                            return err(format!("Cannot redeclare {cn}::${}", p.name.to_string_lossy()), m.line);
+                        }
+                        props.push(p);
+                    }
+                    methods.push(f);
+                }
+                Member::UseTrait { traits: ts, adaptations } => {
+                    if c.kind == ClassKind::Interface {
+                        return err(
+                            format!("Cannot use traits inside of interfaces. {} is used in {cn}", String::from_utf8_lossy(&ts[0].text)),
+                            self.line,
+                        );
+                    }
+                    for t in ts {
+                        traits.push(self.resolve_class_name(t, self.line)?);
+                    }
+                    for a in adaptations {
+                        match a {
+                            php_ast::TraitAdaptation::Precedence { trait_name, method, instead_of } => {
+                                let tn = self.resolve_class_name(trait_name, self.line)?;
+                                let mut io = Vec::new();
+                                for x in instead_of {
+                                    io.push(self.resolve_class_name(x, self.line)?);
+                                }
+                                rules.push(TraitRule::Precedence { trait_name: tn, method: ZStr::from_slice(method), instead_of: io });
+                            }
+                            php_ast::TraitAdaptation::Alias { trait_name, method, modifiers, alias } => {
+                                let tn = match trait_name {
+                                    Some(t) => Some(self.resolve_class_name(t, self.line)?),
+                                    None => None,
+                                };
+                                let fl = modifiers_to_flags(modifiers);
+                                if fl & acc::STATIC != 0 {
+                                    return err("Cannot use 'static' as method modifier", self.line);
+                                }
+                                if fl & acc::ABSTRACT != 0 {
+                                    return err("Cannot use 'abstract' as method modifier", self.line);
+                                }
+                                if fl & acc::FINAL != 0 && false {
+                                    return err("Cannot use 'final' as method modifier", self.line);
+                                }
+                                if let Some(al) = alias {
+                                    let lc = al.to_ascii_lowercase();
+                                    let reserved = ["list", "array"];
+                                    let _ = reserved;
+                                    let _ = lc;
+                                }
+                                rules.push(TraitRule::Alias {
+                                    trait_name: tn,
+                                    method: ZStr::from_slice(method),
+                                    flags: fl,
+                                    alias: alias.as_ref().map(|a| ZStr::from_slice(a)),
+                                });
+                            }
+                        }
+                    }
+                }
+                Member::EnumCase { attrs, name, value } => {
+                    if c.kind != ClassKind::Enum {
+                        return err("Case can only be used in enums", self.line);
+                    }
+                    let kname = String::from_utf8_lossy(name).into_owned();
+                    if consts.iter().any(|x| x.name.as_bytes() == name.as_slice())
+                        || cases.iter().any(|x| x.name.as_bytes() == name.as_slice())
+                    {
+                        return err(format!("Cannot redefine class constant {cn}::{kname}"), self.line);
+                    }
+                    let attrs = self.compile_attrs(attrs)?;
+                    let v = match value {
+                        Some(v) => {
+                            if c.backing_type.is_none() {
+                                return err(format!("Case {kname} of non-backed enum {cn} must not have a value"), self.line);
+                            }
+                            let e = self.compile_const_expr_ex(v, false)?;
+                            if let CExpr::Lit(lv) = &e {
+                                let ok = match c.backing_type.as_ref() {
+                                    Some(Type::Named(n)) if n.text.eq_ignore_ascii_case(b"int") => matches!(lv, Zval::Long(_)),
+                                    Some(Type::Named(n)) if n.text.eq_ignore_ascii_case(b"string") => matches!(lv, Zval::Str(_)),
+                                    _ => true,
+                                };
+                                if !ok {
+                                    return err(
+                                        format!("Enum case type {} does not match enum backing type {}", lit_type_name(lv), match c.backing_type.as_ref() { Some(Type::Named(n)) => String::from_utf8_lossy(&n.text).to_lowercase(), _ => String::new() }),
+                                        self.line,
+                                    );
+                                }
+                            }
+                            Some(e)
+                        }
+                        None => {
+                            if c.backing_type.is_some() {
+                                return err(format!("Case {kname} of backed enum {cn} must have a value"), self.line);
+                            }
+                            None
+                        }
+                    };
+                    cases.push(CaseDecl { name: ZStr::from_slice(name), value: v, attrs, line: self.line });
+                }
+            }
+        }
+        if c.kind == ClassKind::Enum {
+            for m in &methods {
+                let lc = m.name.to_ascii_lowercase();
+                let forbidden: &[&[u8]] = &[
+                    b"__construct", b"__destruct", b"__clone", b"__get", b"__set", b"__unset", b"__isset", b"__tostring",
+                    b"__debuginfo", b"__serialize", b"__unserialize", b"__sleep", b"__wakeup", b"__set_state",
+                ];
+                if forbidden.contains(&lc.as_bytes()) {
+                    return err(format!("Enum {cn} cannot include magic method {}", m.name.to_string_lossy()), self.line);
+                }
+            }
+        }
+        Ok((consts, props, methods, cases, traits, rules))
+    }
+
+    pub(crate) fn compile_anon_class(&mut self, decl: &AstClass) -> CResult<Operand> {
+        Ok(self.compile_class_decl(decl, false)?.unwrap())
+    }
+}
+
+fn kind_word(k: ClassKind) -> &'static str {
+    match k {
+        ClassKind::Class => "class",
+        ClassKind::Interface => "interface",
+        ClassKind::Trait => "trait",
+        ClassKind::Enum => "enum",
+    }
+}
+
+fn attrs_flags(attrs: &[AttrDecl]) -> u32 {
+    let mut f = 0;
+    for a in attrs {
+        let lc = a.name.to_ascii_lowercase();
+        match lc.as_bytes() {
+            b"deprecated" => f |= acc::DEPRECATED,
+            b"nodiscard" => f |= acc::NODISCARD,
+            b"override" => f |= acc::OVERRIDE,
+            _ => {}
+        }
+    }
+    f
+}
+
+/// `zend_get_type_by_const` for literal default values.
+fn lit_type_name(v: &Zval) -> &'static str {
+    match v {
+        Zval::Null => "null",
+        Zval::Bool(_) => "bool",
+        Zval::Long(_) => "int",
+        Zval::Double(_) => "float",
+        Zval::Str(_) => "string",
+        Zval::Arr(_) => "array",
+        _ => "object",
+    }
+}
+
+/// `zend_is_valid_default_value`.
+fn default_valid_for(t: &TypeDecl, v: &Zval) -> bool {
+    if t.is_mixed() {
+        return true;
+    }
+    let m = t.mask;
+    match v {
+        Zval::Null => m & mask::NULL != 0,
+        Zval::Bool(true) => m & mask::TRUE != 0,
+        Zval::Bool(false) => m & mask::FALSE != 0,
+        Zval::Long(_) => m & (mask::LONG | mask::DOUBLE) != 0,
+        Zval::Double(_) => m & mask::DOUBLE != 0,
+        Zval::Str(_) => m & mask::STRING != 0,
+        Zval::Arr(_) => m & mask::ARRAY != 0,
+        _ => true,
+    }
+}

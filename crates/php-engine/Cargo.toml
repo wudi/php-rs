@@ -1,0 +1,14 @@
+[package]
+name = "php-engine"
+description = "Zend-style compiler and virtual machine: zvals, opcodes, executor, builtins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+php-ast = { path = "../php-ast" }
+php-lexer = { path = "../php-lexer" }
+php-parser = { path = "../php-parser" }
+hashbrown = "0.17"
+libc = "0.2"
+indexmap = "2"

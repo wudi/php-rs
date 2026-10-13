@@ -1,0 +1,219 @@
+//! Builtin classes: lazy loading from stubs, native method binding, and the
+//! object-handler hook points used by the VM.
+
+use std::rc::Rc;
+
+use super::{stubs, BuiltinClass};
+use crate::array::ZArray;
+use crate::class::{cflags, ClassEntry};
+use crate::func::BuiltinFn;
+use crate::object::{Extra, ZObj};
+use crate::vm::ops::Num;
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+/// All builtin classes with native behavior.
+static REGISTRY: &[&BuiltinClass] = &[
+        &super::exceptions::EXCEPTION,
+        &super::exceptions::ERROR,
+        &super::exceptions::ERROR_EXCEPTION,
+        &super::funcs::CLOSURE,
+        &super::funcs::GENERATOR,
+        &super::enums::UNIT_ENUM,
+        &super::enums::BACKED_ENUM,
+        &super::classobj::STDCLASS,
+];
+
+fn registry() -> &'static [&'static BuiltinClass] {
+    REGISTRY
+}
+
+pub fn find_builtin(lc: &[u8]) -> Option<&'static BuiltinClass> {
+    registry().iter().copied().find(|b| b.name.as_bytes() == lc)
+}
+
+pub fn is_builtin_class(lc: &[u8]) -> bool {
+    stubs::class_stub(lc).is_some()
+}
+
+fn not_implemented(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let name = vm.current_function_name();
+    vm.plain_error(format!("{name}() is not implemented in php-rs"));
+    Zval::Null
+}
+
+/// Compile and declare a builtin class from its stub.
+pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
+    let src = stubs::class_stub(lc)?;
+    let mut code = b"<?php ".to_vec();
+    code.extend_from_slice(src.as_bytes());
+    let prog = match php_parser::parse(&code) {
+        Ok(p) => p,
+        Err(e) => {
+            if std::env::var("PHPRS_DEBUG").is_ok() {
+                eprintln!("stub parse error for {}: {} line {}", String::from_utf8_lossy(lc), e.message, e.line);
+            }
+            return None;
+        }
+    };
+    let env = crate::vm::StubEnv;
+                let _ = &vm;
+    let (cf, _) = match crate::compile::compile(&env, &prog, b"", &code, false) {
+        Ok(x) => x,
+        Err(e) => {
+            if std::env::var("PHPRS_DEBUG").is_ok() {
+                eprintln!("stub compile error for {}: {} line {}", String::from_utf8_lossy(lc), e.msg, e.line);
+            }
+            return None;
+        }
+    };
+    let decl = cf.classes.into_iter().next().or_else(|| cf.main.classes.first().cloned())?;
+    let mut d = (*decl).clone();
+    d.flags |= cflags::INTERNAL;
+    let builtin = find_builtin(lc);
+    // bind native method bodies
+    let methods: Vec<Rc<crate::func::Func>> = d
+        .methods
+        .iter()
+        .map(|m| {
+            let mut f = (**m).clone();
+            if !matches!(f.body, crate::func::FuncBody::None) {
+                let lcm = f.name.to_ascii_lowercase();
+                let h: BuiltinFn = builtin
+                    .and_then(|b| b.methods.iter().find(|(n, _)| n.as_bytes() == lcm.as_bytes()).map(|(_, h)| *h))
+                    .unwrap_or(not_implemented);
+                f.body = crate::func::FuncBody::Builtin(h);
+            }
+            f.line_start = 0;
+            f.line_end = 0;
+            Rc::new(f)
+        })
+        .collect();
+    d.methods = methods;
+    let d = Rc::new(d);
+    vm.pending_builtin = builtin;
+    let ce = vm.declare_class(&d, true);
+    vm.pending_builtin = None;
+    ce
+}
+
+// ---- hook dispatch (all default to "not handled") -------------------------------------------
+
+pub fn read_property_hook(_vm: &mut Vm, _o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    None
+}
+
+pub fn write_property_hook(_vm: &mut Vm, _o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    None
+}
+
+pub fn isset_property_hook(_vm: &mut Vm, _o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    None
+}
+
+pub fn object_cast_number(_vm: &mut Vm, _o: &ZObj, _double: bool) -> Option<Zval> {
+    None
+}
+
+pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
+    None
+}
+
+pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
+    // closures compare by identity only; enums are uncomparable unless identical
+    match (a, b) {
+        (Zval::Obj(x), Zval::Obj(y)) => {
+            if x.ce().is_enum() || y.ce().is_enum() {
+                return Some(if ZObj::ptr_eq(x, y) { 0 } else { 1 });
+            }
+            if x.ce().lcname.as_bytes() == b"closure" {
+                return Some(if ZObj::ptr_eq(x, y) { 0 } else { 1 });
+            }
+            let _ = vm;
+            None
+        }
+        (Zval::Obj(x), _) | (_, Zval::Obj(x)) if x.ce().is_enum() => {
+            // enum vs scalar: uncomparable (but == true only to true)
+            if matches!(a, Zval::Bool(_)) || matches!(b, Zval::Bool(_)) {
+                return None;
+            }
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
+    None
+}
+
+pub fn has_string_cast(_o: &ZObj) -> bool {
+    false
+}
+
+pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if o.ce().lcname.as_bytes() == b"closure" && for_debug {
+        return Some(super::funcs::closure_debug_info(vm, o));
+    }
+    None
+}
+
+pub fn dim_read_hook(_vm: &mut Vm, _o: &ZObj, _d: &Zval, _is: bool) -> Option<Zval> {
+    None
+}
+
+pub fn dim_write_fetch_hook(_vm: &mut Vm, _o: &ZObj, _d: &Zval) -> Option<Zval> {
+    None
+}
+
+pub fn dim_write_hook(_vm: &mut Vm, _o: &ZObj, _d: Option<&Zval>, _v: &Zval) -> bool {
+    false
+}
+
+pub fn dim_isset_hook(_vm: &mut Vm, _o: &ZObj, _d: &Zval, _empty: bool) -> Option<bool> {
+    None
+}
+
+pub fn dim_unset_hook(_vm: &mut Vm, _o: &ZObj, _d: &Zval) -> bool {
+    false
+}
+
+pub fn clone_extra(_vm: &mut Vm, o: &ZObj) -> Extra {
+    match &*o.extra.borrow() {
+        Extra::Closure(c) => Extra::Closure(Box::new(crate::vm::closure::ClosureData {
+            func: c.func.clone(),
+            this: c.this.clone(),
+            scope: c.scope.clone(),
+            called_scope: c.called_scope.clone(),
+            statics: std::cell::RefCell::new(c.statics.borrow().clone()),
+            fake: c.fake,
+            magic_name: c.magic_name.clone(),
+        })),
+        _ => Extra::None,
+    }
+}
+
+pub fn enter_clone(vm: &mut Vm, o: &ZObj) {
+    vm.ext.clone_stack.push(o.as_ptr());
+}
+
+pub fn leave_clone(vm: &mut Vm, _o: &ZObj) {
+    vm.ext.clone_stack.pop();
+}
+
+/// Readonly properties may be reinitialized inside __clone.
+pub fn in_clone_scope(vm: &Vm, o: &ZObj) -> bool {
+    vm.ext.clone_stack.last().is_some_and(|p| *p == o.as_ptr())
+}
+
+pub fn has_native_iterator(_o: &ZObj) -> bool {
+    false
+}
+
+pub fn native_iterate(_vm: &mut Vm, _it: &ZObj, _f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool) -> Option<()> {
+    None
+}
+
+pub fn native_iter_array(_vm: &mut Vm, _it: &ZObj) -> Option<Rc<ZArray>> {
+    None
+}

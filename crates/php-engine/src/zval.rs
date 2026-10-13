@@ -1,0 +1,364 @@
+//! `zval` and friends (`zend_types.h`): the tagged value, byte strings and
+//! `zend_reference` boxes. Arrays live in `array.rs`, objects in `object.rs`.
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+
+use crate::array::ZArray;
+use crate::object::ZObj;
+
+/// A refcounted, copy-on-write byte string (`zend_string`).
+#[derive(Clone, Default)]
+pub struct ZStr(Rc<Vec<u8>>);
+
+impl ZStr {
+    pub fn new(v: Vec<u8>) -> ZStr {
+        ZStr(Rc::new(v))
+    }
+    pub fn from_slice(b: &[u8]) -> ZStr {
+        ZStr(Rc::new(b.to_vec()))
+    }
+    pub fn empty() -> ZStr {
+        thread_local!(static EMPTY: ZStr = ZStr(Rc::new(Vec::new())));
+        EMPTY.with(|e| e.clone())
+    }
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    /// Mutable access, separating first if shared (`zend_string_separate`).
+    #[inline]
+    pub fn make_mut(&mut self) -> &mut Vec<u8> {
+        Rc::make_mut(&mut self.0)
+    }
+    pub fn into_vec(self) -> Vec<u8> {
+        Rc::try_unwrap(self.0).unwrap_or_else(|rc| (*rc).clone())
+    }
+    pub fn ptr_eq(a: &ZStr, b: &ZStr) -> bool {
+        Rc::ptr_eq(&a.0, &b.0)
+    }
+    /// Lossy UTF-8 view for messages.
+    pub fn to_string_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.0).into_owned()
+    }
+    pub fn to_ascii_lowercase(&self) -> ZStr {
+        if self.0.iter().any(|c| c.is_ascii_uppercase()) {
+            ZStr::new(self.0.to_ascii_lowercase())
+        } else {
+            self.clone()
+        }
+    }
+}
+
+impl std::ops::Deref for ZStr {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl PartialEq for ZStr {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+impl Eq for ZStr {}
+
+impl std::hash::Hash for ZStr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state)
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for ZStr {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ZStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", String::from_utf8_lossy(&self.0))
+    }
+}
+
+impl From<&str> for ZStr {
+    fn from(s: &str) -> ZStr {
+        ZStr::from_slice(s.as_bytes())
+    }
+}
+impl From<String> for ZStr {
+    fn from(s: String) -> ZStr {
+        ZStr::new(s.into_bytes())
+    }
+}
+impl From<Vec<u8>> for ZStr {
+    fn from(v: Vec<u8>) -> ZStr {
+        ZStr::new(v)
+    }
+}
+impl From<&[u8]> for ZStr {
+    fn from(v: &[u8]) -> ZStr {
+        ZStr::from_slice(v)
+    }
+}
+
+/// `zend_reference`: a shared box that several variables alias.
+pub struct Reference {
+    pub val: RefCell<Zval>,
+    /// Typed properties this reference is bound to (`ZEND_REF_TYPE_SOURCES`).
+    pub sources: RefCell<Vec<Rc<crate::class::PropInfo>>>,
+}
+
+#[derive(Clone)]
+pub struct ZRef(pub Rc<Reference>);
+
+impl ZRef {
+    pub fn new(v: Zval) -> ZRef {
+        ZRef(Rc::new(Reference { val: RefCell::new(v), sources: RefCell::new(Vec::new()) }))
+    }
+    #[inline]
+    pub fn get(&self) -> Zval {
+        self.0.val.borrow().clone()
+    }
+    #[inline]
+    pub fn set(&self, v: Zval) -> Zval {
+        std::mem::replace(&mut *self.0.val.borrow_mut(), v)
+    }
+    #[inline]
+    pub fn borrow(&self) -> std::cell::Ref<'_, Zval> {
+        self.0.val.borrow()
+    }
+    #[inline]
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Zval> {
+        self.0.val.borrow_mut()
+    }
+    pub fn ptr_eq(a: &ZRef, b: &ZRef) -> bool {
+        Rc::ptr_eq(&a.0, &b.0)
+    }
+    pub fn refcount(&self) -> usize {
+        Rc::strong_count(&self.0)
+    }
+    pub fn has_sources(&self) -> bool {
+        !self.0.sources.borrow().is_empty()
+    }
+}
+
+/// The PHP value (`zval`). `Undef` marks unset CVs, holes and uninitialized
+/// typed properties, exactly like `IS_UNDEF`.
+#[derive(Clone, Default)]
+pub enum Zval {
+    #[default]
+    Undef,
+    Null,
+    Bool(bool),
+    Long(i64),
+    Double(f64),
+    Str(ZStr),
+    Arr(Rc<ZArray>),
+    Obj(ZObj),
+    Ref(ZRef),
+}
+
+/// `IS_*` type codes, for `zend_get_type_by_const` style dispatch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ty {
+    Undef,
+    Null,
+    False,
+    True,
+    Long,
+    Double,
+    String,
+    Array,
+    Object,
+}
+
+impl Zval {
+    #[inline]
+    pub fn str(b: impl Into<ZStr>) -> Zval {
+        Zval::Str(b.into())
+    }
+    pub fn empty_str() -> Zval {
+        Zval::Str(ZStr::empty())
+    }
+    pub fn new_arr() -> Zval {
+        Zval::Arr(Rc::new(ZArray::new()))
+    }
+    pub fn arr(a: ZArray) -> Zval {
+        Zval::Arr(Rc::new(a))
+    }
+    #[inline]
+    pub fn is_undef(&self) -> bool {
+        matches!(self, Zval::Undef)
+    }
+    #[inline]
+    pub fn is_null(&self) -> bool {
+        matches!(self, Zval::Null | Zval::Undef)
+    }
+    #[inline]
+    pub fn is_ref(&self) -> bool {
+        matches!(self, Zval::Ref(_))
+    }
+
+    /// `ZVAL_DEREF` + copy.
+    #[inline]
+    pub fn deref(&self) -> Zval {
+        match self {
+            Zval::Ref(r) => r.get(),
+            v => v.clone(),
+        }
+    }
+
+    /// Strip one `Ref` layer from an owned value.
+    #[inline]
+    pub fn unref(self) -> Zval {
+        match self {
+            Zval::Ref(r) => r.get(),
+            v => v,
+        }
+    }
+
+    pub fn ty(&self) -> Ty {
+        match self {
+            Zval::Undef => Ty::Undef,
+            Zval::Null => Ty::Null,
+            Zval::Bool(false) => Ty::False,
+            Zval::Bool(true) => Ty::True,
+            Zval::Long(_) => Ty::Long,
+            Zval::Double(_) => Ty::Double,
+            Zval::Str(_) => Ty::String,
+            Zval::Arr(_) => Ty::Array,
+            Zval::Obj(_) => Ty::Object,
+            Zval::Ref(r) => r.borrow().ty(),
+        }
+    }
+
+    /// `zend_get_type_by_const`/`zend_zval_type_name`: "int", "string", ...
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Zval::Undef | Zval::Null => "null",
+            Zval::Bool(_) => "bool",
+            Zval::Long(_) => "int",
+            Zval::Double(_) => "float",
+            Zval::Str(_) => "string",
+            Zval::Arr(_) => "array",
+            Zval::Obj(_) => "object",
+            Zval::Ref(r) => r.borrow().type_name(),
+        }
+    }
+
+    /// `zend_zval_value_name`: like `type_name` but objects give their class
+    /// and booleans give "true"/"false".
+    pub fn value_name(&self) -> String {
+        match self {
+            Zval::Bool(true) => "true".into(),
+            Zval::Bool(false) => "false".into(),
+            Zval::Obj(o) => o.class_name().to_string_lossy(),
+            Zval::Ref(r) => r.borrow().value_name(),
+            v => v.type_name().into(),
+        }
+    }
+
+    /// `gettype()`.
+    pub fn gettype(&self) -> &'static str {
+        match self {
+            Zval::Undef | Zval::Null => "NULL",
+            Zval::Bool(_) => "boolean",
+            Zval::Long(_) => "integer",
+            Zval::Double(_) => "double",
+            Zval::Str(_) => "string",
+            Zval::Arr(_) => "array",
+            Zval::Obj(_) => "object",
+            Zval::Ref(r) => r.borrow().gettype(),
+        }
+    }
+
+    pub fn as_obj(&self) -> Option<&ZObj> {
+        match self {
+            Zval::Obj(o) => Some(o),
+            _ => None,
+        }
+    }
+    pub fn as_arr(&self) -> Option<&Rc<ZArray>> {
+        match self {
+            Zval::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+    pub fn as_zstr(&self) -> Option<&ZStr> {
+        match self {
+            Zval::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for Zval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Zval::Undef => write!(f, "undef"),
+            Zval::Null => write!(f, "null"),
+            Zval::Bool(b) => write!(f, "{b}"),
+            Zval::Long(l) => write!(f, "{l}"),
+            Zval::Double(d) => write!(f, "{d:?}"),
+            Zval::Str(s) => write!(f, "{s:?}"),
+            Zval::Arr(a) => write!(f, "array({})", a.len()),
+            Zval::Obj(o) => write!(f, "object({})#{}", o.class_name().to_string_lossy(), o.handle()),
+            Zval::Ref(r) => write!(f, "&{:?}", &*r.borrow()),
+        }
+    }
+}
+
+impl From<bool> for Zval {
+    fn from(b: bool) -> Zval {
+        Zval::Bool(b)
+    }
+}
+impl From<i64> for Zval {
+    fn from(l: i64) -> Zval {
+        Zval::Long(l)
+    }
+}
+impl From<f64> for Zval {
+    fn from(d: f64) -> Zval {
+        Zval::Double(d)
+    }
+}
+impl From<&str> for Zval {
+    fn from(s: &str) -> Zval {
+        Zval::Str(s.into())
+    }
+}
+impl From<String> for Zval {
+    fn from(s: String) -> Zval {
+        Zval::Str(s.into())
+    }
+}
+impl From<Vec<u8>> for Zval {
+    fn from(v: Vec<u8>) -> Zval {
+        Zval::Str(v.into())
+    }
+}
+impl From<&[u8]> for Zval {
+    fn from(v: &[u8]) -> Zval {
+        Zval::Str(v.into())
+    }
+}
+impl From<ZStr> for Zval {
+    fn from(v: ZStr) -> Zval {
+        Zval::Str(v)
+    }
+}
+impl From<ZArray> for Zval {
+    fn from(a: ZArray) -> Zval {
+        Zval::Arr(Rc::new(a))
+    }
+}
+impl From<ZObj> for Zval {
+    fn from(o: ZObj) -> Zval {
+        Zval::Obj(o)
+    }
+}

@@ -1,0 +1,91 @@
+//! Output layer (`main/output.c`): buffering levels and the real stdout.
+
+use std::io::Write;
+
+use super::{ObBuffer, Vm};
+use crate::zval::{ZStr, Zval};
+
+/// ob handler flags (PHP_OUTPUT_HANDLER_*)
+pub const OB_START: i64 = 1;
+pub const OB_WRITE: i64 = 0;
+pub const OB_FLUSH: i64 = 4;
+pub const OB_CLEAN: i64 = 2;
+pub const OB_FINAL: i64 = 8;
+
+impl Vm {
+    pub fn output_write(&mut self, b: &[u8]) {
+        if b.is_empty() {
+            return;
+        }
+        match self.ob.last_mut() {
+            Some(buf) => {
+                buf.data.extend_from_slice(b);
+                if buf.chunk_size > 0 && buf.data.len() >= buf.chunk_size {
+                    let lvl = self.ob.len() - 1;
+                    self.ob_flush_level(lvl, OB_WRITE);
+                }
+            }
+            None => {
+                let _ = self.out.write_all(b);
+            }
+        }
+    }
+
+    /// Write directly to the next level down (or stdout).
+    fn output_write_below(&mut self, level: usize, b: &[u8]) {
+        if level == 0 {
+            let _ = self.out.write_all(b);
+        } else {
+            self.ob[level - 1].data.extend_from_slice(b);
+        }
+    }
+
+    /// Run a buffer's handler over `data` with mode flags.
+    fn ob_apply_handler(&mut self, level: usize, data: Vec<u8>, mode: i64) -> Vec<u8> {
+        let Some(cb) = self.ob[level].callback.clone() else { return data };
+        let mut flags = mode;
+        if self.ob[level].flags & 0x100 == 0 {
+            flags |= OB_START;
+            self.ob[level].flags |= 0x100;
+        }
+        // output from the handler itself is discarded (it runs "inside" the buffer)
+        let saved_len = self.ob.len();
+        let r = self.call_value(&cb, vec![Zval::Str(ZStr::new(data.clone())), Zval::Long(flags)]);
+        self.ob.truncate(saved_len.max(level + 1));
+        match r {
+            Some(Zval::Bool(false)) => data,
+            Some(v) => self.zval_to_bytes_silent(&v),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn ob_flush_level(&mut self, level: usize, mode: i64) {
+        let data = std::mem::take(&mut self.ob[level].data);
+        let out = self.ob_apply_handler(level, data, mode | OB_FLUSH);
+        self.output_write_below(level, &out);
+    }
+
+    /// Pop the top buffer, optionally flushing its contents down.
+    pub fn ob_end(&mut self, flush: bool) -> Option<Vec<u8>> {
+        let level = self.ob.len().checked_sub(1)?;
+        let data = std::mem::take(&mut self.ob[level].data);
+        let out = self.ob_apply_handler(level, data.clone(), OB_FINAL | if flush { 0 } else { OB_CLEAN });
+        self.ob.pop();
+        if flush {
+            self.output_write_below(level, &out);
+        }
+        Some(data)
+    }
+
+    pub fn ob_start(&mut self, callback: Option<Zval>, chunk_size: usize, flags: i64, name: ZStr) {
+        self.ob.push(ObBuffer { data: Vec::new(), callback, chunk_size, flags, name });
+    }
+
+    /// Flush every buffer at shutdown (`php_output_end_all`).
+    pub fn ob_end_all(&mut self) {
+        while !self.ob.is_empty() {
+            self.ob_end(true);
+        }
+        let _ = self.out.flush();
+    }
+}

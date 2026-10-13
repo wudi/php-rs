@@ -34,7 +34,24 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        [flag, path] if flag == "--run" => match std::fs::read(path) {
+        [flag, path, ..] if flag == "--run" => {
+            let mut vm = php_engine::Vm::new();
+            vm.argv = args[1..].iter().map(|a| php_engine::zval::ZStr::from(a.as_str())).collect();
+            let status = vm.run_main(path);
+            ExitCode::from(status as u8)
+        }
+        [flag, path] if flag == "--opcodes" => {
+            let mut vm = php_engine::Vm::new();
+            print!("{}", vm.dump_file(path));
+            ExitCode::SUCCESS
+        }
+        [path] if !path.starts_with("--") => {
+            let mut vm = php_engine::Vm::new();
+            vm.argv = args.iter().map(|a| php_engine::zval::ZStr::from(a.as_str())).collect();
+            let status = vm.run_main(path);
+            ExitCode::from(status as u8)
+        }
+        [flag, path] if flag == "--run-old" => match std::fs::read(path) {
             Ok(src) => {
                 match php_parser::parse(&src)
                     .map_err(|e| format!("Parse error: {} on line {}", e.message, e.line))

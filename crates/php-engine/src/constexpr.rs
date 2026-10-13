@@ -1,0 +1,64 @@
+//! Constant expressions (`zend_ast` kept for lazy evaluation by
+//! `zend_ast_evaluate`): class constant values, property and parameter
+//! defaults, static initializers, attribute arguments. Names are resolved
+//! at compile time; evaluation happens in `vm::consteval`.
+
+use std::rc::Rc;
+
+use php_ast::{BinOp, CastKind};
+
+use crate::zval::{ZStr, Zval};
+
+#[derive(Clone, Debug)]
+pub enum CClass {
+    Named(ZStr),
+    SelfRef,
+    Parent,
+    Static,
+}
+
+#[derive(Clone, Debug)]
+pub struct CArrayItem {
+    pub key: Option<CExpr>,
+    pub val: CExpr,
+    pub unpack: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum CExpr {
+    Lit(Zval),
+    /// constant lookup; `fallback` is the global name for unqualified
+    /// names inside a namespace
+    Const { name: ZStr, fallback: Option<ZStr> },
+    ClassConst { class: CClass, name: Box<CExpr> },
+    ClassName(CClass),
+    Binary(BinOp, Box<CExpr>, Box<CExpr>),
+    And(Box<CExpr>, Box<CExpr>),
+    Or(Box<CExpr>, Box<CExpr>),
+    Not(Box<CExpr>),
+    BitNot(Box<CExpr>),
+    Neg(Box<CExpr>),
+    Plus(Box<CExpr>),
+    Ternary(Box<CExpr>, Option<Box<CExpr>>, Box<CExpr>),
+    Coalesce(Box<CExpr>, Box<CExpr>),
+    Array(Vec<CArrayItem>),
+    Dim(Box<CExpr>, Box<CExpr>),
+    New { class: CClass, args: Vec<(Option<ZStr>, CExpr)> },
+    Prop { obj: Box<CExpr>, name: Box<CExpr>, nullsafe: bool },
+    Cast(CastKind, Box<CExpr>),
+    /// a static closure (`static fn() => ...` in a constant expression)
+    Closure(Rc<crate::func::Func>),
+    /// `strlen(...)` / `A::m(...)` first-class callable
+    FuncRef { name: ZStr, fallback: Option<ZStr> },
+    StaticMethodRef { class: CClass, method: ZStr },
+    /// `__CLASS__` inside a trait: the using class, resolved at runtime
+    TraitClass,
+    /// compile-time error to raise on evaluation (lazy)
+    Error(String),
+}
+
+impl CExpr {
+    pub fn is_lit(&self) -> bool {
+        matches!(self, CExpr::Lit(_))
+    }
+}

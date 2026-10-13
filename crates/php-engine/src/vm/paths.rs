@@ -1,0 +1,1129 @@
+//! Write fetches (FETCH_*_W/RW/UNSET) and the assignment family of
+//! opcodes. A resolved location is a raw pointer to a zval slot, like
+//! Zend's INDIRECT zvals; `Keep` holders keep the containers alive while
+//! the pointer is used. No user code runs between resolving a pointer and
+//! using it except through deferred diagnostics.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::execute::DimCtx;
+use super::{PathBase, Seg, Vm};
+use crate::array::{Key, ZArray};
+use crate::object::ZObj;
+use crate::opcode::{Op, Opcode, Operand};
+use crate::zval::{ZRef, ZStr, Zval};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FetchMode {
+    W,
+    Rw,
+    Unset,
+}
+
+pub(crate) enum Keep {
+    Ref(ZRef),
+    Obj(ZObj),
+    Cell(Rc<RefCell<Zval>>),
+    Boxed(Box<Zval>),
+}
+
+pub(crate) enum Loc {
+    /// writable slot (never points at a Zval::Ref; references are followed)
+    Ptr(*mut Zval),
+    /// a temporary: writes have no lasting effect
+    Temp(Zval),
+    /// nothing to do (unset of missing container)
+    Stop,
+    /// exception thrown
+    Err,
+}
+
+pub(crate) struct WLoc {
+    pub loc: Loc,
+    pub keep: Vec<Keep>,
+}
+
+impl WLoc {
+    fn err() -> WLoc {
+        WLoc { loc: Loc::Err, keep: Vec::new() }
+    }
+}
+
+/// Follow a Ref stored in `*p`, returning a pointer to the referenced value.
+pub(crate) unsafe fn follow(p: *mut Zval, keep: &mut Vec<Keep>) -> *mut Zval {
+    unsafe {
+        if let Zval::Ref(r) = &*p {
+            let r = r.clone();
+            let q = r.0.val.as_ptr();
+            keep.push(Keep::Ref(r));
+            q
+        } else {
+            p
+        }
+    }
+}
+
+impl Vm {
+    /// Resolve the frame's pending write path.
+    pub(crate) fn resolve_path(&mut self, fi: usize, mode: FetchMode) -> WLoc {
+        let path = std::mem::take(&mut self.frames[fi].path);
+        let mut keep: Vec<Keep> = Vec::new();
+        let mut loc = match path.base {
+            PathBase::None => return WLoc::err(),
+            PathBase::Slot(i) => {
+                let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                Loc::Ptr(unsafe { follow(p, &mut keep) })
+            }
+            PathBase::Value(v) => match v {
+                Zval::Ref(r) => {
+                    let p = r.0.val.as_ptr();
+                    keep.push(Keep::Ref(r));
+                    Loc::Ptr(p)
+                }
+                v => {
+                    let mut b = Box::new(v);
+                    let p: *mut Zval = &mut *b;
+                    keep.push(Keep::Boxed(b));
+                    Loc::Ptr(p)
+                }
+            },
+            PathBase::This => match self.frames[fi].this.clone() {
+                Some(t) => {
+                    let mut b = Box::new(Zval::Obj(t));
+                    let p: *mut Zval = &mut *b;
+                    keep.push(Keep::Boxed(b));
+                    Loc::Ptr(p)
+                }
+                None => {
+                    self.plain_error("Using $this when not in object context");
+                    return WLoc::err();
+                }
+            },
+            PathBase::Static(cell, _) => {
+                let p = cell.as_ptr();
+                keep.push(Keep::Cell(cell));
+                Loc::Ptr(unsafe { follow(p, &mut keep) })
+            }
+            PathBase::VarVar(name) => {
+                if name.as_bytes() == b"this" {
+                    self.plain_error("Cannot re-assign $this");
+                    return WLoc::err();
+                }
+                let p: *mut Zval = self.var_slot(fi, &name);
+                Loc::Ptr(unsafe { follow(p, &mut keep) })
+            }
+            PathBase::Global(name) => {
+                let p: *mut Zval = self.var_slot(0, &name);
+                Loc::Ptr(unsafe { follow(p, &mut keep) })
+            }
+        };
+        let n = path.segs.len();
+        for (i, seg) in path.segs.into_iter().enumerate() {
+            let last = i + 1 == n;
+            loc = match seg {
+                Seg::Dim(k) => self.step_dim(loc, k, mode, &mut keep, last),
+                Seg::Obj(name) => self.step_obj(fi, loc, name, mode, &mut keep),
+            };
+            match loc {
+                Loc::Err | Loc::Stop => break,
+                _ => {}
+            }
+        }
+        WLoc { loc, keep }
+    }
+
+    fn step_dim(&mut self, loc: Loc, k: Option<Zval>, mode: FetchMode, keep: &mut Vec<Keep>, _last: bool) -> Loc {
+        let p = match loc {
+            Loc::Ptr(p) => p,
+            Loc::Temp(v) => {
+                let mut b = Box::new(v);
+                let p: *mut Zval = &mut *b;
+                keep.push(Keep::Boxed(b));
+                p
+            }
+            other => return other,
+        };
+        let z = unsafe { &mut *p };
+        match z {
+            Zval::Undef | Zval::Null => {
+                if mode == FetchMode::Unset {
+                    return Loc::Stop;
+                }
+                *z = Zval::new_arr();
+            }
+            Zval::Bool(false) => {
+                if mode == FetchMode::Unset {
+                    return Loc::Stop;
+                }
+                self.deprecated("Automatic conversion of false to array is deprecated");
+                let z = unsafe { &mut *p };
+                *z = Zval::new_arr();
+            }
+            _ => {}
+        }
+        let z = unsafe { &mut *p };
+        match z {
+            Zval::Arr(_) => {
+                let key = match &k {
+                    Some(k) => match self.dim_to_key(k, if mode == FetchMode::Unset { DimCtx::Unset } else { DimCtx::Write }) {
+                        Some(k) => Some(k),
+                        None => return Loc::Err,
+                    },
+                    None => None,
+                };
+                let z = unsafe { &mut *p };
+                let Zval::Arr(a) = z else { return Loc::Err };
+                let a = Rc::make_mut(a);
+                match key {
+                    None => match a.push(Zval::Null) {
+                        Some(slot) => Loc::Ptr(slot as *mut Zval),
+                        None => {
+                            self.plain_error("Cannot add element to the array as the next element is already occupied");
+                            Loc::Err
+                        }
+                    },
+                    Some(k) => {
+                        if let Some(pos) = a.find_pos(&k) {
+                            let slot: *mut Zval = a.entry_at_pos_mut(pos);
+                            return Loc::Ptr(unsafe { follow(slot, keep) });
+                        }
+                        match mode {
+                            FetchMode::Unset => Loc::Stop,
+                            FetchMode::Rw => {
+                                self.undefined_key(&k);
+                                let z = unsafe { &mut *p };
+                                let Zval::Arr(a) = z else { return Loc::Err };
+                                let a = Rc::make_mut(a);
+                                let (pos, _) = a.lookup_or_insert(k, Zval::Null);
+                                Loc::Ptr(a.entry_at_pos_mut(pos))
+                            }
+                            FetchMode::W => {
+                                let (pos, _) = a.lookup_or_insert(k, Zval::Null);
+                                Loc::Ptr(a.entry_at_pos_mut(pos))
+                            }
+                        }
+                    }
+                }
+            }
+            Zval::Str(_) => {
+                if mode == FetchMode::Unset {
+                    self.plain_error("Cannot unset string offsets");
+                } else {
+                    self.plain_error("Cannot use string offset as an array");
+                }
+                Loc::Err
+            }
+            Zval::Obj(o) => {
+                let o = o.clone();
+                keep.push(Keep::Obj(o.clone()));
+                let d = k.unwrap_or(Zval::Null);
+                let r = self.array_access_get_w(&o, &d, mode);
+                match r {
+                    Zval::Undef => Loc::Err,
+                    Zval::Ref(r) => {
+                        let q = r.0.val.as_ptr();
+                        keep.push(Keep::Ref(r));
+                        Loc::Ptr(q)
+                    }
+                    v => Loc::Temp(v),
+                }
+            }
+            _ => {
+                if mode == FetchMode::Unset {
+                    self.plain_error("Cannot unset offset in a non-array variable");
+                } else {
+                    self.plain_error("Cannot use a scalar value as an array");
+                }
+                Loc::Err
+            }
+        }
+    }
+
+    fn step_obj(&mut self, fi: usize, loc: Loc, name: Zval, mode: FetchMode, keep: &mut Vec<Keep>) -> Loc {
+        let v = match &loc {
+            Loc::Ptr(p) => unsafe { (**p).clone() },
+            Loc::Temp(v) => v.clone(),
+            _ => return loc,
+        };
+        let Some(name) = self.to_zstr(&name) else { return Loc::Err };
+        match v {
+            Zval::Obj(o) => {
+                keep.push(Keep::Obj(o.clone()));
+                self.property_location(fi, &o, &name, mode, keep)
+            }
+            Zval::Ref(r) => {
+                let v = r.get();
+                self.step_obj(fi, Loc::Temp(v), Zval::Str(name), mode, keep)
+            }
+            other => {
+                if mode == FetchMode::Unset {
+                    return Loc::Stop;
+                }
+                if matches!(loc, Loc::Ptr(_)) && matches!(other, Zval::Str(_)) && false {
+                    self.plain_error("Cannot use string offset as an object");
+                    return Loc::Err;
+                }
+                let t = match &other {
+                    Zval::Undef | Zval::Null => "null".to_string(),
+                    v => v.value_name(),
+                };
+                self.plain_error(format!("Attempt to modify property \"{}\" on {t}", name.to_string_lossy()));
+                Loc::Err
+            }
+        }
+    }
+
+    /// Resolve a container operand (CV/TMP/Path) for a dim/obj write op.
+    pub(crate) fn container(&mut self, fi: usize, o: Operand, mode: FetchMode) -> WLoc {
+        let mut keep = Vec::new();
+        match o {
+            Operand::Cv(i) => {
+                let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                WLoc { loc: Loc::Ptr(unsafe { follow(p, &mut keep) }), keep }
+            }
+            Operand::Tmp(i) => {
+                let v = std::mem::take(&mut self.frames[fi].slots[i as usize]);
+                match v {
+                    Zval::Ref(r) => {
+                        let p = r.0.val.as_ptr();
+                        keep.push(Keep::Ref(r));
+                        WLoc { loc: Loc::Ptr(p), keep }
+                    }
+                    v => {
+                        let mut b = Box::new(v);
+                        let p: *mut Zval = &mut *b;
+                        keep.push(Keep::Boxed(b));
+                        WLoc { loc: Loc::Ptr(p), keep }
+                    }
+                }
+            }
+            Operand::Path => self.resolve_path(fi, mode),
+            Operand::Unused => match self.frames[fi].this.clone() {
+                Some(t) => {
+                    let mut b = Box::new(Zval::Obj(t));
+                    let p: *mut Zval = &mut *b;
+                    keep.push(Keep::Boxed(b));
+                    WLoc { loc: Loc::Ptr(p), keep }
+                }
+                None => {
+                    self.plain_error("Using $this when not in object context");
+                    WLoc::err()
+                }
+            },
+            Operand::Const(i) => {
+                let v = self.lit(fi, i);
+                WLoc { loc: Loc::Temp(v), keep }
+            }
+        }
+    }
+
+    /// The object a property op targets.
+    fn obj_container(&mut self, fi: usize, o: Operand) -> Option<Zval> {
+        match o {
+            Operand::Unused => self.this_or_error(fi).map(Zval::Obj),
+            Operand::Path => {
+                let w = self.resolve_path(fi, FetchMode::W);
+                match w.loc {
+                    Loc::Ptr(p) => Some(unsafe { (*p).deref() }),
+                    Loc::Temp(v) => Some(v.deref()),
+                    _ => None,
+                }
+            }
+            Operand::Cv(i) => Some(match &self.frames[fi].slots[i as usize] {
+                Zval::Undef => {
+                    self.undefined_cv(fi, i);
+                    Zval::Null
+                }
+                v => v.deref(),
+            }),
+            o => Some(self.rd(fi, o)),
+        }
+    }
+
+    // ---- ASSIGN family -------------------------------------------------------------------------
+
+    pub(crate) fn op_assign(&mut self, fi: usize, op: &Op) {
+        let v = self.rd(fi, op.op2);
+        if self.exception.is_some() {
+            return;
+        }
+        let r = match op.op1 {
+            Operand::Cv(i) => {
+                let slot: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                self.assign_to_slot(slot, v)
+            }
+            Operand::Path => {
+                let w = self.resolve_path(fi, FetchMode::W);
+                match w.loc {
+                    Loc::Ptr(p) => self.assign_to_slot(p, v),
+                    Loc::Temp(_) => v,
+                    _ => return,
+                }
+            }
+            _ => v,
+        };
+        if self.exception.is_none() {
+            self.set(fi, op.result, r);
+        }
+    }
+
+    pub(crate) fn op_assign_op(&mut self, fi: usize, op: &Op) {
+        let v = self.rd(fi, op.op2);
+        let code = opcode_from_ext(op.ext);
+        let (p, _keep) = match op.op1 {
+            Operand::Cv(i) => {
+                let mut keep = Vec::new();
+                let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                if unsafe { (*p).is_undef() } {
+                    self.undefined_cv(fi, i);
+                    unsafe { *p = Zval::Null };
+                }
+                (unsafe { follow(p, &mut keep) }, keep)
+            }
+            Operand::Path => {
+                let w = self.resolve_path(fi, FetchMode::Rw);
+                match w.loc {
+                    Loc::Ptr(p) => (p, w.keep),
+                    Loc::Temp(t) => {
+                        let r = self.binary_op(code, &t, &v);
+                        self.set(fi, op.result, r);
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        let r = self.compound_assign_slot(p, code, v);
+        if let Some(r) = r {
+            self.set(fi, op.result, r);
+        }
+    }
+
+    /// `$slot op= v` in place.
+    pub(crate) fn compound_assign_slot(&mut self, p: *mut Zval, code: Opcode, v: Zval) -> Option<Zval> {
+        // fast path: string append
+        if code == Opcode::Concat {
+            if let Zval::Str(_) = unsafe { &*p } {
+                let s = match &v {
+                    Zval::Str(s) => s.clone(),
+                    other => self.to_zstr(other)?,
+                };
+                let z = unsafe { &mut *p };
+                if let Zval::Str(cur) = z {
+                    cur.make_mut().extend_from_slice(&s);
+                    return Some(z.clone());
+                }
+            }
+        }
+        let cur = unsafe { (*p).clone() };
+        let r = self.binary_op(code, &cur, &v);
+        if self.exception.is_some() {
+            return None;
+        }
+        Some(self.assign_to_slot(p, r))
+    }
+
+    pub(crate) fn op_assign_ref(&mut self, fi: usize, op: &Op) {
+        // source reference
+        let r: ZRef = match op.op2 {
+            Operand::Cv(i) => super::make_ref(&mut self.frames[fi].slots[i as usize]),
+            o => match self.rd_raw(fi, o) {
+                Zval::Ref(r) => r,
+                v => ZRef::new(v),
+            },
+        };
+        if self.exception.is_some() {
+            return;
+        }
+        match op.op1 {
+            Operand::Cv(i) => {
+                let old = std::mem::replace(&mut self.frames[fi].slots[i as usize], Zval::Ref(r.clone()));
+                drop(old);
+            }
+            Operand::Path => {
+                let w = self.resolve_path_for_ref_target(fi);
+                match w.loc {
+                    Loc::Ptr(p) => {
+                        let old = unsafe { std::mem::replace(&mut *p, Zval::Ref(r.clone())) };
+                        drop(old);
+                    }
+                    _ => {
+                        if self.exception.is_some() {
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let v = r.get();
+        self.set(fi, op.result, v);
+    }
+
+    /// Like resolve_path(W) but the final location's own Ref is not followed
+    /// (the reference itself is replaced).
+    fn resolve_path_for_ref_target(&mut self, fi: usize) -> WLoc {
+        // split off the last segment so we can address the slot itself
+        let mut path = std::mem::take(&mut self.frames[fi].path);
+        let last = path.segs.pop();
+        match last {
+            None => {
+                // the base variable itself
+                match path.base {
+                    PathBase::Slot(i) => {
+                        let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                        WLoc { loc: Loc::Ptr(p), keep: Vec::new() }
+                    }
+                    PathBase::VarVar(name) => {
+                        if name.as_bytes() == b"this" {
+                            self.plain_error("Cannot re-assign $this");
+                            return WLoc::err();
+                        }
+                        let p: *mut Zval = self.var_slot(fi, &name);
+                        WLoc { loc: Loc::Ptr(p), keep: Vec::new() }
+                    }
+                    PathBase::Global(name) => {
+                        let p: *mut Zval = self.var_slot(0, &name);
+                        WLoc { loc: Loc::Ptr(p), keep: Vec::new() }
+                    }
+                    PathBase::Static(cell, _) => {
+                        let p = cell.as_ptr();
+                        WLoc { loc: Loc::Ptr(p), keep: vec![Keep::Cell(cell)] }
+                    }
+                    other => {
+                        self.frames[fi].path.base = other;
+                        self.resolve_path(fi, FetchMode::W)
+                    }
+                }
+            }
+            Some(seg) => {
+                self.frames[fi].path = path;
+                let mut w = self.resolve_path(fi, FetchMode::W);
+                let loc = std::mem::replace(&mut w.loc, Loc::Stop);
+                let loc = match seg {
+                    Seg::Dim(k) => self.step_dim_noref(loc, k, &mut w.keep),
+                    Seg::Obj(name) => self.step_obj_ref_target(fi, loc, name, &mut w.keep),
+                };
+                w.loc = loc;
+                w
+            }
+        }
+    }
+
+    fn step_dim_noref(&mut self, loc: Loc, k: Option<Zval>, keep: &mut Vec<Keep>) -> Loc {
+        let p = match loc {
+            Loc::Ptr(p) => p,
+            other => return other,
+        };
+        let z = unsafe { &mut *p };
+        if z.is_null() {
+            *z = Zval::new_arr();
+        } else if let Zval::Bool(false) = z {
+            self.deprecated("Automatic conversion of false to array is deprecated");
+            let z = unsafe { &mut *p };
+            *z = Zval::new_arr();
+        }
+        let z = unsafe { &mut *p };
+        match z {
+            Zval::Arr(_) => {
+                let key = match &k {
+                    Some(k) => match self.dim_to_key(k, DimCtx::Write) {
+                        Some(k) => Some(k),
+                        None => return Loc::Err,
+                    },
+                    None => None,
+                };
+                let z = unsafe { &mut *p };
+                let Zval::Arr(a) = z else { return Loc::Err };
+                let a = Rc::make_mut(a);
+                match key {
+                    None => match a.push(Zval::Null) {
+                        Some(s) => Loc::Ptr(s as *mut Zval),
+                        None => {
+                            self.plain_error("Cannot add element to the array as the next element is already occupied");
+                            Loc::Err
+                        }
+                    },
+                    Some(k) => {
+                        let (pos, _) = a.lookup_or_insert(k, Zval::Null);
+                        Loc::Ptr(a.entry_at_pos_mut(pos))
+                    }
+                }
+            }
+            Zval::Obj(o) => {
+                let o = o.clone();
+                self.notice(format!(
+                    "Indirect modification of overloaded element of {} has no effect",
+                    o.class_name().to_string_lossy()
+                ));
+                let _ = keep;
+                Loc::Stop
+            }
+            Zval::Str(_) => {
+                self.plain_error("Cannot create references to/from string offsets");
+                Loc::Err
+            }
+            _ => {
+                self.plain_error("Cannot use a scalar value as an array");
+                Loc::Err
+            }
+        }
+    }
+
+    fn step_obj_ref_target(&mut self, fi: usize, loc: Loc, name: Zval, keep: &mut Vec<Keep>) -> Loc {
+        let v = match &loc {
+            Loc::Ptr(p) => unsafe { (**p).deref() },
+            Loc::Temp(v) => v.clone(),
+            _ => return loc,
+        };
+        let Some(name) = self.to_zstr(&name) else { return Loc::Err };
+        match v {
+            Zval::Obj(o) => {
+                keep.push(Keep::Obj(o.clone()));
+                self.property_slot_for_ref(fi, &o, &name, keep)
+            }
+            other => {
+                let t = match &other {
+                    Zval::Undef | Zval::Null => "null".to_string(),
+                    v => v.value_name(),
+                };
+                self.plain_error(format!("Attempt to modify property \"{}\" on {t}", name.to_string_lossy()));
+                Loc::Err
+            }
+        }
+    }
+
+    /// Make the location of the pending path a reference.
+    pub(crate) fn path_make_ref(&mut self, fi: usize) -> Option<ZRef> {
+        let w = self.resolve_path_for_ref_target(fi);
+        match w.loc {
+            Loc::Ptr(p) => Some(super::make_ref(unsafe { &mut *p })),
+            Loc::Temp(v) => Some(ZRef::new(v)),
+            Loc::Stop => Some(ZRef::new(Zval::Null)),
+            Loc::Err => None,
+        }
+    }
+
+    pub(crate) fn op_assign_dim(&mut self, fi: usize, op: &Op, ip: usize) {
+        let data = self.frames[fi].oa.as_ref().unwrap().ops[ip + 1].op1;
+        let compound = op.code == Opcode::AssignDimOp;
+        let key = match op.op2 {
+            Operand::Unused => None,
+            o => Some(self.rd(fi, o)),
+        };
+        let v = self.rd(fi, data);
+        if self.exception.is_some() {
+            return;
+        }
+        let w = self.container(fi, op.op1, if compound { FetchMode::Rw } else { FetchMode::W });
+        let p = match w.loc {
+            Loc::Ptr(p) => p,
+            Loc::Temp(t) => {
+                // writes to a temporary still go through objects
+                let mut b = Box::new(t);
+                let p: *mut Zval = &mut *b;
+                let r = if compound {
+                    self.assign_dim_op_at(p, key, v, opcode_from_ext(op.ext))
+                } else {
+                    self.assign_dim_at(p, key, v)
+                };
+                if let Some(r) = r {
+                    self.set(fi, op.result, r);
+                }
+                return;
+            }
+            _ => return,
+        };
+        let r = if compound {
+            self.assign_dim_op_at(p, key, v, opcode_from_ext(op.ext))
+        } else {
+            self.assign_dim_at(p, key, v)
+        };
+        drop(w.keep);
+        if let Some(r) = r {
+            if self.exception.is_none() {
+                self.set(fi, op.result, r);
+            }
+        }
+    }
+
+    /// `zend_assign_to_dim` on the container at `p`.
+    pub(crate) fn assign_dim_at(&mut self, p: *mut Zval, key: Option<Zval>, v: Zval) -> Option<Zval> {
+        let z = unsafe { &mut *p };
+        match z {
+            Zval::Undef | Zval::Null => *z = Zval::new_arr(),
+            Zval::Bool(false) => {
+                self.deprecated("Automatic conversion of false to array is deprecated");
+                let z = unsafe { &mut *p };
+                *z = Zval::new_arr();
+            }
+            _ => {}
+        }
+        let z = unsafe { &mut *p };
+        match z {
+            Zval::Arr(_) => {
+                let k = match &key {
+                    Some(k) => Some(self.dim_to_key(k, DimCtx::Write)?),
+                    None => None,
+                };
+                let v = v.unref();
+                let z = unsafe { &mut *p };
+                let Zval::Arr(a) = z else { return None };
+                let a = Rc::make_mut(a);
+                match k {
+                    None => {
+                        if a.push(v.clone()).is_none() {
+                            self.plain_error("Cannot add element to the array as the next element is already occupied");
+                            return None;
+                        }
+                    }
+                    Some(k) => {
+                        let (pos, _) = a.lookup_or_insert(k, Zval::Null);
+                        let slot: *mut Zval = a.entry_at_pos_mut(pos);
+                        return Some(self.assign_to_slot(slot, v));
+                    }
+                }
+                Some(v)
+            }
+            Zval::Str(_) => self.assign_string_offset(p, key, v),
+            Zval::Obj(o) => {
+                let o = o.clone();
+                let d = key.unwrap_or(Zval::Null);
+                self.array_access_set(&o, if matches!(d, Zval::Null) && false { None } else { Some(d) }, v.clone());
+                Some(v)
+            }
+            _ => {
+                self.plain_error("Cannot use a scalar value as an array");
+                None
+            }
+        }
+    }
+
+    fn assign_string_offset(&mut self, p: *mut Zval, key: Option<Zval>, v: Zval) -> Option<Zval> {
+        let Some(k) = key else {
+            self.plain_error("[] operator not supported for strings");
+            return None;
+        };
+        let off = self.string_offset(&k, false, true)?;
+        let vs = match &v {
+            Zval::Str(s) => s.clone(),
+            other => {
+                // non-string values are converted (8.x: with type checks)
+                match other {
+                    Zval::Arr(_) | Zval::Obj(_) if !matches!(other, Zval::Obj(o) if o.ce().magic.tostring.is_some()) => {
+                        self.plain_error("Cannot assign array to a string offset".replace("array", &other.value_name()));
+                        let _ = other;
+                        return None;
+                    }
+                    _ => self.to_zstr(other)?,
+                }
+            }
+        };
+        if vs.is_empty() {
+            self.plain_error("Cannot assign an empty string to a string offset");
+            return None;
+        }
+        let Zval::Str(s) = (unsafe { &mut *p }) else { return None };
+        let len = s.len() as i64;
+        let real = if off < 0 { len + off } else { off };
+        if real < 0 {
+            self.warn(format!("Illegal string offset {off}"));
+            return Some(Zval::Null);
+        }
+        if vs.len() > 1 {
+            self.warn("Only the first byte will be assigned to the string offset");
+        }
+        let Zval::Str(s) = (unsafe { &mut *p }) else { return None };
+        let b = s.make_mut();
+        let real = real as usize;
+        if real >= b.len() {
+            b.resize(real, b' ');
+            b.push(vs[0]);
+        } else {
+            b[real] = vs[0];
+        }
+        Some(Zval::Str(ZStr::from_slice(&vs[..1])))
+    }
+
+    fn assign_dim_op_at(&mut self, p: *mut Zval, key: Option<Zval>, v: Zval, code: Opcode) -> Option<Zval> {
+        let z = unsafe { &mut *p };
+        match z {
+            Zval::Undef | Zval::Null => *z = Zval::new_arr(),
+            Zval::Bool(false) => {
+                self.deprecated("Automatic conversion of false to array is deprecated");
+                let z = unsafe { &mut *p };
+                *z = Zval::new_arr();
+            }
+            _ => {}
+        }
+        let z = unsafe { &mut *p };
+        match z {
+            Zval::Arr(_) => {
+                let k = match &key {
+                    Some(k) => Some(self.dim_to_key(k, DimCtx::Write)?),
+                    None => None,
+                };
+                let z = unsafe { &mut *p };
+                let Zval::Arr(a) = z else { return None };
+                let a = Rc::make_mut(a);
+                let mut keep = Vec::new();
+                let slot: *mut Zval = match k {
+                    None => match a.push(Zval::Null) {
+                        Some(s) => s,
+                        None => {
+                            self.plain_error("Cannot add element to the array as the next element is already occupied");
+                            return None;
+                        }
+                    },
+                    Some(k) => match a.find_pos(&k) {
+                        Some(pos) => unsafe { follow(a.entry_at_pos_mut(pos), &mut keep) },
+                        None => {
+                            self.undefined_key(&k);
+                            let z = unsafe { &mut *p };
+                            let Zval::Arr(a) = z else { return None };
+                            let a = Rc::make_mut(a);
+                            let (pos, _) = a.lookup_or_insert(k, Zval::Null);
+                            a.entry_at_pos_mut(pos)
+                        }
+                    },
+                };
+                self.compound_assign_slot(slot, code, v)
+            }
+            Zval::Str(_) => {
+                if key.is_none() {
+                    self.plain_error("[] operator not supported for strings");
+                } else {
+                    self.plain_error("Cannot use assign-op operators with string offsets");
+                }
+                None
+            }
+            Zval::Obj(o) => {
+                let o = o.clone();
+                let d = key.unwrap_or(Zval::Null);
+                let cur = self.array_access_get(&o, &d, false);
+                if self.exception.is_some() {
+                    return None;
+                }
+                let r = self.binary_op(code, &cur, &v);
+                if self.exception.is_some() {
+                    return None;
+                }
+                self.array_access_set(&o, Some(d), r.clone());
+                Some(r)
+            }
+            _ => {
+                self.plain_error("Cannot use a scalar value as an array");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn op_assign_obj(&mut self, fi: usize, op: &Op, ip: usize) {
+        let data = self.frames[fi].oa.as_ref().unwrap().ops[ip + 1].op1;
+        let compound = op.code == Opcode::AssignObjOp;
+        // promoted ctor params use ext=1 for by-ref assignment
+        let by_ref = !compound && op.ext == 1;
+        let n = self.rd(fi, op.op2);
+        let v = if by_ref { self.rd_raw(fi, data) } else { self.rd(fi, data) };
+        let Some(obj) = self.obj_container(fi, op.op1) else { return };
+        let Some(name) = self.to_zstr(&n) else { return };
+        if self.exception.is_some() {
+            return;
+        }
+        let o = match obj {
+            Zval::Obj(o) => o,
+            other => {
+                let t = match &other {
+                    Zval::Undef | Zval::Null => "null".to_string(),
+                    v => v.value_name(),
+                };
+                if compound {
+                    self.plain_error(format!("Attempt to assign property \"{}\" on {t}", name.to_string_lossy()));
+                } else {
+                    self.plain_error(format!("Attempt to assign property \"{}\" on {t}", name.to_string_lossy()));
+                }
+                return;
+            }
+        };
+        let r = if compound {
+            let code = opcode_from_ext(op.ext);
+            self.property_compound_assign(fi, &o, &name, code, v)
+        } else if by_ref {
+            let r = match v {
+                Zval::Ref(r) => r,
+                v => ZRef::new(v),
+            };
+            self.write_property_ref(fi, &o, &name, r)
+        } else {
+            self.write_property(fi, &o, &name, v)
+        };
+        if let Some(r) = r {
+            if self.exception.is_none() {
+                self.set(fi, op.result, r);
+            }
+        }
+    }
+
+    pub(crate) fn op_assign_static_prop(&mut self, fi: usize, op: &Op, ip: usize) {
+        let data = self.frames[fi].oa.as_ref().unwrap().ops[ip + 1].op1;
+        let compound = op.code == Opcode::AssignStaticPropOp;
+        let cext = if compound { (op.ext >> 8) & 0xff } else { op.ext & 0xff };
+        let v = self.rd(fi, data);
+        let Some((cell, info)) = self.static_prop_cell(fi, op.op1, op.op2, cext, false) else { return };
+        let p = cell.as_ptr();
+        let mut keep = vec![Keep::Cell(cell.clone())];
+        let p = unsafe { follow(p, &mut keep) };
+        let r = if compound {
+            let code = opcode_from_ext(op.ext & 0xff);
+            let cur = unsafe { (*p).clone() };
+            let nv = self.binary_op(code, &cur, &v);
+            if self.exception.is_some() {
+                return;
+            }
+            let nv = match &info.ty {
+                Some(t) => match self.coerce_prop_value(&info, t, nv) {
+                    Some(v) => v,
+                    None => return,
+                },
+                None => nv,
+            };
+            self.assign_to_slot(p, nv)
+        } else {
+            let v = match &info.ty {
+                Some(t) => match self.coerce_prop_value(&info, t, v) {
+                    Some(v) => v,
+                    None => return,
+                },
+                None => v,
+            };
+            self.assign_to_slot(p, v)
+        };
+        self.set(fi, op.result, r);
+    }
+
+    // ---- ++/-- ----------------------------------------------------------------------------------
+
+    pub(crate) fn op_incdec_var(&mut self, fi: usize, op: &Op) {
+        let mut keep = Vec::new();
+        let p: *mut Zval = match op.op1 {
+            Operand::Cv(i) => {
+                let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                if unsafe { (*p).is_undef() } {
+                    self.undefined_cv(fi, i);
+                    unsafe { *p = Zval::Null };
+                }
+                unsafe { follow(p, &mut keep) }
+            }
+            Operand::Path => {
+                let w = self.resolve_path(fi, FetchMode::Rw);
+                keep = w.keep;
+                match w.loc {
+                    Loc::Ptr(p) => p,
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        let old = unsafe { (*p).clone() };
+        let inc = matches!(op.code, Opcode::PreInc | Opcode::PostInc);
+        let new = if inc { self.increment(&old) } else { self.decrement(&old) };
+        if self.exception.is_some() {
+            return;
+        }
+        let stored = self.assign_to_slot(p, new);
+        let r = match op.code {
+            Opcode::PreInc | Opcode::PreDec => stored,
+            _ => old,
+        };
+        drop(keep);
+        self.set(fi, op.result, r);
+    }
+
+    pub(crate) fn op_incdec_dim(&mut self, fi: usize, op: &Op) {
+        let key = match op.op2 {
+            Operand::Unused => None,
+            o => Some(self.rd(fi, o)),
+        };
+        let w = self.container(fi, op.op1, FetchMode::Rw);
+        let p = match w.loc {
+            Loc::Ptr(p) => p,
+            _ => return,
+        };
+        let mut seg_keep = Vec::new();
+        let loc = self.step_dim(Loc::Ptr(p), key, FetchMode::Rw, &mut seg_keep, true);
+        let (slot, temp) = match loc {
+            Loc::Ptr(s) => (s, None),
+            Loc::Temp(t) => {
+                if !matches!(t, Zval::Obj(_)) {
+                    if let Zval::Obj(o) = unsafe { &*p } {
+                        let cn = o.class_name().to_string_lossy();
+                        self.notice(format!("Indirect modification of overloaded element of {cn} has no effect"));
+                    }
+                }
+                let mut b = Box::new(t);
+                let s: *mut Zval = &mut *b;
+                (s, Some(b))
+            }
+            _ => return,
+        };
+        let old = unsafe { (*slot).clone() };
+        let pre = matches!(op.ext, crate::compile::expr::INC_PRE | crate::compile::expr::DEC_PRE);
+        let inc = matches!(op.ext, crate::compile::expr::INC_PRE | crate::compile::expr::INC_POST);
+        let new = if inc { self.increment(&old) } else { self.decrement(&old) };
+        if self.exception.is_some() {
+            return;
+        }
+        let stored = self.assign_to_slot(slot, new);
+        drop(temp);
+        drop(seg_keep);
+        drop(w.keep);
+        self.set(fi, op.result, if pre { stored } else { old });
+    }
+
+    pub(crate) fn op_incdec_obj(&mut self, fi: usize, op: &Op) {
+        let n = self.rd(fi, op.op2);
+        let Some(obj) = self.obj_container(fi, op.op1) else { return };
+        let Some(name) = self.to_zstr(&n) else { return };
+        let o = match obj {
+            Zval::Obj(o) => o,
+            other => {
+                let t = match &other {
+                    Zval::Undef | Zval::Null => "null".to_string(),
+                    v => v.value_name(),
+                };
+                self.plain_error(format!(
+                    "Attempt to increment/decrement property \"{}\" on {t}",
+                    name.to_string_lossy()
+                ));
+                return;
+            }
+        };
+        let inc = matches!(op.code, Opcode::PreIncObj | Opcode::PostIncObj);
+        let pre = matches!(op.code, Opcode::PreIncObj | Opcode::PreDecObj);
+        if let Some(r) = self.property_incdec(fi, &o, &name, inc, pre) {
+            self.set(fi, op.result, r);
+        }
+    }
+
+    pub(crate) fn op_incdec_static_prop(&mut self, fi: usize, op: &Op) {
+        let Some((cell, info)) = self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, false) else { return };
+        let mut keep = vec![Keep::Cell(cell.clone())];
+        let p = unsafe { follow(cell.as_ptr(), &mut keep) };
+        let old = unsafe { (*p).clone() };
+        let inc = matches!(op.code, Opcode::PreIncStaticProp | Opcode::PostIncStaticProp);
+        let new = if inc { self.increment(&old) } else { self.decrement(&old) };
+        if self.exception.is_some() {
+            return;
+        }
+        let new = match &info.ty {
+            Some(t) => match self.coerce_prop_incdec(&info, t, new, inc) {
+                Some(v) => v,
+                None => return,
+            },
+            None => new,
+        };
+        let stored = self.assign_to_slot(p, new);
+        let pre = matches!(op.code, Opcode::PreIncStaticProp | Opcode::PreDecStaticProp);
+        self.set(fi, op.result, if pre { stored } else { old });
+    }
+
+    // ---- unset ----------------------------------------------------------------------------------
+
+    pub(crate) fn op_unset_dim(&mut self, fi: usize, op: &Op) {
+        let key = self.rd(fi, op.op2);
+        let w = match op.op1 {
+            Operand::Cv(i) => {
+                if self.frames[fi].slots[i as usize].is_undef() {
+                    return;
+                }
+                self.container(fi, op.op1, FetchMode::Unset)
+            }
+            o => self.container(fi, o, FetchMode::Unset),
+        };
+        let p = match w.loc {
+            Loc::Ptr(p) => p,
+            Loc::Temp(t) => {
+                if let Zval::Obj(o) = t {
+                    self.array_access_unset(&o, &key);
+                }
+                return;
+            }
+            _ => return,
+        };
+        let z = unsafe { &mut *p };
+        match z {
+            Zval::Arr(_) => {
+                let Some(k) = self.dim_to_key(&key, DimCtx::Unset) else { return };
+                let z = unsafe { &mut *p };
+                if let Zval::Arr(a) = z {
+                    if a.contains_key(&k) {
+                        let removed = Rc::make_mut(a).remove(&k);
+                        drop(w.keep);
+                        drop(removed);
+                    }
+                }
+            }
+            Zval::Obj(o) => {
+                let o = o.clone();
+                self.array_access_unset(&o, &key);
+            }
+            Zval::Str(_) => self.plain_error("Cannot unset string offsets"),
+            Zval::Undef | Zval::Null => {}
+            Zval::Bool(false) => {}
+            _ => self.plain_error("Cannot unset offset in a non-array variable"),
+        }
+    }
+
+    pub(crate) fn op_unset_obj(&mut self, fi: usize, op: &Op) {
+        let n = self.rd(fi, op.op2);
+        let obj = match op.op1 {
+            Operand::Unused => match self.this_or_error(fi) {
+                Some(t) => Zval::Obj(t),
+                None => return,
+            },
+            Operand::Path => {
+                let w = self.resolve_path(fi, FetchMode::Unset);
+                match w.loc {
+                    Loc::Ptr(p) => unsafe { (*p).deref() },
+                    Loc::Temp(v) => v,
+                    _ => return,
+                }
+            }
+            o => self.rd_is(fi, o),
+        };
+        let Some(name) = self.to_zstr(&n) else { return };
+        if let Zval::Obj(o) = obj {
+            self.unset_property(fi, &o, &name);
+        }
+    }
+}
+
+/// AssignOp ext → binary opcode.
+pub fn opcode_from_ext(ext: u32) -> Opcode {
+    // ext stores `Opcode as u32`
+    let all = [
+        Opcode::Add,
+        Opcode::Sub,
+        Opcode::Mul,
+        Opcode::Div,
+        Opcode::Mod,
+        Opcode::Sl,
+        Opcode::Sr,
+        Opcode::Concat,
+        Opcode::BwOr,
+        Opcode::BwAnd,
+        Opcode::BwXor,
+        Opcode::Pow,
+    ];
+    for c in all {
+        if c as u32 == ext {
+            return c;
+        }
+    }
+    Opcode::Add
+}
+
+#[allow(dead_code)]
+fn _keep_types(_: ZArray, _: Key) {}

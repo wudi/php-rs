@@ -1,0 +1,172 @@
+//! main/output.c userland functions.
+
+use super::{arg, has_arg};
+use crate::array::{Key, ZArray};
+use crate::func::BuiltinFn;
+use crate::vm::ops::to_long;
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let cb = if has_arg(args, 0) && !arg(args, 0).is_null() { Some(arg(args, 0)) } else { None };
+    let mut name = ZStr::from("default output handler");
+    if let Some(c) = &cb {
+        if !vm.is_callable(c, None) {
+            vm.warn("ob_start(): Invalid callback, no array or string given");
+            vm.notice("ob_start(): Failed to create buffer");
+            return Zval::Bool(false);
+        }
+        name = crate::vm::calls::callable_name(c);
+        if let Zval::Obj(o) = c {
+            if o.ce().lcname.as_bytes() == b"closure" {
+                name = ZStr::from("Closure::__invoke");
+            }
+        }
+    }
+    let chunk = if has_arg(args, 1) { to_long(&arg(args, 1)).max(0) as usize } else { 0 };
+    let flags = if has_arg(args, 2) { to_long(&arg(args, 2)) } else { 112 };
+    vm.ob_start(cb, chunk, flags, name);
+    Zval::Bool(true)
+}
+
+fn ob_get_contents(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    match vm.ob.last() {
+        Some(b) => Zval::Str(ZStr::from_slice(&b.data)),
+        None => Zval::Bool(false),
+    }
+}
+
+fn ob_get_length(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    match vm.ob.last() {
+        Some(b) => Zval::Long(b.data.len() as i64),
+        None => Zval::Bool(false),
+    }
+}
+
+fn ob_get_level(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Long(vm.ob.len() as i64)
+}
+
+fn ob_get_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    if vm.ob.is_empty() {
+        return Zval::Bool(false);
+    }
+    match vm.ob_end(false) {
+        Some(d) => Zval::Str(ZStr::new(d)),
+        None => Zval::Bool(false),
+    }
+}
+
+fn ob_get_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    if vm.ob.is_empty() {
+        vm.notice("ob_get_flush(): Failed to delete and flush buffer. No buffer to delete or flush");
+        return Zval::Bool(false);
+    }
+    match vm.ob_end(true) {
+        Some(d) => Zval::Str(ZStr::new(d)),
+        None => Zval::Bool(false),
+    }
+}
+
+fn ob_end_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    if vm.ob.is_empty() {
+        vm.notice("ob_end_clean(): Failed to delete buffer. No buffer to delete");
+        return Zval::Bool(false);
+    }
+    vm.ob_end(false);
+    Zval::Bool(true)
+}
+
+fn ob_end_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    if vm.ob.is_empty() {
+        vm.notice("ob_end_flush(): Failed to delete and flush buffer. No buffer to delete or flush");
+        return Zval::Bool(false);
+    }
+    vm.ob_end(true);
+    Zval::Bool(true)
+}
+
+fn ob_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    match vm.ob.last_mut() {
+        Some(b) => {
+            b.data.clear();
+            Zval::Bool(true)
+        }
+        None => {
+            vm.notice("ob_clean(): Failed to delete buffer. No buffer to delete");
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn ob_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    if vm.ob.is_empty() {
+        vm.notice("ob_flush(): Failed to flush buffer. No buffer to flush");
+        return Zval::Bool(false);
+    }
+    let lvl = vm.ob.len() - 1;
+    vm.ob_flush_level(lvl, 0);
+    Zval::Bool(true)
+}
+
+fn flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    use std::io::Write;
+    let _ = vm.out.flush();
+    Zval::Null
+}
+
+fn ob_implicit_flush(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Null
+}
+
+fn ob_list_handlers(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::arr(vm.ob.iter().map(|b| Zval::Str(b.name.clone())).collect())
+}
+
+fn ob_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let full = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
+    let mk = |b: &crate::vm::ObBuffer, level: usize| -> Zval {
+        let mut a = ZArray::new();
+        a.set(Key::from("name"), Zval::Str(b.name.clone()));
+        a.set(Key::from("type"), Zval::Long(if b.callback.is_some() { 1 } else { 0 }));
+        a.set(Key::from("flags"), Zval::Long(b.flags & 0xffff));
+        a.set(Key::from("level"), Zval::Long(level as i64));
+        a.set(Key::from("chunk_size"), Zval::Long(b.chunk_size as i64));
+        a.set(Key::from("buffer_size"), Zval::Long(16384));
+        a.set(Key::from("buffer_used"), Zval::Long(b.data.len() as i64));
+        Zval::arr(a)
+    };
+    if full {
+        return Zval::arr(vm.ob.iter().enumerate().map(|(i, b)| mk(b, i)).collect());
+    }
+    match vm.ob.last() {
+        Some(b) => mk(b, vm.ob.len() - 1),
+        None => Zval::new_arr(),
+    }
+}
+
+fn print_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Long(1)
+}
+
+pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("ob_start", ob_start),
+    ("ob_get_contents", ob_get_contents),
+    ("ob_get_length", ob_get_length),
+    ("ob_get_level", ob_get_level),
+    ("ob_get_clean", ob_get_clean),
+    ("ob_get_flush", ob_get_flush),
+    ("ob_end_clean", ob_end_clean),
+    ("ob_end_flush", ob_end_flush),
+    ("ob_clean", ob_clean),
+    ("ob_flush", ob_flush),
+    ("flush", flush),
+    ("ob_implicit_flush", ob_implicit_flush),
+    ("ob_list_handlers", ob_list_handlers),
+    ("ob_get_status", ob_get_status),
+];
+
+#[allow(dead_code)]
+fn _u() -> BuiltinFn {
+    print_dummy
+}

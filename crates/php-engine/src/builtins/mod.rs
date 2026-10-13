@@ -1,0 +1,97 @@
+//! Builtin functions and classes. Signatures come from php-src stubs
+//! (`stubs.rs`); this module holds the native implementations.
+
+pub mod array;
+pub mod classes;
+pub mod classobj;
+pub mod constants;
+pub mod enums;
+pub mod errfuncs;
+pub mod exceptions;
+pub mod funcs;
+pub mod lazy;
+pub mod math;
+pub mod output;
+pub mod parse_error;
+pub mod signature;
+pub mod string;
+pub mod stubs;
+pub mod var;
+
+use std::rc::Rc;
+
+use crate::class::ClassEntry;
+use crate::func::BuiltinFn;
+use crate::object::{Extra, ZObj};
+use crate::vm::Vm;
+use crate::zval::Zval;
+
+/// Native behavior attached to a builtin class.
+pub struct BuiltinClass {
+    /// lowercase class name
+    pub name: &'static str,
+    /// native method implementations (lowercase method names)
+    pub methods: &'static [(&'static str, BuiltinFn)],
+    /// allocate per-object native state
+    pub create: Option<fn(&mut Vm, &Rc<ClassEntry>) -> Extra>,
+    pub no_new: bool,
+    pub no_clone: bool,
+    /// classes implementing this interface get its hooks
+    pub inherit_to_implementors: bool,
+    pub on_inherit: Option<fn(&mut Vm, &Rc<ClassEntry>)>,
+}
+
+impl BuiltinClass {
+    pub const fn new(name: &'static str, methods: &'static [(&'static str, BuiltinFn)]) -> BuiltinClass {
+        BuiltinClass { name, methods, create: None, no_new: false, no_clone: false, inherit_to_implementors: false, on_inherit: None }
+    }
+}
+
+/// Per-extension mutable state.
+#[derive(Default)]
+pub struct ExtState {
+    pub json_last_error: i64,
+    pub preg_last_error: i64,
+    pub strtok: Option<(Vec<u8>, usize)>,
+    pub clone_stack: Vec<*const crate::object::ZObject>,
+    pub var_dump_depth: usize,
+    pub serialize_nesting: usize,
+    pub mt_seeded: bool,
+}
+
+/// Register every native function name.
+pub fn register(vm: &mut Vm) {
+    let tables: &[&[(&str, BuiltinFn)]] = &[
+        string::FUNCS,
+        array::FUNCS,
+        var::FUNCS,
+        math::FUNCS,
+        output::FUNCS,
+        funcs::FUNCS,
+        classobj::FUNCS,
+        errfuncs::FUNCS,
+        constants::FUNCS,
+    ];
+    for t in tables {
+        for (name, f) in t.iter() {
+            vm.builtin_fns.insert(name.as_bytes(), *f);
+        }
+    }
+    constants::register(vm);
+}
+
+/// Helper: argument `i` or Null if absent.
+#[inline]
+pub fn arg(args: &[Zval], i: usize) -> Zval {
+    args.get(i).map(|v| v.deref()).unwrap_or(Zval::Null)
+}
+
+/// Helper: is argument `i` passed (and not a skipped optional)?
+#[inline]
+pub fn has_arg(args: &[Zval], i: usize) -> bool {
+    args.get(i).is_some_and(|v| !v.is_undef())
+}
+
+pub fn this_obj(vm: &Vm) -> Option<ZObj> {
+    vm.this()
+}

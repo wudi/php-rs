@@ -1,0 +1,226 @@
+//! Objects (`zend_object`) and the object store (`zend_objects_API.c`).
+//!
+//! Handles are allocated like Zend's object store: freed handles are reused
+//! LIFO. Destructors run when the last reference goes away: dropping the
+//! last `ZObj` of an object with `__destruct` resurrects it into a queue the
+//! VM drains between opcodes (so the destructor runs at the same point in
+//! the script as in php, without re-entering the VM from `Drop`).
+
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+
+use crate::array::ZArray;
+use crate::class::ClassEntry;
+use crate::zval::{ZStr, Zval};
+
+pub mod oflags {
+    pub const DESTRUCTOR_CALLED: u32 = 1 << 0;
+    pub const ENUM_CASE: u32 = 1 << 1;
+    pub const LAZY_GHOST: u32 = 1 << 2;
+    pub const LAZY_PROXY: u32 = 1 << 3;
+    /// lazy object not yet initialized
+    pub const LAZY_UNINIT: u32 = 1 << 4;
+    /// set while a property guard (__get/__set recursion) is active is
+    /// tracked separately per property name
+    pub const IN_SHUTDOWN: u32 = 1 << 5;
+}
+
+/// Slot flag: readonly property initialized at least once.
+pub const SLOT_RO_INIT: u8 = 1;
+/// Slot flag: property was explicitly unset (magic __get applies).
+pub const SLOT_UNSET: u8 = 2;
+
+/// Builtin per-object state.
+pub enum Extra {
+    None,
+    Closure(Box<crate::vm::closure::ClosureData>),
+    Generator(Box<crate::vm::generator::GeneratorData>),
+    Native(Box<dyn Any>),
+}
+
+pub struct ZObject {
+    handle: u32,
+    pub ce: Rc<ClassEntry>,
+    /// declared property slots (`properties_table`); Undef = uninitialized/unset
+    pub props: RefCell<Vec<Zval>>,
+    /// dynamic properties (and the order they were added)
+    pub dyn_props: RefCell<Option<Box<ZArray>>>,
+    pub flags: Cell<u32>,
+    pub extra: RefCell<Extra>,
+    /// active __get/__set/__isset/__unset guards: (prop name, kind bits)
+    pub guards: RefCell<Vec<(ZStr, u8)>>,
+    /// per-slot flags (`SLOT_*`)
+    pub slot_flags: RefCell<Vec<u8>>,
+}
+
+struct Store {
+    objects: Vec<Option<Weak<ZObject>>>,
+    free: Vec<u32>,
+}
+
+thread_local! {
+    static STORE: RefCell<Store> = const { RefCell::new(Store { objects: Vec::new(), free: Vec::new() }) };
+    static DTOR_QUEUE: RefCell<Vec<Rc<ZObject>>> = const { RefCell::new(Vec::new()) };
+    static DTOR_PENDING: Cell<bool> = const { Cell::new(false) };
+    /// destructors are not queued during shutdown's final free
+    static NO_DTORS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A handle to an object (`zval` IS_OBJECT).
+pub struct ZObj(Rc<ZObject>);
+
+impl Clone for ZObj {
+    #[inline]
+    fn clone(&self) -> ZObj {
+        ZObj(self.0.clone())
+    }
+}
+
+impl Drop for ZObj {
+    fn drop(&mut self) {
+        if Rc::strong_count(&self.0) == 1
+            && self.0.flags.get() & oflags::DESTRUCTOR_CALLED == 0
+            && self.0.ce.magic.dtor.is_some()
+            && !NO_DTORS.with(|n| n.get())
+        {
+            self.0.flags.set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
+            let rc = self.0.clone();
+            DTOR_QUEUE.with(|q| q.borrow_mut().push(rc));
+            DTOR_PENDING.with(|p| p.set(true));
+        }
+    }
+}
+
+impl Drop for ZObject {
+    fn drop(&mut self) {
+        let h = self.handle;
+        let _ = STORE.try_with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut() {
+                if let Some(slot) = s.objects.get_mut(h as usize) {
+                    *slot = None;
+                }
+                s.free.push(h);
+            }
+        });
+    }
+}
+
+impl ZObj {
+    pub fn new(ce: Rc<ClassEntry>, props: Vec<Zval>, extra: Extra) -> ZObj {
+        let n = props.len();
+        let obj = Rc::new_cyclic(|weak: &Weak<ZObject>| {
+            let handle = STORE.with(|s| {
+                let mut s = s.borrow_mut();
+                match s.free.pop() {
+                    Some(h) => {
+                        s.objects[h as usize] = Some(weak.clone());
+                        h
+                    }
+                    None => {
+                        if s.objects.is_empty() {
+                            s.objects.push(None); // handle 0 is never used
+                        }
+                        s.objects.push(Some(weak.clone()));
+                        (s.objects.len() - 1) as u32
+                    }
+                }
+            });
+            ZObject {
+                handle,
+                ce,
+                props: RefCell::new(props),
+                dyn_props: RefCell::new(None),
+                flags: Cell::new(0),
+                extra: RefCell::new(extra),
+                guards: RefCell::new(Vec::new()),
+                slot_flags: RefCell::new(vec![0; n]),
+            }
+        });
+        ZObj(obj)
+    }
+
+    #[inline]
+    pub fn handle(&self) -> u32 {
+        self.0.handle
+    }
+    #[inline]
+    pub fn ce(&self) -> &Rc<ClassEntry> {
+        &self.0.ce
+    }
+    pub fn class_name(&self) -> &ZStr {
+        &self.0.ce.name
+    }
+    #[inline]
+    pub fn ptr_eq(a: &ZObj, b: &ZObj) -> bool {
+        Rc::ptr_eq(&a.0, &b.0)
+    }
+    pub fn downgrade(&self) -> Weak<ZObject> {
+        Rc::downgrade(&self.0)
+    }
+    pub fn from_rc(rc: Rc<ZObject>) -> ZObj {
+        ZObj(rc)
+    }
+    pub fn refcount(&self) -> usize {
+        Rc::strong_count(&self.0)
+    }
+    pub fn flags(&self) -> u32 {
+        self.0.flags.get()
+    }
+    pub fn set_flag(&self, f: u32) {
+        self.0.flags.set(self.0.flags.get() | f)
+    }
+    pub fn clear_flag(&self, f: u32) {
+        self.0.flags.set(self.0.flags.get() & !f)
+    }
+    pub fn inner(&self) -> &ZObject {
+        &self.0
+    }
+    pub fn as_ptr(&self) -> *const ZObject {
+        Rc::as_ptr(&self.0)
+    }
+
+    /// Native state downcast helper.
+    pub fn native<T: 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut e = self.0.extra.borrow_mut();
+        match &mut *e {
+            Extra::Native(b) => b.downcast_mut::<T>().map(f),
+            _ => None,
+        }
+    }
+}
+
+impl std::ops::Deref for ZObj {
+    type Target = ZObject;
+    #[inline]
+    fn deref(&self) -> &ZObject {
+        &self.0
+    }
+}
+
+/// Take the queued destructor candidates (cheap check first).
+#[inline]
+pub fn dtors_pending() -> bool {
+    DTOR_PENDING.with(|p| p.get())
+}
+
+pub fn take_dtor_queue() -> Vec<Rc<ZObject>> {
+    DTOR_PENDING.with(|p| p.set(false));
+    DTOR_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()))
+}
+
+pub fn set_no_dtors(v: bool) {
+    NO_DTORS.with(|n| n.set(v));
+}
+
+/// All live objects in handle order (for shutdown destructors and GC).
+pub fn live_objects() -> Vec<ZObj> {
+    STORE.with(|s| {
+        s.borrow().objects.iter().filter_map(|w| w.as_ref().and_then(|w| w.upgrade()).map(ZObj)).collect()
+    })
+}
+
+/// Look up a live object by handle.
+pub fn object_by_handle(h: u32) -> Option<ZObj> {
+    STORE.with(|s| s.borrow().objects.get(h as usize).and_then(|w| w.as_ref()).and_then(|w| w.upgrade()).map(ZObj))
+}

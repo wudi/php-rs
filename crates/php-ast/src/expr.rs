@@ -49,7 +49,7 @@ pub enum MemberName {
 /// One piece of an interpolated string.
 #[derive(Clone, PartialEq, Debug)]
 pub enum EncapsPart {
-    /// Raw source text; escapes are decoded by the compiler.
+    /// Literal text with escape sequences already decoded.
     Lit(Bytes),
     Expr(Expr),
 }

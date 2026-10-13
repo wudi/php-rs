@@ -1,0 +1,241 @@
+//! Class entries (`zend_class_entry`), property info and class constants.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use indexmap::IndexMap;
+
+use crate::constexpr::CExpr;
+use crate::func::{AttrDecl, Func};
+use crate::types::TypeDecl;
+use crate::zval::{ZStr, Zval};
+
+/// Index into the class arena (`classes()`), stable for the whole run.
+pub type ClassId = u32;
+
+/// `ZEND_ACC_*` class flags.
+pub mod cflags {
+    pub const INTERFACE: u32 = 1 << 0;
+    pub const TRAIT: u32 = 1 << 1;
+    pub const ENUM: u32 = 1 << 2;
+    pub const ABSTRACT: u32 = 1 << 3;
+    pub const FINAL: u32 = 1 << 4;
+    pub const READONLY: u32 = 1 << 5;
+    pub const ANON: u32 = 1 << 6;
+    /// has abstract methods without being declared abstract (interfaces)
+    pub const IMPLICIT_ABSTRACT: u32 = 1 << 7;
+    pub const ALLOW_DYNAMIC_PROPERTIES: u32 = 1 << 8;
+    pub const NOT_SERIALIZABLE: u32 = 1 << 9;
+    /// builtin (internal) class
+    pub const INTERNAL: u32 = 1 << 10;
+    pub const DEPRECATED: u32 = 1 << 11;
+    /// `#[\Attribute]` class
+    pub const ATTRIBUTE: u32 = 1 << 12;
+    /// declared with `enum Foo: int|string`
+    pub const BACKED_ENUM: u32 = 1 << 13;
+    pub const NO_DYNAMIC_PROPERTIES: u32 = 1 << 14;
+}
+
+#[derive(Debug)]
+pub struct PropInfo {
+    pub name: ZStr,
+    pub flags: u32,
+    /// instance slot, or static table index for static properties
+    pub slot: u32,
+    pub ty: Option<TypeDecl>,
+    /// declaring class
+    pub ce: ClassId,
+    pub default: Option<CExpr>,
+    pub has_default: bool,
+    /// property hooks: [get, set]
+    pub hooks: [Option<Rc<Func>>; 2],
+    pub attrs: Vec<AttrDecl>,
+    pub doc: Option<ZStr>,
+}
+
+impl PropInfo {
+    pub fn is_static(&self) -> bool {
+        self.flags & crate::func::acc::STATIC != 0
+    }
+    pub fn is_readonly(&self) -> bool {
+        self.flags & crate::func::acc::READONLY != 0
+    }
+    pub fn is_virtual(&self) -> bool {
+        self.flags & crate::func::acc::VIRTUAL != 0
+    }
+    pub fn visibility(&self) -> u32 {
+        self.flags & crate::func::acc::PPP_MASK
+    }
+    pub fn has_hooks(&self) -> bool {
+        self.hooks[0].is_some() || self.hooks[1].is_some()
+    }
+}
+
+#[derive(Debug)]
+pub struct ClassConst {
+    pub name: ZStr,
+    pub flags: u32,
+    /// evaluated value (Undef until evaluated)
+    pub value: RefCell<Zval>,
+    pub expr: Option<CExpr>,
+    /// set while evaluating (detects self-referencing constants)
+    pub evaluating: Cell<bool>,
+    pub ce: ClassId,
+    pub ty: Option<TypeDecl>,
+    pub attrs: Vec<AttrDecl>,
+    pub doc: Option<ZStr>,
+}
+
+/// Magic method cache.
+#[derive(Default, Debug, Clone)]
+pub struct Magic {
+    pub ctor: Option<Rc<Func>>,
+    pub dtor: Option<Rc<Func>>,
+    pub clone: Option<Rc<Func>>,
+    pub get: Option<Rc<Func>>,
+    pub set: Option<Rc<Func>>,
+    pub isset: Option<Rc<Func>>,
+    pub unset: Option<Rc<Func>>,
+    pub call: Option<Rc<Func>>,
+    pub callstatic: Option<Rc<Func>>,
+    pub tostring: Option<Rc<Func>>,
+    pub invoke: Option<Rc<Func>>,
+    pub debug_info: Option<Rc<Func>>,
+    pub serialize: Option<Rc<Func>>,
+    pub unserialize: Option<Rc<Func>>,
+}
+
+pub struct ClassEntry {
+    pub id: ClassId,
+    pub name: ZStr,
+    pub lcname: ZStr,
+    pub flags: u32,
+    pub parent: Option<Rc<ClassEntry>>,
+    /// all implemented interfaces (inherited first, then own)
+    pub interfaces: Vec<Rc<ClassEntry>>,
+    /// interfaces named in the declaration (for reflection order)
+    pub direct_interfaces: Vec<ZStr>,
+    pub traits: Vec<Rc<ClassEntry>>,
+    pub consts: IndexMap<ZStr, Rc<ClassConst>>,
+    /// instance and static properties by name
+    pub props: IndexMap<ZStr, Rc<PropInfo>>,
+    /// instance properties in slot order
+    pub slots: Vec<Rc<PropInfo>>,
+    /// default values per slot (lazily evaluated from `PropInfo::default`)
+    pub defaults: RefCell<Vec<Zval>>,
+    pub defaults_ready: Cell<bool>,
+    /// static property storage; inherited statics share the parent's cell
+    pub statics: Vec<Rc<RefCell<Zval>>>,
+    pub statics_ready: Cell<bool>,
+    /// methods by lowercase name
+    pub methods: IndexMap<ZStr, Rc<Func>>,
+    pub magic: Magic,
+    /// enum backing type mask (types::mask::LONG / STRING), 0 if pure
+    pub enum_backing: u32,
+    pub attrs: Vec<AttrDecl>,
+    pub doc: Option<ZStr>,
+    pub filename: Option<ZStr>,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub builtin: Option<&'static crate::builtins::BuiltinClass>,
+    /// enum case objects (by case name), created lazily
+    pub enum_cases: RefCell<IndexMap<ZStr, Zval>>,
+}
+
+impl std::fmt::Debug for ClassEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "class {}", self.name.to_string_lossy())
+    }
+}
+
+impl ClassEntry {
+    pub fn is_interface(&self) -> bool {
+        self.flags & cflags::INTERFACE != 0
+    }
+    pub fn is_trait(&self) -> bool {
+        self.flags & cflags::TRAIT != 0
+    }
+    pub fn is_enum(&self) -> bool {
+        self.flags & cflags::ENUM != 0
+    }
+    pub fn is_abstract(&self) -> bool {
+        self.flags & (cflags::ABSTRACT | cflags::IMPLICIT_ABSTRACT) != 0
+    }
+    pub fn is_final(&self) -> bool {
+        self.flags & cflags::FINAL != 0
+    }
+    pub fn is_internal(&self) -> bool {
+        self.flags & cflags::INTERNAL != 0
+    }
+
+    /// `instanceof_function`: same class, a parent, or an implemented interface.
+    pub fn instance_of(&self, other: &ClassEntry) -> bool {
+        if self.id == other.id {
+            return true;
+        }
+        if other.is_interface() {
+            return self.interfaces.iter().any(|i| i.id == other.id);
+        }
+        let mut p = self.parent.as_ref();
+        while let Some(c) = p {
+            if c.id == other.id {
+                return true;
+            }
+            p = c.parent.as_ref();
+        }
+        false
+    }
+
+    pub fn instance_of_id(&self, id: ClassId) -> bool {
+        self.instance_of(&class_by_id(id))
+    }
+
+    pub fn is_subclass_of_name(&self, lcname: &[u8]) -> bool {
+        if self.lcname.as_bytes() == lcname {
+            return true;
+        }
+        if self.interfaces.iter().any(|i| i.lcname.as_bytes() == lcname) {
+            return true;
+        }
+        let mut p = self.parent.as_ref();
+        while let Some(c) = p {
+            if c.lcname.as_bytes() == lcname {
+                return true;
+            }
+            p = c.parent.as_ref();
+        }
+        false
+    }
+
+    pub fn find_method(&self, lcname: &[u8]) -> Option<&Rc<Func>> {
+        self.methods.get(lcname)
+    }
+}
+
+impl std::hash::Hash for ClassEntry {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state)
+    }
+}
+
+thread_local! {
+    static CLASSES: RefCell<Vec<Rc<ClassEntry>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Reserve the next class id (the entry is registered with `register_class`).
+pub fn next_class_id() -> ClassId {
+    CLASSES.with(|c| c.borrow().len() as ClassId)
+}
+
+pub fn register_class(ce: Rc<ClassEntry>) {
+    CLASSES.with(|c| {
+        let mut c = c.borrow_mut();
+        assert_eq!(c.len() as ClassId, ce.id);
+        c.push(ce);
+    })
+}
+
+pub fn class_by_id(id: ClassId) -> Rc<ClassEntry> {
+    CLASSES.with(|c| c.borrow()[id as usize].clone())
+}
+

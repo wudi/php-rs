@@ -1,0 +1,73 @@
+//! Builtin declarations from php-src stubs, materialized lazily.
+
+use std::rc::Rc;
+
+use crate::func::{acc, BuiltinFn, Func, FuncBody};
+use crate::vm::Vm;
+use crate::zval::ZStr;
+
+include!(concat!(env!("OUT_DIR"), "/stubs_gen.rs"));
+
+pub fn func_stub(lcname: &[u8]) -> Option<&'static str> {
+    let k = std::str::from_utf8(lcname).ok()?;
+    FUNC_STUBS.binary_search_by(|(n, _)| (*n).cmp(k)).ok().map(|i| FUNC_STUBS[i].1)
+}
+
+pub fn class_stub(lcname: &[u8]) -> Option<&'static str> {
+    let k = std::str::from_utf8(lcname).ok()?;
+    CLASS_STUBS.binary_search_by(|(n, _)| (*n).cmp(k)).ok().map(|i| CLASS_STUBS[i].1)
+}
+
+/// Build the Func for a builtin function from its stub signature.
+pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<Func> {
+    if let Some(src) = func_stub(lcname) {
+        let mut code = b"<?php ".to_vec();
+        code.extend_from_slice(src.as_bytes());
+        let debug = std::env::var("PHPRS_DEBUG").is_ok();
+        match php_parser::parse(&code) {
+            Ok(prog) => {
+                let env = crate::vm::StubEnv;
+                let _ = &vm;
+                match crate::compile::compile(&env, &prog, b"", &code, false) {
+                    Ok((cf, _)) => {
+                        let f = cf.functions.into_iter().next().or_else(|| cf.main.funcs.first().cloned());
+                        if let Some(f) = f {
+                            let mut f = (*f).clone();
+                            f.body = FuncBody::Builtin(handler);
+                            if matches!(lcname, b"array_multisort" | b"extract") {
+                                for p in &mut f.params {
+                                    p.prefer_ref = true;
+                                }
+                            }
+                            return Rc::new(f);
+                        }
+                        if debug {
+                            eprintln!("stub for {} declared no function", String::from_utf8_lossy(lcname));
+                        }
+                    }
+                    Err(e) if debug => eprintln!("stub compile error for {}: {}", String::from_utf8_lossy(lcname), e.msg),
+                    Err(_) => {}
+                }
+            }
+            Err(e) if debug => eprintln!("stub parse error for {}: {}", String::from_utf8_lossy(lcname), e.message),
+            Err(_) => {}
+        }
+    }
+    // no stub: accept anything
+    Rc::new(Func {
+        name: ZStr::from_slice(lcname),
+        scope: None,
+        flags: acc::USER_ARG_INFO | acc::VARIADIC,
+        params: vec![crate::func::ParamInfo { variadic: true, ..crate::func::ParamInfo::new("args") }],
+        required: 0,
+        ret_type: None,
+        body: FuncBody::Builtin(handler),
+        attrs: Vec::new(),
+        doc: None,
+        line_start: 0,
+        line_end: 0,
+        trait_scope: None,
+        hook: None,
+        statics: Default::default(),
+    })
+}

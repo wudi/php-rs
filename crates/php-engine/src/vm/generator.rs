@@ -1,0 +1,474 @@
+//! Generators (`zend_generators.c`). A suspended generator owns its frame;
+//! resuming pushes the frame back onto the stack and runs a nested execute
+//! until the next YIELD (which moves the frame back) or the end.
+
+use std::rc::Rc;
+
+use super::{fflags, Frame, Vm};
+use crate::array::{Key, ZArray};
+use crate::object::{Extra, ZObj};
+use crate::opcode::{Op, Operand};
+use crate::zval::Zval;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GenState {
+    /// created, body not started
+    Created,
+    Suspended,
+    Running,
+    Finished,
+}
+
+pub enum Delegate {
+    Array { arr: Rc<ZArray>, pos: usize },
+    Gen(ZObj),
+    Iter { obj: ZObj, started: bool },
+}
+
+pub struct GeneratorData {
+    pub frame: Option<Box<Frame>>,
+    pub state: GenState,
+    pub value: Zval,
+    pub key: Zval,
+    pub largest_int_key: i64,
+    /// slot receiving the value of the current `yield` expression
+    pub send_target: Operand,
+    pub retval: Zval,
+    pub delegate: Option<Delegate>,
+    /// the generator advanced beyond its first yield (rewind forbidden)
+    pub advanced: bool,
+    /// returned normally (getReturn allowed)
+    pub returned: bool,
+}
+
+fn with_gen<R>(o: &ZObj, f: impl FnOnce(&mut GeneratorData) -> R) -> Option<R> {
+    match &mut *o.extra.borrow_mut() {
+        Extra::Generator(g) => Some(f(g)),
+        _ => None,
+    }
+}
+
+impl Vm {
+    pub fn is_generator(o: &ZObj) -> bool {
+        matches!(&*o.extra.borrow(), Extra::Generator(_))
+    }
+
+    /// GENERATOR_CREATE: turn the running frame into a generator object.
+    pub(crate) fn op_generator_create(&mut self, fi: usize) {
+        let mut f = self.frames.pop().unwrap();
+        debug_assert_eq!(fi, self.frames.len());
+        let ret = f.ret_op;
+        let nested = f.flags & fflags::NESTED != 0;
+        f.flags &= !(fflags::NESTED | fflags::CTOR | fflags::RESULT_UNUSED);
+        f.flags |= fflags::GENERATOR;
+        let ce = self.find_class_noload(b"generator").unwrap();
+        let data = GeneratorData {
+            frame: None,
+            state: GenState::Created,
+            value: Zval::Null,
+            key: Zval::Null,
+            largest_int_key: -1,
+            send_target: Operand::Unused,
+            retval: Zval::Null,
+            delegate: None,
+            advanced: false,
+            returned: false,
+        };
+        let o = ZObj::new(ce, Vec::new(), Extra::Generator(Box::new(data)));
+        f.generator = Some(o.downgrade());
+        with_gen(&o, |g| g.frame = Some(Box::new(f)));
+        if nested {
+            self.nested_ret = Zval::Obj(o);
+        } else if let Some(caller) = self.frames.last_mut() {
+            if let Operand::Tmp(i) | Operand::Cv(i) = ret {
+                caller.slots[i as usize] = Zval::Obj(o);
+            }
+        }
+    }
+
+    /// Resume a generator once (`zend_generator_resume`).
+    pub fn gen_resume(&mut self, o: &ZObj, send: Option<Zval>, throw: Option<ZObj>) {
+        let state = with_gen(o, |g| g.state).unwrap_or(GenState::Finished);
+        match state {
+            GenState::Finished => {
+                if let Some(ex) = throw {
+                    self.throw(ex);
+                }
+                return;
+            }
+            GenState::Running => {
+                self.plain_error("Cannot resume an already running generator");
+                return;
+            }
+            _ => {}
+        }
+        // delegation: resume the inner generator first
+        let Some(mut frame) = with_gen(o, |g| g.frame.take()).flatten() else { return };
+        let target = with_gen(o, |g| {
+            g.state = GenState::Running;
+            g.send_target
+        })
+        .unwrap();
+        if let Some(v) = send {
+            if let Operand::Tmp(i) | Operand::Cv(i) = target {
+                frame.slots[i as usize] = v;
+            }
+        }
+        frame.flags |= fflags::NESTED | fflags::GENERATOR;
+        let base = self.frames.len();
+        self.frames.push(*frame);
+        if let Some(ex) = throw {
+            self.throw(ex);
+        }
+        self.execute(base);
+        // still running = exception escaped / exit: mark finished
+        let st = with_gen(o, |g| g.state).unwrap();
+        if st == GenState::Running {
+            with_gen(o, |g| g.state = GenState::Finished);
+        }
+    }
+
+    /// Run the generator to its first yield if it hasn't started.
+    pub fn gen_ensure_initialized(&mut self, o: &ZObj) {
+        let st = with_gen(o, |g| g.state).unwrap_or(GenState::Finished);
+        if st == GenState::Created {
+            self.gen_resume(o, None, None);
+        }
+    }
+
+    pub fn gen_state(o: &ZObj) -> GenState {
+        with_gen(o, |g| g.state).unwrap_or(GenState::Finished)
+    }
+
+    pub fn gen_current(o: &ZObj) -> (Zval, Zval) {
+        with_gen(o, |g| (g.value.clone(), g.key.clone())).unwrap_or((Zval::Null, Zval::Null))
+    }
+
+    pub fn gen_retval(o: &ZObj) -> Option<Zval> {
+        with_gen(o, |g| if g.returned { Some(g.retval.clone()) } else { None }).flatten()
+    }
+
+    pub fn gen_mark_advanced(o: &ZObj) -> bool {
+        with_gen(o, |g| std::mem::replace(&mut g.advanced, true)).unwrap_or(true)
+    }
+
+    /// Generator::next().
+    pub fn gen_next(&mut self, o: &ZObj) {
+        let st = Self::gen_state(o);
+        if st == GenState::Created {
+            self.gen_resume(o, None, None);
+            if self.exception.is_some() {
+                return;
+            }
+        }
+        with_gen(o, |g| g.advanced = true);
+        self.gen_resume(o, None, None);
+    }
+
+    /// The generator owning frame `f` (if alive).
+    fn frame_gen(f: &Frame) -> Option<ZObj> {
+        f.generator.as_ref().and_then(|w| w.upgrade()).map(ZObj::from_rc)
+    }
+
+    /// YIELD.
+    pub(crate) fn op_yield(&mut self, fi: usize, op: &Op) {
+        let by_ref = op.ext & 1 != 0;
+        let value = match op.op1 {
+            Operand::Unused => Zval::Null,
+            o => {
+                if by_ref {
+                    self.rd_raw(fi, o)
+                } else {
+                    self.rd(fi, o)
+                }
+            }
+        };
+        let key = match op.op2 {
+            Operand::Unused => None,
+            o => Some(self.rd(fi, o)),
+        };
+        if self.exception.is_some() {
+            return;
+        }
+        let f = self.frames.pop().unwrap();
+        let Some(g) = Self::frame_gen(&f) else { return };
+        let mut f = f;
+        f.flags &= !fflags::NESTED;
+        // the yield expression evaluates to null unless a value is sent
+        if let Operand::Tmp(i) | Operand::Cv(i) = op.result {
+            f.slots[i as usize] = Zval::Null;
+        }
+        with_gen(&g, |gd| {
+            match key {
+                Some(k) => {
+                    if let Zval::Long(l) = k {
+                        if l > gd.largest_int_key {
+                            gd.largest_int_key = l;
+                        }
+                    }
+                    gd.key = k;
+                }
+                None => {
+                    gd.largest_int_key += 1;
+                    gd.key = Zval::Long(gd.largest_int_key);
+                }
+            }
+            gd.value = value;
+            gd.send_target = op.result;
+            gd.state = GenState::Suspended;
+            gd.frame = Some(Box::new(f));
+        });
+    }
+
+    /// GENERATOR_RETURN.
+    pub(crate) fn op_generator_return(&mut self, fi: usize, op: &Op) {
+        let v = self.rd(fi, op.op1);
+        let f = self.frames.pop().unwrap();
+        self.generator_returned(f, v);
+    }
+
+    pub(crate) fn generator_returned(&mut self, f: Frame, v: Zval) {
+        if let Some(g) = Self::frame_gen(&f) {
+            with_gen(&g, |gd| {
+                gd.retval = v;
+                gd.returned = true;
+                gd.state = GenState::Finished;
+                gd.value = Zval::Null;
+                gd.key = Zval::Null;
+                gd.delegate = None;
+            });
+        }
+        drop(f);
+        if crate::object::dtors_pending() {
+            self.run_dtors();
+        }
+    }
+
+    /// A generator frame was unwound by an exception / exit.
+    pub(crate) fn generator_frame_unwound(&mut self, f: Frame) {
+        if let Some(g) = Self::frame_gen(&f) {
+            with_gen(&g, |gd| {
+                gd.state = GenState::Finished;
+                gd.value = Zval::Null;
+                gd.key = Zval::Null;
+                gd.delegate = None;
+            });
+        }
+        drop(f);
+    }
+
+    /// YIELD FROM: delegate to an array / Traversable / generator.
+    pub(crate) fn op_yield_from(&mut self, fi: usize, op: &Op) {
+        let ip = self.frames[fi].ip - 1;
+        let Some(g) = Self::frame_gen(&self.frames[fi]) else { return };
+        let has_delegate = with_gen(&g, |gd| gd.delegate.is_some()).unwrap();
+        if !has_delegate {
+            let v = self.rd(fi, op.op1);
+            let d = match v {
+                Zval::Arr(a) => Delegate::Array { arr: a, pos: 0 },
+                Zval::Obj(o) if Self::is_generator(&o) => {
+                    if crate::object::ZObj::ptr_eq(&o, &g) {
+                        self.plain_error("Impossible to yield from the Generator being currently run");
+                        return;
+                    }
+                    if Self::gen_state(&o) == GenState::Finished && Self::gen_retval(&o).is_none() {
+                        self.plain_error("Generator passed to yield from was aborted without proper return and is unable to continue");
+                        return;
+                    }
+                    Delegate::Gen(o)
+                }
+                Zval::Obj(o) if o.ce().is_subclass_of_name(b"traversable") => {
+                    let it = match self.get_iterator(&o) {
+                        Some(i) => i,
+                        None => return,
+                    };
+                    Delegate::Iter { obj: it, started: false }
+                }
+                _ => {
+                    self.plain_error("Can use \"yield from\" only with arrays and Traversables");
+                    return;
+                }
+            };
+            with_gen(&g, |gd| gd.delegate = Some(d));
+        } else if let Operand::Tmp(_) = op.op1 {
+            // operand was consumed on first execution
+        }
+        // advance the delegate and yield its current element
+        let d = with_gen(&g, |gd| gd.delegate.take()).unwrap().unwrap();
+        let sent = match op.result {
+            Operand::Tmp(i) | Operand::Cv(i) => std::mem::take(&mut self.frames[fi].slots[i as usize]),
+            _ => Zval::Null,
+        };
+        let (next, d): (Option<(Zval, Zval)>, Option<Delegate>) = match d {
+            Delegate::Array { arr, mut pos } => {
+                pos = arr.valid_pos(pos);
+                match arr.entry_at(pos) {
+                    Some((k, v)) => {
+                        let item = (k.to_zval(), v.deref());
+                        (Some(item), Some(Delegate::Array { arr: arr.clone(), pos: pos + 1 }))
+                    }
+                    None => (None, None),
+                }
+            }
+            Delegate::Gen(inner) => {
+                let st = Self::gen_state(&inner);
+                if st == GenState::Created {
+                    self.gen_resume(&inner, None, None);
+                } else if has_delegate {
+                    self.gen_resume(&inner, Some(sent), None);
+                }
+                if self.exception.is_some() {
+                    return;
+                }
+                if Self::gen_state(&inner) == GenState::Finished {
+                    let rv = Self::gen_retval(&inner).unwrap_or(Zval::Null);
+                    self.set(fi, op.result, rv);
+                    return;
+                }
+                let (v, k) = Self::gen_current(&inner);
+                (Some((k, v)), Some(Delegate::Gen(inner)))
+            }
+            Delegate::Iter { obj, started } => {
+                if !started {
+                    self.call_method_by_name(&Zval::Obj(obj.clone()), b"rewind", vec![]);
+                } else {
+                    self.call_method_by_name(&Zval::Obj(obj.clone()), b"next", vec![]);
+                }
+                if self.exception.is_some() {
+                    return;
+                }
+                let valid = self.call_method_by_name(&Zval::Obj(obj.clone()), b"valid", vec![]);
+                if self.exception.is_some() {
+                    return;
+                }
+                if !valid.is_some_and(|v| super::ops::truthy(&v)) {
+                    (None, None)
+                } else {
+                    let v = self.call_method_by_name(&Zval::Obj(obj.clone()), b"current", vec![]).unwrap_or(Zval::Null);
+                    let k = self.call_method_by_name(&Zval::Obj(obj.clone()), b"key", vec![]).unwrap_or(Zval::Null);
+                    if self.exception.is_some() {
+                        return;
+                    }
+                    (Some((k, v)), Some(Delegate::Iter { obj, started: true }))
+                }
+            }
+        };
+        match next {
+            None => {
+                // delegation done: yield from evaluates to null (arrays/iterators)
+                self.set(fi, op.result, Zval::Null);
+            }
+            Some((k, v)) => {
+                with_gen(&g, |gd| gd.delegate = d);
+                // re-execute this op on resume
+                self.frames[fi].ip = ip;
+                let mut f = self.frames.pop().unwrap();
+                f.flags &= !fflags::NESTED;
+                with_gen(&g, |gd| {
+                    gd.value = v;
+                    gd.key = k;
+                    gd.send_target = op.result;
+                    gd.state = GenState::Suspended;
+                    gd.frame = Some(Box::new(f));
+                });
+            }
+        }
+    }
+
+    /// Resolve IteratorAggregate chains to an Iterator object.
+    pub fn get_iterator(&mut self, o: &ZObj) -> Option<ZObj> {
+        let mut cur = o.clone();
+        let mut guard = 0;
+        loop {
+            if cur.ce().is_subclass_of_name(b"iterator") || Self::is_generator(&cur) || crate::builtins::classes::has_native_iterator(&cur) {
+                return Some(cur);
+            }
+            if cur.ce().is_subclass_of_name(b"iteratoraggregate") {
+                let r = self.call_method_by_name(&Zval::Obj(cur.clone()), b"getiterator", vec![])?;
+                match r {
+                    Zval::Obj(n) if n.ce().is_subclass_of_name(b"traversable") => {
+                        cur = n;
+                    }
+                    _ => {
+                        if self.exception.is_none() {
+                            self.throw_error(
+                                "Exception",
+                                format!(
+                                    "Objects returned by {}::getIterator() must be traversable or implement interface Iterator",
+                                    cur.class_name().to_string_lossy()
+                                ),
+                            );
+                        }
+                        return None;
+                    }
+                }
+                guard += 1;
+                if guard > 1000 {
+                    return None;
+                }
+                continue;
+            }
+            return Some(cur);
+        }
+    }
+
+    /// Iterate any Traversable, calling `f(vm, key, value)`; stop when it returns false.
+    pub fn iterate_object(&mut self, o: &ZObj, f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool) {
+        let Some(it) = self.get_iterator(o) else { return };
+        if Self::is_generator(&it) {
+            if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced(&it) {
+                // already advanced: rewinding is an error
+            }
+            self.gen_ensure_initialized(&it);
+            let mut first = true;
+            loop {
+                if self.exception.is_some() {
+                    return;
+                }
+                if !first {
+                    self.gen_next(&it);
+                    if self.exception.is_some() {
+                        return;
+                    }
+                }
+                first = false;
+                if Self::gen_state(&it) == GenState::Finished {
+                    return;
+                }
+                let (v, k) = Self::gen_current(&it);
+                if !f(self, k, v) {
+                    return;
+                }
+            }
+        }
+        if let Some(()) = crate::builtins::classes::native_iterate(self, &it, f) {
+            return;
+        }
+        let itv = Zval::Obj(it.clone());
+        self.call_method_by_name(&itv, b"rewind", vec![]);
+        loop {
+            if self.exception.is_some() {
+                return;
+            }
+            let valid = self.call_method_by_name(&itv, b"valid", vec![]);
+            if self.exception.is_some() || !valid.is_some_and(|v| super::ops::truthy(&v)) {
+                return;
+            }
+            let v = self.call_method_by_name(&itv, b"current", vec![]).unwrap_or(Zval::Null);
+            if self.exception.is_some() {
+                return;
+            }
+            let k = self.call_method_by_name(&itv, b"key", vec![]).unwrap_or(Zval::Null);
+            if self.exception.is_some() {
+                return;
+            }
+            if !f(self, k, v) {
+                return;
+            }
+            self.call_method_by_name(&itv, b"next", vec![]);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _key(_: Key) {}

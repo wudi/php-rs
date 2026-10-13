@@ -1,0 +1,369 @@
+//! Predefined constants and define()/defined()/constant().
+
+use super::{arg, has_arg};
+use crate::func::BuiltinFn;
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+pub const PHP_VERSION: &str = "8.5.11";
+
+fn def(vm: &mut Vm, name: &str, v: Zval) {
+    vm.define_constant(ZStr::from(name), v, true);
+}
+
+pub fn register(vm: &mut Vm) {
+    let ints: &[(&str, i64)] = &[
+        ("PHP_MAJOR_VERSION", 8),
+        ("PHP_MINOR_VERSION", 5),
+        ("PHP_RELEASE_VERSION", 11),
+        ("PHP_VERSION_ID", 80511),
+        ("PHP_INT_MAX", i64::MAX),
+        ("PHP_INT_MIN", i64::MIN),
+        ("PHP_INT_SIZE", 8),
+        ("PHP_FLOAT_DIG", 15),
+        ("PHP_DEBUG", 0),
+        ("PHP_ZTS", 0),
+        ("PHP_MAXPATHLEN", 4096),
+        ("PHP_FD_SETSIZE", 1024),
+        ("E_ERROR", 1),
+        ("E_WARNING", 2),
+        ("E_PARSE", 4),
+        ("E_NOTICE", 8),
+        ("E_CORE_ERROR", 16),
+        ("E_CORE_WARNING", 32),
+        ("E_COMPILE_ERROR", 64),
+        ("E_COMPILE_WARNING", 128),
+        ("E_USER_ERROR", 256),
+        ("E_USER_WARNING", 512),
+        ("E_USER_NOTICE", 1024),
+        ("E_RECOVERABLE_ERROR", 4096),
+        ("E_DEPRECATED", 8192),
+        ("E_USER_DEPRECATED", 16384),
+        ("E_ALL", 30719),
+        ("E_STRICT", 2048),
+        ("SORT_ASC", 4),
+        ("SORT_DESC", 3),
+        ("SORT_REGULAR", 0),
+        ("SORT_NUMERIC", 1),
+        ("SORT_STRING", 2),
+        ("SORT_LOCALE_STRING", 5),
+        ("SORT_NATURAL", 6),
+        ("SORT_FLAG_CASE", 8),
+        ("COUNT_NORMAL", 0),
+        ("COUNT_RECURSIVE", 1),
+        ("CASE_LOWER", 0),
+        ("CASE_UPPER", 1),
+        ("ARRAY_FILTER_USE_BOTH", 1),
+        ("ARRAY_FILTER_USE_KEY", 2),
+        ("EXTR_OVERWRITE", 0),
+        ("EXTR_SKIP", 1),
+        ("EXTR_PREFIX_SAME", 2),
+        ("EXTR_PREFIX_ALL", 3),
+        ("EXTR_PREFIX_INVALID", 4),
+        ("EXTR_PREFIX_IF_EXISTS", 5),
+        ("EXTR_IF_EXISTS", 6),
+        ("EXTR_REFS", 256),
+        ("STR_PAD_LEFT", 0),
+        ("STR_PAD_RIGHT", 1),
+        ("STR_PAD_BOTH", 2),
+        ("PHP_ROUND_HALF_UP", 1),
+        ("PHP_ROUND_HALF_DOWN", 2),
+        ("PHP_ROUND_HALF_EVEN", 3),
+        ("PHP_ROUND_HALF_ODD", 4),
+        ("MT_RAND_MT19937", 0),
+        ("MT_RAND_PHP", 1),
+        ("ENT_HTML_QUOTE_NONE", 0),
+        ("ENT_HTML_QUOTE_SINGLE", 1),
+        ("ENT_HTML_QUOTE_DOUBLE", 2),
+        ("ENT_COMPAT", 2),
+        ("ENT_QUOTES", 3),
+        ("ENT_NOQUOTES", 0),
+        ("ENT_IGNORE", 4),
+        ("ENT_SUBSTITUTE", 8),
+        ("ENT_DISALLOWED", 128),
+        ("ENT_HTML401", 0),
+        ("ENT_XML1", 16),
+        ("ENT_XHTML", 32),
+        ("ENT_HTML5", 48),
+        ("HTML_SPECIALCHARS", 0),
+        ("HTML_ENTITIES", 1),
+        ("SEEK_SET", 0),
+        ("SEEK_CUR", 1),
+        ("SEEK_END", 2),
+        ("LOCK_SH", 1),
+        ("LOCK_EX", 2),
+        ("LOCK_UN", 3),
+        ("LOCK_NB", 4),
+        ("FILE_USE_INCLUDE_PATH", 1),
+        ("FILE_IGNORE_NEW_LINES", 2),
+        ("FILE_SKIP_EMPTY_LINES", 4),
+        ("FILE_APPEND", 8),
+        ("FILE_NO_DEFAULT_CONTEXT", 16),
+        ("DEBUG_BACKTRACE_PROVIDE_OBJECT", 1),
+        ("DEBUG_BACKTRACE_IGNORE_ARGS", 2),
+        ("PHP_OUTPUT_HANDLER_START", 1),
+        ("PHP_OUTPUT_HANDLER_WRITE", 0),
+        ("PHP_OUTPUT_HANDLER_FLUSH", 4),
+        ("PHP_OUTPUT_HANDLER_CLEAN", 2),
+        ("PHP_OUTPUT_HANDLER_FINAL", 8),
+        ("PHP_OUTPUT_HANDLER_CONT", 0),
+        ("PHP_OUTPUT_HANDLER_END", 8),
+        ("PHP_OUTPUT_HANDLER_CLEANABLE", 16),
+        ("PHP_OUTPUT_HANDLER_FLUSHABLE", 32),
+        ("PHP_OUTPUT_HANDLER_REMOVABLE", 64),
+        ("PHP_OUTPUT_HANDLER_STDFLAGS", 112),
+        ("PHP_OUTPUT_HANDLER_STARTED", 4096),
+        ("PHP_OUTPUT_HANDLER_DISABLED", 8192),
+        ("PHP_OUTPUT_HANDLER_PROCESSED", 16384),
+        ("CONNECTION_ABORTED", 1),
+        ("CONNECTION_NORMAL", 0),
+        ("CONNECTION_TIMEOUT", 2),
+        ("INI_USER", 1),
+        ("INI_PERDIR", 2),
+        ("INI_SYSTEM", 4),
+        ("INI_ALL", 7),
+        ("PHP_FLOAT_DIG", 15),
+        ("UPLOAD_ERR_OK", 0),
+        ("PREG_PATTERN_ORDER", 1),
+        ("PREG_SET_ORDER", 2),
+        ("PREG_OFFSET_CAPTURE", 256),
+        ("PREG_UNMATCHED_AS_NULL", 512),
+        ("PREG_SPLIT_NO_EMPTY", 1),
+        ("PREG_SPLIT_DELIM_CAPTURE", 2),
+        ("PREG_SPLIT_OFFSET_CAPTURE", 4),
+        ("PREG_GREP_INVERT", 1),
+        ("PREG_NO_ERROR", 0),
+        ("PREG_INTERNAL_ERROR", 1),
+        ("PREG_BACKTRACK_LIMIT_ERROR", 2),
+        ("PREG_RECURSION_LIMIT_ERROR", 3),
+        ("PREG_BAD_UTF8_ERROR", 4),
+        ("PREG_BAD_UTF8_OFFSET_ERROR", 5),
+        ("PREG_JIT_STACKLIMIT_ERROR", 6),
+        ("JSON_HEX_TAG", 1),
+        ("JSON_HEX_AMP", 2),
+        ("JSON_HEX_APOS", 4),
+        ("JSON_HEX_QUOT", 8),
+        ("JSON_FORCE_OBJECT", 16),
+        ("JSON_NUMERIC_CHECK", 32),
+        ("JSON_UNESCAPED_SLASHES", 64),
+        ("JSON_PRETTY_PRINT", 128),
+        ("JSON_UNESCAPED_UNICODE", 256),
+        ("JSON_PARTIAL_OUTPUT_ON_ERROR", 512),
+        ("JSON_PRESERVE_ZERO_FRACTION", 1024),
+        ("JSON_UNESCAPED_LINE_TERMINATORS", 2048),
+        ("JSON_OBJECT_AS_ARRAY", 1),
+        ("JSON_BIGINT_AS_STRING", 2),
+        ("JSON_INVALID_UTF8_IGNORE", 1048576),
+        ("JSON_INVALID_UTF8_SUBSTITUTE", 2097152),
+        ("JSON_THROW_ON_ERROR", 4194304),
+        ("JSON_ERROR_NONE", 0),
+        ("JSON_ERROR_DEPTH", 1),
+        ("JSON_ERROR_STATE_MISMATCH", 2),
+        ("JSON_ERROR_CTRL_CHAR", 3),
+        ("JSON_ERROR_SYNTAX", 4),
+        ("JSON_ERROR_UTF8", 5),
+        ("JSON_ERROR_RECURSION", 6),
+        ("JSON_ERROR_INF_OR_NAN", 7),
+        ("JSON_ERROR_UNSUPPORTED_TYPE", 8),
+        ("JSON_ERROR_INVALID_PROPERTY_NAME", 9),
+        ("JSON_ERROR_UTF16", 10),
+        ("JSON_ERROR_NON_BACKED_ENUM", 11),
+        ("PHP_QUERY_RFC1738", 1),
+        ("PHP_QUERY_RFC3986", 2),
+        ("PATHINFO_DIRNAME", 1),
+        ("PATHINFO_BASENAME", 2),
+        ("PATHINFO_EXTENSION", 4),
+        ("PATHINFO_FILENAME", 8),
+        ("PATHINFO_ALL", 15),
+        ("CRYPT_SALT_LENGTH", 123),
+        ("CRYPT_STD_DES", 1),
+        ("CRYPT_EXT_DES", 1),
+        ("CRYPT_MD5", 1),
+        ("CRYPT_BLOWFISH", 1),
+        ("CRYPT_SHA256", 1),
+        ("CRYPT_SHA512", 1),
+        ("CREDITS_ALL", 4294967295),
+        ("LC_CTYPE", libc::LC_CTYPE as i64),
+        ("LC_NUMERIC", libc::LC_NUMERIC as i64),
+        ("LC_TIME", libc::LC_TIME as i64),
+        ("LC_COLLATE", libc::LC_COLLATE as i64),
+        ("LC_MONETARY", libc::LC_MONETARY as i64),
+        ("LC_MESSAGES", libc::LC_MESSAGES as i64),
+        ("LC_ALL", libc::LC_ALL as i64),
+        ("SCANDIR_SORT_ASCENDING", 0),
+        ("SCANDIR_SORT_DESCENDING", 1),
+        ("SCANDIR_SORT_NONE", 2),
+        ("GLOB_BRACE", 1024),
+        ("GLOB_MARK", 2),
+        ("GLOB_NOSORT", 4),
+        ("GLOB_NOCHECK", 16),
+        ("GLOB_NOESCAPE", 64),
+        ("GLOB_ERR", 1),
+        ("GLOB_ONLYDIR", 8192),
+        ("FNM_NOESCAPE", 2),
+        ("FNM_PATHNAME", 1),
+        ("FNM_PERIOD", 4),
+        ("FNM_CASEFOLD", 16),
+        ("ARRAY_UNIQUE_REGULAR", 0),
+    ];
+    for (n, v) in ints {
+        def(vm, n, Zval::Long(*v));
+    }
+    let floats: &[(&str, f64)] = &[
+        ("PHP_FLOAT_EPSILON", f64::EPSILON),
+        ("PHP_FLOAT_MAX", f64::MAX),
+        ("PHP_FLOAT_MIN", f64::MIN_POSITIVE),
+        ("M_PI", std::f64::consts::PI),
+        ("M_E", std::f64::consts::E),
+        ("M_LOG2E", std::f64::consts::LOG2_E),
+        ("M_LOG10E", std::f64::consts::LOG10_E),
+        ("M_LN2", std::f64::consts::LN_2),
+        ("M_LN10", std::f64::consts::LN_10),
+        ("M_PI_2", std::f64::consts::FRAC_PI_2),
+        ("M_PI_4", std::f64::consts::FRAC_PI_4),
+        ("M_1_PI", std::f64::consts::FRAC_1_PI),
+        ("M_2_PI", std::f64::consts::FRAC_2_PI),
+        ("M_SQRTPI", 1.772_453_850_905_516),
+        ("M_2_SQRTPI", std::f64::consts::FRAC_2_SQRT_PI),
+        ("M_SQRT2", std::f64::consts::SQRT_2),
+        ("M_SQRT3", 1.732_050_807_568_877_2),
+        ("M_SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
+        ("M_LNPI", 1.144_729_885_849_400_2),
+        ("M_EULER", 0.577_215_664_901_532_9),
+        ("INF", f64::INFINITY),
+        ("NAN", f64::NAN),
+    ];
+    for (n, v) in floats {
+        def(vm, n, Zval::Double(*v));
+    }
+    let strs: &[(&str, &str)] = &[
+        ("PHP_VERSION", PHP_VERSION),
+        ("PHP_EXTRA_VERSION", ""),
+        ("PHP_OS", "Linux"),
+        ("PHP_OS_FAMILY", "Linux"),
+        ("PHP_EOL", "\n"),
+        ("DIRECTORY_SEPARATOR", "/"),
+        ("PATH_SEPARATOR", ":"),
+        ("PHP_SHLIB_SUFFIX", "so"),
+        ("PHP_SAPI", "cli"),
+        ("PHP_BINARY", "/usr/bin/php"),
+        ("DEFAULT_INCLUDE_PATH", ".:/usr/share/php"),
+        ("PEAR_INSTALL_DIR", "/usr/share/php"),
+        ("PEAR_EXTENSION_DIR", "/usr/lib/php/20250925"),
+        ("PHP_EXTENSION_DIR", "/usr/lib/php/20250925"),
+        ("PHP_PREFIX", "/usr"),
+        ("PHP_BINDIR", "/usr/bin"),
+        ("PHP_LIBDIR", "/usr/lib/php"),
+        ("PHP_DATADIR", "/usr/share/php"),
+        ("PHP_SYSCONFDIR", "/etc"),
+        ("PHP_LOCALSTATEDIR", "/var"),
+        ("PHP_CONFIG_FILE_PATH", "/etc/php/8.5/cli"),
+        ("PHP_CONFIG_FILE_SCAN_DIR", "/etc/php/8.5/cli/conf.d"),
+        ("PHP_MANDIR", "/usr/share/man"),
+        ("PHP_BUILD_DATE", "Sep 24 2026 14:40:52"),
+        ("PCRE_VERSION", "10.46 2025-08-27"),
+        ("ICONV_IMPL", "glibc"),
+    ];
+    for (n, v) in strs {
+        def(vm, n, Zval::from(*v));
+    }
+    def(vm, "PCRE_VERSION_MAJOR", Zval::Long(10));
+    def(vm, "PCRE_VERSION_MINOR", Zval::Long(46));
+    def(vm, "PCRE_JIT_SUPPORT", Zval::Bool(true));
+}
+
+/// Constants computed on demand.
+pub fn lazy_constant(vm: &mut Vm, name: &[u8]) -> Option<Zval> {
+    if name.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__") {
+        let (file, _) = vm.current_location();
+        return vm.halt_offsets.get(&file).map(|o| Zval::Long(*o as i64));
+    }
+    None
+}
+
+fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let name = match arg(a, 0) {
+        Zval::Str(s) => s,
+        v => vm.to_zstr(&v).unwrap_or_default(),
+    };
+    let v = arg(a, 1);
+    if has_arg(a, 2) && crate::vm::ops::truthy(&arg(a, 2)) {
+        vm.warn("define(): Argument #3 ($case_insensitive) is ignored since declaration of case-insensitive constants is no longer supported");
+    }
+    if let Some(p) = crate::vm::calls::find_double_colon(&name) {
+        let _ = p;
+        vm.value_error("define(): Argument #1 ($constant_name) cannot be a class constant");
+        return Zval::Null;
+    }
+    if let Zval::Obj(_) = v {
+        // objects are allowed since 8.1
+    }
+    if vm.lookup_constant(&name).is_some() || name.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__") {
+        let mut m = b"Constant ".to_vec();
+        m.extend_from_slice(&name);
+        m.extend_from_slice(b" already defined");
+        let (f, l) = vm.current_location();
+        vm.error_at_bytes(crate::vm::E::WARNING, &m, f, l);
+        return Zval::Bool(false);
+    }
+    vm.define_constant(name, v, false);
+    Zval::Bool(true)
+}
+
+fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let name = vm.zval_to_bytes_silent(&arg(a, 0));
+    if let Some(p) = crate::vm::calls::find_double_colon(&name) {
+        let Some(ce) = vm.find_class(&name[..p]) else { return Zval::Bool(false) };
+        return Zval::Bool(ce.consts.contains_key(&name[p + 2..]));
+    }
+    Zval::Bool(vm.lookup_constant(&name).is_some())
+}
+
+fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let name = vm.zval_to_bytes_silent(&arg(a, 0));
+    if let Some(p) = crate::vm::calls::find_double_colon(&name) {
+        let Some(ce) = vm.lookup_class_or_error(&name[..p]) else { return Zval::Null };
+        let fi = vm.caller_frame_idx();
+        return vm.class_constant(fi, &ce, &name[p + 2..]).unwrap_or(Zval::Null);
+    }
+    match vm.lookup_constant(&name) {
+        Some(v) => v,
+        None => {
+            let mut m = b"Undefined constant \"".to_vec();
+            m.extend_from_slice(&name);
+            m.push(b'"');
+            vm.throw_error_bytes("Error", &m);
+            Zval::Null
+        }
+    }
+}
+
+fn get_defined_constants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let categorize = has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0));
+    let mut all = crate::array::ZArray::new();
+    let mut user = crate::array::ZArray::new();
+    for k in &vm.constant_order {
+        if let Some(c) = vm.constants.get(k) {
+            all.set(crate::array::Key::Str(k.clone()), c.value.clone());
+            if !c.internal {
+                user.set(crate::array::Key::Str(k.clone()), c.value.clone());
+            }
+        }
+    }
+    if categorize {
+        let mut out = crate::array::ZArray::new();
+        out.set(crate::array::Key::from("Core"), Zval::arr(all));
+        if !user.is_empty() {
+            out.set(crate::array::Key::from("user"), Zval::arr(user));
+        }
+        return Zval::arr(out);
+    }
+    Zval::arr(all)
+}
+
+pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("define", define),
+    ("defined", defined),
+    ("constant", constant),
+    ("get_defined_constants", get_defined_constants),
+];

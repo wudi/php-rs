@@ -1,0 +1,120 @@
+//! Extract per-declaration source snippets from php-src's `.stub.php`
+//! files (in `stubs/`) so builtin functions and classes get their exact
+//! arginfo/declarations at runtime, parsed lazily on first use.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+fn class_name(trimmed: &str) -> Option<String> {
+    let mut words = trimmed.split_whitespace();
+    loop {
+        let w = words.next()?;
+        match w {
+            "final" | "abstract" | "readonly" => continue,
+            "class" | "interface" | "trait" | "enum" => {
+                let n = words.next()?;
+                let n = n.trim_end_matches(':').trim_end_matches('{');
+                return Some(n.to_string());
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn func_name(trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("function ")?;
+    let rest = rest.trim_start_matches('&');
+    let end = rest.find('(')?;
+    Some(rest[..end].trim().to_string())
+}
+
+fn indent_of(l: &str) -> usize {
+    l.len() - l.trim_start().len()
+}
+
+fn main() {
+    let dir = Path::new("stubs");
+    println!("cargo:rerun-if-changed=stubs");
+    let mut funcs: BTreeMap<String, String> = BTreeMap::new();
+    let mut classes: BTreeMap<String, String> = BTreeMap::new();
+    let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    for path in files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let src = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = src.lines().collect();
+        let mut ns = String::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("namespace") {
+                let rest = rest.trim();
+                if rest.starts_with('{') || rest.is_empty() {
+                    ns.clear();
+                } else {
+                    ns = rest.trim_end_matches(';').trim_end_matches('{').trim().to_string();
+                }
+                i += 1;
+                continue;
+            }
+            // attribute lines directly above a declaration
+            let attr_start = {
+                let mut j = i;
+                while j > 0 && lines[j - 1].trim().starts_with("#[") {
+                    j -= 1;
+                }
+                j
+            };
+            if let Some(name) = func_name(t) {
+                let mut j = i;
+                while j < lines.len() && !lines[j].trim_end().ends_with("{}") {
+                    j += 1;
+                }
+                let body = lines[attr_start..=j.min(lines.len() - 1)].join("\n");
+                let full = if ns.is_empty() { name.clone() } else { format!("{ns}\\{name}") };
+                let snippet = if ns.is_empty() { body } else { format!("namespace {ns};\n{body}") };
+                funcs.entry(full.to_ascii_lowercase()).or_insert(snippet);
+                i = j + 1;
+                continue;
+            }
+            if let Some(name) = class_name(t) {
+                let ind = indent_of(line);
+                let mut j = i + 1;
+                // single-line `class X {}`
+                if !t.ends_with("{}") {
+                    while j < lines.len() {
+                        let l = lines[j];
+                        if l.trim() == "}" && indent_of(l) == ind {
+                            break;
+                        }
+                        j += 1;
+                    }
+                } else {
+                    j = i;
+                }
+                let body = lines[attr_start..=j.min(lines.len() - 1)].join("\n");
+                let full = if ns.is_empty() { name.clone() } else { format!("{ns}\\{name}") };
+                let snippet = if ns.is_empty() { body } else { format!("namespace {ns};\n{body}") };
+                classes.entry(full.to_ascii_lowercase()).or_insert(snippet);
+                i = j + 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    let mut out = String::new();
+    out.push_str("pub static FUNC_STUBS: &[(&str, &str)] = &[\n");
+    for (k, v) in &funcs {
+        out.push_str(&format!("    ({k:?}, r####\"{v}\"####),\n"));
+    }
+    out.push_str("];\n");
+    out.push_str("pub static CLASS_STUBS: &[(&str, &str)] = &[\n");
+    for (k, v) in &classes {
+        out.push_str(&format!("    ({k:?}, r####\"{v}\"####),\n"));
+    }
+    out.push_str("];\n");
+    let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("stubs_gen.rs");
+    fs::write(dest, out).unwrap();
+}

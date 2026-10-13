@@ -1,0 +1,1972 @@
+//! Expressions (`zend_compile_expr` and the var fetch machinery).
+
+use php_ast::{
+    Arg, ArrayItem, ArraySyntax, BinOp, CastKind, EncapsPart, Expr, ExprKind, IncludeKind, MagicConst, MemberName,
+    NameKind, UnaryOp,
+};
+
+use super::{err, CResult, Compiler, FnKind};
+use crate::array::{Key, ZArray};
+use crate::opcode::{fetch_class, path_base, Op, Opcode, Operand};
+use crate::zval::{ZStr, Zval};
+
+/// FetchR/IsSet ext flag: the variable-variable is looked up in globals
+pub const FETCH_GLOBAL: u32 = 1;
+/// SendVarEx flag: the value comes from a function call (Notice when by-ref)
+pub const SEND_FROM_CALL: u32 = 1 << 8;
+/// SendVal flag: runtime by-ref check (SEND_VAL_EX)
+pub const SEND_VAL_EX: u32 = 1 << 9;
+/// BindLexical flags
+pub const BIND_REF: u32 = 1;
+pub const BIND_IMPLICIT: u32 = 2;
+/// IssetIsEmpty flag
+pub const ISEMPTY: u32 = 1;
+/// JmpNull short-circuit kinds (ext)
+pub const SC_EXPR: u32 = 0;
+pub const SC_ISSET: u32 = 1;
+pub const SC_EMPTY: u32 = 2;
+/// ZEND_JMP_NULL_BP_VAR_IS: no undefined-variable warning
+pub const SC_BP_VAR_IS: u32 = 4;
+/// Cast ext values
+pub const CAST_NULL: u32 = 0;
+pub const CAST_BOOL: u32 = 1;
+pub const CAST_LONG: u32 = 2;
+pub const CAST_DOUBLE: u32 = 3;
+pub const CAST_STRING: u32 = 4;
+pub const CAST_ARRAY: u32 = 5;
+pub const CAST_OBJECT: u32 = 6;
+/// IncDecDim kinds
+pub const INC_PRE: u32 = 0;
+pub const DEC_PRE: u32 = 1;
+pub const INC_POST: u32 = 2;
+pub const DEC_POST: u32 = 3;
+/// FetchDimR/FetchObjR ext: fetch is the base of a further dim/prop
+/// (affects "Trying to access array offset" style messages: none in 8.x)
+pub const INCLUDE_ONCE_FLAG: u32 = 0;
+
+/// Where a write goes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WTarget {
+    Cv(u32),
+    /// container, key (Unused key = append)
+    Dim(Operand, Operand),
+    /// container (Unused = $this), property name
+    Obj(Operand, Operand),
+    /// class operand, name, class-kind ext
+    StaticProp(Operand, Operand, u32),
+    /// `$$name`
+    VarVar(Operand),
+    /// `$GLOBALS[name]`
+    Global(Operand),
+}
+
+pub(crate) fn binop_code(op: BinOp) -> Opcode {
+    match op {
+        BinOp::Add => Opcode::Add,
+        BinOp::Sub => Opcode::Sub,
+        BinOp::Mul => Opcode::Mul,
+        BinOp::Div => Opcode::Div,
+        BinOp::Mod => Opcode::Mod,
+        BinOp::Pow => Opcode::Pow,
+        BinOp::Concat => Opcode::Concat,
+        BinOp::Sl => Opcode::Sl,
+        BinOp::Sr => Opcode::Sr,
+        BinOp::BitAnd => Opcode::BwAnd,
+        BinOp::BitOr => Opcode::BwOr,
+        BinOp::BitXor => Opcode::BwXor,
+        BinOp::BoolXor => Opcode::BoolXor,
+        BinOp::Identical => Opcode::IsIdentical,
+        BinOp::NotIdentical => Opcode::IsNotIdentical,
+        BinOp::Equal => Opcode::IsEqual,
+        BinOp::NotEqual => Opcode::IsNotEqual,
+        BinOp::Smaller => Opcode::IsSmaller,
+        BinOp::SmallerOrEqual => Opcode::IsSmallerOrEqual,
+        BinOp::Greater => Opcode::IsSmaller,
+        BinOp::GreaterOrEqual => Opcode::IsSmallerOrEqual,
+        BinOp::Spaceship => Opcode::Spaceship,
+    }
+}
+
+/// AssignOp ext encoding of a binary operator.
+pub fn binop_to_ext(op: BinOp) -> u32 {
+    binop_code(op) as u32
+}
+
+impl<'e> Compiler<'e> {
+    pub(crate) fn compile_expr(&mut self, e: &Expr) -> CResult<Operand> {
+        self.compile_expr_ex(e, false)
+    }
+
+    pub(crate) fn is_variable(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Var(_)
+            | ExprKind::VarVar(_)
+            | ExprKind::Dim(..)
+            | ExprKind::Prop(..)
+            | ExprKind::NullsafeProp(..)
+            | ExprKind::StaticProp(..) => true,
+            ExprKind::Parenthesized(i) => Self::is_variable(i) && false,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_call(e: &Expr) -> bool {
+        matches!(
+            &e.kind,
+            ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::NullsafeMethodCall(..) | ExprKind::StaticCall(..)
+        )
+    }
+
+    fn is_this(e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Var(n) if n == b"this")
+    }
+
+    fn unparen(e: &Expr) -> &Expr {
+        match &e.kind {
+            ExprKind::Parenthesized(i) => Self::unparen(i),
+            _ => e,
+        }
+    }
+
+    /// Compile an expression for its value (BP_VAR_R).
+    pub(crate) fn compile_expr_ex(&mut self, e: &Expr, discard: bool) -> CResult<Operand> {
+        self.line = e.line;
+        // `??=` memoization (zend_compile_memoized_expr)
+        if let Some(m) = &self.memo {
+            if m.compile {
+                let saved = self.memo.take();
+                let r = self.compile_expr_inner(e, discard);
+                self.memo = saved;
+                let r = r?;
+                let keep = match r {
+                    Operand::Tmp(_) => {
+                        let k = self.new_tmp();
+                        self.emit(Opcode::CopyTmp, r, Operand::Unused, k);
+                        k
+                    }
+                    o => o,
+                };
+                self.memo.as_mut().unwrap().map.push((e as *const Expr, keep));
+                return Ok(r);
+            }
+            let p = e as *const Expr;
+            if let Some(&(_, o)) = m.map.iter().find(|(q, _)| *q == p) {
+                return Ok(o);
+            }
+        }
+        self.compile_expr_inner(e, discard)
+    }
+
+    fn compile_expr_inner(&mut self, e: &Expr, discard: bool) -> CResult<Operand> {
+        let line = e.line;
+        match &e.kind {
+            ExprKind::Int(i) => Ok(self.lit(Zval::Long(*i))),
+            ExprKind::Float(f) => Ok(self.lit(Zval::Double(*f))),
+            ExprKind::Str(s) => Ok(self.lit_str(s)),
+            ExprKind::Encaps(parts) => self.compile_encaps(parts),
+            ExprKind::ShellExec(parts) => {
+                let s = self.compile_encaps(parts)?;
+                let name = self.lit_str(b"shell_exec");
+                self.emit(Opcode::InitFcallByName, Operand::Unused, name, Operand::Unused);
+                self.emit_ext(Opcode::SendVal, s, Operand::Unused, Operand::Unused, 1);
+                Ok(self.emit_tmp(Opcode::DoFcall, Operand::Unused, Operand::Unused))
+            }
+            ExprKind::Array(syntax, items) => {
+                if *syntax == ArraySyntax::List {
+                    return err("Cannot use list() outside of an assignment context", line);
+                }
+                self.compile_array(items, line)
+            }
+            ExprKind::Const(name) => self.compile_const(name, line),
+            ExprKind::Magic(m) => self.compile_magic(*m, line),
+            ExprKind::Var(name) => {
+                if name == b"this" {
+                    return Ok(self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused));
+                }
+                if name == b"GLOBALS" {
+                    let n = self.lit_str(b"GLOBALS");
+                    let t = self.new_tmp();
+                    self.emit_ext(Opcode::FetchR, n, Operand::Unused, t, FETCH_GLOBAL);
+                    return Ok(t);
+                }
+                Ok(Operand::Cv(self.lookup_cv(name)))
+            }
+            ExprKind::VarVar(inner) => {
+                let n = self.compile_expr(inner)?;
+                Ok(self.emit_tmp(Opcode::FetchR, n, Operand::Unused))
+            }
+            ExprKind::Dim(_, None) => err("Cannot use [] for reading", line),
+            ExprKind::Dim(..) | ExprKind::Prop(..) | ExprKind::NullsafeProp(..) | ExprKind::StaticProp(..) => {
+                self.compile_chain_read(e, false)
+            }
+            ExprKind::ClassConst(class, name) => self.compile_class_const(class, name, line),
+            ExprKind::Call(callee, args) => self.compile_chain_root(e, |c| c.compile_call(callee, args.as_deref(), line)),
+            ExprKind::MethodCall(..) | ExprKind::NullsafeMethodCall(..) => self.compile_chain_read(e, false),
+            ExprKind::StaticCall(class, name, args) => {
+                self.compile_chain_root(e, |c| c.compile_static_call(class, name, args.as_deref(), line))
+            }
+            ExprKind::New(class, args) => self.compile_new(class, args, line),
+            ExprKind::NewAnon(decl, args) => {
+                let class_op = self.compile_anon_class(decl)?;
+                self.compile_new_with_class(class_op, 0, args, line)
+            }
+            ExprKind::Name(n) => {
+                // a bare name in expression position is a constant
+                self.compile_const(n, line)
+            }
+            ExprKind::Assign(target, value) => self.compile_assign(target, value, line),
+            ExprKind::AssignRef(target, source) => self.compile_assign_ref(target, source, line),
+            ExprKind::AssignOp(op, target, value) => self.compile_compound_assign(*op, target, value, line),
+            ExprKind::AssignCoalesce(target, value) => self.compile_assign_coalesce(target, value, line),
+            ExprKind::Binary(op, a, b) => self.compile_binary(*op, a, b),
+            ExprKind::Unary(op, a) => self.compile_unary(*op, a),
+            ExprKind::And(a, b) | ExprKind::Or(a, b) => {
+                let is_and = matches!(e.kind, ExprKind::And(..));
+                let l = self.compile_expr(a)?;
+                let r = self.new_tmp();
+                let j = self.emit(if is_and { Opcode::JmpZEx } else { Opcode::JmpNzEx }, l, Operand::Unused, r);
+                let rv = self.compile_expr(b)?;
+                self.emit(Opcode::Bool, rv, Operand::Unused, r);
+                self.patch_to_here(j);
+                Ok(r)
+            }
+            ExprKind::Coalesce(a, b) => {
+                let l = self.compile_var_is(a)?;
+                let r = self.new_tmp();
+                let j = self.emit(Opcode::Coalesce, l, Operand::Unused, r);
+                let rv = self.compile_expr(b)?;
+                self.emit(Opcode::QmAssign, rv, Operand::Unused, r);
+                self.patch_to_here(j);
+                Ok(r)
+            }
+            ExprKind::Conditional(cond, then, els) => {
+                let c = self.compile_expr(cond)?;
+                let r = self.new_tmp();
+                match then {
+                    None => {
+                        let j = self.emit(Opcode::JmpSet, c, Operand::Unused, r);
+                        let ev = self.compile_expr(els)?;
+                        self.emit(Opcode::QmAssign, ev, Operand::Unused, r);
+                        self.patch_to_here(j);
+                    }
+                    Some(t) => {
+                        let jz = self.emit_jmp(Opcode::JmpZ, c);
+                        let tv = self.compile_expr(t)?;
+                        self.emit(Opcode::QmAssign, tv, Operand::Unused, r);
+                        let jend = self.emit_jmp(Opcode::Jmp, Operand::Unused);
+                        self.patch_to_here(jz);
+                        let ev = self.compile_expr(els)?;
+                        self.emit(Opcode::QmAssign, ev, Operand::Unused, r);
+                        self.patch_to_here(jend);
+                    }
+                }
+                Ok(r)
+            }
+            ExprKind::Pipe(a, b) => self.compile_pipe(a, b, line),
+            ExprKind::PreInc(t) => self.compile_incdec(t, INC_PRE, line),
+            ExprKind::PreDec(t) => self.compile_incdec(t, DEC_PRE, line),
+            ExprKind::PostInc(t) => self.compile_incdec(t, INC_POST, line),
+            ExprKind::PostDec(t) => self.compile_incdec(t, DEC_POST, line),
+            ExprKind::Cast(kind, a) => {
+                let ext = match kind {
+                    CastKind::Int => CAST_LONG,
+                    CastKind::Float => CAST_DOUBLE,
+                    CastKind::String => CAST_STRING,
+                    CastKind::Array => CAST_ARRAY,
+                    CastKind::Object => CAST_OBJECT,
+                    CastKind::Bool => CAST_BOOL,
+                    CastKind::Null => return err("The (unset) cast is no longer supported", line),
+                };
+                let v = self.compile_expr(a)?;
+                let t = self.new_tmp();
+                self.emit_ext(if ext == CAST_BOOL { Opcode::Bool } else { Opcode::Cast }, v, Operand::Unused, t, ext);
+                Ok(t)
+            }
+            ExprKind::VoidCast(a) => {
+                if !discard {
+                    return err("(void) can only be used as a standalone statement", line);
+                }
+                let v = self.compile_expr_ex(a, true)?;
+                self.free_result(v);
+                Ok(Operand::Unused)
+            }
+            ExprKind::Silence(a) => {
+                let t = self.emit_tmp(Opcode::BeginSilence, Operand::Unused, Operand::Unused);
+                let v = self.compile_expr_ex(a, discard)?;
+                self.emit(Opcode::EndSilence, t, Operand::Unused, Operand::Unused);
+                Ok(v)
+            }
+            ExprKind::Instanceof(a, class) => {
+                let v = self.compile_expr(a)?;
+                if let Operand::Const(_) = v {
+                    return err("instanceof expects an object instance, constant given", line);
+                }
+                let (c, ext) = self.compile_class_ref(class)?;
+                let t = self.new_tmp();
+                self.emit_ext(Opcode::InstanceOf, v, c, t, ext);
+                Ok(t)
+            }
+            ExprKind::Clone(a) => {
+                let v = self.compile_expr(a)?;
+                Ok(self.emit_tmp(Opcode::Clone, v, Operand::Unused))
+            }
+            ExprKind::CloneWith(args) => {
+                // `clone($obj, [...])` is a call to the clone() function
+                let name = self.lit_str(b"clone");
+                self.emit(Opcode::InitFcallByName, Operand::Unused, name, Operand::Unused);
+                self.compile_args(args)?;
+                Ok(self.emit_tmp(Opcode::DoFcall, Operand::Unused, Operand::Unused))
+            }
+            ExprKind::Print(a) => {
+                let v = self.compile_expr(a)?;
+                self.emit(Opcode::Echo, v, Operand::Unused, Operand::Unused);
+                Ok(self.lit(Zval::Long(1)))
+            }
+            ExprKind::Exit(a) => {
+                let v = match a {
+                    Some(a) => self.compile_expr(a)?,
+                    None => Operand::Unused,
+                };
+                self.emit(Opcode::Exit, v, Operand::Unused, Operand::Unused);
+                Ok(self.lit(Zval::Null))
+            }
+            ExprKind::Throw(a) => {
+                let v = self.compile_expr(a)?;
+                self.emit(Opcode::Throw, v, Operand::Unused, Operand::Unused);
+                Ok(self.lit(Zval::Null))
+            }
+            ExprKind::Isset(vars) => {
+                let r = self.new_tmp();
+                let mut jumps = Vec::new();
+                for (i, v) in vars.iter().enumerate() {
+                    let x = self.compile_isset_or_empty(v, false)?;
+                    if i + 1 < vars.len() {
+                        self.emit(Opcode::QmAssign, x, Operand::Unused, r);
+                        jumps.push(self.emit(Opcode::JmpZEx, r, Operand::Unused, r));
+                    } else {
+                        self.emit(Opcode::QmAssign, x, Operand::Unused, r);
+                    }
+                }
+                for j in jumps {
+                    self.patch_to_here(j);
+                }
+                Ok(r)
+            }
+            ExprKind::Empty(a) => self.compile_isset_or_empty(a, true),
+            ExprKind::Include(kind, a) => {
+                let v = self.compile_expr(a)?;
+                let ext = match kind {
+                    IncludeKind::Include => 1,
+                    IncludeKind::IncludeOnce => 2,
+                    IncludeKind::Require => 3,
+                    IncludeKind::RequireOnce => 4,
+                    IncludeKind::Eval => 5,
+                };
+                let t = self.new_tmp();
+                self.emit_ext(Opcode::IncludeOrEval, v, Operand::Unused, t, ext);
+                Ok(t)
+            }
+            ExprKind::Yield(value, key) => self.compile_yield(value.as_deref(), key.as_deref(), line),
+            ExprKind::YieldFrom(a) => {
+                self.check_yield_allowed(line)?;
+                let v = self.compile_expr(a)?;
+                Ok(self.emit_tmp(Opcode::YieldFrom, v, Operand::Unused))
+            }
+            ExprKind::Match(subject, arms) => self.compile_match(subject, arms, line),
+            ExprKind::Closure(c) => self.compile_closure_expr(c, line),
+            ExprKind::ArrowFn(a) => self.compile_arrow_fn(a, line),
+            ExprKind::Parenthesized(a) => self.compile_expr_ex(a, discard),
+        }
+    }
+
+    // ---- literals / strings / arrays ---------------------------------------------
+
+    fn compile_encaps(&mut self, parts: &[EncapsPart]) -> CResult<Operand> {
+        let r = self.new_tmp();
+        let mut first = true;
+        for p in parts {
+            let v = match p {
+                EncapsPart::Lit(l) => {
+                    if l.is_empty() {
+                        continue;
+                    }
+                    self.lit_str(l)
+                }
+                EncapsPart::Expr(e) => self.compile_expr(e)?,
+            };
+            if first {
+                self.emit(Opcode::RopeInit, v, Operand::Unused, r);
+                first = false;
+            } else {
+                self.emit(Opcode::RopeAdd, r, v, r);
+            }
+        }
+        if first {
+            return Ok(self.lit_str(b""));
+        }
+        Ok(r)
+    }
+
+    /// Try to build a constant array at compile time.
+    fn const_array(&mut self, items: &[Option<ArrayItem>]) -> Option<ZArray> {
+        let mut a = ZArray::new();
+        for it in items {
+            let it = it.as_ref()?;
+            if it.by_ref || it.unpack {
+                return None;
+            }
+            let v = Self::literal_value(&it.value)?;
+            match &it.key {
+                None => {
+                    a.push(v)?;
+                }
+                Some(k) => {
+                    let kv = Self::literal_value(k)?;
+                    let key = match kv {
+                        Zval::Long(l) => Key::Int(l),
+                        Zval::Str(s) => Key::from_zstr(&s),
+                        Zval::Bool(b) => Key::Int(b as i64),
+                        Zval::Null => Key::Str(ZStr::empty()),
+                        Zval::Double(d) => {
+                            if d.is_finite() && d.fract() == 0.0 && d.abs() < 9.2e18 {
+                                Key::Int(d as i64)
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    };
+                    a.set(key, v);
+                }
+            }
+        }
+        Some(a)
+    }
+
+    /// Literal value of a constant-foldable expression.
+    pub(crate) fn literal_value(e: &Expr) -> Option<Zval> {
+        match &e.kind {
+            ExprKind::Int(i) => Some(Zval::Long(*i)),
+            ExprKind::Float(f) => Some(Zval::Double(*f)),
+            ExprKind::Str(s) => Some(Zval::Str(ZStr::from_slice(s))),
+            ExprKind::Const(n) if n.kind != NameKind::Relative && !n.text.contains(&b'\\') => {
+                match n.text.to_ascii_lowercase().as_slice() {
+                    b"true" => Some(Zval::Bool(true)),
+                    b"false" => Some(Zval::Bool(false)),
+                    b"null" => Some(Zval::Null),
+                    _ => None,
+                }
+            }
+            ExprKind::Unary(UnaryOp::Minus, a) => match &a.kind {
+                ExprKind::Int(i) => Some(Zval::Long(i.wrapping_neg())),
+                ExprKind::Float(f) => Some(Zval::Double(-f)),
+                _ => None,
+            },
+            ExprKind::Unary(UnaryOp::Plus, a) => match &a.kind {
+                ExprKind::Int(i) => Some(Zval::Long(*i)),
+                ExprKind::Float(f) => Some(Zval::Double(*f)),
+                _ => None,
+            },
+            ExprKind::Array(ArraySyntax::Short | ArraySyntax::Long, items) => {
+                let mut a = ZArray::new();
+                for it in items {
+                    let it = it.as_ref()?;
+                    if it.by_ref || it.unpack {
+                        return None;
+                    }
+                    let v = Self::literal_value(&it.value)?;
+                    match &it.key {
+                        None => {
+                            a.push(v)?;
+                        }
+                        Some(k) => {
+                            let key = match Self::literal_value(k)? {
+                                Zval::Long(l) => Key::Int(l),
+                                Zval::Str(s) => Key::from_zstr(&s),
+                                Zval::Bool(b) => Key::Int(b as i64),
+                                Zval::Null => Key::Str(ZStr::empty()),
+                                _ => return None,
+                            };
+                            a.set(key, v);
+                        }
+                    }
+                }
+                Some(Zval::arr(a))
+            }
+            ExprKind::Parenthesized(a) => Self::literal_value(a),
+            _ => None,
+        }
+    }
+
+    fn compile_array(&mut self, items: &[Option<ArrayItem>], line: u32) -> CResult<Operand> {
+        if items.iter().any(|i| i.is_none()) {
+            return err("Cannot use empty array elements in arrays", line);
+        }
+        if let Some(a) = self.const_array(items) {
+            return Ok(self.lit(Zval::arr(a)));
+        }
+        let r = self.new_tmp();
+        let mut first = true;
+        for it in items.iter().flatten() {
+            if it.unpack {
+                if first {
+                    self.emit(Opcode::InitArray, Operand::Unused, Operand::Unused, r);
+                    first = false;
+                }
+                let v = self.compile_expr(&it.value)?;
+                self.emit(Opcode::AddArrayUnpack, v, Operand::Unused, r);
+                continue;
+            }
+            let key = match &it.key {
+                Some(k) => self.compile_expr(k)?,
+                None => Operand::Unused,
+            };
+            let val = if it.by_ref {
+                if !Self::is_variable(&it.value) && !Self::is_call(&it.value) {
+                    return err("Cannot assign reference to non referenceable value", it.value.line);
+                }
+                self.compile_fetch_ref(&it.value)?
+            } else {
+                self.compile_expr(&it.value)?
+            };
+            let code = if first { Opcode::InitArray } else { Opcode::AddArrayElement };
+            first = false;
+            self.emit_ext(code, val, key, r, it.by_ref as u32);
+        }
+        Ok(r)
+    }
+
+    fn compile_const(&mut self, name: &php_ast::Name, line: u32) -> CResult<Operand> {
+        if name.kind != NameKind::Relative && !name.text.contains(&b'\\') {
+            match name.text.to_ascii_lowercase().as_slice() {
+                b"true" => return Ok(self.lit(Zval::Bool(true))),
+                b"false" => return Ok(self.lit(Zval::Bool(false))),
+                b"null" => return Ok(self.lit(Zval::Null)),
+                _ => {}
+            }
+        }
+        if name.text.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__") && name.kind != NameKind::Relative {
+            if let Some(off) = self.halt_offset {
+                return Ok(self.lit(Zval::Long(off as i64)));
+            }
+        }
+        let _ = line;
+        let (primary, fallback) = self.resolve_const_name(name);
+        let p = self.lit(Zval::Str(primary));
+        let f = match fallback {
+            Some(f) => self.lit(Zval::Str(f)),
+            None => Operand::Unused,
+        };
+        Ok(self.emit_tmp(Opcode::FetchConstant, p, f))
+    }
+
+    fn compile_magic(&mut self, m: MagicConst, line: u32) -> CResult<Operand> {
+        let v: Zval = match m {
+            MagicConst::Line => Zval::Long(line as i64),
+            MagicConst::File => Zval::Str(self.filename.clone()),
+            MagicConst::Dir => {
+                let f = self.filename.as_bytes();
+                let d = match f.iter().rposition(|&c| c == b'/') {
+                    Some(0) => b"/".to_vec(),
+                    Some(p) => f[..p].to_vec(),
+                    None => b".".to_vec(),
+                };
+                Zval::Str(ZStr::new(d))
+            }
+            MagicConst::Namespace => Zval::Str(self.ns.clone().unwrap_or_default()),
+            MagicConst::Class => {
+                if let Some(c) = self.class_ctx.last() {
+                    if c.is_trait {
+                        // resolved at runtime to the using class
+                        let t = self.new_tmp();
+                        self.emit_ext(Opcode::FetchClassName, Operand::Unused, Operand::Unused, t, fetch_class::SELF);
+                        return Ok(t);
+                    }
+                    Zval::Str(c.name.clone())
+                } else {
+                    Zval::empty_str()
+                }
+            }
+            MagicConst::Trait => match self.class_ctx.last() {
+                Some(c) if c.is_trait => Zval::Str(c.name.clone()),
+                _ => Zval::empty_str(),
+            },
+            MagicConst::Function => {
+                let f = self.fns.last().unwrap();
+                match f.kind {
+                    FnKind::Main => Zval::empty_str(),
+                    _ => Zval::Str(f.fn_name.clone()),
+                }
+            }
+            MagicConst::Method => {
+                let f = self.fns.last().unwrap();
+                match f.kind {
+                    FnKind::Main => Zval::empty_str(),
+                    FnKind::Method => {
+                        let cname = self.class_ctx.last().map(|c| c.name.to_vec()).unwrap_or_default();
+                        let mut v = cname;
+                        v.extend_from_slice(b"::");
+                        v.extend_from_slice(&f.fn_name);
+                        Zval::Str(ZStr::new(v))
+                    }
+                    _ => Zval::Str(f.fn_name.clone()),
+                }
+            }
+            MagicConst::Property => match &self.cur_hook_prop {
+                Some(p) => Zval::Str(p.clone()),
+                None => Zval::empty_str(),
+            },
+        };
+        Ok(self.lit(v))
+    }
+
+    // ---- operators -------------------------------------------------------------------
+
+    fn compile_binary(&mut self, op: BinOp, a: &Expr, b: &Expr) -> CResult<Operand> {
+        // fold string concatenation of literals
+        let l = self.compile_expr(a)?;
+        let r = self.compile_expr(b)?;
+        let code = binop_code(op);
+        let t = self.new_tmp();
+        match op {
+            BinOp::Greater | BinOp::GreaterOrEqual => {
+                self.emit(code, r, l, t);
+            }
+            _ => {
+                self.emit(code, l, r, t);
+            }
+        }
+        Ok(t)
+    }
+
+    fn compile_unary(&mut self, op: UnaryOp, a: &Expr) -> CResult<Operand> {
+        match op {
+            UnaryOp::Minus | UnaryOp::Plus => {
+                if let Some(v) = Self::literal_value(&Expr {
+                    kind: ExprKind::Unary(op, Box::new(a.clone())),
+                    line: a.line,
+                }) {
+                    return Ok(self.lit(v));
+                }
+                let v = self.compile_expr(a)?;
+                let m = self.lit(Zval::Long(if op == UnaryOp::Minus { -1 } else { 1 }));
+                Ok(self.emit_tmp(Opcode::Mul, v, m))
+            }
+            UnaryOp::BoolNot => {
+                let v = self.compile_expr(a)?;
+                Ok(self.emit_tmp(Opcode::BoolNot, v, Operand::Unused))
+            }
+            UnaryOp::BitNot => {
+                let v = self.compile_expr(a)?;
+                Ok(self.emit_tmp(Opcode::BwNot, v, Operand::Unused))
+            }
+        }
+    }
+
+    fn compile_pipe(&mut self, a: &Expr, b: &Expr, line: u32) -> CResult<Operand> {
+        let arg = self.compile_expr(a)?;
+        // keep the operand in a TMP so it survives the callee evaluation
+        let arg = match arg {
+            Operand::Cv(_) => {
+                let t = self.new_tmp();
+                self.emit(Opcode::QmAssign, arg, Operand::Unused, t);
+                t
+            }
+            o => o,
+        };
+        let b = Self::unparen(b);
+        match &b.kind {
+            ExprKind::Call(callee, None) => {
+                self.compile_call_init(callee, line)?;
+            }
+            ExprKind::MethodCall(obj, name, None) => {
+                let o = if Self::is_this(obj) { Operand::Unused } else { self.compile_expr(obj)? };
+                let n = self.compile_member_name(name)?;
+                self.emit(Opcode::InitMethodCall, o, n, Operand::Unused);
+            }
+            ExprKind::StaticCall(class, name, None) => {
+                let (c, ext) = self.compile_class_ref(class)?;
+                let n = self.compile_member_name(name)?;
+                self.emit_ext(Opcode::InitStaticMethodCall, c, n, Operand::Unused, ext);
+            }
+            _ => {
+                if matches!(b.kind, ExprKind::ArrowFn(_)) && false {
+                    return err("Arrow functions on the right hand side of |> must be parenthesized", line);
+                }
+                let f = self.compile_expr(b)?;
+                self.emit(Opcode::InitDynamicCall, Operand::Unused, f, Operand::Unused);
+            }
+        }
+        self.emit_ext(Opcode::SendVal, arg, Operand::Unused, Operand::Unused, 1 | SEND_VAL_EX);
+        Ok(self.emit_tmp(Opcode::DoFcall, Operand::Unused, Operand::Unused))
+    }
+
+    // ---- variable fetches (R / IS) and nullsafe chains -------------------------------
+
+    /// Is `e` part of a short-circuitable chain?
+    fn is_chain(e: &Expr) -> bool {
+        matches!(
+            &e.kind,
+            ExprKind::Dim(..)
+                | ExprKind::Prop(..)
+                | ExprKind::NullsafeProp(..)
+                | ExprKind::StaticProp(..)
+                | ExprKind::MethodCall(..)
+                | ExprKind::NullsafeMethodCall(..)
+                | ExprKind::Call(..)
+                | ExprKind::StaticCall(..)
+        )
+    }
+
+    /// Run `f` as the root of a nullsafe chain: JmpNull ops recorded while
+    /// compiling the chain are patched to jump past it with `result` = null.
+    fn compile_chain_root(
+        &mut self,
+        _e: &Expr,
+        f: impl FnOnce(&mut Self) -> CResult<Operand>,
+    ) -> CResult<Operand> {
+        // only the base of a chain is "inside" it; arguments, indexes etc.
+        // compiled by `f` start their own short-circuit scope
+        let outer = self.chain_depth == 0;
+        let saved = std::mem::replace(&mut self.chain_depth, 0);
+        let mark = self.short_circuit.len();
+        let r = f(self);
+        self.chain_depth = saved;
+        let r = r?;
+        if outer {
+            let jumps: Vec<usize> = self.short_circuit.drain(mark..).collect();
+            if !jumps.is_empty() {
+                let target = self.next_op();
+                for j in jumps {
+                    self.cur().ops[j].jmp = target as u32;
+                    self.cur().ops[j].result = r;
+                }
+            }
+        }
+        Ok(r)
+    }
+
+    /// R/IS-mode read of a dim/prop/static-prop/method chain.
+    pub(crate) fn compile_chain_read(&mut self, e: &Expr, is: bool) -> CResult<Operand> {
+        self.compile_chain_root(e, |c| {
+            let mut d = Vec::new();
+            let r = c.delayed_read(e, is, &mut d)?;
+            c.emit_delayed(d);
+            Ok(r)
+        })
+    }
+
+    pub(crate) fn emit_delayed(&mut self, d: Vec<Op>) {
+        for op in d {
+            let is_jmp_null = op.code == Opcode::JmpNull;
+            let f = self.cur();
+            f.ops.push(op);
+            if is_jmp_null {
+                let at = f.ops.len() - 1;
+                self.short_circuit.push(at);
+            }
+        }
+    }
+
+    fn mk_op(&self, code: Opcode, op1: Operand, op2: Operand, result: Operand, ext: u32) -> Op {
+        let mut o = Op::new(code, op1, op2, result, self.line);
+        o.ext = ext;
+        o
+    }
+
+    /// Delayed compile of a read: sub-expressions (indexes, names, calls)
+    /// are emitted now; the fetch ops are appended to `d`.
+    fn delayed_read(&mut self, e: &Expr, is: bool, d: &mut Vec<Op>) -> CResult<Operand> {
+        let line = e.line;
+        match &e.kind {
+            ExprKind::Dim(base, idx) => {
+                if Self::is_globals_var(base) {
+                    if let Some(idx) = idx {
+                        let n = self.compile_expr(idx)?;
+                        let t = self.new_tmp();
+                        d.push(self.mk_op(if is { Opcode::FetchIs } else { Opcode::FetchR }, n, Operand::Unused, t, FETCH_GLOBAL));
+                        return Ok(t);
+                    }
+                }
+                let Some(idx) = idx else {
+                    return err("Cannot use [] for reading", line);
+                };
+                let b = self.delayed_read(base, is, d)?;
+                let i = self.compile_expr(idx)?;
+                let t = self.new_tmp();
+                let mut op = self.mk_op(if is { Opcode::FetchDimIs } else { Opcode::FetchDimR }, b, i, t, 0);
+                op.line = line;
+                d.push(op);
+                Ok(t)
+            }
+            ExprKind::Prop(base, name) | ExprKind::NullsafeProp(base, name) => {
+                let nullsafe = matches!(e.kind, ExprKind::NullsafeProp(..));
+                let b = if Self::is_this(base) { Operand::Unused } else { self.delayed_read(base, is, d)? };
+                if nullsafe {
+                    let mut j = self.mk_op(Opcode::JmpNull, b, Operand::Unused, Operand::Unused, if is { SC_EXPR | SC_BP_VAR_IS } else { SC_EXPR });
+                    j.line = line;
+                    d.push(j);
+                }
+                let n = self.compile_member_name(name)?;
+                let t = self.new_tmp();
+                let mut op = self.mk_op(if is { Opcode::FetchObjIs } else { Opcode::FetchObjR }, b, n, t, 0);
+                op.line = line;
+                d.push(op);
+                Ok(t)
+            }
+            ExprKind::StaticProp(class, name) => {
+                let (c, ext) = self.compile_class_ref(class)?;
+                let n = self.compile_static_prop_name(name)?;
+                let t = self.new_tmp();
+                d.push(self.mk_op(if is { Opcode::FetchStaticPropIs } else { Opcode::FetchStaticPropR }, c, n, t, ext));
+                Ok(t)
+            }
+            ExprKind::MethodCall(obj, name, args) | ExprKind::NullsafeMethodCall(obj, name, args) => {
+                // calls are not delayed: flush what we have, then emit
+                let nullsafe = matches!(e.kind, ExprKind::NullsafeMethodCall(..));
+                let o = if Self::is_this(obj) { Operand::Unused } else { self.delayed_read(obj, false, d)? };
+                let pending = std::mem::take(d);
+                self.emit_delayed(pending);
+                if nullsafe {
+                    let j = self.emit(Opcode::JmpNull, o, Operand::Unused, Operand::Unused);
+                    self.cur().ops[j].ext = if is { SC_EXPR | SC_BP_VAR_IS } else { SC_EXPR };
+                    self.short_circuit.push(j);
+                }
+                self.line = line;
+                self.compile_method_call_from(o, name, args.as_deref(), line)
+            }
+            ExprKind::Var(n) if n == b"this" => Ok(self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused)),
+            ExprKind::Var(n) if n == b"GLOBALS" => self.compile_expr(e),
+            ExprKind::Var(n) => Ok(Operand::Cv(self.lookup_cv(n))),
+            _ => {
+                // not delayable: compile now (calls, literals, ...)
+                let pending = std::mem::take(d);
+                self.emit_delayed(pending);
+                if Self::is_chain(e) {
+                    self.chain_depth += 1;
+                    let r = self.compile_expr(e);
+                    self.chain_depth -= 1;
+                    r
+                } else {
+                    self.compile_expr(e)
+                }
+            }
+        }
+    }
+
+    /// `??` left operand: BP_VAR_IS fetch.
+    pub(crate) fn compile_var_is(&mut self, e: &Expr) -> CResult<Operand> {
+        match &e.kind {
+            ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => Ok(Operand::Cv(self.lookup_cv(n))),
+            ExprKind::VarVar(inner) => {
+                let n = self.compile_expr(inner)?;
+                Ok(self.emit_tmp(Opcode::FetchIs, n, Operand::Unused))
+            }
+            ExprKind::Dim(..) | ExprKind::Prop(..) | ExprKind::NullsafeProp(..) | ExprKind::StaticProp(..) => {
+                self.compile_chain_read(e, true)
+            }
+            ExprKind::Parenthesized(i) => self.compile_var_is(i),
+            _ => self.compile_expr(e),
+        }
+    }
+
+    pub(crate) fn compile_member_name(&mut self, name: &MemberName) -> CResult<Operand> {
+        match name {
+            MemberName::Ident(s) => Ok(self.lit_str(s)),
+            MemberName::Expr(e) => self.compile_expr(e),
+        }
+    }
+
+    pub(crate) fn compile_static_prop_name(&mut self, name: &Expr) -> CResult<Operand> {
+        match &name.kind {
+            ExprKind::Var(n) => Ok(self.lit_str(n)),
+            ExprKind::Str(s) => Ok(self.lit_str(s)),
+            ExprKind::VarVar(inner) => self.compile_expr(inner),
+            _ => self.compile_expr(name),
+        }
+    }
+
+    /// Class reference operand + fetch kind ext (`zend_compile_class_ref`).
+    pub(crate) fn compile_class_ref(&mut self, class: &Expr) -> CResult<(Operand, u32)> {
+        match &class.kind {
+            ExprKind::Name(n) => {
+                if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
+                    let lc = n.text.to_ascii_lowercase();
+                    match lc.as_slice() {
+                        b"self" => {
+                            self.check_class_scope("self", class.line)?;
+                            return Ok((Operand::Unused, fetch_class::SELF));
+                        }
+                        b"parent" => {
+                            self.check_class_scope("parent", class.line)?;
+                            return Ok((Operand::Unused, fetch_class::PARENT));
+                        }
+                        b"static" => {
+                            self.check_class_scope("static", class.line)?;
+                            return Ok((Operand::Unused, fetch_class::STATIC));
+                        }
+                        _ => {}
+                    }
+                }
+                let r = self.resolve_class_ref(n, class.line)?;
+                Ok((self.lit(Zval::Str(r)), fetch_class::DEFAULT))
+            }
+            ExprKind::Str(s) => Ok((self.lit_str(s), fetch_class::DEFAULT)),
+            _ => {
+                let v = self.compile_expr(class)?;
+                Ok((v, fetch_class::DEFAULT))
+            }
+        }
+    }
+
+    pub(crate) fn check_class_scope(&self, which: &str, line: u32) -> CResult<()> {
+        // inside a closure/function in a class, or a class body
+        if self.class_ctx.is_empty() {
+            let in_closure = self.fns.iter().any(|f| matches!(f.kind, FnKind::Closure | FnKind::Arrow));
+            if !in_closure {
+                return err(format!("Cannot use \"{which}\" when no class scope is active"), line);
+            }
+        } else if which == "parent" {
+            if let Some(c) = self.class_ctx.last() {
+                if !c.has_parent && !c.is_trait && !matches!(self.cur_kind(), FnKind::Closure | FnKind::Arrow) {
+                    return err("Cannot use \"parent\" when current class scope has no parent", line);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_class_const(&mut self, class: &Expr, name: &MemberName, line: u32) -> CResult<Operand> {
+        if let MemberName::Ident(n) = name {
+            if n.eq_ignore_ascii_case(b"class") {
+                return self.compile_class_name_fetch(class, line);
+            }
+        }
+        let (c, ext) = self.compile_class_ref(class)?;
+        if let Operand::Const(_) = c {
+            if ext == fetch_class::DEFAULT && !matches!(class.kind, ExprKind::Name(_)) {
+                return err("Cannot use dynamic class name in constant expression", line).or_else(|_: super::CompileError| {
+                    Ok::<Operand, super::CompileError>(Operand::Unused)
+                });
+            }
+        }
+        let n = self.compile_member_name(name)?;
+        let t = self.new_tmp();
+        self.emit_ext(Opcode::FetchClassConstant, c, n, t, ext);
+        Ok(t)
+    }
+
+    fn compile_class_name_fetch(&mut self, class: &Expr, line: u32) -> CResult<Operand> {
+        match &class.kind {
+            ExprKind::Name(n) => {
+                if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
+                    let lc = n.text.to_ascii_lowercase();
+                    match lc.as_slice() {
+                        b"self" | b"static" | b"parent" => {
+                            let kind = match lc.as_slice() {
+                                b"self" => fetch_class::SELF,
+                                b"parent" => fetch_class::PARENT,
+                                _ => fetch_class::STATIC,
+                            };
+                            self.check_class_scope(std::str::from_utf8(&lc).unwrap(), line)?;
+                            // self::class in a plain class body is a compile-time literal
+                            if kind == fetch_class::SELF {
+                                if let Some(c) = self.class_ctx.last() {
+                                    if !c.is_trait && !matches!(self.cur_kind(), FnKind::Closure | FnKind::Arrow) {
+                                        let name = c.name.clone();
+                                        return Ok(self.lit(Zval::Str(name)));
+                                    }
+                                }
+                            }
+                            let t = self.new_tmp();
+                            self.emit_ext(Opcode::FetchClassName, Operand::Unused, Operand::Unused, t, kind);
+                            return Ok(t);
+                        }
+                        _ => {}
+                    }
+                }
+                let r = self.resolve_class_ref(n, line)?;
+                Ok(self.lit(Zval::Str(r)))
+            }
+            _ => {
+                let v = self.compile_expr(class)?;
+                if let Operand::Const(_) = v {
+                    return err("Cannot use \"::class\" on value of type string", line).or_else(|e| {
+                        let _ = e;
+                        let t = self.new_tmp();
+                        self.emit(Opcode::FetchClassName, v, Operand::Unused, t);
+                        Ok(t)
+                    });
+                }
+                let t = self.new_tmp();
+                self.emit(Opcode::FetchClassName, v, Operand::Unused, t);
+                Ok(t)
+            }
+        }
+    }
+
+    // ---- write targets -----------------------------------------------------------------
+
+    /// Container for a dim write: Cv, Tmp (temporary/call result), or Path.
+    pub(crate) fn delayed_dim_container(&mut self, base: &Expr, d: &mut Vec<Op>) -> CResult<Operand> {
+        let line = base.line;
+        match &base.kind {
+            ExprKind::Var(n) if n == b"this" => {
+                // ArrayAccess on $this
+                Ok(self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused))
+            }
+            ExprKind::Var(n) if n == b"GLOBALS" => {
+                err("$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax", line)
+            }
+            ExprKind::Var(n) => Ok(Operand::Cv(self.lookup_cv(n))),
+            ExprKind::VarVar(_) | ExprKind::Dim(..) | ExprKind::Prop(..) | ExprKind::StaticProp(..) => {
+                self.delayed_path(base, d)?;
+                Ok(Operand::Path)
+            }
+            ExprKind::NullsafeProp(..) | ExprKind::NullsafeMethodCall(..) => {
+                err("Can't use nullsafe operator in write context", line)
+            }
+            ExprKind::Parenthesized(i) if Self::is_variable(i) => self.delayed_dim_container(i, d),
+            _ if Self::is_call(base) => {
+                if Self::contains_nullsafe(base) {
+                    return err("Can't use nullsafe operator in write context", line);
+                }
+                let pending = std::mem::take(d);
+                self.emit_delayed(pending);
+                self.compile_expr(base)
+            }
+            ExprKind::ClassConst(..) | ExprKind::Const(_) | ExprKind::Name(_) => {
+                err("Cannot use temporary expression in write context", line)
+            }
+            _ => err("Cannot use temporary expression in write context", line),
+        }
+    }
+
+    /// Container for a property write: Unused ($this), Cv, Tmp or Path.
+    pub(crate) fn delayed_obj_container(&mut self, base: &Expr, d: &mut Vec<Op>) -> CResult<Operand> {
+        let line = base.line;
+        match &base.kind {
+            ExprKind::Var(n) if n == b"this" => Ok(Operand::Unused),
+            ExprKind::Var(n) => Ok(Operand::Cv(self.lookup_cv(n))),
+            ExprKind::VarVar(_) | ExprKind::Dim(..) | ExprKind::Prop(..) | ExprKind::StaticProp(..) => {
+                self.delayed_path(base, d)?;
+                Ok(Operand::Path)
+            }
+            ExprKind::NullsafeProp(..) | ExprKind::NullsafeMethodCall(..) => {
+                err("Can't use nullsafe operator in write context", line)
+            }
+            ExprKind::Parenthesized(i) => self.delayed_obj_container(i, d),
+            _ => {
+                if Self::contains_nullsafe(base) {
+                    return err("Can't use nullsafe operator in write context", line);
+                }
+                let pending = std::mem::take(d);
+                self.emit_delayed(pending);
+                self.compile_expr(base)
+            }
+        }
+    }
+
+    /// Append path ops (PathBegin/PathDim/PathObj) that resolve `e` as a
+    /// writable location.
+    fn delayed_path(&mut self, e: &Expr, d: &mut Vec<Op>) -> CResult<()> {
+        let line = e.line;
+        match &e.kind {
+            ExprKind::Var(n) if n == b"this" => {
+                let t = self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused);
+                d.push(self.mk_op(Opcode::PathBegin, t, Operand::Unused, Operand::Unused, path_base::VAR));
+            }
+            ExprKind::Var(n) => {
+                let cv = self.lookup_cv(n);
+                d.push(self.mk_op(Opcode::PathBegin, Operand::Cv(cv), Operand::Unused, Operand::Unused, path_base::VAR));
+            }
+            ExprKind::VarVar(inner) => {
+                let n = self.compile_expr(inner)?;
+                d.push(self.mk_op(Opcode::PathBegin, n, Operand::Unused, Operand::Unused, path_base::VAR_VAR));
+            }
+            ExprKind::Dim(base, idx) => {
+                if Self::is_globals_var(base) {
+                    let Some(idx) = idx else {
+                        return err("Cannot append to $GLOBALS", line);
+                    };
+                    let n = self.compile_expr(idx)?;
+                    d.push(self.mk_op(Opcode::PathBegin, n, Operand::Unused, Operand::Unused, path_base::GLOBAL));
+                    return Ok(());
+                }
+                let c = self.delayed_dim_container(base, d)?;
+                if c != Operand::Path {
+                    d.push(self.mk_op(Opcode::PathBegin, c, Operand::Unused, Operand::Unused, path_base::VAR));
+                }
+                let k = match idx {
+                    Some(i) => self.compile_expr(i)?,
+                    None => Operand::Unused,
+                };
+                let mut op = self.mk_op(Opcode::PathDim, Operand::Path, k, Operand::Unused, 0);
+                op.line = line;
+                d.push(op);
+            }
+            ExprKind::Prop(base, name) => {
+                let c = self.delayed_obj_container(base, d)?;
+                match c {
+                    Operand::Path => {}
+                    Operand::Unused => {
+                        d.push(self.mk_op(Opcode::PathBegin, Operand::Unused, Operand::Unused, Operand::Unused, path_base::THIS))
+                    }
+                    c => d.push(self.mk_op(Opcode::PathBegin, c, Operand::Unused, Operand::Unused, path_base::VAR)),
+                }
+                let n = self.compile_member_name(name)?;
+                let mut op = self.mk_op(Opcode::PathObj, Operand::Path, n, Operand::Unused, 0);
+                op.line = line;
+                d.push(op);
+            }
+            ExprKind::StaticProp(class, name) => {
+                let (c, ext) = self.compile_class_ref(class)?;
+                let n = self.compile_static_prop_name(name)?;
+                d.push(self.mk_op(Opcode::PathBegin, c, n, Operand::Unused, path_base::STATIC_PROP | (ext << 8)));
+            }
+            ExprKind::NullsafeProp(..) => return err("Can't use nullsafe operator in write context", line),
+            ExprKind::Parenthesized(i) => return self.delayed_path(i, d),
+            _ => {
+                let pending = std::mem::take(d);
+                self.emit_delayed(pending);
+                let v = self.compile_expr(e)?;
+                d.push(self.mk_op(Opcode::PathBegin, v, Operand::Unused, Operand::Unused, path_base::VAR));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compile a write target's sub-expressions; fetch ops go to `d`.
+    pub(crate) fn compile_write_target(&mut self, e: &Expr, d: &mut Vec<Op>) -> CResult<WTarget> {
+        let line = e.line;
+        match &e.kind {
+            ExprKind::Var(n) => {
+                if n == b"this" {
+                    return err("Cannot re-assign $this", line);
+                }
+                if n == b"GLOBALS" {
+                    return err("$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax", line);
+                }
+                Ok(WTarget::Cv(self.lookup_cv(n)))
+            }
+            ExprKind::VarVar(inner) => {
+                let n = self.compile_expr(inner)?;
+                Ok(WTarget::VarVar(n))
+            }
+            ExprKind::Dim(base, idx) => {
+                if Self::is_globals_var(base) {
+                    let Some(idx) = idx else {
+                        return err("Cannot append to $GLOBALS", line);
+                    };
+                    let n = self.compile_expr(idx)?;
+                    return Ok(WTarget::Global(n));
+                }
+                let c = self.delayed_dim_container(base, d)?;
+                let k = match idx {
+                    Some(i) => self.compile_expr(i)?,
+                    None => Operand::Unused,
+                };
+                Ok(WTarget::Dim(c, k))
+            }
+            ExprKind::Prop(base, name) => {
+                let c = self.delayed_obj_container(base, d)?;
+                let n = self.compile_member_name(name)?;
+                Ok(WTarget::Obj(c, n))
+            }
+            ExprKind::StaticProp(class, name) => {
+                let (c, ext) = self.compile_class_ref(class)?;
+                let n = self.compile_static_prop_name(name)?;
+                Ok(WTarget::StaticProp(c, n, ext))
+            }
+            ExprKind::NullsafeProp(..) | ExprKind::NullsafeMethodCall(..) => {
+                err("Can't use nullsafe operator in write context", line)
+            }
+            ExprKind::Parenthesized(i) => self.compile_write_target(i, d),
+            _ if Self::is_call(e) => err("Can't use function return value in write context", line),
+            ExprKind::Array(..) => err("Cannot assign to array", line),
+            _ => err("Cannot use temporary expression in write context", line),
+        }
+    }
+
+    /// Turn a write target into a full path (for by-ref fetches).
+    fn target_to_path(&mut self, t: WTarget, d: &mut Vec<Op>) -> Operand {
+        match t {
+            WTarget::Cv(cv) => Operand::Cv(cv),
+            WTarget::Dim(c, k) => {
+                if c != Operand::Path {
+                    d.push(self.mk_op(Opcode::PathBegin, c, Operand::Unused, Operand::Unused, path_base::VAR));
+                }
+                d.push(self.mk_op(Opcode::PathDim, Operand::Path, k, Operand::Unused, 0));
+                Operand::Path
+            }
+            WTarget::Obj(c, n) => {
+                match c {
+                    Operand::Path => {}
+                    Operand::Unused => d.push(self.mk_op(Opcode::PathBegin, Operand::Unused, Operand::Unused, Operand::Unused, path_base::THIS)),
+                    c => d.push(self.mk_op(Opcode::PathBegin, c, Operand::Unused, Operand::Unused, path_base::VAR)),
+                }
+                d.push(self.mk_op(Opcode::PathObj, Operand::Path, n, Operand::Unused, 0));
+                Operand::Path
+            }
+            WTarget::StaticProp(c, n, ext) => {
+                d.push(self.mk_op(Opcode::PathBegin, c, n, Operand::Unused, path_base::STATIC_PROP | (ext << 8)));
+                Operand::Path
+            }
+            WTarget::VarVar(n) => {
+                d.push(self.mk_op(Opcode::PathBegin, n, Operand::Unused, Operand::Unused, path_base::VAR_VAR));
+                Operand::Path
+            }
+            WTarget::Global(n) => {
+                d.push(self.mk_op(Opcode::PathBegin, n, Operand::Unused, Operand::Unused, path_base::GLOBAL));
+                Operand::Path
+            }
+        }
+    }
+
+    /// Fetch a variable for reference: result is a TMP holding a `Ref`
+    /// (or a call's by-ref return value).
+    pub(crate) fn compile_fetch_ref(&mut self, e: &Expr) -> CResult<Operand> {
+        if Self::is_call(e) {
+            return self.compile_expr(e);
+        }
+        let mut d = Vec::new();
+        let t = self.compile_write_target(e, &mut d)?;
+        let p = self.target_to_path(t, &mut d);
+        self.emit_delayed(d);
+        Ok(self.emit_tmp(Opcode::MakeRef, p, Operand::Unused))
+    }
+
+    // ---- assignment -----------------------------------------------------------------------
+
+    fn emit_assign(&mut self, t: WTarget, v: Operand, d: Vec<Op>) -> Operand {
+        self.emit_delayed(d);
+        let r = self.new_tmp();
+        match t {
+            WTarget::Cv(cv) => {
+                self.emit(Opcode::Assign, Operand::Cv(cv), v, r);
+            }
+            WTarget::Dim(c, k) => {
+                self.emit(Opcode::AssignDim, c, k, r);
+                self.emit(Opcode::OpData, v, Operand::Unused, Operand::Unused);
+            }
+            WTarget::Obj(c, n) => {
+                self.emit(Opcode::AssignObj, c, n, r);
+                self.emit(Opcode::OpData, v, Operand::Unused, Operand::Unused);
+            }
+            WTarget::StaticProp(c, n, ext) => {
+                self.emit_ext(Opcode::AssignStaticProp, c, n, r, ext);
+                self.emit(Opcode::OpData, v, Operand::Unused, Operand::Unused);
+            }
+            WTarget::VarVar(n) => {
+                self.emit_ext(Opcode::PathBegin, n, Operand::Unused, Operand::Unused, path_base::VAR_VAR);
+                self.emit(Opcode::Assign, Operand::Path, v, r);
+            }
+            WTarget::Global(n) => {
+                self.emit_ext(Opcode::PathBegin, n, Operand::Unused, Operand::Unused, path_base::GLOBAL);
+                self.emit(Opcode::Assign, Operand::Path, v, r);
+            }
+        }
+        r
+    }
+
+    fn compile_assign(&mut self, target: &Expr, value: &Expr, line: u32) -> CResult<Operand> {
+        let target = Self::unparen_target(target);
+        if let ExprKind::Array(_, items) = &target.kind {
+            // list() destructuring
+            if items.iter().all(|i| i.is_none()) {
+                return err("Cannot use empty list", line);
+            }
+            let v = if self.list_assigns_to_self(items, value) {
+                let v = self.compile_expr(value)?;
+                let t = self.new_tmp();
+                self.emit(Opcode::QmAssign, v, Operand::Unused, t);
+                t
+            } else {
+                let v = self.compile_expr(value)?;
+                // keep the source alive while elements are fetched
+                match v {
+                    Operand::Cv(_) | Operand::Const(_) => {
+                        let t = self.new_tmp();
+                        self.emit(Opcode::QmAssign, v, Operand::Unused, t);
+                        t
+                    }
+                    o => o,
+                }
+            };
+            self.compile_list_assign(items, v, line, false)?;
+            return Ok(v);
+        }
+        let mut d = Vec::new();
+        let t = self.compile_write_target(target, &mut d)?;
+        let v = self.compile_expr(value)?;
+        Ok(self.emit_assign(t, v, d))
+    }
+
+    fn unparen_target(e: &Expr) -> &Expr {
+        e
+    }
+
+    fn list_assigns_to_self(&self, items: &[Option<ArrayItem>], value: &Expr) -> bool {
+        let ExprKind::Var(src) = &value.kind else { return false };
+        fn has(items: &[Option<ArrayItem>], name: &[u8]) -> bool {
+            items.iter().flatten().any(|it| match &it.value.kind {
+                ExprKind::Var(n) => n == name,
+                ExprKind::Array(_, inner) => has(inner, name),
+                ExprKind::Dim(b, _) | ExprKind::Prop(b, _) => matches!(&b.kind, ExprKind::Var(n) if n == name),
+                _ => false,
+            })
+        }
+        has(items, src)
+    }
+
+    /// Assign the value in operand `src` to target expression `e`.
+    pub(crate) fn compile_assign_from_operand(&mut self, e: &Expr, src: Operand) -> CResult<()> {
+        if let ExprKind::Array(_, items) = &e.kind {
+            return self.compile_list_assign(items, src, e.line, false);
+        }
+        let mut d = Vec::new();
+        let t = self.compile_write_target(e, &mut d)?;
+        let r = self.emit_assign(t, src, d);
+        self.free_result(r);
+        Ok(())
+    }
+
+    pub(crate) fn compile_assign_ref_from_tmp(&mut self, e: &Expr, src: Operand) -> CResult<()> {
+        let mut d = Vec::new();
+        let t = self.compile_write_target(e, &mut d)?;
+        let p = self.target_to_path(t, &mut d);
+        self.emit_delayed(d);
+        self.emit(Opcode::AssignRef, p, src, Operand::Unused);
+        Ok(())
+    }
+
+    /// `[$a, 'k' => $b, [$c]] = $src` (`zend_compile_list_assign`).
+    pub(crate) fn compile_list_assign(
+        &mut self,
+        items: &[Option<ArrayItem>],
+        src: Operand,
+        line: u32,
+        all_by_ref: bool,
+    ) -> CResult<()> {
+        let keyed = items.iter().flatten().any(|i| i.key.is_some());
+        let unkeyed = items.iter().flatten().any(|i| i.key.is_none());
+        if keyed && unkeyed {
+            return err("Cannot mix keyed and unkeyed array entries in assignments", line);
+        }
+        let mut idx = 0i64;
+        for it in items {
+            let Some(it) = it else {
+                idx += 1;
+                continue;
+            };
+            if it.unpack {
+                return err("Spread operator is not supported in assignments", line);
+            }
+            let key = match &it.key {
+                Some(k) => self.compile_expr(k)?,
+                None => {
+                    let k = self.lit(Zval::Long(idx));
+                    idx += 1;
+                    k
+                }
+            };
+            let by_ref = it.by_ref || all_by_ref;
+            let elem = self.new_tmp();
+            // nested lists take the element by value (or ref)
+            self.emit_ext(Opcode::FetchListR, src, key, elem, by_ref as u32);
+            match &it.value.kind {
+                ExprKind::Array(_, inner) => {
+                    self.compile_list_assign(inner, elem, it.value.line, by_ref)?;
+                    self.emit(Opcode::Free, elem, Operand::Unused, Operand::Unused);
+                }
+                _ => {
+                    if by_ref {
+                        self.compile_assign_ref_from_tmp(&it.value, elem)?;
+                    } else {
+                        self.compile_assign_from_operand(&it.value, elem)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_assign_ref(&mut self, target: &Expr, source: &Expr, line: u32) -> CResult<Operand> {
+        if let ExprKind::Array(..) = &target.kind {
+            return err("Cannot assign reference to non referenceable value", line);
+        }
+        if !Self::is_variable(source) && !Self::is_call(source) {
+            if matches!(source.kind, ExprKind::New(..)) {
+                return err("Cannot assign reference to non referenceable value", line);
+            }
+            return err("Cannot assign reference to non referenceable value", line);
+        }
+        if Self::contains_nullsafe(source) {
+            return err("Cannot take reference of a nullsafe chain", line);
+        }
+        let mut d = Vec::new();
+        let t = self.compile_write_target(target, &mut d)?;
+        let src = if Self::is_call(source) {
+            let v = self.compile_expr(source)?;
+            // mark: from function call (notice if not a reference)
+            let t2 = self.new_tmp();
+            self.emit_ext(Opcode::MakeRef, v, Operand::Unused, t2, 1);
+            t2
+        } else {
+            match &source.kind {
+                ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => Operand::Cv(self.lookup_cv(n)),
+                _ => self.compile_fetch_ref(source)?,
+            }
+        };
+        let p = self.target_to_path(t, &mut d);
+        self.emit_delayed(d);
+        let r = self.new_tmp();
+        self.emit(Opcode::AssignRef, p, src, r);
+        Ok(r)
+    }
+
+    fn compile_compound_assign(&mut self, op: BinOp, target: &Expr, value: &Expr, line: u32) -> CResult<Operand> {
+        if let ExprKind::Array(..) = &target.kind {
+            return err("Cannot use assign-op operators with list", line);
+        }
+        let mut d = Vec::new();
+        let t = self.compile_write_target(target, &mut d)?;
+        let v = self.compile_expr(value)?;
+        self.emit_delayed(d);
+        let r = self.new_tmp();
+        let ext = binop_to_ext(op);
+        match t {
+            WTarget::Cv(cv) => {
+                self.emit_ext(Opcode::AssignOp, Operand::Cv(cv), v, r, ext);
+            }
+            WTarget::Dim(c, k) => {
+                self.emit_ext(Opcode::AssignDimOp, c, k, r, ext);
+                self.emit(Opcode::OpData, v, Operand::Unused, Operand::Unused);
+            }
+            WTarget::Obj(c, n) => {
+                self.emit_ext(Opcode::AssignObjOp, c, n, r, ext);
+                self.emit(Opcode::OpData, v, Operand::Unused, Operand::Unused);
+            }
+            WTarget::StaticProp(c, n, cext) => {
+                self.emit_ext(Opcode::AssignStaticPropOp, c, n, r, ext | (cext << 8));
+                self.emit(Opcode::OpData, v, Operand::Unused, Operand::Unused);
+            }
+            WTarget::VarVar(n) => {
+                self.emit_ext(Opcode::PathBegin, n, Operand::Unused, Operand::Unused, path_base::VAR_VAR);
+                self.emit_ext(Opcode::AssignOp, Operand::Path, v, r, ext);
+            }
+            WTarget::Global(n) => {
+                self.emit_ext(Opcode::PathBegin, n, Operand::Unused, Operand::Unused, path_base::GLOBAL);
+                self.emit_ext(Opcode::AssignOp, Operand::Path, v, r, ext);
+            }
+        }
+        Ok(r)
+    }
+
+    fn compile_assign_coalesce(&mut self, target: &Expr, value: &Expr, line: u32) -> CResult<Operand> {
+        if let ExprKind::Array(..) = &target.kind {
+            return err("Cannot use list() as standalone expression", line).or_else(|_| {
+                err::<Operand>("Cannot assign to array", line)
+            });
+        }
+        if Self::contains_nullsafe(target) {
+            return err("Can't use nullsafe operator in write context", line);
+        }
+        // memoize sub-expressions: evaluated once for the IS fetch and reused
+        let saved = self.memo.take();
+        self.memo = Some(super::Memo { compile: true, map: Vec::new() });
+        let r = self.new_tmp();
+        let is = self.compile_var_is(target);
+        let memo = self.memo.take();
+        let is = match is {
+            Ok(v) => v,
+            Err(e) => {
+                self.memo = saved;
+                return Err(e);
+            }
+        };
+        let j = self.emit(Opcode::Coalesce, is, Operand::Unused, r);
+        self.memo = saved;
+        let v = self.compile_expr(value)?;
+        let saved = self.memo.take();
+        let mut m = memo.unwrap();
+        m.compile = false;
+        self.memo = Some(m);
+        let mut d = Vec::new();
+        let t = self.compile_write_target(target, &mut d);
+        self.memo = saved;
+        let t = t?;
+        let a = self.emit_assign(t, v, d);
+        self.emit(Opcode::QmAssign, a, Operand::Unused, r);
+        self.patch_to_here(j);
+        Ok(r)
+    }
+
+    fn compile_incdec(&mut self, t: &Expr, kind: u32, line: u32) -> CResult<Operand> {
+        if Self::contains_nullsafe(t) {
+            return err("Can't use nullsafe operator in write context", line);
+        }
+        let mut d = Vec::new();
+        let target = self.compile_write_target(t, &mut d)?;
+        self.emit_delayed(d);
+        let r = self.new_tmp();
+        let (cv_code, obj_code, sp_code) = match kind {
+            INC_PRE => (Opcode::PreInc, Opcode::PreIncObj, Opcode::PreIncStaticProp),
+            DEC_PRE => (Opcode::PreDec, Opcode::PreDecObj, Opcode::PreDecStaticProp),
+            INC_POST => (Opcode::PostInc, Opcode::PostIncObj, Opcode::PostIncStaticProp),
+            _ => (Opcode::PostDec, Opcode::PostDecObj, Opcode::PostDecStaticProp),
+        };
+        match target {
+            WTarget::Cv(cv) => {
+                self.emit(cv_code, Operand::Cv(cv), Operand::Unused, r);
+            }
+            WTarget::Dim(c, k) => {
+                self.emit_ext(Opcode::IncDecDim, c, k, r, kind);
+            }
+            WTarget::Obj(c, n) => {
+                self.emit(obj_code, c, n, r);
+            }
+            WTarget::StaticProp(c, n, ext) => {
+                self.emit_ext(sp_code, c, n, r, ext);
+            }
+            WTarget::VarVar(n) => {
+                self.emit_ext(Opcode::PathBegin, n, Operand::Unused, Operand::Unused, path_base::VAR_VAR);
+                self.emit(cv_code, Operand::Path, Operand::Unused, r);
+            }
+            WTarget::Global(n) => {
+                self.emit_ext(Opcode::PathBegin, n, Operand::Unused, Operand::Unused, path_base::GLOBAL);
+                self.emit(cv_code, Operand::Path, Operand::Unused, r);
+            }
+        }
+        Ok(r)
+    }
+
+    // ---- isset / empty -----------------------------------------------------------------
+
+    fn compile_isset_or_empty(&mut self, e: &Expr, is_empty: bool) -> CResult<Operand> {
+        let ext = if is_empty { ISEMPTY } else { 0 };
+        let line = e.line;
+        let e = Self::unparen(e);
+        match &e.kind {
+            ExprKind::Var(n) if n == b"this" => {
+                Ok(self.emit_tmp_ext(Opcode::IssetIsEmptyThis, Operand::Unused, Operand::Unused, ext))
+            }
+            ExprKind::Var(n) if n == b"GLOBALS" => {
+                let n = self.lit_str(b"GLOBALS");
+                Ok(self.emit_tmp_ext(Opcode::IssetIsEmptyVar, n, Operand::Unused, ext | (FETCH_GLOBAL << 1)))
+            }
+            ExprKind::Var(n) => {
+                let cv = self.lookup_cv(n);
+                Ok(self.emit_tmp_ext(Opcode::IssetIsEmptyCv, Operand::Cv(cv), Operand::Unused, ext))
+            }
+            ExprKind::VarVar(inner) => {
+                let n = self.compile_expr(inner)?;
+                Ok(self.emit_tmp_ext(Opcode::IssetIsEmptyVar, n, Operand::Unused, ext))
+            }
+            ExprKind::Dim(base, idx) => {
+                let Some(idx) = idx else {
+                    return err("Cannot use [] for reading", line);
+                };
+                if Self::is_globals_var(base) {
+                    let n = self.compile_expr(idx)?;
+                    return Ok(self.emit_tmp_ext(Opcode::IssetIsEmptyVar, n, Operand::Unused, ext | (FETCH_GLOBAL << 1)));
+                }
+                let sc = if is_empty { SC_EMPTY } else { SC_ISSET };
+                self.compile_chain_root(e, |c| {
+                    let mut d = Vec::new();
+                    let b = c.delayed_read_sc(base, sc, &mut d)?;
+                    let i = c.compile_expr(idx)?;
+                    c.emit_delayed(d);
+                    Ok(c.emit_tmp_ext(Opcode::IssetIsEmptyDimObj, b, i, ext))
+                })
+            }
+            ExprKind::Prop(base, name) | ExprKind::NullsafeProp(base, name) => {
+                let nullsafe = matches!(e.kind, ExprKind::NullsafeProp(..));
+                let sc = if is_empty { SC_EMPTY } else { SC_ISSET };
+                self.compile_chain_root(e, |c| {
+                    let mut d = Vec::new();
+                    let b = if Self::is_this(base) { Operand::Unused } else { c.delayed_read_sc(base, sc, &mut d)? };
+                    if nullsafe {
+                        d.push(c.mk_op(Opcode::JmpNull, b, Operand::Unused, Operand::Unused, sc));
+                    }
+                    let n = c.compile_member_name(name)?;
+                    c.emit_delayed(d);
+                    Ok(c.emit_tmp_ext(Opcode::IssetIsEmptyPropObj, b, n, ext))
+                })
+            }
+            ExprKind::StaticProp(class, name) => {
+                let (c, cext) = self.compile_class_ref(class)?;
+                let n = self.compile_static_prop_name(name)?;
+                Ok(self.emit_tmp_ext(Opcode::IssetIsEmptyStaticProp, c, n, ext | (cext << 8)))
+            }
+            _ => {
+                if !is_empty {
+                    return err(
+                        "Cannot use isset() on the result of an expression (you can use \"null !== expression\" instead)",
+                        line,
+                    );
+                }
+                let v = self.compile_expr(e)?;
+                Ok(self.emit_tmp(Opcode::BoolNot, v, Operand::Unused))
+            }
+        }
+    }
+
+    /// Like delayed_read in IS mode, but nullsafe jumps produce the isset/empty result.
+    fn delayed_read_sc(&mut self, e: &Expr, sc: u32, d: &mut Vec<Op>) -> CResult<Operand> {
+        let start = d.len();
+        let r = self.delayed_read(e, true, d)?;
+        for op in &mut d[start..] {
+            if op.code == Opcode::JmpNull {
+                op.ext = sc;
+            }
+        }
+        // jumps emitted directly (method calls) also need the kind
+        let n = self.cur().ops.len();
+        for j in self.short_circuit.clone() {
+            if j < n && self.cur().ops[j].code == Opcode::JmpNull {
+                self.cur().ops[j].ext = sc;
+            }
+        }
+        Ok(r)
+    }
+
+    pub(crate) fn emit_tmp_ext(&mut self, code: Opcode, op1: Operand, op2: Operand, ext: u32) -> Operand {
+        let t = self.new_tmp();
+        self.emit_ext(code, op1, op2, t, ext);
+        t
+    }
+
+    // ---- calls -----------------------------------------------------------------------------
+
+    /// INIT_* for a function-call callee.
+    fn compile_call_init(&mut self, callee: &Expr, _line: u32) -> CResult<()> {
+        match &callee.kind {
+            ExprKind::Name(n) => {
+                let (primary, fallback) = self.resolve_function_name(n);
+                let p = self.lit(Zval::Str(primary));
+                match fallback {
+                    Some(f) => {
+                        let f = self.lit(Zval::Str(f));
+                        self.emit(Opcode::InitNsFcallByName, f, p, Operand::Unused);
+                    }
+                    None => {
+                        self.emit(Opcode::InitFcallByName, Operand::Unused, p, Operand::Unused);
+                    }
+                }
+            }
+            _ => {
+                let f = self.compile_expr(callee)?;
+                self.emit(Opcode::InitDynamicCall, Operand::Unused, f, Operand::Unused);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_call(&mut self, callee: &Expr, args: Option<&[Arg]>, line: u32) -> CResult<Operand> {
+        if let ExprKind::Name(n) = &callee.kind {
+            let lc = n.text.to_ascii_lowercase();
+            let plain = n.kind != NameKind::Relative && !n.text.contains(&b'\\');
+            let in_global_ns = self.ns.is_none() || n.kind == NameKind::FullyQualified;
+            if plain && lc == b"assert" && (in_global_ns || !self.use_fn.contains_key(&lc)) {
+                if let Some(args) = args {
+                    return self.compile_assert(n, args, line);
+                }
+            }
+            if plain && in_global_ns && args.is_some() {
+                if let Some(r) = self.try_compile_special_call(&lc, args.unwrap(), line)? {
+                    return Ok(r);
+                }
+            }
+        }
+        self.compile_call_init(callee, line)?;
+        match args {
+            None => Ok(self.emit_tmp(Opcode::CallableConvert, Operand::Unused, Operand::Unused)),
+            Some(args) => {
+                self.compile_args(args)?;
+                self.line = line;
+                Ok(self.emit_tmp(Opcode::DoFcall, Operand::Unused, Operand::Unused))
+            }
+        }
+    }
+
+    /// Calls Zend compiles to dedicated opcodes / with compile-time checks.
+    fn try_compile_special_call(&mut self, lc: &[u8], args: &[Arg], line: u32) -> CResult<Option<Operand>> {
+        let simple = args.iter().all(|a| a.name.is_none() && !a.unpack);
+        if !simple {
+            return Ok(None);
+        }
+        match lc {
+            b"func_get_args" if args.is_empty() => {
+                if self.cur_kind() == FnKind::Main {
+                    return Ok(None);
+                }
+                Ok(Some(self.emit_tmp(Opcode::FuncGetArgs, Operand::Unused, Operand::Unused)))
+            }
+            b"func_num_args" if args.is_empty() => {
+                if self.cur_kind() == FnKind::Main {
+                    return Ok(None);
+                }
+                Ok(Some(self.emit_tmp(Opcode::FuncNumArgs, Operand::Unused, Operand::Unused)))
+            }
+            b"compact" | b"extract" | b"get_defined_vars" => {
+                let _ = line;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn compile_assert(&mut self, n: &php_ast::Name, args: &[Arg], line: u32) -> CResult<Operand> {
+        let name = self.lit_str(if n.kind == NameKind::FullyQualified { b"assert" } else { &n.text });
+        let check = self.emit(Opcode::AssertCheck, Operand::Unused, Operand::Unused, Operand::Unused);
+        self.emit(Opcode::InitFcallByName, Operand::Unused, name, Operand::Unused);
+        self.compile_args(args)?;
+        if args.len() == 1 {
+            let msg = crate::compile::export::export_assert(&args[0]);
+            let m = self.lit(Zval::Str(ZStr::new(msg)));
+            if args[0].name.is_some() {
+                let dn = self.lit_str(b"description");
+                self.emit_ext(Opcode::SendVal, m, dn, Operand::Unused, 2);
+            } else {
+                self.emit_ext(Opcode::SendVal, m, Operand::Unused, Operand::Unused, 2);
+            }
+        }
+        self.line = line;
+        let r = self.emit_tmp(Opcode::DoFcall, Operand::Unused, Operand::Unused);
+        // assertions disabled: result is true
+        let j = self.emit_jmp(Opcode::Jmp, Operand::Unused);
+        let skip = self.next_op();
+        self.patch_jmp(check, skip);
+        let t = self.lit(Zval::Bool(true));
+        self.emit(Opcode::QmAssign, t, Operand::Unused, r);
+        self.patch_to_here(j);
+        Ok(r)
+    }
+
+    /// SEND_* ops for an argument list (`zend_compile_args`).
+    pub(crate) fn compile_args(&mut self, args: &[Arg]) -> CResult<()> {
+        let mut uses_named = false;
+        let mut uses_unpack = false;
+        let mut pos = 0u32;
+        for a in args {
+            let line = a.value.line;
+            self.line = line;
+            if a.unpack {
+                if uses_named {
+                    return err("Cannot use argument unpacking after named arguments", line);
+                }
+                uses_unpack = true;
+                let v = self.compile_expr(&a.value)?;
+                self.emit(Opcode::SendUnpack, v, Operand::Unused, Operand::Unused);
+                continue;
+            }
+            let name_op = match &a.name {
+                Some(n) => {
+                    uses_named = true;
+                    self.lit_str(n)
+                }
+                None => {
+                    if uses_named {
+                        return err("Cannot use positional argument after named argument", line);
+                    }
+                    if uses_unpack {
+                        return err("Cannot use positional argument after argument unpacking", line);
+                    }
+                    Operand::Unused
+                }
+            };
+            pos += 1;
+            let argno = if a.name.is_some() { 0 } else { pos };
+            let v = Self::unparen(&a.value);
+            if Self::is_variable(v) && !Self::contains_nullsafe(v) {
+                match &v.kind {
+                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
+                        let cv = self.lookup_cv(n);
+                        self.emit_ext(Opcode::SendVarEx, Operand::Cv(cv), name_op, Operand::Unused, argno);
+                    }
+                    _ => {
+                        // FUNC_ARG fetch: by-ref decided by the callee at runtime
+                        let mut d = Vec::new();
+                        let t = match self.compile_write_target(v, &mut d) {
+                            Ok(t) => t,
+                            Err(_) => {
+                                let val = self.compile_expr(v)?;
+                                self.emit_ext(Opcode::SendVal, val, name_op, Operand::Unused, argno | SEND_VAL_EX);
+                                continue;
+                            }
+                        };
+                        let p = self.target_to_path(t, &mut d);
+                        self.emit_delayed(d);
+                        self.emit_ext(Opcode::SendVarEx, p, name_op, Operand::Unused, argno);
+                    }
+                }
+            } else if Self::is_call(v) && !matches!(&v.kind, ExprKind::Call(_, None)) {
+                let val = self.compile_expr(v)?;
+                self.emit_ext(Opcode::SendVarEx, val, name_op, Operand::Unused, argno | SEND_FROM_CALL);
+            } else {
+                let val = self.compile_expr(v)?;
+                self.emit_ext(Opcode::SendVal, val, name_op, Operand::Unused, argno | SEND_VAL_EX);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_method_call_from(
+        &mut self,
+        obj: Operand,
+        name: &MemberName,
+        args: Option<&[Arg]>,
+        line: u32,
+    ) -> CResult<Operand> {
+        let n = self.compile_member_name(name)?;
+        self.line = line;
+        self.emit(Opcode::InitMethodCall, obj, n, Operand::Unused);
+        match args {
+            None => Ok(self.emit_tmp(Opcode::CallableConvert, Operand::Unused, Operand::Unused)),
+            Some(args) => {
+                self.compile_args(args)?;
+                self.line = line;
+                Ok(self.emit_tmp(Opcode::DoFcall, Operand::Unused, Operand::Unused))
+            }
+        }
+    }
+
+    fn compile_static_call(&mut self, class: &Expr, name: &MemberName, args: Option<&[Arg]>, line: u32) -> CResult<Operand> {
+        let (c, ext) = self.compile_class_ref(class)?;
+        let n = self.compile_member_name(name)?;
+        self.line = line;
+        self.emit_ext(Opcode::InitStaticMethodCall, c, n, Operand::Unused, ext);
+        match args {
+            None => Ok(self.emit_tmp(Opcode::CallableConvert, Operand::Unused, Operand::Unused)),
+            Some(args) => {
+                self.compile_args(args)?;
+                self.line = line;
+                Ok(self.emit_tmp(Opcode::DoFcall, Operand::Unused, Operand::Unused))
+            }
+        }
+    }
+
+    fn compile_new(&mut self, class: &Expr, args: &[Arg], line: u32) -> CResult<Operand> {
+        let (c, ext) = match &class.kind {
+            ExprKind::Name(n) => {
+                if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
+                    let lc = n.text.to_ascii_lowercase();
+                    if !Self::is_special_class(&lc) {
+                        self.check_class_name_valid(&n.text, line, "class").map_err(|_| super::CompileError {
+                            msg: format!("Cannot use '{}' as class name as it is reserved", String::from_utf8_lossy(&n.text)),
+                            line,
+                            parse: false,
+                        })?;
+                    }
+                }
+                self.compile_class_ref(class)?
+            }
+            _ => self.compile_class_ref(class)?,
+        };
+        self.compile_new_with_class(c, ext, args, line)
+    }
+
+    fn compile_new_with_class(&mut self, c: Operand, ext: u32, args: &[Arg], line: u32) -> CResult<Operand> {
+        let r = self.new_tmp();
+        self.line = line;
+        let new_at = self.emit_ext(Opcode::New, c, Operand::Unused, r, ext);
+        self.compile_args(args)?;
+        self.line = line;
+        let call = self.emit(Opcode::DoFcall, Operand::Unused, Operand::Unused, Operand::Unused);
+        self.cur().ops[call].ext = super::stmt::RESULT_UNUSED;
+        // no constructor: skip argument evaluation
+        self.patch_to_here(new_at);
+        Ok(r)
+    }
+
+    // ---- yield / match ------------------------------------------------------------------------
+
+    fn check_yield_allowed(&mut self, line: u32) -> CResult<()> {
+        match self.cur_kind() {
+            FnKind::Main => err("The \"yield\" expression can only be used inside a function", line),
+            _ => Ok(()),
+        }
+    }
+
+    fn compile_yield(&mut self, value: Option<&Expr>, key: Option<&Expr>, line: u32) -> CResult<Operand> {
+        self.check_yield_allowed(line)?;
+        let k = match key {
+            Some(k) => self.compile_expr(k)?,
+            None => Operand::Unused,
+        };
+        let by_ref = self.cur().returns_ref;
+        let v = match value {
+            None => Operand::Unused,
+            Some(v) => {
+                if by_ref && Self::is_variable(v) && !Self::contains_nullsafe(v) {
+                    self.compile_fetch_ref(v)?
+                } else {
+                    self.compile_expr(v)?
+                }
+            }
+        };
+        self.line = line;
+        let t = self.new_tmp();
+        self.emit_ext(Opcode::Yield, v, k, t, by_ref as u32);
+        Ok(t)
+    }
+
+    fn compile_match(&mut self, subject: &Expr, arms: &[php_ast::MatchArm], line: u32) -> CResult<Operand> {
+        let s = self.compile_expr(subject)?;
+        let s = match s {
+            Operand::Tmp(_) => s,
+            o => {
+                let t = self.new_tmp();
+                self.emit(Opcode::QmAssign, o, Operand::Unused, t);
+                t
+            }
+        };
+        let defaults = arms.iter().filter(|a| a.conds.is_none()).count();
+        if defaults > 1 {
+            let second = arms.iter().filter(|a| a.conds.is_none()).nth(1).unwrap();
+            return err("Match expressions may only contain one default arm", second.body.line);
+        }
+        let r = self.new_tmp();
+        let mut arm_jumps: Vec<Vec<usize>> = Vec::new();
+        for a in arms {
+            let mut js = Vec::new();
+            if let Some(conds) = &a.conds {
+                for c in conds {
+                    self.line = c.line;
+                    let v = self.compile_expr(c)?;
+                    let t = self.new_tmp();
+                    self.emit(Opcode::CaseStrict, s, v, t);
+                    js.push(self.emit_jmp(Opcode::JmpNz, t));
+                }
+            }
+            arm_jumps.push(js);
+        }
+        let default_jmp = if defaults == 0 {
+            self.line = line;
+            self.emit(Opcode::MatchError, s, Operand::Unused, Operand::Unused);
+            None
+        } else {
+            Some(self.emit_jmp(Opcode::Jmp, Operand::Unused))
+        };
+        let mut end_jumps = Vec::new();
+        for (a, js) in arms.iter().zip(arm_jumps) {
+            if a.conds.is_none() {
+                if let Some(d) = default_jmp {
+                    self.patch_to_here(d);
+                }
+            }
+            for j in js {
+                self.patch_to_here(j);
+            }
+            let v = self.compile_expr(&a.body)?;
+            self.emit(Opcode::QmAssign, v, Operand::Unused, r);
+            end_jumps.push(self.emit_jmp(Opcode::Jmp, Operand::Unused));
+        }
+        for j in end_jumps {
+            self.patch_to_here(j);
+        }
+        self.emit(Opcode::Free, s, Operand::Unused, Operand::Unused);
+        Ok(r)
+    }
+}

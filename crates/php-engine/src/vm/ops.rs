@@ -1,0 +1,1398 @@
+//! Operators and conversions (`zend_operators.c`).
+
+use std::rc::Rc;
+
+use super::{Vm, E};
+use crate::array::{Key, ZArray};
+use crate::opcode::Opcode;
+use crate::zval::{ZStr, Zval};
+
+/// Result of `_is_numeric_string_ex`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Num {
+    Long(i64),
+    Double(f64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NumInfo {
+    pub num: Num,
+    /// trailing garbage was present (allow_errors)
+    pub trailing: bool,
+    /// integer overflow direction (-1/1), 0 if none
+    pub oflow: i32,
+}
+
+#[inline]
+pub fn is_ws_pub(c: u8) -> bool {
+    is_ws(c)
+}
+
+#[inline]
+fn is_ws(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// Parse the longest decimal float prefix (`zend_strtod`): returns the
+/// value and the number of bytes consumed (0 if no number).
+pub fn strtod_prefix(b: &[u8]) -> (f64, usize) {
+    let mut i = 0;
+    let n = b.len();
+    if i < n && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let ds = i;
+    while i < n && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut digits = i - ds;
+    if i < n && b[i] == b'.' {
+        let mut j = i + 1;
+        while j < n && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        digits += j - i - 1;
+        if digits > 0 {
+            i = j;
+        }
+    }
+    if digits == 0 {
+        return (0.0, 0);
+    }
+    if i < n && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < n && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        if j < n && b[j].is_ascii_digit() {
+            while j < n && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    let s = std::str::from_utf8(&b[..i]).unwrap_or("0");
+    (s.parse::<f64>().unwrap_or(0.0), i)
+}
+
+/// `_is_numeric_string_ex`.
+pub fn is_numeric_str(s: &[u8], allow_errors: bool) -> Option<NumInfo> {
+    let mut i = 0;
+    let n = s.len();
+    if n == 0 {
+        return None;
+    }
+    while i < n && is_ws(s[i]) {
+        i += 1;
+    }
+    let start = i;
+    let mut p = i;
+    if p < n && (s[p] == b'-' || s[p] == b'+') {
+        p += 1;
+    }
+    let neg = start < n && s[start] == b'-';
+    let mut is_double = false;
+    let mut oflow = 0;
+    let end;
+    if p < n && s[p].is_ascii_digit() {
+        // skip leading zeros
+        let mut q = p;
+        while q < n && s[q] == b'0' {
+            q += 1;
+        }
+        let digit_start = q;
+        while q < n && s[q].is_ascii_digit() {
+            q += 1;
+        }
+        let ndigits = q - digit_start;
+        let mut e = q;
+        if q < n && s[q] == b'.' {
+            is_double = true;
+        } else if q < n && (s[q] == b'e' || s[q] == b'E') {
+            let mut k = q + 1;
+            if k < n && (s[k] == b'-' || s[k] == b'+') {
+                k += 1;
+            }
+            if k < n && s[k].is_ascii_digit() {
+                is_double = true;
+            }
+        }
+        if !is_double && ndigits >= 20 {
+            is_double = true;
+            oflow = if neg { -1 } else { 1 };
+        }
+        if is_double {
+            let (_, used) = strtod_prefix(&s[start..]);
+            e = start + used;
+        }
+        end = e;
+        if !is_double && ndigits == 19 {
+            // compare with LONG_MIN digits "9223372036854775808"
+            let d = &s[digit_start..q];
+            let lim = b"9223372036854775808";
+            let cmp = d.cmp(lim);
+            if !(cmp == std::cmp::Ordering::Less || (cmp == std::cmp::Ordering::Equal && neg)) {
+                is_double = true;
+                oflow = if neg { -1 } else { 1 };
+            }
+        }
+    } else if p + 1 < n + 1 && p < n && s[p] == b'.' && p + 1 < n && s[p + 1].is_ascii_digit() {
+        is_double = true;
+        let (_, used) = strtod_prefix(&s[start..]);
+        end = start + used;
+    } else {
+        return None;
+    }
+    let mut trailing = false;
+    if end != n {
+        let mut k = end;
+        while k < n && is_ws(s[k]) {
+            k += 1;
+        }
+        if k != n {
+            if !allow_errors {
+                return None;
+            }
+            trailing = true;
+        }
+    }
+    let num = if is_double {
+        let (d, _) = strtod_prefix(&s[start..]);
+        Num::Double(d)
+    } else {
+        // parse integer (fits by construction)
+        let mut v: i64 = 0;
+        let digits = &s[p..end];
+        for &c in digits {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            v = v.wrapping_mul(10).wrapping_add((c - b'0') as i64);
+        }
+        Num::Long(if neg { v.wrapping_neg() } else { v })
+    };
+    Some(NumInfo { num, trailing, oflow })
+}
+
+#[inline]
+pub fn fits_long(d: f64) -> bool {
+    !(d >= 9223372036854775808.0 || d < -9223372036854775808.0)
+}
+
+/// `zend_dval_to_lval_slow`: modular conversion.
+pub fn dval_to_lval_mod(d: f64) -> i64 {
+    let two64 = 18446744073709551616.0f64;
+    let mut dmod = d % two64;
+    if dmod < 0.0 {
+        dmod += two64;
+    }
+    dmod as u64 as i64
+}
+
+/// Silent `zend_dval_to_lval_silent`.
+pub fn dval_to_lval_silent(d: f64) -> i64 {
+    if !d.is_finite() {
+        0
+    } else if !fits_long(d) {
+        dval_to_lval_mod(d)
+    } else {
+        d as i64
+    }
+}
+
+pub fn dval_to_lval_cap(d: f64) -> i64 {
+    if !d.is_finite() {
+        0
+    } else if !fits_long(d) {
+        if d > 0.0 { i64::MAX } else { i64::MIN }
+    } else {
+        d as i64
+    }
+}
+
+/// Silent conversion to int (no diagnostics).
+pub fn to_long(v: &Zval) -> i64 {
+    match v {
+        Zval::Undef | Zval::Null | Zval::Bool(false) => 0,
+        Zval::Bool(true) => 1,
+        Zval::Long(l) => *l,
+        Zval::Double(d) => dval_to_lval_silent(*d),
+        Zval::Str(s) => match is_numeric_str(s, true) {
+            None => 0,
+            Some(NumInfo { num: Num::Long(l), .. }) => l,
+            Some(NumInfo { num: Num::Double(d), .. }) => dval_to_lval_cap(d),
+        },
+        Zval::Arr(a) => (a.len() > 0) as i64,
+        Zval::Obj(_) => 1,
+        Zval::Ref(r) => to_long(&r.borrow()),
+    }
+}
+
+/// Silent conversion to float.
+pub fn to_double(v: &Zval) -> f64 {
+    match v {
+        Zval::Undef | Zval::Null | Zval::Bool(false) => 0.0,
+        Zval::Bool(true) => 1.0,
+        Zval::Long(l) => *l as f64,
+        Zval::Double(d) => *d,
+        Zval::Str(s) => strtod_prefix(skip_ws(s)).0,
+        Zval::Arr(a) => (a.len() > 0) as i64 as f64,
+        Zval::Obj(_) => 1.0,
+        Zval::Ref(r) => to_double(&r.borrow()),
+    }
+}
+
+fn skip_ws(s: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < s.len() && is_ws(s[i]) {
+        i += 1;
+    }
+    &s[i..]
+}
+
+/// `zend_is_true` without diagnostics.
+pub fn truthy(v: &Zval) -> bool {
+    match v {
+        Zval::Undef | Zval::Null => false,
+        Zval::Bool(b) => *b,
+        Zval::Long(l) => *l != 0,
+        Zval::Double(d) => *d != 0.0,
+        Zval::Str(s) => !(s.is_empty() || s.as_bytes() == b"0"),
+        Zval::Arr(a) => a.len() > 0,
+        Zval::Obj(_) => true,
+        Zval::Ref(r) => truthy(&r.borrow()),
+    }
+}
+
+/// `zend_is_identical`.
+pub fn is_identical(a: &Zval, b: &Zval) -> bool {
+    match (a, b) {
+        (Zval::Ref(r), _) => is_identical(&r.borrow(), b),
+        (_, Zval::Ref(r)) => is_identical(a, &r.borrow()),
+        (Zval::Undef | Zval::Null, Zval::Undef | Zval::Null) => true,
+        (Zval::Bool(x), Zval::Bool(y)) => x == y,
+        (Zval::Long(x), Zval::Long(y)) => x == y,
+        (Zval::Double(x), Zval::Double(y)) => x == y,
+        (Zval::Str(x), Zval::Str(y)) => x.as_bytes() == y.as_bytes(),
+        (Zval::Arr(x), Zval::Arr(y)) => {
+            if Rc::ptr_eq(x, y) {
+                return true;
+            }
+            if x.len() != y.len() {
+                return false;
+            }
+            // same order, same keys, identical values
+            x.iter().zip(y.iter()).all(|((ka, va), (kb, vb))| ka == kb && is_identical(va, vb))
+        }
+        (Zval::Obj(x), Zval::Obj(y)) => crate::object::ZObj::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+pub fn long_to_bytes(l: i64) -> Vec<u8> {
+    l.to_string().into_bytes()
+}
+
+/// `zend_binary_strcmp` normalized to -1/0/1.
+pub fn strcmp_norm(a: &[u8], b: &[u8]) -> i32 {
+    match a.cmp(b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+#[inline]
+fn threeway(a: f64, b: f64) -> i32 {
+    if a == b {
+        0
+    } else if a < b {
+        -1
+    } else {
+        1
+    }
+}
+
+/// `zendi_smart_strcmp`.
+pub fn smart_strcmp(s1: &[u8], s2: &[u8]) -> i32 {
+    if let (Some(n1), Some(n2)) = (is_numeric_str(s1, false), is_numeric_str(s2, false)) {
+        let d1 = match n1.num {
+            Num::Double(d) => d,
+            Num::Long(l) => l as f64,
+        };
+        let d2 = match n2.num {
+            Num::Double(d) => d,
+            Num::Long(l) => l as f64,
+        };
+        if n1.oflow != 0 && n1.oflow == n2.oflow && d1 - d2 == 0.0 {
+            return strcmp_norm(s1, s2);
+        }
+        match (n1.num, n2.num) {
+            (Num::Long(a), Num::Long(b)) => return if a > b { 1 } else if a < b { -1 } else { 0 },
+            (Num::Long(_), Num::Double(_)) => {
+                if n2.oflow != 0 {
+                    return -n2.oflow;
+                }
+            }
+            (Num::Double(_), Num::Long(_)) => {
+                if n1.oflow != 0 {
+                    return n1.oflow;
+                }
+            }
+            (Num::Double(a), Num::Double(b)) => {
+                if a == b && !a.is_finite() {
+                    return strcmp_norm(s1, s2);
+                }
+            }
+        }
+        let diff = d1 - d2;
+        return if diff > 0.0 {
+            1
+        } else if diff < 0.0 {
+            -1
+        } else {
+            0
+        };
+    }
+    strcmp_norm(s1, s2)
+}
+
+/// `zend_string_increment` (perl-style "a" -> "b", "Az" -> "Ba").
+pub fn str_increment(s: &[u8]) -> Vec<u8> {
+    if s.is_empty() {
+        return b"1".to_vec();
+    }
+    let mut v = s.to_vec();
+    let mut i = v.len();
+    #[derive(PartialEq)]
+    enum Last {
+        None,
+        Lower,
+        Upper,
+        Digit,
+    }
+    let mut last = Last::None;
+    loop {
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+        let c = v[i];
+        if c.is_ascii_lowercase() {
+            if c == b'z' {
+                v[i] = b'a';
+                last = Last::Lower;
+            } else {
+                v[i] += 1;
+                return v;
+            }
+        } else if c.is_ascii_uppercase() {
+            if c == b'Z' {
+                v[i] = b'A';
+                last = Last::Upper;
+            } else {
+                v[i] += 1;
+                return v;
+            }
+        } else if c.is_ascii_digit() {
+            if c == b'9' {
+                v[i] = b'0';
+                last = Last::Digit;
+            } else {
+                v[i] += 1;
+                return v;
+            }
+        } else {
+            return v;
+        }
+        if i == 0 {
+            break;
+        }
+    }
+    let prefix = match last {
+        Last::Lower => b'a',
+        Last::Upper => b'A',
+        Last::Digit => b'1',
+        Last::None => return v,
+    };
+    let mut out = Vec::with_capacity(v.len() + 1);
+    out.push(prefix);
+    out.extend_from_slice(&v);
+    out
+}
+
+impl Vm {
+    /// `zend_is_true` (8.5 warns when NAN is coerced).
+    pub fn is_true(&mut self, v: &Zval) -> bool {
+        if let Zval::Double(d) = v {
+            if d.is_nan() {
+                self.warn("unexpected NAN value was coerced to bool");
+            }
+        }
+        truthy(v)
+    }
+
+    /// `zend_dval_to_lval` with the 8.5 out-of-range warning.
+    pub fn dval_to_lval(&mut self, d: f64) -> i64 {
+        if !d.is_finite() {
+            self.warn(format!("The float {} is not representable as an int, cast occurred", super::fmt::format_double_repr(d, -1)));
+            0
+        } else if !fits_long(d) {
+            self.warn(format!("The float {} is not representable as an int, cast occurred", super::fmt::format_double_repr(d, -1)));
+            dval_to_lval_mod(d)
+        } else {
+            d as i64
+        }
+    }
+
+    /// `zend_dval_to_lval_safe`: also deprecates fractional parts.
+    pub fn dval_to_lval_safe(&mut self, d: f64) -> i64 {
+        let l = self.dval_to_lval(d);
+        if (l as f64) != d && fits_long(d) {
+            self.deprecated(format!(
+                "Implicit conversion from float {} to int loses precision",
+                super::fmt::format_double_repr(d, -1)
+            ));
+        }
+        l
+    }
+
+    /// `(int)` cast (`zval_get_long` with cast diagnostics).
+    pub fn to_long_cast(&mut self, v: &Zval) -> i64 {
+        match v {
+            Zval::Double(d) => self.dval_to_lval(*d),
+            Zval::Str(s) => match is_numeric_str(s, true) {
+                None => 0,
+                Some(NumInfo { num: Num::Long(l), .. }) => l,
+                Some(NumInfo { num: Num::Double(d), .. }) => {
+                    if !d.is_finite() || !fits_long(d) {
+                        self.warn(format!(
+                            "The float-string \"{}\" is not representable as an int, cast occurred",
+                            String::from_utf8_lossy(s)
+                        ));
+                    }
+                    dval_to_lval_cap(d)
+                }
+            },
+            Zval::Obj(o) => {
+                if let Some(v) = crate::builtins::classes::object_cast_number(self, o, false) {
+                    return to_long(&v);
+                }
+                self.warn(format!("Object of class {} could not be converted to int", o.class_name().to_string_lossy()));
+                1
+            }
+            Zval::Ref(r) => {
+                let v = r.get();
+                self.to_long_cast(&v)
+            }
+            v => to_long(v),
+        }
+    }
+
+    pub fn to_double_cast(&mut self, v: &Zval) -> f64 {
+        match v {
+            Zval::Obj(o) => {
+                if let Some(v) = crate::builtins::classes::object_cast_number(self, o, true) {
+                    return to_double(&v);
+                }
+                self.warn(format!("Object of class {} could not be converted to float", o.class_name().to_string_lossy()));
+                1.0
+            }
+            Zval::Str(s) => {
+                let t = skip_ws(s);
+                strtod_prefix(t).0
+            }
+            Zval::Ref(r) => {
+                let v = r.get();
+                self.to_double_cast(&v)
+            }
+            v => to_double(v),
+        }
+    }
+
+    /// `zval_get_string`: string conversion with diagnostics and __toString.
+    /// Returns None when an exception was thrown.
+    pub fn to_zstr(&mut self, v: &Zval) -> Option<ZStr> {
+        Some(match v {
+            Zval::Str(s) => s.clone(),
+            Zval::Undef | Zval::Null | Zval::Bool(false) => ZStr::empty(),
+            Zval::Bool(true) => ZStr::from("1"),
+            Zval::Long(l) => ZStr::new(long_to_bytes(*l)),
+            Zval::Double(d) => {
+                if d.is_nan() {
+                    self.warn("unexpected NAN value was coerced to string");
+                }
+                ZStr::from(super::fmt::format_double_prec(*d, self.precision))
+            }
+            Zval::Arr(_) => {
+                self.warn("Array to string conversion");
+                if self.exception.is_some() {
+                    return None;
+                }
+                ZStr::from("Array")
+            }
+            Zval::Obj(o) => return self.object_to_string(o),
+            Zval::Ref(r) => {
+                let v = r.get();
+                return self.to_zstr(&v);
+            }
+        })
+    }
+
+    /// String conversion for internal use (no warnings, no user code).
+    pub fn zval_to_bytes_silent(&self, v: &Zval) -> Vec<u8> {
+        match v {
+            Zval::Str(s) => s.to_vec(),
+            Zval::Undef | Zval::Null | Zval::Bool(false) => Vec::new(),
+            Zval::Bool(true) => b"1".to_vec(),
+            Zval::Long(l) => long_to_bytes(*l),
+            Zval::Double(d) => super::fmt::format_double_prec(*d, self.precision).into_bytes(),
+            Zval::Arr(_) => b"Array".to_vec(),
+            Zval::Obj(o) => o.class_name().to_vec(),
+            Zval::Ref(r) => self.zval_to_bytes_silent(&r.borrow()),
+        }
+    }
+
+    // ---- arithmetic ----------------------------------------------------------------------
+
+    fn binop_error(&mut self, op: &str, a: &Zval, b: &Zval) {
+        let ta = binop_type_name(a);
+        let tb = binop_type_name(b);
+        self.type_error(format!("Unsupported operand types: {ta} {op} {tb}"));
+    }
+
+    /// `zendi_try_convert_scalar_to_number`: None = TypeError raised.
+    fn to_number(&mut self, v: &Zval, op: &str, a: &Zval, b: &Zval) -> Option<Num> {
+        match v {
+            Zval::Long(l) => Some(Num::Long(*l)),
+            Zval::Double(d) => Some(Num::Double(*d)),
+            Zval::Undef | Zval::Null | Zval::Bool(false) => Some(Num::Long(0)),
+            Zval::Bool(true) => Some(Num::Long(1)),
+            Zval::Str(s) => match is_numeric_str(s, true) {
+                None => {
+                    self.binop_error(op, a, b);
+                    None
+                }
+                Some(info) => {
+                    if info.trailing {
+                        self.warn("A non-numeric value encountered");
+                        if self.exception.is_some() {
+                            return None;
+                        }
+                    }
+                    Some(info.num)
+                }
+            },
+            Zval::Arr(_) => {
+                self.binop_error(op, a, b);
+                None
+            }
+            Zval::Obj(o) => match crate::builtins::classes::object_do_operation_number(self, o) {
+                Some(n) => Some(n),
+                None => {
+                    if self.exception.is_none() {
+                        self.binop_error(op, a, b);
+                    }
+                    None
+                }
+            },
+            Zval::Ref(r) => {
+                let v = r.get();
+                self.to_number(&v, op, a, b)
+            }
+        }
+    }
+
+    /// Integer operand for bitwise/shift/mod ops (`zendi_try_get_long`).
+    fn to_int_operand(&mut self, v: &Zval, op: &str, a: &Zval, b: &Zval) -> Option<i64> {
+        match v {
+            Zval::Long(l) => Some(*l),
+            Zval::Double(d) => {
+                if !d.is_finite() || !fits_long(*d) {
+                    // 8.5: out-of-range float operands to integer ops
+                    let l = self.dval_to_lval(*d);
+                    return Some(l);
+                }
+                let l = *d as i64;
+                if l as f64 != *d {
+                    self.deprecated(format!(
+                        "Implicit conversion from float {} to int loses precision",
+                        super::fmt::format_double_repr(*d, -1)
+                    ));
+                    if self.exception.is_some() {
+                        return None;
+                    }
+                }
+                Some(l)
+            }
+            Zval::Str(s) => match is_numeric_str(s, true) {
+                None => {
+                    self.binop_error(op, a, b);
+                    None
+                }
+                Some(info) => {
+                    if info.trailing {
+                        self.warn("A non-numeric value encountered");
+                        if self.exception.is_some() {
+                            return None;
+                        }
+                    }
+                    match info.num {
+                        Num::Long(l) => Some(l),
+                        Num::Double(d) => {
+                            if !d.is_finite() || !fits_long(d) {
+                                return Some(self.dval_to_lval(d));
+                            }
+                            let l = d as i64;
+                            if l as f64 != d {
+                                self.deprecated(format!(
+                                    "Implicit conversion from float-string \"{}\" to int loses precision",
+                                    String::from_utf8_lossy(s)
+                                ));
+                            }
+                            Some(l)
+                        }
+                    }
+                }
+            },
+            Zval::Undef | Zval::Null | Zval::Bool(false) => Some(0),
+            Zval::Bool(true) => Some(1),
+            Zval::Arr(_) => {
+                self.binop_error(op, a, b);
+                None
+            }
+            Zval::Obj(o) => match crate::builtins::classes::object_do_operation_number(self, o) {
+                Some(Num::Long(l)) => Some(l),
+                Some(Num::Double(d)) => Some(self.dval_to_lval(d)),
+                None => {
+                    if self.exception.is_none() {
+                        self.binop_error(op, a, b);
+                    }
+                    None
+                }
+            },
+            Zval::Ref(r) => {
+                let v = r.get();
+                self.to_int_operand(&v, op, a, b)
+            }
+        }
+    }
+
+    /// Execute a binary operator opcode. Returns Undef if an exception was thrown.
+    pub fn binary_op(&mut self, code: Opcode, a: &Zval, b: &Zval) -> Zval {
+        use Zval::*;
+        // fast paths
+        match (code, a, b) {
+            (Opcode::Add, Long(x), Long(y)) => {
+                return match x.checked_add(*y) {
+                    Some(r) => Long(r),
+                    None => Double(*x as f64 + *y as f64),
+                }
+            }
+            (Opcode::Sub, Long(x), Long(y)) => {
+                return match x.checked_sub(*y) {
+                    Some(r) => Long(r),
+                    None => Double(*x as f64 - *y as f64),
+                }
+            }
+            (Opcode::Mul, Long(x), Long(y)) => {
+                return match x.checked_mul(*y) {
+                    Some(r) => Long(r),
+                    None => Double(*x as f64 * *y as f64),
+                }
+            }
+            (Opcode::Add, Double(x), Double(y)) => return Double(x + y),
+            (Opcode::Sub, Double(x), Double(y)) => return Double(x - y),
+            (Opcode::Mul, Double(x), Double(y)) => return Double(x * y),
+            (Opcode::Concat, Str(x), Str(y)) => {
+                let mut v = Vec::with_capacity(x.len() + y.len());
+                v.extend_from_slice(x);
+                v.extend_from_slice(y);
+                return Str(ZStr::new(v));
+            }
+            _ => {}
+        }
+        match code {
+            Opcode::Concat => self.concat(a, b),
+            Opcode::Add => {
+                if let (Arr(x), Arr(y)) = (a.deref(), b.deref()) {
+                    // array union
+                    let mut r = (*x).clone();
+                    for (k, v) in y.iter() {
+                        if !r.contains_key(k) {
+                            r.set(k.clone(), v.clone());
+                        }
+                    }
+                    return Zval::arr(r);
+                }
+                self.arith(code, "+", a, b)
+            }
+            Opcode::Sub => self.arith(code, "-", a, b),
+            Opcode::Mul => self.arith(code, "*", a, b),
+            Opcode::Div => self.arith(code, "/", a, b),
+            Opcode::Pow => self.arith(code, "**", a, b),
+            Opcode::Mod => {
+                let Some(x) = self.to_int_operand(a, "%", a, b) else { return Undef };
+                let Some(y) = self.to_int_operand(b, "%", a, b) else { return Undef };
+                if y == 0 {
+                    self.throw_error("DivisionByZeroError", "Modulo by zero");
+                    return Undef;
+                }
+                if y == -1 {
+                    return Long(0);
+                }
+                Long(x % y)
+            }
+            Opcode::Sl | Opcode::Sr => {
+                let opname = if code == Opcode::Sl { "<<" } else { ">>" };
+                let Some(x) = self.to_int_operand(a, opname, a, b) else { return Undef };
+                let Some(y) = self.to_int_operand(b, opname, a, b) else { return Undef };
+                if y < 0 {
+                    self.throw_error("ArithmeticError", "Bit shift by negative number");
+                    return Undef;
+                }
+                if code == Opcode::Sl {
+                    if y >= 64 { Long(0) } else { Long(x.wrapping_shl(y as u32)) }
+                } else if y >= 64 {
+                    Long(if x < 0 { -1 } else { 0 })
+                } else {
+                    Long(x >> y)
+                }
+            }
+            Opcode::BwOr | Opcode::BwAnd | Opcode::BwXor => {
+                let (ad, bd) = (a.deref(), b.deref());
+                if let (Str(x), Str(y)) = (&ad, &bd) {
+                    let (long, short) = if x.len() >= y.len() { (x, y) } else { (y, x) };
+                    let r: Vec<u8> = match code {
+                        Opcode::BwOr => {
+                            let mut v = long.to_vec();
+                            for (i, c) in short.iter().enumerate() {
+                                v[i] |= c;
+                            }
+                            v
+                        }
+                        Opcode::BwAnd => short.iter().zip(long.iter()).map(|(p, q)| p & q).collect(),
+                        _ => short.iter().zip(long.iter()).map(|(p, q)| p ^ q).collect(),
+                    };
+                    return Str(ZStr::new(r));
+                }
+                let opname = match code {
+                    Opcode::BwOr => "|",
+                    Opcode::BwAnd => "&",
+                    _ => "^",
+                };
+                let Some(x) = self.to_int_operand(&ad, opname, &ad, &bd) else { return Undef };
+                let Some(y) = self.to_int_operand(&bd, opname, &ad, &bd) else { return Undef };
+                Long(match code {
+                    Opcode::BwOr => x | y,
+                    Opcode::BwAnd => x & y,
+                    _ => x ^ y,
+                })
+            }
+            Opcode::BoolXor => {
+                let x = self.is_true(a);
+                let y = self.is_true(b);
+                Bool(x ^ y)
+            }
+            Opcode::IsEqual => Bool(self.is_equal(a, b)),
+            Opcode::IsNotEqual => Bool(!self.is_equal(a, b)),
+            Opcode::IsIdentical => Bool(is_identical(a, b)),
+            Opcode::IsNotIdentical => Bool(!is_identical(a, b)),
+            Opcode::IsSmaller => Bool(self.compare(a, b) < 0),
+            Opcode::IsSmallerOrEqual => Bool(self.compare(a, b) <= 0),
+            Opcode::Spaceship => Long(self.compare(a, b) as i64),
+            _ => unreachable!("binary_op {:?}", code),
+        }
+    }
+
+    fn arith(&mut self, code: Opcode, op: &str, a: &Zval, b: &Zval) -> Zval {
+        let Some(x) = self.to_number(a, op, a, b) else { return Zval::Undef };
+        let Some(y) = self.to_number(b, op, a, b) else { return Zval::Undef };
+        match code {
+            Opcode::Add => match (x, y) {
+                (Num::Long(x), Num::Long(y)) => match x.checked_add(y) {
+                    Some(r) => Zval::Long(r),
+                    None => Zval::Double(x as f64 + y as f64),
+                },
+                _ => Zval::Double(numf(x) + numf(y)),
+            },
+            Opcode::Sub => match (x, y) {
+                (Num::Long(x), Num::Long(y)) => match x.checked_sub(y) {
+                    Some(r) => Zval::Long(r),
+                    None => Zval::Double(x as f64 - y as f64),
+                },
+                _ => Zval::Double(numf(x) - numf(y)),
+            },
+            Opcode::Mul => match (x, y) {
+                (Num::Long(x), Num::Long(y)) => match x.checked_mul(y) {
+                    Some(r) => Zval::Long(r),
+                    None => Zval::Double(x as f64 * y as f64),
+                },
+                _ => Zval::Double(numf(x) * numf(y)),
+            },
+            Opcode::Div => {
+                if numf(y) == 0.0 {
+                    self.throw_error("DivisionByZeroError", "Division by zero");
+                    return Zval::Undef;
+                }
+                match (x, y) {
+                    (Num::Long(x), Num::Long(y)) => {
+                        if y == -1 && x == i64::MIN {
+                            return Zval::Double(x as f64 / -1.0);
+                        }
+                        if x % y == 0 {
+                            Zval::Long(x / y)
+                        } else {
+                            Zval::Double(x as f64 / y as f64)
+                        }
+                    }
+                    _ => Zval::Double(numf(x) / numf(y)),
+                }
+            }
+            Opcode::Pow => self.pow(x, y),
+            _ => unreachable!(),
+        }
+    }
+
+    /// `pow_function_base`.
+    pub fn pow(&mut self, x: Num, y: Num) -> Zval {
+        if let (Num::Long(b), Num::Long(e)) = (x, y) {
+            if e >= 0 {
+                let mut l1: i64 = 1;
+                let mut l2 = b;
+                let mut i = e;
+                if i == 0 {
+                    return Zval::Long(1);
+                } else if l2 == 0 {
+                    return Zval::Long(0);
+                }
+                // calculate pow(long,long) in O(log exp) operations, bail if overflow
+                while i >= 1 {
+                    if i % 2 != 0 {
+                        match l1.checked_mul(l2) {
+                            Some(v) => l1 = v,
+                            None => {
+                                return Zval::Double(l1 as f64 * (l2 as f64).powf(i as f64));
+                            }
+                        }
+                        i -= 1;
+                    } else {
+                        match l2.checked_mul(l2) {
+                            Some(v) => {
+                                l2 = v;
+                                i /= 2;
+                            }
+                            None => {
+                                return Zval::Double(l1 as f64 * (l2 as f64).powf(i as f64));
+                            }
+                        }
+                    }
+                }
+                return Zval::Long(l1);
+            }
+            if b == 0 {
+                self.deprecated("Power of base 0 and negative exponent is deprecated");
+            }
+            return Zval::Double((b as f64).powf(e as f64));
+        }
+        let (fb, fe) = (numf(x), numf(y));
+        if fb == 0.0 && fe < 0.0 {
+            self.deprecated("Power of base 0 and negative exponent is deprecated");
+        }
+        Zval::Double(fb.powf(fe))
+    }
+
+    pub fn concat(&mut self, a: &Zval, b: &Zval) -> Zval {
+        let Some(x) = self.to_zstr(a) else { return Zval::Undef };
+        let Some(y) = self.to_zstr(b) else { return Zval::Undef };
+        let mut v = Vec::with_capacity(x.len() + y.len());
+        v.extend_from_slice(&x);
+        v.extend_from_slice(&y);
+        Zval::Str(ZStr::new(v))
+    }
+
+    pub fn bw_not(&mut self, a: &Zval) -> Zval {
+        match a {
+            Zval::Long(l) => Zval::Long(!l),
+            Zval::Double(d) => {
+                let l = self.dval_to_lval_safe(*d);
+                Zval::Long(!l)
+            }
+            Zval::Str(s) => Zval::Str(ZStr::new(s.iter().map(|c| !c).collect())),
+            Zval::Ref(r) => {
+                let v = r.get();
+                self.bw_not(&v)
+            }
+            v => {
+                self.type_error(format!("Cannot perform bitwise not on {}", v.value_name_for_bwnot()));
+                Zval::Undef
+            }
+        }
+    }
+
+    // ---- comparison --------------------------------------------------------------------------
+
+    pub fn is_equal(&mut self, a: &Zval, b: &Zval) -> bool {
+        use Zval::*;
+        match (a, b) {
+            (Long(x), Long(y)) => x == y,
+            (Str(x), Str(y)) => {
+                if x.as_bytes() == y.as_bytes() {
+                    return true;
+                }
+                smart_strcmp(x, y) == 0
+            }
+            (Double(x), Double(y)) => x == y,
+            _ => self.compare(a, b) == 0,
+        }
+    }
+
+    /// `zend_compare`.
+    pub fn compare(&mut self, a: &Zval, b: &Zval) -> i32 {
+        use Zval::*;
+        match (a, b) {
+            (Ref(r), _) => {
+                let v = r.get();
+                return self.compare(&v, b);
+            }
+            (_, Ref(r)) => {
+                let v = r.get();
+                return self.compare(a, &v);
+            }
+            (Long(x), Long(y)) => return if x > y { 1 } else if x < y { -1 } else { 0 },
+            (Double(x), Long(y)) => return threeway(*x, *y as f64),
+            (Long(x), Double(y)) => return threeway(*x as f64, *y),
+            (Double(x), Double(y)) => return threeway(*x, *y),
+            (Arr(x), Arr(y)) => return self.compare_arrays(x, y),
+            (Null | Undef, Null | Undef) | (Null | Undef, Bool(false)) | (Bool(false), Null | Undef) => return 0,
+            (Bool(x), Bool(y)) => return (*x as i32) - (*y as i32),
+            (Null | Undef, Bool(true)) => return -1,
+            (Bool(true), Null | Undef) => return 1,
+            (Str(x), Str(y)) => return smart_strcmp(x, y),
+            (Null | Undef, Str(y)) => return if y.is_empty() { 0 } else { -1 },
+            (Str(x), Null | Undef) => return if x.is_empty() { 0 } else { 1 },
+            (Long(x), Str(y)) => return compare_long_to_string(*x, y),
+            (Str(x), Long(y)) => return -compare_long_to_string(*y, x),
+            (Double(x), Str(y)) => {
+                if x.is_nan() {
+                    return 1;
+                }
+                return self.compare_double_to_string(*x, y);
+            }
+            (Str(x), Double(y)) => {
+                if y.is_nan() {
+                    return 1;
+                }
+                return -self.compare_double_to_string(*y, x);
+            }
+            (Obj(_), Null | Undef) => return 1,
+            (Null | Undef, Obj(_)) => return -1,
+            _ => {}
+        }
+        if let (Obj(_), _) | (_, Obj(_)) = (a, b) {
+            let (object, other, obj_lhs) = match a {
+                Obj(o) => (o.clone(), b.clone(), true),
+                _ => (b.as_obj().unwrap().clone(), a.clone(), false),
+            };
+            if let Obj(o2) = &other {
+                if crate::object::ZObj::ptr_eq(&object, o2) {
+                    return 0;
+                }
+                if let Some(r) = crate::builtins::classes::object_compare(self, a, b) {
+                    return r;
+                }
+                return self.compare_objects(a.as_obj().unwrap(), b.as_obj().unwrap());
+            }
+            if let Bool(_) = other {
+                let casted = Bool(true);
+                return if obj_lhs { self.compare(&casted, &other) } else { self.compare(&other, &casted) };
+            }
+            if let Some(r) = crate::builtins::classes::object_compare(self, a, b) {
+                return r;
+            }
+            // object vs scalar: cast object to the other's type
+            let casted = match &other {
+                Str(_) => {
+                    if object.ce().magic.tostring.is_some() {
+                        match self.object_to_string(&object) {
+                            Some(s) => Str(s),
+                            None => return 1,
+                        }
+                    } else {
+                        return if obj_lhs { 1 } else { -1 };
+                    }
+                }
+                Long(_) => {
+                    if let Some(v) = crate::builtins::classes::object_cast_number(self, &object, false) {
+                        v
+                    } else {
+                        self.notice(format!("Object of class {} could not be converted to int", object.class_name().to_string_lossy()));
+                        Long(1)
+                    }
+                }
+                Double(_) => {
+                    if let Some(v) = crate::builtins::classes::object_cast_number(self, &object, true) {
+                        v
+                    } else {
+                        self.notice(format!("Object of class {} could not be converted to float", object.class_name().to_string_lossy()));
+                        Double(1.0)
+                    }
+                }
+                _ => return if obj_lhs { 1 } else { -1 },
+            };
+            return if obj_lhs { self.compare(&casted, &other) } else { self.compare(&other, &casted) };
+        }
+        // remaining scalar mixes involving bool/null/arrays
+        let is_nan = |v: &Zval| matches!(v, Double(d) if d.is_nan());
+        if is_nan(a) || is_nan(b) {
+            if matches!(a, Null | Undef | Bool(false)) {
+                return -1;
+            } else if matches!(a, Bool(true)) || matches!(b, Bool(true)) {
+                return 0;
+            } else if matches!(b, Null | Undef | Bool(false)) {
+                return 1;
+            }
+            let x = convert_scalar_to_number_silent(a);
+            let y = convert_scalar_to_number_silent(b);
+            return self.compare(&x, &y);
+        }
+        match (a, b) {
+            (Null | Undef | Bool(false), _) => {
+                if truthy(b) { -1 } else { 0 }
+            }
+            (Bool(true), _) => {
+                if truthy(b) { 0 } else { 1 }
+            }
+            (_, Null | Undef | Bool(false)) => {
+                if truthy(a) { 1 } else { 0 }
+            }
+            (_, Bool(true)) => {
+                if truthy(a) { 0 } else { -1 }
+            }
+            (Arr(_), _) => 1,
+            (_, Arr(_)) => -1,
+            _ => {
+                let x = convert_scalar_to_number_silent(a);
+                let y = convert_scalar_to_number_silent(b);
+                self.compare(&x, &y)
+            }
+        }
+    }
+
+    fn compare_double_to_string(&mut self, d: f64, s: &[u8]) -> i32 {
+        match is_numeric_str(s, false) {
+            Some(NumInfo { num: Num::Long(l), .. }) => threeway(d, l as f64),
+            Some(NumInfo { num: Num::Double(x), .. }) => threeway(d, x),
+            None => {
+                let ds = super::fmt::format_double_prec(d, self.precision);
+                strcmp_norm(ds.as_bytes(), s)
+            }
+        }
+    }
+
+    /// `zend_compare_arrays` (`zend_hash_compare`, unordered).
+    pub fn compare_arrays(&mut self, x: &Rc<ZArray>, y: &Rc<ZArray>) -> i32 {
+        if Rc::ptr_eq(x, y) {
+            return 0;
+        }
+        let d = x.len() as i64 - y.len() as i64;
+        if d != 0 {
+            return if d > 0 { 1 } else { -1 };
+        }
+        for (k, v) in x.iter() {
+            let Some(w) = y.get(k) else { return 1 };
+            let (v, w) = (v.clone(), w.clone());
+            let r = self.compare(&v, &w);
+            if r != 0 {
+                return r;
+            }
+        }
+        0
+    }
+
+    /// Ordered comparison used by `==` on arrays inside `array_*` helpers.
+    pub fn compare_objects(&mut self, a: &crate::object::ZObj, b: &crate::object::ZObj) -> i32 {
+        if !Rc::ptr_eq(a.ce(), b.ce()) {
+            return 1;
+        }
+        let n = a.props.borrow().len();
+        for i in 0..n {
+            let p1 = a.props.borrow()[i].clone();
+            let p2 = b.props.borrow()[i].clone();
+            match (p1.is_undef(), p2.is_undef()) {
+                (false, false) => {
+                    let r = self.compare(&p1, &p2);
+                    if r != 0 {
+                        return r;
+                    }
+                }
+                (true, true) => {}
+                _ => return 1,
+            }
+        }
+        // dynamic properties
+        let da = a.dyn_props.borrow().as_ref().map(|d| (**d).clone());
+        let db = b.dyn_props.borrow().as_ref().map(|d| (**d).clone());
+        match (da, db) {
+            (None, None) => 0,
+            (Some(x), None) => {
+                if x.is_empty() {
+                    0
+                } else {
+                    1
+                }
+            }
+            (None, Some(y)) => {
+                if y.is_empty() {
+                    0
+                } else {
+                    -1
+                }
+            }
+            (Some(x), Some(y)) => self.compare_arrays(&Rc::new(x), &Rc::new(y)),
+        }
+    }
+
+    // ---- increment / decrement -------------------------------------------------------------
+
+    /// `increment_function`; returns the new value.
+    pub fn increment(&mut self, v: &Zval) -> Zval {
+        match v {
+            Zval::Long(l) => match l.checked_add(1) {
+                Some(r) => Zval::Long(r),
+                None => Zval::Double(*l as f64 + 1.0),
+            },
+            Zval::Double(d) => Zval::Double(d + 1.0),
+            Zval::Undef | Zval::Null => Zval::Long(1),
+            Zval::Bool(_) => {
+                self.warn(format!("Increment on type bool has no effect, this will change in the next major version of PHP"));
+                v.clone()
+            }
+            Zval::Str(s) => {
+                if s.is_empty() {
+                    self.deprecated("Increment on non-alphanumeric string is deprecated");
+                    return Zval::str("1");
+                }
+                match is_numeric_str(s, false) {
+                    Some(NumInfo { num: Num::Long(l), .. }) => match l.checked_add(1) {
+                        Some(r) => Zval::Long(r),
+                        None => Zval::Double(l as f64 + 1.0),
+                    },
+                    Some(NumInfo { num: Num::Double(d), .. }) => Zval::Double(d + 1.0),
+                    None => {
+                        if !s.iter().all(|c| c.is_ascii_alphanumeric()) {
+                            self.deprecated("Increment on non-alphanumeric string is deprecated");
+                        }
+                        Zval::Str(ZStr::new(str_increment(s)))
+                    }
+                }
+            }
+            Zval::Arr(_) => {
+                self.type_error("Cannot increment array");
+                Zval::Undef
+            }
+            Zval::Obj(o) => {
+                if let Some(Num::Long(l)) = crate::builtins::classes::object_do_operation_number(self, o) {
+                    return Zval::Long(l + 1);
+                }
+                self.type_error(format!("Cannot increment {}", o.class_name().to_string_lossy()));
+                Zval::Undef
+            }
+            Zval::Ref(r) => {
+                let x = r.get();
+                self.increment(&x)
+            }
+        }
+    }
+
+    pub fn decrement(&mut self, v: &Zval) -> Zval {
+        match v {
+            Zval::Long(l) => match l.checked_sub(1) {
+                Some(r) => Zval::Long(r),
+                None => Zval::Double(*l as f64 - 1.0),
+            },
+            Zval::Double(d) => Zval::Double(d - 1.0),
+            Zval::Undef | Zval::Null => {
+                self.warn("Decrement on type null has no effect, this will change in the next major version of PHP");
+                Zval::Null
+            }
+            Zval::Bool(_) => {
+                self.warn("Decrement on type bool has no effect, this will change in the next major version of PHP");
+                v.clone()
+            }
+            Zval::Str(s) => {
+                if s.is_empty() {
+                    self.deprecated("Decrement on empty string is deprecated as it is non-numeric");
+                    return Zval::Long(-1);
+                }
+                match is_numeric_str(s, false) {
+                    Some(NumInfo { num: Num::Long(l), .. }) => match l.checked_sub(1) {
+                        Some(r) => Zval::Long(r),
+                        None => Zval::Double(l as f64 - 1.0),
+                    },
+                    Some(NumInfo { num: Num::Double(d), .. }) => Zval::Double(d - 1.0),
+                    None => {
+                        self.deprecated("Decrement on non-numeric string has no effect and is deprecated");
+                        v.clone()
+                    }
+                }
+            }
+            Zval::Arr(_) => {
+                self.type_error("Cannot decrement array");
+                Zval::Undef
+            }
+            Zval::Obj(o) => {
+                if let Some(Num::Long(l)) = crate::builtins::classes::object_do_operation_number(self, o) {
+                    return Zval::Long(l - 1);
+                }
+                self.type_error(format!("Cannot decrement {}", o.class_name().to_string_lossy()));
+                Zval::Undef
+            }
+            Zval::Ref(r) => {
+                let x = r.get();
+                self.decrement(&x)
+            }
+        }
+    }
+
+    // ---- casts ---------------------------------------------------------------------------------
+
+    /// `(array)` cast.
+    pub fn to_array_cast(&mut self, v: &Zval) -> Zval {
+        match v {
+            Zval::Arr(_) => v.clone(),
+            Zval::Undef | Zval::Null => Zval::new_arr(),
+            Zval::Obj(o) => Zval::arr(self.object_to_array(o, false)),
+            Zval::Ref(r) => {
+                let x = r.get();
+                self.to_array_cast(&x)
+            }
+            v => Zval::arr(ZArray::from_list(vec![v.clone()])),
+        }
+    }
+
+    /// `(object)` cast.
+    pub fn to_object_cast(&mut self, v: &Zval) -> Zval {
+        match v {
+            Zval::Obj(_) => v.clone(),
+            Zval::Arr(a) => {
+                let o = self.new_stdclass();
+                let mut d = ZArray::new();
+                for (k, v) in a.iter() {
+                    // integer keys become string property names
+                    let key = match k {
+                        Key::Int(i) => Key::Str(ZStr::new(long_to_bytes(*i))),
+                        k => k.clone(),
+                    };
+                    d.set(key, v.clone());
+                }
+                *o.dyn_props.borrow_mut() = Some(Box::new(d));
+                Zval::Obj(o)
+            }
+            Zval::Undef | Zval::Null => Zval::Obj(self.new_stdclass()),
+            Zval::Ref(r) => {
+                let x = r.get();
+                self.to_object_cast(&x)
+            }
+            v => {
+                let o = self.new_stdclass();
+                let mut d = ZArray::new();
+                d.set(Key::from("scalar"), v.clone());
+                *o.dyn_props.borrow_mut() = Some(Box::new(d));
+                Zval::Obj(o)
+            }
+        }
+    }
+
+    pub fn cast(&mut self, kind: u32, v: &Zval) -> Zval {
+        use crate::compile::expr::*;
+        match kind {
+            CAST_NULL => Zval::Null,
+            CAST_BOOL => Zval::Bool(self.is_true(v)),
+            CAST_LONG => Zval::Long(self.to_long_cast(v)),
+            CAST_DOUBLE => Zval::Double(self.to_double_cast(v)),
+            CAST_STRING => match self.to_zstr(v) {
+                Some(s) => Zval::Str(s),
+                None => Zval::Undef,
+            },
+            CAST_ARRAY => self.to_array_cast(v),
+            CAST_OBJECT => self.to_object_cast(v),
+            _ => v.clone(),
+        }
+    }
+}
+
+fn numf(n: Num) -> f64 {
+    match n {
+        Num::Long(l) => l as f64,
+        Num::Double(d) => d,
+    }
+}
+
+fn compare_long_to_string(l: i64, s: &[u8]) -> i32 {
+    match is_numeric_str(s, false) {
+        Some(NumInfo { num: Num::Long(sl), .. }) => {
+            if l > sl {
+                1
+            } else if l < sl {
+                -1
+            } else {
+                0
+            }
+        }
+        Some(NumInfo { num: Num::Double(d), .. }) => threeway(l as f64, d),
+        None => strcmp_norm(&long_to_bytes(l), s),
+    }
+}
+
+/// `_zendi_convert_scalar_to_number_silent`.
+fn convert_scalar_to_number_silent(v: &Zval) -> Zval {
+    match v {
+        Zval::Undef | Zval::Null | Zval::Bool(false) => Zval::Long(0),
+        Zval::Bool(true) => Zval::Long(1),
+        Zval::Str(s) => match is_numeric_str(s, true) {
+            Some(NumInfo { num: Num::Long(l), .. }) => Zval::Long(l),
+            Some(NumInfo { num: Num::Double(d), .. }) => Zval::Double(d),
+            None => Zval::Long(0),
+        },
+        Zval::Obj(_) => Zval::Long(1),
+        v => v.clone(),
+    }
+}
+
+/// Type name used in "Unsupported operand types" (`zend_zval_type_name`).
+pub fn binop_type_name(v: &Zval) -> String {
+    match v {
+        Zval::Obj(o) => o.class_name().to_string_lossy(),
+        Zval::Ref(r) => binop_type_name(&r.borrow()),
+        v => v.type_name().to_string(),
+    }
+}
+
+impl Zval {
+    fn value_name_for_bwnot(&self) -> String {
+        match self {
+            Zval::Obj(o) => o.class_name().to_string_lossy(),
+            v => v.type_name().to_string(),
+        }
+    }
+}
+
+/// Convert a Zval into an array key (`zend_fetch_dimension_address_inner`
+/// key handling, without diagnostics). None for illegal offset types.
+pub fn zval_to_key_silent(v: &Zval) -> Option<Key> {
+    match v {
+        Zval::Long(l) => Some(Key::Int(*l)),
+        Zval::Str(s) => Some(Key::from_zstr(s)),
+        Zval::Undef | Zval::Null => Some(Key::Str(ZStr::empty())),
+        Zval::Bool(b) => Some(Key::Int(*b as i64)),
+        Zval::Double(d) => Some(Key::Int(dval_to_lval_silent(*d))),
+        Zval::Ref(r) => zval_to_key_silent(&r.borrow()),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn unused_e() -> i64 {
+    E::ALL
+}

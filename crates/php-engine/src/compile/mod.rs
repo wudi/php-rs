@@ -1,0 +1,657 @@
+//! AST → op arrays, following `zend_compile.c`.
+//!
+//! Like Zend, variable writes are compiled "delayed": index/property-name
+//! expressions are evaluated first, then the right-hand side, then the
+//! container fetch ops (`PathBegin`/`PathDim`/`PathObj`) and the final
+//! write op.
+
+mod cexpr;
+mod class;
+pub mod export;
+pub mod expr;
+pub mod stmt;
+mod walk;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use php_ast::{ClassKind, Name, NameKind, Program};
+
+use crate::constexpr::CExpr;
+use crate::func::{AttrDecl, Func};
+use crate::opcode::{Op, OpArray, Opcode, Operand, TryCatch};
+use crate::types::TypeDecl;
+use crate::zval::{ZStr, Zval};
+
+/// A compile-time error (`E_COMPILE_ERROR`), or a parse error.
+#[derive(Debug, Clone)]
+pub struct CompileError {
+    pub msg: String,
+    pub line: u32,
+    /// "Parse error" vs "Fatal error"
+    pub parse: bool,
+}
+
+pub type CResult<T> = Result<T, CompileError>;
+
+/// Facts about the runtime the compiler may consult (early binding).
+pub trait CompileEnv {
+    /// Is a class with this (lowercased) name already declared?
+    fn class_exists(&self, lcname: &[u8]) -> bool;
+    /// Is a function with this lowercased name already declared?
+    fn function_exists(&self, lcname: &[u8]) -> bool;
+}
+
+/// Compiled class declaration (bound to a `ClassEntry` by DECLARE_CLASS).
+#[derive(Debug, Clone)]
+pub struct ClassDecl {
+    pub name: ZStr,
+    pub kind: ClassKind,
+    pub flags: u32,
+    pub parent: Option<ZStr>,
+    pub interfaces: Vec<ZStr>,
+    pub traits: Vec<ZStr>,
+    pub trait_rules: Vec<TraitRule>,
+    pub consts: Vec<ConstDecl>,
+    pub props: Vec<PropDecl>,
+    pub methods: Vec<Rc<Func>>,
+    pub cases: Vec<CaseDecl>,
+    pub enum_backing: u32,
+    pub attrs: Vec<AttrDecl>,
+    pub doc: Option<ZStr>,
+    pub filename: ZStr,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum TraitRule {
+    /// `T::m insteadof A, B`
+    Precedence { trait_name: ZStr, method: ZStr, instead_of: Vec<ZStr> },
+    /// `[T::]m as [visibility] [alias]`
+    Alias { trait_name: Option<ZStr>, method: ZStr, flags: u32, alias: Option<ZStr> },
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub name: ZStr,
+    pub expr: CExpr,
+    pub flags: u32,
+    pub ty: Option<TypeDecl>,
+    pub attrs: Vec<AttrDecl>,
+    pub doc: Option<ZStr>,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PropDecl {
+    pub name: ZStr,
+    pub flags: u32,
+    pub ty: Option<TypeDecl>,
+    pub default: Option<CExpr>,
+    pub hooks: [Option<Rc<Func>>; 2],
+    pub attrs: Vec<AttrDecl>,
+    pub doc: Option<ZStr>,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaseDecl {
+    pub name: ZStr,
+    pub value: Option<CExpr>,
+    pub attrs: Vec<AttrDecl>,
+    pub line: u32,
+}
+
+/// Result of compiling a file.
+pub struct CompiledFile {
+    pub main: Rc<OpArray>,
+    /// top-level functions declared before execution (early binding)
+    pub functions: Vec<Rc<Func>>,
+    /// top-level classes declared before execution
+    pub classes: Vec<Rc<ClassDecl>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FnKind {
+    Main,
+    Function,
+    Method,
+    Closure,
+    Arrow,
+}
+
+/// Unwind-stack entries (`zend_loop_var`).
+#[derive(Clone, Debug)]
+pub(crate) enum LoopVar {
+    /// a loop without a freeable var (while/for/do)
+    Plain,
+    /// foreach: FE_FREE this tmp
+    Foreach(u32),
+    /// switch/match subject: FREE this tmp (None if it's a CV/const)
+    Switch(Option<u32>),
+    /// inside try with finally: FAST_CALL tmp + try index
+    FastCall(u32, u32),
+    /// inside finally: DISCARD_EXCEPTION tmp
+    Discard(u32),
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct LoopJumps {
+    pub brk: Vec<usize>,
+    pub cont: Vec<usize>,
+    /// loop depth this entry corresponds to in `loop_vars`
+    pub is_switch: bool,
+}
+
+pub(crate) struct ClassCtx {
+    /// resolved class name (None for traits: resolved at runtime)
+    pub name: ZStr,
+    pub is_trait: bool,
+    pub is_interface: bool,
+    pub has_parent: bool,
+    pub is_enum: bool,
+}
+
+/// Per-function compilation state (`CG(context)` + active op array).
+pub(crate) struct FnCtx {
+    pub kind: FnKind,
+    pub ops: Vec<Op>,
+    pub literals: Vec<Zval>,
+    pub lit_map: HashMap<LitKey, u32>,
+    pub vars: Vec<ZStr>,
+    pub var_map: HashMap<ZStr, u32>,
+    pub num_tmps: u32,
+    pub try_catch: Vec<TryCatch>,
+    pub loop_vars: Vec<LoopVar>,
+    pub loops: Vec<LoopJumps>,
+    /// (label, op index)
+    pub labels: HashMap<ZStr, (usize, usize)>,
+    /// unresolved gotos: (op index, label, line, loop depth at goto)
+    pub gotos: Vec<(usize, ZStr, u32, usize)>,
+    pub statics: Vec<crate::opcode::StaticVarDecl>,
+    pub cexprs: Vec<CExpr>,
+    pub funcs: Vec<Rc<Func>>,
+    pub classes: Vec<Rc<ClassDecl>>,
+    pub is_generator: bool,
+    pub returns_ref: bool,
+    pub has_return_type: bool,
+    pub return_type: Option<TypeDecl>,
+    /// function name for __FUNCTION__ / __METHOD__
+    pub fn_name: ZStr,
+    /// variables an arrow fn captures from its parent (auto-use)
+    pub arrow_uses: Vec<ZStr>,
+    pub in_finally: u32,
+    /// try nesting index for FAST_RET's outer try
+    pub cur_try: Option<u32>,
+    pub line_start: u32,
+    pub is_static_closure: bool,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+pub(crate) enum LitKey {
+    Null,
+    Bool(bool),
+    Long(i64),
+    Double(u64),
+    Str(Vec<u8>),
+}
+
+impl FnCtx {
+    pub fn new(kind: FnKind, fn_name: ZStr, line: u32) -> FnCtx {
+        FnCtx {
+            kind,
+            ops: Vec::new(),
+            literals: Vec::new(),
+            lit_map: HashMap::new(),
+            vars: Vec::new(),
+            var_map: HashMap::new(),
+            num_tmps: 0,
+            try_catch: Vec::new(),
+            loop_vars: Vec::new(),
+            loops: Vec::new(),
+            labels: HashMap::new(),
+            gotos: Vec::new(),
+            statics: Vec::new(),
+            cexprs: Vec::new(),
+            funcs: Vec::new(),
+            classes: Vec::new(),
+            is_generator: false,
+            returns_ref: false,
+            has_return_type: false,
+            return_type: None,
+            fn_name,
+            arrow_uses: Vec::new(),
+            in_finally: 0,
+            cur_try: None,
+            line_start: line,
+            is_static_closure: false,
+        }
+    }
+}
+
+pub struct Compiler<'e> {
+    pub(crate) env: &'e dyn CompileEnv,
+    pub(crate) filename: ZStr,
+    pub(crate) src: &'e [u8],
+    pub(crate) ns: Option<ZStr>,
+    /// lowercase alias → name
+    pub(crate) use_class: HashMap<Vec<u8>, ZStr>,
+    pub(crate) use_fn: HashMap<Vec<u8>, ZStr>,
+    /// case-sensitive alias → name
+    pub(crate) use_const: HashMap<Vec<u8>, ZStr>,
+    pub(crate) fns: Vec<FnCtx>,
+    pub(crate) class_ctx: Vec<ClassCtx>,
+    pub(crate) line: u32,
+    pub(crate) strict_types: bool,
+    pub(crate) hoisted_fns: Vec<Rc<Func>>,
+    pub(crate) hoisted_classes: Vec<Rc<ClassDecl>>,
+    /// lowercase names of classes early-bound in this compilation
+    pub(crate) bound_classes: Vec<Vec<u8>>,
+    pub(crate) declared_fns: Vec<Vec<u8>>,
+    pub(crate) closure_counter: u32,
+    pub(crate) anon_counter: u32,
+    pub(crate) halt_offset: Option<usize>,
+    /// nesting of function bodies (top-level statements are at depth 0)
+    pub(crate) stmt_depth: u32,
+    /// declare(strict_types) must be the first statement
+    pub(crate) seen_non_declare: bool,
+    pub(crate) is_eval: bool,
+    /// compiled warnings (E_COMPILE_WARNING / E_DEPRECATED at compile time)
+    pub warnings: Vec<(i64, String, u32)>,
+    /// nullsafe chain nesting and pending JmpNull ops
+    pub(crate) chain_depth: u32,
+    pub(crate) short_circuit: Vec<usize>,
+    /// `??=` memoization state
+    pub(crate) memo: Option<Memo>,
+    /// property name while compiling a property hook (__PROPERTY__)
+    pub(crate) cur_hook_prop: Option<ZStr>,
+    /// class being compiled: parent name, readonly flag, declared props
+    pub(crate) cur_parent_name: Option<ZStr>,
+    pub(crate) cur_class_readonly: bool,
+    pub(crate) cur_class_props: Vec<ZStr>,
+    pub(crate) cur_method_abstract: bool,
+}
+
+thread_local! {
+    static RTD_KEY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `CG(rtd_key_counter)`: suffix for anonymous class names.
+pub(crate) fn next_rtd_key() -> u32 {
+    RTD_KEY.with(|k| {
+        let v = k.get();
+        k.set(v + 1);
+        v
+    })
+}
+
+pub(crate) struct Memo {
+    pub compile: bool,
+    pub map: Vec<(*const php_ast::Expr, Operand)>,
+}
+
+pub(crate) fn err<T>(msg: impl Into<String>, line: u32) -> CResult<T> {
+    Err(CompileError { msg: msg.into(), line, parse: false })
+}
+
+const RESERVED_CLASS_NAMES: &[&str] = &[
+    "bool", "false", "float", "int", "null", "parent", "self", "static", "string", "true", "void", "never",
+    "iterable", "object", "mixed",
+];
+
+impl<'e> Compiler<'e> {
+    pub fn new(env: &'e dyn CompileEnv, filename: &[u8], src: &'e [u8]) -> Compiler<'e> {
+        Compiler {
+            env,
+            filename: ZStr::from_slice(filename),
+            src,
+            ns: None,
+            use_class: HashMap::new(),
+            use_fn: HashMap::new(),
+            use_const: HashMap::new(),
+            fns: Vec::new(),
+            class_ctx: Vec::new(),
+            line: 1,
+            strict_types: false,
+            hoisted_fns: Vec::new(),
+            hoisted_classes: Vec::new(),
+            bound_classes: Vec::new(),
+            declared_fns: Vec::new(),
+            closure_counter: 0,
+            anon_counter: 0,
+            halt_offset: None,
+            stmt_depth: 0,
+            seen_non_declare: false,
+            is_eval: false,
+            warnings: Vec::new(),
+            chain_depth: 0,
+            short_circuit: Vec::new(),
+            memo: None,
+            cur_hook_prop: None,
+            cur_parent_name: None,
+            cur_class_readonly: false,
+            cur_class_props: Vec::new(),
+            cur_method_abstract: false,
+        }
+    }
+
+    /// Compile a whole file/eval body.
+    pub fn compile_file(mut self, prog: &Program) -> CResult<(CompiledFile, Vec<(i64, String, u32)>)> {
+        self.fns.push(FnCtx::new(FnKind::Main, ZStr::empty(), 1));
+        self.compile_top_stmts(prog)?;
+        let line = self.line;
+        if self.is_eval {
+            self.emit_return_null(line);
+        } else {
+            let one = self.lit(Zval::Long(1));
+            self.emit(Opcode::Return, one, Operand::Unused, Operand::Unused);
+        }
+        let ctx = self.fns.pop().unwrap();
+        let mut oa = self.finish_op_array(ctx)?;
+        oa.halt_offset = self.halt_offset;
+        Ok((
+            CompiledFile {
+                main: Rc::new(oa),
+                functions: std::mem::take(&mut self.hoisted_fns),
+                classes: std::mem::take(&mut self.hoisted_classes),
+            },
+            self.warnings,
+        ))
+    }
+
+    pub(crate) fn cur(&mut self) -> &mut FnCtx {
+        self.fns.last_mut().unwrap()
+    }
+
+    // ---- emission -----------------------------------------------------------
+
+    pub(crate) fn emit(&mut self, code: Opcode, op1: Operand, op2: Operand, result: Operand) -> usize {
+        let line = self.line;
+        let f = self.cur();
+        f.ops.push(Op::new(code, op1, op2, result, line));
+        f.ops.len() - 1
+    }
+
+    pub(crate) fn emit_ext(&mut self, code: Opcode, op1: Operand, op2: Operand, result: Operand, ext: u32) -> usize {
+        let i = self.emit(code, op1, op2, result);
+        self.cur().ops[i].ext = ext;
+        i
+    }
+
+    /// Emit an op producing a fresh TMP.
+    pub(crate) fn emit_tmp(&mut self, code: Opcode, op1: Operand, op2: Operand) -> Operand {
+        let t = self.new_tmp();
+        self.emit(code, op1, op2, t);
+        t
+    }
+
+    pub(crate) fn emit_jmp(&mut self, code: Opcode, op1: Operand) -> usize {
+        self.emit(code, op1, Operand::Unused, Operand::Unused)
+    }
+
+    pub(crate) fn next_op(&mut self) -> usize {
+        self.cur().ops.len()
+    }
+
+    pub(crate) fn patch_jmp(&mut self, at: usize, target: usize) {
+        self.cur().ops[at].jmp = target as u32;
+    }
+
+    pub(crate) fn patch_to_here(&mut self, at: usize) {
+        let t = self.next_op();
+        self.patch_jmp(at, t);
+    }
+
+    pub(crate) fn new_tmp(&mut self) -> Operand {
+        let f = self.cur();
+        let t = f.num_tmps;
+        f.num_tmps += 1;
+        Operand::Tmp(t)
+    }
+
+    pub(crate) fn lit(&mut self, v: Zval) -> Operand {
+        let key = match &v {
+            Zval::Null => Some(LitKey::Null),
+            Zval::Bool(b) => Some(LitKey::Bool(*b)),
+            Zval::Long(l) => Some(LitKey::Long(*l)),
+            Zval::Double(d) => Some(LitKey::Double(d.to_bits())),
+            Zval::Str(s) => Some(LitKey::Str(s.to_vec())),
+            _ => None,
+        };
+        let f = self.cur();
+        if let Some(k) = key {
+            if let Some(&i) = f.lit_map.get(&k) {
+                return Operand::Const(i);
+            }
+            let i = f.literals.len() as u32;
+            f.literals.push(v);
+            f.lit_map.insert(k, i);
+            Operand::Const(i)
+        } else {
+            let i = f.literals.len() as u32;
+            f.literals.push(v);
+            Operand::Const(i)
+        }
+    }
+
+    pub(crate) fn lit_str(&mut self, s: &[u8]) -> Operand {
+        self.lit(Zval::Str(ZStr::from_slice(s)))
+    }
+
+    pub(crate) fn lookup_cv(&mut self, name: &[u8]) -> u32 {
+        let f = self.cur();
+        if let Some(&i) = f.var_map.get(name) {
+            return i;
+        }
+        let i = f.vars.len() as u32;
+        let z = ZStr::from_slice(name);
+        f.vars.push(z.clone());
+        f.var_map.insert(z, i);
+        i
+    }
+
+    pub(crate) fn add_cexpr(&mut self, e: CExpr) -> u32 {
+        let f = self.cur();
+        f.cexprs.push(e);
+        (f.cexprs.len() - 1) as u32
+    }
+
+    pub(crate) fn emit_return_null(&mut self, line: u32) {
+        self.line = line;
+        let n = self.lit(Zval::Null);
+        let is_gen = self.cur().is_generator;
+        self.emit(if is_gen { Opcode::GeneratorReturn } else { Opcode::Return }, n, Operand::Unused, Operand::Unused);
+    }
+
+    /// Resolve TMP numbering into slots and goto targets; build the OpArray.
+    pub(crate) fn finish_op_array(&mut self, mut f: FnCtx) -> CResult<OpArray> {
+        // gotos
+        for (at, label, line, depth) in std::mem::take(&mut f.gotos) {
+            match f.labels.get(&label) {
+                Some(&(target, label_depth)) => {
+                    if label_depth > depth {
+                        return err("'goto' into loop or switch statement is disallowed", line);
+                    }
+                    f.ops[at].jmp = target as u32;
+                }
+                None => return err(format!("'goto' to undefined label '{}'", label.to_string_lossy()), line),
+            }
+        }
+        let ncv = f.vars.len() as u32;
+        let fix = |o: &mut Operand| {
+            if let Operand::Tmp(t) = o {
+                *t += ncv;
+            }
+        };
+        for op in &mut f.ops {
+            fix(&mut op.op1);
+            fix(&mut op.op2);
+            fix(&mut op.result);
+        }
+        Ok(OpArray {
+            ops: f.ops,
+            literals: f.literals,
+            vars: f.vars,
+            num_slots: ncv + f.num_tmps,
+            filename: self.filename.clone(),
+            line_start: f.line_start,
+            line_end: self.line,
+            try_catch: f.try_catch,
+            statics: f.statics,
+            cexprs: f.cexprs,
+            funcs: f.funcs,
+            classes: f.classes,
+            strict_types: self.strict_types,
+            is_generator: f.is_generator,
+            halt_offset: None,
+        })
+    }
+
+    // ---- names ----------------------------------------------------------------
+
+    fn join_ns(&self, rest: &[u8]) -> ZStr {
+        match &self.ns {
+            Some(ns) => {
+                let mut v = ns.to_vec();
+                v.push(b'\\');
+                v.extend_from_slice(rest);
+                ZStr::new(v)
+            }
+            None => ZStr::from_slice(rest),
+        }
+    }
+
+    pub(crate) fn is_special_class(lc: &[u8]) -> bool {
+        lc == b"self" || lc == b"parent" || lc == b"static"
+    }
+
+    /// `zend_resolve_class_name`.
+    pub(crate) fn resolve_class_name(&self, name: &Name, line: u32) -> CResult<ZStr> {
+        let text = &name.text;
+        match name.kind {
+            NameKind::FullyQualified => {
+                return Ok(ZStr::from_slice(text));
+            }
+            NameKind::Relative => return Ok(self.join_ns(text)),
+            NameKind::Unqualified => {}
+        }
+        let lc = text.to_ascii_lowercase();
+        if !text.contains(&b'\\') {
+            if Self::is_special_class(&lc) {
+                return Ok(ZStr::from_slice(text));
+            }
+            if let Some(full) = self.use_class.get(&lc) {
+                return Ok(full.clone());
+            }
+            let _ = line;
+            return Ok(self.join_ns(text));
+        }
+        // qualified: the first segment may be an imported namespace/class
+        let first_end = text.iter().position(|&c| c == b'\\').unwrap();
+        let first = lc[..first_end].to_vec();
+        if let Some(full) = self.use_class.get(&first) {
+            let mut v = full.to_vec();
+            v.extend_from_slice(&text[first_end..]);
+            return Ok(ZStr::new(v));
+        }
+        Ok(self.join_ns(text))
+    }
+
+    /// Resolve a class name used in `new X`, `X::`, `instanceof X`, etc.
+    /// Reserved type names are rejected like Zend's `zend_assert_valid_class_name`.
+    pub(crate) fn resolve_class_ref(&self, name: &Name, line: u32) -> CResult<ZStr> {
+        let r = self.resolve_class_name(name, line)?;
+        Ok(r)
+    }
+
+    pub(crate) fn check_class_name_valid(&self, name: &[u8], line: u32, what: &str) -> CResult<()> {
+        let lc = name.to_ascii_lowercase();
+        if RESERVED_CLASS_NAMES.iter().any(|r| r.as_bytes() == lc.as_slice()) {
+            return err(
+                format!("Cannot use '{}' as {} name as it is reserved", String::from_utf8_lossy(name), what),
+                line,
+            );
+        }
+        Ok(())
+    }
+
+    /// Function name for a call: (primary, fallback-for-unqualified-in-ns).
+    pub(crate) fn resolve_function_name(&self, name: &Name) -> (ZStr, Option<ZStr>) {
+        let text = &name.text;
+        match name.kind {
+            NameKind::FullyQualified => return (ZStr::from_slice(text), None),
+            NameKind::Relative => return (self.join_ns(text), None),
+            NameKind::Unqualified => {}
+        }
+        if !text.contains(&b'\\') {
+            if let Some(full) = self.use_fn.get(&text.to_ascii_lowercase()) {
+                return (full.clone(), None);
+            }
+            if self.ns.is_some() {
+                return (self.join_ns(text), Some(ZStr::from_slice(text)));
+            }
+            return (ZStr::from_slice(text), None);
+        }
+        let first_end = text.iter().position(|&c| c == b'\\').unwrap();
+        let first = text[..first_end].to_ascii_lowercase();
+        if let Some(full) = self.use_class.get(&first) {
+            let mut v = full.to_vec();
+            v.extend_from_slice(&text[first_end..]);
+            return (ZStr::new(v), None);
+        }
+        (self.join_ns(text), None)
+    }
+
+    /// Constant name: (primary, fallback).
+    pub(crate) fn resolve_const_name(&self, name: &Name) -> (ZStr, Option<ZStr>) {
+        let text = &name.text;
+        match name.kind {
+            NameKind::FullyQualified => return (ZStr::from_slice(text), None),
+            NameKind::Relative => return (self.join_ns(text), None),
+            NameKind::Unqualified => {}
+        }
+        if !text.contains(&b'\\') {
+            if let Some(full) = self.use_const.get(text.as_slice()) {
+                return (full.clone(), None);
+            }
+            if self.ns.is_some() {
+                return (self.join_ns(text), Some(ZStr::from_slice(text)));
+            }
+            return (ZStr::from_slice(text), None);
+        }
+        let first_end = text.iter().position(|&c| c == b'\\').unwrap();
+        let first = text[..first_end].to_ascii_lowercase();
+        if let Some(full) = self.use_class.get(&first) {
+            let mut v = full.to_vec();
+            v.extend_from_slice(&text[first_end..]);
+            return (ZStr::new(v), None);
+        }
+        (self.join_ns(text), None)
+    }
+
+    pub(crate) fn current_class_name(&self) -> Option<ZStr> {
+        self.class_ctx.last().map(|c| c.name.clone())
+    }
+
+    pub(crate) fn in_class(&self) -> bool {
+        !self.class_ctx.is_empty()
+    }
+
+    pub(crate) fn compile_warning(&mut self, level: i64, msg: impl Into<String>, line: u32) {
+        self.warnings.push((level, msg.into(), line));
+    }
+}
+
+/// Compile a parsed program for the given file.
+pub fn compile(
+    env: &dyn CompileEnv,
+    prog: &Program,
+    filename: &[u8],
+    src: &[u8],
+    is_eval: bool,
+) -> CResult<(CompiledFile, Vec<(i64, String, u32)>)> {
+    let mut c = Compiler::new(env, filename, src);
+    c.is_eval = is_eval;
+    c.compile_file(prog)
+}

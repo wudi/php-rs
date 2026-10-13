@@ -1,0 +1,1469 @@
+//! Object handlers (`zend_object_handlers.c`): properties, methods,
+//! instantiation, cloning, casts, ArrayAccess.
+
+use std::rc::Rc;
+
+use super::paths::{follow, FetchMode, Keep, Loc};
+use super::Vm;
+use crate::array::{Key, ZArray};
+use crate::class::{ClassEntry, PropInfo};
+use crate::func::{acc, Func};
+use crate::object::{Extra, ZObj, SLOT_RO_INIT, SLOT_UNSET};
+use crate::zval::{ZRef, ZStr, Zval};
+
+const GUARD_GET: u8 = 1;
+const GUARD_SET: u8 = 2;
+const GUARD_ISSET: u8 = 4;
+const GUARD_UNSET: u8 = 8;
+
+/// Result of `zend_get_property_offset`.
+pub(crate) enum PropLookup {
+    Slot(usize, Rc<PropInfo>),
+    Dynamic,
+    Hooked(Rc<PropInfo>),
+    /// visibility violation (info for the message)
+    Wrong(Rc<PropInfo>),
+}
+
+pub fn visibility_str(flags: u32) -> &'static str {
+    if flags & acc::PRIVATE != 0 {
+        "private"
+    } else if flags & acc::PROTECTED != 0 {
+        "protected"
+    } else {
+        "public"
+    }
+}
+
+/// `zend_check_protected`.
+pub fn check_protected(ce: &ClassEntry, scope: Option<&Rc<ClassEntry>>) -> bool {
+    let Some(scope) = scope else { return false };
+    let mut c = Some(ce);
+    while let Some(x) = c {
+        if x.id == scope.id {
+            return true;
+        }
+        c = x.parent.as_deref();
+    }
+    let mut c = Some(scope.as_ref());
+    while let Some(x) = c {
+        if x.id == ce.id {
+            return true;
+        }
+        c = x.parent.as_deref();
+    }
+    false
+}
+
+/// Root class declaring a method (`zend_get_function_root_class`).
+fn root_class(f: &Func) -> Option<Rc<ClassEntry>> {
+    f.scope.map(crate::class::class_by_id)
+}
+
+impl Vm {
+    pub(crate) fn frame_strict(&self, fi: usize) -> bool {
+        match self.frames.get(fi).and_then(|f| f.oa.as_ref()) {
+            Some(oa) => oa.strict_types,
+            None => {
+                // internal frame: strictness of the calling user code
+                self.user_frame_idx()
+                    .and_then(|i| self.frames[i].oa.as_ref())
+                    .map(|o| o.strict_types)
+                    .unwrap_or(false)
+            }
+        }
+    }
+
+    pub(crate) fn scope_of(&self, fi: usize) -> Option<Rc<ClassEntry>> {
+        self.frames.get(fi).and_then(|f| f.scope.clone())
+    }
+
+    /// `zend_get_property_offset`.
+    pub(crate) fn prop_lookup(&mut self, ce: &Rc<ClassEntry>, name: &[u8], scope: Option<&Rc<ClassEntry>>) -> PropLookup {
+        let Some(info) = ce.props.get(name).cloned() else {
+            return PropLookup::Dynamic;
+        };
+        let mut info = info;
+        let mut flags = info.flags;
+        if flags & (acc::CHANGED | acc::PRIVATE | acc::PROTECTED) != 0 && scope.map(|s| s.id) != Some(info.ce) {
+            let mut resolved = false;
+            if flags & acc::CHANGED != 0 {
+                // a private property of the (ancestor) scope class
+                if let Some(s) = scope {
+                    if ce.instance_of(s) {
+                        if let Some(p) = s.props.get(name) {
+                            if p.ce == s.id && p.flags & acc::PRIVATE != 0 && (p.flags & acc::STATIC == 0 || flags & acc::STATIC != 0) {
+                                info = p.clone();
+                                flags = info.flags;
+                                resolved = true;
+                            }
+                        }
+                    }
+                }
+                if !resolved && flags & acc::PUBLIC != 0 {
+                    resolved = true;
+                }
+            }
+            if !resolved {
+                if flags & acc::PRIVATE != 0 {
+                    if info.ce != ce.id {
+                        return PropLookup::Dynamic;
+                    }
+                    return PropLookup::Wrong(info);
+                } else if flags & acc::PROTECTED != 0 {
+                    let proto = crate::class::class_by_id(info.ce);
+                    let proto = self.prop_prototype_class(&proto, name);
+                    if !check_protected(&proto, scope) {
+                        return PropLookup::Wrong(info);
+                    }
+                }
+            }
+        }
+        if flags & acc::STATIC != 0 {
+            return PropLookup::Dynamic;
+        }
+        if info.has_hooks() {
+            return PropLookup::Hooked(info);
+        }
+        PropLookup::Slot(info.slot as usize, info)
+    }
+
+    /// The topmost ancestor that declares a protected property (its prototype).
+    fn prop_prototype_class(&self, ce: &Rc<ClassEntry>, name: &[u8]) -> Rc<ClassEntry> {
+        let mut best = ce.clone();
+        let mut c = ce.parent.clone();
+        while let Some(p) = c {
+            if let Some(i) = p.props.get(name) {
+                if i.flags & acc::PRIVATE == 0 {
+                    best = crate::class::class_by_id(i.ce);
+                }
+            }
+            c = p.parent.clone();
+        }
+        best
+    }
+
+    fn guard_active(o: &ZObj, name: &[u8], kind: u8) -> bool {
+        o.guards.borrow().iter().any(|(n, k)| n.as_bytes() == name && k & kind != 0)
+    }
+
+    fn guard_set(o: &ZObj, name: &ZStr, kind: u8, on: bool) {
+        let mut g = o.guards.borrow_mut();
+        if on {
+            if let Some(e) = g.iter_mut().find(|(n, _)| n == name) {
+                e.1 |= kind;
+            } else {
+                g.push((name.clone(), kind));
+            }
+        } else if let Some(i) = g.iter().position(|(n, _)| n == name) {
+            g[i].1 &= !kind;
+            if g[i].1 == 0 {
+                g.remove(i);
+            }
+        }
+    }
+
+    fn call_magic(&mut self, o: &ZObj, f: &Rc<Func>, name: &ZStr, kind: u8, args: Vec<Zval>) -> Option<Zval> {
+        Self::guard_set(o, name, kind, true);
+        let r = self.call_method_func(o.clone(), f.clone(), args);
+        Self::guard_set(o, name, kind, false);
+        r
+    }
+
+    fn undefined_property(&mut self, o: &ZObj, name: &[u8]) {
+        let mut m = b"Undefined property: ".to_vec();
+        m.extend_from_slice(o.class_name());
+        m.extend_from_slice(b"::$");
+        m.extend_from_slice(name);
+        let (f, l) = self.current_location();
+        self.error_at_bytes(super::E::WARNING, &m, f, l);
+    }
+
+    fn bad_property_access(&mut self, info: &PropInfo, ce: &ClassEntry, name: &[u8]) {
+        let _ = info;
+        self.plain_error(format!(
+            "Cannot access {} property {}::${}",
+            visibility_str(info.flags),
+            ce.name.to_string_lossy(),
+            String::from_utf8_lossy(name)
+        ));
+    }
+
+    // ---- read --------------------------------------------------------------------------------
+
+    /// FETCH_OBJ_R / FETCH_OBJ_IS on any value.
+    pub(crate) fn fetch_obj_read(&mut self, fi: usize, v: &Zval, name: &ZStr, is: bool) -> Zval {
+        match v {
+            Zval::Obj(o) => {
+                let o = o.clone();
+                let scope = self.scope_of(fi);
+                self.read_property(&o, name, scope.as_ref(), is)
+            }
+            Zval::Ref(r) => {
+                let v = r.get();
+                self.fetch_obj_read(fi, &v, name, is)
+            }
+            other => {
+                if !is {
+                    let t = match other {
+                        Zval::Undef | Zval::Null => "null".to_string(),
+                        v => v.value_name(),
+                    };
+                    self.warn(format!("Attempt to read property \"{}\" on {t}", name.to_string_lossy()));
+                }
+                Zval::Null
+            }
+        }
+    }
+
+    /// `zend_std_read_property`.
+    pub fn read_property(&mut self, o: &ZObj, name: &ZStr, scope: Option<&Rc<ClassEntry>>, is: bool) -> Zval {
+        if let Some(r) = crate::builtins::classes::read_property_hook(self, o, name, is) {
+            return r;
+        }
+        let ce = o.ce().clone();
+        match self.prop_lookup(&ce, name, scope) {
+            PropLookup::Slot(i, info) => {
+                let v = o.props.borrow()[i].clone();
+                if !v.is_undef() {
+                    return v.deref();
+                }
+                let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
+                if info.ty.is_some() && !was_unset {
+                    if crate::builtins::lazy::is_lazy_uninit(o) {
+                        if crate::builtins::lazy::init_lazy(self, o).is_none() {
+                            return Zval::Null;
+                        }
+                        return self.read_property(o, name, scope, is);
+                    }
+                    if !is {
+                        self.plain_error(format!(
+                            "Typed property {}::${} must not be accessed before initialization",
+                            crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                            name.to_string_lossy()
+                        ));
+                    }
+                    return Zval::Null;
+                }
+                self.read_property_magic(o, name, is, true)
+            }
+            PropLookup::Dynamic => {
+                if let Some(d) = o.dyn_props.borrow().as_ref() {
+                    if let Some(v) = d.get_str(name) {
+                        return v.deref();
+                    }
+                }
+                self.read_property_magic(o, name, is, false)
+            }
+            PropLookup::Hooked(info) => self.read_hooked_property(o, &info, name, is),
+            PropLookup::Wrong(info) => {
+                if let Some(g) = ce.magic.get.clone() {
+                    if !Self::guard_active(o, name, GUARD_GET) {
+                        return self.call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())]).unwrap_or(Zval::Null);
+                    }
+                }
+                if !is {
+                    self.bad_property_access(&info, &ce, name);
+                }
+                Zval::Null
+            }
+        }
+    }
+
+    fn read_property_magic(&mut self, o: &ZObj, name: &ZStr, is: bool, _declared: bool) -> Zval {
+        let ce = o.ce().clone();
+        if is {
+            if let Some(isset) = ce.magic.isset.clone() {
+                if !Self::guard_active(o, name, GUARD_ISSET) {
+                    let r = self.call_magic(o, &isset, name, GUARD_ISSET, vec![Zval::Str(name.clone())]);
+                    match r {
+                        Some(v) if super::ops::truthy(&v) => {}
+                        _ => return Zval::Null,
+                    }
+                } else {
+                    return Zval::Null;
+                }
+            }
+        }
+        if let Some(g) = ce.magic.get.clone() {
+            if !Self::guard_active(o, name, GUARD_GET) {
+                return self.call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())]).unwrap_or(Zval::Null);
+            }
+        }
+        if crate::builtins::lazy::is_lazy_uninit(o) {
+            if crate::builtins::lazy::init_lazy(self, o).is_none() {
+                return Zval::Null;
+            }
+            return self.read_property(o, name, None, is);
+        }
+        if !is {
+            self.undefined_property(o, name);
+        }
+        Zval::Null
+    }
+
+    // ---- write -------------------------------------------------------------------------------
+
+    /// `zend_std_write_property`. Returns the assigned value.
+    pub fn write_property(&mut self, fi: usize, o: &ZObj, name: &ZStr, v: Zval) -> Option<Zval> {
+        let scope = self.scope_of(fi);
+        let strict = self.frame_strict(fi);
+        self.write_property_scoped(o, name, v, scope.as_ref(), strict)
+    }
+
+    pub fn write_property_scoped(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        v: Zval,
+        scope: Option<&Rc<ClassEntry>>,
+        strict: bool,
+    ) -> Option<Zval> {
+        let v = v.unref();
+        if let Some(r) = crate::builtins::classes::write_property_hook(self, o, name, &v) {
+            return r;
+        }
+        let ce = o.ce().clone();
+        match self.prop_lookup(&ce, name, scope) {
+            PropLookup::Slot(i, info) => {
+                let cur_undef = o.props.borrow()[i].is_undef();
+                if cur_undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
+                    if let Some(s) = ce.magic.set.clone() {
+                        if !Self::guard_active(o, name, GUARD_SET) {
+                            self.call_magic(o, &s, name, GUARD_SET, vec![Zval::Str(name.clone()), v.clone()])?;
+                            return Some(v);
+                        }
+                    }
+                }
+                if cur_undef && crate::builtins::lazy::is_lazy_uninit(o) {
+                    crate::builtins::lazy::init_lazy(self, o)?;
+                    return self.write_property_scoped(o, name, v, scope, strict);
+                }
+                if !self.check_write_visibility(&info, &ce, name, scope, o, i)? {
+                    return None;
+                }
+                let v = match &info.ty {
+                    Some(t) => self.coerce_prop_value_strict(&info, t, v, strict)?,
+                    None => v,
+                };
+                if info.is_readonly() {
+                    o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
+                }
+                o.slot_flags.borrow_mut()[i] &= !SLOT_UNSET;
+                let slot: *mut Zval = &mut o.props.borrow_mut()[i];
+                Some(self.assign_to_slot(slot, v))
+            }
+            PropLookup::Dynamic => {
+                let exists = o.dyn_props.borrow().as_ref().is_some_and(|d| d.get_str(name).is_some());
+                if exists {
+                    let mut keep = Vec::new();
+                    let p: *mut Zval = {
+                        let mut d = o.dyn_props.borrow_mut();
+                        let d = d.as_mut().unwrap();
+                        d.get_str_mut(name).unwrap() as *mut Zval
+                    };
+                    keep.push(Keep::Obj(o.clone()));
+                    return Some(self.assign_to_slot(p, v));
+                }
+                if let Some(s) = ce.magic.set.clone() {
+                    if !Self::guard_active(o, name, GUARD_SET) {
+                        self.call_magic(o, &s, name, GUARD_SET, vec![Zval::Str(name.clone()), v.clone()])?;
+                        return Some(v);
+                    }
+                }
+                if crate::builtins::lazy::is_lazy_uninit(o) {
+                    crate::builtins::lazy::init_lazy(self, o)?;
+                    return self.write_property_scoped(o, name, v, scope, strict);
+                }
+                if !self.check_dynamic_creation(o, name)? {
+                    return None;
+                }
+                let mut d = o.dyn_props.borrow_mut();
+                let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
+                d.set(Key::Str(name.clone()), v.clone());
+                Some(v)
+            }
+            PropLookup::Hooked(info) => self.write_hooked_property(o, &info, name, v, scope),
+            PropLookup::Wrong(info) => {
+                if let Some(s) = ce.magic.set.clone() {
+                    if !Self::guard_active(o, name, GUARD_SET) {
+                        self.call_magic(o, &s, name, GUARD_SET, vec![Zval::Str(name.clone()), v.clone()])?;
+                        return Some(v);
+                    }
+                }
+                self.bad_property_access(&info, &ce, name);
+                None
+            }
+        }
+    }
+
+    /// Readonly / asymmetric visibility checks for a write. Ok(false) = error raised.
+    fn check_write_visibility(
+        &mut self,
+        info: &PropInfo,
+        ce: &Rc<ClassEntry>,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+        o: &ZObj,
+        slot: usize,
+    ) -> Option<bool> {
+        let decl = crate::class::class_by_id(info.ce);
+        if info.is_readonly() {
+            let initialized = !o.props.borrow()[slot].is_undef() || o.slot_flags.borrow()[slot] & SLOT_RO_INIT != 0;
+            if initialized && !crate::builtins::classes::in_clone_scope(self, o) {
+                self.plain_error(format!(
+                    "Cannot modify readonly property {}::${}",
+                    ce.name.to_string_lossy(),
+                    String::from_utf8_lossy(name)
+                ));
+                return Some(false);
+            }
+            // initialization only from the declaring scope (or a child for protected(set)...)
+            let ok_scope = match scope {
+                Some(s) => {
+                    s.id == decl.id
+                        || (info.flags & acc::PRIVATE_SET == 0 && info.flags & acc::PRIVATE == 0 && s.instance_of(&decl) && false)
+                        || (info.flags & (acc::PROTECTED_SET) != 0 && s.instance_of(&decl))
+                }
+                None => false,
+            };
+            if !ok_scope {
+                let from = match scope {
+                    Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                    None => "global scope".to_string(),
+                };
+                if initialized {
+                    self.plain_error(format!(
+                        "Cannot modify readonly property {}::${}",
+                        ce.name.to_string_lossy(),
+                        String::from_utf8_lossy(name)
+                    ));
+                } else {
+                    self.plain_error(format!(
+                        "Cannot initialize readonly property {}::${} from {from}",
+                        ce.name.to_string_lossy(),
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+                return Some(false);
+            }
+            return Some(true);
+        }
+        let set_vis = info.flags & acc::PPP_SET_MASK;
+        if set_vis != 0 && set_vis != acc::PUBLIC_SET {
+            let ok = match scope {
+                Some(s) => {
+                    if set_vis == acc::PRIVATE_SET {
+                        s.id == decl.id
+                    } else {
+                        check_protected(&decl, Some(s))
+                    }
+                }
+                None => false,
+            };
+            if !ok {
+                let vis = if set_vis == acc::PRIVATE_SET { "private(set)" } else { "protected(set)" };
+                let from = match scope {
+                    Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                    None => "global scope".to_string(),
+                };
+                self.plain_error(format!(
+                    "Cannot modify {vis} property {}::${} from {from}",
+                    ce.name.to_string_lossy(),
+                    String::from_utf8_lossy(name)
+                ));
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    /// Dynamic property creation checks/deprecation. Ok(false) = error.
+    fn check_dynamic_creation(&mut self, o: &ZObj, name: &[u8]) -> Option<bool> {
+        let ce = o.ce().clone();
+        if ce.flags & crate::class::cflags::READONLY != 0 || ce.is_enum() || ce.flags & crate::class::cflags::NO_DYNAMIC_PROPERTIES != 0 {
+            self.plain_error(format!(
+                "Cannot create dynamic property {}::${}",
+                ce.name.to_string_lossy(),
+                String::from_utf8_lossy(name)
+            ));
+            return Some(false);
+        }
+        if !allows_dynamic(&ce) {
+            self.deprecated(format!(
+                "Creation of dynamic property {}::${} is deprecated",
+                ce.name.to_string_lossy(),
+                String::from_utf8_lossy(name)
+            ));
+            if self.exception.is_some() {
+                return None;
+            }
+        }
+        Some(true)
+    }
+
+    pub(crate) fn write_property_ref(&mut self, fi: usize, o: &ZObj, name: &ZStr, r: ZRef) -> Option<Zval> {
+        let scope = self.scope_of(fi);
+        let ce = o.ce().clone();
+        match self.prop_lookup(&ce, name, scope.as_ref()) {
+            PropLookup::Slot(i, info) => {
+                if !self.check_write_visibility(&info, &ce, name, scope.as_ref(), o, i)? {
+                    return None;
+                }
+                if let Some(t) = &info.ty {
+                    let v = r.get();
+                    let nv = self.coerce_prop_value_strict(&info, t, v, self.frame_strict(fi))?;
+                    r.set(nv);
+                    r.0.sources.borrow_mut().push(info.clone());
+                }
+                if info.is_readonly() {
+                    o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
+                }
+                o.props.borrow_mut()[i] = Zval::Ref(r.clone());
+                Some(r.get())
+            }
+            _ => {
+                if !self.check_dynamic_creation(o, name)? {
+                    return None;
+                }
+                let mut d = o.dyn_props.borrow_mut();
+                let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
+                d.set(Key::Str(name.clone()), Zval::Ref(r.clone()));
+                Some(r.get())
+            }
+        }
+    }
+
+    /// `get_property_ptr_ptr` for W/RW/UNSET fetch chains.
+    pub(crate) fn property_location(&mut self, fi: usize, o: &ZObj, name: &ZStr, mode: FetchMode, keep: &mut Vec<Keep>) -> Loc {
+        let scope = self.scope_of(fi);
+        let ce = o.ce().clone();
+        match self.prop_lookup(&ce, name, scope.as_ref()) {
+            PropLookup::Slot(i, info) => {
+                let undef = o.props.borrow()[i].is_undef();
+                if undef {
+                    let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
+                    if (info.ty.is_none() || was_unset) && ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
+                        return self.magic_get_for_write(o, name);
+                    }
+                    if mode == FetchMode::Unset {
+                        return Loc::Stop;
+                    }
+                    if let Some(t) = &info.ty {
+                        // typed: auto-init to array only if the type accepts arrays
+                        if t.mask & (crate::types::mask::ARRAY | crate::types::mask::MIXED) == 0 {
+                            self.plain_error(format!(
+                                "Typed property {}::${} must not be accessed before initialization",
+                                crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                                name.to_string_lossy()
+                            ));
+                            return Loc::Err;
+                        }
+                    } else if mode == FetchMode::Rw {
+                        self.undefined_property(o, name);
+                        o.props.borrow_mut()[i] = Zval::Null;
+                    }
+                }
+                if info.is_readonly() && mode != FetchMode::Unset {
+                    let initialized = !o.props.borrow()[i].is_undef();
+                    if initialized || scope.as_ref().map(|s| s.id) != Some(info.ce) {
+                        self.plain_error(format!(
+                            "Cannot modify readonly property {}::${}",
+                            ce.name.to_string_lossy(),
+                            name.to_string_lossy()
+                        ));
+                        return Loc::Err;
+                    }
+                }
+                if !self.check_write_visibility_quiet(&info, &ce, name, scope.as_ref()) {
+                    return Loc::Err;
+                }
+                let p: *mut Zval = &mut o.props.borrow_mut()[i];
+                Loc::Ptr(unsafe { follow(p, keep) })
+            }
+            PropLookup::Dynamic => {
+                let has = o.dyn_props.borrow().as_ref().is_some_and(|d| d.get_str(name).is_some());
+                if has {
+                    let p: *mut Zval = {
+                        let mut d = o.dyn_props.borrow_mut();
+                        d.as_mut().unwrap().get_str_mut(name).unwrap() as *mut Zval
+                    };
+                    return Loc::Ptr(unsafe { follow(p, keep) });
+                }
+                if ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
+                    return self.magic_get_for_write(o, name);
+                }
+                if mode == FetchMode::Unset {
+                    return Loc::Stop;
+                }
+                if mode == FetchMode::Rw {
+                    self.undefined_property(o, name);
+                }
+                match self.check_dynamic_creation(o, name) {
+                    Some(true) => {}
+                    _ => return Loc::Err,
+                }
+                let p: *mut Zval = {
+                    let mut d = o.dyn_props.borrow_mut();
+                    let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
+                    let (pos, _) = d.lookup_or_insert(Key::Str(name.clone()), Zval::Null);
+                    d.entry_at_pos_mut(pos) as *mut Zval
+                };
+                Loc::Ptr(p)
+            }
+            PropLookup::Hooked(info) => {
+                let v = self.read_hooked_property(o, &info, name, false);
+                if self.exception.is_some() {
+                    return Loc::Err;
+                }
+                if !matches!(v, Zval::Obj(_)) {
+                    self.plain_error(format!(
+                        "Indirect modification of {}::${} is not allowed",
+                        ce.name.to_string_lossy(),
+                        name.to_string_lossy()
+                    ));
+                    return Loc::Err;
+                }
+                Loc::Temp(v)
+            }
+            PropLookup::Wrong(info) => {
+                if ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
+                    return self.magic_get_for_write(o, name);
+                }
+                self.bad_property_access(&info, &ce, name);
+                Loc::Err
+            }
+        }
+    }
+
+    fn check_write_visibility_quiet(&mut self, info: &PropInfo, ce: &Rc<ClassEntry>, name: &[u8], scope: Option<&Rc<ClassEntry>>) -> bool {
+        let set_vis = info.flags & acc::PPP_SET_MASK;
+        if set_vis == 0 || set_vis == acc::PUBLIC_SET || info.is_readonly() {
+            return true;
+        }
+        let decl = crate::class::class_by_id(info.ce);
+        let ok = match scope {
+            Some(s) => {
+                if set_vis == acc::PRIVATE_SET {
+                    s.id == decl.id
+                } else {
+                    check_protected(&decl, Some(s))
+                }
+            }
+            None => false,
+        };
+        if !ok {
+            let vis = if set_vis == acc::PRIVATE_SET { "private(set)" } else { "protected(set)" };
+            let from = match scope {
+                Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                None => "global scope".to_string(),
+            };
+            self.plain_error(format!(
+                "Cannot modify {vis} property {}::${} from {from}",
+                ce.name.to_string_lossy(),
+                String::from_utf8_lossy(name)
+            ));
+        }
+        ok
+    }
+
+    fn magic_get_for_write(&mut self, o: &ZObj, name: &ZStr) -> Loc {
+        let g = o.ce().magic.get.clone().unwrap();
+        let r = self.call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())]);
+        match r {
+            None => Loc::Err,
+            Some(Zval::Ref(r)) => Loc::Temp(Zval::Ref(r)),
+            Some(v) => {
+                if !matches!(v, Zval::Obj(_)) {
+                    self.notice(format!(
+                        "Indirect modification of overloaded property {}::${} has no effect",
+                        o.class_name().to_string_lossy(),
+                        name.to_string_lossy()
+                    ));
+                }
+                Loc::Temp(v)
+            }
+        }
+    }
+
+    pub(crate) fn property_slot_for_ref(&mut self, fi: usize, o: &ZObj, name: &ZStr, keep: &mut Vec<Keep>) -> Loc {
+        let loc = self.property_location(fi, o, name, FetchMode::W, keep);
+        // property_location follows refs; we need the slot itself
+        if let Loc::Ptr(_) = loc {
+            let scope = self.scope_of(fi);
+            let ce = o.ce().clone();
+            match self.prop_lookup(&ce, name, scope.as_ref()) {
+                PropLookup::Slot(i, _) => {
+                    let p: *mut Zval = &mut o.props.borrow_mut()[i];
+                    return Loc::Ptr(p);
+                }
+                PropLookup::Dynamic => {
+                    let p: *mut Zval = {
+                        let mut d = o.dyn_props.borrow_mut();
+                        let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
+                        let (pos, _) = d.lookup_or_insert(Key::Str(name.clone()), Zval::Null);
+                        d.entry_at_pos_mut(pos) as *mut Zval
+                    };
+                    return Loc::Ptr(p);
+                }
+                _ => {}
+            }
+        }
+        loc
+    }
+
+    pub(crate) fn property_compound_assign(&mut self, fi: usize, o: &ZObj, name: &ZStr, code: crate::opcode::Opcode, v: Zval) -> Option<Zval> {
+        let mut keep = vec![Keep::Obj(o.clone())];
+        let scope = self.scope_of(fi);
+        let info = match self.prop_lookup(o.ce(), name, scope.as_ref()) {
+            PropLookup::Slot(_, i) => Some(i),
+            _ => None,
+        };
+        match self.property_location(fi, o, name, FetchMode::Rw, &mut keep) {
+            Loc::Ptr(p) => {
+                let cur = unsafe { (*p).clone() };
+                let r = self.binary_op(code, &cur, &v);
+                if self.exception.is_some() {
+                    return None;
+                }
+                let r = match info.as_ref().and_then(|i| i.ty.clone().map(|t| (i.clone(), t))) {
+                    Some((i, t)) => self.coerce_prop_value_strict(&i, &t, r, self.frame_strict(fi))?,
+                    None => r,
+                };
+                Some(self.assign_to_slot(p, r))
+            }
+            Loc::Temp(cur) => {
+                // overloaded: read via __get, write via __set
+                let r = self.binary_op(code, &cur.deref(), &v);
+                if self.exception.is_some() {
+                    return None;
+                }
+                self.write_property(fi, o, name, r.clone());
+                Some(r)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn property_incdec(&mut self, fi: usize, o: &ZObj, name: &ZStr, inc: bool, pre: bool) -> Option<Zval> {
+        let mut keep = vec![Keep::Obj(o.clone())];
+        let scope = self.scope_of(fi);
+        let info = match self.prop_lookup(o.ce(), name, scope.as_ref()) {
+            PropLookup::Slot(_, i) => Some(i),
+            _ => None,
+        };
+        match self.property_location(fi, o, name, FetchMode::Rw, &mut keep) {
+            Loc::Ptr(p) => {
+                let old = unsafe { (*p).clone() };
+                let new = if inc { self.increment(&old) } else { self.decrement(&old) };
+                if self.exception.is_some() {
+                    return None;
+                }
+                let new = match info.as_ref().and_then(|i| i.ty.clone().map(|t| (i.clone(), t))) {
+                    Some((i, t)) => self.coerce_prop_incdec(&i, &t, new, inc)?,
+                    None => new,
+                };
+                let stored = self.assign_to_slot(p, new);
+                Some(if pre { stored } else { old })
+            }
+            Loc::Temp(cur) => {
+                let old = cur.deref();
+                let new = if inc { self.increment(&old) } else { self.decrement(&old) };
+                if self.exception.is_some() {
+                    return None;
+                }
+                self.write_property(fi, o, name, new.clone());
+                Some(if pre { new } else { old })
+            }
+            _ => None,
+        }
+    }
+
+    // ---- isset / unset --------------------------------------------------------------------------
+
+    /// `zend_std_has_property`.
+    pub fn isset_property(&mut self, fi: usize, o: &ZObj, name: &ZStr, check_empty: bool) -> bool {
+        let scope = self.scope_of(fi);
+        self.isset_property_scoped(o, name, scope.as_ref(), check_empty)
+    }
+
+    pub fn isset_property_scoped(&mut self, o: &ZObj, name: &ZStr, scope: Option<&Rc<ClassEntry>>, check_empty: bool) -> bool {
+        if let Some(r) = crate::builtins::classes::isset_property_hook(self, o, name, check_empty) {
+            return r;
+        }
+        let ce = o.ce().clone();
+        let found = match self.prop_lookup(&ce, name, scope) {
+            PropLookup::Slot(i, _) => {
+                let v = o.props.borrow()[i].clone();
+                if !v.is_undef() {
+                    Some(v.deref())
+                } else {
+                    if crate::builtins::lazy::is_lazy_uninit(o) {
+                        if crate::builtins::lazy::init_lazy(self, o).is_none() {
+                            return false;
+                        }
+                        return self.isset_property_scoped(o, name, scope, check_empty);
+                    }
+                    None
+                }
+            }
+            PropLookup::Dynamic => o.dyn_props.borrow().as_ref().and_then(|d| d.get_str(name).cloned()).map(|v| v.deref()),
+            PropLookup::Hooked(info) => {
+                if info.hooks[0].is_none() {
+                    None
+                } else {
+                    let v = self.read_hooked_property(o, &info, name, true);
+                    return if check_empty { !super::ops::truthy(&v) } else { !v.is_null() };
+                }
+            }
+            PropLookup::Wrong(_) => None,
+        };
+        if let Some(v) = found {
+            return if check_empty { !super::ops::truthy(&v) } else { !v.is_null() };
+        }
+        if let Some(is) = ce.magic.isset.clone() {
+            if !Self::guard_active(o, name, GUARD_ISSET) {
+                let r = self.call_magic(o, &is, name, GUARD_ISSET, vec![Zval::Str(name.clone())]);
+                let set = r.is_some_and(|v| super::ops::truthy(&v));
+                if !set {
+                    return check_empty;
+                }
+                if check_empty {
+                    if let Some(g) = ce.magic.get.clone() {
+                        if !Self::guard_active(o, name, GUARD_GET) {
+                            let v = self.call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())]);
+                            return !v.is_some_and(|v| super::ops::truthy(&v));
+                        }
+                    }
+                    return false;
+                }
+                return true;
+            }
+        }
+        if crate::builtins::lazy::is_lazy_uninit(o) && !check_empty {
+            if crate::builtins::lazy::init_lazy(self, o).is_none() {
+                return false;
+            }
+            return self.isset_property_scoped(o, name, scope, check_empty);
+        }
+        check_empty
+    }
+
+    /// `zend_std_unset_property`.
+    pub fn unset_property(&mut self, fi: usize, o: &ZObj, name: &ZStr) {
+        let scope = self.scope_of(fi);
+        let ce = o.ce().clone();
+        match self.prop_lookup(&ce, name, scope.as_ref()) {
+            PropLookup::Slot(i, info) => {
+                let undef = o.props.borrow()[i].is_undef();
+                if info.is_readonly() {
+                    let in_scope = scope.as_ref().map(|s| s.id) == Some(info.ce);
+                    if !undef || !in_scope || o.slot_flags.borrow()[i] & SLOT_RO_INIT != 0 {
+                        if in_scope && undef {
+                            // uninitialized readonly in scope: allowed
+                        } else {
+                            self.plain_error(format!(
+                                "Cannot unset readonly property {}::${}{}",
+                                ce.name.to_string_lossy(),
+                                name.to_string_lossy(),
+                                if in_scope || !undef { String::new() } else {
+                                    match scope.as_ref() {
+                                        Some(s) => format!(" from scope {}", s.name.to_string_lossy()),
+                                        None => " from global scope".into(),
+                                    }
+                                }
+                            ));
+                            return;
+                        }
+                    }
+                }
+                if undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
+                    if let Some(u) = ce.magic.unset.clone() {
+                        if !Self::guard_active(o, name, GUARD_UNSET) {
+                            self.call_magic(o, &u, name, GUARD_UNSET, vec![Zval::Str(name.clone())]);
+                            return;
+                        }
+                    }
+                }
+                if !self.check_write_visibility_quiet(&info, &ce, name, scope.as_ref()) {
+                    return;
+                }
+                let old = std::mem::take(&mut o.props.borrow_mut()[i]);
+                o.slot_flags.borrow_mut()[i] |= SLOT_UNSET;
+                drop(old);
+            }
+            PropLookup::Dynamic => {
+                let removed = {
+                    let mut d = o.dyn_props.borrow_mut();
+                    d.as_mut().and_then(|d| d.remove(&Key::Str(name.clone())))
+                };
+                if removed.is_some() {
+                    drop(removed);
+                    return;
+                }
+                if let Some(u) = ce.magic.unset.clone() {
+                    if !Self::guard_active(o, name, GUARD_UNSET) {
+                        self.call_magic(o, &u, name, GUARD_UNSET, vec![Zval::Str(name.clone())]);
+                    }
+                }
+            }
+            PropLookup::Hooked(_) => {
+                self.plain_error(format!(
+                    "Cannot unset hooked property {}::${}",
+                    ce.name.to_string_lossy(),
+                    name.to_string_lossy()
+                ));
+            }
+            PropLookup::Wrong(info) => {
+                if let Some(u) = ce.magic.unset.clone() {
+                    if !Self::guard_active(o, name, GUARD_UNSET) {
+                        self.call_magic(o, &u, name, GUARD_UNSET, vec![Zval::Str(name.clone())]);
+                        return;
+                    }
+                }
+                self.bad_property_access(&info, &ce, name);
+            }
+        }
+    }
+
+    // ---- hooks ------------------------------------------------------------------------------------
+
+    fn read_hooked_property(&mut self, o: &ZObj, info: &Rc<PropInfo>, name: &ZStr, is: bool) -> Zval {
+        // inside its own get hook, the backing slot is accessed directly
+        let in_hook = self.in_property_hook(o, name, false);
+        match (&info.hooks[0], in_hook) {
+            (Some(g), false) => self.call_method_func(o.clone(), g.clone(), Vec::new()).unwrap_or(Zval::Null),
+            _ => {
+                if info.is_virtual() && info.hooks[0].is_none() {
+                    self.plain_error(format!(
+                        "Property {}::${} is write-only",
+                        o.class_name().to_string_lossy(),
+                        name.to_string_lossy()
+                    ));
+                    return Zval::Null;
+                }
+                let v = o.props.borrow().get(info.slot as usize).cloned().unwrap_or(Zval::Undef);
+                if v.is_undef() {
+                    if !is && info.ty.is_some() {
+                        self.plain_error(format!(
+                            "Typed property {}::${} must not be accessed before initialization",
+                            crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                            name.to_string_lossy()
+                        ));
+                    }
+                    return Zval::Null;
+                }
+                v.deref()
+            }
+        }
+    }
+
+    fn write_hooked_property(&mut self, o: &ZObj, info: &Rc<PropInfo>, name: &ZStr, v: Zval, scope: Option<&Rc<ClassEntry>>) -> Option<Zval> {
+        let in_hook = self.in_property_hook(o, name, true);
+        match (&info.hooks[1], in_hook) {
+            (Some(s), false) => {
+                self.call_method_func(o.clone(), s.clone(), vec![v.clone()])?;
+                Some(v)
+            }
+            _ => {
+                if info.is_virtual() && info.hooks[1].is_none() {
+                    self.plain_error(format!(
+                        "Property {}::${} is read-only",
+                        o.class_name().to_string_lossy(),
+                        name.to_string_lossy()
+                    ));
+                    return None;
+                }
+                let _ = scope;
+                let v = match &info.ty {
+                    Some(t) => self.coerce_prop_value(info, t, v)?,
+                    None => v,
+                };
+                let i = info.slot as usize;
+                let slot: *mut Zval = &mut o.props.borrow_mut()[i];
+                Some(self.assign_to_slot(slot, v))
+            }
+        }
+    }
+
+    /// Is the current frame the given property's hook on this object?
+    fn in_property_hook(&self, o: &ZObj, name: &[u8], _set: bool) -> bool {
+        self.frames.iter().rev().take(4).any(|f| {
+            f.func.hook.as_ref().is_some_and(|(p, _)| p.as_bytes() == name)
+                && f.this.as_ref().is_some_and(|t| ZObj::ptr_eq(t, o))
+        })
+    }
+
+    // ---- static properties ----------------------------------------------------------------------
+
+    /// Resolve a static property cell (`zend_fetch_static_property_address`).
+    pub(crate) fn static_prop_cell(
+        &mut self,
+        fi: usize,
+        class: crate::opcode::Operand,
+        name: crate::opcode::Operand,
+        kind: u32,
+        silent: bool,
+    ) -> Option<(Rc<std::cell::RefCell<Zval>>, Rc<PropInfo>)> {
+        let ce = self.resolve_class_operand(fi, class, kind)?;
+        let n = self.rd(fi, name);
+        let name = self.to_zstr(&n)?;
+        let scope = self.scope_of(fi);
+        self.find_static_prop(&ce, &name, scope.as_ref(), silent)
+    }
+
+    pub fn find_static_prop(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+        silent: bool,
+    ) -> Option<(Rc<std::cell::RefCell<Zval>>, Rc<PropInfo>)> {
+        if !self.init_statics(ce) {
+            return None;
+        }
+        let info = match ce.props.get(name) {
+            Some(i) if i.is_static() => i.clone(),
+            _ => {
+                if !silent {
+                    self.plain_error(format!(
+                        "Access to undeclared static property {}::${}",
+                        ce.name.to_string_lossy(),
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+                return None;
+            }
+        };
+        if info.flags & (acc::PRIVATE | acc::PROTECTED) != 0 && scope.map(|s| s.id) != Some(info.ce) {
+            let decl = crate::class::class_by_id(info.ce);
+            let ok = if info.flags & acc::PRIVATE != 0 { false } else { check_protected(&decl, scope) };
+            if !ok {
+                if !silent {
+                    self.plain_error(format!(
+                        "Cannot access {} property {}::${}",
+                        visibility_str(info.flags),
+                        ce.name.to_string_lossy(),
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+                return None;
+            }
+        }
+        let cell = ce.statics[info.slot as usize].clone();
+        if cell.borrow().is_undef() && info.ty.is_some() && !silent {
+            // uninitialized typed static
+        }
+        Some((cell, info))
+    }
+
+    // ---- methods ------------------------------------------------------------------------------------
+
+    /// `zend_std_get_method`: returns the function to call (possibly the
+    /// `__call` trampoline: Err(Some(__call))) or raises an Error.
+    pub(crate) fn find_method(
+        &mut self,
+        obj_ce: &Rc<ClassEntry>,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> MethodLookup {
+        let lc = name.to_ascii_lowercase();
+        let Some(f) = obj_ce.methods.get(lc.as_slice()).cloned() else {
+            if let Some(c) = obj_ce.magic.call.clone() {
+                return MethodLookup::Magic(c);
+            }
+            return MethodLookup::NotFound;
+        };
+        let mut f = f;
+        if f.flags & (acc::PRIVATE | acc::PROTECTED | acc::CHANGED) != 0 {
+            if f.flags & (acc::CHANGED | acc::PRIVATE) != 0 {
+                let fscope = f.scope;
+                if fscope != scope.map(|s| s.id) {
+                    // private method of the calling scope with the same name
+                    if let Some(s) = scope {
+                        if obj_ce.instance_of(s) {
+                            if let Some(pf) = s.methods.get(lc.as_slice()) {
+                                if pf.flags & acc::PRIVATE != 0 && pf.scope == Some(s.id) {
+                                    f = pf.clone();
+                                    return self.check_abstract(f);
+                                }
+                            }
+                        }
+                    }
+                    if f.flags & acc::PRIVATE != 0 {
+                        if let Some(c) = obj_ce.magic.call.clone() {
+                            return MethodLookup::Magic(c);
+                        }
+                        return MethodLookup::Inaccessible(f);
+                    }
+                }
+            }
+            if f.flags & acc::PROTECTED != 0 {
+                let root = root_class(&f);
+                let ok = match &root {
+                    Some(r) => check_protected(&self.method_prototype_class(r, &lc), scope),
+                    None => true,
+                };
+                if !ok {
+                    if let Some(c) = obj_ce.magic.call.clone() {
+                        return MethodLookup::Magic(c);
+                    }
+                    return MethodLookup::Inaccessible(f);
+                }
+            }
+        }
+        self.check_abstract(f)
+    }
+
+    fn check_abstract(&mut self, f: Rc<Func>) -> MethodLookup {
+        if f.is_abstract() {
+            return MethodLookup::Abstract(f);
+        }
+        MethodLookup::Found(f)
+    }
+
+    /// For protected methods, the topmost ancestor declaring the method.
+    fn method_prototype_class(&self, ce: &Rc<ClassEntry>, lc: &[u8]) -> Rc<ClassEntry> {
+        let mut best = ce.clone();
+        let mut c = ce.parent.clone();
+        while let Some(p) = c {
+            if let Some(m) = p.methods.get(lc) {
+                if m.flags & acc::PRIVATE == 0 {
+                    if let Some(s) = m.scope {
+                        best = crate::class::class_by_id(s);
+                    }
+                }
+            }
+            c = p.parent.clone();
+        }
+        best
+    }
+
+    pub(crate) fn method_access_error(&mut self, f: &Func, scope: Option<&Rc<ClassEntry>>) {
+        let from = match scope {
+            Some(s) => format!("scope {}", s.name.to_string_lossy()),
+            None => "global scope".to_string(),
+        };
+        let vis = visibility_str(f.flags);
+        self.plain_error(format!(
+            "Call to {vis} method {}() from {from}",
+            super::errors::func_display_name(f)
+        ));
+    }
+
+    // ---- instantiation / cloning --------------------------------------------------------------------
+
+    /// Allocate an object with default property values (no constructor).
+    pub fn instantiate_raw(&mut self, ce: &Rc<ClassEntry>) -> ZObj {
+        if !ce.defaults_ready.get() {
+            self.init_class_defaults(ce);
+        }
+        let props = ce.defaults.borrow().clone();
+        let extra = match ce.builtin.and_then(|b| b.create) {
+            Some(create) => create(self, ce),
+            None => Extra::None,
+        };
+        ZObj::new(ce.clone(), props, extra)
+    }
+
+    /// `object_init_ex` checks + allocation.
+    pub fn instantiate(&mut self, ce: &Rc<ClassEntry>) -> Option<ZObj> {
+        if ce.flags & (crate::class::cflags::INTERFACE | crate::class::cflags::TRAIT | crate::class::cflags::ENUM | crate::class::cflags::ABSTRACT | crate::class::cflags::IMPLICIT_ABSTRACT) != 0 {
+            let what = if ce.is_interface() {
+                "interface"
+            } else if ce.is_trait() {
+                "trait"
+            } else if ce.is_enum() {
+                "enum"
+            } else {
+                "abstract class"
+            };
+            self.plain_error(format!("Cannot instantiate {what} {}", ce.name.to_string_lossy()));
+            return None;
+        }
+        if let Some(b) = ce.builtin {
+            if b.no_new {
+                self.plain_error(format!("Instantiation of class {} is not allowed", ce.name.to_string_lossy()));
+                return None;
+            }
+        }
+        if !self.ensure_class_constants(ce) {
+            return None;
+        }
+        let o = self.instantiate_raw(ce);
+        if self.exception.is_some() {
+            return None;
+        }
+        if ce.is_subclass_of_name(b"throwable") {
+            self.init_exception_object(&o);
+        }
+        Some(o)
+    }
+
+    pub fn new_stdclass(&mut self) -> ZObj {
+        let ce = self.find_class_noload(b"stdclass").unwrap();
+        ZObj::new(ce, Vec::new(), Extra::None)
+    }
+
+    /// `zend_objects_clone_obj` + __clone.
+    pub fn clone_object(&mut self, o: &ZObj) -> Option<ZObj> {
+        let fi = self.frames.len() - 1;
+        let scope = self.scope_of(self.user_frame_idx().unwrap_or(fi));
+        self.clone_object_scoped(o, scope.as_ref())
+    }
+
+    /// ZEND_CLONE / clone(): `scope` is the executing class scope.
+    pub fn clone_object_scoped(&mut self, o: &ZObj, scope: Option<&Rc<ClassEntry>>) -> Option<ZObj> {
+        let ce = o.ce().clone();
+        if ce.is_enum() || ce.builtin.is_some_and(|b| b.no_clone) {
+            self.plain_error(format!("Trying to clone an uncloneable object of class {}", ce.name.to_string_lossy()));
+            return None;
+        }
+        if let Some(c) = ce.magic.clone.clone() {
+            if c.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {
+                let scope = scope.cloned();
+                let ok = if c.flags & acc::PRIVATE != 0 {
+                    scope.as_ref().map(|s| s.id) == c.scope
+                } else {
+                    root_class(&c).is_some_and(|r| check_protected(&r, scope.as_ref()))
+                };
+                if !ok {
+                    let from = match &scope {
+                        Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                        None => "global scope".into(),
+                    };
+                    self.plain_error(format!(
+                        "Call to {} {}::__clone() from {from}",
+                        visibility_str(c.flags),
+                        ce.name.to_string_lossy()
+                    ));
+                    return None;
+                }
+            }
+        }
+        if crate::builtins::lazy::is_lazy_uninit(o) {
+            crate::builtins::lazy::init_lazy(self, o)?;
+        }
+        let props = o.props.borrow().clone();
+        let extra = crate::builtins::classes::clone_extra(self, o);
+        let n = ZObj::new(ce.clone(), props, extra);
+        *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
+        *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
+        // references with refcount 1 are separated (zend_objects_clone_members)
+        for v in n.props.borrow_mut().iter_mut() {
+            if let Zval::Ref(r) = v {
+                if r.refcount() == 2 && !r.has_sources() && false {
+                    *v = r.get();
+                }
+            }
+        }
+        if let Some(c) = ce.magic.clone.clone() {
+            crate::builtins::classes::enter_clone(self, &n);
+            let r = self.call_method_func(n.clone(), c, Vec::new());
+            crate::builtins::classes::leave_clone(self, &n);
+            r?;
+        }
+        Some(n)
+    }
+
+    // ---- casts ------------------------------------------------------------------------------------------
+
+    /// `zend_std_cast_object_tostring`.
+    pub fn object_to_string(&mut self, o: &ZObj) -> Option<ZStr> {
+        if let Some(r) = crate::builtins::classes::object_cast_string(self, o) {
+            return r;
+        }
+        match o.ce().magic.tostring.clone() {
+            Some(f) => {
+                let r = self.call_method_func(o.clone(), f, Vec::new())?;
+                match r {
+                    Zval::Str(s) => Some(s),
+                    other => {
+                        if self.exception.is_none() {
+                            self.plain_error(format!(
+                                "{}::__toString(): Return value must be of type string, {} returned",
+                                o.class_name().to_string_lossy(),
+                                other.value_name()
+                            ));
+                        }
+                        None
+                    }
+                }
+            }
+            None => {
+                self.plain_error(format!(
+                    "Object of class {} could not be converted to string",
+                    o.class_name().to_string_lossy()
+                ));
+                None
+            }
+        }
+    }
+
+    /// Properties as an array with mangled names (`(array)` cast,
+    /// `get_properties`), slots first then dynamic.
+    pub fn object_to_array(&mut self, o: &ZObj, _for_debug: bool) -> ZArray {
+        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, _for_debug) {
+            return a;
+        }
+        if crate::builtins::lazy::is_lazy_uninit(o) && !_for_debug {
+            let _ = crate::builtins::lazy::init_lazy(self, o);
+        }
+        let ce = o.ce().clone();
+        let mut a = ZArray::new();
+        let props = o.props.borrow();
+        for info in &ce.slots {
+            let v = &props[info.slot as usize];
+            if v.is_undef() {
+                continue;
+            }
+            a.set(Key::Str(mangle_prop_name(info)), v.clone());
+        }
+        drop(props);
+        if let Some(d) = o.dyn_props.borrow().as_ref() {
+            for (k, v) in d.iter() {
+                let key = match k {
+                    Key::Str(s) => Key::from_zstr(s),
+                    k => k.clone(),
+                };
+                a.set(key, v.clone());
+            }
+        }
+        a
+    }
+
+    // ---- ArrayAccess -------------------------------------------------------------------------------------
+
+    pub(crate) fn array_access_get(&mut self, o: &ZObj, d: &Zval, is: bool) -> Zval {
+        if let Some(r) = crate::builtins::classes::dim_read_hook(self, o, d, is) {
+            return r;
+        }
+        if !o.ce().is_subclass_of_name(b"arrayaccess") {
+            self.plain_error(format!("Cannot use object of type {} as array", o.class_name().to_string_lossy()));
+            return Zval::Undef;
+        }
+        if is {
+            let e = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![d.clone()]);
+            match e {
+                Some(v) if super::ops::truthy(&v) => {}
+                _ => return Zval::Null,
+            }
+        }
+        self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()]).map(|v| v.deref()).unwrap_or(Zval::Undef)
+    }
+
+    /// offsetGet for a W/RW fetch: keeps references; notices on temporaries.
+    pub(crate) fn array_access_get_w(&mut self, o: &ZObj, d: &Zval, mode: FetchMode) -> Zval {
+        if let Some(r) = crate::builtins::classes::dim_write_fetch_hook(self, o, d) {
+            return r;
+        }
+        if !o.ce().is_subclass_of_name(b"arrayaccess") {
+            self.plain_error(format!("Cannot use object of type {} as array", o.class_name().to_string_lossy()));
+            return Zval::Undef;
+        }
+        let r = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()]);
+        match r {
+            None => Zval::Undef,
+            Some(Zval::Ref(r)) => Zval::Ref(r),
+            Some(v) => {
+                if !matches!(v, Zval::Obj(_)) && mode != FetchMode::Unset {
+                    self.notice(format!(
+                        "Indirect modification of overloaded element of {} has no effect",
+                        o.class_name().to_string_lossy()
+                    ));
+                }
+                v
+            }
+        }
+    }
+
+    pub(crate) fn array_access_set(&mut self, o: &ZObj, d: Option<Zval>, v: Zval) {
+        if crate::builtins::classes::dim_write_hook(self, o, d.as_ref(), &v) {
+            return;
+        }
+        if !o.ce().is_subclass_of_name(b"arrayaccess") {
+            self.plain_error(format!("Cannot use object of type {} as array", o.class_name().to_string_lossy()));
+            return;
+        }
+        let _ = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetset", vec![d.unwrap_or(Zval::Null), v]);
+    }
+
+    pub(crate) fn array_access_isset(&mut self, o: &ZObj, d: &Zval, empty: bool) -> bool {
+        if let Some(r) = crate::builtins::classes::dim_isset_hook(self, o, d, empty) {
+            return r;
+        }
+        if !o.ce().is_subclass_of_name(b"arrayaccess") {
+            self.plain_error(format!("Cannot use object of type {} as array", o.class_name().to_string_lossy()));
+            return false;
+        }
+        let e = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![d.clone()]);
+        let exists = e.is_some_and(|v| super::ops::truthy(&v));
+        if !empty {
+            return exists;
+        }
+        if !exists {
+            return true;
+        }
+        let v = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()]);
+        !v.is_some_and(|v| super::ops::truthy(&v))
+    }
+
+    pub(crate) fn array_access_unset(&mut self, o: &ZObj, d: &Zval) {
+        if crate::builtins::classes::dim_unset_hook(self, o, d) {
+            return;
+        }
+        if !o.ce().is_subclass_of_name(b"arrayaccess") {
+            self.plain_error(format!("Cannot use object of type {} as array", o.class_name().to_string_lossy()));
+            return;
+        }
+        let _ = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetunset", vec![d.clone()]);
+    }
+}
+
+pub(crate) enum MethodLookup {
+    Found(Rc<Func>),
+    /// `__call` trampoline
+    Magic(Rc<Func>),
+    NotFound,
+    Inaccessible(Rc<Func>),
+    Abstract(Rc<Func>),
+}
+
+/// Mangled property name: "\0Class\0name" (private), "\0*\0name" (protected).
+pub fn mangle_prop_name(info: &PropInfo) -> ZStr {
+    if info.flags & acc::PRIVATE != 0 {
+        let c = crate::class::class_by_id(info.ce);
+        let mut v = vec![0u8];
+        v.extend_from_slice(&c.name);
+        v.push(0);
+        v.extend_from_slice(&info.name);
+        ZStr::new(v)
+    } else if info.flags & acc::PROTECTED != 0 {
+        let mut v = b"\0*\0".to_vec();
+        v.extend_from_slice(&info.name);
+        ZStr::new(v)
+    } else {
+        info.name.clone()
+    }
+}
+
+/// Split a mangled name into (class or "*", name).
+pub fn unmangle(name: &[u8]) -> (Option<&[u8]>, &[u8]) {
+    if name.first() == Some(&0) {
+        if let Some(p) = name[1..].iter().position(|&c| c == 0) {
+            return (Some(&name[1..1 + p]), &name[2 + p..]);
+        }
+    }
+    (None, name)
+}
+
+fn allows_dynamic(ce: &ClassEntry) -> bool {
+    let mut c = Some(ce);
+    while let Some(x) = c {
+        if x.flags & crate::class::cflags::ALLOW_DYNAMIC_PROPERTIES != 0 || x.lcname.as_bytes() == b"stdclass" {
+            return true;
+        }
+        c = x.parent.as_deref();
+    }
+    false
+}

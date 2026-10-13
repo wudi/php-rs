@@ -1,0 +1,729 @@
+//! ext/standard/var.c: var_dump, print_r, var_export, type functions.
+
+use std::rc::Rc;
+
+use super::{arg, has_arg};
+use crate::array::{Key, ZArray};
+use crate::func::BuiltinFn;
+use crate::object::ZObj;
+use crate::vm::fmt;
+use crate::vm::objects::{mangle_prop_name, unmangle};
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+/// Debug view of an object's properties: (key, value, typed-uninit type string).
+pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
+    if let Some(f) = o.ce().magic.debug_info.clone() {
+        let r = vm.call_method_func(o.clone(), f, vec![]);
+        return match r {
+            Some(Zval::Arr(a)) => a.iter().map(|(k, v)| (k.clone(), v.clone(), None)).collect(),
+            Some(Zval::Null) => Vec::new(),
+            Some(_) => {
+                if vm.exception.is_none() {
+                    vm.error(
+                        crate::vm::E::ERROR,
+                        "__debuginfo() must return an array".to_string(),
+                    );
+                }
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+    }
+    if let Some(a) = super::classes::object_properties_hook(vm, o, true) {
+        return a.iter().map(|(k, v)| (k.clone(), v.clone(), None)).collect();
+    }
+    let ce = o.ce().clone();
+    let mut out = Vec::new();
+    let props = o.props.borrow();
+    for info in &ce.slots {
+        let v = &props[info.slot as usize];
+        if v.is_undef() {
+            if let Some(t) = &info.ty {
+                if o.slot_flags.borrow()[info.slot as usize] & crate::object::SLOT_UNSET == 0 {
+                    out.push((Key::Str(mangle_prop_name(info)), Zval::Undef, Some(t.to_string_plain())));
+                }
+            }
+            continue;
+        }
+        out.push((Key::Str(mangle_prop_name(info)), v.clone(), None));
+    }
+    drop(props);
+    if let Some(d) = o.dyn_props.borrow().as_ref() {
+        for (k, v) in d.iter() {
+            out.push((k.clone(), v.clone(), None));
+        }
+    }
+    out
+}
+
+struct Dumper {
+    arrays: Vec<*const ZArray>,
+    objects: Vec<*const crate::object::ZObject>,
+}
+
+fn pad(out: &mut Vec<u8>, n: usize) {
+    for _ in 0..n {
+        out.push(b' ');
+    }
+}
+
+fn var_dump_into(vm: &mut Vm, d: &mut Dumper, out: &mut Vec<u8>, v: &Zval, level: usize) {
+    if level > 1 {
+        pad(out, level - 1);
+    }
+    match v {
+        Zval::Undef | Zval::Null => out.extend_from_slice(b"NULL\n"),
+        Zval::Bool(b) => out.extend_from_slice(if *b { b"bool(true)\n" } else { b"bool(false)\n" }),
+        Zval::Long(l) => out.extend_from_slice(format!("int({l})\n").as_bytes()),
+        Zval::Double(f) => out.extend_from_slice(format!("float({})\n", fmt::format_double_repr(*f, vm.serialize_precision)).as_bytes()),
+        Zval::Str(s) => {
+            out.extend_from_slice(format!("string({}) \"", s.len()).as_bytes());
+            out.extend_from_slice(s);
+            out.extend_from_slice(b"\"\n");
+        }
+        Zval::Arr(a) => {
+            let p = Rc::as_ptr(a);
+            if d.arrays.contains(&p) {
+                out.extend_from_slice(b"*RECURSION*\n");
+                return;
+            }
+            d.arrays.push(p);
+            out.extend_from_slice(format!("array({}) {{\n", a.len()).as_bytes());
+            for (k, val) in a.iter() {
+                match k {
+                    Key::Int(i) => {
+                        pad(out, level + 1);
+                        out.extend_from_slice(format!("[{i}]=>\n").as_bytes());
+                    }
+                    Key::Str(s) => {
+                        pad(out, level + 1);
+                        out.extend_from_slice(b"[\"");
+                        out.extend_from_slice(s);
+                        out.extend_from_slice(b"\"]=>\n");
+                    }
+                }
+                let val = val.clone();
+                var_dump_value(vm, d, out, &val, level + 2);
+            }
+            if level > 1 {
+                pad(out, level - 1);
+            }
+            out.extend_from_slice(b"}\n");
+            d.arrays.pop();
+        }
+        Zval::Obj(o) => {
+            let ce = o.ce().clone();
+            if ce.is_enum() {
+                out.extend_from_slice(b"enum(");
+                out.extend_from_slice(&ce.name);
+                out.extend_from_slice(b"::");
+                out.extend_from_slice(&super::enums::case_name(o));
+                out.extend_from_slice(b")\n");
+                return;
+            }
+            let p = o.as_ptr();
+            if d.objects.contains(&p) {
+                out.extend_from_slice(b"*RECURSION*\n");
+                return;
+            }
+            d.objects.push(p);
+            let props = debug_props(vm, o);
+            let count = props.iter().filter(|(_, v, t)| !v.is_undef() || t.is_none()).filter(|(_, v, _)| !v.is_undef()).count();
+            let prefix = super::lazy::var_dump_prefix(o);
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(b"object(");
+            out.extend_from_slice(o.class_name());
+            out.extend_from_slice(format!(")#{} ({}) {{\n", o.handle(), count).as_bytes());
+            for (k, val, uninit) in props {
+                pad(out, level + 1);
+                match &k {
+                    Key::Int(i) => out.extend_from_slice(format!("[{i}]=>\n").as_bytes()),
+                    Key::Str(s) => {
+                        out.push(b'[');
+                        match unmangle(s) {
+                            (Some(c), name) => {
+                                out.push(b'"');
+                                out.extend_from_slice(name);
+                                if c == b"*" {
+                                    out.extend_from_slice(b"\":protected");
+                                } else {
+                                    out.extend_from_slice(b"\":\"");
+                                    out.extend_from_slice(c);
+                                    out.extend_from_slice(b"\":private");
+                                }
+                            }
+                            (None, name) => {
+                                out.push(b'"');
+                                out.extend_from_slice(name);
+                                out.push(b'"');
+                            }
+                        }
+                        out.extend_from_slice(b"]=>\n");
+                    }
+                }
+                match uninit {
+                    Some(t) => {
+                        pad(out, level + 1);
+                        out.extend_from_slice(format!("uninitialized({t})\n").as_bytes());
+                    }
+                    None => var_dump_value(vm, d, out, &val, level + 2),
+                }
+            }
+            if level > 1 {
+                pad(out, level - 1);
+            }
+            out.extend_from_slice(b"}\n");
+            d.objects.pop();
+        }
+        Zval::Ref(r) => {
+            let x = r.get();
+            // undo the indentation we already wrote
+            if level > 1 {
+                out.truncate(out.len() - (level - 1));
+            }
+            var_dump_into(vm, d, out, &x, level);
+        }
+    }
+}
+
+fn var_dump_value(vm: &mut Vm, d: &mut Dumper, out: &mut Vec<u8>, v: &Zval, level: usize) {
+    var_dump_into(vm, d, out, v, level);
+}
+
+pub fn var_dump_bytes(vm: &mut Vm, v: &Zval) -> Vec<u8> {
+    let mut d = Dumper { arrays: Vec::new(), objects: Vec::new() };
+    let mut out = Vec::new();
+    var_dump_into(vm, &mut d, &mut out, v, 1);
+    out
+}
+
+fn var_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    for a in args.iter() {
+        let v = a.clone();
+        let out = var_dump_bytes(vm, &v);
+        vm.echo_bytes(&out);
+        if vm.exception.is_some() {
+            break;
+        }
+    }
+    Zval::Null
+}
+
+// ---- print_r ------------------------------------------------------------------------------------
+
+fn print_r_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, indent: usize) -> bool {
+    match v {
+        Zval::Arr(a) => {
+            buf.extend_from_slice(b"Array\n");
+            let p = Rc::as_ptr(a);
+            if d.arrays.contains(&p) {
+                buf.extend_from_slice(b" *RECURSION*");
+                return true;
+            }
+            d.arrays.push(p);
+            let entries: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            print_hash(vm, d, buf, &entries, indent, false);
+            d.arrays.pop();
+        }
+        Zval::Obj(o) => {
+            buf.extend_from_slice(o.class_name());
+            let ce = o.ce().clone();
+            if !ce.is_enum() {
+                buf.extend_from_slice(b" Object\n");
+            } else {
+                buf.extend_from_slice(b" Enum");
+                if ce.enum_backing != 0 {
+                    buf.push(b':');
+                    buf.extend_from_slice(if ce.enum_backing == crate::types::mask::LONG { b"int" } else { b"string" });
+                }
+                buf.push(b'\n');
+            }
+            let p = o.as_ptr();
+            if d.objects.contains(&p) {
+                buf.extend_from_slice(b" *RECURSION*");
+                return true;
+            }
+            let props: Vec<(Key, Zval)> = if ce.is_enum() {
+                let mut v = vec![(Key::from("name"), Zval::Str(super::enums::case_name(o)))];
+                if ce.enum_backing != 0 {
+                    v.push((Key::from("value"), super::enums::case_value(o)));
+                }
+                v
+            } else {
+                debug_props(vm, o).into_iter().filter(|(_, v, t)| t.is_none() && !v.is_undef()).map(|(k, v, _)| (k, v)).collect()
+            };
+            d.objects.push(p);
+            print_hash(vm, d, buf, &props, indent, true);
+            d.objects.pop();
+        }
+        Zval::Ref(r) => {
+            let x = r.get();
+            return print_r_into(vm, d, buf, &x, indent);
+        }
+        Zval::Str(s) => buf.extend_from_slice(s),
+        Zval::Long(l) => buf.extend_from_slice(l.to_string().as_bytes()),
+        other => {
+            let s = match vm.to_zstr(other) {
+                Some(s) => s,
+                None => return false,
+            };
+            buf.extend_from_slice(&s);
+        }
+    }
+    true
+}
+
+fn print_hash(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, entries: &[(Key, Zval)], indent: usize, is_object: bool) {
+    pad(buf, indent);
+    buf.extend_from_slice(b"(\n");
+    let inner = indent + 4;
+    for (k, v) in entries {
+        pad(buf, inner);
+        buf.push(b'[');
+        match k {
+            Key::Int(i) => buf.extend_from_slice(i.to_string().as_bytes()),
+            Key::Str(s) => {
+                if is_object {
+                    match unmangle(s) {
+                        (Some(c), name) => {
+                            buf.extend_from_slice(name);
+                            if c == b"*" {
+                                buf.extend_from_slice(b":protected");
+                            } else {
+                                buf.push(b':');
+                                buf.extend_from_slice(c);
+                                buf.extend_from_slice(b":private");
+                            }
+                        }
+                        (None, name) => buf.extend_from_slice(name),
+                    }
+                } else {
+                    buf.extend_from_slice(s);
+                }
+            }
+        }
+        buf.extend_from_slice(b"] => ");
+        print_r_into(vm, d, buf, v, inner + 4);
+        buf.push(b'\n');
+    }
+    pad(buf, indent);
+    buf.extend_from_slice(b")\n");
+}
+
+pub fn print_r_bytes(vm: &mut Vm, v: &Zval) -> Vec<u8> {
+    let mut d = Dumper { arrays: Vec::new(), objects: Vec::new() };
+    let mut buf = Vec::new();
+    print_r_into(vm, &mut d, &mut buf, v, 0);
+    buf
+}
+
+fn print_r(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let ret = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    let out = print_r_bytes(vm, &v);
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    if ret {
+        Zval::Str(ZStr::new(out))
+    } else {
+        vm.echo_bytes(&out);
+        Zval::Bool(true)
+    }
+}
+
+// ---- var_export ------------------------------------------------------------------------------------
+
+fn export_str(buf: &mut Vec<u8>, s: &[u8]) {
+    // '...' with \\ and \' escaped, NUL bytes as '' . "\0" . ''
+    buf.push(b'\'');
+    for &c in s {
+        match c {
+            b'\'' => buf.extend_from_slice(b"\\'"),
+            b'\\' => buf.extend_from_slice(b"\\\\"),
+            0 => buf.extend_from_slice(b"' . \"\\0\" . '"),
+            c => buf.push(c),
+        }
+    }
+    buf.push(b'\'');
+}
+
+fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, level: usize) -> bool {
+    match v {
+        Zval::Undef | Zval::Null => buf.extend_from_slice(b"NULL"),
+        Zval::Bool(b) => buf.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Zval::Long(l) => {
+            if *l == i64::MIN {
+                buf.extend_from_slice(b"-9223372036854775807-1");
+            } else {
+                buf.extend_from_slice(l.to_string().as_bytes());
+            }
+        }
+        Zval::Double(f) => buf.extend_from_slice(fmt::format_double_zero_frac(*f, 17).as_bytes()),
+        Zval::Str(s) => export_str(buf, s),
+        Zval::Arr(a) => {
+            let p = Rc::as_ptr(a);
+            if d.arrays.contains(&p) {
+                vm.warn("var_export does not handle circular references");
+                buf.extend_from_slice(b"NULL");
+                return true;
+            }
+            d.arrays.push(p);
+            if level > 1 {
+                buf.push(b'\n');
+                pad(buf, level - 1);
+            }
+            buf.extend_from_slice(b"array (\n");
+            for (k, val) in a.iter() {
+                pad(buf, level + 1);
+                match k {
+                    Key::Int(i) => buf.extend_from_slice(i.to_string().as_bytes()),
+                    Key::Str(s) => export_str(buf, s),
+                }
+                buf.extend_from_slice(b" => ");
+                let val = val.clone();
+                if !var_export_into(vm, d, buf, &val, level + 2) {
+                    return false;
+                }
+                buf.extend_from_slice(b",\n");
+            }
+            if level > 1 {
+                pad(buf, level - 1);
+            }
+            buf.push(b')');
+            d.arrays.pop();
+        }
+        Zval::Obj(o) => {
+            let ce = o.ce().clone();
+            let p = o.as_ptr();
+            if d.objects.contains(&p) {
+                vm.warn("var_export does not handle circular references");
+                buf.extend_from_slice(b"NULL");
+                return true;
+            }
+            if level > 1 && !ce.is_enum() {
+                buf.push(b'\n');
+                pad(buf, level - 1);
+            }
+            if ce.is_enum() {
+                buf.push(b'\\');
+                buf.extend_from_slice(&ce.name);
+                buf.extend_from_slice(b"::");
+                buf.extend_from_slice(&super::enums::case_name(o));
+                return true;
+            }
+            d.objects.push(p);
+            let is_std = ce.lcname.as_bytes() == b"stdclass";
+            if is_std {
+                buf.extend_from_slice(b"(object) array(\n");
+            } else {
+                buf.push(b'\\');
+                buf.extend_from_slice(&ce.name);
+                buf.extend_from_slice(b"::__set_state(array(\n");
+            }
+            let arr = vm.object_to_array(o, false);
+            for (k, val) in arr.iter() {
+                pad(buf, level + 2);
+                match k {
+                    Key::Int(i) => buf.extend_from_slice(i.to_string().as_bytes()),
+                    Key::Str(s) => {
+                        let (_, name) = unmangle(s);
+                        export_str(buf, name);
+                    }
+                }
+                buf.extend_from_slice(b" => ");
+                let val = val.clone();
+                if !var_export_into(vm, d, buf, &val, level + 2) {
+                    return false;
+                }
+                buf.extend_from_slice(b",\n");
+            }
+            if level > 1 {
+                pad(buf, level - 1);
+            }
+            if is_std {
+                buf.push(b')');
+            } else {
+                buf.extend_from_slice(b"))");
+            }
+            d.objects.pop();
+        }
+        Zval::Ref(r) => {
+            let x = r.get();
+            return var_export_into(vm, d, buf, &x, level);
+        }
+    }
+    true
+}
+
+pub fn var_export_bytes(vm: &mut Vm, v: &Zval) -> Vec<u8> {
+    let mut d = Dumper { arrays: Vec::new(), objects: Vec::new() };
+    let mut buf = Vec::new();
+    var_export_into(vm, &mut d, &mut buf, v, 1);
+    buf
+}
+
+fn var_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let ret = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    let out = var_export_bytes(vm, &v);
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    if ret {
+        Zval::Str(ZStr::new(out))
+    } else {
+        vm.echo_bytes(&out);
+        Zval::Null
+    }
+}
+
+// ---- debug_zval_dump ----------------------------------------------------------------------------------
+
+fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, is_ref: bool) {
+    if level > 1 {
+        pad(out, level - 1);
+    }
+    let _ = is_ref;
+    match v {
+        Zval::Undef | Zval::Null => out.extend_from_slice(b"NULL\n"),
+        Zval::Bool(b) => out.extend_from_slice(if *b { b"bool(true)\n" } else { b"bool(false)\n" }),
+        Zval::Long(l) => out.extend_from_slice(format!("int({l})\n").as_bytes()),
+        Zval::Double(f) => out.extend_from_slice(format!("float({})\n", fmt::format_double_repr(*f, vm.serialize_precision)).as_bytes()),
+        Zval::Str(s) => {
+            out.extend_from_slice(format!("string({}) \"", s.len()).as_bytes());
+            out.extend_from_slice(s);
+            out.extend_from_slice(b"\" interned\n");
+        }
+        Zval::Arr(a) => {
+            out.extend_from_slice(format!("array({}) refcount({}){{\n", a.len(), Rc::strong_count(a)).as_bytes());
+            for (k, val) in a.iter() {
+                pad(out, level + 1);
+                match k {
+                    Key::Int(i) => out.extend_from_slice(format!("[{i}]=>\n").as_bytes()),
+                    Key::Str(s) => {
+                        out.extend_from_slice(b"[\"");
+                        out.extend_from_slice(s);
+                        out.extend_from_slice(b"\"]=>\n");
+                    }
+                }
+                let val = val.clone();
+                debug_zval_dump_into(vm, out, &val, level + 2, false);
+            }
+            if level > 1 {
+                pad(out, level - 1);
+            }
+            out.extend_from_slice(b"}\n");
+        }
+        Zval::Obj(o) => {
+            let props = debug_props(vm, o);
+            out.extend_from_slice(b"object(");
+            out.extend_from_slice(o.class_name());
+            out.extend_from_slice(format!(")#{} ({}) refcount({}){{\n", o.handle(), props.len(), o.refcount()).as_bytes());
+            for (k, val, _) in props {
+                pad(out, level + 1);
+                if let Key::Str(s) = &k {
+                    out.extend_from_slice(b"[\"");
+                    out.extend_from_slice(unmangle(s).1);
+                    out.extend_from_slice(b"\"]=>\n");
+                }
+                debug_zval_dump_into(vm, out, &val, level + 2, false);
+            }
+            if level > 1 {
+                pad(out, level - 1);
+            }
+            out.extend_from_slice(b"}\n");
+        }
+        Zval::Ref(r) => {
+            if level > 1 {
+                out.truncate(out.len() - (level - 1));
+            }
+            out.extend_from_slice(b"reference refcount(");
+            out.extend_from_slice(r.refcount().to_string().as_bytes());
+            out.extend_from_slice(b") {\n");
+            let x = r.get();
+            debug_zval_dump_into(vm, out, &x, level + 2, true);
+            pad(out, level.saturating_sub(1));
+            out.extend_from_slice(b"}\n");
+        }
+    }
+}
+
+fn debug_zval_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    for a in args.iter() {
+        let mut out = Vec::new();
+        debug_zval_dump_into(vm, &mut out, &a.clone(), 1, false);
+        vm.echo_bytes(&out);
+    }
+    Zval::Null
+}
+
+// ---- type inspection / conversion -------------------------------------------------------------------
+
+fn gettype(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    Zval::from(arg(args, 0).gettype())
+}
+
+fn get_debug_type(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    match &v {
+        Zval::Obj(o) => {
+            let n = o.class_name();
+            if n.contains(&0) {
+                // anonymous class: "class@anonymous" or "Parent@anonymous"
+                let p = n.iter().position(|&c| c == 0).unwrap();
+                Zval::Str(ZStr::from_slice(&n[..p]))
+            } else {
+                Zval::Str(n.clone())
+            }
+        }
+        v => Zval::from(match v {
+            Zval::Null | Zval::Undef => "null",
+            Zval::Bool(_) => "bool",
+            Zval::Long(_) => "int",
+            Zval::Double(_) => "float",
+            Zval::Str(_) => "string",
+            Zval::Arr(_) => "array",
+            _ => "unknown",
+        }),
+    }
+}
+
+fn is_type(args: &[Zval], f: fn(&Zval) -> bool) -> Zval {
+    Zval::Bool(f(&arg(args, 0)))
+}
+
+fn is_null(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| v.is_null())
+}
+fn is_bool(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| matches!(v, Zval::Bool(_)))
+}
+fn is_int(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| matches!(v, Zval::Long(_)))
+}
+fn is_float(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| matches!(v, Zval::Double(_)))
+}
+fn is_string(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| matches!(v, Zval::Str(_)))
+}
+fn is_array(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| matches!(v, Zval::Arr(_)))
+}
+fn is_object(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| matches!(v, Zval::Obj(_)))
+}
+fn is_scalar(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| matches!(v, Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)))
+}
+fn is_resource(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::Bool(false)
+}
+fn is_numeric(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| match v {
+        Zval::Long(_) | Zval::Double(_) => true,
+        Zval::Str(s) => crate::vm::ops::is_numeric_str(s, false).is_some(),
+        _ => false,
+    })
+}
+fn is_iterable(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| match v {
+        Zval::Arr(_) => true,
+        Zval::Obj(o) => o.ce().is_subclass_of_name(b"traversable"),
+        _ => false,
+    })
+}
+fn is_countable(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| match v {
+        Zval::Arr(_) => true,
+        Zval::Obj(o) => o.ce().is_subclass_of_name(b"countable"),
+        _ => false,
+    })
+}
+
+fn intval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let base = if has_arg(args, 1) { crate::vm::ops::to_long(&arg(args, 1)) } else { 10 };
+    if base != 10 {
+        if let Zval::Str(s) = &v {
+            return Zval::Long(super::math::strtol_base(s, base));
+        }
+    }
+    Zval::Long(vm.to_long_cast(&v))
+}
+
+fn floatval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    Zval::Double(vm.to_double_cast(&arg(args, 0)))
+}
+
+fn boolval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    Zval::Bool(vm.is_true(&arg(args, 0)))
+}
+
+fn strval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    match vm.to_zstr(&arg(args, 0)) {
+        Some(s) => Zval::Str(s),
+        None => Zval::Null,
+    }
+}
+
+fn settype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let t = vm.zval_to_bytes_silent(&arg(args, 1)).to_ascii_lowercase();
+    let Zval::Ref(r) = &args[0] else { return Zval::Bool(false) };
+    let v = r.get();
+    use crate::compile::expr::*;
+    let nv = match t.as_slice() {
+        b"int" | b"integer" => vm.cast(CAST_LONG, &v),
+        b"float" | b"double" => vm.cast(CAST_DOUBLE, &v),
+        b"string" => vm.cast(CAST_STRING, &v),
+        b"bool" | b"boolean" => vm.cast(CAST_BOOL, &v),
+        b"array" => vm.cast(CAST_ARRAY, &v),
+        b"object" => vm.cast(CAST_OBJECT, &v),
+        b"null" => Zval::Null,
+        _ => {
+            if t == b"resource" {
+                vm.value_error("Cannot convert to resource type");
+            } else {
+                vm.value_error("settype(): Argument #2 ($type) must be a valid type");
+            }
+            return Zval::Bool(false);
+        }
+    };
+    if vm.exception.is_some() {
+        return Zval::Bool(false);
+    }
+    r.set(nv);
+    Zval::Bool(true)
+}
+
+pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("var_dump", var_dump),
+    ("print_r", print_r),
+    ("var_export", var_export),
+    ("debug_zval_dump", debug_zval_dump),
+    ("gettype", gettype),
+    ("get_debug_type", get_debug_type),
+    ("is_null", is_null),
+    ("is_bool", is_bool),
+    ("is_int", is_int),
+    ("is_integer", is_int),
+    ("is_long", is_int),
+    ("is_float", is_float),
+    ("is_double", is_float),
+    ("is_string", is_string),
+    ("is_array", is_array),
+    ("is_object", is_object),
+    ("is_scalar", is_scalar),
+    ("is_resource", is_resource),
+    ("is_numeric", is_numeric),
+    ("is_iterable", is_iterable),
+    ("is_countable", is_countable),
+    ("intval", intval),
+    ("floatval", floatval),
+    ("doubleval", floatval),
+    ("boolval", boolval),
+    ("strval", strval),
+    ("settype", settype),
+];

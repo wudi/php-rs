@@ -1,0 +1,1251 @@
+//! Class declaration and linking (`zend_inheritance.c`, `zend_do_link_class`),
+//! class constants, default properties and static members.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use indexmap::IndexMap;
+
+use super::{Vm, E};
+use crate::class::{cflags, class_by_id, next_class_id, register_class, ClassConst, ClassEntry, Magic, PropInfo};
+use crate::compile::{ClassDecl, TraitRule};
+use crate::constexpr::CExpr;
+use crate::func::{acc, Func, FuncBody};
+use crate::zval::{ZStr, Zval};
+
+pub fn valid_class_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.iter().all(|&c| c == b'\\' || c == b'_' || c >= 0x80 || c.is_ascii_alphanumeric())
+        && !name[0].is_ascii_digit()
+}
+
+fn kind_name(ce: &ClassEntry) -> &'static str {
+    if ce.is_interface() {
+        "interface"
+    } else if ce.is_trait() {
+        "trait"
+    } else if ce.is_enum() {
+        "enum"
+    } else {
+        "class"
+    }
+}
+
+fn kind_name_cap(ce: &ClassEntry) -> &'static str {
+    if ce.is_interface() {
+        "Interface"
+    } else if ce.is_trait() {
+        "Trait"
+    } else if ce.is_enum() {
+        "Enum"
+    } else {
+        "Class"
+    }
+}
+
+/// Builder state while linking a class.
+struct Builder {
+    props: IndexMap<ZStr, Rc<PropInfo>>,
+    slots: Vec<Rc<PropInfo>>,
+    defaults_n: usize,
+    statics: Vec<Rc<RefCell<Zval>>>,
+    consts: IndexMap<ZStr, Rc<ClassConst>>,
+    methods: IndexMap<ZStr, Rc<Func>>,
+    interfaces: Vec<Rc<ClassEntry>>,
+}
+
+impl Vm {
+    /// Report a link-time fatal error at the class declaration.
+    fn link_error(&mut self, msg: String, decl: &ClassDecl) {
+        self.error_at(E::COMPILE_ERROR, &msg, decl.filename.clone(), decl.line_start);
+    }
+
+    pub fn declare_function(&mut self, f: Rc<Func>) {
+        let lc = f.name.to_ascii_lowercase();
+        if self.functions.contains_key(&lc) || self.builtin_fns.contains_key(lc.as_bytes()) {
+            let (file, _) = self.current_location();
+            let prev = self.functions.get(&lc).and_then(|p| p.op_array().map(|o| (o.filename.clone(), p.line_start)));
+            let msg = match prev {
+                Some((pf, pl)) => format!(
+                    "Cannot redeclare function {}() (previously declared in {}:{})",
+                    f.name.to_string_lossy(),
+                    pf.to_string_lossy(),
+                    pl
+                ),
+                None => format!("Cannot redeclare function {}()", f.name.to_string_lossy()),
+            };
+            let _ = file;
+            let line = f.line_start;
+            let file = f.op_array().map(|o| o.filename.clone()).unwrap_or_default();
+            self.error_at(E::COMPILE_ERROR, &msg, file, line);
+            return;
+        }
+        self.user_function_order.push(lc.clone());
+        self.functions.insert(lc, f);
+    }
+
+    /// DECLARE_CLASS: link and register a class. Returns the entry.
+    pub fn declare_class(&mut self, decl: &Rc<ClassDecl>, early: bool) -> Option<Rc<ClassEntry>> {
+        let lc = decl.name.to_ascii_lowercase();
+        let internal = decl.flags & cflags::INTERNAL != 0;
+        if self.classes.contains_key(&lc) || (!internal && crate::builtins::classes::is_builtin_class(&lc)) {
+            let what = match decl.kind {
+                php_ast::ClassKind::Interface => "interface",
+                php_ast::ClassKind::Trait => "trait",
+                php_ast::ClassKind::Enum => "enum",
+                _ => "class",
+            };
+            let prev = self.classes.get(&lc).cloned();
+            let msg = match prev.as_ref().and_then(|p| p.filename.clone().map(|f| (f, p.line_start))) {
+                Some((f, l)) => format!(
+                    "Cannot declare {what} {}, because the name is already in use (previously declared in {}:{})",
+                    decl.name.to_string_lossy(),
+                    f.to_string_lossy(),
+                    l
+                ),
+                None => format!("Cannot declare {what} {}, because the name is already in use", decl.name.to_string_lossy()),
+            };
+            let _ = early;
+            self.link_error(msg, decl);
+            return None;
+        }
+        let ce = self.link_class(decl)?;
+        self.classes.insert(lc.clone(), ce.clone());
+        self.class_order.push(lc);
+        Some(ce)
+    }
+
+    fn link_class(&mut self, decl: &Rc<ClassDecl>) -> Option<Rc<ClassEntry>> {
+        // taken first: linking may recursively load builtin parents
+        let own_builtin = self.pending_builtin.take();
+        let name = decl.name.clone();
+        let mut flags = decl.flags;
+        // parent
+        let parent = match &decl.parent {
+            Some(p) => {
+                let pc = match self.find_class(p) {
+                    Some(c) => c,
+                    None => {
+                        if self.exception.is_none() {
+                            self.throw_error_bytes("Error", &[b"Class \"".as_slice(), p, b"\" not found"].concat());
+                        }
+                        return None;
+                    }
+                };
+                if pc.is_interface() {
+                    self.link_error(
+                        format!("Class {} cannot extend interface {}", name.to_string_lossy(), pc.name.to_string_lossy()),
+                        decl,
+                    );
+                    return None;
+                }
+                if pc.is_trait() {
+                    self.link_error(
+                        format!("Class {} cannot extend trait {}", name.to_string_lossy(), pc.name.to_string_lossy()),
+                        decl,
+                    );
+                    return None;
+                }
+                if pc.is_enum() {
+                    self.link_error(format!("Class {} cannot extend enum {}", name.to_string_lossy(), pc.name.to_string_lossy()), decl);
+                    return None;
+                }
+                if pc.is_final() {
+                    self.link_error(
+                        format!("Class {} cannot extend final class {}", name.to_string_lossy(), pc.name.to_string_lossy()),
+                        decl,
+                    );
+                    return None;
+                }
+                if pc.flags & cflags::READONLY != flags & cflags::READONLY {
+                    let (a, b) = if flags & cflags::READONLY != 0 { ("Readonly", "non-readonly") } else { ("Non-readonly", "readonly") };
+                    self.link_error(
+                        format!(
+                            "{a} class {} cannot extend {b} class {}",
+                            name.to_string_lossy(),
+                            pc.name.to_string_lossy()
+                        ),
+                        decl,
+                    );
+                    return None;
+                }
+                Some(pc)
+            }
+            None => None,
+        };
+        // interfaces
+        let mut ifaces: Vec<Rc<ClassEntry>> = Vec::new();
+        let mut iface_names = decl.interfaces.clone();
+        if decl.kind == php_ast::ClassKind::Enum {
+            iface_names.insert(0, ZStr::from("UnitEnum"));
+            if decl.enum_backing != 0 {
+                iface_names.insert(1, ZStr::from("BackedEnum"));
+            }
+        }
+        for iname in &iface_names {
+            let ic = match self.find_class(iname) {
+                Some(c) => c,
+                None => {
+                    if self.exception.is_none() {
+                        let what = if decl.kind == php_ast::ClassKind::Interface { "Interface" } else { "Interface" };
+                        self.throw_error_bytes("Error", &[what.as_bytes(), b" \"", iname, b"\" not found"].concat());
+                    }
+                    return None;
+                }
+            };
+            if !ic.is_interface() {
+                let msg = if decl.kind == php_ast::ClassKind::Interface {
+                    format!("{} cannot implement {} - it is not an interface", name.to_string_lossy(), ic.name.to_string_lossy())
+                } else {
+                    format!("{} cannot implement {} - it is not an interface", name.to_string_lossy(), ic.name.to_string_lossy())
+                };
+                self.link_error(msg, decl);
+                return None;
+            }
+            if decl.kind == php_ast::ClassKind::Enum && !iface_names[..2.min(iface_names.len())].iter().any(|n| n == iname) {
+                if ic.lcname.as_bytes() == b"unitenum" || ic.lcname.as_bytes() == b"backedenum" {
+                    // implicit
+                }
+            }
+            if ifaces.iter().any(|x| x.id == ic.id) {
+                self.link_error(
+                    format!(
+                        "{} {} cannot implement previously implemented interface {}",
+                        if decl.kind == php_ast::ClassKind::Interface { "Interface" } else { "Class" },
+                        name.to_string_lossy(),
+                        ic.name.to_string_lossy()
+                    ),
+                    decl,
+                );
+                return None;
+            }
+            // non-enum classes cannot implement UnitEnum
+            if !matches!(decl.kind, php_ast::ClassKind::Enum | php_ast::ClassKind::Interface) && (ic.lcname.as_bytes() == b"unitenum" || ic.lcname.as_bytes() == b"backedenum") {
+                self.link_error(
+                    format!("Non-enum class {} cannot implement interface {}", name.to_string_lossy(), ic.name.to_string_lossy()),
+                    decl,
+                );
+                return None;
+            }
+            ifaces.push(ic);
+        }
+        // traits
+        let mut traits: Vec<Rc<ClassEntry>> = Vec::new();
+        for tname in &decl.traits {
+            let tc = match self.find_class(tname) {
+                Some(c) => c,
+                None => {
+                    if self.exception.is_none() {
+                        self.throw_error_bytes("Error", &[b"Trait \"".as_slice(), tname, b"\" not found"].concat());
+                    }
+                    return None;
+                }
+            };
+            if !tc.is_trait() {
+                self.link_error(
+                    format!("{} cannot use {} - it is not a trait", name.to_string_lossy(), tc.name.to_string_lossy()),
+                    decl,
+                );
+                return None;
+            }
+            traits.push(tc);
+        }
+
+        let id = next_class_id();
+        let mut b = Builder {
+            props: IndexMap::new(),
+            slots: Vec::new(),
+            defaults_n: 0,
+            statics: Vec::new(),
+            consts: IndexMap::new(),
+            methods: IndexMap::new(),
+            interfaces: Vec::new(),
+        };
+
+        // inherit from parent
+        if let Some(p) = &parent {
+            b.props = p.props.clone();
+            b.slots = p.slots.clone();
+            b.defaults_n = p.slots.len();
+            b.statics = p.statics.clone();
+            for (k, c) in &p.consts {
+                if c.flags & acc::PRIVATE == 0 {
+                    b.consts.insert(k.clone(), c.clone());
+                }
+            }
+            b.methods = p.methods.clone();
+            b.interfaces = p.interfaces.clone();
+        }
+
+        // own properties (enums get readonly `name` / `value`)
+        let mut own_props: Vec<(crate::compile::PropDecl, Option<ZStr>)> = Vec::new();
+        if decl.kind == php_ast::ClassKind::Enum {
+            let mk = |n: &str, ty: crate::types::TypeDecl| crate::compile::PropDecl {
+                name: ZStr::from(n),
+                flags: acc::PUBLIC | acc::READONLY,
+                ty: Some(ty),
+                default: None,
+                hooks: [None, None],
+                attrs: Vec::new(),
+                doc: None,
+                line: decl.line_start,
+            };
+            own_props.push((mk("name", crate::types::TypeDecl::simple(crate::types::mask::STRING)), None));
+            if decl.enum_backing != 0 {
+                own_props.push((mk("value", crate::types::TypeDecl::simple(decl.enum_backing)), None));
+            }
+        }
+        own_props.extend(decl.props.iter().map(|p| (p.clone(), None)));
+        // trait properties
+        for t in &traits {
+            for (pn, pi) in &t.props {
+                if pi.ce != t.id {
+                    continue;
+                }
+                if let Some(existing) = decl.props.iter().find(|p| p.name == *pn) {
+                    // compatible redeclaration check
+                    let same = existing.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY) == pi.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
+                        && existing.ty == pi.ty;
+                    if !same {
+                        self.link_error(
+                            format!(
+                                "{} and {} define the same property (${}) in the composition of {}. However, the definition differs and is considered incompatible. Class was composed",
+                                name.to_string_lossy(),
+                                t.name.to_string_lossy(),
+                                pn.to_string_lossy(),
+                                name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                    continue;
+                }
+                if own_props.iter().any(|(p, _)| p.name == *pn) {
+                    continue;
+                }
+                own_props.push((
+                    crate::compile::PropDecl {
+                        name: pn.clone(),
+                        flags: pi.flags,
+                        ty: pi.ty.clone(),
+                        default: pi.default.clone(),
+                        hooks: pi.hooks.clone(),
+                        attrs: pi.attrs.clone(),
+                        doc: pi.doc.clone(),
+                        line: decl.line_start,
+                    },
+                    Some(t.name.clone()),
+                ));
+            }
+        }
+        for (pd, _from_trait) in own_props {
+            let is_static = pd.flags & acc::STATIC != 0;
+            let parent_info = b.props.get(&pd.name).cloned();
+            let mut flags = pd.flags;
+            let mut slot = 0u32;
+            let mut reuse = false;
+            if let Some(pi) = &parent_info {
+                if pi.flags & (acc::PRIVATE | acc::CHANGED) != 0 {
+                    flags |= acc::CHANGED;
+                }
+                if pi.flags & acc::PRIVATE == 0 {
+                    if pi.is_static() != is_static {
+                        self.link_error(
+                            format!(
+                                "Cannot redeclare {}{}::${} as {}{}::${}",
+                                if pi.is_static() { "static " } else { "non static " },
+                                class_by_id(pi.ce).name.to_string_lossy(),
+                                pd.name.to_string_lossy(),
+                                if is_static { "static " } else { "non static " },
+                                name.to_string_lossy(),
+                                pd.name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                    if pi.flags & acc::FINAL != 0 {
+                        self.link_error(
+                            format!(
+                                "Cannot override final property {}::${}",
+                                class_by_id(pi.ce).name.to_string_lossy(),
+                                pd.name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                    if pi.is_readonly() != (flags & acc::READONLY != 0) {
+                        self.link_error(
+                            format!(
+                                "Cannot redeclare {} property {}::${} as {} {}::${}",
+                                if pi.is_readonly() { "readonly" } else { "non-readonly" },
+                                class_by_id(pi.ce).name.to_string_lossy(),
+                                pd.name.to_string_lossy(),
+                                if flags & acc::READONLY != 0 { "readonly" } else { "non-readonly" },
+                                name.to_string_lossy(),
+                                pd.name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                    if vis_rank(flags) > vis_rank(pi.flags) {
+                        self.link_error(
+                            format!(
+                                "Access level to {}::${} must be {} (as in class {}){}",
+                                name.to_string_lossy(),
+                                pd.name.to_string_lossy(),
+                                super::objects::visibility_str(pi.flags),
+                                class_by_id(pi.ce).name.to_string_lossy(),
+                                if pi.flags & acc::PUBLIC != 0 { "" } else { " or weaker" }
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                    if pi.ty != pd.ty && pi.ty.is_some() {
+                        let pt = pi.ty.as_ref().map(|t| t.to_string_plain()).unwrap_or_default();
+                        self.link_error(
+                            format!(
+                                "Type of {}::${} must be {} (as in class {})",
+                                name.to_string_lossy(),
+                                pd.name.to_string_lossy(),
+                                pt,
+                                class_by_id(pi.ce).name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                    if pi.ty.is_none() && pd.ty.is_some() {
+                        self.link_error(
+                            format!(
+                                "Type of {}::${} must not be defined (as in class {})",
+                                name.to_string_lossy(),
+                                pd.name.to_string_lossy(),
+                                class_by_id(pi.ce).name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                    if !is_static {
+                        slot = pi.slot;
+                        reuse = true;
+                    }
+                }
+            }
+            if is_static {
+                // a fresh static cell (redeclaration separates from the parent)
+                slot = b.statics.len() as u32;
+                b.statics.push(Rc::new(RefCell::new(Zval::Undef)));
+            } else if !reuse {
+                slot = b.slots.len() as u32;
+            }
+            let info = Rc::new(PropInfo {
+                name: pd.name.clone(),
+                flags,
+                slot,
+                ty: pd.ty.clone(),
+                ce: id,
+                has_default: pd.default.is_some(),
+                default: pd.default.clone(),
+                hooks: rebind_hooks(&pd.hooks, id),
+                attrs: pd.attrs.clone(),
+                doc: pd.doc.clone(),
+            });
+            if !is_static {
+                if reuse {
+                    b.slots[slot as usize] = info.clone();
+                } else {
+                    b.slots.push(info.clone());
+                }
+            }
+            b.props.insert(pd.name.clone(), info);
+        }
+
+        // own constants (+ interface constants)
+        for c in &decl.consts {
+            if let Some(pc) = b.consts.get(&c.name) {
+                if pc.flags & acc::FINAL != 0 {
+                    self.link_error(
+                        format!(
+                            "{}::{} cannot override final constant {}::{}",
+                            name.to_string_lossy(),
+                            c.name.to_string_lossy(),
+                            class_by_id(pc.ce).name.to_string_lossy(),
+                            c.name.to_string_lossy()
+                        ),
+                        decl,
+                    );
+                    return None;
+                }
+                if vis_rank(c.flags) > vis_rank(pc.flags) {
+                    self.link_error(
+                        format!(
+                            "Access level to {}::{} must be {} (as in {} {}){}",
+                            name.to_string_lossy(),
+                            c.name.to_string_lossy(),
+                            super::objects::visibility_str(pc.flags),
+                            kind_name(&class_by_id(pc.ce)),
+                            class_by_id(pc.ce).name.to_string_lossy(),
+                            if pc.flags & acc::PUBLIC != 0 { "" } else { " or weaker" }
+                        ),
+                        decl,
+                    );
+                    return None;
+                }
+            }
+            b.consts.insert(
+                c.name.clone(),
+                Rc::new(ClassConst {
+                    name: c.name.clone(),
+                    flags: c.flags,
+                    value: RefCell::new(match &c.expr {
+                        CExpr::Lit(v) => v.clone(),
+                        _ => Zval::Undef,
+                    }),
+                    expr: if c.expr.is_lit() { None } else { Some(c.expr.clone()) },
+                    evaluating: Cell::new(false),
+                    ce: id,
+                    ty: c.ty.clone(),
+                    attrs: c.attrs.clone(),
+                    doc: c.doc.clone(),
+                }),
+            );
+        }
+        // enum cases
+        for case in &decl.cases {
+            b.consts.insert(
+                case.name.clone(),
+                Rc::new(ClassConst {
+                    name: case.name.clone(),
+                    flags: acc::PUBLIC | acc::CASE,
+                    value: RefCell::new(Zval::Undef),
+                    expr: case.value.clone(),
+                    evaluating: Cell::new(false),
+                    ce: id,
+                    ty: None,
+                    attrs: case.attrs.clone(),
+                    doc: None,
+                }),
+            );
+        }
+        // trait constants
+        for t in &traits {
+            for (cn, c) in &t.consts {
+                if let Some(existing) = b.consts.get(cn) {
+                    if existing.ce == id && decl.consts.iter().any(|d| d.name == *cn) {
+                        continue;
+                    }
+                    continue;
+                }
+                let mut nc = ClassConst {
+                    name: c.name.clone(),
+                    flags: c.flags,
+                    value: RefCell::new(c.value.borrow().clone()),
+                    expr: c.expr.clone(),
+                    evaluating: Cell::new(false),
+                    ce: id,
+                    ty: c.ty.clone(),
+                    attrs: c.attrs.clone(),
+                    doc: c.doc.clone(),
+                };
+                nc.ce = id;
+                b.consts.insert(cn.clone(), Rc::new(nc));
+            }
+        }
+
+        // trait methods (before own methods so own methods win)
+        let mut trait_methods: IndexMap<ZStr, Rc<Func>> = IndexMap::new();
+        if !traits.is_empty() {
+            match self.collect_trait_methods(decl, &traits, id) {
+                Some(m) => trait_methods = m,
+                None => return None,
+            }
+        }
+
+        // own methods
+        let mut own: IndexMap<ZStr, Rc<Func>> = IndexMap::new();
+        for m in &decl.methods {
+            let mut f = (**m).clone();
+            f.scope = Some(id);
+            own.insert(m.name.to_ascii_lowercase(), Rc::new(f));
+        }
+        for (lc, f) in trait_methods {
+            if own.contains_key(&lc) {
+                continue;
+            }
+            own.insert(lc, f);
+        }
+        // inheritance checks + merge
+        for (lc, f) in own {
+            if let Some(pf) = b.methods.get(&lc).cloned() {
+                if !self.check_method_inheritance(&f, &pf, &name, decl) {
+                    return None;
+                }
+            }
+            b.methods.insert(lc, f);
+        }
+
+        // interfaces: constants and methods
+        for ic in &ifaces {
+            for x in std::iter::once(ic.clone()).chain(ic.interfaces.iter().cloned()) {
+                if !b.interfaces.iter().any(|y| y.id == x.id) {
+                    b.interfaces.push(x.clone());
+                }
+            }
+            for (cn, c) in &ic.consts {
+                match b.consts.get(cn) {
+                    None => {
+                        b.consts.insert(cn.clone(), c.clone());
+                    }
+                    Some(existing) => {
+                        if existing.ce != c.ce && c.flags & acc::FINAL != 0 && existing.ce == id {
+                            self.link_error(
+                                format!(
+                                    "{}::{} cannot override final constant {}::{}",
+                                    name.to_string_lossy(),
+                                    cn.to_string_lossy(),
+                                    class_by_id(c.ce).name.to_string_lossy(),
+                                    cn.to_string_lossy()
+                                ),
+                                decl,
+                            );
+                            return None;
+                        }
+                    }
+                }
+            }
+            for (lc, f) in &ic.methods {
+                match b.methods.get(lc).cloned() {
+                    None => {
+                        b.methods.insert(lc.clone(), f.clone());
+                    }
+                    Some(existing) => {
+                        if !self.check_method_inheritance(&existing, f, &name, decl) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+
+        // enum builtin methods
+        if decl.kind == php_ast::ClassKind::Enum {
+            crate::builtins::enums::add_enum_methods(self, &mut b.methods, id, decl.enum_backing != 0);
+        }
+
+        // abstract checks
+        if decl.kind == php_ast::ClassKind::Class && flags & (cflags::ABSTRACT) == 0 {
+            let abstract_methods: Vec<String> = b
+                .methods
+                .values()
+                .filter(|m| m.is_abstract())
+                .map(|m| super::errors::func_display_name(m))
+                .collect();
+            if !abstract_methods.is_empty() {
+                // a non-abstract class with its own abstract method
+                if let Some(m) = b.methods.values().find(|m| m.is_abstract() && m.scope == Some(id)) {
+                    if decl.methods.iter().any(|dm| dm.name.eq_ignore_ascii_case(&m.name) && dm.is_abstract()) {
+                        self.link_error(
+                            format!(
+                                "Class {} declares abstract method {}() and must therefore be declared abstract",
+                                name.to_string_lossy(),
+                                m.name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                }
+                let n = abstract_methods.len();
+                let shown: Vec<String> = abstract_methods.iter().take(3).cloned().collect();
+                let mut list = shown.join(", ");
+                if n > 3 {
+                    list.push_str(", ...");
+                }
+                let what = if decl.flags & cflags::ANON != 0 { "Class" } else { "Class" };
+                self.link_error(
+                    format!(
+                        "{what} {} contains {n} abstract method{} and must therefore be declared abstract or implement the remaining methods ({list})",
+                        if decl.flags & cflags::ANON != 0 { "class@anonymous".to_string() } else { name.to_string_lossy() },
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    decl,
+                );
+                return None;
+            }
+        }
+        if decl.kind == php_ast::ClassKind::Enum && b.methods.values().any(|m| m.is_abstract()) {
+            let abstract_methods: Vec<String> =
+                b.methods.values().filter(|m| m.is_abstract()).map(|m| super::errors::func_display_name(m)).collect();
+            let n = abstract_methods.len();
+            self.link_error(
+                format!(
+                    "Enum {} must implement {n} abstract private method{} ({})",
+                    name.to_string_lossy(),
+                    if n == 1 { "" } else { "s" },
+                    abstract_methods.join(", ")
+                ),
+                decl,
+            );
+            return None;
+        }
+        if decl.kind == php_ast::ClassKind::Interface || decl.kind == php_ast::ClassKind::Trait {
+            if b.methods.values().any(|m| m.is_abstract()) {
+                flags |= cflags::IMPLICIT_ABSTRACT;
+            }
+        }
+
+        let magic = build_magic(&b.methods);
+        let n_slots = b.slots.len();
+        let builtin = own_builtin.or(match &parent {
+            Some(p) => p.builtin,
+            None => None,
+        });
+        let builtin = builtin.or_else(|| {
+            ifaces.iter().find_map(|i| i.builtin.filter(|b| b.inherit_to_implementors))
+        });
+        let ce = Rc::new(ClassEntry {
+            id,
+            name: name.clone(),
+            lcname: name.to_ascii_lowercase(),
+            flags,
+            parent: parent.clone(),
+            interfaces: b.interfaces,
+            direct_interfaces: decl.interfaces.clone(),
+            traits,
+            consts: b.consts,
+            props: b.props,
+            slots: b.slots,
+            defaults: RefCell::new(vec![Zval::Undef; n_slots]),
+            defaults_ready: Cell::new(false),
+            statics: b.statics,
+            statics_ready: Cell::new(false),
+            methods: b.methods,
+            magic,
+            enum_backing: decl.enum_backing,
+            attrs: decl.attrs.clone(),
+            doc: decl.doc.clone(),
+            filename: if flags & cflags::INTERNAL != 0 { None } else { Some(decl.filename.clone()) },
+            line_start: if flags & cflags::INTERNAL != 0 { 0 } else { decl.line_start },
+            line_end: if flags & cflags::INTERNAL != 0 { 0 } else { decl.line_end },
+            builtin,
+            enum_cases: RefCell::new(IndexMap::new()),
+        });
+        let _ = b.defaults_n;
+        register_class(ce.clone());
+        if let Some(bc) = builtin {
+            if let Some(on_inherit) = bc.on_inherit {
+                on_inherit(self, &ce);
+            }
+        }
+        // interface_gets_implemented hooks (e.g. Stringable auto-impl is compile-time)
+        Some(ce)
+    }
+
+    /// Trait method collection with precedence/alias rules.
+    fn collect_trait_methods(&mut self, decl: &ClassDecl, traits: &[Rc<ClassEntry>], id: u32) -> Option<IndexMap<ZStr, Rc<Func>>> {
+        let mut out: IndexMap<ZStr, Rc<Func>> = IndexMap::new();
+        // exclusions from insteadof
+        let mut excluded: Vec<(u32, ZStr)> = Vec::new();
+        for r in &decl.trait_rules {
+            if let TraitRule::Precedence { trait_name, method, instead_of } = r {
+                let Some(t) = self.find_class(trait_name) else {
+                    self.link_error(format!("Could not find trait {}", trait_name.to_string_lossy()), decl);
+                    return None;
+                };
+                if !t.is_trait() {
+                    self.link_error(
+                        format!("Class {} is not a trait, Only traits may be used in 'as' and 'insteadof' statements", t.name.to_string_lossy()),
+                        decl,
+                    );
+                    return None;
+                }
+                if !traits.iter().any(|x| x.id == t.id) {
+                    self.link_error(format!("Required Trait {} wasn't added to {}", t.name.to_string_lossy(), decl.name.to_string_lossy()), decl);
+                    return None;
+                }
+                for io in instead_of {
+                    let Some(x) = self.find_class(io) else {
+                        self.link_error(format!("Could not find trait {}", io.to_string_lossy()), decl);
+                        return None;
+                    };
+                    if !traits.iter().any(|y| y.id == x.id) {
+                        self.link_error(format!("Required Trait {} wasn't added to {}", x.name.to_string_lossy(), decl.name.to_string_lossy()), decl);
+                        return None;
+                    }
+                    excluded.push((x.id, method.to_ascii_lowercase()));
+                }
+            }
+        }
+        let own_lc: Vec<ZStr> = decl.methods.iter().map(|m| m.name.to_ascii_lowercase()).collect();
+        for t in traits {
+            for (lc, f) in &t.methods {
+                if f.scope != Some(t.id) && f.trait_scope != Some(t.id) && f.scope.is_some_and(|s| class_by_id(s).is_trait()) == false {
+                    // methods the trait itself got from other traits are included
+                }
+                // aliases for this method
+                for r in &decl.trait_rules {
+                    if let TraitRule::Alias { trait_name, method, flags, alias } = r {
+                        let applies = method.eq_ignore_ascii_case(&f.name)
+                            && match trait_name {
+                                Some(tn) => tn.eq_ignore_ascii_case(&t.name),
+                                None => true,
+                            };
+                        if !applies {
+                            continue;
+                        }
+                        if let Some(al) = alias {
+                            let alc = al.to_ascii_lowercase();
+                            if own_lc.contains(&alc) {
+                                continue;
+                            }
+                            let mut nf = (**f).clone();
+                            nf.name = al.clone();
+                            nf.scope = Some(id);
+                            nf.trait_scope = Some(t.id);
+                            nf.flags |= acc::TRAIT_CLONE;
+                            nf.statics = Default::default();
+                            if flags & acc::PPP_MASK != 0 {
+                                nf.flags = (nf.flags & !acc::PPP_MASK) | (flags & acc::PPP_MASK);
+                            }
+                            if flags & acc::FINAL != 0 {
+                                nf.flags |= acc::FINAL;
+                            }
+                            if let Some(existing) = out.get(&alc) {
+                                if existing.trait_scope != Some(t.id) && !existing.is_abstract() {
+                                    let et = existing.trait_scope.map(|x| class_by_id(x).name.to_string_lossy()).unwrap_or_default();
+                                    self.link_error(
+                                        format!(
+                                            "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
+                                            t.name.to_string_lossy(),
+                                            al.to_string_lossy(),
+                                            decl.name.to_string_lossy(),
+                                            al.to_string_lossy(),
+                                            et,
+                                            al.to_string_lossy()
+                                        ),
+                                        decl,
+                                    );
+                                    return None;
+                                }
+                            }
+                            out.insert(alc, Rc::new(nf));
+                        }
+                    }
+                }
+                if excluded.iter().any(|(tid, m)| *tid == t.id && *m == *lc) {
+                    continue;
+                }
+                if own_lc.contains(lc) {
+                    continue;
+                }
+                let mut nf = (**f).clone();
+                nf.scope = Some(id);
+                nf.trait_scope = Some(f.trait_scope.unwrap_or(t.id));
+                nf.flags |= acc::TRAIT_CLONE;
+                nf.statics = Default::default();
+                // visibility-only aliases (`m as protected`)
+                for r in &decl.trait_rules {
+                    if let TraitRule::Alias { trait_name, method, flags, alias: None } = r {
+                        let applies = method.eq_ignore_ascii_case(&f.name)
+                            && match trait_name {
+                                Some(tn) => tn.eq_ignore_ascii_case(&t.name),
+                                None => true,
+                            };
+                        if applies {
+                            if flags & acc::PPP_MASK != 0 {
+                                nf.flags = (nf.flags & !acc::PPP_MASK) | (flags & acc::PPP_MASK);
+                            }
+                            if flags & acc::FINAL != 0 {
+                                nf.flags |= acc::FINAL;
+                            }
+                        }
+                    }
+                }
+                if let Some(existing) = out.get(lc) {
+                    let existing_abstract = existing.is_abstract();
+                    if !existing_abstract && !nf.is_abstract() && existing.trait_scope != nf.trait_scope {
+                        let et = existing.trait_scope.map(|x| class_by_id(x).name.to_string_lossy()).unwrap_or_default();
+                        self.link_error(
+                            format!(
+                                "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
+                                t.name.to_string_lossy(),
+                                f.name.to_string_lossy(),
+                                decl.name.to_string_lossy(),
+                                f.name.to_string_lossy(),
+                                et,
+                                f.name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                    if nf.is_abstract() {
+                        continue;
+                    }
+                }
+                out.insert(lc.clone(), Rc::new(nf));
+            }
+        }
+        // aliases referring to missing methods
+        for r in &decl.trait_rules {
+            if let TraitRule::Alias { trait_name: Some(tn), method, .. } = r {
+                if let Some(t) = traits.iter().find(|t| t.name.eq_ignore_ascii_case(tn)) {
+                    if !t.methods.contains_key(method.to_ascii_lowercase().as_bytes()) {
+                        self.link_error(
+                            format!(
+                                "An alias was defined for {}::{} but this method does not exist",
+                                t.name.to_string_lossy(),
+                                method.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                } else if self.find_class(tn).is_none() {
+                    self.link_error(format!("Could not find trait {}", tn.to_string_lossy()), decl);
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// `do_inheritance_check_on_method` (subset).
+    fn check_method_inheritance(&mut self, child: &Rc<Func>, parent: &Rc<Func>, cname: &ZStr, decl: &ClassDecl) -> bool {
+        if parent.flags & acc::PRIVATE != 0 && !parent.is_abstract() {
+            return true;
+        }
+        if parent.flags & acc::FINAL != 0 && child.scope != parent.scope {
+            self.link_error(
+                format!(
+                    "Cannot override final method {}()",
+                    super::errors::func_display_name(parent)
+                ),
+                decl,
+            );
+            return false;
+        }
+        if parent.is_static() != child.is_static() && child.scope != parent.scope {
+            let msg = if child.is_static() {
+                format!(
+                    "Cannot make non static method {}() static in class {}",
+                    super::errors::func_display_name(parent),
+                    cname.to_string_lossy()
+                )
+            } else {
+                format!(
+                    "Cannot make static method {}() non static in class {}",
+                    super::errors::func_display_name(parent),
+                    cname.to_string_lossy()
+                )
+            };
+            self.link_error(msg, decl);
+            return false;
+        }
+        if child.is_abstract() && !parent.is_abstract() && child.scope != parent.scope {
+            self.link_error(
+                format!(
+                    "Cannot make non abstract method {}() abstract in class {}",
+                    super::errors::func_display_name(parent),
+                    cname.to_string_lossy()
+                ),
+                decl,
+            );
+            return false;
+        }
+        if parent.flags & acc::CTOR != 0 && !parent.is_abstract() && parent.scope.is_some_and(|s| !class_by_id(s).is_interface()) {
+            // constructors are exempt from signature checks
+            if vis_rank(child.flags) > vis_rank(parent.flags) && child.scope != parent.scope {
+                self.link_error(
+                    format!(
+                        "Access level to {}() must be {} (as in class {}){}",
+                        super::errors::func_display_name(child),
+                        super::objects::visibility_str(parent.flags),
+                        parent.scope.map(|s| class_by_id(s).name.to_string_lossy()).unwrap_or_default(),
+                        if parent.flags & acc::PUBLIC != 0 { "" } else { " or weaker" }
+                    ),
+                    decl,
+                );
+                return false;
+            }
+            return true;
+        }
+        if vis_rank(child.flags) > vis_rank(parent.flags) && child.scope != parent.scope {
+            self.link_error(
+                format!(
+                    "Access level to {}() must be {} (as in class {}){}",
+                    super::errors::func_display_name(child),
+                    super::objects::visibility_str(parent.flags),
+                    parent.scope.map(|s| class_by_id(s).name.to_string_lossy()).unwrap_or_default(),
+                    if parent.flags & acc::PUBLIC != 0 { "" } else { " or weaker" }
+                ),
+                decl,
+            );
+            return false;
+        }
+        if child.scope != parent.scope && !crate::builtins::signature::compatible(self, child, parent) {
+            let msg = format!(
+                "Declaration of {} must be compatible with {}",
+                crate::builtins::signature::declaration(self, child),
+                crate::builtins::signature::declaration(self, parent)
+            );
+            let line = child.line_start;
+            let file = child.op_array().map(|o| o.filename.clone()).unwrap_or(decl.filename.clone());
+            self.error_at(E::COMPILE_ERROR, &msg, file, line);
+            return false;
+        }
+        true
+    }
+
+    // ---- constants / defaults / statics ---------------------------------------------------------
+
+    /// Evaluate all class constants (`zend_update_class_constants` subset).
+    pub(crate) fn ensure_class_constants(&mut self, ce: &Rc<ClassEntry>) -> bool {
+        if ce.defaults_ready.get() {
+            return true;
+        }
+        self.init_class_defaults(ce);
+        self.exception.is_none()
+    }
+
+    pub(crate) fn init_class_defaults(&mut self, ce: &Rc<ClassEntry>) {
+        if ce.defaults_ready.get() {
+            return;
+        }
+        if let Some(p) = &ce.parent {
+            self.init_class_defaults(p);
+            if self.exception.is_some() {
+                return;
+            }
+        }
+        let mut defaults = vec![Zval::Undef; ce.slots.len()];
+        for (i, info) in ce.slots.iter().enumerate() {
+            // inherited slots reuse the parent's evaluated default
+            if info.ce != ce.id {
+                let owner = class_by_id(info.ce);
+                if owner.defaults_ready.get() {
+                    if let Some(v) = owner.defaults.borrow().get(i) {
+                        defaults[i] = v.clone();
+                        continue;
+                    }
+                }
+            }
+            let v = match &info.default {
+                None => {
+                    if info.ty.is_none() && !info.has_hooks() {
+                        Zval::Null
+                    } else {
+                        Zval::Undef
+                    }
+                }
+                Some(CExpr::Lit(v)) => v.clone(),
+                Some(e) => {
+                    let scope = class_by_id(info.ce);
+                    match self.eval_const_expr(e, Some(&scope), Some(ce)) {
+                        Some(v) => {
+                            if let Some(t) = &info.ty {
+                                let ctx = super::typecheck::TypeCtx { scope: Some(scope.clone()), called: None, strict: true, internal: None };
+                                match self.verify_type(v, t, &ctx) {
+                                    Ok(v) => v,
+                                    Err(bad) => {
+                                        self.type_error(format!(
+                                            "Cannot assign {} to property {}::${} of type {}",
+                                            bad.value_name(),
+                                            scope.name.to_string_lossy(),
+                                            info.name.to_string_lossy(),
+                                            t.to_string_plain()
+                                        ));
+                                        return;
+                                    }
+                                }
+                            } else {
+                                v
+                            }
+                        }
+                        None => return,
+                    }
+                }
+            };
+            defaults[i] = v;
+        }
+        *ce.defaults.borrow_mut() = defaults;
+        ce.defaults_ready.set(true);
+    }
+
+    /// Initialize static property values on first use.
+    pub(crate) fn init_statics(&mut self, ce: &Rc<ClassEntry>) -> bool {
+        if ce.statics_ready.get() {
+            return true;
+        }
+        if let Some(p) = &ce.parent {
+            if !self.init_statics(p) {
+                return false;
+            }
+        }
+        ce.statics_ready.set(true);
+        for info in ce.props.values() {
+            if !info.is_static() || info.ce != ce.id {
+                continue;
+            }
+            let cell = ce.statics[info.slot as usize].clone();
+            if !cell.borrow().is_undef() {
+                continue;
+            }
+            let v = match &info.default {
+                None => {
+                    if info.ty.is_none() {
+                        Zval::Null
+                    } else {
+                        Zval::Undef
+                    }
+                }
+                Some(CExpr::Lit(v)) => v.clone(),
+                Some(e) => match self.eval_const_expr(e, Some(ce), Some(ce)) {
+                    Some(v) => v,
+                    None => {
+                        ce.statics_ready.set(false);
+                        return false;
+                    }
+                },
+            };
+            *cell.borrow_mut() = v;
+        }
+        true
+    }
+
+    /// Class constant fetch with visibility (`zend_get_class_constant_ex`).
+    pub(crate) fn class_constant(&mut self, fi: usize, ce: &Rc<ClassEntry>, name: &[u8]) -> Option<Zval> {
+        let scope = self.scope_of(fi);
+        self.class_constant_scoped(ce, name, scope.as_ref())
+    }
+
+    pub fn class_constant_scoped(&mut self, ce: &Rc<ClassEntry>, name: &[u8], scope: Option<&Rc<ClassEntry>>) -> Option<Zval> {
+        let Some(c) = ce.consts.get(name).cloned() else {
+            let mut m = b"Undefined constant ".to_vec();
+            m.extend_from_slice(&ce.name);
+            m.extend_from_slice(b"::");
+            m.extend_from_slice(name);
+            self.throw_error_bytes("Error", &m);
+            return None;
+        };
+        if c.flags & (acc::PRIVATE | acc::PROTECTED) != 0 && scope.map(|s| s.id) != Some(c.ce) {
+            let decl = class_by_id(c.ce);
+            let ok = c.flags & acc::PRIVATE == 0 && super::objects::check_protected(&decl, scope);
+            if !ok {
+                self.plain_error(format!(
+                    "Cannot access {} constant {}::{}",
+                    super::objects::visibility_str(c.flags),
+                    ce.name.to_string_lossy(),
+                    String::from_utf8_lossy(name)
+                ));
+                return None;
+            }
+        }
+        if c.flags & acc::DEPRECATED != 0 {
+            // #[\Deprecated] on constants
+        }
+        self.const_value(ce, &c)
+    }
+
+    /// Evaluate (once) and return a class constant's value.
+    pub(crate) fn const_value(&mut self, ce: &Rc<ClassEntry>, c: &Rc<ClassConst>) -> Option<Zval> {
+        if c.flags & acc::CASE != 0 {
+            let owner = class_by_id(c.ce);
+            return crate::builtins::enums::enum_case(self, &owner, &c.name);
+        }
+        let v = c.value.borrow().clone();
+        if !v.is_undef() {
+            return Some(v);
+        }
+        let Some(e) = c.expr.clone() else { return Some(Zval::Null) };
+        if c.evaluating.get() {
+            let owner = class_by_id(c.ce);
+            self.plain_error(format!(
+                "Cannot declare self-referencing constant {}::{}",
+                owner.name.to_string_lossy(),
+                c.name.to_string_lossy()
+            ));
+            return None;
+        }
+        c.evaluating.set(true);
+        let owner = class_by_id(c.ce);
+        let r = self.eval_const_expr(&e, Some(&owner), Some(ce));
+        c.evaluating.set(false);
+        let v = r?;
+        if let Some(t) = &c.ty {
+            let ctx = super::typecheck::TypeCtx { scope: Some(owner.clone()), called: None, strict: true, internal: None };
+            match self.verify_type(v.clone(), t, &ctx) {
+                Ok(v2) => {
+                    *c.value.borrow_mut() = v2.clone();
+                    return Some(v2);
+                }
+                Err(bad) => {
+                    self.type_error(format!(
+                        "Cannot assign {} to class constant {}::{} of type {}",
+                        bad.value_name(),
+                        owner.name.to_string_lossy(),
+                        c.name.to_string_lossy(),
+                        t.to_string_plain()
+                    ));
+                    return None;
+                }
+            }
+        }
+        *c.value.borrow_mut() = v.clone();
+        Some(v)
+    }
+}
+
+fn vis_rank(flags: u32) -> u8 {
+    if flags & acc::PRIVATE != 0 {
+        2
+    } else if flags & acc::PROTECTED != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn rebind_hooks(h: &[Option<Rc<Func>>; 2], id: u32) -> [Option<Rc<Func>>; 2] {
+    let r = |f: &Option<Rc<Func>>| {
+        f.as_ref().map(|f| {
+            let mut nf = (**f).clone();
+            if nf.scope.is_none() {
+                nf.scope = Some(id);
+            }
+            Rc::new(nf)
+        })
+    };
+    [r(&h[0]), r(&h[1])]
+}
+
+pub(crate) fn build_magic(methods: &IndexMap<ZStr, Rc<Func>>) -> Magic {
+    let get = |n: &[u8]| methods.get(n).cloned().filter(|f| !matches!(f.body, FuncBody::None) || true);
+    Magic {
+        ctor: get(b"__construct"),
+        dtor: get(b"__destruct"),
+        clone: get(b"__clone"),
+        get: get(b"__get"),
+        set: get(b"__set"),
+        isset: get(b"__isset"),
+        unset: get(b"__unset"),
+        call: get(b"__call"),
+        callstatic: get(b"__callstatic"),
+        tostring: get(b"__tostring"),
+        invoke: get(b"__invoke"),
+        debug_info: get(b"__debuginfo"),
+        serialize: get(b"__serialize"),
+        unserialize: get(b"__unserialize"),
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(c: &ClassEntry) -> &'static str {
+    kind_name_cap(c)
+}

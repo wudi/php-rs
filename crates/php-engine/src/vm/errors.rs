@@ -1,0 +1,669 @@
+//! Errors and exceptions (`zend_error`, `php_error_cb`, `zend_exceptions.c`,
+//! `zend_fetch_debug_backtrace`).
+
+use std::rc::Rc;
+
+use super::{fflags, Vm};
+use crate::array::{Key, ZArray};
+use crate::class::ClassEntry;
+use crate::object::ZObj;
+use crate::zval::{ZStr, Zval};
+
+#[allow(non_snake_case)]
+pub mod E {
+    pub const ERROR: i64 = 1;
+    pub const WARNING: i64 = 2;
+    pub const PARSE: i64 = 4;
+    pub const NOTICE: i64 = 8;
+    pub const CORE_ERROR: i64 = 16;
+    pub const CORE_WARNING: i64 = 32;
+    pub const COMPILE_ERROR: i64 = 64;
+    pub const COMPILE_WARNING: i64 = 128;
+    pub const USER_ERROR: i64 = 256;
+    pub const USER_WARNING: i64 = 512;
+    pub const USER_NOTICE: i64 = 1024;
+    pub const STRICT: i64 = 2048;
+    pub const RECOVERABLE_ERROR: i64 = 4096;
+    pub const DEPRECATED: i64 = 8192;
+    pub const USER_DEPRECATED: i64 = 16384;
+    pub const ALL: i64 = 30719 | 2048;
+    pub const FATAL: i64 = ERROR | CORE_ERROR | COMPILE_ERROR | USER_ERROR | RECOVERABLE_ERROR | PARSE;
+}
+
+pub fn error_type_str(t: i64) -> &'static str {
+    match t {
+        E::ERROR | E::CORE_ERROR | E::COMPILE_ERROR | E::USER_ERROR => "Fatal error",
+        E::RECOVERABLE_ERROR => "Recoverable fatal error",
+        E::WARNING | E::CORE_WARNING | E::COMPILE_WARNING | E::USER_WARNING => "Warning",
+        E::PARSE => "Parse error",
+        E::NOTICE | E::USER_NOTICE => "Notice",
+        E::DEPRECATED | E::USER_DEPRECATED => "Deprecated",
+        _ => "Unknown error",
+    }
+}
+
+/// Exception property slots (declared order in the Exception/Error stubs).
+pub const EX_MESSAGE: usize = 0;
+pub const EX_STRING: usize = 1;
+pub const EX_CODE: usize = 2;
+pub const EX_FILE: usize = 3;
+pub const EX_LINE: usize = 4;
+pub const EX_TRACE: usize = 5;
+pub const EX_PREVIOUS: usize = 6;
+
+pub fn ex_prop(o: &ZObj, slot: usize) -> Zval {
+    o.props.borrow().get(slot).map(|v| v.deref()).unwrap_or(Zval::Null)
+}
+
+pub fn set_ex_prop(o: &ZObj, slot: usize, v: Zval) {
+    let mut p = o.props.borrow_mut();
+    if slot < p.len() {
+        p[slot] = v;
+    }
+}
+
+/// `zend_exception_set_previous`: append `prev` at the end of `ex`'s chain.
+pub fn set_previous(ex: &ZObj, prev: &ZObj) {
+    if ZObj::ptr_eq(ex, prev) {
+        return;
+    }
+    let mut cur = ex.clone();
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        if guard > 10000 {
+            return;
+        }
+        match ex_prop(&cur, EX_PREVIOUS) {
+            Zval::Obj(p) => {
+                if ZObj::ptr_eq(&p, prev) {
+                    return;
+                }
+                cur = p;
+            }
+            _ => {
+                set_ex_prop(&cur, EX_PREVIOUS, Zval::Obj(prev.clone()));
+                return;
+            }
+        }
+    }
+}
+
+impl Vm {
+    /// `zend_error`: raise a non-exception diagnostic at the current location.
+    pub fn error(&mut self, level: i64, msg: impl AsRef<str>) {
+        let (file, line) = self.current_location();
+        self.error_at(level, msg.as_ref(), file, line);
+    }
+
+    pub fn warn(&mut self, msg: impl AsRef<str>) {
+        self.error(E::WARNING, msg)
+    }
+    pub fn notice(&mut self, msg: impl AsRef<str>) {
+        self.error(E::NOTICE, msg)
+    }
+    pub fn deprecated(&mut self, msg: impl AsRef<str>) {
+        self.error(E::DEPRECATED, msg)
+    }
+
+    pub fn error_at(&mut self, level: i64, msg: &str, file: ZStr, line: u32) {
+        self.error_at_bytes(level, msg.as_bytes(), file, line)
+    }
+
+    pub fn error_at_bytes(&mut self, level: i64, msg: &[u8], file: ZStr, line: u32) {
+        if self.bailout {
+            return;
+        }
+        let is_fatal = level & E::FATAL != 0;
+        // a pending exception is reported first on fatal errors
+        if is_fatal && self.exception.is_some() {
+            self.uncaught_exception_with(E::WARNING);
+        }
+        let backtrace = if is_fatal && level != E::PARSE && level != E::COMPILE_ERROR {
+            Some(self.backtrace_string())
+        } else if is_fatal {
+            Some("#0 {main}".to_string())
+        } else {
+            None
+        };
+        // user error handler
+        let handler = self.error_handlers.last().cloned();
+        let user_handles = match &handler {
+            Some((h, mask)) => {
+                !h.is_null()
+                    && mask & level != 0
+                    && !matches!(level, E::ERROR | E::PARSE | E::CORE_ERROR | E::CORE_WARNING | E::COMPILE_ERROR | E::COMPILE_WARNING)
+            }
+            None => false,
+        };
+        if user_handles {
+            let (h, _) = handler.unwrap();
+            // the handler is disabled while it runs (EG(user_error_handler) = UNDEF)
+            let saved = self.error_handlers.pop();
+            self.in_error_handler += 1;
+            let args = vec![
+                Zval::Long(level),
+                Zval::Str(ZStr::from_slice(msg)),
+                Zval::Str(file.clone()),
+                Zval::Long(line as i64),
+            ];
+            let r = self.call_value(&h, args);
+            self.in_error_handler -= 1;
+            if let Some(s) = saved {
+                self.error_handlers.push(s);
+            }
+            match r {
+                Some(Zval::Bool(false)) => {}
+                Some(_) => return,
+                None => {
+                    if self.exception.is_some() {
+                        return;
+                    }
+                }
+            }
+        }
+        self.last_error = Some((level, String::from_utf8_lossy(msg).into_owned(), file.clone(), line));
+        if self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0 {
+            let mut s = Vec::new();
+            s.push(b'\n');
+            s.extend_from_slice(error_type_str(level).as_bytes());
+            s.extend_from_slice(b": ");
+            s.extend_from_slice(msg);
+            s.extend_from_slice(b" in ");
+            s.extend_from_slice(&file);
+            s.extend_from_slice(format!(" on line {line}").as_bytes());
+            if let Some(bt) = &backtrace {
+                s.extend_from_slice(b"\nStack trace:\n");
+                s.extend_from_slice(bt.as_bytes());
+            }
+            s.push(b'\n');
+            self.echo_bytes(&s);
+        }
+        if is_fatal {
+            self.fatal_bailout();
+        }
+    }
+
+    /// Stop the request after a fatal error.
+    pub fn fatal_bailout(&mut self) {
+        self.exit_status = 255;
+        self.bailout = true;
+        self.exiting = true;
+        self.exception = None;
+    }
+
+    /// Raise a compile-time/fatal error at an explicit location.
+    pub fn fatal_at(&mut self, msg: &str, file: ZStr, line: u32) {
+        self.error_at(E::COMPILE_ERROR, msg, file, line);
+    }
+
+    // ---- exceptions ------------------------------------------------------------------------
+
+    /// Instantiate a builtin Throwable class with a message (no constructor call).
+    pub fn new_exception(&mut self, class: &[u8], msg: &[u8], code: i64) -> ZObj {
+        let ce = self.find_class_noload(class).unwrap_or_else(|| panic!("missing builtin class {}", String::from_utf8_lossy(class)));
+        let o = self.instantiate_raw(&ce);
+        self.init_exception_object(&o);
+        set_ex_prop(&o, EX_MESSAGE, Zval::Str(ZStr::from_slice(msg)));
+        if code != 0 {
+            set_ex_prop(&o, EX_CODE, Zval::Long(code));
+        }
+        o
+    }
+
+    /// `zend_default_exception_new`: file, line and trace at creation.
+    pub fn init_exception_object(&mut self, o: &ZObj) {
+        let (file, line) = self.current_location();
+        let trace = self.debug_backtrace(0, false, false);
+        set_ex_prop(o, EX_FILE, Zval::Str(file));
+        set_ex_prop(o, EX_LINE, Zval::Long(line as i64));
+        set_ex_prop(o, EX_TRACE, Zval::arr(trace));
+    }
+
+    /// Throw an exception object (`zend_throw_exception_internal`).
+    pub fn throw(&mut self, ex: ZObj) {
+        if let Some(prev) = self.exception.take() {
+            if !ZObj::ptr_eq(&prev, &ex) {
+                set_previous(&ex, &prev);
+            }
+        }
+        self.exception = Some(ex);
+    }
+
+    /// Throw a new instance of a builtin exception class.
+    pub fn throw_error(&mut self, class: &str, msg: impl AsRef<str>) {
+        if self.bailout {
+            return;
+        }
+        let o = self.new_exception(class.as_bytes(), msg.as_ref().as_bytes(), 0);
+        self.throw(o);
+    }
+
+    pub fn throw_error_bytes(&mut self, class: &str, msg: &[u8]) {
+        if self.bailout {
+            return;
+        }
+        let o = self.new_exception(class.as_bytes(), msg, 0);
+        self.throw(o);
+    }
+
+    pub fn type_error(&mut self, msg: impl AsRef<str>) {
+        self.throw_error("TypeError", msg)
+    }
+    pub fn value_error(&mut self, msg: impl AsRef<str>) {
+        self.throw_error("ValueError", msg)
+    }
+    pub fn plain_error(&mut self, msg: impl AsRef<str>) {
+        self.throw_error("Error", msg)
+    }
+
+    /// "%s(): Argument #%d (%s) %s" for the running builtin.
+    pub fn arg_error(&mut self, class: &str, argno: usize, msg: &str) {
+        let fname = self.current_function_name();
+        let pname = self.current_param_name(argno);
+        let m = format!("{fname}(): Argument #{argno}{pname} {msg}");
+        self.throw_error(class, m);
+    }
+
+    pub fn arg_type_error(&mut self, argno: usize, msg: &str) {
+        self.arg_error("TypeError", argno, msg)
+    }
+    pub fn arg_value_error(&mut self, argno: usize, msg: &str) {
+        self.arg_error("ValueError", argno, msg)
+    }
+
+    /// Name of the innermost function for error messages ("Class::method" / "func").
+    pub fn current_function_name(&self) -> String {
+        let f = self.frames.last().unwrap();
+        func_display_name(&f.func)
+    }
+
+    fn current_param_name(&self, argno: usize) -> String {
+        let f = self.frames.last().unwrap();
+        match f.func.params.get(argno.wrapping_sub(1)) {
+            Some(p) => format!(" (${})", p.name.to_string_lossy()),
+            None => match f.func.params.last() {
+                Some(p) if p.variadic => format!(" (${})", p.name.to_string_lossy()),
+                _ => String::new(),
+            },
+        }
+    }
+
+    // ---- backtraces ------------------------------------------------------------------------
+
+    /// `zend_fetch_debug_backtrace`. `skip` drops that many innermost frames.
+    pub fn debug_backtrace(&mut self, skip: usize, provide_object: bool, ignore_args: bool) -> ZArray {
+        let mut out = ZArray::new();
+        let n = self.frames.len();
+        if n == 0 {
+            return out;
+        }
+        let mut idx = n - 1;
+        let mut skipped = 0;
+        while skipped < skip && idx > 0 {
+            idx -= 1;
+            skipped += 1;
+        }
+        let mut include_filename: Option<ZStr> = None;
+        loop {
+            let call = &self.frames[idx];
+            let prev = if idx == 0 { None } else { Some(&self.frames[idx - 1]) };
+            if prev.is_none() && call.flags & fflags::MAIN != 0 {
+                break;
+            }
+            let mut frame = ZArray::new();
+            let mut filename: Option<ZStr> = None;
+            match prev {
+                Some(p) if p.is_user() => {
+                    let file = p.oa.as_ref().unwrap().filename.clone();
+                    filename = Some(file.clone());
+                    frame.set(Key::from("file"), Zval::Str(file));
+                    frame.set(Key::from("line"), Zval::Long(p.line() as i64));
+                }
+                _ => {}
+            }
+            let func = &call.func;
+            let is_pseudo = call.flags & (fflags::INCLUDE | fflags::EVAL | fflags::MAIN) != 0;
+            if !is_pseudo {
+                frame.set(Key::from("function"), Zval::Str(func_trace_name(func)));
+                if let Some(this) = &call.this {
+                    let cname = match func.scope {
+                        Some(id) => crate::class::class_by_id(id).name.clone(),
+                        None => this.class_name().clone(),
+                    };
+                    frame.set(Key::from("class"), Zval::Str(cname));
+                    if provide_object {
+                        frame.set(Key::from("object"), Zval::Obj(this.clone()));
+                    }
+                    frame.set(Key::from("type"), Zval::from("->"));
+                } else if let Some(id) = func.scope {
+                    frame.set(Key::from("class"), Zval::Str(crate::class::class_by_id(id).name.clone()));
+                    frame.set(Key::from("type"), Zval::from("::"));
+                }
+                if !ignore_args {
+                    frame.set(Key::from("args"), Zval::arr(self.frame_args(idx)));
+                }
+            } else {
+                let kind = if call.flags & fflags::EVAL != 0 {
+                    Some("eval")
+                } else if call.flags & fflags::INCLUDE != 0 {
+                    // the include kind is recorded on the including op
+                    prev.and_then(|p| {
+                        p.oa.as_ref().and_then(|oa| {
+                            oa.ops.get((p.ip as usize).saturating_sub(1)).map(|op| match op.ext {
+                                1 => "include",
+                                2 => "include_once",
+                                3 => "require",
+                                4 => "require_once",
+                                _ => "include",
+                            })
+                        })
+                    })
+                } else {
+                    None
+                };
+                match kind {
+                    Some("eval") => {
+                        frame.set(Key::from("function"), Zval::from("eval"));
+                    }
+                    Some(k) => {
+                        if let Some(f) = &include_filename {
+                            frame.set(Key::from("args"), Zval::arr(ZArray::from_list(vec![Zval::Str(f.clone())])));
+                        }
+                        frame.set(Key::from("function"), Zval::from(k));
+                    }
+                    None => {
+                        if idx == 0 {
+                            break;
+                        }
+                        idx -= 1;
+                        continue;
+                    }
+                }
+            }
+            out.push(Zval::arr(frame));
+            include_filename = call.oa.as_ref().map(|o| o.filename.clone()).or(filename);
+            if idx == 0 {
+                break;
+            }
+            idx -= 1;
+        }
+        out
+    }
+
+    /// Arguments passed to frame `idx` (`debug_backtrace_get_args`).
+    pub fn frame_args(&self, idx: usize) -> ZArray {
+        let f = &self.frames[idx];
+        let mut a = ZArray::new();
+        if !f.is_user() {
+            for v in &f.args {
+                a.push(v.clone());
+            }
+            return a;
+        }
+        let nparams = f.func.num_params();
+        let n = f.num_args as usize;
+        for i in 0..n.min(nparams) {
+            let v = f.slots.get(i).cloned().unwrap_or(Zval::Undef);
+            a.push(if v.is_undef() { Zval::Null } else { v });
+        }
+        if f.func.is_variadic() || n > nparams {
+            for v in &f.args {
+                a.push(v.clone());
+            }
+        }
+        if let Some(named) = &f.named_extra {
+            for (k, v) in named.iter() {
+                a.set(k.clone(), v.clone());
+            }
+        }
+        a
+    }
+
+    /// The current backtrace formatted like `Exception::getTraceAsString`.
+    pub fn backtrace_string(&mut self) -> String {
+        let bt = self.debug_backtrace(0, false, false);
+        trace_to_string(self, &bt)
+    }
+
+    // ---- uncaught exceptions -----------------------------------------------------------------
+
+    pub fn uncaught_exception(&mut self) {
+        self.uncaught_exception_with(E::ERROR);
+    }
+
+    /// `zend_exception_error` / user exception handler.
+    pub fn uncaught_exception_with(&mut self, severity: i64) {
+        let Some(ex) = self.exception.take() else { return };
+        if self.exiting && self.bailout {
+            return;
+        }
+        // set_exception_handler
+        if severity == E::ERROR {
+            if let Some(h) = self.exception_handlers.last().cloned() {
+                if !h.is_null() {
+                    self.exception_handlers.pop();
+                    let _ = self.call_value(&h, vec![Zval::Obj(ex.clone())]);
+                    self.exception_handlers.push(h);
+                    if self.exception.is_some() {
+                        // exception thrown in the handler: report it instead
+                        self.exception_handlers.clear();
+                        self.uncaught_exception_with(E::ERROR);
+                    }
+                    self.exit_status = 255;
+                    return;
+                }
+            }
+        }
+        let ce = ex.ce().clone();
+        let is_parse = ce.name.eq_ignore_ascii_case(b"ParseError");
+        let is_compile = ce.name.eq_ignore_ascii_case(b"CompileError");
+        if is_parse || is_compile {
+            let msg = self.zval_to_bytes_silent(&ex_prop(&ex, EX_MESSAGE));
+            let file = ZStr::new(self.zval_to_bytes_silent(&ex_prop(&ex, EX_FILE)));
+            let line = crate::vm::ops::to_long(&ex_prop(&ex, EX_LINE));
+            let level = if is_parse { E::PARSE } else { E::COMPILE_ERROR };
+            let mut s = format!("\n{}: ", error_type_str(level)).into_bytes();
+            s.extend_from_slice(&msg);
+            s.extend_from_slice(b" in ");
+            s.extend_from_slice(&file);
+            s.extend_from_slice(format!(" on line {line}\n").as_bytes());
+            self.echo_bytes(&s);
+            self.exit_status = 255;
+            return;
+        }
+        // __toString of the exception (user overridable)
+        let s = self.call_method_by_name(&Zval::Obj(ex.clone()), b"__tostring", Vec::new());
+        let mut str_val = match (&s, &self.exception) {
+            (Some(Zval::Str(s)), None) => s.to_vec(),
+            _ => {
+                if let Some(inner) = self.exception.take() {
+                    let file = self.zval_to_bytes_silent(&ex_prop(&inner, EX_FILE));
+                    let line = crate::vm::ops::to_long(&ex_prop(&inner, EX_LINE));
+                    let msg = format!(
+                        "Uncaught {} in exception handling during call to {}::__toString()",
+                        inner.class_name().to_string_lossy(),
+                        ce.name.to_string_lossy()
+                    );
+                    let mut out = b"\nFatal error: ".to_vec();
+                    out.extend_from_slice(msg.as_bytes());
+                    out.extend_from_slice(b" in ");
+                    out.extend_from_slice(&file);
+                    out.extend_from_slice(format!(" on line {line}\n").as_bytes());
+                    self.echo_bytes(&out);
+                }
+                self.zval_to_bytes_silent(&ex_prop(&ex, EX_STRING))
+            }
+        };
+        if let Some(Zval::Str(s)) = &s {
+            set_ex_prop(&ex, EX_STRING, Zval::Str(s.clone()));
+            str_val = s.to_vec();
+        }
+        let file = self.zval_to_bytes_silent(&ex_prop(&ex, EX_FILE));
+        let line = crate::vm::ops::to_long(&ex_prop(&ex, EX_LINE));
+        let level_str = error_type_str(severity);
+        let mut out = format!("\n{level_str}: Uncaught ").into_bytes();
+        out.extend_from_slice(&str_val);
+        out.extend_from_slice(b"\n  thrown in ");
+        if file.is_empty() {
+            out.extend_from_slice(b"Unknown");
+        } else {
+            out.extend_from_slice(&file);
+        }
+        out.extend_from_slice(format!(" on line {line}\n").as_bytes());
+        if self.error_reporting & severity != 0 {
+            self.echo_bytes(&out);
+        }
+        if severity == E::ERROR {
+            self.exit_status = 255;
+        }
+    }
+}
+
+/// Display name for messages: "Class::method" or "func".
+pub fn func_display_name(f: &crate::func::Func) -> String {
+    match f.scope {
+        Some(id) => format!("{}::{}", crate::class::class_by_id(id).name.to_string_lossy(), f.name.to_string_lossy()),
+        None => f.name.to_string_lossy(),
+    }
+}
+
+fn func_trace_name(f: &crate::func::Func) -> ZStr {
+    f.name.clone()
+}
+
+/// `zend_trace_to_string` (include_main).
+pub fn trace_to_string(vm: &mut Vm, trace: &ZArray) -> String {
+    let mut s: Vec<u8> = Vec::new();
+    let mut num = 0;
+    for (_, fr) in trace.iter() {
+        let Zval::Arr(fr) = fr.deref() else { continue };
+        build_trace_string(vm, &mut s, &fr, num);
+        num += 1;
+    }
+    s.extend_from_slice(format!("#{num} {{main}}").as_bytes());
+    String::from_utf8_lossy(&s).into_owned()
+}
+
+pub fn trace_to_bytes(vm: &mut Vm, trace: &ZArray) -> Vec<u8> {
+    let mut s: Vec<u8> = Vec::new();
+    let mut num = 0;
+    for (_, fr) in trace.iter() {
+        let Zval::Arr(fr) = fr.deref() else { continue };
+        build_trace_string(vm, &mut s, &fr, num);
+        num += 1;
+    }
+    s.extend_from_slice(format!("#{num} {{main}}").as_bytes());
+    s
+}
+
+fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &Rc<ZArray>, num: usize) {
+    s.extend_from_slice(format!("#{num} ").as_bytes());
+    match fr.get_str(b"file") {
+        Some(Zval::Str(f)) => {
+            let line = match fr.get_str(b"line") {
+                Some(Zval::Long(l)) => *l,
+                _ => 0,
+            };
+            s.extend_from_slice(f);
+            s.extend_from_slice(format!("({line}): ").as_bytes());
+        }
+        Some(_) => {
+            vm.warn("File name is not a string");
+            s.extend_from_slice(b"[unknown file]: ");
+        }
+        None => s.extend_from_slice(b"[internal function]: "),
+    }
+    for k in [&b"class"[..], b"type", b"function"] {
+        if let Some(v) = fr.get_str(k) {
+            s.extend_from_slice(&vm.zval_to_bytes_silent(v));
+        }
+    }
+    s.push(b'(');
+    if let Some(Zval::Arr(args)) = fr.get_str(b"args") {
+        let start = s.len();
+        for (k, v) in args.iter() {
+            if let Key::Str(name) = k {
+                s.extend_from_slice(name);
+                s.extend_from_slice(b": ");
+            }
+            build_trace_arg(vm, s, &v.deref());
+        }
+        if s.len() != start {
+            s.truncate(s.len() - 2);
+        }
+    }
+    s.extend_from_slice(b")\n");
+}
+
+fn build_trace_arg(vm: &Vm, s: &mut Vec<u8>, v: &Zval) {
+    match v {
+        Zval::Arr(_) => s.extend_from_slice(b"Array, "),
+        Zval::Obj(o) => {
+            if o.ce().is_enum() {
+                s.extend_from_slice(&o.class_name().clone());
+                s.extend_from_slice(b"::");
+                s.extend_from_slice(&crate::builtins::enums::case_name(o));
+                s.extend_from_slice(b", ");
+            } else {
+                s.extend_from_slice(b"Object(");
+                s.extend_from_slice(o.class_name());
+                s.extend_from_slice(b"), ");
+            }
+        }
+        _ => {
+            append_scalar(vm, s, v, 15);
+            s.extend_from_slice(b", ");
+        }
+    }
+}
+
+/// `smart_str_append_scalar` with string truncation.
+pub fn append_scalar(vm: &Vm, s: &mut Vec<u8>, v: &Zval, truncate: usize) {
+    match v {
+        Zval::Undef | Zval::Null => s.extend_from_slice(b"NULL"),
+        Zval::Bool(b) => s.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Zval::Double(d) => s.extend_from_slice(super::fmt::format_double_zero_frac(*d, vm.precision).as_bytes()),
+        Zval::Long(l) => s.extend_from_slice(l.to_string().as_bytes()),
+        Zval::Str(st) => {
+            s.push(b'\'');
+            append_escaped(s, &st[..st.len().min(truncate)]);
+            if st.len() > truncate {
+                s.extend_from_slice(b"...");
+            }
+            s.push(b'\'');
+        }
+        _ => {}
+    }
+}
+
+/// `smart_str_append_escaped`.
+pub fn append_escaped(s: &mut Vec<u8>, b: &[u8]) {
+    for &c in b {
+        if c < 32 || c == b'\\' || c > 126 {
+            s.push(b'\\');
+            match c {
+                b'\n' => s.push(b'n'),
+                b'\r' => s.push(b'r'),
+                b'\t' => s.push(b't'),
+                0x0c => s.push(b'f'),
+                0x0b => s.push(b'v'),
+                b'\\' => s.push(b'\\'),
+                0x1b => s.push(b'e'),
+                _ => {
+                    s.push(b'x');
+                    let hex = b"0123456789ABCDEF";
+                    s.push(hex[(c >> 4) as usize]);
+                    s.push(hex[(c & 0xf) as usize]);
+                }
+            }
+        } else {
+            s.push(c);
+        }
+    }
+}
+
+/// Is `ce` a subclass of the builtin class named `lc`?
+pub fn is_instance_of_name(ce: &Rc<ClassEntry>, lc: &[u8]) -> bool {
+    ce.is_subclass_of_name(lc)
+}

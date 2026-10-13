@@ -101,6 +101,8 @@ fn strip_indent(text: &[u8], indent: usize, at_line_start: bool) -> Vec<u8> {
 /// Heredoc/nowdoc body: strip the closing label's indentation and the final
 /// newline, then decode escapes (heredoc only). `start`/`end` are the
 /// `<<<LABEL` and closing-label token texts.
+mod zend_err;
+
 pub(crate) fn heredoc_parts(
     start: &[u8],
     _end: &[u8],
@@ -188,17 +190,26 @@ fn parse_tree(src: &[u8]) -> Result<lrpar::parser::_deprecated_moved_::Node<Defa
     match errs.first() {
         None => tree.ok_or_else(|| ParseError { line: 0, message: "empty parse".into() }),
         Some(e) => {
-            let start = match e {
-                lrpar::LexParseError::ParseError(p) => p.lexeme().span().start(),
-                lrpar::LexParseError::LexError(_) => 0,
+            let (start, len, tok) = match e {
+                lrpar::LexParseError::ParseError(p) => {
+                    let l = p.lexeme();
+                    (l.span().start(), l.span().len(), Some(l.tok_id()))
+                }
+                lrpar::LexParseError::LexError(_) => (0, 0, None),
             };
-            let line = 1 + src[..start.min(src.len())].iter().filter(|&&b| b == b'\n').count() as u32;
-            let message = if std::str::from_utf8(src).is_ok() {
-                e.pp(&lexer, &|t: TIdx<u32>| zend_y::token_epp(t))
-            } else {
-                // pp() slices the lossy string and can panic on replacement chars
-                format!("syntax error near byte {}", start)
-            };
+            let at_eof = start >= src.len() || tok.is_none_or(|t| !ids.values().any(|v| *v == t));
+            // errors at end of file are reported on the last line
+            let line_at = if at_eof { src.len() } else { start.min(src.len()) };
+            let mut line = 1 + src[..line_at].iter().filter(|&&b| b == b'\n').count() as u32;
+            if at_eof && src.ends_with(b"\n") {
+                line -= 1;
+                line = line.max(1);
+            }
+            let name = tok
+                .and_then(|t| ids.iter().find(|(_, v)| **v == t).map(|(k, _)| k.clone()))
+                .unwrap_or_default();
+            let text = if at_eof { &[][..] } else { &src[start..(start + len).min(src.len())] };
+            let message = format!("syntax error, unexpected {}", zend_err::unexpected(&name, text, at_eof));
             Err(ParseError { line, message })
         }
     }

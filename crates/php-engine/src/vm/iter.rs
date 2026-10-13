@@ -1,0 +1,338 @@
+//! foreach (`ZEND_FE_RESET_*` / `ZEND_FE_FETCH_*`).
+
+use std::rc::Rc;
+
+use super::generator::GenState;
+use super::Vm;
+use crate::array::{Key, ZArray};
+use crate::object::ZObj;
+use crate::opcode::{Op, Opcode, Operand};
+use crate::zval::{ZRef, ZStr, Zval};
+
+pub enum FeIter {
+    /// by-value over an array snapshot
+    Arr { arr: Rc<ZArray>, pos: usize },
+    /// by-reference over the array held in `r`
+    ArrRef { r: ZRef, pos: usize, generation: u32, last_key: Option<Key> },
+    /// plain object properties (by value or by reference)
+    Props { obj: ZObj, keys: Vec<ZStr>, pos: usize, by_ref: bool },
+    /// Iterator object
+    Iter { obj: ZObj, first: bool },
+    /// Generator
+    Gen { obj: ZObj, first: bool },
+}
+
+impl Vm {
+    fn set_iter(&mut self, fi: usize, slot: u32, it: FeIter) {
+        let iters = &mut self.frames[fi].iters;
+        iters.retain(|(s, _)| *s != slot);
+        iters.push((slot, it));
+    }
+
+    pub(crate) fn op_fe_reset(&mut self, fi: usize, op: &Op) {
+        let Operand::Tmp(slot) = op.result else { return };
+        let by_ref = op.code == Opcode::FeResetRw;
+        let raw = self.rd_raw(fi, op.op1);
+        let (r, v) = match raw {
+            Zval::Ref(r) => {
+                let v = r.get();
+                (Some(r), v)
+            }
+            v => {
+                let v = if let Operand::Cv(i) = op.op1 {
+                    if v.is_undef() {
+                        self.undefined_cv(fi, i);
+                        Zval::Null
+                    } else {
+                        v
+                    }
+                } else {
+                    v
+                };
+                (None, v)
+            }
+        };
+        match v {
+            Zval::Arr(a) => {
+                if a.is_empty() {
+                    self.frames[fi].ip = op.jmp;
+                    return;
+                }
+                if by_ref {
+                    let r = r.unwrap_or_else(|| ZRef::new(Zval::Arr(a.clone())));
+                    let generation = a.generation();
+                    self.set_iter(fi, slot, FeIter::ArrRef { r, pos: 0, generation, last_key: None });
+                } else {
+                    self.set_iter(fi, slot, FeIter::Arr { arr: a, pos: 0 });
+                }
+                self.frames[fi].slots[slot as usize] = Zval::Long(0);
+            }
+            Zval::Obj(o) => {
+                if Self::is_generator(&o) {
+                    if by_ref && !o.ce().is_subclass_of_name(b"generator") {}
+                    if Self::gen_state(&o) != GenState::Created && Self::gen_mark_advanced(&o) {
+                        if Self::gen_state(&o) == GenState::Finished {
+                            self.throw_error("Exception", "Cannot traverse an already closed generator");
+                        } else {
+                            self.throw_error("Exception", "Cannot rewind a generator that was already run");
+                        }
+                        return;
+                    }
+                    self.gen_ensure_initialized(&o);
+                    if self.exception.is_some() {
+                        return;
+                    }
+                    if Self::gen_state(&o) == GenState::Finished {
+                        self.frames[fi].ip = op.jmp;
+                        return;
+                    }
+                    self.set_iter(fi, slot, FeIter::Gen { obj: o, first: true });
+                    return;
+                }
+                if o.ce().is_subclass_of_name(b"traversable") {
+                    let Some(it) = self.get_iterator(&o) else { return };
+                    if Self::is_generator(&it) {
+                        if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced(&it) {
+                            self.throw_error("Exception", "Cannot rewind a generator that was already run");
+                            return;
+                        }
+                        self.gen_ensure_initialized(&it);
+                        if Self::gen_state(&it) == GenState::Finished {
+                            self.frames[fi].ip = op.jmp;
+                            return;
+                        }
+                        self.set_iter(fi, slot, FeIter::Gen { obj: it, first: true });
+                        return;
+                    }
+                    if let Some(a) = crate::builtins::classes::native_iter_array(self, &it) {
+                        // builtin iterators over an array store
+                        if a.is_empty() {
+                            self.frames[fi].ip = op.jmp;
+                            return;
+                        }
+                        self.set_iter(fi, slot, FeIter::Arr { arr: a, pos: 0 });
+                        return;
+                    }
+                    let itv = Zval::Obj(it.clone());
+                    self.call_method_by_name(&itv, b"rewind", vec![]);
+                    if self.exception.is_some() {
+                        return;
+                    }
+                    self.set_iter(fi, slot, FeIter::Iter { obj: it, first: true });
+                    return;
+                }
+                // plain object: visible properties
+                let scope = self.scope_of(fi);
+                let keys = self.visible_prop_names(&o, scope.as_ref());
+                if keys.is_empty() {
+                    self.frames[fi].ip = op.jmp;
+                    return;
+                }
+                self.set_iter(fi, slot, FeIter::Props { obj: o, keys, pos: 0, by_ref });
+            }
+            other => {
+                let t = match &other {
+                    Zval::Undef | Zval::Null => "null".to_string(),
+                    v => v.value_name(),
+                };
+                self.warn(format!("foreach() argument must be of type array|object, {t} given"));
+                self.frames[fi].ip = op.jmp;
+            }
+        }
+    }
+
+    /// Names of the properties visible from `scope`, in property-table order.
+    pub(crate) fn visible_prop_names(&mut self, o: &ZObj, scope: Option<&Rc<crate::class::ClassEntry>>) -> Vec<ZStr> {
+        let ce = o.ce().clone();
+        let mut out = Vec::new();
+        let props = o.props.borrow();
+        for info in &ce.slots {
+            if props[info.slot as usize].is_undef() {
+                continue;
+            }
+            if self.prop_visible(info, &ce, scope) {
+                out.push(info.name.clone());
+            }
+        }
+        drop(props);
+        if let Some(d) = o.dyn_props.borrow().as_ref() {
+            for (k, _) in d.iter() {
+                if let Key::Str(s) = k {
+                    out.push(s.clone());
+                } else if let Key::Int(i) = k {
+                    out.push(ZStr::from(i.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn prop_visible(&self, info: &crate::class::PropInfo, ce: &Rc<crate::class::ClassEntry>, scope: Option<&Rc<crate::class::ClassEntry>>) -> bool {
+        use crate::func::acc;
+        if info.flags & acc::PUBLIC != 0 {
+            return true;
+        }
+        if info.flags & acc::PRIVATE != 0 {
+            return scope.map(|s| s.id) == Some(info.ce);
+        }
+        let decl = crate::class::class_by_id(info.ce);
+        let _ = ce;
+        super::objects::check_protected(&decl, scope)
+    }
+
+    pub(crate) fn op_fe_fetch(&mut self, fi: usize, op: &Op) {
+        let Operand::Tmp(slot) = op.op1 else { return };
+        let Some(pos) = self.frames[fi].iters.iter().position(|(s, _)| *s == slot) else {
+            self.frames[fi].ip = op.jmp;
+            return;
+        };
+        let mut it = std::mem::replace(&mut self.frames[fi].iters[pos].1, FeIter::Arr { arr: Rc::new(ZArray::new()), pos: 0 });
+        let item = self.fe_next(fi, &mut it, op.result.is_unused());
+        // the iterator may have been freed by user code (rare): reinsert by slot
+        let iters = &mut self.frames[fi].iters;
+        match iters.iter().position(|(s, _)| *s == slot) {
+            Some(p) => iters[p].1 = it,
+            None => iters.push((slot, it)),
+        }
+        let Some((k, v)) = item else {
+            if self.exception.is_none() {
+                self.frames[fi].ip = op.jmp;
+            }
+            return;
+        };
+        // value
+        match op.op2 {
+            Operand::Cv(i) => {
+                if op.code == Opcode::FeFetchRw {
+                    let old = std::mem::replace(&mut self.frames[fi].slots[i as usize], v);
+                    drop(old);
+                } else {
+                    let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                    self.assign_to_slot(p, v);
+                }
+            }
+            Operand::Tmp(i) => self.frames[fi].slots[i as usize] = v,
+            _ => {}
+        }
+        if let Operand::Tmp(_) = op.result {
+            self.set(fi, op.result, k);
+        }
+    }
+
+    /// Advance an iterator: Some((key, value)) or None at the end.
+    fn fe_next(&mut self, fi: usize, it: &mut FeIter, _no_key: bool) -> Option<(Zval, Zval)> {
+        match it {
+            FeIter::Arr { arr, pos } => {
+                let p = arr.valid_pos(*pos);
+                let (k, v) = arr.entry_at(p)?;
+                let r = (k.to_zval(), v.deref());
+                *pos = p + 1;
+                Some(r)
+            }
+            FeIter::ArrRef { r, pos, generation, last_key } => {
+                let mut inner = r.borrow_mut();
+                let Zval::Arr(a) = &mut *inner else { return None };
+                let a = Rc::make_mut(a);
+                if a.generation() != *generation {
+                    // positions moved: relocate after the last visited key
+                    if let Some(k) = last_key {
+                        if let Some(p) = a.find_pos(k) {
+                            *pos = p + 1;
+                        }
+                    }
+                    *generation = a.generation();
+                }
+                let p = a.valid_pos(*pos);
+                let (k, _) = a.entry_at(p)?;
+                let k = k.clone();
+                let slot = a.entry_at_pos_mut(p);
+                let er = super::make_ref(slot);
+                *pos = p + 1;
+                *last_key = Some(k.clone());
+                Some((k.to_zval(), Zval::Ref(er)))
+            }
+            FeIter::Props { obj, keys, pos, by_ref } => {
+                let scope = self.scope_of(fi);
+                loop {
+                    let name = keys.get(*pos)?.clone();
+                    *pos += 1;
+                    // skip properties removed since the iteration started
+                    let o = obj.clone();
+                    let ce = o.ce().clone();
+                    let key = Zval::Str(name.clone());
+                    match self.prop_lookup(&ce, &name, scope.as_ref()) {
+                        super::objects::PropLookup::Slot(i, _) => {
+                            let mut props = o.props.borrow_mut();
+                            if props[i].is_undef() {
+                                continue;
+                            }
+                            if *by_ref {
+                                let r = super::make_ref(&mut props[i]);
+                                return Some((key, Zval::Ref(r)));
+                            }
+                            return Some((key, props[i].deref()));
+                        }
+                        _ => {
+                            let mut d = o.dyn_props.borrow_mut();
+                            let Some(d) = d.as_mut() else { continue };
+                            let k = Key::from_zstr(&name);
+                            let k2 = Key::Str(name.clone());
+                            let slot = match d.get_mut(&k2) {
+                                Some(s) => s,
+                                None => match d.get_mut(&k) {
+                                    Some(s) => s,
+                                    None => continue,
+                                },
+                            };
+                            let key = match k {
+                                Key::Int(i) => Zval::Long(i),
+                                _ => key,
+                            };
+                            if *by_ref {
+                                let r = super::make_ref(slot);
+                                return Some((key, Zval::Ref(r)));
+                            }
+                            return Some((key, slot.deref()));
+                        }
+                    }
+                }
+            }
+            FeIter::Iter { obj, first } => {
+                let itv = Zval::Obj(obj.clone());
+                if !*first {
+                    self.call_method_by_name(&itv, b"next", vec![]);
+                    if self.exception.is_some() {
+                        return None;
+                    }
+                }
+                *first = false;
+                let valid = self.call_method_by_name(&itv, b"valid", vec![]);
+                if self.exception.is_some() || !valid.is_some_and(|v| super::ops::truthy(&v)) {
+                    return None;
+                }
+                let v = self.call_method_by_name(&itv, b"current", vec![])?;
+                let k = if _no_key {
+                    Zval::Null
+                } else {
+                    self.call_method_by_name(&itv, b"key", vec![])?
+                };
+                Some((k, v))
+            }
+            FeIter::Gen { obj, first } => {
+                let o = obj.clone();
+                if !*first {
+                    self.gen_next(&o);
+                    if self.exception.is_some() {
+                        return None;
+                    }
+                }
+                *first = false;
+                if Self::gen_state(&o) == GenState::Finished {
+                    return None;
+                }
+                let (v, k) = Self::gen_current(&o);
+                Some((k, v))
+            }
+        }
+    }
+}

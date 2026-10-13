@@ -1164,10 +1164,19 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
             i += 1;
         }
     }
-    // enum_backing_type: ':' type_expr
-    if kind == ClassKind::Enum && i < c.len() && ctx.is_tok(&c[i], b':') {
-        backing_type = Some(type_expr(ctx, &c[i + 1]));
-        i += 2;
+    // enum_backing_type: <empty> | ':' type_expr
+    if kind == ClassKind::Enum && i < c.len() {
+        if let Node::Nonterm { nodes, .. } = &c[i] {
+            if nodes.len() == 2 && ctx.is_tok(&nodes[0], b':') {
+                backing_type = Some(type_expr(ctx, &nodes[1]));
+                i += 1;
+            } else if nodes.is_empty() {
+                i += 1;
+            }
+        } else if ctx.is_tok(&c[i], b':') {
+            backing_type = Some(type_expr(ctx, &c[i + 1]));
+            i += 2;
+        }
     }
     while i < c.len() {
         let x = &c[i];
@@ -1459,8 +1468,20 @@ fn type_like(ctx: &Ctx, n: &PNode, allow_static: bool) -> Type {
         }
         return Type::Union(parts);
     }
-    // single child: type / type_without_static / '(' intersection ')'
+    // single child: type / type_without_static / union / intersection
     let inner = &c[0];
+    if let Some(r) = ridx_if(inner) {
+        if r == zend_y::R_UNION_TYPE || r == zend_y::R_UNION_TYPE_WITHOUT_STATIC {
+            let mut parts = Vec::new();
+            flatten_type(ctx, inner, allow_static, &mut parts);
+            return Type::Union(parts);
+        }
+        if r == zend_y::R_INTERSECTION_TYPE || r == zend_y::R_INTERSECTION_TYPE_WITHOUT_STATIC {
+            let mut parts = Vec::new();
+            flatten_type(ctx, inner, allow_static, &mut parts);
+            return Type::Intersection(parts);
+        }
+    }
     if ctx.is_tok(inner, b'(') {
         // '(' intersection_type ')'
         let mut parts = Vec::new();
@@ -1581,7 +1602,7 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
             (b"(", 3) => expr(ExprKind::Parenthesized(boxed(expr_node(ctx, &c[1]))), line),
             (b"@", 2) => expr(ExprKind::Silence(boxed(expr_node(ctx, &c[1]))), line),
             (b"`", 3) => {
-                let parts = backticks_parts(ctx, &c[1]);
+                let parts = decode_parts(backticks_parts(ctx, &c[1]), b'`');
                 expr(ExprKind::ShellExec(parts), line)
             }
             (b"print", 2) => expr(ExprKind::Print(boxed(expr_node(ctx, &c[1]))), line),
@@ -2241,7 +2262,7 @@ fn dereferenceable_scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
             return expr(ExprKind::Array(ArraySyntax::Short, items), line);
         }
         if t == b"\"" || t == b"b\"" {
-            let parts = encaps_list(ctx, &c[1]);
+            let parts = decode_parts(encaps_list(ctx, &c[1]), b'"');
             return crate::encaps_to_expr(parts, line);
         }
         // T_CONSTANT_ENCAPSED_STRING
@@ -2541,6 +2562,10 @@ fn array_pair_list(ctx: &Ctx, n: &PNode) -> Vec<Option<ArrayItem>> {
         }
     }
     rec(ctx, &c[0], &mut out);
+    // zend_ast_list_rtrim: a trailing empty element is dropped ([1, 2,] / [])
+    if matches!(out.last(), Some(None)) {
+        out.pop();
+    }
     out
 }
 
@@ -2596,6 +2621,17 @@ fn array_pair(ctx: &Ctx, n: &PNode) -> ArrayItem {
         };
     }
     ArrayItem { key: Some(value), value: expr_node(ctx, &c[2]), by_ref: false, unpack: false }
+}
+
+/// Decode escape sequences in the literal chunks of "..." / `...` strings.
+fn decode_parts(parts: Vec<EncapsPart>, quote: u8) -> Vec<EncapsPart> {
+    parts
+        .into_iter()
+        .map(|p| match p {
+            EncapsPart::Lit(l) => EncapsPart::Lit(crate::lit::unescape_double(&l, quote)),
+            e => e,
+        })
+        .collect()
 }
 
 fn encaps_list(ctx: &Ctx, n: &PNode) -> Vec<EncapsPart> {
