@@ -1,0 +1,1161 @@
+//! ext/json: `json_encoder.c`, `json_scanner.re`, `json_parser.y`, `json.c`.
+
+use std::rc::Rc;
+
+use super::{arg, has_arg};
+use crate::array::{Key, ZArray};
+use crate::func::BuiltinFn;
+use crate::object::ZObj;
+use crate::vm::Vm;
+use crate::vm::fmt;
+use crate::vm::ops::{Num, is_numeric_str};
+use crate::zval::{ZStr, Zval};
+
+// ---- options / error codes (php_json.h) ---------------------------------------------------------
+
+pub const OBJECT_AS_ARRAY: i64 = 1 << 0;
+pub const BIGINT_AS_STRING: i64 = 1 << 1;
+
+pub const HEX_TAG: i64 = 1 << 0;
+pub const HEX_AMP: i64 = 1 << 1;
+pub const HEX_APOS: i64 = 1 << 2;
+pub const HEX_QUOT: i64 = 1 << 3;
+pub const FORCE_OBJECT: i64 = 1 << 4;
+pub const NUMERIC_CHECK: i64 = 1 << 5;
+pub const UNESCAPED_SLASHES: i64 = 1 << 6;
+pub const PRETTY_PRINT: i64 = 1 << 7;
+pub const UNESCAPED_UNICODE: i64 = 1 << 8;
+pub const PARTIAL_OUTPUT_ON_ERROR: i64 = 1 << 9;
+pub const PRESERVE_ZERO_FRACTION: i64 = 1 << 10;
+pub const UNESCAPED_LINE_TERMINATORS: i64 = 1 << 11;
+pub const INVALID_UTF8_IGNORE: i64 = 1 << 20;
+pub const INVALID_UTF8_SUBSTITUTE: i64 = 1 << 21;
+pub const THROW_ON_ERROR: i64 = 1 << 22;
+
+pub const ERROR_NONE: i64 = 0;
+pub const ERROR_DEPTH: i64 = 1;
+pub const ERROR_STATE_MISMATCH: i64 = 2;
+pub const ERROR_CTRL_CHAR: i64 = 3;
+pub const ERROR_SYNTAX: i64 = 4;
+pub const ERROR_UTF8: i64 = 5;
+pub const ERROR_RECURSION: i64 = 6;
+pub const ERROR_INF_OR_NAN: i64 = 7;
+pub const ERROR_UNSUPPORTED_TYPE: i64 = 8;
+pub const ERROR_INVALID_PROPERTY_NAME: i64 = 9;
+pub const ERROR_UTF16: i64 = 10;
+pub const ERROR_NON_BACKED_ENUM: i64 = 11;
+
+const DEFAULT_DEPTH: i64 = 512;
+
+/// `php_json_get_error_msg`
+pub fn error_msg(code: i64) -> &'static str {
+    match code {
+        ERROR_NONE => "No error",
+        ERROR_DEPTH => "Maximum stack depth exceeded",
+        ERROR_STATE_MISMATCH => "State mismatch (invalid or malformed JSON)",
+        ERROR_CTRL_CHAR => "Control character error, possibly incorrectly encoded",
+        ERROR_SYNTAX => "Syntax error",
+        ERROR_UTF8 => "Malformed UTF-8 characters, possibly incorrectly encoded",
+        ERROR_RECURSION => "Recursion detected",
+        ERROR_INF_OR_NAN => "Inf and NaN cannot be JSON encoded",
+        ERROR_UNSUPPORTED_TYPE => "Type is not supported",
+        ERROR_INVALID_PROPERTY_NAME => "The decoded property name is invalid",
+        ERROR_UTF16 => "Single unpaired UTF-16 surrogate in unicode escape",
+        ERROR_NON_BACKED_ENUM => "Non-backed enums have no default serialization",
+        _ => "Unknown error",
+    }
+}
+
+fn throw_json_exception(vm: &mut Vm, code: i64) {
+    let ex = vm.new_exception(b"JsonException", error_msg(code).as_bytes(), code);
+    vm.throw(ex);
+}
+
+// ---- encoder ----------------------------------------------------------------------------------------
+
+struct Encoder {
+    depth: i32,
+    max_depth: i32,
+    error_code: i64,
+}
+
+const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn pretty_char(buf: &mut Vec<u8>, options: i64, c: u8) {
+    if options & PRETTY_PRINT != 0 {
+        buf.push(c);
+    }
+}
+
+fn pretty_indent(buf: &mut Vec<u8>, options: i64, enc: &Encoder) {
+    if options & PRETTY_PRINT != 0 {
+        for _ in 0..enc.depth.max(0) {
+            buf.extend_from_slice(b"    ");
+        }
+    }
+}
+
+fn encode_double(vm: &Vm, buf: &mut Vec<u8>, d: f64, options: i64) {
+    let mut s = fmt::gcvt(d, vm.serialize_precision, 'e');
+    if options & PRESERVE_ZERO_FRACTION != 0 && !s.contains('.') {
+        s.push_str(".0");
+    }
+    buf.extend_from_slice(s.as_bytes());
+}
+
+/// `php_next_utf8_char`: (code point, bytes consumed, ok).
+fn next_utf8_char(s: &[u8]) -> (u32, usize, bool) {
+    let len = s.len();
+    let lead = |c: u8| c < 0x80 || (0xc2..=0xf4).contains(&c);
+    let trail = |c: u8| (0x80..=0xbf).contains(&c);
+    let c = s[0];
+    if c < 0x80 {
+        return (c as u32, 1, true);
+    }
+    if c < 0xc2 {
+        return (0, 1, false);
+    }
+    if c < 0xe0 {
+        if len < 2 {
+            return (0, 1, false);
+        }
+        if !trail(s[1]) {
+            return (0, if lead(s[1]) { 1 } else { 2 }, false);
+        }
+        let ch = ((c as u32 & 0x1f) << 6) | (s[1] as u32 & 0x3f);
+        if ch < 0x80 {
+            return (0, 2, false);
+        }
+        return (ch, 2, true);
+    }
+    if c < 0xf0 {
+        let avail = len;
+        if avail < 3 || !trail(s[1]) || !trail(s[2]) {
+            let adv = if avail < 2 || lead(s[1]) {
+                1
+            } else if avail < 3 || lead(s[2]) {
+                2
+            } else {
+                3
+            };
+            return (0, adv, false);
+        }
+        let ch = ((c as u32 & 0x0f) << 12) | ((s[1] as u32 & 0x3f) << 6) | (s[2] as u32 & 0x3f);
+        if ch < 0x800 || (0xd800..=0xdfff).contains(&ch) {
+            return (0, 3, false);
+        }
+        return (ch, 3, true);
+    }
+    if c < 0xf5 {
+        let avail = len;
+        if avail < 4 || !trail(s[1]) || !trail(s[2]) || !trail(s[3]) {
+            let adv = if avail < 2 || lead(s[1]) {
+                1
+            } else if avail < 3 || lead(s[2]) {
+                2
+            } else if avail < 4 || lead(s[3]) {
+                3
+            } else {
+                4
+            };
+            return (0, adv, false);
+        }
+        let ch = ((c as u32 & 0x07) << 18)
+            | ((s[1] as u32 & 0x3f) << 12)
+            | ((s[2] as u32 & 0x3f) << 6)
+            | (s[3] as u32 & 0x3f);
+        if !(0x10000..=0x10ffff).contains(&ch) {
+            return (0, 4, false);
+        }
+        return (ch, 4, true);
+    }
+    (0, 1, false)
+}
+
+fn push_u(buf: &mut Vec<u8>, us: u32) {
+    buf.extend_from_slice(b"\\u");
+    buf.push(DIGITS[((us >> 12) & 0xf) as usize]);
+    buf.push(DIGITS[((us >> 8) & 0xf) as usize]);
+    buf.push(DIGITS[((us >> 4) & 0xf) as usize]);
+    buf.push(DIGITS[(us & 0xf) as usize]);
+}
+
+/// `php_json_escape_string`. Returns false on failure.
+fn escape_string(vm: &Vm, buf: &mut Vec<u8>, s: &[u8], options: i64, enc: &mut Encoder) -> bool {
+    if s.is_empty() {
+        buf.extend_from_slice(b"\"\"");
+        return true;
+    }
+    if options & NUMERIC_CHECK != 0 {
+        if let Some(info) = is_numeric_str(s, false) {
+            match info.num {
+                Num::Long(l) => {
+                    buf.extend_from_slice(l.to_string().as_bytes());
+                    return true;
+                }
+                Num::Double(d) if d.is_finite() => {
+                    encode_double(vm, buf, d, options);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    let checkpoint = buf.len();
+    buf.reserve(s.len() + 2);
+    buf.push(b'"');
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c >= 0x80 {
+            let (us, pos, ok) = next_utf8_char(&s[i..]);
+            if !ok {
+                if options & INVALID_UTF8_IGNORE != 0 {
+                    // dropped
+                } else if options & INVALID_UTF8_SUBSTITUTE != 0 {
+                    if options & UNESCAPED_UNICODE != 0 {
+                        buf.extend_from_slice(b"\xef\xbf\xbd");
+                    } else {
+                        buf.extend_from_slice(b"\\ufffd");
+                    }
+                } else {
+                    buf.truncate(checkpoint);
+                    enc.error_code = ERROR_UTF8;
+                    if options & PARTIAL_OUTPUT_ON_ERROR != 0 {
+                        buf.extend_from_slice(b"null");
+                    }
+                    return false;
+                }
+            } else if options & UNESCAPED_UNICODE != 0
+                && (options & UNESCAPED_LINE_TERMINATORS != 0 || !(0x2028..=0x2029).contains(&us))
+            {
+                buf.extend_from_slice(&s[i..i + pos]);
+            } else if us >= 0x10000 {
+                let u = us - 0x10000;
+                push_u(buf, (u >> 10) | 0xd800);
+                push_u(buf, (u & 0x3ff) | 0xdc00);
+            } else {
+                push_u(buf, us);
+            }
+            i += pos;
+            continue;
+        }
+        i += 1;
+        match c {
+            b'"' => {
+                if options & HEX_QUOT != 0 {
+                    buf.extend_from_slice(b"\\u0022")
+                } else {
+                    buf.extend_from_slice(b"\\\"")
+                }
+            }
+            b'\\' => buf.extend_from_slice(b"\\\\"),
+            b'/' => {
+                if options & UNESCAPED_SLASHES != 0 {
+                    buf.push(b'/')
+                } else {
+                    buf.extend_from_slice(b"\\/")
+                }
+            }
+            0x08 => buf.extend_from_slice(b"\\b"),
+            0x0c => buf.extend_from_slice(b"\\f"),
+            b'\n' => buf.extend_from_slice(b"\\n"),
+            b'\r' => buf.extend_from_slice(b"\\r"),
+            b'\t' => buf.extend_from_slice(b"\\t"),
+            b'<' if options & HEX_TAG != 0 => buf.extend_from_slice(b"\\u003C"),
+            b'>' if options & HEX_TAG != 0 => buf.extend_from_slice(b"\\u003E"),
+            b'&' if options & HEX_AMP != 0 => buf.extend_from_slice(b"\\u0026"),
+            b'\'' if options & HEX_APOS != 0 => buf.extend_from_slice(b"\\u0027"),
+            c if c < b' ' => {
+                buf.extend_from_slice(b"\\u00");
+                buf.push(DIGITS[(c >> 4) as usize]);
+                buf.push(DIGITS[(c & 0xf) as usize]);
+            }
+            c => buf.push(c),
+        }
+    }
+    buf.push(b'"');
+    true
+}
+
+fn encode_key(vm: &Vm, buf: &mut Vec<u8>, key: &[u8], options: i64, enc: &mut Encoder) {
+    if !escape_string(vm, buf, key, options & !NUMERIC_CHECK, enc)
+        && options & PARTIAL_OUTPUT_ON_ERROR != 0
+    {
+        buf.truncate(buf.len() - 4);
+        buf.extend_from_slice(b"\"\"");
+    }
+}
+
+fn is_protected(vm: &Vm, p: usize) -> bool {
+    vm.ext.json_protect.contains(&p)
+}
+
+fn unprotect(vm: &mut Vm, p: usize) {
+    if let Some(i) = vm.ext.json_protect.iter().rposition(|x| *x == p) {
+        vm.ext.json_protect.remove(i);
+    }
+}
+
+/// Entries of an object for encoding: (key, value); `None` value = skip.
+fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<Vec<(Key, Zval)>> {
+    let ce = o.ce().clone();
+    let mut out = Vec::new();
+    if let Some(a) = super::classes::object_properties_hook(vm, o, false) {
+        for (k, v) in a.iter() {
+            out.push((k.clone(), v.clone()));
+        }
+        return Some(out);
+    }
+    for info in ce.slots.iter() {
+        if info.flags & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED) != 0 {
+            continue;
+        }
+        if info.has_hooks() {
+            if info.is_virtual() && info.hooks[0].is_none() {
+                continue;
+            }
+            let scope = crate::class::class_by_id(info.ce);
+            let v = vm.read_property(o, &info.name, Some(&scope), true);
+            if vm.exception.is_some() {
+                return None;
+            }
+            out.push((Key::Str(info.name.clone()), v));
+            continue;
+        }
+        let v = o.props.borrow()[info.slot as usize].clone();
+        if v.is_undef() {
+            continue;
+        }
+        out.push((Key::Str(info.name.clone()), v));
+    }
+    if let Some(d) = o.dyn_props.borrow().as_ref() {
+        for (k, v) in d.iter() {
+            if let Key::Str(s) = k {
+                if s.first() == Some(&0) && s.len() > 0 {
+                    continue;
+                }
+            }
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    Some(out)
+}
+
+/// `php_json_encode_array`
+fn encode_array(
+    vm: &mut Vm,
+    buf: &mut Vec<u8>,
+    val: &Zval,
+    options: i64,
+    enc: &mut Encoder,
+) -> bool {
+    let mut encode_as_object = options & FORCE_OBJECT != 0;
+    let (entries, rc): (Vec<(Key, Zval)>, usize) = match val {
+        Zval::Arr(a) => {
+            encode_as_object = encode_as_object || !a.is_list();
+            (
+                a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                Rc::as_ptr(a) as usize,
+            )
+        }
+        Zval::Obj(o) => {
+            if is_protected(vm, o.as_ptr() as usize) {
+                enc.error_code = ERROR_RECURSION;
+                buf.extend_from_slice(b"null");
+                return false;
+            }
+            encode_as_object = true;
+            match object_entries(vm, o) {
+                Some(e) => (e, o.as_ptr() as usize),
+                None => return false,
+            }
+        }
+        _ => unreachable!(),
+    };
+    if is_protected(vm, rc) {
+        enc.error_code = ERROR_RECURSION;
+        buf.extend_from_slice(b"null");
+        return false;
+    }
+    vm.ext.json_protect.push(rc);
+    buf.push(if encode_as_object { b'{' } else { b'[' });
+    enc.depth += 1;
+    let mut need_comma = false;
+    for (k, data) in entries {
+        if need_comma {
+            buf.push(b',');
+        } else {
+            need_comma = true;
+        }
+        pretty_char(buf, options, b'\n');
+        pretty_indent(buf, options, enc);
+        if encode_as_object {
+            match &k {
+                Key::Str(s) => encode_key(vm, buf, s, options, enc),
+                Key::Int(i) => {
+                    buf.push(b'"');
+                    buf.extend_from_slice(i.to_string().as_bytes());
+                    buf.push(b'"');
+                }
+            }
+            buf.push(b':');
+            pretty_char(buf, options, b' ');
+        }
+        if !encode_zval(vm, buf, &data, options, enc) && options & PARTIAL_OUTPUT_ON_ERROR == 0 {
+            unprotect(vm, rc);
+            return false;
+        }
+    }
+    unprotect(vm, rc);
+    if enc.depth > enc.max_depth {
+        enc.error_code = ERROR_DEPTH;
+        if options & PARTIAL_OUTPUT_ON_ERROR == 0 {
+            return false;
+        }
+    }
+    enc.depth -= 1;
+    if need_comma {
+        pretty_char(buf, options, b'\n');
+        pretty_indent(buf, options, enc);
+    }
+    buf.push(if encode_as_object { b'}' } else { b']' });
+    true
+}
+
+fn encode_serializable_object(
+    vm: &mut Vm,
+    buf: &mut Vec<u8>,
+    o: &ZObj,
+    options: i64,
+    enc: &mut Encoder,
+) -> bool {
+    let p = o.as_ptr() as usize;
+    if vm.ext.json_guard.contains(&p) {
+        enc.error_code = ERROR_RECURSION;
+        if options & PARTIAL_OUTPUT_ON_ERROR != 0 {
+            buf.extend_from_slice(b"null");
+        }
+        return false;
+    }
+    vm.ext.json_guard.push(p);
+    let unguard = |vm: &mut Vm| {
+        if let Some(i) = vm.ext.json_guard.iter().rposition(|x| *x == p) {
+            vm.ext.json_guard.remove(i);
+        }
+    };
+    let f = o.ce().find_method(b"jsonserialize").cloned();
+    let r = match f {
+        Some(f) => vm.call_method_func(o.clone(), f, vec![]),
+        None => None,
+    };
+    let retval = match r {
+        Some(v) if vm.exception.is_none() => v,
+        _ => {
+            if options & PARTIAL_OUTPUT_ON_ERROR != 0 {
+                buf.extend_from_slice(b"null");
+            }
+            unguard(vm);
+            return false;
+        }
+    };
+    let retval = retval.unref();
+    if let Zval::Obj(r) = &retval {
+        if ZObj::ptr_eq(r, o) {
+            unguard(vm);
+            return encode_array(vm, buf, &retval, options, enc);
+        }
+    }
+    let rc = encode_zval(vm, buf, &retval, options, enc);
+    unguard(vm);
+    rc
+}
+
+/// `php_json_encode_zval`
+fn encode_zval(
+    vm: &mut Vm,
+    buf: &mut Vec<u8>,
+    val: &Zval,
+    options: i64,
+    enc: &mut Encoder,
+) -> bool {
+    match val {
+        Zval::Undef | Zval::Null => buf.extend_from_slice(b"null"),
+        Zval::Bool(true) => buf.extend_from_slice(b"true"),
+        Zval::Bool(false) => buf.extend_from_slice(b"false"),
+        Zval::Long(l) => buf.extend_from_slice(l.to_string().as_bytes()),
+        Zval::Double(d) => {
+            if d.is_finite() {
+                encode_double(vm, buf, *d, options);
+            } else {
+                enc.error_code = ERROR_INF_OR_NAN;
+                buf.push(b'0');
+            }
+        }
+        Zval::Str(s) => return escape_string(vm, buf, s, options, enc),
+        Zval::Obj(o) => {
+            if o.ce().is_subclass_of_name(b"jsonserializable") {
+                return encode_serializable_object(vm, buf, o, options, enc);
+            }
+            if o.ce().is_enum() {
+                if o.ce().enum_backing == 0 {
+                    enc.error_code = ERROR_NON_BACKED_ENUM;
+                    buf.push(b'0');
+                    return false;
+                }
+                let v = super::enums::case_value(o);
+                return encode_zval(vm, buf, &v, options, enc);
+            }
+            return encode_array(vm, buf, val, options, enc);
+        }
+        Zval::Arr(_) => return encode_array(vm, buf, val, options, enc),
+        Zval::Ref(r) => {
+            let v = r.get();
+            return encode_zval(vm, buf, &v, options, enc);
+        }
+    }
+    true
+}
+
+/// `php_json_encode_ex` for other extensions (no error reporting).
+pub fn encode_value(vm: &mut Vm, val: &Zval, options: i64) -> Option<Vec<u8>> {
+    let mut enc = Encoder {
+        depth: 0,
+        max_depth: DEFAULT_DEPTH as i32,
+        error_code: 0,
+    };
+    let mut buf = Vec::new();
+    encode_zval(vm, &mut buf, val, options, &mut enc);
+    vm.ext.json_last_error = enc.error_code;
+    if enc.error_code != 0 { None } else { Some(buf) }
+}
+
+fn json_encode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let val = args.first().cloned().unwrap_or(Zval::Null);
+    let options = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        0
+    };
+    let depth = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        DEFAULT_DEPTH
+    };
+    let mut enc = Encoder {
+        depth: 0,
+        max_depth: depth as i32,
+        error_code: 0,
+    };
+    let mut buf = Vec::new();
+    encode_zval(vm, &mut buf, &val, options, &mut enc);
+    if options & THROW_ON_ERROR == 0 || options & PARTIAL_OUTPUT_ON_ERROR != 0 {
+        vm.ext.json_last_error = enc.error_code;
+        if enc.error_code != ERROR_NONE && options & PARTIAL_OUTPUT_ON_ERROR == 0 {
+            return Zval::Bool(false);
+        }
+    } else if enc.error_code != ERROR_NONE {
+        if vm.exception.is_none() {
+            throw_json_exception(vm, enc.error_code);
+        }
+        return Zval::Null;
+    }
+    Zval::Str(ZStr::new(buf))
+}
+
+// ---- scanner (json_scanner.re) ------------------------------------------------------------------
+
+enum Tok {
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Colon,
+    Comma,
+    Value(Zval),
+    /// T_STRING / T_ESTRING (usable as a key)
+    Str(Vec<u8>),
+    Eoi,
+    Error,
+}
+
+struct Parser<'a> {
+    vm: &'a mut Vm,
+    s: &'a [u8],
+    pos: usize,
+    options: i64,
+    errcode: i64,
+    depth: i32,
+    max_depth: i32,
+    build: bool,
+}
+
+/// Length of one well-formed UTF-8 sequence at `s[i..]` (the scanner's
+/// `UTF8` class, which includes ASCII), or None.
+fn utf8_seq(s: &[u8], i: usize) -> Option<usize> {
+    let b = |k: usize| s.get(i + k).copied();
+    let t = |k: usize| b(k).is_some_and(|c| (0x80..=0xbf).contains(&c));
+    let c = b(0)?;
+    match c {
+        0x00..=0x7f => Some(1),
+        0xc2..=0xdf if t(1) => Some(2),
+        0xe0 if b(1).is_some_and(|c| (0xa0..=0xbf).contains(&c)) && t(2) => Some(3),
+        0xe1..=0xec | 0xee..=0xef if t(1) && t(2) => Some(3),
+        0xed if b(1).is_some_and(|c| (0x80..=0x9f).contains(&c)) && t(2) => Some(3),
+        0xf0 if b(1).is_some_and(|c| (0x90..=0xbf).contains(&c)) && t(2) && t(3) => Some(4),
+        0xf1..=0xf3 if t(1) && t(2) && t(3) => Some(4),
+        0xf4 if b(1).is_some_and(|c| (0x80..=0x8f).contains(&c)) && t(2) && t(3) => Some(4),
+        _ => None,
+    }
+}
+
+fn hex_val(c: u8) -> Option<u32> {
+    (c as char).to_digit(16)
+}
+
+fn push_utf8(out: &mut Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push(cp as u8);
+    } else if cp < 0x800 {
+        out.push((0xc0 | (cp >> 6)) as u8);
+        out.push((0x80 | (cp & 0x3f)) as u8);
+    } else if cp < 0x10000 {
+        out.push((0xe0 | (cp >> 12)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
+        out.push((0x80 | (cp & 0x3f)) as u8);
+    } else {
+        out.push((0xf0 | (cp >> 18)) as u8);
+        out.push((0x80 | ((cp >> 12) & 0x3f)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
+        out.push((0x80 | (cp & 0x3f)) as u8);
+    }
+}
+
+impl<'a> Parser<'a> {
+    /// Byte at `i`, with the terminating NUL past the end.
+    fn at(&self, i: usize) -> u8 {
+        self.s.get(i).copied().unwrap_or(0)
+    }
+
+    fn err(&mut self, code: i64) -> Tok {
+        self.errcode = code;
+        Tok::Error
+    }
+
+    fn hex4(&self, i: usize) -> Option<u32> {
+        let mut v = 0;
+        for k in 0..4 {
+            if i + k >= self.s.len() {
+                return None;
+            }
+            v = (v << 4) | hex_val(self.s[i + k])?;
+        }
+        Some(v)
+    }
+
+    fn scan(&mut self) -> Tok {
+        loop {
+            let c = self.at(self.pos);
+            match c {
+                b' ' | b'\t' | b'\r' | b'\n' => {
+                    self.pos += 1;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        let start = self.pos;
+        let s = self.s;
+        if start >= s.len() {
+            self.pos = start + 1;
+            return Tok::Eoi;
+        }
+        let c = s[start];
+        self.pos = start + 1;
+        match c {
+            b'{' => return Tok::LBrace,
+            b'}' => return Tok::RBrace,
+            b'[' => return Tok::LBracket,
+            b']' => return Tok::RBracket,
+            b':' => return Tok::Colon,
+            b',' => return Tok::Comma,
+            b'"' => return self.scan_string(),
+            _ => {}
+        }
+        for (lit, v) in [
+            (&b"null"[..], Zval::Null),
+            (b"true", Zval::Bool(true)),
+            (b"false", Zval::Bool(false)),
+        ] {
+            if s[start..].starts_with(lit) {
+                self.pos = start + lit.len();
+                return Tok::Value(v);
+            }
+        }
+        if c == b'-' || c.is_ascii_digit() {
+            let neg = c == b'-';
+            let mut p = start + neg as usize;
+            let d0 = self.at(p);
+            if d0.is_ascii_digit() {
+                if d0 == b'0' {
+                    p += 1;
+                } else {
+                    while self.at(p).is_ascii_digit() {
+                        p += 1;
+                    }
+                }
+                let int_end = p;
+                let mut is_float = false;
+                if self.at(p) == b'.' && self.at(p + 1).is_ascii_digit() {
+                    p += 1;
+                    while self.at(p).is_ascii_digit() {
+                        p += 1;
+                    }
+                    is_float = true;
+                }
+                if matches!(self.at(p), b'e' | b'E') {
+                    let mut q = p + 1;
+                    if matches!(self.at(q), b'+' | b'-') {
+                        q += 1;
+                    }
+                    if self.at(q).is_ascii_digit() {
+                        while self.at(q).is_ascii_digit() {
+                            q += 1;
+                        }
+                        p = q;
+                        is_float = true;
+                    }
+                }
+                let text = &s[start..p];
+                self.pos = p;
+                let txt = std::str::from_utf8(text).unwrap();
+                if is_float {
+                    return Tok::Value(Zval::Double(txt.parse::<f64>().unwrap_or(0.0)));
+                }
+                debug_assert_eq!(int_end, p);
+                let digits = text.len() - neg as usize;
+                let mut bigint = false;
+                if digits >= 19 {
+                    if digits == 19 {
+                        let cmp = text[neg as usize..].cmp(b"9223372036854775808");
+                        if !(cmp == std::cmp::Ordering::Less
+                            || (cmp == std::cmp::Ordering::Equal && neg))
+                        {
+                            bigint = true;
+                        }
+                    } else {
+                        bigint = true;
+                    }
+                }
+                if !bigint {
+                    return Tok::Value(Zval::Long(txt.parse::<i64>().unwrap_or(0)));
+                } else if self.options & BIGINT_AS_STRING != 0 {
+                    return Tok::Str(text.to_vec());
+                } else {
+                    return Tok::Value(Zval::Double(txt.parse::<f64>().unwrap_or(0.0)));
+                }
+            }
+        }
+        if c == 0 {
+            return self.err(ERROR_CTRL_CHAR);
+        }
+        if c < 0x20 {
+            return self.err(ERROR_CTRL_CHAR);
+        }
+        match utf8_seq(s, start) {
+            Some(n) => {
+                self.pos = start + n;
+                self.err(ERROR_SYNTAX)
+            }
+            None => self.err(ERROR_UTF8),
+        }
+    }
+
+    fn scan_string(&mut self) -> Tok {
+        let s = self.s;
+        let mut out = Vec::new();
+        let mut p = self.pos;
+        loop {
+            if p >= s.len() {
+                return self.err(ERROR_CTRL_CHAR);
+            }
+            let c = s[p];
+            if c < 0x20 {
+                return self.err(ERROR_CTRL_CHAR);
+            }
+            if c == b'"' {
+                self.pos = p + 1;
+                return Tok::Str(out);
+            }
+            if c == b'\\' {
+                let e = self.at(p + 1);
+                match e {
+                    b'u' => {
+                        let Some(cp) = self.hex4(p + 2) else {
+                            return self.err(ERROR_SYNTAX);
+                        };
+                        if (0xd800..=0xdbff).contains(&cp)
+                            && self.at(p + 6) == b'\\'
+                            && self.at(p + 7) == b'u'
+                        {
+                            if let Some(lo) = self.hex4(p + 8) {
+                                if (0xdc00..=0xdfff).contains(&lo) {
+                                    let cp = ((cp & 0x3ff) << 10) + (lo & 0x3ff) + 0x10000;
+                                    push_utf8(&mut out, cp);
+                                    p += 12;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (0xd800..=0xdfff).contains(&cp) {
+                            return self.err(ERROR_UTF16);
+                        }
+                        push_utf8(&mut out, cp);
+                        p += 6;
+                    }
+                    b'"' | b'\\' | b'/' => {
+                        out.push(e);
+                        p += 2;
+                    }
+                    b'b' => {
+                        out.push(0x08);
+                        p += 2;
+                    }
+                    b'f' => {
+                        out.push(0x0c);
+                        p += 2;
+                    }
+                    b'n' => {
+                        out.push(b'\n');
+                        p += 2;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        p += 2;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        p += 2;
+                    }
+                    _ => return self.err(ERROR_SYNTAX),
+                }
+                continue;
+            }
+            if c < 0x80 {
+                out.push(c);
+                p += 1;
+                continue;
+            }
+            match utf8_seq(s, p) {
+                Some(n) => {
+                    out.extend_from_slice(&s[p..p + n]);
+                    p += n;
+                }
+                None => {
+                    if self.options & (INVALID_UTF8_IGNORE | INVALID_UTF8_SUBSTITUTE) != 0 {
+                        if self.options & INVALID_UTF8_SUBSTITUTE != 0 {
+                            out.extend_from_slice(b"\xef\xbf\xbd");
+                        }
+                        p += 1;
+                    } else {
+                        return self.err(ERROR_UTF8);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- parser (json_parser.y) -------------------------------------------------------------
+
+    fn fail(&mut self) -> Option<Zval> {
+        if self.errcode == 0 {
+            self.errcode = ERROR_SYNTAX;
+        }
+        None
+    }
+
+    fn depth_inc(&mut self) -> bool {
+        if self.max_depth != 0 && self.depth >= self.max_depth {
+            self.errcode = ERROR_DEPTH;
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    fn parse(&mut self) -> Option<Zval> {
+        let t = self.scan();
+        let v = self.value(t)?;
+        match self.scan() {
+            Tok::Eoi => Some(v),
+            _ => self.fail(),
+        }
+    }
+
+    fn value(&mut self, t: Tok) -> Option<Zval> {
+        match t {
+            Tok::LBrace => self.object(),
+            Tok::LBracket => self.array(),
+            Tok::Value(v) => Some(v),
+            Tok::Str(s) => Some(Zval::Str(ZStr::new(s))),
+            _ => self.fail(),
+        }
+    }
+
+    fn new_object(&mut self) -> Zval {
+        if !self.build {
+            return Zval::Null;
+        }
+        if self.options & OBJECT_AS_ARRAY != 0 {
+            Zval::new_arr()
+        } else {
+            Zval::Obj(self.vm.new_stdclass())
+        }
+    }
+
+    fn object(&mut self) -> Option<Zval> {
+        if !self.depth_inc() {
+            return None;
+        }
+        let mut t = self.scan();
+        let obj = match t {
+            Tok::RBrace => {
+                self.depth -= 1;
+                return Some(self.new_object());
+            }
+            Tok::RBracket => {
+                self.errcode = ERROR_STATE_MISMATCH;
+                return None;
+            }
+            _ => {
+                let mut obj: Option<Zval> = None;
+                loop {
+                    let key = match t {
+                        Tok::Str(k) => k,
+                        _ => return self.fail(),
+                    };
+                    match self.scan() {
+                        Tok::Colon => {}
+                        _ => return self.fail(),
+                    }
+                    let vt = self.scan();
+                    let v = self.value(vt)?;
+                    if obj.is_none() {
+                        obj = Some(self.new_object());
+                    }
+                    if self.build {
+                        match obj.as_mut().unwrap() {
+                            Zval::Arr(a) => {
+                                Rc::make_mut(a).set(Key::from_bytes(&key), v);
+                            }
+                            Zval::Obj(o) => {
+                                if !key.is_empty() && key[0] == 0 {
+                                    self.errcode = ERROR_INVALID_PROPERTY_NAME;
+                                    return None;
+                                }
+                                let mut d = o.dyn_props.borrow_mut();
+                                d.get_or_insert_with(|| Box::new(ZArray::new()))
+                                    .set(Key::Str(ZStr::new(key)), v);
+                            }
+                            _ => {}
+                        }
+                    }
+                    match self.scan() {
+                        Tok::Comma => {
+                            t = self.scan();
+                        }
+                        Tok::RBrace => break,
+                        Tok::RBracket => {
+                            self.errcode = ERROR_STATE_MISMATCH;
+                            return None;
+                        }
+                        _ => return self.fail(),
+                    }
+                }
+                obj.unwrap()
+            }
+        };
+        self.depth -= 1;
+        Some(obj)
+    }
+
+    fn array(&mut self) -> Option<Zval> {
+        if !self.depth_inc() {
+            return None;
+        }
+        let mut t = self.scan();
+        let mut arr = ZArray::new();
+        match t {
+            Tok::RBracket => {
+                self.depth -= 1;
+                return Some(if self.build {
+                    Zval::arr(arr)
+                } else {
+                    Zval::Null
+                });
+            }
+            Tok::RBrace => {
+                self.errcode = ERROR_STATE_MISMATCH;
+                return None;
+            }
+            _ => loop {
+                let v = self.value(t)?;
+                if self.build {
+                    arr.push(v);
+                }
+                match self.scan() {
+                    Tok::Comma => t = self.scan(),
+                    Tok::RBracket => break,
+                    Tok::RBrace => {
+                        self.errcode = ERROR_STATE_MISMATCH;
+                        return None;
+                    }
+                    _ => return self.fail(),
+                }
+            },
+        }
+        self.depth -= 1;
+        Some(if self.build {
+            Zval::arr(arr)
+        } else {
+            Zval::Null
+        })
+    }
+}
+
+/// Parse `s`; Err(error code) on failure.
+pub fn decode(vm: &mut Vm, s: &[u8], options: i64, depth: i32, build: bool) -> Result<Zval, i64> {
+    let mut p = Parser {
+        vm,
+        s,
+        pos: 0,
+        options,
+        errcode: 0,
+        depth: 1,
+        max_depth: depth,
+        build,
+    };
+    let r = p.parse();
+    match r {
+        Some(v) => Ok(v),
+        None => Err(if p.errcode == 0 {
+            ERROR_SYNTAX
+        } else {
+            p.errcode
+        }),
+    }
+}
+
+fn json_decode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let s = match arg(args, 0) {
+        Zval::Str(s) => s,
+        _ => ZStr::empty(),
+    };
+    let assoc = arg(args, 1);
+    let depth = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        DEFAULT_DEPTH
+    };
+    let mut options = if has_arg(args, 3) {
+        crate::vm::ops::to_long(&arg(args, 3))
+    } else {
+        0
+    };
+    let throw = options & THROW_ON_ERROR != 0;
+    if !throw {
+        vm.ext.json_last_error = ERROR_NONE;
+    }
+    if s.is_empty() {
+        if !throw {
+            vm.ext.json_last_error = ERROR_SYNTAX;
+        } else {
+            throw_json_exception(vm, ERROR_SYNTAX);
+        }
+        return Zval::Null;
+    }
+    if depth <= 0 {
+        vm.arg_value_error(3, "must be greater than 0");
+        return Zval::Null;
+    }
+    if depth > i32::MAX as i64 {
+        vm.arg_value_error(3, &format!("must be less than {}", i32::MAX));
+        return Zval::Null;
+    }
+    match assoc {
+        Zval::Bool(true) => options |= OBJECT_AS_ARRAY,
+        Zval::Bool(false) => options &= !OBJECT_AS_ARRAY,
+        _ => {}
+    }
+    match decode(vm, &s, options, depth as i32, true) {
+        Ok(v) => v,
+        Err(code) => {
+            if !throw {
+                vm.ext.json_last_error = code;
+            } else {
+                throw_json_exception(vm, code);
+            }
+            Zval::Null
+        }
+    }
+}
+
+fn json_validate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let s = match arg(args, 0) {
+        Zval::Str(s) => s,
+        _ => ZStr::empty(),
+    };
+    let depth = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        DEFAULT_DEPTH
+    };
+    let options = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        0
+    };
+    if options != 0 && options != INVALID_UTF8_IGNORE {
+        vm.arg_value_error(
+            3,
+            "must be a valid flag (allowed flags: JSON_INVALID_UTF8_IGNORE)",
+        );
+        return Zval::Null;
+    }
+    if s.is_empty() {
+        vm.ext.json_last_error = ERROR_SYNTAX;
+        return Zval::Bool(false);
+    }
+    vm.ext.json_last_error = ERROR_NONE;
+    if depth <= 0 {
+        vm.arg_value_error(2, "must be greater than 0");
+        return Zval::Null;
+    }
+    if depth > i32::MAX as i64 {
+        vm.arg_value_error(2, &format!("must be less than {}", i32::MAX));
+        return Zval::Null;
+    }
+    match decode(vm, &s, options, depth as i32, false) {
+        Ok(_) => Zval::Bool(true),
+        Err(code) => {
+            vm.ext.json_last_error = code;
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn json_last_error(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Long(vm.ext.json_last_error)
+}
+
+fn json_last_error_msg(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::from(error_msg(vm.ext.json_last_error))
+}
+
+pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("json_encode", json_encode),
+    ("json_decode", json_decode),
+    ("json_validate", json_validate),
+    ("json_last_error", json_last_error),
+    ("json_last_error_msg", json_last_error_msg),
+];

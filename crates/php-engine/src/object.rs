@@ -94,6 +94,12 @@ impl Drop for ZObj {
 
 impl Drop for ZObject {
     fn drop(&mut self) {
+        // `zend_objects_store_del`: free_obj (releasing the properties, and
+        // with them nested objects) runs before the handle is put on the
+        // free list.
+        drop(std::mem::take(self.props.get_mut()));
+        drop(self.dyn_props.get_mut().take());
+        drop(std::mem::replace(self.extra.get_mut(), Extra::None));
         let h = self.handle;
         let _ = STORE.try_with(|s| {
             if let Ok(mut s) = s.try_borrow_mut() {
