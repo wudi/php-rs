@@ -1,4 +1,5 @@
 <?php
+// requires: ctype
 var_dump(setlocale(LC_ALL, 'C'));
 var_dump(setlocale(LC_CTYPE, 'C'));
 var_dump(setlocale(LC_NUMERIC, 'C'));

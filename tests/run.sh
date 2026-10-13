@@ -4,15 +4,30 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/target/release/php-rs"
 REF="${REF_PHP:-/opt/homebrew/bin/php}"
-pass=0; fail=0
+# -n skips php.ini, so load the shared extensions php-rs implements when the
+# reference build has them as shared objects.
+EXT_DIR="$("$REF" -n -r 'echo ini_get("extension_dir");')"
+REF_ARGS=(-n)
+for e in ctype mbstring tokenizer iconv; do
+  [ -f "$EXT_DIR/$e.so" ] && REF_ARGS+=(-d "extension=$e")
+done
+REF_MODS="$("$REF" "${REF_ARGS[@]}" -m)"
+pass=0; fail=0; skip=0
 while IFS= read -r f; do
+  # a "// requires: ext1 ext2" line skips the case when the reference lacks one
+  req="$(sed -n 's|^// requires: *||p' "$f" | head -1)"
+  missing=""
+  for e in $req; do grep -qix "$e" <<<"$REF_MODS" || missing="$e"; done
+  if [ -n "$missing" ]; then
+    skip=$((skip+1)); continue
+  fi
   # compare stdout+stderr merged (php CLI writes fatals to stderr)
-  if diff -q <(timeout 10 "$BIN" --run "$f" 2>&1) <(timeout 10 "$REF" -n "$f" 2>&1) >/dev/null; then
+  if diff -q <(timeout 10 "$BIN" --run "$f" 2>&1) <(timeout 10 "$REF" "${REF_ARGS[@]}" "$f" 2>&1) >/dev/null; then
     pass=$((pass+1))
   else
     echo "FAIL $f"
     fail=$((fail+1))
   fi
 done < <(find tests/cases -name '*.php' | sort)
-echo "passed $pass, failed $fail"
+echo "passed $pass, failed $fail, skipped $skip"
 [ "$fail" -eq 0 ]

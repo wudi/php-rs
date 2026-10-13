@@ -325,6 +325,7 @@ dependencies = [
 name = "php-compiler"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "php-ast",
  "php-parser",
  "php-vm",

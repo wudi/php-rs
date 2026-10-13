@@ -328,12 +328,16 @@ pub struct Interp {
     pub cwd: String,
     /// Canonical paths already included (for *_once).
     included: std::collections::HashSet<String>,
-    /// Per-category locale names (LC_COLLATE..LC_MESSAGES), index = category.
-    locales: [String; 6],
 }
 
 impl Interp {
     pub fn new(n_cvs: usize) -> Interp {
+        // zend_reset_lc_ctype_locale(): LC_CTYPE is C.UTF-8 (or C) at startup
+        unsafe {
+            if libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()).is_null() {
+                libc::setlocale(libc::LC_CTYPE, c"C".as_ptr());
+            }
+        }
         Interp {
             cvs: vec![Value::Null; n_cvs],
             output: Vec::new(),
@@ -388,7 +392,6 @@ impl Interp {
             cwd: std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             included: std::collections::HashSet::new(),
             // macOS default: C everywhere except LC_CTYPE=C.UTF-8
-            locales: ["C".into(), "C.UTF-8".into(), "C".into(), "C".into(), "C".into(), "C".into()],
         }
     }
 
@@ -2739,13 +2742,13 @@ let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
                     b"M_SQRT2" => Value::Float(std::f64::consts::SQRT_2),
                     b"INF" => Value::Float(f64::INFINITY),
                     b"NAN" => Value::Float(f64::NAN),
-                    b"LC_ALL" => Value::Int(0),
-                    b"LC_COLLATE" => Value::Int(1),
-                    b"LC_CTYPE" => Value::Int(2),
-                    b"LC_MONETARY" => Value::Int(3),
-                    b"LC_NUMERIC" => Value::Int(4),
-                    b"LC_TIME" => Value::Int(5),
-                    b"LC_MESSAGES" => Value::Int(6),
+                    b"LC_ALL" => Value::Int(libc::LC_ALL as i64),
+                    b"LC_COLLATE" => Value::Int(libc::LC_COLLATE as i64),
+                    b"LC_CTYPE" => Value::Int(libc::LC_CTYPE as i64),
+                    b"LC_MONETARY" => Value::Int(libc::LC_MONETARY as i64),
+                    b"LC_NUMERIC" => Value::Int(libc::LC_NUMERIC as i64),
+                    b"LC_TIME" => Value::Int(libc::LC_TIME as i64),
+                    b"LC_MESSAGES" => Value::Int(libc::LC_MESSAGES as i64),
                     b"SORT_ASC" => Value::Int(4),
                     b"SORT_DESC" => Value::Int(3),
                     b"SORT_REGULAR" => Value::Int(0),
@@ -4834,93 +4837,61 @@ let saved_defined = std::mem::replace(&mut self.defined_cvs, dfl);
                 }
             }
             "setlocale" => {
-                let cat = match argv.first() {
-                    Some(v) => to_num(v).as_i64(),
-                    None => {
-                        return runtime_error(
-                            "ArgumentCountError",
-                            "setlocale() expects at least 2 arguments, 1 given",
-                        )
-                    }
-                };
-                // query form: setlocale(cat, 0)
-                let query = matches!(argv.get(1), Some(Value::Int(0)));
-                // valid categories: LC_ALL(0), LC_COLLATE(1)..LC_MESSAGES(6)
-                let mask_ok = (0..=6).contains(&cat);
-                if query {
-                    if !mask_ok {
-                        return Value::Bool(false);
-                    }
-                    if cat == 0 {
-                        // libc returns the single name when all categories match
-                        if self.locales.iter().all(|l| l == &self.locales[0]) {
-                            return Value::Str(PhpStr::new(self.locales[0].clone().into_bytes()));
-                        }
-                        let joined = self.locales.join("/");
-                        return Value::Str(PhpStr::new(joined.into_bytes()));
-                    }
-                    return Value::Str(PhpStr::new(
-                        self.locales[(cat - 1) as usize].clone().into_bytes(),
-                    ));
+                if argv.len() < 2 {
+                    return runtime_error(
+                        "ArgumentCountError",
+                        &format!("setlocale() expects at least 2 arguments, {} given", argv.len()),
+                    );
                 }
-                // candidate list: string or array of strings
-                let mut candidates: Vec<String> = Vec::new();
-                match argv.get(1) {
-                    Some(Value::Str(s)) => {
-                        candidates.push(String::from_utf8_lossy(&s.bytes).into_owned())
-                    }
-                    Some(Value::Array(arr)) => {
-                        for (_, v) in arr.iter() {
-                            candidates.push(String::from_utf8_lossy(&to_string(v)).into_owned());
-                        }
-                    }
-                    _ => {
+                let cat = to_num(&argv[0]).as_i64();
+                for (i, a) in argv[1..].iter().enumerate() {
+                    if matches!(a, Value::Object(_)) {
                         return runtime_error(
                             "TypeError",
-                            "setlocale(): Argument #2 ($locale) must be of type array|string|null",
-                        )
+                            &format!(
+                                "setlocale(): Argument #{} ($locales) must be of type array|string|null, {} given",
+                                i + 2,
+                                get_type_name(a)
+                            ),
+                        );
                     }
                 }
-                if !mask_ok {
-                    return Value::Bool(false);
-                }
-                // shortcut: no libc locale data; accept C/POSIX and
-                // lang_REGION[.codeset] shapes by name only (case-sensitive)
-                let known = |s: &str| {
-                    s == "C" || s == "POSIX" || s.starts_with("C.")
-                        || (s.len() >= 5
-                            && s.as_bytes()[0].is_ascii_lowercase()
-                            && s.as_bytes()[1].is_ascii_lowercase()
-                            && s.as_bytes()[2] == b'_'
-                            && s.as_bytes()[3].is_ascii_uppercase()
-                            && s.as_bytes()[4].is_ascii_uppercase()
-                            && s[5..]
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || ".@-_".contains(c)))
-                };
-                let Some(name) = candidates.into_iter().find(|c| c.is_empty() || known(c)) else {
-                    return Value::Bool(false);
-                };
-                // "" asks libc to derive the locale from the environment
-                let name = if name.is_empty() {
-                    match std::env::var("LC_ALL")
-                        .or_else(|_| std::env::var("LC_CTYPE"))
-                        .or_else(|_| std::env::var("LANG"))
-                    {
-                        Ok(v) if known(&v) => v,
-                        _ => return Value::Bool(false),
+                // like try_setlocale_str: "0" queries, anything else sets
+                let mut try_one = |this: &mut Self, loc: Vec<u8>| -> Option<Vec<u8>> {
+                    let query = loc == b"0";
+                    if !query && loc.len() >= 255 {
+                        this.raise_error(2, "setlocale(): Specified locale name is too long");
+                        return None;
                     }
-                } else {
-                    name
-                };
-                if cat == 0 {
-                    for l in self.locales.iter_mut() {
-                        *l = name.clone();
+                    let c = std::ffi::CString::new(loc).ok()?;
+                    let r = unsafe {
+                        libc::setlocale(cat as libc::c_int, if query { std::ptr::null() } else { c.as_ptr() })
+                    };
+                    if r.is_null() {
+                        return None;
                     }
-                } else {
-                    self.locales[(cat - 1) as usize] = name.clone();
+                    Some(unsafe { std::ffi::CStr::from_ptr(r) }.to_bytes().to_vec())
+                };
+                for a in argv[1..].to_vec() {
+                    let found = match &a {
+                        Value::Array(arr) => {
+                            let mut hit = None;
+                            for (_, v) in arr.iter() {
+                                if let Some(r) = try_one(self, to_string(v)) {
+                                    hit = Some(r);
+                                    break;
+                                }
+                            }
+                            hit
+                        }
+                        Value::Null => try_one(self, Vec::new()),
+                        v => try_one(self, to_string(v)),
+                    };
+                    if let Some(r) = found {
+                        return Value::Str(PhpStr::new(r));
+                    }
                 }
-                Value::Str(PhpStr::new(name.into_bytes()))
+                Value::Bool(false)
             }
             "error_reporting" => {
                 let old = self.error_reporting_level;

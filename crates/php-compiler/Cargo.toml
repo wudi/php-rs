@@ -10,3 +10,4 @@ php-ast = { path = "../php-ast" }
 php-vm = { path = "../php-vm" }
 php-parser = { path = "../php-parser" }
 regex = "1.13.1"
+libc = "0.2"
