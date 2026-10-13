@@ -119,7 +119,7 @@ impl Vm {
         if is_fatal && self.exception.is_some() {
             self.uncaught_exception_with(E::WARNING);
         }
-        let backtrace = if is_fatal && level != E::PARSE && level != E::COMPILE_ERROR {
+        let backtrace = if is_fatal && level != E::PARSE {
             Some(self.backtrace_string())
         } else if is_fatal {
             Some("#0 {main}".to_string())
