@@ -208,6 +208,10 @@ impl Vm {
 
     /// INIT_METHOD_CALL semantics for an object and method name.
     pub(crate) fn method_call_for(&mut self, fi: usize, o: &ZObj, name: &[u8]) -> Option<Call> {
+        if crate::builtins::serialize::is_incomplete_obj(o) {
+            crate::builtins::serialize::incomplete_throw(self, o, "call a method");
+            return None;
+        }
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
         match self.find_method(&ce, name, scope.as_ref()) {

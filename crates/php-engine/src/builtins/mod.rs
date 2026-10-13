@@ -16,6 +16,7 @@ pub mod math;
 pub mod output;
 pub mod parse_error;
 pub mod pcre;
+pub mod serialize;
 pub mod signature;
 pub mod string;
 pub mod stubs;
@@ -65,6 +66,12 @@ pub struct ExtState {
     /// objects being var_dump()ed (Z_PROTECT_RECURSION), shared by nested calls
     pub dump_objects: Vec<*const crate::object::ZObject>,
     pub serialize_nesting: usize,
+    /// `BG(serialize_lock)`: nested (un)serialize calls get a fresh context
+    pub serialize_lock: u32,
+    pub ser_level: u32,
+    pub ser_data: Option<Rc<std::cell::RefCell<serialize::SerState>>>,
+    pub unser_level: u32,
+    pub unser_data: Option<Rc<std::cell::RefCell<serialize::UnserState>>>,
     pub mt_seeded: bool,
     /// running fibers, outermost first (`EG(active_fiber)` chain)
     pub fiber_chain: Vec<ZObj>,
@@ -78,6 +85,7 @@ pub fn register(vm: &mut Vm) {
         string::FUNCS,
         array::FUNCS,
         var::FUNCS,
+        serialize::FUNCS,
         math::FUNCS,
         output::FUNCS,
         funcs::FUNCS,

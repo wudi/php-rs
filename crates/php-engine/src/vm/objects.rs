@@ -502,6 +502,11 @@ impl Vm {
         Some(true)
     }
 
+    /// Dynamic property creation during unserialize (`process_nested_object_data`).
+    pub(crate) fn check_dynamic_creation_unser(&mut self, o: &ZObj, name: &[u8]) -> Option<bool> {
+        self.check_dynamic_creation(o, name)
+    }
+
     pub(crate) fn write_property_ref(&mut self, fi: usize, o: &ZObj, name: &ZStr, r: ZRef) -> Option<Zval> {
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
@@ -536,6 +541,10 @@ impl Vm {
 
     /// `get_property_ptr_ptr` for W/RW/UNSET fetch chains.
     pub(crate) fn property_location(&mut self, fi: usize, o: &ZObj, name: &ZStr, mode: FetchMode, keep: &mut Vec<Keep>) -> Loc {
+        if crate::builtins::serialize::is_incomplete_obj(o) {
+            crate::builtins::serialize::incomplete_throw(self, o, "modify a property");
+            return Loc::Err;
+        }
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, scope.as_ref()) {
@@ -851,6 +860,10 @@ impl Vm {
 
     /// `zend_std_unset_property`.
     pub fn unset_property(&mut self, fi: usize, o: &ZObj, name: &ZStr) {
+        if crate::builtins::serialize::is_incomplete_obj(o) {
+            crate::builtins::serialize::incomplete_throw(self, o, "modify a property");
+            return;
+        }
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, scope.as_ref()) {

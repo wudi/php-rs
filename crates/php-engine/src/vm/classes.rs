@@ -700,6 +700,14 @@ impl Vm {
             }
         }
 
+        // ZEND_ACC_NOT_SERIALIZABLE: @not-serializable stubs, anonymous
+        // classes, and anything extending them
+        if decl.flags & cflags::ANON != 0
+            || parent.as_ref().is_some_and(|p| p.flags & cflags::NOT_SERIALIZABLE != 0)
+            || (decl.flags & cflags::INTERNAL != 0 && crate::builtins::stubs::is_not_serializable(&name.to_ascii_lowercase()))
+        {
+            flags |= cflags::NOT_SERIALIZABLE;
+        }
         let magic = build_magic(&b.methods);
         let n_slots = b.slots.len();
         let builtin = own_builtin.or(match &parent {
@@ -744,6 +752,22 @@ impl Vm {
             }
         }
         // interface_gets_implemented hooks (e.g. Stringable auto-impl is compile-time)
+        if decl.flags & cflags::INTERNAL == 0
+            && decl.kind == php_ast::ClassKind::Class
+            && flags & cflags::ABSTRACT == 0
+            && (ce.magic.serialize.is_none() || ce.magic.unserialize.is_none())
+            && crate::builtins::serialize::is_serializable_impl(&ce)
+        {
+            self.error_at(
+                super::E::DEPRECATED,
+                &format!(
+                    "{} implements the Serializable interface, which is deprecated. Implement __serialize() and __unserialize() instead (or in addition, if support for old PHP versions is necessary)",
+                    ce.name.to_string_lossy()
+                ),
+                decl.filename.clone(),
+                decl.line_start,
+            );
+        }
         Some(ce)
     }
 
