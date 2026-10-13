@@ -14,7 +14,7 @@ BIN = os.environ.get("PHP_RS", os.path.join(ROOT, "target/release/php-rs"))
 REF = os.environ.get("REF_PHP", "/usr/bin/php")
 # sections that need a SAPI or harness feature we don't emulate
 UNSUPPORTED = {"POST", "POST_RAW", "GET", "COOKIE", "CGI", "STDIN", "ENV", "ARGS",
-               "INI", "PUT", "GZIP_POST", "DEFLATE_POST", "FILE_EXTERNAL",
+               "PUT", "GZIP_POST", "DEFLATE_POST", "FILE_EXTERNAL",
                "PHPDBG", "CAPTURE_STDIO", "EXTENSIONS", "REDIRECTTEST", "FILEEOF"}
 
 
@@ -62,8 +62,13 @@ def check(path):
             os.unlink(sk)
             if out.lstrip().lower().startswith(b"skip"):
                 return ("skip", path, "")
-        ref = run([REF, "-n", "-d", "display_errors=1", tmp], d)
-        got = run([BIN, "--run", tmp], d)
+        ini = []
+        for line in secs.get("INI", b"").decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if line and not line.startswith(";") and "=" in line:
+                ini += ["-d", line.replace("{PWD}", d)]
+        ref = run([REF, "-n", "-d", "display_errors=1"] + ini + [tmp], d)
+        got = run([BIN] + ini + ["--run", tmp], d)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

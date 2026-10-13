@@ -1,0 +1,542 @@
+//! Cycle collector (`zend_gc.c`): synchronous Bacon-Rajan trial deletion
+//! over objects, arrays and references, driven by a buffer of possible
+//! roots. Objects become possible roots when a handle to them is dropped
+//! without freeing them (refcount decremented to non-zero); references are
+//! tracked from creation. Counting, destructor handling (run destructors,
+//! keep their objects for a second pass) and free order follow Zend, which
+//! makes `gc_collect_cycles()` results and handle reuse match.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::mem::ManuallyDrop;
+use std::rc::{Rc, Weak};
+
+use crate::array::ZArray;
+use crate::object::{oflags, Extra, ZObj, ZObject};
+use crate::vm::Vm;
+use crate::zval::{Reference, Zval};
+
+pub const THRESHOLD_DEFAULT: usize = 10001;
+const THRESHOLD_STEP: usize = 10000;
+const THRESHOLD_MAX: usize = 1_000_000_000;
+const THRESHOLD_TRIGGER: usize = 100;
+
+#[derive(Default)]
+pub struct GcStats {
+    pub runs: i64,
+    pub collected: i64,
+}
+
+thread_local! {
+    static ROOTS: RefCell<Vec<Root>> = const { RefCell::new(Vec::new()) };
+    static THRESHOLD: Cell<usize> = const { Cell::new(THRESHOLD_DEFAULT) };
+    static ENABLED: Cell<bool> = const { Cell::new(true) };
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// traversing / freeing: refcount changes are not new roots
+    static COLLECTING: Cell<bool> = const { Cell::new(false) };
+    static PENDING: Cell<bool> = const { Cell::new(false) };
+    static STATS: RefCell<GcStats> = RefCell::new(GcStats::default());
+    /// arrays that are compile-time literals (Zend's immutable arrays)
+    static IMMUTABLE: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default());
+}
+
+enum Root {
+    Obj(Weak<ZObject>),
+    Ref(Weak<Reference>),
+}
+
+fn push_root(r: Root) {
+    let n = ROOTS.with(|v| {
+        let mut v = v.borrow_mut();
+        v.push(r);
+        v.len()
+    });
+    if n >= THRESHOLD.with(|t| t.get()) && ENABLED.with(|e| e.get()) {
+        PENDING.with(|p| p.set(true));
+        crate::object::request_safepoint();
+    }
+}
+
+/// `gc_check_possible_root` for an object whose refcount was decremented.
+pub fn possible_root(o: &Rc<ZObject>) {
+    if o.flags.get() & oflags::GC_BUFFERED != 0 || COLLECTING.with(|a| a.get()) {
+        return;
+    }
+    o.flags.set(o.flags.get() | oflags::GC_BUFFERED);
+    push_root(Root::Obj(Rc::downgrade(o)));
+}
+
+/// ... for a reference.
+pub fn possible_ref_root(r: &Rc<Reference>) {
+    if r.gc_buffered.get() || COLLECTING.with(|a| a.get()) {
+        return;
+    }
+    // only references holding collectable values can be in a cycle
+    if !matches!(&*r.val.borrow(), Zval::Arr(_) | Zval::Obj(_) | Zval::Ref(_)) {
+        return;
+    }
+    r.gc_buffered.set(true);
+    push_root(Root::Ref(Rc::downgrade(r)));
+}
+
+pub fn register_immutable(a: &Rc<ZArray>) {
+    IMMUTABLE.with(|s| s.borrow_mut().insert(Rc::as_ptr(a) as usize));
+    for (_, v) in a.iter() {
+        if let Zval::Arr(c) = v {
+            register_immutable(c);
+        }
+    }
+}
+
+pub fn take_pending() -> bool {
+    PENDING.with(|p| p.replace(false))
+}
+
+pub fn set_enabled(on: bool) {
+    ENABLED.with(|e| e.set(on));
+}
+pub fn enabled() -> bool {
+    ENABLED.with(|e| e.get())
+}
+pub fn active() -> bool {
+    ACTIVE.with(|a| a.get())
+}
+pub fn status() -> (i64, i64, usize, usize) {
+    let (runs, collected) = STATS.with(|s| {
+        let s = s.borrow();
+        (s.runs, s.collected)
+    });
+    let roots = ROOTS.with(|r| {
+        r.borrow()
+            .iter()
+            .filter(|w| match w {
+                Root::Obj(w) => w.strong_count() > 0,
+                Root::Ref(w) => w.strong_count() > 0,
+            })
+            .count()
+    });
+    (runs, collected, THRESHOLD.with(|t| t.get()), roots)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Obj(*const ZObject),
+    Arr(*const ZArray),
+    Ref(*const Reference),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Color {
+    Black,
+    Grey,
+    White,
+}
+
+struct Node {
+    rc: isize,
+    color: Color,
+}
+
+fn strong_count(k: Key) -> isize {
+    // SAFETY: every key was taken from a live Rc (Rc::as_ptr), and nothing
+    // is freed while the collector traverses.
+    unsafe {
+        match k {
+            Key::Obj(p) => Rc::strong_count(&ManuallyDrop::new(Rc::from_raw(p))) as isize,
+            Key::Arr(p) => Rc::strong_count(&ManuallyDrop::new(Rc::from_raw(p))) as isize,
+            Key::Ref(p) => Rc::strong_count(&ManuallyDrop::new(Rc::from_raw(p))) as isize,
+        }
+    }
+}
+
+fn zval_key(v: &Zval, out: &mut Vec<Key>) {
+    match v {
+        Zval::Obj(o) => out.push(Key::Obj(o.as_ptr())),
+        Zval::Arr(a) => {
+            let p = Rc::as_ptr(a);
+            if !IMMUTABLE.with(|s| s.borrow().contains(&(p as usize))) {
+                out.push(Key::Arr(p));
+            }
+        }
+        Zval::Ref(r) => out.push(Key::Ref(Rc::as_ptr(&r.0))),
+        _ => {}
+    }
+}
+
+fn frame_children(f: &crate::vm::Frame, out: &mut Vec<Key>) {
+    for v in f.slots.iter().chain(f.args.iter()) {
+        zval_key(v, out);
+    }
+    if let Some(t) = &f.this {
+        out.push(Key::Obj(t.as_ptr()));
+    }
+    if let Some(c) = &f.closure {
+        out.push(Key::Obj(c.as_ptr()));
+    }
+    if let Some(s) = &f.sym {
+        for (_, v) in s.iter() {
+            zval_key(v, out);
+        }
+    }
+}
+
+/// `get_gc`: the collectable values an object holds strong references to.
+fn children(k: Key) -> Vec<Key> {
+    let mut out = Vec::new();
+    // SAFETY: see strong_count
+    unsafe {
+        match k {
+            Key::Obj(p) => {
+                let o = &*p;
+                if o.flags.get() & oflags::FREE_CALLED != 0 {
+                    return out;
+                }
+                for v in o.props.borrow().iter() {
+                    zval_key(v, &mut out);
+                }
+                if let Some(d) = o.dyn_props.borrow().as_ref() {
+                    for (_, v) in d.iter() {
+                        zval_key(v, &mut out);
+                    }
+                }
+                match &*o.extra.borrow() {
+                    Extra::Closure(c) => {
+                        if let Some(t) = &c.this {
+                            out.push(Key::Obj(t.as_ptr()));
+                        }
+                        for v in c.statics.borrow().iter() {
+                            zval_key(v, &mut out);
+                        }
+                    }
+                    Extra::Generator(g) => {
+                        if let Some(f) = &g.frame {
+                            frame_children(f, &mut out);
+                        }
+                        for v in [&g.value, &g.key, &g.retval] {
+                            zval_key(v, &mut out);
+                        }
+                        match &g.delegate {
+                            Some(crate::vm::generator::Delegate::Array { arr, .. }) => {
+                                zval_key(&Zval::Arr(arr.clone()), &mut out);
+                                // the clone above is temporary; count the real holder only
+                            }
+                            Some(crate::vm::generator::Delegate::Gen(o))
+                            | Some(crate::vm::generator::Delegate::Iter { obj: o, .. }) => {
+                                out.push(Key::Obj(o.as_ptr()))
+                            }
+                            None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Key::Arr(p) => {
+                for (_, v) in (*p).iter() {
+                    zval_key(v, &mut out);
+                }
+            }
+            Key::Ref(p) => zval_key(&(*p).val.borrow(), &mut out),
+        }
+    }
+    out
+}
+
+struct Collector {
+    nodes: HashMap<Key, Node>,
+}
+
+impl Collector {
+    fn node(&mut self, k: Key) -> &mut Node {
+        self.nodes.entry(k).or_insert_with(|| Node { rc: strong_count(k), color: Color::Black })
+    }
+
+    fn mark_grey(&mut self, root: Key) {
+        let mut stack = vec![root];
+        while let Some(k) = stack.pop() {
+            let n = self.node(k);
+            if n.color == Color::Grey {
+                continue;
+            }
+            n.color = Color::Grey;
+            for c in children(k) {
+                let cn = self.node(c);
+                cn.rc -= 1;
+                if cn.color != Color::Grey {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+
+    fn scan_black(&mut self, root: Key) {
+        let mut stack = vec![root];
+        self.node(root).color = Color::Black;
+        while let Some(k) = stack.pop() {
+            for c in children(k) {
+                let cn = self.node(c);
+                cn.rc += 1;
+                if cn.color != Color::Black {
+                    cn.color = Color::Black;
+                    stack.push(c);
+                }
+            }
+        }
+    }
+
+    fn scan(&mut self, root: Key) {
+        let mut stack = vec![root];
+        while let Some(k) = stack.pop() {
+            let n = self.node(k);
+            if n.color != Color::Grey {
+                continue;
+            }
+            if n.rc > 0 {
+                self.scan_black(k);
+            } else {
+                n.color = Color::White;
+                for c in children(k) {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+
+    /// Returns the number of garbage objects and arrays (references are
+    /// not counted, like Zend).
+    fn collect_white(&mut self, root: Key, garbage: &mut Vec<Key>) -> usize {
+        let mut count = 0;
+        let mut stack = vec![root];
+        while let Some(k) = stack.pop() {
+            let n = self.node(k);
+            if n.color != Color::White {
+                continue;
+            }
+            n.color = Color::Black;
+            if !matches!(k, Key::Ref(_)) {
+                count += 1;
+            }
+            garbage.push(k);
+            let ch = children(k);
+            for c in ch.into_iter().rev() {
+                stack.push(c);
+            }
+        }
+        count
+    }
+}
+
+fn needs_dtor(o: &ZObject) -> bool {
+    o.flags.get() & oflags::DESTRUCTOR_CALLED == 0
+        && (o.ce.magic.dtor.is_some() || o.flags.get() & oflags::NATIVE_DTOR != 0)
+}
+
+impl Vm {
+    /// Collect at a safepoint when the root buffer reached the threshold.
+    pub fn gc_safepoint(&mut self) {
+        if take_pending() && !active() && enabled() {
+            self.gc_collect_cycles();
+        }
+    }
+
+    /// `zend_gc_collect_cycles`.
+    pub fn gc_collect_cycles(&mut self) -> i64 {
+        if active() {
+            return 0;
+        }
+        ACTIVE.with(|a| a.set(true));
+        let mut total = 0;
+        // objects whose destructors ran stay (as zombies) in the buffer
+        let mut carry: Vec<ZObj> = Vec::new();
+        let mut rerun = false;
+        loop {
+            let (count, next) = self.gc_run(std::mem::take(&mut carry));
+            total += count;
+            if let Some(next) = next {
+                if !rerun {
+                    rerun = true;
+                    carry = next;
+                    continue;
+                }
+                // not rerun again: the zombies are released normally
+                drop(next);
+            }
+            break;
+        }
+        ACTIVE.with(|a| a.set(false));
+        total as i64
+    }
+
+    /// One collection pass. Returns the count and, if destructors ran, the
+    /// objects to keep as roots for the rerun.
+    fn gc_run(&mut self, carry: Vec<ZObj>) -> (usize, Option<Vec<ZObj>>) {
+        // possible roots, in buffer order
+        let mut roots: Vec<Rc<ZObject>> = Vec::new();
+        let mut refs: Vec<Rc<Reference>> = Vec::new();
+        let mut keys: Vec<Key> = Vec::new();
+        let mut seen: std::collections::HashSet<Key> = Default::default();
+        for o in &carry {
+            o.clear_flag(oflags::GC_BUFFERED);
+            if seen.insert(Key::Obj(o.as_ptr())) {
+                keys.push(Key::Obj(o.as_ptr()));
+                roots.push(o.rc().clone());
+            }
+        }
+        for r in ROOTS.with(|r| std::mem::take(&mut *r.borrow_mut())) {
+            match r {
+                Root::Obj(w) => {
+                    if let Some(o) = w.upgrade() {
+                        o.flags.set(o.flags.get() & !oflags::GC_BUFFERED);
+                        if seen.insert(Key::Obj(Rc::as_ptr(&o))) {
+                            keys.push(Key::Obj(Rc::as_ptr(&o)));
+                            roots.push(o);
+                        }
+                    }
+                }
+                Root::Ref(w) => {
+                    if let Some(r) = w.upgrade() {
+                        r.gc_buffered.set(false);
+                        keys.push(Key::Ref(Rc::as_ptr(&r)));
+                        refs.push(r);
+                    }
+                }
+            }
+        }
+        drop(carry);
+        if keys.is_empty() {
+            return (0, None);
+        }
+        COLLECTING.with(|a| a.set(true));
+        STATS.with(|s| s.borrow_mut().runs += 1);
+        let mut c = Collector { nodes: HashMap::new() };
+        // our own handles are not references from the heap (a carried
+        // object may also hold its ZObj from the previous pass: dropped above)
+        for &k in &keys {
+            c.node(k).rc -= 1;
+        }
+        for &k in &keys {
+            c.mark_grey(k);
+        }
+        for &k in &keys {
+            c.scan(k);
+        }
+        let mut garbage = Vec::new();
+        let mut count = 0;
+        for &k in &keys {
+            count += c.collect_white(k, &mut garbage);
+        }
+        drop(refs);
+        // keep everything alive while we work
+        let mut held_objs: Vec<ZObj> = Vec::new();
+        for k in &garbage {
+            if let Key::Obj(p) = k {
+                // SAFETY: p is alive (white nodes are only freed below)
+                let rc = unsafe {
+                    Rc::increment_strong_count(*p);
+                    Rc::from_raw(*p)
+                };
+                held_objs.push(ZObj::from_rc(rc));
+            }
+        }
+        drop(roots);
+        let mut zombies: Option<Vec<ZObj>> = None;
+
+        if held_objs.iter().any(|o| needs_dtor(o.inner())) {
+            // objects with destructors (and what they reference) survive this
+            // run; they are possible roots of the rerun
+            let dtor_objs: Vec<Weak<ZObject>> =
+                held_objs.iter().filter(|o| needs_dtor(o.inner())).map(|o| o.downgrade()).collect();
+            for o in &held_objs {
+                if !needs_dtor(o.inner()) {
+                    o.set_flag(oflags::DESTRUCTOR_CALLED);
+                }
+            }
+            let mut removed: std::collections::HashSet<Key> = Default::default();
+            for w in &dtor_objs {
+                let mut stack = vec![Key::Obj(w.as_ptr())];
+                while let Some(k) = stack.pop() {
+                    if !removed.insert(k) {
+                        continue;
+                    }
+                    for ch in children(k) {
+                        if c.nodes.contains_key(&ch) {
+                            stack.push(ch);
+                        }
+                    }
+                }
+            }
+            let removed_count = garbage.iter().filter(|k| removed.contains(k) && !matches!(k, Key::Ref(_))).count();
+            garbage.retain(|k| !removed.contains(k));
+            count -= removed_count;
+            // release our holds on what survives this pass: destructors may
+            // free those objects normally
+            held_objs.retain(|o| !removed.contains(&Key::Obj(o.as_ptr())));
+            COLLECTING.with(|a| a.set(false));
+            let mut next = Vec::new();
+            for w in dtor_objs {
+                let Some(o) = w.upgrade().map(ZObj::from_rc) else { continue };
+                if o.flags() & oflags::DESTRUCTOR_CALLED == 0 {
+                    o.set_flag(oflags::DESTRUCTOR_CALLED);
+                    if o.flags() & oflags::NATIVE_DTOR != 0 {
+                        self.native_dtor(&o);
+                    } else if let Some(d) = o.ce().magic.dtor.clone() {
+                        self.call_destructor(&o, &d);
+                    }
+                    if self.bailout {
+                        ACTIVE.with(|a| a.set(false));
+                        return (0, None);
+                    }
+                }
+                // GC_DELREF: kept (possibly at refcount zero) for the rerun
+                next.push(o);
+            }
+            zombies = Some(next);
+            COLLECTING.with(|a| a.set(true));
+        }
+        // destroy: release everything the garbage holds, then the garbage
+        // itself in buffer order (handles go back to the free list in order)
+        let mut trash: Vec<Zval> = Vec::new();
+        let mut trash_extra: Vec<Extra> = Vec::new();
+        for k in &garbage {
+            // SAFETY: see strong_count; arrays may be shared (rc > 1) but all
+            // their holders are garbage too (HT_ALLOW_COW_VIOLATION)
+            unsafe {
+                match *k {
+                    Key::Obj(p) => {
+                        let o = &*p;
+                        o.flags.set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
+                        trash.extend(o.props.borrow_mut().iter_mut().map(std::mem::take));
+                        if let Some(d) = o.dyn_props.borrow_mut().take() {
+                            trash.push(Zval::arr(*d));
+                        }
+                        trash_extra.push(std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None));
+                    }
+                    Key::Arr(p) => {
+                        let a = &mut *(p as *mut ZArray);
+                        trash.push(Zval::arr(std::mem::take(a)));
+                    }
+                    Key::Ref(p) => {
+                        trash.push(std::mem::replace(&mut *(*p).val.borrow_mut(), Zval::Null));
+                    }
+                }
+            }
+        }
+        crate::object::set_no_dtors(true);
+        drop(trash_extra);
+        drop(trash);
+        drop(held_objs);
+        crate::object::set_no_dtors(false);
+        COLLECTING.with(|a| a.set(false));
+        STATS.with(|s| s.borrow_mut().collected += count as i64);
+        // gc_adjust_threshold
+        let roots_now = ROOTS.with(|r| r.borrow().len());
+        THRESHOLD.with(|t| {
+            let cur = t.get();
+            if count < THRESHOLD_TRIGGER || roots_now >= cur {
+                t.set((cur + THRESHOLD_STEP).min(THRESHOLD_MAX));
+            } else if cur > THRESHOLD_DEFAULT {
+                t.set(cur - THRESHOLD_STEP);
+            }
+        });
+        (count, zombies)
+    }
+}

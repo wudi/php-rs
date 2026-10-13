@@ -225,6 +225,27 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// `-d name=value` on the command line (INI_SYSTEM changes allowed).
+pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
+    match name {
+        "zend.assertions" => {
+            vm.assertions = value.trim().parse().unwrap_or(1);
+            vm.ini.insert(ZStr::from(name), ZStr::from(value));
+        }
+        "zend.enable_gc" => {
+            crate::vm::gc::set_enabled(!matches!(value.trim(), "0" | "" | "off" | "Off" | "false"));
+            vm.ini.insert(ZStr::from(name), ZStr::from(value));
+        }
+        _ => {
+            let mut a = [Zval::from(name), Zval::from(value)];
+            let _ = ini_set(vm, &mut a);
+            if vm.ini.get(name.as_bytes()).is_none() {
+                vm.ini.insert(ZStr::from(name), ZStr::from(value));
+            }
+        }
+    }
+}
+
 fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     let v = arg(a, 1);
@@ -284,19 +305,36 @@ fn get_include_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Str(vm.include_path.clone())
 }
 
-fn gc_collect_cycles(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::Long(0)
+fn gc_collect_cycles(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::Long(vm.gc_collect_cycles())
 }
 fn gc_enabled(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::Bool(true)
+    Zval::Bool(crate::vm::gc::enabled())
 }
-fn gc_noop(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn gc_enable(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    crate::vm::gc::set_enabled(true);
     Zval::Null
 }
+fn gc_disable(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    crate::vm::gc::set_enabled(false);
+    Zval::Null
+}
+fn gc_mem_caches(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::Long(0)
+}
 fn gc_status(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let (runs, collected, threshold, roots) = crate::vm::gc::status();
     let mut a = ZArray::new();
-    for k in ["runs", "collected", "threshold", "roots"] {
-        a.set(Key::from(k), Zval::Long(if k == "threshold" { 10001 } else { 0 }));
+    a.set(Key::from("running"), Zval::Bool(crate::vm::gc::active()));
+    a.set(Key::from("protected"), Zval::Bool(false));
+    a.set(Key::from("full"), Zval::Bool(false));
+    a.set(Key::from("runs"), Zval::Long(runs));
+    a.set(Key::from("collected"), Zval::Long(collected));
+    a.set(Key::from("threshold"), Zval::Long(threshold as i64));
+    a.set(Key::from("buffer_size"), Zval::Long(16384));
+    a.set(Key::from("roots"), Zval::Long(roots as i64));
+    for k in ["application_time", "collector_time", "destructor_time", "free_time"] {
+        a.set(Key::from(k), Zval::Double(0.0));
     }
     Zval::arr(a)
 }
@@ -471,9 +509,9 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("get_include_path", get_include_path),
     ("gc_collect_cycles", gc_collect_cycles),
     ("gc_enabled", gc_enabled),
-    ("gc_enable", gc_noop),
-    ("gc_disable", gc_noop),
-    ("gc_mem_caches", gc_collect_cycles),
+    ("gc_enable", gc_enable),
+    ("gc_disable", gc_disable),
+    ("gc_mem_caches", gc_mem_caches),
     ("gc_status", gc_status),
     ("memory_get_usage", memory_get_usage),
     ("memory_get_peak_usage", memory_get_usage),

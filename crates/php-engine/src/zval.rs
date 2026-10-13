@@ -110,14 +110,29 @@ pub struct Reference {
     pub val: RefCell<Zval>,
     /// Typed properties this reference is bound to (`ZEND_REF_TYPE_SOURCES`).
     pub sources: RefCell<Vec<Rc<crate::class::PropInfo>>>,
+    /// in the GC possible-root buffer
+    pub gc_buffered: std::cell::Cell<bool>,
 }
 
 #[derive(Clone)]
 pub struct ZRef(pub Rc<Reference>);
 
+impl Drop for ZRef {
+    fn drop(&mut self) {
+        // refcount decremented to non-zero: possible cycle root
+        if Rc::strong_count(&self.0) > 1 {
+            crate::vm::gc::possible_ref_root(&self.0);
+        }
+    }
+}
+
 impl ZRef {
     pub fn new(v: Zval) -> ZRef {
-        ZRef(Rc::new(Reference { val: RefCell::new(v), sources: RefCell::new(Vec::new()) }))
+        ZRef(Rc::new(Reference {
+            val: RefCell::new(v),
+            sources: RefCell::new(Vec::new()),
+            gc_buffered: std::cell::Cell::new(false),
+        }))
     }
     #[inline]
     pub fn get(&self) -> Zval {

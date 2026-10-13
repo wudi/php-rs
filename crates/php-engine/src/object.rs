@@ -28,6 +28,10 @@ pub mod oflags {
     pub const NATIVE_DTOR: u32 = 1 << 6;
     /// zend_create_graceful_exit(): unwinds through finally, never caught
     pub const GRACEFUL_EXIT: u32 = 1 << 7;
+    /// in the GC possible-root buffer
+    pub const GC_BUFFERED: u32 = 1 << 8;
+    /// freed by the cycle collector (IS_OBJ_FREE_CALLED)
+    pub const FREE_CALLED: u32 = 1 << 9;
 }
 
 /// Slot flag: readonly property initialized at least once.
@@ -92,6 +96,8 @@ impl Drop for ZObj {
             let rc = self.0.clone();
             DTOR_QUEUE.with(|q| q.borrow_mut().push(rc));
             DTOR_PENDING.with(|p| p.set(true));
+        } else if Rc::strong_count(&self.0) > 1 {
+            crate::vm::gc::possible_root(&self.0);
         }
     }
 }
@@ -186,6 +192,9 @@ impl ZObj {
     pub fn inner(&self) -> &ZObject {
         &self.0
     }
+    pub fn rc(&self) -> &Rc<ZObject> {
+        &self.0
+    }
     pub fn as_ptr(&self) -> *const ZObject {
         Rc::as_ptr(&self.0)
     }
@@ -210,6 +219,11 @@ impl std::ops::Deref for ZObj {
 
 /// Take the queued destructor candidates (cheap check first).
 #[inline]
+/// Ask the VM to stop at the next safepoint (destructors / GC).
+pub fn request_safepoint() {
+    DTOR_PENDING.with(|p| p.set(true));
+}
+
 pub fn dtors_pending() -> bool {
     DTOR_PENDING.with(|p| p.get())
 }

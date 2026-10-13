@@ -7,6 +7,7 @@ pub mod consteval;
 pub mod errors;
 pub mod execute;
 pub mod fmt;
+pub mod gc;
 pub mod generator;
 pub mod include;
 pub mod iter;
@@ -778,6 +779,7 @@ impl Vm {
 
     /// Run queued destructors (objects whose last reference went away).
     pub fn run_dtors(&mut self) {
+        self.gc_safepoint();
         while crate::object::dtors_pending() {
             let q = crate::object::take_dtor_queue();
             for rc in q {

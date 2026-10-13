@@ -419,6 +419,9 @@ impl<'e> Compiler<'e> {
             Zval::Str(s) => Some(LitKey::Str(s.to_vec())),
             _ => None,
         };
+        if let Zval::Arr(a) = &v {
+            crate::vm::gc::register_immutable(a);
+        }
         let f = self.cur();
         if let Some(k) = key {
             if let Some(&i) = f.lit_map.get(&k) {

@@ -19,7 +19,35 @@ fn escape(text: &[u8]) -> String {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // php-style leading options: -n (ignored), -d name=value
+    let mut ini: Vec<(String, String)> = Vec::new();
+    loop {
+        match args.first().map(|s| s.as_str()) {
+            Some("-n") => {
+                args.remove(0);
+            }
+            Some("-d") if args.len() > 1 => {
+                let kv = args.remove(1);
+                args.remove(0);
+                let (k, v) = kv.split_once('=').unwrap_or((kv.as_str(), "1"));
+                ini.push((k.to_string(), v.to_string()));
+            }
+            Some(s) if s.starts_with("-d") && s.len() > 2 => {
+                let kv = args.remove(0)[2..].to_string();
+                let (k, v) = kv.split_once('=').unwrap_or((kv.as_str(), "1"));
+                ini.push((k.to_string(), v.to_string()));
+            }
+            _ => break,
+        }
+    }
+    let new_vm = || {
+        let mut vm = php_engine::Vm::new();
+        for (k, v) in &ini {
+            php_engine::builtins::errfuncs::startup_ini(&mut vm, k, v);
+        }
+        vm
+    };
     match args.as_slice() {
         [flag, path] if flag == "--tokens" => match std::fs::read(path) {
             Ok(src) => {
@@ -35,7 +63,7 @@ fn main() -> ExitCode {
             }
         },
         [flag, path, ..] if flag == "--run" => {
-            let mut vm = php_engine::Vm::new();
+            let mut vm = new_vm();
             vm.argv = args[1..].iter().map(|a| php_engine::zval::ZStr::from(a.as_str())).collect();
             let status = vm.run_main(path);
             ExitCode::from(status as u8)
@@ -46,7 +74,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         [path, ..] if !path.starts_with("--") => {
-            let mut vm = php_engine::Vm::new();
+            let mut vm = new_vm();
             vm.argv = args.iter().map(|a| php_engine::zval::ZStr::from(a.as_str())).collect();
             let status = vm.run_main(path);
             ExitCode::from(status as u8)
