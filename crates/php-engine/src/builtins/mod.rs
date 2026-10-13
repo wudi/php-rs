@@ -15,6 +15,7 @@ pub mod lazy;
 pub mod math;
 pub mod output;
 pub mod parse_error;
+pub mod pcre;
 pub mod signature;
 pub mod string;
 pub mod stubs;
@@ -84,6 +85,7 @@ pub fn register(vm: &mut Vm) {
         errfuncs::FUNCS,
         constants::FUNCS,
         json::FUNCS,
+        pcre::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -91,6 +93,7 @@ pub fn register(vm: &mut Vm) {
         }
     }
     constants::register(vm);
+    pcre::register(vm);
 }
 
 /// Helper: argument `i` or Null if absent.

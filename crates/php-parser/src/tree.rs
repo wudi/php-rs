@@ -176,6 +176,10 @@ fn attributed_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
     }
     let c = children(n);
     let inner = &c[0];
+    if matches!(inner, Node::Term { .. }) {
+        // attributed_top_statement: T_CONST const_list ';'
+        return keyword_top_statement(ctx, n);
+    }
     if ridx(inner) == zend_y::R_ATTRIBUTES {
         // attributes attributed_top_statement
         let attrs = attributes(ctx, inner);

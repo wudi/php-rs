@@ -738,10 +738,7 @@ impl Vm {
             FuncBody::Builtin(h) => {
                 let h = *h;
                 let strict = self.frame_strict(fi);
-                let mut args = std::mem::take(&mut call.args);
-                if !self.prepare_builtin_args(&func, &mut args, call.named.as_deref(), strict) {
-                    return None;
-                }
+                let args = std::mem::take(&mut call.args);
                 let mut f = Frame::new(func.clone(), None);
                 f.flags |= fflags::INTERNAL;
                 if strict {
@@ -758,6 +755,16 @@ impl Vm {
                 f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
                 self.frames.push(f);
                 let idx = self.frames.len() - 1;
+                // ZPP runs inside the internal frame, so argument errors show it in traces
+                let mut args = self.frames[idx].args.clone();
+                let named = self.frames[idx].named_extra.clone();
+                let ok = self.prepare_builtin_args(&func, &mut args, named.as_deref(), strict);
+                self.frames[idx].num_args = args.len() as u32;
+                self.frames[idx].args = args;
+                if !ok {
+                    self.frames.pop();
+                    return None;
+                }
                 let args_ptr: *mut [Zval] = &mut self.frames[idx].args[..];
                 let r = h(self, unsafe { &mut *args_ptr });
                 // pop the internal frame (it must be on top again)
