@@ -9,6 +9,7 @@ pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
 pub mod funcs;
+pub mod json;
 pub mod lazy;
 pub mod math;
 pub mod output;
@@ -51,10 +52,16 @@ impl BuiltinClass {
 #[derive(Default)]
 pub struct ExtState {
     pub json_last_error: i64,
+    /// arrays/objects being encoded (GC_PROTECT_RECURSION)
+    pub json_protect: Vec<usize>,
+    /// JsonSerializable objects inside jsonSerialize() (ZEND_GUARD JSON)
+    pub json_guard: Vec<usize>,
     pub preg_last_error: i64,
     pub strtok: Option<(Vec<u8>, usize)>,
     pub clone_stack: Vec<*const crate::object::ZObject>,
     pub var_dump_depth: usize,
+    /// objects being var_dump()ed (Z_PROTECT_RECURSION), shared by nested calls
+    pub dump_objects: Vec<*const crate::object::ZObject>,
     pub serialize_nesting: usize,
     pub mt_seeded: bool,
 }
@@ -71,6 +78,7 @@ pub fn register(vm: &mut Vm) {
         classobj::FUNCS,
         errfuncs::FUNCS,
         constants::FUNCS,
+        json::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

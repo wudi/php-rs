@@ -123,11 +123,11 @@ fn var_dump_into(vm: &mut Vm, d: &mut Dumper, out: &mut Vec<u8>, v: &Zval, level
                 return;
             }
             let p = o.as_ptr();
-            if d.objects.contains(&p) {
+            if vm.ext.dump_objects.contains(&p) {
                 out.extend_from_slice(b"*RECURSION*\n");
                 return;
             }
-            d.objects.push(p);
+            vm.ext.dump_objects.push(p);
             let props = debug_props(vm, o);
             let count = props.iter().filter(|(_, v, t)| !v.is_undef() || t.is_none()).filter(|(_, v, _)| !v.is_undef()).count();
             let prefix = super::lazy::var_dump_prefix(o);
@@ -174,7 +174,7 @@ fn var_dump_into(vm: &mut Vm, d: &mut Dumper, out: &mut Vec<u8>, v: &Zval, level
                 pad(out, level - 1);
             }
             out.extend_from_slice(b"}\n");
-            d.objects.pop();
+            vm.ext.dump_objects.pop();
         }
         Zval::Ref(r) => {
             let x = r.get();
