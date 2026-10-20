@@ -13,7 +13,7 @@ pub enum FeIter {
     /// by-value over an array snapshot
     Arr { arr: Rc<ZArray>, pos: usize },
     /// by-reference over the array held in `r`
-    ArrRef { r: ZRef, pos: usize, generation: u32, last_key: Option<Key> },
+    ArrRef { r: ZRef, pos: usize, generation: u32, foreach_epoch: u32, foreach_offset: i64, last_key: Option<Key> },
     /// plain object properties (by value or by reference)
     Props { obj: ZObj, keys: Vec<ZStr>, pos: usize, by_ref: bool },
     /// Iterator object
@@ -61,7 +61,18 @@ impl Vm {
                 if by_ref {
                     let r = r.unwrap_or_else(|| ZRef::new(Zval::Arr(a.clone())));
                     let generation = a.generation();
-                    self.set_iter(fi, slot, FeIter::ArrRef { r, pos: 0, generation, last_key: None });
+                    self.set_iter(
+                        fi,
+                        slot,
+                        FeIter::ArrRef {
+                            r,
+                            pos: 0,
+                            generation,
+                            foreach_epoch: a.foreach_epoch(),
+                            foreach_offset: a.foreach_offset(),
+                            last_key: None,
+                        },
+                    );
                 } else {
                     self.set_iter(fi, slot, FeIter::Arr { arr: a, pos: 0 });
                 }
@@ -229,13 +240,17 @@ impl Vm {
                 *pos = p + 1;
                 Some(r)
             }
-            FeIter::ArrRef { r, pos, generation, last_key } => {
+            FeIter::ArrRef { r, pos, generation, foreach_epoch, foreach_offset, last_key } => {
                 let mut inner = r.borrow_mut();
                 let Zval::Arr(a) = &mut *inner else { return None };
                 let a = Rc::make_mut(a);
                 if a.generation() != *generation {
-                    // positions moved: relocate after the last visited key
-                    if let Some(k) = last_key {
+                    if a.foreach_epoch() != *foreach_epoch {
+                        *pos = ((*pos as i64 + a.foreach_offset() - *foreach_offset).max(0)) as usize;
+                        *foreach_epoch = a.foreach_epoch();
+                        *foreach_offset = a.foreach_offset();
+                    } else if let Some(k) = last_key {
+                        // positions moved: relocate after the last visited key
                         if let Some(p) = a.find_pos(k) {
                             *pos = p + 1;
                         }

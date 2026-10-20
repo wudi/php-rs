@@ -9,3 +9,23 @@ sort($s);
 echo implode(",", $s), "|";
 rsort($s);
 echo implode(",", $s), "\n";
+
+function foreach_rebuild($referenced, $unshift) {
+    $a = ["a", "b", "c"];
+    if ($referenced) {
+        $ref = &$a;
+    }
+    foreach ($a as $k => &$v) {
+        echo "$k:$v ";
+        if ($unshift) {
+            array_unshift($a, "x");
+        } else {
+            array_shift($a);
+        }
+    }
+    echo "|", implode(",", $a), "\n";
+}
+foreach_rebuild(false, false);
+foreach_rebuild(true, false);
+foreach_rebuild(false, true);
+foreach_rebuild(true, true);

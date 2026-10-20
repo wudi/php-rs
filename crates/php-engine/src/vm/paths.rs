@@ -458,8 +458,7 @@ impl Vm {
             }
             _ => {}
         }
-        let v = r.get();
-        self.set(fi, op.result, v);
+        self.set(fi, op.result, Zval::Ref(r));
     }
 
     /// Like resolve_path(W) but the final location's own Ref is not followed

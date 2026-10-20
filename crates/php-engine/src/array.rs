@@ -126,6 +126,10 @@ pub struct ZArray {
     ip: u32,
     /// Bumped whenever positions move (compaction / rebuild).
     generation: u32,
+    /// Cursor adjustment for foreach-by-reference rebuilds.
+    foreach_offset: i64,
+    /// Bumped when `foreach_offset` gains a new adjustment.
+    foreach_epoch: u32,
 }
 
 impl Default for ZArray {
@@ -136,7 +140,16 @@ impl Default for ZArray {
 
 impl ZArray {
     pub fn new() -> ZArray {
-        ZArray { data: Vec::new(), index: None, n_live: 0, next_free: None, ip: 0, generation: 0 }
+        ZArray {
+            data: Vec::new(),
+            index: None,
+            n_live: 0,
+            next_free: None,
+            ip: 0,
+            generation: 0,
+            foreach_offset: 0,
+            foreach_epoch: 0,
+        }
     }
 
     pub fn with_capacity(n: usize) -> ZArray {
@@ -155,6 +168,8 @@ impl ZArray {
             next_free: if n > 0 { Some(n as i64) } else { None },
             ip: 0,
             generation: 0,
+            foreach_offset: 0,
+            foreach_epoch: 0,
         }
     }
 
@@ -172,6 +187,18 @@ impl ZArray {
     }
     pub fn generation(&self) -> u32 {
         self.generation
+    }
+    pub fn foreach_epoch(&self) -> u32 {
+        self.foreach_epoch
+    }
+    pub fn foreach_offset(&self) -> i64 {
+        self.foreach_offset
+    }
+    pub fn rebuilt_with_foreach_offset(&self, mut out: ZArray, offset: i64) -> ZArray {
+        out.generation = self.generation.wrapping_add(1);
+        out.foreach_offset = self.foreach_offset + offset;
+        out.foreach_epoch = self.foreach_epoch.wrapping_add(1);
+        out
     }
     pub fn is_packed(&self) -> bool {
         self.index.is_none()
@@ -495,7 +522,11 @@ impl ZArray {
     /// Take all live entries out, leaving the array empty.
     pub fn take_entries(&mut self) -> Vec<(Key, Zval)> {
         let data = std::mem::take(&mut self.data);
+        let (generation, foreach_offset, foreach_epoch) = (self.generation, self.foreach_offset, self.foreach_epoch);
         *self = ZArray::new();
+        self.generation = generation;
+        self.foreach_offset = foreach_offset;
+        self.foreach_epoch = foreach_epoch;
         data.into_iter().filter(|b| !b.val.is_undef()).map(|b| (b.key, b.val)).collect()
     }
 

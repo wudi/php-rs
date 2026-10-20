@@ -1780,7 +1780,10 @@ impl<'e> Compiler<'e> {
             pos += 1;
             let argno = if a.name.is_some() { 0 } else { pos };
             let v = Self::unparen(&a.value);
-            if Self::is_variable(v) && !Self::contains_nullsafe(v) {
+            if matches!(v.kind, ExprKind::AssignRef(..)) {
+                let val = self.compile_expr(v)?;
+                self.emit_ext(Opcode::SendVarEx, val, name_op, Operand::Unused, argno);
+            } else if Self::is_variable(v) && !Self::contains_nullsafe(v) {
                 match &v.kind {
                     ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
                         let cv = self.lookup_cv(n);

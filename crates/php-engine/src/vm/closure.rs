@@ -238,6 +238,14 @@ impl Vm {
 
     fn bind_static_slot(&mut self, fi: usize, cv: u32, st: &RefCell<Vec<Zval>>, idx: usize, ext: u32) {
         if ext & STATIC_BIND_REF != 0 {
+            if self.frames[fi].flags & super::fflags::EVAL != 0
+                && let Zval::Ref(r) = self.frames[fi].slots[cv as usize].clone()
+                && !st.borrow()[idx].is_ref()
+            {
+                r.set(st.borrow()[idx].clone());
+                st.borrow_mut()[idx] = Zval::Ref(r);
+                return;
+            }
             let r = {
                 let mut s = st.borrow_mut();
                 super::make_ref(&mut s[idx])

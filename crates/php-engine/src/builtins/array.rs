@@ -409,7 +409,7 @@ pub(crate) fn clone_call(c: &crate::vm::Call) -> crate::vm::Call {
     }
 }
 
-pub(crate) fn prepare_cb(vm: &mut Vm, cb: &Zval) -> Option<crate::vm::Call> {
+fn prepare_cb(vm: &mut Vm, cb: &Zval) -> Option<crate::vm::Call> {
     let fi = vm.caller_frame_idx();
     vm.callable_to_call(fi, cb, false)
 }
@@ -617,7 +617,7 @@ fn array_shift(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 }
             }
         }
-        *a = out;
+        *a = a.rebuilt_with_foreach_offset(out, -1);
         first.unref()
     })
     .unwrap_or(Zval::Null)
@@ -627,6 +627,7 @@ fn array_unshift(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(r) = ref_arr(args, 0) else { return Zval::Null };
     let vals: Vec<Zval> = args[1..].iter().map(|v| v.deref()).collect();
     with_ref_array(&r, |a| {
+        let count = vals.len() as i64;
         let entries = a.take_entries();
         let mut out = ZArray::new();
         for v in vals {
@@ -642,7 +643,7 @@ fn array_unshift(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 }
             }
         }
-        *a = out;
+        *a = a.rebuilt_with_foreach_offset(out, count);
         Zval::Long(a.len() as i64)
     })
     .unwrap_or(Zval::Null)
@@ -965,7 +966,7 @@ pub fn sort_compare(vm: &mut Vm, a: &Zval, b: &Zval, flags: i64) -> i32 {
     }
 }
 
-pub(crate) fn key_compare(vm: &mut Vm, a: &Key, b: &Key, flags: i64) -> i32 {
+fn key_compare(vm: &mut Vm, a: &Key, b: &Key, flags: i64) -> i32 {
     match (a, b, flags & !8) {
         (Key::Int(x), Key::Int(y), 0 | 1) => x.cmp(y) as i32,
         _ => sort_compare(vm, &a.to_zval(), &b.to_zval(), flags),
