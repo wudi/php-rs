@@ -123,6 +123,12 @@ impl Vm {
             let Some((argno, pname, fname)) = &ctx.internal else {
                 return None;
             };
+            // Z_PARAM_STR_OR_NULL cases: the C ZPP takes null silently (and
+            // the function applies its default) but the generated signature
+            // still says `string` (e.g. fputcsv $eol)
+            if matches!((fname.as_str(), *argno), ("fputcsv", 6)) {
+                return Some(Zval::Null);
+            }
             // null to a scalar parameter of an internal function
             let tname = TypeDecl::simple(m & scalar_bits).to_string_plain();
             let _ = fname;

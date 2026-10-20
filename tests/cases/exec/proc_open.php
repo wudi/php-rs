@@ -14,8 +14,13 @@ var_dump(get_resource_type($p), is_resource($p));
 $p = proc_open('exit 3', [1 => ['pipe','w']], $pipes);
 stream_get_contents($pipes[1]);
 fclose($pipes[1]);
-usleep(50000);
-$s = proc_get_status($p); unset($s['pid']); var_dump($s);
+// wait until the child reaps: cached flips only after try_wait sees the exit
+for ($i = 0; $i < 200; $i++) {
+    $s = proc_get_status($p);
+    if (!$s['running']) break;
+    usleep(50000);
+}
+unset($s['pid']); var_dump($s);
 $s = proc_get_status($p); unset($s['pid']); var_dump($s);
 var_dump(proc_close($p));
 

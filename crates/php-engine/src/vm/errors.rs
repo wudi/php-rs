@@ -676,6 +676,11 @@ fn build_trace_arg(vm: &Vm, s: &mut Vec<u8>, v: &Zval) {
                 s.extend_from_slice(b"), ");
             }
         }
+        Zval::Resource(r) => {
+            // zend_trace args render resources like output buffering
+            s.extend_from_slice(format!("Resource id #{}", r.id).as_bytes());
+            s.extend_from_slice(b", ");
+        }
         _ => {
             append_scalar(vm, s, v, 15);
             s.extend_from_slice(b", ");

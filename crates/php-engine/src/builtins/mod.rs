@@ -5,6 +5,7 @@ pub mod array;
 pub mod classes;
 pub mod classobj;
 pub mod constants;
+pub mod csv;
 pub mod datetime;
 pub mod enums;
 pub mod errfuncs;
@@ -117,6 +118,7 @@ pub fn register(vm: &mut Vm) {
         pcre::FUNCS,
         exec::FUNCS,
         streams::FUNCS,
+        csv::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

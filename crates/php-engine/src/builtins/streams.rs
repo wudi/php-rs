@@ -71,35 +71,312 @@ pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, std::fs::OpenOptions)> {
     Some((r, w, opts))
 }
 
+/// php_stream_mode_from_str (main/streams/memory.c:271): 'a' append,
+/// 'w' or '+' writable, otherwise read-only.
+fn temp_mode(mode: &[u8]) -> (bool, bool) {
+    let w = mode.contains(&b'a') || mode.contains(&b'w') || mode.contains(&b'+');
+    let r = !mode.contains(&b'w') || mode.contains(&b'+');
+    (r, w)
+}
+
+/// `data://` RFC2397: [mediatype][;base64],<data> (php_fopen_wrapper.c:641).
+fn data_url_decode(path: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(comma) = path.iter().position(|&b| b == b',') else {
+        return Err("rfc2397: illegal URL".into());
+    };
+    let (meta, data) = (&path[..comma], &path[comma + 1..]);
+    if meta.is_empty() || meta == b";base64" {
+        return Err("rfc2397: illegal media type".into());
+    }
+    let base64 = meta.ends_with(b";base64");
+    if base64 {
+        let mut out = Vec::new();
+        // php_base64_decode_ex with strict=1: [A-Za-z0-9+/]*={0,2}
+        let b64 = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 255,
+        };
+        let mut vals: Vec<u8> = data
+            .iter()
+            .filter(|&&c| b64(c) != 255)
+            .map(|&c| b64(c))
+            .collect();
+        let pad = data.iter().rev().take_while(|&&c| c == b'=').count().min(2);
+        if vals.len() % 4 != 0 || pad as usize > vals.len() % 4.max(1) {
+            if data.iter().any(|&c| c != b'=' && b64(c) == 255) || data.ends_with(b"===") {
+                return Err("rfc2397: unable to decode".into());
+            }
+        }
+        let mut i = 0;
+        while i + 4 <= vals.len() {
+            out.extend_from_slice(&[
+                (vals[i] << 2) | (vals[i + 1] >> 4),
+                (vals[i + 1] << 4) | (vals[i + 2] >> 2),
+                (vals[i + 2] << 6) | vals[i + 3],
+            ]);
+            i += 4;
+        }
+        let rem = vals.len() - i;
+        if rem == 2 {
+            out.push((vals[i] << 2) | (vals[i + 1] >> 4));
+        } else if rem == 3 {
+            out.push((vals[i] << 2) | (vals[i + 1] >> 4));
+            out.push((vals[i + 1] << 4) | (vals[i + 2] >> 2));
+        }
+        return Ok(out);
+    }
+    // php_url_decode
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        match data[i] {
+            b'%' if i + 2 < data.len() => {
+                let hex = |c: u8| (c as char).to_digit(16).map(|v| v as u8).ok_or(());
+                match (hex(data[i + 1]), hex(data[i + 2])) {
+                    (Ok(a), Ok(b)) => {
+                        out.push(a * 16 + b);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(data[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let mode = vm.zval_to_bytes_silent(&arg(args, 1));
     let shown = String::from_utf8_lossy(&path);
-    let Some((readable, writable, opts)) = parse_mode(&mode) else {
-        vm.warn(format!(
-            "fopen({shown}): Failed to open stream: `{mode}' is not a valid mode for fopen",
-            mode = String::from_utf8_lossy(&mode)
-        ));
-        return Zval::Bool(false);
+    // URL wrappers (php://, data://) interpret the mode themselves and never
+    // reject it (php_fopen_wrapper.c); plain files use fopen mode parsing.
+    let lower = path.to_ascii_lowercase();
+    let url_wrap = lower.starts_with(b"php://") || lower.starts_with(b"data://");
+    let (readable, writable) = if url_wrap {
+        // data:// stays read-only for "r" (php_fopen_wrapper.c:731); php://
+        // memory/temp use php_stream_mode_from_str (memory.c:271).
+        if lower.starts_with(b"data://") {
+            (
+                true,
+                !(mode.first() == Some(&b'r') && !mode.contains(&b'+')),
+            )
+        } else {
+            temp_mode(&mode)
+        }
+    } else {
+        let Some((r, w, _)) = parse_mode(&mode) else {
+            vm.warn(format!(
+                "fopen({shown}): Failed to open stream: `{mode}' is not a valid mode for fopen",
+                mode = String::from_utf8_lossy(&mode)
+            ));
+            return Zval::Bool(false);
+        };
+        (r, w)
     };
-    match opts.open(std::ffi::OsStr::from_bytes(&path)) {
-        Ok(file) => make_resource(
+    match open_wrapper(vm, &path, &mode, readable, writable) {
+        Some(data) => make_resource(
             vm,
             ResourceKind::Stream(Stream {
-                data: StreamData::File(file),
+                data,
                 path: ZStr::new(path),
                 mode: ZStr::new(mode),
                 readable,
                 writable,
                 eof: false,
+                position: 0,
             }),
         ),
+        None => Zval::Bool(false),
+    }
+}
+
+/// Wrapper dispatch (fopen_wrappers.c:php_stream_locate_url_wrapper).
+/// Returns Some(StreamData) on success; on None all warnings have been raised.
+fn open_wrapper(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    readable: bool,
+    writable: bool,
+) -> Option<StreamData> {
+    let lower = path.to_ascii_lowercase();
+    let shown = String::from_utf8_lossy(path);
+    if lower.starts_with(b"php://") {
+        return open_php(vm, path, &lower[6..], &path[6..]);
+    }
+    if lower.starts_with(b"data://") {
+        return match data_url_decode(&path[7..]) {
+            Ok(buf) => Some(StreamData::Memory {
+                buf,
+                pos: 0,
+                smax: usize::MAX,
+                spill: None,
+            }),
+            Err(msg) => {
+                // php_stream_wrapper_log_error -> wrapper error list -> caption
+                vm.warn(format!("fopen({shown}): Failed to open stream: {msg}"));
+                None
+            }
+        };
+    }
+    if lower.starts_with(b"file://") {
+        // file:// requires an absolute path; the wrapper rejects the rest
+        // (plain_wrapper.c:php_plain_files_url_opener).
+        let rest = &path[7..];
+        if !rest.starts_with(b"/") {
+            vm.warn(format!(
+                "fopen(): Remote host file access not supported, {shown}"
+            ));
+            vm.warn(format!(
+                "fopen({shown}): Failed to open stream: no suitable wrapper could be found"
+            ));
+            return None;
+        }
+        let f = std::fs::OpenOptions::new()
+            .read(readable)
+            .write(writable)
+            .truncate(false)
+            .open(std::ffi::OsStr::from_bytes(&rest))
+            .ok()?;
+        return Some(StreamData::File(f));
+    }
+    if lower.windows(3).any(|w| w == b"://") {
+        // streams.c:1290: warns, then falls through to the plain files wrapper,
+        // which tries to open the whole URL as a path (and fails with ENOENT).
+        let scheme_end = lower.windows(3).position(|w| w == b"://").unwrap();
+        vm.warn(format!(
+            "fopen(): Unable to find the wrapper \"{}\" - did you forget to enable it when you configured PHP?",
+            String::from_utf8_lossy(&lower[..scheme_end])
+        ));
+    }
+    match std::fs::OpenOptions::new()
+        .read(readable)
+        .write(writable)
+        .truncate(mode.starts_with(b"w"))
+        .create(mode.starts_with(b"w") || mode.starts_with(b"a") || mode.starts_with(b"c"))
+        .open(std::ffi::OsStr::from_bytes(path))
+    {
+        Ok(f) => Some(StreamData::File(f)),
         Err(e) => {
             let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
             vm.warn(format!("fopen({shown}): Failed to open stream: {text}"));
-            Zval::Bool(false)
+            None
         }
     }
+}
+
+/// php:// sub-wrappers (ext/standard/php_fopen_wrapper.c:158).
+/// `lower`/`orig` are the URL part after `php://` (lowercased / original).
+fn open_php(vm: &mut Vm, path: &[u8], lower: &[u8], orig: &[u8]) -> Option<StreamData> {
+    let shown = String::from_utf8_lossy(path);
+    let fail = |vm: &mut Vm, msg: &str| {
+        // wrapper log error + the generic caption (streams.c:2367)
+        vm.warn(format!("fopen(): {msg}"));
+        vm.warn(format!(
+            "fopen({shown}): Failed to open stream: operation failed"
+        ));
+    };
+    if lower.starts_with(b"temp") {
+        // default spill threshold is 2MB (php_memory_streams.h:22)
+        let mut smax = 2 * 1024 * 1024usize;
+        if lower.starts_with(b"temp/maxmemory:") {
+            smax = match strtol(&orig[b"temp/maxmemory:".len()..]) {
+                Some(n) if n >= 0 => n as usize,
+                Some(_) => {
+                    vm.arg_value_error(2, "must be greater than or equal to 0");
+                    return None;
+                }
+                None => 0,
+            };
+        }
+        return Some(StreamData::Memory {
+            buf: Vec::new(),
+            pos: 0,
+            smax,
+            spill: None,
+        });
+    }
+    if lower == b"memory" {
+        return Some(StreamData::Memory {
+            buf: Vec::new(),
+            pos: 0,
+            smax: usize::MAX,
+            spill: None,
+        });
+    }
+    match lower {
+        b"output" | b"stdout" => return Some(StreamData::Stdout),
+        b"stderr" => return Some(StreamData::Stderr),
+        b"stdin" | b"input" => return Some(StreamData::Stdin),
+        b"fd/0" => return Some(StreamData::Stdin),
+        b"fd/1" => return Some(StreamData::Stdout),
+        b"fd/2" => return Some(StreamData::Stderr),
+        _ => {}
+    }
+    if lower.starts_with(b"fd/") {
+        let rest = &orig[3..];
+        if !rest.is_empty() && rest.iter().all(|b| b.is_ascii_digit()) {
+            let n: i64 = std::str::from_utf8(rest).ok()?.parse().ok()?;
+            let fd = unsafe { libc::dup(n as libc::c_int) };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                vm.warn(format!(
+                    "fopen({shown}): Failed to open stream: Error duping file descriptor {n}; possibly it doesn't exist: [{}]: {}",
+                    err.raw_os_error().unwrap_or(0),
+                    os_error_text(err.raw_os_error().unwrap_or(0))
+                ));
+                return None;
+            }
+            use std::os::unix::io::FromRawFd;
+            // SAFETY: fd is a fresh dup() we now own
+            return Some(StreamData::File(unsafe { std::fs::File::from_raw_fd(fd) }));
+        }
+        fail(
+            vm,
+            "php://fd/ stream must be specified in the form php://fd/<orig fd>",
+        );
+        return None;
+    }
+    // shortcut: php://filter (resource= chains) is not implemented
+    fail(vm, "Invalid php:// URL specified");
+    None
+}
+
+/// `ZEND_STRTOL`-style decimal parse (leading whitespace, optional sign);
+/// junk after digits is ignored like strtol.
+fn strtol(s: &[u8]) -> Option<i64> {
+    let s = s
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &s[i..])
+        .unwrap_or(s);
+    let (neg, s) = match s.first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let digits: &[u8] = &s[..s.iter().take_while(|b| b.is_ascii_digit()).count()];
+    if digits.is_empty() {
+        return Some(0);
+    }
+    let n: i64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some(if neg { -n } else { n })
 }
 
 fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -113,10 +390,14 @@ fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     if !s.readable {
-        vm.notice(format!(
-            "fread(): Read of {len} bytes failed with errno=9 Bad file descriptor"
-        ));
-        return Zval::Bool(false);
+        // memory/temp streams are PHP_STREAM_FLAG_SUPPRESS_ERRORS: the EBADF
+        // notice is silenced and the read just returns nothing (memory.c:305)
+        if !matches!(s.data, StreamData::Memory { .. }) {
+            vm.notice(format!(
+                "fread(): Read of {len} bytes failed with errno=9 Bad file descriptor"
+            ));
+        }
+        return Zval::Str(ZStr::empty());
     }
     match s.read_exact_up_to(len as usize) {
         Some(b) => Zval::Str(ZStr::new(b)),
@@ -239,7 +520,7 @@ fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    Zval::Long(if s.seek(offset, whence) { 0 } else { -1 })
+    Zval::Long(if s.seek_sync(offset, whence) { 0 } else { -1 })
 }
 
 fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -247,7 +528,7 @@ fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(s.seek(0, 0))
+    Zval::Bool(s.seek_sync(0, 0))
 }
 
 fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -284,7 +565,7 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     if has_arg(args, 2) {
         let off = crate::vm::ops::to_long(&arg(args, 2));
-        if off >= 0 && !s.seek(off, 0) {
+        if off >= 0 && !s.seek_sync(off, 0) {
             return Zval::Bool(false);
         }
     }
@@ -324,6 +605,7 @@ pub fn register_stdio(vm: &mut Vm) {
                 readable,
                 writable,
                 eof: false,
+                position: 0,
             }),
         );
         vm.define_constant(ZStr::from(name), r, true);

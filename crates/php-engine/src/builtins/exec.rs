@@ -2,6 +2,10 @@
 
 use std::rc::Rc;
 
+use std::os::fd::FromRawFd;
+use std::os::unix::io::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+
 use super::{arg, has_arg};
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
@@ -402,47 +406,73 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 
-    // descspec: fd => ["pipe", "r"|"w"] | ["file", path, mode]
+    // descspec: fd => ["pipe", "r"|"w"] | ["file", path, mode] | ["redirect", fd]
     let Some(desc) = arg(args, 1).as_arr().cloned() else {
         vm.arg_type_error(1, "must be of type array, null given");
         return Zval::Bool(false);
     };
-    let mut specs: Vec<(usize, ProcDesc)> = Vec::new();
+    // two passes like proc_open.c: resolve each spec's childend fd first
+    // (redirect can reference any other descriptor), then dup2 them onto
+    // their index fds in the child at spawn time.
+    let mut entries: Vec<(usize, ProcDesc)> = Vec::new();
+    // (fd, parent pipe end) kept for $pipes; (fd, target) resolved after
+    let mut parent_ends: Vec<(usize, OwnedFd)> = Vec::new();
+    let mut redirects: Vec<(usize, i32)> = Vec::new();
     for (k, v) in desc.iter() {
         let Key::Int(fd) = k else {
             vm.arg_value_error(2, "must be an integer indexed array");
             return Zval::Bool(false);
         };
+        let fd = *fd as usize;
         let v = v.deref();
         let Some(a) = v.as_arr().cloned() else {
             vm.arg_value_error(2, "must only contain arrays and streams");
             return Zval::Bool(false);
         };
-        let t = vm.zval_to_bytes_silent(&a.get_int(0).cloned().unwrap_or(Zval::Null));
+        // proc_open.c:832 get_string_parameter
+        let Some(t) = a.get_int(0).map(|z| vm.zval_to_bytes_silent(&z.deref())) else {
+            vm.value_error("Missing handle qualifier");
+            return Zval::Bool(false);
+        };
         let d = match t.as_slice() {
             b"pipe" => {
-                let mode = vm.zval_to_bytes_silent(&a.get_int(1).cloned().unwrap_or(Zval::Null));
+                let Some(mode) = a.get_int(1).map(|z| vm.zval_to_bytes_silent(&z.deref())) else {
+                    vm.value_error("Missing mode parameter for 'pipe'");
+                    return Zval::Bool(false);
+                };
                 // proc_open.c:546 mode not starting with 'w' means child reads
                 let child_reads = !mode.starts_with(b"w");
-                ProcDesc::Pipe(child_reads)
+                let Some((r, w)) = make_pipe(vm) else {
+                    return Zval::Bool(false);
+                };
+                let (childend, parentend) = if child_reads { (r, w) } else { (w, r) };
+                entries.push((fd, ProcDesc::Pipe(childend, child_reads)));
+                parent_ends.push((fd, parentend));
+                continue;
             }
             b"file" => {
-                let path = vm.zval_to_bytes_silent(&a.get_int(1).cloned().unwrap_or(Zval::Null));
-                let mode = vm.zval_to_bytes_silent(&a.get_int(2).cloned().unwrap_or(Zval::Null));
-                let (readable, writable, opts) = match crate::builtins::streams::parse_mode(&mode) {
+                let Some(path) = a.get_int(1).map(|z| vm.zval_to_bytes_silent(&z.deref())) else {
+                    vm.value_error("Missing file name parameter for 'file'");
+                    return Zval::Bool(false);
+                };
+                let Some(mode) = a.get_int(2).map(|z| vm.zval_to_bytes_silent(&z.deref())) else {
+                    vm.value_error("Missing mode parameter for 'file'");
+                    return Zval::Bool(false);
+                };
+                let (_readable, _writable, opts) = match crate::builtins::streams::parse_mode(&mode)
+                {
                     Some(x) => x,
                     None => {
                         vm.warn(format!(
                             "proc_open({}): failed to open stream: `{mode}' is not a valid mode",
-                            String::from_utf8_lossy(&path),
+                            path = String::from_utf8_lossy(&path),
                             mode = String::from_utf8_lossy(&mode)
                         ));
                         return Zval::Bool(false);
                     }
                 };
-                let _ = (readable, writable);
                 match opts.open(std::ffi::OsStr::from_bytes(&path)) {
-                    Ok(f) => ProcDesc::File(f),
+                    Ok(f) => ProcDesc::Raw(f.into()),
                     Err(e) => {
                         vm.warn(format!(
                             "proc_open({}): failed to open stream: {e}",
@@ -452,7 +482,26 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     }
                 }
             }
+            b"redirect" => {
+                // proc_open.c:1077: target must be an int, checked later so it
+                // can reference descriptors parsed after this one.
+                let Some(z) = a.get_int(1).map(|z| z.deref()) else {
+                    vm.value_error("Missing redirection target");
+                    return Zval::Bool(false);
+                };
+                let Zval::Long(target) = z else {
+                    vm.value_error(format!(
+                        "Redirection target must be of type int, {} given",
+                        z.value_name()
+                    ));
+                    return Zval::Bool(false);
+                };
+                redirects.push((fd, target as i32));
+                continue;
+            }
             other => {
+                // shortcut: ["pty"] is unsupported (proc_open.c:858 needs
+                // openpty from libutil); pty users get the warning below
                 vm.warn(format!(
                     "{} is not a valid descriptor spec/mode",
                     String::from_utf8_lossy(other)
@@ -460,7 +509,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return Zval::Bool(false);
             }
         };
-        specs.push(((*fd as i64) as usize, d));
+        entries.push((fd, d));
     }
 
     let cwd = match arg(args, 3) {
@@ -472,6 +521,41 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         v => v.as_arr().cloned(),
     };
 
+    // resolve redirects: proc_open.c:1010 redirect_proc_descriptor
+    for (fd, target) in redirects {
+        // dup of the target spec's childend, when one exists
+        if let Some((_, d)) = entries.iter().find(|(f, _)| *f == target as usize) {
+            let Some(from) = raw_fd(d) else {
+                continue;
+            };
+            match dup_fd(vm, from, fd) {
+                Some(f) => entries.push((fd, ProcDesc::Raw(f))),
+                None => return Zval::Bool(false),
+            }
+            continue;
+        }
+        if target < 0 || target > 2 {
+            vm.warn(format!(
+                "proc_open(): Redirection target {target} not found"
+            ));
+            return Zval::Bool(false);
+        }
+        // parent stdio fallback: target fd 0-2 not overridden by a spec
+        // (proc_open.c:1033 `redirect_to = target`)
+        match dup_fd(vm, target, fd) {
+            Some(f) => entries.push((fd, ProcDesc::Raw(f))),
+            None => return Zval::Bool(false),
+        }
+    }
+
+    // proc_open.c:1160 close_parentends_of_pipes (fork path): dup2 every
+    // childend onto its index fd in the child, close the originals.
+    let mut child_fds: Vec<(libc::c_int, libc::c_int)> = Vec::new();
+    for (fd, d) in &entries {
+        if let Some(raw) = raw_fd(d) {
+            child_fds.push((raw, *fd as libc::c_int));
+        }
+    }
     let mut c = match &argv {
         // direct argv (first element is the program)
         Some(a) => std::process::Command::new(std::ffi::OsStr::from_bytes(&a[0])),
@@ -486,32 +570,11 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             c.arg(std::ffi::OsStr::from_bytes(part));
         }
     }
-    for (fd, d) in &specs {
-        match d {
-            ProcDesc::Pipe(child_reads) => {
-                if *child_reads {
-                    c.stdin(std::process::Stdio::piped());
-                } else {
-                    let fdfds = *fd;
-                    if fdfds == 1 {
-                        c.stdout(std::process::Stdio::piped());
-                    } else if fdfds == 2 {
-                        c.stderr(std::process::Stdio::piped());
-                    }
-                }
-            }
-            ProcDesc::File(f) => {
-                let inheritable = file_try_clone(f);
-                if *fd == 0 {
-                    c.stdin(inheritable);
-                } else if *fd == 1 {
-                    c.stdout(inheritable);
-                } else if *fd == 2 {
-                    c.stderr(inheritable);
-                }
-            }
-        }
-    }
+    // unspecified descriptors (e.g. stdout when only fd 2 is given) are
+    // inherited from the parent: php never closes fd 0-2 on its own
+    c.stdin(std::process::Stdio::inherit());
+    c.stdout(std::process::Stdio::inherit());
+    c.stderr(std::process::Stdio::inherit());
     if let Some(cwd) = &cwd {
         c.current_dir(std::ffi::OsStr::from_bytes(cwd));
     }
@@ -530,52 +593,53 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 
-    let Ok(mut child) = c.spawn() else {
+    // apply the fd map in the child before exec (proc_open.c:1160 dup2 loop)
+    {
+        let actions = child_fds.clone();
+        unsafe {
+            c.pre_exec(move || {
+                for (from, to) in &actions {
+                    if libc::dup2(*from, *to) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let Ok(child) = c.spawn() else {
         vm.warn("posix_spawn() failed: No such file or directory");
         return Zval::Bool(false);
     };
 
-    // take the parent pipe ends out of the Child; they live on as streams
+    // the parent pipe ends live on as stream resources; the childends were
+    // consumed by the child (proc_open.c:1501 closes any it still holds)
     let mut pipe_ends: Vec<(usize, Zval)> = Vec::new();
-    for (fd, d) in specs {
-        let zval = match d {
-            ProcDesc::Pipe(child_reads) => {
-                let data = if child_reads {
-                    child
-                        .stdin
-                        .take()
-                        .map(|p| StreamData::PipeWrite(Box::new(p)))
-                } else if fd == 1 {
-                    child
-                        .stdout
-                        .take()
-                        .map(|p| StreamData::PipeRead(Box::new(p)))
-                } else if fd == 2 {
-                    child
-                        .stderr
-                        .take()
-                        .map(|p| StreamData::PipeRead(Box::new(p)))
-                } else {
-                    None
-                };
-                match data {
-                    Some(data) => make_resource(
-                        vm,
-                        ResourceKind::Stream(Stream {
-                            data,
-                            path: ZStr::empty(),
-                            mode: ZStr::from(if child_reads { "w" } else { "r" }),
-                            readable: !child_reads,
-                            writable: child_reads,
-                            eof: false,
-                        }),
-                    ),
-                    None => continue,
-                }
-            }
-            ProcDesc::File(_) => continue,
+    for (fd, end) in parent_ends {
+        let child_reads = entries
+            .iter()
+            .any(|(f, d)| *f == fd && matches!(d, ProcDesc::Pipe(_, true)));
+        let data = if child_reads {
+            StreamData::PipeWrite(Box::new(std::fs::File::from(end)))
+        } else {
+            StreamData::PipeRead(Box::new(std::fs::File::from(end)))
         };
-        pipe_ends.push((fd, zval));
+        pipe_ends.push((
+            fd,
+            make_resource(
+                vm,
+                ResourceKind::Stream(Stream {
+                    data,
+                    path: ZStr::empty(),
+                    mode: ZStr::from(if child_reads { "w" } else { "r" }),
+                    readable: !child_reads,
+                    writable: child_reads,
+                    eof: false,
+                    position: 0,
+                }),
+            ),
+        ));
     }
 
     // $pipes is by-ref; fresh arrays replace non-arrays like exec's $output
@@ -603,17 +667,57 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
+/// One `$descriptorspec` entry, resolved to a raw fd (proc_open.c:515).
 enum ProcDesc {
-    /// true: the child reads (we hold the write end)
-    Pipe(bool),
-    File(std::fs::File),
+    /// the child's pipe end; bool: true if the child reads it
+    Pipe(OwnedFd, bool),
+    /// raw fd for the child's end (file/redirect)
+    Raw(OwnedFd),
 }
 
-fn file_try_clone(f: &std::fs::File) -> std::process::Stdio {
-    match f.try_clone() {
-        Ok(f) => f.into(),
-        Err(_) => std::process::Stdio::null(),
+/// The raw childend fd of an entry.
+fn raw_fd(d: &ProcDesc) -> Option<libc::c_int> {
+    match d {
+        ProcDesc::Pipe(f, _) => Some(f.as_raw_fd()),
+        ProcDesc::Raw(f) => Some(f.as_raw_fd()),
     }
+}
+
+/// proc_open.c:990 dup_proc_descriptor: dup `from` or warn.
+fn dup_fd(vm: &mut Vm, from: libc::c_int, nindex: usize) -> Option<std::os::unix::io::OwnedFd> {
+    let fd = unsafe { libc::dup(from) };
+    if fd < 0 {
+        vm.warn(format!(
+            "Failed to dup() for descriptor {nindex}: {}",
+            std::io::Error::last_os_error()
+        ));
+        return None;
+    }
+    // proc_open.c:897 make_descriptor_cloexec
+    unsafe {
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    Some(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) })
+}
+
+/// proc_open.c:900 set_proc_descriptor_to_pipe.
+fn make_pipe(vm: &mut Vm) -> Option<(std::os::unix::io::OwnedFd, std::os::unix::io::OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        vm.warn(format!(
+            "Unable to create pipe: {}",
+            std::io::Error::last_os_error()
+        ));
+        return None;
+    }
+    for fd in fds {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    let [r, w] = fds;
+    Some(unsafe {
+        use std::os::unix::io::OwnedFd;
+        (OwnedFd::from_raw_fd(r), OwnedFd::from_raw_fd(w))
+    })
 }
 
 fn proc_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
