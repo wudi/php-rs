@@ -29,6 +29,11 @@ pub fn is_not_serializable(lcname: &[u8]) -> bool {
     std::str::from_utf8(lcname).is_ok_and(|k| NOT_SERIALIZABLE.binary_search(&k).is_ok())
 }
 
+/// Classes whose stub docblock says `@strict-properties` (no dynamic properties).
+pub fn is_strict_properties(lcname: &[u8]) -> bool {
+    std::str::from_utf8(lcname).is_ok_and(|k| STRICT_PROPERTIES.binary_search(&k).is_ok())
+}
+
 /// Build the Func for a builtin function from its stub signature.
 pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<Func> {
     if let Some(src) = func_stub(lcname) {

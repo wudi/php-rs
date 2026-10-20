@@ -6,6 +6,7 @@ pub mod classes;
 pub mod classobj;
 pub mod constants;
 pub mod csv;
+pub mod curl;
 pub mod datetime;
 pub mod enums;
 pub mod errfuncs;
@@ -125,6 +126,7 @@ pub fn register(vm: &mut Vm) {
         streams::FUNCS,
         csv::FUNCS,
         fs::FUNCS,
+        curl::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -132,6 +134,7 @@ pub fn register(vm: &mut Vm) {
         }
     }
     constants::register(vm);
+    curl::register(vm);
     streams::register_stdio(vm);
     pcre::register(vm);
 }

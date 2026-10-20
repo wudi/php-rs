@@ -38,6 +38,8 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::reflection::REFLECTION_NAMED_TYPE,
     &super::reflection::REFLECTION_ATTRIBUTE,
     &super::reflection::REFLECTION_EXCEPTION,
+    &super::curl::CURL_HANDLE,
+    &super::curl::CURL_MULTI_HANDLE,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
