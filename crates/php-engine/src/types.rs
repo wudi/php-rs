@@ -21,6 +21,7 @@ pub mod mask {
     pub const ITERABLE: u32 = 1 << 12;
     pub const ANY: u32 = NULL | BOOL | LONG | DOUBLE | STRING | ARRAY | OBJECT;
     pub const MIXED: u32 = 1 << 13;
+    pub const RESOURCE: u32 = 1 << 14;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +120,9 @@ impl TypeDecl {
         }
         if m & mask::CALLABLE != 0 {
             parts.push("callable".into());
+        }
+        if m & mask::RESOURCE != 0 {
+            parts.push("resource".into());
         }
         if m & mask::OBJECT != 0 {
             parts.push("object".into());

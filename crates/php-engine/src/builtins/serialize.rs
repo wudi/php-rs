@@ -279,6 +279,8 @@ fn ser_intern(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval, st: &RefCell<SerState>) 
             ser_nested(vm, buf, &entries, a.len(), false, st, Some(a));
         }
         Zval::Obj(o) => ser_object(vm, buf, o, st),
+        // resources serialize as integer 0 (php_var_serialize_intern)
+        Zval::Resource(_) => buf.extend_from_slice(b"i:0;"),
         Zval::Ref(_) => {}
     }
 }

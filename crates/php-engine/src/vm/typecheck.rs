@@ -95,6 +95,7 @@ impl Vm {
                 }
                 m & mask::CALLABLE != 0 && self.is_callable(v, None)
             }
+            Zval::Resource(_) => m & mask::RESOURCE != 0,
             Zval::Ref(r) => {
                 let x = r.get();
                 self.type_accepts(&x, t, ctx)

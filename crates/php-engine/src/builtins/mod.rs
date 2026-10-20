@@ -24,6 +24,7 @@ pub mod reflection;
 pub mod serialize;
 pub mod signature;
 pub mod spl_array;
+pub mod streams;
 pub mod string;
 pub mod stubs;
 pub mod var;
@@ -115,6 +116,7 @@ pub fn register(vm: &mut Vm) {
         json::FUNCS,
         pcre::FUNCS,
         exec::FUNCS,
+        streams::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -122,6 +124,7 @@ pub fn register(vm: &mut Vm) {
         }
     }
     constants::register(vm);
+    streams::register_stdio(vm);
     pcre::register(vm);
 }
 

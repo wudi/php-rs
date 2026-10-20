@@ -513,6 +513,11 @@ fn encode_zval(
             let v = r.get();
             return encode_zval(vm, buf, &v, options, enc);
         }
+        Zval::Resource(_) => {
+            enc.error_code = ERROR_UNSUPPORTED_TYPE;
+            buf.push(b'0');
+            return false;
+        }
     }
     true
 }

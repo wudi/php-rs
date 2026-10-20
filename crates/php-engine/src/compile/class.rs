@@ -33,6 +33,7 @@ const BUILTIN_TYPES: &[(&str, u32)] = &[
     ("callable", mask::CALLABLE),
     ("iterable", mask::ITERABLE | mask::ARRAY),
     ("mixed", mask::MIXED | mask::ANY),
+    ("resource", mask::RESOURCE),
     ("void", mask::VOID),
     ("never", mask::NEVER),
 ];

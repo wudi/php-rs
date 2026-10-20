@@ -1393,6 +1393,15 @@ impl Vm {
                 let v = r.get();
                 return self.dim_to_key(&v, ctx);
             }
+            Zval::Resource(r) => {
+                // zend_fetch_dimension_address_inner: a resource offset warns
+                // and casts to its id instead of erroring.
+                self.warn(format!(
+                    "Resource ID#{} used as offset, casting to integer ({})",
+                    r.id, r.id
+                ));
+                Key::Int(r.id)
+            }
             other => {
                 if ctx == DimCtx::Isset {
                     self.type_error(format!(

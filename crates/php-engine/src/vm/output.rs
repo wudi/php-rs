@@ -27,6 +27,9 @@ impl Vm {
             }
             None => {
                 let _ = self.out.write_all(b);
+                // plain_wrapper writes are unbuffered: each output call is
+                // visible immediately (stderr/other processes interleave)
+                let _ = self.out.flush();
             }
         }
     }

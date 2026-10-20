@@ -271,6 +271,8 @@ pub struct Vm {
     pub main_finished: bool,
     /// native behavior for the builtin class being linked
     pub pending_builtin: Option<&'static crate::builtins::BuiltinClass>,
+    /// next id handed out by `resource::make_resource` (ids start at 1)
+    pub next_resource_id: i64,
 }
 
 pub(crate) struct Env<'a> {
@@ -343,6 +345,7 @@ impl Vm {
             strict_types_main: false,
             main_finished: false,
             pending_builtin: None,
+            next_resource_id: 1,
         };
         // zend_reset_lc_ctype_locale()
         unsafe {

@@ -233,6 +233,7 @@ pub fn to_long(v: &Zval) -> i64 {
         },
         Zval::Arr(a) => (a.len() > 0) as i64,
         Zval::Obj(_) => 1,
+        Zval::Resource(r) => r.id,
         Zval::Ref(r) => to_long(&r.borrow()),
     }
 }
@@ -247,6 +248,7 @@ pub fn to_double(v: &Zval) -> f64 {
         Zval::Str(s) => strtod_prefix(skip_ws(s)).0,
         Zval::Arr(a) => (a.len() > 0) as i64 as f64,
         Zval::Obj(_) => 1.0,
+        Zval::Resource(r) => r.id as f64,
         Zval::Ref(r) => to_double(&r.borrow()),
     }
 }
@@ -269,6 +271,7 @@ pub fn truthy(v: &Zval) -> bool {
         Zval::Str(s) => !(s.is_empty() || s.as_bytes() == b"0"),
         Zval::Arr(a) => a.len() > 0,
         Zval::Obj(_) => true,
+        Zval::Resource(_) => true,
         Zval::Ref(r) => truthy(&r.borrow()),
     }
 }
@@ -296,6 +299,7 @@ pub fn is_identical(a: &Zval, b: &Zval) -> bool {
                 .all(|((ka, va), (kb, vb))| ka == kb && is_identical(va, vb))
         }
         (Zval::Obj(x), Zval::Obj(y)) => crate::object::ZObj::ptr_eq(x, y),
+        (Zval::Resource(x), Zval::Resource(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
 }
@@ -568,6 +572,7 @@ impl Vm {
                 ZStr::from("Array")
             }
             Zval::Obj(o) => return self.object_to_string(o),
+            Zval::Resource(r) => ZStr::from(format!("Resource id #{}", r.id)),
             Zval::Ref(r) => {
                 let v = r.get();
                 return self.to_zstr(&v);
@@ -585,6 +590,7 @@ impl Vm {
             Zval::Double(d) => super::fmt::format_double_prec(*d, self.precision).into_bytes(),
             Zval::Arr(_) => b"Array".to_vec(),
             Zval::Obj(o) => o.class_name().to_vec(),
+            Zval::Resource(r) => format!("Resource id #{}", r.id).into_bytes(),
             Zval::Ref(r) => self.zval_to_bytes_silent(&r.borrow()),
         }
     }
@@ -619,7 +625,7 @@ impl Vm {
                     Some(info.num)
                 }
             },
-            Zval::Arr(_) => {
+            Zval::Arr(_) | Zval::Resource(_) => {
                 self.binop_error(op, a, b);
                 None
             }
@@ -693,7 +699,7 @@ impl Vm {
             },
             Zval::Undef | Zval::Null | Zval::Bool(false) => Some(0),
             Zval::Bool(true) => Some(1),
-            Zval::Arr(_) => {
+            Zval::Arr(_) | Zval::Resource(_) => {
                 self.binop_error(op, a, b);
                 None
             }
@@ -1310,6 +1316,10 @@ impl Vm {
                 self.type_error("Cannot increment array");
                 Zval::Undef
             }
+            Zval::Resource(_) => {
+                self.type_error("Cannot increment resource");
+                Zval::Undef
+            }
             Zval::Obj(o) => {
                 if let Some(Num::Long(l)) =
                     crate::builtins::classes::object_do_operation_number(self, o)
@@ -1370,6 +1380,10 @@ impl Vm {
             }
             Zval::Arr(_) => {
                 self.type_error("Cannot decrement array");
+                Zval::Undef
+            }
+            Zval::Resource(_) => {
+                self.type_error("Cannot decrement resource");
                 Zval::Undef
             }
             Zval::Obj(o) => {
@@ -1502,6 +1516,7 @@ fn convert_scalar_to_number_silent(v: &Zval) -> Zval {
             None => Zval::Long(0),
         },
         Zval::Obj(_) => Zval::Long(1),
+        Zval::Resource(r) => Zval::Long(r.id),
         v => v.clone(),
     }
 }
@@ -1533,6 +1548,7 @@ pub fn zval_to_key_silent(v: &Zval) -> Option<Key> {
         Zval::Undef | Zval::Null => Some(Key::Str(ZStr::empty())),
         Zval::Bool(b) => Some(Key::Int(*b as i64)),
         Zval::Double(d) => Some(Key::Int(dval_to_lval_silent(*d))),
+        Zval::Resource(r) => Some(Key::Int(r.id)),
         Zval::Ref(r) => zval_to_key_silent(&r.borrow()),
         _ => None,
     }

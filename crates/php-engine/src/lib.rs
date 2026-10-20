@@ -12,6 +12,7 @@ pub mod constexpr;
 pub mod func;
 pub mod object;
 pub mod opcode;
+pub mod resource;
 pub mod types;
 pub mod vm;
 pub mod zval;

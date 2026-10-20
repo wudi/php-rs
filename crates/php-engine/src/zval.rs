@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use crate::array::ZArray;
 use crate::object::ZObj;
+use crate::resource::Resource;
 
 /// A refcounted, copy-on-write byte string (`zend_string`).
 #[derive(Clone, Default)]
@@ -175,6 +176,7 @@ pub enum Zval {
     Arr(Rc<ZArray>),
     Obj(ZObj),
     Ref(ZRef),
+    Resource(Rc<Resource>),
 }
 
 /// `IS_*` type codes, for `zend_get_type_by_const` style dispatch.
@@ -189,6 +191,7 @@ pub enum Ty {
     String,
     Array,
     Object,
+    Resource,
 }
 
 impl Zval {
@@ -247,6 +250,7 @@ impl Zval {
             Zval::Str(_) => Ty::String,
             Zval::Arr(_) => Ty::Array,
             Zval::Obj(_) => Ty::Object,
+            Zval::Resource(_) => Ty::Resource,
             Zval::Ref(r) => r.borrow().ty(),
         }
     }
@@ -261,6 +265,7 @@ impl Zval {
             Zval::Str(_) => "string",
             Zval::Arr(_) => "array",
             Zval::Obj(_) => "object",
+            Zval::Resource(_) => "resource",
             Zval::Ref(r) => r.borrow().type_name(),
         }
     }
@@ -287,6 +292,7 @@ impl Zval {
             Zval::Str(_) => "string",
             Zval::Arr(_) => "array",
             Zval::Obj(_) => "object",
+            Zval::Resource(_) => "resource",
             Zval::Ref(r) => r.borrow().gettype(),
         }
     }
@@ -328,6 +334,7 @@ impl fmt::Debug for Zval {
                 o.handle()
             ),
             Zval::Ref(r) => write!(f, "&{:?}", &*r.borrow()),
+            Zval::Resource(r) => write!(f, "resource({})", r.id),
         }
     }
 }

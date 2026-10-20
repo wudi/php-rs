@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::arg;
+use super::{arg, has_arg};
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -333,6 +333,390 @@ fn php_proc_nice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+// ---- proc_open ------------------------------------------------------------------------------
+
+use crate::array::Key;
+use crate::resource::{ProcessData, Resource, ResourceKind, Stream, StreamData, make_resource};
+
+/// The process resource of a proc_open call, or the TypeError was raised.
+fn process_arg(vm: &mut Vm, v: &Zval) -> Option<std::rc::Rc<Resource>> {
+    let Zval::Resource(r) = v else {
+        vm.arg_type_error(
+            1,
+            &format!("must be of type resource, {} given", v.value_name()),
+        );
+        return None;
+    };
+    if !matches!(*r.kind.borrow(), ResourceKind::Process(_)) {
+        vm.plain_error(format!(
+            "{}(): supplied resource is not a valid process resource",
+            vm.current_function_name()
+        ));
+        return None;
+    }
+    Some(r.clone())
+}
+
+fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // command: string -> /bin/sh -c; array -> direct argv
+    let mut argv: Option<Vec<Vec<u8>>> = None;
+    let command: Vec<u8> = match arg(args, 0) {
+        Zval::Str(s) => s.to_vec(),
+        Zval::Arr(a) => {
+            let mut v: Vec<Vec<u8>> = Vec::new();
+            for (i, (_, item)) in a.iter().enumerate() {
+                let item = item.deref();
+                let b = vm.zval_to_bytes_silent(&item);
+                if b.contains(&0) {
+                    vm.value_error(format!(
+                        "Command array element {} contains a null byte",
+                        i + 1
+                    ));
+                    return Zval::Bool(false);
+                }
+                if i == 0 && b.is_empty() {
+                    vm.value_error("First element must contain a non-empty program name");
+                    return Zval::Bool(false);
+                }
+                v.push(b);
+            }
+            if v.is_empty() {
+                vm.arg_value_error(1, "must not be empty");
+                return Zval::Bool(false);
+            }
+            argv = Some(v.clone());
+            v[0].clone()
+        }
+        v => {
+            vm.arg_type_error(
+                1,
+                &format!("must be of type array|string, {} given", v.value_name()),
+            );
+            return Zval::Bool(false);
+        }
+    };
+    if let Zval::Str(_) = arg(args, 0) {
+        if command.contains(&0) {
+            // "must not contain any null bytes" never fires: ZPP rejects the
+            // NUL byte in strings before the function body runs.
+        }
+    }
+
+    // descspec: fd => ["pipe", "r"|"w"] | ["file", path, mode]
+    let Some(desc) = arg(args, 1).as_arr().cloned() else {
+        vm.arg_type_error(1, "must be of type array, null given");
+        return Zval::Bool(false);
+    };
+    let mut specs: Vec<(usize, ProcDesc)> = Vec::new();
+    for (k, v) in desc.iter() {
+        let Key::Int(fd) = k else {
+            vm.arg_value_error(2, "must be an integer indexed array");
+            return Zval::Bool(false);
+        };
+        let v = v.deref();
+        let Some(a) = v.as_arr().cloned() else {
+            vm.arg_value_error(2, "must only contain arrays and streams");
+            return Zval::Bool(false);
+        };
+        let t = vm.zval_to_bytes_silent(&a.get_int(0).cloned().unwrap_or(Zval::Null));
+        let d = match t.as_slice() {
+            b"pipe" => {
+                let mode = vm.zval_to_bytes_silent(&a.get_int(1).cloned().unwrap_or(Zval::Null));
+                // proc_open.c:546 mode not starting with 'w' means child reads
+                let child_reads = !mode.starts_with(b"w");
+                ProcDesc::Pipe(child_reads)
+            }
+            b"file" => {
+                let path = vm.zval_to_bytes_silent(&a.get_int(1).cloned().unwrap_or(Zval::Null));
+                let mode = vm.zval_to_bytes_silent(&a.get_int(2).cloned().unwrap_or(Zval::Null));
+                let (readable, writable, opts) = match crate::builtins::streams::parse_mode(&mode) {
+                    Some(x) => x,
+                    None => {
+                        vm.warn(format!(
+                            "proc_open({}): failed to open stream: `{mode}' is not a valid mode",
+                            String::from_utf8_lossy(&path),
+                            mode = String::from_utf8_lossy(&mode)
+                        ));
+                        return Zval::Bool(false);
+                    }
+                };
+                let _ = (readable, writable);
+                match opts.open(std::ffi::OsStr::from_bytes(&path)) {
+                    Ok(f) => ProcDesc::File(f),
+                    Err(e) => {
+                        vm.warn(format!(
+                            "proc_open({}): failed to open stream: {e}",
+                            String::from_utf8_lossy(&path)
+                        ));
+                        return Zval::Bool(false);
+                    }
+                }
+            }
+            other => {
+                vm.warn(format!(
+                    "{} is not a valid descriptor spec/mode",
+                    String::from_utf8_lossy(other)
+                ));
+                return Zval::Bool(false);
+            }
+        };
+        specs.push(((*fd as i64) as usize, d));
+    }
+
+    let cwd = match arg(args, 3) {
+        Zval::Null | Zval::Undef => None,
+        v => Some(vm.zval_to_bytes_silent(&v)),
+    };
+    let env = match arg(args, 4) {
+        Zval::Null | Zval::Undef => None,
+        v => v.as_arr().cloned(),
+    };
+
+    let mut c = match &argv {
+        // direct argv (first element is the program)
+        Some(a) => std::process::Command::new(std::ffi::OsStr::from_bytes(&a[0])),
+        None => {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.arg("-c").arg(std::ffi::OsStr::from_bytes(&command));
+            c
+        }
+    };
+    if let Some(a) = &argv {
+        for part in &a[1..] {
+            c.arg(std::ffi::OsStr::from_bytes(part));
+        }
+    }
+    for (fd, d) in &specs {
+        match d {
+            ProcDesc::Pipe(child_reads) => {
+                if *child_reads {
+                    c.stdin(std::process::Stdio::piped());
+                } else {
+                    let fdfds = *fd;
+                    if fdfds == 1 {
+                        c.stdout(std::process::Stdio::piped());
+                    } else if fdfds == 2 {
+                        c.stderr(std::process::Stdio::piped());
+                    }
+                }
+            }
+            ProcDesc::File(f) => {
+                let inheritable = file_try_clone(f);
+                if *fd == 0 {
+                    c.stdin(inheritable);
+                } else if *fd == 1 {
+                    c.stdout(inheritable);
+                } else if *fd == 2 {
+                    c.stderr(inheritable);
+                }
+            }
+        }
+    }
+    if let Some(cwd) = &cwd {
+        c.current_dir(std::ffi::OsStr::from_bytes(cwd));
+    }
+    if let Some(env) = &env {
+        // php_array_to_envp replaces the entire environment
+        c.env_clear();
+        for (k, v) in env.iter() {
+            let key = match k {
+                Key::Int(i) => i.to_string().into_bytes(),
+                Key::Str(s) => s.to_vec(),
+            };
+            c.env(
+                std::ffi::OsStr::from_bytes(&key),
+                std::ffi::OsStr::from_bytes(&vm.zval_to_bytes_silent(&v.deref())),
+            );
+        }
+    }
+
+    let Ok(mut child) = c.spawn() else {
+        vm.warn("posix_spawn() failed: No such file or directory");
+        return Zval::Bool(false);
+    };
+
+    // take the parent pipe ends out of the Child; they live on as streams
+    let mut pipe_ends: Vec<(usize, Zval)> = Vec::new();
+    for (fd, d) in specs {
+        let zval = match d {
+            ProcDesc::Pipe(child_reads) => {
+                let data = if child_reads {
+                    child
+                        .stdin
+                        .take()
+                        .map(|p| StreamData::PipeWrite(Box::new(p)))
+                } else if fd == 1 {
+                    child
+                        .stdout
+                        .take()
+                        .map(|p| StreamData::PipeRead(Box::new(p)))
+                } else if fd == 2 {
+                    child
+                        .stderr
+                        .take()
+                        .map(|p| StreamData::PipeRead(Box::new(p)))
+                } else {
+                    None
+                };
+                match data {
+                    Some(data) => make_resource(
+                        vm,
+                        ResourceKind::Stream(Stream {
+                            data,
+                            path: ZStr::empty(),
+                            mode: ZStr::from(if child_reads { "w" } else { "r" }),
+                            readable: !child_reads,
+                            writable: child_reads,
+                            eof: false,
+                        }),
+                    ),
+                    None => continue,
+                }
+            }
+            ProcDesc::File(_) => continue,
+        };
+        pipe_ends.push((fd, zval));
+    }
+
+    // $pipes is by-ref; fresh arrays replace non-arrays like exec's $output
+    if let Some(Zval::Ref(r)) = args.get(2) {
+        let mut pipes = ZArray::new();
+        for (fd, z) in pipe_ends {
+            pipes.set(Key::Int(fd as i64), z);
+        }
+        r.set(Zval::Arr(Rc::new(pipes)));
+    }
+
+    make_resource(
+        vm,
+        ResourceKind::Process(ProcessData {
+            child,
+            command,
+            cached: false,
+            running: true,
+            signaled: false,
+            stopped: false,
+            exitcode: -1,
+            termsig: -1,
+            stopsig: -1,
+        }),
+    )
+}
+
+enum ProcDesc {
+    /// true: the child reads (we hold the write end)
+    Pipe(bool),
+    File(std::fs::File),
+}
+
+fn file_try_clone(f: &std::fs::File) -> std::process::Stdio {
+    match f.try_clone() {
+        Ok(f) => f.into(),
+        Err(_) => std::process::Stdio::null(),
+    }
+}
+
+fn proc_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(r) = process_arg(vm, &arg(args, 0)) else {
+        return Zval::Null;
+    };
+    let mut kind = r.kind.borrow_mut();
+    let ResourceKind::Process(p) = &mut *kind else {
+        unreachable!()
+    };
+    if !p.cached {
+        // waitpid(WNOHANG|WUNTRACED): non-blocking reap, cache when exited
+        use std::os::unix::process::ExitStatusExt;
+        match p.child.try_wait() {
+            Ok(Some(st)) => {
+                let raw = st.into_raw() as libc::c_int;
+                if libc::WIFEXITED(raw) {
+                    p.running = false;
+                    p.exitcode = libc::WEXITSTATUS(raw) as i64;
+                }
+                if libc::WIFSIGNALED(raw) {
+                    p.running = false;
+                    p.signaled = true;
+                    p.termsig = libc::WTERMSIG(raw) as i64;
+                    p.exitcode = -1;
+                }
+                if libc::WIFSTOPPED(raw) {
+                    p.stopped = true;
+                    p.stopsig = libc::WSTOPSIG(raw) as i64;
+                }
+                p.cached = libc::WIFEXITED(raw) as libc::c_int == 1;
+            }
+            _ => {}
+        }
+    }
+    let mut a = ZArray::new();
+    a.set(
+        Key::from("command"),
+        Zval::Str(ZStr::new(p.command.clone())),
+    );
+    a.set(Key::from("pid"), Zval::Long(p.child.id() as i64));
+    a.set(Key::from("cached"), Zval::Bool(p.cached));
+    a.set(Key::from("running"), Zval::Bool(p.running));
+    a.set(Key::from("signaled"), Zval::Bool(p.signaled));
+    a.set(Key::from("stopped"), Zval::Bool(p.stopped));
+    a.set(Key::from("exitcode"), Zval::Long(p.exitcode));
+    a.set(
+        Key::from("termsig"),
+        Zval::Long(if p.signaled { p.termsig } else { 0 }),
+    );
+    a.set(
+        Key::from("stopsig"),
+        Zval::Long(if p.stopped { p.stopsig } else { 0 }),
+    );
+    Zval::arr(a)
+}
+
+fn proc_terminate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(r) = process_arg(vm, &arg(args, 0)) else {
+        return Zval::Bool(false);
+    };
+    let sig = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        15
+    };
+    let kind = r.kind.borrow_mut();
+    let ResourceKind::Process(p) = &*kind else {
+        unreachable!()
+    };
+    let pid = p.child.id() as libc::pid_t;
+    drop(kind);
+    Zval::Bool(unsafe { libc::kill(pid, sig as libc::c_int) == 0 })
+}
+
+fn proc_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(r) = process_arg(vm, &arg(args, 0)) else {
+        return Zval::Long(-1);
+    };
+    let prev = std::mem::replace(&mut *r.kind.borrow_mut(), ResourceKind::Closed);
+    let ResourceKind::Process(mut p) = prev else {
+        return Zval::Long(-1);
+    };
+    // close our child-side pipe ends to avoid deadlock, then reap
+    drop(p.child.stdin.take());
+    drop(p.child.stdout.take());
+    drop(p.child.stderr.take());
+    match p.child.wait() {
+        Ok(st) => {
+            use std::os::unix::process::ExitStatusExt;
+            let raw = st.into_raw() as libc::c_int;
+            if libc::WIFEXITED(raw) {
+                Zval::Long(libc::WEXITSTATUS(raw) as i64)
+            } else if libc::WIFSIGNALED(raw) {
+                Zval::Long(-1)
+            } else {
+                Zval::Long(raw as i64)
+            }
+        }
+        Err(_) => Zval::Long(-1),
+    }
+}
+
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("exec", php_exec),
     ("system", php_system),
@@ -341,4 +725,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("escapeshellarg", php_escapeshellarg),
     ("escapeshellcmd", php_escapeshellcmd),
     ("proc_nice", php_proc_nice),
+    ("proc_open", proc_open),
+    ("proc_get_status", proc_get_status),
+    ("proc_terminate", proc_terminate),
+    ("proc_close", proc_close),
 ];

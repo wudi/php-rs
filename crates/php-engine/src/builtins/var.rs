@@ -224,6 +224,9 @@ fn var_dump_into(
             out.extend_from_slice(b"}\n");
             vm.ext.dump_objects.pop();
         }
+        Zval::Resource(r) => out.extend_from_slice(
+            format!("resource({}) of type ({})\n", r.id, r.type_name()).as_bytes(),
+        ),
         Zval::Ref(r) => {
             let x = r.get();
             // undo the indentation we already wrote
@@ -520,6 +523,7 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
             }
             d.objects.pop();
         }
+        Zval::Resource(_) => buf.extend_from_slice(b"NULL"),
         Zval::Ref(r) => {
             let x = r.get();
             return var_export_into(vm, d, buf, &x, level);
@@ -629,6 +633,15 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
             }
             out.extend_from_slice(b"}\n");
         }
+        Zval::Resource(r) => out.extend_from_slice(
+            format!(
+                "resource({}) of type ({}) refcount({})\n",
+                r.id,
+                r.type_name(),
+                Rc::strong_count(r)
+            )
+            .as_bytes(),
+        ),
         Zval::Ref(r) => {
             if level > 1 {
                 out.truncate(out.len() - (level - 1));
@@ -679,6 +692,13 @@ fn get_debug_type(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Zval::Double(_) => "float",
             Zval::Str(_) => "string",
             Zval::Arr(_) => "array",
+            Zval::Resource(r) => {
+                return Zval::from(match &*r.kind.borrow() {
+                    crate::resource::ResourceKind::Stream(_) => "resource (stream)",
+                    crate::resource::ResourceKind::Process(_) => "resource (process)",
+                    crate::resource::ResourceKind::Closed => "resource (closed)",
+                });
+            }
             _ => "unknown",
         }),
     }
@@ -717,8 +737,35 @@ fn is_scalar(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
         )
     })
 }
-fn is_resource(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::Bool(false)
+fn is_resource(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    is_type(a, |v| matches!(v, Zval::Resource(r) if !r.is_closed()))
+}
+
+fn resource_arg(vm: &mut Vm, args: &[Zval]) -> Option<std::rc::Rc<crate::resource::Resource>> {
+    match arg(args, 0) {
+        Zval::Resource(r) => Some(r),
+        v => {
+            vm.arg_type_error(
+                1,
+                &format!("must be of type resource, {} given", v.value_name()),
+            );
+            None
+        }
+    }
+}
+
+fn get_resource_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    match resource_arg(vm, a) {
+        Some(r) => Zval::from(r.type_name()),
+        None => Zval::Null,
+    }
+}
+
+fn get_resource_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    match resource_arg(vm, a) {
+        Some(r) => Zval::Long(r.id),
+        None => Zval::Null,
+    }
 }
 fn is_numeric(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     is_type(a, |v| match v {
@@ -822,6 +869,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("is_object", is_object),
     ("is_scalar", is_scalar),
     ("is_resource", is_resource),
+    ("get_resource_type", get_resource_type),
+    ("get_resource_id", get_resource_id),
     ("is_numeric", is_numeric),
     ("is_iterable", is_iterable),
     ("is_countable", is_countable),
