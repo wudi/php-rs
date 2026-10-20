@@ -409,7 +409,7 @@ pub(crate) fn clone_call(c: &crate::vm::Call) -> crate::vm::Call {
     }
 }
 
-fn prepare_cb(vm: &mut Vm, cb: &Zval) -> Option<crate::vm::Call> {
+pub(crate) fn prepare_cb(vm: &mut Vm, cb: &Zval) -> Option<crate::vm::Call> {
     let fi = vm.caller_frame_idx();
     vm.callable_to_call(fi, cb, false)
 }
@@ -966,7 +966,7 @@ pub fn sort_compare(vm: &mut Vm, a: &Zval, b: &Zval, flags: i64) -> i32 {
     }
 }
 
-fn key_compare(vm: &mut Vm, a: &Key, b: &Key, flags: i64) -> i32 {
+pub(crate) fn key_compare(vm: &mut Vm, a: &Key, b: &Key, flags: i64) -> i32 {
     match (a, b, flags & !8) {
         (Key::Int(x), Key::Int(y), 0 | 1) => x.cmp(y) as i32,
         _ => sort_compare(vm, &a.to_zval(), &b.to_zval(), flags),
