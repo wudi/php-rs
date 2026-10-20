@@ -164,9 +164,9 @@ fn terminal(k: K) -> Option<String> {
 
 /// Turn the token stream into lrpar lexemes. Returns Err on a grammar terminal
 /// with no token id (a lexer/parser naming mismatch).
-fn lexemes(ids: &HashMap<String, u32>, src: &[u8]) -> Result<Vec<DefaultLexeme<u32>>, String> {
+fn lexemes(ids: &HashMap<String, u32>, src: &[u8], short_tags: bool) -> Result<Vec<DefaultLexeme<u32>>, String> {
     let mut out = Vec::new();
-    for t in php_lexer::tokenize_with(src, true) {
+    for t in php_lexer::tokenize_with(src, short_tags) {
         let Some(name) = terminal(t.kind) else { continue };
         let Some(&id) = ids.get(&name) else { return Err(name) };
         out.push(DefaultLexeme::new(id, t.start, t.end - t.start));
@@ -178,9 +178,37 @@ fn lexeme_span(l: &DefaultLexeme<u32>) -> lrpar::Span {
     l.span()
 }
 
-fn parse_tree(src: &[u8]) -> Result<lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>, ParseError> {
+fn delimiter_error(src: &[u8], short_tags: bool) -> Option<ParseError> {
+    let mut opens: Vec<(u8, u32)> = Vec::new();
+    for t in php_lexer::tokenize_with(src, short_tags) {
+        let K::Char(c) = t.kind else { continue };
+        match c {
+            b'(' | b'[' | b'{' => opens.push((c, t.line)),
+            b')' | b']' | b'}' => {
+                let expected = match c { b')' => b'(', b']' => b'[', _ => b'{' };
+                let Some(&(open, line)) = opens.last() else {
+                    return Some(ParseError { line: t.line, message: format!("Unmatched '{}'", c as char) });
+                };
+                if open == expected {
+                    opens.pop();
+                } else {
+                    let at = if line == t.line { String::new() } else { format!(" on line {line}") };
+                    return Some(ParseError { line: t.line, message: format!("Unclosed '{}'{} does not match '{}'", open as char, at, c as char) });
+                }
+            }
+            _ => {}
+        }
+    }
+    opens.last().map(|&(open, line)| {
+        let last_line = 1 + src.iter().filter(|&&b| b == b'\n').count() as u32;
+        let at = if line == last_line { String::new() } else { format!(" on line {line}") };
+        ParseError { line: last_line, message: format!("Unclosed '{}'{}", open as char, at) }
+    })
+}
+
+fn parse_tree(src: &[u8], short_tags: bool) -> Result<lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>, ParseError> {
     let ids: HashMap<String, u32> = TOKENS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-    let lexemes = lexemes(&ids, src)
+    let lexemes = lexemes(&ids, src, short_tags)
         .map_err(|name| ParseError { line: 0, message: format!("no grammar terminal for {name}") })?;
     let text = String::from_utf8_lossy(src).into_owned();
     let mut nl = cfgrammar::NewlineCache::new();
@@ -209,6 +237,9 @@ fn parse_tree(src: &[u8]) -> Result<lrpar::parser::_deprecated_moved_::Node<Defa
                 .and_then(|t| ids.iter().find(|(_, v)| **v == t).map(|(k, _)| k.clone()))
                 .unwrap_or_default();
             let text = if at_eof { &[][..] } else { &src[start..(start + len).min(src.len())] };
+            if let Some(err) = delimiter_error(src, short_tags) {
+                return Err(err);
+            }
             let message = format!("syntax error, unexpected {}", zend_err::unexpected(&name, text, at_eof));
             Err(ParseError { line, message })
         }
@@ -217,12 +248,22 @@ fn parse_tree(src: &[u8]) -> Result<lrpar::parser::_deprecated_moved_::Node<Defa
 
 /// Syntax-check a PHP source file (byte string, `<?php` prolog required).
 pub fn check(src: &[u8]) -> Result<(), ParseError> {
-    parse_tree(src).map(|_| ())
+    check_with(src, true)
+}
+
+/// Like [`check`], with the `short_open_tag` setting chosen by the caller.
+pub fn check_with(src: &[u8], short_tags: bool) -> Result<(), ParseError> {
+    parse_tree(src, short_tags).map(|_| ())
 }
 
 /// Parse a PHP source file into an AST.
 pub fn parse(src: &[u8]) -> Result<php_ast::Program, ParseError> {
-    let tree = parse_tree(src)?;
+    parse_with(src, true)
+}
+
+/// Like [`parse`], with the `short_open_tag` setting chosen by the caller.
+pub fn parse_with(src: &[u8], short_tags: bool) -> Result<php_ast::Program, ParseError> {
+    let tree = parse_tree(src, short_tags)?;
     Ok(tree::program(&tree::Ctx::new(src), &tree))
 }
 
@@ -344,7 +385,7 @@ mod probe {
     fn dump(src: &[u8]) -> String {
         let names: HashMap<u32, &str> =
             RULE_NAMES.iter().enumerate().map(|(i, n)| (i as u32, *n)).collect();
-        let t = parse_tree(src).unwrap();
+        let t = parse_tree(src, true).unwrap();
         let mut out = String::new();
         fn walk(n: &Node<DefaultLexeme<u32>, u32>, d: usize, names: &HashMap<u32, &str>, src: &[u8], out: &mut String) {
             let pad = "  ".repeat(d);

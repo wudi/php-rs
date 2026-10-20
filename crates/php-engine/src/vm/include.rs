@@ -36,7 +36,11 @@ impl Vm {
     }
 
     pub fn compile_source_ex(&mut self, src: &[u8], filename: &[u8], is_eval: bool) -> Result<Rc<OpArray>, CompileFail> {
-        let prog = match php_parser::parse(src) {
+        let short_tags = self
+            .ini
+            .get(b"short_open_tag".as_slice())
+            .is_none_or(|v| !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off"));
+        let prog = match php_parser::parse_with(src, short_tags) {
             Ok(p) => p,
             Err(e) => return Err(CompileFail::Parse(crate::builtins::parse_error::zend_message(&e, src), e.line.max(1))),
         };
