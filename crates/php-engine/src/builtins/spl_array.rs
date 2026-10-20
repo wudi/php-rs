@@ -1,0 +1,477 @@
+//! SPL ArrayObject / ArrayIterator (`ext/spl/spl_array.c`).
+
+use std::rc::Rc;
+
+use super::{arg, has_arg, this_obj, BuiltinClass};
+use crate::array::{Key, ZArray};
+use crate::class::ClassEntry;
+use crate::object::{Extra, ZObj};
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+pub struct SplArrayData {
+    pub(crate) storage: Rc<ZArray>,
+    flags: i64,
+    iterator_class: Rc<str>,
+    /// iterator cursor (position index)
+    pub(crate) pos: usize,
+}
+
+impl SplArrayData {
+    fn new(storage: Rc<ZArray>, flags: i64, iterator_class: &str) -> Self {
+        Self { storage, flags, iterator_class: Rc::from(iterator_class), pos: 0 }
+    }
+}
+
+fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+    Extra::Native(Box::new(SplArrayData::new(Rc::new(ZArray::new()), 0, "ArrayIterator")))
+}
+
+pub fn with_data<R>(o: &ZObj, f: impl FnOnce(&mut SplArrayData) -> R) -> Option<R> {
+    o.native(f)
+}
+
+pub fn is_spl_array(o: &ZObj) -> bool {
+    match &*o.extra.borrow() {
+        Extra::Native(b) => b.is::<SplArrayData>(),
+        _ => false,
+    }
+}
+
+fn this_data(vm: &Vm) -> Option<(ZObj, Rc<ZArray>)> {
+    let o = this_obj(vm)?;
+    with_data(&o, |d| (o.clone(), d.storage.clone()))
+}
+
+fn zval_to_key(v: &Zval) -> Key {
+    match v {
+        Zval::Long(i) => Key::Int(*i),
+        Zval::Str(s) => Key::from_zstr(s),
+        _ => Key::Int(0),
+    }
+}
+
+// ---- ArrayObject / ArrayIterator ------------------------------------------------------------
+
+fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let arr = match arg(args, 0) {
+        Zval::Arr(a) => a,
+        Zval::Obj(_) => {
+            // shortcut: treat object as empty array (full props copy belongs elsewhere)
+            Rc::new(ZArray::new())
+        }
+        _ => Rc::new(ZArray::new()),
+    };
+    let flags = match arg(args, 1) {
+        Zval::Long(i) => i,
+        _ => 0,
+    };
+    let iter_class = if has_arg(args, 2) {
+        match vm.to_zstr(&arg(args, 2)) {
+            Some(s) => s.to_string_lossy().to_string(),
+            None => "ArrayIterator".to_string(),
+        }
+    } else {
+        "ArrayIterator".to_string()
+    };
+    with_data(&o, |d| {
+        d.storage = arr;
+        d.flags = flags;
+        d.iterator_class = Rc::from(iter_class.as_str());
+    });
+    Zval::Null
+}
+
+fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let key = arg(args, 0);
+    Zval::Bool(arr.contains_key(&zval_to_key(&key)))
+}
+
+fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let key = arg(args, 0);
+    arr.get(&zval_to_key(&key)).cloned().unwrap_or(Zval::Null)
+}
+
+fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let k = arg(args, 0);
+    let v = arg(args, 1);
+    with_data(&o, |d| {
+        let mut arr = (*d.storage).clone();
+        if k.is_null() {
+            arr.push(v);
+        } else {
+            arr.set(zval_to_key(&k), v);
+        }
+        d.storage = Rc::new(arr);
+    });
+    Zval::Null
+}
+
+fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let key = arg(args, 0);
+    with_data(&o, |d| {
+        let mut arr = (*d.storage).clone();
+        arr.remove(&zval_to_key(&key));
+        d.storage = Rc::new(arr);
+    });
+    Zval::Null
+}
+
+fn append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let v = arg(args, 0);
+    with_data(&o, |d| {
+        let mut arr = (*d.storage).clone();
+        arr.push(v);
+        d.storage = Rc::new(arr);
+    });
+    Zval::Null
+}
+
+fn get_array_copy(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    Zval::Arr(arr)
+}
+
+fn count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    Zval::Long(arr.len() as i64)
+}
+
+fn get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    with_data(&o, |d| Zval::Long(d.flags)).unwrap_or(Zval::Null)
+}
+
+fn set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let f = match arg(args, 0) {
+        Zval::Long(i) => i,
+        _ => 0,
+    };
+    with_data(&o, |d| d.flags = f);
+    Zval::Null
+}
+
+fn asort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let flags = match arg(args, 0) {
+        Zval::Long(f) => f,
+        _ => 0,
+    };
+    with_data(&o, |d| {
+        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
+        entries.sort_by(|a, b| {
+            let c = crate::builtins::array::sort_compare(vm, &a.1.deref(), &b.1.deref(), flags);
+            c.cmp(&0)
+        });
+        d.storage = Rc::new(ZArray::from_entries(entries));
+    });
+    Zval::Bool(true)
+}
+
+fn ksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let flags = match arg(args, 0) {
+        Zval::Long(f) => f,
+        _ => 0,
+    };
+    with_data(&o, |d| {
+        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
+        entries.sort_by(|a, b| {
+            let c = crate::builtins::array::key_compare(vm, &a.0, &b.0, flags);
+            c.cmp(&0)
+        });
+        d.storage = Rc::new(ZArray::from_entries(entries));
+    });
+    Zval::Bool(true)
+}
+
+fn uasort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let cb = arg(args, 0);
+    let call = match crate::builtins::array::prepare_cb(vm, &cb) {
+        Some(c) => c,
+        None => return Zval::Null,
+    };
+    with_data(&o, |d| {
+        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
+        entries.sort_by(|a, b| {
+            match vm.invoke_call(crate::builtins::array::clone_call(&call), vec![a.1.deref(), b.1.deref()]) {
+                Some(r) => {
+                    let v = crate::vm::ops::to_long(&r);
+                    v.cmp(&0)
+                }
+                None => std::cmp::Ordering::Equal,
+            }
+        });
+        d.storage = Rc::new(ZArray::from_entries(entries));
+    });
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    Zval::Bool(true)
+}
+
+fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let cb = arg(args, 0);
+    let call = match crate::builtins::array::prepare_cb(vm, &cb) {
+        Some(c) => c,
+        None => return Zval::Null,
+    };
+    with_data(&o, |d| {
+        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
+        entries.sort_by(|a, b| {
+            match vm.invoke_call(crate::builtins::array::clone_call(&call), vec![a.0.to_zval(), b.0.to_zval()]) {
+                Some(r) => {
+                    let v = crate::vm::ops::to_long(&r);
+                    v.cmp(&0)
+                }
+                None => std::cmp::Ordering::Equal,
+            }
+        });
+        d.storage = Rc::new(ZArray::from_entries(entries));
+    });
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    Zval::Bool(true)
+}
+
+fn natsort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    with_data(&o, |d| {
+        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
+        entries.sort_by(|a, b| {
+            let x = vm.zval_to_bytes_silent(&a.1.deref());
+            let y = vm.zval_to_bytes_silent(&b.1.deref());
+            crate::builtins::string::strnatcmp_ex(&x, &y, false).cmp(&0)
+        });
+        d.storage = Rc::new(ZArray::from_entries(entries));
+    });
+    Zval::Bool(true)
+}
+
+fn natcasesort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    with_data(&o, |d| {
+        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
+        entries.sort_by(|a, b| {
+            let x = vm.zval_to_bytes_silent(&a.1.deref());
+            let y = vm.zval_to_bytes_silent(&b.1.deref());
+            crate::builtins::string::strnatcmp_ex(&x, &y, true).cmp(&0)
+        });
+        d.storage = Rc::new(ZArray::from_entries(entries));
+    });
+    Zval::Bool(true)
+}
+
+fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let _ = arg(args, 0);
+    // shortcut: minimal unserialize stub
+    with_data(&o, |d| d.storage = Rc::new(ZArray::new()));
+    Zval::Null
+}
+
+fn serialize(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    // shortcut: minimal stub
+    Zval::Str(ZStr::new(b"x:i:0;".to_vec()))
+}
+
+fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    Zval::Arr(arr)
+}
+
+fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let data = arg(args, 0);
+    match data {
+        Zval::Arr(a) => {
+            with_data(&o, |d| d.storage = a);
+        }
+        _ => {
+            with_data(&o, |d| d.storage = Rc::new(ZArray::new()));
+        }
+    }
+    Zval::Null
+}
+
+fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((o, arr)) = this_data(vm) else { return Zval::Null };
+    let cname = with_data(&o, |d| d.iterator_class.clone()).unwrap_or_else(|| Rc::from("ArrayIterator"));
+    let Some(ce) = vm.find_class(cname.as_bytes()) else { return Zval::Null };
+    let iter = vm.instantiate_raw(&ce);
+    with_data(&iter, |d| d.storage = arr);
+    Zval::Obj(iter)
+}
+
+fn exchange_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((o, old)) = this_data(vm) else { return Zval::Null };
+    let new_arr = match arg(args, 0) {
+        Zval::Arr(a) => a,
+        Zval::Obj(_) => Rc::new(ZArray::new()),
+        _ => Rc::new(ZArray::new()),
+    };
+    with_data(&o, |d| d.storage = new_arr);
+    Zval::Arr(old)
+}
+
+fn set_iterator_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let class = vm.to_zstr(&arg(args, 0))
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "ArrayIterator".to_string());
+    with_data(&o, |d| d.iterator_class = Rc::from(class.as_str()));
+    Zval::Null
+}
+
+fn get_iterator_class(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    with_data(&o, |d| Zval::Str(ZStr::new(d.iterator_class.as_bytes().to_vec()))).unwrap_or(Zval::Null)
+}
+
+fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    Zval::Arr(arr)
+}
+
+// ---- ArrayIterator methods ------------------------------------------------------------------
+
+fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    with_data(&o, |d| d.pos = 0);
+    Zval::Null
+}
+
+fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    with_data(&o, |d| {
+        arr.iter().nth(d.pos).map(|(_, v)| v.clone()).unwrap_or(Zval::Null)
+    }).unwrap_or(Zval::Null)
+}
+
+fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    with_data(&o, |d| {
+        arr.iter().nth(d.pos).map(|(k, _)| match k {
+            Key::Int(i) => Zval::Long(*i),
+            Key::Str(s) => Zval::Str(s.clone()),
+        }).unwrap_or(Zval::Null)
+    }).unwrap_or(Zval::Null)
+}
+
+fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    with_data(&o, |d| d.pos += 1);
+    Zval::Null
+}
+
+fn valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    with_data(&o, |d| Zval::Bool(d.pos < arr.len())).unwrap_or(Zval::Bool(false))
+}
+
+fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let offset = match arg(args, 0) {
+        Zval::Long(i) => i.max(0) as usize,
+        _ => 0,
+    };
+    with_data(&o, |d| {
+        if offset >= d.storage.len() {
+            vm.throw_error("OutOfBoundsException", format!("Seek position {} is out of range", offset));
+            return;
+        }
+        d.pos = offset;
+    });
+    Zval::Null
+}
+
+const ARRAY_OBJECT_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
+    ("__construct", construct),
+    ("offsetexists", offset_exists),
+    ("offsetget", offset_get),
+    ("offsetset", offset_set),
+    ("offsetunset", offset_unset),
+    ("append", append),
+    ("getarraycopy", get_array_copy),
+    ("count", count),
+    ("getflags", get_flags),
+    ("setflags", set_flags),
+    ("asort", asort),
+    ("ksort", ksort),
+    ("uasort", uasort),
+    ("uksort", uksort),
+    ("natsort", natsort),
+    ("natcasesort", natcasesort),
+    ("unserialize", unserialize),
+    ("serialize", serialize),
+    ("__serialize", php_serialize),
+    ("__unserialize", php_unserialize),
+    ("getiterator", get_iterator),
+    ("exchangearray", exchange_array),
+    ("setiteratorclass", set_iterator_class),
+    ("getiteratorclass", get_iterator_class),
+    ("__debuginfo", debug_info),
+];
+
+const ARRAY_ITERATOR_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
+    ("__construct", construct),
+    ("offsetexists", offset_exists),
+    ("offsetget", offset_get),
+    ("offsetset", offset_set),
+    ("offsetunset", offset_unset),
+    ("append", append),
+    ("getarraycopy", get_array_copy),
+    ("count", count),
+    ("getflags", get_flags),
+    ("setflags", set_flags),
+    ("asort", asort),
+    ("ksort", ksort),
+    ("uasort", uasort),
+    ("uksort", uksort),
+    ("natsort", natsort),
+    ("natcasesort", natcasesort),
+    ("unserialize", unserialize),
+    ("serialize", serialize),
+    ("__serialize", php_serialize),
+    ("__unserialize", php_unserialize),
+    ("__debuginfo", debug_info),
+    ("rewind", rewind),
+    ("current", current),
+    ("key", key),
+    ("next", next),
+    ("valid", valid),
+    ("seek", seek),
+];
+
+pub static ARRAY_OBJECT: BuiltinClass = BuiltinClass {
+    name: "arrayobject",
+    methods: ARRAY_OBJECT_METHODS,
+    create: Some(create),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+};
+
+pub static ARRAY_ITERATOR: BuiltinClass = BuiltinClass {
+    name: "arrayiterator",
+    methods: ARRAY_ITERATOR_METHODS,
+    create: Some(create),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+};

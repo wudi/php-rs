@@ -1,0 +1,97 @@
+//! ext/ctype and setlocale.
+
+use crate::func::BuiltinFn;
+use crate::vm::ops::to_long;
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+use super::arg;
+
+fn ctype_check(_vm: &mut Vm, a: &mut [Zval], kind: &str) -> Zval {
+    let v = &arg(a, 0);
+    let s = match v {
+        Zval::Long(i) if (-128..=255).contains(i) => vec![*i as u8],
+        Zval::Long(i) => i.to_string().into_bytes(),
+        Zval::Str(s) => s.as_bytes().to_vec(),
+        _ => Vec::new(),
+    };
+    let ok = !s.is_empty() && s.iter().all(|&c| match kind {
+        "digit" => c.is_ascii_digit(),
+        "alpha" => c.is_ascii_alphabetic(),
+        "alnum" => c.is_ascii_alphanumeric(),
+        "upper" => c.is_ascii_uppercase(),
+        "lower" => c.is_ascii_lowercase(),
+        "punct" => c.is_ascii_punctuation(),
+        "space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C),
+        "print" => (0x20..0x7F).contains(&c),
+        "graph" => (0x21..0x7F).contains(&c),
+        "xdigit" => c.is_ascii_hexdigit(),
+        _ => c < 0x20 || c == 0x7F, // cntrl
+    });
+    Zval::Bool(ok)
+}
+
+fn ctype_digit(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "digit") }
+fn ctype_alpha(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "alpha") }
+fn ctype_alnum(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "alnum") }
+fn ctype_upper(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "upper") }
+fn ctype_lower(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "lower") }
+fn ctype_punct(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "punct") }
+fn ctype_space(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "space") }
+fn ctype_print(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "print") }
+fn ctype_graph(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "graph") }
+fn ctype_xdigit(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "xdigit") }
+fn ctype_cntrl(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "cntrl") }
+
+fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if a.len() < 2 {
+        vm.throw_error("ArgumentCountError", &format!("setlocale() expects at least 2 arguments, {} given", a.len()));
+        return Zval::Null;
+    }
+    let cat = to_long(&arg(a, 0)) as libc::c_int;
+    for loc_arg in a[1..].to_vec() {
+        let cands: Vec<Zval> = match loc_arg.deref() {
+            Zval::Arr(arr) => arr.values().map(|v| v.deref()).collect(),
+            other => vec![other],
+        };
+        for c in cands {
+            let Some(s) = vm.to_zstr(&c) else { continue };
+            if let Some(r) = try_setlocale(cat, s.as_bytes()) {
+                return Zval::Str(ZStr::new(r));
+            }
+        }
+    }
+    Zval::Bool(false)
+}
+
+fn try_setlocale(cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
+    let query = loc == b"0";
+    if !query && loc.len() >= 255 {
+        return None;
+    }
+    let c = std::ffi::CString::new(loc).ok()?;
+    let r = unsafe {
+        libc::setlocale(cat, if query { std::ptr::null() } else { c.as_ptr() })
+    };
+    if r.is_null() {
+        None
+    } else {
+        let s = unsafe { std::ffi::CStr::from_ptr(r) };
+        Some(s.to_bytes().to_vec())
+    }
+}
+
+pub const FUNCS: &[(&str, BuiltinFn)] = &[
+    ("ctype_digit", ctype_digit),
+    ("ctype_alpha", ctype_alpha),
+    ("ctype_alnum", ctype_alnum),
+    ("ctype_upper", ctype_upper),
+    ("ctype_lower", ctype_lower),
+    ("ctype_punct", ctype_punct),
+    ("ctype_space", ctype_space),
+    ("ctype_print", ctype_print),
+    ("ctype_graph", ctype_graph),
+    ("ctype_xdigit", ctype_xdigit),
+    ("ctype_cntrl", ctype_cntrl),
+    ("setlocale", setlocale),
+];

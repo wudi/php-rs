@@ -5,6 +5,7 @@ pub mod array;
 pub mod classes;
 pub mod classobj;
 pub mod constants;
+pub mod datetime;
 pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
@@ -12,12 +13,15 @@ pub mod fiber;
 pub mod funcs;
 pub mod json;
 pub mod lazy;
+pub mod locale;
 pub mod math;
+pub mod mbstring;
 pub mod output;
 pub mod parse_error;
 pub mod pcre;
 pub mod serialize;
 pub mod signature;
+pub mod spl_array;
 pub mod string;
 pub mod stubs;
 pub mod var;
@@ -87,6 +91,9 @@ pub fn register(vm: &mut Vm) {
         var::FUNCS,
         serialize::FUNCS,
         math::FUNCS,
+        datetime::FUNCS,
+        locale::FUNCS,
+        mbstring::FUNCS,
         output::FUNCS,
         funcs::FUNCS,
         classobj::FUNCS,

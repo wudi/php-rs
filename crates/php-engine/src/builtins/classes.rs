@@ -24,6 +24,8 @@ static REGISTRY: &[&BuiltinClass] = &[
         &super::classobj::STDCLASS,
         &super::fiber::FIBER,
         &super::fiber::FIBER_ERROR,
+        &super::spl_array::ARRAY_OBJECT,
+        &super::spl_array::ARRAY_ITERATOR,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -220,14 +222,29 @@ pub fn in_clone_scope(vm: &Vm, o: &ZObj) -> bool {
     vm.ext.clone_stack.last().is_some_and(|p| *p == o.as_ptr())
 }
 
-pub fn has_native_iterator(_o: &ZObj) -> bool {
-    false
+pub fn has_native_iterator(o: &ZObj) -> bool {
+    super::spl_array::is_spl_array(o)
 }
 
-pub fn native_iterate(_vm: &mut Vm, _it: &ZObj, _f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool) -> Option<()> {
+pub fn native_iterate(vm: &mut Vm, it: &ZObj, f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool) -> Option<()> {
+    if super::spl_array::is_spl_array(it) {
+        super::spl_array::with_data(it, |d| {
+            d.pos = 0;
+            for (k, v) in d.storage.iter() {
+                if !f(vm, k.to_zval(), v.clone()) {
+                    break;
+                }
+            }
+        });
+        return Some(());
+    }
     None
 }
 
-pub fn native_iter_array(_vm: &mut Vm, _it: &ZObj) -> Option<Rc<ZArray>> {
+pub fn native_iter_array(vm: &mut Vm, it: &ZObj) -> Option<Rc<ZArray>> {
+    if super::spl_array::is_spl_array(it) {
+        return super::spl_array::with_data(it, |d| d.storage.clone());
+    }
+    let _ = vm;
     None
 }
