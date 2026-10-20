@@ -567,6 +567,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"reflection"
             | b"random"
             | b"hash"
+            | b"curl"
     ))
 }
 
@@ -582,6 +583,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "standard",
             "json",
             "hash",
+            "curl",
         ]
         .iter()
         .map(|s| Zval::from(*s))

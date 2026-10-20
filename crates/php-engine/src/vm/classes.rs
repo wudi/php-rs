@@ -845,14 +845,21 @@ impl Vm {
 
         // ZEND_ACC_NOT_SERIALIZABLE: @not-serializable stubs, anonymous
         // classes, and anything extending them
+        let lc_name = name.to_ascii_lowercase();
         if decl.flags & cflags::ANON != 0
             || parent
                 .as_ref()
                 .is_some_and(|p| p.flags & cflags::NOT_SERIALIZABLE != 0)
             || (decl.flags & cflags::INTERNAL != 0
-                && crate::builtins::stubs::is_not_serializable(&name.to_ascii_lowercase()))
+                && crate::builtins::stubs::is_not_serializable(&lc_name))
         {
             flags |= cflags::NOT_SERIALIZABLE;
+        }
+        // `@strict-properties`: dynamic properties throw (vm/objects.rs)
+        if decl.flags & cflags::INTERNAL != 0
+            && crate::builtins::stubs::is_strict_properties(&lc_name)
+        {
+            flags |= cflags::NO_DYNAMIC_PROPERTIES;
         }
         let magic = build_magic(&b.methods);
         let n_slots = b.slots.len();

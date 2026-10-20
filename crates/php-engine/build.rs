@@ -39,6 +39,7 @@ fn main() {
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();
     let mut classes: BTreeMap<String, String> = BTreeMap::new();
     let mut not_serializable: Vec<String> = Vec::new();
+    let mut strict_properties: Vec<String> = Vec::new();
     let mut files: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -122,11 +123,12 @@ fn main() {
                     while k > 0 && !lines[k].trim_start().starts_with("/**") {
                         k -= 1;
                     }
-                    if lines[k..attr_start]
-                        .iter()
-                        .any(|l| l.contains("@not-serializable"))
-                    {
+                    let doc = &lines[k..attr_start];
+                    if doc.iter().any(|l| l.contains("@not-serializable")) {
                         not_serializable.push(full.to_ascii_lowercase());
+                    }
+                    if doc.iter().any(|l| l.contains("@strict-properties")) {
+                        strict_properties.push(full.to_ascii_lowercase());
                     }
                 }
                 let snippet = if ns.is_empty() {
@@ -156,6 +158,28 @@ fn main() {
     out.push_str(&format!(
         "pub static NOT_SERIALIZABLE: &[&str] = &{not_serializable:?};\n"
     ));
+    strict_properties.sort();
+    out.push_str(&format!(
+        "pub static STRICT_PROPERTIES: &[&str] = &{strict_properties:?};\n"
+    ));
     let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("stubs_gen.rs");
     fs::write(dest, out).unwrap();
+
+    // The curl crate links `-l curl`, which on macOS resolves to the system
+    // libcurl. The reference PHP uses Homebrew's, so prefer it when present.
+    // shortcut: only the Homebrew prefix is checked; set CURL_LIB_DIR for any
+    // other install, otherwise the system libcurl is used.
+    let curl_lib = std::env::var("CURL_LIB_DIR")
+        .ok()
+        .filter(|p| Path::new(p).join("libcurl.dylib").exists())
+        .or_else(|| {
+            let brew = "/opt/homebrew/opt/curl/lib";
+            Path::new(brew)
+                .join("libcurl.dylib")
+                .exists()
+                .then(|| brew.to_string())
+        });
+    if let Some(dir) = curl_lib {
+        println!("cargo:rustc-link-search=native={dir}");
+    }
 }
