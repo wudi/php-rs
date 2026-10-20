@@ -45,6 +45,18 @@ fn strlen(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(s(args, 0).len() as i64)
 }
 
+fn urlencode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let mut out = Vec::new();
+    for b in s(args, 0).as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(*b),
+            b' ' => out.push(b'+'),
+            _ => out.extend_from_slice(format!("%{b:02X}").as_bytes()),
+        }
+    }
+    zs(out)
+}
+
 fn str_repeat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
     let n = l(args, 1, 0);
@@ -1876,6 +1888,7 @@ fn md5_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("strlen", strlen),
+    ("urlencode", urlencode),
     ("str_repeat", str_repeat),
     ("substr", substr),
     ("strpos", strpos),

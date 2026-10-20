@@ -1415,6 +1415,7 @@ impl<'e> Compiler<'e> {
         } else {
             match &source.kind {
                 ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => Operand::Cv(self.lookup_cv(n)),
+                ExprKind::Var(n) if n == b"this" => self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused),
                 _ => self.compile_fetch_ref(source)?,
             }
         };

@@ -57,6 +57,19 @@ fn function_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(vm.find_function(&n).is_some())
 }
 
+fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    let mode = vm.zval_to_bytes_silent(&arg(args, 1));
+    if mode.starts_with(b"r") && std::fs::File::open(String::from_utf8_lossy(&path).as_ref()).is_ok() {
+        return Zval::Long(1);
+    }
+    vm.warn(format!(
+        "fopen({}): Failed to open stream: No such file or directory",
+        String::from_utf8_lossy(&path),
+    ));
+    Zval::Bool(false)
+}
+
 fn is_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let syntax_only = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
@@ -511,6 +524,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("func_num_args", func_num_args),
     ("func_get_arg", func_get_arg),
     ("function_exists", function_exists),
+    ("fopen", fopen),
     ("is_callable", is_callable),
     ("call_user_func", call_user_func),
     ("call_user_func_array", call_user_func_array),

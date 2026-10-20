@@ -65,6 +65,12 @@ impl Vm {
         self.output_write_below(level, &out);
     }
 
+    /// Discard a buffer after notifying its handler of a clean operation.
+    pub fn ob_clean_level(&mut self, level: usize) {
+        let data = std::mem::take(&mut self.ob[level].data);
+        self.ob_apply_handler(level, data, OB_CLEAN);
+    }
+
     /// Pop the top buffer, optionally flushing its contents down.
     pub fn ob_end(&mut self, flush: bool) -> Option<Vec<u8>> {
         let level = self.ob.len().checked_sub(1)?;

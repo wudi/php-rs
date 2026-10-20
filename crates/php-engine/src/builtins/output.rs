@@ -87,16 +87,13 @@ fn ob_end_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn ob_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    match vm.ob.last_mut() {
-        Some(b) => {
-            b.data.clear();
-            Zval::Bool(true)
-        }
-        None => {
-            vm.notice("ob_clean(): Failed to delete buffer. No buffer to delete");
-            Zval::Bool(false)
-        }
+    if vm.ob.is_empty() {
+        vm.notice("ob_clean(): Failed to delete buffer. No buffer to delete");
+        return Zval::Bool(false);
     }
+    let level = vm.ob.len() - 1;
+    vm.ob_clean_level(level);
+    Zval::Bool(true)
 }
 
 fn ob_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {

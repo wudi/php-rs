@@ -1,11 +1,12 @@
 //! ext/date (UTC subset: date, gmdate, strtotime, mktime, time).
 
 use crate::func::BuiltinFn;
+use crate::object::Extra;
 use crate::vm::ops::to_long;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-use super::arg;
+use super::{arg, BuiltinClass};
 
 /// days since epoch from civil (year, month, day).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -197,6 +198,24 @@ fn strtotime(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
+fn date_default_timezone_set(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::Bool(true)
+}
+
+fn datetime_construct(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::Null
+}
+
+pub static DATETIME: BuiltinClass = BuiltinClass {
+    name: "datetime",
+    methods: &[("__construct", datetime_construct)],
+    create: Some(|_, _| Extra::None),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+};
+
 fn mktime(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let h = to_long(&arg(a, 0));
     let m = a.get(1).map(to_long).unwrap_or(0);
@@ -211,5 +230,6 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("date", date),
     ("gmdate", gmdate),
     ("strtotime", strtotime),
+    ("date_default_timezone_set", date_default_timezone_set),
     ("mktime", mktime),
 ];

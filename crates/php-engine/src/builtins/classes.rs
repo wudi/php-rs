@@ -17,6 +17,7 @@ static REGISTRY: &[&BuiltinClass] = &[
         &super::exceptions::EXCEPTION,
         &super::exceptions::ERROR,
         &super::exceptions::ERROR_EXCEPTION,
+        &super::datetime::DATETIME,
         &super::funcs::CLOSURE,
         &super::funcs::GENERATOR,
         &super::enums::UNIT_ENUM,
