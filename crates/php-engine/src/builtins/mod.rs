@@ -19,6 +19,7 @@ pub mod mbstring;
 pub mod output;
 pub mod parse_error;
 pub mod pcre;
+pub mod reflection;
 pub mod serialize;
 pub mod signature;
 pub mod spl_array;

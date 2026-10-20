@@ -26,6 +26,17 @@ static REGISTRY: &[&BuiltinClass] = &[
         &super::fiber::FIBER_ERROR,
         &super::spl_array::ARRAY_OBJECT,
         &super::spl_array::ARRAY_ITERATOR,
+        &super::reflection::REFLECTION_CLASS,
+        &super::reflection::REFLECTION_OBJECT,
+        &super::reflection::REFLECTION_FUNCTION_ABSTRACT,
+        &super::reflection::REFLECTION_METHOD,
+        &super::reflection::REFLECTION_FUNCTION,
+        &super::reflection::REFLECTION_PARAMETER,
+        &super::reflection::REFLECTION_PROPERTY,
+        &super::reflection::REFLECTION_TYPE,
+        &super::reflection::REFLECTION_NAMED_TYPE,
+        &super::reflection::REFLECTION_ATTRIBUTE,
+        &super::reflection::REFLECTION_EXCEPTION,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
