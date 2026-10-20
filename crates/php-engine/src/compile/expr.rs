@@ -172,6 +172,12 @@ impl<'e> Compiler<'e> {
             ExprKind::Str(s) => Ok(self.lit_str(s)),
             ExprKind::Encaps(parts) => self.compile_encaps(parts),
             ExprKind::ShellExec(parts) => {
+                // zend_compile_shell_exec: E_DEPRECATED at compile time.
+                self.compile_warning(
+                    crate::vm::errors::E::DEPRECATED,
+                    "The backtick (`) operator is deprecated, use shell_exec() instead",
+                    line,
+                );
                 let s = self.compile_encaps(parts)?;
                 let name = self.lit_str(b"shell_exec");
                 self.emit(

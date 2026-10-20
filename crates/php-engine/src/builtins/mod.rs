@@ -9,6 +9,7 @@ pub mod datetime;
 pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
+pub mod exec;
 pub mod fiber;
 pub mod funcs;
 pub mod json;
@@ -113,6 +114,7 @@ pub fn register(vm: &mut Vm) {
         constants::FUNCS,
         json::FUNCS,
         pcre::FUNCS,
+        exec::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
