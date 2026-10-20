@@ -165,6 +165,14 @@ fn get_defined_functions(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
+fn get_included_files(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::arr(vm.included_order.iter().cloned().map(Zval::Str).collect())
+}
+
+fn get_defined_vars(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::arr(vm.frame_symbols(vm.caller_frame_idx()))
+}
+
 // ---- Closure -------------------------------------------------------------------------------------------
 
 /// Closure debug info: name/file/line (+ static, this, parameter).
@@ -624,4 +632,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("forward_static_call", forward_static_call),
     ("forward_static_call_array", forward_static_call_array),
     ("get_defined_functions", get_defined_functions),
+    ("get_defined_vars", get_defined_vars),
+    ("get_included_files", get_included_files),
+    ("get_required_files", get_included_files),
 ];

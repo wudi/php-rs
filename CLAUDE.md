@@ -13,9 +13,14 @@ Zend does it (`zend_language_scanner.l`, `zend_language_parser.y`, `zend_compile
 
 ```bash
 cargo build --release                 # test scripts expect target/release/php-rs
-cargo test                            # unit tests (lexer, parser, engine)
+cargo test                            # all Rust unit and doc tests
+cargo test -p php-lexer <name>        # one lexer test
+cargo test -p php-parser <name>       # one parser test
+cargo fmt --check                     # required formatting check
+cargo fmt                             # apply rustfmt.toml formatting
 
 target/release/php-rs --run f.php     # execute
+target/release/php-rs f.php args...   # default execution form; remaining args become $argv
 target/release/php-rs --tokens f.php  # token dump (like PhpToken::tokenize)
 target/release/php-rs --ast f.php     # debug-print the AST
 target/release/php-rs --check f.php   # syntax check (like php -l)
@@ -23,15 +28,19 @@ target/release/php-rs --parse-all *.php
 
 # Differential suite: every tests/cases/**/*.php is run through php-rs and `$REF_PHP -n`;
 # merged stdout+stderr must match. No expected-output files are stored.
-REF_PHP=/usr/bin/php tests/run.sh     # default REF_PHP is /opt/homebrew/bin/php
-tests/run_phpt.sh <php-src test dir>  # runs php-src .phpt files (BIN path is hardcoded; edit it)
-scripts/diff_lexer.py  [php-src dir] [ref php]   # lexer vs PhpToken::tokenize
+REF_PHP=/opt/homebrew/bin/php tests/run.sh
+REF_PHP=/opt/homebrew/bin/php tests/run_phpt.sh /Users/eagle/Sourcecode/php-src/tests/lang
+scripts/diff_phpt.py -v /Users/eagle/Sourcecode/php-src/tests/lang/example.phpt
+python3 -I scripts/diff_lexer.py  [php-src dir] [ref php]   # lexer vs PhpToken::tokenize
 scripts/diff_parser.py [php-src dir] [ref php]   # parser accept/reject vs php -l
 ```
 
-To check a single case, diff `target/release/php-rs --run x.php` against `php -n x.php`. Note:
-`tests/README.md` mentions `./run.sh update`, but `run.sh` does not implement it. Formatting
-uses `rustfmt.toml` (edition 2024).
+`tests/run.sh` discovers `tests/cases/**/*.php`, builds no binary itself, and compares merged
+stdout/stderr against `REF_PHP -n`; build release first. A `// requires: extension` line skips
+a case when the reference PHP lacks that extension. `tests/run_phpt.sh` only supports the PHPT
+sections it does not skip and forwards each `--INI--` entry as `-d`. To check one differential
+case, compare `target/release/php-rs --run x.php` with `php -n x.php` directly. Formatting uses
+`rustfmt.toml` (edition 2024).
 
 ## Architecture
 
@@ -47,8 +56,11 @@ crate under `crates/`:
   tree and builds `php_ast` nodes, keyed by rule name. Grammar changes go in `zend.y`; AST
   construction goes in `tree.rs`. Literal decoding is in `lit.rs`.
 - **php-ast**: `Expr`/`Stmt` types, each carrying a source line.
-- **php-engine**: the Zend-modelled compiler and VM. `compile/` turns AST into opcodes,
-  `vm/` executes zvals/frames, and `builtins/` implements extension functions and classes.
+- **php-engine**: the sole runtime. `compile/` turns AST into Zend-like op arrays (`opcode.rs`),
+  `vm/` executes zvals, call frames, errors, includes/eval, generators, fibers and GC, and
+  `builtins/` implements extension functions/classes. Builtin signatures are compiled from the
+  php-src stubs in `stubs/`; native behavior is registered in `builtins/mod.rs` and native class
+  behavior in `builtins/classes.rs`.
 - **php-cli**: the `php-rs` binary. `--run` and the default file invocation execute through
   `php_engine::Vm`; buffered output is owned by the VM.
 
@@ -58,8 +70,9 @@ Cross-cutting details:
   synced into `globals`.
 - By-ref call arguments are resolved at the call site at runtime (`arg_refs`/`arg_paths` on
   `Op`, like Zend's `FETCH_DIM_FUNC_ARG`), because the callee isn't known at compile time.
-- To add a feature, write a `tests/cases/<area>/*.php` case and make its output match the
-  reference php. Commit messages describe the PHP semantics that now match.
+- To add or correct behavior, add a focused `tests/cases/<area>/*.php` differential case. For
+  php-src regressions, retain the extracted case under `tests/cases/php_src_lang/` and run the
+  original `.phpt` against the local source tree as well.
 
 ## gstack (REQUIRED — global install)
 

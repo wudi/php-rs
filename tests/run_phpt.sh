@@ -31,3 +31,4 @@ for f in "$DIR"/*.phpt; do
 done
 echo "passed $pass, failed $fail, skipped $skip"
 [ -n "$xfail" ] && echo "$xfail" | tr ' ' '\n' | grep -v '^$' | head -50
+[ "$fail" -eq 0 ]

@@ -50,6 +50,13 @@ fn restore_error_handler(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+fn get_error_handler(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    vm.error_handlers
+        .last()
+        .map(|(handler, _)| handler.clone())
+        .unwrap_or(Zval::Null)
+}
+
 fn set_exception_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let cb = arg(a, 0);
     if !cb.is_null() && !vm.is_callable(&cb, None) {
@@ -73,6 +80,10 @@ fn set_exception_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn restore_exception_handler(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     vm.exception_handlers.pop();
     Zval::Bool(true)
+}
+
+fn get_exception_handler(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    vm.exception_handlers.last().cloned().unwrap_or(Zval::Null)
 }
 
 fn trigger_error(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -596,8 +607,10 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("error_reporting", error_reporting),
     ("set_error_handler", set_error_handler),
     ("restore_error_handler", restore_error_handler),
+    ("get_error_handler", get_error_handler),
     ("set_exception_handler", set_exception_handler),
     ("restore_exception_handler", restore_exception_handler),
+    ("get_exception_handler", get_exception_handler),
     ("trigger_error", trigger_error),
     ("user_error", trigger_error),
     ("error_log", error_log),
