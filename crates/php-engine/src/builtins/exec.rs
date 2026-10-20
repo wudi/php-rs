@@ -417,12 +417,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut entries: Vec<(usize, ProcDesc)> = Vec::new();
     // (fd, parent pipe end) kept for $pipes; (fd, target) resolved after
     let mut parent_ends: Vec<(usize, OwnedFd)> = Vec::new();
-    // parent ends that are bidirectional (socketpair, pty master): the $pipes
-    // stream is readable AND writable (proc_open.c mode_flags O_RDWR -> "r+")
-    let mut duplex: Vec<(usize, OwnedFd)> = Vec::new();
     let mut redirects: Vec<(usize, i32)> = Vec::new();
-    // proc_open.c:1247: one pty per call, shared by every "pty" descriptor
-    let mut pty: Option<(OwnedFd, OwnedFd)> = None;
     for (k, v) in desc.iter() {
         let Key::Int(fd) = k else {
             vm.arg_value_error(2, "must be an integer indexed array");
@@ -487,55 +482,6 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     }
                 }
             }
-            b"null" => {
-                // proc_open.c:1005 set_proc_descriptor_to_blackhole: /dev/null
-                // stays type STD, so the parent gets no $pipes entry
-                match std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open("/dev/null")
-                {
-                    Ok(f) => ProcDesc::Raw(f.into()),
-                    Err(e) => {
-                        vm.warn(format!("proc_open(): Failed to open /dev/null: {e}"));
-                        return Zval::Bool(false);
-                    }
-                }
-            }
-            b"socket" => {
-                // proc_open.c:963 set_proc_descriptor_to_socket: one socketpair
-                // per descriptor; parent end is readable and writable
-                let Some((parentend, childend)) = make_socketpair(vm) else {
-                    return Zval::Bool(false);
-                };
-                entries.push((fd, ProcDesc::Raw(childend)));
-                duplex.push((fd, parentend));
-                continue;
-            }
-            b"pty" => {
-                // proc_open.c:861 set_proc_descriptor_to_pty: the first "pty"
-                // spec opens the pty; every spec dup's the same slave/master
-                let (master, slave) = match &pty {
-                    Some((m, s)) => (m.as_raw_fd(), s.as_raw_fd()),
-                    None => {
-                        let Some((m, s)) = open_pty(vm) else {
-                            return Zval::Bool(false);
-                        };
-                        pty = Some((m, s));
-                        let (m, s) = pty.as_ref().unwrap();
-                        (m.as_raw_fd(), s.as_raw_fd())
-                    }
-                };
-                let Some(childend) = dup_fd(vm, slave, fd) else {
-                    return Zval::Bool(false);
-                };
-                let Some(parentend) = dup_fd(vm, master, fd) else {
-                    return Zval::Bool(false);
-                };
-                entries.push((fd, ProcDesc::Raw(childend)));
-                duplex.push((fd, parentend));
-                continue;
-            }
             b"redirect" => {
                 // proc_open.c:1077: target must be an int, checked later so it
                 // can reference descriptors parsed after this one.
@@ -554,8 +500,10 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 continue;
             }
             other => {
+                // shortcut: ["pty"] is unsupported (proc_open.c:858 needs
+                // openpty from libutil); pty users get the warning below
                 vm.warn(format!(
-                    "proc_open(): {} is not a valid descriptor spec/mode",
+                    "{} is not a valid descriptor spec/mode",
                     String::from_utf8_lossy(other)
                 ));
                 return Zval::Bool(false);
@@ -693,27 +641,6 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             ),
         ));
     }
-    // socketpair parent ends and pty masters: mode "r+" (proc_open.c:1506)
-    for (fd, end) in duplex {
-        pipe_ends.push((
-            fd,
-            make_resource(
-                vm,
-                ResourceKind::Stream(Stream {
-                    data: StreamData::Duplex(std::fs::File::from(end)),
-                    path: ZStr::empty(),
-                    mode: ZStr::from("r+"),
-                    readable: true,
-                    writable: true,
-                    eof: false,
-                    position: 0,
-                }),
-            ),
-        ));
-    }
-    // the original pty ends are dropped here, like proc_open.c:1573 closes
-    // pty_master_fd/pty_slave_fd after the per-descriptor dups are taken
-    drop(pty);
 
     // $pipes is by-ref; fresh arrays replace non-arrays like exec's $output
     if let Some(Zval::Ref(r)) = args.get(2) {
@@ -771,51 +698,6 @@ fn dup_fd(vm: &mut Vm, from: libc::c_int, nindex: usize) -> Option<std::os::unix
         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
     }
     Some(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) })
-}
-
-/// proc_open.c:963 set_proc_descriptor_to_socket. (parent end, child end)
-fn make_socketpair(vm: &mut Vm) -> Option<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
-        vm.warn(format!(
-            "proc_open(): Unable to create socket pair: {}",
-            std::io::Error::last_os_error()
-        ));
-        return None;
-    }
-    // only the parent end is cloexec (proc_open.c:975)
-    unsafe { libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC) };
-    let [parent, child] = fds;
-    Some(unsafe { (OwnedFd::from_raw_fd(parent), OwnedFd::from_raw_fd(child)) })
-}
-
-/// proc_open.c:75 openpty: macOS exports it from libSystem, so a plain extern
-/// resolves it. NULL termios/winsize gives the defaults (ECHO and ONLCR on),
-/// which is what php-src relies on ("hi" comes back as "hi\r\n").
-unsafe extern "C" {
-    fn openpty(
-        amaster: *mut libc::c_int,
-        aslave: *mut libc::c_int,
-        name: *mut libc::c_char,
-        termp: *const libc::c_void,
-        winp: *const libc::c_void,
-    ) -> libc::c_int;
-}
-
-/// proc_open.c:861 set_proc_descriptor_to_pty. (master, slave)
-fn open_pty(vm: &mut Vm) -> Option<(OwnedFd, OwnedFd)> {
-    let mut master = 0 as libc::c_int;
-    let mut slave = 0 as libc::c_int;
-    if unsafe { openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }
-        != 0
-    {
-        vm.warn(format!(
-            "proc_open(): Could not open PTY (pseudoterminal): {}",
-            std::io::Error::last_os_error()
-        ));
-        return None;
-    }
-    Some(unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) })
 }
 
 /// proc_open.c:900 set_proc_descriptor_to_pipe.
