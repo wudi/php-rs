@@ -15,6 +15,9 @@ pub enum StreamData {
     /// pipe end taken out of a `std::process::Child` at proc_open time
     PipeRead(Box<dyn Read + Send>),
     PipeWrite(Box<dyn Write + Send>),
+    /// bidirectional fd: proc_open socketpair parent end or pty master
+    /// (proc_open.c DESCRIPTOR_TYPE_SOCKET / pty O_RDWR parentend)
+    Duplex(std::fs::File),
     /// php://memory (main/streams/memory.c) and data:// contents; `smax` is
     /// the php://temp spill threshold (usize::MAX means never spill).
     Memory {
@@ -128,6 +131,7 @@ impl Stream {
             StreamData::File(f) => f.read(&mut buf),
             StreamData::Stdin => std::io::stdin().read(&mut buf),
             StreamData::PipeRead(p) => p.read(&mut buf),
+            StreamData::Duplex(f) => f.read(&mut buf),
             StreamData::Memory {
                 buf: m, pos, spill, ..
             } => {
@@ -249,6 +253,7 @@ impl Stream {
                 Some(data.len())
             }
             StreamData::PipeWrite(p) => p.write_all(data).ok().map(|_| data.len()),
+            StreamData::Duplex(f) => f.write_all(data).ok().map(|_| data.len()),
             StreamData::Memory {
                 buf,
                 pos,
@@ -374,6 +379,7 @@ impl Stream {
         match &mut self.data {
             StreamData::File(f) => f.flush().is_ok(),
             StreamData::PipeWrite(p) => p.flush().is_ok(),
+            StreamData::Duplex(f) => f.flush().is_ok(),
             StreamData::Stdout | StreamData::Stderr => true,
             StreamData::Memory { spill, .. } => match spill {
                 Some(f) => f.flush().is_ok(),
