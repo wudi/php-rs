@@ -358,6 +358,36 @@ fn get_include_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Str(vm.include_path.clone())
 }
 
+fn getcwd(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::Str(vm.cwd.clone())
+}
+
+fn chdir(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = vm.zval_to_bytes_silent(&arg(a, 0));
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&path));
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&vm.cwd)).join(path)
+    };
+    match std::fs::canonicalize(&path) {
+        Ok(path) if path.is_dir() => {
+            vm.cwd = ZStr::from(path.to_string_lossy().into_owned());
+            Zval::Bool(true)
+        }
+        Ok(_) => chdir_error(vm, libc::ENOTDIR),
+        Err(e) => chdir_error(vm, e.raw_os_error().unwrap_or(0)),
+    }
+}
+
+fn chdir_error(vm: &mut Vm, errno: libc::c_int) -> Zval {
+    let msg = unsafe { std::ffi::CStr::from_ptr(libc::strerror(errno)) }.to_string_lossy();
+    vm.warn(format!("chdir(): {msg} (errno {errno})"));
+    Zval::Bool(false)
+}
+
 fn gc_collect_cycles(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(vm.gc_collect_cycles())
 }
@@ -649,6 +679,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("extension_loaded", extension_loaded),
     ("get_loaded_extensions", get_loaded_extensions),
     ("getmypid", getmypid),
+    ("getcwd", getcwd),
+    ("chdir", chdir),
     ("sys_get_temp_dir", sys_get_temp_dir),
     ("headers_sent", noop_false),
     ("header", noop_null),
