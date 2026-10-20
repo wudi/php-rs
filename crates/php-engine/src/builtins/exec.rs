@@ -806,8 +806,15 @@ unsafe extern "C" {
 fn open_pty(vm: &mut Vm) -> Option<(OwnedFd, OwnedFd)> {
     let mut master = 0 as libc::c_int;
     let mut slave = 0 as libc::c_int;
-    if unsafe { openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }
-        != 0
+    if unsafe {
+        openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } != 0
     {
         vm.warn(format!(
             "proc_open(): Could not open PTY (pseudoterminal): {}",
@@ -919,6 +926,15 @@ fn proc_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let ResourceKind::Process(mut p) = prev else {
         return Zval::Long(-1);
     };
+    // proc_open.c waitpid_cached stores the status only for a clean exit.
+    // A signaled status seen by proc_get_status is not cached, so the waitpid
+    // here gets ECHILD and pclose_ret is -1.
+    if p.cached {
+        return Zval::Long(p.exitcode);
+    }
+    if p.signaled {
+        return Zval::Long(-1);
+    }
     // close our child-side pipe ends to avoid deadlock, then reap
     drop(p.child.stdin.take());
     drop(p.child.stdout.take());
@@ -927,10 +943,10 @@ fn proc_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Ok(st) => {
             use std::os::unix::process::ExitStatusExt;
             let raw = st.into_raw() as libc::c_int;
+            // proc_open.c:329: WIFEXITED collapses to the exit code, anything
+            // else (a signal) is the raw wait status
             if libc::WIFEXITED(raw) {
                 Zval::Long(libc::WEXITSTATUS(raw) as i64)
-            } else if libc::WIFSIGNALED(raw) {
-                Zval::Long(-1)
             } else {
                 Zval::Long(raw as i64)
             }

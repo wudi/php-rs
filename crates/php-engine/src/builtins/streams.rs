@@ -399,7 +399,17 @@ fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         return Zval::Str(ZStr::empty());
     }
-    match s.read_exact_up_to(len as usize) {
+    // streams.c:800: plain files, memory and temp read until `len` or EOF.
+    // Every other stream (pipe, socket, pty) returns after one read so a
+    // short result is not followed by a read that blocks until the writer
+    // closes.
+    let greedy = matches!(s.data, StreamData::File(_) | StreamData::Memory { .. });
+    let got = if greedy {
+        s.read_exact_up_to(len as usize)
+    } else {
+        s.read_some(len as usize)
+    };
+    match got {
         Some(b) => Zval::Str(ZStr::new(b)),
         None => Zval::Bool(false),
     }

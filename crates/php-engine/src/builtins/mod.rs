@@ -12,6 +12,7 @@ pub mod errfuncs;
 pub mod exceptions;
 pub mod exec;
 pub mod fiber;
+pub mod fs;
 pub mod funcs;
 pub mod json;
 pub mod lazy;
@@ -96,6 +97,10 @@ pub struct ExtState {
     pub fiber_chain: Vec<ZObj>,
     /// the error_reporting INI value (unaffected by `@`)
     pub ini_error_reporting: Option<i64>,
+    /// `BG(umask)`: applied to files and directories this VM creates
+    pub umask: u32,
+    /// filestat.c stat cache, keyed by the path string passed in
+    pub stat_cache: std::collections::HashMap<Vec<u8>, fs::StatBuf>,
 }
 
 /// Register every native function name.
@@ -119,6 +124,7 @@ pub fn register(vm: &mut Vm) {
         exec::FUNCS,
         streams::FUNCS,
         csv::FUNCS,
+        fs::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

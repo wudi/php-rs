@@ -1,0 +1,1794 @@
+//! ext/standard/file.c, filestat.c, string.c (path functions), dir.c.
+
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+
+use super::{arg, has_arg};
+use crate::array::{Key, ZArray};
+use crate::func::BuiltinFn;
+use crate::resource::{ResourceKind, Stream, StreamData, make_resource, stream_of};
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+/// Open directory handles (dir.c). Kept out of `resource.rs`, which this
+/// branch must not touch: the resource is an ordinary stream and the entry
+/// list lives here, keyed by the resource id.
+fn dir_table() -> &'static std::sync::Mutex<std::collections::HashMap<i64, DirData>> {
+    use std::sync::OnceLock;
+    static DIRS: OnceLock<std::sync::Mutex<std::collections::HashMap<i64, DirData>>> =
+        OnceLock::new();
+    DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// `Zval::Arr` from a freshly built array.
+fn arr(a: ZArray) -> Zval {
+    Zval::from(a)
+}
+
+/// `strerror` text, which is what PHP prints (Rust's adds "(os error N)").
+fn os_error_text(code: i32) -> String {
+    let p = unsafe { libc::strerror(code) };
+    if p.is_null() {
+        return format!("Unknown error {code}");
+    }
+    unsafe { std::ffi::CStr::from_ptr(p) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn path_bytes(vm: &Vm, v: &Zval) -> Vec<u8> {
+    vm.zval_to_bytes_silent(v)
+}
+
+fn os_path(b: &[u8]) -> &std::ffi::OsStr {
+    std::ffi::OsStr::from_bytes(b)
+}
+
+/// PHP resolves relative paths against the VM cwd, not the process cwd.
+fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
+    // an empty path is the cwd, same as "." (vcwd_realpath)
+    if p.starts_with(b"/") {
+        p.to_vec()
+    } else {
+        let mut out = vm.cwd.as_bytes().to_vec();
+        if !out.ends_with(b"/") {
+            out.push(b'/');
+        }
+        out.extend_from_slice(p);
+        out
+    }
+}
+
+// ---- Group A: path strings (string.c:php_basename, zend_compile.c:zend_dirname) ----
+
+/// php_basename (string.c:1368), ASCII-compatible locale path only.
+fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut end = s.len() - 1;
+    while end > 0 && s[end] == b'/' {
+        end -= 1;
+    }
+    if s[end] == b'/' {
+        return Vec::new();
+    }
+    end += 1;
+    let mut start = end;
+    while start > 0 && s[start - 1] != b'/' {
+        start -= 1;
+    }
+    if !suffix.is_empty() && suffix.len() < end - start && s[start..end].ends_with(suffix) {
+        end -= suffix.len();
+    }
+    s[start..end].to_vec()
+}
+
+/// zend_dirname (zend_compile.c:2177): mutates `path` in place and returns the
+/// new length. One level only; the caller loops for `$levels`.
+fn zend_dirname(path: &mut Vec<u8>) -> usize {
+    let len = path.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut end = len - 1;
+    while path[end] == b'/' {
+        if end == 0 {
+            path.truncate(1);
+            return 1;
+        }
+        end -= 1;
+    }
+    while path[end] != b'/' {
+        if end == 0 {
+            path[0] = b'.';
+            path.truncate(1);
+            return 1;
+        }
+        end -= 1;
+    }
+    while path[end] == b'/' {
+        if end == 0 {
+            path.truncate(1);
+            return 1;
+        }
+        end -= 1;
+    }
+    path.truncate(end + 1);
+    end + 1
+}
+
+fn basename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let suffix = if has_arg(args, 1) {
+        path_bytes(vm, &arg(args, 1))
+    } else {
+        Vec::new()
+    };
+    Zval::Str(ZStr::new(php_basename(&path, &suffix)))
+}
+
+fn dirname(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let mut path = path_bytes(vm, &arg(args, 0));
+    let levels = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        1
+    };
+    if levels < 1 {
+        vm.arg_value_error(2, "must be greater than or equal to 1");
+        return Zval::Null;
+    }
+    let mut left = levels;
+    loop {
+        let before = path.len();
+        zend_dirname(&mut path);
+        left -= 1;
+        // string.c:1533: stop once a level removed nothing
+        if path.len() >= before || left == 0 {
+            break;
+        }
+    }
+    Zval::Str(ZStr::new(path))
+}
+
+fn pathinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let opt = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        15
+    };
+    let mut a = ZArray::new();
+    let base = php_basename(&path, b"");
+    if opt & 1 != 0 {
+        // string.c:1606: an empty dirname (the path itself is empty) is omitted
+        let mut d = path.clone();
+        zend_dirname(&mut d);
+        if !d.is_empty() {
+            a.set(Key::from_bytes(b"dirname"), Zval::Str(ZStr::new(d)));
+        }
+    }
+    if opt & 2 != 0 {
+        a.set(
+            Key::from_bytes(b"basename"),
+            Zval::Str(ZStr::new(base.clone())),
+        );
+    }
+    if opt & 4 != 0
+        && let Some(dot) = base.iter().rposition(|&c| c == b'.')
+    {
+        a.set(
+            Key::from_bytes(b"extension"),
+            Zval::Str(ZStr::from_slice(&base[dot + 1..])),
+        );
+    }
+    if opt & 8 != 0 {
+        let idx = base.iter().rposition(|&c| c == b'.').unwrap_or(base.len());
+        a.set(
+            Key::from_bytes(b"filename"),
+            Zval::Str(ZStr::from_slice(&base[..idx])),
+        );
+    }
+    if opt == 15 {
+        return arr(a);
+    }
+    // string.c:1656: a single flag returns the first element, or ""
+    a.iter()
+        .next()
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(Zval::empty_str)
+}
+
+fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let full = abs_path(vm, &path);
+    // zend_virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
+    // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
+    // non-existent final component fails even when the target exists.
+    match tsrm_realpath(&full) {
+        Some(p) => Zval::Str(ZStr::new(p)),
+        None => Zval::Bool(false),
+    }
+}
+
+/// `tsrm_realpath_r` (zend_virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
+fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
+    fn resolve(comps: &[&[u8]], depth: u32) -> Option<Vec<u8>> {
+        if depth > 40 {
+            return None; // LINK_MAX
+        }
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        for (n, comp) in comps.iter().enumerate() {
+            if comp.is_empty() || *comp == b"." {
+                continue;
+            }
+            if *comp == b".." {
+                out.pop();
+                continue;
+            }
+            let mut cur = b"/".to_vec();
+            for c in &out {
+                cur.extend_from_slice(c);
+                cur.push(b'/');
+            }
+            cur.extend_from_slice(comp);
+            let md = std::fs::symlink_metadata(os_path(&cur)).ok()?;
+            if md.file_type().is_symlink() {
+                let target = std::fs::read_link(os_path(&cur)).ok()?;
+                let tb = target.as_os_str().as_bytes();
+                let joined = if tb.starts_with(b"/") {
+                    tb.to_vec()
+                } else {
+                    let mut j = b"/".to_vec();
+                    for c in &out {
+                        j.extend_from_slice(c);
+                        j.push(b'/');
+                    }
+                    j.extend_from_slice(tb);
+                    j
+                };
+                let mut rest = split_comps(&joined);
+                rest.extend_from_slice(&comps[n + 1..]);
+                return resolve(&rest, depth + 1);
+            }
+            // a non-final component must be a directory (cwd.c:940)
+            if n + 1 != comps.len() && !md.is_dir() {
+                return None;
+            }
+            out.push(comp.to_vec());
+        }
+        let mut res = b"/".to_vec();
+        for (i, c) in out.iter().enumerate() {
+            if i > 0 {
+                res.push(b'/');
+            }
+            res.extend_from_slice(c);
+        }
+        if res.is_empty() {
+            res.push(b'/');
+        }
+        Some(res)
+    }
+    let comps = split_comps(path);
+    resolve(&comps, 0)
+}
+
+fn split_comps(path: &[u8]) -> Vec<&[u8]> {
+    path.split(|&b| b == b'/').collect()
+}
+
+// ---- Group B: file content (file.c) ----
+
+fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let offset = if has_arg(args, 3) {
+        crate::vm::ops::to_long(&arg(args, 3))
+    } else {
+        0
+    };
+    let length = if has_arg(args, 4) {
+        let l = crate::vm::ops::to_long(&arg(args, 4));
+        if l < 0 {
+            vm.arg_value_error(5, "must be greater than or equal to 0");
+            return Zval::Bool(false);
+        }
+        Some(l as u64)
+    } else {
+        None
+    };
+    let shown = String::from_utf8_lossy(&path);
+    let f = match std::fs::File::open(os_path(&abs_path(vm, &path))) {
+        Ok(f) => f,
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!(
+                "file_get_contents({shown}): Failed to open stream: {text}"
+            ));
+            return Zval::Bool(false);
+        }
+    };
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = f;
+    if offset > 0 && f.seek(SeekFrom::Start(offset as u64)).is_err() {
+        vm.warn(format!(
+            "file_get_contents(): Failed to seek to position {offset} in the stream"
+        ));
+        return Zval::Bool(false);
+    }
+    if offset < 0 {
+        // streams.c:php_stream_seek: a negative position is an error, not a
+        // clamp; the warning names the requested offset, not the file size
+        let end = f.seek(SeekFrom::End(0)).unwrap_or(0) as i64;
+        if end + offset < 0 {
+            vm.warn(format!(
+                "file_get_contents(): Failed to seek to position {offset} in the stream"
+            ));
+            return Zval::Bool(false);
+        }
+        let _ = f.seek(SeekFrom::Start((end + offset) as u64));
+    }
+    let mut buf = Vec::new();
+    let res = match length {
+        Some(n) => f.take(n).read_to_end(&mut buf),
+        None => f.read_to_end(&mut buf),
+    };
+    if res.is_err() {
+        vm.warn(format!("file_get_contents({shown}): Failed to read stream"));
+        return Zval::Bool(false);
+    }
+    Zval::Str(ZStr::new(buf))
+}
+
+fn file_put_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let flags = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        0
+    };
+    let data = flatten_data(vm, &arg(args, 1));
+    let append = flags & 8 != 0;
+    let shown = String::from_utf8_lossy(&path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.truncate(true);
+    }
+    let mut f = match opts.open(os_path(&abs_path(vm, &path))) {
+        Ok(f) => f,
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!(
+                "file_put_contents({shown}): Failed to open stream: {text}"
+            ));
+            return Zval::Bool(false);
+        }
+    };
+    // LOCK_EX (2): best-effort exclusive lock around the write (file.c)
+    if flags & 2 != 0 {
+        use std::os::unix::io::AsRawFd;
+        let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+    }
+    use std::io::Write;
+    match f.write_all(&data) {
+        Ok(()) => Zval::Long(data.len() as i64),
+        Err(_) => {
+            vm.warn(format!(
+                "file_put_contents({shown}): Failed to write stream"
+            ));
+            Zval::Bool(false)
+        }
+    }
+}
+
+/// file_put_contents accepts a string or an array of strings (file.c).
+fn flatten_data(vm: &Vm, v: &Zval) -> Vec<u8> {
+    match v.deref() {
+        Zval::Arr(a) => {
+            let mut out = Vec::new();
+            for (_, val) in a.iter() {
+                out.extend_from_slice(&vm.zval_to_bytes_silent(val));
+            }
+            out
+        }
+        other => vm.zval_to_bytes_silent(&other),
+    }
+}
+
+fn file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let flags = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        0
+    };
+    let shown = String::from_utf8_lossy(&path);
+    let bytes = match std::fs::read(os_path(&abs_path(vm, &path))) {
+        Ok(b) => b,
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!("file({shown}): Failed to open stream: {text}"));
+            return Zval::Bool(false);
+        }
+    };
+    let ignore_nl = flags & 2 != 0;
+    let skip_empty = flags & 4 != 0;
+    let mut lines = ZArray::new();
+    for line in split_lines(&bytes) {
+        let trimmed = if ignore_nl {
+            line.strip_suffix(b"\n")
+                .unwrap_or(line)
+                .strip_suffix(b"\r")
+                .unwrap_or(line)
+        } else {
+            line
+        };
+        let trimmed = if ignore_nl {
+            let mut t = line;
+            if t.ends_with(b"\n") {
+                t = &t[..t.len() - 1];
+            }
+            if t.ends_with(b"\r") {
+                t = &t[..t.len() - 1];
+            }
+            t
+        } else {
+            line
+        };
+        let _ = trimmed;
+        if skip_empty && trimmed_empty(line) {
+            continue;
+        }
+        let out = if ignore_nl {
+            strip_eol(line)
+        } else {
+            line.to_vec()
+        };
+        lines.push(Zval::Str(ZStr::new(out)));
+    }
+    arr(lines)
+}
+
+fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            out.push(&bytes[start..=i]);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push(&bytes[start..]);
+    }
+    out
+}
+
+fn strip_eol(line: &[u8]) -> Vec<u8> {
+    let mut t = line;
+    if t.ends_with(b"\n") {
+        t = &t[..t.len() - 1];
+    }
+    if t.ends_with(b"\r") {
+        t = &t[..t.len() - 1];
+    }
+    t.to_vec()
+}
+
+/// FILE_SKIP_EMPTY_LINES: a line whose only content is the newline.
+fn trimmed_empty(line: &[u8]) -> bool {
+    strip_eol(line).is_empty()
+}
+
+fn readfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let shown = String::from_utf8_lossy(&path);
+    match std::fs::read(os_path(&abs_path(vm, &path))) {
+        Ok(b) => {
+            vm.output_write(&b);
+            Zval::Long(b.len() as i64)
+        }
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!("readfile({shown}): Failed to open stream: {text}"));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let mut total = 0i64;
+    loop {
+        match s.read_exact_up_to(8192) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => {
+                total += b.len() as i64;
+                drop(s);
+                vm.output_write(&b);
+                s = match stream_of(vm, &v) {
+                    Some(s) => s,
+                    None => return Zval::Long(total),
+                };
+            }
+            None => return Zval::Bool(false),
+        }
+    }
+    Zval::Long(total)
+}
+
+// ---- Group C: stat family (filestat.c) ----
+
+/// Cached `stat` result. Keyed by the path string PHP was given.
+#[derive(Clone, Copy)]
+pub struct StatBuf {
+    dev: i64,
+    ino: i64,
+    mode: i64,
+    nlink: i64,
+    uid: i64,
+    gid: i64,
+    rdev: i64,
+    size: i64,
+    atime: i64,
+    mtime: i64,
+    ctime: i64,
+    blksize: i64,
+    blocks: i64,
+}
+
+fn stat_of(md: &std::fs::Metadata) -> StatBuf {
+    StatBuf {
+        dev: md.dev() as i64,
+        ino: md.ino() as i64,
+        mode: md.mode() as i64,
+        nlink: md.nlink() as i64,
+        uid: md.uid() as i64,
+        gid: md.gid() as i64,
+        rdev: md.rdev() as i64,
+        size: md.size() as i64,
+        atime: md.atime(),
+        mtime: md.mtime(),
+        ctime: md.ctime(),
+        blksize: md.blksize() as i64,
+        blocks: md.blocks() as i64,
+    }
+}
+
+/// filestat.c:php_stat — `follow` is false for lstat.
+fn do_stat(vm: &mut Vm, path: &[u8], follow: bool) -> Option<StatBuf> {
+    let key = path.to_vec();
+    if let Some(hit) = vm.ext.stat_cache.get(&key) {
+        return Some(*hit);
+    }
+    let full = abs_path(vm, path);
+    let md = if follow {
+        std::fs::metadata(os_path(&full))
+    } else {
+        std::fs::symlink_metadata(os_path(&full))
+    };
+    match md {
+        Ok(md) => {
+            let buf = stat_of(&md);
+            vm.ext.stat_cache.insert(key, buf);
+            Some(buf)
+        }
+        Err(_) => None,
+    }
+}
+
+impl StatBuf {
+    /// filestat.c: the array is numeric 0..12 interleaved with the named keys,
+    /// in the order PHP's `stat` macro emits them.
+    fn to_array(&self) -> ZArray {
+        let mut a = ZArray::new();
+        let pairs: &[(&str, i64)] = &[
+            ("dev", self.dev),
+            ("ino", self.ino),
+            ("mode", self.mode),
+            ("nlink", self.nlink),
+            ("uid", self.uid),
+            ("gid", self.gid),
+            ("rdev", self.rdev),
+            ("size", self.size),
+            ("atime", self.atime),
+            ("mtime", self.mtime),
+            ("ctime", self.ctime),
+            ("blksize", self.blksize),
+            ("blocks", self.blocks),
+        ];
+        // numeric keys first: the packed array keeps them in front, and PHP's
+        // stat array lists 0..12 before the names
+        for (i, (_, val)) in pairs.iter().enumerate() {
+            a.set(Key::Int(i as i64), Zval::Long(*val));
+        }
+        for (name, val) in pairs {
+            a.set(Key::from_bytes(name.as_bytes()), Zval::Long(*val));
+        }
+        a
+    }
+}
+
+fn stat_fn(name: &str, follow: bool) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
+    move |vm, args| {
+        let path = path_bytes(vm, &arg(args, 0));
+        match do_stat(vm, &path, follow) {
+            Some(b) => arr(b.to_array()),
+            None => {
+                vm.warn(format!(
+                    "{name}(): stat failed for {}",
+                    String::from_utf8_lossy(&path)
+                ));
+                Zval::Bool(false)
+            }
+        }
+    }
+}
+
+fn stat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stat_fn("stat", true)(vm, args)
+}
+fn lstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stat_fn("lstat", false)(vm, args)
+}
+
+fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let StreamData::File(f) = &s.data else {
+        vm.warn("fstat(): stat failed");
+        return Zval::Bool(false);
+    };
+    match f.metadata() {
+        Ok(md) => arr(stat_of(&md).to_array()),
+        Err(_) => {
+            vm.warn("fstat(): stat failed");
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn stat_field(vm: &mut Vm, args: &mut [Zval], name: &str, pick: fn(&StatBuf) -> i64) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    match do_stat(vm, &path, true) {
+        Some(b) => Zval::Long(pick(&b)),
+        None => {
+            vm.warn(format!(
+                "{name}(): stat failed for {}",
+                String::from_utf8_lossy(&path)
+            ));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn filesize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stat_field(vm, args, "filesize", |b| b.size)
+}
+fn filemtime(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stat_field(vm, args, "filemtime", |b| b.mtime)
+}
+fn fileatime(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stat_field(vm, args, "fileatime", |b| b.atime)
+}
+fn filectime(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stat_field(vm, args, "filectime", |b| b.ctime)
+}
+fn fileowner(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stat_field(vm, args, "fileowner", |b| b.uid)
+}
+fn filegroup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stat_field(vm, args, "filegroup", |b| b.gid)
+}
+fn fileperms(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stat_field(vm, args, "fileperms", |b| b.mode)
+}
+fn fileinode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stat_field(vm, args, "fileinode", |b| b.ino)
+}
+
+fn file_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    Zval::Bool(do_stat(vm, &path, true).is_some())
+}
+
+fn type_check(vm: &mut Vm, args: &mut [Zval], want: fn(&StatBuf) -> bool) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    Zval::Bool(do_stat(vm, &path, true).is_some_and(|b| want(&b)))
+}
+
+const S_IFMT: i64 = 0o170000;
+const S_IFREG: i64 = 0o100000;
+const S_IFDIR: i64 = 0o040000;
+const S_IFLNK: i64 = 0o120000;
+
+fn is_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    type_check(vm, args, |b| b.mode & S_IFMT == S_IFREG)
+}
+fn is_dir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    type_check(vm, args, |b| b.mode & S_IFMT == S_IFDIR)
+}
+fn is_link(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    // is_link uses lstat (filestat.c)
+    Zval::Bool(do_stat(vm, &path, false).is_some_and(|b| b.mode & S_IFMT == S_IFLNK))
+}
+fn is_readable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let full = abs_path(vm, &path);
+    let c = cstring(&full);
+    Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::R_OK) } == 0)
+}
+fn is_writable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let full = abs_path(vm, &path);
+    let c = cstring(&full);
+    Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+}
+fn is_executable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let full = abs_path(vm, &path);
+    let c = cstring(&full);
+    Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0)
+}
+
+fn cstring(b: &[u8]) -> std::ffi::CString {
+    std::ffi::CString::new(b.to_vec()).unwrap_or_else(|_| std::ffi::CString::new("").unwrap())
+}
+
+fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    match do_stat(vm, &path, true) {
+        Some(b) => {
+            let t = match b.mode & S_IFMT {
+                S_IFREG => "file",
+                S_IFDIR => "dir",
+                0o120000 => "link",
+                0o020000 => "char",
+                0o060000 => "block",
+                0o010000 => "fifo",
+                0o140000 => "socket",
+                _ => "unknown",
+            };
+            Zval::from(t)
+        }
+        None => {
+            vm.warn(format!(
+                "filetype(): stat failed for {}",
+                String::from_utf8_lossy(&path)
+            ));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    if has_arg(args, 1) {
+        let path = path_bytes(vm, &arg(args, 1));
+        vm.ext.stat_cache.remove(&path);
+    } else {
+        vm.ext.stat_cache.clear();
+    }
+    Zval::Null
+}
+
+// ---- Group D: filesystem mutation ----
+
+fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let mode = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1)) as u32
+    } else {
+        0o777
+    };
+    let recursive = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
+    let full = abs_path(vm, &path);
+    let shown = String::from_utf8_lossy(&path);
+    // umask applies to the created directory (php mkdir -> mkdir(2))
+    let eff = mode & !vm.ext.umask;
+    let res = if recursive {
+        std::fs::create_dir_all(os_path(&full))
+    } else {
+        std::fs::create_dir(os_path(&full))
+    };
+    match res {
+        Ok(()) => {
+            let _ = std::fs::set_permissions(os_path(&full), std::fs::Permissions::from_mode(eff));
+            Zval::Bool(true)
+        }
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!("mkdir(): {text}"));
+            let _ = shown;
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    match std::fs::remove_dir(os_path(&abs_path(vm, &path))) {
+        Ok(()) => Zval::Bool(true),
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!(
+                "rmdir({}): {}",
+                String::from_utf8_lossy(&path),
+                text
+            ));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    match std::fs::remove_file(os_path(&abs_path(vm, &path))) {
+        Ok(()) => Zval::Bool(true),
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!(
+                "unlink({}): {}",
+                String::from_utf8_lossy(&path),
+                text
+            ));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn rename_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let from = path_bytes(vm, &arg(args, 0));
+    let to = path_bytes(vm, &arg(args, 1));
+    match std::fs::rename(os_path(&abs_path(vm, &from)), os_path(&abs_path(vm, &to))) {
+        Ok(()) => Zval::Bool(true),
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!(
+                "rename({},{}): {}",
+                String::from_utf8_lossy(&from),
+                String::from_utf8_lossy(&to),
+                text
+            ));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn copy_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let from = path_bytes(vm, &arg(args, 0));
+    let to = path_bytes(vm, &arg(args, 1));
+    match std::fs::copy(os_path(&abs_path(vm, &from)), os_path(&abs_path(vm, &to))) {
+        Ok(_) => Zval::Bool(true),
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!(
+                "copy({}): {}",
+                String::from_utf8_lossy(&from),
+                text
+            ));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let mode = crate::vm::ops::to_long(&arg(args, 1)) as u32;
+    let full = abs_path(vm, &path);
+    let c = cstring(&full);
+    if unsafe { libc::chmod(c.as_ptr(), mode as libc::mode_t) } == 0 {
+        Zval::Bool(true)
+    } else {
+        let err = std::io::Error::last_os_error();
+        vm.warn(format!(
+            "chmod(): {}",
+            os_error_text(err.raw_os_error().unwrap_or(0))
+        ));
+        Zval::Bool(false)
+    }
+}
+
+fn chown_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let user = crate::vm::ops::to_long(&arg(args, 1));
+    let full = abs_path(vm, &path);
+    let c = cstring(&full);
+    let rc = unsafe {
+        if link {
+            libc::lchown(c.as_ptr(), user as libc::uid_t, u32::MAX)
+        } else {
+            libc::chown(c.as_ptr(), user as libc::uid_t, u32::MAX)
+        }
+    };
+    if rc == 0 {
+        Zval::Bool(true)
+    } else {
+        let err = std::io::Error::last_os_error();
+        vm.warn(format!(
+            "{name}(): {}",
+            os_error_text(err.raw_os_error().unwrap_or(0))
+        ));
+        Zval::Bool(false)
+    }
+}
+
+fn chgrp_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let grp = crate::vm::ops::to_long(&arg(args, 1));
+    let full = abs_path(vm, &path);
+    let c = cstring(&full);
+    let rc = unsafe {
+        if link {
+            libc::lchown(c.as_ptr(), u32::MAX, grp as libc::gid_t)
+        } else {
+            libc::chown(c.as_ptr(), u32::MAX, grp as libc::gid_t)
+        }
+    };
+    if rc == 0 {
+        Zval::Bool(true)
+    } else {
+        let err = std::io::Error::last_os_error();
+        vm.warn(format!(
+            "{name}(): {}",
+            os_error_text(err.raw_os_error().unwrap_or(0))
+        ));
+        Zval::Bool(false)
+    }
+}
+
+fn chown(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    chown_common(vm, args, "chown", false)
+}
+fn chgrp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    chgrp_common(vm, args, "chgrp", false)
+}
+fn lchown(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    chown_common(vm, args, "lchown", true)
+}
+fn lchgrp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    chgrp_common(vm, args, "lchgrp", true)
+}
+
+fn touch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let full = abs_path(vm, &path);
+    let shown = String::from_utf8_lossy(&path);
+    if std::fs::metadata(os_path(&full)).is_err() {
+        // create the file, honoring umask
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(os_path(&full))
+        {
+            Ok(_) => {
+                let _ = std::fs::set_permissions(
+                    os_path(&full),
+                    std::fs::Permissions::from_mode(0o666 & !vm.ext.umask),
+                );
+            }
+            Err(e) => {
+                let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+                vm.warn(format!("touch(): {text}"));
+                let _ = shown;
+                return Zval::Bool(false);
+            }
+        }
+    }
+    let mtime = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        now_secs()
+    };
+    let atime = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        mtime
+    };
+    let c = cstring(&full);
+    let times = [
+        libc::timeval {
+            tv_sec: atime,
+            tv_usec: 0,
+        },
+        libc::timeval {
+            tv_sec: mtime,
+            tv_usec: 0,
+        },
+    ];
+    if unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) } == 0 {
+        Zval::Bool(true)
+    } else {
+        let err = std::io::Error::last_os_error();
+        vm.warn(format!(
+            "touch(): {}",
+            os_error_text(err.raw_os_error().unwrap_or(0))
+        ));
+        Zval::Bool(false)
+    }
+}
+
+fn now_secs() -> i64 {
+    unsafe { libc::time(std::ptr::null_mut()) }
+}
+
+fn umask(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let old = vm.ext.umask;
+    if has_arg(args, 0) {
+        vm.ext.umask = crate::vm::ops::to_long(&arg(args, 0)) as u32 & 0o777;
+        unsafe {
+            libc::umask(vm.ext.umask as libc::mode_t);
+        }
+    }
+    Zval::Long(old as i64)
+}
+
+fn link_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let target = path_bytes(vm, &arg(args, 0));
+    let link = path_bytes(vm, &arg(args, 1));
+    match std::fs::hard_link(
+        os_path(&abs_path(vm, &target)),
+        os_path(&abs_path(vm, &link)),
+    ) {
+        Ok(()) => Zval::Bool(true),
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!("link(): {text}"));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn symlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let target = path_bytes(vm, &arg(args, 0));
+    let link = path_bytes(vm, &arg(args, 1));
+    // symlink stores the target verbatim; only the link path is resolved
+    match std::os::unix::fs::symlink(os_path(&target), os_path(&abs_path(vm, &link))) {
+        Ok(()) => Zval::Bool(true),
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!("symlink(): {text}"));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn readlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    match std::fs::read_link(os_path(&abs_path(vm, &path))) {
+        Ok(p) => Zval::Str(ZStr::from(p.as_os_str().as_bytes().to_vec())),
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!("readlink(): {}", text));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn linkinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    match do_stat(vm, &path, false) {
+        Some(b) => Zval::Long(b.dev),
+        None => {
+            vm.warn(format!("linkinfo(): {}", os_error_text(libc::ENOENT)));
+            Zval::Long(-1)
+        }
+    }
+}
+
+fn tempnam(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let dir = path_bytes(vm, &arg(args, 0));
+    let prefix = path_bytes(vm, &arg(args, 1));
+    let full_dir = abs_path(vm, &dir);
+    let dir_ok = std::fs::metadata(os_path(&full_dir))
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    let (base, warned) = if dir_ok {
+        (full_dir, false)
+    } else {
+        vm.warn(format!(
+            "tempnam(): file created in the system's temporary directory"
+        ));
+        (std::env::temp_dir().as_os_str().as_bytes().to_vec(), true)
+    };
+    let _ = warned;
+    let mut n = 0u32;
+    loop {
+        let mut name = base.clone();
+        if !name.ends_with(b"/") {
+            name.push(b'/');
+        }
+        name.extend_from_slice(&prefix);
+        name.extend_from_slice(format!("{:06x}", std::process::id() ^ n).as_bytes());
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(os_path(&name))
+        {
+            Ok(_) => return Zval::Str(ZStr::new(name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => {
+                let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+                vm.warn(format!("tempnam(): {text}"));
+                return Zval::Bool(false);
+            }
+        }
+    }
+}
+
+fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let mut n = 0u32;
+    loop {
+        let name = std::env::temp_dir().join(format!("php{}", std::process::id() ^ n));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&name)
+        {
+            Ok(f) => {
+                let _ = std::fs::remove_file(&name);
+                return make_resource(
+                    vm,
+                    ResourceKind::Stream(Stream {
+                        data: StreamData::File(f),
+                        path: ZStr::empty(),
+                        mode: ZStr::from("w+b"),
+                        readable: true,
+                        writable: true,
+                        eof: false,
+                        position: 0,
+                    }),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(_) => return Zval::Bool(false),
+        }
+    }
+}
+
+// ---- Group E: directory iteration (dir.c) ----
+
+fn dir_entries(vm: &mut Vm, path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let full = abs_path(vm, path);
+    match std::fs::read_dir(os_path(&full)) {
+        Ok(rd) => {
+            let mut names = vec![b".".to_vec(), b"..".to_vec()];
+            for e in rd.flatten() {
+                names.push(e.file_name().as_bytes().to_vec());
+            }
+            Some(names)
+        }
+        Err(_) => None,
+    }
+}
+
+/// A directory handle is a stream resource (resource.rs has no dir variant on
+/// this branch); its entries live in `dir_table`, keyed by the resource id.
+fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
+    let z = make_resource(
+        vm,
+        ResourceKind::Stream(Stream {
+            data: StreamData::Memory {
+                buf: Vec::new(),
+                pos: 0,
+                smax: usize::MAX,
+                spill: None,
+            },
+            path: ZStr::empty(),
+            mode: ZStr::from("r"),
+            readable: true,
+            writable: false,
+            eof: false,
+            position: 0,
+        }),
+    );
+    let Zval::Resource(r) = &z else {
+        unreachable!()
+    };
+    dir_table()
+        .lock()
+        .unwrap()
+        .insert(r.id, DirData { names, pos: 0 });
+    z
+}
+
+fn opendir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    match dir_entries(vm, &path) {
+        Some(names) => dir_resource(vm, names),
+        None => {
+            vm.warn(format!(
+                "opendir({}): {}",
+                String::from_utf8_lossy(&path),
+                os_error_text(libc::ENOENT)
+            ));
+            Zval::Bool(false)
+        }
+    }
+}
+
+struct DirData {
+    names: Vec<Vec<u8>>,
+    pos: usize,
+}
+
+/// The directory handle's resource id, or None after raising the type error.
+fn dir_id(vm: &mut Vm, v: &Zval) -> Option<i64> {
+    let Zval::Resource(r) = v else {
+        vm.arg_type_error(
+            1,
+            &format!("must be of type resource, {} given", v.value_name()),
+        );
+        return None;
+    };
+    if r.is_closed() || !dir_table().lock().unwrap().contains_key(&r.id) {
+        vm.arg_type_error(1, "must be an open directory resource");
+        return None;
+    }
+    Some(r.id)
+}
+
+fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(id) = dir_id(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let mut dirs = dir_table().lock().unwrap();
+    let d = dirs.get_mut(&id).unwrap();
+    if d.pos >= d.names.len() {
+        return Zval::Bool(false);
+    }
+    let name = d.names[d.pos].clone();
+    d.pos += 1;
+    Zval::Str(ZStr::new(name))
+}
+
+fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(id) = dir_id(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    dir_table().lock().unwrap().get_mut(&id).unwrap().pos = 0;
+    Zval::Null
+}
+
+fn closedir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(id) = dir_id(vm, &v) else {
+        return Zval::Null;
+    };
+    dir_table().lock().unwrap().remove(&id);
+    if let Zval::Resource(r) = &v {
+        *r.kind.borrow_mut() = ResourceKind::Closed;
+    }
+    Zval::Null
+}
+
+fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let order = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        0
+    };
+    let Some(mut names) = dir_entries(vm, &path) else {
+        vm.warn(format!(
+            "scandir({}): {}",
+            String::from_utf8_lossy(&path),
+            os_error_text(libc::ENOENT)
+        ));
+        return Zval::Bool(false);
+    };
+    if order == 0 {
+        names.sort();
+    } else if order == 1 {
+        names.sort();
+        names.reverse();
+    }
+    let mut a = ZArray::new();
+    for n in names {
+        a.push(Zval::Str(ZStr::new(n)));
+    }
+    arr(a)
+}
+
+// ---- Group F: misc ----
+
+fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let pattern = path_bytes(vm, &arg(args, 0));
+    let flags = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        0
+    };
+    let full = abs_path(vm, &pattern);
+    let c = cstring(&full);
+    let mut gl = unsafe { std::mem::zeroed::<libc::glob_t>() };
+    let mut gflags = 0;
+    if flags & 2 != 0 {
+        gflags |= libc::GLOB_MARK;
+    }
+    if flags & 4 != 0 {
+        gflags |= libc::GLOB_NOSORT;
+    }
+    if flags & 16 != 0 {
+        gflags |= libc::GLOB_NOCHECK;
+    }
+    if flags & 64 != 0 {
+        gflags |= libc::GLOB_NOESCAPE;
+    }
+    if flags & 1 != 0 {
+        gflags |= libc::GLOB_ERR;
+    }
+    let rc = unsafe { libc::glob(c.as_ptr(), gflags, None, &mut gl) };
+    if rc != 0 {
+        unsafe { libc::globfree(&mut gl) };
+        return arr(ZArray::new());
+    }
+    let mut names = Vec::new();
+    for i in 0..gl.gl_pathc {
+        let p = unsafe { std::ffi::CStr::from_ptr(*gl.gl_pathv.add(i)) };
+        let b = p.to_bytes();
+        // report paths relative to the cwd when the pattern was relative
+        let shown = if pattern.starts_with(b"/") {
+            b.to_vec()
+        } else {
+            let cwd = vm.cwd.as_bytes();
+            b.strip_prefix(cwd)
+                .map(|r| r.strip_prefix(b"/").unwrap_or(r).to_vec())
+                .unwrap_or_else(|| b.to_vec())
+        };
+        if flags & 8192 != 0 {
+            let md = std::fs::metadata(os_path(b));
+            if !md.map(|m| m.is_dir()).unwrap_or(false) {
+                continue;
+            }
+        }
+        names.push(shown);
+    }
+    unsafe { libc::globfree(&mut gl) };
+    let mut a = ZArray::new();
+    for n in names {
+        a.push(Zval::Str(ZStr::new(n)));
+    }
+    arr(a)
+}
+
+fn fnmatch_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let pat = path_bytes(vm, &arg(args, 0));
+    let name = path_bytes(vm, &arg(args, 1));
+    let flags = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        0
+    };
+    let mut f = 0;
+    if flags & 1 != 0 {
+        f |= libc::FNM_PATHNAME;
+    }
+    if flags & 2 != 0 {
+        f |= libc::FNM_NOESCAPE;
+    }
+    if flags & 4 != 0 {
+        f |= libc::FNM_PERIOD;
+    }
+    let (pat, name) = if flags & 16 != 0 {
+        (pat.to_ascii_lowercase(), name.to_ascii_lowercase())
+    } else {
+        (pat, name)
+    };
+    let pc = cstring(&pat);
+    let nc = cstring(&name);
+    Zval::Bool(unsafe { libc::fnmatch(pc.as_ptr(), nc.as_ptr(), f) } == 0)
+}
+
+fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let StreamData::File(f) = &s.data else {
+        vm.warn("flock(): supplied resource is not a valid stream resource");
+        return Zval::Bool(false);
+    };
+    use std::os::unix::io::AsRawFd;
+    let fd = f.as_raw_fd();
+    let op = crate::vm::ops::to_long(&arg(args, 1)) as i32;
+    let mut lop = 0;
+    if op & 1 != 0 {
+        lop |= libc::LOCK_SH;
+    }
+    if op & 2 != 0 {
+        lop |= libc::LOCK_EX;
+    }
+    if op & 3 == 3 {
+        lop = libc::LOCK_UN;
+    }
+    if op & 4 != 0 {
+        lop |= libc::LOCK_NB;
+    }
+    drop(s);
+    let rc = unsafe { libc::flock(fd, lop) };
+    if rc == 0 {
+        Zval::Bool(true)
+    } else {
+        if has_arg(args, 2) {
+            // would_block is by-ref; the caller sees it through the reference
+            if let Zval::Ref(r) = &args[2] {
+                *r.0.val.borrow_mut() = Zval::Bool(true);
+            }
+        }
+        Zval::Bool(false)
+    }
+}
+
+fn fsync_common(vm: &mut Vm, args: &mut [Zval], data: bool) -> Zval {
+    let v = arg(args, 0);
+    let Some(s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let StreamData::File(f) = &s.data else {
+        return Zval::Bool(false);
+    };
+    use std::os::unix::io::AsRawFd;
+    let fd = f.as_raw_fd();
+    let rc = unsafe {
+        if data {
+            // libc doesn't export fdatasync on every target; fsync covers it
+            libc::fsync(fd)
+        } else {
+            libc::fsync(fd)
+        }
+    };
+    Zval::Bool(rc == 0)
+}
+
+fn fsync(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    fsync_common(vm, args, false)
+}
+fn fdatasync(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    fsync_common(vm, args, true)
+}
+
+fn stream_set_write_buffer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    if stream_of(vm, &v).is_none() {
+        return Zval::Long(-1);
+    }
+    // buffering is a no-op: writes already flush. 0 = success (file.c).
+    Zval::Long(0)
+}
+
+fn disk_space(vm: &mut Vm, args: &mut [Zval], free: bool) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let full = abs_path(vm, &path);
+    let c = cstring(&full);
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        vm.warn(format!(
+            "disk_free_space(): {}",
+            os_error_text(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        ));
+        return Zval::Bool(false);
+    }
+    let blocks = if free { st.f_bavail } else { st.f_blocks };
+    Zval::Double(blocks as f64 * st.f_frsize as f64)
+}
+
+fn disk_free_space(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    disk_space(vm, args, true)
+}
+fn disk_total_space(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    disk_space(vm, args, false)
+}
+
+fn deprecated_false(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let name = vm.current_function_name();
+    vm.deprecated(format!("{name}(): is deprecated"));
+    Zval::Bool(false)
+}
+
+/// delete(): an old alias of unlink that warns first.
+fn delete_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    vm.deprecated("delete(): is deprecated, use unlink() instead");
+    unlink(vm, args)
+}
+
+/// fscanf: the common specifiers only. shortcut: no %n, assignment
+/// suppression, or width modifiers beyond the basics — extend when a test
+/// needs them.
+fn fscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let fmt = path_bytes(vm, &arg(args, 1));
+    let Some(line) = s.read_line(1024 * 1024) else {
+        return Zval::Bool(false);
+    };
+    drop(s);
+    let parsed = scan_format(&line, &fmt);
+    if args.len() > 2 {
+        let mut assigned = 0i64;
+        for (i, val) in parsed.iter().enumerate() {
+            if let Some(a) = args.get_mut(i + 2)
+                && let Zval::Ref(r) = a
+            {
+                *r.0.val.borrow_mut() = val.clone();
+                assigned += 1;
+            }
+        }
+        return Zval::Long(assigned);
+    }
+    let mut a = ZArray::new();
+    for v in parsed {
+        a.push(v);
+    }
+    arr(a)
+}
+
+fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut p = 0;
+    while p < fmt.len() {
+        if fmt[p] != b'%' {
+            if i < input.len() && input[i] == fmt[p] {
+                i += 1;
+            }
+            p += 1;
+            continue;
+        }
+        p += 1;
+        if p >= fmt.len() {
+            break;
+        }
+        match fmt[p] {
+            b'%' => {
+                if i < input.len() && input[i] == b'%' {
+                    i += 1;
+                }
+            }
+            b's' => {
+                while i < input.len() && input[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                while i < input.len() && !input[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                out.push(Zval::Str(ZStr::from_slice(&input[start..i])));
+            }
+            b'd' => {
+                while i < input.len() && input[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                if i < input.len() && (input[i] == b'-' || input[i] == b'+') {
+                    i += 1;
+                }
+                while i < input.len() && input[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let n = std::str::from_utf8(&input[start..i])
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                out.push(Zval::Long(n));
+            }
+            b'f' => {
+                while i < input.len() && input[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                while i < input.len() && (input[i].is_ascii_digit() || b"+-.".contains(&input[i])) {
+                    i += 1;
+                }
+                let n = std::str::from_utf8(&input[start..i])
+                    .ok()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                out.push(Zval::Double(n));
+            }
+            b'c' => {
+                if i < input.len() {
+                    out.push(Zval::Str(ZStr::from_slice(&input[i..i + 1])));
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        p += 1;
+    }
+    out
+}
+
+/// parse_ini_string (basic_functions.c). shortcut: no quoted-string escapes
+/// beyond \\, no ${} interpolation, no heredoc values — extend per failing test.
+fn parse_ini_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let src = path_bytes(vm, &arg(args, 0));
+    let sections = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    let raw = has_arg(args, 2) && crate::vm::ops::to_long(&arg(args, 2)) != 0;
+    arr(parse_ini(&src, sections, raw))
+}
+
+fn parse_ini_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let bytes = match std::fs::read(os_path(&abs_path(vm, &path))) {
+        Ok(b) => b,
+        Err(e) => {
+            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+            vm.warn(format!(
+                "parse_ini_file({}): {}",
+                String::from_utf8_lossy(&path),
+                text
+            ));
+            return Zval::Bool(false);
+        }
+    };
+    let sections = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    let raw = has_arg(args, 2) && crate::vm::ops::to_long(&arg(args, 2)) != 0;
+    arr(parse_ini(&bytes, sections, raw))
+}
+
+fn parse_ini(src: &[u8], sections: bool, raw: bool) -> ZArray {
+    let mut root = ZArray::new();
+    let mut current = ZArray::new();
+    let mut section: Option<Vec<u8>> = None;
+    let mut in_section = false;
+    for line in src.split(|&b| b == b'\n') {
+        let line = trim_ini(line);
+        if line.is_empty() || line[0] == b';' || line[0] == b'#' {
+            continue;
+        }
+        if line[0] == b'[' && line.ends_with(b"]") {
+            // without process_sections a header is just skipped (zend_parse_ini_string)
+            if sections {
+                if in_section && let Some(name) = section.take() {
+                    root.set(Key::from_bytes(&name), arr(std::mem::take(&mut current)));
+                }
+                section = Some(line[1..line.len() - 1].to_vec());
+                in_section = true;
+            }
+            continue;
+        }
+        let Some((k, v)) = line.split_once_eq() else {
+            continue;
+        };
+        let val = Zval::Str(ZStr::new(ini_value(trim_ini(v), raw)));
+        if sections && in_section {
+            current.set(Key::from_bytes(trim_ini(k)), val);
+        } else {
+            root.set(Key::from_bytes(trim_ini(k)), val);
+        }
+    }
+    if in_section && let Some(name) = section {
+        root.set(Key::from_bytes(&name), arr(current));
+    }
+    root
+}
+
+/// zend_ini_scanner: unquote, then (unless RAW) map the boolean words.
+fn ini_value(v: &[u8], raw: bool) -> Vec<u8> {
+    let v = if v.len() >= 2 && (v[0] == b'"' || v[0] == b'\'') && v[v.len() - 1] == v[0] {
+        v[1..v.len() - 1].to_vec()
+    } else {
+        v.to_vec()
+    };
+    if raw {
+        return v;
+    }
+    match v.to_ascii_lowercase().as_slice() {
+        b"on" | b"yes" | b"true" => b"1".to_vec(),
+        b"off" | b"no" | b"false" | b"none" | b"null" => Vec::new(),
+        _ => v,
+    }
+}
+
+fn trim_ini(s: &[u8]) -> &[u8] {
+    let a = s
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(s.len());
+    let b = s
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(a);
+    &s[a..b]
+}
+
+trait SplitEq {
+    fn split_once_eq(&self) -> Option<(&[u8], &[u8])>;
+}
+impl SplitEq for [u8] {
+    fn split_once_eq(&self) -> Option<(&[u8], &[u8])> {
+        self.iter()
+            .position(|&b| b == b'=')
+            .map(|i| (&self[..i], &self[i + 1..]))
+    }
+}
+
+use std::os::unix::fs::PermissionsExt;
+
+pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("basename", basename),
+    ("dirname", dirname),
+    ("pathinfo", pathinfo),
+    ("realpath", realpath),
+    ("file_get_contents", file_get_contents),
+    ("file_put_contents", file_put_contents),
+    ("file", file),
+    ("readfile", readfile),
+    ("fpassthru", fpassthru),
+    ("filesize", filesize),
+    ("filemtime", filemtime),
+    ("fileatime", fileatime),
+    ("filectime", filectime),
+    ("fileowner", fileowner),
+    ("filegroup", filegroup),
+    ("fileperms", fileperms),
+    ("fileinode", fileinode),
+    ("filetype", filetype),
+    ("file_exists", file_exists),
+    ("is_file", is_file),
+    ("is_dir", is_dir),
+    ("is_link", is_link),
+    ("is_readable", is_readable),
+    ("is_writable", is_writable),
+    ("is_writeable", is_writable),
+    ("is_executable", is_executable),
+    ("stat", stat),
+    ("lstat", lstat),
+    ("fstat", fstat),
+    ("clearstatcache", clearstatcache),
+    ("mkdir", mkdir),
+    ("rmdir", rmdir),
+    ("unlink", unlink),
+    ("rename", rename_fn),
+    ("copy", copy_fn),
+    ("chmod", chmod),
+    ("chown", chown),
+    ("chgrp", chgrp),
+    ("lchown", lchown),
+    ("lchgrp", lchgrp),
+    ("touch", touch),
+    ("umask", umask),
+    ("link", link_fn),
+    ("symlink", symlink_fn),
+    ("readlink", readlink_fn),
+    ("linkinfo", linkinfo),
+    ("tempnam", tempnam),
+    ("tmpfile", tmpfile),
+    ("opendir", opendir),
+    ("readdir", readdir),
+    ("rewinddir", rewinddir),
+    ("closedir", closedir),
+    ("scandir", scandir),
+    ("glob", glob_fn),
+    ("fnmatch", fnmatch_fn),
+    ("flock", flock_fn),
+    ("fsync", fsync),
+    ("fdatasync", fdatasync),
+    ("stream_set_write_buffer", stream_set_write_buffer),
+    ("set_file_buffer", stream_set_write_buffer),
+    ("disk_free_space", disk_free_space),
+    ("diskfreespace", disk_free_space),
+    ("disk_total_space", disk_total_space),
+    ("fgetss", deprecated_false),
+    ("is_uploaded_file", deprecated_false),
+    ("move_uploaded_file", deprecated_false),
+    ("delete", delete_fn),
+    ("fscanf", fscanf),
+    ("parse_ini_string", parse_ini_string),
+    ("parse_ini_file", parse_ini_file),
+];
