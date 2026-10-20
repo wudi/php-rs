@@ -4,13 +4,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::{arg, has_arg, BuiltinClass};
+use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::func::{acc, BuiltinFn};
+use crate::func::{BuiltinFn, acc};
 use crate::object::{Extra, ZObj};
+use crate::vm::Vm;
 use crate::vm::closure::ClosureData;
 use crate::vm::generator::GenState;
-use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
 fn func_get_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -60,7 +60,9 @@ fn function_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let mode = vm.zval_to_bytes_silent(&arg(args, 1));
-    if mode.starts_with(b"r") && std::fs::File::open(String::from_utf8_lossy(&path).as_ref()).is_ok() {
+    if mode.starts_with(b"r")
+        && std::fs::File::open(String::from_utf8_lossy(&path).as_ref()).is_ok()
+    {
         return Zval::Long(1);
     }
     vm.warn(format!(
@@ -77,7 +79,14 @@ fn is_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let r = if syntax_only {
         match &v {
             Zval::Str(_) => true,
-            Zval::Arr(a) => a.len() == 2 && matches!(a.get_int(1).map(|v| v.deref()), Some(Zval::Str(_))) && matches!(a.get_int(0).map(|v| v.deref()), Some(Zval::Str(_) | Zval::Obj(_))),
+            Zval::Arr(a) => {
+                a.len() == 2
+                    && matches!(a.get_int(1).map(|v| v.deref()), Some(Zval::Str(_)))
+                    && matches!(
+                        a.get_int(0).map(|v| v.deref()),
+                        Some(Zval::Str(_) | Zval::Obj(_))
+                    )
+            }
             Zval::Obj(o) => o.ce().lcname.as_bytes() == b"closure" || o.ce().magic.invoke.is_some(),
             _ => false,
         }
@@ -106,8 +115,17 @@ fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     for (i, _) in rest.iter().enumerate() {
         if call.magic_name.is_none() && call.func.arg_by_ref(i) {
             let fname = crate::vm::errors::func_display_name(&call.func);
-            let p = call.func.params.get(i).or(call.func.params.last()).map(|p| p.name.to_string_lossy()).unwrap_or_default();
-            vm.warn(format!("{fname}(): Argument #{} (${p}) must be passed by reference, value given", i + 1));
+            let p = call
+                .func
+                .params
+                .get(i)
+                .or(call.func.params.last())
+                .map(|p| p.name.to_string_lossy())
+                .unwrap_or_default();
+            vm.warn(format!(
+                "{fname}(): Argument #{} (${p}) must be passed by reference, value given",
+                i + 1
+            ));
         }
     }
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
@@ -115,7 +133,9 @@ fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn call_user_func_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let cb = arg(args, 0);
-    let Zval::Arr(a) = arg(args, 1) else { return Zval::Null };
+    let Zval::Arr(a) = arg(args, 1) else {
+        return Zval::Null;
+    };
     vm.call_value_named(&cb, &a).unwrap_or(Zval::Null)
 }
 
@@ -134,7 +154,11 @@ fn get_defined_functions(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     for n in names {
         internal.push(Zval::Str(ZStr::from_slice(n)));
     }
-    let user: ZArray = vm.user_function_order.iter().map(|n| Zval::Str(n.clone())).collect();
+    let user: ZArray = vm
+        .user_function_order
+        .iter()
+        .map(|n| Zval::Str(n.clone()))
+        .collect();
     let mut out = ZArray::new();
     out.set(Key::from("internal"), Zval::arr(internal));
     out.set(Key::from("user"), Zval::arr(user));
@@ -146,8 +170,17 @@ fn get_defined_functions(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 /// Closure debug info: name/file/line (+ static, this, parameter).
 pub fn closure_debug_info(vm: &mut Vm, o: &ZObj) -> ZArray {
     let mut a = ZArray::new();
-    let info = Vm::closure_data(o, |c| (c.func.clone(), c.this.clone(), c.statics.borrow().clone(), c.fake));
-    let Some((f, this, statics, _fake)) = info else { return a };
+    let info = Vm::closure_data(o, |c| {
+        (
+            c.func.clone(),
+            c.this.clone(),
+            c.statics.borrow().clone(),
+            c.fake,
+        )
+    });
+    let Some((f, this, statics, _fake)) = info else {
+        return a;
+    };
     let name = match f.scope {
         Some(s) if !f.is_closure() => {
             let mut v = crate::class::class_by_id(s).name.to_vec();
@@ -181,7 +214,11 @@ pub fn closure_debug_info(vm: &mut Vm, o: &ZObj) -> ZArray {
         for pi in &f.params {
             let mut k = b"$".to_vec();
             k.extend_from_slice(&pi.name);
-            let tag = if pi.default.is_some() || pi.variadic { "<optional>" } else { "<required>" };
+            let tag = if pi.default.is_some() || pi.variadic {
+                "<optional>"
+            } else {
+                "<required>"
+            };
             let _ = acc::PUBLIC;
             p.set(Key::Str(ZStr::new(k)), Zval::from(tag));
         }
@@ -192,7 +229,15 @@ pub fn closure_debug_info(vm: &mut Vm, o: &ZObj) -> ZArray {
 
 fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zval>) -> Zval {
     let Some((func, this, scope, called, statics, fake, magic)) = Vm::closure_data(c, |d| {
-        (d.func.clone(), d.this.clone(), d.scope.clone(), d.called_scope.clone(), d.statics.borrow().clone(), d.fake, d.magic_name.clone())
+        (
+            d.func.clone(),
+            d.this.clone(),
+            d.scope.clone(),
+            d.called_scope.clone(),
+            d.statics.borrow().clone(),
+            d.fake,
+            d.magic_name.clone(),
+        )
     }) else {
         return Zval::Null;
     };
@@ -207,7 +252,10 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
             match vm.find_class(&n) {
                 Some(c) => Some(c),
                 None => {
-                    vm.warn(format!("Class \"{}\" not found", String::from_utf8_lossy(&n)));
+                    vm.warn(format!(
+                        "Class \"{}\" not found",
+                        String::from_utf8_lossy(&n)
+                    ));
                     return Zval::Null;
                 }
             }
@@ -249,7 +297,10 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
     }
     if let Some(s) = &new_scope {
         if s.is_internal() && s.lcname.as_bytes() != b"closure" && Some(s.id) != func.scope {
-            vm.warn(format!("Cannot bind closure to scope of internal class {}", s.name.to_string_lossy()));
+            vm.warn(format!(
+                "Cannot bind closure to scope of internal class {}",
+                s.name.to_string_lossy()
+            ));
             return Zval::Null;
         }
     }
@@ -282,31 +333,60 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
 fn func_uses_this(f: &crate::func::Func) -> bool {
     match f.op_array() {
         Some(oa) => oa.ops.iter().any(|op| {
-            matches!(op.code, crate::opcode::Opcode::FetchThis | crate::opcode::Opcode::IssetIsEmptyThis)
-                || (matches!(op.code, crate::opcode::Opcode::FetchObjR | crate::opcode::Opcode::FetchObjIs | crate::opcode::Opcode::InitMethodCall | crate::opcode::Opcode::AssignObj | crate::opcode::Opcode::AssignObjOp | crate::opcode::Opcode::IssetIsEmptyPropObj | crate::opcode::Opcode::UnsetObj)
-                    && op.op1 == crate::opcode::Operand::Unused)
-                || (op.code == crate::opcode::Opcode::PathBegin && op.ext & 0xff == crate::opcode::path_base::THIS)
+            matches!(
+                op.code,
+                crate::opcode::Opcode::FetchThis | crate::opcode::Opcode::IssetIsEmptyThis
+            ) || (matches!(
+                op.code,
+                crate::opcode::Opcode::FetchObjR
+                    | crate::opcode::Opcode::FetchObjIs
+                    | crate::opcode::Opcode::InitMethodCall
+                    | crate::opcode::Opcode::AssignObj
+                    | crate::opcode::Opcode::AssignObjOp
+                    | crate::opcode::Opcode::IssetIsEmptyPropObj
+                    | crate::opcode::Opcode::UnsetObj
+            ) && op.op1 == crate::opcode::Operand::Unused)
+                || (op.code == crate::opcode::Opcode::PathBegin
+                    && op.ext & 0xff == crate::opcode::path_base::THIS)
         }),
         None => false,
     }
 }
 
 fn closure_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Zval::Obj(c) = arg(args, 0) else { return Zval::Null };
-    let scope = if has_arg(args, 2) { Some(arg(args, 2)) } else { None };
+    let Zval::Obj(c) = arg(args, 0) else {
+        return Zval::Null;
+    };
+    let scope = if has_arg(args, 2) {
+        Some(arg(args, 2))
+    } else {
+        None
+    };
     closure_bind_impl(vm, &c, arg(args, 1), scope)
 }
 
 fn closure_bind_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(c) = vm.this() else { return Zval::Null };
-    let scope = if has_arg(args, 1) { Some(arg(args, 1)) } else { None };
+    let Some(c) = vm.this() else {
+        return Zval::Null;
+    };
+    let scope = if has_arg(args, 1) {
+        Some(arg(args, 1))
+    } else {
+        None
+    };
     closure_bind_impl(vm, &c, arg(args, 0), scope)
 }
 
 fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(c) = vm.this() else { return Zval::Null };
-    let Zval::Obj(new_this) = arg(args, 0) else { return Zval::Null };
-    let Some((func, statics, fake)) = Vm::closure_data(&c, |d| (d.func.clone(), d.statics.borrow().clone(), d.fake)) else {
+    let Some(c) = vm.this() else {
+        return Zval::Null;
+    };
+    let Zval::Obj(new_this) = arg(args, 0) else {
+        return Zval::Null;
+    };
+    let Some((func, statics, fake)) =
+        Vm::closure_data(&c, |d| (d.func.clone(), d.statics.borrow().clone(), d.fake))
+    else {
         return Zval::Null;
     };
     if func.flags & acc::STATIC != 0 {
@@ -338,7 +418,9 @@ fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     });
     let rest: Vec<Zval> = args[1..].to_vec();
     let fi = vm.caller_frame_idx();
-    let Some(call) = vm.callable_to_call(fi, &Zval::Obj(tmp), false) else { return Zval::Null };
+    let Some(call) = vm.callable_to_call(fi, &Zval::Obj(tmp), false) else {
+        return Zval::Null;
+    };
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
 }
 
@@ -350,7 +432,9 @@ fn closure_from_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     let fi = vm.caller_frame_idx();
-    let Some(call) = vm.callable_to_call(fi, &cb, false) else { return Zval::Null };
+    let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+        return Zval::Null;
+    };
     match vm.closure_from_call(call) {
         Some(c) => Zval::Obj(c),
         None => Zval::Null,
@@ -358,9 +442,13 @@ fn closure_from_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn closure_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(c) = vm.this() else { return Zval::Null };
+    let Some(c) = vm.this() else {
+        return Zval::Null;
+    };
     let fi = vm.caller_frame_idx();
-    let Some(call) = vm.callable_to_call(fi, &Zval::Obj(c), false) else { return Zval::Null };
+    let Some(call) = vm.callable_to_call(fi, &Zval::Obj(c), false) else {
+        return Zval::Null;
+    };
     vm.invoke_call(call, args.to_vec()).unwrap_or(Zval::Null)
 }
 
@@ -432,7 +520,10 @@ fn gen_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let g = gen_this(vm);
     vm.gen_ensure_initialized(&g);
     if Vm::gen_mark_advanced_peek(&g) {
-        vm.throw_error("Exception", "Cannot rewind a generator that was already run");
+        vm.throw_error(
+            "Exception",
+            "Cannot rewind a generator that was already run",
+        );
     }
     Zval::Null
 }
@@ -456,7 +547,9 @@ fn gen_send(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn gen_throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let g = gen_this(vm);
-    let Zval::Obj(ex) = arg(args, 0) else { return Zval::Null };
+    let Zval::Obj(ex) = arg(args, 0) else {
+        return Zval::Null;
+    };
     vm.gen_ensure_initialized(&g);
     if Vm::gen_state(&g) == GenState::Finished {
         vm.throw(ex);

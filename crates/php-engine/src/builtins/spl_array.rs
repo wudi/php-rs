@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::{arg, has_arg, this_obj, BuiltinClass};
+use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::object::{Extra, ZObj};
@@ -19,12 +19,21 @@ pub struct SplArrayData {
 
 impl SplArrayData {
     fn new(storage: Rc<ZArray>, flags: i64, iterator_class: &str) -> Self {
-        Self { storage, flags, iterator_class: Rc::from(iterator_class), pos: 0 }
+        Self {
+            storage,
+            flags,
+            iterator_class: Rc::from(iterator_class),
+            pos: 0,
+        }
     }
 }
 
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
-    Extra::Native(Box::new(SplArrayData::new(Rc::new(ZArray::new()), 0, "ArrayIterator")))
+    Extra::Native(Box::new(SplArrayData::new(
+        Rc::new(ZArray::new()),
+        0,
+        "ArrayIterator",
+    )))
 }
 
 pub fn with_data<R>(o: &ZObj, f: impl FnOnce(&mut SplArrayData) -> R) -> Option<R> {
@@ -54,7 +63,9 @@ fn zval_to_key(v: &Zval) -> Key {
 // ---- ArrayObject / ArrayIterator ------------------------------------------------------------
 
 fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     let arr = match arg(args, 0) {
         Zval::Arr(a) => a,
         Zval::Obj(_) => {
@@ -84,19 +95,25 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let Some((_, arr)) = this_data(vm) else {
+        return Zval::Null;
+    };
     let key = arg(args, 0);
     Zval::Bool(arr.contains_key(&zval_to_key(&key)))
 }
 
 fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let Some((_, arr)) = this_data(vm) else {
+        return Zval::Null;
+    };
     let key = arg(args, 0);
     arr.get(&zval_to_key(&key)).cloned().unwrap_or(Zval::Null)
 }
 
 fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let Some((o, _)) = this_data(vm) else {
+        return Zval::Null;
+    };
     let k = arg(args, 0);
     let v = arg(args, 1);
     with_data(&o, |d| {
@@ -112,7 +129,9 @@ fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let Some((o, _)) = this_data(vm) else {
+        return Zval::Null;
+    };
     let key = arg(args, 0);
     with_data(&o, |d| {
         let mut arr = (*d.storage).clone();
@@ -123,7 +142,9 @@ fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let Some((o, _)) = this_data(vm) else {
+        return Zval::Null;
+    };
     let v = arg(args, 0);
     with_data(&o, |d| {
         let mut arr = (*d.storage).clone();
@@ -134,22 +155,30 @@ fn append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn get_array_copy(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let Some((_, arr)) = this_data(vm) else {
+        return Zval::Null;
+    };
     Zval::Arr(arr)
 }
 
 fn count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let Some((_, arr)) = this_data(vm) else {
+        return Zval::Null;
+    };
     Zval::Long(arr.len() as i64)
 }
 
 fn get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     with_data(&o, |d| Zval::Long(d.flags)).unwrap_or(Zval::Null)
 }
 
 fn set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     let f = match arg(args, 0) {
         Zval::Long(i) => i,
         _ => 0,
@@ -159,7 +188,9 @@ fn set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn asort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let Some((o, _)) = this_data(vm) else {
+        return Zval::Null;
+    };
     let flags = match arg(args, 0) {
         Zval::Long(f) => f,
         _ => 0,
@@ -176,7 +207,9 @@ fn asort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn ksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let Some((o, _)) = this_data(vm) else {
+        return Zval::Null;
+    };
     let flags = match arg(args, 0) {
         Zval::Long(f) => f,
         _ => 0,
@@ -193,7 +226,9 @@ fn ksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn uasort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let Some((o, _)) = this_data(vm) else {
+        return Zval::Null;
+    };
     let cb = arg(args, 0);
     let call = match crate::builtins::array::prepare_cb(vm, &cb) {
         Some(c) => c,
@@ -202,7 +237,10 @@ fn uasort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     with_data(&o, |d| {
         let mut entries = Rc::make_mut(&mut d.storage).take_entries();
         entries.sort_by(|a, b| {
-            match vm.invoke_call(crate::builtins::array::clone_call(&call), vec![a.1.deref(), b.1.deref()]) {
+            match vm.invoke_call(
+                crate::builtins::array::clone_call(&call),
+                vec![a.1.deref(), b.1.deref()],
+            ) {
                 Some(r) => {
                     let v = crate::vm::ops::to_long(&r);
                     v.cmp(&0)
@@ -219,7 +257,9 @@ fn uasort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let Some((o, _)) = this_data(vm) else {
+        return Zval::Null;
+    };
     let cb = arg(args, 0);
     let call = match crate::builtins::array::prepare_cb(vm, &cb) {
         Some(c) => c,
@@ -228,7 +268,10 @@ fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     with_data(&o, |d| {
         let mut entries = Rc::make_mut(&mut d.storage).take_entries();
         entries.sort_by(|a, b| {
-            match vm.invoke_call(crate::builtins::array::clone_call(&call), vec![a.0.to_zval(), b.0.to_zval()]) {
+            match vm.invoke_call(
+                crate::builtins::array::clone_call(&call),
+                vec![a.0.to_zval(), b.0.to_zval()],
+            ) {
                 Some(r) => {
                     let v = crate::vm::ops::to_long(&r);
                     v.cmp(&0)
@@ -245,7 +288,9 @@ fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn natsort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let Some((o, _)) = this_data(vm) else {
+        return Zval::Null;
+    };
     with_data(&o, |d| {
         let mut entries = Rc::make_mut(&mut d.storage).take_entries();
         entries.sort_by(|a, b| {
@@ -259,7 +304,9 @@ fn natsort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn natcasesort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else { return Zval::Null };
+    let Some((o, _)) = this_data(vm) else {
+        return Zval::Null;
+    };
     with_data(&o, |d| {
         let mut entries = Rc::make_mut(&mut d.storage).take_entries();
         entries.sort_by(|a, b| {
@@ -273,7 +320,9 @@ fn natcasesort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     let _ = arg(args, 0);
     // shortcut: minimal unserialize stub
     with_data(&o, |d| d.storage = Rc::new(ZArray::new()));
@@ -286,12 +335,16 @@ fn serialize(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let Some((_, arr)) = this_data(vm) else {
+        return Zval::Null;
+    };
     Zval::Arr(arr)
 }
 
 fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     let data = arg(args, 0);
     match data {
         Zval::Arr(a) => {
@@ -305,16 +358,23 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((o, arr)) = this_data(vm) else { return Zval::Null };
-    let cname = with_data(&o, |d| d.iterator_class.clone()).unwrap_or_else(|| Rc::from("ArrayIterator"));
-    let Some(ce) = vm.find_class(cname.as_bytes()) else { return Zval::Null };
+    let Some((o, arr)) = this_data(vm) else {
+        return Zval::Null;
+    };
+    let cname =
+        with_data(&o, |d| d.iterator_class.clone()).unwrap_or_else(|| Rc::from("ArrayIterator"));
+    let Some(ce) = vm.find_class(cname.as_bytes()) else {
+        return Zval::Null;
+    };
     let iter = vm.instantiate_raw(&ce);
     with_data(&iter, |d| d.storage = arr);
     Zval::Obj(iter)
 }
 
 fn exchange_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, old)) = this_data(vm) else { return Zval::Null };
+    let Some((o, old)) = this_data(vm) else {
+        return Zval::Null;
+    };
     let new_arr = match arg(args, 0) {
         Zval::Arr(a) => a,
         Zval::Obj(_) => Rc::new(ZArray::new()),
@@ -325,8 +385,11 @@ fn exchange_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn set_iterator_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else { return Zval::Null };
-    let class = vm.to_zstr(&arg(args, 0))
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
+    let class = vm
+        .to_zstr(&arg(args, 0))
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "ArrayIterator".to_string());
     with_data(&o, |d| d.iterator_class = Rc::from(class.as_str()));
@@ -334,63 +397,99 @@ fn set_iterator_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn get_iterator_class(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else { return Zval::Null };
-    with_data(&o, |d| Zval::Str(ZStr::new(d.iterator_class.as_bytes().to_vec()))).unwrap_or(Zval::Null)
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
+    with_data(&o, |d| {
+        Zval::Str(ZStr::new(d.iterator_class.as_bytes().to_vec()))
+    })
+    .unwrap_or(Zval::Null)
 }
 
 fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
+    let Some((_, arr)) = this_data(vm) else {
+        return Zval::Null;
+    };
     Zval::Arr(arr)
 }
 
 // ---- ArrayIterator methods ------------------------------------------------------------------
 
 fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     with_data(&o, |d| d.pos = 0);
     Zval::Null
 }
 
 fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some((_, arr)) = this_data(vm) else {
+        return Zval::Null;
+    };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     with_data(&o, |d| {
-        arr.iter().nth(d.pos).map(|(_, v)| v.clone()).unwrap_or(Zval::Null)
-    }).unwrap_or(Zval::Null)
+        arr.iter()
+            .nth(d.pos)
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Zval::Null)
+    })
+    .unwrap_or(Zval::Null)
 }
 
 fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some((_, arr)) = this_data(vm) else {
+        return Zval::Null;
+    };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     with_data(&o, |d| {
-        arr.iter().nth(d.pos).map(|(k, _)| match k {
-            Key::Int(i) => Zval::Long(*i),
-            Key::Str(s) => Zval::Str(s.clone()),
-        }).unwrap_or(Zval::Null)
-    }).unwrap_or(Zval::Null)
+        arr.iter()
+            .nth(d.pos)
+            .map(|(k, _)| match k {
+                Key::Int(i) => Zval::Long(*i),
+                Key::Str(s) => Zval::Str(s.clone()),
+            })
+            .unwrap_or(Zval::Null)
+    })
+    .unwrap_or(Zval::Null)
 }
 
 fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     with_data(&o, |d| d.pos += 1);
     Zval::Null
 }
 
 fn valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else { return Zval::Null };
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some((_, arr)) = this_data(vm) else {
+        return Zval::Null;
+    };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     with_data(&o, |d| Zval::Bool(d.pos < arr.len())).unwrap_or(Zval::Bool(false))
 }
 
 fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else { return Zval::Null };
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
     let offset = match arg(args, 0) {
         Zval::Long(i) => i.max(0) as usize,
         _ => 0,
     };
     with_data(&o, |d| {
         if offset >= d.storage.len() {
-            vm.throw_error("OutOfBoundsException", format!("Seek position {} is out of range", offset));
+            vm.throw_error(
+                "OutOfBoundsException",
+                format!("Seek position {} is out of range", offset),
+            );
             return;
         }
         d.pos = offset;

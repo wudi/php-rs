@@ -289,7 +289,15 @@ pub struct Op {
 
 impl Op {
     pub fn new(code: Opcode, op1: Operand, op2: Operand, result: Operand, line: u32) -> Op {
-        Op { code, op1, op2, result, ext: 0, jmp: 0, line }
+        Op {
+            code,
+            op1,
+            op2,
+            result,
+            ext: 0,
+            jmp: 0,
+            line,
+        }
     }
 }
 
@@ -363,16 +371,30 @@ pub struct OpArray {
 
 impl OpArray {
     pub fn var_index(&self, name: &[u8]) -> Option<u32> {
-        self.vars.iter().position(|v| v.as_bytes() == name).map(|i| i as u32)
+        self.vars
+            .iter()
+            .position(|v| v.as_bytes() == name)
+            .map(|i| i as u32)
     }
 }
 
 /// Human-readable op array listing (`php-rs --opcodes`).
 pub fn dump(oa: &OpArray, name: &str, out: &mut String) {
     use std::fmt::Write;
-    let _ = writeln!(out, "{} ({}) vars={:?} slots={}", name, oa.filename.to_string_lossy(), oa.vars, oa.num_slots);
+    let _ = writeln!(
+        out,
+        "{} ({}) vars={:?} slots={}",
+        name,
+        oa.filename.to_string_lossy(),
+        oa.vars,
+        oa.num_slots
+    );
     for (i, tc) in oa.try_catch.iter().enumerate() {
-        let _ = writeln!(out, "  try[{i}] try={} catch={} finally={} end={}", tc.try_op, tc.catch_op, tc.finally_op, tc.finally_end);
+        let _ = writeln!(
+            out,
+            "  try[{i}] try={} catch={} finally={} end={}",
+            tc.try_op, tc.catch_op, tc.finally_op, tc.finally_end
+        );
     }
     let fmt_op = |o: Operand| -> String {
         match o {
@@ -404,7 +426,11 @@ pub fn dump(oa: &OpArray, name: &str, out: &mut String) {
     for c in &oa.classes {
         for m in &c.methods {
             if let Some(o) = m.op_array() {
-                dump(o, &format!("{}::{}", c.name.to_string_lossy(), m.name.to_string_lossy()), out);
+                dump(
+                    o,
+                    &format!("{}::{}", c.name.to_string_lossy(), m.name.to_string_lossy()),
+                    out,
+                );
             }
         }
     }

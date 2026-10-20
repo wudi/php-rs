@@ -396,21 +396,9 @@ version = "0.1.0"
 name = "php-cli"
 version = "0.1.0"
 dependencies = [
- "php-compiler",
  "php-engine",
  "php-lexer",
  "php-parser",
-]
-
-[[package]]
-name = "php-compiler"
-version = "0.1.0"
-dependencies = [
- "libc",
- "php-ast",
- "php-parser",
- "php-vm",
- "regex",
 ]
 
 [[package]]
@@ -440,13 +428,6 @@ dependencies = [
  "lrpar",
  "php-ast",
  "php-lexer",
-]
-
-[[package]]
-name = "php-vm"
-version = "0.1.0"
-dependencies = [
- "php-ast",
 ]
 
 [[package]]

@@ -1,6 +1,8 @@
 //! AST walking helpers: generator detection and arrow-fn implicit binds.
 
-use php_ast::{ArrayItem, EncapsPart, Expr, ExprKind, HookBody, MemberName, Member, Stmt, StmtKind};
+use php_ast::{
+    ArrayItem, EncapsPart, Expr, ExprKind, HookBody, Member, MemberName, Stmt, StmtKind,
+};
 
 /// Visit `e` and its sub-expressions in source order. `f` returns false to
 /// skip an expression's children. Closure/arrow/class bodies are not entered
@@ -66,7 +68,9 @@ pub fn visit_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
                 }
             }
         }
-        ExprKind::MethodCall(o, m, args) | ExprKind::NullsafeMethodCall(o, m, args) | ExprKind::StaticCall(o, m, args) => {
+        ExprKind::MethodCall(o, m, args)
+        | ExprKind::NullsafeMethodCall(o, m, args)
+        | ExprKind::StaticCall(o, m, args) => {
             v(o);
             if let MemberName::Expr(x) = m {
                 v(x);
@@ -167,7 +171,10 @@ pub fn visit_stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr) -> bool) {
             }
         }
         StmtKind::Block(b) => visit_stmts(b, f),
-        StmtKind::If { branches, else_body } => {
+        StmtKind::If {
+            branches,
+            else_body,
+        } => {
             for b in branches {
                 visit_expr(&b.cond, f);
                 visit_stmts(&b.body, f);
@@ -184,13 +191,24 @@ pub fn visit_stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr) -> bool) {
             visit_stmts(b, f);
             visit_expr(c, f);
         }
-        StmtKind::For { init, cond, step, body } => {
+        StmtKind::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
             for e in init.iter().chain(cond).chain(step) {
                 visit_expr(e, f);
             }
             visit_stmts(body, f);
         }
-        StmtKind::Foreach { subject, key, value, body, .. } => {
+        StmtKind::Foreach {
+            subject,
+            key,
+            value,
+            body,
+            ..
+        } => {
             visit_expr(subject, f);
             if let Some(k) = key {
                 visit_expr(k, f);
@@ -219,7 +237,11 @@ pub fn visit_stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr) -> bool) {
                 }
             }
         }
-        StmtKind::Try { body, catches, finally } => {
+        StmtKind::Try {
+            body,
+            catches,
+            finally,
+        } => {
             visit_stmts(body, f);
             for c in catches {
                 visit_stmts(&c.body, f);
@@ -257,7 +279,16 @@ pub fn expr_contains_yield(e: &Expr) -> bool {
     found
 }
 
-const AUTO_GLOBALS: &[&[u8]] = &[b"GLOBALS", b"_GET", b"_POST", b"_COOKIE", b"_SERVER", b"_ENV", b"_REQUEST", b"_FILES"];
+const AUTO_GLOBALS: &[&[u8]] = &[
+    b"GLOBALS",
+    b"_GET",
+    b"_POST",
+    b"_COOKIE",
+    b"_SERVER",
+    b"_ENV",
+    b"_REQUEST",
+    b"_FILES",
+];
 
 pub fn is_auto_global(name: &[u8]) -> bool {
     AUTO_GLOBALS.contains(&name)

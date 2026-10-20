@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::{Vm, E};
+use super::{E, Vm};
 use crate::array::{Key, ZArray};
 use crate::opcode::Opcode;
 use crate::zval::{ZStr, Zval};
@@ -171,7 +171,11 @@ pub fn is_numeric_str(s: &[u8], allow_errors: bool) -> Option<NumInfo> {
         }
         Num::Long(if neg { v.wrapping_neg() } else { v })
     };
-    Some(NumInfo { num, trailing, oflow })
+    Some(NumInfo {
+        num,
+        trailing,
+        oflow,
+    })
 }
 
 #[inline]
@@ -219,8 +223,13 @@ pub fn to_long(v: &Zval) -> i64 {
         Zval::Double(d) => dval_to_lval_silent(*d),
         Zval::Str(s) => match is_numeric_str(s, true) {
             None => 0,
-            Some(NumInfo { num: Num::Long(l), .. }) => l,
-            Some(NumInfo { num: Num::Double(d), .. }) => dval_to_lval_cap(d),
+            Some(NumInfo {
+                num: Num::Long(l), ..
+            }) => l,
+            Some(NumInfo {
+                num: Num::Double(d),
+                ..
+            }) => dval_to_lval_cap(d),
         },
         Zval::Arr(a) => (a.len() > 0) as i64,
         Zval::Obj(_) => 1,
@@ -282,7 +291,9 @@ pub fn is_identical(a: &Zval, b: &Zval) -> bool {
                 return false;
             }
             // same order, same keys, identical values
-            x.iter().zip(y.iter()).all(|((ka, va), (kb, vb))| ka == kb && is_identical(va, vb))
+            x.iter()
+                .zip(y.iter())
+                .all(|((ka, va), (kb, vb))| ka == kb && is_identical(va, vb))
         }
         (Zval::Obj(x), Zval::Obj(y)) => crate::object::ZObj::ptr_eq(x, y),
         _ => false,
@@ -328,7 +339,15 @@ pub fn smart_strcmp(s1: &[u8], s2: &[u8]) -> i32 {
             return strcmp_norm(s1, s2);
         }
         match (n1.num, n2.num) {
-            (Num::Long(a), Num::Long(b)) => return if a > b { 1 } else if a < b { -1 } else { 0 },
+            (Num::Long(a), Num::Long(b)) => {
+                return if a > b {
+                    1
+                } else if a < b {
+                    -1
+                } else {
+                    0
+                };
+            }
             (Num::Long(_), Num::Double(_)) => {
                 if n2.oflow != 0 {
                     return -n2.oflow;
@@ -435,10 +454,16 @@ impl Vm {
     /// `zend_dval_to_lval` with the 8.5 out-of-range warning.
     pub fn dval_to_lval(&mut self, d: f64) -> i64 {
         if !d.is_finite() {
-            self.warn(format!("The float {} is not representable as an int, cast occurred", super::fmt::format_double_repr(d, -1)));
+            self.warn(format!(
+                "The float {} is not representable as an int, cast occurred",
+                super::fmt::format_double_repr(d, -1)
+            ));
             0
         } else if !fits_long(d) {
-            self.warn(format!("The float {} is not representable as an int, cast occurred", super::fmt::format_double_repr(d, -1)));
+            self.warn(format!(
+                "The float {} is not representable as an int, cast occurred",
+                super::fmt::format_double_repr(d, -1)
+            ));
             dval_to_lval_mod(d)
         } else {
             d as i64
@@ -463,8 +488,13 @@ impl Vm {
             Zval::Double(d) => self.dval_to_lval(*d),
             Zval::Str(s) => match is_numeric_str(s, true) {
                 None => 0,
-                Some(NumInfo { num: Num::Long(l), .. }) => l,
-                Some(NumInfo { num: Num::Double(d), .. }) => {
+                Some(NumInfo {
+                    num: Num::Long(l), ..
+                }) => l,
+                Some(NumInfo {
+                    num: Num::Double(d),
+                    ..
+                }) => {
                     if !d.is_finite() || !fits_long(d) {
                         self.warn(format!(
                             "The float-string \"{}\" is not representable as an int, cast occurred",
@@ -478,7 +508,10 @@ impl Vm {
                 if let Some(v) = crate::builtins::classes::object_cast_number(self, o, false) {
                     return to_long(&v);
                 }
-                self.warn(format!("Object of class {} could not be converted to int", o.class_name().to_string_lossy()));
+                self.warn(format!(
+                    "Object of class {} could not be converted to int",
+                    o.class_name().to_string_lossy()
+                ));
                 1
             }
             Zval::Ref(r) => {
@@ -495,7 +528,10 @@ impl Vm {
                 if let Some(v) = crate::builtins::classes::object_cast_number(self, o, true) {
                     return to_double(&v);
                 }
-                self.warn(format!("Object of class {} could not be converted to float", o.class_name().to_string_lossy()));
+                self.warn(format!(
+                    "Object of class {} could not be converted to float",
+                    o.class_name().to_string_lossy()
+                ));
                 1.0
             }
             Zval::Str(s) => {
@@ -687,19 +723,19 @@ impl Vm {
                 return match x.checked_add(*y) {
                     Some(r) => Long(r),
                     None => Double(*x as f64 + *y as f64),
-                }
+                };
             }
             (Opcode::Sub, Long(x), Long(y)) => {
                 return match x.checked_sub(*y) {
                     Some(r) => Long(r),
                     None => Double(*x as f64 - *y as f64),
-                }
+                };
             }
             (Opcode::Mul, Long(x), Long(y)) => {
                 return match x.checked_mul(*y) {
                     Some(r) => Long(r),
                     None => Double(*x as f64 * *y as f64),
-                }
+                };
             }
             (Opcode::Add, Double(x), Double(y)) => return Double(x + y),
             (Opcode::Sub, Double(x), Double(y)) => return Double(x - y),
@@ -732,8 +768,12 @@ impl Vm {
             Opcode::Div => self.arith(code, "/", a, b),
             Opcode::Pow => self.arith(code, "**", a, b),
             Opcode::Mod => {
-                let Some(x) = self.to_int_operand(a, "%", a, b) else { return Undef };
-                let Some(y) = self.to_int_operand(b, "%", a, b) else { return Undef };
+                let Some(x) = self.to_int_operand(a, "%", a, b) else {
+                    return Undef;
+                };
+                let Some(y) = self.to_int_operand(b, "%", a, b) else {
+                    return Undef;
+                };
                 if y == 0 {
                     self.throw_error("DivisionByZeroError", "Modulo by zero");
                     return Undef;
@@ -745,14 +785,22 @@ impl Vm {
             }
             Opcode::Sl | Opcode::Sr => {
                 let opname = if code == Opcode::Sl { "<<" } else { ">>" };
-                let Some(x) = self.to_int_operand(a, opname, a, b) else { return Undef };
-                let Some(y) = self.to_int_operand(b, opname, a, b) else { return Undef };
+                let Some(x) = self.to_int_operand(a, opname, a, b) else {
+                    return Undef;
+                };
+                let Some(y) = self.to_int_operand(b, opname, a, b) else {
+                    return Undef;
+                };
                 if y < 0 {
                     self.throw_error("ArithmeticError", "Bit shift by negative number");
                     return Undef;
                 }
                 if code == Opcode::Sl {
-                    if y >= 64 { Long(0) } else { Long(x.wrapping_shl(y as u32)) }
+                    if y >= 64 {
+                        Long(0)
+                    } else {
+                        Long(x.wrapping_shl(y as u32))
+                    }
                 } else if y >= 64 {
                     Long(if x < 0 { -1 } else { 0 })
                 } else {
@@ -771,7 +819,9 @@ impl Vm {
                             }
                             v
                         }
-                        Opcode::BwAnd => short.iter().zip(long.iter()).map(|(p, q)| p & q).collect(),
+                        Opcode::BwAnd => {
+                            short.iter().zip(long.iter()).map(|(p, q)| p & q).collect()
+                        }
                         _ => short.iter().zip(long.iter()).map(|(p, q)| p ^ q).collect(),
                     };
                     return Str(ZStr::new(r));
@@ -781,8 +831,12 @@ impl Vm {
                     Opcode::BwAnd => "&",
                     _ => "^",
                 };
-                let Some(x) = self.to_int_operand(&ad, opname, &ad, &bd) else { return Undef };
-                let Some(y) = self.to_int_operand(&bd, opname, &ad, &bd) else { return Undef };
+                let Some(x) = self.to_int_operand(&ad, opname, &ad, &bd) else {
+                    return Undef;
+                };
+                let Some(y) = self.to_int_operand(&bd, opname, &ad, &bd) else {
+                    return Undef;
+                };
                 Long(match code {
                     Opcode::BwOr => x | y,
                     Opcode::BwAnd => x & y,
@@ -806,8 +860,12 @@ impl Vm {
     }
 
     fn arith(&mut self, code: Opcode, op: &str, a: &Zval, b: &Zval) -> Zval {
-        let Some(x) = self.to_number(a, op, a, b) else { return Zval::Undef };
-        let Some(y) = self.to_number(b, op, a, b) else { return Zval::Undef };
+        let Some(x) = self.to_number(a, op, a, b) else {
+            return Zval::Undef;
+        };
+        let Some(y) = self.to_number(b, op, a, b) else {
+            return Zval::Undef;
+        };
         match code {
             Opcode::Add => match (x, y) {
                 (Num::Long(x), Num::Long(y)) => match x.checked_add(y) {
@@ -903,8 +961,12 @@ impl Vm {
     }
 
     pub fn concat(&mut self, a: &Zval, b: &Zval) -> Zval {
-        let Some(x) = self.to_zstr(a) else { return Zval::Undef };
-        let Some(y) = self.to_zstr(b) else { return Zval::Undef };
+        let Some(x) = self.to_zstr(a) else {
+            return Zval::Undef;
+        };
+        let Some(y) = self.to_zstr(b) else {
+            return Zval::Undef;
+        };
         let mut v = Vec::with_capacity(x.len() + y.len());
         v.extend_from_slice(&x);
         v.extend_from_slice(&y);
@@ -924,7 +986,10 @@ impl Vm {
                 self.bw_not(&v)
             }
             v => {
-                self.type_error(format!("Cannot perform bitwise not on {}", v.value_name_for_bwnot()));
+                self.type_error(format!(
+                    "Cannot perform bitwise not on {}",
+                    v.value_name_for_bwnot()
+                ));
                 Zval::Undef
             }
         }
@@ -959,12 +1024,22 @@ impl Vm {
                 let v = r.get();
                 return self.compare(a, &v);
             }
-            (Long(x), Long(y)) => return if x > y { 1 } else if x < y { -1 } else { 0 },
+            (Long(x), Long(y)) => {
+                return if x > y {
+                    1
+                } else if x < y {
+                    -1
+                } else {
+                    0
+                };
+            }
             (Double(x), Long(y)) => return threeway(*x, *y as f64),
             (Long(x), Double(y)) => return threeway(*x as f64, *y),
             (Double(x), Double(y)) => return threeway(*x, *y),
             (Arr(x), Arr(y)) => return self.compare_arrays(x, y),
-            (Null | Undef, Null | Undef) | (Null | Undef, Bool(false)) | (Bool(false), Null | Undef) => return 0,
+            (Null | Undef, Null | Undef)
+            | (Null | Undef, Bool(false))
+            | (Bool(false), Null | Undef) => return 0,
             (Bool(x), Bool(y)) => return (*x as i32) - (*y as i32),
             (Null | Undef, Bool(true)) => return -1,
             (Bool(true), Null | Undef) => return 1,
@@ -1005,7 +1080,11 @@ impl Vm {
             }
             if let Bool(_) = other {
                 let casted = Bool(true);
-                return if obj_lhs { self.compare(&casted, &other) } else { self.compare(&other, &casted) };
+                return if obj_lhs {
+                    self.compare(&casted, &other)
+                } else {
+                    self.compare(&other, &casted)
+                };
             }
             if let Some(r) = crate::builtins::classes::object_compare(self, a, b) {
                 return r;
@@ -1023,24 +1102,38 @@ impl Vm {
                     }
                 }
                 Long(_) => {
-                    if let Some(v) = crate::builtins::classes::object_cast_number(self, &object, false) {
+                    if let Some(v) =
+                        crate::builtins::classes::object_cast_number(self, &object, false)
+                    {
                         v
                     } else {
-                        self.notice(format!("Object of class {} could not be converted to int", object.class_name().to_string_lossy()));
+                        self.notice(format!(
+                            "Object of class {} could not be converted to int",
+                            object.class_name().to_string_lossy()
+                        ));
                         Long(1)
                     }
                 }
                 Double(_) => {
-                    if let Some(v) = crate::builtins::classes::object_cast_number(self, &object, true) {
+                    if let Some(v) =
+                        crate::builtins::classes::object_cast_number(self, &object, true)
+                    {
                         v
                     } else {
-                        self.notice(format!("Object of class {} could not be converted to float", object.class_name().to_string_lossy()));
+                        self.notice(format!(
+                            "Object of class {} could not be converted to float",
+                            object.class_name().to_string_lossy()
+                        ));
                         Double(1.0)
                     }
                 }
                 _ => return if obj_lhs { 1 } else { -1 },
             };
-            return if obj_lhs { self.compare(&casted, &other) } else { self.compare(&other, &casted) };
+            return if obj_lhs {
+                self.compare(&casted, &other)
+            } else {
+                self.compare(&other, &casted)
+            };
         }
         // remaining scalar mixes involving bool/null/arrays
         let is_nan = |v: &Zval| matches!(v, Double(d) if d.is_nan());
@@ -1058,16 +1151,32 @@ impl Vm {
         }
         match (a, b) {
             (Null | Undef | Bool(false), _) => {
-                if truthy(b) { -1 } else { 0 }
+                if truthy(b) {
+                    -1
+                } else {
+                    0
+                }
             }
             (Bool(true), _) => {
-                if truthy(b) { 0 } else { 1 }
+                if truthy(b) {
+                    0
+                } else {
+                    1
+                }
             }
             (_, Null | Undef | Bool(false)) => {
-                if truthy(a) { 1 } else { 0 }
+                if truthy(a) {
+                    1
+                } else {
+                    0
+                }
             }
             (_, Bool(true)) => {
-                if truthy(a) { 0 } else { -1 }
+                if truthy(a) {
+                    0
+                } else {
+                    -1
+                }
             }
             (Arr(_), _) => 1,
             (_, Arr(_)) => -1,
@@ -1081,8 +1190,13 @@ impl Vm {
 
     fn compare_double_to_string(&mut self, d: f64, s: &[u8]) -> i32 {
         match is_numeric_str(s, false) {
-            Some(NumInfo { num: Num::Long(l), .. }) => threeway(d, l as f64),
-            Some(NumInfo { num: Num::Double(x), .. }) => threeway(d, x),
+            Some(NumInfo {
+                num: Num::Long(l), ..
+            }) => threeway(d, l as f64),
+            Some(NumInfo {
+                num: Num::Double(x),
+                ..
+            }) => threeway(d, x),
             None => {
                 let ds = super::fmt::format_double_prec(d, self.precision);
                 strcmp_norm(ds.as_bytes(), s)
@@ -1174,11 +1288,16 @@ impl Vm {
                     return Zval::str("1");
                 }
                 match is_numeric_str(s, false) {
-                    Some(NumInfo { num: Num::Long(l), .. }) => match l.checked_add(1) {
+                    Some(NumInfo {
+                        num: Num::Long(l), ..
+                    }) => match l.checked_add(1) {
                         Some(r) => Zval::Long(r),
                         None => Zval::Double(l as f64 + 1.0),
                     },
-                    Some(NumInfo { num: Num::Double(d), .. }) => Zval::Double(d + 1.0),
+                    Some(NumInfo {
+                        num: Num::Double(d),
+                        ..
+                    }) => Zval::Double(d + 1.0),
                     None => {
                         if !s.iter().all(|c| c.is_ascii_alphanumeric()) {
                             self.deprecated("Increment on non-alphanumeric string is deprecated");
@@ -1192,10 +1311,15 @@ impl Vm {
                 Zval::Undef
             }
             Zval::Obj(o) => {
-                if let Some(Num::Long(l)) = crate::builtins::classes::object_do_operation_number(self, o) {
+                if let Some(Num::Long(l)) =
+                    crate::builtins::classes::object_do_operation_number(self, o)
+                {
                     return Zval::Long(l + 1);
                 }
-                self.type_error(format!("Cannot increment {}", o.class_name().to_string_lossy()));
+                self.type_error(format!(
+                    "Cannot increment {}",
+                    o.class_name().to_string_lossy()
+                ));
                 Zval::Undef
             }
             Zval::Ref(r) => {
@@ -1226,13 +1350,20 @@ impl Vm {
                     return Zval::Long(-1);
                 }
                 match is_numeric_str(s, false) {
-                    Some(NumInfo { num: Num::Long(l), .. }) => match l.checked_sub(1) {
+                    Some(NumInfo {
+                        num: Num::Long(l), ..
+                    }) => match l.checked_sub(1) {
                         Some(r) => Zval::Long(r),
                         None => Zval::Double(l as f64 - 1.0),
                     },
-                    Some(NumInfo { num: Num::Double(d), .. }) => Zval::Double(d - 1.0),
+                    Some(NumInfo {
+                        num: Num::Double(d),
+                        ..
+                    }) => Zval::Double(d - 1.0),
                     None => {
-                        self.deprecated("Decrement on non-numeric string has no effect and is deprecated");
+                        self.deprecated(
+                            "Decrement on non-numeric string has no effect and is deprecated",
+                        );
                         v.clone()
                     }
                 }
@@ -1242,10 +1373,15 @@ impl Vm {
                 Zval::Undef
             }
             Zval::Obj(o) => {
-                if let Some(Num::Long(l)) = crate::builtins::classes::object_do_operation_number(self, o) {
+                if let Some(Num::Long(l)) =
+                    crate::builtins::classes::object_do_operation_number(self, o)
+                {
                     return Zval::Long(l - 1);
                 }
-                self.type_error(format!("Cannot decrement {}", o.class_name().to_string_lossy()));
+                self.type_error(format!(
+                    "Cannot decrement {}",
+                    o.class_name().to_string_lossy()
+                ));
                 Zval::Undef
             }
             Zval::Ref(r) => {
@@ -1331,7 +1467,9 @@ fn numf(n: Num) -> f64 {
 
 fn compare_long_to_string(l: i64, s: &[u8]) -> i32 {
     match is_numeric_str(s, false) {
-        Some(NumInfo { num: Num::Long(sl), .. }) => {
+        Some(NumInfo {
+            num: Num::Long(sl), ..
+        }) => {
             if l > sl {
                 1
             } else if l < sl {
@@ -1340,7 +1478,10 @@ fn compare_long_to_string(l: i64, s: &[u8]) -> i32 {
                 0
             }
         }
-        Some(NumInfo { num: Num::Double(d), .. }) => threeway(l as f64, d),
+        Some(NumInfo {
+            num: Num::Double(d),
+            ..
+        }) => threeway(l as f64, d),
         None => strcmp_norm(&long_to_bytes(l), s),
     }
 }
@@ -1351,8 +1492,13 @@ fn convert_scalar_to_number_silent(v: &Zval) -> Zval {
         Zval::Undef | Zval::Null | Zval::Bool(false) => Zval::Long(0),
         Zval::Bool(true) => Zval::Long(1),
         Zval::Str(s) => match is_numeric_str(s, true) {
-            Some(NumInfo { num: Num::Long(l), .. }) => Zval::Long(l),
-            Some(NumInfo { num: Num::Double(d), .. }) => Zval::Double(d),
+            Some(NumInfo {
+                num: Num::Long(l), ..
+            }) => Zval::Long(l),
+            Some(NumInfo {
+                num: Num::Double(d),
+                ..
+            }) => Zval::Double(d),
             None => Zval::Long(0),
         },
         Zval::Obj(_) => Zval::Long(1),

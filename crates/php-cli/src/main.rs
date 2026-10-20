@@ -64,7 +64,10 @@ fn main() -> ExitCode {
         },
         [flag, path, ..] if flag == "--run" => {
             let mut vm = new_vm();
-            vm.argv = args[1..].iter().map(|a| php_engine::zval::ZStr::from(a.as_str())).collect();
+            vm.argv = args[1..]
+                .iter()
+                .map(|a| php_engine::zval::ZStr::from(a.as_str()))
+                .collect();
             let status = vm.run_main(path);
             ExitCode::from(status as u8)
         }
@@ -75,47 +78,13 @@ fn main() -> ExitCode {
         }
         [path, ..] if !path.starts_with("--") => {
             let mut vm = new_vm();
-            vm.argv = args.iter().map(|a| php_engine::zval::ZStr::from(a.as_str())).collect();
+            vm.argv = args
+                .iter()
+                .map(|a| php_engine::zval::ZStr::from(a.as_str()))
+                .collect();
             let status = vm.run_main(path);
             ExitCode::from(status as u8)
         }
-        [flag, path] if flag == "--run-old" => match std::fs::read(path) {
-            Ok(src) => {
-                match php_parser::parse(&src)
-                    .map_err(|e| format!("Parse error: {} on line {}", e.message, e.line))
-                    .map(|prog| {
-                        let abs = std::fs::canonicalize(path)
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| path.to_string());
-                        (prog, abs)
-                    })
-                    .map(|(prog, abs)| php_compiler::compile_program_in(&prog, &abs))
-                {
-                    Ok(compiled) => {
-                        let mut interp = php_compiler::Interp::new(compiled.main.cv_names.len());
-                        interp.entry_file = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
-                        interp.set_static_base(compiled.next_static_id);
-                        interp.load_functions(compiled.functions);
-                        interp.load_classes(compiled.classes);
-                        interp.load_enums(compiled.enums);
-                        interp.load_builtin_classes();
-                        interp.load_closures(compiled.closures);
-                        interp.run(&compiled.main.ops, &compiled.main.cv_names);
-                        use std::io::Write;
-                        std::io::stdout().write_all(&interp.output).unwrap();
-                        ExitCode::SUCCESS
-                    }
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        ExitCode::from(255)
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("Could not open input file: {path} ({e})");
-                ExitCode::from(1)
-            }
-        },
         [flag, path] if flag == "--check" => match std::fs::read(path) {
             Ok(src) => match php_parser::check(&src) {
                 Ok(()) => {
@@ -173,7 +142,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("Usage: php-rs --tokens <file> | php-rs --check <file> | php-rs --ast <file> | php-rs --parse-all <files...>");
+            eprintln!(
+                "Usage: php-rs --tokens <file> | php-rs --check <file> | php-rs --ast <file> | php-rs --parse-all <files...>"
+            );
             ExitCode::from(1)
         }
     }

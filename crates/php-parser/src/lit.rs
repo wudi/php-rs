@@ -16,20 +16,31 @@ pub fn parse_number(text: &[u8]) -> Num {
         let d = lower.strip_prefix(prefix)?;
         Some(match i64::from_str_radix(d, radix) {
             Ok(v) => Num::Int(v),
-            Err(_) => Num::Float(d.chars().fold(0f64, |a, c| a * radix as f64 + c.to_digit(radix).unwrap_or(0) as f64)),
+            Err(_) => Num::Float(d.chars().fold(0f64, |a, c| {
+                a * radix as f64 + c.to_digit(radix).unwrap_or(0) as f64
+            })),
         })
     };
-    if let Some(n) = radix_digits("0x", 16).or_else(|| radix_digits("0b", 2)).or_else(|| radix_digits("0o", 8)) {
+    if let Some(n) = radix_digits("0x", 16)
+        .or_else(|| radix_digits("0b", 2))
+        .or_else(|| radix_digits("0o", 8))
+    {
         return n;
     }
     let is_float = lower.contains(['.', 'e']);
     if !is_float {
         if lower.len() > 1 && lower.starts_with('0') {
             // legacy octal; digits 8/9 were already truncated by the lexer's error path
-            let d: String = lower.chars().take_while(|c| ('0'..='7').contains(c)).collect();
+            let d: String = lower
+                .chars()
+                .take_while(|c| ('0'..='7').contains(c))
+                .collect();
             return match i64::from_str_radix(&d, 8) {
                 Ok(v) => Num::Int(v),
-                Err(_) => Num::Float(d.chars().fold(0f64, |a, c| a * 8.0 + c.to_digit(8).unwrap() as f64)),
+                Err(_) => Num::Float(
+                    d.chars()
+                        .fold(0f64, |a, c| a * 8.0 + c.to_digit(8).unwrap() as f64),
+                ),
             };
         }
         if let Ok(v) = lower.parse::<i64>() {
@@ -145,7 +156,10 @@ mod tests {
         assert_eq!(int("0b101"), 5);
         assert_eq!(int("0o17"), 15);
         assert_eq!(int("017"), 15);
-        assert!(matches!(parse_number(b"9223372036854775808"), Num::Float(_)));
+        assert!(matches!(
+            parse_number(b"9223372036854775808"),
+            Num::Float(_)
+        ));
         assert!(matches!(parse_number(b"1e3"), Num::Float(f) if f == 1000.0));
         assert!(matches!(parse_number(b".5"), Num::Float(f) if f == 0.5));
     }
@@ -153,7 +167,10 @@ mod tests {
     #[test]
     fn escapes() {
         assert_eq!(unescape_single(br"a\'b\\c\n"), b"a'b\\c\\n");
-        assert_eq!(unescape_double(br#"a\n\x41\101\u{1F600}\"\$"#, b'"'), "a\nAA😀\"$".as_bytes());
+        assert_eq!(
+            unescape_double(br#"a\n\x41\101\u{1F600}\"\$"#, b'"'),
+            "a\nAA😀\"$".as_bytes()
+        );
         assert_eq!(unescape_double(br#"\""#, 0), br#"\""#);
         assert_eq!(unescape_double(br"\q\x", b'"'), br"\q\x");
     }

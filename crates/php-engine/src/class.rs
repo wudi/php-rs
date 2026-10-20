@@ -224,7 +224,11 @@ impl ClassEntry {
         if self.lcname.as_bytes() == lcname {
             return true;
         }
-        if self.interfaces.iter().any(|i| i.lcname.as_bytes() == lcname) {
+        if self
+            .interfaces
+            .iter()
+            .any(|i| i.lcname.as_bytes() == lcname)
+        {
             return true;
         }
         let mut p = self.parent.as_ref();
@@ -274,4 +278,3 @@ pub fn register_class(ce: Rc<ClassEntry>) {
 pub fn class_by_id(id: ClassId) -> Rc<ClassEntry> {
     CLASSES.with(|c| c.borrow()[id as usize].clone())
 }
-

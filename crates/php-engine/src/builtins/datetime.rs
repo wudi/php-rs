@@ -2,11 +2,11 @@
 
 use crate::func::BuiltinFn;
 use crate::object::Extra;
-use crate::vm::ops::to_long;
 use crate::vm::Vm;
+use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
-use super::{arg, BuiltinClass};
+use super::{BuiltinClass, arg};
 
 /// days since epoch from civil (year, month, day).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -45,7 +45,13 @@ fn php_weekday(ts: i64) -> i64 {
 }
 
 fn php_mktime(h: i64, m: i64, s: i64, mon: i64, d: i64, y: i64) -> i64 {
-    let y = if y < 70 { y + 2000 } else if y < 100 { y + 1900 } else { y };
+    let y = if y < 70 {
+        y + 2000
+    } else if y < 100 {
+        y + 1900
+    } else {
+        y
+    };
     days_from_civil(y, mon, d) * 86400 + h * 3600 + m * 60 + s
 }
 
@@ -54,11 +60,27 @@ fn php_date_impl(fmt: &[u8], ts: i64) -> Vec<u8> {
     let wd = php_weekday(ts);
     let yday = days_from_civil(y, mon, d) - days_from_civil(y, 1, 1);
     const MONTHS: [&[u8]; 12] = [
-        b"January", b"February", b"March", b"April", b"May", b"June",
-        b"July", b"August", b"September", b"October", b"November", b"December",
+        b"January",
+        b"February",
+        b"March",
+        b"April",
+        b"May",
+        b"June",
+        b"July",
+        b"August",
+        b"September",
+        b"October",
+        b"November",
+        b"December",
     ];
     const DAYS: [&[u8]; 7] = [
-        b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday",
+        b"Sunday",
+        b"Monday",
+        b"Tuesday",
+        b"Wednesday",
+        b"Thursday",
+        b"Friday",
+        b"Saturday",
     ];
     let mut out = Vec::new();
     let mut i = 0;
@@ -93,11 +115,25 @@ fn php_date_impl(fmt: &[u8], ts: i64) -> Vec<u8> {
             b'H' => format!("{h:02}").into_bytes(),
             b'G' => h.to_string().into_bytes(),
             b'h' => format!("{:02}", if h % 12 == 0 { 12 } else { h % 12 }).into_bytes(),
-            b'g' => (if h % 12 == 0 { 12 } else { h % 12 }).to_string().into_bytes(),
+            b'g' => (if h % 12 == 0 { 12 } else { h % 12 })
+                .to_string()
+                .into_bytes(),
             b'i' => format!("{mi:02}").into_bytes(),
             b's' => format!("{s:02}").into_bytes(),
-            b'A' => if h < 12 { b"AM".to_vec() } else { b"PM".to_vec() },
-            b'a' => if h < 12 { b"am".to_vec() } else { b"pm".to_vec() },
+            b'A' => {
+                if h < 12 {
+                    b"AM".to_vec()
+                } else {
+                    b"PM".to_vec()
+                }
+            }
+            b'a' => {
+                if h < 12 {
+                    b"am".to_vec()
+                } else {
+                    b"pm".to_vec()
+                }
+            }
             b'D' => DAYS[wd as usize][..3].to_vec(),
             b'l' => DAYS[wd as usize].to_vec(),
             b'N' => (if wd == 0 { 7 } else { wd }).to_string().into_bytes(),
@@ -106,7 +142,9 @@ fn php_date_impl(fmt: &[u8], ts: i64) -> Vec<u8> {
             b'F' => MONTHS[(mon - 1) as usize].to_vec(),
             b't' => {
                 let (ny, nm) = if mon == 12 { (y + 1, 1) } else { (y, mon + 1) };
-                (days_from_civil(ny, nm, 1) - days_from_civil(y, mon, 1)).to_string().into_bytes()
+                (days_from_civil(ny, nm, 1) - days_from_civil(y, mon, 1))
+                    .to_string()
+                    .into_bytes()
             }
             b'z' => yday.to_string().into_bytes(),
             b'L' => {
@@ -119,7 +157,8 @@ fn php_date_impl(fmt: &[u8], ts: i64) -> Vec<u8> {
                 "{}, {d:02} {} {y:04} {h:02}:{mi:02}:{s:02} +0000",
                 String::from_utf8_lossy(&DAYS[wd as usize][..3]),
                 String::from_utf8_lossy(&MONTHS[(mon - 1) as usize][..3]),
-            ).into_bytes(),
+            )
+            .into_bytes(),
             b'e' | b'T' => b"UTC".to_vec(),
             b'P' | b'O' => b"+00:00".to_vec(),
             other => vec![other],

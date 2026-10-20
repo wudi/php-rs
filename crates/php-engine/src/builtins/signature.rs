@@ -2,7 +2,7 @@
 //! and declaration text (`zend_get_function_declaration`).
 
 use crate::func::{Func, ParamInfo};
-use crate::types::{mask, TypeClass, TypeDecl};
+use crate::types::{TypeClass, TypeDecl, mask};
 use crate::vm::Vm;
 
 fn class_name_of(vm: &mut Vm, n: &[u8]) -> Option<std::rc::Rc<crate::class::ClassEntry>> {
@@ -11,7 +11,13 @@ fn class_name_of(vm: &mut Vm, n: &[u8]) -> Option<std::rc::Rc<crate::class::Clas
 
 /// Is every value of type `a` also of type `b`? (best effort, unknown
 /// classes compare by name)
-fn subtype(vm: &mut Vm, a: &TypeDecl, b: &TypeDecl, scope_a: Option<u32>, scope_b: Option<u32>) -> bool {
+fn subtype(
+    vm: &mut Vm,
+    a: &TypeDecl,
+    b: &TypeDecl,
+    scope_a: Option<u32>,
+    scope_b: Option<u32>,
+) -> bool {
     if b.is_mixed() {
         return true;
     }
@@ -21,7 +27,14 @@ fn subtype(vm: &mut Vm, a: &TypeDecl, b: &TypeDecl, scope_a: Option<u32>, scope_
     let bm = b.mask;
     let am = a.mask;
     // scalar bits
-    let scalar = mask::NULL | mask::BOOL | mask::LONG | mask::DOUBLE | mask::STRING | mask::ARRAY | mask::VOID | mask::NEVER;
+    let scalar = mask::NULL
+        | mask::BOOL
+        | mask::LONG
+        | mask::DOUBLE
+        | mask::STRING
+        | mask::ARRAY
+        | mask::VOID
+        | mask::NEVER;
     if am & mask::NEVER != 0 {
         return true;
     }
@@ -31,7 +44,10 @@ fn subtype(vm: &mut Vm, a: &TypeDecl, b: &TypeDecl, scope_a: Option<u32>, scope_
     }
     if am & mask::ITERABLE != 0 && bm & (mask::ITERABLE) == 0 {
         // iterable = Traversable|array
-        let has_trav = b.classes.iter().any(|c| matches!(c, TypeClass::Name(n) if n.eq_ignore_ascii_case(b"traversable")));
+        let has_trav = b
+            .classes
+            .iter()
+            .any(|c| matches!(c, TypeClass::Name(n) if n.eq_ignore_ascii_case(b"traversable")));
         if !(has_trav && bm & mask::ARRAY != 0) {
             return false;
         }
@@ -71,8 +87,16 @@ fn subtype(vm: &mut Vm, a: &TypeDecl, b: &TypeDecl, scope_a: Option<u32>, scope_
                                 None => false,
                             }
                         }
-                        TypeClass::Inter(ns) => ns.iter().all(|x| x.eq_ignore_ascii_case(n) || ace.as_ref().is_some_and(|ce| ce.is_subclass_of_name(&x.to_ascii_lowercase()))),
-                    }) || (bm & mask::ITERABLE != 0 && ace.as_ref().is_some_and(|ce| ce.is_subclass_of_name(b"traversable")))
+                        TypeClass::Inter(ns) => ns.iter().all(|x| {
+                            x.eq_ignore_ascii_case(n)
+                                || ace.as_ref().is_some_and(|ce| {
+                                    ce.is_subclass_of_name(&x.to_ascii_lowercase())
+                                })
+                        }),
+                    }) || (bm & mask::ITERABLE != 0
+                        && ace
+                            .as_ref()
+                            .is_some_and(|ce| ce.is_subclass_of_name(b"traversable")))
                         || (bm & mask::CALLABLE != 0 && lc.as_bytes() == b"closure")
                         || (bm & mask::STATIC != 0 && false)
                 }
@@ -81,9 +105,14 @@ fn subtype(vm: &mut Vm, a: &TypeDecl, b: &TypeDecl, scope_a: Option<u32>, scope_
                 bm & mask::OBJECT != 0
                     || b.classes.iter().any(|bc| match bc {
                         TypeClass::Name(bn) => ns.iter().any(|n| {
-                            n.eq_ignore_ascii_case(bn) || class_name_of(vm, n).is_some_and(|ce| ce.is_subclass_of_name(&bn.to_ascii_lowercase()))
+                            n.eq_ignore_ascii_case(bn)
+                                || class_name_of(vm, n).is_some_and(|ce| {
+                                    ce.is_subclass_of_name(&bn.to_ascii_lowercase())
+                                })
                         }),
-                        TypeClass::Inter(bns) => bns.iter().all(|bn| ns.iter().any(|n| n.eq_ignore_ascii_case(bn))),
+                        TypeClass::Inter(bns) => bns
+                            .iter()
+                            .all(|bn| ns.iter().any(|n| n.eq_ignore_ascii_case(bn))),
                     })
             }
         };
@@ -112,9 +141,23 @@ pub fn compatible(vm: &mut Vm, c: &Func, p: &Func) -> bool {
     }
     let max = pn.max(if p.is_variadic() { cn } else { pn });
     for i in 0..max {
-        let pp: Option<&ParamInfo> = p.params.get(i).filter(|x| !x.variadic).or_else(|| if p.is_variadic() { p.params.last() } else { None });
-        let cp: Option<&ParamInfo> = c.params.get(i).filter(|x| !x.variadic).or_else(|| if c.is_variadic() { c.params.last() } else { None });
-        let (Some(pp), Some(cp)) = (pp, cp) else { continue };
+        let pp: Option<&ParamInfo> = p.params.get(i).filter(|x| !x.variadic).or_else(|| {
+            if p.is_variadic() {
+                p.params.last()
+            } else {
+                None
+            }
+        });
+        let cp: Option<&ParamInfo> = c.params.get(i).filter(|x| !x.variadic).or_else(|| {
+            if c.is_variadic() {
+                c.params.last()
+            } else {
+                None
+            }
+        });
+        let (Some(pp), Some(cp)) = (pp, cp) else {
+            continue;
+        };
         if pp.by_ref != cp.by_ref {
             return false;
         }
@@ -155,7 +198,10 @@ pub fn compatible(vm: &mut Vm, c: &Func, p: &Func) -> bool {
 fn type_text(t: &TypeDecl, scope: Option<u32>) -> String {
     let sc = scope.map(crate::class::class_by_id);
     let sn = sc.as_ref().map(|s| s.name.to_vec());
-    let pn = sc.as_ref().and_then(|s| s.parent.as_ref()).map(|p| p.name.to_vec());
+    let pn = sc
+        .as_ref()
+        .and_then(|s| s.parent.as_ref())
+        .map(|p| p.name.to_vec());
     let _ = (&sn, &pn);
     t.to_string_resolved(None, None, None, true)
 }
@@ -187,8 +233,16 @@ pub fn declaration(_vm: &mut Vm, f: &Func) -> String {
         s.push_str(&p.name.to_string_lossy());
         if let Some(d) = &p.default_text {
             s.push_str(" = ");
-            let d = if d.len() > 10 && d.starts_with('\'') { format!("{}...'", &d[..10]) } else { d.clone() };
-            let d = if d.starts_with('[') && d.len() > 2 { "[...]".to_string() } else { d };
+            let d = if d.len() > 10 && d.starts_with('\'') {
+                format!("{}...'", &d[..10])
+            } else {
+                d.clone()
+            };
+            let d = if d.starts_with('[') && d.len() > 2 {
+                "[...]".to_string()
+            } else {
+                d
+            };
             s.push_str(&d);
         } else if p.default.is_some() {
             s.push_str(" = <default>");

@@ -10,8 +10,8 @@ use pcre2_sys::*;
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
-use crate::vm::ops::to_long;
 use crate::vm::Vm;
+use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 const PREG_PATTERN_ORDER: i64 = 1;
@@ -66,8 +66,16 @@ impl Pce {
         unsafe {
             let mut table: *const u8 = std::ptr::null();
             let mut size: u32 = 0;
-            pcre2_pattern_info_8(self.re, PCRE2_INFO_NAMETABLE, &mut table as *mut _ as *mut libc::c_void);
-            pcre2_pattern_info_8(self.re, PCRE2_INFO_NAMEENTRYSIZE, &mut size as *mut _ as *mut libc::c_void);
+            pcre2_pattern_info_8(
+                self.re,
+                PCRE2_INFO_NAMETABLE,
+                &mut table as *mut _ as *mut libc::c_void,
+            );
+            pcre2_pattern_info_8(
+                self.re,
+                PCRE2_INFO_NAMEENTRYSIZE,
+                &mut size as *mut _ as *mut libc::c_void,
+            );
             for i in 0..self.name_count as usize {
                 let e = table.add(i * size as usize);
                 let idx = (*e as usize) * 0x100 + *e.add(1) as usize;
@@ -113,8 +121,17 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
         let g = g.get_or_insert_with(|| unsafe {
             let cctx = pcre2_compile_context_create_8(std::ptr::null_mut());
             let mctx = pcre2_match_context_create_8(std::ptr::null_mut());
-            let jit_stack = pcre2_jit_stack_create_8(PCRE_JIT_STACK_MIN_SIZE, PCRE_JIT_STACK_MAX_SIZE, std::ptr::null_mut());
-            Globals { cache: IndexMap::new(), cctx, mctx, jit_stack }
+            let jit_stack = pcre2_jit_stack_create_8(
+                PCRE_JIT_STACK_MIN_SIZE,
+                PCRE_JIT_STACK_MAX_SIZE,
+                std::ptr::null_mut(),
+            );
+            Globals {
+                cache: IndexMap::new(),
+                cctx,
+                mctx,
+                jit_stack,
+            }
         });
         f(g)
     })
@@ -131,8 +148,16 @@ fn ini_jit(vm: &Vm) -> bool {
     match vm.ini.get(b"pcre.jit".as_slice()) {
         Some(v) => {
             let b = v.as_bytes();
-            !(b.is_empty() || b == b"0" || b.eq_ignore_ascii_case(b"off") || b.eq_ignore_ascii_case(b"false") || b.eq_ignore_ascii_case(b"no") || b.eq_ignore_ascii_case(b"none"))
-                && (to_long(&Zval::Str(v.clone())) != 0 || b.eq_ignore_ascii_case(b"on") || b.eq_ignore_ascii_case(b"true") || b.eq_ignore_ascii_case(b"yes"))
+            !(b.is_empty()
+                || b == b"0"
+                || b.eq_ignore_ascii_case(b"off")
+                || b.eq_ignore_ascii_case(b"false")
+                || b.eq_ignore_ascii_case(b"no")
+                || b.eq_ignore_ascii_case(b"none"))
+                && (to_long(&Zval::Str(v.clone())) != 0
+                    || b.eq_ignore_ascii_case(b"on")
+                    || b.eq_ignore_ascii_case(b"true")
+                    || b.eq_ignore_ascii_case(b"yes"))
         }
         None => true,
     }
@@ -170,7 +195,9 @@ fn handle_exec_error(vm: &mut Vm, code: i32) {
         PCRE2_ERROR_RECURSIONLIMIT => PHP_PCRE_RECURSION_LIMIT_ERROR,
         PCRE2_ERROR_BADUTFOFFSET => PHP_PCRE_BAD_UTF8_OFFSET_ERROR,
         PCRE2_ERROR_JIT_STACKLIMIT => PHP_PCRE_JIT_STACKLIMIT_ERROR,
-        c if (PCRE2_ERROR_UTF8_ERR21..=PCRE2_ERROR_UTF8_ERR1).contains(&c) => PHP_PCRE_BAD_UTF8_ERROR,
+        c if (PCRE2_ERROR_UTF8_ERR21..=PCRE2_ERROR_UTF8_ERR1).contains(&c) => {
+            PHP_PCRE_BAD_UTF8_ERROR
+        }
         _ => PHP_PCRE_INTERNAL_ERROR,
     };
     vm.ext.preg_last_error = c;
@@ -207,7 +234,10 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     let delimiter = regex[p];
     p += 1;
     if delimiter.is_ascii_alphanumeric() || delimiter == b'\\' || delimiter == 0 {
-        fwarn(vm, b"Delimiter must not be alphanumeric, backslash, or NUL byte");
+        fwarn(
+            vm,
+            b"Delimiter must not be alphanumeric, backslash, or NUL byte",
+        );
         handle_exec_error(vm, PCRE2_ERROR_INTERNAL);
         return None;
     }
@@ -246,7 +276,11 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         }
     }
     if pp >= end {
-        let mut m = if start_delimiter == end_delimiter { b"No ending delimiter '".to_vec() } else { b"No ending matching delimiter '".to_vec() };
+        let mut m = if start_delimiter == end_delimiter {
+            b"No ending delimiter '".to_vec()
+        } else {
+            b"No ending matching delimiter '".to_vec()
+        };
         m.push(end_delimiter);
         m.extend_from_slice(b"' found");
         fwarn(vm, &m);
@@ -295,7 +329,14 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     let re = unsafe {
         pcre2_set_character_tables_8(cctx, std::ptr::null());
         pcre2_set_compile_extra_options_8(cctx, eoptions);
-        pcre2_compile_8(pattern.as_ptr(), pattern.len(), coptions, &mut errnumber, &mut erroffset, cctx)
+        pcre2_compile_8(
+            pattern.as_ptr(),
+            pattern.len(),
+            coptions,
+            &mut errnumber,
+            &mut erroffset,
+            cctx,
+        )
     };
     if re.is_null() {
         let msg = if errnumber as u32 == PCRE2_ERROR_BACKSLASH_C_CALLER_DISABLED {
@@ -315,7 +356,15 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         let rc = unsafe { pcre2_jit_compile_8(re, PCRE2_JIT_COMPLETE) };
         if rc >= 0 {
             let mut sz: usize = 0;
-            if unsafe { pcre2_pattern_info_8(re, PCRE2_INFO_JITSIZE, &mut sz as *mut _ as *mut libc::c_void) } == 0 && sz > 0 {
+            if unsafe {
+                pcre2_pattern_info_8(
+                    re,
+                    PCRE2_INFO_JITSIZE,
+                    &mut sz as *mut _ as *mut libc::c_void,
+                )
+            } == 0
+                && sz > 0
+            {
                 jit = true;
             }
         } else if rc == PCRE2_ERROR_NOMEMORY {
@@ -330,10 +379,25 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     let mut capture_count: u32 = 0;
     let mut name_count: u32 = 0;
     unsafe {
-        pcre2_pattern_info_8(re, PCRE2_INFO_CAPTURECOUNT, &mut capture_count as *mut _ as *mut libc::c_void);
-        pcre2_pattern_info_8(re, PCRE2_INFO_NAMECOUNT, &mut name_count as *mut _ as *mut libc::c_void);
+        pcre2_pattern_info_8(
+            re,
+            PCRE2_INFO_CAPTURECOUNT,
+            &mut capture_count as *mut _ as *mut libc::c_void,
+        );
+        pcre2_pattern_info_8(
+            re,
+            PCRE2_INFO_NAMECOUNT,
+            &mut name_count as *mut _ as *mut libc::c_void,
+        );
     }
-    let pce = Rc::new(Pce { re, jit, compile_options: coptions, capture_count, name_count, subpats_table: RefCell::new(None) });
+    let pce = Rc::new(Pce {
+        re,
+        jit,
+        compile_options: coptions,
+        capture_count,
+        name_count,
+        subpats_table: RefCell::new(None),
+    });
     with_g(|g| {
         if g.cache.len() >= PCRE_CACHE_SIZE {
             // pcre_clean_cache: drop the oldest entries not in use
@@ -365,7 +429,9 @@ impl MatchData {
         MatchData { md, n }
     }
     fn ov(&self) -> Vec<usize> {
-        unsafe { std::slice::from_raw_parts(pcre2_get_ovector_pointer_8(self.md), self.n * 2).to_vec() }
+        unsafe {
+            std::slice::from_raw_parts(pcre2_get_ovector_pointer_8(self.md), self.n * 2).to_vec()
+        }
     }
     fn mark(&self) -> Option<Vec<u8>> {
         let p = unsafe { pcre2_get_mark_8(self.md) };
@@ -395,20 +461,53 @@ struct Matcher<'a> {
 
 impl<'a> Matcher<'a> {
     fn new(vm: &Vm, pce: &'a Pce, subject: &'a [u8]) -> Matcher<'a> {
-        Matcher { pce, md: MatchData::new(pce), mctx: mctx(vm), subject }
+        Matcher {
+            pce,
+            md: MatchData::new(pce),
+            mctx: mctx(vm),
+            subject,
+        }
     }
     fn ptr(&self) -> *const u8 {
-        if self.subject.is_empty() { b"\0".as_ptr() } else { self.subject.as_ptr() }
+        if self.subject.is_empty() {
+            b"\0".as_ptr()
+        } else {
+            self.subject.as_ptr()
+        }
     }
     fn pcre_match(&self, start: usize, options: u32) -> i32 {
-        unsafe { pcre2_match_8(self.pce.re, self.ptr(), self.subject.len(), start, options, self.md.md, self.mctx) }
+        unsafe {
+            pcre2_match_8(
+                self.pce.re,
+                self.ptr(),
+                self.subject.len(),
+                start,
+                options,
+                self.md.md,
+                self.mctx,
+            )
+        }
     }
     fn jit_match(&self, start: usize) -> i32 {
-        unsafe { pcre2_jit_match_8(self.pce.re, self.ptr(), self.subject.len(), start, PCRE2_NO_UTF_CHECK, self.md.md, self.mctx) }
+        unsafe {
+            pcre2_jit_match_8(
+                self.pce.re,
+                self.ptr(),
+                self.subject.len(),
+                start,
+                PCRE2_NO_UTF_CHECK,
+                self.md.md,
+                self.mctx,
+            )
+        }
     }
     /// The first match of a loop: JIT fast path unless a UTF check is needed.
     fn first(&self, start: usize, options: u32) -> i32 {
-        if self.pce.jit && options != 0 { self.jit_match(start) } else { self.pcre_match(start, options) }
+        if self.pce.jit && options != 0 {
+            self.jit_match(start)
+        } else {
+            self.pcre_match(start, options)
+        }
     }
     /// Subsequent matches.
     fn next(&self, start: usize) -> i32 {
@@ -422,7 +521,10 @@ impl<'a> Matcher<'a> {
         }
     }
     fn retry_nonempty(&self, start: usize) -> i32 {
-        self.pcre_match(start, PCRE2_NO_UTF_CHECK | PCRE2_NOTEMPTY_ATSTART | PCRE2_ANCHORED)
+        self.pcre_match(
+            start,
+            PCRE2_NO_UTF_CHECK | PCRE2_NOTEMPTY_ATSTART | PCRE2_ANCHORED,
+        )
     }
 }
 
@@ -433,7 +535,8 @@ thread_local! {
 }
 
 fn is_known_valid_utf8(s: &ZStr, start: usize) -> bool {
-    VALID_UTF8.with(|v| v.borrow().iter().any(|x| ZStr::ptr_eq(x, s))) && (start == s.len() || s[start] & 0xc0 != 0x80)
+    VALID_UTF8.with(|v| v.borrow().iter().any(|x| ZStr::ptr_eq(x, s)))
+        && (start == s.len() || s[start] & 0xc0 != 0x80)
 }
 
 fn remember_valid_utf8(s: &ZStr) {
@@ -458,7 +561,11 @@ fn substr(s: &[u8], a: usize, b: usize) -> Zval {
 
 fn match_value(s: &[u8], a: usize, b: usize, unmatched_as_null: bool) -> Zval {
     if a == PCRE2_UNSET {
-        if unmatched_as_null { Zval::Null } else { Zval::empty_str() }
+        if unmatched_as_null {
+            Zval::Null
+        } else {
+            Zval::empty_str()
+        }
     } else {
         substr(s, a, b)
     }
@@ -473,14 +580,28 @@ fn add_named(ht: &mut ZArray, name: &ZStr, val: Zval, unmatched: bool) {
 
 fn offset_pair(s: &[u8], a: usize, b: usize, unmatched_as_null: bool) -> Zval {
     if a == PCRE2_UNSET {
-        let v = if unmatched_as_null { Zval::Null } else { Zval::empty_str() };
+        let v = if unmatched_as_null {
+            Zval::Null
+        } else {
+            Zval::empty_str()
+        };
         Zval::arr(ZArray::from_list(vec![v, Zval::Long(-1)]))
     } else {
-        Zval::arr(ZArray::from_list(vec![substr(s, a, b), Zval::Long(a as i64)]))
+        Zval::arr(ZArray::from_list(vec![
+            substr(s, a, b),
+            Zval::Long(a as i64),
+        ]))
     }
 }
 
-fn add_offset_pair(ht: &mut ZArray, s: &[u8], a: usize, b: usize, name: Option<&ZStr>, unmatched_as_null: bool) {
+fn add_offset_pair(
+    ht: &mut ZArray,
+    s: &[u8],
+    a: usize,
+    b: usize,
+    name: Option<&ZStr>,
+    unmatched_as_null: bool,
+) {
     let pair = offset_pair(s, a, b, unmatched_as_null);
     if let Some(n) = name {
         add_named(ht, n, pair.clone(), a == PCRE2_UNSET);
@@ -489,7 +610,16 @@ fn add_offset_pair(ht: &mut ZArray, s: &[u8], a: usize, b: usize, name: Option<&
 }
 
 #[allow(clippy::too_many_arguments)]
-fn populate_subpat_array(ht: &mut ZArray, s: &[u8], ov: &[usize], names: Option<&[Option<ZStr>]>, num_subpats: usize, count: usize, mark: Option<Vec<u8>>, flags: i64) {
+fn populate_subpat_array(
+    ht: &mut ZArray,
+    s: &[u8],
+    ov: &[usize],
+    names: Option<&[Option<ZStr>]>,
+    num_subpats: usize,
+    count: usize,
+    mark: Option<Vec<u8>>,
+    flags: i64,
+) {
     let offset_capture = flags & PREG_OFFSET_CAPTURE != 0;
     let unmatched_as_null = flags & PREG_UNMATCHED_AS_NULL != 0;
     let name = |i: usize| names.and_then(|n| n.get(i).and_then(|x| x.as_ref()));
@@ -548,7 +678,11 @@ fn str_arg(vm: &mut Vm, args: &[Zval], i: usize) -> ZStr {
 }
 
 fn long_arg(args: &[Zval], i: usize, def: i64) -> i64 {
-    if has_arg(args, i) { to_long(&arg(args, i)) } else { def }
+    if has_arg(args, i) {
+        to_long(&arg(args, i))
+    } else {
+        def
+    }
 }
 
 /// `php_do_pcre_match`.
@@ -557,33 +691,64 @@ fn do_match(vm: &mut Vm, args: &mut [Zval], global: bool) -> Zval {
     let subject = str_arg(vm, args, 1);
     let flags = long_arg(args, 3, 0);
     let start_offset = long_arg(args, 4, 0);
-    let Some(pce) = get_compiled(vm, &regex) else { return Zval::Bool(false) };
+    let Some(pce) = get_compiled(vm, &regex) else {
+        return Zval::Bool(false);
+    };
     if start_offset == i64::MIN {
         vm.arg_value_error(5, &format!("must be greater than {}", i64::MIN));
         return Zval::Null;
     }
-    let subpats = if args.len() > 2 && args[2].is_ref() { Some(args[2].clone()) } else { None };
-    match_impl(vm, &pce, &subject, subpats.as_ref(), global, flags, start_offset)
+    let subpats = if args.len() > 2 && args[2].is_ref() {
+        Some(args[2].clone())
+    } else {
+        None
+    };
+    match_impl(
+        vm,
+        &pce,
+        &subject,
+        subpats.as_ref(),
+        global,
+        flags,
+        start_offset,
+    )
 }
 
 /// `php_pcre_match_impl`.
-fn match_impl(vm: &mut Vm, pce: &Pce, subject_str: &ZStr, subpats: Option<&Zval>, global: bool, flags: i64, start_offset: i64) -> Zval {
+fn match_impl(
+    vm: &mut Vm,
+    pce: &Pce,
+    subject_str: &ZStr,
+    subpats: Option<&Zval>,
+    global: bool,
+    flags: i64,
+    start_offset: i64,
+) -> Zval {
     let subject: &[u8] = subject_str;
     if let Some(sp) = subpats {
         set_ref(sp, Zval::new_arr());
     }
     let mut subpats_order = if global { PREG_PATTERN_ORDER } else { 0 };
-    let (offset_capture, unmatched_as_null) = (flags & PREG_OFFSET_CAPTURE != 0, flags & PREG_UNMATCHED_AS_NULL != 0);
+    let (offset_capture, unmatched_as_null) = (
+        flags & PREG_OFFSET_CAPTURE != 0,
+        flags & PREG_UNMATCHED_AS_NULL != 0,
+    );
     if flags & 0xff != 0 {
         subpats_order = flags & 0xff;
-        if (global && !(PREG_PATTERN_ORDER..=PREG_SET_ORDER).contains(&subpats_order)) || (!global && subpats_order != 0) {
+        if (global && !(PREG_PATTERN_ORDER..=PREG_SET_ORDER).contains(&subpats_order))
+            || (!global && subpats_order != 0)
+        {
             vm.arg_value_error(4, "must be a PREG_* constant");
             return Zval::Null;
         }
     }
     let len = subject.len();
     let mut start2: usize = if start_offset < 0 {
-        if start_offset.unsigned_abs() as usize <= len { len - start_offset.unsigned_abs() as usize } else { 0 }
+        if start_offset.unsigned_abs() as usize <= len {
+            len - start_offset.unsigned_abs() as usize
+        } else {
+            0
+        }
     } else {
         start_offset as usize
     };
@@ -592,22 +757,37 @@ fn match_impl(vm: &mut Vm, pce: &Pce, subject_str: &ZStr, subpats: Option<&Zval>
         return Zval::Bool(false);
     }
     let num_subpats = pce.capture_count as usize + 1;
-    let names = if subpats.is_some() && pce.name_count > 0 { Some(pce.subpats_table()) } else { None };
+    let names = if subpats.is_some() && pce.name_count > 0 {
+        Some(pce.subpats_table())
+    } else {
+        None
+    };
     let names_ref = names.as_deref().map(|v| v.as_slice());
     let mut matched: i64 = 0;
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     let m = Matcher::new(vm, pce, subject);
     let mut match_sets: Option<Vec<ZArray>> =
-        if global && subpats.is_some() && subpats_order == PREG_PATTERN_ORDER { Some((0..num_subpats).map(|_| ZArray::new()).collect()) } else { None };
+        if global && subpats.is_some() && subpats_order == PREG_PATTERN_ORDER {
+            Some((0..num_subpats).map(|_| ZArray::new()).collect())
+        } else {
+            None
+        };
     let mut marks: Option<ZArray> = None;
     let mut result = ZArray::new();
     let orig_start = start2;
-    let options = if pce.utf() && !is_known_valid_utf8(subject_str, orig_start) { 0 } else { PCRE2_NO_UTF_CHECK };
+    let options = if pce.utf() && !is_known_valid_utf8(subject_str, orig_start) {
+        0
+    } else {
+        PCRE2_NO_UTF_CHECK
+    };
     let mut count = m.first(start2, options);
     'outer: loop {
         if count >= 0 {
             if count == 0 {
-                vm.notice(format!("{}(): Matched, but too many substrings", vm.current_function_name()));
+                vm.notice(format!(
+                    "{}(): Matched, but too many substrings",
+                    vm.current_function_name()
+                ));
                 count = num_subpats as i32;
             }
             loop {
@@ -625,17 +805,38 @@ fn match_impl(vm: &mut Vm, pce: &Pce, subject_str: &ZStr, subpats: Option<&Zval>
                             let sets = match_sets.as_mut().unwrap();
                             for i in 0..cnt {
                                 if offset_capture {
-                                    add_offset_pair(&mut sets[i], subject, ov[2 * i], ov[2 * i + 1], None, unmatched_as_null);
+                                    add_offset_pair(
+                                        &mut sets[i],
+                                        subject,
+                                        ov[2 * i],
+                                        ov[2 * i + 1],
+                                        None,
+                                        unmatched_as_null,
+                                    );
                                 } else {
-                                    sets[i].push(match_value(subject, ov[2 * i], ov[2 * i + 1], unmatched_as_null));
+                                    sets[i].push(match_value(
+                                        subject,
+                                        ov[2 * i],
+                                        ov[2 * i + 1],
+                                        unmatched_as_null,
+                                    ));
                                 }
                             }
                             if let Some(mk) = m.md.mark() {
-                                marks.get_or_insert_with(ZArray::new).set(Key::Int(matched - 1), Zval::Str(ZStr::new(mk)));
+                                marks
+                                    .get_or_insert_with(ZArray::new)
+                                    .set(Key::Int(matched - 1), Zval::Str(ZStr::new(mk)));
                             }
                             for set in sets.iter_mut().take(num_subpats).skip(cnt) {
                                 if offset_capture {
-                                    add_offset_pair(set, subject, PCRE2_UNSET, PCRE2_UNSET, None, unmatched_as_null);
+                                    add_offset_pair(
+                                        set,
+                                        subject,
+                                        PCRE2_UNSET,
+                                        PCRE2_UNSET,
+                                        None,
+                                        unmatched_as_null,
+                                    );
                                 } else if unmatched_as_null {
                                     set.push(Zval::Null);
                                 } else {
@@ -644,11 +845,29 @@ fn match_impl(vm: &mut Vm, pce: &Pce, subject_str: &ZStr, subpats: Option<&Zval>
                             }
                         } else {
                             let mut rs = ZArray::new();
-                            populate_subpat_array(&mut rs, subject, &ov, names_ref, num_subpats, cnt, m.md.mark(), flags);
+                            populate_subpat_array(
+                                &mut rs,
+                                subject,
+                                &ov,
+                                names_ref,
+                                num_subpats,
+                                cnt,
+                                m.md.mark(),
+                                flags,
+                            );
                             result.push(Zval::arr(rs));
                         }
                     } else {
-                        populate_subpat_array(&mut result, subject, &ov, names_ref, num_subpats, cnt, m.md.mark(), flags);
+                        populate_subpat_array(
+                            &mut result,
+                            subject,
+                            &ov,
+                            names_ref,
+                            num_subpats,
+                            cnt,
+                            m.md.mark(),
+                            flags,
+                        );
                         break 'outer;
                     }
                 }
@@ -749,7 +968,14 @@ enum Repl<'a> {
 }
 
 /// `php_pcre_replace_impl` / `php_pcre_replace_func_impl`. None on error.
-fn replace_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, repl: &Repl, mut limit: usize, replace_count: &mut usize) -> Option<ZStr> {
+fn replace_impl(
+    vm: &mut Vm,
+    pce: &Pce,
+    subject: &ZStr,
+    repl: &Repl,
+    mut limit: usize,
+    replace_count: &mut usize,
+) -> Option<ZStr> {
     let num_subpats = pce.capture_count as usize + 1;
     let names = match repl {
         Repl::Func(..) if pce.name_count > 0 => Some(pce.subpats_table()),
@@ -769,7 +995,10 @@ fn replace_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, repl: &Repl, mut limit: 
         let mut goto_not_matched = false;
         if count >= 0 && limit > 0 {
             if count == 0 {
-                vm.notice(format!("{}(): Matched, but too many substrings", vm.current_function_name()));
+                vm.notice(format!(
+                    "{}(): Matched, but too many substrings",
+                    vm.current_function_name()
+                ));
                 count = num_subpats as i32;
             }
             loop {
@@ -813,13 +1042,26 @@ fn replace_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, repl: &Repl, mut limit: 
                     }
                     Repl::Func(call, flags) => {
                         let mut a = ZArray::new();
-                        populate_subpat_array(&mut a, s, &ov, names.as_deref().map(|v| v.as_slice()), num_subpats, cnt, m.md.mark(), *flags);
+                        populate_subpat_array(
+                            &mut a,
+                            s,
+                            &ov,
+                            names.as_deref().map(|v| v.as_slice()),
+                            num_subpats,
+                            cnt,
+                            m.md.mark(),
+                            *flags,
+                        );
                         let r = vm.invoke_call(super::array::clone_call(call), vec![Zval::arr(a)]);
                         let r = match r {
                             Some(Zval::Str(st)) => Some(st),
                             Some(v) => {
                                 let v = v.unref();
-                                if vm.exception.is_some() { None } else { vm.to_zstr(&v) }
+                                if vm.exception.is_some() {
+                                    None
+                                } else {
+                                    vm.to_zstr(&v)
+                                }
                             }
                             None => None,
                         };
@@ -880,7 +1122,14 @@ fn limit_of(l: i64) -> usize {
 }
 
 /// `php_pcre_replace` for one pattern string; aborts on a pending exception.
-fn pcre_replace(vm: &mut Vm, regex: &[u8], subject: &ZStr, repl: &Repl, limit: usize, rc: &mut usize) -> Option<ZStr> {
+fn pcre_replace(
+    vm: &mut Vm,
+    regex: &[u8],
+    subject: &ZStr,
+    repl: &Repl,
+    limit: usize,
+    rc: &mut usize,
+) -> Option<ZStr> {
     if vm.exception.is_some() {
         return None;
     }
@@ -889,7 +1138,14 @@ fn pcre_replace(vm: &mut Vm, regex: &[u8], subject: &ZStr, repl: &Repl, limit: u
 }
 
 /// `php_replace_in_subject`.
-fn replace_in_subject(vm: &mut Vm, regex: &Zval, replace: &Zval, subject: ZStr, limit: usize, rc: &mut usize) -> Option<ZStr> {
+fn replace_in_subject(
+    vm: &mut Vm,
+    regex: &Zval,
+    replace: &Zval,
+    subject: ZStr,
+    limit: usize,
+    rc: &mut usize,
+) -> Option<ZStr> {
     match regex {
         Zval::Arr(rx) => {
             let mut subject = subject;
@@ -933,7 +1189,10 @@ fn preg_replace_common(vm: &mut Vm, args: &mut [Zval], is_filter: bool) -> Zval 
     let subject = arg(args, 2);
     let limit = limit_of(long_arg(args, 3, -1));
     if matches!(replace, Zval::Arr(_)) && !matches!(regex, Zval::Arr(_)) {
-        vm.arg_type_error(1, "must be of type array when argument #2 ($replacement) is an array, string given");
+        vm.arg_type_error(
+            1,
+            "must be of type array when argument #2 ($replacement) is an array, string given",
+        );
         return Zval::Null;
     }
     let mut rc: usize = 0;
@@ -973,7 +1232,15 @@ fn preg_filter(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `php_replace_in_subject_func`.
-fn replace_in_subject_func(vm: &mut Vm, regex: &Zval, call: &crate::vm::Call, subject: ZStr, limit: usize, rc: &mut usize, flags: i64) -> Option<ZStr> {
+fn replace_in_subject_func(
+    vm: &mut Vm,
+    regex: &Zval,
+    call: &crate::vm::Call,
+    subject: ZStr,
+    limit: usize,
+    rc: &mut usize,
+    flags: i64,
+) -> Option<ZStr> {
     let repl = Repl::Func(call, flags);
     match regex {
         Zval::Arr(rx) => {
@@ -994,20 +1261,31 @@ fn replace_in_subject_func(vm: &mut Vm, regex: &Zval, call: &crate::vm::Call, su
 }
 
 /// `php_preg_replace_func_impl`.
-fn preg_replace_func_impl(vm: &mut Vm, regex: &Zval, call: &crate::vm::Call, subject: &Zval, limit: i64, flags: i64, rc: &mut usize) -> Zval {
+fn preg_replace_func_impl(
+    vm: &mut Vm,
+    regex: &Zval,
+    call: &crate::vm::Call,
+    subject: &Zval,
+    limit: i64,
+    flags: i64,
+    rc: &mut usize,
+) -> Zval {
     let limit = limit_of(limit);
     match subject {
         Zval::Arr(sa) => {
             let mut out = ZArray::new();
             for (k, v) in sa.iter() {
-                let Some(sv) = vm.to_zstr(&v.deref()) else { break };
+                let Some(sv) = vm.to_zstr(&v.deref()) else {
+                    break;
+                };
                 if let Some(r) = replace_in_subject_func(vm, regex, call, sv, limit, rc, flags) {
                     out.set(k.clone(), Zval::Str(r));
                 }
             }
             Zval::arr(out)
         }
-        Zval::Str(s) => match replace_in_subject_func(vm, regex, call, s.clone(), limit, rc, flags) {
+        Zval::Str(s) => match replace_in_subject_func(vm, regex, call, s.clone(), limit, rc, flags)
+        {
             Some(r) => Zval::Str(r),
             None => Zval::Null,
         },
@@ -1022,7 +1300,9 @@ fn preg_replace_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let limit = long_arg(args, 3, -1);
     let flags = long_arg(args, 5, 0);
     let fi = vm.caller_frame_idx();
-    let Some(call) = vm.callable_to_call(fi, &cb, false) else { return Zval::Null };
+    let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+        return Zval::Null;
+    };
     let mut rc = 0usize;
     let r = preg_replace_func_impl(vm, &regex, &call, &subject, limit, flags, &mut rc);
     if args.len() > 4 {
@@ -1051,8 +1331,18 @@ fn preg_replace_callback_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
         let fi = vm.caller_frame_idx();
-        let Some(call) = vm.callable_to_call(fi, &cb, false) else { return Zval::Null };
-        let r = preg_replace_func_impl(vm, &Zval::Str(re.clone()), &call, &subject, limit, flags, &mut rc);
+        let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+            return Zval::Null;
+        };
+        let r = preg_replace_func_impl(
+            vm,
+            &Zval::Str(re.clone()),
+            &call,
+            &subject,
+            limit,
+            flags,
+            &mut rc,
+        );
         if r.is_null() {
             return Zval::Null;
         }
@@ -1072,7 +1362,9 @@ fn preg_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let subject = str_arg(vm, args, 1);
     let mut limit_val = long_arg(args, 2, -1);
     let flags = long_arg(args, 3, 0);
-    let Some(pce) = get_compiled(vm, &regex) else { return Zval::Bool(false) };
+    let Some(pce) = get_compiled(vm, &regex) else {
+        return Zval::Bool(false);
+    };
     let no_empty = flags & PREG_SPLIT_NO_EMPTY != 0;
     let delim_capture = flags & PREG_SPLIT_DELIM_CAPTURE != 0;
     let offset_capture = flags & PREG_SPLIT_OFFSET_CAPTURE != 0;
@@ -1104,7 +1396,10 @@ fn preg_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         'outer: loop {
             if count >= 0 {
                 if count == 0 {
-                    vm.notice(format!("{}(): Matched, but too many substrings", vm.current_function_name()));
+                    vm.notice(format!(
+                        "{}(): Matched, but too many substrings",
+                        vm.current_function_name()
+                    ));
                     count = pce.capture_count as i32 + 1;
                 }
                 loop {
@@ -1123,7 +1418,14 @@ fn preg_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         for i in 1..count as usize {
                             if !no_empty || ov[2 * i] != ov[2 * i + 1] {
                                 if offset_capture {
-                                    add_offset_pair(&mut out, s, ov[2 * i], ov[2 * i + 1], None, false);
+                                    add_offset_pair(
+                                        &mut out,
+                                        s,
+                                        ov[2 * i],
+                                        ov[2 * i + 1],
+                                        None,
+                                        false,
+                                    );
                                 } else {
                                     out.push(match_value(s, ov[2 * i], ov[2 * i + 1], false));
                                 }
@@ -1193,8 +1495,8 @@ fn preg_quote(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut changed = false;
     for &c in st.iter() {
         match c {
-            b'.' | b'\\' | b'+' | b'*' | b'?' | b'[' | b'^' | b']' | b'$' | b'(' | b')' | b'{' | b'}' | b'=' | b'!' | b'>' | b'<' | b'|' | b':'
-            | b'-' | b'#' => {
+            b'.' | b'\\' | b'+' | b'*' | b'?' | b'[' | b'^' | b']' | b'$' | b'(' | b')' | b'{'
+            | b'}' | b'=' | b'!' | b'>' | b'<' | b'|' | b':' | b'-' | b'#' => {
                 out.push(b'\\');
                 out.push(c);
                 changed = true;
@@ -1225,7 +1527,9 @@ fn preg_grep(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         _ => Rc::new(ZArray::new()),
     };
     let flags = long_arg(args, 2, 0);
-    let Some(pce) = get_compiled(vm, &regex) else { return Zval::Bool(false) };
+    let Some(pce) = get_compiled(vm, &regex) else {
+        return Zval::Bool(false);
+    };
     let invert = flags & PREG_GREP_INVERT != 0;
     let mut out = ZArray::new();
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
@@ -1236,7 +1540,10 @@ fn preg_grep(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let count = m.first(0, options);
         if count >= 0 {
             if count == 0 {
-                vm.notice(format!("{}(): Matched, but too many substrings", vm.current_function_name()));
+                vm.notice(format!(
+                    "{}(): Matched, but too many substrings",
+                    vm.current_function_name()
+                ));
             }
             if !invert {
                 out.set(k.clone(), entry.clone());
@@ -1262,7 +1569,9 @@ fn preg_last_error_msg(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         PHP_PCRE_NO_ERROR => "No error",
         PHP_PCRE_INTERNAL_ERROR => "Internal error",
         PHP_PCRE_BAD_UTF8_ERROR => "Malformed UTF-8 characters, possibly incorrectly encoded",
-        PHP_PCRE_BAD_UTF8_OFFSET_ERROR => "The offset did not correspond to the beginning of a valid UTF-8 code point",
+        PHP_PCRE_BAD_UTF8_OFFSET_ERROR => {
+            "The offset did not correspond to the beginning of a valid UTF-8 code point"
+        }
         PHP_PCRE_BACKTRACK_LIMIT_ERROR => "Backtrack limit exhausted",
         PHP_PCRE_RECURSION_LIMIT_ERROR => "Recursion limit exhausted",
         PHP_PCRE_JIT_STACKLIMIT_ERROR => "JIT stack limit exhausted",
@@ -1301,8 +1610,16 @@ pub fn register(vm: &mut Vm) {
     let ver = pcre_version();
     let num = ver.split(' ').next().unwrap_or("");
     let mut parts = num.split('.').map(|x| x.parse::<i64>().unwrap_or(0));
-    vm.define_constant(ZStr::from("PCRE_VERSION_MAJOR"), Zval::Long(parts.next().unwrap_or(0)), true);
-    vm.define_constant(ZStr::from("PCRE_VERSION_MINOR"), Zval::Long(parts.next().unwrap_or(0)), true);
+    vm.define_constant(
+        ZStr::from("PCRE_VERSION_MAJOR"),
+        Zval::Long(parts.next().unwrap_or(0)),
+        true,
+    );
+    vm.define_constant(
+        ZStr::from("PCRE_VERSION_MINOR"),
+        Zval::Long(parts.next().unwrap_or(0)),
+        true,
+    );
     vm.define_constant(ZStr::from("PCRE_VERSION"), Zval::from(ver), true);
     vm.define_constant(ZStr::from("PCRE_JIT_SUPPORT"), Zval::Bool(true), true);
 }

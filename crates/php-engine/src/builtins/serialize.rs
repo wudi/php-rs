@@ -14,12 +14,12 @@ use std::rc::Rc;
 
 use super::arg;
 use crate::array::{Key, ZArray};
-use crate::class::{cflags, ClassEntry};
+use crate::class::{ClassEntry, cflags};
 use crate::func::BuiltinFn;
-use crate::object::{oflags, ZObj, SLOT_RO_INIT};
+use crate::object::{SLOT_RO_INIT, ZObj, oflags};
+use crate::vm::Vm;
 use crate::vm::fmt;
 use crate::vm::objects::{mangle_prop_name, unmangle};
-use crate::vm::Vm;
 use crate::zval::{ZRef, ZStr, Zval};
 
 const INCOMPLETE_CLASS: &[u8] = b"__PHP_Incomplete_Class";
@@ -46,14 +46,17 @@ pub fn incomplete_class_name(o: &ZObj) -> Option<ZStr> {
 
 /// `zend_is_valid_class_name`.
 fn valid_class_name(n: &[u8]) -> bool {
-    n.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'\\' || c >= 0x80)
+    n.iter()
+        .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'\\' || c >= 0x80)
 }
 
 /// Name of the running function as `php_error_docref` prints it ("main"
 /// at file scope).
 pub fn active_function_name(vm: &Vm) -> String {
     let f = vm.frames.last().unwrap();
-    if f.flags & (crate::vm::fflags::MAIN | crate::vm::fflags::INCLUDE | crate::vm::fflags::EVAL) != 0 {
+    if f.flags & (crate::vm::fflags::MAIN | crate::vm::fflags::INCLUDE | crate::vm::fflags::EVAL)
+        != 0
+    {
         "main".into()
     } else {
         crate::vm::errors::func_display_name(&f.func)
@@ -62,7 +65,9 @@ pub fn active_function_name(vm: &Vm) -> String {
 
 /// `INCOMPLETE_CLASS_MSG`.
 fn incomplete_msg(o: &ZObj, what: &str) -> String {
-    let name = incomplete_class_name(o).map(|n| n.to_string_lossy()).unwrap_or_else(|| "unknown".into());
+    let name = incomplete_class_name(o)
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "unknown".into());
     format!(
         "The script tried to {what} on an incomplete object. Please ensure that the class definition \"{name}\" of the object you are trying to operate on was loaded _before_ unserialize() gets called or provide an autoloader to load the class definition"
     )
@@ -173,7 +178,10 @@ fn ser_key(buf: &mut Vec<u8>, k: &Key) {
 /// `php_var_serialize_class_name`; returns whether it is an incomplete class.
 fn ser_class_name(buf: &mut Vec<u8>, o: &ZObj) -> bool {
     let (name, inc) = if is_incomplete(o.ce()) {
-        (incomplete_class_name(o).unwrap_or_else(|| ZStr::from_slice(INCOMPLETE_CLASS)), true)
+        (
+            incomplete_class_name(o).unwrap_or_else(|| ZStr::from_slice(INCOMPLETE_CLASS)),
+            true,
+        )
     } else {
         (o.ce().name.clone(), false)
     };
@@ -198,7 +206,15 @@ fn is_single_ref(v: &Zval) -> bool {
     matches!(v, Zval::Ref(r) if r.refcount() == 1)
 }
 
-fn ser_nested(vm: &mut Vm, buf: &mut Vec<u8>, entries: &[(Key, Zval)], count: usize, mut incomplete: bool, st: &RefCell<SerState>, parent_arr: Option<&Rc<ZArray>>) {
+fn ser_nested(
+    vm: &mut Vm,
+    buf: &mut Vec<u8>,
+    entries: &[(Key, Zval)],
+    count: usize,
+    mut incomplete: bool,
+    st: &RefCell<SerState>,
+    parent_arr: Option<&Rc<ZArray>>,
+) {
     buf.extend_from_slice(count.to_string().as_bytes());
     buf.extend_from_slice(b":{");
     if count > 0 {
@@ -256,7 +272,10 @@ fn ser_intern(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval, st: &RefCell<SerState>) 
         Zval::Str(s) => ser_string(buf, s),
         Zval::Arr(a) => {
             buf.extend_from_slice(b"a:");
-            let entries: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), elem(v, is_single_ref(v)))).collect();
+            let entries: Vec<(Key, Zval)> = a
+                .iter()
+                .map(|(k, v)| (k.clone(), elem(v, is_single_ref(v))))
+                .collect();
             ser_nested(vm, buf, &entries, a.len(), false, st, Some(a));
         }
         Zval::Obj(o) => ser_object(vm, buf, o, st),
@@ -267,7 +286,10 @@ fn ser_intern(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval, st: &RefCell<SerState>) 
 fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) {
     let ce = o.ce().clone();
     if ce.flags & cflags::NOT_SERIALIZABLE != 0 {
-        vm.throw_error("Exception", format!("Serialization of '{}' is not allowed", cname(&ce.name)));
+        vm.throw_error(
+            "Exception",
+            format!("Serialization of '{}' is not allowed", cname(&ce.name)),
+        );
         return;
     }
     if ce.is_enum() {
@@ -291,12 +313,18 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
         let a = match r {
             Some(Zval::Arr(a)) => a,
             _ => {
-                vm.type_error(format!("{}::__serialize() must return an array", cname(&ce.name)));
+                vm.type_error(format!(
+                    "{}::__serialize() must return an array",
+                    cname(&ce.name)
+                ));
                 return;
             }
         };
         ser_class_name(buf, o);
-        let entries: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), elem(v, is_single_ref(v)))).collect();
+        let entries: Vec<(Key, Zval)> = a
+            .iter()
+            .map(|(k, v)| (k.clone(), elem(v, is_single_ref(v))))
+            .collect();
         ser_nested(vm, buf, &entries, a.len(), false, st, None);
         return;
     }
@@ -322,7 +350,13 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
             Some(Zval::Null) => false,
             _ => {
                 if vm.exception.is_none() {
-                    vm.throw_error("Exception", format!("{}::serialize() must return a string or NULL", cname(&ce.name)));
+                    vm.throw_error(
+                        "Exception",
+                        format!(
+                            "{}::serialize() must return a string or NULL",
+                            cname(&ce.name)
+                        ),
+                    );
                 }
                 false
             }
@@ -354,15 +388,19 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
                     return;
                 }
             };
-            let Some(props) = sleep_props(vm, o, &names) else { return };
+            let Some(props) = sleep_props(vm, o, &names) else {
+                return;
+            };
             ser_class_name(buf, o);
-            let entries: Vec<(Key, Zval)> = props.into_iter().map(|(k, v)| (Key::Str(k), v)).collect();
+            let entries: Vec<(Key, Zval)> =
+                props.into_iter().map(|(k, v)| (Key::Str(k), v)).collect();
             ser_nested(vm, buf, &entries, entries.len(), false, st, None);
             return;
         }
     }
     let incomplete = ser_class_name(buf, o);
-    if crate::builtins::lazy::is_lazy_uninit(o) && crate::builtins::lazy::init_lazy(vm, o).is_none() {
+    if crate::builtins::lazy::is_lazy_uninit(o) && crate::builtins::lazy::init_lazy(vm, o).is_none()
+    {
         return;
     }
     let entries = object_props(o);
@@ -446,7 +484,10 @@ fn sleep_props(vm: &mut Vm, o: &ZObj, names: &Rc<ZArray>) -> Option<Vec<(ZStr, Z
                 Found::Uninit(typed) => typed,
                 Found::Val(v) => {
                     if out.iter().any(|(k, _)| *k == key) {
-                        vm.warn(format!("serialize(): \"{}\" is returned from __sleep() multiple times", name.to_string_lossy()));
+                        vm.warn(format!(
+                            "serialize(): \"{}\" is returned from __sleep() multiple times",
+                            name.to_string_lossy()
+                        ));
                     } else {
                         out.push((key, v));
                     }
@@ -472,7 +513,10 @@ fn sleep_props(vm: &mut Vm, o: &ZObj, names: &Rc<ZArray>) -> Option<Vec<(ZStr, Z
         if try_add(vm, ZStr::new(prot)) {
             continue;
         }
-        vm.warn(format!("serialize(): \"{}\" returned as member variable from __sleep() but does not exist", name.to_string_lossy()));
+        vm.warn(format!(
+            "serialize(): \"{}\" returned as member variable from __sleep() but does not exist",
+            name.to_string_lossy()
+        ));
     }
     Some(out)
 }
@@ -641,7 +685,11 @@ struct Fixup<'a> {
 
 impl<'a> Fixup<'a> {
     fn new(st: &'a Rc<RefCell<UnserState>>) -> Self {
-        Fixup { st, seen_cells: HashSet::new(), seen_objs: HashSet::new() }
+        Fixup {
+            st,
+            seen_cells: HashSet::new(),
+            seen_objs: HashSet::new(),
+        }
     }
 
     fn fix(&mut self, v: &mut Zval) {
@@ -668,7 +716,9 @@ impl<'a> Fixup<'a> {
                 }
             }
             Zval::Arr(a) => {
-                let needs = a.values().any(|x| matches!(x, Zval::Ref(_) | Zval::Arr(_) | Zval::Obj(_)));
+                let needs = a
+                    .values()
+                    .any(|x| matches!(x, Zval::Ref(_) | Zval::Arr(_) | Zval::Obj(_)));
                 if needs {
                     let arr = Rc::make_mut(a);
                     for x in arr.values_mut() {
@@ -691,7 +741,9 @@ impl<'a> Fixup<'a> {
                     self.fix(&mut x);
                     if let Zval::Ref(r) = &x {
                         if let Some(info) = ce.slots.iter().find(|s| s.slot as usize == i) {
-                            if info.ty.is_some() && !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info)) {
+                            if info.ty.is_some()
+                                && !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info))
+                            {
                                 r.0.sources.borrow_mut().push(info.clone());
                             }
                         }
@@ -749,11 +801,7 @@ enum Tok {
 impl<'a> Parser<'a> {
     #[inline]
     fn at(&self, i: usize) -> u8 {
-        if i < self.max {
-            self.buf[i]
-        } else {
-            0
-        }
+        if i < self.max { self.buf[i] } else { 0 }
     }
 
     fn digits(&self, mut i: usize) -> usize {
@@ -895,14 +943,23 @@ impl<'a> Parser<'a> {
         let start = p;
         let mut result: u64 = 0;
         while self.at(p).is_ascii_digit() {
-            result = result.wrapping_mul(10).wrapping_add((self.at(p) - b'0') as u64);
+            result = result
+                .wrapping_mul(10)
+                .wrapping_add((self.at(p) - b'0') as u64);
             p += 1;
         }
         if p - start > 19 || result > (i64::MAX as u64) + neg as u64 {
             vm.warn("unserialize(): Numerical result out of range");
             return (if neg { i64::MIN } else { i64::MAX }, p);
         }
-        (if neg { (result as i64).wrapping_neg() } else { result as i64 }, p)
+        (
+            if neg {
+                (result as i64).wrapping_neg()
+            } else {
+                result as i64
+            },
+            p,
+        )
     }
 
     fn new_cell(&self, v: Zval) -> ZRef {
@@ -941,7 +998,9 @@ impl<'a> Parser<'a> {
             }
             Tok::Dbl => {
                 *p = cur;
-                Some(Zval::Double(crate::vm::ops::strtod_prefix(&self.buf[start + 2..cur - 1]).0))
+                Some(Zval::Double(
+                    crate::vm::ops::strtod_prefix(&self.buf[start + 2..cur - 1]).0,
+                ))
             }
             Tok::Str(big, len) => self.string(vm, p, start, cur, big, len),
             Tok::Ref(..) | Tok::Arr | Tok::Obj(..) | Tok::Enum(_) => {
@@ -956,7 +1015,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn string(&self, vm: &mut Vm, p: &mut usize, start: usize, mut cur: usize, big: bool, len: u64) -> Option<Zval> {
+    fn string(
+        &self,
+        vm: &mut Vm,
+        p: &mut usize,
+        start: usize,
+        mut cur: usize,
+        big: bool,
+        len: u64,
+    ) -> Option<Zval> {
         let maxlen = (self.max - cur.min(self.max)) as u64;
         if maxlen < len {
             *p = start + 2;
@@ -1038,7 +1105,13 @@ impl<'a> Parser<'a> {
     }
 
     /// `process_nested_array_data` into `arr`.
-    fn nested_array(&self, vm: &mut Vm, p: &mut usize, arr: &mut ZArray, mut elements: i64) -> bool {
+    fn nested_array(
+        &self,
+        vm: &mut Vm,
+        p: &mut usize,
+        arr: &mut ZArray,
+        mut elements: i64,
+    ) -> bool {
         if !self.depth_enter(vm) {
             return false;
         }
@@ -1173,7 +1246,9 @@ impl<'a> Parser<'a> {
             }
             Tok::Dbl => {
                 *p = cur;
-                rval.set(Zval::Double(crate::vm::ops::strtod_prefix(&self.buf[start + 2..cur - 1]).0));
+                rval.set(Zval::Double(
+                    crate::vm::ops::strtod_prefix(&self.buf[start + 2..cur - 1]).0,
+                ));
                 true
             }
             Tok::Str(big, len) => match self.string(vm, p, start, cur, big, len) {
@@ -1186,7 +1261,10 @@ impl<'a> Parser<'a> {
             Tok::Arr => {
                 let elements = self.parse_iv2(vm, start + 2).0;
                 *p = cur;
-                if elements < 0 || elements as u64 >= 0x8000_0000 || elements as u64 > ((self.max - cur) / 2) as u64 {
+                if elements < 0
+                    || elements as u64 >= 0x8000_0000
+                    || elements as u64 > ((self.max - cur) / 2) as u64
+                {
                     return false;
                 }
                 if elements == 0 {
@@ -1211,7 +1289,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn enumeration(&self, vm: &mut Vm, p: &mut usize, rval: &ZRef, start: usize, mut cur: usize, len: u64) -> bool {
+    fn enumeration(
+        &self,
+        vm: &mut Vm,
+        p: &mut usize,
+        rval: &ZRef,
+        start: usize,
+        mut cur: usize,
+        len: u64,
+    ) -> bool {
         let maxlen = (self.max - cur.min(self.max)) as u64;
         if maxlen < len || len == 0 {
             *p = start + 2;
@@ -1229,7 +1315,10 @@ impl<'a> Parser<'a> {
             return false;
         }
         let Some(colon) = s.iter().position(|&c| c == b':') else {
-            vm.warn(format!("unserialize(): Invalid enum name '{}' (missing colon)", String::from_utf8_lossy(s)));
+            vm.warn(format!(
+                "unserialize(): Invalid enum name '{}' (missing colon)",
+                String::from_utf8_lossy(s)
+            ));
             return false;
         };
         let enum_name = &s[..colon];
@@ -1239,12 +1328,18 @@ impl<'a> Parser<'a> {
         }
         let Some(ce) = vm.find_class(enum_name) else {
             if vm.exception.is_none() {
-                vm.warn(format!("unserialize(): Class '{}' not found", String::from_utf8_lossy(enum_name)));
+                vm.warn(format!(
+                    "unserialize(): Class '{}' not found",
+                    String::from_utf8_lossy(enum_name)
+                ));
             }
             return false;
         };
         if !ce.is_enum() {
-            vm.warn(format!("unserialize(): Class '{}' is not an enum", String::from_utf8_lossy(enum_name)));
+            vm.warn(format!(
+                "unserialize(): Class '{}' is not an enum",
+                String::from_utf8_lossy(enum_name)
+            ));
             return false;
         }
         cur += 2;
@@ -1304,7 +1399,11 @@ impl<'a> Parser<'a> {
         if let Some(ce) = ce {
             return Ok((ce, false));
         }
-        let cb = vm.ini.get(b"unserialize_callback_func".as_slice()).cloned().unwrap_or_default();
+        let cb = vm
+            .ini
+            .get(b"unserialize_callback_func".as_slice())
+            .cloned()
+            .unwrap_or_default();
         if cb.is_empty() {
             return Ok((vm.find_class_noload(INCOMPLETE_CLASS).unwrap(), true));
         }
@@ -1329,14 +1428,26 @@ impl<'a> Parser<'a> {
         match ce {
             Some(ce) => Ok((ce, false)),
             None => {
-                vm.warn(format!("unserialize(): Function {}() hasn't defined the class it was called for", cb.to_string_lossy()));
+                vm.warn(format!(
+                    "unserialize(): Function {}() hasn't defined the class it was called for",
+                    cb.to_string_lossy()
+                ));
                 Ok((vm.find_class_noload(INCOMPLETE_CLASS).unwrap(), true))
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn object(&self, vm: &mut Vm, p: &mut usize, rval: &ZRef, start: usize, mut cur: usize, custom: bool, len: u64) -> bool {
+    fn object(
+        &self,
+        vm: &mut Vm,
+        p: &mut usize,
+        rval: &ZRef,
+        start: usize,
+        mut cur: usize,
+        custom: bool,
+        len: u64,
+    ) -> bool {
         let maxlen = (self.max - cur.min(self.max)) as u64;
         if maxlen < len || len == 0 {
             *p = start + 2;
@@ -1362,7 +1473,10 @@ impl<'a> Parser<'a> {
         };
         *p = cur;
         if ce.flags & cflags::NOT_SERIALIZABLE != 0 {
-            vm.throw_error("Exception", format!("Unserialization of '{}' is not allowed", cname(&ce.name)));
+            vm.throw_error(
+                "Exception",
+                format!("Unserialization of '{}' is not allowed", cname(&ce.name)),
+            );
             return false;
         }
         if custom {
@@ -1394,10 +1508,15 @@ impl<'a> Parser<'a> {
         *p += 2;
         let has_unserialize = !incomplete && ce.magic.unserialize.is_some();
         if is_serializable_impl(&ce) && !has_unserialize {
-            vm.warn(format!("Erroneous data format for unserializing '{}'", cname(&ce.name)));
+            vm.warn(format!(
+                "Erroneous data format for unserializing '{}'",
+                cname(&ce.name)
+            ));
             return false;
         }
-        let Some(o) = vm.instantiate(&ce) else { return false };
+        let Some(o) = vm.instantiate(&ce) else {
+            return false;
+        };
         rval.set(Zval::Obj(o.clone()));
         self.st.borrow_mut().created.insert(o.as_ptr() as usize);
         if incomplete {
@@ -1422,7 +1541,9 @@ impl<'a> Parser<'a> {
         *p += 2;
         let avail = (self.max - *p) as i64;
         if datalen < 0 || avail <= datalen {
-            vm.warn(format!("Insufficient data for unserializing - {datalen} required, {avail} present"));
+            vm.warn(format!(
+                "Insufficient data for unserializing - {datalen} required, {avail} present"
+            ));
             return false;
         }
         let datalen = datalen as usize;
@@ -1432,10 +1553,14 @@ impl<'a> Parser<'a> {
         }
         if !is_serializable_impl(ce) {
             vm.warn(format!("Class {} has no unserializer", cname(&ce.name)));
-            let Some(o) = vm.instantiate(ce) else { return false };
+            let Some(o) = vm.instantiate(ce) else {
+                return false;
+            };
             rval.set(Zval::Obj(o));
         } else {
-            let Some(o) = vm.instantiate(ce) else { return false };
+            let Some(o) = vm.instantiate(ce) else {
+                return false;
+            };
             rval.set(Zval::Obj(o.clone()));
             let data = Zval::Str(ZStr::from_slice(&self.buf[*p..*p + datalen]));
             if let Some(f) = ce.methods.get(b"unserialize".as_slice()).cloned() {
@@ -1449,7 +1574,14 @@ impl<'a> Parser<'a> {
         true
     }
 
-    fn object_common(&self, vm: &mut Vm, p: &mut usize, o: &ZObj, elements: i64, has_unserialize: bool) -> bool {
+    fn object_common(
+        &self,
+        vm: &mut Vm,
+        p: &mut usize,
+        o: &ZObj,
+        elements: i64,
+        has_unserialize: bool,
+    ) -> bool {
         if has_unserialize {
             let mut arr = ZArray::new();
             if !self.nested_array(vm, p, &mut arr, elements) {
@@ -1457,7 +1589,10 @@ impl<'a> Parser<'a> {
                 self.st.borrow_mut().garbage.push(Zval::arr(arr));
                 return false;
             }
-            self.st.borrow_mut().delayed.push(Delayed::Unserialize(o.clone(), Zval::arr(arr)));
+            self.st
+                .borrow_mut()
+                .delayed
+                .push(Delayed::Unserialize(o.clone(), Zval::arr(arr)));
             return self.finish_nested(p);
         }
         let ce = o.ce().clone();
@@ -1469,7 +1604,10 @@ impl<'a> Parser<'a> {
             return false;
         }
         if has_wakeup {
-            self.st.borrow_mut().delayed.push(Delayed::Wakeup(o.clone()));
+            self.st
+                .borrow_mut()
+                .delayed
+                .push(Delayed::Wakeup(o.clone()));
         }
         self.finish_nested(p)
     }
@@ -1490,7 +1628,19 @@ impl<'a> Parser<'a> {
                                 let c = crate::class::class_by_id(i.ce);
                                 let sn = c.name.to_vec();
                                 let pn = c.parent.as_ref().map(|p| p.name.to_vec());
-                                (c.name.to_string_lossy(), i.ty.as_ref().map(|t| t.to_string_resolved(Some(&sn), pn.as_deref(), None, false)).unwrap_or_default())
+                                (
+                                    c.name.to_string_lossy(),
+                                    i.ty.as_ref()
+                                        .map(|t| {
+                                            t.to_string_resolved(
+                                                Some(&sn),
+                                                pn.as_deref(),
+                                                None,
+                                                false,
+                                            )
+                                        })
+                                        .unwrap_or_default(),
+                                )
                             };
                             let (c1, t1) = tn(&first);
                             let (c2, t2) = tn(info);
@@ -1514,7 +1664,10 @@ impl<'a> Parser<'a> {
                     if !crate::vm::ops::is_identical(&nv, &v) {
                         cell.set(nv);
                     }
-                    self.st.borrow_mut().ref_props.insert(rc_ptr(cell), info.clone());
+                    self.st
+                        .borrow_mut()
+                        .ref_props
+                        .insert(rc_ptr(cell), info.clone());
                     true
                 }
                 None => false,
@@ -1524,7 +1677,12 @@ impl<'a> Parser<'a> {
 
     /// `is_property_visibility_changed`: Some(slot info) when the key names a
     /// declared property under another mangling; Err on failure.
-    fn visibility_changed(&self, vm: &mut Vm, ce: &Rc<ClassEntry>, key: &[u8]) -> Result<Option<Rc<crate::class::PropInfo>>, ()> {
+    fn visibility_changed(
+        &self,
+        vm: &mut Vm,
+        ce: &Rc<ClassEntry>,
+        key: &[u8],
+    ) -> Result<Option<Rc<crate::class::PropInfo>>, ()> {
         if ce.props.is_empty() {
             return Ok(None);
         }
@@ -1583,10 +1741,18 @@ impl<'a> Parser<'a> {
                     _ => return false,
                 };
                 // declared slot under this exact (mangled) name?
-                let mut slot_info = ce.slots.iter().find(|s| !s.is_virtual() && mangle_prop_name(s).as_bytes() == key.as_bytes()).cloned();
+                let mut slot_info = ce
+                    .slots
+                    .iter()
+                    .find(|s| !s.is_virtual() && mangle_prop_name(s).as_bytes() == key.as_bytes())
+                    .cloned();
                 let mut dyn_key: Option<ZStr> = None;
                 if slot_info.is_none() {
-                    let exists = o.dyn_props.borrow().as_ref().is_some_and(|d| d.get_str(&key).is_some());
+                    let exists = o
+                        .dyn_props
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|d| d.get_str(&key).is_some());
                     match self.visibility_changed(vm, &ce, &key) {
                         Err(()) => return false,
                         Ok(Some(info)) => {
@@ -1691,11 +1857,19 @@ fn deref_cell(v: &Zval) -> Zval {
 fn store_class_name(o: &ZObj, name: &[u8]) {
     let mut d = o.dyn_props.borrow_mut();
     let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
-    d.set(Key::Str(ZStr::from_slice(MAGIC_MEMBER)), Zval::Str(ZStr::from_slice(name)));
+    d.set(
+        Key::Str(ZStr::from_slice(MAGIC_MEMBER)),
+        Zval::Str(ZStr::from_slice(name)),
+    );
 }
 
 /// `php_unserialize_with_options`.
-pub fn unserialize_with_options(vm: &mut Vm, buf: &[u8], options: Option<&Rc<ZArray>>, fname: &str) -> Zval {
+pub fn unserialize_with_options(
+    vm: &mut Vm,
+    buf: &[u8],
+    options: Option<&Rc<ZArray>>,
+    fname: &str,
+) -> Zval {
     if buf.is_empty() {
         return Zval::Bool(false);
     }
@@ -1717,7 +1891,10 @@ pub fn unserialize_with_options(vm: &mut Vm, buf: &[u8], options: Option<&Rc<ZAr
         let classes = opts.get_str(b"allowed_classes").map(|v| v.deref());
         if let Some(c) = &classes {
             if !matches!(c, Zval::Arr(_) | Zval::Bool(_)) {
-                vm.type_error(format!("{fname}(): Option \"allowed_classes\" must be of type array|bool, {} given", c.value_name()));
+                vm.type_error(format!(
+                    "{fname}(): Option \"allowed_classes\" must be of type array|bool, {} given",
+                    c.value_name()
+                ));
                 restore(vm, &st);
                 return Zval::Null;
             }
@@ -1755,12 +1932,17 @@ pub fn unserialize_with_options(vm: &mut Vm, buf: &[u8], options: Option<&Rc<ZAr
         st.borrow_mut().allowed = class_hash;
         if let Some(md) = opts.get_str(b"max_depth").map(|v| v.deref()) {
             let Zval::Long(md) = md else {
-                vm.type_error(format!("{fname}(): Option \"max_depth\" must be of type int, {} given", md.value_name()));
+                vm.type_error(format!(
+                    "{fname}(): Option \"max_depth\" must be of type int, {} given",
+                    md.value_name()
+                ));
                 restore(vm, &st);
                 return Zval::Null;
             };
             if md < 0 {
-                vm.value_error(format!("{fname}(): Option \"max_depth\" must be greater than or equal to 0"));
+                vm.value_error(format!(
+                    "{fname}(): Option \"max_depth\" must be greater than or equal to 0"
+                ));
                 restore(vm, &st);
                 return Zval::Null;
             }
@@ -1769,7 +1951,11 @@ pub fn unserialize_with_options(vm: &mut Vm, buf: &[u8], options: Option<&Rc<ZAr
             s.cur_depth = 0;
         }
     }
-    let parser = Parser { buf, max: buf.len(), st: st.clone() };
+    let parser = Parser {
+        buf,
+        max: buf.len(),
+        st: st.clone(),
+    };
     let root = parser.new_cell(Zval::Null);
     let orig_len = st.borrow().entries.len();
     let mut p = 0usize;
@@ -1781,13 +1967,19 @@ pub fn unserialize_with_options(vm: &mut Vm, buf: &[u8], options: Option<&Rc<ZAr
             *e = None;
         }
         if vm.exception.is_none() {
-            vm.warn(format!("{fname}(): Error at offset {p} of {} bytes", buf.len()));
+            vm.warn(format!(
+                "{fname}(): Error at offset {p} of {} bytes",
+                buf.len()
+            ));
         }
         drop(root);
         result = Zval::Bool(false);
     } else {
         if p < buf.len() && vm.exception.is_none() {
-            vm.warn(format!("{fname}(): Extra data starting at offset {p} of {} bytes", buf.len()));
+            vm.warn(format!(
+                "{fname}(): Extra data starting at offset {p} of {} bytes",
+                buf.len()
+            ));
         }
         result = Zval::Ref(root.clone());
         Fixup::new(&st).fix(&mut result);

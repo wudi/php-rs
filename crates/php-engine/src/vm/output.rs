@@ -42,7 +42,9 @@ impl Vm {
 
     /// Run a buffer's handler over `data` with mode flags.
     fn ob_apply_handler(&mut self, level: usize, data: Vec<u8>, mode: i64) -> Vec<u8> {
-        let Some(cb) = self.ob[level].callback.clone() else { return data };
+        let Some(cb) = self.ob[level].callback.clone() else {
+            return data;
+        };
         let mut flags = mode;
         if self.ob[level].flags & 0x100 == 0 {
             flags |= OB_START;
@@ -50,7 +52,10 @@ impl Vm {
         }
         // output from the handler itself is discarded (it runs "inside" the buffer)
         let saved_len = self.ob.len();
-        let r = self.call_value(&cb, vec![Zval::Str(ZStr::new(data.clone())), Zval::Long(flags)]);
+        let r = self.call_value(
+            &cb,
+            vec![Zval::Str(ZStr::new(data.clone())), Zval::Long(flags)],
+        );
         self.ob.truncate(saved_len.max(level + 1));
         match r {
             Some(Zval::Bool(false)) => data,
@@ -75,7 +80,11 @@ impl Vm {
     pub fn ob_end(&mut self, flush: bool) -> Option<Vec<u8>> {
         let level = self.ob.len().checked_sub(1)?;
         let data = std::mem::take(&mut self.ob[level].data);
-        let out = self.ob_apply_handler(level, data.clone(), OB_FINAL | if flush { 0 } else { OB_CLEAN });
+        let out = self.ob_apply_handler(
+            level,
+            data.clone(),
+            OB_FINAL | if flush { 0 } else { OB_CLEAN },
+        );
         self.ob.pop();
         if flush {
             self.output_write_below(level, &out);
@@ -84,7 +93,13 @@ impl Vm {
     }
 
     pub fn ob_start(&mut self, callback: Option<Zval>, chunk_size: usize, flags: i64, name: ZStr) {
-        self.ob.push(ObBuffer { data: Vec::new(), callback, chunk_size, flags, name });
+        self.ob.push(ObBuffer {
+            data: Vec::new(),
+            callback,
+            chunk_size,
+            flags,
+            name,
+        });
     }
 
     /// Flush every buffer at shutdown (`php_output_end_all`).

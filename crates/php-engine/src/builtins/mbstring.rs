@@ -1,8 +1,8 @@
 //! ext/mbstring (UTF-8 subset).
 
 use crate::func::BuiltinFn;
-use crate::vm::ops::to_long;
 use crate::vm::Vm;
+use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 use super::arg;
@@ -47,11 +47,19 @@ fn mb_substr(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
             .unwrap_or_default();
         let len = chars.len() as i64;
         let start = to_long(&arg(a, 1));
-        let start = if start < 0 { (start + len).max(0) } else { start };
+        let start = if start < 0 {
+            (start + len).max(0)
+        } else {
+            start
+        };
         let end = match a.get(2) {
             Some(v) => {
                 let l = to_long(v);
-                if l < 0 { (len + l).max(start) } else { (start + l).min(len) }
+                if l < 0 {
+                    (len + l).max(start)
+                } else {
+                    (start + l).min(len)
+                }
             }
             None => len,
         };

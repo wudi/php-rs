@@ -4,7 +4,7 @@ use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::ops::to_long;
-use crate::vm::{Vm, E};
+use crate::vm::{E, Vm};
 use crate::zval::{ZStr, Zval};
 
 fn error_reporting(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -22,14 +22,25 @@ fn set_error_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.type_error(format!(
             "set_error_handler(): Argument #1 ($callback) must be a valid callback or null, {}",
             match &cb {
-                Zval::Str(s) => format!("function \"{}\" not found or invalid function name", s.to_string_lossy()),
+                Zval::Str(s) => format!(
+                    "function \"{}\" not found or invalid function name",
+                    s.to_string_lossy()
+                ),
                 _ => "no array or string given".into(),
             }
         ));
         return Zval::Null;
     }
-    let mask = if has_arg(a, 1) { to_long(&arg(a, 1)) } else { E::ALL };
-    let old = vm.error_handlers.last().map(|(h, _)| h.clone()).unwrap_or(Zval::Null);
+    let mask = if has_arg(a, 1) {
+        to_long(&arg(a, 1))
+    } else {
+        E::ALL
+    };
+    let old = vm
+        .error_handlers
+        .last()
+        .map(|(h, _)| h.clone())
+        .unwrap_or(Zval::Null);
     vm.error_handlers.push((cb, mask));
     old
 }
@@ -45,7 +56,10 @@ fn set_exception_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.type_error(format!(
             "set_exception_handler(): Argument #1 ($callback) must be a valid callback or null, {}",
             match &cb {
-                Zval::Str(s) => format!("function \"{}\" not found or invalid function name", s.to_string_lossy()),
+                Zval::Str(s) => format!(
+                    "function \"{}\" not found or invalid function name",
+                    s.to_string_lossy()
+                ),
                 _ => "no array or string given".into(),
             }
         ));
@@ -66,14 +80,21 @@ fn trigger_error(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Zval::Str(s) => s,
         v => vm.to_zstr(&v).unwrap_or_default(),
     };
-    let level = if has_arg(a, 1) { to_long(&arg(a, 1)) } else { E::USER_NOTICE };
+    let level = if has_arg(a, 1) {
+        to_long(&arg(a, 1))
+    } else {
+        E::USER_NOTICE
+    };
     match level {
         E::USER_ERROR => {
             vm.deprecated("Passing E_USER_ERROR to trigger_error() is deprecated since 8.4, throw an exception or call exit with a string message instead");
         }
         E::USER_WARNING | E::USER_NOTICE | E::USER_DEPRECATED => {}
         _ => {
-            vm.arg_value_error(2, "must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED");
+            vm.arg_value_error(
+                2,
+                "must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED",
+            );
             return Zval::Null;
         }
     }
@@ -111,8 +132,16 @@ fn error_clear_last(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn debug_backtrace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let opts = if has_arg(a, 0) { to_long(&arg(a, 0)) } else { 1 };
-    let limit = if has_arg(a, 1) { to_long(&arg(a, 1)) } else { 0 };
+    let opts = if has_arg(a, 0) {
+        to_long(&arg(a, 0))
+    } else {
+        1
+    };
+    let limit = if has_arg(a, 1) {
+        to_long(&arg(a, 1))
+    } else {
+        0
+    };
     let mut bt = vm.debug_backtrace(1, opts & 1 != 0, opts & 2 != 0);
     if limit > 0 && bt.len() as i64 > limit {
         let entries: Vec<Zval> = bt.values().take(limit as usize).cloned().collect();
@@ -122,8 +151,16 @@ fn debug_backtrace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn debug_print_backtrace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let opts = if has_arg(a, 0) { to_long(&arg(a, 0)) } else { 0 };
-    let limit = if has_arg(a, 1) { to_long(&arg(a, 1)) } else { 0 };
+    let opts = if has_arg(a, 0) {
+        to_long(&arg(a, 0))
+    } else {
+        0
+    };
+    let limit = if has_arg(a, 1) {
+        to_long(&arg(a, 1))
+    } else {
+        0
+    };
     let mut bt = vm.debug_backtrace(1, false, opts & 2 != 0);
     if limit > 0 && bt.len() as i64 > limit {
         let entries: Vec<Zval> = bt.values().take(limit as usize).cloned().collect();
@@ -147,7 +184,10 @@ fn register_shutdown_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.type_error(format!(
             "register_shutdown_function(): Argument #1 ($callback) must be a valid callback, {}",
             match &cb {
-                Zval::Str(s) => format!("function \"{}\" not found or invalid function name", s.to_string_lossy()),
+                Zval::Str(s) => format!(
+                    "function \"{}\" not found or invalid function name",
+                    s.to_string_lossy()
+                ),
                 _ => "no array or string given".into(),
             }
         ));
@@ -335,7 +375,12 @@ fn gc_status(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     a.set(Key::from("threshold"), Zval::Long(threshold as i64));
     a.set(Key::from("buffer_size"), Zval::Long(16384));
     a.set(Key::from("roots"), Zval::Long(roots as i64));
-    for k in ["application_time", "collector_time", "destructor_time", "free_time"] {
+    for k in [
+        "application_time",
+        "collector_time",
+        "destructor_time",
+        "free_time",
+    ] {
         a.set(Key::from(k), Zval::Double(0.0));
     }
     Zval::arr(a)
@@ -361,17 +406,32 @@ fn zend_version(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn php_uname(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let mode = if has_arg(a, 0) { _vm.zval_to_bytes_silent(&arg(a, 0)) } else { b"a".to_vec() };
+    let mode = if has_arg(a, 0) {
+        _vm.zval_to_bytes_silent(&arg(a, 0))
+    } else {
+        b"a".to_vec()
+    };
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
     unsafe { libc::uname(&mut u) };
-    let f = |x: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(x.as_ptr()) }.to_string_lossy().into_owned();
+    let f = |x: &[libc::c_char]| {
+        unsafe { std::ffi::CStr::from_ptr(x.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
     let s = match mode.first() {
         Some(b's') => f(&u.sysname),
         Some(b'n') => f(&u.nodename),
         Some(b'r') => f(&u.release),
         Some(b'v') => f(&u.version),
         Some(b'm') => f(&u.machine),
-        _ => format!("{} {} {} {} {}", f(&u.sysname), f(&u.nodename), f(&u.release), f(&u.version), f(&u.machine)),
+        _ => format!(
+            "{} {} {} {} {}",
+            f(&u.sysname),
+            f(&u.nodename),
+            f(&u.release),
+            f(&u.version),
+            f(&u.machine)
+        ),
     };
     Zval::from(s)
 }
@@ -402,16 +462,24 @@ fn putenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn microtime(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
     if has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0)) {
         Zval::Double(d.as_secs_f64())
     } else {
-        Zval::str(format!("{:.8} {}", d.subsec_micros() as f64 / 1e6, d.as_secs()))
+        Zval::str(format!(
+            "{:.8} {}",
+            d.subsec_micros() as f64 / 1e6,
+            d.as_secs()
+        ))
     }
 }
 
 fn time(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
     Zval::Long(d.as_secs() as i64)
 }
 
@@ -421,16 +489,23 @@ fn hrtime(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0)) {
         return Zval::Long(ts.tv_sec * 1_000_000_000 + ts.tv_nsec);
     }
-    Zval::arr(ZArray::from_list(vec![Zval::Long(ts.tv_sec), Zval::Long(ts.tv_nsec)]))
+    Zval::arr(ZArray::from_list(vec![
+        Zval::Long(ts.tv_sec),
+        Zval::Long(ts.tv_nsec),
+    ]))
 }
 
 fn usleep(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    std::thread::sleep(std::time::Duration::from_micros(to_long(&arg(a, 0)).max(0) as u64));
+    std::thread::sleep(std::time::Duration::from_micros(
+        to_long(&arg(a, 0)).max(0) as u64
+    ));
     Zval::Null
 }
 
 fn sleep(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    std::thread::sleep(std::time::Duration::from_secs(to_long(&arg(a, 0)).max(0) as u64));
+    std::thread::sleep(std::time::Duration::from_secs(
+        to_long(&arg(a, 0)).max(0) as u64
+    ));
     Zval::Long(0)
 }
 
@@ -442,12 +517,35 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     Zval::Bool(matches!(
         n.as_slice(),
-        b"core" | b"standard" | b"date" | b"pcre" | b"spl" | b"json" | b"reflection" | b"random" | b"hash"
+        b"core"
+            | b"standard"
+            | b"date"
+            | b"pcre"
+            | b"spl"
+            | b"json"
+            | b"reflection"
+            | b"random"
+            | b"hash"
     ))
 }
 
 fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::arr(["Core", "date", "pcre", "random", "Reflection", "SPL", "standard", "json", "hash"].iter().map(|s| Zval::from(*s)).collect())
+    Zval::arr(
+        [
+            "Core",
+            "date",
+            "pcre",
+            "random",
+            "Reflection",
+            "SPL",
+            "standard",
+            "json",
+            "hash",
+        ]
+        .iter()
+        .map(|s| Zval::from(*s))
+        .collect(),
+    )
 }
 
 fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -455,7 +553,12 @@ fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn sys_get_temp_dir(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::from(std::env::temp_dir().to_string_lossy().trim_end_matches('/').to_string())
+    Zval::from(
+        std::env::temp_dir()
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_string(),
+    )
 }
 
 fn noop_true(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {

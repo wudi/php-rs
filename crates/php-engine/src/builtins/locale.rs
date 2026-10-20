@@ -1,8 +1,8 @@
 //! ext/ctype and setlocale.
 
 use crate::func::BuiltinFn;
-use crate::vm::ops::to_long;
 use crate::vm::Vm;
+use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 use super::arg;
@@ -15,37 +15,66 @@ fn ctype_check(_vm: &mut Vm, a: &mut [Zval], kind: &str) -> Zval {
         Zval::Str(s) => s.as_bytes().to_vec(),
         _ => Vec::new(),
     };
-    let ok = !s.is_empty() && s.iter().all(|&c| match kind {
-        "digit" => c.is_ascii_digit(),
-        "alpha" => c.is_ascii_alphabetic(),
-        "alnum" => c.is_ascii_alphanumeric(),
-        "upper" => c.is_ascii_uppercase(),
-        "lower" => c.is_ascii_lowercase(),
-        "punct" => c.is_ascii_punctuation(),
-        "space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C),
-        "print" => (0x20..0x7F).contains(&c),
-        "graph" => (0x21..0x7F).contains(&c),
-        "xdigit" => c.is_ascii_hexdigit(),
-        _ => c < 0x20 || c == 0x7F, // cntrl
-    });
+    let ok = !s.is_empty()
+        && s.iter().all(|&c| match kind {
+            "digit" => c.is_ascii_digit(),
+            "alpha" => c.is_ascii_alphabetic(),
+            "alnum" => c.is_ascii_alphanumeric(),
+            "upper" => c.is_ascii_uppercase(),
+            "lower" => c.is_ascii_lowercase(),
+            "punct" => c.is_ascii_punctuation(),
+            "space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C),
+            "print" => (0x20..0x7F).contains(&c),
+            "graph" => (0x21..0x7F).contains(&c),
+            "xdigit" => c.is_ascii_hexdigit(),
+            _ => c < 0x20 || c == 0x7F, // cntrl
+        });
     Zval::Bool(ok)
 }
 
-fn ctype_digit(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "digit") }
-fn ctype_alpha(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "alpha") }
-fn ctype_alnum(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "alnum") }
-fn ctype_upper(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "upper") }
-fn ctype_lower(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "lower") }
-fn ctype_punct(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "punct") }
-fn ctype_space(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "space") }
-fn ctype_print(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "print") }
-fn ctype_graph(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "graph") }
-fn ctype_xdigit(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "xdigit") }
-fn ctype_cntrl(vm: &mut Vm, a: &mut [Zval]) -> Zval { ctype_check(vm, a, "cntrl") }
+fn ctype_digit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "digit")
+}
+fn ctype_alpha(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "alpha")
+}
+fn ctype_alnum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "alnum")
+}
+fn ctype_upper(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "upper")
+}
+fn ctype_lower(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "lower")
+}
+fn ctype_punct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "punct")
+}
+fn ctype_space(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "space")
+}
+fn ctype_print(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "print")
+}
+fn ctype_graph(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "graph")
+}
+fn ctype_xdigit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "xdigit")
+}
+fn ctype_cntrl(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ctype_check(vm, a, "cntrl")
+}
 
 fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if a.len() < 2 {
-        vm.throw_error("ArgumentCountError", &format!("setlocale() expects at least 2 arguments, {} given", a.len()));
+        vm.throw_error(
+            "ArgumentCountError",
+            &format!(
+                "setlocale() expects at least 2 arguments, {} given",
+                a.len()
+            ),
+        );
         return Zval::Null;
     }
     let cat = to_long(&arg(a, 0)) as libc::c_int;
@@ -70,9 +99,7 @@ fn try_setlocale(cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let c = std::ffi::CString::new(loc).ok()?;
-    let r = unsafe {
-        libc::setlocale(cat, if query { std::ptr::null() } else { c.as_ptr() })
-    };
+    let r = unsafe { libc::setlocale(cat, if query { std::ptr::null() } else { c.as_ptr() }) };
     if r.is_null() {
         None
     } else {

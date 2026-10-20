@@ -4,11 +4,11 @@
 
 use std::rc::Rc;
 
-use super::ops::{fits_long, is_numeric_str, Num, NumInfo};
 use super::Vm;
+use super::ops::{Num, NumInfo, fits_long, is_numeric_str};
 use crate::class::{ClassEntry, PropInfo};
 use crate::func::Func;
-use crate::types::{mask, TypeClass, TypeDecl};
+use crate::types::{TypeClass, TypeDecl, mask};
 use crate::zval::{ZRef, ZStr, Zval};
 
 pub(crate) struct TypeCtx {
@@ -71,7 +71,9 @@ impl Vm {
                 if m & mask::ITERABLE != 0 && o.ce().is_subclass_of_name(b"traversable") {
                     return true;
                 }
-                if m & mask::CALLABLE != 0 && (o.ce().lcname.as_bytes() == b"closure" || o.ce().magic.invoke.is_some()) {
+                if m & mask::CALLABLE != 0
+                    && (o.ce().lcname.as_bytes() == b"closure" || o.ce().magic.invoke.is_some())
+                {
                     return true;
                 }
                 false
@@ -117,7 +119,9 @@ impl Vm {
             return None;
         }
         if let Zval::Undef | Zval::Null = v {
-            let Some((argno, pname, fname)) = &ctx.internal else { return None };
+            let Some((argno, pname, fname)) = &ctx.internal else {
+                return None;
+            };
             // null to a scalar parameter of an internal function
             let tname = TypeDecl::simple(m & scalar_bits).to_string_plain();
             let _ = fname;
@@ -142,8 +146,13 @@ impl Vm {
             if m & mask::DOUBLE != 0 {
                 if let Zval::Str(s) = v {
                     match is_numeric_str(s, false) {
-                        Some(NumInfo { num: Num::Long(l), .. }) => return Some(Zval::Long(l)),
-                        Some(NumInfo { num: Num::Double(d), .. }) => return Some(Zval::Double(d)),
+                        Some(NumInfo {
+                            num: Num::Long(l), ..
+                        }) => return Some(Zval::Long(l)),
+                        Some(NumInfo {
+                            num: Num::Double(d),
+                            ..
+                        }) => return Some(Zval::Double(d)),
                         None => {}
                     }
                 } else if let Some(l) = self.parse_arg_long_weak(v)? {
@@ -170,8 +179,13 @@ impl Vm {
         }
         if m & mask::STRING != 0 {
             match v {
-                Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) => return self.to_zstr(v).map(Zval::Str),
-                Zval::Obj(o) if o.ce().magic.tostring.is_some() || crate::builtins::classes::has_string_cast(o) => {
+                Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) => {
+                    return self.to_zstr(v).map(Zval::Str);
+                }
+                Zval::Obj(o)
+                    if o.ce().magic.tostring.is_some()
+                        || crate::builtins::classes::has_string_cast(o) =>
+                {
                     let o = o.clone();
                     return self.object_to_string(&o).map(Zval::Str);
                 }
@@ -180,7 +194,9 @@ impl Vm {
         }
         if m & mask::BOOL == mask::BOOL {
             match v {
-                Zval::Long(_) | Zval::Double(_) | Zval::Str(_) => return Some(Zval::Bool(super::ops::truthy(v))),
+                Zval::Long(_) | Zval::Double(_) | Zval::Str(_) => {
+                    return Some(Zval::Bool(super::ops::truthy(v)));
+                }
                 _ => {}
             }
         }
@@ -208,8 +224,13 @@ impl Vm {
                 Some(l)
             }
             Zval::Str(s) => match is_numeric_str(s, false) {
-                Some(NumInfo { num: Num::Long(l), .. }) => Some(l),
-                Some(NumInfo { num: Num::Double(d), .. }) => {
+                Some(NumInfo {
+                    num: Num::Long(l), ..
+                }) => Some(l),
+                Some(NumInfo {
+                    num: Num::Double(d),
+                    ..
+                }) => {
                     if d.is_nan() || !fits_long(d) {
                         return Some(None);
                     }
@@ -234,7 +255,12 @@ impl Vm {
 
     /// Check + coerce. Some(value) on success; None on failure (no
     /// exception raised by this function itself).
-    pub(crate) fn verify_type(&mut self, v: Zval, t: &TypeDecl, ctx: &TypeCtx) -> Result<Zval, Zval> {
+    pub(crate) fn verify_type(
+        &mut self,
+        v: Zval,
+        t: &TypeDecl,
+        ctx: &TypeCtx,
+    ) -> Result<Zval, Zval> {
         if self.type_accepts(&v, t, ctx) {
             return Ok(v);
         }
@@ -248,15 +274,33 @@ impl Vm {
     }
 
     pub(crate) fn type_display(&self, t: &TypeDecl, func: &Func, fi: usize) -> String {
-        let scope = func.scope.map(crate::class::class_by_id).or_else(|| self.frames.get(fi).and_then(|f| f.scope.clone()));
+        let scope = func
+            .scope
+            .map(crate::class::class_by_id)
+            .or_else(|| self.frames.get(fi).and_then(|f| f.scope.clone()));
         let sn = scope.as_ref().map(|s| s.name.to_vec());
-        let pn = scope.as_ref().and_then(|s| s.parent.as_ref()).map(|p| p.name.to_vec());
-        let called = self.frames.get(fi).and_then(|f| f.called_scope.clone()).map(|c| c.name.to_vec());
+        let pn = scope
+            .as_ref()
+            .and_then(|s| s.parent.as_ref())
+            .map(|p| p.name.to_vec());
+        let called = self
+            .frames
+            .get(fi)
+            .and_then(|f| f.called_scope.clone())
+            .map(|c| c.name.to_vec());
         t.to_string_resolved(sn.as_deref(), pn.as_deref(), called.as_deref(), false)
     }
 
     /// ZPP coercion for builtin args.
-    pub(crate) fn coerce_arg(&mut self, v: &Zval, t: &TypeDecl, strict: bool, internal: bool, func: &Rc<Func>, argno: usize) -> Option<Zval> {
+    pub(crate) fn coerce_arg(
+        &mut self,
+        v: &Zval,
+        t: &TypeDecl,
+        strict: bool,
+        internal: bool,
+        func: &Rc<Func>,
+        argno: usize,
+    ) -> Option<Zval> {
         let pname = func
             .params
             .get(argno - 1)
@@ -268,7 +312,11 @@ impl Vm {
             scope: None,
             called: None,
             strict,
-            internal: if internal { Some((argno, pname.clone(), fname.clone())) } else { None },
+            internal: if internal {
+                Some((argno, pname.clone(), fname.clone()))
+            } else {
+                None
+            },
         };
         match self.verify_type(v.clone(), t, &ctx) {
             Ok(v) => Some(v),
@@ -286,9 +334,25 @@ impl Vm {
     }
 
     /// RECV type verification for user functions.
-    pub(crate) fn coerce_user_arg(&mut self, fi: usize, func: &Rc<Func>, i: usize, t: &TypeDecl, v: Zval, strict: bool) -> Option<Zval> {
-        let scope = func.scope.map(crate::class::class_by_id).or_else(|| self.frames[fi].scope.clone());
-        let ctx = TypeCtx { scope, called: self.frames[fi].called_scope.clone(), strict, internal: None };
+    pub(crate) fn coerce_user_arg(
+        &mut self,
+        fi: usize,
+        func: &Rc<Func>,
+        i: usize,
+        t: &TypeDecl,
+        v: Zval,
+        strict: bool,
+    ) -> Option<Zval> {
+        let scope = func
+            .scope
+            .map(crate::class::class_by_id)
+            .or_else(|| self.frames[fi].scope.clone());
+        let ctx = TypeCtx {
+            scope,
+            called: self.frames[fi].called_scope.clone(),
+            strict,
+            internal: None,
+        };
         match self.verify_type(v, t, &ctx) {
             Ok(v) => Some(v),
             Err(v) => {
@@ -318,12 +382,27 @@ impl Vm {
         }
     }
 
-    pub(crate) fn coerce_return(&mut self, fi: usize, func: &Rc<Func>, t: &TypeDecl, v: Zval, strict: bool) -> Option<Zval> {
+    pub(crate) fn coerce_return(
+        &mut self,
+        fi: usize,
+        func: &Rc<Func>,
+        t: &TypeDecl,
+        v: Zval,
+        strict: bool,
+    ) -> Option<Zval> {
         if t.is_void() {
             return Some(v);
         }
-        let scope = func.scope.map(crate::class::class_by_id).or_else(|| self.frames[fi].scope.clone());
-        let ctx = TypeCtx { scope, called: self.frames[fi].called_scope.clone(), strict, internal: None };
+        let scope = func
+            .scope
+            .map(crate::class::class_by_id)
+            .or_else(|| self.frames[fi].scope.clone());
+        let ctx = TypeCtx {
+            scope,
+            called: self.frames[fi].called_scope.clone(),
+            strict,
+            internal: None,
+        };
         match self.verify_type(v, t, &ctx) {
             Ok(v) => Some(v),
             Err(v) => {
@@ -341,14 +420,30 @@ impl Vm {
         }
     }
 
-    pub(crate) fn coerce_prop_value(&mut self, info: &PropInfo, t: &TypeDecl, v: Zval) -> Option<Zval> {
+    pub(crate) fn coerce_prop_value(
+        &mut self,
+        info: &PropInfo,
+        t: &TypeDecl,
+        v: Zval,
+    ) -> Option<Zval> {
         let strict = self.frame_strict(self.user_frame_idx().unwrap_or(0));
         self.coerce_prop_value_strict(info, t, v, strict)
     }
 
-    pub(crate) fn coerce_prop_value_strict(&mut self, info: &PropInfo, t: &TypeDecl, v: Zval, strict: bool) -> Option<Zval> {
+    pub(crate) fn coerce_prop_value_strict(
+        &mut self,
+        info: &PropInfo,
+        t: &TypeDecl,
+        v: Zval,
+        strict: bool,
+    ) -> Option<Zval> {
         let decl = crate::class::class_by_id(info.ce);
-        let ctx = TypeCtx { scope: Some(decl.clone()), called: None, strict, internal: None };
+        let ctx = TypeCtx {
+            scope: Some(decl.clone()),
+            called: None,
+            strict,
+            internal: None,
+        };
         match self.verify_type(v, t, &ctx) {
             Ok(v) => Some(v),
             Err(v) => {
@@ -368,7 +463,13 @@ impl Vm {
         }
     }
 
-    pub(crate) fn coerce_prop_incdec(&mut self, info: &PropInfo, t: &TypeDecl, v: Zval, inc: bool) -> Option<Zval> {
+    pub(crate) fn coerce_prop_incdec(
+        &mut self,
+        info: &PropInfo,
+        t: &TypeDecl,
+        v: Zval,
+        inc: bool,
+    ) -> Option<Zval> {
         if let Zval::Double(_) = v {
             if t.mask & mask::LONG != 0 && t.mask & mask::DOUBLE == 0 {
                 let decl = crate::class::class_by_id(info.ce);
@@ -394,7 +495,12 @@ impl Vm {
         for info in &sources {
             let Some(t) = &info.ty else { continue };
             let decl = crate::class::class_by_id(info.ce);
-            let ctx = TypeCtx { scope: Some(decl.clone()), called: None, strict, internal: None };
+            let ctx = TypeCtx {
+                scope: Some(decl.clone()),
+                called: None,
+                strict,
+                internal: None,
+            };
             match self.verify_type(v, t, &ctx) {
                 Ok(nv) => v = nv,
                 Err(bad) => {

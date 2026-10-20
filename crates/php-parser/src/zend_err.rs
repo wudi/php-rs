@@ -198,11 +198,16 @@ pub fn unexpected(name: &str, text: &[u8], at_eof: bool) -> String {
     if !content.is_empty() && (content[0] == b'\'' || content[0] == b'"') {
         content = &content[1..];
     }
-    if !content.is_empty() && (content[content.len() - 1] == b'\'' || content[content.len() - 1] == b'"') {
+    if !content.is_empty()
+        && (content[content.len() - 1] == b'\'' || content[content.len() - 1] == b'"')
+    {
         content = &content[..content.len() - 1];
     }
     if content.len() > 33 {
-        return format!("{toktype} \"{}...\"", String::from_utf8_lossy(&content[..30]));
+        return format!(
+            "{toktype} \"{}...\"",
+            String::from_utf8_lossy(&content[..30])
+        );
     }
     format!("{toktype} \"{}\"", String::from_utf8_lossy(content))
 }

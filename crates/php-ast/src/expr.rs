@@ -8,35 +8,76 @@ pub struct Expr {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BinOp {
-    Add, Sub, Mul, Div, Mod, Pow, Concat, Sl, Sr,
-    BitAnd, BitOr, BitXor, BoolXor,
-    Identical, NotIdentical, Equal, NotEqual,
-    Smaller, SmallerOrEqual, Greater, GreaterOrEqual, Spaceship,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Concat,
+    Sl,
+    Sr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BoolXor,
+    Identical,
+    NotIdentical,
+    Equal,
+    NotEqual,
+    Smaller,
+    SmallerOrEqual,
+    Greater,
+    GreaterOrEqual,
+    Spaceship,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnaryOp {
-    Plus, Minus, BoolNot, BitNot,
+    Plus,
+    Minus,
+    BoolNot,
+    BitNot,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CastKind {
-    Int, Float, String, Array, Object, Bool, Null,
+    Int,
+    Float,
+    String,
+    Array,
+    Object,
+    Bool,
+    Null,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MagicConst {
-    Line, File, Dir, Class, Trait, Method, Function, Property, Namespace,
+    Line,
+    File,
+    Dir,
+    Class,
+    Trait,
+    Method,
+    Function,
+    Property,
+    Namespace,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IncludeKind {
-    Include, IncludeOnce, Require, RequireOnce, Eval,
+    Include,
+    IncludeOnce,
+    Require,
+    RequireOnce,
+    Eval,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArraySyntax {
-    Long, Short, List,
+    Long,
+    Short,
+    List,
 }
 
 /// A member/property/method name: `$a->name`, `$a->{expr}`, `$a->$var`.

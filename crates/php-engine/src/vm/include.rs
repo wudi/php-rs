@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::{fflags, Frame, Vm, E};
+use super::{E, Frame, Vm, fflags};
 use crate::func::{Func, FuncBody};
 use crate::opcode::{Op, OpArray};
 use crate::zval::{ZStr, Zval};
@@ -17,13 +17,22 @@ pub enum CompileFail {
 impl Vm {
     /// Parse + compile `src`; declares hoisted functions/classes. Errors
     /// are reported as fatal errors (or returned for eval).
-    pub fn compile_source(&mut self, src: &[u8], filename: &[u8], is_eval: bool) -> Option<Rc<OpArray>> {
+    pub fn compile_source(
+        &mut self,
+        src: &[u8],
+        filename: &[u8],
+        is_eval: bool,
+    ) -> Option<Rc<OpArray>> {
         match self.compile_source_ex(src, filename, is_eval) {
             Ok(oa) => Some(oa),
             Err(CompileFail::Parse(msg, line)) => {
                 if is_eval {
                     let o = self.new_exception(b"ParseError", msg.as_bytes(), 0);
-                    super::errors::set_ex_prop(&o, super::errors::EX_FILE, Zval::Str(ZStr::from_slice(filename)));
+                    super::errors::set_ex_prop(
+                        &o,
+                        super::errors::EX_FILE,
+                        Zval::Str(ZStr::from_slice(filename)),
+                    );
                     super::errors::set_ex_prop(&o, super::errors::EX_LINE, Zval::Long(line as i64));
                     self.throw(o);
                 } else {
@@ -35,14 +44,23 @@ impl Vm {
         }
     }
 
-    pub fn compile_source_ex(&mut self, src: &[u8], filename: &[u8], is_eval: bool) -> Result<Rc<OpArray>, CompileFail> {
-        let short_tags = self
-            .ini
-            .get(b"short_open_tag".as_slice())
-            .is_none_or(|v| !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off"));
+    pub fn compile_source_ex(
+        &mut self,
+        src: &[u8],
+        filename: &[u8],
+        is_eval: bool,
+    ) -> Result<Rc<OpArray>, CompileFail> {
+        let short_tags = self.ini.get(b"short_open_tag".as_slice()).is_none_or(|v| {
+            !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
+        });
         let prog = match php_parser::parse_with(src, short_tags) {
             Ok(p) => p,
-            Err(e) => return Err(CompileFail::Parse(crate::builtins::parse_error::zend_message(&e, src), e.line.max(1))),
+            Err(e) => {
+                return Err(CompileFail::Parse(
+                    crate::builtins::parse_error::zend_message(&e, src),
+                    e.line.max(1),
+                ));
+            }
         };
         let env = super::Env { vm: self };
         let r = crate::compile::compile(&env, &prog, filename, src, is_eval);
@@ -91,7 +109,11 @@ impl Vm {
         let p = std::ffi::OsStr::from_bytes(path);
         let pb = std::path::Path::new(p);
         if pb.is_absolute() {
-            return if pb.is_file() { Some(pb.to_path_buf()) } else { None };
+            return if pb.is_file() {
+                Some(pb.to_path_buf())
+            } else {
+                None
+            };
         }
         let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&self.cwd));
         if path.starts_with(b"./") || path.starts_with(b"../") {
@@ -104,7 +126,11 @@ impl Vm {
                 continue;
             }
             let d = std::path::Path::new(std::ffi::OsStr::from_bytes(dir));
-            let base = if d.is_absolute() { d.to_path_buf() } else { cwd.join(d) };
+            let base = if d.is_absolute() {
+                d.to_path_buf()
+            } else {
+                cwd.join(d)
+            };
             let c = base.join(pb);
             if c.is_file() {
                 return Some(c);
@@ -145,7 +171,9 @@ impl Vm {
                 _ => "require_once",
             };
             if arg.contains(&0) {
-                self.value_error(format!("{fname_str}(): Argument #1 ($filename) must not contain any null bytes"));
+                self.value_error(format!(
+                    "{fname_str}(): Argument #1 ($filename) must not contain any null bytes"
+                ));
                 return;
             }
             let resolved = self.resolve_include_path(fi, &arg);
@@ -229,7 +257,12 @@ impl Vm {
         f.scope = self.frames[fi].scope.clone();
         f.called_scope = self.frames[fi].called_scope.clone();
         f.this = self.frames[fi].this.clone();
-        f.flags = fflags::NESTED | if is_eval { fflags::EVAL } else { fflags::INCLUDE };
+        f.flags = fflags::NESTED
+            | if is_eval {
+                fflags::EVAL
+            } else {
+                fflags::INCLUDE
+            };
         for (i, name) in oa.vars.iter().enumerate() {
             if name.as_bytes() == b"this" {
                 continue;

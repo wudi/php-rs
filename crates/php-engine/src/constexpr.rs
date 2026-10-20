@@ -29,8 +29,14 @@ pub enum CExpr {
     Lit(Zval),
     /// constant lookup; `fallback` is the global name for unqualified
     /// names inside a namespace
-    Const { name: ZStr, fallback: Option<ZStr> },
-    ClassConst { class: CClass, name: Box<CExpr> },
+    Const {
+        name: ZStr,
+        fallback: Option<ZStr>,
+    },
+    ClassConst {
+        class: CClass,
+        name: Box<CExpr>,
+    },
     ClassName(CClass),
     Binary(BinOp, Box<CExpr>, Box<CExpr>),
     And(Box<CExpr>, Box<CExpr>),
@@ -43,14 +49,27 @@ pub enum CExpr {
     Coalesce(Box<CExpr>, Box<CExpr>),
     Array(Vec<CArrayItem>),
     Dim(Box<CExpr>, Box<CExpr>),
-    New { class: CClass, args: Vec<(Option<ZStr>, CExpr)> },
-    Prop { obj: Box<CExpr>, name: Box<CExpr>, nullsafe: bool },
+    New {
+        class: CClass,
+        args: Vec<(Option<ZStr>, CExpr)>,
+    },
+    Prop {
+        obj: Box<CExpr>,
+        name: Box<CExpr>,
+        nullsafe: bool,
+    },
     Cast(CastKind, Box<CExpr>),
     /// a static closure (`static fn() => ...` in a constant expression)
     Closure(Rc<crate::func::Func>),
     /// `strlen(...)` / `A::m(...)` first-class callable
-    FuncRef { name: ZStr, fallback: Option<ZStr> },
-    StaticMethodRef { class: CClass, method: ZStr },
+    FuncRef {
+        name: ZStr,
+        fallback: Option<ZStr>,
+    },
+    StaticMethodRef {
+        class: CClass,
+        method: ZStr,
+    },
     /// `__CLASS__` inside a trait: the using class, resolved at runtime
     TraitClass,
     /// compile-time error to raise on evaluation (lazy)

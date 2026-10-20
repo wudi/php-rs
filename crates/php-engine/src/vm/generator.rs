@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use super::{fflags, Frame, Vm};
+use super::{Frame, Vm, fflags};
 use crate::array::{Key, ZArray};
 use crate::object::{Extra, ZObj};
 use crate::opcode::{Op, Operand};
@@ -107,7 +107,9 @@ impl Vm {
             _ => {}
         }
         // delegation: resume the inner generator first
-        let Some(mut frame) = with_gen(o, |g| g.frame.take()).flatten() else { return };
+        let Some(mut frame) = with_gen(o, |g| g.frame.take()).flatten() else {
+            return;
+        };
         let target = with_gen(o, |g| {
             g.state = GenState::Running;
             g.send_target
@@ -149,7 +151,14 @@ impl Vm {
     }
 
     pub fn gen_retval(o: &ZObj) -> Option<Zval> {
-        with_gen(o, |g| if g.returned { Some(g.retval.clone()) } else { None }).flatten()
+        with_gen(o, |g| {
+            if g.returned {
+                Some(g.retval.clone())
+            } else {
+                None
+            }
+        })
+        .flatten()
     }
 
     pub fn gen_mark_advanced(o: &ZObj) -> bool {
@@ -171,7 +180,10 @@ impl Vm {
 
     /// The generator owning frame `f` (if alive).
     fn frame_gen(f: &Frame) -> Option<ZObj> {
-        f.generator.as_ref().and_then(|w| w.upgrade()).map(ZObj::from_rc)
+        f.generator
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(ZObj::from_rc)
     }
 
     /// YIELD.
@@ -233,7 +245,11 @@ impl Vm {
     pub(crate) fn generator_dtor(&mut self, o: &ZObj) {
         let frame = with_gen(o, |g| {
             g.delegate = None;
-            if g.state == GenState::Suspended { g.frame.take() } else { None }
+            if g.state == GenState::Suspended {
+                g.frame.take()
+            } else {
+                None
+            }
         })
         .flatten();
         let Some(mut frame) = frame else {
@@ -308,7 +324,11 @@ impl Vm {
     /// close finished a finally block; continue outward or end the generator.
     pub(crate) fn finish_forced_finally(&mut self, fi: usize, op: &Op, ip: u32) {
         let oa = self.frames[fi].oa.clone().unwrap();
-        let outer = if op.ext == 0 { None } else { Some(op.ext as usize - 1) };
+        let outer = if op.ext == 0 {
+            None
+        } else {
+            Some(op.ext as usize - 1)
+        };
         if !self.dispatch_try_catch_finally(fi, &oa, outer, ip) {
             let f = self.frames.pop().unwrap();
             self.generator_frame_unwound(f);
@@ -362,7 +382,9 @@ impl Vm {
     /// YIELD FROM: delegate to an array / Traversable / generator.
     pub(crate) fn op_yield_from(&mut self, fi: usize, op: &Op) {
         let ip = self.frames[fi].ip - 1;
-        let Some(g) = Self::frame_gen(&self.frames[fi]) else { return };
+        let Some(g) = Self::frame_gen(&self.frames[fi]) else {
+            return;
+        };
         let has_delegate = with_gen(&g, |gd| gd.delegate.is_some()).unwrap();
         if !has_delegate {
             if self.in_forced_close(fi) {
@@ -374,7 +396,9 @@ impl Vm {
                 Zval::Arr(a) => Delegate::Array { arr: a, pos: 0 },
                 Zval::Obj(o) if Self::is_generator(&o) => {
                     if crate::object::ZObj::ptr_eq(&o, &g) {
-                        self.plain_error("Impossible to yield from the Generator being currently run");
+                        self.plain_error(
+                            "Impossible to yield from the Generator being currently run",
+                        );
                         return;
                     }
                     if Self::gen_state(&o) == GenState::Finished && Self::gen_retval(&o).is_none() {
@@ -388,7 +412,10 @@ impl Vm {
                         Some(i) => i,
                         None => return,
                     };
-                    Delegate::Iter { obj: it, started: false }
+                    Delegate::Iter {
+                        obj: it,
+                        started: false,
+                    }
                 }
                 _ => {
                     self.plain_error("Can use \"yield from\" only with arrays and Traversables");
@@ -402,7 +429,9 @@ impl Vm {
         // advance the delegate and yield its current element
         let d = with_gen(&g, |gd| gd.delegate.take()).unwrap().unwrap();
         let sent = match op.result {
-            Operand::Tmp(i) | Operand::Cv(i) => std::mem::take(&mut self.frames[fi].slots[i as usize]),
+            Operand::Tmp(i) | Operand::Cv(i) => {
+                std::mem::take(&mut self.frames[fi].slots[i as usize])
+            }
             _ => Zval::Null,
         };
         let (next, d): (Option<(Zval, Zval)>, Option<Delegate>) = match d {
@@ -411,7 +440,13 @@ impl Vm {
                 match arr.entry_at(pos) {
                     Some((k, v)) => {
                         let item = (k.to_zval(), v.deref());
-                        (Some(item), Some(Delegate::Array { arr: arr.clone(), pos: pos + 1 }))
+                        (
+                            Some(item),
+                            Some(Delegate::Array {
+                                arr: arr.clone(),
+                                pos: pos + 1,
+                            }),
+                        )
                     }
                     None => (None, None),
                 }
@@ -450,8 +485,12 @@ impl Vm {
                 if !valid.is_some_and(|v| super::ops::truthy(&v)) {
                     (None, None)
                 } else {
-                    let v = self.call_method_by_name(&Zval::Obj(obj.clone()), b"current", vec![]).unwrap_or(Zval::Null);
-                    let k = self.call_method_by_name(&Zval::Obj(obj.clone()), b"key", vec![]).unwrap_or(Zval::Null);
+                    let v = self
+                        .call_method_by_name(&Zval::Obj(obj.clone()), b"current", vec![])
+                        .unwrap_or(Zval::Null);
+                    let k = self
+                        .call_method_by_name(&Zval::Obj(obj.clone()), b"key", vec![])
+                        .unwrap_or(Zval::Null);
                     if self.exception.is_some() {
                         return;
                     }
@@ -486,11 +525,15 @@ impl Vm {
         let mut cur = o.clone();
         let mut guard = 0;
         loop {
-            if cur.ce().is_subclass_of_name(b"iterator") || Self::is_generator(&cur) || crate::builtins::classes::has_native_iterator(&cur) {
+            if cur.ce().is_subclass_of_name(b"iterator")
+                || Self::is_generator(&cur)
+                || crate::builtins::classes::has_native_iterator(&cur)
+            {
                 return Some(cur);
             }
             if cur.ce().is_subclass_of_name(b"iteratoraggregate") {
-                let r = self.call_method_by_name(&Zval::Obj(cur.clone()), b"getiterator", vec![])?;
+                let r =
+                    self.call_method_by_name(&Zval::Obj(cur.clone()), b"getiterator", vec![])?;
                 match r {
                     Zval::Obj(n) if n.ce().is_subclass_of_name(b"traversable") => {
                         cur = n;
@@ -520,7 +563,9 @@ impl Vm {
 
     /// Iterate any Traversable, calling `f(vm, key, value)`; stop when it returns false.
     pub fn iterate_object(&mut self, o: &ZObj, f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool) {
-        let Some(it) = self.get_iterator(o) else { return };
+        let Some(it) = self.get_iterator(o) else {
+            return;
+        };
         if Self::is_generator(&it) {
             if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced(&it) {
                 // already advanced: rewinding is an error
@@ -560,11 +605,15 @@ impl Vm {
             if self.exception.is_some() || !valid.is_some_and(|v| super::ops::truthy(&v)) {
                 return;
             }
-            let v = self.call_method_by_name(&itv, b"current", vec![]).unwrap_or(Zval::Null);
+            let v = self
+                .call_method_by_name(&itv, b"current", vec![])
+                .unwrap_or(Zval::Null);
             if self.exception.is_some() {
                 return;
             }
-            let k = self.call_method_by_name(&itv, b"key", vec![]).unwrap_or(Zval::Null);
+            let k = self
+                .call_method_by_name(&itv, b"key", vec![])
+                .unwrap_or(Zval::Null);
             if self.exception.is_some() {
                 return;
             }

@@ -321,7 +321,12 @@ impl fmt::Debug for Zval {
             Zval::Double(d) => write!(f, "{d:?}"),
             Zval::Str(s) => write!(f, "{s:?}"),
             Zval::Arr(a) => write!(f, "array({})", a.len()),
-            Zval::Obj(o) => write!(f, "object({})#{}", o.class_name().to_string_lossy(), o.handle()),
+            Zval::Obj(o) => write!(
+                f,
+                "object({})#{}",
+                o.class_name().to_string_lossy(),
+                o.handle()
+            ),
             Zval::Ref(r) => write!(f, "&{:?}", &*r.borrow()),
         }
     }

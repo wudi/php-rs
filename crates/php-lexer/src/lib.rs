@@ -73,7 +73,10 @@ pub fn tokenize_with(src: &[u8], short_tags: bool) -> Vec<Token> {
         tokens.push(tok);
         match need_tokens {
             Some(n) => {
-                if !matches!(tok.kind, T::Whitespace | T::OpenTag | T::Comment | T::DocComment) {
+                if !matches!(
+                    tok.kind,
+                    T::Whitespace | T::OpenTag | T::Comment | T::DocComment
+                ) {
                     if n == 1 {
                         if tok.end < src.len() {
                             tokens.push(Token {
@@ -130,7 +133,10 @@ impl<'a> Lexer<'a> {
     }
 
     fn error(&mut self, message: &str) {
-        self.errors.push(LexError { line: self.line, message: message.to_string() });
+        self.errors.push(LexError {
+            line: self.line,
+            message: message.to_string(),
+        });
     }
 
     fn push_state(&mut self, s: State) {
@@ -179,7 +185,12 @@ impl<'a> Lexer<'a> {
         };
         self.count_lines(start, end);
         self.pos = end;
-        Some(Token { kind, start, end, line })
+        Some(Token {
+            kind,
+            start,
+            end,
+            line,
+        })
     }
 
     // ---- ST_INITIAL -------------------------------------------------------
@@ -193,7 +204,11 @@ impl<'a> Lexer<'a> {
         if self.starts_with_ci(start, b"<?php") {
             let c = self.at(start + 5);
             if start + 5 < s.len() && matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
-                let len = if c == b'\r' && self.at(start + 6) == b'\n' { 7 } else { 6 };
+                let len = if c == b'\r' && self.at(start + 6) == b'\n' {
+                    7
+                } else {
+                    6
+                };
                 self.state = State::InScripting;
                 return Some((T::OpenTag, start + len));
             }
@@ -315,7 +330,8 @@ impl<'a> Lexer<'a> {
             }
             b'b' | b'B' if c1 == b'\'' => Some(self.single_quoted(start, 1)),
             b'b' | b'B' if c1 == b'"' => Some(self.double_quoted(start, 1)),
-            b'b' | b'B' if self.starts_with(start + 1, b"<<<") => self.heredoc_start(start, 1)
+            b'b' | b'B' if self.starts_with(start + 1, b"<<<") => self
+                .heredoc_start(start, 1)
                 .map(Some)
                 .unwrap_or_else(|| Some(self.label_or_keyword(start))),
             _ if is_label_start(c) => Some(self.label_or_keyword(start)),
@@ -418,7 +434,8 @@ impl<'a> Lexer<'a> {
     }
 
     fn block_comment(&mut self, start: usize) -> (TokenKind, usize) {
-        let doc = self.at(start + 2) == b'*' && is_ws(self.at(start + 3)) && start + 3 < self.src.len();
+        let doc =
+            self.at(start + 2) == b'*' && is_ws(self.at(start + 3)) && start + 3 < self.src.len();
         let mut p = start + if doc { 4 } else { 2 };
         loop {
             if p >= self.src.len() {
@@ -446,8 +463,11 @@ impl<'a> Lexer<'a> {
             if let Some((radix, ok)) = prefixed {
                 let end = self.scan_digits(start + 2, ok);
                 if end > start + 2 {
-                    let digits: Vec<u8> =
-                        self.src[start + 2..end].iter().copied().filter(|&b| b != b'_').collect();
+                    let digits: Vec<u8> = self.src[start + 2..end]
+                        .iter()
+                        .copied()
+                        .filter(|&b| b != b'_')
+                        .collect();
                     return (Self::int_kind(&digits, radix), end);
                 }
             }
@@ -478,8 +498,11 @@ impl<'a> Lexer<'a> {
         if float {
             return (T::DNumber, end);
         }
-        let mut digits: Vec<u8> =
-            self.src[start..end].iter().copied().filter(|&b| b != b'_').collect();
+        let mut digits: Vec<u8> = self.src[start..end]
+            .iter()
+            .copied()
+            .filter(|&b| b != b'_')
+            .collect();
         if digits[0] == b'0' {
             if let Some(i) = digits.iter().position(|&b| b == b'8' || b == b'9') {
                 self.error("Invalid numeric literal");
@@ -493,7 +516,11 @@ impl<'a> Lexer<'a> {
     /// `T_LNUMBER` if the literal fits in an `i64`, otherwise `T_DNUMBER`.
     fn int_kind(digits: &[u8], radix: u32) -> TokenKind {
         let s = std::str::from_utf8(digits).unwrap_or("0");
-        if i64::from_str_radix(s, radix).is_ok() { T::LNumber } else { T::DNumber }
+        if i64::from_str_radix(s, radix).is_ok() {
+            T::LNumber
+        } else {
+            T::DNumber
+        }
     }
 
     fn name(&mut self, start: usize) -> (TokenKind, usize) {
@@ -623,7 +650,8 @@ impl<'a> Lexer<'a> {
         let c = self.src[start];
         if c == b'$' && is_label_start(self.at(start + 1)) {
             let end = self.scan_label(start + 1);
-            if self.at(end) == b'-' && self.at(end + 1) == b'>' && is_label_start(self.at(end + 2)) {
+            if self.at(end) == b'-' && self.at(end + 1) == b'>' && is_label_start(self.at(end + 2))
+            {
                 self.push_state(State::LookingForProperty);
             } else if self.starts_with(end, b"?->") && is_label_start(self.at(end + 3)) {
                 self.push_state(State::LookingForProperty);
@@ -703,14 +731,25 @@ impl<'a> Lexer<'a> {
             _ => return None,
         };
         let nowdoc = quote == Some(b'\'');
-        self.state = if nowdoc { State::Nowdoc } else { State::Heredoc };
-        let mut label = HeredocLabel { label, indentation: 0 };
+        self.state = if nowdoc {
+            State::Nowdoc
+        } else {
+            State::Heredoc
+        };
+        let mut label = HeredocLabel {
+            label,
+            indentation: 0,
+        };
 
         // closing label directly on the first body line?
         let mut q = p;
         let (mut spaces, mut tabs) = (false, false);
         while matches!(self.at(q), b' ' | b'\t') && q < self.src.len() {
-            if self.src[q] == b'\t' { tabs = true } else { spaces = true }
+            if self.src[q] == b'\t' {
+                tabs = true
+            } else {
+                spaces = true
+            }
             q += 1;
         }
         if q < self.src.len()
@@ -735,7 +774,11 @@ impl<'a> Lexer<'a> {
         let mut q = p;
         let (mut spaces, mut tabs) = (false, false);
         while q < self.src.len() && matches!(self.src[q], b' ' | b'\t') {
-            if self.src[q] == b'\t' { tabs = true } else { spaces = true }
+            if self.src[q] == b'\t' {
+                tabs = true
+            } else {
+                spaces = true
+            }
             q += 1;
         }
         if q >= self.src.len() || !is_label_start(self.src[q]) {
@@ -792,7 +835,10 @@ impl<'a> Lexer<'a> {
                 _ => {}
             }
         }
-        Some((T::EncapsedAndWhitespace, p.max(start + 1).min(self.src.len())))
+        Some((
+            T::EncapsedAndWhitespace,
+            p.max(start + 1).min(self.src.len()),
+        ))
     }
 
     fn lex_heredoc(&mut self, start: usize) -> Option<(TokenKind, usize)> {
@@ -806,7 +852,10 @@ impl<'a> Lexer<'a> {
     fn lex_end_heredoc(&mut self, start: usize) -> Option<(TokenKind, usize)> {
         let h = self.heredocs.pop()?;
         self.state = State::InScripting;
-        Some((T::EndHeredoc, (start + h.indentation + h.label.len()).min(self.src.len())))
+        Some((
+            T::EndHeredoc,
+            (start + h.indentation + h.label.len()).min(self.src.len()),
+        ))
     }
 
     // ---- small states -----------------------------------------------------
@@ -854,7 +903,10 @@ impl<'a> Lexer<'a> {
             b'0'..=b'9' => {
                 let (kind, end) = self.number(start);
                 // only integer-looking text is an offset; floats stop at the digits
-                if matches!(kind, T::DNumber) && self.src[start..end].iter().any(|b| matches!(b, b'.' | b'e' | b'E'))
+                if matches!(kind, T::DNumber)
+                    && self.src[start..end]
+                        .iter()
+                        .any(|b| matches!(b, b'.' | b'e' | b'E'))
                     && !self.src[start..end].starts_with(b"0x")
                 {
                     let e = self.scan_digits(start, |b| b.is_ascii_digit());

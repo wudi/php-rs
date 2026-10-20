@@ -2,8 +2,8 @@
 //! reflection default values.
 
 use php_ast::{
-    Arg, ArrayItem, ArraySyntax, BinOp, CastKind, EncapsPart, Expr, ExprKind, IncludeKind, MagicConst, MemberName,
-    Name, NameKind, Param, Stmt, StmtKind, Type, UnaryOp,
+    Arg, ArrayItem, ArraySyntax, BinOp, CastKind, EncapsPart, Expr, ExprKind, IncludeKind,
+    MagicConst, MemberName, Name, NameKind, Param, Stmt, StmtKind, Type, UnaryOp,
 };
 
 pub fn export_assert(arg: &Arg) -> Vec<u8> {
@@ -88,7 +88,9 @@ fn valid_var_name(b: &[u8]) -> bool {
     if b.is_empty() {
         return false;
     }
-    let ok = |c: u8, first: bool| c == b'_' || c >= 127 || c.is_ascii_alphabetic() || (!first && c.is_ascii_digit());
+    let ok = |c: u8, first: bool| {
+        c == b'_' || c >= 127 || c.is_ascii_alphabetic() || (!first && c.is_ascii_digit())
+    };
     ok(b[0], true) && b[1..].iter().all(|&c| ok(c, false))
 }
 
@@ -210,7 +212,17 @@ fn assign_op_str(op: BinOp) -> &'static str {
     }
 }
 
-fn binary(s: &mut Vec<u8>, a: &Expr, b: &Expr, op: &str, p: i32, pl: i32, pr: i32, prio: i32, ind: usize) {
+fn binary(
+    s: &mut Vec<u8>,
+    a: &Expr,
+    b: &Expr,
+    op: &str,
+    p: i32,
+    pl: i32,
+    pr: i32,
+    prio: i32,
+    ind: usize,
+) {
     if prio > p {
         s.push(b'(');
     }
@@ -247,7 +259,13 @@ fn postfix(s: &mut Vec<u8>, a: &Expr, op: &str, p: i32, pl: i32, prio: i32, ind:
 fn double_str(f: f64) -> String {
     // smart_str_append_double(precision=14, zero_frac)
     let mut r = crate::vm::fmt::format_double_prec(f, 14);
-    if f.is_finite() && !r.contains('.') && !r.contains('E') && !r.contains('e') && !r.contains('N') && !r.contains('I') {
+    if f.is_finite()
+        && !r.contains('.')
+        && !r.contains('E')
+        && !r.contains('e')
+        && !r.contains('N')
+        && !r.contains('I')
+    {
         r.push_str(".0");
     }
     r
@@ -344,7 +362,10 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
             }
             true
         }
-        StmtKind::If { branches, else_body } => {
+        StmtKind::If {
+            branches,
+            else_body,
+        } => {
             for (i, b) in branches.iter().enumerate() {
                 if i == 0 {
                     push(s, "if (");
@@ -374,7 +395,13 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
             s.push(b'}');
             false
         }
-        StmtKind::Foreach { subject, key, value, by_ref, body } => {
+        StmtKind::Foreach {
+            subject,
+            key,
+            value,
+            by_ref,
+            body,
+        } => {
             push(s, "foreach (");
             ex(s, subject, 0, ind);
             push(s, " as ");
@@ -414,7 +441,14 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
             true
         }
         StmtKind::Break(e) | StmtKind::Continue(e) => {
-            push(s, if matches!(st.kind, StmtKind::Break(_)) { "break" } else { "continue" });
+            push(
+                s,
+                if matches!(st.kind, StmtKind::Break(_)) {
+                    "break"
+                } else {
+                    "continue"
+                },
+            );
             if let Some(e) = e {
                 s.push(b' ');
                 ex(s, e, 0, ind);
@@ -503,7 +537,14 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
         }
         ExprKind::Prop(a, m) | ExprKind::NullsafeProp(a, m) => {
             ex(s, a, 0, ind);
-            push(s, if matches!(e.kind, ExprKind::NullsafeProp(..)) { "?->" } else { "->" });
+            push(
+                s,
+                if matches!(e.kind, ExprKind::NullsafeProp(..)) {
+                    "?->"
+                } else {
+                    "->"
+                },
+            );
             member(s, m, ind);
         }
         ExprKind::StaticProp(c, n) => {
@@ -549,7 +590,14 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
         }
         ExprKind::MethodCall(o, m, a) | ExprKind::NullsafeMethodCall(o, m, a) => {
             ex(s, o, 0, ind);
-            push(s, if matches!(e.kind, ExprKind::NullsafeMethodCall(..)) { "?->" } else { "->" });
+            push(
+                s,
+                if matches!(e.kind, ExprKind::NullsafeMethodCall(..)) {
+                    "?->"
+                } else {
+                    "->"
+                },
+            );
             member(s, m, ind);
             s.push(b'(');
             match a {
@@ -798,9 +846,9 @@ fn encaps(s: &mut Vec<u8>, quote: u8, parts: &[EncapsPart], ind: usize) {
             EncapsPart::Lit(l) => export_qstr(s, quote, l),
             EncapsPart::Expr(e) => {
                 let next_needs_braces = match parts.get(i + 1) {
-                    Some(EncapsPart::Lit(l)) => {
-                        l.first().is_some_and(|&c| c == b'[' || c == b'_' || c >= 127 || c.is_ascii_alphanumeric())
-                    }
+                    Some(EncapsPart::Lit(l)) => l.first().is_some_and(|&c| {
+                        c == b'[' || c == b'_' || c >= 127 || c.is_ascii_alphanumeric()
+                    }),
                     _ => false,
                 };
                 if matches!(e.kind, ExprKind::Var(_)) && !next_needs_braces {

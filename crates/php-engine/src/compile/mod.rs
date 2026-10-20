@@ -67,9 +67,18 @@ pub struct ClassDecl {
 #[derive(Debug, Clone)]
 pub enum TraitRule {
     /// `T::m insteadof A, B`
-    Precedence { trait_name: ZStr, method: ZStr, instead_of: Vec<ZStr> },
+    Precedence {
+        trait_name: ZStr,
+        method: ZStr,
+        instead_of: Vec<ZStr>,
+    },
     /// `[T::]m as [visibility] [alias]`
-    Alias { trait_name: Option<ZStr>, method: ZStr, flags: u32, alias: Option<ZStr> },
+    Alias {
+        trait_name: Option<ZStr>,
+        method: ZStr,
+        flags: u32,
+        alias: Option<ZStr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -292,12 +301,16 @@ pub(crate) struct Memo {
 }
 
 pub(crate) fn err<T>(msg: impl Into<String>, line: u32) -> CResult<T> {
-    Err(CompileError { msg: msg.into(), line, parse: false })
+    Err(CompileError {
+        msg: msg.into(),
+        line,
+        parse: false,
+    })
 }
 
 const RESERVED_CLASS_NAMES: &[&str] = &[
-    "bool", "false", "float", "int", "null", "parent", "self", "static", "string", "true", "void", "never",
-    "iterable", "object", "mixed",
+    "bool", "false", "float", "int", "null", "parent", "self", "static", "string", "true", "void",
+    "never", "iterable", "object", "mixed",
 ];
 
 impl<'e> Compiler<'e> {
@@ -337,7 +350,10 @@ impl<'e> Compiler<'e> {
     }
 
     /// Compile a whole file/eval body.
-    pub fn compile_file(mut self, prog: &Program) -> CResult<(CompiledFile, Vec<(i64, String, u32)>)> {
+    pub fn compile_file(
+        mut self,
+        prog: &Program,
+    ) -> CResult<(CompiledFile, Vec<(i64, String, u32)>)> {
         self.fns.push(FnCtx::new(FnKind::Main, ZStr::empty(), 1));
         self.compile_top_stmts(prog)?;
         let line = self.line;
@@ -366,14 +382,27 @@ impl<'e> Compiler<'e> {
 
     // ---- emission -----------------------------------------------------------
 
-    pub(crate) fn emit(&mut self, code: Opcode, op1: Operand, op2: Operand, result: Operand) -> usize {
+    pub(crate) fn emit(
+        &mut self,
+        code: Opcode,
+        op1: Operand,
+        op2: Operand,
+        result: Operand,
+    ) -> usize {
         let line = self.line;
         let f = self.cur();
         f.ops.push(Op::new(code, op1, op2, result, line));
         f.ops.len() - 1
     }
 
-    pub(crate) fn emit_ext(&mut self, code: Opcode, op1: Operand, op2: Operand, result: Operand, ext: u32) -> usize {
+    pub(crate) fn emit_ext(
+        &mut self,
+        code: Opcode,
+        op1: Operand,
+        op2: Operand,
+        result: Operand,
+        ext: u32,
+    ) -> usize {
         let i = self.emit(code, op1, op2, result);
         self.cur().ops[i].ext = ext;
         i
@@ -464,7 +493,16 @@ impl<'e> Compiler<'e> {
         self.line = line;
         let n = self.lit(Zval::Null);
         let is_gen = self.cur().is_generator;
-        self.emit(if is_gen { Opcode::GeneratorReturn } else { Opcode::Return }, n, Operand::Unused, Operand::Unused);
+        self.emit(
+            if is_gen {
+                Opcode::GeneratorReturn
+            } else {
+                Opcode::Return
+            },
+            n,
+            Operand::Unused,
+            Operand::Unused,
+        );
     }
 
     /// Resolve TMP numbering into slots and goto targets; build the OpArray.
@@ -478,7 +516,12 @@ impl<'e> Compiler<'e> {
                     }
                     f.ops[at].jmp = target as u32;
                 }
-                None => return err(format!("'goto' to undefined label '{}'", label.to_string_lossy()), line),
+                None => {
+                    return err(
+                        format!("'goto' to undefined label '{}'", label.to_string_lossy()),
+                        line,
+                    );
+                }
             }
         }
         let ncv = f.vars.len() as u32;
@@ -578,9 +621,16 @@ impl<'e> Compiler<'e> {
 
     pub(crate) fn check_class_name_valid(&self, name: &[u8], line: u32, what: &str) -> CResult<()> {
         let lc = name.to_ascii_lowercase();
-        if RESERVED_CLASS_NAMES.iter().any(|r| r.as_bytes() == lc.as_slice()) {
+        if RESERVED_CLASS_NAMES
+            .iter()
+            .any(|r| r.as_bytes() == lc.as_slice())
+        {
             return err(
-                format!("Cannot use '{}' as {} name as it is reserved", String::from_utf8_lossy(name), what),
+                format!(
+                    "Cannot use '{}' as {} name as it is reserved",
+                    String::from_utf8_lossy(name),
+                    what
+                ),
                 line,
             );
         }

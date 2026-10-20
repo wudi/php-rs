@@ -6,8 +6,10 @@ use std::rc::Rc;
 use super::{Call, Frame, Vm};
 use crate::class::ClassEntry;
 use crate::compile::expr::{BIND_IMPLICIT, BIND_REF};
-use crate::compile::stmt::{STATIC_ASSIGN_INIT, STATIC_BIND_IMPLICIT, STATIC_BIND_REF, STATIC_IDX_MASK, STATIC_INIT_OR_JMP};
-use crate::func::{acc, Func};
+use crate::compile::stmt::{
+    STATIC_ASSIGN_INIT, STATIC_BIND_IMPLICIT, STATIC_BIND_REF, STATIC_IDX_MASK, STATIC_INIT_OR_JMP,
+};
+use crate::func::{Func, acc};
 use crate::object::{Extra, ZObj};
 use crate::opcode::{Op, Operand};
 use crate::zval::{ZStr, Zval};
@@ -55,7 +57,13 @@ impl Vm {
         let is_static = f.flags & acc::STATIC_CLOSURE != 0;
         let this = if is_static { None } else { fr.this.clone() };
         let scope = fr.scope.clone();
-        let called = if is_static { fr.called_scope.clone() } else { fr.called_scope.clone().or_else(|| this.as_ref().map(|t| t.ce().clone())) };
+        let called = if is_static {
+            fr.called_scope.clone()
+        } else {
+            fr.called_scope
+                .clone()
+                .or_else(|| this.as_ref().map(|t| t.ce().clone()))
+        };
         let mut nf = (*f).clone();
         nf.scope = scope.as_ref().map(|s| s.id);
         let statics = self.initial_statics(&nf);
@@ -71,7 +79,11 @@ impl Vm {
     }
 
     /// A static closure from a constant expression.
-    pub(crate) fn create_closure_static(&mut self, f: Rc<Func>, scope: Option<Rc<ClassEntry>>) -> ZObj {
+    pub(crate) fn create_closure_static(
+        &mut self,
+        f: Rc<Func>,
+        scope: Option<Rc<ClassEntry>>,
+    ) -> ZObj {
         let mut nf = (*f).clone();
         nf.scope = scope.as_ref().map(|s| s.id);
         let statics = self.initial_statics(&nf);
@@ -139,7 +151,9 @@ impl Vm {
     /// BIND_LEXICAL: copy (or reference) a variable into the closure.
     pub(crate) fn op_bind_lexical(&mut self, fi: usize, op: &Op) {
         let Operand::Tmp(t) = op.op1 else { return };
-        let Zval::Obj(c) = self.frames[fi].slots[t as usize].clone() else { return };
+        let Zval::Obj(c) = self.frames[fi].slots[t as usize].clone() else {
+            return;
+        };
         let idx = (op.ext >> 2) as usize;
         let Operand::Cv(cv) = op.op2 else { return };
         let v = if op.ext & BIND_REF != 0 {
@@ -236,7 +250,14 @@ impl Vm {
         drop(closure);
     }
 
-    fn bind_static_slot(&mut self, fi: usize, cv: u32, st: &RefCell<Vec<Zval>>, idx: usize, ext: u32) {
+    fn bind_static_slot(
+        &mut self,
+        fi: usize,
+        cv: u32,
+        st: &RefCell<Vec<Zval>>,
+        idx: usize,
+        ext: u32,
+    ) {
         if ext & STATIC_BIND_REF != 0 {
             if self.frames[fi].flags & super::fflags::EVAL != 0
                 && let Zval::Ref(r) = self.frames[fi].slots[cv as usize].clone()
@@ -269,7 +290,9 @@ impl Vm {
             Operand::Const(i) => self.lit(fi, i),
             o => self.rd(fi, o),
         };
-        let Some(name) = self.to_zstr(&name) else { return };
+        let Some(name) = self.to_zstr(&name) else {
+            return;
+        };
         let r = self.var_ref(0, &name);
         match op.op1 {
             Operand::Cv(cv) => {

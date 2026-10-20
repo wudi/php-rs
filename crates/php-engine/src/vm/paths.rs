@@ -46,7 +46,10 @@ pub(crate) struct WLoc {
 
 impl WLoc {
     fn err() -> WLoc {
-        WLoc { loc: Loc::Err, keep: Vec::new() }
+        WLoc {
+            loc: Loc::Err,
+            keep: Vec::new(),
+        }
     }
 }
 
@@ -133,7 +136,14 @@ impl Vm {
         WLoc { loc, keep }
     }
 
-    fn step_dim(&mut self, loc: Loc, k: Option<Zval>, mode: FetchMode, keep: &mut Vec<Keep>, _last: bool) -> Loc {
+    fn step_dim(
+        &mut self,
+        loc: Loc,
+        k: Option<Zval>,
+        mode: FetchMode,
+        keep: &mut Vec<Keep>,
+        _last: bool,
+    ) -> Loc {
         let p = match loc {
             Loc::Ptr(p) => p,
             Loc::Temp(v) => {
@@ -166,7 +176,14 @@ impl Vm {
         match z {
             Zval::Arr(_) => {
                 let key = match &k {
-                    Some(k) => match self.dim_to_key(k, if mode == FetchMode::Unset { DimCtx::Unset } else { DimCtx::Write }) {
+                    Some(k) => match self.dim_to_key(
+                        k,
+                        if mode == FetchMode::Unset {
+                            DimCtx::Unset
+                        } else {
+                            DimCtx::Write
+                        },
+                    ) {
                         Some(k) => Some(k),
                         None => return Loc::Err,
                     },
@@ -240,13 +257,22 @@ impl Vm {
         }
     }
 
-    fn step_obj(&mut self, fi: usize, loc: Loc, name: Zval, mode: FetchMode, keep: &mut Vec<Keep>) -> Loc {
+    fn step_obj(
+        &mut self,
+        fi: usize,
+        loc: Loc,
+        name: Zval,
+        mode: FetchMode,
+        keep: &mut Vec<Keep>,
+    ) -> Loc {
         let v = match &loc {
             Loc::Ptr(p) => unsafe { (**p).clone() },
             Loc::Temp(v) => v.clone(),
             _ => return loc,
         };
-        let Some(name) = self.to_zstr(&name) else { return Loc::Err };
+        let Some(name) = self.to_zstr(&name) else {
+            return Loc::Err;
+        };
         match v {
             Zval::Obj(o) => {
                 keep.push(Keep::Obj(o.clone()));
@@ -268,7 +294,10 @@ impl Vm {
                     Zval::Undef | Zval::Null => "null".to_string(),
                     v => v.value_name(),
                 };
-                self.plain_error(format!("Attempt to modify property \"{}\" on {t}", name.to_string_lossy()));
+                self.plain_error(format!(
+                    "Attempt to modify property \"{}\" on {t}",
+                    name.to_string_lossy()
+                ));
                 Loc::Err
             }
         }
@@ -280,7 +309,10 @@ impl Vm {
         match o {
             Operand::Cv(i) => {
                 let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
-                WLoc { loc: Loc::Ptr(unsafe { follow(p, &mut keep) }), keep }
+                WLoc {
+                    loc: Loc::Ptr(unsafe { follow(p, &mut keep) }),
+                    keep,
+                }
             }
             Operand::Tmp(i) => {
                 let v = std::mem::take(&mut self.frames[fi].slots[i as usize]);
@@ -288,13 +320,19 @@ impl Vm {
                     Zval::Ref(r) => {
                         let p = r.0.val.as_ptr();
                         keep.push(Keep::Ref(r));
-                        WLoc { loc: Loc::Ptr(p), keep }
+                        WLoc {
+                            loc: Loc::Ptr(p),
+                            keep,
+                        }
                     }
                     v => {
                         let mut b = Box::new(v);
                         let p: *mut Zval = &mut *b;
                         keep.push(Keep::Boxed(b));
-                        WLoc { loc: Loc::Ptr(p), keep }
+                        WLoc {
+                            loc: Loc::Ptr(p),
+                            keep,
+                        }
                     }
                 }
             }
@@ -304,7 +342,10 @@ impl Vm {
                     let mut b = Box::new(Zval::Obj(t));
                     let p: *mut Zval = &mut *b;
                     keep.push(Keep::Boxed(b));
-                    WLoc { loc: Loc::Ptr(p), keep }
+                    WLoc {
+                        loc: Loc::Ptr(p),
+                        keep,
+                    }
                 }
                 None => {
                     self.plain_error("Using $this when not in object context");
@@ -313,7 +354,10 @@ impl Vm {
             },
             Operand::Const(i) => {
                 let v = self.lit(fi, i);
-                WLoc { loc: Loc::Temp(v), keep }
+                WLoc {
+                    loc: Loc::Temp(v),
+                    keep,
+                }
             }
         }
     }
@@ -402,7 +446,12 @@ impl Vm {
     }
 
     /// `$slot op= v` in place.
-    pub(crate) fn compound_assign_slot(&mut self, p: *mut Zval, code: Opcode, v: Zval) -> Option<Zval> {
+    pub(crate) fn compound_assign_slot(
+        &mut self,
+        p: *mut Zval,
+        code: Opcode,
+        v: Zval,
+    ) -> Option<Zval> {
         // fast path: string append
         if code == Opcode::Concat {
             if let Zval::Str(_) = unsafe { &*p } {
@@ -439,7 +488,8 @@ impl Vm {
         }
         match op.op1 {
             Operand::Cv(i) => {
-                let old = std::mem::replace(&mut self.frames[fi].slots[i as usize], Zval::Ref(r.clone()));
+                let old =
+                    std::mem::replace(&mut self.frames[fi].slots[i as usize], Zval::Ref(r.clone()));
                 drop(old);
             }
             Operand::Path => {
@@ -473,7 +523,10 @@ impl Vm {
                 match path.base {
                     PathBase::Slot(i) => {
                         let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
-                        WLoc { loc: Loc::Ptr(p), keep: Vec::new() }
+                        WLoc {
+                            loc: Loc::Ptr(p),
+                            keep: Vec::new(),
+                        }
                     }
                     PathBase::VarVar(name) => {
                         if name.as_bytes() == b"this" {
@@ -481,15 +534,24 @@ impl Vm {
                             return WLoc::err();
                         }
                         let p: *mut Zval = self.var_slot(fi, &name);
-                        WLoc { loc: Loc::Ptr(p), keep: Vec::new() }
+                        WLoc {
+                            loc: Loc::Ptr(p),
+                            keep: Vec::new(),
+                        }
                     }
                     PathBase::Global(name) => {
                         let p: *mut Zval = self.var_slot(0, &name);
-                        WLoc { loc: Loc::Ptr(p), keep: Vec::new() }
+                        WLoc {
+                            loc: Loc::Ptr(p),
+                            keep: Vec::new(),
+                        }
                     }
                     PathBase::Static(cell, _) => {
                         let p = cell.as_ptr();
-                        WLoc { loc: Loc::Ptr(p), keep: vec![Keep::Cell(cell)] }
+                        WLoc {
+                            loc: Loc::Ptr(p),
+                            keep: vec![Keep::Cell(cell)],
+                        }
                     }
                     other => {
                         self.frames[fi].path.base = other;
@@ -571,13 +633,21 @@ impl Vm {
         }
     }
 
-    fn step_obj_ref_target(&mut self, fi: usize, loc: Loc, name: Zval, keep: &mut Vec<Keep>) -> Loc {
+    fn step_obj_ref_target(
+        &mut self,
+        fi: usize,
+        loc: Loc,
+        name: Zval,
+        keep: &mut Vec<Keep>,
+    ) -> Loc {
         let v = match &loc {
             Loc::Ptr(p) => unsafe { (**p).deref() },
             Loc::Temp(v) => v.clone(),
             _ => return loc,
         };
-        let Some(name) = self.to_zstr(&name) else { return Loc::Err };
+        let Some(name) = self.to_zstr(&name) else {
+            return Loc::Err;
+        };
         match v {
             Zval::Obj(o) => {
                 keep.push(Keep::Obj(o.clone()));
@@ -588,7 +658,10 @@ impl Vm {
                     Zval::Undef | Zval::Null => "null".to_string(),
                     v => v.value_name(),
                 };
-                self.plain_error(format!("Attempt to modify property \"{}\" on {t}", name.to_string_lossy()));
+                self.plain_error(format!(
+                    "Attempt to modify property \"{}\" on {t}",
+                    name.to_string_lossy()
+                ));
                 Loc::Err
             }
         }
@@ -616,7 +689,15 @@ impl Vm {
         if self.exception.is_some() {
             return;
         }
-        let w = self.container(fi, op.op1, if compound { FetchMode::Rw } else { FetchMode::W });
+        let w = self.container(
+            fi,
+            op.op1,
+            if compound {
+                FetchMode::Rw
+            } else {
+                FetchMode::W
+            },
+        );
         let p = match w.loc {
             Loc::Ptr(p) => p,
             Loc::Temp(t) => {
@@ -649,7 +730,12 @@ impl Vm {
     }
 
     /// `zend_assign_to_dim` on the container at `p`.
-    pub(crate) fn assign_dim_at(&mut self, p: *mut Zval, key: Option<Zval>, v: Zval) -> Option<Zval> {
+    pub(crate) fn assign_dim_at(
+        &mut self,
+        p: *mut Zval,
+        key: Option<Zval>,
+        v: Zval,
+    ) -> Option<Zval> {
         let z = unsafe { &mut *p };
         match z {
             Zval::Undef | Zval::Null => *z = Zval::new_arr(),
@@ -690,7 +776,15 @@ impl Vm {
             Zval::Obj(o) => {
                 let o = o.clone();
                 let d = key.unwrap_or(Zval::Null);
-                self.array_access_set(&o, if matches!(d, Zval::Null) && false { None } else { Some(d) }, v.clone());
+                self.array_access_set(
+                    &o,
+                    if matches!(d, Zval::Null) && false {
+                        None
+                    } else {
+                        Some(d)
+                    },
+                    v.clone(),
+                );
                 Some(v)
             }
             _ => {
@@ -711,8 +805,12 @@ impl Vm {
             other => {
                 // non-string values are converted (8.x: with type checks)
                 match other {
-                    Zval::Arr(_) | Zval::Obj(_) if !matches!(other, Zval::Obj(o) if o.ce().magic.tostring.is_some()) => {
-                        self.plain_error("Cannot assign array to a string offset".replace("array", &other.value_name()));
+                    Zval::Arr(_) | Zval::Obj(_) if !matches!(other, Zval::Obj(o) if o.ce().magic.tostring.is_some()) =>
+                    {
+                        self.plain_error(
+                            "Cannot assign array to a string offset"
+                                .replace("array", &other.value_name()),
+                        );
                         let _ = other;
                         return None;
                     }
@@ -724,7 +822,9 @@ impl Vm {
             self.plain_error("Cannot assign an empty string to a string offset");
             return None;
         }
-        let Zval::Str(s) = (unsafe { &mut *p }) else { return None };
+        let Zval::Str(s) = (unsafe { &mut *p }) else {
+            return None;
+        };
         let len = s.len() as i64;
         let real = if off < 0 { len + off } else { off };
         if real < 0 {
@@ -734,7 +834,9 @@ impl Vm {
         if vs.len() > 1 {
             self.warn("Only the first byte will be assigned to the string offset");
         }
-        let Zval::Str(s) = (unsafe { &mut *p }) else { return None };
+        let Zval::Str(s) = (unsafe { &mut *p }) else {
+            return None;
+        };
         let b = s.make_mut();
         let real = real as usize;
         if real >= b.len() {
@@ -746,7 +848,13 @@ impl Vm {
         Some(Zval::Str(ZStr::from_slice(&vs[..1])))
     }
 
-    fn assign_dim_op_at(&mut self, p: *mut Zval, key: Option<Zval>, v: Zval, code: Opcode) -> Option<Zval> {
+    fn assign_dim_op_at(
+        &mut self,
+        p: *mut Zval,
+        key: Option<Zval>,
+        v: Zval,
+        code: Opcode,
+    ) -> Option<Zval> {
         let z = unsafe { &mut *p };
         match z {
             Zval::Undef | Zval::Null => *z = Zval::new_arr(),
@@ -825,8 +933,14 @@ impl Vm {
         // promoted ctor params use ext=1 for by-ref assignment
         let by_ref = !compound && op.ext == 1;
         let n = self.rd(fi, op.op2);
-        let v = if by_ref { self.rd_raw(fi, data) } else { self.rd(fi, data) };
-        let Some(obj) = self.obj_container(fi, op.op1) else { return };
+        let v = if by_ref {
+            self.rd_raw(fi, data)
+        } else {
+            self.rd(fi, data)
+        };
+        let Some(obj) = self.obj_container(fi, op.op1) else {
+            return;
+        };
         let Some(name) = self.to_zstr(&n) else { return };
         if self.exception.is_some() {
             return;
@@ -839,9 +953,15 @@ impl Vm {
                     v => v.value_name(),
                 };
                 if compound {
-                    self.plain_error(format!("Attempt to assign property \"{}\" on {t}", name.to_string_lossy()));
+                    self.plain_error(format!(
+                        "Attempt to assign property \"{}\" on {t}",
+                        name.to_string_lossy()
+                    ));
                 } else {
-                    self.plain_error(format!("Attempt to assign property \"{}\" on {t}", name.to_string_lossy()));
+                    self.plain_error(format!(
+                        "Attempt to assign property \"{}\" on {t}",
+                        name.to_string_lossy()
+                    ));
                 }
                 return;
             }
@@ -868,9 +988,15 @@ impl Vm {
     pub(crate) fn op_assign_static_prop(&mut self, fi: usize, op: &Op, ip: usize) {
         let data = self.frames[fi].oa.as_ref().unwrap().ops[ip + 1].op1;
         let compound = op.code == Opcode::AssignStaticPropOp;
-        let cext = if compound { (op.ext >> 8) & 0xff } else { op.ext & 0xff };
+        let cext = if compound {
+            (op.ext >> 8) & 0xff
+        } else {
+            op.ext & 0xff
+        };
         let v = self.rd(fi, data);
-        let Some((cell, info)) = self.static_prop_cell(fi, op.op1, op.op2, cext, false) else { return };
+        let Some((cell, info)) = self.static_prop_cell(fi, op.op1, op.op2, cext, false) else {
+            return;
+        };
         let p = cell.as_ptr();
         let mut keep = vec![Keep::Cell(cell.clone())];
         let p = unsafe { follow(p, &mut keep) };
@@ -927,7 +1053,11 @@ impl Vm {
         };
         let old = unsafe { (*p).clone() };
         let inc = matches!(op.code, Opcode::PreInc | Opcode::PostInc);
-        let new = if inc { self.increment(&old) } else { self.decrement(&old) };
+        let new = if inc {
+            self.increment(&old)
+        } else {
+            self.decrement(&old)
+        };
         if self.exception.is_some() {
             return;
         }
@@ -958,7 +1088,9 @@ impl Vm {
                 if !matches!(t, Zval::Obj(_)) {
                     if let Zval::Obj(o) = unsafe { &*p } {
                         let cn = o.class_name().to_string_lossy();
-                        self.notice(format!("Indirect modification of overloaded element of {cn} has no effect"));
+                        self.notice(format!(
+                            "Indirect modification of overloaded element of {cn} has no effect"
+                        ));
                     }
                 }
                 let mut b = Box::new(t);
@@ -968,9 +1100,19 @@ impl Vm {
             _ => return,
         };
         let old = unsafe { (*slot).clone() };
-        let pre = matches!(op.ext, crate::compile::expr::INC_PRE | crate::compile::expr::DEC_PRE);
-        let inc = matches!(op.ext, crate::compile::expr::INC_PRE | crate::compile::expr::INC_POST);
-        let new = if inc { self.increment(&old) } else { self.decrement(&old) };
+        let pre = matches!(
+            op.ext,
+            crate::compile::expr::INC_PRE | crate::compile::expr::DEC_PRE
+        );
+        let inc = matches!(
+            op.ext,
+            crate::compile::expr::INC_PRE | crate::compile::expr::INC_POST
+        );
+        let new = if inc {
+            self.increment(&old)
+        } else {
+            self.decrement(&old)
+        };
         if self.exception.is_some() {
             return;
         }
@@ -983,7 +1125,9 @@ impl Vm {
 
     pub(crate) fn op_incdec_obj(&mut self, fi: usize, op: &Op) {
         let n = self.rd(fi, op.op2);
-        let Some(obj) = self.obj_container(fi, op.op1) else { return };
+        let Some(obj) = self.obj_container(fi, op.op1) else {
+            return;
+        };
         let Some(name) = self.to_zstr(&n) else { return };
         let o = match obj {
             Zval::Obj(o) => o,
@@ -1007,12 +1151,22 @@ impl Vm {
     }
 
     pub(crate) fn op_incdec_static_prop(&mut self, fi: usize, op: &Op) {
-        let Some((cell, info)) = self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, false) else { return };
+        let Some((cell, info)) = self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, false)
+        else {
+            return;
+        };
         let mut keep = vec![Keep::Cell(cell.clone())];
         let p = unsafe { follow(cell.as_ptr(), &mut keep) };
         let old = unsafe { (*p).clone() };
-        let inc = matches!(op.code, Opcode::PreIncStaticProp | Opcode::PostIncStaticProp);
-        let new = if inc { self.increment(&old) } else { self.decrement(&old) };
+        let inc = matches!(
+            op.code,
+            Opcode::PreIncStaticProp | Opcode::PostIncStaticProp
+        );
+        let new = if inc {
+            self.increment(&old)
+        } else {
+            self.decrement(&old)
+        };
         if self.exception.is_some() {
             return;
         }
@@ -1054,7 +1208,9 @@ impl Vm {
         let z = unsafe { &mut *p };
         match z {
             Zval::Arr(_) => {
-                let Some(k) = self.dim_to_key(&key, DimCtx::Unset) else { return };
+                let Some(k) = self.dim_to_key(&key, DimCtx::Unset) else {
+                    return;
+                };
                 let z = unsafe { &mut *p };
                 if let Zval::Arr(a) = z {
                     if a.contains_key(&k) {

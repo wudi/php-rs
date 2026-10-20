@@ -3,8 +3,8 @@
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
-use crate::vm::ops::to_long;
 use crate::vm::Vm;
+use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 #[inline]
@@ -88,7 +88,11 @@ fn substr_range(len: usize, start: i64, length: Option<i64>) -> (usize, usize) {
 fn substr(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
     let start = l(args, 1, 0);
-    let length = if has_arg(args, 2) && !arg(args, 2).is_null() { Some(l(args, 2, 0)) } else { None };
+    let length = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        Some(l(args, 2, 0))
+    } else {
+        None
+    };
     let (a, e) = substr_range(st.len(), start, length);
     zs(st[a..e].to_vec())
 }
@@ -100,7 +104,10 @@ fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
     if from > h.len() || n.len() > h.len() - from {
         return None;
     }
-    h[from..].windows(n.len()).position(|w| w == n).map(|p| p + from)
+    h[from..]
+        .windows(n.len())
+        .position(|w| w == n)
+        .map(|p| p + from)
 }
 
 fn rfind(h: &[u8], n: &[u8], until: usize) -> Option<usize> {
@@ -125,7 +132,9 @@ fn offset_arg(vm: &mut Vm, len: usize, off: i64, argno: usize) -> Option<usize> 
 fn strpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
     let mut h = s(args, 0).to_vec();
     let mut n = s(args, 1).to_vec();
-    let Some(off) = offset_arg(vm, h.len(), l(args, 2, 0), 3) else { return Zval::Null };
+    let Some(off) = offset_arg(vm, h.len(), l(args, 2, 0), 3) else {
+        return Zval::Null;
+    };
     if ci {
         h.make_ascii_lowercase();
         n.make_ascii_lowercase();
@@ -164,7 +173,11 @@ fn strrpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
             return Zval::Null;
         }
         // search ends at len+off (the needle may start no later than that)
-        let until = if -off < n.len() as i64 { (len - n.len() as i64).max(0) } else { len + off };
+        let until = if -off < n.len() as i64 {
+            (len - n.len() as i64).max(0)
+        } else {
+            len + off
+        };
         if n.len() as i64 > len {
             None
         } else {
@@ -216,7 +229,11 @@ fn lcfirst(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 fn ucwords(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut v = s(args, 0).to_vec();
-    let delims: Vec<u8> = if has_arg(args, 1) { s(args, 1).to_vec() } else { b" \t\r\n\x0c\x0b".to_vec() };
+    let delims: Vec<u8> = if has_arg(args, 1) {
+        s(args, 1).to_vec()
+    } else {
+        b" \t\r\n\x0c\x0b".to_vec()
+    };
     let mut up = true;
     for c in v.iter_mut() {
         if up {
@@ -297,12 +314,26 @@ fn rtrim(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     trim_impl(vm, args, false, true)
 }
 
-fn str_replace_one(subject: &[u8], search: &[u8], replace: &[u8], ci: bool, count: &mut i64) -> Vec<u8> {
+fn str_replace_one(
+    subject: &[u8],
+    search: &[u8],
+    replace: &[u8],
+    ci: bool,
+    count: &mut i64,
+) -> Vec<u8> {
     if search.is_empty() {
         return subject.to_vec();
     }
-    let hay: Vec<u8> = if ci { subject.to_ascii_lowercase() } else { subject.to_vec() };
-    let needle: Vec<u8> = if ci { search.to_ascii_lowercase() } else { search.to_vec() };
+    let hay: Vec<u8> = if ci {
+        subject.to_ascii_lowercase()
+    } else {
+        subject.to_vec()
+    };
+    let needle: Vec<u8> = if ci {
+        search.to_ascii_lowercase()
+    } else {
+        search.to_vec()
+    };
     let mut out = Vec::with_capacity(subject.len());
     let mut i = 0;
     while i < subject.len() {
@@ -334,7 +365,10 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                 for (i, sv) in sa.values().enumerate() {
                     let sb = vm.zval_to_bytes_silent(sv);
                     let rb = match &reps {
-                        Some(r) => r.get(i).map(|v| vm.zval_to_bytes_silent(v)).unwrap_or_default(),
+                        Some(r) => r
+                            .get(i)
+                            .map(|v| vm.zval_to_bytes_silent(v))
+                            .unwrap_or_default(),
                         None => vm.zval_to_bytes_silent(&replace),
                     };
                     cur = str_replace_one(&cur, &sb, &rb, ci, count);
@@ -395,7 +429,11 @@ fn str_ireplace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn str_pad(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
     let len = l(args, 1, 0);
-    let pad = if has_arg(args, 2) { s(args, 2) } else { ZStr::from(" ") };
+    let pad = if has_arg(args, 2) {
+        s(args, 2)
+    } else {
+        ZStr::from(" ")
+    };
     let ty = l(args, 3, 1);
     if len <= st.len() as i64 {
         return Zval::Str(st);
@@ -437,7 +475,11 @@ fn str_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn explode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let sep = s(args, 0);
     let st = s(args, 1);
-    let limit = if has_arg(args, 2) { l(args, 2, i64::MAX) } else { i64::MAX };
+    let limit = if has_arg(args, 2) {
+        l(args, 2, i64::MAX)
+    } else {
+        i64::MAX
+    };
     if sep.is_empty() {
         vm.arg_value_error(1, "cannot be empty");
         return Zval::Null;
@@ -480,14 +522,19 @@ fn implode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         match (&a0, arg(args, 1)) {
             (Zval::Arr(a), sep) => {
                 if let Zval::Arr(_) = sep {
-                    vm.type_error("implode(): Argument #1 ($separator) must be of type string, array given");
+                    vm.type_error(
+                        "implode(): Argument #1 ($separator) must be of type string, array given",
+                    );
                     return Zval::Null;
                 }
                 (vm.to_zstr(&sep).unwrap_or_default(), a.clone())
             }
             (sep, Zval::Arr(a)) => (vm.to_zstr(sep).unwrap_or_default(), a),
             (_, other) => {
-                vm.type_error(format!("implode(): Argument #2 ($array) must be of type ?array, {} given", other.value_name()));
+                vm.type_error(format!(
+                    "implode(): Argument #2 ($array) must be of type ?array, {} given",
+                    other.value_name()
+                ));
                 return Zval::Null;
             }
         }
@@ -562,7 +609,13 @@ pub fn strnatcmp_ex(a: &[u8], b: &[u8], fold: bool) -> i32 {
     let (mut ai, mut bi) = (0usize, 0usize);
     let (aend, bend) = (a.len(), b.len());
     if aend == 0 || bend == 0 {
-        return if aend == bend { 0 } else if aend > bend { 1 } else { -1 };
+        return if aend == bend {
+            0
+        } else if aend > bend {
+            1
+        } else {
+            -1
+        };
     }
     // skip leading zeros/spaces handled per chunk
     loop {
@@ -637,7 +690,11 @@ pub fn strnatcmp_ex(a: &[u8], b: &[u8], fold: bool) -> i32 {
             }
             continue;
         }
-        let (x, y) = if fold { (ca.to_ascii_uppercase(), cb.to_ascii_uppercase()) } else { (ca, cb) };
+        let (x, y) = if fold {
+            (ca.to_ascii_uppercase(), cb.to_ascii_uppercase())
+        } else {
+            (ca, cb)
+        };
         if x < y {
             return -1;
         }
@@ -710,9 +767,20 @@ fn strstr_impl(args: &[Zval], ci: bool) -> Zval {
     let h = s(args, 0);
     let n = s(args, 1);
     let before = b(args, 2, false);
-    let (hs, ns) = if ci { (h.as_bytes().to_ascii_lowercase(), n.as_bytes().to_ascii_lowercase()) } else { (h.to_vec(), n.to_vec()) };
+    let (hs, ns) = if ci {
+        (
+            h.as_bytes().to_ascii_lowercase(),
+            n.as_bytes().to_ascii_lowercase(),
+        )
+    } else {
+        (h.to_vec(), n.to_vec())
+    };
     match find(&hs, &ns, 0) {
-        Some(p) => zs(if before { h[..p].to_vec() } else { h[p..].to_vec() }),
+        Some(p) => zs(if before {
+            h[..p].to_vec()
+        } else {
+            h[p..].to_vec()
+        }),
         None => Zval::Bool(false),
     }
 }
@@ -729,7 +797,11 @@ fn strrchr(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let c = n.first().copied().unwrap_or(0);
     let before = b(args, 2, false);
     match h.iter().rposition(|&x| x == c) {
-        Some(p) => zs(if before { h[..p].to_vec() } else { h[p..].to_vec() }),
+        Some(p) => zs(if before {
+            h[..p].to_vec()
+        } else {
+            h[p..].to_vec()
+        }),
         None => Zval::Bool(false),
     }
 }
@@ -754,7 +826,9 @@ fn nl2br(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         if c == b'\r' || c == b'\n' {
             out.extend_from_slice(br);
             out.push(c);
-            if i + 1 < st.len() && ((c == b'\r' && st[i + 1] == b'\n') || (c == b'\n' && st[i + 1] == b'\r')) {
+            if i + 1 < st.len()
+                && ((c == b'\r' && st[i + 1] == b'\n') || (c == b'\n' && st[i + 1] == b'\r'))
+            {
                 out.push(st[i + 1]);
                 i += 1;
             }
@@ -783,7 +857,9 @@ pub fn htmlspecialchars_bytes(st: &[u8], flags: i64, double_encode: bool) -> Vec
                                 || (ent[0] == b'#'
                                     && ent.len() > 1
                                     && (ent[1..].iter().all(|x| x.is_ascii_digit())
-                                        || ((ent[1] == b'x' || ent[1] == b'X') && ent.len() > 2 && ent[2..].iter().all(|x| x.is_ascii_hexdigit())))));
+                                        || ((ent[1] == b'x' || ent[1] == b'X')
+                                            && ent.len() > 2
+                                            && ent[2..].iter().all(|x| x.is_ascii_hexdigit())))));
                         if valid {
                             out.push(b'&');
                             i += 1;
@@ -794,7 +870,11 @@ pub fn htmlspecialchars_bytes(st: &[u8], flags: i64, double_encode: bool) -> Vec
                 out.extend_from_slice(b"&amp;");
             }
             b'"' if quotes & 2 != 0 => out.extend_from_slice(b"&quot;"),
-            b'\'' if quotes == 3 => out.extend_from_slice(if flags & (16 | 32) != 0 { b"&apos;" } else { b"&#039;" }),
+            b'\'' if quotes == 3 => out.extend_from_slice(if flags & (16 | 32) != 0 {
+                b"&apos;"
+            } else {
+                b"&#039;"
+            }),
             b'<' => out.extend_from_slice(b"&lt;"),
             b'>' => out.extend_from_slice(b"&gt;"),
             _ => out.push(c),
@@ -938,7 +1018,11 @@ fn substr_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let subj = arg(args, 0);
     let rep = arg(args, 1);
     let start = arg(args, 2);
-    let len = if has_arg(args, 3) { arg(args, 3) } else { Zval::Null };
+    let len = if has_arg(args, 3) {
+        arg(args, 3)
+    } else {
+        Zval::Null
+    };
     let one = |sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>| -> Vec<u8> {
         let (a, e) = substr_range(sv.len(), st, ln);
         let mut out = sv[..a].to_vec();
@@ -962,7 +1046,11 @@ fn substr_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     v => _vm.zval_to_bytes_silent(&v),
                 };
                 let rv = match &rep {
-                    Zval::Arr(r) => r.values().nth(i).map(|x| _vm.zval_to_bytes_silent(x)).unwrap_or_default(),
+                    Zval::Arr(r) => r
+                        .values()
+                        .nth(i)
+                        .map(|x| _vm.zval_to_bytes_silent(x))
+                        .unwrap_or_default(),
                     r => _vm.zval_to_bytes_silent(r),
                 };
                 let st = get_i(&start, i, Some(0)).unwrap_or(0);
@@ -974,11 +1062,19 @@ fn substr_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         v => {
             let sv = _vm.zval_to_bytes_silent(v);
             let rv = match &rep {
-                Zval::Arr(r) => r.values().next().map(|x| _vm.zval_to_bytes_silent(x)).unwrap_or_default(),
+                Zval::Arr(r) => r
+                    .values()
+                    .next()
+                    .map(|x| _vm.zval_to_bytes_silent(x))
+                    .unwrap_or_default(),
                 r => _vm.zval_to_bytes_silent(r),
             };
             let st = get_i(&start, 0, Some(0)).unwrap_or(0);
-            let ln = if len.is_null() { None } else { get_i(&len, 0, None) };
+            let ln = if len.is_null() {
+                None
+            } else {
+                get_i(&len, 0, None)
+            };
             zs(one(&sv, &rv, st, ln))
         }
     }
@@ -987,7 +1083,11 @@ fn substr_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn wordwrap(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let text = s(args, 0);
     let width = l(args, 1, 75);
-    let brk = if has_arg(args, 2) { s(args, 2) } else { ZStr::from("\n") };
+    let brk = if has_arg(args, 2) {
+        s(args, 2)
+    } else {
+        ZStr::from("\n")
+    };
     let cut = b(args, 3, false);
     if brk.is_empty() {
         vm.arg_value_error(3, "cannot be empty");
@@ -1042,7 +1142,11 @@ fn wordwrap(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn chunk_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
     let n = l(args, 1, 76);
-    let end = if has_arg(args, 2) { s(args, 2) } else { ZStr::from("\r\n") };
+    let end = if has_arg(args, 2) {
+        s(args, 2)
+    } else {
+        ZStr::from("\r\n")
+    };
     if n < 1 {
         vm.arg_value_error(2, "must be greater than 0");
         return Zval::Null;
@@ -1091,9 +1195,23 @@ fn hex2bin(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 const ADJ_WIDTH: u8 = 1;
 const ADJ_PRECISION: u8 = 2;
 
-fn append_string(out: &mut Vec<u8>, add: &[u8], min_width: usize, max_width: usize, padding: u8, left: bool, neg: bool, expprec: bool, always_sign: bool) {
+fn append_string(
+    out: &mut Vec<u8>,
+    add: &[u8],
+    min_width: usize,
+    max_width: usize,
+    padding: u8,
+    left: bool,
+    neg: bool,
+    expprec: bool,
+    always_sign: bool,
+) {
     let mut add = add;
-    let mut copy_len = if expprec { max_width.min(add.len()) } else { add.len() };
+    let mut copy_len = if expprec {
+        max_width.min(add.len())
+    } else {
+        add.len()
+    };
     let npad = min_width.saturating_sub(copy_len);
     if !left {
         if (neg || always_sign) && padding == b'0' {
@@ -1141,7 +1259,10 @@ pub fn conv_fp(format: u8, num: f64, precision: usize) -> (Vec<u8>, bool) {
         }
     }
     let neg = neg && !(num == 0.0 && format == b'F' && false);
-    (s, neg && num != 0.0 || (num == 0.0 && num.is_sign_negative()))
+    (
+        s,
+        neg && num != 0.0 || (num == 0.0 && num.is_sign_negative()),
+    )
 }
 
 pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option<Vec<u8>> {
@@ -1155,7 +1276,10 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
         while *i < fmt.len() && fmt[*i].is_ascii_digit() {
             *i += 1;
         }
-        std::str::from_utf8(&fmt[start..*i]).ok().and_then(|x| x.parse::<i64>().ok()).unwrap_or(i64::MAX)
+        std::str::from_utf8(&fmt[start..*i])
+            .ok()
+            .and_then(|x| x.parse::<i64>().ok())
+            .unwrap_or(i64::MAX)
     };
     while i < fmt.len() {
         let c = fmt[i];
@@ -1301,7 +1425,25 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
         }
         let spec = fmt[i];
         if an >= argc {
-            if !matches!(spec, b's' | b'd' | b'u' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'h' | b'H' | b'c' | b'o' | b'x' | b'X' | b'b' | b'%') {
+            if !matches!(
+                spec,
+                b's' | b'd'
+                    | b'u'
+                    | b'e'
+                    | b'E'
+                    | b'f'
+                    | b'F'
+                    | b'g'
+                    | b'G'
+                    | b'h'
+                    | b'H'
+                    | b'c'
+                    | b'o'
+                    | b'x'
+                    | b'X'
+                    | b'b'
+                    | b'%'
+            ) {
                 vm.value_error(format!("Unknown format specifier \"{}\"", spec as char));
                 return None;
             }
@@ -1317,7 +1459,17 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
         match spec {
             b's' => {
                 let st = vm.to_zstr(&v)?;
-                append_string(&mut out, &st, width, precision.max(0) as usize, padding, left, false, expprec, false);
+                append_string(
+                    &mut out,
+                    &st,
+                    width,
+                    precision.max(0) as usize,
+                    padding,
+                    left,
+                    false,
+                    expprec,
+                    false,
+                );
             }
             b'd' => {
                 let n = vm.to_long_cast(&v);
@@ -1328,30 +1480,73 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                 } else if always_sign {
                     num.insert(0, b'+');
                 }
-                let pad = if left && padding == b'0' { b' ' } else { padding };
+                let pad = if left && padding == b'0' {
+                    b' '
+                } else {
+                    padding
+                };
                 append_string(&mut out, &num, width, 0, pad, left, neg, false, always_sign);
             }
             b'u' => {
                 let n = vm.to_long_cast(&v) as u64;
-                let pad = if left && padding == b'0' { b' ' } else { padding };
-                append_string(&mut out, n.to_string().as_bytes(), width, 0, pad, left, false, false, false);
+                let pad = if left && padding == b'0' {
+                    b' '
+                } else {
+                    padding
+                };
+                append_string(
+                    &mut out,
+                    n.to_string().as_bytes(),
+                    width,
+                    0,
+                    pad,
+                    left,
+                    false,
+                    false,
+                    false,
+                );
             }
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'h' | b'H' => {
                 let f = vm.to_double_cast(&v);
-                let mut prec = if adjusting & ADJ_PRECISION == 0 { 6 } else { precision };
+                let mut prec = if adjusting & ADJ_PRECISION == 0 {
+                    6
+                } else {
+                    precision
+                };
                 if prec > 53 {
                     vm.notice(format!("Requested precision of {prec} digits was truncated to PHP maximum of 53 digits"));
                     prec = 53;
                 }
                 if f.is_nan() {
-                    append_string(&mut out, b"NaN", 3, 0, padding, left, false, false, always_sign);
+                    append_string(
+                        &mut out,
+                        b"NaN",
+                        3,
+                        0,
+                        padding,
+                        left,
+                        false,
+                        false,
+                        always_sign,
+                    );
                 } else if f.is_infinite() {
                     let st: &[u8] = if f < 0.0 { b"-INF" } else { b"INF" };
-                    append_string(&mut out, st, st.len(), 0, padding, left, f < 0.0, false, always_sign);
+                    append_string(
+                        &mut out,
+                        st,
+                        st.len(),
+                        0,
+                        padding,
+                        left,
+                        f < 0.0,
+                        false,
+                        always_sign,
+                    );
                 } else {
                     let (st, neg) = match spec {
                         b'e' | b'E' | b'f' | b'F' => {
-                            let (digits, neg) = conv_fp(if spec == b'f' { b'F' } else { spec }, f, prec as usize);
+                            let (digits, neg) =
+                                conv_fp(if spec == b'f' { b'F' } else { spec }, f, prec as usize);
                             let mut st = Vec::new();
                             if neg {
                                 st.push(b'-');
@@ -1365,7 +1560,11 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                             if prec == 0 {
                                 prec = 1;
                             }
-                            let exp_char = if spec == b'G' || spec == b'H' { 'E' } else { 'e' };
+                            let exp_char = if spec == b'G' || spec == b'H' {
+                                'E'
+                            } else {
+                                'e'
+                            };
                             let g = crate::vm::fmt::gcvt(f, prec as i32, exp_char);
                             let neg = g.starts_with('-');
                             let mut st = Vec::new();
@@ -1376,7 +1575,17 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                             (st, neg)
                         }
                     };
-                    append_string(&mut out, &st, width, 0, padding, left, neg, false, always_sign);
+                    append_string(
+                        &mut out,
+                        &st,
+                        width,
+                        0,
+                        padding,
+                        left,
+                        neg,
+                        false,
+                        always_sign,
+                    );
                 }
             }
             b'c' => out.push(vm.to_long_cast(&v) as u8),
@@ -1388,7 +1597,17 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                     b'X' => format!("{n:X}"),
                     _ => format!("{n:b}"),
                 };
-                append_string(&mut out, st.as_bytes(), width, precision.max(0) as usize, padding, left, false, expprec, false);
+                append_string(
+                    &mut out,
+                    st.as_bytes(),
+                    width,
+                    precision.max(0) as usize,
+                    padding,
+                    left,
+                    false,
+                    expprec,
+                    false,
+                );
             }
             b'%' => out.push(b'%'),
             _ => {
@@ -1400,11 +1619,19 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
     }
     if max_missing >= 0 {
         if extra == -1 {
-            vm.value_error(format!("The arguments array must contain {} items, {} given", max_missing + 1, argc));
+            vm.value_error(format!(
+                "The arguments array must contain {} items, {} given",
+                max_missing + 1,
+                argc
+            ));
         } else {
             vm.throw_error(
                 "ArgumentCountError",
-                format!("{} arguments are required, {} given", max_missing + extra + 1, argc as i64 + extra),
+                format!(
+                    "{} arguments are required, {} given",
+                    max_missing + extra + 1,
+                    argc as i64 + extra
+                ),
             );
         }
         return None;
@@ -1463,8 +1690,16 @@ fn vprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn number_format(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let num = crate::vm::ops::to_double(&arg(args, 0));
     let dec = l(args, 1, 0);
-    let dp = if has_arg(args, 2) && !arg(args, 2).is_null() { s(args, 2).to_vec() } else { b".".to_vec() };
-    let ts = if has_arg(args, 3) && !arg(args, 3).is_null() { s(args, 3).to_vec() } else { b",".to_vec() };
+    let dp = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        s(args, 2).to_vec()
+    } else {
+        b".".to_vec()
+    };
+    let ts = if has_arg(args, 3) && !arg(args, 3).is_null() {
+        s(args, 3).to_vec()
+    } else {
+        b",".to_vec()
+    };
     zs(number_format_bytes(num, dec, &dp, &ts))
 }
 
@@ -1500,7 +1735,11 @@ pub fn number_format_bytes(num: f64, dec: i64, dp: &[u8], ts: &[u8]) -> Vec<u8> 
 fn str_word_count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
     let fmt = l(args, 1, 0);
-    let extra = if has_arg(args, 2) { s(args, 2).to_vec() } else { Vec::new() };
+    let extra = if has_arg(args, 2) {
+        s(args, 2).to_vec()
+    } else {
+        Vec::new()
+    };
     let is_word = |c: u8| c.is_ascii_alphabetic() || c == b'\'' || c == b'-' || extra.contains(&c);
     let mut words: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut i = 0;
@@ -1576,7 +1815,11 @@ fn similar_text(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let sim = similar_text_impl(&a, &c);
     if args.len() > 2 {
         if let Zval::Ref(r) = &args[2] {
-            let pct = if a.len() + c.len() == 0 { 0.0 } else { sim as f64 * 2.0 * 100.0 / (a.len() + c.len()) as f64 };
+            let pct = if a.len() + c.len() == 0 {
+                0.0
+            } else {
+                sim as f64 * 2.0 * 100.0 / (a.len() + c.len()) as f64
+            };
             r.set(Zval::Double(pct));
         }
     }
@@ -1638,10 +1881,18 @@ fn spn_impl(args: &[Zval], accept: bool) -> Zval {
     let m = s(args, 1);
     let len = st.len() as i64;
     let off = l(args, 2, 0);
-    let start = if off < 0 { (len + off).max(0) } else { off.min(len) } as usize;
+    let start = if off < 0 {
+        (len + off).max(0)
+    } else {
+        off.min(len)
+    } as usize;
     let end = if has_arg(args, 3) && !arg(args, 3).is_null() {
         let ln = l(args, 3, 0);
-        if ln < 0 { ((len + ln).max(start as i64)) as usize } else { (start as i64 + ln).min(len) as usize }
+        if ln < 0 {
+            ((len + ln).max(start as i64)) as usize
+        } else {
+            (start as i64 + ln).min(len) as usize
+        }
     } else {
         len as usize
     };
@@ -1816,7 +2067,10 @@ fn lcg_value(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 fn rand_f64() -> f64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1);
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(1);
     (n % 1_000_000) as f64 / 1_000_000.0
 }
 
@@ -1862,7 +2116,9 @@ fn count_chars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Zval::arr(a)
         }
         3 | 4 => {
-            let v: Vec<u8> = (0..=255u8).filter(|&i| (counts[i as usize] > 0) == (mode == 3)).collect();
+            let v: Vec<u8> = (0..=255u8)
+                .filter(|&i| (counts[i as usize] > 0) == (mode == 3))
+                .collect();
             zs(v)
         }
         _ => {
@@ -1964,5 +2220,10 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
 
 #[allow(dead_code)]
 fn _unused() -> [BuiltinFn; 4] {
-    [ucwords_dummy, str_word_dummy, str_word_count_unused, md5_dummy]
+    [
+        ucwords_dummy,
+        str_word_dummy,
+        str_word_count_unused,
+        md5_dummy,
+    ]
 }

@@ -4,11 +4,11 @@ use std::rc::Rc;
 
 use indexmap::IndexMap;
 
-use super::{arg, BuiltinClass};
-use crate::class::{class_by_id, ClassEntry, ClassId};
-use crate::func::{acc, Func, FuncBody, ParamInfo};
-use crate::object::{oflags, Extra, ZObj};
-use crate::types::{mask, TypeDecl};
+use super::{BuiltinClass, arg};
+use crate::class::{ClassEntry, ClassId, class_by_id};
+use crate::func::{Func, FuncBody, ParamInfo, acc};
+use crate::object::{Extra, ZObj, oflags};
+use crate::types::{TypeDecl, mask};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -62,7 +62,11 @@ pub fn enum_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> 
         if !ok {
             vm.type_error(format!(
                 "Enum case value must be {}, {} given",
-                if ce.enum_backing == mask::LONG { "int" } else { "string" },
+                if ce.enum_backing == mask::LONG {
+                    "int"
+                } else {
+                    "string"
+                },
                 v.value_name()
             ));
             return None;
@@ -86,12 +90,23 @@ pub fn enum_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> 
 }
 
 fn called_enum(vm: &Vm) -> Option<Rc<ClassEntry>> {
-    vm.frames.last().and_then(|f| f.called_scope.clone().or_else(|| f.func.scope.map(class_by_id)))
+    vm.frames.last().and_then(|f| {
+        f.called_scope
+            .clone()
+            .or_else(|| f.func.scope.map(class_by_id))
+    })
 }
 
 fn cases(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(ce) = called_enum(vm) else { return Zval::Null };
-    let names: Vec<ZStr> = ce.consts.values().filter(|c| c.flags & acc::CASE != 0).map(|c| c.name.clone()).collect();
+    let Some(ce) = called_enum(vm) else {
+        return Zval::Null;
+    };
+    let names: Vec<ZStr> = ce
+        .consts
+        .values()
+        .filter(|c| c.flags & acc::CASE != 0)
+        .map(|c| c.name.clone())
+        .collect();
     let mut out = Vec::new();
     for n in names {
         match enum_case(vm, &ce, &n) {
@@ -103,13 +118,18 @@ fn cases(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn from_impl(vm: &mut Vm, args: &[Zval], try_: bool) -> Zval {
-    let Some(ce) = called_enum(vm) else { return Zval::Null };
+    let Some(ce) = called_enum(vm) else {
+        return Zval::Null;
+    };
     let mut v = arg(args, 0);
     // coerce to the backing type
     if ce.enum_backing == mask::LONG {
         if let Zval::Str(s) = &v {
             match crate::vm::ops::is_numeric_str(s, false) {
-                Some(crate::vm::ops::NumInfo { num: crate::vm::ops::Num::Long(l), .. }) => v = Zval::Long(l),
+                Some(crate::vm::ops::NumInfo {
+                    num: crate::vm::ops::Num::Long(l),
+                    ..
+                }) => v = Zval::Long(l),
                 _ => {
                     vm.type_error(format!(
                         "{}::{}(): Argument #1 ($value) must be of type int, string given",
@@ -123,9 +143,16 @@ fn from_impl(vm: &mut Vm, args: &[Zval], try_: bool) -> Zval {
     } else if let Zval::Long(l) = &v {
         v = Zval::Str(ZStr::from(l.to_string()));
     }
-    let names: Vec<ZStr> = ce.consts.values().filter(|c| c.flags & acc::CASE != 0).map(|c| c.name.clone()).collect();
+    let names: Vec<ZStr> = ce
+        .consts
+        .values()
+        .filter(|c| c.flags & acc::CASE != 0)
+        .map(|c| c.name.clone())
+        .collect();
     for n in names {
-        let Some(case) = enum_case(vm, &ce, &n) else { return Zval::Null };
+        let Some(case) = enum_case(vm, &ce, &n) else {
+            return Zval::Null;
+        };
         if let Zval::Obj(o) = &case {
             if crate::vm::ops::is_identical(&case_value(o), &v) {
                 return case;
@@ -139,7 +166,11 @@ fn from_impl(vm: &mut Vm, args: &[Zval], try_: bool) -> Zval {
         Zval::Str(s) => format!("\"{}\"", s.to_string_lossy()),
         other => String::from_utf8_lossy(&vm.zval_to_bytes_silent(other)).into_owned(),
     };
-    vm.value_error(format!("{} is not a valid backing value for enum {}", shown, ce.name.to_string_lossy()));
+    vm.value_error(format!(
+        "{} is not a valid backing value for enum {}",
+        shown,
+        ce.name.to_string_lossy()
+    ));
     Zval::Null
 }
 
@@ -150,7 +181,13 @@ fn try_from(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     from_impl(vm, args, true)
 }
 
-fn mk(name: &str, id: ClassId, h: crate::func::BuiltinFn, params: Vec<ParamInfo>, ret: TypeDecl) -> Rc<Func> {
+fn mk(
+    name: &str,
+    id: ClassId,
+    h: crate::func::BuiltinFn,
+    params: Vec<ParamInfo>,
+    ret: TypeDecl,
+) -> Rc<Func> {
     let required = params.len() as u32;
     Rc::new(Func {
         name: ZStr::from(name),
@@ -170,15 +207,38 @@ fn mk(name: &str, id: ClassId, h: crate::func::BuiltinFn, params: Vec<ParamInfo>
     })
 }
 
-pub fn add_enum_methods(_vm: &mut Vm, methods: &mut IndexMap<ZStr, Rc<Func>>, id: ClassId, backed: bool) {
-    methods.insert(ZStr::from("cases"), mk("cases", id, cases, vec![], TypeDecl::simple(mask::ARRAY)));
+pub fn add_enum_methods(
+    _vm: &mut Vm,
+    methods: &mut IndexMap<ZStr, Rc<Func>>,
+    id: ClassId,
+    backed: bool,
+) {
+    methods.insert(
+        ZStr::from("cases"),
+        mk("cases", id, cases, vec![], TypeDecl::simple(mask::ARRAY)),
+    );
     if backed {
         let mut p = ParamInfo::new("value");
         p.ty = Some(TypeDecl::simple(mask::LONG | mask::STRING));
-        methods.insert(ZStr::from("from"), mk("from", id, from, vec![p.clone()], TypeDecl::simple(mask::STATIC)));
+        methods.insert(
+            ZStr::from("from"),
+            mk(
+                "from",
+                id,
+                from,
+                vec![p.clone()],
+                TypeDecl::simple(mask::STATIC),
+            ),
+        );
         methods.insert(
             ZStr::from("tryfrom"),
-            mk("tryFrom", id, try_from, vec![p], TypeDecl::simple(mask::STATIC | mask::NULL)),
+            mk(
+                "tryFrom",
+                id,
+                try_from,
+                vec![p],
+                TypeDecl::simple(mask::STATIC | mask::NULL),
+            ),
         );
     }
 }

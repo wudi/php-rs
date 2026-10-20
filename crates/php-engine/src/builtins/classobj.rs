@@ -2,13 +2,13 @@
 
 use std::rc::Rc;
 
-use super::{arg, has_arg, BuiltinClass};
+use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::{acc, BuiltinFn};
+use crate::func::{BuiltinFn, acc};
 use crate::object::ZObj;
-use crate::vm::objects::unmangle;
 use crate::vm::Vm;
+use crate::vm::objects::unmangle;
 use crate::zval::{ZStr, Zval};
 
 pub static STDCLASS: BuiltinClass = BuiltinClass::new("stdclass", &[]);
@@ -31,7 +31,10 @@ fn get_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     match arg(args, 0) {
         Zval::Obj(o) => Zval::Str(o.class_name().clone()),
         other => {
-            vm.type_error(format!("get_class(): Argument #1 ($object) must be of type object, {} given", other.value_name()));
+            vm.type_error(format!(
+                "get_class(): Argument #1 ($object) must be of type object, {} given",
+                other.value_name()
+            ));
             Zval::Null
         }
     }
@@ -65,7 +68,9 @@ fn get_called_class(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Zval::Obj(o) = arg(args, 0) else { return Zval::Null };
+    let Zval::Obj(o) = arg(args, 0) else {
+        return Zval::Null;
+    };
     let scope = caller_scope(vm);
     let mut out = ZArray::new();
     let ce = o.ce().clone();
@@ -96,13 +101,17 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn get_mangled_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Zval::Obj(o) = arg(args, 0) else { return Zval::Null };
+    let Zval::Obj(o) = arg(args, 0) else {
+        return Zval::Null;
+    };
     Zval::arr(vm.object_to_array(&o, false))
 }
 
 fn get_class_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(args, 0));
-    let Some(ce) = vm.find_class(&n) else { return Zval::Bool(false) };
+    let Some(ce) = vm.find_class(&n) else {
+        return Zval::Bool(false);
+    };
     vm.init_class_defaults(&ce);
     vm.init_statics(&ce);
     let scope = caller_scope(vm);
@@ -157,7 +166,9 @@ fn get_class_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         } else if f.flags & acc::PRIVATE != 0 {
             scope.as_ref().map(|s| s.id) == f.scope
         } else {
-            f.scope.is_some_and(|s| crate::vm::objects::check_protected(&crate::class::class_by_id(s), scope.as_ref()))
+            f.scope.is_some_and(|s| {
+                crate::vm::objects::check_protected(&crate::class::class_by_id(s), scope.as_ref())
+            })
         };
         if visible {
             out.push(Zval::Str(f.name.clone()));
@@ -223,7 +234,11 @@ fn property_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn class_exists_kind(vm: &mut Vm, args: &[Zval], kind: u8) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(args, 0));
     let autoload = !has_arg(args, 1) || crate::vm::ops::truthy(&arg(args, 1));
-    let ce = if autoload { vm.find_class(&n) } else { vm.find_class_noload(&n) };
+    let ce = if autoload {
+        vm.find_class(&n)
+    } else {
+        vm.find_class_noload(&n)
+    };
     Zval::Bool(match ce {
         Some(c) => match kind {
             0 => !c.is_interface() && !c.is_trait() && !c.is_enum() || (c.is_enum() && false),
@@ -238,7 +253,11 @@ fn class_exists_kind(vm: &mut Vm, args: &[Zval], kind: u8) -> Zval {
 fn class_exists(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     let autoload = !has_arg(a, 1) || crate::vm::ops::truthy(&arg(a, 1));
-    let ce = if autoload { vm.find_class(&n) } else { vm.find_class_noload(&n) };
+    let ce = if autoload {
+        vm.find_class(&n)
+    } else {
+        vm.find_class_noload(&n)
+    };
     Zval::Bool(ce.is_some_and(|c| !c.is_interface() && !c.is_trait()))
 }
 fn interface_exists(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -254,7 +273,11 @@ fn enum_exists(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn is_a_impl(vm: &mut Vm, args: &[Zval], subclass_only: bool) -> Zval {
     let v = arg(args, 0);
     let cname = vm.zval_to_bytes_silent(&arg(args, 1));
-    let allow_string = if has_arg(args, 2) { crate::vm::ops::truthy(&arg(args, 2)) } else { subclass_only };
+    let allow_string = if has_arg(args, 2) {
+        crate::vm::ops::truthy(&arg(args, 2))
+    } else {
+        subclass_only
+    };
     let ce = match &v {
         Zval::Obj(o) => o.ce().clone(),
         Zval::Str(s) if allow_string => match vm.find_class(s) {
@@ -263,7 +286,9 @@ fn is_a_impl(vm: &mut Vm, args: &[Zval], subclass_only: bool) -> Zval {
         },
         _ => return Zval::Bool(false),
     };
-    let Some(target) = vm.find_class_noload(&cname) else { return Zval::Bool(false) };
+    let Some(target) = vm.find_class_noload(&cname) else {
+        return Zval::Bool(false);
+    };
     if subclass_only && ce.id == target.id {
         return Zval::Bool(false);
     }
@@ -289,12 +314,24 @@ fn get_declared_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let names: Vec<Zval> = vm.class_order.iter().filter_map(|n| vm.classes.get(n)).filter(|c| c.is_interface()).map(|c| Zval::Str(c.name.clone())).collect();
+    let names: Vec<Zval> = vm
+        .class_order
+        .iter()
+        .filter_map(|n| vm.classes.get(n))
+        .filter(|c| c.is_interface())
+        .map(|c| Zval::Str(c.name.clone()))
+        .collect();
     Zval::arr(ZArray::from_list(names))
 }
 
 fn get_declared_traits(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let names: Vec<Zval> = vm.class_order.iter().filter_map(|n| vm.classes.get(n)).filter(|c| c.is_trait()).map(|c| Zval::Str(c.name.clone())).collect();
+    let names: Vec<Zval> = vm
+        .class_order
+        .iter()
+        .filter_map(|n| vm.classes.get(n))
+        .filter(|c| c.is_trait())
+        .map(|c| Zval::Str(c.name.clone()))
+        .collect();
     Zval::arr(ZArray::from_list(names))
 }
 
@@ -303,7 +340,11 @@ fn class_rel(vm: &mut Vm, args: &[Zval], which: u8) -> Zval {
         Zval::Obj(o) => o.ce().clone(),
         Zval::Str(s) => {
             let autoload = !has_arg(args, 1) || crate::vm::ops::truthy(&arg(args, 1));
-            let c = if autoload { vm.find_class(&s) } else { vm.find_class_noload(&s) };
+            let c = if autoload {
+                vm.find_class(&s)
+            } else {
+                vm.find_class_noload(&s)
+            };
             match c {
                 Some(c) => c,
                 None => {
@@ -312,7 +353,15 @@ fn class_rel(vm: &mut Vm, args: &[Zval], which: u8) -> Zval {
                         1 => "class_parents",
                         _ => "class_uses",
                     };
-                    vm.warn(format!("{fname}(): Class {} does not exist{}", s.to_string_lossy(), if autoload { " and could not be loaded" } else { "" }));
+                    vm.warn(format!(
+                        "{fname}(): Class {} does not exist{}",
+                        s.to_string_lossy(),
+                        if autoload {
+                            " and could not be loaded"
+                        } else {
+                            ""
+                        }
+                    ));
                     return Zval::Bool(false);
                 }
             }
@@ -379,7 +428,10 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.type_error(format!(
             "spl_autoload_register(): Argument #1 ($callback) must be a valid callback or null, {}",
             match &cb {
-                Zval::Str(s) => format!("function \"{}\" not found or invalid function name", s.to_string_lossy()),
+                Zval::Str(s) => format!(
+                    "function \"{}\" not found or invalid function name",
+                    s.to_string_lossy()
+                ),
                 _ => "no array or string given".to_string(),
             }
         ));
@@ -387,7 +439,10 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let prepend = has_arg(a, 2) && crate::vm::ops::truthy(&arg(a, 2));
     // duplicates are ignored
-    let dup = vm.autoloaders.iter().any(|x| crate::vm::ops::is_identical(x, &cb));
+    let dup = vm
+        .autoloaders
+        .iter()
+        .any(|x| crate::vm::ops::is_identical(x, &cb));
     if !dup {
         if prepend {
             vm.autoloaders.insert(0, cb);
@@ -401,7 +456,8 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn spl_autoload_unregister(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let cb = arg(a, 0);
     let before = vm.autoloaders.len();
-    vm.autoloaders.retain(|x| !crate::vm::ops::is_identical(x, &cb));
+    vm.autoloaders
+        .retain(|x| !crate::vm::ops::is_identical(x, &cb));
     Zval::Bool(vm.autoloaders.len() != before)
 }
 
@@ -447,7 +503,10 @@ fn iterator_to_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                             out.set(Key::Int(d as i64), v);
                         }
                         other => {
-                            vm.type_error(format!("Cannot access offset of type {} on array", other.value_name()));
+                            vm.type_error(format!(
+                                "Cannot access offset of type {} on array",
+                                other.value_name()
+                            ));
                             bad = true;
                             return false;
                         }
@@ -485,7 +544,9 @@ fn iterator_count(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn iterator_apply(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Zval::Obj(o) = arg(a, 0) else { return Zval::Null };
+    let Zval::Obj(o) = arg(a, 0) else {
+        return Zval::Null;
+    };
     let cb = arg(a, 1);
     let cargs: Vec<Zval> = match arg(a, 2) {
         Zval::Arr(x) => x.values().cloned().collect(),
@@ -506,13 +567,23 @@ fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let orig = vm.zval_to_bytes_silent(&arg(a, 0));
     let alias = vm.zval_to_bytes_silent(&arg(a, 1));
     let autoload = !has_arg(a, 2) || crate::vm::ops::truthy(&arg(a, 2));
-    let ce = if autoload { vm.find_class(&orig) } else { vm.find_class_noload(&orig) };
+    let ce = if autoload {
+        vm.find_class(&orig)
+    } else {
+        vm.find_class_noload(&orig)
+    };
     let Some(ce) = ce else {
-        vm.warn(format!("Class \"{}\" not found", String::from_utf8_lossy(&orig)));
+        vm.warn(format!(
+            "Class \"{}\" not found",
+            String::from_utf8_lossy(&orig)
+        ));
         return Zval::Bool(false);
     };
     if ce.is_internal() {
-        vm.arg_value_error(1, "must be a user-defined class name, internal class name given");
+        vm.arg_value_error(
+            1,
+            "must be a user-defined class name, internal class name given",
+        );
         return Zval::Null;
     }
     let lc = ZStr::new(alias.to_ascii_lowercase());
@@ -543,7 +614,9 @@ pub fn obj_class(o: &ZObj) -> Rc<ClassEntry> {
 
 /// `clone(object $object, array $withProperties = [])` (PHP 8.5).
 fn clone_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Zval::Obj(o) = arg(args, 0) else { return Zval::Null };
+    let Zval::Obj(o) = arg(args, 0) else {
+        return Zval::Null;
+    };
     let with = match arg(args, 1) {
         Zval::Arr(a) => a,
         _ => Rc::new(ZArray::new()),
@@ -552,7 +625,9 @@ fn clone_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let caller = vm.frames.len().checked_sub(2);
     let scope = caller.and_then(|i| vm.frames[i].scope.clone());
     let strict = caller.is_some_and(|i| vm.frames[i].oa.as_ref().is_some_and(|o| o.strict_types));
-    let Some(n) = vm.clone_object_scoped(&o, scope.as_ref()) else { return Zval::Null };
+    let Some(n) = vm.clone_object_scoped(&o, scope.as_ref()) else {
+        return Zval::Null;
+    };
     if with.len() > 0 {
         // readonly properties are reinitializable once more
         super::classes::enter_clone(vm, &n);
@@ -560,7 +635,9 @@ fn clone_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let v = match v {
                 Zval::Ref(r) if r.refcount() == 1 => r.get(),
                 Zval::Ref(_) => {
-                    vm.plain_error("Cannot assign by reference when cloning with updated properties");
+                    vm.plain_error(
+                        "Cannot assign by reference when cloning with updated properties",
+                    );
                     break;
                 }
                 v => v.clone(),

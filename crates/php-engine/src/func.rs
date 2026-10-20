@@ -183,7 +183,10 @@ impl Func {
     pub fn arg_prefer_ref(&self, n: usize) -> bool {
         match self.params.get(n) {
             Some(p) => p.prefer_ref,
-            None => self.params.last().is_some_and(|p| p.variadic && p.prefer_ref),
+            None => self
+                .params
+                .last()
+                .is_some_and(|p| p.variadic && p.prefer_ref),
         }
     }
     pub fn arg_by_ref(&self, n: usize) -> bool {
@@ -196,6 +199,10 @@ impl Func {
         }
     }
     pub fn num_params(&self) -> usize {
-        if self.is_variadic() { self.params.len() - 1 } else { self.params.len() }
+        if self.is_variadic() {
+            self.params.len() - 1
+        } else {
+            self.params.len()
+        }
     }
 }

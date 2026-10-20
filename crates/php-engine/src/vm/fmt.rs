@@ -32,7 +32,11 @@ pub fn gcvt(f: f64, precision: i32, exp_char: char) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "INF".into() } else { "-INF".into() };
     }
-    let (ndigit, mode0) = if precision < 0 { (17, true) } else { (precision.max(1), false) };
+    let (ndigit, mode0) = if precision < 0 {
+        (17, true)
+    } else {
+        (precision.max(1), false)
+    };
     let (neg, digits, decpt) = dtoa(f, if mode0 { None } else { Some(ndigit as usize) });
     let mut out = String::new();
     if neg {

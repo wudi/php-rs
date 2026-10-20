@@ -13,8 +13,7 @@ Zend does it (`zend_language_scanner.l`, `zend_language_parser.y`, `zend_compile
 
 ```bash
 cargo build --release                 # test scripts expect target/release/php-rs
-cargo test                            # unit tests (lexer, parser, compiler/interp)
-cargo test -p php-compiler <name>     # a single test, e.g. arithmetic_and_echo
+cargo test                            # unit tests (lexer, parser, engine)
 
 target/release/php-rs --run f.php     # execute
 target/release/php-rs --tokens f.php  # token dump (like PhpToken::tokenize)
@@ -36,7 +35,7 @@ uses `rustfmt.toml` (edition 2024).
 
 ## Architecture
 
-The pipeline is lexer → parser → AST → compiler → bytecode → interpreter. Each stage is its own
+The pipeline is lexer → parser → AST → compiler → bytecode → VM. Each stage is its own
 crate under `crates/`:
 
 - **php-lexer**: modelled on `zend_language_scanner.l`. It behaves like `token_get_all`:
@@ -48,19 +47,10 @@ crate under `crates/`:
   tree and builds `php_ast` nodes, keyed by rule name. Grammar changes go in `zend.y`; AST
   construction goes in `tree.rs`. Literal decoding is in `lit.rs`.
 - **php-ast**: `Expr`/`Stmt` types, each carrying a source line.
-- **php-vm**: value types only (`Value`, `PhpArray`, `PhpStr`, `ObjRef`, and `Ref` cells that
-  mirror `zend_reference`). Despite the name, it has **no interpreter loop**.
-- **php-compiler**: holds the compiler and also the runtime.
-  - `lib.rs`: opcode set (`OpKind`, modelled on `zend_vm_opcodes.h`), `Op`, `Operand`
-    (`Cvs` = compiled-variable slot, `Tmp`, `Const`, `Lit`), and the `#[cfg(test)]` end-to-end
-    tests.
-  - `compile.rs`: AST → `OpArray`s (main script, functions, classes, enums, closures).
-  - `interp.rs` (~10k lines): the `Interp` execution loop, builtin functions (`fn call`, one
-    big `match name`), builtin classes and exceptions, and the json/serialize parsers and float
-    formatting. Most PHP behavior lives here.
-- **php-cli**: the `php-rs` binary. `--run` parses, compiles, and loads
-  functions/classes/enums/builtins/closures into `Interp`, then runs main and writes
-  `interp.output`, which is buffered so output buffering works.
+- **php-engine**: the Zend-modelled compiler and VM. `compile/` turns AST into opcodes,
+  `vm/` executes zvals/frames, and `builtins/` implements extension functions and classes.
+- **php-cli**: the `php-rs` binary. `--run` and the default file invocation execute through
+  `php_engine::Vm`; buffered output is owned by the VM.
 
 Cross-cutting details:
 - include/eval compile at runtime. Included code shares the caller's variables because its CV

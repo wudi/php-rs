@@ -1,9 +1,9 @@
 //! Exception / Error / ErrorException (`zend_exceptions.c`).
 
-use super::{arg, has_arg, BuiltinClass};
+use super::{BuiltinClass, arg, has_arg};
 use crate::object::ZObj;
-use crate::vm::errors::*;
 use crate::vm::Vm;
+use crate::vm::errors::*;
 use crate::zval::{ZStr, Zval};
 
 fn this(vm: &Vm) -> ZObj {
@@ -162,5 +162,8 @@ pub static EXCEPTION: BuiltinClass = BuiltinClass::new("exception", METHODS);
 pub static ERROR: BuiltinClass = BuiltinClass::new("error", METHODS);
 pub static ERROR_EXCEPTION: BuiltinClass = BuiltinClass::new(
     "errorexception",
-    &[("__construct", error_exception_construct), ("getseverity", get_severity)],
+    &[
+        ("__construct", error_exception_construct),
+        ("getseverity", get_severity),
+    ],
 );

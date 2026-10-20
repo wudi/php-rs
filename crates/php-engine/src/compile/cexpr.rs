@@ -2,7 +2,7 @@
 
 use php_ast::{ArraySyntax, Expr, ExprKind, MagicConst, MemberName, NameKind, UnaryOp};
 
-use super::{err, CResult, Compiler, FnKind};
+use super::{CResult, Compiler, FnKind, err};
 use crate::constexpr::{CArrayItem, CClass, CExpr};
 use crate::zval::{ZStr, Zval};
 
@@ -35,7 +35,11 @@ impl<'e> Compiler<'e> {
 
     fn is_const_expr_shape(e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Const(_) | ExprKind::Magic(_) => true,
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Const(_)
+            | ExprKind::Magic(_) => true,
             ExprKind::ClassConst(c, n) => {
                 matches!(c.kind, ExprKind::Name(_)) && matches!(n, MemberName::Ident(_))
             }
@@ -50,7 +54,10 @@ impl<'e> Compiler<'e> {
                         None => false,
                     })
             }
-            ExprKind::Binary(_, a, b) | ExprKind::And(a, b) | ExprKind::Or(a, b) | ExprKind::Coalesce(a, b) => {
+            ExprKind::Binary(_, a, b)
+            | ExprKind::And(a, b)
+            | ExprKind::Or(a, b)
+            | ExprKind::Coalesce(a, b) => {
                 Self::is_const_expr_shape(a) && Self::is_const_expr_shape(b)
             }
             ExprKind::Unary(_, a) | ExprKind::Parenthesized(a) => Self::is_const_expr_shape(a),
@@ -59,9 +66,14 @@ impl<'e> Compiler<'e> {
                     && b.as_ref().is_none_or(|b| Self::is_const_expr_shape(b))
                     && Self::is_const_expr_shape(c)
             }
-            ExprKind::Dim(a, Some(b)) => Self::is_const_expr_shape(a) && Self::is_const_expr_shape(b),
+            ExprKind::Dim(a, Some(b)) => {
+                Self::is_const_expr_shape(a) && Self::is_const_expr_shape(b)
+            }
             ExprKind::New(c, args) => {
-                matches!(c.kind, ExprKind::Name(_)) && args.iter().all(|a| !a.unpack && Self::is_const_expr_shape(&a.value))
+                matches!(c.kind, ExprKind::Name(_))
+                    && args
+                        .iter()
+                        .all(|a| !a.unpack && Self::is_const_expr_shape(&a.value))
             }
             _ => false,
         }
@@ -81,7 +93,10 @@ impl<'e> Compiler<'e> {
                             return Ok(CClass::Parent);
                         }
                         b"static" => {
-                            return err("\"static::\" is not allowed in compile-time constants", line);
+                            return err(
+                                "\"static::\" is not allowed in compile-time constants",
+                                line,
+                            );
                         }
                         _ => {}
                     }
@@ -90,7 +105,10 @@ impl<'e> Compiler<'e> {
             }
             _ => {
                 let _ = what;
-                err("Dynamic class names are not allowed in compile-time class constant references", line)
+                err(
+                    "Dynamic class names are not allowed in compile-time class constant references",
+                    line,
+                )
             }
         }
     }
@@ -119,7 +137,11 @@ impl<'e> Compiler<'e> {
                     Some(c) if c.is_trait => CExpr::TraitClass,
                     Some(c) => CExpr::Lit(Zval::Str(c.name.clone())),
                     None => {
-                        if self.fns.iter().any(|f| matches!(f.kind, FnKind::Closure | FnKind::Arrow)) {
+                        if self
+                            .fns
+                            .iter()
+                            .any(|f| matches!(f.kind, FnKind::Closure | FnKind::Arrow))
+                        {
                             CExpr::TraitClass
                         } else {
                             CExpr::Lit(Zval::empty_str())
@@ -130,7 +152,9 @@ impl<'e> Compiler<'e> {
                     // evaluate like a runtime magic constant (all compile-time literals)
                     let op = self.compile_expr(e)?;
                     match op {
-                        crate::opcode::Operand::Const(i) => CExpr::Lit(self.cur().literals[i as usize].clone()),
+                        crate::opcode::Operand::Const(i) => {
+                            CExpr::Lit(self.cur().literals[i as usize].clone())
+                        }
                         _ => return err(INVALID, line),
                     }
                 }
@@ -143,14 +167,23 @@ impl<'e> Compiler<'e> {
                                 if nm.kind == NameKind::Unqualified
                                     && nm.text.eq_ignore_ascii_case(b"static") =>
                             {
-                                return err("static::class cannot be used for compile-time class name resolution", line);
+                                return err(
+                                    "static::class cannot be used for compile-time class name resolution",
+                                    line,
+                                );
                             }
                             _ => self.cclass(c, line, "class")?,
                         };
                         return Ok(match cc {
                             CClass::Named(n) => CExpr::Lit(Zval::Str(n)),
                             CClass::SelfRef => match self.class_ctx.last() {
-                                Some(ctx) if !ctx.is_trait && !matches!(self.cur_kind(), FnKind::Closure | FnKind::Arrow) => {
+                                Some(ctx)
+                                    if !ctx.is_trait
+                                        && !matches!(
+                                            self.cur_kind(),
+                                            FnKind::Closure | FnKind::Arrow
+                                        ) =>
+                                {
                                     CExpr::Lit(Zval::Str(ctx.name.clone()))
                                 }
                                 _ => CExpr::ClassName(CClass::SelfRef),
@@ -164,11 +197,22 @@ impl<'e> Compiler<'e> {
                     MemberName::Ident(i) => CExpr::Lit(Zval::Str(ZStr::from_slice(i))),
                     MemberName::Expr(x) => self.cexpr(x, allow_new)?,
                 };
-                CExpr::ClassConst { class, name: b(name) }
+                CExpr::ClassConst {
+                    class,
+                    name: b(name),
+                }
             }
-            ExprKind::Binary(op, l, r) => CExpr::Binary(*op, b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?)),
-            ExprKind::And(l, r) => CExpr::And(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?)),
-            ExprKind::Or(l, r) => CExpr::Or(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?)),
+            ExprKind::Binary(op, l, r) => CExpr::Binary(
+                *op,
+                b(self.cexpr(l, allow_new)?),
+                b(self.cexpr(r, allow_new)?),
+            ),
+            ExprKind::And(l, r) => {
+                CExpr::And(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?))
+            }
+            ExprKind::Or(l, r) => {
+                CExpr::Or(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?))
+            }
             ExprKind::Unary(op, a) => {
                 let x = b(self.cexpr(a, allow_new)?);
                 match op {
@@ -186,7 +230,9 @@ impl<'e> Compiler<'e> {
                 },
                 b(self.cexpr(f, allow_new)?),
             ),
-            ExprKind::Coalesce(l, r) => CExpr::Coalesce(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?)),
+            ExprKind::Coalesce(l, r) => {
+                CExpr::Coalesce(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?))
+            }
             ExprKind::Array(syntax, items) => {
                 if *syntax == ArraySyntax::List {
                     return err(INVALID, line);
@@ -197,7 +243,8 @@ impl<'e> Compiler<'e> {
                         return err("Cannot use empty array elements in arrays", line);
                     };
                     if it.by_ref {
-                        return err("Cannot use reference in constant expression", line).or(err(INVALID, line));
+                        return err("Cannot use reference in constant expression", line)
+                            .or(err(INVALID, line));
                     }
                     out.push(CArrayItem {
                         key: match &it.key {
@@ -210,7 +257,9 @@ impl<'e> Compiler<'e> {
                 }
                 CExpr::Array(out)
             }
-            ExprKind::Dim(a, Some(i)) => CExpr::Dim(b(self.cexpr(a, allow_new)?), b(self.cexpr(i, allow_new)?)),
+            ExprKind::Dim(a, Some(i)) => {
+                CExpr::Dim(b(self.cexpr(a, allow_new)?), b(self.cexpr(i, allow_new)?))
+            }
             ExprKind::New(c, args) => {
                 if !allow_new {
                     return err("New expressions are not supported in this context", line);
@@ -220,7 +269,10 @@ impl<'e> Compiler<'e> {
                         if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
                             match n.text.to_ascii_lowercase().as_slice() {
                                 b"static" => {
-                                    return err("\"static\" is not allowed in compile-time constants", line);
+                                    return err(
+                                        "\"static\" is not allowed in compile-time constants",
+                                        line,
+                                    );
                                 }
                                 b"self" => CClass::SelfRef,
                                 b"parent" => CClass::Parent,
@@ -235,13 +287,21 @@ impl<'e> Compiler<'e> {
                 let mut a = Vec::new();
                 for arg in args {
                     if arg.unpack {
-                        return err("Argument unpacking in constant expressions is not supported", line);
+                        return err(
+                            "Argument unpacking in constant expressions is not supported",
+                            line,
+                        );
                     }
-                    a.push((arg.name.as_ref().map(|n| ZStr::from_slice(n)), self.cexpr(&arg.value, allow_new)?));
+                    a.push((
+                        arg.name.as_ref().map(|n| ZStr::from_slice(n)),
+                        self.cexpr(&arg.value, allow_new)?,
+                    ));
                 }
                 CExpr::New { class, args: a }
             }
-            ExprKind::NewAnon(..) => return err("Cannot use anonymous class in constant expression", line),
+            ExprKind::NewAnon(..) => {
+                return err("Cannot use anonymous class in constant expression", line);
+            }
             ExprKind::Prop(o, n) | ExprKind::NullsafeProp(o, n) => CExpr::Prop {
                 obj: b(self.cexpr(o, allow_new)?),
                 name: b(match n {
@@ -276,7 +336,10 @@ impl<'e> Compiler<'e> {
             },
             ExprKind::StaticCall(c, MemberName::Ident(m), None) => {
                 let class = self.cclass(c, line, "class")?;
-                CExpr::StaticMethodRef { class, method: ZStr::from_slice(m) }
+                CExpr::StaticMethodRef {
+                    class,
+                    method: ZStr::from_slice(m),
+                }
             }
             _ => return err(INVALID, line),
         })

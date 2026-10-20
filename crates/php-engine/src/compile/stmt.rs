@@ -2,7 +2,7 @@
 
 use php_ast::{Expr, ExprKind, Name, NameKind, Stmt, StmtKind, UseKind};
 
-use super::{err, CResult, Compiler, FnKind, LoopJumps, LoopVar};
+use super::{CResult, Compiler, FnKind, LoopJumps, LoopVar, err};
 use crate::opcode::{Opcode, Operand, TryCatch};
 use crate::zval::{ZStr, Zval};
 
@@ -20,8 +20,12 @@ pub const STATIC_IDX_MASK: u32 = (1 << 27) - 1;
 impl<'e> Compiler<'e> {
     pub(crate) fn compile_top_stmts(&mut self, stmts: &[Stmt]) -> CResult<()> {
         // `namespace X;` statements and declares are validated in order
-        let has_braced_ns = stmts.iter().any(|s| matches!(&s.kind, StmtKind::Namespace { body: Some(_), .. }));
-        let has_unbraced_ns = stmts.iter().any(|s| matches!(&s.kind, StmtKind::Namespace { body: None, .. }));
+        let has_braced_ns = stmts
+            .iter()
+            .any(|s| matches!(&s.kind, StmtKind::Namespace { body: Some(_), .. }));
+        let has_unbraced_ns = stmts
+            .iter()
+            .any(|s| matches!(&s.kind, StmtKind::Namespace { body: None, .. }));
         if has_braced_ns && has_unbraced_ns {
             let line = stmts
                 .iter()
@@ -29,28 +33,45 @@ impl<'e> Compiler<'e> {
                 .nth(1)
                 .map(|s| s.line)
                 .unwrap_or(1);
-            return err("Cannot mix bracketed namespace declarations with unbracketed namespace declarations", line);
+            return err(
+                "Cannot mix bracketed namespace declarations with unbracketed namespace declarations",
+                line,
+            );
         }
         for (i, s) in stmts.iter().enumerate() {
             if let StmtKind::Namespace { .. } = &s.kind {
                 // namespace must be first (declares/HaltCompiler allowed before)
                 let ok = stmts[..i].iter().all(|p| {
-                    matches!(p.kind, StmtKind::Declare(..) | StmtKind::Namespace { .. } | StmtKind::Nop)
-                        || matches!(&p.kind, StmtKind::InlineHtml(h) if i == 1 && h.is_empty())
+                    matches!(
+                        p.kind,
+                        StmtKind::Declare(..) | StmtKind::Namespace { .. } | StmtKind::Nop
+                    ) || matches!(&p.kind, StmtKind::InlineHtml(h) if i == 1 && h.is_empty())
                 });
                 if !ok && !has_braced_ns {
-                    return err("Namespace declaration statement has to be the very first statement or after any declare call in the script", s.line);
+                    return err(
+                        "Namespace declaration statement has to be the very first statement or after any declare call in the script",
+                        s.line,
+                    );
                 }
                 if has_braced_ns {
                     let bad = stmts[..i].iter().any(|p| {
-                        !matches!(p.kind, StmtKind::Declare(..) | StmtKind::Namespace { .. } | StmtKind::Nop | StmtKind::HaltCompiler(_))
+                        !matches!(
+                            p.kind,
+                            StmtKind::Declare(..)
+                                | StmtKind::Namespace { .. }
+                                | StmtKind::Nop
+                                | StmtKind::HaltCompiler(_)
+                        )
                     });
                     if bad {
                         return err("No code may exist outside of namespace {}", s.line);
                     }
                 }
             } else if has_braced_ns
-                && !matches!(s.kind, StmtKind::Declare(..) | StmtKind::Nop | StmtKind::HaltCompiler(_))
+                && !matches!(
+                    s.kind,
+                    StmtKind::Declare(..) | StmtKind::Nop | StmtKind::HaltCompiler(_)
+                )
                 && !matches!(&s.kind, StmtKind::InlineHtml(h) if h.iter().all(|c| c.is_ascii_whitespace()) && i == stmts.len()-1)
             {
                 return err("No code may exist outside of namespace {}", s.line);
@@ -72,7 +93,10 @@ impl<'e> Compiler<'e> {
                 let lc = func.name.to_ascii_lowercase().to_vec();
                 if self.env.function_exists(&lc) || self.declared_fns.contains(&lc) {
                     return err(
-                        format!("Cannot redeclare function {}()", func.name.to_string_lossy()),
+                        format!(
+                            "Cannot redeclare function {}()",
+                            func.name.to_string_lossy()
+                        ),
                         s.line,
                     );
                 }
@@ -92,14 +116,25 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    fn compile_namespace(&mut self, name: Option<&Name>, body: Option<&[Stmt]>, line: u32) -> CResult<()> {
+    fn compile_namespace(
+        &mut self,
+        name: Option<&Name>,
+        body: Option<&[Stmt]>,
+        line: u32,
+    ) -> CResult<()> {
         if self.stmt_depth > 0 {
             return err("Namespace declarations cannot be nested", line);
         }
         if let Some(n) = name {
             let lc = n.text.to_ascii_lowercase();
             if lc == b"namespace" || lc.starts_with(b"namespace\\") {
-                return err(format!("Cannot use '{}' as namespace name", String::from_utf8_lossy(&n.text)), line);
+                return err(
+                    format!(
+                        "Cannot use '{}' as namespace name",
+                        String::from_utf8_lossy(&n.text)
+                    ),
+                    line,
+                );
             }
         }
         self.ns = name.map(|n| ZStr::from_slice(&n.text));
@@ -157,13 +192,25 @@ impl<'e> Compiler<'e> {
                 Ok(())
             }
             StmtKind::Block(b) => self.compile_stmts(b),
-            StmtKind::If { branches, else_body } => self.compile_if(branches, else_body.as_deref()),
+            StmtKind::If {
+                branches,
+                else_body,
+            } => self.compile_if(branches, else_body.as_deref()),
             StmtKind::While(cond, body) => self.compile_while(cond, body),
             StmtKind::DoWhile(body, cond) => self.compile_do_while(body, cond),
-            StmtKind::For { init, cond, step, body } => self.compile_for(init, cond, step, body),
-            StmtKind::Foreach { subject, key, value, by_ref, body } => {
-                self.compile_foreach(subject, key.as_ref(), value, *by_ref, body)
-            }
+            StmtKind::For {
+                init,
+                cond,
+                step,
+                body,
+            } => self.compile_for(init, cond, step, body),
+            StmtKind::Foreach {
+                subject,
+                key,
+                value,
+                by_ref,
+                body,
+            } => self.compile_foreach(subject, key.as_ref(), value, *by_ref, body),
             StmtKind::Switch(subject, cases) => self.compile_switch(subject, cases, s.line),
             StmtKind::Break(n) => self.compile_break_continue(true, n.as_ref(), s.line),
             StmtKind::Continue(n) => self.compile_break_continue(false, n.as_ref(), s.line),
@@ -177,10 +224,19 @@ impl<'e> Compiler<'e> {
                 }
                 Ok(())
             }
-            StmtKind::Try { body, catches, finally } => self.compile_try(body, catches, finally.as_deref(), s.line),
+            StmtKind::Try {
+                body,
+                catches,
+                finally,
+            } => self.compile_try(body, catches, finally.as_deref(), s.line),
             StmtKind::Declare(items, body) => self.compile_declare(items, body.as_deref(), s.line),
             StmtKind::Goto(label) => {
-                let at = self.emit(Opcode::Jmp, Operand::Unused, Operand::Unused, Operand::Unused);
+                let at = self.emit(
+                    Opcode::Jmp,
+                    Operand::Unused,
+                    Operand::Unused,
+                    Operand::Unused,
+                );
                 // free loop vars between here and the label: approximated by
                 // leaving them (labels inside the same loop level are common)
                 let depth = self.cur().loop_vars.len();
@@ -188,13 +244,18 @@ impl<'e> Compiler<'e> {
                 if self.cur().in_finally > 0 {
                     // checked when the label is resolved
                 }
-                self.cur().gotos.push((at, ZStr::from_slice(label), line, depth));
+                self.cur()
+                    .gotos
+                    .push((at, ZStr::from_slice(label), line, depth));
                 Ok(())
             }
             StmtKind::Label(label) => {
                 let z = ZStr::from_slice(label);
                 if self.cur().labels.contains_key(&z) {
-                    return err(format!("Label '{}' already defined", String::from_utf8_lossy(label)), s.line);
+                    return err(
+                        format!("Label '{}' already defined", String::from_utf8_lossy(label)),
+                        s.line,
+                    );
                 }
                 let at = self.next_op();
                 let depth = self.cur().loop_vars.len();
@@ -206,7 +267,13 @@ impl<'e> Compiler<'e> {
                 let f = self.cur();
                 f.funcs.push(func);
                 let idx = (f.funcs.len() - 1) as u32;
-                self.emit_ext(Opcode::DeclareFunction, Operand::Unused, Operand::Unused, Operand::Unused, idx);
+                self.emit_ext(
+                    Opcode::DeclareFunction,
+                    Operand::Unused,
+                    Operand::Unused,
+                    Operand::Unused,
+                    idx,
+                );
                 Ok(())
             }
             StmtKind::Class(c) => self.compile_class_decl(c, false).map(|_| ()),
@@ -214,7 +281,10 @@ impl<'e> Compiler<'e> {
                 for it in items {
                     let name = String::from_utf8_lossy(&it.name).into_owned();
                     if name.eq_ignore_ascii_case("__COMPILER_HALT_OFFSET__") {
-                        return err("Cannot redeclare constant '__COMPILER_HALT_OFFSET__'", s.line);
+                        return err(
+                            "Cannot redeclare constant '__COMPILER_HALT_OFFSET__'",
+                            s.line,
+                        );
                     }
                     let lc = name.to_ascii_lowercase();
                     if self.ns.is_none() && (lc == "true" || lc == "false" || lc == "null") {
@@ -224,15 +294,26 @@ impl<'e> Compiler<'e> {
                     let ce = self.compile_const_expr(&it.value)?;
                     let n = self.lit(Zval::Str(full));
                     let idx = self.add_cexpr(ce);
-                    self.emit_ext(Opcode::DeclareConst, n, Operand::Unused, Operand::Unused, idx);
+                    self.emit_ext(
+                        Opcode::DeclareConst,
+                        n,
+                        Operand::Unused,
+                        Operand::Unused,
+                        idx,
+                    );
                 }
                 Ok(())
             }
-            StmtKind::Namespace { name, body } => self.compile_namespace(name.as_ref(), body.as_deref(), s.line),
+            StmtKind::Namespace { name, body } => {
+                self.compile_namespace(name.as_ref(), body.as_deref(), s.line)
+            }
             StmtKind::Use(items) => self.compile_use(items, s.line),
             StmtKind::HaltCompiler(off) => {
                 if self.stmt_depth > 0 || self.fns.len() > 1 {
-                    return err("__HALT_COMPILER() can only be used from the outermost scope", s.line);
+                    return err(
+                        "__HALT_COMPILER() can only be used from the outermost scope",
+                        s.line,
+                    );
                 }
                 self.halt_offset = Some(*off);
                 Ok(())
@@ -289,7 +370,9 @@ impl<'e> Compiler<'e> {
                         );
                     }
                     if let Some(prev) = self.use_class.get(&lc) {
-                        if prev.as_bytes().to_ascii_lowercase() != full.as_bytes().to_ascii_lowercase() {
+                        if prev.as_bytes().to_ascii_lowercase()
+                            != full.as_bytes().to_ascii_lowercase()
+                        {
                             return err(
                                 format!(
                                     "Cannot use {} as {} because the name is already in use",
@@ -334,13 +417,21 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    fn compile_declare(&mut self, items: &[php_ast::ConstItem], body: Option<&[Stmt]>, line: u32) -> CResult<()> {
+    fn compile_declare(
+        &mut self,
+        items: &[php_ast::ConstItem],
+        body: Option<&[Stmt]>,
+        line: u32,
+    ) -> CResult<()> {
         for it in items {
             let name = it.name.to_ascii_lowercase();
             match name.as_slice() {
                 b"strict_types" => {
                     if self.seen_non_declare || self.fns.len() > 1 || self.stmt_depth > 0 {
-                        return err("strict_types declaration must be the very first statement in the script", line);
+                        return err(
+                            "strict_types declaration must be the very first statement in the script",
+                            line,
+                        );
                     }
                     if body.is_some() {
                         return err("strict_types declaration must not use block mode", line);
@@ -348,7 +439,12 @@ impl<'e> Compiler<'e> {
                     match &it.value.kind {
                         ExprKind::Int(0) => self.strict_types = false,
                         ExprKind::Int(1) => self.strict_types = true,
-                        _ => return err("strict_types declaration must have 0 or 1 as its value", line),
+                        _ => {
+                            return err(
+                                "strict_types declaration must have 0 or 1 as its value",
+                                line,
+                            );
+                        }
                     }
                 }
                 b"ticks" => {
@@ -364,7 +460,10 @@ impl<'e> Compiler<'e> {
                 _ => {
                     self.compile_warning(
                         128,
-                        format!("Unsupported declare '{}'", String::from_utf8_lossy(&it.name)),
+                        format!(
+                            "Unsupported declare '{}'",
+                            String::from_utf8_lossy(&it.name)
+                        ),
                         line,
                     );
                 }
@@ -389,9 +488,7 @@ impl<'e> Compiler<'e> {
             // a call whose result is unused: drop the result operand
             let f = self.cur();
             if let Some(last) = f.ops.last_mut() {
-                if last.result == r
-                    && matches!(last.code, Opcode::DoFcall)
-                {
+                if last.result == r && matches!(last.code, Opcode::DoFcall) {
                     last.result = Operand::Unused;
                     last.ext |= RESULT_UNUSED;
                     return;
@@ -440,7 +537,11 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    fn compile_if(&mut self, branches: &[php_ast::IfBranch], else_body: Option<&[Stmt]>) -> CResult<()> {
+    fn compile_if(
+        &mut self,
+        branches: &[php_ast::IfBranch],
+        else_body: Option<&[Stmt]>,
+    ) -> CResult<()> {
         let mut end_jumps = Vec::new();
         for (i, b) in branches.iter().enumerate() {
             self.line = b.cond.line;
@@ -517,7 +618,13 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    fn compile_for(&mut self, init: &[Expr], cond: &[Expr], step: &[Expr], body: &[Stmt]) -> CResult<()> {
+    fn compile_for(
+        &mut self,
+        init: &[Expr],
+        cond: &[Expr],
+        step: &[Expr],
+        body: &[Stmt],
+    ) -> CResult<()> {
         self.compile_expr_list_free(init)?;
         let jmp_cond = self.emit_jmp(Opcode::Jmp, Operand::Unused);
         self.begin_loop(LoopVar::Plain);
@@ -578,7 +685,16 @@ impl<'e> Compiler<'e> {
             self.emit(Opcode::FeResetRw, r, Operand::Unused, reset);
         } else {
             let s = self.compile_expr(subject)?;
-            self.emit(if by_ref { Opcode::FeResetRw } else { Opcode::FeResetR }, s, Operand::Unused, reset);
+            self.emit(
+                if by_ref {
+                    Opcode::FeResetRw
+                } else {
+                    Opcode::FeResetR
+                },
+                s,
+                Operand::Unused,
+                reset,
+            );
         }
         let reset_op = self.next_op() - 1;
         self.begin_loop(LoopVar::Foreach(match reset {
@@ -591,8 +707,16 @@ impl<'e> Compiler<'e> {
             ExprKind::Var(n) if n != b"this" => Some(self.lookup_cv(n)),
             _ => None,
         };
-        let key_tmp = if key.is_some() { self.new_tmp() } else { Operand::Unused };
-        let fetch_code = if by_ref { Opcode::FeFetchRw } else { Opcode::FeFetchR };
+        let key_tmp = if key.is_some() {
+            self.new_tmp()
+        } else {
+            Operand::Unused
+        };
+        let fetch_code = if by_ref {
+            Opcode::FeFetchRw
+        } else {
+            Opcode::FeFetchR
+        };
         match simple_cv {
             Some(cv) => {
                 self.emit(fetch_code, reset, Operand::Cv(cv), key_tmp);
@@ -623,7 +747,12 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    fn compile_switch(&mut self, subject: &Expr, cases: &[php_ast::SwitchCase], line: u32) -> CResult<()> {
+    fn compile_switch(
+        &mut self,
+        subject: &Expr,
+        cases: &[php_ast::SwitchCase],
+        line: u32,
+    ) -> CResult<()> {
         let subj = self.compile_expr(subject)?;
         // keep the subject alive across CASE ops
         let subj = match subj {
@@ -637,7 +766,10 @@ impl<'e> Compiler<'e> {
         };
         let defaults = cases.iter().filter(|c| c.cond.is_none()).count();
         if defaults > 1 {
-            return err("Switch statements may only contain one default clause", line);
+            return err(
+                "Switch statements may only contain one default clause",
+                line,
+            );
         }
         self.begin_loop(LoopVar::Switch(match subj {
             Operand::Tmp(t) => Some(t),
@@ -681,26 +813,52 @@ impl<'e> Compiler<'e> {
 
     /// Emit unwind ops for leaving `depth` loops (`zend_handle_loops_and_finally_ex`).
     /// Returns false when there aren't that many loops.
-    pub(crate) fn handle_loops_and_finally(&mut self, mut depth: usize, ret: Option<Operand>) -> bool {
+    pub(crate) fn handle_loops_and_finally(
+        &mut self,
+        mut depth: usize,
+        ret: Option<Operand>,
+    ) -> bool {
         let vars: Vec<LoopVar> = self.cur().loop_vars.iter().rev().cloned().collect();
         for lv in vars {
             match lv {
                 LoopVar::FastCall(tmp, try_idx) => {
-                    let i = self.emit(Opcode::FastCall, Operand::Unused, ret.unwrap_or(Operand::Unused), Operand::Tmp(tmp));
+                    let i = self.emit(
+                        Opcode::FastCall,
+                        Operand::Unused,
+                        ret.unwrap_or(Operand::Unused),
+                        Operand::Tmp(tmp),
+                    );
                     self.cur().ops[i].ext = try_idx;
                 }
                 LoopVar::Discard(tmp) => {
-                    self.emit(Opcode::DiscardException, Operand::Tmp(tmp), Operand::Unused, Operand::Unused);
+                    self.emit(
+                        Opcode::DiscardException,
+                        Operand::Tmp(tmp),
+                        Operand::Unused,
+                        Operand::Unused,
+                    );
                 }
                 _ if depth <= 1 => return true,
                 LoopVar::Plain => depth -= 1,
                 LoopVar::Foreach(t) => {
-                    self.emit_ext(Opcode::FeFree, Operand::Tmp(t), Operand::Unused, Operand::Unused, 1);
+                    self.emit_ext(
+                        Opcode::FeFree,
+                        Operand::Tmp(t),
+                        Operand::Unused,
+                        Operand::Unused,
+                        1,
+                    );
                     depth -= 1;
                 }
                 LoopVar::Switch(t) => {
                     if let Some(t) = t {
-                        self.emit_ext(Opcode::Free, Operand::Tmp(t), Operand::Unused, Operand::Unused, 1);
+                        self.emit_ext(
+                            Opcode::Free,
+                            Operand::Tmp(t),
+                            Operand::Unused,
+                            Operand::Unused,
+                            1,
+                        );
                     }
                     depth -= 1;
                 }
@@ -709,27 +867,46 @@ impl<'e> Compiler<'e> {
         depth == 0 || depth == 1 && ret.is_some()
     }
 
-    fn compile_break_continue(&mut self, is_break: bool, n: Option<&Expr>, line: u32) -> CResult<()> {
+    fn compile_break_continue(
+        &mut self,
+        is_break: bool,
+        n: Option<&Expr>,
+        line: u32,
+    ) -> CResult<()> {
         let kw = if is_break { "break" } else { "continue" };
         let depth: i64 = match n {
             None => 1,
             Some(e) => match e.kind {
                 ExprKind::Int(i) => {
                     if i < 1 {
-                        return err(format!("'{kw}' operator accepts only positive integers"), line);
+                        return err(
+                            format!("'{kw}' operator accepts only positive integers"),
+                            line,
+                        );
                     }
                     i
                 }
-                _ => return err(format!("'{kw}' operator with non-integer operand is no longer supported"), line),
+                _ => {
+                    return err(
+                        format!("'{kw}' operator with non-integer operand is no longer supported"),
+                        line,
+                    );
+                }
             },
         };
         let nloops = self.cur().loops.len() as i64;
         if nloops == 0 {
-            return err(format!("'{kw}' not in the 'loop' or 'switch' context"), line);
+            return err(
+                format!("'{kw}' not in the 'loop' or 'switch' context"),
+                line,
+            );
         }
         if depth > nloops {
             return err(
-                format!("Cannot '{kw}' {depth} level{}", if depth == 1 { "" } else { "s" }),
+                format!(
+                    "Cannot '{kw}' {depth} level{}",
+                    if depth == 1 { "" } else { "s" }
+                ),
                 line,
             );
         }
@@ -771,7 +948,11 @@ impl<'e> Compiler<'e> {
         self.emit_unwind_for_depth(depth as usize, is_break);
         let j = self.emit_jmp(Opcode::Jmp, Operand::Unused);
         let l = &mut self.cur().loops[target_idx];
-        if is_break { l.brk.push(j) } else { l.cont.push(j) }
+        if is_break {
+            l.brk.push(j)
+        } else {
+            l.cont.push(j)
+        }
         Ok(())
     }
 
@@ -784,11 +965,21 @@ impl<'e> Compiler<'e> {
         for lv in vars {
             match lv {
                 LoopVar::FastCall(tmp, try_idx) => {
-                    let i = self.emit(Opcode::FastCall, Operand::Unused, Operand::Unused, Operand::Tmp(tmp));
+                    let i = self.emit(
+                        Opcode::FastCall,
+                        Operand::Unused,
+                        Operand::Unused,
+                        Operand::Tmp(tmp),
+                    );
                     self.cur().ops[i].ext = try_idx;
                 }
                 LoopVar::Discard(tmp) => {
-                    self.emit(Opcode::DiscardException, Operand::Tmp(tmp), Operand::Unused, Operand::Unused);
+                    self.emit(
+                        Opcode::DiscardException,
+                        Operand::Tmp(tmp),
+                        Operand::Unused,
+                        Operand::Unused,
+                    );
                 }
                 other => {
                     if remaining <= 1 {
@@ -797,10 +988,22 @@ impl<'e> Compiler<'e> {
                     }
                     match other {
                         LoopVar::Foreach(t) => {
-                            self.emit_ext(Opcode::FeFree, Operand::Tmp(t), Operand::Unused, Operand::Unused, 1);
+                            self.emit_ext(
+                                Opcode::FeFree,
+                                Operand::Tmp(t),
+                                Operand::Unused,
+                                Operand::Unused,
+                                1,
+                            );
                         }
                         LoopVar::Switch(Some(t)) => {
-                            self.emit_ext(Opcode::Free, Operand::Tmp(t), Operand::Unused, Operand::Unused, 1);
+                            self.emit_ext(
+                                Opcode::Free,
+                                Operand::Tmp(t),
+                                Operand::Unused,
+                                Operand::Unused,
+                                1,
+                            );
                         }
                         _ => {}
                     }
@@ -856,7 +1059,11 @@ impl<'e> Compiler<'e> {
             }
         }
         // run finally blocks / free loop vars before returning
-        let has_finally = self.cur().loop_vars.iter().any(|v| matches!(v, LoopVar::FastCall(..)));
+        let has_finally = self
+            .cur()
+            .loop_vars
+            .iter()
+            .any(|v| matches!(v, LoopVar::FastCall(..)));
         if has_finally {
             // keep the value in a TMP while finally runs
             if !matches!(val, Operand::Tmp(_)) {
@@ -911,7 +1118,10 @@ impl<'e> Compiler<'e> {
             let name = ZStr::from_slice(&sv.name);
             if self.cur().statics.iter().any(|s| s.name == name) {
                 return err(
-                    format!("Duplicate declaration of static variable ${}", String::from_utf8_lossy(&sv.name)),
+                    format!(
+                        "Duplicate declaration of static variable ${}",
+                        String::from_utf8_lossy(&sv.name)
+                    ),
                     self.line,
                 );
             }
@@ -923,10 +1133,18 @@ impl<'e> Compiler<'e> {
                 },
             };
             let idx = self.cur().statics.len() as u32;
-            self.cur().statics.push(crate::opcode::StaticVarDecl { name, init });
+            self.cur()
+                .statics
+                .push(crate::opcode::StaticVarDecl { name, init });
             match runtime {
                 None => {
-                    self.emit_ext(Opcode::BindStatic, Operand::Cv(cv), Operand::Unused, Operand::Unused, idx | STATIC_BIND_REF);
+                    self.emit_ext(
+                        Opcode::BindStatic,
+                        Operand::Cv(cv),
+                        Operand::Unused,
+                        Operand::Unused,
+                        idx | STATIC_BIND_REF,
+                    );
                 }
                 Some(e) => {
                     // 8.3 runtime initializer: BIND_INIT_STATIC_OR_JMP binds and
@@ -939,7 +1157,13 @@ impl<'e> Compiler<'e> {
                         idx | STATIC_INIT_OR_JMP | STATIC_BIND_REF,
                     );
                     let v = self.compile_expr(e)?;
-                    self.emit_ext(Opcode::BindStatic, Operand::Cv(cv), v, Operand::Unused, idx | STATIC_ASSIGN_INIT | STATIC_BIND_REF);
+                    self.emit_ext(
+                        Opcode::BindStatic,
+                        Operand::Cv(cv),
+                        v,
+                        Operand::Unused,
+                        idx | STATIC_ASSIGN_INIT | STATIC_BIND_REF,
+                    );
                     self.patch_to_here(at);
                 }
             }
@@ -959,7 +1183,10 @@ impl<'e> Compiler<'e> {
         }
         let try_idx = self.cur().try_catch.len() as u32;
         let start = self.next_op() as u32;
-        self.cur().try_catch.push(TryCatch { try_op: start, ..Default::default() });
+        self.cur().try_catch.push(TryCatch {
+            try_op: start,
+            ..Default::default()
+        });
         let orig_try = self.cur().cur_try;
         let fast_call = if finally.is_some() {
             let t = match self.new_tmp() {
@@ -984,7 +1211,10 @@ impl<'e> Compiler<'e> {
             for (j, t) in c.types.iter().enumerate() {
                 let is_last_class = j + 1 == c.types.len();
                 let lc = t.text.to_ascii_lowercase();
-                if t.kind == NameKind::Unqualified && Self::is_special_class(&lc) && !t.text.contains(&b'\\') {
+                if t.kind == NameKind::Unqualified
+                    && Self::is_special_class(&lc)
+                    && !t.text.contains(&b'\\')
+                {
                     return err("Bad class name in the catch statement", line);
                 }
                 let cname = self.resolve_class_name(t, line)?;
@@ -1029,7 +1259,12 @@ impl<'e> Compiler<'e> {
         if let (Some(fin), Some(fc)) = (finally, fast_call) {
             self.cur().loop_vars.pop();
             self.cur().loop_vars.push(LoopVar::Discard(fc));
-            let fcall = self.emit(Opcode::FastCall, Operand::Unused, Operand::Unused, Operand::Tmp(fc));
+            let fcall = self.emit(
+                Opcode::FastCall,
+                Operand::Unused,
+                Operand::Unused,
+                Operand::Tmp(fc),
+            );
             self.cur().ops[fcall].ext = try_idx;
             let jmp = self.emit_jmp(Opcode::Jmp, Operand::Unused);
             let fin_start = self.next_op();
@@ -1049,7 +1284,12 @@ impl<'e> Compiler<'e> {
             self.cur().in_finally -= 1;
             let fin_end = self.next_op();
             self.cur().try_catch[try_idx as usize].finally_end = fin_end as u32;
-            let r = self.emit(Opcode::FastRet, Operand::Tmp(fc), Operand::Unused, Operand::Unused);
+            let r = self.emit(
+                Opcode::FastRet,
+                Operand::Tmp(fc),
+                Operand::Unused,
+                Operand::Unused,
+            );
             // op2.num of ZEND_FAST_RET: this try; the dispatch helper walks
             // outward from it by op ranges
             self.cur().ops[r].ext = try_idx + 1;
@@ -1067,7 +1307,12 @@ impl<'e> Compiler<'e> {
                     return err("Cannot unset $this", v.line);
                 }
                 let cv = self.lookup_cv(n);
-                self.emit(Opcode::UnsetCv, Operand::Cv(cv), Operand::Unused, Operand::Unused);
+                self.emit(
+                    Opcode::UnsetCv,
+                    Operand::Cv(cv),
+                    Operand::Unused,
+                    Operand::Unused,
+                );
             }
             ExprKind::VarVar(inner) => {
                 let n = self.compile_expr(inner)?;
@@ -1098,7 +1343,9 @@ impl<'e> Compiler<'e> {
                 self.emit_delayed(d);
                 self.emit(Opcode::UnsetObj, container, n, Operand::Unused);
             }
-            ExprKind::NullsafeProp(..) => return err("Can't use nullsafe operator in write context", v.line),
+            ExprKind::NullsafeProp(..) => {
+                return err("Can't use nullsafe operator in write context", v.line);
+            }
             ExprKind::StaticProp(class, name) => {
                 let (c, ext) = self.compile_class_ref(class)?;
                 let n = self.compile_static_prop_name(name)?;

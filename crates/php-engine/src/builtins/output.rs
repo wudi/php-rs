@@ -3,12 +3,16 @@
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
-use crate::vm::ops::to_long;
 use crate::vm::Vm;
+use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cb = if has_arg(args, 0) && !arg(args, 0).is_null() { Some(arg(args, 0)) } else { None };
+    let cb = if has_arg(args, 0) && !arg(args, 0).is_null() {
+        Some(arg(args, 0))
+    } else {
+        None
+    };
     let mut name = ZStr::from("default output handler");
     if let Some(c) = &cb {
         if !vm.is_callable(c, None) {
@@ -23,8 +27,16 @@ fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     }
-    let chunk = if has_arg(args, 1) { to_long(&arg(args, 1)).max(0) as usize } else { 0 };
-    let flags = if has_arg(args, 2) { to_long(&arg(args, 2)) } else { 112 };
+    let chunk = if has_arg(args, 1) {
+        to_long(&arg(args, 1)).max(0) as usize
+    } else {
+        0
+    };
+    let flags = if has_arg(args, 2) {
+        to_long(&arg(args, 2))
+    } else {
+        112
+    };
     vm.ob_start(cb, chunk, flags, name);
     Zval::Bool(true)
 }
@@ -59,7 +71,9 @@ fn ob_get_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 fn ob_get_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if vm.ob.is_empty() {
-        vm.notice("ob_get_flush(): Failed to delete and flush buffer. No buffer to delete or flush");
+        vm.notice(
+            "ob_get_flush(): Failed to delete and flush buffer. No buffer to delete or flush",
+        );
         return Zval::Bool(false);
     }
     match vm.ob_end(true) {
@@ -79,7 +93,9 @@ fn ob_end_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 fn ob_end_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if vm.ob.is_empty() {
-        vm.notice("ob_end_flush(): Failed to delete and flush buffer. No buffer to delete or flush");
+        vm.notice(
+            "ob_end_flush(): Failed to delete and flush buffer. No buffer to delete or flush",
+        );
         return Zval::Bool(false);
     }
     vm.ob_end(true);
@@ -125,7 +141,10 @@ fn ob_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mk = |b: &crate::vm::ObBuffer, level: usize| -> Zval {
         let mut a = ZArray::new();
         a.set(Key::from("name"), Zval::Str(b.name.clone()));
-        a.set(Key::from("type"), Zval::Long(if b.callback.is_some() { 1 } else { 0 }));
+        a.set(
+            Key::from("type"),
+            Zval::Long(if b.callback.is_some() { 1 } else { 0 }),
+        );
         a.set(Key::from("flags"), Zval::Long(b.flags & 0xffff));
         a.set(Key::from("level"), Zval::Long(level as i64));
         a.set(Key::from("chunk_size"), Zval::Long(b.chunk_size as i64));

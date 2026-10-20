@@ -12,7 +12,7 @@ use std::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
 
 use crate::array::ZArray;
-use crate::object::{oflags, Extra, ZObj, ZObject};
+use crate::object::{Extra, ZObj, ZObject, oflags};
 use crate::vm::Vm;
 use crate::zval::{Reference, Zval};
 
@@ -247,7 +247,10 @@ struct Collector {
 
 impl Collector {
     fn node(&mut self, k: Key) -> &mut Node {
-        self.nodes.entry(k).or_insert_with(|| Node { rc: strong_count(k), color: Color::Black })
+        self.nodes.entry(k).or_insert_with(|| Node {
+            rc: strong_count(k),
+            color: Color::Black,
+        })
     }
 
     fn mark_grey(&mut self, root: Key) {
@@ -407,7 +410,9 @@ impl Vm {
         }
         COLLECTING.with(|a| a.set(true));
         STATS.with(|s| s.borrow_mut().runs += 1);
-        let mut c = Collector { nodes: HashMap::new() };
+        let mut c = Collector {
+            nodes: HashMap::new(),
+        };
         // our own handles are not references from the heap (a carried
         // object may also hold its ZObj from the previous pass: dropped above)
         for &k in &keys {
@@ -443,8 +448,11 @@ impl Vm {
         if held_objs.iter().any(|o| needs_dtor(o.inner())) {
             // objects with destructors (and what they reference) survive this
             // run; they are possible roots of the rerun
-            let dtor_objs: Vec<Weak<ZObject>> =
-                held_objs.iter().filter(|o| needs_dtor(o.inner())).map(|o| o.downgrade()).collect();
+            let dtor_objs: Vec<Weak<ZObject>> = held_objs
+                .iter()
+                .filter(|o| needs_dtor(o.inner()))
+                .map(|o| o.downgrade())
+                .collect();
             for o in &held_objs {
                 if !needs_dtor(o.inner()) {
                     o.set_flag(oflags::DESTRUCTOR_CALLED);
@@ -464,7 +472,10 @@ impl Vm {
                     }
                 }
             }
-            let removed_count = garbage.iter().filter(|k| removed.contains(k) && !matches!(k, Key::Ref(_))).count();
+            let removed_count = garbage
+                .iter()
+                .filter(|k| removed.contains(k) && !matches!(k, Key::Ref(_)))
+                .count();
             garbage.retain(|k| !removed.contains(k));
             count -= removed_count;
             // release our holds on what survives this pass: destructors may
@@ -473,7 +484,9 @@ impl Vm {
             COLLECTING.with(|a| a.set(false));
             let mut next = Vec::new();
             for w in dtor_objs {
-                let Some(o) = w.upgrade().map(ZObj::from_rc) else { continue };
+                let Some(o) = w.upgrade().map(ZObj::from_rc) else {
+                    continue;
+                };
                 if o.flags() & oflags::DESTRUCTOR_CALLED == 0 {
                     o.set_flag(oflags::DESTRUCTOR_CALLED);
                     if o.flags() & oflags::NATIVE_DTOR != 0 {
@@ -503,12 +516,14 @@ impl Vm {
                 match *k {
                     Key::Obj(p) => {
                         let o = &*p;
-                        o.flags.set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
+                        o.flags
+                            .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
                         trash.extend(o.props.borrow_mut().iter_mut().map(std::mem::take));
                         if let Some(d) = o.dyn_props.borrow_mut().take() {
                             trash.push(Zval::arr(*d));
                         }
-                        trash_extra.push(std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None));
+                        trash_extra
+                            .push(std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None));
                     }
                     Key::Arr(p) => {
                         let a = &mut *(p as *mut ZArray);

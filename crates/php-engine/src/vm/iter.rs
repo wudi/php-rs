@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
-use super::generator::GenState;
 use super::Vm;
+use super::generator::GenState;
 use crate::array::{Key, ZArray};
 use crate::object::ZObj;
 use crate::opcode::{Op, Opcode, Operand};
@@ -13,9 +13,21 @@ pub enum FeIter {
     /// by-value over an array snapshot
     Arr { arr: Rc<ZArray>, pos: usize },
     /// by-reference over the array held in `r`
-    ArrRef { r: ZRef, pos: usize, generation: u32, foreach_epoch: u32, foreach_offset: i64, last_key: Option<Key> },
+    ArrRef {
+        r: ZRef,
+        pos: usize,
+        generation: u32,
+        foreach_epoch: u32,
+        foreach_offset: i64,
+        last_key: Option<Key>,
+    },
     /// plain object properties (by value or by reference)
-    Props { obj: ZObj, keys: Vec<ZStr>, pos: usize, by_ref: bool },
+    Props {
+        obj: ZObj,
+        keys: Vec<ZStr>,
+        pos: usize,
+        by_ref: bool,
+    },
     /// Iterator object
     Iter { obj: ZObj, first: bool },
     /// Generator
@@ -30,7 +42,9 @@ impl Vm {
     }
 
     pub(crate) fn op_fe_reset(&mut self, fi: usize, op: &Op) {
-        let Operand::Tmp(slot) = op.result else { return };
+        let Operand::Tmp(slot) = op.result else {
+            return;
+        };
         let by_ref = op.code == Opcode::FeResetRw;
         let raw = self.rd_raw(fi, op.op1);
         let (r, v) = match raw {
@@ -83,9 +97,15 @@ impl Vm {
                     if by_ref && !o.ce().is_subclass_of_name(b"generator") {}
                     if Self::gen_state(&o) != GenState::Created && Self::gen_mark_advanced(&o) {
                         if Self::gen_state(&o) == GenState::Finished {
-                            self.throw_error("Exception", "Cannot traverse an already closed generator");
+                            self.throw_error(
+                                "Exception",
+                                "Cannot traverse an already closed generator",
+                            );
                         } else {
-                            self.throw_error("Exception", "Cannot rewind a generator that was already run");
+                            self.throw_error(
+                                "Exception",
+                                "Cannot rewind a generator that was already run",
+                            );
                         }
                         return;
                     }
@@ -97,14 +117,27 @@ impl Vm {
                         self.frames[fi].ip = op.jmp;
                         return;
                     }
-                    self.set_iter(fi, slot, FeIter::Gen { obj: o, first: true });
+                    self.set_iter(
+                        fi,
+                        slot,
+                        FeIter::Gen {
+                            obj: o,
+                            first: true,
+                        },
+                    );
                     return;
                 }
                 if o.ce().is_subclass_of_name(b"traversable") {
-                    let Some(it) = self.get_iterator(&o) else { return };
+                    let Some(it) = self.get_iterator(&o) else {
+                        return;
+                    };
                     if Self::is_generator(&it) {
-                        if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced(&it) {
-                            self.throw_error("Exception", "Cannot rewind a generator that was already run");
+                        if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced(&it)
+                        {
+                            self.throw_error(
+                                "Exception",
+                                "Cannot rewind a generator that was already run",
+                            );
                             return;
                         }
                         self.gen_ensure_initialized(&it);
@@ -112,7 +145,14 @@ impl Vm {
                             self.frames[fi].ip = op.jmp;
                             return;
                         }
-                        self.set_iter(fi, slot, FeIter::Gen { obj: it, first: true });
+                        self.set_iter(
+                            fi,
+                            slot,
+                            FeIter::Gen {
+                                obj: it,
+                                first: true,
+                            },
+                        );
                         return;
                     }
                     if let Some(a) = crate::builtins::classes::native_iter_array(self, &it) {
@@ -129,7 +169,14 @@ impl Vm {
                     if self.exception.is_some() {
                         return;
                     }
-                    self.set_iter(fi, slot, FeIter::Iter { obj: it, first: true });
+                    self.set_iter(
+                        fi,
+                        slot,
+                        FeIter::Iter {
+                            obj: it,
+                            first: true,
+                        },
+                    );
                     return;
                 }
                 // plain object: visible properties
@@ -139,21 +186,36 @@ impl Vm {
                     self.frames[fi].ip = op.jmp;
                     return;
                 }
-                self.set_iter(fi, slot, FeIter::Props { obj: o, keys, pos: 0, by_ref });
+                self.set_iter(
+                    fi,
+                    slot,
+                    FeIter::Props {
+                        obj: o,
+                        keys,
+                        pos: 0,
+                        by_ref,
+                    },
+                );
             }
             other => {
                 let t = match &other {
                     Zval::Undef | Zval::Null => "null".to_string(),
                     v => v.value_name(),
                 };
-                self.warn(format!("foreach() argument must be of type array|object, {t} given"));
+                self.warn(format!(
+                    "foreach() argument must be of type array|object, {t} given"
+                ));
                 self.frames[fi].ip = op.jmp;
             }
         }
     }
 
     /// Names of the properties visible from `scope`, in property-table order.
-    pub(crate) fn visible_prop_names(&mut self, o: &ZObj, scope: Option<&Rc<crate::class::ClassEntry>>) -> Vec<ZStr> {
+    pub(crate) fn visible_prop_names(
+        &mut self,
+        o: &ZObj,
+        scope: Option<&Rc<crate::class::ClassEntry>>,
+    ) -> Vec<ZStr> {
         let ce = o.ce().clone();
         let mut out = Vec::new();
         let props = o.props.borrow();
@@ -178,7 +240,12 @@ impl Vm {
         out
     }
 
-    pub(crate) fn prop_visible(&self, info: &crate::class::PropInfo, ce: &Rc<crate::class::ClassEntry>, scope: Option<&Rc<crate::class::ClassEntry>>) -> bool {
+    pub(crate) fn prop_visible(
+        &self,
+        info: &crate::class::PropInfo,
+        ce: &Rc<crate::class::ClassEntry>,
+        scope: Option<&Rc<crate::class::ClassEntry>>,
+    ) -> bool {
         use crate::func::acc;
         if info.flags & acc::PUBLIC != 0 {
             return true;
@@ -197,7 +264,13 @@ impl Vm {
             self.frames[fi].ip = op.jmp;
             return;
         };
-        let mut it = std::mem::replace(&mut self.frames[fi].iters[pos].1, FeIter::Arr { arr: Rc::new(ZArray::new()), pos: 0 });
+        let mut it = std::mem::replace(
+            &mut self.frames[fi].iters[pos].1,
+            FeIter::Arr {
+                arr: Rc::new(ZArray::new()),
+                pos: 0,
+            },
+        );
         let item = self.fe_next(fi, &mut it, op.result.is_unused());
         // the iterator may have been freed by user code (rare): reinsert by slot
         let iters = &mut self.frames[fi].iters;
@@ -240,13 +313,23 @@ impl Vm {
                 *pos = p + 1;
                 Some(r)
             }
-            FeIter::ArrRef { r, pos, generation, foreach_epoch, foreach_offset, last_key } => {
+            FeIter::ArrRef {
+                r,
+                pos,
+                generation,
+                foreach_epoch,
+                foreach_offset,
+                last_key,
+            } => {
                 let mut inner = r.borrow_mut();
-                let Zval::Arr(a) = &mut *inner else { return None };
+                let Zval::Arr(a) = &mut *inner else {
+                    return None;
+                };
                 let a = Rc::make_mut(a);
                 if a.generation() != *generation {
                     if a.foreach_epoch() != *foreach_epoch {
-                        *pos = ((*pos as i64 + a.foreach_offset() - *foreach_offset).max(0)) as usize;
+                        *pos =
+                            ((*pos as i64 + a.foreach_offset() - *foreach_offset).max(0)) as usize;
                         *foreach_epoch = a.foreach_epoch();
                         *foreach_offset = a.foreach_offset();
                     } else if let Some(k) = last_key {
@@ -266,7 +349,12 @@ impl Vm {
                 *last_key = Some(k.clone());
                 Some((k.to_zval(), Zval::Ref(er)))
             }
-            FeIter::Props { obj, keys, pos, by_ref } => {
+            FeIter::Props {
+                obj,
+                keys,
+                pos,
+                by_ref,
+            } => {
                 let scope = self.scope_of(fi);
                 loop {
                     let name = keys.get(*pos)?.clone();

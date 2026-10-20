@@ -3,8 +3,8 @@
 use super::{arg, has_arg};
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
-use crate::vm::ops::{to_double, to_long};
 use crate::vm::Vm;
+use crate::vm::ops::{to_double, to_long};
 use crate::zval::{ZStr, Zval};
 
 const N: usize = 624;
@@ -21,7 +21,12 @@ pub struct RandState {
 
 impl Default for RandState {
     fn default() -> Self {
-        RandState { state: [0; N], count: N, seeded: false, php_mode: false }
+        RandState {
+            state: [0; N],
+            count: N,
+            seeded: false,
+            php_mode: false,
+        }
     }
 }
 
@@ -37,7 +42,9 @@ impl RandState {
         self.state[0] = seed;
         for i in 1..N {
             let p = self.state[i - 1];
-            self.state[i] = 1812433253u32.wrapping_mul(p ^ (p >> 30)).wrapping_add(i as u32);
+            self.state[i] = 1812433253u32
+                .wrapping_mul(p ^ (p >> 30))
+                .wrapping_add(i as u32);
         }
         self.reload();
         self.seeded = true;
@@ -58,7 +65,10 @@ impl RandState {
 
     fn ensure_seeded(&mut self) {
         if !self.seeded {
-            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
             let pid = std::process::id() as u64;
             self.seed((t ^ (pid << 16) ^ (t >> 32)) as u32);
         }
@@ -143,15 +153,32 @@ pub fn php_round(value: f64, places: i64, mode: i64) -> f64 {
     }
     let places = places.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32;
     let ap = places.unsigned_abs();
-    let exponent = if ap <= 22 { 10f64.powi(ap as i32) } else { 10f64.powf(ap as f64) };
+    let exponent = if ap <= 22 {
+        10f64.powi(ap as i32)
+    } else {
+        10f64.powf(ap as f64)
+    };
     let (mut tmp, tmp2) = if value >= 0.0 {
-        let t = if places > 0 { (value * exponent).floor() } else { (value / exponent).floor() };
+        let t = if places > 0 {
+            (value * exponent).floor()
+        } else {
+            (value / exponent).floor()
+        };
         (t, t + 1.0)
     } else {
-        let t = if places > 0 { (value * exponent).ceil() } else { (value / exponent).ceil() };
+        let t = if places > 0 {
+            (value * exponent).ceil()
+        } else {
+            (value / exponent).ceil()
+        };
         (t, t - 1.0)
     };
-    if (if places > 0 { tmp2 / exponent } else { tmp2 * exponent }) == value {
+    if (if places > 0 {
+        tmp2 / exponent
+    } else {
+        tmp2 * exponent
+    }) == value
+    {
         tmp = tmp2;
     }
     if tmp.abs() >= 1e16 {
@@ -175,37 +202,69 @@ pub fn php_round(value: f64, places: i64, mode: i64) -> f64 {
     tmp = match mode {
         1 => {
             // HALF_UP
-            if value_abs >= basic_edge(tmp) { tmp + 1f64.copysign(tmp) } else { tmp }
+            if value_abs >= basic_edge(tmp) {
+                tmp + 1f64.copysign(tmp)
+            } else {
+                tmp
+            }
         }
         2 => {
-            if value_abs > basic_edge(tmp) { tmp + 1f64.copysign(tmp) } else { tmp }
+            if value_abs > basic_edge(tmp) {
+                tmp + 1f64.copysign(tmp)
+            } else {
+                tmp
+            }
         }
         3 => {
             // HALF_EVEN
             let e = basic_edge(tmp);
-            if value_abs > e || (value_abs == e && tmp % 2.0 != 0.0) { tmp + 1f64.copysign(tmp) } else { tmp }
+            if value_abs > e || (value_abs == e && tmp % 2.0 != 0.0) {
+                tmp + 1f64.copysign(tmp)
+            } else {
+                tmp
+            }
         }
         4 => {
             // HALF_ODD
             let e = basic_edge(tmp);
-            if value_abs > e || (value_abs == e && tmp % 2.0 == 0.0) { tmp + 1f64.copysign(tmp) } else { tmp }
+            if value_abs > e || (value_abs == e && tmp % 2.0 == 0.0) {
+                tmp + 1f64.copysign(tmp)
+            } else {
+                tmp
+            }
         }
         5 => {
             // CEILING
-            if value > 0.0 && value_abs > zero_edge(tmp) { tmp + 1.0 } else { tmp }
+            if value > 0.0 && value_abs > zero_edge(tmp) {
+                tmp + 1.0
+            } else {
+                tmp
+            }
         }
         6 => {
             // FLOOR
-            if value < 0.0 && value_abs > zero_edge(tmp) { tmp - 1.0 } else { tmp }
+            if value < 0.0 && value_abs > zero_edge(tmp) {
+                tmp - 1.0
+            } else {
+                tmp
+            }
         }
         7 => tmp,
         8 => {
-            if value_abs > zero_edge(tmp) { tmp + 1f64.copysign(tmp) } else { tmp }
+            if value_abs > zero_edge(tmp) {
+                tmp + 1f64.copysign(tmp)
+            } else {
+                tmp
+            }
         }
         _ => tmp,
     };
     if ap < 23 {
-        if places > 0 { tmp / exponent } else { tmp * exponent }
+        if places > 0 {
+            tmp / exponent
+        } else {
+            tmp * exponent
+        }
     } else {
         let s = format!("{:15}e{}", tmp, -places);
         s.trim().parse::<f64>().unwrap_or(value)
@@ -252,8 +311,13 @@ pub fn strtol_base(s: &[u8], base: i64) -> i64 {
     let mut v: i64 = 0;
     let mut overflow = false;
     while i < s.len() {
-        let Some(d) = (s[i] as char).to_digit(base) else { break };
-        match v.checked_mul(base as i64).and_then(|x| x.checked_add(d as i64)) {
+        let Some(d) = (s[i] as char).to_digit(base) else {
+            break;
+        };
+        match v
+            .checked_mul(base as i64)
+            .and_then(|x| x.checked_add(d as i64))
+        {
             Some(n) => v = n,
             None => {
                 overflow = true;
@@ -298,7 +362,11 @@ fn floor(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn round(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = num_arg(args, 0);
-    let places = if has_arg(args, 1) { to_long(&arg(args, 1)) } else { 0 };
+    let places = if has_arg(args, 1) {
+        to_long(&arg(args, 1))
+    } else {
+        0
+    };
     let mode = if has_arg(args, 2) {
         match arg(args, 2) {
             Zval::Long(m) => {
@@ -441,7 +509,10 @@ fn intdiv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     if y == -1 && x == i64::MIN {
-        vm.throw_error("ArithmeticError", "Division of PHP_INT_MIN by -1 is not an integer");
+        vm.throw_error(
+            "ArithmeticError",
+            "Division of PHP_INT_MIN by -1 is not an integer",
+        );
         return Zval::Null;
     }
     Zval::Long(x / y)
@@ -469,7 +540,10 @@ fn minmax(vm: &mut Vm, args: &[Zval], max: bool) -> Zval {
                 a.values().map(|v| v.deref()).collect()
             }
             other => {
-                vm.type_error(format!("{name}(): Argument #1 ($value) must be of type array, {} given", other.value_name()));
+                vm.type_error(format!(
+                    "{name}(): Argument #1 ($value) must be of type array, {} given",
+                    other.value_name()
+                ));
                 return Zval::Null;
             }
         }
@@ -506,7 +580,11 @@ fn base_to_dec(vm: &mut Vm, s: &[u8], base: u32, fname: &str) -> Zval {
         2 => b"0b",
         _ => b"",
     };
-    let s = if !pfx.is_empty() && s.len() >= 2 && s[..2].eq_ignore_ascii_case(pfx) { &s[2..] } else { s };
+    let s = if !pfx.is_empty() && s.len() >= 2 && s[..2].eq_ignore_ascii_case(pfx) {
+        &s[2..]
+    } else {
+        s
+    };
     while i < s.len() {
         let c = s[i];
         i += 1;
@@ -515,7 +593,11 @@ fn base_to_dec(vm: &mut Vm, s: &[u8], base: u32, fname: &str) -> Zval {
             continue;
         };
         if !use_float {
-            match num.checked_mul(base as u64).and_then(|x| x.checked_add(d as u64)).filter(|&x| x <= i64::MAX as u64) {
+            match num
+                .checked_mul(base as u64)
+                .and_then(|x| x.checked_add(d as u64))
+                .filter(|&x| x <= i64::MAX as u64)
+            {
                 Some(n) => num = n,
                 None => {
                     use_float = true;
@@ -527,10 +609,16 @@ fn base_to_dec(vm: &mut Vm, s: &[u8], base: u32, fname: &str) -> Zval {
         }
     }
     if invalid {
-        vm.deprecated(format!("Invalid characters passed for attempted conversion, these have been ignored"));
+        vm.deprecated(format!(
+            "Invalid characters passed for attempted conversion, these have been ignored"
+        ));
     }
     let _ = fname;
-    if use_float { Zval::Double(fnum) } else { Zval::Long(num as i64) }
+    if use_float {
+        Zval::Double(fnum)
+    } else {
+        Zval::Long(num as i64)
+    }
 }
 
 fn bindec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -603,7 +691,10 @@ fn mt_srand(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let seed = if has_arg(a, 0) && !arg(a, 0).is_null() {
         to_long(&arg(a, 0)) as u32
     } else {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
         t as u32
     };
     vm.rand.php_mode = has_arg(a, 1) && to_long(&arg(a, 1)) == 1;
@@ -616,7 +707,10 @@ fn mt_rand(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Long((vm.rand.next_u32() >> 1) as i64);
     }
     if a.len() == 1 {
-        vm.throw_error("ArgumentCountError", "mt_rand() expects exactly 2 arguments, 1 given");
+        vm.throw_error(
+            "ArgumentCountError",
+            "mt_rand() expects exactly 2 arguments, 1 given",
+        );
         return Zval::Null;
     }
     let min = to_long(&arg(a, 0));
@@ -633,7 +727,10 @@ fn rand(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Long((vm.rand.next_u32() >> 1) as i64);
     }
     if a.len() == 1 {
-        vm.throw_error("ArgumentCountError", "rand() expects exactly 2 arguments, 1 given");
+        vm.throw_error(
+            "ArgumentCountError",
+            "rand() expects exactly 2 arguments, 1 given",
+        );
         return Zval::Null;
     }
     let min = to_long(&arg(a, 0));

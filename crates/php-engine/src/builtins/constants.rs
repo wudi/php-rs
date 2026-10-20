@@ -298,7 +298,8 @@ fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if let Zval::Obj(_) = v {
         // objects are allowed since 8.1
     }
-    if vm.lookup_constant(&name).is_some() || name.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__") {
+    if vm.lookup_constant(&name).is_some() || name.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__")
+    {
         let mut m = b"Constant ".to_vec();
         m.extend_from_slice(&name);
         m.extend_from_slice(b" already defined");
@@ -313,7 +314,9 @@ fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     if let Some(p) = crate::vm::calls::find_double_colon(&name) {
-        let Some(ce) = vm.find_class(&name[..p]) else { return Zval::Bool(false) };
+        let Some(ce) = vm.find_class(&name[..p]) else {
+            return Zval::Bool(false);
+        };
         return Zval::Bool(ce.consts.contains_key(&name[p + 2..]));
     }
     Zval::Bool(vm.lookup_constant(&name).is_some())
@@ -322,9 +325,13 @@ fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     if let Some(p) = crate::vm::calls::find_double_colon(&name) {
-        let Some(ce) = vm.lookup_class_or_error(&name[..p]) else { return Zval::Null };
+        let Some(ce) = vm.lookup_class_or_error(&name[..p]) else {
+            return Zval::Null;
+        };
         let fi = vm.caller_frame_idx();
-        return vm.class_constant(fi, &ce, &name[p + 2..]).unwrap_or(Zval::Null);
+        return vm
+            .class_constant(fi, &ce, &name[p + 2..])
+            .unwrap_or(Zval::Null);
     }
     match vm.lookup_constant(&name) {
         Some(v) => v,

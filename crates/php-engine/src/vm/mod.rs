@@ -350,7 +350,9 @@ impl Vm {
                 libc::setlocale(libc::LC_CTYPE, c"C".as_ptr());
             }
         }
-        vm.cwd = std::env::current_dir().map(|p| ZStr::from(p.to_string_lossy().into_owned())).unwrap_or_default();
+        vm.cwd = std::env::current_dir()
+            .map(|p| ZStr::from(p.to_string_lossy().into_owned()))
+            .unwrap_or_default();
         crate::builtins::register(&mut vm);
         vm
     }
@@ -619,18 +621,36 @@ impl Vm {
         let mut env = ZArray::new();
         for (k, v) in std::env::vars_os() {
             use std::os::unix::ffi::OsStrExt;
-            env.set(Key::from_bytes(k.as_bytes()), Zval::Str(ZStr::from_slice(v.as_bytes())));
+            env.set(
+                Key::from_bytes(k.as_bytes()),
+                Zval::Str(ZStr::from_slice(v.as_bytes())),
+            );
         }
         let mut server = env.clone();
-        let script = self.argv.first().cloned().unwrap_or_else(|| self.main_file.clone());
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let script = self
+            .argv
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.main_file.clone());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         server.set(Key::from_bytes(b"PHP_SELF"), Zval::Str(script.clone()));
         server.set(Key::from_bytes(b"SCRIPT_NAME"), Zval::Str(script.clone()));
-        server.set(Key::from_bytes(b"SCRIPT_FILENAME"), Zval::Str(script.clone()));
+        server.set(
+            Key::from_bytes(b"SCRIPT_FILENAME"),
+            Zval::Str(script.clone()),
+        );
         server.set(Key::from_bytes(b"PATH_TRANSLATED"), Zval::Str(script));
         server.set(Key::from_bytes(b"DOCUMENT_ROOT"), Zval::Str(ZStr::empty()));
-        server.set(Key::from_bytes(b"REQUEST_TIME_FLOAT"), Zval::Double(now.as_secs_f64()));
-        server.set(Key::from_bytes(b"REQUEST_TIME"), Zval::Long(now.as_secs() as i64));
+        server.set(
+            Key::from_bytes(b"REQUEST_TIME_FLOAT"),
+            Zval::Double(now.as_secs_f64()),
+        );
+        server.set(
+            Key::from_bytes(b"REQUEST_TIME"),
+            Zval::Long(now.as_secs() as i64),
+        );
         let argv: Vec<Zval> = self.argv.iter().map(|a| Zval::Str(a.clone())).collect();
         let argc = argv.len() as i64;
         let argv = Zval::arr(ZArray::from_list(argv));
@@ -660,7 +680,15 @@ impl Vm {
                     for c in &cf.classes {
                         for m in &c.methods {
                             if let Some(o) = m.op_array() {
-                                crate::opcode::dump(o, &format!("{}::{}", c.name.to_string_lossy(), m.name.to_string_lossy()), &mut out);
+                                crate::opcode::dump(
+                                    o,
+                                    &format!(
+                                        "{}::{}",
+                                        c.name.to_string_lossy(),
+                                        m.name.to_string_lossy()
+                                    ),
+                                    &mut out,
+                                );
                             }
                         }
                     }
@@ -733,7 +761,8 @@ impl Vm {
                 }
                 let n = self.frames[0].slots.len();
                 for i in (0..n).rev() {
-                    let sole = matches!(&self.frames[0].slots[i], Zval::Obj(o) if o.refcount() == 1);
+                    let sole =
+                        matches!(&self.frames[0].slots[i], Zval::Obj(o) if o.refcount() == 1);
                     if sole {
                         let old = std::mem::take(&mut self.frames[0].slots[i]);
                         drop(old);
@@ -751,7 +780,9 @@ impl Vm {
         }
         // remaining objects in creation (handle) order
         for o in crate::object::live_objects() {
-            if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0 && o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
+            if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0
+                && o.flags() & crate::object::oflags::NATIVE_DTOR != 0
+            {
                 o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
                 self.native_dtor(&o);
                 if self.bailout {
@@ -774,7 +805,8 @@ impl Vm {
 
     fn global_count(&self) -> usize {
         let f = &self.frames[0];
-        f.slots.iter().filter(|v| !v.is_undef()).count() + f.sym.as_ref().map(|s| s.len()).unwrap_or(0)
+        f.slots.iter().filter(|v| !v.is_undef()).count()
+            + f.sym.as_ref().map(|s| s.len()).unwrap_or(0)
     }
 
     /// Run queued destructors (objects whose last reference went away).

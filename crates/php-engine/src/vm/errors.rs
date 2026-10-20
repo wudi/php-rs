@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use super::{fflags, Vm};
+use super::{Vm, fflags};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::object::ZObj;
@@ -27,7 +27,8 @@ pub mod E {
     pub const DEPRECATED: i64 = 8192;
     pub const USER_DEPRECATED: i64 = 16384;
     pub const ALL: i64 = 30719 | 2048;
-    pub const FATAL: i64 = ERROR | CORE_ERROR | COMPILE_ERROR | USER_ERROR | RECOVERABLE_ERROR | PARSE;
+    pub const FATAL: i64 =
+        ERROR | CORE_ERROR | COMPILE_ERROR | USER_ERROR | RECOVERABLE_ERROR | PARSE;
 }
 
 pub fn error_type_str(t: i64) -> &'static str {
@@ -52,7 +53,11 @@ pub const EX_TRACE: usize = 5;
 pub const EX_PREVIOUS: usize = 6;
 
 pub fn ex_prop(o: &ZObj, slot: usize) -> Zval {
-    o.props.borrow().get(slot).map(|v| v.deref()).unwrap_or(Zval::Null)
+    o.props
+        .borrow()
+        .get(slot)
+        .map(|v| v.deref())
+        .unwrap_or(Zval::Null)
 }
 
 pub fn set_ex_prop(o: &ZObj, slot: usize, v: Zval) {
@@ -132,7 +137,15 @@ impl Vm {
             Some((h, mask)) => {
                 !h.is_null()
                     && mask & level != 0
-                    && !matches!(level, E::ERROR | E::PARSE | E::CORE_ERROR | E::CORE_WARNING | E::COMPILE_ERROR | E::COMPILE_WARNING)
+                    && !matches!(
+                        level,
+                        E::ERROR
+                            | E::PARSE
+                            | E::CORE_ERROR
+                            | E::CORE_WARNING
+                            | E::COMPILE_ERROR
+                            | E::COMPILE_WARNING
+                    )
             }
             None => false,
         };
@@ -162,7 +175,12 @@ impl Vm {
                 }
             }
         }
-        self.last_error = Some((level, String::from_utf8_lossy(msg).into_owned(), file.clone(), line));
+        self.last_error = Some((
+            level,
+            String::from_utf8_lossy(msg).into_owned(),
+            file.clone(),
+            line,
+        ));
         if self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0 {
             let mut s = Vec::new();
             s.push(b'\n');
@@ -201,7 +219,9 @@ impl Vm {
 
     /// Instantiate a builtin Throwable class with a message (no constructor call).
     pub fn new_exception(&mut self, class: &[u8], msg: &[u8], code: i64) -> ZObj {
-        let ce = self.find_class_noload(class).unwrap_or_else(|| panic!("missing builtin class {}", String::from_utf8_lossy(class)));
+        let ce = self
+            .find_class_noload(class)
+            .unwrap_or_else(|| panic!("missing builtin class {}", String::from_utf8_lossy(class)));
         let o = self.instantiate_raw(&ce);
         self.init_exception_object(&o);
         set_ex_prop(&o, EX_MESSAGE, Zval::Str(ZStr::from_slice(msg)));
@@ -292,14 +312,24 @@ impl Vm {
     // ---- backtraces ------------------------------------------------------------------------
 
     /// `zend_fetch_debug_backtrace`. `skip` drops that many innermost frames.
-    pub fn debug_backtrace(&mut self, skip: usize, provide_object: bool, ignore_args: bool) -> ZArray {
+    pub fn debug_backtrace(
+        &mut self,
+        skip: usize,
+        provide_object: bool,
+        ignore_args: bool,
+    ) -> ZArray {
         let lens = crate::builtins::fiber::splice_frames(self);
         let out = self.debug_backtrace_inner(skip, provide_object, ignore_args);
         crate::builtins::fiber::unsplice_frames(self, lens);
         out
     }
 
-    fn debug_backtrace_inner(&mut self, skip: usize, provide_object: bool, ignore_args: bool) -> ZArray {
+    fn debug_backtrace_inner(
+        &mut self,
+        skip: usize,
+        provide_object: bool,
+        ignore_args: bool,
+    ) -> ZArray {
         let mut out = ZArray::new();
         let n = self.frames.len();
         if n == 0 {
@@ -321,7 +351,11 @@ impl Vm {
                 idx -= 1;
                 continue;
             }
-            let prev = if idx == 0 { None } else { Some(&self.frames[idx - 1]) };
+            let prev = if idx == 0 {
+                None
+            } else {
+                Some(&self.frames[idx - 1])
+            };
             if prev.is_none() && call.flags & fflags::MAIN != 0 {
                 break;
             }
@@ -353,7 +387,10 @@ impl Vm {
                     }
                     frame.set(Key::from("type"), Zval::from("->"));
                 } else if let Some(id) = func.scope {
-                    frame.set(Key::from("class"), Zval::Str(crate::class::class_by_id(id).name.clone()));
+                    frame.set(
+                        Key::from("class"),
+                        Zval::Str(crate::class::class_by_id(id).name.clone()),
+                    );
                     frame.set(Key::from("type"), Zval::from("::"));
                 }
                 if !ignore_args {
@@ -366,13 +403,15 @@ impl Vm {
                     // the include kind is recorded on the including op
                     prev.and_then(|p| {
                         p.oa.as_ref().and_then(|oa| {
-                            oa.ops.get((p.ip as usize).saturating_sub(1)).map(|op| match op.ext {
-                                1 => "include",
-                                2 => "include_once",
-                                3 => "require",
-                                4 => "require_once",
-                                _ => "include",
-                            })
+                            oa.ops
+                                .get((p.ip as usize).saturating_sub(1))
+                                .map(|op| match op.ext {
+                                    1 => "include",
+                                    2 => "include_once",
+                                    3 => "require",
+                                    4 => "require_once",
+                                    _ => "include",
+                                })
                         })
                     })
                 } else {
@@ -384,7 +423,10 @@ impl Vm {
                     }
                     Some(k) => {
                         if let Some(f) = &include_filename {
-                            frame.set(Key::from("args"), Zval::arr(ZArray::from_list(vec![Zval::Str(f.clone())])));
+                            frame.set(
+                                Key::from("args"),
+                                Zval::arr(ZArray::from_list(vec![Zval::Str(f.clone())])),
+                            );
                         }
                         frame.set(Key::from("function"), Zval::from(k));
                     }
@@ -451,7 +493,9 @@ impl Vm {
 
     /// `zend_exception_error` / user exception handler.
     pub fn uncaught_exception_with(&mut self, severity: i64) {
-        let Some(ex) = self.exception.take() else { return };
+        let Some(ex) = self.exception.take() else {
+            return;
+        };
         if self.exiting && self.bailout {
             return;
         }
@@ -540,7 +584,11 @@ impl Vm {
 /// Display name for messages: "Class::method" or "func".
 pub fn func_display_name(f: &crate::func::Func) -> String {
     match f.scope {
-        Some(id) => format!("{}::{}", crate::class::class_by_id(id).name.to_string_lossy(), f.name.to_string_lossy()),
+        Some(id) => format!(
+            "{}::{}",
+            crate::class::class_by_id(id).name.to_string_lossy(),
+            f.name.to_string_lossy()
+        ),
         None => f.name.to_string_lossy(),
     }
 }
@@ -640,7 +688,9 @@ pub fn append_scalar(vm: &Vm, s: &mut Vec<u8>, v: &Zval, truncate: usize) {
     match v {
         Zval::Undef | Zval::Null => s.extend_from_slice(b"NULL"),
         Zval::Bool(b) => s.extend_from_slice(if *b { b"true" } else { b"false" }),
-        Zval::Double(d) => s.extend_from_slice(super::fmt::format_double_zero_frac(*d, vm.precision).as_bytes()),
+        Zval::Double(d) => {
+            s.extend_from_slice(super::fmt::format_double_zero_frac(*d, vm.precision).as_bytes())
+        }
         Zval::Long(l) => s.extend_from_slice(l.to_string().as_bytes()),
         Zval::Str(st) => {
             s.push(b'\'');

@@ -39,7 +39,10 @@ pub struct TypeDecl {
 
 impl TypeDecl {
     pub fn simple(mask: u32) -> TypeDecl {
-        TypeDecl { mask, classes: Vec::new() }
+        TypeDecl {
+            mask,
+            classes: Vec::new(),
+        }
     }
     pub fn allows_null(&self) -> bool {
         self.mask & (mask::NULL | mask::MIXED) != 0
@@ -85,7 +88,10 @@ impl TypeDecl {
                 TypeClass::Name(n) => parts.push(resolve(n)),
                 TypeClass::Inter(ns) => {
                     let s = ns.iter().map(resolve).collect::<Vec<_>>().join("&");
-                    if self.classes.len() > 1 || self.mask & !mask::NULL != 0 || self.mask & mask::NULL != 0 {
+                    if self.classes.len() > 1
+                        || self.mask & !mask::NULL != 0
+                        || self.mask & mask::NULL != 0
+                    {
                         parts.push(format!("({s})"));
                     } else {
                         parts.push(s);

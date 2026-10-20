@@ -51,8 +51,19 @@ pub struct BuiltinClass {
 }
 
 impl BuiltinClass {
-    pub const fn new(name: &'static str, methods: &'static [(&'static str, BuiltinFn)]) -> BuiltinClass {
-        BuiltinClass { name, methods, create: None, no_new: false, no_clone: false, inherit_to_implementors: false, on_inherit: None }
+    pub const fn new(
+        name: &'static str,
+        methods: &'static [(&'static str, BuiltinFn)],
+    ) -> BuiltinClass {
+        BuiltinClass {
+            name,
+            methods,
+            create: None,
+            no_new: false,
+            no_clone: false,
+            inherit_to_implementors: false,
+            on_inherit: None,
+        }
     }
 }
 

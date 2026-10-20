@@ -3,41 +3,41 @@
 
 use std::rc::Rc;
 
-use super::{stubs, BuiltinClass};
+use super::{BuiltinClass, stubs};
 use crate::array::ZArray;
-use crate::class::{cflags, ClassEntry};
+use crate::class::{ClassEntry, cflags};
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
-use crate::vm::ops::Num;
 use crate::vm::Vm;
+use crate::vm::ops::Num;
 use crate::zval::{ZStr, Zval};
 
 /// All builtin classes with native behavior.
 static REGISTRY: &[&BuiltinClass] = &[
-        &super::exceptions::EXCEPTION,
-        &super::exceptions::ERROR,
-        &super::exceptions::ERROR_EXCEPTION,
-        &super::datetime::DATETIME,
-        &super::funcs::CLOSURE,
-        &super::funcs::GENERATOR,
-        &super::enums::UNIT_ENUM,
-        &super::enums::BACKED_ENUM,
-        &super::classobj::STDCLASS,
-        &super::fiber::FIBER,
-        &super::fiber::FIBER_ERROR,
-        &super::spl_array::ARRAY_OBJECT,
-        &super::spl_array::ARRAY_ITERATOR,
-        &super::reflection::REFLECTION_CLASS,
-        &super::reflection::REFLECTION_OBJECT,
-        &super::reflection::REFLECTION_FUNCTION_ABSTRACT,
-        &super::reflection::REFLECTION_METHOD,
-        &super::reflection::REFLECTION_FUNCTION,
-        &super::reflection::REFLECTION_PARAMETER,
-        &super::reflection::REFLECTION_PROPERTY,
-        &super::reflection::REFLECTION_TYPE,
-        &super::reflection::REFLECTION_NAMED_TYPE,
-        &super::reflection::REFLECTION_ATTRIBUTE,
-        &super::reflection::REFLECTION_EXCEPTION,
+    &super::exceptions::EXCEPTION,
+    &super::exceptions::ERROR,
+    &super::exceptions::ERROR_EXCEPTION,
+    &super::datetime::DATETIME,
+    &super::funcs::CLOSURE,
+    &super::funcs::GENERATOR,
+    &super::enums::UNIT_ENUM,
+    &super::enums::BACKED_ENUM,
+    &super::classobj::STDCLASS,
+    &super::fiber::FIBER,
+    &super::fiber::FIBER_ERROR,
+    &super::spl_array::ARRAY_OBJECT,
+    &super::spl_array::ARRAY_ITERATOR,
+    &super::reflection::REFLECTION_CLASS,
+    &super::reflection::REFLECTION_OBJECT,
+    &super::reflection::REFLECTION_FUNCTION_ABSTRACT,
+    &super::reflection::REFLECTION_METHOD,
+    &super::reflection::REFLECTION_FUNCTION,
+    &super::reflection::REFLECTION_PARAMETER,
+    &super::reflection::REFLECTION_PROPERTY,
+    &super::reflection::REFLECTION_TYPE,
+    &super::reflection::REFLECTION_NAMED_TYPE,
+    &super::reflection::REFLECTION_ATTRIBUTE,
+    &super::reflection::REFLECTION_EXCEPTION,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -67,23 +67,37 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         Ok(p) => p,
         Err(e) => {
             if std::env::var("PHPRS_DEBUG").is_ok() {
-                eprintln!("stub parse error for {}: {} line {}", String::from_utf8_lossy(lc), e.message, e.line);
+                eprintln!(
+                    "stub parse error for {}: {} line {}",
+                    String::from_utf8_lossy(lc),
+                    e.message,
+                    e.line
+                );
             }
             return None;
         }
     };
     let env = crate::vm::StubEnv;
-                let _ = &vm;
+    let _ = &vm;
     let (cf, _) = match crate::compile::compile(&env, &prog, b"", &code, false) {
         Ok(x) => x,
         Err(e) => {
             if std::env::var("PHPRS_DEBUG").is_ok() {
-                eprintln!("stub compile error for {}: {} line {}", String::from_utf8_lossy(lc), e.msg, e.line);
+                eprintln!(
+                    "stub compile error for {}: {} line {}",
+                    String::from_utf8_lossy(lc),
+                    e.msg,
+                    e.line
+                );
             }
             return None;
         }
     };
-    let decl = cf.classes.into_iter().next().or_else(|| cf.main.classes.first().cloned())?;
+    let decl = cf
+        .classes
+        .into_iter()
+        .next()
+        .or_else(|| cf.main.classes.first().cloned())?;
     let mut d = (*decl).clone();
     d.flags |= cflags::INTERNAL;
     let builtin = find_builtin(lc);
@@ -96,7 +110,12 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             if !matches!(f.body, crate::func::FuncBody::None) {
                 let lcm = f.name.to_ascii_lowercase();
                 let h: BuiltinFn = builtin
-                    .and_then(|b| b.methods.iter().find(|(n, _)| n.as_bytes() == lcm.as_bytes()).map(|(_, h)| *h))
+                    .and_then(|b| {
+                        b.methods
+                            .iter()
+                            .find(|(n, _)| n.as_bytes() == lcm.as_bytes())
+                            .map(|(_, h)| *h)
+                    })
                     .unwrap_or(not_implemented);
                 f.body = crate::func::FuncBody::Builtin(h);
             }
@@ -238,7 +257,11 @@ pub fn has_native_iterator(o: &ZObj) -> bool {
     super::spl_array::is_spl_array(o)
 }
 
-pub fn native_iterate(vm: &mut Vm, it: &ZObj, f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool) -> Option<()> {
+pub fn native_iterate(
+    vm: &mut Vm,
+    it: &ZObj,
+    f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool,
+) -> Option<()> {
     if super::spl_array::is_spl_array(it) {
         super::spl_array::with_data(it, |d| {
             d.pos = 0;

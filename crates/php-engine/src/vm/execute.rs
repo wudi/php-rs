@@ -2,10 +2,10 @@
 
 use std::rc::Rc;
 
-use super::{fflags, PathBase, Seg, Vm, E};
+use super::{E, PathBase, Seg, Vm, fflags};
 use crate::array::ZArray;
 use crate::compile::expr::{SC_EMPTY, SC_EXPR, SC_ISSET};
-use crate::opcode::{fetch_class, path_base, Op, OpArray, Opcode, Operand};
+use crate::opcode::{Op, OpArray, Opcode, Operand, fetch_class, path_base};
 use crate::zval::{ZStr, Zval};
 
 impl Vm {
@@ -116,11 +116,21 @@ impl Vm {
     pub fn execute(&mut self, base: usize) {
         self.depth += 1;
         while self.frames.len() > base {
-            if self.main_finished && self.frames.last().is_some_and(|f| f.flags & fflags::MAIN != 0) {
+            if self.main_finished
+                && self
+                    .frames
+                    .last()
+                    .is_some_and(|f| f.flags & fflags::MAIN != 0)
+            {
                 break;
             }
             if self.exiting || self.bailout {
-                while self.frames.len() > base && !self.frames.last().is_some_and(|f| f.flags & fflags::MAIN != 0) {
+                while self.frames.len() > base
+                    && !self
+                        .frames
+                        .last()
+                        .is_some_and(|f| f.flags & fflags::MAIN != 0)
+                {
                     self.pop_frame_silent();
                 }
                 break;
@@ -169,7 +179,11 @@ impl Vm {
             }
             if crate::object::dtors_pending() {
                 self.run_dtors();
-                if self.exception.is_some() || self.exiting || self.bailout || self.frames.len() != fi + 1 {
+                if self.exception.is_some()
+                    || self.exiting
+                    || self.bailout
+                    || self.frames.len() != fi + 1
+                {
                     return;
                 }
             }
@@ -292,7 +306,12 @@ impl Vm {
     /// Restore error_reporting for `@` operators of frame `fi` that began
     /// at or after op `from` (live-range cleanup on exception).
     pub(crate) fn unwind_silence(&mut self, fi: usize, from: u32) {
-        let fatal_only = E::ERROR | E::CORE_ERROR | E::COMPILE_ERROR | E::USER_ERROR | E::RECOVERABLE_ERROR | E::PARSE;
+        let fatal_only = E::ERROR
+            | E::CORE_ERROR
+            | E::COMPILE_ERROR
+            | E::USER_ERROR
+            | E::RECOVERABLE_ERROR
+            | E::PARSE;
         while let Some(&(at, old)) = self.frames[fi].silence.last() {
             if at < from {
                 break;
@@ -323,8 +342,9 @@ impl Vm {
         use Opcode::*;
         match op.code {
             Nop | Ticks => {}
-            Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow | BoolXor | IsIdentical
-            | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual | Spaceship => {
+            Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow
+            | BoolXor | IsIdentical | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller
+            | IsSmallerOrEqual | Spaceship => {
                 let a = self.rd(fi, op.op1);
                 let b = self.rd(fi, op.op2);
                 let r = self.binary_op(op.code, &a, &b);
@@ -457,12 +477,19 @@ impl Vm {
             MatchError => {
                 let v = self.peek(fi, op.op1);
                 let msg = match &v {
-                    Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_) => {
+                    Zval::Undef
+                    | Zval::Null
+                    | Zval::Bool(_)
+                    | Zval::Long(_)
+                    | Zval::Double(_)
+                    | Zval::Str(_) => {
                         let mut s = b"Unhandled match case ".to_vec();
                         super::errors::append_scalar(self, &mut s, &v, 15);
                         s
                     }
-                    other => format!("Unhandled match case of type {}", other.value_name()).into_bytes(),
+                    other => {
+                        format!("Unhandled match case of type {}", other.value_name()).into_bytes()
+                    }
                 };
                 self.throw_error_bytes("UnhandledMatchError", &msg);
             }
@@ -495,7 +522,11 @@ impl Vm {
                 self.set(fi, op.result, v);
             }
             FetchDimR | FetchDimIs | FetchDimFuncArg => {
-                let c = if op.code == FetchDimIs { self.rd_is(fi, op.op1) } else { self.rd(fi, op.op1) };
+                let c = if op.code == FetchDimIs {
+                    self.rd_is(fi, op.op1)
+                } else {
+                    self.rd(fi, op.op1)
+                };
                 let d = self.rd(fi, op.op2);
                 let r = self.fetch_dim_read(&c, &d, op.code == FetchDimIs);
                 if self.exception.is_none() {
@@ -526,7 +557,9 @@ impl Vm {
             }
             FetchStaticPropR | FetchStaticPropIs | FetchStaticPropFuncArg => {
                 let is = op.code == FetchStaticPropIs;
-                if let Some((cell, _)) = self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, is) {
+                if let Some((cell, _)) =
+                    self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, is)
+                {
                     let v = cell.borrow().deref();
                     if v.is_undef() && !is {
                         // uninitialized typed static property
@@ -579,7 +612,9 @@ impl Vm {
             UnsetDim => self.op_unset_dim(fi, op),
             UnsetObj => self.op_unset_obj(fi, op),
             UnsetStaticProp => {
-                if let Some((_, info)) = self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, false) {
+                if let Some((_, info)) =
+                    self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, false)
+                {
                     let cname = crate::class::class_by_id(info.ce).name.clone();
                     self.plain_error(format!(
                         "Attempt to unset static property {}::${}",
@@ -590,7 +625,11 @@ impl Vm {
             }
             IssetIsEmptyCv => {
                 let v = self.peek(fi, op.op1);
-                let r = if op.ext & 1 != 0 { !super::ops::truthy(&v) } else { !v.is_null() };
+                let r = if op.ext & 1 != 0 {
+                    !super::ops::truthy(&v)
+                } else {
+                    !v.is_null()
+                };
                 self.set(fi, op.result, Zval::Bool(r));
             }
             IssetIsEmptyVar => {
@@ -600,9 +639,15 @@ impl Vm {
                 let v = if name.as_bytes() == b"GLOBALS" && target == 0 && op.ext & 2 != 0 {
                     Zval::arr(self.frame_symbols(0))
                 } else {
-                    self.var_get(target, &name).map(|v| v.deref()).unwrap_or(Zval::Null)
+                    self.var_get(target, &name)
+                        .map(|v| v.deref())
+                        .unwrap_or(Zval::Null)
                 };
-                let r = if op.ext & 1 != 0 { !super::ops::truthy(&v) } else { !v.is_null() };
+                let r = if op.ext & 1 != 0 {
+                    !super::ops::truthy(&v)
+                } else {
+                    !v.is_null()
+                };
                 self.set(fi, op.result, Zval::Bool(r));
             }
             IssetIsEmptyDimObj => {
@@ -636,10 +681,15 @@ impl Vm {
             }
             IssetIsEmptyStaticProp => {
                 let is_empty = op.ext & 1 != 0;
-                let r = match self.static_prop_cell(fi, op.op1, op.op2, (op.ext >> 8) & 0xff, true) {
+                let r = match self.static_prop_cell(fi, op.op1, op.op2, (op.ext >> 8) & 0xff, true)
+                {
                     Some((cell, _)) => {
                         let v = cell.borrow().deref();
-                        if is_empty { !super::ops::truthy(&v) } else { !v.is_null() }
+                        if is_empty {
+                            !super::ops::truthy(&v)
+                        } else {
+                            !v.is_null()
+                        }
                     }
                     None => is_empty,
                 };
@@ -649,7 +699,11 @@ impl Vm {
             }
             IssetIsEmptyThis => {
                 let has = self.frames[fi].this.is_some();
-                self.set(fi, op.result, Zval::Bool(if op.ext & 1 != 0 { !has } else { has }));
+                self.set(
+                    fi,
+                    op.result,
+                    Zval::Bool(if op.ext & 1 != 0 { !has } else { has }),
+                );
             }
 
             InitFcallByName | InitNsFcallByName => self.op_init_fcall(fi, op),
@@ -697,7 +751,11 @@ impl Vm {
                     Zval::Obj(ex) => {
                         self.exception = Some(ex);
                         let oa = self.frames[fi].oa.clone().unwrap();
-                        let outer = if op.ext == 0 { None } else { Some(op.ext as usize - 1) };
+                        let outer = if op.ext == 0 {
+                            None
+                        } else {
+                            Some(op.ext as usize - 1)
+                        };
                         if !self.dispatch_try_catch_finally(fi, &oa, outer, ip as u32) {
                             // uncaught: leave the frame
                             self.unwind_current_frame(fi);
@@ -787,10 +845,15 @@ impl Vm {
                 let oa = self.frames[fi].oa.clone().unwrap();
                 let e = oa.cexprs[op.ext as usize].clone();
                 let scope = self.frames[fi].scope.clone();
-                let Some(v) = self.eval_const_expr(&e, scope.as_ref(), None) else { return };
+                let Some(v) = self.eval_const_expr(&e, scope.as_ref(), None) else {
+                    return;
+                };
                 let Zval::Str(name) = name else { return };
                 if !self.define_constant(name.clone(), v, false) {
-                    self.warn(format!("Constant {} already defined", name.to_string_lossy()));
+                    self.warn(format!(
+                        "Constant {} already defined",
+                        name.to_string_lossy()
+                    ));
                 }
             }
             GetClass | GetCalledClass | GetType | Count | Strlen | TypeCheck | Defined => {}
@@ -847,12 +910,22 @@ impl Vm {
                 let old = self.error_reporting;
                 self.set(fi, op.result, Zval::Long(old));
                 self.frames[fi].silence.push((ip as u32, old));
-                self.error_reporting &= E::ERROR | E::CORE_ERROR | E::COMPILE_ERROR | E::USER_ERROR | E::RECOVERABLE_ERROR | E::PARSE;
+                self.error_reporting &= E::ERROR
+                    | E::CORE_ERROR
+                    | E::COMPILE_ERROR
+                    | E::USER_ERROR
+                    | E::RECOVERABLE_ERROR
+                    | E::PARSE;
             }
             EndSilence => {
                 let old = super::ops::to_long(&self.peek(fi, op.op1));
                 self.frames[fi].silence.pop();
-                let fatal_only = E::ERROR | E::CORE_ERROR | E::COMPILE_ERROR | E::USER_ERROR | E::RECOVERABLE_ERROR | E::PARSE;
+                let fatal_only = E::ERROR
+                    | E::CORE_ERROR
+                    | E::COMPILE_ERROR
+                    | E::USER_ERROR
+                    | E::RECOVERABLE_ERROR
+                    | E::PARSE;
                 if self.error_reporting & !fatal_only == 0 && old & !fatal_only != 0 {
                     self.error_reporting = old;
                 }
@@ -872,11 +945,16 @@ impl Vm {
     }
 
     fn op_catch(&mut self, fi: usize, op: &Op, ip: usize) {
-        let Some(ex) = self.exception.clone() else { return };
-        let cname = self.lit(fi, match op.op1 {
-            Operand::Const(i) => i,
-            _ => return,
-        });
+        let Some(ex) = self.exception.clone() else {
+            return;
+        };
+        let cname = self.lit(
+            fi,
+            match op.op1 {
+                Operand::Const(i) => i,
+                _ => return,
+            },
+        );
         let Zval::Str(cname) = cname else { return };
         let matches = ex.flags() & crate::object::oflags::GRACEFUL_EXIT == 0
             && match self.find_class_noload(&cname) {
@@ -926,7 +1004,11 @@ impl Vm {
                 return;
             }
         }
-        let val = if op.ext & 1 != 0 { self.rd_raw(fi, op.op1) } else { self.rd(fi, op.op1) };
+        let val = if op.ext & 1 != 0 {
+            self.rd_raw(fi, op.op1)
+        } else {
+            self.rd(fi, op.op1)
+        };
         let key = match op.op2 {
             Operand::Unused => None,
             o => Some(self.rd(fi, o)),
@@ -977,7 +1059,9 @@ impl Vm {
                         Zval::Long(_) => items.push((None, v)),
                         Zval::Str(s) => items.push((Some(crate::array::Key::Str(s)), v)),
                         _ => {
-                            vm.plain_error("Keys must be of type int|string during array unpacking");
+                            vm.plain_error(
+                                "Keys must be of type int|string during array unpacking",
+                            );
                             err = true;
                             return false;
                         }
@@ -1026,7 +1110,9 @@ impl Vm {
                 Zval::Ref(r) => r.clone(),
                 _ => crate::zval::ZRef::new(container.clone()),
             };
-            let Some(k) = self.dim_to_key(&key, DimCtx::Write) else { return };
+            let Some(k) = self.dim_to_key(&key, DimCtx::Write) else {
+                return;
+            };
             let mut inner = r.borrow_mut();
             if inner.is_null() {
                 *inner = Zval::new_arr();
@@ -1054,10 +1140,13 @@ impl Vm {
     }
 
     fn op_fetch_constant(&mut self, fi: usize, op: &Op) {
-        let name = self.lit(fi, match op.op1 {
-            Operand::Const(i) => i,
-            _ => return,
-        });
+        let name = self.lit(
+            fi,
+            match op.op1 {
+                Operand::Const(i) => i,
+                _ => return,
+            },
+        );
         let Zval::Str(name) = name else { return };
         if let Some(v) = self.lookup_constant(&name) {
             self.set(fi, op.result, v);
@@ -1077,10 +1166,15 @@ impl Vm {
     }
 
     fn op_fetch_class_constant(&mut self, fi: usize, op: &Op) {
-        let Some(ce) = self.resolve_class_operand(fi, op.op1, op.ext & 0xff) else { return };
+        let Some(ce) = self.resolve_class_operand(fi, op.op1, op.ext & 0xff) else {
+            return;
+        };
         let n = self.rd(fi, op.op2);
         let Zval::Str(name) = n else {
-            self.type_error(format!("Cannot use value of type {} as class constant name", n.value_name()));
+            self.type_error(format!(
+                "Cannot use value of type {} as class constant name",
+                n.value_name()
+            ));
             return;
         };
         if let Some(v) = self.class_constant(fi, &ce, &name) {
@@ -1093,16 +1187,18 @@ impl Vm {
             Operand::Unused => {
                 let ce = match op.ext {
                     fetch_class::SELF => self.frames[fi].scope.clone(),
-                    fetch_class::PARENT => match self.frames[fi].scope.clone() {
-                        Some(s) => match s.parent.clone() {
-                            Some(p) => Some(p),
-                            None => {
-                                self.plain_error("Cannot use \"parent\" when current class scope has no parent");
-                                return;
-                            }
-                        },
-                        None => None,
-                    },
+                    fetch_class::PARENT => {
+                        match self.frames[fi].scope.clone() {
+                            Some(s) => match s.parent.clone() {
+                                Some(p) => Some(p),
+                                None => {
+                                    self.plain_error("Cannot use \"parent\" when current class scope has no parent");
+                                    return;
+                                }
+                            },
+                            None => None,
+                        }
+                    }
                     _ => self.frames[fi].called_scope.clone(),
                 };
                 match ce {
@@ -1113,7 +1209,9 @@ impl Vm {
                             fetch_class::PARENT => "parent",
                             _ => "static",
                         };
-                        self.plain_error(format!("Cannot use \"{w}\" when no class scope is active"));
+                        self.plain_error(format!(
+                            "Cannot use \"{w}\" when no class scope is active"
+                        ));
                     }
                 }
             }
@@ -1121,7 +1219,9 @@ impl Vm {
                 let v = self.rd(fi, o);
                 match v {
                     Zval::Obj(ob) => self.set(fi, op.result, Zval::Str(ob.class_name().clone())),
-                    other => self.type_error(format!("Cannot use \"::class\" on {}", other.value_name())),
+                    other => {
+                        self.type_error(format!("Cannot use \"::class\" on {}", other.value_name()))
+                    }
                 }
             }
         }
@@ -1180,17 +1280,27 @@ impl Vm {
             Some(v) => v.deref(),
             None => {
                 if !is {
-                    self.warn(format!("Undefined variable ${}", String::from_utf8_lossy(name)));
+                    self.warn(format!(
+                        "Undefined variable ${}",
+                        String::from_utf8_lossy(name)
+                    ));
                 }
                 Zval::Null
             }
         }
     }
 
-    pub(crate) fn instanceof_target(&mut self, fi: usize, o: Operand, ext: u32) -> Option<Rc<crate::class::ClassEntry>> {
+    pub(crate) fn instanceof_target(
+        &mut self,
+        fi: usize,
+        o: Operand,
+        ext: u32,
+    ) -> Option<Rc<crate::class::ClassEntry>> {
         match (o, ext) {
             (Operand::Unused, fetch_class::SELF) => self.frames[fi].scope.clone(),
-            (Operand::Unused, fetch_class::PARENT) => self.frames[fi].scope.clone().and_then(|s| s.parent.clone()),
+            (Operand::Unused, fetch_class::PARENT) => {
+                self.frames[fi].scope.clone().and_then(|s| s.parent.clone())
+            }
             (Operand::Unused, _) => self.frames[fi].called_scope.clone(),
             (Operand::Const(i), _) => {
                 let n = self.lit(fi, i);
@@ -1265,7 +1375,9 @@ impl Vm {
             Zval::Str(s) => Key::from_zstr(s),
             Zval::Undef | Zval::Null => {
                 if ctx != DimCtx::Isset {
-                    self.deprecated("Using null as an array offset is deprecated, use an empty string instead");
+                    self.deprecated(
+                        "Using null as an array offset is deprecated, use an empty string instead",
+                    );
                 }
                 Key::Str(ZStr::empty())
             }
@@ -1283,11 +1395,20 @@ impl Vm {
             }
             other => {
                 if ctx == DimCtx::Isset {
-                    self.type_error(format!("Cannot access offset of type {} in isset or empty", other.value_name()));
+                    self.type_error(format!(
+                        "Cannot access offset of type {} in isset or empty",
+                        other.value_name()
+                    ));
                 } else if ctx == DimCtx::Unset {
-                    self.type_error(format!("Cannot unset offset of type {} on array", other.value_name()));
+                    self.type_error(format!(
+                        "Cannot unset offset of type {} on array",
+                        other.value_name()
+                    ));
                 } else {
-                    self.type_error(format!("Cannot access offset of type {} on array", other.value_name()));
+                    self.type_error(format!(
+                        "Cannot access offset of type {} on array",
+                        other.value_name()
+                    ));
                 }
                 return None;
             }
@@ -1393,7 +1514,10 @@ impl Vm {
                 if is {
                     return None;
                 }
-                self.type_error(format!("Cannot access offset of type {} on string", d.value_name()));
+                self.type_error(format!(
+                    "Cannot access offset of type {} on string",
+                    d.value_name()
+                ));
                 None
             }
             Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Double(_) => {
@@ -1420,7 +1544,10 @@ impl Vm {
                 if is {
                     return None;
                 }
-                self.type_error(format!("Cannot access offset of type {} on string", other.value_name()));
+                self.type_error(format!(
+                    "Cannot access offset of type {} on string",
+                    other.value_name()
+                ));
                 None
             }
         }
@@ -1432,7 +1559,10 @@ impl Vm {
             Zval::Arr(a) => {
                 let k = match d {
                     Zval::Arr(_) | Zval::Obj(_) => {
-                        self.type_error(format!("Cannot access offset of type {} in isset or empty", d.value_name()));
+                        self.type_error(format!(
+                            "Cannot access offset of type {} in isset or empty",
+                            d.value_name()
+                        ));
                         return false;
                     }
                     _ => super::ops::zval_to_key_silent(d).unwrap(),
@@ -1452,11 +1582,10 @@ impl Vm {
                 let off = match d {
                     Zval::Long(l) => Some(*l),
                     Zval::Str(st) => match super::ops::is_numeric_str(st, false) {
-                        Some(super::ops::NumInfo { num: super::ops::Num::Long(l), .. })
-                            if !st.first().is_some_and(|c| super::ops::is_ws_pub(*c)) =>
-                        {
-                            Some(l)
-                        }
+                        Some(super::ops::NumInfo {
+                            num: super::ops::Num::Long(l),
+                            ..
+                        }) if !st.first().is_some_and(|c| super::ops::is_ws_pub(*c)) => Some(l),
                         _ => None,
                     },
                     Zval::Double(f) => Some(*f as i64),

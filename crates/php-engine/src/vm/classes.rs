@@ -6,16 +6,20 @@ use std::rc::Rc;
 
 use indexmap::IndexMap;
 
-use super::{Vm, E};
-use crate::class::{cflags, class_by_id, register_class, reserve_class_id, ClassConst, ClassEntry, Magic, PropInfo};
+use super::{E, Vm};
+use crate::class::{
+    ClassConst, ClassEntry, Magic, PropInfo, cflags, class_by_id, register_class, reserve_class_id,
+};
 use crate::compile::{ClassDecl, TraitRule};
 use crate::constexpr::CExpr;
-use crate::func::{acc, Func, FuncBody};
+use crate::func::{Func, FuncBody, acc};
 use crate::zval::{ZStr, Zval};
 
 pub fn valid_class_name(name: &[u8]) -> bool {
     !name.is_empty()
-        && name.iter().all(|&c| c == b'\\' || c == b'_' || c >= 0x80 || c.is_ascii_alphanumeric())
+        && name
+            .iter()
+            .all(|&c| c == b'\\' || c == b'_' || c >= 0x80 || c.is_ascii_alphanumeric())
         && !name[0].is_ascii_digit()
 }
 
@@ -57,14 +61,22 @@ struct Builder {
 impl Vm {
     /// Report a link-time fatal error at the class declaration.
     fn link_error(&mut self, msg: String, decl: &ClassDecl) {
-        self.error_at(E::COMPILE_ERROR, &msg, decl.filename.clone(), decl.line_start);
+        self.error_at(
+            E::COMPILE_ERROR,
+            &msg,
+            decl.filename.clone(),
+            decl.line_start,
+        );
     }
 
     pub fn declare_function(&mut self, f: Rc<Func>) {
         let lc = f.name.to_ascii_lowercase();
         if self.functions.contains_key(&lc) || self.builtin_fns.contains_key(lc.as_bytes()) {
             let (file, _) = self.current_location();
-            let prev = self.functions.get(&lc).and_then(|p| p.op_array().map(|o| (o.filename.clone(), p.line_start)));
+            let prev = self
+                .functions
+                .get(&lc)
+                .and_then(|p| p.op_array().map(|o| (o.filename.clone(), p.line_start)));
             let msg = match prev {
                 Some((pf, pl)) => format!(
                     "Cannot redeclare function {}() (previously declared in {}:{})",
@@ -88,7 +100,9 @@ impl Vm {
     pub fn declare_class(&mut self, decl: &Rc<ClassDecl>, early: bool) -> Option<Rc<ClassEntry>> {
         let lc = decl.name.to_ascii_lowercase();
         let internal = decl.flags & cflags::INTERNAL != 0;
-        if self.classes.contains_key(&lc) || (!internal && crate::builtins::classes::is_builtin_class(&lc)) {
+        if self.classes.contains_key(&lc)
+            || (!internal && crate::builtins::classes::is_builtin_class(&lc))
+        {
             let what = match decl.kind {
                 php_ast::ClassKind::Interface => "interface",
                 php_ast::ClassKind::Trait => "trait",
@@ -96,14 +110,20 @@ impl Vm {
                 _ => "class",
             };
             let prev = self.classes.get(&lc).cloned();
-            let msg = match prev.as_ref().and_then(|p| p.filename.clone().map(|f| (f, p.line_start))) {
+            let msg = match prev
+                .as_ref()
+                .and_then(|p| p.filename.clone().map(|f| (f, p.line_start)))
+            {
                 Some((f, l)) => format!(
                     "Cannot declare {what} {}, because the name is already in use (previously declared in {}:{})",
                     decl.name.to_string_lossy(),
                     f.to_string_lossy(),
                     l
                 ),
-                None => format!("Cannot declare {what} {}, because the name is already in use", decl.name.to_string_lossy()),
+                None => format!(
+                    "Cannot declare {what} {}, because the name is already in use",
+                    decl.name.to_string_lossy()
+                ),
             };
             let _ = early;
             self.link_error(msg, decl);
@@ -127,38 +147,64 @@ impl Vm {
                     Some(c) => c,
                     None => {
                         if self.exception.is_none() {
-                            self.throw_error_bytes("Error", &[b"Class \"".as_slice(), p, b"\" not found"].concat());
+                            self.throw_error_bytes(
+                                "Error",
+                                &[b"Class \"".as_slice(), p, b"\" not found"].concat(),
+                            );
                         }
                         return None;
                     }
                 };
                 if pc.is_interface() {
                     self.link_error(
-                        format!("Class {} cannot extend interface {}", name.to_string_lossy(), pc.name.to_string_lossy()),
+                        format!(
+                            "Class {} cannot extend interface {}",
+                            name.to_string_lossy(),
+                            pc.name.to_string_lossy()
+                        ),
                         decl,
                     );
                     return None;
                 }
                 if pc.is_trait() {
                     self.link_error(
-                        format!("Class {} cannot extend trait {}", name.to_string_lossy(), pc.name.to_string_lossy()),
+                        format!(
+                            "Class {} cannot extend trait {}",
+                            name.to_string_lossy(),
+                            pc.name.to_string_lossy()
+                        ),
                         decl,
                     );
                     return None;
                 }
                 if pc.is_enum() {
-                    self.link_error(format!("Class {} cannot extend enum {}", name.to_string_lossy(), pc.name.to_string_lossy()), decl);
+                    self.link_error(
+                        format!(
+                            "Class {} cannot extend enum {}",
+                            name.to_string_lossy(),
+                            pc.name.to_string_lossy()
+                        ),
+                        decl,
+                    );
                     return None;
                 }
                 if pc.is_final() {
                     self.link_error(
-                        format!("Class {} cannot extend final class {}", name.to_string_lossy(), pc.name.to_string_lossy()),
+                        format!(
+                            "Class {} cannot extend final class {}",
+                            name.to_string_lossy(),
+                            pc.name.to_string_lossy()
+                        ),
                         decl,
                     );
                     return None;
                 }
                 if pc.flags & cflags::READONLY != flags & cflags::READONLY {
-                    let (a, b) = if flags & cflags::READONLY != 0 { ("Readonly", "non-readonly") } else { ("Non-readonly", "readonly") };
+                    let (a, b) = if flags & cflags::READONLY != 0 {
+                        ("Readonly", "non-readonly")
+                    } else {
+                        ("Non-readonly", "readonly")
+                    };
                     self.link_error(
                         format!(
                             "{a} class {} cannot extend {b} class {}",
@@ -187,22 +233,41 @@ impl Vm {
                 Some(c) => c,
                 None => {
                     if self.exception.is_none() {
-                        let what = if decl.kind == php_ast::ClassKind::Interface { "Interface" } else { "Interface" };
-                        self.throw_error_bytes("Error", &[what.as_bytes(), b" \"", iname, b"\" not found"].concat());
+                        let what = if decl.kind == php_ast::ClassKind::Interface {
+                            "Interface"
+                        } else {
+                            "Interface"
+                        };
+                        self.throw_error_bytes(
+                            "Error",
+                            &[what.as_bytes(), b" \"", iname, b"\" not found"].concat(),
+                        );
                     }
                     return None;
                 }
             };
             if !ic.is_interface() {
                 let msg = if decl.kind == php_ast::ClassKind::Interface {
-                    format!("{} cannot implement {} - it is not an interface", name.to_string_lossy(), ic.name.to_string_lossy())
+                    format!(
+                        "{} cannot implement {} - it is not an interface",
+                        name.to_string_lossy(),
+                        ic.name.to_string_lossy()
+                    )
                 } else {
-                    format!("{} cannot implement {} - it is not an interface", name.to_string_lossy(), ic.name.to_string_lossy())
+                    format!(
+                        "{} cannot implement {} - it is not an interface",
+                        name.to_string_lossy(),
+                        ic.name.to_string_lossy()
+                    )
                 };
                 self.link_error(msg, decl);
                 return None;
             }
-            if decl.kind == php_ast::ClassKind::Enum && !iface_names[..2.min(iface_names.len())].iter().any(|n| n == iname) {
+            if decl.kind == php_ast::ClassKind::Enum
+                && !iface_names[..2.min(iface_names.len())]
+                    .iter()
+                    .any(|n| n == iname)
+            {
                 if ic.lcname.as_bytes() == b"unitenum" || ic.lcname.as_bytes() == b"backedenum" {
                     // implicit
                 }
@@ -211,7 +276,11 @@ impl Vm {
                 self.link_error(
                     format!(
                         "{} {} cannot implement previously implemented interface {}",
-                        if decl.kind == php_ast::ClassKind::Interface { "Interface" } else { "Class" },
+                        if decl.kind == php_ast::ClassKind::Interface {
+                            "Interface"
+                        } else {
+                            "Class"
+                        },
                         name.to_string_lossy(),
                         ic.name.to_string_lossy()
                     ),
@@ -220,9 +289,17 @@ impl Vm {
                 return None;
             }
             // non-enum classes cannot implement UnitEnum
-            if !matches!(decl.kind, php_ast::ClassKind::Enum | php_ast::ClassKind::Interface) && (ic.lcname.as_bytes() == b"unitenum" || ic.lcname.as_bytes() == b"backedenum") {
+            if !matches!(
+                decl.kind,
+                php_ast::ClassKind::Enum | php_ast::ClassKind::Interface
+            ) && (ic.lcname.as_bytes() == b"unitenum" || ic.lcname.as_bytes() == b"backedenum")
+            {
                 self.link_error(
-                    format!("Non-enum class {} cannot implement interface {}", name.to_string_lossy(), ic.name.to_string_lossy()),
+                    format!(
+                        "Non-enum class {} cannot implement interface {}",
+                        name.to_string_lossy(),
+                        ic.name.to_string_lossy()
+                    ),
                     decl,
                 );
                 return None;
@@ -236,14 +313,21 @@ impl Vm {
                 Some(c) => c,
                 None => {
                     if self.exception.is_none() {
-                        self.throw_error_bytes("Error", &[b"Trait \"".as_slice(), tname, b"\" not found"].concat());
+                        self.throw_error_bytes(
+                            "Error",
+                            &[b"Trait \"".as_slice(), tname, b"\" not found"].concat(),
+                        );
                     }
                     return None;
                 }
             };
             if !tc.is_trait() {
                 self.link_error(
-                    format!("{} cannot use {} - it is not a trait", name.to_string_lossy(), tc.name.to_string_lossy()),
+                    format!(
+                        "{} cannot use {} - it is not a trait",
+                        name.to_string_lossy(),
+                        tc.name.to_string_lossy()
+                    ),
                     decl,
                 );
                 return None;
@@ -290,9 +374,18 @@ impl Vm {
                 doc: None,
                 line: decl.line_start,
             };
-            own_props.push((mk("name", crate::types::TypeDecl::simple(crate::types::mask::STRING)), None));
+            own_props.push((
+                mk(
+                    "name",
+                    crate::types::TypeDecl::simple(crate::types::mask::STRING),
+                ),
+                None,
+            ));
             if decl.enum_backing != 0 {
-                own_props.push((mk("value", crate::types::TypeDecl::simple(decl.enum_backing)), None));
+                own_props.push((
+                    mk("value", crate::types::TypeDecl::simple(decl.enum_backing)),
+                    None,
+                ));
             }
         }
         own_props.extend(decl.props.iter().map(|p| (p.clone(), None)));
@@ -304,7 +397,8 @@ impl Vm {
                 }
                 if let Some(existing) = decl.props.iter().find(|p| p.name == *pn) {
                     // compatible redeclaration check
-                    let same = existing.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY) == pi.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
+                    let same = existing.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
+                        == pi.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
                         && existing.ty == pi.ty;
                     if !same {
                         self.link_error(
@@ -354,7 +448,11 @@ impl Vm {
                         self.link_error(
                             format!(
                                 "Cannot redeclare {}{}::${} as {}{}::${}",
-                                if pi.is_static() { "static " } else { "non static " },
+                                if pi.is_static() {
+                                    "static "
+                                } else {
+                                    "non static "
+                                },
                                 class_by_id(pi.ce).name.to_string_lossy(),
                                 pd.name.to_string_lossy(),
                                 if is_static { "static " } else { "non static " },
@@ -380,10 +478,18 @@ impl Vm {
                         self.link_error(
                             format!(
                                 "Cannot redeclare {} property {}::${} as {} {}::${}",
-                                if pi.is_readonly() { "readonly" } else { "non-readonly" },
+                                if pi.is_readonly() {
+                                    "readonly"
+                                } else {
+                                    "non-readonly"
+                                },
                                 class_by_id(pi.ce).name.to_string_lossy(),
                                 pd.name.to_string_lossy(),
-                                if flags & acc::READONLY != 0 { "readonly" } else { "non-readonly" },
+                                if flags & acc::READONLY != 0 {
+                                    "readonly"
+                                } else {
+                                    "non-readonly"
+                                },
                                 name.to_string_lossy(),
                                 pd.name.to_string_lossy()
                             ),
@@ -399,14 +505,22 @@ impl Vm {
                                 pd.name.to_string_lossy(),
                                 super::objects::visibility_str(pi.flags),
                                 class_by_id(pi.ce).name.to_string_lossy(),
-                                if pi.flags & acc::PUBLIC != 0 { "" } else { " or weaker" }
+                                if pi.flags & acc::PUBLIC != 0 {
+                                    ""
+                                } else {
+                                    " or weaker"
+                                }
                             ),
                             decl,
                         );
                         return None;
                     }
                     if pi.ty != pd.ty && pi.ty.is_some() {
-                        let pt = pi.ty.as_ref().map(|t| t.to_string_plain()).unwrap_or_default();
+                        let pt = pi
+                            .ty
+                            .as_ref()
+                            .map(|t| t.to_string_plain())
+                            .unwrap_or_default();
                         self.link_error(
                             format!(
                                 "Type of {}::${} must be {} (as in class {})",
@@ -491,7 +605,11 @@ impl Vm {
                             super::objects::visibility_str(pc.flags),
                             kind_name(&class_by_id(pc.ce)),
                             class_by_id(pc.ce).name.to_string_lossy(),
-                            if pc.flags & acc::PUBLIC != 0 { "" } else { " or weaker" }
+                            if pc.flags & acc::PUBLIC != 0 {
+                                ""
+                            } else {
+                                " or weaker"
+                            }
                         ),
                         decl,
                     );
@@ -507,7 +625,11 @@ impl Vm {
                         CExpr::Lit(v) => v.clone(),
                         _ => Zval::Undef,
                     }),
-                    expr: if c.expr.is_lit() { None } else { Some(c.expr.clone()) },
+                    expr: if c.expr.is_lit() {
+                        None
+                    } else {
+                        Some(c.expr.clone())
+                    },
                     evaluating: Cell::new(false),
                     ce: id,
                     ty: c.ty.clone(),
@@ -635,7 +757,12 @@ impl Vm {
 
         // enum builtin methods
         if decl.kind == php_ast::ClassKind::Enum {
-            crate::builtins::enums::add_enum_methods(self, &mut b.methods, id, decl.enum_backing != 0);
+            crate::builtins::enums::add_enum_methods(
+                self,
+                &mut b.methods,
+                id,
+                decl.enum_backing != 0,
+            );
         }
 
         // abstract checks
@@ -648,8 +775,16 @@ impl Vm {
                 .collect();
             if !abstract_methods.is_empty() {
                 // a non-abstract class with its own abstract method
-                if let Some(m) = b.methods.values().find(|m| m.is_abstract() && m.scope == Some(id)) {
-                    if decl.methods.iter().any(|dm| dm.name.eq_ignore_ascii_case(&m.name) && dm.is_abstract()) {
+                if let Some(m) = b
+                    .methods
+                    .values()
+                    .find(|m| m.is_abstract() && m.scope == Some(id))
+                {
+                    if decl
+                        .methods
+                        .iter()
+                        .any(|dm| dm.name.eq_ignore_ascii_case(&m.name) && dm.is_abstract())
+                    {
                         self.link_error(
                             format!(
                                 "Class {} declares abstract method {}() and must therefore be declared abstract",
@@ -667,7 +802,11 @@ impl Vm {
                 if n > 3 {
                     list.push_str(", ...");
                 }
-                let what = if decl.flags & cflags::ANON != 0 { "Class" } else { "Class" };
+                let what = if decl.flags & cflags::ANON != 0 {
+                    "Class"
+                } else {
+                    "Class"
+                };
                 self.link_error(
                     format!(
                         "{what} {} contains {n} abstract method{} and must therefore be declared abstract or implement the remaining methods ({list})",
@@ -680,8 +819,12 @@ impl Vm {
             }
         }
         if decl.kind == php_ast::ClassKind::Enum && b.methods.values().any(|m| m.is_abstract()) {
-            let abstract_methods: Vec<String> =
-                b.methods.values().filter(|m| m.is_abstract()).map(|m| super::errors::func_display_name(m)).collect();
+            let abstract_methods: Vec<String> = b
+                .methods
+                .values()
+                .filter(|m| m.is_abstract())
+                .map(|m| super::errors::func_display_name(m))
+                .collect();
             let n = abstract_methods.len();
             self.link_error(
                 format!(
@@ -703,8 +846,11 @@ impl Vm {
         // ZEND_ACC_NOT_SERIALIZABLE: @not-serializable stubs, anonymous
         // classes, and anything extending them
         if decl.flags & cflags::ANON != 0
-            || parent.as_ref().is_some_and(|p| p.flags & cflags::NOT_SERIALIZABLE != 0)
-            || (decl.flags & cflags::INTERNAL != 0 && crate::builtins::stubs::is_not_serializable(&name.to_ascii_lowercase()))
+            || parent
+                .as_ref()
+                .is_some_and(|p| p.flags & cflags::NOT_SERIALIZABLE != 0)
+            || (decl.flags & cflags::INTERNAL != 0
+                && crate::builtins::stubs::is_not_serializable(&name.to_ascii_lowercase()))
         {
             flags |= cflags::NOT_SERIALIZABLE;
         }
@@ -715,7 +861,9 @@ impl Vm {
             None => None,
         });
         let builtin = builtin.or_else(|| {
-            ifaces.iter().find_map(|i| i.builtin.filter(|b| b.inherit_to_implementors))
+            ifaces
+                .iter()
+                .find_map(|i| i.builtin.filter(|b| b.inherit_to_implementors))
         });
         let ce = Rc::new(ClassEntry {
             id,
@@ -738,9 +886,21 @@ impl Vm {
             enum_backing: decl.enum_backing,
             attrs: decl.attrs.clone(),
             doc: decl.doc.clone(),
-            filename: if flags & cflags::INTERNAL != 0 { None } else { Some(decl.filename.clone()) },
-            line_start: if flags & cflags::INTERNAL != 0 { 0 } else { decl.line_start },
-            line_end: if flags & cflags::INTERNAL != 0 { 0 } else { decl.line_end },
+            filename: if flags & cflags::INTERNAL != 0 {
+                None
+            } else {
+                Some(decl.filename.clone())
+            },
+            line_start: if flags & cflags::INTERNAL != 0 {
+                0
+            } else {
+                decl.line_start
+            },
+            line_end: if flags & cflags::INTERNAL != 0 {
+                0
+            } else {
+                decl.line_end
+            },
             builtin,
             enum_cases: RefCell::new(IndexMap::new()),
         });
@@ -772,14 +932,27 @@ impl Vm {
     }
 
     /// Trait method collection with precedence/alias rules.
-    fn collect_trait_methods(&mut self, decl: &ClassDecl, traits: &[Rc<ClassEntry>], id: u32) -> Option<IndexMap<ZStr, Rc<Func>>> {
+    fn collect_trait_methods(
+        &mut self,
+        decl: &ClassDecl,
+        traits: &[Rc<ClassEntry>],
+        id: u32,
+    ) -> Option<IndexMap<ZStr, Rc<Func>>> {
         let mut out: IndexMap<ZStr, Rc<Func>> = IndexMap::new();
         // exclusions from insteadof
         let mut excluded: Vec<(u32, ZStr)> = Vec::new();
         for r in &decl.trait_rules {
-            if let TraitRule::Precedence { trait_name, method, instead_of } = r {
+            if let TraitRule::Precedence {
+                trait_name,
+                method,
+                instead_of,
+            } = r
+            {
                 let Some(t) = self.find_class(trait_name) else {
-                    self.link_error(format!("Could not find trait {}", trait_name.to_string_lossy()), decl);
+                    self.link_error(
+                        format!("Could not find trait {}", trait_name.to_string_lossy()),
+                        decl,
+                    );
                     return None;
                 };
                 if !t.is_trait() {
@@ -790,31 +963,61 @@ impl Vm {
                     return None;
                 }
                 if !traits.iter().any(|x| x.id == t.id) {
-                    self.link_error(format!("Required Trait {} wasn't added to {}", t.name.to_string_lossy(), decl.name.to_string_lossy()), decl);
+                    self.link_error(
+                        format!(
+                            "Required Trait {} wasn't added to {}",
+                            t.name.to_string_lossy(),
+                            decl.name.to_string_lossy()
+                        ),
+                        decl,
+                    );
                     return None;
                 }
                 for io in instead_of {
                     let Some(x) = self.find_class(io) else {
-                        self.link_error(format!("Could not find trait {}", io.to_string_lossy()), decl);
+                        self.link_error(
+                            format!("Could not find trait {}", io.to_string_lossy()),
+                            decl,
+                        );
                         return None;
                     };
                     if !traits.iter().any(|y| y.id == x.id) {
-                        self.link_error(format!("Required Trait {} wasn't added to {}", x.name.to_string_lossy(), decl.name.to_string_lossy()), decl);
+                        self.link_error(
+                            format!(
+                                "Required Trait {} wasn't added to {}",
+                                x.name.to_string_lossy(),
+                                decl.name.to_string_lossy()
+                            ),
+                            decl,
+                        );
                         return None;
                     }
                     excluded.push((x.id, method.to_ascii_lowercase()));
                 }
             }
         }
-        let own_lc: Vec<ZStr> = decl.methods.iter().map(|m| m.name.to_ascii_lowercase()).collect();
+        let own_lc: Vec<ZStr> = decl
+            .methods
+            .iter()
+            .map(|m| m.name.to_ascii_lowercase())
+            .collect();
         for t in traits {
             for (lc, f) in &t.methods {
-                if f.scope != Some(t.id) && f.trait_scope != Some(t.id) && f.scope.is_some_and(|s| class_by_id(s).is_trait()) == false {
+                if f.scope != Some(t.id)
+                    && f.trait_scope != Some(t.id)
+                    && f.scope.is_some_and(|s| class_by_id(s).is_trait()) == false
+                {
                     // methods the trait itself got from other traits are included
                 }
                 // aliases for this method
                 for r in &decl.trait_rules {
-                    if let TraitRule::Alias { trait_name, method, flags, alias } = r {
+                    if let TraitRule::Alias {
+                        trait_name,
+                        method,
+                        flags,
+                        alias,
+                    } = r
+                    {
                         let applies = method.eq_ignore_ascii_case(&f.name)
                             && match trait_name {
                                 Some(tn) => tn.eq_ignore_ascii_case(&t.name),
@@ -842,7 +1045,10 @@ impl Vm {
                             }
                             if let Some(existing) = out.get(&alc) {
                                 if existing.trait_scope != Some(t.id) && !existing.is_abstract() {
-                                    let et = existing.trait_scope.map(|x| class_by_id(x).name.to_string_lossy()).unwrap_or_default();
+                                    let et = existing
+                                        .trait_scope
+                                        .map(|x| class_by_id(x).name.to_string_lossy())
+                                        .unwrap_or_default();
                                     self.link_error(
                                         format!(
                                             "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
@@ -875,7 +1081,13 @@ impl Vm {
                 nf.statics = Default::default();
                 // visibility-only aliases (`m as protected`)
                 for r in &decl.trait_rules {
-                    if let TraitRule::Alias { trait_name, method, flags, alias: None } = r {
+                    if let TraitRule::Alias {
+                        trait_name,
+                        method,
+                        flags,
+                        alias: None,
+                    } = r
+                    {
                         let applies = method.eq_ignore_ascii_case(&f.name)
                             && match trait_name {
                                 Some(tn) => tn.eq_ignore_ascii_case(&t.name),
@@ -893,8 +1105,14 @@ impl Vm {
                 }
                 if let Some(existing) = out.get(lc) {
                     let existing_abstract = existing.is_abstract();
-                    if !existing_abstract && !nf.is_abstract() && existing.trait_scope != nf.trait_scope {
-                        let et = existing.trait_scope.map(|x| class_by_id(x).name.to_string_lossy()).unwrap_or_default();
+                    if !existing_abstract
+                        && !nf.is_abstract()
+                        && existing.trait_scope != nf.trait_scope
+                    {
+                        let et = existing
+                            .trait_scope
+                            .map(|x| class_by_id(x).name.to_string_lossy())
+                            .unwrap_or_default();
                         self.link_error(
                             format!(
                                 "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
@@ -918,9 +1136,17 @@ impl Vm {
         }
         // aliases referring to missing methods
         for r in &decl.trait_rules {
-            if let TraitRule::Alias { trait_name: Some(tn), method, .. } = r {
+            if let TraitRule::Alias {
+                trait_name: Some(tn),
+                method,
+                ..
+            } = r
+            {
                 if let Some(t) = traits.iter().find(|t| t.name.eq_ignore_ascii_case(tn)) {
-                    if !t.methods.contains_key(method.to_ascii_lowercase().as_bytes()) {
+                    if !t
+                        .methods
+                        .contains_key(method.to_ascii_lowercase().as_bytes())
+                    {
                         self.link_error(
                             format!(
                                 "An alias was defined for {}::{} but this method does not exist",
@@ -932,7 +1158,10 @@ impl Vm {
                         return None;
                     }
                 } else if self.find_class(tn).is_none() {
-                    self.link_error(format!("Could not find trait {}", tn.to_string_lossy()), decl);
+                    self.link_error(
+                        format!("Could not find trait {}", tn.to_string_lossy()),
+                        decl,
+                    );
                     return None;
                 }
             }
@@ -941,7 +1170,13 @@ impl Vm {
     }
 
     /// `do_inheritance_check_on_method` (subset).
-    fn check_method_inheritance(&mut self, child: &Rc<Func>, parent: &Rc<Func>, cname: &ZStr, decl: &ClassDecl) -> bool {
+    fn check_method_inheritance(
+        &mut self,
+        child: &Rc<Func>,
+        parent: &Rc<Func>,
+        cname: &ZStr,
+        decl: &ClassDecl,
+    ) -> bool {
         if parent.flags & acc::PRIVATE != 0 && !parent.is_abstract() {
             return true;
         }
@@ -983,7 +1218,10 @@ impl Vm {
             );
             return false;
         }
-        if parent.flags & acc::CTOR != 0 && !parent.is_abstract() && parent.scope.is_some_and(|s| !class_by_id(s).is_interface()) {
+        if parent.flags & acc::CTOR != 0
+            && !parent.is_abstract()
+            && parent.scope.is_some_and(|s| !class_by_id(s).is_interface())
+        {
             // constructors are exempt from signature checks
             if vis_rank(child.flags) > vis_rank(parent.flags) && child.scope != parent.scope {
                 self.link_error(
@@ -991,8 +1229,15 @@ impl Vm {
                         "Access level to {}() must be {} (as in class {}){}",
                         super::errors::func_display_name(child),
                         super::objects::visibility_str(parent.flags),
-                        parent.scope.map(|s| class_by_id(s).name.to_string_lossy()).unwrap_or_default(),
-                        if parent.flags & acc::PUBLIC != 0 { "" } else { " or weaker" }
+                        parent
+                            .scope
+                            .map(|s| class_by_id(s).name.to_string_lossy())
+                            .unwrap_or_default(),
+                        if parent.flags & acc::PUBLIC != 0 {
+                            ""
+                        } else {
+                            " or weaker"
+                        }
                     ),
                     decl,
                 );
@@ -1006,21 +1251,33 @@ impl Vm {
                     "Access level to {}() must be {} (as in class {}){}",
                     super::errors::func_display_name(child),
                     super::objects::visibility_str(parent.flags),
-                    parent.scope.map(|s| class_by_id(s).name.to_string_lossy()).unwrap_or_default(),
-                    if parent.flags & acc::PUBLIC != 0 { "" } else { " or weaker" }
+                    parent
+                        .scope
+                        .map(|s| class_by_id(s).name.to_string_lossy())
+                        .unwrap_or_default(),
+                    if parent.flags & acc::PUBLIC != 0 {
+                        ""
+                    } else {
+                        " or weaker"
+                    }
                 ),
                 decl,
             );
             return false;
         }
-        if child.scope != parent.scope && !crate::builtins::signature::compatible(self, child, parent) {
+        if child.scope != parent.scope
+            && !crate::builtins::signature::compatible(self, child, parent)
+        {
             let msg = format!(
                 "Declaration of {} must be compatible with {}",
                 crate::builtins::signature::declaration(self, child),
                 crate::builtins::signature::declaration(self, parent)
             );
             let line = child.line_start;
-            let file = child.op_array().map(|o| o.filename.clone()).unwrap_or(decl.filename.clone());
+            let file = child
+                .op_array()
+                .map(|o| o.filename.clone())
+                .unwrap_or(decl.filename.clone());
             self.error_at(E::COMPILE_ERROR, &msg, file, line);
             return false;
         }
@@ -1074,7 +1331,12 @@ impl Vm {
                     match self.eval_const_expr(e, Some(&scope), Some(ce)) {
                         Some(v) => {
                             if let Some(t) = &info.ty {
-                                let ctx = super::typecheck::TypeCtx { scope: Some(scope.clone()), called: None, strict: true, internal: None };
+                                let ctx = super::typecheck::TypeCtx {
+                                    scope: Some(scope.clone()),
+                                    called: None,
+                                    strict: true,
+                                    internal: None,
+                                };
                                 match self.verify_type(v, t, &ctx) {
                                     Ok(v) => v,
                                     Err(bad) => {
@@ -1144,12 +1406,22 @@ impl Vm {
     }
 
     /// Class constant fetch with visibility (`zend_get_class_constant_ex`).
-    pub(crate) fn class_constant(&mut self, fi: usize, ce: &Rc<ClassEntry>, name: &[u8]) -> Option<Zval> {
+    pub(crate) fn class_constant(
+        &mut self,
+        fi: usize,
+        ce: &Rc<ClassEntry>,
+        name: &[u8],
+    ) -> Option<Zval> {
         let scope = self.scope_of(fi);
         self.class_constant_scoped(ce, name, scope.as_ref())
     }
 
-    pub fn class_constant_scoped(&mut self, ce: &Rc<ClassEntry>, name: &[u8], scope: Option<&Rc<ClassEntry>>) -> Option<Zval> {
+    pub fn class_constant_scoped(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> Option<Zval> {
         let Some(c) = ce.consts.get(name).cloned() else {
             let mut m = b"Undefined constant ".to_vec();
             m.extend_from_slice(&ce.name);
@@ -1187,7 +1459,9 @@ impl Vm {
         if !v.is_undef() {
             return Some(v);
         }
-        let Some(e) = c.expr.clone() else { return Some(Zval::Null) };
+        let Some(e) = c.expr.clone() else {
+            return Some(Zval::Null);
+        };
         if c.evaluating.get() {
             let owner = class_by_id(c.ce);
             self.plain_error(format!(
@@ -1203,7 +1477,12 @@ impl Vm {
         c.evaluating.set(false);
         let v = r?;
         if let Some(t) = &c.ty {
-            let ctx = super::typecheck::TypeCtx { scope: Some(owner.clone()), called: None, strict: true, internal: None };
+            let ctx = super::typecheck::TypeCtx {
+                scope: Some(owner.clone()),
+                called: None,
+                strict: true,
+                internal: None,
+            };
             match self.verify_type(v.clone(), t, &ctx) {
                 Ok(v2) => {
                     *c.value.borrow_mut() = v2.clone();
@@ -1250,7 +1529,12 @@ fn rebind_hooks(h: &[Option<Rc<Func>>; 2], id: u32) -> [Option<Rc<Func>>; 2] {
 }
 
 pub(crate) fn build_magic(methods: &IndexMap<ZStr, Rc<Func>>) -> Magic {
-    let get = |n: &[u8]| methods.get(n).cloned().filter(|f| !matches!(f.body, FuncBody::None) || true);
+    let get = |n: &[u8]| {
+        methods
+            .get(n)
+            .cloned()
+            .filter(|f| !matches!(f.body, FuncBody::None) || true)
+    };
     Magic {
         ctor: get(b"__construct"),
         dtor: get(b"__destruct"),

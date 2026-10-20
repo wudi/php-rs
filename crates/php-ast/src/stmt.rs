@@ -181,8 +181,17 @@ pub struct ClassConstDecl {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum TraitAdaptation {
-    Precedence { trait_name: Name, method: Bytes, instead_of: Vec<Name> },
-    Alias { trait_name: Option<Name>, method: Bytes, modifiers: Modifiers, alias: Option<Bytes> },
+    Precedence {
+        trait_name: Name,
+        method: Bytes,
+        instead_of: Vec<Name>,
+    },
+    Alias {
+        trait_name: Option<Name>,
+        method: Bytes,
+        modifiers: Modifiers,
+        alias: Option<Bytes>,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -200,11 +209,28 @@ pub struct Method {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Member {
-    Properties { attrs: Vec<Attribute>, modifiers: Modifiers, ty: Option<Type>, props: Vec<PropDecl> },
-    Consts { attrs: Vec<Attribute>, modifiers: Modifiers, ty: Option<Type>, consts: Vec<ClassConstDecl> },
+    Properties {
+        attrs: Vec<Attribute>,
+        modifiers: Modifiers,
+        ty: Option<Type>,
+        props: Vec<PropDecl>,
+    },
+    Consts {
+        attrs: Vec<Attribute>,
+        modifiers: Modifiers,
+        ty: Option<Type>,
+        consts: Vec<ClassConstDecl>,
+    },
     Method(Method),
-    UseTrait { traits: Vec<Name>, adaptations: Vec<TraitAdaptation> },
-    EnumCase { attrs: Vec<Attribute>, name: Bytes, value: Option<Expr> },
+    UseTrait {
+        traits: Vec<Name>,
+        adaptations: Vec<TraitAdaptation>,
+    },
+    EnumCase {
+        attrs: Vec<Attribute>,
+        name: Bytes,
+        value: Option<Expr>,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -213,11 +239,25 @@ pub enum StmtKind {
     Echo(Vec<Expr>),
     InlineHtml(Bytes),
     Block(Vec<Stmt>),
-    If { branches: Vec<IfBranch>, else_body: Option<Vec<Stmt>> },
+    If {
+        branches: Vec<IfBranch>,
+        else_body: Option<Vec<Stmt>>,
+    },
     While(Expr, Vec<Stmt>),
     DoWhile(Vec<Stmt>, Expr),
-    For { init: Vec<Expr>, cond: Vec<Expr>, step: Vec<Expr>, body: Vec<Stmt> },
-    Foreach { subject: Expr, key: Option<Expr>, value: Expr, by_ref: bool, body: Vec<Stmt> },
+    For {
+        init: Vec<Expr>,
+        cond: Vec<Expr>,
+        step: Vec<Expr>,
+        body: Vec<Stmt>,
+    },
+    Foreach {
+        subject: Expr,
+        key: Option<Expr>,
+        value: Expr,
+        by_ref: bool,
+        body: Vec<Stmt>,
+    },
     Switch(Expr, Vec<SwitchCase>),
     Break(Option<Expr>),
     Continue(Option<Expr>),
@@ -226,14 +266,21 @@ pub enum StmtKind {
     Global(Vec<Expr>),
     Static(Vec<StaticVar>),
     Unset(Vec<Expr>),
-    Try { body: Vec<Stmt>, catches: Vec<CatchClause>, finally: Option<Vec<Stmt>> },
+    Try {
+        body: Vec<Stmt>,
+        catches: Vec<CatchClause>,
+        finally: Option<Vec<Stmt>>,
+    },
     Declare(Vec<ConstItem>, Option<Vec<Stmt>>),
     Goto(Bytes),
     Label(Bytes),
     Function(FuncDecl),
     Class(ClassDecl),
     Const(Vec<ConstItem>),
-    Namespace { name: Option<Name>, body: Option<Vec<Stmt>> },
+    Namespace {
+        name: Option<Name>,
+        body: Option<Vec<Stmt>>,
+    },
     Use(Vec<UseItem>),
     HaltCompiler(usize),
     Nop,

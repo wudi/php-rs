@@ -12,7 +12,12 @@ use crate::constexpr::{CClass, CExpr};
 use crate::zval::{ZStr, Zval};
 
 impl Vm {
-    fn cclass(&mut self, c: &CClass, scope: Option<&Rc<ClassEntry>>, called: Option<&Rc<ClassEntry>>) -> Option<Rc<ClassEntry>> {
+    fn cclass(
+        &mut self,
+        c: &CClass,
+        scope: Option<&Rc<ClassEntry>>,
+        called: Option<&Rc<ClassEntry>>,
+    ) -> Option<Rc<ClassEntry>> {
         match c {
             CClass::Named(n) => self.lookup_class_or_error(n),
             CClass::SelfRef => match scope {
@@ -25,7 +30,9 @@ impl Vm {
             CClass::Parent => match scope.and_then(|s| s.parent.clone()) {
                 Some(p) => Some(p),
                 None => {
-                    self.plain_error("Cannot access \"parent\" when current class scope has no parent");
+                    self.plain_error(
+                        "Cannot access \"parent\" when current class scope has no parent",
+                    );
                     None
                 }
             },
@@ -40,7 +47,12 @@ impl Vm {
     }
 
     /// Evaluate a constant expression. None = exception thrown.
-    pub fn eval_const_expr(&mut self, e: &CExpr, scope: Option<&Rc<ClassEntry>>, called: Option<&Rc<ClassEntry>>) -> Option<Zval> {
+    pub fn eval_const_expr(
+        &mut self,
+        e: &CExpr,
+        scope: Option<&Rc<ClassEntry>>,
+        called: Option<&Rc<ClassEntry>>,
+    ) -> Option<Zval> {
         Some(match e {
             CExpr::Lit(v) => v.clone(),
             CExpr::Const { name, fallback } => {
@@ -50,7 +62,10 @@ impl Vm {
                     v
                 } else {
                     if self.exception.is_none() {
-                        self.plain_error(format!("Undefined constant \"{}\"", name.to_string_lossy()));
+                        self.plain_error(format!(
+                            "Undefined constant \"{}\"",
+                            name.to_string_lossy()
+                        ));
                     }
                     return None;
                 }
@@ -59,7 +74,10 @@ impl Vm {
                 let ce = self.cclass(class, scope, called)?;
                 let n = self.eval_const_expr(name, scope, called)?;
                 let Zval::Str(n) = n else {
-                    self.type_error(format!("Cannot use value of type {} as class constant name", n.value_name()));
+                    self.type_error(format!(
+                        "Cannot use value of type {} as class constant name",
+                        n.value_name()
+                    ));
                     return None;
                 };
                 self.class_constant_scoped(&ce, &n, scope)?
@@ -159,7 +177,9 @@ impl Vm {
                                 }
                             }
                             _ => {
-                                self.plain_error("Only arrays can be unpacked in constant expression");
+                                self.plain_error(
+                                    "Only arrays can be unpacked in constant expression",
+                                );
                                 return None;
                             }
                         }
@@ -228,7 +248,10 @@ impl Vm {
                                         call.args[i] = v.clone();
                                     }
                                     None => {
-                                        self.plain_error(format!("Unknown named parameter ${}", s.to_string_lossy()));
+                                        self.plain_error(format!(
+                                            "Unknown named parameter ${}",
+                                            s.to_string_lossy()
+                                        ));
                                         return None;
                                     }
                                 }
@@ -246,13 +269,19 @@ impl Vm {
                 }
                 Zval::Obj(o)
             }
-            CExpr::Prop { obj, name, nullsafe } => {
+            CExpr::Prop {
+                obj,
+                name,
+                nullsafe,
+            } => {
                 let o = self.eval_const_expr(obj, scope, called)?;
                 if *nullsafe && o.is_null() {
                     return Some(Zval::Null);
                 }
                 let n = self.eval_const_expr(name, scope, called)?;
-                let Some(n) = self.to_zstr(&n) else { return None };
+                let Some(n) = self.to_zstr(&n) else {
+                    return None;
+                };
                 match &o {
                     Zval::Obj(ob) if ob.ce().is_enum() => {
                         let ob = ob.clone();
@@ -290,14 +319,19 @@ impl Vm {
                 Zval::Obj(c)
             }
             CExpr::FuncRef { name, fallback } => {
-                let f = self.find_function(name).or_else(|| fallback.as_ref().and_then(|fb| self.find_function(fb)));
+                let f = self
+                    .find_function(name)
+                    .or_else(|| fallback.as_ref().and_then(|fb| self.find_function(fb)));
                 match f {
                     Some(f) => {
                         let call = super::Call::new(f);
                         Zval::Obj(self.closure_from_call(call)?)
                     }
                     None => {
-                        self.plain_error(format!("Call to undefined function {}()", name.to_string_lossy()));
+                        self.plain_error(format!(
+                            "Call to undefined function {}()",
+                            name.to_string_lossy()
+                        ));
                         return None;
                     }
                 }
@@ -320,7 +354,12 @@ impl Vm {
     }
 
     /// `??` left side: missing keys/props are null without warnings.
-    fn eval_const_expr_is(&mut self, e: &CExpr, scope: Option<&Rc<ClassEntry>>, called: Option<&Rc<ClassEntry>>) -> Option<Zval> {
+    fn eval_const_expr_is(
+        &mut self,
+        e: &CExpr,
+        scope: Option<&Rc<ClassEntry>>,
+        called: Option<&Rc<ClassEntry>>,
+    ) -> Option<Zval> {
         match e {
             CExpr::Dim(a, k) => {
                 let c = self.eval_const_expr_is(a, scope, called)?;

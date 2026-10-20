@@ -68,7 +68,11 @@ pub fn numeric_key(b: &[u8]) -> Option<i64> {
     let mut v: i64 = 0;
     for &c in digits {
         let d = (c - b'0') as i64;
-        v = if neg { v.checked_mul(10)?.checked_sub(d)? } else { v.checked_mul(10)?.checked_add(d)? };
+        v = if neg {
+            v.checked_mul(10)?.checked_sub(d)?
+        } else {
+            v.checked_mul(10)?.checked_add(d)?
+        };
     }
     Some(v)
 }
@@ -89,7 +93,10 @@ fn hash_bytes(b: &[u8]) -> u64 {
     let mut h: u64 = 0x1319_8a2e_0370_7344 ^ b.len() as u64;
     let mut chunks = b.chunks_exact(8);
     for c in &mut chunks {
-        h = fold_mul(h ^ u64::from_le_bytes(c.try_into().unwrap()), 0x9e37_79b9_7f4a_7c15);
+        h = fold_mul(
+            h ^ u64::from_le_bytes(c.try_into().unwrap()),
+            0x9e37_79b9_7f4a_7c15,
+        );
     }
     let rest = chunks.remainder();
     if !rest.is_empty() {
@@ -153,14 +160,23 @@ impl ZArray {
     }
 
     pub fn with_capacity(n: usize) -> ZArray {
-        ZArray { data: Vec::with_capacity(n), ..ZArray::new() }
+        ZArray {
+            data: Vec::with_capacity(n),
+            ..ZArray::new()
+        }
     }
 
     /// A packed list `[v0, v1, ...]`.
     pub fn from_list(vals: Vec<Zval>) -> ZArray {
         let n = vals.len();
-        let data: Vec<Bucket> =
-            vals.into_iter().enumerate().map(|(i, v)| Bucket { key: Key::Int(i as i64), val: v }).collect();
+        let data: Vec<Bucket> = vals
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| Bucket {
+                key: Key::Int(i as i64),
+                val: v,
+            })
+            .collect();
         ZArray {
             data,
             index: None,
@@ -212,14 +228,19 @@ impl ZArray {
             None => match k {
                 Key::Int(i) if *i >= 0 && (*i as usize) < self.data.len() => {
                     let p = *i as usize;
-                    if self.data[p].val.is_undef() { None } else { Some(p) }
+                    if self.data[p].val.is_undef() {
+                        None
+                    } else {
+                        Some(p)
+                    }
                 }
                 _ => None,
             },
             Some(ix) => {
                 let h = hash_key(k);
                 let data = &self.data;
-                ix.find(h, |&p| data[p as usize].key == *k).map(|&p| p as usize)
+                ix.find(h, |&p| data[p as usize].key == *k)
+                    .map(|&p| p as usize)
             }
         }
     }
@@ -228,7 +249,11 @@ impl ZArray {
         let ix = self.index.as_ref()?;
         let h = hash_bytes(k);
         let data = &self.data;
-        ix.find(h, |&p| matches!(&data[p as usize].key, Key::Str(s) if s.as_bytes() == k)).map(|&p| p as usize)
+        ix.find(
+            h,
+            |&p| matches!(&data[p as usize].key, Key::Str(s) if s.as_bytes() == k),
+        )
+        .map(|&p| p as usize)
     }
 
     #[inline]
@@ -276,7 +301,11 @@ impl ZArray {
             self.data.retain(|b| !b.val.is_undef());
             self.generation = self.generation.wrapping_add(1);
             self.ip = match ip_key {
-                Some(k) => self.data.iter().position(|b| b.key == k).unwrap_or(self.data.len()) as u32,
+                Some(k) => self
+                    .data
+                    .iter()
+                    .position(|b| b.key == k)
+                    .unwrap_or(self.data.len()) as u32,
                 None => self.data.len() as u32,
             };
         }
@@ -326,7 +355,10 @@ impl ZArray {
         let h = hash_key(&key);
         self.data.push(Bucket { key, val });
         let data = &self.data;
-        self.index.as_mut().unwrap().insert_unique(h, p as u32, |&q| hash_key(&data[q as usize].key));
+        self.index
+            .as_mut()
+            .unwrap()
+            .insert_unique(h, p as u32, |&q| hash_key(&data[q as usize].key));
         self.n_live += 1;
         p
     }
@@ -352,9 +384,15 @@ impl ZArray {
                 if i == len || (i > len && i - len <= 8 && i <= 2 * len + 8) {
                     while (self.data.len() as i64) < i {
                         let hole = self.data.len() as i64;
-                        self.data.push(Bucket { key: Key::Int(hole), val: Zval::Undef });
+                        self.data.push(Bucket {
+                            key: Key::Int(hole),
+                            val: Zval::Undef,
+                        });
                     }
-                    self.data.push(Bucket { key: Key::Int(i), val: default });
+                    self.data.push(Bucket {
+                        key: Key::Int(i),
+                        val: default,
+                    });
                     self.n_live += 1;
                     return (self.data.len() - 1, true);
                 }
@@ -427,10 +465,16 @@ impl ZArray {
     // ---- iteration --------------------------------------------------------
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Key, &Zval)> {
-        self.data.iter().filter(|b| !b.val.is_undef()).map(|b| (&b.key, &b.val))
+        self.data
+            .iter()
+            .filter(|b| !b.val.is_undef())
+            .map(|b| (&b.key, &b.val))
     }
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Key, &mut Zval)> {
-        self.data.iter_mut().filter(|b| !b.val.is_undef()).map(|b| (&b.key, &mut b.val))
+        self.data
+            .iter_mut()
+            .filter(|b| !b.val.is_undef())
+            .map(|b| (&b.key, &mut b.val))
     }
     pub fn keys(&self) -> impl Iterator<Item = &Key> {
         self.iter().map(|(k, _)| k)
@@ -474,11 +518,17 @@ impl ZArray {
     }
     #[inline]
     pub fn entry_at(&self, p: usize) -> Option<(&Key, &Zval)> {
-        self.data.get(p).filter(|b| !b.val.is_undef()).map(|b| (&b.key, &b.val))
+        self.data
+            .get(p)
+            .filter(|b| !b.val.is_undef())
+            .map(|b| (&b.key, &b.val))
     }
     #[inline]
     pub fn entry_at_mut(&mut self, p: usize) -> Option<(&Key, &mut Zval)> {
-        self.data.get_mut(p).filter(|b| !b.val.is_undef()).map(|b| (&b.key, &mut b.val))
+        self.data
+            .get_mut(p)
+            .filter(|b| !b.val.is_undef())
+            .map(|b| (&b.key, &mut b.val))
     }
 
     // ---- internal pointer (current/next/reset/end) --------------------------
@@ -522,17 +572,25 @@ impl ZArray {
     /// Take all live entries out, leaving the array empty.
     pub fn take_entries(&mut self) -> Vec<(Key, Zval)> {
         let data = std::mem::take(&mut self.data);
-        let (generation, foreach_offset, foreach_epoch) = (self.generation, self.foreach_offset, self.foreach_epoch);
+        let (generation, foreach_offset, foreach_epoch) =
+            (self.generation, self.foreach_offset, self.foreach_epoch);
         *self = ZArray::new();
         self.generation = generation;
         self.foreach_offset = foreach_offset;
         self.foreach_epoch = foreach_epoch;
-        data.into_iter().filter(|b| !b.val.is_undef()).map(|b| (b.key, b.val)).collect()
+        data.into_iter()
+            .filter(|b| !b.val.is_undef())
+            .map(|b| (b.key, b.val))
+            .collect()
     }
 
     /// Reset `nNextFreeElement` after renumbering (array_values-like ops).
     pub fn set_next_free(&mut self, n: i64) {
-        self.next_free = if n == 0 && self.n_live == 0 { None } else { Some(n) };
+        self.next_free = if n == 0 && self.n_live == 0 {
+            None
+        } else {
+            Some(n)
+        };
     }
 }
 

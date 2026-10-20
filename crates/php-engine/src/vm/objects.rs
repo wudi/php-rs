@@ -3,12 +3,12 @@
 
 use std::rc::Rc;
 
-use super::paths::{follow, FetchMode, Keep, Loc};
 use super::Vm;
+use super::paths::{FetchMode, Keep, Loc, follow};
 use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, PropInfo};
-use crate::func::{acc, Func};
-use crate::object::{Extra, ZObj, SLOT_RO_INIT, SLOT_UNSET};
+use crate::func::{Func, acc};
+use crate::object::{Extra, SLOT_RO_INIT, SLOT_UNSET, ZObj};
 use crate::zval::{ZRef, ZStr, Zval};
 
 const GUARD_GET: u8 = 1;
@@ -79,20 +79,30 @@ impl Vm {
     }
 
     /// `zend_get_property_offset`.
-    pub(crate) fn prop_lookup(&mut self, ce: &Rc<ClassEntry>, name: &[u8], scope: Option<&Rc<ClassEntry>>) -> PropLookup {
+    pub(crate) fn prop_lookup(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> PropLookup {
         let Some(info) = ce.props.get(name).cloned() else {
             return PropLookup::Dynamic;
         };
         let mut info = info;
         let mut flags = info.flags;
-        if flags & (acc::CHANGED | acc::PRIVATE | acc::PROTECTED) != 0 && scope.map(|s| s.id) != Some(info.ce) {
+        if flags & (acc::CHANGED | acc::PRIVATE | acc::PROTECTED) != 0
+            && scope.map(|s| s.id) != Some(info.ce)
+        {
             let mut resolved = false;
             if flags & acc::CHANGED != 0 {
                 // a private property of the (ancestor) scope class
                 if let Some(s) = scope {
                     if ce.instance_of(s) {
                         if let Some(p) = s.props.get(name) {
-                            if p.ce == s.id && p.flags & acc::PRIVATE != 0 && (p.flags & acc::STATIC == 0 || flags & acc::STATIC != 0) {
+                            if p.ce == s.id
+                                && p.flags & acc::PRIVATE != 0
+                                && (p.flags & acc::STATIC == 0 || flags & acc::STATIC != 0)
+                            {
                                 info = p.clone();
                                 flags = info.flags;
                                 resolved = true;
@@ -144,7 +154,10 @@ impl Vm {
     }
 
     fn guard_active(o: &ZObj, name: &[u8], kind: u8) -> bool {
-        o.guards.borrow().iter().any(|(n, k)| n.as_bytes() == name && k & kind != 0)
+        o.guards
+            .borrow()
+            .iter()
+            .any(|(n, k)| n.as_bytes() == name && k & kind != 0)
     }
 
     fn guard_set(o: &ZObj, name: &ZStr, kind: u8, on: bool) {
@@ -163,7 +176,14 @@ impl Vm {
         }
     }
 
-    fn call_magic(&mut self, o: &ZObj, f: &Rc<Func>, name: &ZStr, kind: u8, args: Vec<Zval>) -> Option<Zval> {
+    fn call_magic(
+        &mut self,
+        o: &ZObj,
+        f: &Rc<Func>,
+        name: &ZStr,
+        kind: u8,
+        args: Vec<Zval>,
+    ) -> Option<Zval> {
         Self::guard_set(o, name, kind, true);
         let r = self.call_method_func(o.clone(), f.clone(), args);
         Self::guard_set(o, name, kind, false);
@@ -209,7 +229,10 @@ impl Vm {
                         Zval::Undef | Zval::Null => "null".to_string(),
                         v => v.value_name(),
                     };
-                    self.warn(format!("Attempt to read property \"{}\" on {t}", name.to_string_lossy()));
+                    self.warn(format!(
+                        "Attempt to read property \"{}\" on {t}",
+                        name.to_string_lossy()
+                    ));
                 }
                 Zval::Null
             }
@@ -217,7 +240,13 @@ impl Vm {
     }
 
     /// `zend_std_read_property`.
-    pub fn read_property(&mut self, o: &ZObj, name: &ZStr, scope: Option<&Rc<ClassEntry>>, is: bool) -> Zval {
+    pub fn read_property(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        scope: Option<&Rc<ClassEntry>>,
+        is: bool,
+    ) -> Zval {
         if let Some(r) = crate::builtins::classes::read_property_hook(self, o, name, is) {
             return r;
         }
@@ -259,7 +288,9 @@ impl Vm {
             PropLookup::Wrong(info) => {
                 if let Some(g) = ce.magic.get.clone() {
                     if !Self::guard_active(o, name, GUARD_GET) {
-                        return self.call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())]).unwrap_or(Zval::Null);
+                        return self
+                            .call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())])
+                            .unwrap_or(Zval::Null);
                     }
                 }
                 if !is {
@@ -275,7 +306,13 @@ impl Vm {
         if is {
             if let Some(isset) = ce.magic.isset.clone() {
                 if !Self::guard_active(o, name, GUARD_ISSET) {
-                    let r = self.call_magic(o, &isset, name, GUARD_ISSET, vec![Zval::Str(name.clone())]);
+                    let r = self.call_magic(
+                        o,
+                        &isset,
+                        name,
+                        GUARD_ISSET,
+                        vec![Zval::Str(name.clone())],
+                    );
                     match r {
                         Some(v) if super::ops::truthy(&v) => {}
                         _ => return Zval::Null,
@@ -287,7 +324,9 @@ impl Vm {
         }
         if let Some(g) = ce.magic.get.clone() {
             if !Self::guard_active(o, name, GUARD_GET) {
-                return self.call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())]).unwrap_or(Zval::Null);
+                return self
+                    .call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())])
+                    .unwrap_or(Zval::Null);
             }
         }
         if crate::builtins::lazy::is_lazy_uninit(o) {
@@ -330,7 +369,13 @@ impl Vm {
                 if cur_undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
                     if let Some(s) = ce.magic.set.clone() {
                         if !Self::guard_active(o, name, GUARD_SET) {
-                            self.call_magic(o, &s, name, GUARD_SET, vec![Zval::Str(name.clone()), v.clone()])?;
+                            self.call_magic(
+                                o,
+                                &s,
+                                name,
+                                GUARD_SET,
+                                vec![Zval::Str(name.clone()), v.clone()],
+                            )?;
                             return Some(v);
                         }
                     }
@@ -354,7 +399,11 @@ impl Vm {
                 Some(self.assign_to_slot(slot, v))
             }
             PropLookup::Dynamic => {
-                let exists = o.dyn_props.borrow().as_ref().is_some_and(|d| d.get_str(name).is_some());
+                let exists = o
+                    .dyn_props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|d| d.get_str(name).is_some());
                 if exists {
                     let mut keep = Vec::new();
                     let p: *mut Zval = {
@@ -367,7 +416,13 @@ impl Vm {
                 }
                 if let Some(s) = ce.magic.set.clone() {
                     if !Self::guard_active(o, name, GUARD_SET) {
-                        self.call_magic(o, &s, name, GUARD_SET, vec![Zval::Str(name.clone()), v.clone()])?;
+                        self.call_magic(
+                            o,
+                            &s,
+                            name,
+                            GUARD_SET,
+                            vec![Zval::Str(name.clone()), v.clone()],
+                        )?;
                         return Some(v);
                     }
                 }
@@ -387,7 +442,13 @@ impl Vm {
             PropLookup::Wrong(info) => {
                 if let Some(s) = ce.magic.set.clone() {
                     if !Self::guard_active(o, name, GUARD_SET) {
-                        self.call_magic(o, &s, name, GUARD_SET, vec![Zval::Str(name.clone()), v.clone()])?;
+                        self.call_magic(
+                            o,
+                            &s,
+                            name,
+                            GUARD_SET,
+                            vec![Zval::Str(name.clone()), v.clone()],
+                        )?;
                         return Some(v);
                     }
                 }
@@ -409,7 +470,8 @@ impl Vm {
     ) -> Option<bool> {
         let decl = crate::class::class_by_id(info.ce);
         if info.is_readonly() {
-            let initialized = !o.props.borrow()[slot].is_undef() || o.slot_flags.borrow()[slot] & SLOT_RO_INIT != 0;
+            let initialized = !o.props.borrow()[slot].is_undef()
+                || o.slot_flags.borrow()[slot] & SLOT_RO_INIT != 0;
             if initialized && !crate::builtins::classes::in_clone_scope(self, o) {
                 self.plain_error(format!(
                     "Cannot modify readonly property {}::${}",
@@ -422,7 +484,10 @@ impl Vm {
             let ok_scope = match scope {
                 Some(s) => {
                     s.id == decl.id
-                        || (info.flags & acc::PRIVATE_SET == 0 && info.flags & acc::PRIVATE == 0 && s.instance_of(&decl) && false)
+                        || (info.flags & acc::PRIVATE_SET == 0
+                            && info.flags & acc::PRIVATE == 0
+                            && s.instance_of(&decl)
+                            && false)
                         || (info.flags & (acc::PROTECTED_SET) != 0 && s.instance_of(&decl))
                 }
                 None => false,
@@ -462,7 +527,11 @@ impl Vm {
                 None => false,
             };
             if !ok {
-                let vis = if set_vis == acc::PRIVATE_SET { "private(set)" } else { "protected(set)" };
+                let vis = if set_vis == acc::PRIVATE_SET {
+                    "private(set)"
+                } else {
+                    "protected(set)"
+                };
                 let from = match scope {
                     Some(s) => format!("scope {}", s.name.to_string_lossy()),
                     None => "global scope".to_string(),
@@ -481,7 +550,10 @@ impl Vm {
     /// Dynamic property creation checks/deprecation. Ok(false) = error.
     fn check_dynamic_creation(&mut self, o: &ZObj, name: &[u8]) -> Option<bool> {
         let ce = o.ce().clone();
-        if ce.flags & crate::class::cflags::READONLY != 0 || ce.is_enum() || ce.flags & crate::class::cflags::NO_DYNAMIC_PROPERTIES != 0 {
+        if ce.flags & crate::class::cflags::READONLY != 0
+            || ce.is_enum()
+            || ce.flags & crate::class::cflags::NO_DYNAMIC_PROPERTIES != 0
+        {
             self.plain_error(format!(
                 "Cannot create dynamic property {}::${}",
                 ce.name.to_string_lossy(),
@@ -507,7 +579,13 @@ impl Vm {
         self.check_dynamic_creation(o, name)
     }
 
-    pub(crate) fn write_property_ref(&mut self, fi: usize, o: &ZObj, name: &ZStr, r: ZRef) -> Option<Zval> {
+    pub(crate) fn write_property_ref(
+        &mut self,
+        fi: usize,
+        o: &ZObj,
+        name: &ZStr,
+        r: ZRef,
+    ) -> Option<Zval> {
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, scope.as_ref()) {
@@ -540,7 +618,14 @@ impl Vm {
     }
 
     /// `get_property_ptr_ptr` for W/RW/UNSET fetch chains.
-    pub(crate) fn property_location(&mut self, fi: usize, o: &ZObj, name: &ZStr, mode: FetchMode, keep: &mut Vec<Keep>) -> Loc {
+    pub(crate) fn property_location(
+        &mut self,
+        fi: usize,
+        o: &ZObj,
+        name: &ZStr,
+        mode: FetchMode,
+        keep: &mut Vec<Keep>,
+    ) -> Loc {
         if crate::builtins::serialize::is_incomplete_obj(o) {
             crate::builtins::serialize::incomplete_throw(self, o, "modify a property");
             return Loc::Err;
@@ -552,7 +637,10 @@ impl Vm {
                 let undef = o.props.borrow()[i].is_undef();
                 if undef {
                     let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
-                    if (info.ty.is_none() || was_unset) && ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
+                    if (info.ty.is_none() || was_unset)
+                        && ce.magic.get.is_some()
+                        && !Self::guard_active(o, name, GUARD_GET)
+                    {
                         return self.magic_get_for_write(o, name);
                     }
                     if mode == FetchMode::Unset {
@@ -591,7 +679,11 @@ impl Vm {
                 Loc::Ptr(unsafe { follow(p, keep) })
             }
             PropLookup::Dynamic => {
-                let has = o.dyn_props.borrow().as_ref().is_some_and(|d| d.get_str(name).is_some());
+                let has = o
+                    .dyn_props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|d| d.get_str(name).is_some());
                 if has {
                     let p: *mut Zval = {
                         let mut d = o.dyn_props.borrow_mut();
@@ -645,7 +737,13 @@ impl Vm {
         }
     }
 
-    fn check_write_visibility_quiet(&mut self, info: &PropInfo, ce: &Rc<ClassEntry>, name: &[u8], scope: Option<&Rc<ClassEntry>>) -> bool {
+    fn check_write_visibility_quiet(
+        &mut self,
+        info: &PropInfo,
+        ce: &Rc<ClassEntry>,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> bool {
         let set_vis = info.flags & acc::PPP_SET_MASK;
         if set_vis == 0 || set_vis == acc::PUBLIC_SET || info.is_readonly() {
             return true;
@@ -662,7 +760,11 @@ impl Vm {
             None => false,
         };
         if !ok {
-            let vis = if set_vis == acc::PRIVATE_SET { "private(set)" } else { "protected(set)" };
+            let vis = if set_vis == acc::PRIVATE_SET {
+                "private(set)"
+            } else {
+                "protected(set)"
+            };
             let from = match scope {
                 Some(s) => format!("scope {}", s.name.to_string_lossy()),
                 None => "global scope".to_string(),
@@ -695,7 +797,13 @@ impl Vm {
         }
     }
 
-    pub(crate) fn property_slot_for_ref(&mut self, fi: usize, o: &ZObj, name: &ZStr, keep: &mut Vec<Keep>) -> Loc {
+    pub(crate) fn property_slot_for_ref(
+        &mut self,
+        fi: usize,
+        o: &ZObj,
+        name: &ZStr,
+        keep: &mut Vec<Keep>,
+    ) -> Loc {
         let loc = self.property_location(fi, o, name, FetchMode::W, keep);
         // property_location follows refs; we need the slot itself
         if let Loc::Ptr(_) = loc {
@@ -721,7 +829,14 @@ impl Vm {
         loc
     }
 
-    pub(crate) fn property_compound_assign(&mut self, fi: usize, o: &ZObj, name: &ZStr, code: crate::opcode::Opcode, v: Zval) -> Option<Zval> {
+    pub(crate) fn property_compound_assign(
+        &mut self,
+        fi: usize,
+        o: &ZObj,
+        name: &ZStr,
+        code: crate::opcode::Opcode,
+        v: Zval,
+    ) -> Option<Zval> {
         let mut keep = vec![Keep::Obj(o.clone())];
         let scope = self.scope_of(fi);
         let info = match self.prop_lookup(o.ce(), name, scope.as_ref()) {
@@ -735,8 +850,13 @@ impl Vm {
                 if self.exception.is_some() {
                     return None;
                 }
-                let r = match info.as_ref().and_then(|i| i.ty.clone().map(|t| (i.clone(), t))) {
-                    Some((i, t)) => self.coerce_prop_value_strict(&i, &t, r, self.frame_strict(fi))?,
+                let r = match info
+                    .as_ref()
+                    .and_then(|i| i.ty.clone().map(|t| (i.clone(), t)))
+                {
+                    Some((i, t)) => {
+                        self.coerce_prop_value_strict(&i, &t, r, self.frame_strict(fi))?
+                    }
                     None => r,
                 };
                 Some(self.assign_to_slot(p, r))
@@ -754,7 +874,14 @@ impl Vm {
         }
     }
 
-    pub(crate) fn property_incdec(&mut self, fi: usize, o: &ZObj, name: &ZStr, inc: bool, pre: bool) -> Option<Zval> {
+    pub(crate) fn property_incdec(
+        &mut self,
+        fi: usize,
+        o: &ZObj,
+        name: &ZStr,
+        inc: bool,
+        pre: bool,
+    ) -> Option<Zval> {
         let mut keep = vec![Keep::Obj(o.clone())];
         let scope = self.scope_of(fi);
         let info = match self.prop_lookup(o.ce(), name, scope.as_ref()) {
@@ -764,11 +891,18 @@ impl Vm {
         match self.property_location(fi, o, name, FetchMode::Rw, &mut keep) {
             Loc::Ptr(p) => {
                 let old = unsafe { (*p).clone() };
-                let new = if inc { self.increment(&old) } else { self.decrement(&old) };
+                let new = if inc {
+                    self.increment(&old)
+                } else {
+                    self.decrement(&old)
+                };
                 if self.exception.is_some() {
                     return None;
                 }
-                let new = match info.as_ref().and_then(|i| i.ty.clone().map(|t| (i.clone(), t))) {
+                let new = match info
+                    .as_ref()
+                    .and_then(|i| i.ty.clone().map(|t| (i.clone(), t)))
+                {
                     Some((i, t)) => self.coerce_prop_incdec(&i, &t, new, inc)?,
                     None => new,
                 };
@@ -777,7 +911,11 @@ impl Vm {
             }
             Loc::Temp(cur) => {
                 let old = cur.deref();
-                let new = if inc { self.increment(&old) } else { self.decrement(&old) };
+                let new = if inc {
+                    self.increment(&old)
+                } else {
+                    self.decrement(&old)
+                };
                 if self.exception.is_some() {
                     return None;
                 }
@@ -796,7 +934,13 @@ impl Vm {
         self.isset_property_scoped(o, name, scope.as_ref(), check_empty)
     }
 
-    pub fn isset_property_scoped(&mut self, o: &ZObj, name: &ZStr, scope: Option<&Rc<ClassEntry>>, check_empty: bool) -> bool {
+    pub fn isset_property_scoped(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        scope: Option<&Rc<ClassEntry>>,
+        check_empty: bool,
+    ) -> bool {
         if let Some(r) = crate::builtins::classes::isset_property_hook(self, o, name, check_empty) {
             return r;
         }
@@ -816,19 +960,32 @@ impl Vm {
                     None
                 }
             }
-            PropLookup::Dynamic => o.dyn_props.borrow().as_ref().and_then(|d| d.get_str(name).cloned()).map(|v| v.deref()),
+            PropLookup::Dynamic => o
+                .dyn_props
+                .borrow()
+                .as_ref()
+                .and_then(|d| d.get_str(name).cloned())
+                .map(|v| v.deref()),
             PropLookup::Hooked(info) => {
                 if info.hooks[0].is_none() {
                     None
                 } else {
                     let v = self.read_hooked_property(o, &info, name, true);
-                    return if check_empty { !super::ops::truthy(&v) } else { !v.is_null() };
+                    return if check_empty {
+                        !super::ops::truthy(&v)
+                    } else {
+                        !v.is_null()
+                    };
                 }
             }
             PropLookup::Wrong(_) => None,
         };
         if let Some(v) = found {
-            return if check_empty { !super::ops::truthy(&v) } else { !v.is_null() };
+            return if check_empty {
+                !super::ops::truthy(&v)
+            } else {
+                !v.is_null()
+            };
         }
         if let Some(is) = ce.magic.isset.clone() {
             if !Self::guard_active(o, name, GUARD_ISSET) {
@@ -840,7 +997,13 @@ impl Vm {
                 if check_empty {
                     if let Some(g) = ce.magic.get.clone() {
                         if !Self::guard_active(o, name, GUARD_GET) {
-                            let v = self.call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())]);
+                            let v = self.call_magic(
+                                o,
+                                &g,
+                                name,
+                                GUARD_GET,
+                                vec![Zval::Str(name.clone())],
+                            );
                             return !v.is_some_and(|v| super::ops::truthy(&v));
                         }
                     }
@@ -879,9 +1042,13 @@ impl Vm {
                                 "Cannot unset readonly property {}::${}{}",
                                 ce.name.to_string_lossy(),
                                 name.to_string_lossy(),
-                                if in_scope || !undef { String::new() } else {
+                                if in_scope || !undef {
+                                    String::new()
+                                } else {
                                     match scope.as_ref() {
-                                        Some(s) => format!(" from scope {}", s.name.to_string_lossy()),
+                                        Some(s) => {
+                                            format!(" from scope {}", s.name.to_string_lossy())
+                                        }
                                         None => " from global scope".into(),
                                     }
                                 }
@@ -893,7 +1060,13 @@ impl Vm {
                 if undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
                     if let Some(u) = ce.magic.unset.clone() {
                         if !Self::guard_active(o, name, GUARD_UNSET) {
-                            self.call_magic(o, &u, name, GUARD_UNSET, vec![Zval::Str(name.clone())]);
+                            self.call_magic(
+                                o,
+                                &u,
+                                name,
+                                GUARD_UNSET,
+                                vec![Zval::Str(name.clone())],
+                            );
                             return;
                         }
                     }
@@ -941,11 +1114,19 @@ impl Vm {
 
     // ---- hooks ------------------------------------------------------------------------------------
 
-    fn read_hooked_property(&mut self, o: &ZObj, info: &Rc<PropInfo>, name: &ZStr, is: bool) -> Zval {
+    fn read_hooked_property(
+        &mut self,
+        o: &ZObj,
+        info: &Rc<PropInfo>,
+        name: &ZStr,
+        is: bool,
+    ) -> Zval {
         // inside its own get hook, the backing slot is accessed directly
         let in_hook = self.in_property_hook(o, name, false);
         match (&info.hooks[0], in_hook) {
-            (Some(g), false) => self.call_method_func(o.clone(), g.clone(), Vec::new()).unwrap_or(Zval::Null),
+            (Some(g), false) => self
+                .call_method_func(o.clone(), g.clone(), Vec::new())
+                .unwrap_or(Zval::Null),
             _ => {
                 if info.is_virtual() && info.hooks[0].is_none() {
                     self.plain_error(format!(
@@ -955,7 +1136,12 @@ impl Vm {
                     ));
                     return Zval::Null;
                 }
-                let v = o.props.borrow().get(info.slot as usize).cloned().unwrap_or(Zval::Undef);
+                let v = o
+                    .props
+                    .borrow()
+                    .get(info.slot as usize)
+                    .cloned()
+                    .unwrap_or(Zval::Undef);
                 if v.is_undef() {
                     if !is && info.ty.is_some() {
                         self.plain_error(format!(
@@ -971,7 +1157,14 @@ impl Vm {
         }
     }
 
-    fn write_hooked_property(&mut self, o: &ZObj, info: &Rc<PropInfo>, name: &ZStr, v: Zval, scope: Option<&Rc<ClassEntry>>) -> Option<Zval> {
+    fn write_hooked_property(
+        &mut self,
+        o: &ZObj,
+        info: &Rc<PropInfo>,
+        name: &ZStr,
+        v: Zval,
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> Option<Zval> {
         let in_hook = self.in_property_hook(o, name, true);
         match (&info.hooks[1], in_hook) {
             (Some(s), false) => {
@@ -1002,7 +1195,10 @@ impl Vm {
     /// Is the current frame the given property's hook on this object?
     fn in_property_hook(&self, o: &ZObj, name: &[u8], _set: bool) -> bool {
         self.frames.iter().rev().take(4).any(|f| {
-            f.func.hook.as_ref().is_some_and(|(p, _)| p.as_bytes() == name)
+            f.func
+                .hook
+                .as_ref()
+                .is_some_and(|(p, _)| p.as_bytes() == name)
                 && f.this.as_ref().is_some_and(|t| ZObj::ptr_eq(t, o))
         })
     }
@@ -1048,9 +1244,14 @@ impl Vm {
                 return None;
             }
         };
-        if info.flags & (acc::PRIVATE | acc::PROTECTED) != 0 && scope.map(|s| s.id) != Some(info.ce) {
+        if info.flags & (acc::PRIVATE | acc::PROTECTED) != 0 && scope.map(|s| s.id) != Some(info.ce)
+        {
             let decl = crate::class::class_by_id(info.ce);
-            let ok = if info.flags & acc::PRIVATE != 0 { false } else { check_protected(&decl, scope) };
+            let ok = if info.flags & acc::PRIVATE != 0 {
+                false
+            } else {
+                check_protected(&decl, scope)
+            };
             if !ok {
                 if !silent {
                     self.plain_error(format!(
@@ -1181,7 +1382,14 @@ impl Vm {
 
     /// `object_init_ex` checks + allocation.
     pub fn instantiate(&mut self, ce: &Rc<ClassEntry>) -> Option<ZObj> {
-        if ce.flags & (crate::class::cflags::INTERFACE | crate::class::cflags::TRAIT | crate::class::cflags::ENUM | crate::class::cflags::ABSTRACT | crate::class::cflags::IMPLICIT_ABSTRACT) != 0 {
+        if ce.flags
+            & (crate::class::cflags::INTERFACE
+                | crate::class::cflags::TRAIT
+                | crate::class::cflags::ENUM
+                | crate::class::cflags::ABSTRACT
+                | crate::class::cflags::IMPLICIT_ABSTRACT)
+            != 0
+        {
             let what = if ce.is_interface() {
                 "interface"
             } else if ce.is_trait() {
@@ -1191,12 +1399,18 @@ impl Vm {
             } else {
                 "abstract class"
             };
-            self.plain_error(format!("Cannot instantiate {what} {}", ce.name.to_string_lossy()));
+            self.plain_error(format!(
+                "Cannot instantiate {what} {}",
+                ce.name.to_string_lossy()
+            ));
             return None;
         }
         if let Some(b) = ce.builtin {
             if b.no_new {
-                self.plain_error(format!("Instantiation of class {} is not allowed", ce.name.to_string_lossy()));
+                self.plain_error(format!(
+                    "Instantiation of class {} is not allowed",
+                    ce.name.to_string_lossy()
+                ));
                 return None;
             }
         }
@@ -1226,10 +1440,17 @@ impl Vm {
     }
 
     /// ZEND_CLONE / clone(): `scope` is the executing class scope.
-    pub fn clone_object_scoped(&mut self, o: &ZObj, scope: Option<&Rc<ClassEntry>>) -> Option<ZObj> {
+    pub fn clone_object_scoped(
+        &mut self,
+        o: &ZObj,
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> Option<ZObj> {
         let ce = o.ce().clone();
         if ce.is_enum() || ce.builtin.is_some_and(|b| b.no_clone) {
-            self.plain_error(format!("Trying to clone an uncloneable object of class {}", ce.name.to_string_lossy()));
+            self.plain_error(format!(
+                "Trying to clone an uncloneable object of class {}",
+                ce.name.to_string_lossy()
+            ));
             return None;
         }
         if let Some(c) = ce.magic.clone.clone() {
@@ -1352,17 +1573,23 @@ impl Vm {
             return r;
         }
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
-            self.plain_error(format!("Cannot use object of type {} as array", o.class_name().to_string_lossy()));
+            self.plain_error(format!(
+                "Cannot use object of type {} as array",
+                o.class_name().to_string_lossy()
+            ));
             return Zval::Undef;
         }
         if is {
-            let e = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![d.clone()]);
+            let e =
+                self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![d.clone()]);
             match e {
                 Some(v) if super::ops::truthy(&v) => {}
                 _ => return Zval::Null,
             }
         }
-        self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()]).map(|v| v.deref()).unwrap_or(Zval::Undef)
+        self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()])
+            .map(|v| v.deref())
+            .unwrap_or(Zval::Undef)
     }
 
     /// offsetGet for a W/RW fetch: keeps references; notices on temporaries.
@@ -1371,7 +1598,10 @@ impl Vm {
             return r;
         }
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
-            self.plain_error(format!("Cannot use object of type {} as array", o.class_name().to_string_lossy()));
+            self.plain_error(format!(
+                "Cannot use object of type {} as array",
+                o.class_name().to_string_lossy()
+            ));
             return Zval::Undef;
         }
         let r = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()]);
@@ -1395,10 +1625,17 @@ impl Vm {
             return;
         }
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
-            self.plain_error(format!("Cannot use object of type {} as array", o.class_name().to_string_lossy()));
+            self.plain_error(format!(
+                "Cannot use object of type {} as array",
+                o.class_name().to_string_lossy()
+            ));
             return;
         }
-        let _ = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetset", vec![d.unwrap_or(Zval::Null), v]);
+        let _ = self.call_method_by_name(
+            &Zval::Obj(o.clone()),
+            b"offsetset",
+            vec![d.unwrap_or(Zval::Null), v],
+        );
     }
 
     pub(crate) fn array_access_isset(&mut self, o: &ZObj, d: &Zval, empty: bool) -> bool {
@@ -1406,7 +1643,10 @@ impl Vm {
             return r;
         }
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
-            self.plain_error(format!("Cannot use object of type {} as array", o.class_name().to_string_lossy()));
+            self.plain_error(format!(
+                "Cannot use object of type {} as array",
+                o.class_name().to_string_lossy()
+            ));
             return false;
         }
         let e = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![d.clone()]);
@@ -1426,7 +1666,10 @@ impl Vm {
             return;
         }
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
-            self.plain_error(format!("Cannot use object of type {} as array", o.class_name().to_string_lossy()));
+            self.plain_error(format!(
+                "Cannot use object of type {} as array",
+                o.class_name().to_string_lossy()
+            ));
             return;
         }
         let _ = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetunset", vec![d.clone()]);
@@ -1473,7 +1716,9 @@ pub fn unmangle(name: &[u8]) -> (Option<&[u8]>, &[u8]) {
 fn allows_dynamic(ce: &ClassEntry) -> bool {
     let mut c = Some(ce);
     while let Some(x) = c {
-        if x.flags & crate::class::cflags::ALLOW_DYNAMIC_PROPERTIES != 0 || x.lcname.as_bytes() == b"stdclass" {
+        if x.flags & crate::class::cflags::ALLOW_DYNAMIC_PROPERTIES != 0
+            || x.lcname.as_bytes() == b"stdclass"
+        {
             return true;
         }
         c = x.parent.as_deref();

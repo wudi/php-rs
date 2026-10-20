@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use crate::func::{acc, BuiltinFn, Func, FuncBody};
+use crate::func::{BuiltinFn, Func, FuncBody, acc};
 use crate::vm::Vm;
 use crate::zval::ZStr;
 
@@ -10,12 +10,18 @@ include!(concat!(env!("OUT_DIR"), "/stubs_gen.rs"));
 
 pub fn func_stub(lcname: &[u8]) -> Option<&'static str> {
     let k = std::str::from_utf8(lcname).ok()?;
-    FUNC_STUBS.binary_search_by(|(n, _)| (*n).cmp(k)).ok().map(|i| FUNC_STUBS[i].1)
+    FUNC_STUBS
+        .binary_search_by(|(n, _)| (*n).cmp(k))
+        .ok()
+        .map(|i| FUNC_STUBS[i].1)
 }
 
 pub fn class_stub(lcname: &[u8]) -> Option<&'static str> {
     let k = std::str::from_utf8(lcname).ok()?;
-    CLASS_STUBS.binary_search_by(|(n, _)| (*n).cmp(k)).ok().map(|i| CLASS_STUBS[i].1)
+    CLASS_STUBS
+        .binary_search_by(|(n, _)| (*n).cmp(k))
+        .ok()
+        .map(|i| CLASS_STUBS[i].1)
 }
 
 /// Classes whose stub docblock says `@not-serializable`.
@@ -35,7 +41,11 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
                 let _ = &vm;
                 match crate::compile::compile(&env, &prog, b"", &code, false) {
                     Ok((cf, _)) => {
-                        let f = cf.functions.into_iter().next().or_else(|| cf.main.funcs.first().cloned());
+                        let f = cf
+                            .functions
+                            .into_iter()
+                            .next()
+                            .or_else(|| cf.main.funcs.first().cloned());
                         if let Some(f) = f {
                             let mut f = (*f).clone();
                             f.body = FuncBody::Builtin(handler);
@@ -47,14 +57,25 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
                             return Rc::new(f);
                         }
                         if debug {
-                            eprintln!("stub for {} declared no function", String::from_utf8_lossy(lcname));
+                            eprintln!(
+                                "stub for {} declared no function",
+                                String::from_utf8_lossy(lcname)
+                            );
                         }
                     }
-                    Err(e) if debug => eprintln!("stub compile error for {}: {}", String::from_utf8_lossy(lcname), e.msg),
+                    Err(e) if debug => eprintln!(
+                        "stub compile error for {}: {}",
+                        String::from_utf8_lossy(lcname),
+                        e.msg
+                    ),
                     Err(_) => {}
                 }
             }
-            Err(e) if debug => eprintln!("stub parse error for {}: {}", String::from_utf8_lossy(lcname), e.message),
+            Err(e) if debug => eprintln!(
+                "stub parse error for {}: {}",
+                String::from_utf8_lossy(lcname),
+                e.message
+            ),
             Err(_) => {}
         }
     }
@@ -63,7 +84,10 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
         name: ZStr::from_slice(lcname),
         scope: None,
         flags: acc::USER_ARG_INFO | acc::VARIADIC,
-        params: vec![crate::func::ParamInfo { variadic: true, ..crate::func::ParamInfo::new("args") }],
+        params: vec![crate::func::ParamInfo {
+            variadic: true,
+            ..crate::func::ParamInfo::new("args")
+        }],
         required: 0,
         ret_type: None,
         body: FuncBody::Builtin(handler),

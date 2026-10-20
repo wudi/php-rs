@@ -92,7 +92,9 @@ impl Drop for ZObj {
             && (self.0.ce.magic.dtor.is_some() || self.0.flags.get() & oflags::NATIVE_DTOR != 0)
             && !NO_DTORS.with(|n| n.get())
         {
-            self.0.flags.set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
+            self.0
+                .flags
+                .set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
             let rc = self.0.clone();
             DTOR_QUEUE.with(|q| q.borrow_mut().push(rc));
             DTOR_PENDING.with(|p| p.set(true));
@@ -240,11 +242,22 @@ pub fn set_no_dtors(v: bool) {
 /// All live objects in handle order (for shutdown destructors and GC).
 pub fn live_objects() -> Vec<ZObj> {
     STORE.with(|s| {
-        s.borrow().objects.iter().filter_map(|w| w.as_ref().and_then(|w| w.upgrade()).map(ZObj)).collect()
+        s.borrow()
+            .objects
+            .iter()
+            .filter_map(|w| w.as_ref().and_then(|w| w.upgrade()).map(ZObj))
+            .collect()
     })
 }
 
 /// Look up a live object by handle.
 pub fn object_by_handle(h: u32) -> Option<ZObj> {
-    STORE.with(|s| s.borrow().objects.get(h as usize).and_then(|w| w.as_ref()).and_then(|w| w.upgrade()).map(ZObj))
+    STORE.with(|s| {
+        s.borrow()
+            .objects
+            .get(h as usize)
+            .and_then(|w| w.as_ref())
+            .and_then(|w| w.upgrade())
+            .map(ZObj)
+    })
 }

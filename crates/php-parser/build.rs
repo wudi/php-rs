@@ -36,7 +36,11 @@ fn main() {
         .unwrap();
 
     let mut s = String::from("pub static TOKENS: &[(&str, u32)] = &[\n");
-    let mut entries: Vec<_> = ctp.token_map().iter().map(|(k, v)| (k.clone(), *v)).collect();
+    let mut entries: Vec<_> = ctp
+        .token_map()
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
     entries.sort();
     for (k, v) in entries {
         s.push_str("    (");
