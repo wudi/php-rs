@@ -416,6 +416,45 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     Some(pce)
 }
 
+/// `_php_mb_match_regex`: compile `pattern` caseless (no delimiters) and
+/// test `subject` for a match. None when the pattern does not compile.
+pub fn match_caseless(vm: &mut Vm, pattern: &[u8], subject: &[u8]) -> Option<bool> {
+    let cctx = with_g(|g| g.cctx);
+    let mut errnumber: libc::c_int = 0;
+    let mut erroffset: usize = 0;
+    let re = unsafe {
+        pcre2_set_character_tables_8(cctx, std::ptr::null());
+        pcre2_set_compile_extra_options_8(cctx, 0);
+        pcre2_compile_8(
+            pattern.as_ptr(),
+            pattern.len(),
+            PCRE2_CASELESS,
+            &mut errnumber,
+            &mut erroffset,
+            cctx,
+        )
+    };
+    if re.is_null() {
+        let mut m = b"Compilation failed: ".to_vec();
+        m.extend_from_slice(&error_message(errnumber));
+        m.extend_from_slice(format!(" at offset {erroffset}").as_bytes());
+        fwarn(vm, &m);
+        return None;
+    }
+    let md = unsafe { pcre2_match_data_create_from_pattern_8(re, std::ptr::null_mut()) };
+    let ptr = if subject.is_empty() {
+        b"\0".as_ptr()
+    } else {
+        subject.as_ptr()
+    };
+    let rc = unsafe { pcre2_match_8(re, ptr, subject.len(), 0, 0, md, mctx(vm)) };
+    unsafe {
+        pcre2_match_data_free_8(md);
+        pcre2_code_free_8(re);
+    }
+    Some(rc >= 0)
+}
+
 /// Per-call match data (`pcre2_match_data_create_from_pattern`).
 struct MatchData {
     md: *mut pcre2_match_data_8,
