@@ -529,7 +529,7 @@ fn str_pad(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Str(st);
     }
     if pad.is_empty() {
-        vm.arg_value_error(3, "must be a non-empty string");
+        vm.arg_value_error(3, "must not be empty");
         return Zval::Null;
     }
     if !(0..=2).contains(&ty) {
@@ -1125,13 +1125,31 @@ fn strrchr(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn chr(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let c = l(args, 0, 0).rem_euclid(256) as u8;
-    zs(vec![c])
+fn chr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let n = l(args, 0, 0);
+    if !(0..=255).contains(&n) {
+        vm.deprecated(
+            "chr(): Providing a value not in-between 0 and 255 is deprecated, this is \
+             because a byte value must be in the [0, 255] interval. The value used will \
+             be constrained using % 256",
+        );
+    }
+    zs(vec![(n & 0xff) as u8])
 }
 
-fn ord(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    Zval::Long(s(args, 0).first().copied().unwrap_or(0) as i64)
+fn ord(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let st = s(args, 0);
+    if st.len() != 1 {
+        if st.is_empty() {
+            vm.deprecated("ord(): Providing an empty string is deprecated");
+        } else {
+            vm.deprecated(
+                "ord(): Providing a string that is not one byte long is deprecated. \
+                 Use ord($str[0]) instead",
+            );
+        }
+    }
+    Zval::Long(st.first().copied().unwrap_or(0) as i64)
 }
 
 fn nl2br(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1285,9 +1303,14 @@ fn stripslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
+    // strtr() is frameless: the 2-arg form parses $from as array, the 3-arg
+    // form as string, so the reported type differs by arity
     if args.len() == 2 || !has_arg(args, 2) {
         let Zval::Arr(map) = arg(args, 1) else {
-            vm.type_error("strtr(): Argument #2 ($from) must be of type array, string given");
+            let t = arg(args, 1).value_name();
+            vm.type_error(format!(
+                "strtr(): Argument #2 ($from) must be of type array, {t} given"
+            ));
             return Zval::Null;
         };
         let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -1297,6 +1320,7 @@ fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 Key::Str(s) => s.to_vec(),
             };
             if kb.is_empty() {
+                vm.warn("strtr(): Ignoring replacement of empty string");
                 continue;
             }
             pairs.push((kb, vm.zval_to_bytes_silent(v)));
@@ -1319,6 +1343,10 @@ fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             i += 1;
         }
         return zs(out);
+    }
+    if matches!(arg(args, 1), Zval::Arr(_)) {
+        vm.type_error("strtr(): Argument #2 ($from) must be of type string, array given");
+        return Zval::Null;
     }
     let from = s(args, 1);
     let to = s(args, 2);

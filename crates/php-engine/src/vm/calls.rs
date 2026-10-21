@@ -3,6 +3,8 @@
 
 use std::rc::Rc;
 
+use crate::types::TypeDecl;
+
 use super::objects::MethodLookup;
 use super::{Call, Frame, Vm, fflags};
 use crate::array::{Key, ZArray};
@@ -1060,6 +1062,25 @@ impl Vm {
                 continue;
             };
             if p.by_ref {
+                continue;
+            }
+            // strtr() is frameless: each arity parses $from as a single type
+            // rather than the array|string in the generated signature
+            if fname == "strtr"
+                && i == 1
+                && (n == 2 || !matches!(args[i], Zval::Null | Zval::Undef))
+            {
+                let m = if n == 2 {
+                    crate::types::mask::ARRAY
+                } else {
+                    crate::types::mask::STRING
+                };
+                let t = TypeDecl::simple(m);
+                let v = std::mem::take(&mut args[i]);
+                match self.coerce_arg(&v, &t, strict, true, func, i + 1) {
+                    Some(nv) => args[i] = nv,
+                    None => return false,
+                }
                 continue;
             }
             if let Some(t) = &p.ty {

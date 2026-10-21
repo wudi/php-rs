@@ -178,6 +178,11 @@ fn sha1_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn file_hash(vm: &mut Vm, args: &mut [Zval], sha: bool) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
+    // Z_PARAM_PATH: the stream wrapper rejects an empty path
+    if name.is_empty() {
+        vm.value_error("Path must not be empty");
+        return Zval::Null;
+    }
     let data = match std::fs::read(std::ffi::OsStr::from_bytes(&name)) {
         Ok(d) => d,
         Err(_) => {

@@ -129,8 +129,9 @@ impl Vm {
             if matches!((fname.as_str(), *argno), ("fputcsv", 6)) {
                 return Some(Zval::Null);
             }
-            // null to a scalar parameter of an internal function
-            let tname = TypeDecl::simple(m & scalar_bits).to_string_plain();
+            // null to a scalar parameter of an internal function; the message
+            // shows the declared arginfo type, arrays included ("array|string")
+            let tname = TypeDecl::simple(m).to_string_plain();
             let _ = fname;
             self.deprecated(format!(
                 "{fname}(): Passing null to parameter #{argno} (${pname}) of type {tname} is deprecated"
@@ -315,6 +316,13 @@ impl Vm {
             .map(|p| p.name.to_string_lossy())
             .unwrap_or_default();
         let fname = super::errors::func_display_name(func);
+        // strtr() is frameless: the 3-arg form parses $from as string where the
+        // generated signature says array|string
+        let frameless = if internal && (fname.as_str(), argno) == ("strtr", 3) {
+            Some("string")
+        } else {
+            None
+        };
         let ctx = TypeCtx {
             scope: None,
             called: None,
@@ -341,7 +349,7 @@ impl Vm {
                     }
                     self.type_error(format!(
                         "{fname}(): Argument #{argno} (${pname}) must be of type {}, {} given",
-                        t.to_string_plain(),
+                        frameless.map(str::to_string).unwrap_or_else(|| t.to_string_plain()),
                         v.value_name()
                     ));
                 }
