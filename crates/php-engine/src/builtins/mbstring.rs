@@ -451,7 +451,215 @@ fn utf32_units(s: &[u8], le: bool, ucs4: bool) -> Vec<Unit> {
     out
 }
 
+/// `SJIS_DECODE`: a Shift_JIS pair as 7-bit kuten row/cell.
+fn sjis_kuten(lead: u8, trail: u8) -> u32 {
+    let mut row = if lead < 0xA0 {
+        ((lead as u32 - 0x81) << 1) + 0x21
+    } else {
+        ((lead as u32 - 0xC1) << 1) + 0x21
+    };
+    let mut cell = trail as u32;
+    if trail < 0x9F {
+        if trail < 0x7F {
+            cell += 1;
+        }
+        cell -= 0x20;
+    } else {
+        row += 1;
+        cell -= 0x7E;
+    }
+    (row - 0x21) * 94 + cell - 0x21
+}
+
+/// `mb_sjismac_to_wchar`: one Shift_JIS-mac character, which may decode to
+/// several codepoints (the Apple gaiji entries). `None` is bad input.
+fn sjismac_char(lead: u8, trail: u8) -> Option<Vec<u32>> {
+    let s = sjis_kuten(lead, trail);
+    let w = if s <= 0x89 {
+        match s {
+            0x1C => return Some(vec![0x2014]),
+            0x1F => return Some(vec![0xFF3C]),
+            0x20 => return Some(vec![0x301C]),
+            0x21 => return Some(vec![0x2016]),
+            0x3C => return Some(vec![0x2212]),
+            0x50 => return Some(vec![0xA2]),
+            0x51 => return Some(vec![0xA3]),
+            0x89 => return Some(vec![0xAC]),
+            _ => jis0208(s / 94 + 0x21, s % 94 + 0x21),
+        }
+    } else {
+        let mut w = BAD;
+        if (0x2F0..=0x3A3).contains(&s) {
+            for &[a, b, base] in &mb_tables::MAC_CODE_TBL {
+                if (a as u32..=b as u32).contains(&s) {
+                    w = s - a as u32 + base as u32;
+                    break;
+                }
+            }
+        }
+        if w == BAD && (0x340..=0x523).contains(&s) {
+            for row in &mb_tables::MAC_CODE_TBL_M {
+                if s == row[0] as u32 {
+                    let n = match row[1] {
+                        0xF860 => 3,
+                        0xF861 => 4,
+                        _ => 5,
+                    };
+                    return Some(row[1..=n].iter().map(|&c| c as u32).collect());
+                }
+            }
+        }
+        if w == BAD && (0x3AC..=0x20A5).contains(&s) {
+            for (i, &[a, b]) in mb_tables::MAC_CODE_OFST_TBL.iter().enumerate() {
+                if (a as u32..=b as u32).contains(&s) {
+                    let maps: [&[u16]; 8] = [
+                        &mb_tables::MAC_MAP1,
+                        &mb_tables::MAC_MAP2,
+                        &mb_tables::MAC_MAP3,
+                        &mb_tables::MAC_MAP4,
+                        &mb_tables::MAC_MAP5,
+                        &mb_tables::MAC_MAP6,
+                        &mb_tables::MAC_MAP7,
+                        &mb_tables::MAC_MAP8,
+                    ];
+                    let w2 = maps[i][(s - a as u32) as usize] as u32;
+                    if w2 == 0 {
+                        return None;
+                    }
+                    let mut out = vec![w2];
+                    if (0x43E..=0x441).contains(&s) {
+                        out.push(0xF87A);
+                    } else if s == 0x3B1 || s == 0x3B7 {
+                        out.push(0xF87F);
+                    } else if matches!(s, 0x4B8 | 0x4B9 | 0x4C4) {
+                        out.push(0x20DD);
+                    } else if matches!(
+                        s,
+                        0x1ED9 | 0x1EDA | 0x1EE8 | 0x1EF3 | 0x1F05 | 0x1F06 | 0x1F18
+                    ) || (0x1EF5..=0x1EFB).contains(&s)
+                        || (0x1FF2..=0x20A5).contains(&s)
+                    {
+                        out.push(0xF87E);
+                    }
+                    return Some(out);
+                }
+            }
+        }
+        if w == BAD {
+            w = jis0208(s / 94 + 0x21, s % 94 + 0x21);
+        }
+        w
+    };
+    (w != BAD).then_some(vec![w])
+}
+
+/// `SJIS_ENCODE`: a 7-bit kuten row/cell as a Shift_JIS code.
+fn sjis_code(row: u32, cell: u32) -> u32 {
+    let lead = ((row - 1) >> 1) + if row < 0x5F { 0x71 } else { 0xB1 };
+    let mut trail = cell;
+    if row & 1 == 1 {
+        if cell < 0x60 {
+            trail -= 1;
+        }
+        trail += 0x20;
+    } else {
+        trail += 0x7E;
+    }
+    (lead << 8) | trail
+}
+
+/// One kuten index as the Shift_JIS pair the encoder writes.
+fn kuten_code(s: u32) -> u32 {
+    sjis_code(s / 94 + 0x21, s % 94 + 0x21)
+}
+
+fn mac_gaiji(cp: u32) -> Option<u32> {
+    for &[a, b, base] in &mb_tables::MAC_R_TBL {
+        if (a as u32..=b as u32).contains(&cp) {
+            return Some(kuten_code(cp - a as u32 + base as u32));
+        }
+    }
+    let maps: [&[u16]; 5] = [
+        &mb_tables::MAC_R_MAP4,
+        &mb_tables::MAC_R_MAP7,
+        &mb_tables::MAC_R_MAP8,
+        &mb_tables::MAC_R_MAP9,
+        &mb_tables::MAC_R_MAP10,
+    ];
+    for (i, &[a, b]) in mb_tables::MAC_R_MAP.iter().enumerate() {
+        if (a as u32..=b as u32).contains(&cp) {
+            let s = maps[i][(cp - a as u32) as usize] as u32;
+            return (s != 0).then(|| kuten_code(s));
+        }
+    }
+    for &[a, b] in &mb_tables::MAC_WCHAR_TBL {
+        if cp == a as u32 {
+            return Some(kuten_code(b as u32));
+        }
+    }
+    None
+}
+
+/// `mb_wchar_to_sjismac` for a codepoint with no combining form: the Shift_JIS
+/// code, a single byte below 0x100.
+fn mac_encode_cp(cp: u32) -> Option<u32> {
+    match cp {
+        0x5C => return Some(0x80),
+        0xA9 => return Some(0xFD),
+        0x2122 => return Some(0xFE),
+        0x2014 => return Some(0x815C),
+        0x2116 => return Some(sjis_code(0x2C, 0x1D)),
+        0xA0 => return Some(0xA0),
+        0xA5 => return Some(0x5C),
+        0xFF3C => return Some(sjis_code(0x21, 0x40)),
+        0x203E | 0xAF => return Some(sjis_code(0x21, 0x31)),
+        0xFF5E => return Some(sjis_code(0x21, 0x41)),
+        _ => {}
+    }
+    if cp < 0x80 {
+        return Some(cp);
+    }
+    if halfwidth(cp) {
+        return Some(cp - 0xFF61 + 0xA1);
+    }
+    if let Some((row, cell)) = jis_pos(cp) {
+        return Some(sjis_code(row, cell));
+    }
+    mac_gaiji(cp)
+}
+
+/// `process_s_form`: the second codepoint of a combining pair. The groups are
+/// the four trailing blocks of `s_form_tbl`.
+fn mac_s_form(w: u32, w2: u32) -> Option<u32> {
+    let (start, len) = match w2 {
+        0xF87E => (0, 34),
+        0xF87F => (34, 3),
+        0x20DD => (37, 3),
+        0xF87A => (40, 4),
+        _ => return None,
+    };
+    mb_tables::MAC_S_FORM_TBL[start..start + len]
+        .iter()
+        .position(|&c| c as u32 == w)
+        .map(|i| mb_tables::MAC_S_FORM_SJIS_TBL[start + i] as u32)
+}
+
+/// The `code_tbl_m` row an Apple transcoding hint starts.
+fn mac_hint_row(w: u32, w2: u32) -> Option<&'static [u16; 6]> {
+    mb_tables::MAC_CODE_TBL_M
+        .iter()
+        .find(|r| r[1] as u32 == w && r[2] as u32 == w2)
+}
+
+/// how many codepoints a transcoding hint sequence holds
+fn mac_hint_width(w: u32) -> usize {
+    (w - 0xF860) as usize + 3
+}
+
 fn sjis_units(s: &[u8], mac: bool) -> Vec<Unit> {
+    if mac {
+        return sjismac_units(s);
+    }
     let mut out = Vec::new();
     let mut i = 0;
     let lead = |c: u8| (0x81..=0x9F).contains(&c) || (0xE0..=0xFC).contains(&c);
@@ -466,9 +674,6 @@ fn sjis_units(s: &[u8], mac: bool) -> Vec<Unit> {
             i += 1;
         } else if (0xA1..=0xDF).contains(&c) {
             unit(0xFF61 + (c as u32 - 0xA1), 1);
-            i += 1;
-        } else if mac && c == 0x80 {
-            unit(0x80, 1);
             i += 1;
         } else if lead(c) {
             match s.get(i + 1) {
@@ -493,6 +698,66 @@ fn sjis_units(s: &[u8], mac: bool) -> Vec<Unit> {
             unit(BAD, 1);
             i += 1;
         }
+    }
+    out
+}
+
+/// `mb_sjismac_to_wchar`, the single-byte rules and pair decode. Every unit
+/// covers the bytes it consumed; a bad trail byte is not consumed.
+fn sjismac_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut push = |out: &mut Vec<Unit>, cp: u32, start: usize, len: usize| {
+        out.push(Unit { cp, start, len });
+    };
+    while i < s.len() {
+        let c = s[i];
+        let n = out.len();
+        if c <= 0x80 || c == 0xA0 {
+            let cp = match c {
+                0x5C => 0xA5,
+                0x80 => 0x5C,
+                _ => c as u32,
+            };
+            push(&mut out, cp, i, 1);
+            i += 1;
+        } else if (0xA1..=0xDF).contains(&c) {
+            push(&mut out, 0xFEC0 + c as u32, i, 1);
+            i += 1;
+        } else if c <= 0xED {
+            if i + 1 >= s.len() {
+                push(&mut out, BAD, i, 1);
+                i += 1;
+                continue;
+            }
+            // the trail byte is consumed even when it is invalid; the tables
+            // then yield a kuten index past the end of JIS X 0208
+            let t = s[i + 1];
+            let valid_trail = (0x40..=0xFC).contains(&t) && t != 0x7F;
+            match sjismac_char(c, t).filter(|_| valid_trail) {
+                Some(cps) => {
+                    for cp in cps {
+                        push(&mut out, cp, i, 2);
+                    }
+                }
+                None => push(&mut out, BAD, i, 2),
+            }
+            i += 2;
+        } else if c == 0xFD {
+            push(&mut out, 0xA9, i, 1);
+            i += 1;
+        } else if c == 0xFE {
+            push(&mut out, 0x2122, i, 1);
+            i += 1;
+        } else if c == 0xFF {
+            push(&mut out, 0x2026, i, 1);
+            push(&mut out, 0xF87F, i, 1);
+            i += 1;
+        } else {
+            push(&mut out, BAD, i, 1);
+            i += 1;
+        }
+        debug_assert!(out.len() > n);
     }
     out
 }
@@ -872,6 +1137,9 @@ struct Encoder {
     gb: bool,
     /// MBSTRG(illegalchars) contribution
     errors: usize,
+    /// SJIS-mac: codepoints held back while a combining form or an Apple
+    /// transcoding hint is still incomplete
+    mac_pend: Vec<u32>,
 }
 
 impl Encoder {
@@ -883,14 +1151,135 @@ impl Encoder {
             jis: false,
             gb: false,
             errors: 0,
+            mac_pend: Vec::new(),
         }
     }
 
     fn push(&mut self, cp: u32) {
-        if cp == BAD {
+        if self.enc.name == "SJIS-mac" {
+            self.mac_pend.push(cp);
+            self.mac_step();
+        } else if cp == BAD {
             self.subst(BAD);
         } else if self.raw(cp).is_none() {
             self.subst(cp);
+        }
+    }
+
+    fn write_code(&mut self, s: u32) {
+        if s < 0x100 {
+            self.out.push(s as u8);
+        } else {
+            self.out.push((s >> 8) as u8);
+            self.out.push(s as u8);
+        }
+    }
+
+    /// `mb_wchar_to_sjismac`: a `s_form_tbl` codepoint waits for the next one
+    /// (a combining form), and U+F860..U+F862 start a gaiji sequence of up to
+    /// five codepoints.
+    fn mac_step(&mut self) {
+        loop {
+            let Some(&w) = self.mac_pend.first() else {
+                return;
+            };
+            if w >= 0x2000 {
+                if let Some(i) = mb_tables::MAC_S_FORM_TBL
+                    .iter()
+                    .position(|&c| c as u32 == w)
+                {
+                    let Some(&w2) = self.mac_pend.get(1) else {
+                        return;
+                    };
+                    if let Some(s) = mac_s_form(w, w2) {
+                        self.write_code(s);
+                        self.mac_pend.drain(..2);
+                    } else {
+                        self.write_code(mb_tables::MAC_S_FORM_FALLBACK_TBL[i] as u32);
+                        self.mac_pend.drain(..1);
+                    }
+                    continue;
+                }
+                if (0xF860..=0xF862).contains(&w) {
+                    let Some(&w2) = self.mac_pend.get(1) else {
+                        return;
+                    };
+                    let Some(row) = mac_hint_row(w, w2) else {
+                        self.subst(w);
+                        self.mac_pend.drain(..1);
+                        continue;
+                    };
+                    let width = mac_hint_width(w);
+                    let mut index = 3;
+                    while index <= width {
+                        let Some(&c) = self.mac_pend.get(index - 1) else {
+                            return;
+                        };
+                        if c != row[index] as u32 {
+                            // the hint and everything matched so far are errors
+                            for j in 1..index {
+                                self.subst(row[j] as u32);
+                            }
+                            self.subst(c);
+                            self.mac_pend.drain(..index);
+                            break;
+                        }
+                        index += 1;
+                    }
+                    if index > width {
+                        self.write_code(kuten_code(row[0] as u32));
+                        self.mac_pend.drain(..width);
+                    }
+                    continue;
+                }
+            }
+            match mac_encode_cp(w) {
+                Some(s) => self.write_code(s),
+                None => self.subst(w),
+            }
+            self.mac_pend.drain(..1);
+        }
+    }
+
+    /// the encoder's flush: incomplete combining forms use their fallback,
+    /// incomplete gaiji sequences report the codepoints they held back.
+    fn mac_flush(&mut self) {
+        while let Some(&w) = self.mac_pend.first() {
+            if w >= 0x2000 {
+                if let Some(i) = mb_tables::MAC_S_FORM_TBL
+                    .iter()
+                    .position(|&c| c as u32 == w)
+                {
+                    if self.mac_pend.len() == 1 {
+                        self.write_code(mb_tables::MAC_S_FORM_FALLBACK_TBL[i] as u32);
+                        self.mac_pend.clear();
+                        continue;
+                    }
+                } else if (0xF860..=0xF862).contains(&w) {
+                    // a lone hint has no sequence to complete
+                    let row = match self.mac_pend.get(1) {
+                        Some(&w2) => mac_hint_row(w, w2),
+                        None => None,
+                    };
+                    match row {
+                        // the hint and every codepoint held back so far are errors
+                        Some(_) => {
+                            let pend = std::mem::take(&mut self.mac_pend);
+                            for c in pend {
+                                self.subst(c);
+                            }
+                        }
+                        None => {
+                            self.subst(w);
+                            self.mac_pend.drain(..1);
+                        }
+                    }
+                    continue;
+                }
+            }
+            // a lone s_form codepoint is handled above; anything else is final
+            self.subst(w);
+            self.mac_pend.drain(..1);
         }
     }
 
@@ -1095,6 +1484,7 @@ impl Encoder {
     }
 
     fn finish(mut self) -> Vec<u8> {
+        self.mac_flush();
         if self.enc.kind == Kind::Iso2022Jp && self.jis {
             self.out.extend_from_slice(b"\x1b(B");
             self.jis = false;
@@ -2156,6 +2546,7 @@ fn mb_strcut(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                         jis: enc.jis,
                         gb: enc.gb,
                         errors: enc.errors,
+                        mac_pend: Vec::new(),
                     };
                     let flushed = probe.finish();
                     if flushed.len() > len {
