@@ -1231,6 +1231,7 @@ fn htmlspecialchars(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    const DOCTYPE_MASK: i64 = 48;
     let st = s(args, 0);
     let flags = l(args, 1, 3 | 8);
     let mut out = Vec::new();
@@ -1238,29 +1239,47 @@ fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     while i < st.len() {
         if st[i] == b'&' {
             let rest = &st[i..];
-            let reps: &[(&[u8], &[u8], i64)] = &[
-                (b"&amp;", b"&", 0),
-                (b"&lt;", b"<", 0),
-                (b"&gt;", b">", 0),
-                (b"&quot;", b"\"", 2),
-                (b"&#039;", b"'", 3),
-                (b"&#39;", b"'", 3),
-                (b"&apos;", b"'", 3),
-            ];
-            let mut matched = false;
-            for (ent, rep, need) in reps {
-                if rest.starts_with(ent) && (*need == 0 || flags & 3 & *need == *need) {
-                    if *ent == b"&apos;" && flags & (16 | 32) == 0 {
-                        continue;
-                    }
-                    out.extend_from_slice(rep);
-                    i += ent.len();
-                    matched = true;
+            // the basic set, plus numeric entities for the same characters
+            let mut hit = None;
+            for (cp, ent) in [
+                (0x22, "quot"),
+                (0x26, "amp"),
+                (0x27, "apos"),
+                (0x3C, "lt"),
+                (0x3E, "gt"),
+            ] {
+                // &apos; is not in the HTML 4.01 basic set
+                if rest.len() > ent.len() + 1
+                    && &rest[1..ent.len() + 1] == ent.as_bytes()
+                    && rest[ent.len() + 1] == b';'
+                    && !(cp == 0x27 && flags & DOCTYPE_MASK == 0)
+                {
+                    hit = Some((cp, ent.len() + 2));
+                    break;
+                }
+                let (start, radix) = match rest.get(2) {
+                    Some(b'x' | b'X') => (3, 16),
+                    _ => (2, 10),
+                };
+                let digits = &rest[start..];
+                let end = digits.iter().position(|&c| c == b';').unwrap_or(0);
+                if end > 0
+                    && digits[..end]
+                        .iter()
+                        .all(|c| c.is_ascii_digit() || radix == 16 && c.is_ascii_hexdigit())
+                    && u32::from_str_radix(std::str::from_utf8(&digits[..end]).unwrap_or(""), radix)
+                        .is_ok_and(|v| v == cp)
+                {
+                    hit = Some((cp, start + end + 1));
                     break;
                 }
             }
-            if matched {
-                continue;
+            if let Some((cp, used)) = hit {
+                if (cp != 0x22 || flags & 2 != 0) && (cp != 0x27 || flags & 1 != 0) {
+                    out.push(cp as u8);
+                    i += used;
+                    continue;
+                }
             }
         }
         out.push(st[i]);
