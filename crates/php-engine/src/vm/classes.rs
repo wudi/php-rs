@@ -1351,6 +1351,8 @@ impl Vm {
                                     called: None,
                                     strict: true,
                                     internal: None,
+
+                                    declared: None,
                                 };
                                 match self.verify_type(v, t, &ctx) {
                                     Ok(v) => v,
@@ -1497,6 +1499,8 @@ impl Vm {
                 called: None,
                 strict: true,
                 internal: None,
+
+                declared: None,
             };
             match self.verify_type(v.clone(), t, &ctx) {
                 Ok(v2) => {

@@ -157,6 +157,31 @@ pub fn register(vm: &mut Vm) {
     pcre::register(vm);
 }
 
+/// Builtin arguments whose runtime ZPP type differs from the generated stub
+/// signature. `strtr` is frameless (ext/standard/string.c:3457: the 2-arg form
+/// takes an array, the 3-arg form a string); `hash_equals` parses raw zvals
+/// ("zz") and does its own strict check (ext/hash/hash.c:1114).
+pub fn zpp_arg_override(
+    func: &crate::func::Func,
+    argno: usize,
+    nargs: usize,
+) -> Option<crate::types::TypeDecl> {
+    use crate::types::{TypeDecl, mask};
+    let name = func.name.to_ascii_lowercase();
+    let m = match (name.as_bytes(), argno) {
+        // the 3-arg form only takes a string here, but the null deprecation
+        // still names the declared `array|string`
+        (b"strtr", 2) if nargs == 2 => mask::ARRAY,
+        (b"strtr", 2 | 3) => mask::STRING,
+        // only its own strict check may report the type
+        (b"hash_equals", 1 | 2) => mask::MIXED,
+        // Z_PARAM_STR_OR_NULL (file.c:1647): null is taken silently
+        (b"fputcsv", 6) => mask::STRING | mask::NULL,
+        _ => return None,
+    };
+    Some(TypeDecl::simple(m))
+}
+
 /// Helper: argument `i` or Null if absent.
 #[inline]
 pub fn arg(args: &[Zval], i: usize) -> Zval {

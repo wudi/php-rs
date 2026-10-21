@@ -3,8 +3,6 @@
 
 use std::rc::Rc;
 
-use crate::types::TypeDecl;
-
 use super::objects::MethodLookup;
 use super::{Call, Frame, Vm, fflags};
 use crate::array::{Key, ZArray};
@@ -1064,34 +1062,14 @@ impl Vm {
             if p.by_ref {
                 continue;
             }
-            // hash_equals() parses raw zvals ("zz") and rejects non-strings
-            // itself, so no weak coercion (ext/hash/hash.c:1114)
-            if fname == "hash_equals" {
-                continue;
-            }
-            // strtr() is frameless: each arity parses $from as a single type
-            // rather than the array|string in the generated signature
-            if fname == "strtr"
-                && i == 1
-                && (n == 2 || !matches!(args[i], Zval::Null | Zval::Undef))
-            {
-                let m = if n == 2 {
-                    crate::types::mask::ARRAY
-                } else {
-                    crate::types::mask::STRING
-                };
-                let t = TypeDecl::simple(m);
+            // per-arg ZPP overrides (strtr's frameless forms, the raw-"zz"
+            // hash_equals): the native side declares them, vm only applies
+            let over = crate::builtins::zpp_arg_override(func, i + 1, n);
+            let t = over.clone().or(p.ty.clone());
+            if let Some(t) = t {
+                let declared = over.and(p.ty.as_ref().map(|d| d.to_string_plain()));
                 let v = std::mem::take(&mut args[i]);
-                match self.coerce_arg(&v, &t, strict, true, func, i + 1) {
-                    Some(nv) => args[i] = nv,
-                    None => return false,
-                }
-                continue;
-            }
-            if let Some(t) = &p.ty {
-                let t = t.clone();
-                let v = std::mem::take(&mut args[i]);
-                match self.coerce_arg(&v, &t, strict, true, func, i + 1) {
+                match self.coerce_arg(&v, &t, strict, true, func, i + 1, declared) {
                     Some(nv) => args[i] = nv,
                     None => return false,
                 }

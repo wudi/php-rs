@@ -17,6 +17,9 @@ pub(crate) struct TypeCtx {
     pub strict: bool,
     /// internal function arg: (arg number, param name, function display name)
     pub internal: Option<(usize, String, String)>,
+    /// the declared arginfo type, when a ZPP override replaced it: the null
+    /// deprecation still names the declaration ("array|string")
+    pub declared: Option<String>,
 }
 
 impl Vm {
@@ -123,15 +126,12 @@ impl Vm {
             let Some((argno, pname, fname)) = &ctx.internal else {
                 return None;
             };
-            // Z_PARAM_STR_OR_NULL cases: the C ZPP takes null silently (and
-            // the function applies its default) but the generated signature
-            // still says `string` (e.g. fputcsv $eol)
-            if matches!((fname.as_str(), *argno), ("fputcsv", 6)) {
-                return Some(Zval::Null);
-            }
             // null to a scalar parameter of an internal function; the message
             // shows the declared arginfo type, arrays included ("array|string")
-            let tname = TypeDecl::simple(m).to_string_plain();
+            let tname = ctx
+                .declared
+                .clone()
+                .unwrap_or_else(|| TypeDecl::simple(m).to_string_plain());
             let _ = fname;
             self.deprecated(format!(
                 "{fname}(): Passing null to parameter #{argno} (${pname}) of type {tname} is deprecated"
@@ -308,6 +308,7 @@ impl Vm {
         internal: bool,
         func: &Rc<Func>,
         argno: usize,
+        declared: Option<String>,
     ) -> Option<Zval> {
         // variadic arguments have no individual arg_info, so no name
         let pname = func
@@ -316,13 +317,6 @@ impl Vm {
             .map(|p| p.name.to_string_lossy())
             .unwrap_or_default();
         let fname = super::errors::func_display_name(func);
-        // strtr() is frameless: the 3-arg form parses $from as string where the
-        // generated signature says array|string
-        let frameless = if internal && (fname.as_str(), argno) == ("strtr", 3) {
-            Some("string")
-        } else {
-            None
-        };
         let ctx = TypeCtx {
             scope: None,
             called: None,
@@ -332,6 +326,7 @@ impl Vm {
             } else {
                 None
             },
+            declared,
         };
         match self.verify_type(v.clone(), t, &ctx) {
             Ok(v) => Some(v),
@@ -354,9 +349,7 @@ impl Vm {
                     };
                     self.type_error(format!(
                         "{fname}(): Argument #{argno}{pn} must be of type {}, {} given",
-                        frameless
-                            .map(str::to_string)
-                            .unwrap_or_else(|| t.to_string_plain()),
+                        t.to_string_plain(),
                         v.value_name()
                     ));
                 }
@@ -384,6 +377,8 @@ impl Vm {
             called: self.frames[fi].called_scope.clone(),
             strict,
             internal: None,
+
+            declared: None,
         };
         match self.verify_type(v, t, &ctx) {
             Ok(v) => Some(v),
@@ -436,6 +431,8 @@ impl Vm {
             called: self.frames[fi].called_scope.clone(),
             strict,
             internal: None,
+
+            declared: None,
         };
         match self.verify_type(v, t, &ctx) {
             Ok(v) => Some(v),
@@ -477,6 +474,8 @@ impl Vm {
             called: None,
             strict,
             internal: None,
+
+            declared: None,
         };
         match self.verify_type(v, t, &ctx) {
             Ok(v) => Some(v),
@@ -534,6 +533,8 @@ impl Vm {
                 called: None,
                 strict,
                 internal: None,
+
+                declared: None,
             };
             match self.verify_type(v, t, &ctx) {
                 Ok(nv) => v = nv,
