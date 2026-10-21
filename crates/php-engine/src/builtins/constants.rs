@@ -216,6 +216,7 @@ pub fn register(vm: &mut Vm) {
         ("PHP_URL_PATH", 5),
         ("PHP_URL_QUERY", 6),
         ("PHP_URL_FRAGMENT", 7),
+        ("HASH_HMAC", 1),
         ("PATHINFO_DIRNAME", 1),
         ("PATHINFO_BASENAME", 2),
         ("PATHINFO_EXTENSION", 4),

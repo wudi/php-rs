@@ -1064,6 +1064,11 @@ impl Vm {
             if p.by_ref {
                 continue;
             }
+            // hash_equals() parses raw zvals ("zz") and rejects non-strings
+            // itself, so no weak coercion (ext/hash/hash.c:1114)
+            if fname == "hash_equals" {
+                continue;
+            }
             // strtr() is frameless: each arity parses $from as a single type
             // rather than the array|string in the generated signature
             if fname == "strtr"

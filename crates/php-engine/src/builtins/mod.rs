@@ -17,6 +17,7 @@ pub mod fiber;
 pub mod fs;
 pub mod funcs;
 pub mod hash;
+pub mod hashext;
 pub mod highlight;
 pub mod html;
 pub mod json;
@@ -118,6 +119,7 @@ pub fn register(vm: &mut Vm) {
         string::FUNCS,
         highlight::FUNCS,
         hash::FUNCS,
+        hashext::FUNCS,
         crypt::FUNCS,
         phonetic::FUNCS,
         uuencode::FUNCS,
