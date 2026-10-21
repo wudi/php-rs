@@ -441,6 +441,8 @@ mod tests {
     fn base64_roundtrip() {
         assert_eq!(base64_decode(b"YWJj", true).unwrap(), b"abc");
         assert_eq!(base64_decode(b"Y W J j", false).unwrap(), b"abc");
-        assert_eq!(base64_decode(b"Y W J j", true), None);
+        // strict still skips whitespace but rejects other stray bytes
+        assert_eq!(base64_decode(b"Y W J j", true).unwrap(), b"abc");
+        assert_eq!(base64_decode(b"YWJj!", true), None);
     }
 }
