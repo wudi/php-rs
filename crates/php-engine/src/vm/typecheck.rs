@@ -17,6 +17,9 @@ pub(crate) struct TypeCtx {
     pub strict: bool,
     /// internal function arg: (arg number, param name, function display name)
     pub internal: Option<(usize, String, String)>,
+    /// the declared arginfo type, when a ZPP override replaced it: the null
+    /// deprecation still names the declaration ("array|string")
+    pub declared: Option<String>,
 }
 
 impl Vm {
@@ -123,14 +126,12 @@ impl Vm {
             let Some((argno, pname, fname)) = &ctx.internal else {
                 return None;
             };
-            // Z_PARAM_STR_OR_NULL cases: the C ZPP takes null silently (and
-            // the function applies its default) but the generated signature
-            // still says `string` (e.g. fputcsv $eol)
-            if matches!((fname.as_str(), *argno), ("fputcsv", 6)) {
-                return Some(Zval::Null);
-            }
-            // null to a scalar parameter of an internal function
-            let tname = TypeDecl::simple(m & scalar_bits).to_string_plain();
+            // null to a scalar parameter of an internal function; the message
+            // shows the declared arginfo type, arrays included ("array|string")
+            let tname = ctx
+                .declared
+                .clone()
+                .unwrap_or_else(|| TypeDecl::simple(m).to_string_plain());
             let _ = fname;
             self.deprecated(format!(
                 "{fname}(): Passing null to parameter #{argno} (${pname}) of type {tname} is deprecated"
@@ -307,11 +308,12 @@ impl Vm {
         internal: bool,
         func: &Rc<Func>,
         argno: usize,
+        declared: Option<String>,
     ) -> Option<Zval> {
+        // variadic arguments have no individual arg_info, so no name
         let pname = func
             .params
             .get(argno - 1)
-            .or(func.params.last())
             .map(|p| p.name.to_string_lossy())
             .unwrap_or_default();
         let fname = super::errors::func_display_name(func);
@@ -324,13 +326,29 @@ impl Vm {
             } else {
                 None
             },
+            declared,
         };
         match self.verify_type(v.clone(), t, &ctx) {
             Ok(v) => Some(v),
             Err(v) => {
                 if self.exception.is_none() {
+                    // callable params report Zend's fcall-init diagnostics
+                    if internal && t.mask & crate::types::mask::CALLABLE != 0 {
+                        crate::builtins::funcs::callback_type_error(
+                            self,
+                            &v,
+                            argno,
+                            t.allows_null(),
+                        );
+                        return None;
+                    }
+                    let pn = if pname.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (${pname})")
+                    };
                     self.type_error(format!(
-                        "{fname}(): Argument #{argno} (${pname}) must be of type {}, {} given",
+                        "{fname}(): Argument #{argno}{pn} must be of type {}, {} given",
                         t.to_string_plain(),
                         v.value_name()
                     ));
@@ -359,6 +377,8 @@ impl Vm {
             called: self.frames[fi].called_scope.clone(),
             strict,
             internal: None,
+
+            declared: None,
         };
         match self.verify_type(v, t, &ctx) {
             Ok(v) => Some(v),
@@ -366,11 +386,13 @@ impl Vm {
                 if self.exception.is_some() {
                     return None;
                 }
-                let p = func.params.get(i).or(func.params.last());
-                let pname = p.map(|p| p.name.to_string_lossy()).unwrap_or_default();
                 let need = self.type_display(t, func, fi);
+                let pname = match func.params.get(i) {
+                    Some(p) => format!(" (${})", p.name.to_string_lossy()),
+                    None => String::new(),
+                };
                 let mut msg = format!(
-                    "{}(): Argument #{} (${pname}) must be of type {need}, {} given",
+                    "{}(): Argument #{}{pname} must be of type {need}, {} given",
                     super::errors::func_display_name(func),
                     i + 1,
                     v.value_name()
@@ -409,6 +431,8 @@ impl Vm {
             called: self.frames[fi].called_scope.clone(),
             strict,
             internal: None,
+
+            declared: None,
         };
         match self.verify_type(v, t, &ctx) {
             Ok(v) => Some(v),
@@ -450,6 +474,8 @@ impl Vm {
             called: None,
             strict,
             internal: None,
+
+            declared: None,
         };
         match self.verify_type(v, t, &ctx) {
             Ok(v) => Some(v),
@@ -507,6 +533,8 @@ impl Vm {
                 called: None,
                 strict,
                 internal: None,
+
+                declared: None,
             };
             match self.verify_type(v, t, &ctx) {
                 Ok(nv) => v = nv,

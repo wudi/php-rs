@@ -641,7 +641,8 @@ impl Vm {
                         && ce.magic.get.is_some()
                         && !Self::guard_active(o, name, GUARD_GET)
                     {
-                        return self.magic_get_for_write(o, name);
+                        let quiet = mode == FetchMode::RwQuiet;
+                        return self.magic_get_for_write(o, name, quiet);
                     }
                     if mode == FetchMode::Unset {
                         return Loc::Stop;
@@ -692,7 +693,8 @@ impl Vm {
                     return Loc::Ptr(unsafe { follow(p, keep) });
                 }
                 if ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
-                    return self.magic_get_for_write(o, name);
+                    let quiet = mode == FetchMode::RwQuiet;
+                    return self.magic_get_for_write(o, name, quiet);
                 }
                 if mode == FetchMode::Unset {
                     return Loc::Stop;
@@ -729,7 +731,8 @@ impl Vm {
             }
             PropLookup::Wrong(info) => {
                 if ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
-                    return self.magic_get_for_write(o, name);
+                    let quiet = mode == FetchMode::RwQuiet;
+                    return self.magic_get_for_write(o, name, quiet);
                 }
                 self.bad_property_access(&info, &ce, name);
                 Loc::Err
@@ -778,14 +781,14 @@ impl Vm {
         ok
     }
 
-    fn magic_get_for_write(&mut self, o: &ZObj, name: &ZStr) -> Loc {
+    fn magic_get_for_write(&mut self, o: &ZObj, name: &ZStr, quiet: bool) -> Loc {
         let g = o.ce().magic.get.clone().unwrap();
         let r = self.call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())]);
         match r {
             None => Loc::Err,
             Some(Zval::Ref(r)) => Loc::Temp(Zval::Ref(r)),
             Some(v) => {
-                if !matches!(v, Zval::Obj(_)) {
+                if !quiet && !matches!(v, Zval::Obj(_)) {
                     self.notice(format!(
                         "Indirect modification of overloaded property {}::${} has no effect",
                         o.class_name().to_string_lossy(),
@@ -843,7 +846,7 @@ impl Vm {
             PropLookup::Slot(_, i) => Some(i),
             _ => None,
         };
-        match self.property_location(fi, o, name, FetchMode::Rw, &mut keep) {
+        match self.property_location(fi, o, name, FetchMode::RwQuiet, &mut keep) {
             Loc::Ptr(p) => {
                 let cur = unsafe { (*p).clone() };
                 let r = self.binary_op(code, &cur, &v);
@@ -888,7 +891,7 @@ impl Vm {
             PropLookup::Slot(_, i) => Some(i),
             _ => None,
         };
-        match self.property_location(fi, o, name, FetchMode::Rw, &mut keep) {
+        match self.property_location(fi, o, name, FetchMode::RwQuiet, &mut keep) {
             Loc::Ptr(p) => {
                 let old = unsafe { (*p).clone() };
                 let new = if inc {
@@ -1290,39 +1293,41 @@ impl Vm {
         };
         let mut f = f;
         if f.flags & (acc::PRIVATE | acc::PROTECTED | acc::CHANGED) != 0 {
-            if f.flags & (acc::CHANGED | acc::PRIVATE) != 0 {
-                let fscope = f.scope;
-                if fscope != scope.map(|s| s.id) {
-                    // private method of the calling scope with the same name
+            if f.scope != scope.map(|s| s.id) {
+                if f.flags & acc::CHANGED != 0 {
+                    // the calling scope's own private method wins over the
+                    // inherited prototype (`zend_get_parent_private_method`)
                     if let Some(s) = scope {
                         if obj_ce.instance_of(s) {
                             if let Some(pf) = s.methods.get(lc.as_slice()) {
                                 if pf.flags & acc::PRIVATE != 0 && pf.scope == Some(s.id) {
-                                    f = pf.clone();
-                                    return self.check_abstract(f);
+                                    return self.check_abstract(pf.clone());
                                 }
                             }
                         }
                     }
-                    if f.flags & acc::PRIVATE != 0 {
+                    if f.flags & acc::PUBLIC != 0 {
+                        return self.check_abstract(f);
+                    }
+                }
+                if f.flags & acc::PRIVATE != 0 {
+                    if let Some(c) = obj_ce.magic.call.clone() {
+                        return MethodLookup::Magic(c);
+                    }
+                    return MethodLookup::Inaccessible(f);
+                }
+                if f.flags & acc::PROTECTED != 0 {
+                    let root = root_class(&f);
+                    let ok = match &root {
+                        Some(r) => check_protected(&self.method_prototype_class(r, &lc), scope),
+                        None => true,
+                    };
+                    if !ok {
                         if let Some(c) = obj_ce.magic.call.clone() {
                             return MethodLookup::Magic(c);
                         }
                         return MethodLookup::Inaccessible(f);
                     }
-                }
-            }
-            if f.flags & acc::PROTECTED != 0 {
-                let root = root_class(&f);
-                let ok = match &root {
-                    Some(r) => check_protected(&self.method_prototype_class(r, &lc), scope),
-                    None => true,
-                };
-                if !ok {
-                    if let Some(c) = obj_ce.magic.call.clone() {
-                        return MethodLookup::Magic(c);
-                    }
-                    return MethodLookup::Inaccessible(f);
                 }
             }
         }
@@ -1467,7 +1472,7 @@ impl Vm {
                         None => "global scope".into(),
                     };
                     self.plain_error(format!(
-                        "Call to {} {}::__clone() from {from}",
+                        "Call to {} method {}::__clone() from {from}",
                         visibility_str(c.flags),
                         ce.name.to_string_lossy()
                     ));
@@ -1479,7 +1484,7 @@ impl Vm {
             crate::builtins::lazy::init_lazy(self, o)?;
         }
         let props = o.props.borrow().clone();
-        let extra = crate::builtins::classes::clone_extra(self, o);
+        let extra = crate::builtins::classes::clone_extra(self, o)?;
         let n = ZObj::new(ce.clone(), props, extra);
         *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
         *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();

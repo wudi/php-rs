@@ -93,6 +93,9 @@ pub enum EncapsPart {
     /// Literal text with escape sequences already decoded.
     Lit(Bytes),
     Expr(Expr),
+    /// `${name}` / `${name[idx]}` / `${expr}`: the kind is `Var`, `Dim` or
+    /// `VarVar` and the flag marks the variable-variable form.
+    DollarCurly(Expr, bool),
 }
 
 #[derive(Clone, PartialEq, Debug)]

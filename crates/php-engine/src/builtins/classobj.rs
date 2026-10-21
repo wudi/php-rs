@@ -11,6 +11,36 @@ use crate::vm::Vm;
 use crate::vm::objects::unmangle;
 use crate::zval::{ZStr, Zval};
 
+fn sensitive_value_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = vm.this() else {
+        return Zval::Null;
+    };
+    let v = arg(args, 0);
+    if let Some(slot) = o.props.borrow_mut().first_mut() {
+        *slot = v;
+    }
+    Zval::Null
+}
+
+fn sensitive_value_get(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    vm.this()
+        .and_then(|o| o.props.borrow().first().cloned())
+        .unwrap_or(Zval::Null)
+}
+
+fn sensitive_value_debug(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::new_arr()
+}
+
+pub static SENSITIVE_PARAMETER_VALUE: BuiltinClass = BuiltinClass::new(
+    "sensitiveparametervalue",
+    &[
+        ("__construct", sensitive_value_ctor),
+        ("getvalue", sensitive_value_get),
+        ("__debuginfo", sensitive_value_debug),
+    ],
+);
+
 pub static STDCLASS: BuiltinClass = BuiltinClass::new("stdclass", &[]);
 
 fn caller_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {

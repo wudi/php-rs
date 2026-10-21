@@ -17,6 +17,17 @@ impl Vm {
         if b.is_empty() {
             return;
         }
+        // inside a handler a disabled top buffer passes data straight to the
+        // SAPI, otherwise the write is dropped and reported (main/output.c:946)
+        if self.ob_running {
+            if self.ob.last().is_some_and(|buf| buf.disabled) {
+                let _ = self.out.write_all(b);
+                let _ = self.out.flush();
+            } else {
+                self.ob_produced_output = true;
+            }
+            return;
+        }
         match self.ob.last_mut() {
             Some(buf) => {
                 buf.data.extend_from_slice(b);
@@ -36,10 +47,13 @@ impl Vm {
 
     /// Write directly to the next level down (or stdout).
     fn output_write_below(&mut self, level: usize, b: &[u8]) {
-        if level == 0 {
-            let _ = self.out.write_all(b);
-        } else {
-            self.ob[level - 1].data.extend_from_slice(b);
+        // a fatal inside the handler may have torn the whole stack down
+        match level.checked_sub(1).and_then(|i| self.ob.get_mut(i)) {
+            Some(buf) => buf.data.extend_from_slice(b),
+            None => {
+                let _ = self.out.write_all(b);
+                let _ = self.out.flush();
+            }
         }
     }
 
@@ -48,18 +62,68 @@ impl Vm {
         let Some(cb) = self.ob[level].callback.clone() else {
             return data;
         };
+        if self.ob[level].disabled {
+            return data;
+        }
         let mut flags = mode;
         if self.ob[level].flags & 0x100 == 0 {
             flags |= OB_START;
             self.ob[level].flags |= 0x100;
         }
-        // output from the handler itself is discarded (it runs "inside" the buffer)
+        // output from the handler itself is discarded (it runs "inside" the
+        // buffer) and the handler is disabled afterwards (main/output.c:982)
         let saved_len = self.ob.len();
+        let was_running = std::mem::replace(&mut self.ob_running, true);
         let r = self.call_value(
             &cb,
             vec![Zval::Str(ZStr::new(data.clone())), Zval::Long(flags)],
         );
+        // A handler that produced output is disabled before the deprecation is
+        // raised, so the message itself passes straight through it
+        // (main/output.c:982)
+        let produced = std::mem::take(&mut self.ob_produced_output);
+        let name = self.ob.get(level).map(|b| b.name.clone());
+        if produced && let Some(name) = name {
+            self.ob[level].disabled = true;
+            let msg = format!(
+                "Producing output from user output handler {} is deprecated",
+                name.to_string_lossy()
+            );
+            // php_error_docref names the running function; at shutdown there is
+            // no execute data, so it says "PHP Request Shutdown" (main.c:1126)
+            if self.in_shutdown
+                && self
+                    .frames
+                    .last()
+                    .is_none_or(|f| f.flags & crate::vm::fflags::MAIN != 0)
+            {
+                self.error_at(
+                    crate::vm::errors::E::DEPRECATED,
+                    &format!("PHP Request Shutdown: {msg}"),
+                    ZStr::empty(),
+                    0,
+                );
+            } else {
+                let who = crate::builtins::serialize::active_function_name(self);
+                self.deprecated(format!("{who}(): {msg}"));
+            }
+        }
+        // Zend clears OG(running) here, then reports and disables
+        self.ob_running = was_running;
         self.ob.truncate(saved_len.max(level + 1));
+        // Zend clears DISABLED again once the handler returns (it is still on
+        // the stack), so the next flush runs it once more (main/output.c:986)
+        if let Some(b) = self.ob.get_mut(level) {
+            b.disabled = false;
+        }
+        // a handler that threw is disabled (main/output.c: FAILURE) and its
+        // buffer content passes through untouched
+        if self.exception.is_some() {
+            if let Some(b) = self.ob.get_mut(level) {
+                b.disabled = true;
+            }
+            return data;
+        }
         match r {
             Some(Zval::Bool(false)) => data,
             Some(v) => self.zval_to_bytes_silent(&v),
@@ -69,7 +133,7 @@ impl Vm {
 
     pub fn ob_flush_level(&mut self, level: usize, mode: i64) {
         let data = std::mem::take(&mut self.ob[level].data);
-        let out = self.ob_apply_handler(level, data, mode | OB_FLUSH);
+        let out = self.ob_apply_handler(level, data, mode);
         self.output_write_below(level, &out);
     }
 
@@ -102,6 +166,7 @@ impl Vm {
             chunk_size,
             flags,
             name,
+            disabled: false,
         });
     }
 

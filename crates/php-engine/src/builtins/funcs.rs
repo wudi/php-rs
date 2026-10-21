@@ -86,14 +86,120 @@ fn is_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(r)
 }
 
+/// The ZPP failure text for a `callable` argument (nullable ones say
+/// "must be a valid callback or null").
+pub(crate) fn callback_type_error(vm: &mut Vm, cb: &Zval, argno: usize, nullable: bool) {
+    let what = if nullable {
+        "must be a valid callback or null"
+    } else {
+        "must be a valid callback"
+    };
+    let reason = validate_reason(vm, cb, argno).unwrap_or_else(|| "callable".to_string());
+    vm.arg_type_error(argno, &format!("{what}, {reason}"));
+}
+
+/// The `zend_fcall_info_init` diagnostic for a non-callable value.
+fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
+    match cb.deref() {
+        Zval::Str(s) => {
+            if let Some(p) = crate::vm::calls::find_double_colon(&s) {
+                let cname = &s[..p];
+                // ZPP's is_callable() already ran the autoloaders
+                let Some(ce) = vm.find_class_noload(cname) else {
+                    return Some(format!(
+                        "class \"{}\" not found",
+                        String::from_utf8_lossy(cname)
+                    ));
+                };
+                let mname = &s[p + 2..];
+                let lc = mname.to_ascii_lowercase();
+                let scope = vm.scope_of(vm.caller_frame_idx());
+                return match ce.methods.get(&lc[..]) {
+                    None => Some(format!(
+                        "class {} does not have a method \"{}\"",
+                        ce.name.to_string_lossy(),
+                        String::from_utf8_lossy(mname)
+                    )),
+                    Some(f)
+                        if f.flags & acc::PRIVATE != 0
+                            && f.scope != scope.as_ref().map(|s| s.id) =>
+                    {
+                        Some(format!(
+                            "cannot access private method {}::{}()",
+                            ce.name.to_string_lossy(),
+                            f.name.to_string_lossy()
+                        ))
+                    }
+                    Some(f) if f.flags & acc::PROTECTED != 0 => Some(format!(
+                        "cannot access protected method {}::{}()",
+                        ce.name.to_string_lossy(),
+                        f.name.to_string_lossy()
+                    )),
+                    Some(_) => None,
+                };
+            }
+            Some(format!(
+                "function \"{}\" not found or invalid function name",
+                s.to_string_lossy()
+            ))
+        }
+        Zval::Arr(a) => {
+            if a.len() != 2 {
+                return Some("array callback must have exactly two members".into());
+            }
+            let (Some(t), Some(m)) = (a.get_int(0), a.get_int(1)) else {
+                return Some("array callback must have exactly two members".into());
+            };
+            // `zend_fcall_info_init` validates the class member first
+            let ce = match t.deref() {
+                Zval::Obj(o) => o.ce().clone(),
+                Zval::Str(cn) => match vm.find_class_noload(&cn) {
+                    Some(c) => c,
+                    None => {
+                        return Some(format!("class \"{}\" not found", cn.to_string_lossy()));
+                    }
+                },
+                _ => return Some("first array member is not a valid class name or object".into()),
+            };
+            let Zval::Str(mname) = m.deref() else {
+                return Some("second array member is not a valid method".into());
+            };
+            let lc = mname.to_ascii_lowercase();
+            let scope = vm.scope_of(vm.caller_frame_idx());
+            match ce.methods.get(&lc[..]) {
+                None => Some(format!(
+                    "class {} does not have a method \"{}\"",
+                    ce.name.to_string_lossy(),
+                    mname.to_string_lossy()
+                )),
+                Some(f)
+                    if f.flags & acc::PRIVATE != 0 && f.scope != scope.as_ref().map(|s| s.id) =>
+                {
+                    Some(format!(
+                        "cannot access private method {}::{}()",
+                        ce.name.to_string_lossy(),
+                        f.name.to_string_lossy()
+                    ))
+                }
+                Some(f) if f.flags & acc::PROTECTED != 0 => Some(format!(
+                    "cannot access protected method {}::{}()",
+                    ce.name.to_string_lossy(),
+                    f.name.to_string_lossy()
+                )),
+                Some(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let cb = arg(args, 0);
     let rest: Vec<Zval> = args[1..].iter().map(|v| v.deref()).collect();
+    // ZPP for the `callable` parameter already resolved it; resolve again only
+    // if it was not validated (e.g. forwarded from a dynamic call)
     let fi = vm.caller_frame_idx();
     let Some(call) = vm.callable_to_call(fi, &cb, false) else {
-        if vm.exception.is_some() {
-            // rethrow as TypeError like zend_fcall_info_init failure
-        }
         return Zval::Null;
     };
     // by-ref params get a warning and a copy
@@ -171,20 +277,35 @@ pub fn closure_debug_info(vm: &mut Vm, o: &ZObj) -> ZArray {
             c.fake,
         )
     });
-    let Some((f, this, statics, _fake)) = info else {
+    let Some((f, this, statics, fake)) = info else {
         return a;
     };
-    let name = match f.scope {
-        Some(s) if !f.is_closure() => {
-            let mut v = crate::class::class_by_id(s).name.to_vec();
-            v.extend_from_slice(b"::");
-            v.extend_from_slice(&f.name);
-            ZStr::new(v)
-        }
-        _ => f.name.clone(),
-    };
-    a.set(Key::from("name"), Zval::Str(name));
-    if let Some(oa) = f.op_array() {
+    if fake {
+        // ZEND_ACC_FAKE_CLOSURE: the dump says "function", and file/line are
+        // omitted (zend_closures.c:614)
+        let name = match f.scope {
+            Some(s) => {
+                let mut v = crate::class::class_by_id(s).name.to_vec();
+                v.extend_from_slice(b"::");
+                v.extend_from_slice(&f.name);
+                ZStr::new(v)
+            }
+            None => f.name.clone(),
+        };
+        a.set(Key::from("function"), Zval::Str(name));
+    } else {
+        let name = match f.scope {
+            Some(s) if !f.is_closure() => {
+                let mut v = crate::class::class_by_id(s).name.to_vec();
+                v.extend_from_slice(b"::");
+                v.extend_from_slice(&f.name);
+                ZStr::new(v)
+            }
+            _ => f.name.clone(),
+        };
+        a.set(Key::from("name"), Zval::Str(name));
+    }
+    if !fake && let Some(oa) = f.op_array() {
         if !oa.filename.is_empty() {
             a.set(Key::from("file"), Zval::Str(oa.filename.clone()));
             a.set(Key::from("line"), Zval::Long(f.line_start as i64));

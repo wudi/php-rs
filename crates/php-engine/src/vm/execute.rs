@@ -237,6 +237,10 @@ impl Vm {
             self.unwind_silence(fi, 0);
             let f = self.frames.pop().unwrap();
             let nested = f.flags & fflags::NESTED != 0;
+            if let Some(o) = &f.ctor_this {
+                // zend_object_store_ctor_failed: skip the destructor
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+            }
             if f.flags & fflags::GENERATOR != 0 {
                 self.generator_frame_unwound(f);
             } else {

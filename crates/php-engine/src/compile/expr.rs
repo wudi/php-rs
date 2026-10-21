@@ -338,7 +338,15 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::Silence(a) => {
                 let t = self.emit_tmp(Opcode::BeginSilence, Operand::Unused, Operand::Unused);
-                let v = self.compile_expr_ex(a, discard)?;
+                // For @$var Zend forces a FETCH so the CV read happens inside
+                // the silenced section (zend_compile_silence).
+                let v = match &a.kind {
+                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
+                        let lit = self.lit_str(n);
+                        self.emit_tmp(Opcode::FetchR, lit, Operand::Unused)
+                    }
+                    _ => self.compile_expr_ex(a, discard)?,
+                };
                 self.emit(Opcode::EndSilence, t, Operand::Unused, Operand::Unused);
                 Ok(v)
             }
@@ -449,6 +457,22 @@ impl<'e> Compiler<'e> {
                     self.lit_str(l)
                 }
                 EncapsPart::Expr(e) => self.compile_expr(e)?,
+                EncapsPart::DollarCurly(e, var_var) => {
+                    // zend_compile_encaps_list warns only for the AST shapes
+                    // the grammar produces for `${...}`
+                    let msg = if *var_var {
+                        Some(
+                            "Using ${expr} (variable variables) in strings is deprecated, use {${expr}} instead",
+                        )
+                    } else {
+                        matches!(e.kind, ExprKind::Var(_) | ExprKind::Dim(..))
+                            .then_some("Using ${var} in strings is deprecated, use {$var} instead")
+                    };
+                    if let Some(m) = msg {
+                        self.compile_warning(crate::vm::errors::E::DEPRECATED, m, e.line);
+                    }
+                    self.compile_expr(e)?
+                }
             };
             if first {
                 self.emit(Opcode::RopeInit, v, Operand::Unused, r);

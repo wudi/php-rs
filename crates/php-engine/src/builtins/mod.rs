@@ -5,6 +5,7 @@ pub mod array;
 pub mod classes;
 pub mod classobj;
 pub mod constants;
+pub mod crypt;
 pub mod csv;
 pub mod curl;
 pub mod datetime;
@@ -15,21 +16,31 @@ pub mod exec;
 pub mod fiber;
 pub mod fs;
 pub mod funcs;
+pub mod hash;
+pub mod hashext;
+pub mod highlight;
+pub mod html;
 pub mod json;
 pub mod lazy;
 pub mod locale;
 pub mod math;
+pub mod mb_tables;
+pub mod mbregex;
 pub mod mbstring;
 pub mod output;
+pub mod pack;
 pub mod parse_error;
 pub mod pcre;
+pub mod phonetic;
 pub mod reflection;
+pub mod scanf;
 pub mod serialize;
 pub mod signature;
 pub mod spl_array;
 pub mod streams;
 pub mod string;
 pub mod stubs;
+pub mod uuencode;
 pub mod var;
 
 use std::rc::Rc;
@@ -81,6 +92,23 @@ pub struct ExtState {
     /// JsonSerializable objects inside jsonSerialize() (ZEND_GUARD JSON)
     pub json_guard: Vec<usize>,
     pub preg_last_error: i64,
+    /// mbstring's current internal encoding (MBSTRG(current_internal_encoding))
+    pub mb_internal: Option<&'static mb_tables::Info>,
+    /// mbstring's current language name (MBSTRG(language))
+    pub mb_language: Option<&'static str>,
+    /// MBSTRG(mb_regex_globals)
+    pub mb_regex: mbregex::RegexState,
+    /// last encoding name passed to a function taking $encoding
+    /// (MBSTRG(last_used_encoding_name))
+    pub mb_last_encoding: Option<Vec<u8>>,
+    /// mb_detect_order() list (MBSTRG(current_detect_order_list))
+    pub mb_detect_order: Option<Vec<&'static mb_tables::Info>>,
+    /// mb_substitute_character()
+    pub mb_substitute: i64,
+    /// MBSTRG(current_filter_illegal_substchar), used with long/entity modes
+    pub mb_subst_char: u32,
+    /// MBSTRG(illegalchars)
+    pub mb_illegal_chars: i64,
     pub strtok: Option<(Vec<u8>, usize)>,
     pub clone_stack: Vec<*const crate::object::ZObject>,
     pub var_dump_depth: usize,
@@ -108,6 +136,15 @@ pub struct ExtState {
 pub fn register(vm: &mut Vm) {
     let tables: &[&[(&str, BuiltinFn)]] = &[
         string::FUNCS,
+        highlight::FUNCS,
+        hash::FUNCS,
+        hashext::FUNCS,
+        crypt::FUNCS,
+        phonetic::FUNCS,
+        uuencode::FUNCS,
+        pack::FUNCS,
+        scanf::FUNCS,
+        html::FUNCS,
         array::FUNCS,
         var::FUNCS,
         serialize::FUNCS,
@@ -115,6 +152,7 @@ pub fn register(vm: &mut Vm) {
         datetime::FUNCS,
         locale::FUNCS,
         mbstring::FUNCS,
+        mbregex::FUNCS,
         output::FUNCS,
         funcs::FUNCS,
         classobj::FUNCS,
@@ -137,6 +175,32 @@ pub fn register(vm: &mut Vm) {
     curl::register(vm);
     streams::register_stdio(vm);
     pcre::register(vm);
+    mbregex::register(vm);
+}
+
+/// Builtin arguments whose runtime ZPP type differs from the generated stub
+/// signature. `strtr` is frameless (ext/standard/string.c:3457: the 2-arg form
+/// takes an array, the 3-arg form a string); `hash_equals` parses raw zvals
+/// ("zz") and does its own strict check (ext/hash/hash.c:1114).
+pub fn zpp_arg_override(
+    func: &crate::func::Func,
+    argno: usize,
+    nargs: usize,
+) -> Option<crate::types::TypeDecl> {
+    use crate::types::{TypeDecl, mask};
+    let name = func.name.to_ascii_lowercase();
+    let m = match (name.as_bytes(), argno) {
+        // the 3-arg form only takes a string here, but the null deprecation
+        // still names the declared `array|string`
+        (b"strtr", 2) if nargs == 2 => mask::ARRAY,
+        (b"strtr", 2 | 3) => mask::STRING,
+        // only its own strict check may report the type
+        (b"hash_equals", 1 | 2) => mask::MIXED,
+        // Z_PARAM_STR_OR_NULL (file.c:1647): null is taken silently
+        (b"fputcsv", 6) => mask::STRING | mask::NULL,
+        _ => return None,
+    };
+    Some(TypeDecl::simple(m))
 }
 
 /// Helper: argument `i` or Null if absent.

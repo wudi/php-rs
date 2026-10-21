@@ -18,6 +18,10 @@ use crate::zval::{ZRef, ZStr, Zval};
 pub enum FetchMode {
     W,
     Rw,
+    /// `BP_VAR_R` read made on behalf of a compound write (Zend's overloaded
+    /// incdec/assign-op helpers): unknown keys and magic properties are read
+    /// silently, there is no "Indirect modification" notice.
+    RwQuiet,
     Unset,
 }
 
@@ -215,7 +219,10 @@ impl Vm {
                                 let (pos, _) = a.lookup_or_insert(k, Zval::Null);
                                 Loc::Ptr(a.entry_at_pos_mut(pos))
                             }
-                            FetchMode::W => {
+                            FetchMode::W | FetchMode::RwQuiet => {
+                                if mode == FetchMode::RwQuiet {
+                                    self.undefined_key(&k);
+                                }
                                 let (pos, _) = a.lookup_or_insert(k, Zval::Null);
                                 Loc::Ptr(a.entry_at_pos_mut(pos))
                             }

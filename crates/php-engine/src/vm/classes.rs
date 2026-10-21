@@ -708,6 +708,14 @@ impl Vm {
                 if !self.check_method_inheritance(&f, &pf, &name, decl) {
                     return None;
                 }
+                // a method shadowing an inherited private one: remember the
+                // parent's private so calls from the parent's scope still use it
+                if pf.flags & acc::PRIVATE != 0 && pf.scope.is_some_and(|s| s != id) {
+                    let mut f2 = (*f).clone();
+                    f2.flags |= acc::CHANGED;
+                    b.methods.insert(lc, Rc::new(f2));
+                    continue;
+                }
             }
             b.methods.insert(lc, f);
         }
@@ -1343,6 +1351,8 @@ impl Vm {
                                     called: None,
                                     strict: true,
                                     internal: None,
+
+                                    declared: None,
                                 };
                                 match self.verify_type(v, t, &ctx) {
                                     Ok(v) => v,
@@ -1489,6 +1499,8 @@ impl Vm {
                 called: None,
                 strict: true,
                 internal: None,
+
+                declared: None,
             };
             match self.verify_type(v.clone(), t, &ctx) {
                 Ok(v2) => {

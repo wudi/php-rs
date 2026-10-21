@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::class::{ClassEntry, PropInfo};
+use crate::class::{ClassConst, ClassEntry, PropInfo};
 use crate::func::{AttrDecl, Func, acc};
 use crate::object::{Extra, ZObj};
 use crate::types::TypeDecl;
@@ -17,6 +17,8 @@ struct Data {
     func: Option<Rc<Func>>,
     param: Option<usize>,
     prop: Option<Rc<PropInfo>>,
+    /// class constant reflection target
+    k: Option<(Rc<ClassEntry>, Rc<ClassConst>)>,
     attr: Option<(ZStr, Rc<ZArray>)>,
 }
 
@@ -208,7 +210,38 @@ fn rc_get_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+/// Class constants in child-first declaration order (`getReflectionConstants`).
+fn constants_of(ce: &Rc<ClassEntry>) -> Vec<(ZStr, Rc<ClassConst>)> {
+    let mut out = Vec::new();
+    let mut current = Some(ce.clone());
+    while let Some(c) = current {
+        for (name, k) in &c.consts {
+            if k.ce == c.id && !out.iter().any(|(n, _)| n == name) {
+                out.push((name.clone(), k.clone()));
+            }
+        }
+        current = c.parent.clone();
+    }
+    out
+}
+fn constant_object(vm: &mut Vm, ce: Rc<ClassEntry>, k: Rc<ClassConst>) -> Zval {
+    let Some(o) = reflection_object(vm, b"reflectionclassconstant") else {
+        return Zval::Null;
+    };
+    data(&o, |d| d.k = Some((ce, k)));
+    Zval::Obj(o)
+}
+fn rc_get_reflection_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return empty();
+    };
+    let mut out = ZArray::new();
+    for (_, k) in constants_of(&ce) {
+        out.push(constant_object(vm, ce.clone(), k));
+    }
+    Zval::arr(out)
+}
+fn rc_get_reflection_constant(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -216,6 +249,134 @@ fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
     };
+    match ce.consts.get(name.as_bytes()).cloned() {
+        Some(k) => constant_object(vm, ce, k),
+        None => {
+            vm.throw_error(
+                "ReflectionException",
+                format!(
+                    "Constant {}::{} does not exist",
+                    ce.name.to_string_lossy(),
+                    name.to_string_lossy()
+                ),
+            );
+            Zval::Null
+        }
+    }
+}
+
+fn k_with<T>(vm: &Vm, f: impl FnOnce(&Rc<ClassEntry>, &Rc<ClassConst>) -> T) -> Option<T> {
+    let o = this(vm);
+    data(&o, |d| d.k.as_ref().map(|(ce, k)| f(ce, k)))
+}
+fn rcc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let cname = match arg(args, 0) {
+        Zval::Str(s) => s,
+        Zval::Obj(o) => o.class_name().clone(),
+        _ => {
+            vm.arg_error("TypeError", 1, "must be of type object|string");
+            return Zval::Null;
+        }
+    };
+    let Some(name) = str_arg(arg(args, 1)) else {
+        vm.arg_error("TypeError", 2, "must be of type string");
+        return Zval::Null;
+    };
+    let Some(ce) = vm.find_class(&cname) else {
+        vm.throw_error(
+            "ReflectionException",
+            format!("Class \"{}\" does not exist", cname.to_string_lossy()),
+        );
+        return Zval::Null;
+    };
+    match ce.consts.get(name.as_bytes()).cloned() {
+        Some(k) => data(&this(vm), |d| d.k = Some((ce, k))),
+        None => vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Constant {}::{} does not exist",
+                cname.to_string_lossy(),
+                name.to_string_lossy()
+            ),
+        ),
+    }
+    Zval::Null
+}
+fn rcc_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    k_with(vm, |_, k| Zval::Str(k.name.clone())).unwrap_or(Zval::Null)
+}
+fn rcc_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    k_with(vm, |ce, _| Zval::Str(ce.name.clone())).unwrap_or(Zval::Null)
+}
+fn rcc_doc(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    k_with(vm, |_, k| {
+        k.doc.clone().map(Zval::Str).unwrap_or(Zval::Bool(false))
+    })
+    .unwrap_or(Zval::Bool(false))
+}
+fn rcc_vis(vm: &mut Vm, bit: u32) -> Zval {
+    Zval::Bool(k_with(vm, |_, k| k.flags & acc::PPP_MASK == bit).unwrap_or(false))
+}
+fn rcc_public(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    rcc_vis(vm, acc::PUBLIC)
+}
+fn rcc_private(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    rcc_vis(vm, acc::PRIVATE)
+}
+fn rcc_protected(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    rcc_vis(vm, acc::PROTECTED)
+}
+fn rcc_final(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    Zval::Bool(k_with(vm, |_, k| k.flags & acc::FINAL != 0).unwrap_or(false))
+}
+fn rcc_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    Zval::Long(k_with(vm, |_, k| (k.flags & acc::PPP_MASK) as i64).unwrap_or(0))
+}
+fn rcc_get_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let (ce, k) = match k_with(vm, |ce, k| (ce.clone(), k.clone())) {
+        Some(x) => x,
+        None => return Zval::Null,
+    };
+    if k.flags & acc::PRIVATE != 0 {
+        let fi = vm.caller_frame_idx();
+        if vm.scope_of(fi).map(|s| s.id) != Some(k.ce) {
+            return Zval::Null;
+        }
+    }
+    vm.const_value(&ce, &k).unwrap_or(Zval::Null)
+}
+fn rcc_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(xs) = k_with(vm, |_, k| k.attrs.clone()) else {
+        return empty();
+    };
+    attrs(vm, &xs)
+}
+
+fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(mut ce) = get_class(&this(vm)) else {
+        return Zval::Null;
+    };
+    let Some(name) = str_arg(arg(args, 0)) else {
+        vm.arg_error("TypeError", 1, "must be of type string");
+        return Zval::Null;
+    };
+    // `Class::$prop` names the class too (zend_lookup_class → autoload)
+    if let Some(p) = crate::vm::calls::find_double_colon(&name) {
+        let cname = &name[..p];
+        match vm.find_class(cname) {
+            Some(c) => ce = c,
+            None => {
+                vm.throw_error(
+                    "ReflectionException",
+                    format!(
+                        "Class \"{}\" does not exist",
+                        String::from_utf8_lossy(cname)
+                    ),
+                );
+                return Zval::Null;
+            }
+        }
+    }
     match ce.props.get(name.as_bytes()).cloned() {
         Some(p) => property_object(vm, ce, p),
         None => {
@@ -255,6 +416,44 @@ fn rc_is_instantiable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
                 .as_ref()
                 .is_some_and(|f| f.flags & acc::PRIVATE != 0),
     )
+}
+fn rc_implements_interface(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Bool(false);
+    };
+    let Some(name) = str_arg(arg(args, 0)) else {
+        vm.arg_error("TypeError", 1, "must be of type string");
+        return Zval::Bool(false);
+    };
+    match vm.find_class(&name) {
+        Some(i) => Zval::Bool(ce.instance_of(&i)),
+        None => {
+            vm.throw_error(
+                "ReflectionException",
+                format!("Interface \"{}\" does not exist", name.to_string_lossy()),
+            );
+            Zval::Bool(false)
+        }
+    }
+}
+fn rc_is_subclass_of(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Bool(false);
+    };
+    let Some(name) = str_arg(arg(args, 0)) else {
+        vm.arg_error("TypeError", 1, "must be of type string");
+        return Zval::Bool(false);
+    };
+    match vm.find_class(&name) {
+        Some(p) => Zval::Bool(ce.instance_of(&p)),
+        None => {
+            vm.throw_error(
+                "ReflectionException",
+                format!("Class \"{}\" does not exist", name.to_string_lossy()),
+            );
+            Zval::Bool(false)
+        }
+    }
 }
 fn rc_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     get_class(&this(vm)).map_or_else(empty, |ce| attrs(vm, &ce.attrs))
@@ -361,6 +560,25 @@ fn rm_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 }
+fn doc_of(o: &ZObj) -> Option<ZStr> {
+    data(o, |d| {
+        if let Some(p) = d.prop.as_ref() {
+            return p.doc.clone();
+        }
+        if let Some(f) = d.func.as_ref() {
+            return f.doc.clone();
+        }
+        if let Some((_, k)) = d.k.as_ref() {
+            return k.doc.clone();
+        }
+        d.class.as_ref().and_then(|c| c.doc.clone())
+    })
+}
+fn doc_comment(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    doc_of(&this(vm))
+        .map(Zval::Str)
+        .unwrap_or(Zval::Bool(false))
+}
 fn fa_attrs(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     get_func(&this(vm)).map_or_else(empty, |f| attrs(vm, &f.attrs))
 }
@@ -457,6 +675,11 @@ fn rprop_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
+fn rprop_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    get_prop(&this(vm))
+        .map(|p| Zval::Str(p.name.clone()))
+        .unwrap_or(Zval::Null)
+}
 fn rprop_get_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(p) = get_prop(&this(vm)) else {
         return Zval::Null;
@@ -503,8 +726,13 @@ pub static REFLECTION_CLASS: BuiltinClass = BuiltinClass {
         ("getconstants", rc_get_constants),
         ("getproperty", rc_get_property),
         ("getproperties", rc_get_properties),
+        ("getreflectionconstants", rc_get_reflection_constants),
+        ("getreflectionconstant", rc_get_reflection_constant),
         ("isinstantiable", rc_is_instantiable),
         ("getattributes", rc_get_attributes),
+        ("getdoccomment", doc_comment),
+        ("implementsinterface", rc_implements_interface),
+        ("issubclassof", rc_is_subclass_of),
     ],
     create: Some(create),
     no_new: false,
@@ -531,6 +759,7 @@ pub static REFLECTION_FUNCTION_ABSTRACT: BuiltinClass = BuiltinClass {
         ("getreturntype", fa_return_type),
         ("isstatic", rm_static),
         ("getattributes", fa_attrs),
+        ("getdoccomment", doc_comment),
     ],
     create: Some(create),
     no_new: false,
@@ -553,6 +782,7 @@ pub static REFLECTION_METHOD: BuiltinClass = BuiltinClass {
         ("isprotected", rm_protected),
         ("isstatic", rm_static),
         ("getattributes", fa_attrs),
+        ("getdoccomment", doc_comment),
     ],
     create: Some(create),
     no_new: false,
@@ -568,6 +798,7 @@ pub static REFLECTION_FUNCTION: BuiltinClass = BuiltinClass {
         ("getnumberofparameters", fa_nparams),
         ("getparameters", fa_parameters),
         ("invoke", rf_invoke),
+        ("getdoccomment", doc_comment),
     ],
     create: Some(create),
     no_new: false,
@@ -593,7 +824,9 @@ pub static REFLECTION_PROPERTY: BuiltinClass = BuiltinClass {
     name: "reflectionproperty",
     methods: &[
         ("__construct", rprop_construct),
+        ("getname", rprop_name),
         ("getvalue", rprop_get_value),
+        ("getdoccomment", doc_comment),
     ],
     create: Some(create),
     no_new: false,
@@ -622,6 +855,27 @@ pub static REFLECTION_NAMED_TYPE: BuiltinClass = BuiltinClass {
 pub static REFLECTION_ATTRIBUTE: BuiltinClass = BuiltinClass {
     name: "reflectionattribute",
     methods: &[("getname", ra_name), ("getarguments", ra_args)],
+    create: Some(create),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+};
+pub static REFLECTION_CLASS_CONSTANT: BuiltinClass = BuiltinClass {
+    name: "reflectionclassconstant",
+    methods: &[
+        ("__construct", rcc_construct),
+        ("getname", rcc_name),
+        ("getvalue", rcc_get_value),
+        ("getclass", rcc_class),
+        ("getdoccomment", rcc_doc),
+        ("ispublic", rcc_public),
+        ("isprivate", rcc_private),
+        ("isprotected", rcc_protected),
+        ("isfinal", rcc_final),
+        ("getmodifiers", rcc_modifiers),
+        ("getattributes", rcc_get_attributes),
+    ],
     create: Some(create),
     no_new: false,
     no_clone: false,

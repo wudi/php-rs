@@ -7,6 +7,39 @@ use crate::zval::{ZStr, Zval};
 
 pub const PHP_VERSION: &str = "8.5.11";
 
+/// `PHP_OS` / `PHP_OS_FAMILY` (uname -s, as PHP_OS is built from it).
+const OS_NAME: &str = if cfg!(target_os = "macos") {
+    "Darwin"
+} else if cfg!(target_os = "linux") {
+    "Linux"
+} else if cfg!(windows) {
+    "Windows NT"
+} else {
+    "Unknown"
+};
+const OS_FAMILY: &str = if cfg!(target_os = "macos") {
+    "Darwin"
+} else if cfg!(target_os = "linux") {
+    "Linux"
+} else if cfg!(windows) {
+    "Windows"
+} else {
+    "Unknown"
+};
+
+/// `PHP_BINARY`: the running executable, as `php -n` reports it.
+fn php_binary() -> &'static str {
+    use std::sync::OnceLock;
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/usr/bin/php".into())
+    })
+}
+
 fn def(vm: &mut Vm, name: &str, v: Zval) {
     vm.define_constant(ZStr::from(name), v, true);
 }
@@ -115,6 +148,11 @@ pub fn register(vm: &mut Vm) {
         ("PHP_OUTPUT_HANDLER_STARTED", 4096),
         ("PHP_OUTPUT_HANDLER_DISABLED", 8192),
         ("PHP_OUTPUT_HANDLER_PROCESSED", 16384),
+        ("PHP_OUTPUT_HANDLER_PRODUCED_OUTPUT", 32768),
+        ("PHP_OUTPUT_HANDLER_STDFLAGS", 112),
+        ("PHP_OUTPUT_HANDLER_STARTED", 4096),
+        ("PHP_OUTPUT_HANDLER_DISABLED", 8192),
+        ("PHP_OUTPUT_HANDLER_PROCESSED", 16384),
         ("CONNECTION_ABORTED", 1),
         ("CONNECTION_NORMAL", 0),
         ("CONNECTION_TIMEOUT", 2),
@@ -124,6 +162,14 @@ pub fn register(vm: &mut Vm) {
         ("INI_ALL", 7),
         ("PHP_FLOAT_DIG", 15),
         ("UPLOAD_ERR_OK", 0),
+        ("MB_CASE_UPPER", 0),
+        ("MB_CASE_LOWER", 1),
+        ("MB_CASE_TITLE", 2),
+        ("MB_CASE_FOLD", 3),
+        ("MB_CASE_UPPER_SIMPLE", 4),
+        ("MB_CASE_LOWER_SIMPLE", 5),
+        ("MB_CASE_TITLE_SIMPLE", 6),
+        ("MB_CASE_FOLD_SIMPLE", 7),
         ("PREG_PATTERN_ORDER", 1),
         ("PREG_SET_ORDER", 2),
         ("PREG_OFFSET_CAPTURE", 256),
@@ -170,6 +216,15 @@ pub fn register(vm: &mut Vm) {
         ("JSON_ERROR_NON_BACKED_ENUM", 11),
         ("PHP_QUERY_RFC1738", 1),
         ("PHP_QUERY_RFC3986", 2),
+        ("PHP_URL_SCHEME", 0),
+        ("PHP_URL_HOST", 1),
+        ("PHP_URL_PORT", 2),
+        ("PHP_URL_USER", 3),
+        ("PHP_URL_PASS", 4),
+        ("PHP_URL_PATH", 5),
+        ("PHP_URL_QUERY", 6),
+        ("PHP_URL_FRAGMENT", 7),
+        ("HASH_HMAC", 1),
         ("PATHINFO_DIRNAME", 1),
         ("PATHINFO_BASENAME", 2),
         ("PATHINFO_EXTENSION", 4),
@@ -239,14 +294,14 @@ pub fn register(vm: &mut Vm) {
     let strs: &[(&str, &str)] = &[
         ("PHP_VERSION", PHP_VERSION),
         ("PHP_EXTRA_VERSION", ""),
-        ("PHP_OS", "Linux"),
-        ("PHP_OS_FAMILY", "Linux"),
+        ("PHP_OS", OS_NAME),
+        ("PHP_OS_FAMILY", OS_FAMILY),
         ("PHP_EOL", "\n"),
         ("DIRECTORY_SEPARATOR", "/"),
         ("PATH_SEPARATOR", ":"),
         ("PHP_SHLIB_SUFFIX", "so"),
         ("PHP_SAPI", "cli"),
-        ("PHP_BINARY", "/usr/bin/php"),
+        ("PHP_BINARY", php_binary()),
         ("DEFAULT_INCLUDE_PATH", ".:/usr/share/php"),
         ("PEAR_INSTALL_DIR", "/usr/share/php"),
         ("PEAR_EXTENSION_DIR", "/usr/lib/php/20250925"),
@@ -317,7 +372,29 @@ fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         let Some(ce) = vm.find_class(&name[..p]) else {
             return Zval::Bool(false);
         };
-        return Zval::Bool(ce.consts.contains_key(&name[p + 2..]));
+        let Some(c) = ce.consts.get(&name[p + 2..]).cloned() else {
+            return Zval::Bool(false);
+        };
+        // `zend_get_constant_ex` with ZEND_FETCH_CLASS_SILENT: inaccessible
+        // constants are reported as undefined, not an error
+        if c.flags & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED) != 0 {
+            let fi = vm.caller_frame_idx();
+            let scope = vm.scope_of(fi);
+            let ok = if scope.as_ref().map(|s| s.id) == Some(c.ce) {
+                true
+            } else if c.flags & crate::func::acc::PRIVATE != 0 {
+                false
+            } else {
+                crate::vm::objects::check_protected(
+                    &crate::class::class_by_id(c.ce),
+                    scope.as_ref(),
+                )
+            };
+            if !ok {
+                return Zval::Bool(false);
+            }
+        }
+        return Zval::Bool(true);
     }
     Zval::Bool(vm.lookup_constant(&name).is_some())
 }

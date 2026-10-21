@@ -22,7 +22,7 @@ pub fn visit_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
         | ExprKind::Name(_) => {}
         ExprKind::Encaps(parts) | ExprKind::ShellExec(parts) => {
             for p in parts {
-                if let EncapsPart::Expr(x) = p {
+                if let EncapsPart::Expr(x) | EncapsPart::DollarCurly(x, _) = p {
                     v(x);
                 }
             }

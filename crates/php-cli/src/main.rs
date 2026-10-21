@@ -43,7 +43,11 @@ fn main() -> ExitCode {
     }
     let new_vm = || {
         let mut vm = php_engine::Vm::new();
-        for (k, v) in &ini {
+        // Zend applies ini values in registration order, not in `-d` order;
+        // max_memory_limit is registered just before memory_limit and caps it
+        let mut ordered: Vec<&(String, String)> = ini.iter().collect();
+        ordered.sort_by_key(|(k, _)| (k.trim() != "max_memory_limit", 0));
+        for (k, v) in ordered {
             php_engine::builtins::errfuncs::startup_ini(&mut vm, k, v);
         }
         vm

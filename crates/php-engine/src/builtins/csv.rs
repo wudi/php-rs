@@ -138,6 +138,10 @@ fn lookup_trailing_eol(buf: &[u8]) -> usize {
 
 /// file.c:1837 php_fgetcsv, the parser state machine. `stream` is None for
 /// str_getcsv (unterminated enclosures stop at the data end).
+///
+/// The C code walks a NUL-terminated buffer and treats the terminator as one
+/// more character, so a trailing escape can swallow it (gh12151). A sentinel
+/// byte after the line end reproduces those reads.
 fn php_fgetcsv(
     vm: &mut Vm,
     stream: &mut Option<&mut crate::resource::Stream>,
@@ -147,139 +151,160 @@ fn php_fgetcsv(
     mut buf: Vec<u8>,
 ) -> Option<ZArray> {
     let _ = vm;
-    // limit: end of the logical line (EOL stripped); line_end.. is the EOL run
-    let mut limit = lookup_trailing_eol(&buf);
+    let mut eol_len = buf.len() - lookup_trailing_eol(&buf);
+    let mut limit = buf.len() - eol_len;
+    buf.push(0);
     let mut values = ZArray::new();
     let mut first_field = true;
     let mut bptr = 0usize;
-    let mut ended_at_delim = true; // loop entered once
 
     loop {
-        // 1. skip whitespace before an enclosure (file.c:1867: the skip only
-        // runs when the first byte is a one-byte char, then spaces and
-        // delimiters are stepped over to find an enclosure)
-        if bptr < limit {
+        // inc_len is the width of the character at bptr: 0 at the line end.
+        // It is only refreshed at the bottom of the loops, so the first pass
+        // of the enclosure loop still sees the enclosure's own width.
+        let mut inc_len = (bptr < limit) as usize;
+        if inc_len == 1 {
             let mut t = bptr;
-            while t < limit
-                && buf[t] != delimiter
-                && (buf[t] == b' '
-                    || buf[t] == b'\t'
-                    || buf[t] == b'\n'
-                    || buf[t] == b'\r'
-                    || buf[t] == 0x0b
-                    || buf[t] == 0x0c)
-            {
+            while buf[t] != delimiter && is_space(buf[t]) {
                 t += 1;
             }
-            if t < limit && buf[t] == enclosure && t != bptr {
+            if buf[t] == enclosure && t < limit {
                 bptr = t;
             }
         }
-        if first_field && bptr >= limit {
+        if first_field && bptr == limit {
             // a blank line returns false -> php_bc_fgetcsv_empty_line
             return None;
         }
         first_field = false;
 
         let mut field: Vec<u8> = Vec::new();
-        // 2A. enclosure-delimited field
-        if bptr < limit && buf[bptr] == enclosure {
+        if inc_len != 0 && buf[bptr] == enclosure {
+            // 2A. enclosure-delimited field
+            let mut state = 0u8; // 0 normal, 1 escaped, 2 maybe-enclosure
             bptr += 1;
             let mut hunk = bptr;
-            let mut state = 0u8; // 0 normal, 1 escaped, 2 maybe-enclosure
             loop {
-                if bptr >= limit {
-                    // state 2: the byte at limit-1 was the closing enclosure
-                    // (file.c:1896 copies bptr - hunk_begin - 1)
+                let mut done = false;
+                if inc_len == 0 {
                     if state == 2 {
-                        field.extend_from_slice(&buf[hunk..limit - 1]);
-                        hunk = limit;
-                        break;
+                        // the byte before the end was the closing enclosure
+                        field.extend_from_slice(&buf[hunk..bptr - 1]);
+                        hunk = bptr;
+                        done = true;
+                    } else {
+                        if state == 1 {
+                            field.extend_from_slice(&buf[hunk..bptr]);
+                            hunk = bptr;
+                        }
+                        if hunk != limit {
+                            field.extend_from_slice(&buf[hunk..bptr]);
+                            hunk = bptr;
+                        }
+                        // add the embedded line end to the field
+                        field.extend_from_slice(&buf[limit..limit + eol_len]);
+                        let line = match stream {
+                            None => None,
+                            Some(s) => s.get_line(usize::MAX),
+                        };
+                        match line {
+                            None => {
+                                // unterminated enclosure: step back over the
+                                // NUL the C string would have copied
+                                if bptr > limit {
+                                    if hunk == bptr {
+                                        hunk -= 1;
+                                    }
+                                    bptr -= 1;
+                                }
+                                done = true;
+                            }
+                            Some(l) => {
+                                buf = l;
+                                eol_len = buf.len() - lookup_trailing_eol(&buf);
+                                limit = buf.len() - eol_len;
+                                buf.push(0);
+                                bptr = 0;
+                                hunk = 0;
+                                state = 0;
+                            }
+                        }
                     }
-                    if state == 1 {
-                        field.extend_from_slice(&buf[hunk..limit]);
-                        hunk = limit;
-                    }
-                    if hunk < limit || state == 0 {
-                        field.extend_from_slice(&buf[hunk..limit]);
-                        hunk = limit;
-                    }
-                    // add the embedded EOL back and pull a new line
-                    field.extend_from_slice(&buf[limit..]);
-                    match stream {
-                        None => break, // str_getcsv: unterminated enclosure
-                        Some(s) => {
-                            let line = match s.get_line(usize::MAX) {
-                                Some(l) => l,
-                                None => break,
-                            };
-                            buf = line;
-                            limit = lookup_trailing_eol(&buf);
-                            bptr = 0;
-                            hunk = 0;
+                } else {
+                    match state {
+                        1 => {
+                            bptr += 1;
                             state = 0;
                         }
-                    }
-                    continue;
-                }
-                let c = buf[bptr];
-                match state {
-                    1 => {
-                        bptr += 1;
-                        state = 0;
-                    }
-                    2 => {
-                        if c != enclosure {
-                            // real enclosure: field done
-                            field.extend_from_slice(&buf[hunk..bptr - 1]);
-                            hunk = bptr;
-                            break;
+                        2 => {
+                            if buf[bptr] != enclosure {
+                                // real enclosure: field done
+                                field.extend_from_slice(&buf[hunk..bptr - 1]);
+                                hunk = bptr;
+                                done = true;
+                            } else {
+                                // "" inside enclosure: emit one enclosure char
+                                field.extend_from_slice(&buf[hunk..bptr]);
+                                bptr += 1;
+                                hunk = bptr;
+                                state = 0;
+                            }
                         }
-                        // "" inside enclosure: emit one enclosure char
-                        // (file.c:1987 copies hunk..bptr, then advances)
-                        field.extend_from_slice(&buf[hunk..bptr]);
-                        bptr += 1;
-                        hunk = bptr;
-                        state = 0;
-                    }
-                    _ => {
-                        if c == enclosure {
-                            state = 2;
-                        } else if escape != NO_ESCAPE && c == escape as u8 {
-                            state = 1;
+                        _ => {
+                            if buf[bptr] == enclosure {
+                                state = 2;
+                            } else if escape != NO_ESCAPE && buf[bptr] as i32 == escape {
+                                state = 1;
+                            }
+                            bptr += 1;
                         }
-                        bptr += 1;
                     }
                 }
+                if done {
+                    break;
+                }
+                inc_len = (bptr < limit) as usize;
             }
-            // quit_loop_2/3: look for the delimiter after the field
-            while bptr < limit && buf[bptr] != delimiter {
-                bptr += 1;
+            // quit_loop_2: look for the delimiter after the field
+            loop {
+                if inc_len == 0 || buf[bptr] == delimiter {
+                    break;
+                }
+                bptr += inc_len;
+                inc_len = (bptr < limit) as usize;
             }
             field.extend_from_slice(&buf[hunk..bptr]);
-            ended_at_delim = bptr < limit;
-            bptr += ended_at_delim as usize; // skip the delimiter
+            bptr += inc_len;
         } else {
             // 2B. non-enclosure field: up to the delimiter
             let hunk = bptr;
-            while bptr < limit && buf[bptr] != delimiter {
-                bptr += 1;
+            loop {
+                if inc_len == 0 || buf[bptr] == delimiter {
+                    break;
+                }
+                bptr += inc_len;
+                inc_len = (bptr < limit) as usize;
             }
             field.extend_from_slice(&buf[hunk..bptr]);
             // file.c:2081 comp_end: strip a trailing EOL run off the field
             let trimmed = lookup_trailing_eol(&field);
             field.truncate(trimmed);
-            ended_at_delim = bptr < limit;
-            bptr += ended_at_delim as usize;
+            if buf[bptr] == delimiter {
+                bptr += 1;
+            }
         }
         values.push(Zval::Str(ZStr::new(std::mem::take(&mut field))));
         // file.c:2093: the loop runs again only when the last field ended at
         // a delimiter (so `a,b,` yields a trailing empty field)
-        if !ended_at_delim {
+        if inc_len == 0 {
             break;
         }
     }
     Some(values)
+}
+
+fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
 // ---- fputcsv -------------------------------------------------------------------------------

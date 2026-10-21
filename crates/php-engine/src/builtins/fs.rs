@@ -1645,8 +1645,12 @@ fn parse_ini(src: &[u8], sections: bool, raw: bool) -> ZArray {
     let mut current = ZArray::new();
     let mut section: Option<Vec<u8>> = None;
     let mut in_section = false;
-    for line in src.split(|&b| b == b'\n') {
-        let line = trim_ini(line);
+    for raw_line in src.split_inclusive(|&b| b == b'\n') {
+        // the ST_VALUE `{TABS_AND_SPACES}*{NEWLINE}` rule eats trailing blanks
+        // only when a newline follows; at EOF they are part of the value
+        let ended = raw_line.ends_with(b"\n");
+        let line = trim_ini_start(raw_line);
+        let line = if ended { trim_ini_end(line) } else { line };
         if line.is_empty() || line[0] == b';' || line[0] == b'#' {
             continue;
         }
@@ -1664,7 +1668,7 @@ fn parse_ini(src: &[u8], sections: bool, raw: bool) -> ZArray {
         let Some((k, v)) = line.split_once_eq() else {
             continue;
         };
-        let val = Zval::Str(ZStr::new(ini_value(trim_ini(v), raw)));
+        let val = Zval::Str(ZStr::new(ini_value(v, raw)));
         if sections && in_section {
             current.set(Key::from_bytes(trim_ini(k)), val);
         } else {
@@ -1679,6 +1683,13 @@ fn parse_ini(src: &[u8], sections: bool, raw: bool) -> ZArray {
 
 /// zend_ini_scanner: unquote, then (unless RAW) map the boolean words.
 fn ini_value(v: &[u8], raw: bool) -> Vec<u8> {
+    // zend_ini_scanner strips leading whitespace and a trailing `;` comment but
+    // keeps other trailing whitespace
+    let v = trim_ini_start(v);
+    let v = match v.iter().position(|&b| b == b';') {
+        Some(p) => trim_ini_end(&v[..p]),
+        None => v,
+    };
     let v = if v.len() >= 2 && (v[0] == b'"' || v[0] == b'\'') && v[v.len() - 1] == v[0] {
         v[1..v.len() - 1].to_vec()
     } else {
@@ -1692,6 +1703,23 @@ fn ini_value(v: &[u8], raw: bool) -> Vec<u8> {
         b"off" | b"no" | b"false" | b"none" | b"null" => Vec::new(),
         _ => v,
     }
+}
+
+fn trim_ini_start(s: &[u8]) -> &[u8] {
+    let a = s
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(s.len());
+    &s[a..]
+}
+
+fn trim_ini_end(s: &[u8]) -> &[u8] {
+    let b = s
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    &s[..b]
 }
 
 fn trim_ini(s: &[u8]) -> &[u8] {

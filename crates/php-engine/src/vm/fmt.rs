@@ -32,12 +32,21 @@ pub fn gcvt(f: f64, precision: i32, exp_char: char) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "INF".into() } else { "-INF".into() };
     }
+    // ndigit stays raw: `decpt > ndigit` decides E-notation, so precision 0
+    // yields `1.0E+8` while dtoa still produces one digit
     let (ndigit, mode0) = if precision < 0 {
         (17, true)
     } else {
-        (precision.max(1), false)
+        (precision, false)
     };
-    let (neg, digits, decpt) = dtoa(f, if mode0 { None } else { Some(ndigit as usize) });
+    let (neg, digits, decpt) = dtoa(
+        f,
+        if mode0 {
+            None
+        } else {
+            Some(ndigit.max(1) as usize)
+        },
+    );
     let mut out = String::new();
     if neg {
         out.push('-');
@@ -103,11 +112,12 @@ pub fn format_double_repr(f: f64, precision: i32) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "INF".into() } else { "-INF".into() };
     }
-    gcvt(f, if precision == 0 { 1 } else { precision }, 'E')
+    gcvt(f, precision, 'E')
 }
 
 /// `smart_str_append_double(..., zero_frac=true)` (var_export).
 pub fn format_double_zero_frac(f: f64, precision: i32) -> String {
+    // smart_str_append_double passes `precision ? precision : 1`
     let mut s = gcvt(f, if precision == 0 { 1 } else { precision }, 'E');
     if f.is_finite() && !s.contains('.') {
         s.push_str(".0");

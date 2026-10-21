@@ -23,6 +23,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::enums::UNIT_ENUM,
     &super::enums::BACKED_ENUM,
     &super::classobj::STDCLASS,
+    &super::classobj::SENSITIVE_PARAMETER_VALUE,
     &super::fiber::FIBER,
     &super::fiber::FIBER_ERROR,
     &super::spl_array::ARRAY_OBJECT,
@@ -37,7 +38,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::reflection::REFLECTION_TYPE,
     &super::reflection::REFLECTION_NAMED_TYPE,
     &super::reflection::REFLECTION_ATTRIBUTE,
+    &super::reflection::REFLECTION_CLASS_CONSTANT,
     &super::reflection::REFLECTION_EXCEPTION,
+    &super::hashext::HASH_CONTEXT,
     &super::curl::CURL_HANDLE,
     &super::curl::CURL_MULTI_HANDLE,
 ];
@@ -227,8 +230,11 @@ pub fn dim_unset_hook(_vm: &mut Vm, _o: &ZObj, _d: &Zval) -> bool {
     false
 }
 
-pub fn clone_extra(_vm: &mut Vm, o: &ZObj) -> Extra {
-    match &*o.extra.borrow() {
+pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(e) = super::hashext::clone_ctx(vm, o) {
+        return Some(e);
+    }
+    Some(match &*o.extra.borrow() {
         Extra::Closure(c) => Extra::Closure(Box::new(crate::vm::closure::ClosureData {
             func: c.func.clone(),
             this: c.this.clone(),
@@ -239,7 +245,7 @@ pub fn clone_extra(_vm: &mut Vm, o: &ZObj) -> Extra {
             magic_name: c.magic_name.clone(),
         })),
         _ => Extra::None,
-    }
+    })
 }
 
 pub fn enter_clone(vm: &mut Vm, o: &ZObj) {

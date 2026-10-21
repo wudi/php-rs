@@ -183,14 +183,31 @@ impl Vm {
         ));
         if self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0 {
             let mut s = Vec::new();
-            s.push(b'\n');
-            s.extend_from_slice(error_type_str(level).as_bytes());
-            s.extend_from_slice(b": ");
-            s.extend_from_slice(msg);
-            s.extend_from_slice(b" in ");
-            s.extend_from_slice(&file);
-            s.extend_from_slice(format!(" on line {line}").as_bytes());
+            // PHP 8.4 output handlers (default: the CLI's) also format warnings
+            let unknown = file.is_empty();
+            let file = if unknown { &b"Unknown"[..] } else { &file };
+            if self.ini_on(b"html_errors") {
+                // main.c:1482: non-fatal messages are not HTML-escaped
+                s.extend_from_slice(b"<br />\n<b>");
+                s.extend_from_slice(error_type_str(level).as_bytes());
+                s.extend_from_slice(b"</b>:  ");
+                s.extend_from_slice(msg);
+                s.extend_from_slice(b" in <b>");
+                s.extend_from_slice(file);
+                s.extend_from_slice(format!("</b> on line <b>{line}</b><br />").as_bytes());
+            } else {
+                s.push(b'\n');
+                s.extend_from_slice(error_type_str(level).as_bytes());
+                s.extend_from_slice(b": ");
+                s.extend_from_slice(msg);
+                s.extend_from_slice(b" in ");
+                s.extend_from_slice(file);
+                s.extend_from_slice(format!(" on line {line}").as_bytes());
+            }
             if let Some(bt) = &backtrace {
+                if self.ini_on(b"html_errors") {
+                    s.push(b'\n');
+                }
                 s.extend_from_slice(b"\nStack trace:\n");
                 s.extend_from_slice(bt.as_bytes());
             }
@@ -300,12 +317,10 @@ impl Vm {
 
     fn current_param_name(&self, argno: usize) -> String {
         let f = self.frames.last().unwrap();
+        // variadic arguments have no individual arg_info, so no name
         match f.func.params.get(argno.wrapping_sub(1)) {
             Some(p) => format!(" (${})", p.name.to_string_lossy()),
-            None => match f.func.params.last() {
-                Some(p) if p.variadic => format!(" (${})", p.name.to_string_lossy()),
-                _ => String::new(),
-            },
+            None => String::new(),
         }
     }
 
@@ -343,6 +358,13 @@ impl Vm {
         }
         let mut include_filename: Option<ZStr> = None;
         loop {
+            // redaction runs the value's constructor, so compute the args
+            // before borrowing the frame for the rest of the iteration
+            let args = if ignore_args {
+                ZArray::new()
+            } else {
+                self.frame_args_redacted(idx)
+            };
             let call = &self.frames[idx];
             if call.flags & fflags::FIBER_ENTRY != 0 {
                 if call.flags & fflags::FIBER_UNLINKED != 0 || idx == 0 {
@@ -394,7 +416,7 @@ impl Vm {
                     frame.set(Key::from("type"), Zval::from("::"));
                 }
                 if !ignore_args {
-                    frame.set(Key::from("args"), Zval::arr(self.frame_args(idx)));
+                    frame.set(Key::from("args"), Zval::arr(args.clone()));
                 }
             } else {
                 let kind = if call.flags & fflags::EVAL != 0 {
@@ -450,6 +472,39 @@ impl Vm {
     }
 
     /// Arguments passed to frame `idx` (`debug_backtrace_get_args`).
+    /// `frame_args` with `#[\SensitiveParameter]` parameters wrapped in
+    /// SensitiveParameterValue, as `zend_fetch_debug_backtrace` does.
+    fn frame_args_redacted(&mut self, idx: usize) -> ZArray {
+        let mut a = self.frame_args(idx);
+        let func = self.frames[idx].func.clone();
+        if func.params.iter().all(|p| p.attrs.is_empty()) {
+            return a;
+        }
+        let Some(ce) = self.find_class(b"SensitiveParameterValue") else {
+            return a;
+        };
+        for (i, p) in func.params.iter().enumerate() {
+            let sensitive = p
+                .attrs
+                .iter()
+                .any(|x| x.name.eq_ignore_ascii_case(b"SensitiveParameter"));
+            if !sensitive {
+                continue;
+            }
+            let Some(v) = a.get_int(i as i64).map(|v| v.clone()) else {
+                continue;
+            };
+            // the constructor is a no-op stub; set the readonly slot directly
+            // (calling into it here would re-enter trace building)
+            let o = self.instantiate_raw(&ce);
+            if let Some(slot) = o.props.borrow_mut().first_mut() {
+                *slot = v;
+            }
+            a.set(Key::Int(i as i64), Zval::Obj(o));
+        }
+        a
+    }
+
     pub fn frame_args(&self, idx: usize) -> ZArray {
         let f = &self.frames[idx];
         let mut a = ZArray::new();

@@ -8,6 +8,9 @@ use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    if vm.ob_start_locked("ob_start") {
+        return Zval::Null;
+    }
     let cb = if has_arg(args, 0) && !arg(args, 0).is_null() {
         Some(arg(args, 0))
     } else {
@@ -22,8 +25,9 @@ fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         name = crate::vm::calls::callable_name(c);
         if let Zval::Obj(o) = c {
-            if o.ce().lcname.as_bytes() == b"closure" {
-                name = ZStr::from("Closure::__invoke");
+            // zend_fcall_info_init names a closure by its "{closure:file:line}"
+            if let Some(n) = Vm::closure_data(o, |cd| cd.func.name.clone()) {
+                name = n;
             }
         }
     }
@@ -36,6 +40,13 @@ fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         to_long(&arg(args, 2))
     } else {
         112
+    };
+    // a user handler keeps only the ability flags, plus USER for named ones;
+    // the default handler is internal, so it keeps `flags` verbatim
+    let flags = if cb.is_some() {
+        (flags & !0xf00f) | 1
+    } else {
+        flags
     };
     vm.ob_start(cb, chunk, flags, name);
     Zval::Bool(true)
@@ -118,7 +129,7 @@ fn ob_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let lvl = vm.ob.len() - 1;
-    vm.ob_flush_level(lvl, 0);
+    vm.ob_flush_level(lvl, 4);
     Zval::Bool(true)
 }
 
@@ -148,7 +159,13 @@ fn ob_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         a.set(Key::from("flags"), Zval::Long(b.flags & 0xffff));
         a.set(Key::from("level"), Zval::Long(level as i64));
         a.set(Key::from("chunk_size"), Zval::Long(b.chunk_size as i64));
-        a.set(Key::from("buffer_size"), Zval::Long(16384));
+        // PHP_OUTPUT_HANDLER_INITBUF_SIZE: chunk rounded up to 4096, or 16384
+        let size = if b.chunk_size > 0 {
+            (b.chunk_size.div_ceil(0x1000) * 0x1000) as i64
+        } else {
+            0x4000
+        };
+        a.set(Key::from("buffer_size"), Zval::Long(size));
         a.set(Key::from("buffer_used"), Zval::Long(b.data.len() as i64));
         Zval::arr(a)
     };
@@ -163,6 +180,15 @@ fn ob_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn print_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(1)
+}
+
+/// ext/zlib `ob_gzhandler`: without an `Accept-Encoding` the handler refuses
+/// to run and the buffer stays uncompressed, so the data passes through.
+fn ob_gzhandler(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    match arg(args, 0) {
+        Zval::Str(s) => Zval::Str(s),
+        _ => Zval::Bool(false),
+    }
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
@@ -180,6 +206,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ob_implicit_flush", ob_implicit_flush),
     ("ob_list_handlers", ob_list_handlers),
     ("ob_get_status", ob_get_status),
+    ("ob_gzhandler", ob_gzhandler),
 ];
 
 #[allow(dead_code)]
