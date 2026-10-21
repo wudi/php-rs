@@ -294,7 +294,15 @@ fn unpack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             repetitions
         };
         if ty == b'X' && reps < 0 {
-            vm.warn("unpack(): Type X: '*' ignored");
+            // the docref is expanded from the caller's location, not the
+            // current frame's
+            let (file, line) = vm.current_location();
+            vm.error_at(
+                crate::vm::E::WARNING,
+                "unpack(): Type X: '*' ignored",
+                file,
+                line,
+            );
             reps = 1;
         }
         let mut idx = 0i64;

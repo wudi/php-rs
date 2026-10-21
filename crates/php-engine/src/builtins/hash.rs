@@ -313,49 +313,49 @@ fn base64_decode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// ext/standard/quot_print.c
 fn quoted_printable_encode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    const MAXL: usize = 75;
     let st = s(vm, args, 0);
     let mut out = Vec::with_capacity(st.len() + st.len() / 3);
     let mut i = 0;
-    let mut line_len = 0usize;
-    let mut last_was_ws = false;
+    let mut lp = 0usize;
     while i < st.len() {
         let c = st[i];
-        let at_end = i + 1 == st.len();
-        if c == b'\r' && st.get(i + 1) == Some(&b'\n') {
+        let next = st.get(i + 1).copied();
+        if c == b'\r' && next == Some(b'\n') && i + 1 < st.len() - 1 {
             out.extend_from_slice(b"\r\n");
-            line_len = 0;
-            last_was_ws = false;
             i += 2;
+            lp = 0;
             continue;
         }
-        if c == b'\n' {
-            out.extend_from_slice(b"\r\n");
-            line_len = 0;
-            last_was_ws = false;
-            i += 1;
-            continue;
-        }
-        let literal =
-            (0x21..=0x7e).contains(&c) && c != b'=' || ((c == b' ' || c == b'\t') && !at_end);
-        let piece: Vec<u8> = if literal {
-            vec![c]
-        } else {
-            vec![
-                b'=',
-                b"0123456789ABCDEF"[(c >> 4) as usize],
-                b"0123456789ABCDEF"[(c & 15) as usize],
-            ]
-        };
-        if line_len + piece.len() > 75 {
-            out.extend_from_slice(b"=\r\n");
-            line_len = 0;
-        }
-        out.extend_from_slice(&piece);
-        line_len += piece.len();
-        last_was_ws = c == b' ' || c == b'\t';
         i += 1;
+        if c.is_ascii_control()
+            || c == 0x7F
+            || c & 0x80 != 0
+            || c == b'='
+            || (c == b' ' && next == Some(b'\r'))
+        {
+            // a multi-byte character is kept whole: its continuation bytes count
+            lp += 3;
+            if lp > MAXL && c <= 0x7F
+                || c > 0x7F && c <= 0xDF && lp + 3 > MAXL
+                || c > 0xDF && c <= 0xEF && lp + 6 > MAXL
+                || c > 0xEF && c <= 0xF4 && lp + 9 > MAXL
+            {
+                out.extend_from_slice(b"=\r\n");
+                lp = 3;
+            }
+            out.push(b'=');
+            out.push(b"0123456789ABCDEF"[(c >> 4) as usize]);
+            out.push(b"0123456789ABCDEF"[(c & 15) as usize]);
+        } else {
+            lp += 1;
+            if lp > MAXL {
+                out.extend_from_slice(b"=\r\n");
+                lp = 1;
+            }
+            out.push(c);
+        }
     }
-    let _ = last_was_ws;
     zs(out)
 }
 

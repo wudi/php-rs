@@ -594,17 +594,21 @@ fn entity_at(
         {
             return None;
         }
-        return Some((cp, 0, j + 1));
+        return quoted_ok(cp, flags).then_some((cp, 0, j + 1));
     }
     let end = rest.iter().position(|&c| c == b';')?;
     let name = std::str::from_utf8(&rest[1..end]).ok()?;
-    if let Ok(k) = list.binary_search_by(|x| x.0.cmp(name)) {
-        return Some((list[k].1, list[k].2, end + 1));
-    }
-    if name == "apos" && flags & (16 | 32) != 0 {
-        return Some((0x27, 0, end + 1));
-    }
-    None
+    let (cp, cp2) = match list.binary_search_by(|x| x.0.cmp(name)) {
+        Ok(k) => (list[k].1, list[k].2),
+        Err(_) if name == "apos" && flags & (16 | 32) != 0 => (0x27, 0),
+        Err(_) => return None,
+    };
+    quoted_ok(cp, flags).then_some((cp, cp2, end + 1))
+}
+
+/// Entities for the quote characters respect the quote flags.
+fn quoted_ok(cp: u32, flags: i64) -> bool {
+    (cp != 0x27 || flags & QUOTE_SINGLE != 0) && (cp != 0x22 || flags & QUOTE_DOUBLE != 0)
 }
 
 fn default_charset(vm: &Vm) -> Vec<u8> {

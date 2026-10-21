@@ -257,7 +257,8 @@ fn strrpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
         }
         rfind(&h, &n, h.len()).filter(|&p| p as i64 >= off)
     } else {
-        if -off > len {
+        // -ZEND_LONG_MAX is the smallest accepted offset
+        if off == i64::MIN || -off > len {
             vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
             return Zval::Null;
         }
@@ -1288,6 +1289,138 @@ fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
+/// `php_register_variable_ex`: the name is split on `[`/`]` and the path is
+/// walked down, creating intermediate arrays. Returns false on a nesting
+/// overflow, which drops the whole variable.
+fn register_variable(root: &mut ZArray, name: &[u8], val: &Zval, depth: usize) -> bool {
+    // spaces and dots in the base name become underscores
+    let mut base = name.to_vec();
+    for c in base.iter_mut() {
+        if *c == b' ' || *c == b'.' {
+            *c = b'_';
+        }
+    }
+    let Some(open) = base.iter().position(|&c| c == b'[') else {
+        if base.is_empty() {
+            return true;
+        }
+        root.set(Key::from_bytes(&base), val.clone());
+        return true;
+    };
+    base.truncate(open);
+    if base.is_empty() {
+        return true;
+    }
+    // "a[b" without a closing bracket is one flat name with '_' separators
+    let Some(_) = name[open..].iter().position(|&c| c == b']') else {
+        let mut flat = name.to_vec();
+        for c in flat.iter_mut() {
+            if *c == b' ' || *c == b'.' || *c == b'[' {
+                *c = b'_';
+            }
+        }
+        root.set(Key::from_bytes(&flat), val.clone());
+        return true;
+    };
+    if depth > 64 {
+        return false;
+    }
+    // the key list: "a[b][c]" -> ["a", "b", "c"]
+    let mut keys: Vec<Vec<u8>> = vec![base];
+    let mut rest = &name[open..];
+    while let Some(r) = rest.strip_prefix(b"[") {
+        match r.iter().position(|&c| c == b']') {
+            Some(e) => {
+                keys.push(r[..e].to_vec());
+                rest = &r[e + 1..];
+            }
+            None => break,
+        }
+    }
+    let mut cur = root;
+    for (i, k) in keys.iter().enumerate() {
+        let last = i + 1 == keys.len();
+        if last {
+            if k.is_empty() {
+                cur.push(val.clone());
+            } else {
+                cur.set(Key::from_bytes(k), val.clone());
+            }
+            return true;
+        }
+        let key = if k.is_empty() {
+            None
+        } else {
+            Some(Key::from_bytes(k))
+        };
+        let slot = match &key {
+            None => cur.push(Zval::new_arr()),
+            Some(k) => match cur.get(k) {
+                Some(Zval::Arr(_)) => cur.get_mut(k),
+                _ => Some(cur.set(k.clone(), Zval::new_arr())),
+            },
+        };
+        let Some(Zval::Arr(a)) = slot else {
+            return true;
+        };
+        cur = std::rc::Rc::make_mut(a);
+    }
+    true
+}
+
+/// `php_default_treat_data` for `PARSE_STRING`.
+fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
+    let sep = vm
+        .ini
+        .get(b"arg_separator.input".as_slice())
+        .map(|v| v.to_vec())
+        .unwrap_or_else(|| b"&".to_vec());
+    let max_vars = vm
+        .ini
+        .get(b"max_input_vars".as_slice())
+        .and_then(|v| {
+            std::str::from_utf8(v)
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+        })
+        .unwrap_or(1000);
+    let mut count = 0i64;
+    for pair in input.split(|&c| sep.contains(&c)) {
+        if pair.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > max_vars {
+            let m = format!(
+                "Input variables exceeded {max_vars}. To increase the limit change \
+                 max_input_vars in php.ini."
+            );
+            let f = vm.current_function_name();
+            vm.warn(format!("{f}(): {m}"));
+            break;
+        }
+        let (name, value) = match pair.iter().position(|&c| c == b'=') {
+            Some(e) => (&pair[..e], url_decode(&pair[e + 1..], true)),
+            None => (pair, Vec::new()),
+        };
+        let name = url_decode(name, true);
+        register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
+    }
+}
+
+fn parse_str(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let input = s(args, 0);
+    let Some(Zval::Ref(r)) = args.get(1) else {
+        return Zval::Null;
+    };
+    // zend_try_array_init always installs a fresh array, discarding any
+    // previous value
+    let mut arr = ZArray::new();
+    parse_str_into(vm, &input, &mut arr);
+    *r.borrow_mut() = Zval::Arr(std::rc::Rc::new(arr));
+    Zval::Null
+}
+
 fn addslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
     let mut out = Vec::with_capacity(st.len());
@@ -1432,17 +1565,26 @@ fn substr_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Arr(a) => {
             let mut out = ZArray::new();
             for (i, (k, v)) in a.iter().enumerate() {
+                // zval_get_tmp_string warns on arrays
                 let sv = match v.deref() {
                     Zval::Str(s) => s.to_vec(),
-                    v => _vm.zval_to_bytes_silent(&v),
+                    v => match _vm.to_zstr(&v) {
+                        Some(z) => z.to_vec(),
+                        None => return Zval::Null,
+                    },
                 };
                 let rv = match &rep {
-                    Zval::Arr(r) => r
-                        .values()
-                        .nth(i)
-                        .map(|x| _vm.zval_to_bytes_silent(x))
-                        .unwrap_or_default(),
-                    r => _vm.zval_to_bytes_silent(r),
+                    Zval::Arr(r) => match r.values().nth(i) {
+                        Some(x) => match _vm.to_zstr(x) {
+                            Some(z) => z.to_vec(),
+                            None => return Zval::Null,
+                        },
+                        None => Vec::new(),
+                    },
+                    r => match _vm.to_zstr(r) {
+                        Some(z) => z.to_vec(),
+                        None => return Zval::Null,
+                    },
                 };
                 let st = get_i(&start, i, Some(0)).unwrap_or(0);
                 let ln = get_i(&len, i, None);
@@ -2949,6 +3091,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("utf8_encode", utf8_encode),
     ("utf8_decode", utf8_decode),
     ("htmlspecialchars_decode", htmlspecialchars_decode),
+    ("parse_str", parse_str),
     ("addslashes", addslashes),
     ("stripslashes", stripslashes),
     ("strtr", strtr),

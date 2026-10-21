@@ -183,6 +183,7 @@ impl Vm {
         ));
         if self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0 {
             let mut s = Vec::new();
+            // PHP 8.4 output handlers (default: the CLI's) also format warnings
             s.push(b'\n');
             s.extend_from_slice(error_type_str(level).as_bytes());
             s.extend_from_slice(b": ");
