@@ -2,8 +2,6 @@
 //! DES implementations PHP bundles (`PHP_USE_PHP_CRYPT_R`).
 
 mod bf_tables;
-mod sha256_k;
-mod sha512_k;
 
 use super::arg;
 use crate::builtins::hash::md5_digest;
@@ -284,123 +282,13 @@ const SHA512_ORDERS: [[u8; 3]; 21] = [
 ];
 
 fn sha256_digest(data: &[u8]) -> Vec<u8> {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    for chunk in sha2_pad(data, 64, 8).chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(sha256_k::K256[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (x, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
-            h[x] = h[x].wrapping_add(*v);
-        }
-    }
-    h.iter().flat_map(|v| v.to_be_bytes()).collect()
+    use sha2::Digest;
+    sha2::Sha256::digest(data).to_vec()
 }
 
 fn sha512_digest(data: &[u8]) -> Vec<u8> {
-    let mut h: [u64; 8] = [
-        0x6a09e667f3bcc908,
-        0xbb67ae8584caa73b,
-        0x3c6ef372fe94f82b,
-        0xa54ff53a5f1d36f1,
-        0x510e527fade682d1,
-        0x9b05688c2b3e6c1f,
-        0x1f83d9abfb41bd6b,
-        0x5be0cd19137e2179,
-    ];
-    for chunk in sha2_pad(data, 128, 16).chunks(128) {
-        let mut w = [0u64; 80];
-        for i in 0..16 {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&chunk[i * 8..i * 8 + 8]);
-            w[i] = u64::from_be_bytes(b);
-        }
-        for i in 16..80 {
-            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
-            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..80 {
-            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(sha512_k::K512[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (x, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
-            h[x] = h[x].wrapping_add(*v);
-        }
-    }
-    h.iter().flat_map(|v| v.to_be_bytes()).collect()
-}
-
-/// Merkle-Damgård padding for the SHA-2 family (`block` bytes, `lenbytes`-byte
-/// big-endian bit length).
-fn sha2_pad(data: &[u8], block: usize, lenbytes: usize) -> Vec<u8> {
-    let mut m = data.to_vec();
-    let bits = (data.len() as u128) * 8;
-    m.push(0x80);
-    while m.len() % block != block - lenbytes {
-        m.push(0);
-    }
-    m.extend_from_slice(&bits.to_be_bytes()[16 - lenbytes..]);
-    m
+    use sha2::Digest;
+    sha2::Sha512::digest(data).to_vec()
 }
 
 // -------------------------------------------------------------- Blowfish
