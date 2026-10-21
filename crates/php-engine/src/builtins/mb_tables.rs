@@ -29,6 +29,9 @@ pub enum Kind {
     Utf16Be,
     Utf16Le,
     Utf8,
+    Utf7,
+    /// modified UTF-7 as used by IMAP mailbox names (RFC 3501)
+    Utf7Imap,
     Hz,
     Unsupported,
     Ascii,
@@ -162,13 +165,13 @@ pub static ENCODINGS: &[Info] = &[
         name: "UTF-7",
         mime: "UTF-7",
         aliases: &["utf7"],
-        kind: Kind::Unsupported,
+        kind: Kind::Utf7,
     },
     Info {
         name: "UTF7-IMAP",
         mime: "",
         aliases: &["mUTF-7"],
-        kind: Kind::Unsupported,
+        kind: Kind::Utf7Imap,
     },
     Info {
         name: "ASCII",
