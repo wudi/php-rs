@@ -554,6 +554,11 @@ fn ini_parse_quantity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `-d name=value` on the command line (INI_SYSTEM changes allowed).
 pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
+    // php_ini_builder_define: a value that does not start with an alnum or a
+    // quote is written quoted, so the ini scanner never evaluates operators
+    // in it (`-d arg_separator.input=&`).
+    let literal = !matches!(value.as_bytes().first(),
+        None | Some(b'"' | b'\'') | Some(b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z'));
     // `-d "name = value"`: the ini scanner trims around the key
     let name = name.trim();
     let value = value.trim();
@@ -573,7 +578,11 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
         }
         _ => {
             // only the startup ini scanner evaluates `|`, `&`, `^`, `~`, `!`
-            let value = String::from_utf8_lossy(&ini_eval(value.as_bytes())).into_owned();
+            let value = if literal {
+                value.to_string()
+            } else {
+                String::from_utf8_lossy(&ini_eval(value.as_bytes())).into_owned()
+            };
             let mut a = [Zval::from(name), Zval::from(value.as_str())];
             let _ = ini_set_impl(vm, &mut a, true);
             if vm.ini.get(name.as_bytes()).is_none() {
@@ -716,11 +725,15 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         // (`detect_order_list`), so the running one is unaffected; a bad value
         // warns and fails
         b"mbstring.detect_order" => {
-            if !vs.is_empty()
-                && crate::builtins::mbstring::ini_encoding_list(vm, vs.as_bytes(), startup)
-                    .is_none()
-            {
-                return Zval::Bool(false);
+            if !vs.is_empty() {
+                match crate::builtins::mbstring::ini_encoding_list(vm, vs.as_bytes(), startup) {
+                    // at startup the list is also the one RINIT copies into
+                    // current_detect_order_list; at runtime only the next
+                    // request's list changes
+                    Some(l) if startup => vm.ext.mb_detect_order = Some(l),
+                    Some(_) => {}
+                    None => return Zval::Bool(false),
+                }
             }
         }
         // OnUpdate_mbstring_http_input: deprecated, then a list of encodings
@@ -756,6 +769,10 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                     None => return Zval::Bool(false),
                 }
             }
+        }
+        // OnUpdate_mbstring_encoding_translation
+        b"mbstring.encoding_translation" => {
+            vm.ext.mb_encoding_translation = ini_on_value(&vs.to_string_lossy());
         }
         b"mbstring.language" => {
             match crate::builtins::mbstring::language_name(vs.as_bytes()) {

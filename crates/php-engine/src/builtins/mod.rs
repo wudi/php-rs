@@ -136,6 +136,10 @@ pub struct ExtState {
     pub mb_http_output_set: bool,
     /// `MBSTRG(http_input_list)`: mbstring.http_input's encoding names
     pub mb_http_input: Option<Vec<ZStr>>,
+    /// `MBSTRG(http_input_identify)`: last encoding mb_parse_str() detected
+    pub mb_http_input_identify: Option<&'static mb_tables::Info>,
+    /// `MBSTRG(encoding_translation)`
+    pub mb_encoding_translation: bool,
     /// `MBSTRG(outconv_enabled)`
     pub mb_outconv_enabled: bool,
 }

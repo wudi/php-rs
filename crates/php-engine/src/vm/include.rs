@@ -3,9 +3,408 @@
 use std::rc::Rc;
 
 use super::{E, Frame, Vm, fflags};
+use crate::builtins::{mb_tables, mbstring};
 use crate::func::{Func, FuncBody};
 use crate::opcode::{Op, OpArray};
 use crate::zval::{ZStr, Zval};
+
+/// `zend_handle_encoding_declaration` during parsing: the first
+/// `declare(encoding="...")` pragma wins; the name is only validated when it
+/// is actually used. None when there is no pragma.
+fn utf8() -> &'static mb_tables::Info {
+    mbstring::lookup(b"UTF-8").unwrap()
+}
+
+fn declare_encoding(src: &[u8]) -> Option<(Vec<u8>, Option<&'static mb_tables::Info>)> {
+    let toks = php_lexer::tokenize_with(src, true);
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != php_lexer::TokenKind::Declare {
+            continue;
+        }
+        // T_DECLARE '(' T_STRING '=' T_CONSTANT_ENCAPSED_STRING ')'
+        let ids: Vec<_> = toks[i + 1..]
+            .iter()
+            .filter(|t| {
+                !matches!(
+                    t.kind,
+                    php_lexer::TokenKind::Whitespace
+                        | php_lexer::TokenKind::Comment
+                        | php_lexer::TokenKind::DocComment
+                )
+            })
+            .take(6)
+            .collect();
+        if ids.len() < 6 || ids[1].text(src) != b"encoding" || ids[2].text(src) != b"=" {
+            continue;
+        }
+        let raw = ids[3].text(src);
+        let body = raw[1..raw.len().saturating_sub(1)].to_vec();
+        let enc = mbstring::lookup(&body);
+        return Some((body, enc));
+    }
+    None
+}
+
+/// Apply the scanner's output filter to every string the scanner copies out
+/// of the source: literal text, names and inline HTML. `zend_copy_value`
+/// converts a token's text, so escapes are decoded after the conversion.
+fn filter_program(
+    prog: &php_ast::Program,
+    from: &'static mb_tables::Info,
+    to: &'static mb_tables::Info,
+) -> php_ast::Program {
+    use php_ast::*;
+    let c = |b: &Bytes| -> Bytes { mbstring::convert_script(from, to, b) };
+    // walk every expression, converting the leaf strings and names
+    fn walk_expr(e: &mut Expr, c: &dyn Fn(&Bytes) -> Bytes) {
+        use ExprKind::*;
+        match &mut e.kind {
+            Str(s) => *s = c(s),
+            Encaps(parts) | ShellExec(parts) => walk_parts(parts, c),
+            Array(_, items) => {
+                for it in items.iter_mut().flatten() {
+                    if let Some(k) = &mut it.key {
+                        walk_expr(k, c);
+                    }
+                    walk_expr(&mut it.value, c);
+                }
+            }
+            Const(n) | Name(n) => n.text = c(&n.text),
+            Var(n) => *n = c(n),
+            VarVar(x)
+            | Clone(x)
+            | Print(x)
+            | Throw(x)
+            | Empty(x)
+            | Unary(_, x)
+            | Cast(_, x)
+            | VoidCast(x)
+            | Silence(x)
+            | PreInc(x)
+            | PreDec(x)
+            | PostInc(x)
+            | PostDec(x)
+            | YieldFrom(x) => walk_expr(x, c),
+            Dim(a, b) => {
+                walk_expr(a, c);
+                if let Some(b) = b {
+                    walk_expr(b, c);
+                }
+            }
+            Prop(a, m) | NullsafeProp(a, m) => {
+                walk_expr(a, c);
+                walk_member(m, c);
+            }
+            StaticProp(a, b)
+            | Binary(_, a, b)
+            | Assign(a, b)
+            | AssignRef(a, b)
+            | AssignOp(_, a, b)
+            | AssignCoalesce(a, b)
+            | And(a, b)
+            | Or(a, b)
+            | Coalesce(a, b)
+            | Pipe(a, b)
+            | Instanceof(a, b) => {
+                walk_expr(a, c);
+                walk_expr(b, c);
+            }
+            ClassConst(a, m)
+            | MethodCall(a, m, _)
+            | NullsafeMethodCall(a, m, _)
+            | StaticCall(a, m, _) => {
+                walk_expr(a, c);
+                walk_member(m, c);
+                if let ClassConst(..) = e.kind {
+                } else if let MethodCall(_, _, Some(args))
+                | NullsafeMethodCall(_, _, Some(args))
+                | StaticCall(_, _, Some(args)) = &mut e.kind
+                {
+                    walk_args(args, c);
+                }
+            }
+            Call(f, args) => {
+                walk_expr(f, c);
+                if let Some(args) = args {
+                    walk_args(args, c);
+                }
+            }
+            New(k, args) => {
+                walk_expr(k, c);
+                walk_args(args, c);
+            }
+            NewAnon(decl, args) => {
+                walk_class(decl, c);
+                walk_args(args, c);
+            }
+            Conditional(a, b, d) => {
+                walk_expr(a, c);
+                if let Some(b) = b {
+                    walk_expr(b, c);
+                }
+                walk_expr(d, c);
+            }
+            Isset(es) => es.iter_mut().for_each(|x| walk_expr(x, c)),
+            Include(_, x) | Exit(Some(x)) => walk_expr(x, c),
+            Exit(None) | Magic(_) | Int(_) | Float(_) => {}
+            Yield(k, v) => {
+                if let Some(k) = k {
+                    walk_expr(k, c);
+                }
+                if let Some(v) = v {
+                    walk_expr(v, c);
+                }
+            }
+            Match(s, arms) => {
+                walk_expr(s, c);
+                for a in arms {
+                    if let Some(cs) = &mut a.conds {
+                        cs.iter_mut().for_each(|x| walk_expr(x, c));
+                    }
+                    walk_expr(&mut a.body, c);
+                }
+            }
+            Closure(cl) => {
+                walk_params(&mut cl.params, c);
+                walk_stmts(&mut cl.body, c);
+            }
+            ArrowFn(f) => {
+                walk_params(&mut f.params, c);
+                walk_expr(&mut f.body, c);
+            }
+            Parenthesized(x) => walk_expr(x, c),
+            CloneWith(args) => walk_args(args, c),
+        }
+    }
+    fn walk_parts(parts: &mut Vec<EncapsPart>, c: &dyn Fn(&Bytes) -> Bytes) {
+        for p in parts {
+            match p {
+                EncapsPart::Lit(l) => *l = c(l),
+                EncapsPart::Expr(e) | EncapsPart::DollarCurly(e, _) => walk_expr(e, c),
+            }
+        }
+    }
+    fn walk_args(args: &mut Vec<Arg>, c: &dyn Fn(&Bytes) -> Bytes) {
+        for a in args {
+            walk_expr(&mut a.value, c);
+        }
+    }
+    fn walk_member(m: &mut MemberName, c: &dyn Fn(&Bytes) -> Bytes) {
+        match m {
+            MemberName::Ident(n) => *n = c(n),
+            MemberName::Expr(e) => walk_expr(e, c),
+        }
+    }
+    fn walk_params(ps: &mut [Param], c: &dyn Fn(&Bytes) -> Bytes) {
+        for p in ps {
+            p.name = c(&p.name);
+            walk_type(&mut p.ty, c);
+            if let Some(d) = &mut p.default {
+                walk_expr(d, c);
+            }
+        }
+    }
+    fn walk_type(t: &mut Option<Type>, c: &dyn Fn(&Bytes) -> Bytes) {
+        fn rec(t: &mut Type, c: &dyn Fn(&Bytes) -> Bytes) {
+            match t {
+                Type::Named(n) => n.text = c(&n.text),
+                Type::Nullable(x) => rec(x, c),
+                Type::Union(xs) | Type::Intersection(xs) => xs.iter_mut().for_each(|x| rec(x, c)),
+            }
+        }
+        if let Some(t) = t {
+            rec(t, c);
+        }
+    }
+    fn walk_class(d: &mut ClassDecl, c: &dyn Fn(&Bytes) -> Bytes) {
+        if let Some(n) = &mut d.name {
+            *n = c(n);
+        }
+        for n in d.extends.iter_mut().chain(d.implements.iter_mut()) {
+            n.text = c(&n.text);
+        }
+        walk_type(&mut d.backing_type, c);
+        for m in &mut d.members {
+            match m {
+                Member::Properties { ty, props, .. } => {
+                    walk_type(ty, c);
+                    for p in props {
+                        p.name = c(&p.name);
+                        if let Some(d) = &mut p.default {
+                            walk_expr(d, c);
+                        }
+                    }
+                }
+                Member::Consts { ty, consts, .. } => {
+                    walk_type(ty, c);
+                    for k in consts {
+                        k.name = c(&k.name);
+                        walk_expr(&mut k.value, c);
+                    }
+                }
+                Member::Method(m) => {
+                    m.name = c(&m.name);
+                    walk_params(&mut m.params, c);
+                    walk_type(&mut m.return_type, c);
+                    if let Some(b) = &mut m.body {
+                        walk_stmts(b, c);
+                    }
+                }
+                Member::EnumCase { name, value, .. } => {
+                    *name = c(name);
+                    if let Some(v) = value {
+                        walk_expr(v, c);
+                    }
+                }
+                Member::UseTrait { .. } => {}
+            }
+        }
+    }
+    fn walk_stmts(ss: &mut [Stmt], c: &dyn Fn(&Bytes) -> Bytes) {
+        for s in ss {
+            walk_stmt(s, c);
+        }
+    }
+    fn walk_stmt(s: &mut Stmt, c: &dyn Fn(&Bytes) -> Bytes) {
+        use StmtKind::*;
+        match &mut s.kind {
+            InlineHtml(h) => *h = c(h),
+            Expr(e) => walk_expr(e, c),
+            Echo(es) => es.iter_mut().for_each(|x| walk_expr(x, c)),
+            Block(b) => walk_stmts(b, c),
+            If {
+                branches,
+                else_body,
+            } => {
+                for b in branches {
+                    walk_expr(&mut b.cond, c);
+                    walk_stmts(&mut b.body, c);
+                }
+                if let Some(b) = else_body {
+                    walk_stmts(b, c);
+                }
+            }
+            While(cond, body) => {
+                walk_expr(cond, c);
+                walk_stmts(body, c);
+            }
+            DoWhile(body, cond) => {
+                walk_stmts(body, c);
+                walk_expr(cond, c);
+            }
+            For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                init.iter_mut().for_each(|x| walk_expr(x, c));
+                cond.iter_mut().for_each(|x| walk_expr(x, c));
+                step.iter_mut().for_each(|x| walk_expr(x, c));
+                walk_stmts(body, c);
+            }
+            Foreach {
+                subject,
+                key,
+                value,
+                body,
+                ..
+            } => {
+                walk_expr(subject, c);
+                if let Some(k) = key {
+                    walk_expr(k, c);
+                }
+                walk_expr(value, c);
+                walk_stmts(body, c);
+            }
+            Switch(subject, cases) => {
+                walk_expr(subject, c);
+                for k in cases {
+                    if let Some(k) = &mut k.cond {
+                        walk_expr(k, c);
+                    }
+                    walk_stmts(&mut k.body, c);
+                }
+            }
+            Break(x) | Continue(x) | Return(x) => {
+                if let Some(x) = x {
+                    walk_expr(x, c);
+                }
+            }
+            Global(vs) | Unset(vs) => vs.iter_mut().for_each(|x| walk_expr(x, c)),
+            Static(vs) => {
+                for v in vs {
+                    v.name = c(&v.name);
+                    if let Some(i) = &mut v.init {
+                        walk_expr(i, c);
+                    }
+                }
+            }
+            Try {
+                body,
+                catches,
+                finally,
+            } => {
+                walk_stmts(body, c);
+                for k in catches {
+                    for t in &mut k.types {
+                        t.text = c(&t.text);
+                    }
+                    if let Some(v) = &mut k.var {
+                        *v = c(v);
+                    }
+                    walk_stmts(&mut k.body, c);
+                }
+                if let Some(f) = finally {
+                    walk_stmts(f, c);
+                }
+            }
+            Declare(items, body) => {
+                for i in items {
+                    i.name = c(&i.name);
+                    walk_expr(&mut i.value, c);
+                }
+                if let Some(b) = body {
+                    walk_stmts(b, c);
+                }
+            }
+            Goto(l) | Label(l) => *l = c(l),
+            Function(f) => {
+                f.name = c(&f.name);
+                walk_params(&mut f.params, c);
+                walk_type(&mut f.return_type, c);
+                walk_stmts(&mut f.body, c);
+            }
+            Class(d) => walk_class(d, c),
+            Const(items) => {
+                for i in items {
+                    i.name = c(&i.name);
+                    walk_expr(&mut i.value, c);
+                }
+            }
+            Namespace { name, body } => {
+                if let Some(n) = name {
+                    n.text = c(&n.text);
+                }
+                if let Some(b) = body {
+                    walk_stmts(b, c);
+                }
+            }
+            Use(items) => {
+                for i in items {
+                    i.name.text = c(&i.name.text);
+                    if let Some(a) = &mut i.alias {
+                        *a = c(a);
+                    }
+                }
+            }
+            HaltCompiler(_) | Nop => {}
+        }
+    }
+    let mut p = prog.clone();
+    walk_stmts(&mut p, &c);
+    p
+}
 
 pub enum CompileFail {
     /// parse error (message, line)
@@ -44,6 +443,58 @@ impl Vm {
         }
     }
 
+    /// `zend_multibyte_set_filter`: the source to lex (converted when the
+    /// script encoding is flex-incompatible) and the output filter to apply
+    /// to every token text (script -> internal). `declare(encoding=...)`
+    /// overrides `zend.script_encoding` and triggers a re-scan.
+    fn script_encoding(
+        &mut self,
+        src: &[u8],
+    ) -> Option<(Vec<u8>, &'static mb_tables::Info, &'static mb_tables::Info)> {
+        let on = self.ini.get(b"zend.multibyte".as_slice()).is_some_and(|v| {
+            !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
+        });
+        if !on {
+            return None;
+        }
+        let declared = declare_encoding(src);
+        if let Some((name, None)) = &declared {
+            self.error_at(
+                E::COMPILE_WARNING,
+                &format!("Unsupported encoding [{}]", String::from_utf8_lossy(name)),
+                ZStr::empty(),
+                0,
+            );
+        }
+        let script = match declared {
+            Some((_, Some(e))) => Some(e),
+            _ => self
+                .ini
+                .get(b"zend.script_encoding".as_slice())
+                .map(|v| v.as_bytes().to_vec())
+                .filter(|v| !v.is_empty())
+                .and_then(|n| mbstring::lookup(&n)),
+        };
+        let script = script?;
+        let internal = mbstring::current(self);
+        // flex cannot scan a GL-unsafe encoding in place: lex the UTF-8 form
+        let (lex_from, lex_src) = if mbstring::gl_unsafe(script) {
+            (utf8(), mbstring::convert_script(script, utf8(), src))
+        } else {
+            (script, src.to_vec())
+        };
+        // same encoding and flex-compatible: nothing to convert
+        if script.name == internal.name && !mbstring::gl_unsafe(script) {
+            return None;
+        }
+        let to = if script.name == internal.name {
+            script
+        } else {
+            internal
+        };
+        Some((lex_src, lex_from, to))
+    }
+
     pub fn compile_source_ex(
         &mut self,
         src: &[u8],
@@ -53,14 +504,23 @@ impl Vm {
         let short_tags = self.ini.get(b"short_open_tag".as_slice()).is_none_or(|v| {
             !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
         });
-        let prog = match php_parser::parse_with(src, short_tags) {
+        // zend.multibyte: the scanner's output filter converts string
+        // literals, identifiers and inline HTML from zend.script_encoding to
+        // the internal encoding; the code itself is scanned in place
+        let mb = self.script_encoding(src);
+        let lex_src = mb.as_ref().map_or(src, |(s, _, _)| s.as_slice());
+        let prog = match php_parser::parse_with(lex_src, short_tags) {
             Ok(p) => p,
             Err(e) => {
                 return Err(CompileFail::Parse(
-                    crate::builtins::parse_error::zend_message(&e, src),
+                    crate::builtins::parse_error::zend_message(&e, lex_src),
                     e.line.max(1),
                 ));
             }
+        };
+        let prog = match &mb {
+            Some((_, from, to)) => filter_program(&prog, from, to),
+            None => prog,
         };
         let env = super::Env { vm: self };
         let r = crate::compile::compile(&env, &prog, filename, src, is_eval);

@@ -300,6 +300,14 @@ impl crate::compile::CompileEnv for Env<'_> {
     fn function_exists(&self, lcname: &[u8]) -> bool {
         self.vm.functions.contains_key(lcname) || self.vm.builtin_fns.contains_key(lcname)
     }
+    fn multibyte(&self) -> bool {
+        self.vm
+            .ini
+            .get(b"zend.multibyte".as_slice())
+            .is_some_and(|v| {
+                !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
+            })
+    }
 }
 
 /// Compile environment for builtin stubs: nothing is "already declared".

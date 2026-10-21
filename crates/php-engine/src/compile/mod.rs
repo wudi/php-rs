@@ -40,6 +40,10 @@ pub trait CompileEnv {
     fn class_exists(&self, lcname: &[u8]) -> bool;
     /// Is a function with this lowercased name already declared?
     fn function_exists(&self, lcname: &[u8]) -> bool;
+    /// `CG(multibyte)`: is zend.multibyte on?
+    fn multibyte(&self) -> bool {
+        false
+    }
 }
 
 /// Compiled class declaration (bound to a `ClassEntry` by DECLARE_CLASS).
@@ -280,6 +284,9 @@ pub struct Compiler<'e> {
     pub(crate) cur_class_readonly: bool,
     pub(crate) cur_class_props: Vec<ZStr>,
     pub(crate) cur_method_abstract: bool,
+    /// the next statement is a direct child of the file's statement list and
+    /// every earlier one is a declare (`zend_is_first_statement`)
+    pub(crate) encoding_first: bool,
 }
 
 thread_local! {
@@ -346,6 +353,7 @@ impl<'e> Compiler<'e> {
             cur_class_readonly: false,
             cur_class_props: Vec::new(),
             cur_method_abstract: false,
+            encoding_first: false,
         }
     }
 
