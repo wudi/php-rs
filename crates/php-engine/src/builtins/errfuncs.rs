@@ -664,28 +664,43 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         // name falls back to UTF-8 with a startup warning
         b"mbstring.internal_encoding" => {
             vm.ext.mb_internal = None;
+            // the handler runs during module startup, which prefixes
+            // "PHP Startup: " to the message; at runtime php_verror adds
+            // the calling function instead. php deprecates even an empty
+            // value at runtime (`new_value` is non-NULL).
+            if startup {
+                if !vs.is_empty() {
+                    vm.error_at(
+                        crate::vm::E::DEPRECATED,
+                        "PHP Startup: Use of mbstring.internal_encoding is deprecated",
+                        ZStr::from("Unknown"),
+                        0,
+                    );
+                }
+            } else {
+                vm.deprecated(format!(
+                    "{}(): Use of mbstring.internal_encoding is deprecated",
+                    vm.current_function_name()
+                ));
+            }
             if !vs.is_empty() {
-                // the handler runs during module startup, which prefixes
-                // "PHP Startup: " to the message
-                let pfx = if startup { "PHP Startup: " } else { "" };
-                vm.error_at(
-                    crate::vm::E::DEPRECATED,
-                    &format!("{pfx}Use of mbstring.internal_encoding is deprecated"),
-                    ZStr::from("Unknown"),
-                    0,
-                );
                 match crate::builtins::mbstring::lookup(vs.as_bytes()) {
                     Some(e) => vm.ext.mb_internal = Some(e),
                     None => {
-                        vm.error_at(
-                            crate::vm::E::WARNING,
-                            &format!(
-                                "{pfx}Unknown encoding \"{}\" in ini setting",
-                                vs.to_string_lossy()
-                            ),
-                            ZStr::from("Unknown"),
-                            0,
+                        let msg = format!(
+                            "Unknown encoding \"{}\" in ini setting",
+                            vs.to_string_lossy()
                         );
+                        if startup {
+                            vm.error_at(
+                                crate::vm::E::WARNING,
+                                &format!("PHP Startup: {msg}"),
+                                ZStr::from("Unknown"),
+                                0,
+                            );
+                        } else {
+                            vm.warn(format!("{}(): {msg}", vm.current_function_name()));
+                        }
                         vm.ext.mb_internal =
                             Some(crate::builtins::mbstring::lookup(b"UTF-8").unwrap());
                     }
