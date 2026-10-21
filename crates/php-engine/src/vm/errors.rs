@@ -311,8 +311,11 @@ impl Vm {
 
     /// Name of the innermost function for error messages ("Class::method" / "func").
     pub fn current_function_name(&self) -> String {
-        let f = self.frames.last().unwrap();
-        func_display_name(&f.func)
+        match self.frames.last() {
+            // an INI handler can run before the first frame exists
+            Some(f) => func_display_name(&f.func),
+            None => String::new(),
+        }
     }
 
     fn current_param_name(&self, argno: usize) -> String {

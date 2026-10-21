@@ -750,7 +750,12 @@ impl Vm {
                 let mut v = Vec::with_capacity(x.len() + y.len());
                 v.extend_from_slice(x);
                 v.extend_from_slice(y);
-                return Str(ZStr::new(v));
+                // ZSTR_COPY_CONCAT_PROPERTIES_BOTH
+                return Str(if x.is_valid_utf8() && y.is_valid_utf8() {
+                    ZStr::new_valid_utf8(v)
+                } else {
+                    ZStr::new(v)
+                });
             }
             _ => {}
         }
@@ -976,7 +981,13 @@ impl Vm {
         let mut v = Vec::with_capacity(x.len() + y.len());
         v.extend_from_slice(&x);
         v.extend_from_slice(&y);
-        Zval::Str(ZStr::new(v))
+        // ZSTR_COPY_CONCAT_PROPERTIES_BOTH: a property both sides carry
+        let s = if x.is_valid_utf8() && y.is_valid_utf8() {
+            ZStr::new_valid_utf8(v)
+        } else {
+            ZStr::new(v)
+        };
+        Zval::Str(s)
     }
 
     pub fn bw_not(&mut self, a: &Zval) -> Zval {

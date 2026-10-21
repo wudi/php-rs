@@ -592,6 +592,28 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     }
 }
 
+/// `mbstring_internal_encoding_changed_hook`, run by mbstring's MINIT: an
+/// unset mbstring.internal_encoding re-reads `internal_encoding` /
+/// `default_charset`, and the http output encoding is re-derived.
+pub fn startup_ini_finish(vm: &mut Vm) {
+    let unset = |vm: &Vm, k: &[u8]| vm.ini.get(k).map_or(true, |v| v.is_empty());
+    // REGISTER_INI_ENTRIES runs each handler once with its default (NULL),
+    // which re-reads the core encoding settings, and mbstring's MINIT then
+    // calls the changed hook, which does it again
+    for _ in 0..2 {
+        if unset(vm, b"mbstring.internal_encoding") {
+            let name = crate::builtins::mbstring::internal_encoding_name(vm).to_vec();
+            crate::builtins::mbstring::set_internal_encoding(vm, &name, true);
+        }
+        if unset(vm, b"mbstring.http_input") {
+            crate::builtins::mbstring::startup_http_input(vm);
+        }
+    }
+    if !vm.ext.mb_http_output_set {
+        vm.ext.mb_http_output = crate::builtins::mbstring::http_output_encoding(vm);
+    }
+}
+
 /// C `strtol(s, NULL, 0)`, for INI handlers that parse codepoints
 fn ini_strtol(s: &str) -> Option<i64> {
     let t = s.trim_start();
@@ -683,47 +705,56 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                     vm.current_function_name()
                 ));
             }
-            if !vs.is_empty() {
-                match crate::builtins::mbstring::lookup(vs.as_bytes()) {
-                    Some(e) => vm.ext.mb_internal = Some(e),
-                    None => {
-                        let msg = format!(
-                            "Unknown encoding \"{}\" in ini setting",
-                            vs.to_string_lossy()
-                        );
-                        if startup {
-                            vm.error_at(
-                                crate::vm::E::WARNING,
-                                &format!("PHP Startup: {msg}"),
-                                ZStr::from("Unknown"),
-                                0,
-                            );
-                        } else {
-                            vm.warn(format!("{}(): {msg}", vm.current_function_name()));
-                        }
-                        vm.ext.mb_internal =
-                            Some(crate::builtins::mbstring::lookup(b"UTF-8").unwrap());
+            let name = if vs.is_empty() {
+                crate::builtins::mbstring::internal_encoding_name(vm).to_vec()
+            } else {
+                vs.to_vec()
+            };
+            crate::builtins::mbstring::set_internal_encoding(vm, &name, startup);
+        }
+        // OnUpdate_mbstring_detect_order only fills the next request's list
+        // (`detect_order_list`), so the running one is unaffected; a bad value
+        // warns and fails
+        b"mbstring.detect_order" => {
+            if !vs.is_empty()
+                && crate::builtins::mbstring::ini_encoding_list(vm, vs.as_bytes(), startup)
+                    .is_none()
+            {
+                return Zval::Bool(false);
+            }
+        }
+        // OnUpdate_mbstring_http_input: deprecated, then a list of encodings
+        b"mbstring.http_input" => {
+            ini_deprecated(vm, startup, "mbstring.http_input");
+            if vs.is_empty() {
+                vm.ext.mb_http_input = None;
+            } else if let Some(e) = crate::builtins::mbstring::ini_encoding(vs.as_bytes()) {
+                vm.ext.mb_http_input =
+                    Some(e.map_or_else(|| vec![ZStr::from("pass")], |n| vec![n]));
+            } else {
+                match crate::builtins::mbstring::ini_encoding_list(vm, vs.as_bytes(), startup) {
+                    Some(l) => {
+                        vm.ext.mb_http_input = Some(l.iter().map(|e| ZStr::from(e.name)).collect())
                     }
+                    None => return Zval::Bool(false),
                 }
             }
         }
         // OnUpdate_mbstring_http_output: deprecated; empty falls back to
         // php_get_output_encoding(), anything else is set explicitly
         b"mbstring.http_output" => {
-            let pfx = if startup { "PHP Startup: " } else { "" };
-            vm.error_at(
-                crate::vm::E::DEPRECATED,
-                &format!("{pfx}Use of mbstring.http_output is deprecated"),
-                ZStr::from("Unknown"),
-                0,
-            );
+            ini_deprecated(vm, startup, "mbstring.http_output");
             if vs.is_empty() {
                 vm.ext.mb_http_output_set = false;
                 vm.ext.mb_http_output = crate::builtins::mbstring::http_output_encoding(vm);
             } else {
-                vm.ext.mb_http_output_set = true;
-                vm.ext.mb_http_output =
-                    crate::builtins::mbstring::encoding_or_pass(vs.as_bytes()).unwrap_or(None);
+                match crate::builtins::mbstring::ini_encoding(vs.as_bytes()) {
+                    Some(e) => {
+                        vm.ext.mb_http_output_set = true;
+                        vm.ext.mb_http_output = e;
+                    }
+                    None => return Zval::Bool(false),
+                }
             }
         }
         b"mbstring.language" => {
@@ -791,6 +822,24 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
     vm.ini.insert(ZStr::new(n.clone()), vs);
     mb_encoding_changed_hook(vm, &n);
     old
+}
+
+/// The `E_DEPRECATED` an mbstring http INI handler raises: prefixed at
+/// startup, attributed to `ini_set()` at runtime.
+fn ini_deprecated(vm: &mut Vm, startup: bool, name: &str) {
+    if startup {
+        vm.error_at(
+            crate::vm::E::DEPRECATED,
+            &format!("PHP Startup: Use of {name} is deprecated"),
+            ZStr::from("Unknown"),
+            0,
+        );
+    } else {
+        vm.deprecated(format!(
+            "{}(): Use of {name} is deprecated",
+            vm.current_function_name()
+        ));
+    }
 }
 
 /// `mbstring_internal_encoding_changed_hook`: output_encoding drives the

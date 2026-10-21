@@ -134,6 +134,8 @@ pub struct ExtState {
     pub mb_http_output: Option<ZStr>,
     /// `MBSTRG(http_output_set)`: mbstring.http_output was set explicitly
     pub mb_http_output_set: bool,
+    /// `MBSTRG(http_input_list)`: mbstring.http_input's encoding names
+    pub mb_http_input: Option<Vec<ZStr>>,
     /// `MBSTRG(outconv_enabled)`
     pub mb_outconv_enabled: bool,
 }
