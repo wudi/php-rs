@@ -28,6 +28,7 @@ pub mod pack;
 pub mod parse_error;
 pub mod pcre;
 pub mod phonetic;
+pub mod uuencode;
 pub mod reflection;
 pub mod scanf;
 pub mod serialize;
@@ -117,6 +118,7 @@ pub fn register(vm: &mut Vm) {
         highlight::FUNCS,
         hash::FUNCS,
         phonetic::FUNCS,
+        uuencode::FUNCS,
         pack::FUNCS,
         scanf::FUNCS,
         html::FUNCS,

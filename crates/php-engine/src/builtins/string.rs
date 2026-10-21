@@ -347,14 +347,18 @@ pub fn char_mask(vm: &mut Vm, m: &[u8]) -> [bool; 256] {
             i += 4;
             continue;
         } else if i + 1 < n && m[i] == b'.' && m[i + 1] == b'.' {
+            // php_error_docref prefixes the calling function's name
+            let f = vm.current_function_name();
             if i == 0 {
-                vm.warn("Invalid '..'-range, no character to the left of '..'");
+                vm.warn(format!("{f}(): Invalid '..'-range, no character to the left of '..'"));
             } else if i + 2 >= n {
-                vm.warn("Invalid '..'-range, no character to the right of '..'");
+                vm.warn(format!("{f}(): Invalid '..'-range, no character to the right of '..'"));
             } else if m[i - 1] > m[i + 2] {
-                vm.warn("Invalid '..'-range, '..'-range needs to be incrementing");
+                vm.warn(format!(
+                    "{f}(): Invalid '..'-range, '..'-range needs to be incrementing"
+                ));
             } else {
-                vm.warn("Invalid '..'-range");
+                vm.warn(format!("{f}(): Invalid '..'-range"));
             }
             mask[c as usize] = true;
             i += 1;
@@ -604,34 +608,33 @@ fn explode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn implode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a0 = arg(args, 0);
+    let fname = vm.current_function_name();
+    let both = format!(
+        "{fname}(): If argument #1 ($separator) is of type string, \
+         argument #2 ($array) must be of type array, null given"
+    );
     let (sep, arr) = if has_arg(args, 1) {
         match (&a0, arg(args, 1)) {
             (Zval::Arr(a), sep) => {
                 if let Zval::Arr(_) = sep {
-                    vm.type_error(
-                        "implode(): Argument #1 ($separator) must be of type string, array given",
-                    );
+                    vm.type_error(format!(
+                        "{fname}(): Argument #1 ($separator) must be of type string, array given"
+                    ));
                     return Zval::Null;
                 }
                 (vm.to_zstr(&sep).unwrap_or_default(), a.clone())
             }
             (sep, Zval::Arr(a)) => (vm.to_zstr(sep).unwrap_or_default(), a),
-            (_, other) => {
-                vm.type_error(format!(
-                    "implode(): Argument #2 ($array) must be of type ?array, {} given",
-                    other.value_name()
-                ));
+            _ => {
+                vm.type_error(both);
                 return Zval::Null;
             }
         }
     } else {
         match &a0 {
             Zval::Arr(a) => (ZStr::empty(), a.clone()),
-            other => {
-                vm.type_error(format!(
-                    "implode(): Argument #1 ($separator) must be of type array, {} given",
-                    other.value_name()
-                ));
+            _ => {
+                vm.type_error(both);
                 return Zval::Null;
             }
         }
@@ -646,6 +649,236 @@ fn implode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Some(x) => out.extend_from_slice(&x),
             None => return Zval::Null,
         }
+    }
+    zs(out)
+}
+
+fn isheb(c: u8) -> bool {
+    (224..=250).contains(&c)
+}
+fn isblank(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+fn isnewline(c: u8) -> bool {
+    c == b'\n' || c == b'\r'
+}
+
+fn hebrev(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let st = s(args, 0);
+    let max_chars = if has_arg(args, 1) { l(args, 1, 0) } else { 0 };
+    let str_len = st.len();
+    if str_len == 0 {
+        return zs(Vec::new());
+    }
+    // Zend writes backwards from the end of an str_len buffer.
+    let mut heb = vec![0u8; str_len];
+    // C reads the NUL terminator just past the end while scanning
+    let at = |i: usize| st.get(i).copied().unwrap_or(0);
+    let mut target = str_len as isize - 1;
+    let mut tmp = 0usize;
+    let (mut block_start, mut block_end) = (0usize, 0usize);
+    let mut block_type = if isheb(st[0]) { 2 } else { 1 };
+    loop {
+        if block_type == 2 {
+            while (isheb(at(tmp + 1))
+                || isblank(at(tmp + 1))
+                || at(tmp + 1).is_ascii_punctuation()
+                || at(tmp + 1) == b'\n')
+                && block_end < str_len - 1
+            {
+                tmp += 1;
+                block_end += 1;
+            }
+            let mut i = block_start + 1;
+            while i <= block_end + 1 {
+                let c = st[i - 1];
+                heb[target as usize] = match c {
+                    b'(' => b')',
+                    b')' => b'(',
+                    b'[' => b']',
+                    b']' => b'[',
+                    b'{' => b'}',
+                    b'}' => b'{',
+                    b'<' => b'>',
+                    b'>' => b'<',
+                    b'\\' => b'/',
+                    b'/' => b'\\',
+                    _ => c,
+                };
+                target -= 1;
+                i += 1;
+            }
+            block_type = 1;
+        } else {
+            while !isheb(at(tmp + 1)) && at(tmp + 1) != b'\n' && block_end < str_len - 1 {
+                tmp += 1;
+                block_end += 1;
+            }
+            while (isblank(st[tmp]) || st[tmp].is_ascii_punctuation())
+                && st[tmp] != b'/'
+                && st[tmp] != b'-'
+                && block_end > block_start
+            {
+                tmp -= 1;
+                block_end -= 1;
+            }
+            let mut i = block_end as isize + 1;
+            while i >= block_start as isize + 1 {
+                heb[target as usize] = st[(i - 1) as usize];
+                target -= 1;
+                i -= 1;
+            }
+            block_type = 2;
+        }
+        block_start = block_end + 1;
+        if block_end >= str_len - 1 {
+            break;
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(str_len);
+    let mut begin = str_len - 1;
+    let mut end = str_len - 1;
+    loop {
+        let mut char_count: i64 = 0;
+        while (max_chars == 0 || (max_chars > 0 && char_count < max_chars)) && begin > 0 {
+            char_count += 1;
+            begin -= 1;
+            if isnewline(heb[begin]) {
+                while begin > 0 && isnewline(heb[begin - 1]) {
+                    begin -= 1;
+                    char_count += 1;
+                }
+                break;
+            }
+        }
+        if max_chars >= 0 && char_count == max_chars {
+            // try to avoid breaking words
+            let mut new_char_count = char_count;
+            let mut new_begin = begin;
+            while new_char_count > 0 {
+                if isblank(heb[new_begin]) || isnewline(heb[new_begin]) {
+                    break;
+                }
+                new_begin += 1;
+                new_char_count -= 1;
+            }
+            if new_char_count > 0 {
+                begin = new_begin;
+            }
+        }
+        let orig_begin = begin;
+        if isblank(heb[begin]) {
+            heb[begin] = b'\n';
+        }
+        while begin <= end && isnewline(heb[begin]) {
+            begin += 1;
+        }
+        out.extend_from_slice(&heb[begin..=end.min(heb.len() - 1)]);
+        let mut i = orig_begin;
+        while i <= end && isnewline(heb[i]) {
+            out.push(heb[i]);
+            i += 1;
+        }
+        begin = orig_begin;
+        if begin == 0 {
+            break;
+        }
+        begin -= 1;
+        end = begin;
+    }
+    zs(out)
+}
+
+fn utf8_encode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let st = s(args, 0);
+    let mut out = Vec::with_capacity(st.len() * 2);
+    for &c in st.as_bytes() {
+        if c < 0x80 {
+            out.push(c);
+        } else {
+            out.push(0xc0 | (c >> 6));
+            out.push(0x80 | (c & 0x3f));
+        }
+    }
+    zs(out)
+}
+
+/// `php_next_utf8_char` for UTF-8: (code point, bytes consumed, valid).
+fn next_utf8_char(st: &[u8], pos: usize) -> (u32, usize, bool) {
+    let b = |i: usize| st.get(i).copied().unwrap_or(0);
+    // utf8_lead / utf8_trail from html.c
+    let lead = |c: u8| c < 0x80 || (0xc2..=0xf4).contains(&c);
+    let trail = |c: u8| (0x80..=0xbf).contains(&c);
+    let avail = st.len() - pos;
+    let c = b(pos);
+    if c < 0x80 {
+        (c as u32, 1, true)
+    } else if c < 0xc2 {
+        (0, 1, false)
+    } else if c < 0xe0 {
+        if avail < 2 {
+            return (0, 1, false);
+        }
+        if !trail(b(pos + 1)) {
+            return (0, if lead(b(pos + 1)) { 1 } else { 2 }, false);
+        }
+        let cp = ((c as u32 & 0x1f) << 6) | (b(pos + 1) as u32 & 0x3f);
+        if cp < 0x80 {
+            return (0, 2, false);
+        }
+        (cp, 2, true)
+    } else if c < 0xf0 {
+        if avail < 3 || !trail(b(pos + 1)) || !trail(b(pos + 2)) {
+            if avail < 2 || lead(b(pos + 1)) {
+                return (0, 1, false);
+            }
+            if avail < 3 || lead(b(pos + 2)) {
+                return (0, 2, false);
+            }
+            return (0, 3, false);
+        }
+        let cp = ((c as u32 & 0x0f) << 12)
+            | ((b(pos + 1) as u32 & 0x3f) << 6)
+            | (b(pos + 2) as u32 & 0x3f);
+        if cp < 0x800 || (0xd800..=0xdfff).contains(&cp) {
+            return (0, 3, false);
+        }
+        (cp, 3, true)
+    } else if c < 0xf5 {
+        if avail < 4 || !trail(b(pos + 1)) || !trail(b(pos + 2)) || !trail(b(pos + 3)) {
+            if avail < 2 || lead(b(pos + 1)) {
+                return (0, 1, false);
+            }
+            if avail < 3 || lead(b(pos + 2)) {
+                return (0, 2, false);
+            }
+            if avail < 4 || lead(b(pos + 3)) {
+                return (0, 3, false);
+            }
+            return (0, 4, false);
+        }
+        let cp = ((c as u32 & 0x07) << 18)
+            | ((b(pos + 1) as u32 & 0x3f) << 12)
+            | ((b(pos + 2) as u32 & 0x3f) << 6)
+            | (b(pos + 3) as u32 & 0x3f);
+        if !(0x10000..=0x10ffff).contains(&cp) {
+            return (0, 4, false);
+        }
+        (cp, 4, true)
+    } else {
+        (0, 1, false)
+    }
+}
+
+fn utf8_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let st = s(args, 0);
+    let mut out = Vec::with_capacity(st.len());
+    let mut i = 0;
+    while i < st.len() {
+        let (cp, n, ok) = next_utf8_char(st.as_bytes(), i);
+        out.push(if ok && cp <= 0xFF { cp as u8 } else { b'?' });
+        i += n;
     }
     zs(out)
 }
@@ -1109,6 +1342,14 @@ fn substr_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         Zval::Null
     };
+    if !matches!(subj, Zval::Arr(_)) {
+        for (i, v) in [(3, &start), (4, &len)] {
+            if matches!(v, Zval::Arr(_)) {
+                _vm.arg_type_error(i, "cannot be an array when working on a single string");
+                return Zval::Null;
+            }
+        }
+    }
     let one = |sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>| -> Vec<u8> {
         // Zend clamps the offset to [0, len] and then the length so that
         // offset + length never exceeds len (unlike substr(), which only
@@ -2653,6 +2894,9 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("chr", chr),
     ("ord", ord),
     ("nl2br", nl2br),
+    ("hebrev", hebrev),
+    ("utf8_encode", utf8_encode),
+    ("utf8_decode", utf8_decode),
     ("htmlspecialchars_decode", htmlspecialchars_decode),
     ("addslashes", addslashes),
     ("stripslashes", stripslashes),
