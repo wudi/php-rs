@@ -256,51 +256,74 @@ fn base64_encode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-/// `php_base64_decode_ex`; `strict` rejects characters outside the alphabet.
+/// `php_base64_decode_impl` (ext/standard/base64.c): `-1` marks whitespace,
+/// `-2` any other byte outside the alphabet.
 pub(crate) fn base64_decode(st: &[u8], strict: bool) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(st.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut nbits = 0;
-    let mut padding = 0;
-    for &c in st {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
+    let table = |c: u8| -> i32 {
+        match c {
+            b'A'..=b'Z' => (c - b'A') as i32,
+            b'a'..=b'z' => (c - b'a' + 26) as i32,
+            b'0'..=b'9' => (c - b'0' + 52) as i32,
             b'+' => 62,
             b'/' => 63,
-            b'=' => {
-                padding += 1;
+            b' ' | b'\t' | b'\r' | b'\n' => -1,
+            _ => -2,
+        }
+    };
+    // `buf` is the output buffer; `j` counts only the completed bytes, so a
+    // trailing partial group is dropped (as `*outl = j` does)
+    let mut buf: Vec<u8> = Vec::with_capacity(st.len());
+    let mut j = 0usize;
+    let mut i = 0usize;
+    let mut padding = 0usize;
+    for &c in st {
+        if c == b'=' {
+            padding += 1;
+            continue;
+        }
+        let ch = table(c);
+        if !strict {
+            if ch < 0 {
                 continue;
             }
-            b' ' | b'\t' | b'\r' | b'\n' => {
-                if strict {
-                    return None;
-                }
+        } else {
+            if ch == -1 {
                 continue;
+            }
+            // bad characters, or any data after padding
+            if ch == -2 || padding > 0 {
+                return None;
+            }
+        }
+        let ch = ch as u8;
+        match i % 4 {
+            0 => buf.push(ch << 2),
+            1 => {
+                buf[j] |= ch >> 4;
+                j += 1;
+                buf.push((ch & 0x0f) << 4);
+            }
+            2 => {
+                buf[j] |= ch >> 2;
+                j += 1;
+                buf.push((ch & 0x03) << 6);
             }
             _ => {
-                if strict {
-                    return None;
-                }
-                continue;
+                buf[j] |= ch;
+                j += 1;
             }
-        };
-        if padding > 0 {
-            return None;
         }
-        buf = (buf << 6) | v as u32;
-        nbits += 6;
-        if nbits >= 8 {
-            nbits -= 8;
-            out.push((buf >> nbits) as u8);
-            buf &= (1 << nbits) - 1;
-        }
+        i += 1;
     }
-    if padding > 2 {
+    // truncated input (one char in the last group) and bad padding
+    if strict && i % 4 == 1 {
         return None;
     }
-    Some(out)
+    if strict && padding > 0 && (padding > 2 || (i + padding) % 4 != 0) {
+        return None;
+    }
+    buf.truncate(j);
+    Some(buf)
 }
 
 fn base64_decode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {

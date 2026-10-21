@@ -16,8 +16,12 @@ struct Code {
     arg: i64,
 }
 
-fn parse_codes(vm: &mut Vm, format: &[u8]) -> Option<Vec<Code>> {
+/// `php_pack`'s format pre-pass: resolves every repeat count against the
+/// argument list and raises Zend's ValueErrors / warnings.
+fn parse_codes(vm: &mut Vm, format: &[u8], args: &[Zval]) -> Option<Vec<Code>> {
+    let num_args = args.len().saturating_sub(1);
     let mut out = Vec::new();
+    let mut current = 0usize;
     let mut i = 0;
     while i < format.len() {
         let code = format[i];
@@ -39,9 +43,59 @@ fn parse_codes(vm: &mut Vm, format: &[u8]) -> Option<Vec<Code>> {
                     .unwrap_or(0);
             }
         }
+        match code {
+            // never uses an argument
+            b'x' | b'X' | b'@' => {
+                if arg < 0 {
+                    vm.warn(&format!("pack(): Type {}: '*' ignored", code as char));
+                    arg = 1;
+                }
+            }
+            // always uses one argument
+            b'a' | b'A' | b'Z' | b'h' | b'H' => {
+                if current >= num_args {
+                    vm.throw_error_bytes(
+                        "ValueError",
+                        format!("Type {}: not enough arguments", code as char).as_bytes(),
+                    );
+                    return None;
+                }
+                if arg < 0 {
+                    arg = vm.zval_to_bytes_silent(&args[current + 1]).len() as i64;
+                    if code == b'Z' {
+                        arg += 1;
+                    }
+                }
+                current += 1;
+            }
+            b'q' | b'Q' | b'J' | b'P' | b'c' | b'C' | b's' | b'S' | b'i' | b'I' | b'l' | b'L'
+            | b'n' | b'N' | b'v' | b'V' | b'f' | b'g' | b'G' | b'd' | b'e' | b'E' => {
+                if arg < 0 {
+                    arg = num_args as i64 - current as i64;
+                }
+                if current as i64 > i32::MAX as i64 - arg || current as i64 + arg > num_args as i64
+                {
+                    vm.throw_error_bytes(
+                        "ValueError",
+                        format!("Type {}: too few arguments", code as char).as_bytes(),
+                    );
+                    return None;
+                }
+                current = (current as i64 + arg) as usize;
+            }
+            _ => {
+                vm.throw_error_bytes(
+                    "ValueError",
+                    format!("Type {}: unknown format code", code as char).as_bytes(),
+                );
+                return None;
+            }
+        }
         out.push(Code { code, arg });
     }
-    let _ = vm;
+    if current < num_args {
+        vm.warn(&format!("pack(): {} arguments unused", num_args - current));
+    }
     Some(out)
 }
 
@@ -72,7 +126,9 @@ fn pack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Str(s) => s.to_vec(),
         _ => Vec::new(),
     };
-    let codes = parse_codes(vm, &format).unwrap_or_default();
+    let Some(codes) = parse_codes(vm, &format, args) else {
+        return Zval::Null;
+    };
     let mut out = Vec::new();
     let mut ai = 1usize;
     let mut str_arg = |vm: &mut Vm, ai: &mut usize| -> Vec<u8> {
@@ -190,6 +246,10 @@ fn pack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
             b'x' => out.resize(out.len() + n.max(0) as usize, 0),
             b'X' => {
+                // the first pass warned and reset a '*' repeat to 1 already
+                if out.len() < n as usize {
+                    vm.warn("pack(): Type X: outside of string");
+                }
                 let keep = out.len().saturating_sub(n.max(0) as usize);
                 out.truncate(keep);
             }
@@ -202,13 +262,6 @@ fn pack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
             _ => {}
         }
-    }
-    let used = ai - 1;
-    if used < args.len() - 1 {
-        vm.warn(&format!(
-            "pack(): {} arguments unused",
-            args.len() - 1 - used
-        ));
     }
     zs(out)
 }
@@ -246,10 +299,17 @@ fn unpack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 while i < format.len() && format[i].is_ascii_digit() {
                     i += 1;
                 }
-                repetitions = std::str::from_utf8(&format[start..i])
+                // strtol overflow or a value outside int fails the whole call
+                let n: Option<i64> = std::str::from_utf8(&format[start..i])
                     .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
+                    .and_then(|s| s.parse().ok());
+                match n {
+                    Some(n) if n <= i32::MAX as i64 => repetitions = n,
+                    _ => {
+                        vm.warn(&format!("unpack(): Type {}: integer overflow", ty as char));
+                        return Zval::Bool(false);
+                    }
+                }
             } else if c == b'*' {
                 repetitions = -1;
                 i += 1;
