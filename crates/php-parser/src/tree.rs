@@ -3119,10 +3119,22 @@ fn push_encaps_child(ctx: &Ctx, n: &PNode, out: &mut Vec<EncapsPart>) {
     match n {
         Node::Term { .. } => out.push(EncapsPart::Lit(ctx.tok_text(n).to_vec())),
         Node::Nonterm { .. } if ridx(n) == zend_y::R_ENCAPS_VAR => {
-            out.push(EncapsPart::Expr(encaps_var(ctx, n)));
+            out.push(encaps_part(ctx, n));
         }
         _ => {}
     }
+}
+
+/// `encaps_var`, tagging the `${...}` forms so the compiler can warn.
+fn encaps_part(ctx: &Ctx, n: &PNode) -> EncapsPart {
+    let c = children(n);
+    let dollar = c.first().is_some_and(|t| ctx.text(t) == b"${");
+    if !dollar {
+        return EncapsPart::Expr(encaps_var(ctx, n));
+    }
+    // T_DOLLAR_OPEN_CURLY_BRACES expr '}' is the variable-variable form
+    let var_var = c.get(1).is_some_and(|x| ridx_if(x) == Some(zend_y::R_EXPR));
+    EncapsPart::DollarCurly(encaps_var(ctx, n), var_var)
 }
 
 fn encaps_var(ctx: &Ctx, n: &PNode) -> Expr {
@@ -3141,7 +3153,15 @@ fn encaps_var(ctx: &Ctx, n: &PNode) -> Expr {
             expr(ExprKind::Dim(boxed(base), Some(boxed(idx))), line)
         }
         3 => {
-            if ridx_if(&c[1]) == Some(zend_y::R_VARIABLE) {
+            if ctx.text(&c[0]) == b"${" {
+                if ridx_if(&c[1]) == Some(zend_y::R_EXPR) {
+                    // T_DOLLAR_OPEN_CURLY_BRACES expr '}'
+                    expr(ExprKind::VarVar(boxed(expr_node(ctx, &c[1]))), line)
+                } else {
+                    // T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '}'
+                    expr(ExprKind::Var(ctx.text(&c[1]).to_vec()), line)
+                }
+            } else if ridx_if(&c[1]) == Some(zend_y::R_VARIABLE) {
                 // T_CURLY_OPEN variable '}'
                 expr_from_variable(ctx, &c[1])
             } else {
@@ -3156,7 +3176,7 @@ fn encaps_var(ctx: &Ctx, n: &PNode) -> Expr {
                 expr(kind(boxed(base), MemberName::Ident(name)), line)
             }
         }
-        7 => {
+        6 => {
             // T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '[' expr ']' '}'
             let base = expr(ExprKind::Var(ctx.text(&c[1]).to_vec()), line);
             let idx = expr_node(ctx, &c[3]);

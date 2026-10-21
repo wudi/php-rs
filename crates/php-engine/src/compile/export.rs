@@ -844,7 +844,7 @@ fn encaps(s: &mut Vec<u8>, quote: u8, parts: &[EncapsPart], ind: usize) {
     for (i, p) in parts.iter().enumerate() {
         match p {
             EncapsPart::Lit(l) => export_qstr(s, quote, l),
-            EncapsPart::Expr(e) => {
+            EncapsPart::Expr(e) | EncapsPart::DollarCurly(e, _) => {
                 let next_needs_braces = match parts.get(i + 1) {
                     Some(EncapsPart::Lit(l)) => l.first().is_some_and(|&c| {
                         c == b'[' || c == b'_' || c >= 127 || c.is_ascii_alphanumeric()

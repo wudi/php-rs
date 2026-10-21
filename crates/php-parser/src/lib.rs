@@ -143,6 +143,10 @@ pub(crate) fn heredoc_parts(
                 at_line_start = false;
                 out.push(php_ast::EncapsPart::Expr(e));
             }
+            p @ php_ast::EncapsPart::DollarCurly(..) => {
+                at_line_start = false;
+                out.push(p);
+            }
             php_ast::EncapsPart::Lit(l) => {
                 let mut text: &[u8] = &l;
                 if i + 1 == n {

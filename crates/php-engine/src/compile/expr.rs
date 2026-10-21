@@ -457,6 +457,21 @@ impl<'e> Compiler<'e> {
                     self.lit_str(l)
                 }
                 EncapsPart::Expr(e) => self.compile_expr(e)?,
+                EncapsPart::DollarCurly(e, var_var) => {
+                    // zend_compile_encaps_list warns only for the AST shapes
+                    // the grammar produces for `${...}`
+                    let msg = if *var_var {
+                        Some("Using ${expr} (variable variables) in strings is deprecated, use {${expr}} instead")
+                    } else {
+                        matches!(e.kind, ExprKind::Var(_) | ExprKind::Dim(..)).then_some(
+                            "Using ${var} in strings is deprecated, use {$var} instead",
+                        )
+                    };
+                    if let Some(m) = msg {
+                        self.compile_warning(crate::vm::errors::E::DEPRECATED, m, e.line);
+                    }
+                    self.compile_expr(e)?
+                }
             };
             if first {
                 self.emit(Opcode::RopeInit, v, Operand::Unused, r);
