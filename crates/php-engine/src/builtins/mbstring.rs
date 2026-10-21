@@ -106,8 +106,11 @@ pub fn current(vm: &Vm) -> Enc {
 fn enc_arg(vm: &mut Vm, a: &[Zval], idx: usize, argno: usize) -> Option<Enc> {
     let f = vm.current_function_name();
     match a.get(idx) {
-        Some(Zval::Str(s)) if !s.is_empty() => match lookup(s.as_bytes()) {
-            Some(e) => Some(e),
+        Some(Zval::Str(s)) => match lookup(s.as_bytes()) {
+            Some(e) => {
+                deprecate_codec(vm, e);
+                Some(e)
+            }
             None => {
                 vm.value_error(format!(
                     "{f}(): Argument #{argno} ($encoding) must be a valid encoding, \"{}\" given",
@@ -838,7 +841,8 @@ impl Encoder {
                 let rs = rs_encoding(e.kind).unwrap();
                 let c = char::from_u32(cp)?;
                 let mut buf = [0u8; 4];
-                let mut out = Vec::new();
+                // the `_to_vec_` helper writes into spare capacity only
+                let mut out = Vec::with_capacity(16);
                 let (r, _) = rs
                     .new_encoder()
                     .encode_from_utf8_to_vec_without_replacement(
@@ -1762,12 +1766,52 @@ fn mb_str_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.value_error("mb_str_split(): Argument #2 ($length) must be greater than 0");
         return Zval::arr(ZArray::new());
     }
+    if n > (u32::MAX / 4) as i64 {
+        vm.value_error("mb_str_split(): Argument #2 ($length) is too large");
+        return Zval::arr(ZArray::new());
+    }
     let Some(e) = enc_arg(vm, a, 2, 3) else {
         return Zval::arr(ZArray::new());
     };
+    if st.is_empty() {
+        return Zval::arr(ZArray::new());
+    }
+    // fixed-width and mblen encodings are split on raw bytes, like the C code
+    let char_len = match e.kind {
+        Kind::Single(_) | Kind::Ascii => Some(1),
+        Kind::Ucs2 | Kind::Ucs2Be | Kind::Ucs2Le => Some(2),
+        Kind::Ucs4 | Kind::Ucs4Be | Kind::Ucs4Le | Kind::Utf32 | Kind::Utf32Be | Kind::Utf32Le => {
+            Some(4)
+        }
+        _ => None,
+    };
+    let mut out = Vec::new();
+    if let Some(cl) = char_len {
+        let chunk = cl * n as usize;
+        let mut i = 0;
+        while i < st.len() {
+            let end = (i + chunk).min(st.len());
+            out.push(Zval::Str(ZStr::new(st[i..end].to_vec())));
+            i = end;
+        }
+        return Zval::arr(ZArray::from_list(out));
+    }
+    if let Some(tab) = mb_tables::mblen(e.kind) {
+        let mut p = 0;
+        while p < st.len() {
+            let chunk = p;
+            let mut count = 0;
+            while count < n && p < st.len() {
+                p += tab[st[p] as usize] as usize;
+                count += 1;
+            }
+            p = p.min(st.len());
+            out.push(Zval::Str(ZStr::new(st[chunk..p].to_vec())));
+        }
+        return Zval::arr(ZArray::from_list(out));
+    }
     let u = units(e, &st);
     let m = mode(vm);
-    let mut out = Vec::new();
     let mut i = 0;
     while i < u.len() {
         let j = (i + n as usize).min(u.len());
@@ -1809,11 +1853,18 @@ fn find(
                 ab == bb
             }
         } else if ci {
-            let (x, y) = (char::from_u32(a.cp), char::from_u32(b.cp));
-            match (x, y) {
-                (Some(x), Some(y)) => x.to_lowercase().eq(y.to_lowercase()),
-                _ => false,
-            }
+            // case folding (mb_stripos folds both strings before searching)
+            let tr = e.name == "ISO-8859-9";
+            let fold = |w: u32| {
+                if tr && w == 0x49 {
+                    0x131
+                } else if tr && w == 0x130 {
+                    0x69
+                } else {
+                    mb_tables::simple(mb_tables::FOLD_SIMPLE, w)
+                }
+            };
+            fold(a.cp) == fold(b.cp)
         } else {
             a.cp == b.cp
         }
@@ -1988,13 +2039,11 @@ fn utf8_form(u: &[Unit]) -> Vec<u8> {
 }
 
 fn case_with(vm: &mut Vm, a: &mut [Zval], m: i64) -> Zval {
-    let mut b = vec![arg(a, 0), Zval::Long(m)];
-    if let Some(enc) = a.get(1) {
-        if !enc.is_undef() {
-            b.push(enc.clone());
-        }
-    }
-    mb_convert_case(vm, &mut b)
+    let st = bytes_arg(vm, a, 0);
+    let Some(e) = enc_arg(vm, a, 1, 2) else {
+        return Zval::Str(ZStr::empty());
+    };
+    convert_case(vm, &st, m, e)
 }
 
 fn mb_strtoupper(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2087,14 +2136,19 @@ fn ulcfirst(vm: &mut Vm, a: &mut [Zval], title: bool) -> Zval {
     let Some(first) = u.first() else {
         return Zval::Str(ZStr::new(st));
     };
-    let cps: Vec<u32> = match char::from_u32(first.cp) {
-        Some(c) if title => match mb_tables::title(first.cp) {
-            Some(t) => t.to_vec(),
-            None => c.to_uppercase().map(|c| c as u32).collect(),
-        },
-        Some(c) => c.to_lowercase().map(|c| c as u32).collect(),
-        None => vec![first.cp],
-    };
+    let mut cps = Vec::new();
+    let tr = e.name == "ISO-8859-9";
+    if title {
+        if tr && first.cp == 0x69 {
+            cps.push(0x130);
+        } else {
+            mb_tables::push_full(&mut cps, mb_tables::TITLE_FULL, first.cp);
+        }
+    } else if tr && first.cp == 0x49 {
+        cps.push(0x131);
+    } else {
+        mb_tables::push_full(&mut cps, mb_tables::LOWER_FULL, first.cp);
+    }
     let head = encode_cps(e, &cps, mode(vm));
     if head == st[first.start..first.start + first.len] {
         return Zval::Str(ZStr::new(st));
@@ -2109,56 +2163,123 @@ fn mb_convert_case(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let m = to_long(&arg(a, 1));
     if !(0..=7).contains(&m) {
         vm.value_error(format!(
-            "mb_convert_case(): Argument #2 ($mode) must be one of the MB_CASE_* constants, {m} given"
+            "mb_convert_case(): Argument #2 ($mode) must be one of the MB_CASE_* constants"
         ));
         return Zval::Str(ZStr::empty());
     }
     let Some(e) = enc_arg(vm, a, 2, 3) else {
         return Zval::Str(ZStr::empty());
     };
-    let simple = m >= 4;
-    let kind = m % 4;
-    let u = units(e, &st);
+    convert_case(vm, &st, m, e)
+}
+
+fn convert_case(vm: &mut Vm, st: &[u8], m: i64, e: Enc) -> Zval {
+    let u = units(e, st);
     let mut cps: Vec<u32> = Vec::new();
-    // TITLE maps the first letter of each word
-    let mut after_cased = false;
-    for un in &u {
-        let Some(c) = (!un.is_bad()).then(|| char::from_u32(un.cp)).flatten() else {
-            cps.push(un.cp);
-            after_cased = false;
+    // TITLE only lowercases once the first cased letter has been seen
+    let mut title_mode = false;
+    // Turkish keeps its dotless/dotted i within ISO-8859-9
+    let tr = e.name == "ISO-8859-9";
+    for (i, un) in u.iter().enumerate() {
+        let w = un.cp;
+        if un.is_bad() {
+            cps.push(w);
             continue;
-        };
-        let mapped: String = match kind {
+        }
+        match m {
             0 => {
-                if simple {
-                    c.to_uppercase().next().into_iter().collect()
+                if tr && w == 0x69 {
+                    cps.push(0x130)
                 } else {
-                    c.to_uppercase().to_string()
+                    mb_tables::push_full(&mut cps, mb_tables::UPPER_FULL, w)
                 }
             }
-            1 => {
-                if simple {
-                    c.to_lowercase().next().into_iter().collect()
-                } else {
-                    c.to_lowercase().to_string()
-                }
-            }
+            1 => push_lowered(&mut cps, &u, i, w, tr),
+            3 => push_folded(&mut cps, w, tr),
             2 => {
-                if after_cased {
-                    c.to_lowercase().to_string()
+                if title_mode {
+                    push_lowered(&mut cps, &u, i, w, tr);
+                } else if tr && w == 0x69 {
+                    cps.push(0x130);
                 } else {
-                    match mb_tables::title(un.cp) {
-                        Some(t) => t.iter().filter_map(|&x| char::from_u32(x)).collect(),
-                        None => c.to_uppercase().to_string(),
-                    }
+                    mb_tables::push_full(&mut cps, mb_tables::TITLE_FULL, w);
+                }
+                if !mb_tables::is_case_ignorable(w) {
+                    title_mode = mb_tables::is_cased(w);
                 }
             }
-            _ => c.to_lowercase().to_string(),
-        };
-        after_cased = c.is_alphabetic();
-        cps.extend(mapped.chars().map(|c| c as u32));
+            4 => cps.push(if tr && w == 0x69 {
+                0x130
+            } else {
+                mb_tables::simple(mb_tables::UPPER_SIMPLE, w)
+            }),
+            5 => cps.push(lower_simple(w, tr)),
+            6 => {
+                let x = if title_mode {
+                    lower_simple(w, tr)
+                } else if tr && w == 0x69 {
+                    0x130
+                } else {
+                    mb_tables::simple(mb_tables::TITLE_SIMPLE, w)
+                };
+                cps.push(x);
+                if !mb_tables::is_case_ignorable(w) {
+                    title_mode = mb_tables::is_cased(w);
+                }
+            }
+            _ => cps.push(if tr && (w == 0x49 || w == 0x130) {
+                if w == 0x49 { 0x131 } else { 0x69 }
+            } else {
+                mb_tables::simple(mb_tables::FOLD_SIMPLE, w)
+            }),
+        }
     }
     Zval::Str(ZStr::new(encode_cps(e, &cps, mode(vm))))
+}
+
+/// LOWER: a capital sigma at the end of a word becomes final sigma.
+fn push_lowered(cps: &mut Vec<u32>, u: &[Unit], i: usize, w: u32, tr: bool) {
+    if w == 0x3A3 && final_sigma(u, i) {
+        cps.push(0x3C2);
+    } else if tr && w == 0x49 {
+        cps.push(0x131);
+    } else if tr && w == 0x130 {
+        cps.push(0x69);
+    } else {
+        mb_tables::push_full(cps, mb_tables::LOWER_FULL, w);
+    }
+}
+
+fn lower_simple(w: u32, tr: bool) -> u32 {
+    if tr {
+        match w {
+            0x49 => return 0x131,
+            0x130 => return 0x69,
+            _ => {}
+        }
+    }
+    mb_tables::simple(mb_tables::LOWER_SIMPLE, w)
+}
+
+fn push_folded(cps: &mut Vec<u32>, w: u32, tr: bool) {
+    if tr {
+        match w {
+            0x49 => return cps.push(0x131),
+            0x130 => return cps.push(0x69),
+            _ => {}
+        }
+    }
+    mb_tables::push_full(cps, mb_tables::FOLD_FULL, w);
+}
+
+fn final_sigma(u: &[Unit], i: usize) -> bool {
+    let cased = |x: &Unit| !mb_tables::is_case_ignorable(x.cp) && mb_tables::is_cased(x.cp);
+    let skip = |x: &&Unit| !mb_tables::is_case_ignorable(x.cp);
+    // the backward scan only sees the current 64-codepoint decoding chunk
+    // (and the stale tail of the previous one)
+    let start = i.saturating_sub(64);
+    u[start..i].iter().rev().find(skip).is_some_and(cased)
+        && !u[i + 1..].iter().find(skip).is_some_and(cased)
 }
 
 fn mb_convert_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2233,6 +2354,11 @@ fn mb_scrub(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(convert(vm, e, e, &st)))
 }
 
+/// mbfl encodings without a fast `to_wchar` (`php_mb_is_unsupported_no_encoding`).
+fn ord_chr_supported(e: Enc) -> bool {
+    e.kind != Kind::Iso2022Jp && !matches!(e.name, "UTF-7" | "UTF7-IMAP")
+}
+
 fn mb_ord(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let st = bytes_arg(vm, a, 0);
     if st.is_empty() {
@@ -2242,6 +2368,13 @@ fn mb_ord(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Bool(false);
     };
+    if !ord_chr_supported(e) {
+        vm.value_error(format!(
+            "mb_ord() does not support the \"{}\" encoding",
+            e.name
+        ));
+        return Zval::Bool(false);
+    }
     match units(e, &st).first() {
         Some(u) if !u.is_bad() => Zval::Long(u.cp as i64),
         _ => Zval::Bool(false),
@@ -2256,6 +2389,13 @@ fn mb_chr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Bool(false);
     };
+    if !ord_chr_supported(e) {
+        vm.value_error(format!(
+            "mb_chr() does not support the \"{}\" encoding",
+            e.name
+        ));
+        return Zval::Bool(false);
+    }
     // no surrogate can be produced for UTF-8; encoding from UCS-4BE fails
     // outright when the target cannot represent the codepoint
     if e.kind == Kind::Utf8 && (0xD800..0xE000).contains(&cp) {
@@ -2270,30 +2410,27 @@ fn mb_chr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn char_width(cp: u32) -> i64 {
-    let Some(c) = char::from_u32(cp) else {
-        return 0;
-    };
-    if c.is_control() {
-        return -1;
+    if cp >= 0x1100
+        && mb_tables::EAW
+            .binary_search_by(|&(lo, hi)| {
+                if cp < lo {
+                    std::cmp::Ordering::Greater
+                } else if cp > hi {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+    {
+        2
+    } else {
+        1
     }
-    let wide = matches!(cp,
-        0x1100..=0x115F
-        | 0x2E80..=0xA4CF
-        | 0xAC00..=0xD7A3
-        | 0xF900..=0xFAFF
-        | 0xFE10..=0xFE19
-        | 0xFE30..=0xFE6F
-        | 0xFF00..=0xFF60
-        | 0xFFE0..=0xFFE6
-        | 0x20000..=0x2FFFD
-        | 0x30000..=0x3FFFD);
-    if wide { 2 } else { 1 }
 }
 
 fn width_of(u: &[Unit]) -> i64 {
-    u.iter()
-        .map(|x| if x.is_bad() { 1 } else { char_width(x.cp) })
-        .sum()
+    u.iter().map(|x| char_width(x.cp)).sum()
 }
 
 fn mb_strwidth(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2314,54 +2451,58 @@ fn mb_strimwidth(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let u = units(e, &st);
     let len = u.len() as i64;
+    let mut from = start;
+    if from != 0 {
+        if from < 0 {
+            from += len;
+        }
+        if from < 0 || from > len {
+            vm.value_error("mb_strimwidth(): Argument #2 ($start) is out of range");
+            return Zval::Str(ZStr::empty());
+        }
+    }
     if width < 0 {
         vm.deprecated(
             "mb_strimwidth(): passing a negative integer to argument #3 ($width) is deprecated",
         );
         width += width_of(&u);
+        if from > 0 {
+            width -= width_of(&u[..from as usize]);
+        }
         if width < 0 {
             vm.value_error("mb_strimwidth(): Argument #3 ($width) is out of range");
             return Zval::Str(ZStr::empty());
         }
     }
-    let mut from = start;
-    if from < 0 {
-        from += len;
-    }
-    if from < 0 || from > len {
-        vm.value_error("mb_strimwidth(): Argument #2 ($start) is out of range");
-        return Zval::Str(ZStr::empty());
-    }
-    let markw = width_of(&units(e, &marker));
-    let mut w = 0;
-    let mut end = from as usize;
-    while (end as i64) < len {
-        let cw = if u[end].is_bad() {
-            1
-        } else {
-            char_width(u[end].cp)
-        };
-        if w + cw > width {
-            break;
+    let mut used = 0;
+    let mut end = from;
+    while end < len {
+        let cw = char_width(u[end as usize].cp);
+        if width - used < cw {
+            let markw = width_of(&units(e, &marker));
+            // the marker alone does not fit
+            if width <= markw {
+                return Zval::Str(ZStr::new(marker));
+            }
+            let limit = width - markw;
+            let mut stop = from;
+            let mut fit = 0;
+            while stop < len && fit + char_width(u[stop as usize].cp) <= limit {
+                fit += char_width(u[stop as usize].cp);
+                stop += 1;
+            }
+            let mut out = encode(e, &u[from as usize..stop as usize], mode(vm));
+            out.extend_from_slice(&marker);
+            return Zval::Str(ZStr::new(out));
         }
-        w += cw;
+        used += cw;
         end += 1;
     }
-    let m = mode(vm);
-    if (end as i64) < len && !marker.is_empty() {
-        while end > from as usize && w + markw > width {
-            end -= 1;
-            w -= if u[end].is_bad() {
-                1
-            } else {
-                char_width(u[end].cp)
-            };
-        }
-        let mut out = encode(e, &u[from as usize..end], m);
-        out.extend(encode(e, &units(e, &marker), m));
-        return Zval::Str(ZStr::new(out));
+    // a clean string that fits is returned untouched
+    if from == 0 && !u.iter().any(|x| x.is_bad()) {
+        return Zval::Str(ZStr::new(st));
     }
-    Zval::Str(ZStr::new(encode(e, &u[from as usize..end], m)))
+    Zval::Str(ZStr::new(encode(e, &u[from as usize..], mode(vm))))
 }
 
 fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
