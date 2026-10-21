@@ -38,6 +38,8 @@ impl<'e> Compiler<'e> {
                 line,
             );
         }
+        // `zend_is_first_statement`: every earlier child is a declare
+        let mut first = true;
         for (i, s) in stmts.iter().enumerate() {
             if let StmtKind::Namespace { .. } = &s.kind {
                 // namespace must be first (declares/HaltCompiler allowed before)
@@ -76,6 +78,9 @@ impl<'e> Compiler<'e> {
             {
                 return err("No code may exist outside of namespace {}", s.line);
             }
+            // an encoding pragma must be a child of the file's statement list
+            self.encoding_first = first;
+            first &= matches!(s.kind, StmtKind::Declare(..) | StmtKind::Nop);
             self.compile_top_stmt(s)?;
             if matches!(s.kind, StmtKind::HaltCompiler(_)) {
                 break;
@@ -170,6 +175,8 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn compile_stmt(&mut self, s: &Stmt) -> CResult<()> {
+        // only the file's statement list sets this back
+        let first = std::mem::replace(&mut self.encoding_first, false);
         self.line = s.line;
         if !matches!(s.kind, StmtKind::Declare(..)) {
             self.seen_non_declare = true;
@@ -229,7 +236,9 @@ impl<'e> Compiler<'e> {
                 catches,
                 finally,
             } => self.compile_try(body, catches, finally.as_deref(), s.line),
-            StmtKind::Declare(items, body) => self.compile_declare(items, body.as_deref(), s.line),
+            StmtKind::Declare(items, body) => {
+                self.compile_declare(items, body.as_deref(), s.line, first)
+            }
             StmtKind::Goto(label) => {
                 let at = self.emit(
                     Opcode::Jmp,
@@ -422,6 +431,7 @@ impl<'e> Compiler<'e> {
         items: &[php_ast::ConstItem],
         body: Option<&[Stmt]>,
         line: u32,
+        first: bool,
     ) -> CResult<()> {
         for it in items {
             let name = it.name.to_ascii_lowercase();
@@ -455,6 +465,19 @@ impl<'e> Compiler<'e> {
                 b"encoding" => {
                     if !matches!(it.value.kind, ExprKind::Str(_)) {
                         return err("Encoding must be a literal", line);
+                    }
+                    // zend_handle_encoding_declaration (parse time)
+                    if !self.env.multibyte() {
+                        self.compile_warning(
+                            128,
+                            "declare(encoding=...) ignored because Zend multibyte feature is turned off by settings",
+                            line,
+                        );
+                    } else if !first {
+                        return err(
+                            "Encoding declaration pragma must be the very first statement in the script",
+                            line,
+                        );
                     }
                 }
                 _ => {

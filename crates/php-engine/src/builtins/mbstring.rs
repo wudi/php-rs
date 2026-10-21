@@ -116,6 +116,67 @@ fn utf8() -> Enc {
     lookup(b"UTF-8").unwrap()
 }
 
+/// `MBFL_ENCTYPE_GL_UNSAFE`: encodings flex cannot scan in place because
+/// their bytes collide with the grammar's tokens.
+pub fn gl_unsafe(e: Enc) -> bool {
+    matches!(
+        e.kind,
+        Kind::Utf7
+            | Kind::Utf7Imap
+            | Kind::HtmlEntities
+            | Kind::Base64
+            | Kind::QPrint
+            | Kind::Iso2022Jp
+    ) || matches!(
+        e.name,
+        "SJIS"
+            | "SJIS-win"
+            | "SJIS-mac"
+            | "SJIS-2004"
+            | "SJIS-Mobile#DOCOMO"
+            | "SJIS-Mobile#KDDI"
+            | "SJIS-Mobile#SOFTBANK"
+            | "CP932"
+            | "JIS"
+            | "ISO-2022-JP"
+            | "ISO-2022-JP-2004"
+            | "ISO-2022-JP-MS"
+            | "ISO-2022-JP-MOBILE#KDDI"
+            | "ISO-2022-KR"
+            | "GB18030"
+            | "GB18030-2022"
+            | "CP936"
+            | "BIG-5"
+            | "CP950"
+            | "HZ"
+    )
+}
+
+/// `php_mb_zend_encoding_converter`: convert between two encodings without a
+/// VM (the scanner has none); bad input becomes `?`.
+pub fn convert_script(from: Enc, to: Enc, input: &[u8]) -> Vec<u8> {
+    if from.name == to.name {
+        return input.to_vec();
+    }
+    let m = Mode::Char(b'?' as u32);
+    if is_codec(from.kind) {
+        let cps = codec_decode(from.kind, input);
+        return if is_codec(to.kind) {
+            codec_encode(to.kind, &cps)
+        } else {
+            encode_cps(to, &cps, m)
+        };
+    }
+    if is_codec(to.kind) {
+        let cps: Vec<u32> = units(from, input)
+            .iter()
+            .map(|u| if u.is_bad() { b'?' as u32 } else { u.cp })
+            .collect();
+        return codec_encode(to.kind, &cps);
+    }
+    encode(to, &units(from, input), m)
+}
+
 /// `php_get_internal_encoding`: internal_encoding, then default_charset,
 /// then UTF-8. `mb_internal_encoding()` overrides both.
 pub fn current(vm: &Vm) -> Enc {
@@ -2844,6 +2905,12 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         .get(b"mbstring.language".as_slice())
         .map(|v| v.as_bytes().to_ascii_lowercase())
         .unwrap_or_default();
+    let http_in = vm.ext.mb_http_input_identify.map(|e| ZStr::from(e.name));
+    let translation = if vm.ext.mb_encoding_translation {
+        "On"
+    } else {
+        "Off"
+    };
     // mail charset, header encoding, body encoding (libmbfl/nls)
     let (mail, header, body): (&str, &str, &str) = match lang.as_slice() {
         b"japanese" | b"ja" => ("ISO-2022-JP", "BASE64", "7bit"),
@@ -2879,7 +2946,10 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if key != b"all" {
         return match key {
             b"internal_encoding" => Zval::Str(ZStr::from(current(vm).name)),
-            b"http_input" => Zval::Null,
+            b"http_input" => match http_in {
+                Some(n) => Zval::Str(n),
+                None => Zval::Null,
+            },
             b"http_output" => Zval::Str(http_out.clone()),
             b"http_output_conv_mimetypes" => Zval::Str(
                 vm.ini
@@ -2891,7 +2961,7 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             b"mail_header_encoding" => Zval::Str(ZStr::from(header)),
             b"mail_body_encoding" => Zval::Str(ZStr::from(body)),
             b"illegal_chars" => Zval::Long(vm.ext.mb_illegal_chars),
-            b"encoding_translation" => Zval::Str(ZStr::from("Off")),
+            b"encoding_translation" => Zval::Str(ZStr::from(translation)),
             b"language" => Zval::Str(
                 vm.ini
                     .get(b"mbstring.language".as_slice())
@@ -2908,8 +2978,13 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
     }
     let mut out = ZArray::new();
-    let entries: Vec<(&str, Zval)> = vec![
-        ("internal_encoding", Zval::Str(ZStr::from(current(vm).name))),
+    // "http_input" is only present once something was detected
+    let mut entries: Vec<(&str, Zval)> =
+        vec![("internal_encoding", Zval::Str(ZStr::from(current(vm).name)))];
+    if let Some(n) = http_in.clone() {
+        entries.push(("http_input", Zval::Str(n)));
+    }
+    entries.extend([
         ("http_output", Zval::Str(http_out.clone())),
         (
             "http_output_conv_mimetypes",
@@ -2924,7 +2999,7 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         ("mail_header_encoding", Zval::Str(ZStr::from(header))),
         ("mail_body_encoding", Zval::Str(ZStr::from(body))),
         ("illegal_chars", Zval::Long(vm.ext.mb_illegal_chars)),
-        ("encoding_translation", Zval::Str(ZStr::from("Off"))),
+        ("encoding_translation", Zval::Str(ZStr::from(translation))),
         (
             "language",
             Zval::Str(
@@ -2940,7 +3015,7 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             "strict_detection",
             Zval::Str(ZStr::from(if strict { "On" } else { "Off" })),
         ),
-    ];
+    ]);
     for (k, v) in entries {
         out.set(Key::Str(ZStr::from(k)), v);
     }
@@ -3059,40 +3134,150 @@ fn mb_language(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn mb_http_input(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    match a.first() {
-        Some(Zval::Str(s)) if !s.is_empty() => {
-            if s.len() != 1 || !b"GgPpCcSsIiLl".contains(&s.as_bytes()[0]) {
-                vm.value_error(
-                    "mb_http_input(): Argument #1 ($type) must be one of \"G\", \"P\", \"C\", \"S\", \"I\", or \"L\"",
-                );
-                return Zval::Bool(false);
+/// `mb_send_mail`: ZPP's `Z_PARAM_PATH` rejects null bytes before the mail
+/// is handed to the MTA. php-rs has no `php_mail`, so a valid call returns
+/// false.
+fn mb_send_mail(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    for i in 0..5 {
+        if !has_arg(a, i) {
+            continue;
+        }
+        if let Zval::Str(s) = arg(a, i) {
+            if s.as_bytes().contains(&0) {
+                vm.arg_value_error(i + 1, "must not contain any null bytes");
+                return Zval::Null;
             }
-            match s.as_bytes()[0] {
-                b'G' | b'g' | b'P' | b'p' | b'C' | b'c' | b'S' | b's' => {
-                    Zval::Str(ZStr::from("UTF-8"))
-                }
-                b'I' | b'i' => Zval::arr(ZArray::from_list(
-                    mb_http_input_list(vm).into_iter().map(Zval::Str).collect(),
-                )),
-                // 'L': the list as a comma-separated string, false when unset
-                _ => {
-                    let list = mb_http_input_list(vm);
-                    if list.is_empty() {
-                        return Zval::Bool(false);
-                    }
-                    let mut out = Vec::new();
-                    for (i, n) in list.iter().enumerate() {
-                        if i > 0 {
-                            out.push(b',');
-                        }
-                        out.extend_from_slice(n.as_bytes());
-                    }
-                    Zval::Str(ZStr::new(out))
+        }
+    }
+    Zval::Bool(false)
+}
+
+/// `_php_mb_encoding_handler_ex` for `PARSE_STRING`.
+fn mb_parse_str(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let input = bytes_arg(vm, a, 0);
+    let Some(Zval::Ref(r)) = a.get(1) else {
+        return Zval::Null;
+    };
+    let mut arr = ZArray::new();
+    let detected = parse_str_encoding(vm, &input, &mut arr);
+    *r.borrow_mut() = Zval::Arr(std::rc::Rc::new(arr));
+    vm.ext.mb_http_input_identify = detected;
+    Zval::Bool(detected.is_some())
+}
+
+fn parse_str_encoding(vm: &mut Vm, input: &[u8], target: &mut ZArray) -> Option<Enc> {
+    if input.is_empty() {
+        return None;
+    }
+    let sep = vm
+        .ini
+        .get(b"arg_separator.input".as_slice())
+        .map(|v| v.to_vec())
+        .unwrap_or_else(|| b"&".to_vec());
+    let max_vars = vm
+        .ini
+        .get(b"max_input_vars".as_slice())
+        .and_then(|v| std::str::from_utf8(v).ok()?.parse::<i64>().ok())
+        .unwrap_or(1000);
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for pair in input.split(|&c| sep.contains(&c)) {
+        if pair.is_empty() {
+            continue;
+        }
+        let (name, value) = match pair.iter().position(|&c| c == b'=') {
+            Some(e) => (
+                super::string::url_decode(&pair[..e], true),
+                super::string::url_decode(&pair[e + 1..], true),
+            ),
+            None => (super::string::url_decode(pair, true), Vec::new()),
+        };
+        pairs.push((name, value));
+    }
+    if pairs.len() as i64 > max_vars {
+        let m = format!(
+            "Input variables exceeded {max_vars}. To increase the limit change \
+             max_input_vars in php.ini."
+        );
+        let f = vm.current_function_name();
+        vm.warn(format!("{f}(): {m}"));
+        return None;
+    }
+    // `pass` converts nothing but is still "detected"
+    let list = mb_http_input_list(vm);
+    let from = match list.len() {
+        0 => None,
+        1 => lookup(list[0].as_bytes()),
+        _ => {
+            let encs: Vec<Enc> = list.iter().filter_map(|n| lookup(n.as_bytes())).collect();
+            let mut strs: Vec<&[u8]> = Vec::with_capacity(pairs.len() * 2);
+            for (n, v) in &pairs {
+                strs.push(n);
+                strs.push(v);
+            }
+            let strict = ini_on(vm, b"mbstring.strict_detection");
+            match guess_many(&strs, &encs, strict, false) {
+                Some(e) => Some(e),
+                None => {
+                    let f = vm.current_function_name();
+                    vm.warn(format!("{f}(): Unable to detect encoding"));
+                    None
                 }
             }
         }
-        _ => Zval::Bool(false),
+    };
+    for (name, value) in pairs {
+        // mb_fast_convert also validates when both sides name one encoding
+        let (name, value) = match from {
+            Some(f) => (
+                convert(vm, f, current(vm), &name),
+                convert(vm, f, current(vm), &value),
+            ),
+            None => (name, value),
+        };
+        super::string::register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
+    }
+    from
+}
+
+fn mb_http_input(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    // no argument: the encoding mb_parse_str() last detected
+    let Some(Zval::Str(s)) = a.first() else {
+        return match vm.ext.mb_http_input_identify {
+            Some(e) => Zval::Str(ZStr::from(e.name)),
+            None => Zval::Bool(false),
+        };
+    };
+    if s.len() != 1 || !b"GgPpCcSsIiLl".contains(&s.as_bytes()[0]) {
+        vm.value_error(
+            "mb_http_input(): Argument #1 ($type) must be one of \"G\", \"P\", \"C\", \"S\", \"I\", or \"L\"",
+        );
+        return Zval::Null;
+    }
+    match s.as_bytes()[0] {
+        // only mb_parse_str() records a detection: it is the string form
+        b'S' | b's' => match vm.ext.mb_http_input_identify {
+            Some(e) => Zval::Str(ZStr::from(e.name)),
+            None => Zval::Bool(false),
+        },
+        b'G' | b'g' | b'P' | b'p' | b'C' | b'c' => Zval::Bool(false),
+        b'I' | b'i' => Zval::arr(ZArray::from_list(
+            mb_http_input_list(vm).into_iter().map(Zval::Str).collect(),
+        )),
+        // 'L': the list as a comma-separated string, false when unset
+        _ => {
+            let list = mb_http_input_list(vm);
+            if list.is_empty() {
+                return Zval::Bool(false);
+            }
+            let mut out = Vec::new();
+            for (i, n) in list.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(n.as_bytes());
+            }
+            Zval::Str(ZStr::new(out))
+        }
     }
 }
 
@@ -5561,6 +5746,8 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_language", mb_language),
     ("mb_http_output", mb_http_output),
     ("mb_http_input", mb_http_input),
+    ("mb_parse_str", mb_parse_str),
+    ("mb_send_mail", mb_send_mail),
     ("mb_list_encodings", mb_list_encodings),
     ("mb_encoding_aliases", mb_encoding_aliases),
     ("mb_preferred_mime_name", mb_preferred_mime_name),

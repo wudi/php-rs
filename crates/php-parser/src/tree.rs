@@ -329,16 +329,26 @@ fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
                 )
             }
         }
-        b"__halt_compiler" => {
-            let end = first_tok(&c[0]).map_or(0, |l| crate::lexeme_span(l).end());
-            stmt(StmtKind::HaltCompiler(end), line)
-        }
-        _ if kw.eq_ignore_ascii_case(b"__halt_compiler") => {
-            let end = first_tok(&c[0]).map_or(0, |l| crate::lexeme_span(l).end());
-            stmt(StmtKind::HaltCompiler(end), line)
-        }
+        b"__halt_compiler" => halt_compiler(ctx, n, line),
+        _ if kw.eq_ignore_ascii_case(b"__halt_compiler") => halt_compiler(ctx, n, line),
         _ => statement(ctx, n),
     }
+}
+
+/// `T_HALT_COMPILER '(' ')' ';'`: `__COMPILER_HALT_OFFSET__` is
+/// `zend_get_scanned_file_offset()`, the cursor right after `();`.
+fn halt_compiler(ctx: &Ctx, n: &PNode, line: u32) -> Stmt {
+    let start = ctx.line_byte(n);
+    let end = ctx
+        .tokens
+        .iter()
+        .filter(|t| t.start >= start)
+        .take(4)
+        .find(|t| t.text(ctx.src) == b";")
+        .map(|t| t.end)
+        .or_else(|| first_tok(n).map(|l| crate::lexeme_span(l).end()))
+        .unwrap_or(start);
+    stmt(StmtKind::HaltCompiler(end), line)
 }
 
 /// use_declarations: use_declaration (',')...
@@ -757,11 +767,8 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
             // T_GOTO T_STRING ';'
             StmtKind::Goto(ctx.text(&c[1]).to_vec())
         }
-        b"__halt_compiler" => {
-            // T_HALT_COMPILER '(' ')' ';'
-            let end = first_tok(&c[0]).map_or(0, |l| crate::lexeme_span(l).end());
-            StmtKind::HaltCompiler(end)
-        }
+        // T_HALT_COMPILER '(' ')' ';'
+        b"__halt_compiler" => halt_compiler(ctx, n, line).kind,
         _ if ridx(&c[0]) == zend_y::R_IF_STMT => return if_stmt(ctx, &c[0]),
         _ if ridx(&c[0]) == zend_y::R_ALT_IF_STMT => return alt_if_stmt(ctx, &c[0]),
         _ if ridx(&c[0]) == zend_y::R_EXPR => {

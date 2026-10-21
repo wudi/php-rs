@@ -68,7 +68,7 @@ fn url_encode(st: &[u8], raw: bool) -> Vec<u8> {
 }
 
 /// `php_url_decode_ex`; `plus` maps `+` to space.
-fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
+pub(crate) fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
     let mut i = 0;
     while i < st.len() {
@@ -1650,7 +1650,9 @@ fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `php_register_variable_ex`: the name is split on `[`/`]` and the path is
 /// walked down, creating intermediate arrays. Returns false on a nesting
 /// overflow, which drops the whole variable.
-fn register_variable(root: &mut ZArray, name: &[u8], val: &Zval, depth: usize) -> bool {
+pub(crate) fn register_variable(root: &mut ZArray, name: &[u8], val: &Zval, depth: usize) -> bool {
+    // ignore leading spaces in the variable name
+    let name = &name[name.iter().take_while(|&&c| c == b' ').count()..];
     // spaces and dots in the base name become underscores
     let mut base = name.to_vec();
     for c in base.iter_mut() {
