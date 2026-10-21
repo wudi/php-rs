@@ -184,18 +184,30 @@ impl Vm {
         if self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0 {
             let mut s = Vec::new();
             // PHP 8.4 output handlers (default: the CLI's) also format warnings
-            s.push(b'\n');
-            s.extend_from_slice(error_type_str(level).as_bytes());
-            s.extend_from_slice(b": ");
-            s.extend_from_slice(msg);
-            s.extend_from_slice(b" in ");
-            if file.is_empty() {
-                s.extend_from_slice(b"Unknown");
+            let unknown = file.is_empty();
+            let file = if unknown { &b"Unknown"[..] } else { &file };
+            if self.ini_on(b"html_errors") {
+                // main.c:1482: non-fatal messages are not HTML-escaped
+                s.extend_from_slice(b"<br />\n<b>");
+                s.extend_from_slice(error_type_str(level).as_bytes());
+                s.extend_from_slice(b"</b>:  ");
+                s.extend_from_slice(msg);
+                s.extend_from_slice(b" in <b>");
+                s.extend_from_slice(file);
+                s.extend_from_slice(format!("</b> on line <b>{line}</b><br />").as_bytes());
             } else {
-                s.extend_from_slice(&file);
+                s.push(b'\n');
+                s.extend_from_slice(error_type_str(level).as_bytes());
+                s.extend_from_slice(b": ");
+                s.extend_from_slice(msg);
+                s.extend_from_slice(b" in ");
+                s.extend_from_slice(file);
+                s.extend_from_slice(format!(" on line {line}").as_bytes());
             }
-            s.extend_from_slice(format!(" on line {line}").as_bytes());
             if let Some(bt) = &backtrace {
+                if self.ini_on(b"html_errors") {
+                    s.push(b'\n');
+                }
                 s.extend_from_slice(b"\nStack trace:\n");
                 s.extend_from_slice(bt.as_bytes());
             }

@@ -470,6 +470,17 @@ impl Vm {
         self.frames.iter().rposition(|f| f.is_user())
     }
 
+    /// Whether a boolean ini directive is on.
+    pub fn ini_on(&self, name: &[u8]) -> bool {
+        match self.ini.get(name) {
+            Some(v) => !matches!(
+                v.as_bytes(),
+                b"" | b"0" | b"off" | b"Off" | b"false" | b"no" | b"none"
+            ),
+            None => false,
+        }
+    }
+
     /// Current file and line (of the innermost user frame).
     pub fn current_location(&self) -> (ZStr, u32) {
         match self.user_frame_idx() {

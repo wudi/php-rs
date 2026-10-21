@@ -107,6 +107,293 @@ fn rawurldecode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(url_decode(&s(args, 0), false))
 }
 
+/// ext/standard/url.c:php_url_parse_ex2, goto targets turned into a mode.
+#[derive(Default)]
+struct UrlParts {
+    scheme: Option<Vec<u8>>,
+    host: Option<Vec<u8>>,
+    port: Option<u16>,
+    user: Option<Vec<u8>>,
+    pass: Option<Vec<u8>>,
+    path: Option<Vec<u8>>,
+    query: Option<Vec<u8>>,
+    fragment: Option<Vec<u8>>,
+}
+
+fn ctrl_strip(v: &[u8]) -> Vec<u8> {
+    v.iter()
+        .map(|&c| if c < 0x20 || c == 0x7f { b'_' } else { c })
+        .collect()
+}
+
+/// strtol prefix: at least one digit, like `end != port_buf`.
+fn strtol_prefix(s: &[u8]) -> Option<i64> {
+    let t: &[u8] = {
+        let mut i = 0;
+        while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            i += 1;
+        }
+        &s[i..]
+    };
+    let (neg, t) = match t.first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let n = t.iter().take_while(|c| c.is_ascii_digit()).count();
+    if n == 0 {
+        return None;
+    }
+    let v: i64 = std::str::from_utf8(&t[..n]).ok()?.parse().ok()?;
+    Some(if neg { -v } else { v })
+}
+
+enum Flow {
+    Port,
+    Host(usize),
+    Path(usize),
+}
+
+fn url_parse(s: &[u8]) -> Option<UrlParts> {
+    let ue = s.len();
+    let mut ret = UrlParts::default();
+    let mut has_port = false;
+    let colon = s.iter().position(|&c| c == b':');
+    let mut sp;
+    let flow;
+    if let Some(e) = colon.filter(|&e| e != 0) {
+        // scheme = 1*[ lowalpha | digit | "+" | "-" | "." ]
+        let mut bad = None;
+        for (p, &c) in s[..e].iter().enumerate() {
+            if !c.is_ascii_alphanumeric() && c != b'+' && c != b'.' && c != b'-' {
+                bad = Some(p);
+                break;
+            }
+        }
+        if bad.is_some() {
+            let qmark = s.iter().position(|&c| c == b'?' || c == b'#');
+            if e + 1 < ue && qmark.is_none_or(|q| e < q) {
+                flow = Flow::Port;
+            } else if 1 < ue && s[0] == b'/' && s[1] == b'/' {
+                flow = Flow::Host(2);
+            } else {
+                flow = Flow::Path(0);
+            }
+        } else if e + 1 == ue {
+            // only scheme is available
+            ret.scheme = Some(ctrl_strip(&s[..e]));
+            return Some(ret);
+        } else if s[e + 1] != b'/' {
+            // mailto: and zlib: have no /; a.com:80 is a port
+            let mut p = e + 1;
+            while p < ue && s[p].is_ascii_digit() {
+                p += 1;
+            }
+            if (p == ue || s[p] == b'/') && p - e < 7 {
+                flow = Flow::Port;
+            } else {
+                ret.scheme = Some(ctrl_strip(&s[..e]));
+                flow = Flow::Path(e + 1);
+            }
+        } else {
+            ret.scheme = Some(ctrl_strip(&s[..e]));
+            if e + 2 < ue && s[e + 2] == b'/' {
+                let mut p = e + 3;
+                let mut host = true;
+                // file:///c:/... keeps the drive letter
+                if ret.scheme.as_deref() == Some(b"file") && e + 3 < ue && s[e + 3] == b'/' {
+                    if e + 5 < ue && s[e + 5] == b':' {
+                        p = e + 4;
+                    }
+                    host = false;
+                }
+                flow = if host { Flow::Host(p) } else { Flow::Path(p) };
+            } else {
+                flow = Flow::Path(e + 1);
+            }
+        }
+    } else if colon.is_some() {
+        flow = Flow::Port;
+    } else if 1 < ue && s[0] == b'/' && s[1] == b'/' {
+        flow = Flow::Host(2);
+    } else {
+        flow = Flow::Path(0);
+    }
+
+    let flow = match flow {
+        Flow::Port => {
+            let e = colon.unwrap();
+            let p = e + 1;
+            let mut pp = p;
+            while pp < ue && pp - p < 6 && s[pp].is_ascii_digit() {
+                pp += 1;
+            }
+            if pp - p > 0 && pp - p < 6 && (pp == ue || s[pp] == b'/') {
+                let port = strtol_prefix(&s[p..pp]).unwrap_or(-1);
+                if (0..=65535).contains(&port) {
+                    has_port = true;
+                    ret.port = Some(port as u16);
+                    sp = 0;
+                    if sp + 1 < ue && s[sp] == b'/' && s[sp + 1] == b'/' {
+                        sp += 2;
+                    }
+                    Flow::Host(sp)
+                } else {
+                    return None;
+                }
+            } else if p == pp && pp == ue {
+                return None;
+            } else if 1 < ue && s[0] == b'/' && s[1] == b'/' {
+                Flow::Host(2)
+            } else {
+                Flow::Path(0)
+            }
+        }
+        other => other,
+    };
+
+    let mut sp = match flow {
+        Flow::Path(p) => {
+            just_path(&mut ret, s, p);
+            return Some(ret);
+        }
+        Flow::Host(p) => p,
+        Flow::Port => unreachable!(),
+    };
+
+    // parse_host
+    let e = (sp..ue)
+        .find(|&i| matches!(s[i], b'/' | b'?' | b'#'))
+        .unwrap_or(ue);
+    if let Some(p) = (sp..e).rfind(|&i| s[i] == b'@') {
+        if let Some(pp) = (sp..p).find(|&i| s[i] == b':') {
+            ret.user = Some(ctrl_strip(&s[sp..pp]));
+            ret.pass = Some(ctrl_strip(&s[pp + 1..p]));
+        } else {
+            ret.user = Some(ctrl_strip(&s[sp..p]));
+        }
+        sp = p + 1;
+    }
+    // an IPv6 literal is not scanned for a port
+    let ipv6 = sp < ue && s[sp] == b'[' && e > 0 && s[e - 1] == b']';
+    let colon_p = if ipv6 {
+        None
+    } else {
+        (sp..e).rfind(|&i| s[i] == b':')
+    };
+    let host_end = match colon_p {
+        Some(mut p) => {
+            if !has_port {
+                p += 1;
+                if e - p > 5 {
+                    return None;
+                } else if e - p > 0 {
+                    let port = strtol_prefix(&s[p..e])?;
+                    if (0..=65535).contains(&port) {
+                        ret.port = Some(port as u16);
+                    } else {
+                        return None;
+                    }
+                }
+                p -= 1;
+            }
+            p
+        }
+        None => e,
+    };
+    if host_end - sp < 1 {
+        return None;
+    }
+    ret.host = Some(ctrl_strip(&s[sp..host_end]));
+    if e == ue {
+        return Some(ret);
+    }
+    just_path(&mut ret, s, e);
+    Some(ret)
+}
+
+fn just_path(ret: &mut UrlParts, s: &[u8], sp: usize) {
+    let ue = s.len();
+    let mut e = ue;
+    if let Some(p) = (sp..e).find(|&i| s[i] == b'#') {
+        ret.fragment = Some(if p + 1 < e {
+            ctrl_strip(&s[p + 1..e])
+        } else {
+            Vec::new()
+        });
+        e = p;
+    }
+    if let Some(p) = (sp..e).find(|&i| s[i] == b'?') {
+        ret.query = Some(if p + 1 < e {
+            ctrl_strip(&s[p + 1..e])
+        } else {
+            Vec::new()
+        });
+        e = p;
+    }
+    if sp < e || sp == ue {
+        ret.path = Some(ctrl_strip(&s[sp..e]));
+    }
+}
+
+fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let url = vm.zval_to_bytes_silent(&arg(args, 0));
+    let key = if has_arg(args, 1) {
+        to_long(&arg(args, 1))
+    } else {
+        -1
+    };
+    let Some(r) = url_parse(&url) else {
+        return Zval::Bool(false);
+    };
+    let comp = |v: &Option<Vec<u8>>| v.clone().map_or(Zval::Null, |b| zs(b));
+    if key > -1 {
+        return match key {
+            0 => comp(&r.scheme),
+            1 => comp(&r.host),
+            2 => r.port.map_or(Zval::Null, |p| Zval::Long(p as i64)),
+            3 => comp(&r.user),
+            4 => comp(&r.pass),
+            5 => comp(&r.path),
+            6 => comp(&r.query),
+            7 => comp(&r.fragment),
+            _ => {
+                vm.arg_value_error(
+                    2,
+                    &format!("must be a valid URL component identifier, {key} given"),
+                );
+                Zval::Null
+            }
+        };
+    }
+    let mut a = ZArray::new();
+    if r.scheme.is_some() {
+        a.set(Key::from_bytes(b"scheme"), comp(&r.scheme));
+    }
+    if r.host.is_some() {
+        a.set(Key::from_bytes(b"host"), comp(&r.host));
+    }
+    if let Some(p) = r.port {
+        a.set(Key::from_bytes(b"port"), Zval::Long(p as i64));
+    }
+    if r.user.is_some() {
+        a.set(Key::from_bytes(b"user"), comp(&r.user));
+    }
+    if r.pass.is_some() {
+        a.set(Key::from_bytes(b"pass"), comp(&r.pass));
+    }
+    if r.path.is_some() {
+        a.set(Key::from_bytes(b"path"), comp(&r.path));
+    }
+    if r.query.is_some() {
+        a.set(Key::from_bytes(b"query"), comp(&r.query));
+    }
+    if r.fragment.is_some() {
+        a.set(Key::from_bytes(b"fragment"), comp(&r.fragment));
+    }
+    Zval::Arr(std::rc::Rc::new(a))
+}
+
 fn strtok(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let str = s(args, 0);
     let tok = if has_arg(args, 1) {
@@ -3161,6 +3448,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("rawurlencode", rawurlencode),
     ("urldecode", urldecode),
     ("rawurldecode", rawurldecode),
+    ("parse_url", parse_url),
     ("strtok", strtok),
     ("str_repeat", str_repeat),
     ("substr", substr),
