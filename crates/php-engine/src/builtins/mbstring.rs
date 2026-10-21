@@ -1168,8 +1168,8 @@ fn convert(vm: &mut Vm, from: Enc, to: Enc, input: &[u8]) -> Vec<u8> {
 fn codec_decode(k: Kind, input: &[u8]) -> Vec<u32> {
     let bytes = match k {
         Kind::Base64 => crate::builtins::hash::base64_decode(input, false).unwrap_or_default(),
-        Kind::QPrint => crate::builtins::hash::qp_decode_pub(input),
-        Kind::Uuencode => crate::builtins::uuencode::uudecode_pub(input).unwrap_or_default(),
+        Kind::QPrint => qprint_decode(input),
+        Kind::Uuencode => uuencode_decode(input),
         Kind::HtmlEntities => return html_decode(input),
         _ => input.to_vec(),
     };
@@ -1194,11 +1194,158 @@ fn codec_encode(k: Kind, cps: &[u32]) -> Vec<u8> {
             }
             out
         }
-        Kind::QPrint => crate::builtins::hash::qp_encode_pub(&bytes),
-        Kind::Uuencode => crate::builtins::uuencode::uuencode_pub(&bytes),
+        Kind::QPrint => qprint_encode(&bytes),
+        Kind::Uuencode => uuencode_encode(&bytes),
         Kind::HtmlEntities => html_encode(cps),
         _ => bytes,
     }
+}
+
+/// `mb_wchar_to_qprint`: a soft break once 72 characters are on the line.
+fn qprint_encode(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut n = 0;
+    for &b in bytes {
+        if b == 0 {
+            out.push(0);
+            n = 0;
+        } else if b == b'\n' {
+            out.extend_from_slice(b"\r\n");
+            n = 0;
+        } else if b == b'\r' {
+            // dropped
+        } else {
+            if n >= 72 {
+                out.extend_from_slice(b"=\r\n");
+                n = 0;
+            }
+            if b >= 0x80 || b == b'=' {
+                out.extend_from_slice(format!("={b:02X}").as_bytes());
+                n += 3;
+            } else {
+                out.push(b);
+                n += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `mb_qprint_to_wchar`.
+fn qprint_decode(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut p = 0;
+    while p < src.len() {
+        let c = src[p];
+        p += 1;
+        if c != b'=' || p == src.len() {
+            out.push(c);
+            continue;
+        }
+        let c2 = src[p];
+        p += 1;
+        if hex_val(c2 as u32).is_some() && p < src.len() {
+            let c3 = src[p];
+            p += 1;
+            match hex_val(c3 as u32) {
+                Some(v) => out.push((hex_val(c2 as u32).unwrap() << 4 | v) as u8),
+                None => out.extend_from_slice(&[b'=', c2, c3]),
+            }
+        } else if c2 == b'\r' && p < src.len() {
+            let c3 = src[p];
+            p += 1;
+            if c3 != b'\n' {
+                out.push(c3);
+            }
+        } else if c2 != b'\n' {
+            out.extend_from_slice(&[b'=', c2]);
+        }
+    }
+    out
+}
+
+fn uuenc(c: u8) -> u8 {
+    if c != 0 { (c & 0o77) + b' ' } else { b'`' }
+}
+
+/// `mb_wchar_to_uuencode` for a whole string: a `begin` line, then 45 input
+/// bytes per line as a length byte plus 4 characters per 3 bytes.
+fn uuencode_encode(bytes: &[u8]) -> Vec<u8> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = b"begin 0644 filename\n".to_vec();
+    for line in bytes.chunks(45) {
+        out.push(line.len() as u8 + 32);
+        for g in line.chunks(3) {
+            let c0 = g[0] as u32;
+            let c1 = *g.get(1).unwrap_or(&0) as u32;
+            let c2 = *g.get(2).unwrap_or(&0) as u32;
+            out.push(uuenc(((c0 >> 2) & 0x3F) as u8));
+            out.push(uuenc((((c0 & 3) << 4) + (c1 >> 4)) as u8));
+            out.push(uuenc((((c1 & 0xF) << 2) + (c2 >> 6)) as u8));
+            out.push(uuenc((c2 & 0x3F) as u8));
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+/// `mb_uuencode_to_wchar`: unlike `convert_uudecode` this skips anything before
+/// a `begin ` line and does not need the terminating empty line.
+fn uuencode_decode(src: &[u8]) -> Vec<u8> {
+    let dec = |c: u8| (c.wrapping_sub(b' ') & 0o77) as u32;
+    let mut out = Vec::new();
+    let mut p = 0;
+    let mut size = 0u32;
+    // 0 = looking for `begin `, 1 = reading the length byte, 2 = reading a group,
+    // 3 = skipping the newline which ends a line
+    let mut state = 0u8;
+    while p < src.len() {
+        let c = src[p];
+        p += 1;
+        match state {
+            0 => {
+                if c == b'b' && src.len() - p >= 5 && &src[p..p + 5] == b"egin " {
+                    p += 5;
+                    while p < src.len() && src[p] != b'\n' {
+                        p += 1;
+                    }
+                    p += 1;
+                    state = 1;
+                }
+            }
+            1 => {
+                size = dec(c);
+                state = 2;
+            }
+            3 => state = 1,
+            _ => {
+                if src.len() - p < 4 {
+                    break;
+                }
+                let a = dec(c);
+                let b = dec(src[p]);
+                let c2 = dec(src[p + 1]);
+                let d = dec(src[p + 2]);
+                p += 3;
+                if size > 0 {
+                    out.push((((a << 2) | (b >> 4)) & 0xFF) as u8);
+                    size -= 1;
+                }
+                if size > 0 {
+                    out.push((((b << 4) | (c2 >> 2)) & 0xFF) as u8);
+                    size -= 1;
+                }
+                if size > 0 {
+                    out.push((((c2 << 6) | d) & 0xFF) as u8);
+                    size -= 1;
+                }
+                state = if size > 0 { 2 } else { 3 };
+            }
+        }
+    }
+    out
 }
 
 fn html_entity(cp: u32) -> Option<&'static str> {

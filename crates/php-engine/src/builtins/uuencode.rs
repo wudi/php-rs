@@ -9,11 +9,6 @@ fn enc(c: u8) -> u8 {
     if c != 0 { (c & 0o77) + b' ' } else { b'`' }
 }
 
-/// `php_uuencode`.
-pub(crate) fn uuencode_pub(src: &[u8]) -> Vec<u8> {
-    uuencode(src)
-}
-
 fn uuencode(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len() * 3 / 2 + 46);
     let e = src.len();
@@ -70,11 +65,6 @@ fn uuencode(src: &[u8]) -> Vec<u8> {
 
 fn dec(c: u8) -> u8 {
     c.wrapping_sub(b' ') & 0o77
-}
-
-/// `php_uudecode`; `None` is the failure path.
-pub(crate) fn uudecode_pub(src: &[u8]) -> Option<Vec<u8>> {
-    uudecode(src)
 }
 
 fn uudecode(src: &[u8]) -> Option<Vec<u8>> {
