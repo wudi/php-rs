@@ -1725,7 +1725,7 @@ fn mb_strcut(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                     }
                     let save = (enc.out.len(), enc.jis, enc.errors);
                     enc.push(x.cp);
-                    let mut probe = Encoder {
+                    let probe = Encoder {
                         enc: enc.enc,
                         mode: enc.mode,
                         out: enc.out.clone(),
@@ -1780,6 +1780,7 @@ fn mb_str_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// character-wise search inside `hay[from..limit]`, returning the index of
 /// the match's first unit
 fn find(
+    e: Enc,
     hay: &[Unit],
     hay_bytes: &[u8],
     needle: &[Unit],
@@ -1793,6 +1794,12 @@ fn find(
         if a.is_bad() || b.is_bad() {
             if a.is_bad() != b.is_bad() {
                 return false;
+            }
+            // non-UTF-8 input is searched as UTF-8 with one 0xFF per bad
+            // sequence, so any two bad sequences compare equal (mb_find_strpos);
+            // mb_stripos always takes that path
+            if e.kind != Kind::Utf8 || ci {
+                return true;
             }
             let ab = &hay_bytes[a.start..a.start + a.len];
             let bb = &needle_bytes[b.start..b.start + b.len];
@@ -1868,7 +1875,7 @@ fn strpos_common(vm: &mut Vm, a: &mut [Zval], reverse: bool, ci: bool) -> Option
     } else {
         (offset as usize, hu.len())
     };
-    find(&hu, &hay, &nu, &needle, reverse, ci, from, limit)
+    find(e, &hu, &hay, &nu, &needle, reverse, ci, from, limit)
 }
 
 fn mb_strpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1908,7 +1915,7 @@ fn strstr_common(vm: &mut Vm, a: &mut [Zval], reverse: bool, ci: bool) -> Zval {
     let hu = units(e, &hay);
     let nu = units(e, &needle);
     let before = has_arg(a, 2) && crate::vm::ops::truthy(&arg(a, 2));
-    let Some(i) = find(&hu, &hay, &nu, &needle, reverse, ci, 0, hu.len()) else {
+    let Some(i) = find(e, &hu, &hay, &nu, &needle, reverse, ci, 0, hu.len()) else {
         return Zval::Bool(false);
     };
     let m = mode(vm);
@@ -1944,27 +1951,40 @@ fn mb_substr_count(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let hu = units(e, &hay);
     let nu = units(e, &needle);
+    // search runs on the UTF-8 form, where each bad sequence becomes 0xFF
+    let n8 = utf8_form(&nu);
+    // a needle of only state-control bytes decodes to no characters either
+    if n8.is_empty() {
+        vm.value_error("mb_substr_count(): Argument #2 ($needle) must not be empty");
+        return Zval::Long(0);
+    }
+    let h8 = utf8_form(&hu);
     let mut count = 0;
     let mut i = 0;
-    while i + nu.len() <= hu.len() {
-        let ok = (0..nu.len()).all(|k| {
-            let (x, y) = (&hu[i + k], &nu[k]);
-            if x.is_bad() || y.is_bad() {
-                x.is_bad()
-                    && y.is_bad()
-                    && hay[x.start..x.start + x.len] == needle[y.start..y.start + y.len]
-            } else {
-                x.cp == y.cp
-            }
-        });
-        if ok {
+    while i + n8.len() <= h8.len() {
+        if h8[i..i + n8.len()] == n8[..] {
             count += 1;
-            i += nu.len();
+            i += n8.len();
         } else {
             i += 1;
         }
     }
     Zval::Long(count)
+}
+
+/// Units as the UTF-8 byte stream mbstring searches in (`MBFL_OUTPUTFILTER_
+/// ILLEGAL_MODE_BADUTF8`): bad input becomes a lone 0xFF.
+fn utf8_form(u: &[Unit]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for x in u {
+        if x.is_bad() {
+            out.push(0xFF);
+        } else if let Some(c) = char::from_u32(x.cp) {
+            let mut b = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+        }
+    }
+    out
 }
 
 fn case_with(vm: &mut Vm, a: &mut [Zval], m: i64) -> Zval {
@@ -1986,11 +2006,102 @@ fn mb_strtolower(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn mb_ucfirst(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    case_with(vm, a, 6)
+    ulcfirst(vm, a, true)
 }
 
 fn mb_lcfirst(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    case_with(vm, a, 5)
+    ulcfirst(vm, a, false)
+}
+
+const MB_LTRIM: u8 = 1;
+const MB_RTRIM: u8 = 2;
+
+fn mb_trim(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    trim(vm, a, MB_LTRIM | MB_RTRIM)
+}
+
+fn mb_ltrim(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    trim(vm, a, MB_LTRIM)
+}
+
+fn mb_rtrim(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    trim(vm, a, MB_RTRIM)
+}
+
+/// `php_do_mb_trim`: drop leading/trailing characters (default whitespace).
+fn trim(vm: &mut Vm, a: &mut [Zval], mut sides: u8) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let Some(e) = enc_arg(vm, a, 2, 3) else {
+        return Zval::Str(ZStr::empty());
+    };
+    let what = match a.get(1).map(|v| v.deref()) {
+        None | Some(Zval::Null) => vec![
+            0x20, 0x0C, 0x0A, 0x0D, 0x09, 0x0B, 0x00, 0xA0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003,
+            0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F,
+            0x3000, 0x85, 0x180E,
+        ],
+        Some(v) => {
+            let s = match v {
+                Zval::Str(s) => s.as_bytes().to_vec(),
+                _ => Vec::new(),
+            };
+            if s.is_empty() {
+                return Zval::Str(ZStr::new(st));
+            }
+            units(e, &s).iter().map(|x| x.cp).collect()
+        }
+    };
+    let u = units(e, &st);
+    let (mut left, mut right) = (0usize, 0usize);
+    for x in &u {
+        if what.contains(&x.cp) {
+            if sides & MB_LTRIM != 0 {
+                left += 1;
+            }
+            if sides & MB_RTRIM != 0 {
+                right += 1;
+            }
+        } else {
+            sides &= !MB_LTRIM;
+            if sides & MB_RTRIM != 0 {
+                right = 0;
+            }
+        }
+    }
+    if left == 0 && right == 0 {
+        return Zval::Str(ZStr::new(st));
+    }
+    // a fully trimmed string has left + right > len; Zend's huge size_t
+    // length yields an empty substring
+    let end = u.len().saturating_sub(right).max(left);
+    Zval::Str(ZStr::new(encode(e, &u[left..end], mode(vm))))
+}
+
+/// `php_mb_ulcfirst`: case-map only the first character, keep the rest.
+fn ulcfirst(vm: &mut Vm, a: &mut [Zval], title: bool) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let Some(e) = enc_arg(vm, a, 1, 2) else {
+        return Zval::Str(ZStr::empty());
+    };
+    let u = units(e, &st);
+    let Some(first) = u.first() else {
+        return Zval::Str(ZStr::new(st));
+    };
+    let cps: Vec<u32> = match char::from_u32(first.cp) {
+        Some(c) if title => match mb_tables::title(first.cp) {
+            Some(t) => t.to_vec(),
+            None => c.to_uppercase().map(|c| c as u32).collect(),
+        },
+        Some(c) => c.to_lowercase().map(|c| c as u32).collect(),
+        None => vec![first.cp],
+    };
+    let head = encode_cps(e, &cps, mode(vm));
+    if head == st[first.start..first.start + first.len] {
+        return Zval::Str(ZStr::new(st));
+    }
+    let mut out = head;
+    out.extend_from_slice(&st[first.start + first.len..]);
+    Zval::Str(ZStr::new(out))
 }
 
 fn mb_convert_case(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2036,7 +2147,10 @@ fn mb_convert_case(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 if after_cased {
                     c.to_lowercase().to_string()
                 } else {
-                    c.to_uppercase().to_string()
+                    match mb_tables::title(un.cp) {
+                        Some(t) => t.iter().filter_map(|&x| char::from_u32(x)).collect(),
+                        None => c.to_uppercase().to_string(),
+                    }
                 }
             }
             _ => c.to_lowercase().to_string(),
@@ -2354,6 +2468,9 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_strtolower", mb_strtolower),
     ("mb_ucfirst", mb_ucfirst),
     ("mb_lcfirst", mb_lcfirst),
+    ("mb_trim", mb_trim),
+    ("mb_ltrim", mb_ltrim),
+    ("mb_rtrim", mb_rtrim),
     ("mb_scrub", mb_scrub),
     ("mb_ord", mb_ord),
     ("mb_chr", mb_chr),
