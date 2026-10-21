@@ -36,20 +36,63 @@ enum Charset {
     Single(&'static [(u8, u32)]),
 }
 
+/// `charset_map` in html_tables.h: exact, case-insensitive codeset names.
+const CHARSETS: &[(&str, Charset)] = &[
+        ("ISO-8859-1", Charset::Single(map_iso8859_1::MAP)),
+        ("ISO8859-1", Charset::Single(map_iso8859_1::MAP)),
+        ("ISO-8859-15", Charset::Single(map_iso8859_15::MAP)),
+        ("ISO8859-15", Charset::Single(map_iso8859_15::MAP)),
+        ("utf-8", Charset::Utf8),
+        ("cp1252", Charset::Single(map_win1252::MAP)),
+        ("Windows-1252", Charset::Single(map_win1252::MAP)),
+        ("1252", Charset::Single(map_win1252::MAP)),
+        // the multi-byte codesets are recognised but only UTF-8 behaviour is
+        // implemented (html.c's partial support falls back to byte-wise ops)
+        ("BIG5", Charset::Utf8),
+        ("950", Charset::Utf8),
+        ("GB2312", Charset::Utf8),
+        ("936", Charset::Utf8),
+        ("BIG5-HKSCS", Charset::Utf8),
+        ("Shift_JIS", Charset::Utf8),
+        ("SJIS", Charset::Utf8),
+        ("932", Charset::Utf8),
+        ("SJIS-win", Charset::Utf8),
+        ("CP932", Charset::Utf8),
+        ("EUCJP", Charset::Utf8),
+        ("EUC-JP", Charset::Utf8),
+        ("eucJP-win", Charset::Utf8),
+        ("KOI8-R", Charset::Single(map_koi8r::MAP)),
+        ("koi8-ru", Charset::Single(map_koi8r::MAP)),
+        ("koi8r", Charset::Single(map_koi8r::MAP)),
+        ("cp1251", Charset::Single(map_win1251::MAP)),
+        ("Windows-1251", Charset::Single(map_win1251::MAP)),
+        ("win-1251", Charset::Single(map_win1251::MAP)),
+        ("iso8859-5", Charset::Single(map_iso8859_5::MAP)),
+        ("iso-8859-5", Charset::Single(map_iso8859_5::MAP)),
+        ("cp866", Charset::Single(map_cp866::MAP)),
+        ("866", Charset::Single(map_cp866::MAP)),
+        ("ibm866", Charset::Single(map_cp866::MAP)),
+        ("MacRoman", Charset::Single(map_macroman::MAP)),
+];
+
+fn known_charset(hint: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(hint) else {
+        return false;
+    };
+    CHARSETS
+        .iter()
+        .any(|(n, _)| n.len() == hint.len() && n.eq_ignore_ascii_case(name))
+}
+
 fn charset_of(hint: &[u8]) -> Charset {
-    let name = String::from_utf8_lossy(hint).to_ascii_lowercase();
-    let name = name.replace(['-', '_', ' '], "");
-    match name.as_str() {
-        "iso88591" | "latin1" | "88591" => Charset::Single(map_iso8859_1::MAP),
-        "iso885915" | "885915" => Charset::Single(map_iso8859_15::MAP),
-        "iso88595" | "88595" => Charset::Single(map_iso8859_5::MAP),
-        "windows1251" | "cp1251" => Charset::Single(map_win1251::MAP),
-        "windows1252" | "cp1252" => Charset::Single(map_win1252::MAP),
-        "ibm866" | "866" | "cp866" => Charset::Single(map_cp866::MAP),
-        "koi8r" => Charset::Single(map_koi8r::MAP),
-        "macroman" => Charset::Single(map_macroman::MAP),
-        _ => Charset::Utf8,
-    }
+    let Ok(name) = std::str::from_utf8(hint) else {
+        return Charset::Utf8;
+    };
+    CHARSETS
+        .iter()
+        .find(|(n, _)| n.len() == hint.len() && n.eq_ignore_ascii_case(name))
+        .map(|(_, c)| *c)
+        .unwrap_or(Charset::Utf8)
 }
 
 fn table(flags: i64) -> &'static [(&'static str, u32)] {
@@ -297,12 +340,38 @@ fn entity_at(st: &[u8], i: usize, flags: i64, list: &[(&str, u32)]) -> Option<(u
 fn charset_arg(vm: &mut Vm, args: &[Zval]) -> Charset {
     let hint = match args.get(2) {
         Some(Zval::Str(s)) if !s.is_empty() => s.to_vec(),
+        Some(v) if !v.is_null() => vm.zval_to_bytes_silent(v),
         _ => match vm.ini.get(b"default_charset".as_slice()) {
             Some(v) if !v.is_empty() => v.to_vec(),
             _ => b"UTF-8".to_vec(),
         },
     };
-    charset_of(&hint)
+    let cs = charset_of(&hint);
+    if !known_charset(&hint) {
+        // php_error_docref prefixes the calling function's name
+        let m = format!(
+            "Charset \"{}\" is not supported, assuming UTF-8",
+            String::from_utf8_lossy(&hint)
+        );
+        let f = vm.current_function_name();
+        vm.warn(&format!("{f}(): {m}"));
+    }
+    cs
+}
+
+fn htmlspecialchars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let st = match arg(args, 0) {
+        Zval::Str(s) => s.to_vec(),
+        v => vm.zval_to_bytes_silent(&v),
+    };
+    let flags = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        3 | 8
+    };
+    let de = !has_arg(args, 3) || crate::vm::ops::truthy(&arg(args, 3));
+    let cs = charset_arg(vm, args);
+    Zval::Str(ZStr::new(escape(&st, flags, de, false, cs)))
 }
 
 fn htmlentities(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -408,6 +477,7 @@ fn get_html_translation_table(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("htmlspecialchars", htmlspecialchars),
     ("htmlentities", htmlentities),
     ("html_entity_decode", html_entity_decode),
     ("get_html_translation_table", get_html_translation_table),

@@ -167,9 +167,9 @@ fn validate_format(vm: &mut Vm, format: &[u8]) -> Option<usize> {
     Some(if xpg_size > 0 { xpg_size } else { obj_index })
 }
 
-fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> Zval {
+fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zval, i64) {
     let Some(total) = validate_format(vm, format) else {
-        return Zval::Null;
+        return (Zval::Null, 0);
     };
     let mut out = ZArray::new();
     for i in 0..total {
@@ -191,10 +191,10 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> Zva
         }
         if ch != b'%' {
             if s >= string.len() {
-                return finish(out, conversions, vm, true);
+                return finish(out, conversions, true);
             }
             if at(s) != ch {
-                return finish(out, conversions, vm, false);
+                return finish(out, conversions, false);
             }
             s += 1;
             continue;
@@ -203,10 +203,10 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> Zva
         if format.get(f) == Some(&b'%') {
             f += 1;
             if s >= string.len() {
-                return finish(out, conversions, vm, true);
+                return finish(out, conversions, true);
             }
             if at(s) != b'%' {
-                return finish(out, conversions, vm, false);
+                return finish(out, conversions, false);
             }
             s += 1;
             continue;
@@ -313,18 +313,18 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> Zva
             _ => {
                 let m = format!("Bad scan conversion character \"{}\"", ch as char);
                 vm.throw_error_bytes("ValueError", m.as_bytes());
-                return Zval::Null;
+                return (Zval::Null, 0);
             }
         }
         if s >= string.len() {
-            return finish(out, conversions, vm, true);
+            return finish(out, conversions, true);
         }
         if flags & NOSKIP == 0 {
             while s < string.len() && is_space(at(s)) {
                 s += 1;
             }
             if s >= string.len() {
-                return finish(out, conversions, vm, true);
+                return finish(out, conversions, true);
             }
         }
         let mut store = |out: &mut ZArray, v: Zval, idx: Option<usize>, suppressed: bool| {
@@ -371,7 +371,7 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> Zva
                     }
                 }
                 if end == s {
-                    return finish(out, conversions, vm, false);
+                    return finish(out, conversions, false);
                 }
                 let v = Zval::Str(ZStr::new(string[s..end].to_vec()));
                 store(&mut out, v, obj_index, flags & SUPPRESS != 0);
@@ -442,9 +442,9 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> Zva
                 }
                 if flags & NODIGITS != 0 {
                     if s >= string.len() {
-                        return finish(out, conversions, vm, true);
+                        return finish(out, conversions, true);
                     }
-                    return finish(out, conversions, vm, false);
+                    return finish(out, conversions, false);
                 }
                 if matches!(buf.last(), Some(b'x' | b'X')) {
                     buf.pop();
@@ -495,9 +495,9 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> Zva
                 if flags & NODIGITS != 0 {
                     if flags & EXPOK != 0 {
                         if s >= string.len() {
-                            return finish(out, conversions, vm, true);
+                            return finish(out, conversions, true);
                         }
-                        return finish(out, conversions, vm, false);
+                        return finish(out, conversions, false);
                     }
                     buf.pop();
                     s -= 1;
@@ -516,15 +516,15 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> Zva
         }
         conversions += 1;
     }
-    finish(out, conversions, vm, false)
+    finish(out, conversions, false)
 }
 
 /// `done:` in `php_sscanf_internal`.
-fn finish(out: ZArray, conversions: i64, _vm: &mut Vm, underflow: bool) -> Zval {
+fn finish(out: ZArray, conversions: i64, underflow: bool) -> (Zval, i64) {
     if underflow && conversions == 0 {
-        return Zval::Null;
+        return (Zval::Null, conversions);
     }
-    Zval::arr(out)
+    (Zval::arr(out), conversions)
 }
 
 fn parse_int(text: &str, base: u32, unsigned: bool) -> Zval {
@@ -542,15 +542,6 @@ fn parse_int(text: &str, base: u32, unsigned: bool) -> Zval {
     Zval::Long(v)
 }
 
-/// With by-reference variables Zend returns the number of conversions, which
-/// `scan` no longer has by then; the count is the number of non-NULL slots.
-fn conversions_of(r: &Zval) -> i64 {
-    match r {
-        Zval::Arr(a) => a.iter().filter(|(_, v)| !matches!(v, Zval::Null)).count() as i64,
-        _ => 0,
-    }
-}
-
 fn sscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let string = match arg(args, 0) {
         Zval::Str(s) => s.to_vec(),
@@ -565,11 +556,13 @@ fn sscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         None
     };
-    let r = scan(vm, &string, &format, vars);
+    let (r, conversions) = scan(vm, &string, &format, vars);
     if vars.is_some() {
-        match r {
-            Zval::Arr(_) => Zval::Long(conversions_of(&r)),
-            other => other,
+        // with by-reference variables Zend returns the conversion count
+        if matches!(r, Zval::Null) {
+            Zval::Null
+        } else {
+            Zval::Long(conversions)
         }
     } else {
         r

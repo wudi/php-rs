@@ -482,16 +482,13 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
         Zval::Arr(a) => {
             let mut out = ZArray::new();
             for (k, v) in a.iter() {
-                match v.deref() {
-                    Zval::Arr(_) | Zval::Obj(_) => {
-                        out.set(k.clone(), v.deref());
-                    }
-                    v => {
-                        let sb = vm.zval_to_bytes_silent(&v);
-                        let r = do_subject(vm, &sb, &mut count);
-                        out.set(k.clone(), zs(r));
-                    }
-                }
+                // every subject element is stringified, arrays included
+                let sb = match vm.to_zstr(&v.deref()) {
+                    Some(s) => s.to_vec(),
+                    None => Vec::new(),
+                };
+                let r = do_subject(vm, &sb, &mut count);
+                out.set(k.clone(), zs(r));
             }
             Zval::arr(out)
         }
@@ -1113,7 +1110,20 @@ fn substr_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Null
     };
     let one = |sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>| -> Vec<u8> {
-        let (a, e) = substr_range(sv.len(), st, ln);
+        // Zend clamps the offset to [0, len] and then the length so that
+        // offset + length never exceeds len (unlike substr(), which only
+        // clamps the end).
+        let slen = sv.len() as i64;
+        let f = if st < 0 {
+            slen.saturating_add(st).max(0)
+        } else {
+            st.min(slen)
+        };
+        let mut l = ln.unwrap_or(slen);
+        if l < 0 {
+            l = (slen - f).saturating_add(l).max(0);
+        }
+        let (a, e) = (f as usize, f.saturating_add(l).min(slen) as usize);
         let mut out = sv[..a].to_vec();
         out.extend_from_slice(rv);
         out.extend_from_slice(&sv[e..]);
@@ -2088,7 +2098,7 @@ fn substr_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let len = h.len() as i64;
     let o = if off < 0 { (len + off).max(0) } else { off };
     if o > len {
-        vm.arg_value_error(3, "must be contained in argument #1 ($main_str)");
+        vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
         return Zval::Null;
     }
     let cmp_len = if has_arg(args, 3) && !arg(args, 3).is_null() {
@@ -2643,7 +2653,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("chr", chr),
     ("ord", ord),
     ("nl2br", nl2br),
-    ("htmlspecialchars", htmlspecialchars),
     ("htmlspecialchars_decode", htmlspecialchars_decode),
     ("addslashes", addslashes),
     ("stripslashes", stripslashes),

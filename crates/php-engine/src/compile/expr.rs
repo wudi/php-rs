@@ -338,7 +338,15 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::Silence(a) => {
                 let t = self.emit_tmp(Opcode::BeginSilence, Operand::Unused, Operand::Unused);
-                let v = self.compile_expr_ex(a, discard)?;
+                // For @$var Zend forces a FETCH so the CV read happens inside
+                // the silenced section (zend_compile_silence).
+                let v = match &a.kind {
+                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
+                        let lit = self.lit_str(n);
+                        self.emit_tmp(Opcode::FetchR, lit, Operand::Unused)
+                    }
+                    _ => self.compile_expr_ex(a, discard)?,
+                };
                 self.emit(Opcode::EndSilence, t, Operand::Unused, Operand::Unused);
                 Ok(v)
             }
