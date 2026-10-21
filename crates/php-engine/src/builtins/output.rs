@@ -25,8 +25,9 @@ fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         name = crate::vm::calls::callable_name(c);
         if let Zval::Obj(o) = c {
-            if o.ce().lcname.as_bytes() == b"closure" {
-                name = ZStr::from("Closure::__invoke");
+            // zend_fcall_info_init names a closure by its "{closure:file:line}"
+            if let Some(n) = Vm::closure_data(o, |cd| cd.func.name.clone()) {
+                name = n;
             }
         }
     }

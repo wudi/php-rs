@@ -17,10 +17,18 @@ impl Vm {
         if b.is_empty() {
             return;
         }
+        // inside a handler a disabled top buffer passes data straight to the
+        // SAPI, otherwise the write is dropped and reported (main/output.c:946)
+        if self.ob_running {
+            if self.ob.last().is_some_and(|buf| buf.disabled) {
+                let _ = self.out.write_all(b);
+                let _ = self.out.flush();
+            } else {
+                self.ob_produced_output = true;
+            }
+            return;
+        }
         match self.ob.last_mut() {
-            // php_output_op drops output produced by a running handler, and
-            // reports it instead (main/output.c:990)
-            Some(_) if self.ob_running => self.ob_produced_output = true,
             Some(buf) => {
                 buf.data.extend_from_slice(b);
                 if buf.chunk_size > 0 && buf.data.len() >= buf.chunk_size {
@@ -28,7 +36,6 @@ impl Vm {
                     self.ob_flush_level(lvl, OB_WRITE);
                 }
             }
-            None if self.ob_running => self.ob_produced_output = true,
             None => {
                 let _ = self.out.write_all(b);
                 // plain_wrapper writes are unbuffered: each output call is
@@ -45,6 +52,7 @@ impl Vm {
             Some(buf) => buf.data.extend_from_slice(b),
             None => {
                 let _ = self.out.write_all(b);
+                let _ = self.out.flush();
             }
         }
     }
@@ -70,18 +78,43 @@ impl Vm {
             &cb,
             vec![Zval::Str(ZStr::new(data.clone())), Zval::Long(flags)],
         );
+        // A handler that produced output is disabled before the deprecation is
+        // raised, so the message itself passes straight through it
+        // (main/output.c:982)
+        let produced = std::mem::take(&mut self.ob_produced_output);
+        let name = self.ob.get(level).map(|b| b.name.clone());
+        if produced && let Some(name) = name {
+            self.ob[level].disabled = true;
+            let msg = format!(
+                "Producing output from user output handler {} is deprecated",
+                name.to_string_lossy()
+            );
+            // php_error_docref names the running function; at shutdown there is
+            // no execute data, so it says "PHP Request Shutdown" (main.c:1126)
+            if self.in_shutdown
+                && self
+                    .frames
+                    .last()
+                    .is_none_or(|f| f.flags & crate::vm::fflags::MAIN != 0)
+            {
+                self.error_at(
+                    crate::vm::errors::E::DEPRECATED,
+                    &format!("PHP Request Shutdown: {msg}"),
+                    ZStr::empty(),
+                    0,
+                );
+            } else {
+                let who = crate::builtins::serialize::active_function_name(self);
+                self.deprecated(format!("{who}(): {msg}"));
+            }
+        }
+        // Zend clears OG(running) here, then reports and disables
         self.ob_running = was_running;
         self.ob.truncate(saved_len.max(level + 1));
-        if self.ob_produced_output {
-            self.ob_produced_output = false;
-            let name = self.ob.get(level).map(|b| b.name.clone());
-            if let Some(name) = name {
-                self.ob[level].disabled = true;
-                self.deprecated(format!(
-                    "main(): Producing output from user output handler {} is deprecated",
-                    name.to_string_lossy()
-                ));
-            }
+        // Zend clears DISABLED again once the handler returns (it is still on
+        // the stack), so the next flush runs it once more (main/output.c:986)
+        if let Some(b) = self.ob.get_mut(level) {
+            b.disabled = false;
         }
         // a handler that threw is disabled (main/output.c: FAILURE) and its
         // buffer content passes through untouched
