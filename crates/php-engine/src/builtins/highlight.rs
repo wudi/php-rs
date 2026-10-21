@@ -1,0 +1,135 @@
+//! Zend/zend_highlight.c: `highlight_string()` / `highlight_file()`.
+
+use super::{arg, has_arg};
+use crate::func::BuiltinFn;
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+fn ini(vm: &Vm, name: &str) -> Vec<u8> {
+    if let Some(v) = vm.ini.get(name.as_bytes()) {
+        return v.to_vec();
+    }
+    super::errfuncs::ini_default(name.as_bytes())
+        .unwrap_or_default()
+        .as_bytes()
+        .to_vec()
+}
+
+/// `zend_html_putc`: `<`, `>` and `&` are escaped, a tab becomes four spaces.
+fn html_puts(out: &mut Vec<u8>, st: &[u8]) {
+    for &c in st {
+        match c {
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'\t' => out.extend_from_slice(b"    "),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// `zend_highlight`: colours follow the token kind, and a `<span>` is opened
+/// only when the colour changes.
+pub fn highlight(vm: &Vm, src: &[u8]) -> Vec<u8> {
+    let html = ini(vm, "highlight.html");
+    let comment = ini(vm, "highlight.comment");
+    let kw = ini(vm, "highlight.keyword");
+    let dflt = ini(vm, "highlight.default");
+    let string = ini(vm, "highlight.string");
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"<pre><code style=\"color: ");
+    out.extend_from_slice(&html);
+    out.extend_from_slice(b"\">");
+    let mut last = html.clone();
+    for t in php_lexer::tokenize(src) {
+        use php_lexer::TokenKind as K;
+        let next = match t.kind {
+            K::InlineHtml => html.clone(),
+            K::Comment | K::DocComment => comment.clone(),
+            K::OpenTag
+            | K::OpenTagWithEcho
+            | K::CloseTag
+            | K::Line
+            | K::File
+            | K::Dir
+            | K::TraitC
+            | K::MethodC
+            | K::FuncC
+            | K::PropertyC
+            | K::NsC
+            | K::ClassC => dflt.clone(),
+            K::Char(b'"') | K::EncapsedAndWhitespace | K::ConstantEncapsedString => string.clone(),
+            K::Whitespace => {
+                html_puts(&mut out, t.text(src));
+                continue;
+            }
+            // in non-parser mode only the value-carrying tokens below get a
+            // zval, so Zend's `default:` arm gives everything else the keyword
+            // colour
+            K::String
+            | K::StringVarname
+            | K::LNumber
+            | K::DNumber
+            | K::NumString
+            | K::Variable
+            | K::NameRelative
+            | K::NameQualified
+            | K::NameFullyQualified => dflt.clone(),
+            _ => kw.clone(),
+        };
+        if last != next {
+            if last != html {
+                out.extend_from_slice(b"</span>");
+            }
+            if next != html {
+                out.extend_from_slice(b"<span style=\"color: ");
+                out.extend_from_slice(&next);
+                out.extend_from_slice(b"\">");
+            }
+            last = next;
+        }
+        html_puts(&mut out, t.text(src));
+    }
+    if last != html {
+        out.extend_from_slice(b"</span>");
+    }
+    out.extend_from_slice(b"</code></pre>");
+    out
+}
+
+fn highlight_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let st = match arg(args, 0) {
+        Zval::Str(s) => s,
+        _ => ZStr::empty(),
+    };
+    let o = highlight(vm, &st);
+    if has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1)) {
+        return Zval::Str(ZStr::new(o));
+    }
+    vm.echo_bytes(&o);
+    Zval::Bool(true)
+}
+
+fn highlight_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    let Ok(src) = std::fs::read(String::from_utf8_lossy(&path).as_ref()) else {
+        vm.warn(format!(
+            "highlight_file({}): Failed to open stream: No such file or directory",
+            String::from_utf8_lossy(&path)
+        ));
+        return Zval::Bool(false);
+    };
+    let o = highlight(vm, &src);
+    if has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1)) {
+        return Zval::Str(ZStr::new(o));
+    }
+    vm.echo_bytes(&o);
+    Zval::Bool(true)
+}
+
+pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("highlight_string", highlight_string),
+    ("highlight_file", highlight_file),
+    ("show_source", highlight_file),
+];

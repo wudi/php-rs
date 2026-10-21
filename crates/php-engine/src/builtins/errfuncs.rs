@@ -226,11 +226,18 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"log_errors" => "0",
         b"error_reporting" => "",
         b"html_errors" => "0",
+        b"highlight.string" => "#DD0000",
+        b"highlight.comment" => "#FF8000",
+        b"highlight.keyword" => "#007700",
+        b"highlight.default" => "#0000BB",
+        b"highlight.html" => "#000000",
         b"precision" => "14",
         b"serialize_precision" => "-1",
         b"unserialize_max_depth" => "4096",
         b"unserialize_callback_func" => "",
         b"memory_limit" => "128M",
+        b"sys_temp_dir" => "",
+        b"max_memory_limit" => "-1",
         b"zend.assertions" => "1",
         b"assert.active" => "1",
         b"assert.exception" => "1",
@@ -278,8 +285,268 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// Zend's INI value scanner evaluates `|`, `&`, `^`, `~` and `!` over integer
+/// operands, with constants such as `E_ALL` substituted first (the operator
+/// precedences are all equal, so it is a left fold).
+fn ini_eval(v: &[u8]) -> Vec<u8> {
+    #[derive(PartialEq)]
+    enum T {
+        Num(i64),
+        Op(u8),
+        Open,
+        Close,
+    }
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let c = v[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(c, b'|' | b'&' | b'^' | b'~' | b'!') {
+            toks.push(T::Op(c));
+            i += 1;
+            continue;
+        }
+        if c == b'(' || c == b')' {
+            toks.push(if c == b'(' { T::Open } else { T::Close });
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < v.len() && !v[i].is_ascii_whitespace() && !b"|&^~!()".contains(&v[i]) {
+            i += 1;
+        }
+        let word = &v[start..i];
+        let n = match word {
+            b"E_ALL" => 30719,
+            b"E_ERROR" => 1,
+            b"E_WARNING" => 2,
+            b"E_PARSE" => 4,
+            b"E_NOTICE" => 8,
+            b"E_DEPRECATED" => 8192,
+            b"E_STRICT" => 2048,
+            _ => match std::str::from_utf8(word)
+                .ok()
+                .and_then(|w| w.trim().parse::<i64>().ok())
+            {
+                Some(n) => n,
+                None => return v.to_vec(),
+            },
+        };
+        toks.push(T::Num(n));
+    }
+    if !toks.iter().any(|t| matches!(t, T::Op(_))) {
+        return v.to_vec();
+    }
+    // recursive descent: a binary chain folds left, unary ops bind tighter
+    fn unary(t: &[T], i: &mut usize) -> i64 {
+        match t.get(*i) {
+            Some(T::Op(b'~')) => {
+                *i += 1;
+                !unary(t, i)
+            }
+            Some(T::Op(b'!')) => {
+                *i += 1;
+                (unary(t, i) == 0) as i64
+            }
+            Some(T::Open) => {
+                *i += 1;
+                let v = binary(t, i);
+                if t.get(*i) == Some(&T::Close) {
+                    *i += 1;
+                }
+                v
+            }
+            Some(T::Num(n)) => {
+                *i += 1;
+                *n
+            }
+            _ => 0,
+        }
+    }
+    fn binary(t: &[T], i: &mut usize) -> i64 {
+        let mut acc = unary(t, i);
+        while let Some(T::Op(op @ (b'|' | b'&' | b'^'))) = t.get(*i) {
+            let op = *op;
+            *i += 1;
+            let rhs = unary(t, i);
+            acc = match op {
+                b'|' => acc | rhs,
+                b'&' => acc & rhs,
+                _ => acc ^ rhs,
+            };
+        }
+        acc
+    }
+    let mut i = 0;
+    format!("{}", binary(&toks, &mut i)).into_bytes()
+}
+
+/// `zend_ini_parse_quantity` (signed): the digits are parsed with C `strtoul`
+/// semantics for the detected base, then scaled by a trailing K/M/G suffix.
+/// Returns the value and Zend's diagnostic, if any.
+pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
+    let mut start = 0;
+    while start < v.len() && v[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let mut end = v.len();
+    while end > start && v[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let esc = String::from_utf8_lossy(v);
+    let invalid = |msg: &str| Some(msg.replace("{}", &esc));
+    let s = &v[start..end];
+    if s.is_empty() {
+        return (0, None);
+    }
+    let no_digits = || {
+        invalid(
+            "Invalid quantity \"{}\": no valid leading digits, interpreting as \"0\" for backwards compatibility",
+        )
+    };
+    let mut i = 0;
+    let neg = match s[0] {
+        b'+' => {
+            i = 1;
+            false
+        }
+        b'-' => {
+            i = 1;
+            true
+        }
+        _ => false,
+    };
+    if i >= s.len() || !s[i].is_ascii_digit() {
+        return (0, no_digits());
+    }
+    let mut base = 10u32;
+    if s[i] == b'0' && !s.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+        if i + 1 == s.len() {
+            return (0, None);
+        }
+        match s[i + 1] {
+            b'g' | b'G' | b'm' | b'M' | b'k' | b'K' => {}
+            b'x' | b'X' => base = 16,
+            b'o' | b'O' => base = 8,
+            b'b' | b'B' => base = 2,
+            c => {
+                return (
+                    0,
+                    invalid(&format!(
+                        "Invalid prefix \"0{}\", interpreting as \"0\" for backwards compatibility",
+                        c as char
+                    )),
+                );
+            }
+        }
+        if base != 10 {
+            i += 2;
+            if i >= s.len() || !(s[i] as char).is_digit(base) {
+                return (0, no_digits());
+            }
+        }
+    }
+    // digits
+    let digits_start = i;
+    let mut val: u64 = 0;
+    let mut overflow = false;
+    while i < s.len() {
+        let Some(d) = (s[i] as char).to_digit(base) else {
+            break;
+        };
+        match val
+            .checked_mul(base as u64)
+            .and_then(|x| x.checked_add(d as u64))
+        {
+            Some(x) => val = x,
+            None => overflow = true,
+        }
+        i += 1;
+    }
+    let digits_end = i;
+    if digits_end == digits_start {
+        return (0, no_digits());
+    }
+    let mut out_of_range = |r: i64| {
+        (
+            r,
+            invalid(
+                "Invalid quantity \"{}\": value is out of range, using overflow result for backwards compatibility",
+            ),
+        )
+    };
+    // ZEND_INI_PARSE_QUANTITY_SIGNED
+    let signed = if neg && val == i64::MAX as u64 + 1 {
+        i64::MIN
+    } else if val > i64::MAX as u64 {
+        overflow = true;
+        0
+    } else if neg {
+        -(val as i64)
+    } else {
+        val as i64
+    };
+    if overflow {
+        return out_of_range(signed);
+    }
+    let mut rest = digits_end;
+    while rest < s.len() && s[rest].is_ascii_whitespace() {
+        rest += 1;
+    }
+    if rest == s.len() {
+        return (signed, None);
+    }
+    let factor: i64 = match s[s.len() - 1] {
+        b'g' | b'G' => 1 << 30,
+        b'm' | b'M' => 1 << 20,
+        b'k' | b'K' => 1 << 10,
+        c => {
+            let interpreted = String::from_utf8_lossy(&v[start..start + digits_end]);
+            return (
+                signed,
+                invalid(&format!(
+                    "Invalid quantity \"{{}}\": unknown multiplier \"{}\", interpreting as \"{}\" for backwards compatibility",
+                    c as char, interpreted
+                )),
+            );
+        }
+    };
+    let scaled = signed
+        .checked_mul(factor)
+        .filter(|_| signed <= i64::MAX / factor && signed >= i64::MIN / factor);
+    let Some(r) = scaled else {
+        return out_of_range(signed.wrapping_mul(factor));
+    };
+    if digits_end != s.len() - 1 {
+        let interpreted = String::from_utf8_lossy(&v[start..start + digits_end]);
+        let chr = s[s.len() - 1] as char;
+        return (
+            r,
+            invalid(&format!(
+                "Invalid quantity \"{{}}\", interpreting as \"{interpreted}{chr}\" for backwards compatibility"
+            )),
+        );
+    }
+    (r, None)
+}
+
+fn ini_parse_quantity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let v = vm.zval_to_bytes_silent(&arg(a, 0));
+    let (n, err) = parse_quantity(&v);
+    if let Some(e) = err {
+        vm.warn(e);
+    }
+    Zval::Long(n)
+}
+
 /// `-d name=value` on the command line (INI_SYSTEM changes allowed).
 pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
+    // `-d "name = value"`: the ini scanner trims around the key
+    let name = name.trim();
+    let value = value.trim();
     match name {
         "zend.assertions" => {
             vm.assertions = value.trim().parse().unwrap_or(1);
@@ -290,8 +557,10 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
             vm.ini.insert(ZStr::from(name), ZStr::from(value));
         }
         _ => {
-            let mut a = [Zval::from(name), Zval::from(value)];
-            let _ = ini_set(vm, &mut a);
+            // only the startup ini scanner evaluates `|`, `&`, `^`, `~`, `!`
+            let value = String::from_utf8_lossy(&ini_eval(value.as_bytes())).into_owned();
+            let mut a = [Zval::from(name), Zval::from(value.as_str())];
+            let _ = ini_set_impl(vm, &mut a, true);
             if vm.ini.get(name.as_bytes()).is_none() {
                 vm.ini.insert(ZStr::from(name), ZStr::from(value));
             }
@@ -300,6 +569,10 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
 }
 
 fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    ini_set_impl(vm, a, false)
+}
+
+fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     let v = arg(a, 1);
     let vs = match &v {
@@ -330,6 +603,35 @@ fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             vm.assertions = nv;
         }
         b"include_path" => vm.include_path = vs.clone(),
+        // OnChangeMaxMemoryLimit: PHP_INI_SYSTEM, and it resets memory_limit
+        b"max_memory_limit" => {
+            if !startup {
+                return Zval::Bool(false);
+            }
+            let s = vs.clone();
+            vm.ini.insert(ZStr::from("memory_limit"), s);
+        }
+        b"memory_limit" => {
+            // OnChangeMemoryLimit: values above max_memory_limit fall back to
+            // it; both sides are size_t, so -1 means "unlimited"
+            let max = vm
+                .ini
+                .get(b"max_memory_limit".as_slice())
+                .map(|v| parse_quantity(v.as_bytes()).0)
+                .unwrap_or(-1) as u64;
+            let (v, _) = parse_quantity(vs.as_bytes());
+            if v as u64 > max {
+                if v != -1 {
+                    vm.warn(format!(
+                        "Failed to set memory_limit to {v} bytes. Setting to max_memory_limit instead (currently: {max} bytes)"
+                    ));
+                }
+                if let Some(m) = vm.ini.get(b"max_memory_limit".as_slice()).cloned() {
+                    vm.ini.insert(ZStr::new(n), m);
+                    return old;
+                }
+            }
+        }
         _ => {}
     }
     vm.ini.insert(ZStr::new(n), vs);
@@ -595,7 +897,12 @@ fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(std::process::id() as i64)
 }
 
-fn sys_get_temp_dir(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sys_get_temp_dir(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    if let Some(d) = vm.ini.get(b"sys_temp_dir".as_slice()) {
+        if !d.is_empty() {
+            return Zval::Str(d.clone());
+        }
+    }
     Zval::from(
         std::env::temp_dir()
             .to_string_lossy()
@@ -653,6 +960,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("register_shutdown_function", register_shutdown_function),
     ("ini_get", ini_get),
     ("ini_set", ini_set),
+    ("ini_parse_quantity", ini_parse_quantity),
     ("ini_alter", ini_set),
     ("ini_restore", ini_restore),
     ("set_include_path", set_include_path),

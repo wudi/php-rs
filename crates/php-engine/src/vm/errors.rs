@@ -188,7 +188,11 @@ impl Vm {
             s.extend_from_slice(b": ");
             s.extend_from_slice(msg);
             s.extend_from_slice(b" in ");
-            s.extend_from_slice(&file);
+            if file.is_empty() {
+                s.extend_from_slice(b"Unknown");
+            } else {
+                s.extend_from_slice(&file);
+            }
             s.extend_from_slice(format!(" on line {line}").as_bytes());
             if let Some(bt) = &backtrace {
                 s.extend_from_slice(b"\nStack trace:\n");

@@ -359,8 +359,11 @@ impl Vm {
         name: &[u8],
         this: Option<&ZObj>,
     ) -> Option<Call> {
-        if let (Some(callf), Some(t)) = (ce.magic.call.clone(), this) {
-            if t.ce().instance_of(ce) {
+        // get_static_method_fallback: the top-most __call() of the current
+        // object wins over the named class's __call()
+        if let Some(t) = this {
+            if t.ce().magic.call.is_some() && t.ce().instance_of(ce) {
+                let callf = t.ce().magic.call.clone().unwrap();
                 let mut c = Call::new(callf);
                 c.this = Some(t.clone());
                 c.called_scope = Some(t.ce().clone());
@@ -821,6 +824,7 @@ impl Vm {
                 f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
                 if call.is_ctor {
                     f.flags |= fflags::CTOR;
+                    f.ctor_this = f.this.clone();
                 }
                 if unused {
                     f.flags |= fflags::RESULT_UNUSED;
@@ -1552,6 +1556,7 @@ impl Vm {
                 match self.find_method(ce, m, scope) {
                     MethodLookup::Found(_) => true,
                     MethodLookup::Magic(_) => true,
+                    // an inaccessible method is not callable from here
                     _ => false,
                 }
             }

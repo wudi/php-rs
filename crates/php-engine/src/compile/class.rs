@@ -718,6 +718,7 @@ impl<'e> Compiler<'e> {
         promoted_out: &mut Vec<PropDecl>,
         uses: &[(ZStr, bool)],
         arrow_body: Option<&Expr>,
+        doc: Option<&[u8]>,
     ) -> CResult<Func> {
         let mut ctx = FnCtx::new(kind, name.clone(), line);
         ctx.returns_ref = by_ref;
@@ -880,7 +881,7 @@ impl<'e> Compiler<'e> {
                 ret_type: ret,
                 body: FuncBody::None,
                 attrs: Vec::new(),
-                doc: None,
+                doc: doc.map(ZStr::from_slice),
                 line_start: line,
                 line_end: self.line,
                 trait_scope: None,
@@ -926,6 +927,7 @@ impl<'e> Compiler<'e> {
                 &mut promoted,
                 &[],
                 None,
+                d.doc.as_deref(),
             )?;
             f.flags |= attrs_flags(&attrs);
             f.attrs = attrs;
@@ -1020,6 +1022,7 @@ impl<'e> Compiler<'e> {
             &mut promoted,
             &uses,
             None,
+            None,
         )?;
         f.flags |= acc::CLOSURE | attrs_flags(&attrs);
         if c.is_static {
@@ -1074,6 +1077,7 @@ impl<'e> Compiler<'e> {
             &mut promoted,
             &uses,
             Some(&a.body),
+            None,
         )?;
         f.flags |= acc::CLOSURE | attrs_flags(&attrs);
         if a.is_static {
@@ -1236,6 +1240,7 @@ impl<'e> Compiler<'e> {
             promoted,
             &[],
             None,
+            m.doc.as_deref(),
         )?;
         self.cur_method_abstract = false;
         if lc == b"__tostring" && f.ret_type.is_none() {
@@ -1471,6 +1476,7 @@ impl<'e> Compiler<'e> {
                 &mut promoted,
                 &[],
                 None,
+                None,
             )?;
             if is_set {
                 f.ret_type = Some(TypeDecl::simple(mask::VOID));
@@ -1690,7 +1696,7 @@ impl<'e> Compiler<'e> {
             cases,
             enum_backing,
             attrs,
-            doc: None,
+            doc: c.doc.as_ref().map(|d| ZStr::from_slice(d)),
             filename: self.filename.clone(),
             line_start: line,
             line_end: self.line,
@@ -1801,6 +1807,7 @@ impl<'e> Compiler<'e> {
                     };
                     for p in ps {
                         let pname = String::from_utf8_lossy(&p.name).into_owned();
+                        let prop_doc = p.doc.as_ref().map(|d| ZStr::from_slice(d));
                         if let Some(t) = &td {
                             if t.is_void() || t.is_never() || t.mask & mask::CALLABLE != 0 {
                                 return err(
@@ -1905,7 +1912,7 @@ impl<'e> Compiler<'e> {
                             default,
                             hooks,
                             attrs: attrs.clone(),
-                            doc: None,
+                            doc: prop_doc.clone(),
                             line: self.line,
                         });
                     }
@@ -1988,7 +1995,7 @@ impl<'e> Compiler<'e> {
                             flags,
                             ty: td.clone(),
                             attrs: attrs.clone(),
-                            doc: None,
+                            doc: k.doc.as_ref().map(|d| ZStr::from_slice(d)),
                             line: self.line,
                         });
                     }

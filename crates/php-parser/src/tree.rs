@@ -19,6 +19,9 @@ pub struct Ctx<'a> {
     pub src: &'a [u8],
     /// Byte offsets where each line starts (line 1 = offset 0).
     line_starts: Vec<usize>,
+    /// Significant tokens (trivia dropped, doc comments kept), for
+    /// `backup_doc_comment` lookup.
+    tokens: Vec<php_lexer::Token>,
 }
 
 fn boxed(e: Expr) -> Box<Expr> {
@@ -57,12 +60,83 @@ impl<'a> Ctx<'a> {
                 line_starts.push(i + 1);
             }
         }
-        Ctx { src, line_starts }
+        let tokens = php_lexer::tokenize_with(src, true)
+            .into_iter()
+            .filter(|t| {
+                !matches!(
+                    t.kind,
+                    php_lexer::TokenKind::Whitespace
+                        | php_lexer::TokenKind::Comment
+                        | php_lexer::TokenKind::InlineHtml
+                )
+            })
+            .collect();
+        Ctx {
+            src,
+            line_starts,
+            tokens,
+        }
+    }
+
+    /// `backup_doc_comment`: Zend keeps the last `T_DOC_COMMENT` in a scanner
+    /// slot (`CG(doc_comment)`) that the next declaration consumes, and `}` or
+    /// `namespace` resets. Ordinary statements in between do not clear it, so
+    /// `/** d */ $x = 1; function f() {}` still gives `f` the comment, while
+    /// `/** d */ const A = 1; function f() {}` gives it to `A`.
+    fn doc_before(&self, at: usize, in_class: bool) -> Option<Bytes> {
+        let i = self.tokens.partition_point(|t| t.start < at);
+        let d = self.tokens[..i]
+            .iter()
+            .rfind(|t| t.kind == php_lexer::TokenKind::DocComment)?;
+        let start = self.tokens[..i].iter().rposition(|t| t.start == d.start)?;
+        for t in &self.tokens[start + 1..] {
+            if matches!(
+                t.kind,
+                php_lexer::TokenKind::Char(b'}') | php_lexer::TokenKind::Namespace
+            ) {
+                return None;
+            }
+            // a `,` in a declaration list (`public $a, $b;`) means an earlier
+            // element already took the comment
+            if t.kind == php_lexer::TokenKind::Char(b',') {
+                return None;
+            }
+            let consumer = matches!(
+                t.kind,
+                php_lexer::TokenKind::Function
+                    | php_lexer::TokenKind::Fn
+                    | php_lexer::TokenKind::Class
+                    | php_lexer::TokenKind::Interface
+                    | php_lexer::TokenKind::Trait
+                    | php_lexer::TokenKind::Enum
+                    | php_lexer::TokenKind::Case
+                    | php_lexer::TokenKind::Const
+            ) || (in_class && t.kind == php_lexer::TokenKind::Variable);
+            if !consumer {
+                continue;
+            }
+            // a consumer before `at` is this declaration's own keyword
+            // (`const A = 1`) only if nothing separated it from `at`
+            let same = t.start >= at
+                || !self.tokens[start + 1..i].iter().any(|x| {
+                    matches!(
+                        x.kind,
+                        php_lexer::TokenKind::Char(b';' | b'{' | b'}' | b',')
+                    )
+                });
+            return same.then(|| self.src[d.start..d.end].to_vec());
+        }
+        None
     }
 
     /// Line of the first terminal in the subtree.
     fn line_of(&self, n: &PNode) -> u32 {
         first_tok(n).map_or(0, |l| self.line_of_byte(crate::lexeme_span(l).start()))
+    }
+
+    /// Byte offset of the first terminal in the subtree.
+    fn line_byte(&self, n: &PNode) -> usize {
+        first_tok(n).map_or(0, |l| crate::lexeme_span(l).start())
     }
 
     /// 1-based line containing byte offset `at`.
@@ -1090,12 +1164,14 @@ fn function_decl(ctx: &Ctx, n: &PNode) -> FuncDecl {
     let c = children(n);
     let by_ref = returns_ref(ctx, &c[1]);
     let name = ctx.text(&c[2]).to_vec();
+    let doc = ctx.doc_before(ctx.line_byte(n), false);
     let params = parameter_list(ctx, &c[5]);
     let return_type = return_type(ctx, &c[7]);
     let mut body = Vec::new();
     top_statement_list(ctx, &c[10], &mut body);
     FuncDecl {
         attrs: Vec::new(),
+        doc,
         by_ref,
         name,
         params,
@@ -1344,6 +1420,7 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
     }
     ClassDecl {
         attrs,
+        doc: ctx.doc_before(ctx.line_byte(n), false),
         kind,
         name,
         is_abstract,
@@ -1407,6 +1484,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                     let pc = children(p);
                     PropDecl {
                         name: var_name(ctx, &pc[0]),
+                        doc: ctx.doc_before(ctx.line_byte(p), true),
                         default: (pc.len() > 2).then(|| expr_node(ctx, &pc[2])),
                         hooks: None,
                     }
@@ -1436,6 +1514,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                     ty,
                     props: vec![PropDecl {
                         name,
+                        doc: ctx.doc_before(ctx.line_byte(n), true),
                         default,
                         hooks: Some(hooks),
                     }],
@@ -1454,11 +1533,14 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
             } else {
                 (Some(type_expr(ctx, &c[2])), &c[3])
             };
+            // in `/** d */ const A = 1, B = 2;` the comment documents A only,
+            // and doc_before() rejects a gap containing `A = 1,`
             let consts = comma_list(ctx, ccl, |ctx, d| {
                 // class_const_decl: T_STRING '=' expr backup_doc_comment | semi_reserved '=' expr backup_doc_comment
                 let dc = children(d);
                 ClassConstDecl {
                     name: ctx.text(&dc[0]).to_vec(),
+                    doc: ctx.doc_before(ctx.line_byte(d), true),
                     value: expr_node(ctx, &dc[2]),
                 }
             });
@@ -1493,6 +1575,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
             };
             Member::Method(Method {
                 attrs,
+                doc: ctx.doc_before(ctx.line_byte(n), true),
                 modifiers,
                 by_ref,
                 name,
@@ -2360,6 +2443,7 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
     }
     ClassDecl {
         attrs: Vec::new(),
+        doc: ctx.doc_before(ctx.line_byte(n), false),
         kind: ClassKind::Class,
         name: None,
         is_abstract,

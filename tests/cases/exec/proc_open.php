@@ -53,13 +53,18 @@ var_dump(stream_get_contents($pipes[2]));
 fclose($pipes[2]);
 var_dump(proc_close($p));
 
-// terminate
+// terminate: poll until the SIGTERM is delivered so the output does not
+// depend on how fast the child is scheduled (the reference is flaky here)
 $p = proc_open('sleep 30', [1 => ['pipe','w']], $pipes);
 $s = proc_get_status($p); unset($s['pid']); var_dump($s);
 var_dump(proc_terminate($p));
 fclose($pipes[1]);
-usleep(100000);
-$s = proc_get_status($p); unset($s['pid']); var_dump($s);
+for ($i = 0; $i < 200; $i++) {
+    $s = proc_get_status($p);
+    if (!$s['running']) break;
+    usleep(50000);
+}
+unset($s['pid']); var_dump($s);
 var_dump(proc_close($p));
 
 // errors

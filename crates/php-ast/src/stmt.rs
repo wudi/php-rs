@@ -135,6 +135,8 @@ pub struct StaticVar {
 #[derive(Clone, PartialEq, Debug)]
 pub struct FuncDecl {
     pub attrs: Vec<Attribute>,
+    /// preceding doc comment (without the `/**` delimiters stripped)
+    pub doc: Option<Bytes>,
     pub by_ref: bool,
     pub name: Bytes,
     pub params: Vec<Param>,
@@ -153,6 +155,7 @@ pub enum ClassKind {
 #[derive(Clone, PartialEq, Debug)]
 pub struct ClassDecl {
     pub attrs: Vec<Attribute>,
+    pub doc: Option<Bytes>,
     pub kind: ClassKind,
     /// `None` for anonymous classes.
     pub name: Option<Bytes>,
@@ -169,6 +172,7 @@ pub struct ClassDecl {
 #[derive(Clone, PartialEq, Debug)]
 pub struct PropDecl {
     pub name: Bytes,
+    pub doc: Option<Bytes>,
     pub default: Option<Expr>,
     pub hooks: Option<Vec<PropertyHook>>,
 }
@@ -176,6 +180,7 @@ pub struct PropDecl {
 #[derive(Clone, PartialEq, Debug)]
 pub struct ClassConstDecl {
     pub name: Bytes,
+    pub doc: Option<Bytes>,
     pub value: Expr,
 }
 
@@ -197,6 +202,7 @@ pub enum TraitAdaptation {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Method {
     pub attrs: Vec<Attribute>,
+    pub doc: Option<Bytes>,
     pub modifiers: Modifiers,
     pub by_ref: bool,
     pub name: Bytes,

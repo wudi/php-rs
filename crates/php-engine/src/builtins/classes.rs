@@ -37,6 +37,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::reflection::REFLECTION_TYPE,
     &super::reflection::REFLECTION_NAMED_TYPE,
     &super::reflection::REFLECTION_ATTRIBUTE,
+    &super::reflection::REFLECTION_CLASS_CONSTANT,
     &super::reflection::REFLECTION_EXCEPTION,
     &super::curl::CURL_HANDLE,
     &super::curl::CURL_MULTI_HANDLE,

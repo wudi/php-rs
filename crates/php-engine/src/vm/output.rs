@@ -48,6 +48,9 @@ impl Vm {
         let Some(cb) = self.ob[level].callback.clone() else {
             return data;
         };
+        if self.ob[level].disabled {
+            return data;
+        }
         let mut flags = mode;
         if self.ob[level].flags & 0x100 == 0 {
             flags |= OB_START;
@@ -60,6 +63,14 @@ impl Vm {
             vec![Zval::Str(ZStr::new(data.clone())), Zval::Long(flags)],
         );
         self.ob.truncate(saved_len.max(level + 1));
+        // a handler that threw is disabled (main/output.c: FAILURE) and its
+        // buffer content passes through untouched
+        if self.exception.is_some() {
+            if let Some(b) = self.ob.get_mut(level) {
+                b.disabled = true;
+            }
+            return data;
+        }
         match r {
             Some(Zval::Bool(false)) => data,
             Some(v) => self.zval_to_bytes_silent(&v),
@@ -69,7 +80,7 @@ impl Vm {
 
     pub fn ob_flush_level(&mut self, level: usize, mode: i64) {
         let data = std::mem::take(&mut self.ob[level].data);
-        let out = self.ob_apply_handler(level, data, mode | OB_FLUSH);
+        let out = self.ob_apply_handler(level, data, mode);
         self.output_write_below(level, &out);
     }
 
@@ -102,6 +113,7 @@ impl Vm {
             chunk_size,
             flags,
             name,
+            disabled: false,
         });
     }
 

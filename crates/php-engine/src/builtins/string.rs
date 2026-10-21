@@ -45,15 +45,104 @@ fn strlen(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(s(args, 0).len() as i64)
 }
 
-fn urlencode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let mut out = Vec::new();
-    for b in s(args, 0).as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(*b),
-            b' ' => out.push(b'+'),
-            _ => out.extend_from_slice(format!("%{b:02X}").as_bytes()),
+/// ext/standard/url.c `php_url_encode_impl`; `raw` keeps `~` and encodes space.
+fn url_encode(st: &[u8], raw: bool) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(st.len());
+    for &c in st {
+        if !raw && c == b' ' {
+            out.push(b'+');
+        } else if (c < b'0' && c != b'-' && c != b'.')
+            || (c < b'A' && c > b'9')
+            || (c > b'Z' && c < b'a' && c != b'_')
+            || (c > b'z' && (!raw || c != b'~'))
+        {
+            out.push(b'%');
+            out.push(HEX[(c >> 4) as usize]);
+            out.push(HEX[(c & 15) as usize]);
+        } else {
+            out.push(c);
         }
     }
+    out
+}
+
+/// `php_url_decode_ex`; `plus` maps `+` to space.
+fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(st.len());
+    let mut i = 0;
+    while i < st.len() {
+        let c = st[i];
+        if plus && c == b'+' {
+            out.push(b' ');
+        } else if c == b'%'
+            && i + 2 < st.len()
+            && st[i + 1].is_ascii_hexdigit()
+            && st[i + 2].is_ascii_hexdigit()
+        {
+            let hex = |b: u8| (b as char).to_digit(16).unwrap() as u8;
+            out.push(hex(st[i + 1]) << 4 | hex(st[i + 2]));
+            i += 2;
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn urlencode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    zs(url_encode(&s(args, 0), false))
+}
+
+fn rawurlencode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    zs(url_encode(&s(args, 0), true))
+}
+
+fn urldecode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    zs(url_decode(&s(args, 0), true))
+}
+
+fn rawurldecode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    zs(url_decode(&s(args, 0), false))
+}
+
+fn strtok(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let str = s(args, 0);
+    let tok = if has_arg(args, 1) {
+        s(args, 1)
+    } else {
+        str.clone()
+    };
+    if has_arg(args, 1) {
+        vm.ext.strtok = Some((str.to_vec(), 0));
+    } else if vm.ext.strtok.is_none() {
+        vm.warn("strtok(): Both arguments must be provided when starting tokenization");
+        return Zval::Bool(false);
+    }
+    let Some((src, pos)) = vm.ext.strtok.as_mut() else {
+        return Zval::Bool(false);
+    };
+    let is_delim = |b: u8| tok.as_bytes().contains(&b);
+    let mut p = *pos;
+    if p >= src.len() {
+        // past the end: false, but the state stays set (Zend only frees it
+        // when the delimiter skip runs off the end)
+        return Zval::Bool(false);
+    }
+    while p < src.len() && is_delim(src[p]) {
+        p += 1;
+    }
+    if p >= src.len() {
+        vm.ext.strtok = None;
+        return Zval::Bool(false);
+    }
+    let start = p;
+    while p < src.len() && !is_delim(src[p]) {
+        p += 1;
+    }
+    let out = src[start..p].to_vec();
+    *pos = p + 1;
     zs(out)
 }
 
@@ -481,7 +570,7 @@ fn explode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         i64::MAX
     };
     if sep.is_empty() {
-        vm.arg_value_error(1, "cannot be empty");
+        vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
     let mut parts: Vec<Vec<u8>> = Vec::new();
@@ -728,7 +817,7 @@ fn substr_count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let h = s(args, 0);
     let n = s(args, 1);
     if n.is_empty() {
-        vm.arg_value_error(2, "cannot be empty");
+        vm.arg_value_error(2, "must not be empty");
         return Zval::Null;
     }
     let off = l(args, 2, 0);
@@ -1090,7 +1179,7 @@ fn wordwrap(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let cut = b(args, 3, false);
     if brk.is_empty() {
-        vm.arg_value_error(3, "cannot be empty");
+        vm.arg_value_error(3, "must not be empty");
         return Zval::Null;
     }
     if width == 0 && cut {
@@ -1151,12 +1240,96 @@ fn chunk_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be greater than 0");
         return Zval::Null;
     }
+    if n as usize > st.len() {
+        // BC: shorter-than-chunk strings come back with just the ending
+        let mut out = st.to_vec();
+        out.extend_from_slice(&end);
+        return zs(out);
+    }
+    if st.is_empty() {
+        return zs(Vec::new());
+    }
     let mut out = Vec::new();
     for c in st.chunks(n as usize) {
         out.extend_from_slice(c);
         out.extend_from_slice(&end);
     }
     zs(out)
+}
+
+fn str_increment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let st = s(args, 0);
+    if st.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
+    if !st.iter().all(|c| c.is_ascii_alphanumeric()) {
+        vm.arg_value_error(1, "must be composed only of alphanumeric ASCII characters");
+        return Zval::Null;
+    }
+    let mut v = st.to_vec();
+    let mut carry = true;
+    let mut pos = v.len();
+    while carry && pos > 0 {
+        pos -= 1;
+        let c = v[pos];
+        if c == b'z' || c == b'Z' || c == b'9' {
+            v[pos] = if c == b'9' { b'0' } else { c - 25 };
+        } else {
+            v[pos] += 1;
+            carry = false;
+        }
+    }
+    if carry {
+        let first = if v[0] == b'0' { b'1' } else { v[0] };
+        v.insert(0, first);
+    }
+    zs(v)
+}
+
+fn str_decrement(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let st = s(args, 0);
+    if st.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
+    if !st.iter().all(|c| c.is_ascii_alphanumeric()) {
+        vm.arg_value_error(1, "must be composed only of alphanumeric ASCII characters");
+        return Zval::Null;
+    }
+    if st[0] == b'0' {
+        let m = format!(
+            "\"{}\" is out of decrement range",
+            String::from_utf8_lossy(&st)
+        );
+        vm.arg_value_error(1, &m);
+        return Zval::Null;
+    }
+    let mut v = st.to_vec();
+    let mut carry = true;
+    let mut pos = v.len();
+    while carry && pos > 0 {
+        pos -= 1;
+        let c = v[pos];
+        if c == b'a' || c == b'A' || c == b'0' {
+            v[pos] = if c == b'0' { b'9' } else { c + 25 };
+        } else {
+            v[pos] -= 1;
+            carry = false;
+        }
+    }
+    if carry || (v[0] == b'0' && v.len() > 1) {
+        if v.len() == 1 {
+            let m = format!(
+                "\"{}\" is out of decrement range",
+                String::from_utf8_lossy(&st)
+            );
+            vm.arg_value_error(1, &m);
+            return Zval::Null;
+        }
+        v.remove(0);
+    }
+    zs(v)
 }
 
 fn bin2hex(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -2033,32 +2206,301 @@ fn stripcslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn strip_tags(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strip_tags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
-    let mut out = Vec::new();
-    let mut depth = 0;
-    let mut in_quote: Option<u8> = None;
-    for &c in st.iter() {
-        if depth > 0 {
-            match in_quote {
-                Some(q) if c == q => in_quote = None,
-                Some(_) => {}
-                None => match c {
-                    b'"' | b'\'' => in_quote = Some(c),
-                    b'<' => depth += 1,
-                    b'>' => depth -= 1,
-                    _ => {}
-                },
+    let allow = match args.get(1).map(|v| v.deref()) {
+        Some(Zval::Arr(a)) => {
+            let mut tags = Vec::new();
+            for (_, v) in a.iter() {
+                tags.push(b'<');
+                tags.extend_from_slice(&vm.zval_to_bytes_silent(v));
+                tags.push(b'>');
             }
-            continue;
+            Some(tags)
         }
-        if c == b'<' {
-            depth = 1;
-            continue;
+        Some(Zval::Str(a)) => Some(a.to_vec()),
+        _ => None,
+    };
+    zs(strip_tags_ex(&st, allow.as_deref()))
+}
+
+/// `php_tag_find`: normalize the tag, then look for it as a substring of the
+/// (lowercased) allowed-tag set.
+fn tag_allowed(tag: &[u8], set: &[u8]) -> bool {
+    let mut norm = Vec::with_capacity(tag.len());
+    let mut state = 0;
+    for (i, &c) in tag.iter().enumerate() {
+        match c {
+            b'<' => norm.push(c),
+            b'>' => break,
+            _ => {
+                if !c.is_ascii_whitespace() {
+                    state = 1;
+                    let prev = if i > 0 { tag[i - 1] } else { 0 };
+                    let next = tag.get(i + 1).copied().unwrap_or(0);
+                    if c != b'/' || (prev != b'<' && next != b'>') {
+                        norm.push(c.to_ascii_lowercase());
+                    }
+                } else if state == 1 {
+                    break;
+                }
+            }
         }
-        out.push(c);
     }
-    zs(out)
+    norm.push(b'>');
+    set.windows(norm.len()).any(|w| w == norm.as_slice())
+}
+
+/// `php_strip_tags_ex` (ext/standard/string.c).
+fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
+    let allow = allow.map(|a| a.to_ascii_lowercase());
+    let allow = allow.as_deref();
+    let buf = st;
+    let end = buf.len();
+    let mut rp: Vec<u8> = Vec::with_capacity(end);
+    let mut tbuf: Vec<u8> = Vec::new();
+    let mut p = 0usize;
+    let mut lc = 0u8;
+    let mut br: i32 = 0;
+    let mut depth: i32 = 0;
+    let mut in_q = 0u8;
+    let mut state = 0u8;
+    let mut is_xml = false;
+    let at = |i: usize| -> u8 { buf.get(i).copied().unwrap_or(0) };
+    'outer: loop {
+        match state {
+            0 => loop {
+                if p >= end {
+                    break 'outer;
+                }
+                let c = buf[p];
+                match c {
+                    0 => {}
+                    b'<' => {
+                        if in_q != 0 {
+                        } else if at(p + 1).is_ascii_whitespace() {
+                            rp.push(c);
+                        } else {
+                            lc = b'<';
+                            state = 1;
+                            if allow.is_some() {
+                                tbuf.push(b'<');
+                            }
+                            p += 1;
+                            continue 'outer;
+                        }
+                    }
+                    b'>' => {
+                        if depth != 0 {
+                            depth -= 1;
+                        } else if in_q == 0 {
+                            rp.push(c);
+                        }
+                    }
+                    _ => rp.push(c),
+                }
+                p += 1;
+            },
+            1 => loop {
+                if p >= end {
+                    break 'outer;
+                }
+                let c = buf[p];
+                let reg = |tbuf: &mut Vec<u8>, c: u8| {
+                    if allow.is_some() {
+                        tbuf.push(c);
+                    }
+                };
+                match c {
+                    0 => {}
+                    b'<' => {
+                        if in_q != 0 {
+                        } else if at(p + 1).is_ascii_whitespace() {
+                            reg(&mut tbuf, c);
+                        } else {
+                            depth += 1;
+                        }
+                    }
+                    b'>' => {
+                        if depth != 0 {
+                            depth -= 1;
+                        } else if in_q == 0 {
+                            lc = b'>';
+                            if is_xml && p >= 1 && buf[p - 1] == b'-' {
+                            } else {
+                                in_q = 0;
+                                state = 0;
+                                is_xml = false;
+                                if let Some(set) = allow {
+                                    tbuf.push(b'>');
+                                    if tag_allowed(&tbuf, set) {
+                                        rp.extend_from_slice(&tbuf);
+                                    }
+                                    tbuf.clear();
+                                }
+                                p += 1;
+                                continue 'outer;
+                            }
+                        }
+                    }
+                    b'"' | b'\'' => {
+                        if p != 0 && (in_q == 0 || c == in_q) {
+                            in_q = if in_q != 0 { 0 } else { c };
+                        }
+                        reg(&mut tbuf, c);
+                    }
+                    b'!' => {
+                        if p >= 1 && buf[p - 1] == b'<' {
+                            state = 3;
+                            lc = c;
+                            p += 1;
+                            continue 'outer;
+                        }
+                        reg(&mut tbuf, c);
+                    }
+                    b'?' => {
+                        if p >= 1 && buf[p - 1] == b'<' {
+                            br = 0;
+                            state = 2;
+                            p += 1;
+                            continue 'outer;
+                        }
+                        reg(&mut tbuf, c);
+                    }
+                    _ => reg(&mut tbuf, c),
+                }
+                p += 1;
+            },
+            2 => loop {
+                if p >= end {
+                    break 'outer;
+                }
+                let c = buf[p];
+                match c {
+                    b'(' => {
+                        if lc != b'"' && lc != b'\'' {
+                            lc = b'(';
+                            br += 1;
+                        }
+                    }
+                    b')' => {
+                        if lc != b'"' && lc != b'\'' {
+                            lc = b')';
+                            br -= 1;
+                        }
+                    }
+                    b'>' => {
+                        if depth != 0 {
+                            depth -= 1;
+                        } else if in_q == 0 && br == 0 && p >= 1 && lc != b'"' && buf[p - 1] == b'?'
+                        {
+                            in_q = 0;
+                            state = 0;
+                            tbuf.clear();
+                            p += 1;
+                            continue 'outer;
+                        }
+                    }
+                    b'"' | b'\'' => {
+                        if p >= 1 && buf[p - 1] != b'\\' {
+                            if lc == c {
+                                lc = 0;
+                            } else if lc != b'\\' {
+                                lc = c;
+                            }
+                            if p != 0 && (in_q == 0 || c == in_q) {
+                                in_q = if in_q != 0 { 0 } else { c };
+                            }
+                        }
+                    }
+                    b'l' | b'L' => {
+                        // `<?xml` switches back to HTML state
+                        if state == 2
+                            && p > 4
+                            && (buf[p - 1] == b'm' || buf[p - 1] == b'M')
+                            && (buf[p - 2] == b'x' || buf[p - 2] == b'X')
+                            && buf[p - 3] == b'?'
+                            && buf[p - 4] == b'<'
+                        {
+                            state = 1;
+                            is_xml = true;
+                            p += 1;
+                            continue 'outer;
+                        }
+                    }
+                    _ => {}
+                }
+                p += 1;
+            },
+            3 => loop {
+                if p >= end {
+                    break 'outer;
+                }
+                let c = buf[p];
+                match c {
+                    b'>' => {
+                        if depth != 0 {
+                            depth -= 1;
+                        } else if in_q == 0 {
+                            in_q = 0;
+                            state = 0;
+                            tbuf.clear();
+                            p += 1;
+                            continue 'outer;
+                        }
+                    }
+                    b'"' | b'\'' => {
+                        if p != 0 && buf[p - 1] != b'\\' && (in_q == 0 || c == in_q) {
+                            in_q = if in_q != 0 { 0 } else { c };
+                        }
+                    }
+                    b'-' => {
+                        if p >= 2 && buf[p - 1] == b'-' && buf[p - 2] == b'!' {
+                            state = 4;
+                            p += 1;
+                            continue 'outer;
+                        }
+                    }
+                    b'E' | b'e' => {
+                        // `<!DOCTYPE` exception
+                        if p > 6
+                            && (buf[p - 1] == b'p' || buf[p - 1] == b'P')
+                            && (buf[p - 2] == b'y' || buf[p - 2] == b'Y')
+                            && (buf[p - 3] == b't' || buf[p - 3] == b'T')
+                            && (buf[p - 4] == b'c' || buf[p - 4] == b'C')
+                            && (buf[p - 5] == b'o' || buf[p - 5] == b'O')
+                            && (buf[p - 6] == b'd' || buf[p - 6] == b'D')
+                        {
+                            state = 1;
+                            p += 1;
+                            continue 'outer;
+                        }
+                    }
+                    _ => {}
+                }
+                p += 1;
+            },
+            _ => {
+                while p < end {
+                    if buf[p] == b'>'
+                        && in_q == 0
+                        && p >= 2
+                        && buf[p - 1] == b'-'
+                        && buf[p - 2] == b'-'
+                    {
+                        in_q = 0;
+                        state = 0;
+                        tbuf.clear();
+                        p += 1;
+                        continue 'outer;
+                    }
+                    p += 1;
+                }
+                break;
+            }
+        }
+    }
+    rp
 }
 
 fn lcg_value(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -2084,9 +2526,21 @@ fn uniqid(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut out = s(args, 0).to_vec();
     out.extend_from_slice(format!("{:08x}{:05x}", d.as_secs(), d.subsec_micros()).as_bytes());
     if b(args, 1, false) {
-        out.extend_from_slice(format!(".{:08}", d.subsec_nanos() % 100_000_000).as_bytes());
+        // Zend appends "%.8F" of the microsecond fraction: `0.` + 8 digits
+        out.extend_from_slice(format!("0.{:08}", d.subsec_micros() * 100).as_bytes());
     }
     zs(out)
+}
+
+fn str_rot13(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    zs(s(args, 0)
+        .iter()
+        .map(|c| match c {
+            b'a'..=b'm' | b'A'..=b'M' => c + 13,
+            b'n'..=b'z' | b'N'..=b'Z' => c - 13,
+            _ => *c,
+        })
+        .collect())
 }
 
 fn str_word_count_unused(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -2145,6 +2599,10 @@ fn md5_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("strlen", strlen),
     ("urlencode", urlencode),
+    ("rawurlencode", rawurlencode),
+    ("urldecode", urldecode),
+    ("rawurldecode", rawurldecode),
+    ("strtok", strtok),
     ("str_repeat", str_repeat),
     ("substr", substr),
     ("strpos", strpos),
@@ -2216,6 +2674,9 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("nl_langinfo", nl_langinfo),
     ("count_chars", count_chars),
     ("str_shuffle", str_shuffle),
+    ("str_rot13", str_rot13),
+    ("str_increment", str_increment),
+    ("str_decrement", str_decrement),
 ];
 
 #[allow(dead_code)]

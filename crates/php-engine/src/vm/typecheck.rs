@@ -329,6 +329,16 @@ impl Vm {
             Ok(v) => Some(v),
             Err(v) => {
                 if self.exception.is_none() {
+                    // callable params report Zend's fcall-init diagnostics
+                    if internal && t.mask & crate::types::mask::CALLABLE != 0 {
+                        crate::builtins::funcs::callback_type_error(
+                            self,
+                            &v,
+                            argno,
+                            t.allows_null(),
+                        );
+                        return None;
+                    }
                     self.type_error(format!(
                         "{fname}(): Argument #{argno} (${pname}) must be of type {}, {} given",
                         t.to_string_plain(),

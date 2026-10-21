@@ -15,15 +15,21 @@ pub mod exec;
 pub mod fiber;
 pub mod fs;
 pub mod funcs;
+pub mod hash;
+pub mod highlight;
+pub mod html;
 pub mod json;
 pub mod lazy;
 pub mod locale;
 pub mod math;
 pub mod mbstring;
 pub mod output;
+pub mod pack;
 pub mod parse_error;
 pub mod pcre;
+pub mod phonetic;
 pub mod reflection;
+pub mod scanf;
 pub mod serialize;
 pub mod signature;
 pub mod spl_array;
@@ -108,6 +114,12 @@ pub struct ExtState {
 pub fn register(vm: &mut Vm) {
     let tables: &[&[(&str, BuiltinFn)]] = &[
         string::FUNCS,
+        highlight::FUNCS,
+        hash::FUNCS,
+        phonetic::FUNCS,
+        pack::FUNCS,
+        scanf::FUNCS,
+        html::FUNCS,
         array::FUNCS,
         var::FUNCS,
         serialize::FUNCS,

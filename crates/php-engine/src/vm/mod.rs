@@ -148,6 +148,9 @@ pub struct Frame {
     pub named_extra: Option<Box<ZArray>>,
     /// line of the op that called into this frame (for internal frames)
     pub call_line: u32,
+    /// `$this` of a constructor frame: if the ctor throws, Zend calls
+    /// `zend_object_store_ctor_failed` so the destructor is skipped.
+    pub ctor_this: Option<ZObj>,
     /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
     /// like Zend's ZEND_LIVE_SILENCE live ranges
     pub silence: Vec<(u32, i64)>,
@@ -178,6 +181,7 @@ impl Frame {
             iters: Vec::new(),
             named_extra: None,
             call_line: 0,
+            ctor_this: None,
         }
     }
 
@@ -212,6 +216,8 @@ pub struct ObBuffer {
     pub chunk_size: usize,
     pub flags: i64,
     pub name: ZStr,
+    /// PHP_OUTPUT_HANDLER_DISABLED: a handler that threw is no longer called
+    pub disabled: bool,
 }
 
 pub struct Vm {
@@ -621,15 +627,28 @@ impl Vm {
         for n in [&b"_GET"[..], b"_POST", b"_COOKIE", b"_FILES"] {
             *self.var_slot(0, n) = Zval::new_arr();
         }
+        // `variables_order` decides which superglobals are populated at all
+        let order = self
+            .ini
+            .get(b"variables_order".as_slice())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| b"EGPCS".to_vec());
+        let has = |c: u8| order.iter().any(|x| x.to_ascii_uppercase() == c);
         let mut env = ZArray::new();
-        for (k, v) in std::env::vars_os() {
-            use std::os::unix::ffi::OsStrExt;
-            env.set(
-                Key::from_bytes(k.as_bytes()),
-                Zval::Str(ZStr::from_slice(v.as_bytes())),
-            );
+        if has(b'E') {
+            for (k, v) in std::env::vars_os() {
+                use std::os::unix::ffi::OsStrExt;
+                env.set(
+                    Key::from_bytes(k.as_bytes()),
+                    Zval::Str(ZStr::from_slice(v.as_bytes())),
+                );
+            }
         }
-        let mut server = env.clone();
+        let mut server = if has(b'S') {
+            env.clone()
+        } else {
+            ZArray::new()
+        };
         let script = self
             .argv
             .first()
@@ -657,11 +676,29 @@ impl Vm {
         let argv: Vec<Zval> = self.argv.iter().map(|a| Zval::Str(a.clone())).collect();
         let argc = argv.len() as i64;
         let argv = Zval::arr(ZArray::from_list(argv));
-        server.set(Key::from_bytes(b"argv"), argv.clone());
-        server.set(Key::from_bytes(b"argc"), Zval::Long(argc));
-        *self.var_slot(0, b"_ENV") = Zval::arr(env);
+        // register_argc_argv adds argv/argc to $_SERVER
+        if has(b'S')
+            && self
+                .ini
+                .get(b"register_argc_argv".as_slice())
+                .map_or(true, |v| v.as_bytes() != b"0")
+        {
+            server.set(Key::from_bytes(b"argv"), argv.clone());
+            server.set(Key::from_bytes(b"argc"), Zval::Long(argc));
+        }
+        // a letter that is off still yields an (empty) superglobal, as Zend's
+        // auto-global initialisation does
+        *self.var_slot(0, b"_ENV") = if has(b'E') {
+            Zval::arr(env)
+        } else {
+            Zval::new_arr()
+        };
         *self.var_slot(0, b"_REQUEST") = Zval::new_arr();
-        *self.var_slot(0, b"_SERVER") = Zval::arr(server);
+        *self.var_slot(0, b"_SERVER") = if has(b'S') {
+            Zval::arr(server)
+        } else {
+            Zval::new_arr()
+        };
         *self.var_slot(0, b"argv") = argv;
         *self.var_slot(0, b"argc") = Zval::Long(argc);
     }
@@ -843,6 +880,48 @@ impl Vm {
     pub fn call_destructor(&mut self, o: &ZObj, d: &Rc<Func>) {
         if self.bailout {
             return;
+        }
+        // zend_objects_destroy_object: only callable from an accessible scope;
+        // during shutdown (no current execute data) it is skipped with a warning.
+        if d.flags & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED) != 0 {
+            let vis = objects::visibility_str(d.flags);
+            let name = o.class_name().to_string_lossy().to_string();
+            if self.in_shutdown {
+                // no current execute data: Zend warns and skips the destructor
+                self.error_at(
+                    errors::E::WARNING,
+                    &format!(
+                        "Call to {vis} {name}::__destruct() from global scope during shutdown ignored"
+                    ),
+                    ZStr::empty(),
+                    0,
+                );
+                return;
+            }
+            let scope = self.frames.last().and_then(|f| f.scope.clone());
+            let ok = match &scope {
+                None => false,
+                Some(s) => {
+                    if d.flags & crate::func::acc::PRIVATE != 0 {
+                        Some(s.id) == d.scope
+                    } else {
+                        match d.scope {
+                            Some(id) => {
+                                objects::check_protected(&crate::class::class_by_id(id), Some(s))
+                            }
+                            None => true,
+                        }
+                    }
+                }
+            };
+            if !ok {
+                let from = match &scope {
+                    Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                    None => "global scope".into(),
+                };
+                self.plain_error(format!("Call to {vis} {name}::__destruct() from {from}"));
+                return;
+            }
         }
         // a pending exception is preserved and chained like zend_objects_destroy_object
         let saved = self.exception.take();

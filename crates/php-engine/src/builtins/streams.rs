@@ -449,11 +449,67 @@ fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let v = arg(args, 0);
-    let Some(mut s) = stream_of(vm, &v) else {
+/// Shared body of `fwrite()`/`fprintf()`.
+pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: &str) -> Zval {
+    let Some(mut s) = stream_of(vm, v) else {
         return Zval::Bool(false);
     };
+    if !s.writable {
+        vm.notice(format!(
+            "{fname}(): Write of {n} bytes failed with errno=9 Bad file descriptor"
+        ));
+        return Zval::Bool(false);
+    }
+    let is_stdout = matches!(s.data, StreamData::Stdout);
+    drop(s);
+    if is_stdout {
+        // STDOUT shares the VM's output buffer so echo and fwrite interleave
+        vm.output_write(&data[..n]);
+        return Zval::Long(n as i64);
+    }
+    let mut s = stream_of(vm, v).unwrap();
+    match s.write(&data[..n], vm) {
+        Some(k) => Zval::Long(k as i64),
+        None => Zval::Bool(false),
+    }
+}
+
+fn fprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let f = match arg(args, 1) {
+        Zval::Str(s) => s.clone(),
+        _ => ZStr::empty(),
+    };
+    match super::string::php_sprintf(vm, &f, &args[2..], 2) {
+        Some(o) => {
+            let n = o.len();
+            stream_write(vm, &v, &o, n, "fprintf")
+        }
+        None => Zval::Null,
+    }
+}
+
+fn vfprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let f = match arg(args, 1) {
+        Zval::Str(s) => s.clone(),
+        _ => ZStr::empty(),
+    };
+    let a: Vec<Zval> = match arg(args, 2) {
+        Zval::Arr(a) => a.values().cloned().collect(),
+        _ => Vec::new(),
+    };
+    match super::string::php_sprintf(vm, &f, &a, -1) {
+        Some(o) => {
+            let n = o.len();
+            stream_write(vm, &v, &o, n, "vfprintf")
+        }
+        None => Zval::Null,
+    }
+}
+
+fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
     let data = vm.zval_to_bytes_silent(&arg(args, 1));
     let n = if has_arg(args, 2) {
         let l = crate::vm::ops::to_long(&arg(args, 2));
@@ -465,24 +521,7 @@ fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         data.len()
     };
-    if !s.writable {
-        vm.notice(format!(
-            "fwrite(): Write of {n} bytes failed with errno=9 Bad file descriptor"
-        ));
-        return Zval::Bool(false);
-    }
-    let is_stdout = matches!(s.data, StreamData::Stdout);
-    drop(s);
-    if is_stdout {
-        // STDOUT shares the VM's output buffer so echo and fwrite interleave
-        vm.output_write(&data[..n]);
-        return Zval::Long(n as i64);
-    }
-    let mut s = stream_of(vm, &v).unwrap();
-    match s.write(&data[..n], vm) {
-        Some(k) => Zval::Long(k as i64),
-        None => Zval::Bool(false),
-    }
+    stream_write(vm, &v, &data, n, "fwrite")
 }
 
 fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -630,6 +669,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("fgetc", fgetc),
     ("fgets", fgets),
     ("fwrite", fwrite),
+    ("fprintf", fprintf),
+    ("vfprintf", vfprintf),
     ("feof", feof),
     ("fclose", fclose),
     ("ftell", ftell),

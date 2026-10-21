@@ -86,14 +86,120 @@ fn is_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(r)
 }
 
+/// The ZPP failure text for a `callable` argument (nullable ones say
+/// "must be a valid callback or null").
+pub(crate) fn callback_type_error(vm: &mut Vm, cb: &Zval, argno: usize, nullable: bool) {
+    let what = if nullable {
+        "must be a valid callback or null"
+    } else {
+        "must be a valid callback"
+    };
+    let reason = validate_reason(vm, cb, argno).unwrap_or_else(|| "callable".to_string());
+    vm.arg_type_error(argno, &format!("{what}, {reason}"));
+}
+
+/// The `zend_fcall_info_init` diagnostic for a non-callable value.
+fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
+    match cb.deref() {
+        Zval::Str(s) => {
+            if let Some(p) = crate::vm::calls::find_double_colon(&s) {
+                let cname = &s[..p];
+                // ZPP's is_callable() already ran the autoloaders
+                let Some(ce) = vm.find_class_noload(cname) else {
+                    return Some(format!(
+                        "class \"{}\" not found",
+                        String::from_utf8_lossy(cname)
+                    ));
+                };
+                let mname = &s[p + 2..];
+                let lc = mname.to_ascii_lowercase();
+                let scope = vm.scope_of(vm.caller_frame_idx());
+                return match ce.methods.get(&lc[..]) {
+                    None => Some(format!(
+                        "class {} does not have a method \"{}\"",
+                        ce.name.to_string_lossy(),
+                        String::from_utf8_lossy(mname)
+                    )),
+                    Some(f)
+                        if f.flags & acc::PRIVATE != 0
+                            && f.scope != scope.as_ref().map(|s| s.id) =>
+                    {
+                        Some(format!(
+                            "cannot access private method {}::{}()",
+                            ce.name.to_string_lossy(),
+                            f.name.to_string_lossy()
+                        ))
+                    }
+                    Some(f) if f.flags & acc::PROTECTED != 0 => Some(format!(
+                        "cannot access protected method {}::{}()",
+                        ce.name.to_string_lossy(),
+                        f.name.to_string_lossy()
+                    )),
+                    Some(_) => None,
+                };
+            }
+            Some(format!(
+                "function \"{}\" not found or invalid function name",
+                s.to_string_lossy()
+            ))
+        }
+        Zval::Arr(a) => {
+            if a.len() != 2 {
+                return Some("array callback must have exactly two members".into());
+            }
+            let (Some(t), Some(m)) = (a.get_int(0), a.get_int(1)) else {
+                return Some("array callback must have exactly two members".into());
+            };
+            // `zend_fcall_info_init` validates the class member first
+            let ce = match t.deref() {
+                Zval::Obj(o) => o.ce().clone(),
+                Zval::Str(cn) => match vm.find_class_noload(&cn) {
+                    Some(c) => c,
+                    None => {
+                        return Some(format!("class \"{}\" not found", cn.to_string_lossy()));
+                    }
+                },
+                _ => return Some("first array member is not a valid class name or object".into()),
+            };
+            let Zval::Str(mname) = m.deref() else {
+                return Some("second array member is not a valid method".into());
+            };
+            let lc = mname.to_ascii_lowercase();
+            let scope = vm.scope_of(vm.caller_frame_idx());
+            match ce.methods.get(&lc[..]) {
+                None => Some(format!(
+                    "class {} does not have a method \"{}\"",
+                    ce.name.to_string_lossy(),
+                    mname.to_string_lossy()
+                )),
+                Some(f)
+                    if f.flags & acc::PRIVATE != 0 && f.scope != scope.as_ref().map(|s| s.id) =>
+                {
+                    Some(format!(
+                        "cannot access private method {}::{}()",
+                        ce.name.to_string_lossy(),
+                        f.name.to_string_lossy()
+                    ))
+                }
+                Some(f) if f.flags & acc::PROTECTED != 0 => Some(format!(
+                    "cannot access protected method {}::{}()",
+                    ce.name.to_string_lossy(),
+                    f.name.to_string_lossy()
+                )),
+                Some(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let cb = arg(args, 0);
     let rest: Vec<Zval> = args[1..].iter().map(|v| v.deref()).collect();
+    // ZPP for the `callable` parameter already resolved it; resolve again only
+    // if it was not validated (e.g. forwarded from a dynamic call)
     let fi = vm.caller_frame_idx();
     let Some(call) = vm.callable_to_call(fi, &cb, false) else {
-        if vm.exception.is_some() {
-            // rethrow as TypeError like zend_fcall_info_init failure
-        }
         return Zval::Null;
     };
     // by-ref params get a warning and a copy
