@@ -562,10 +562,26 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
             let mut a = [Zval::from(name), Zval::from(value.as_str())];
             let _ = ini_set_impl(vm, &mut a, true);
             if vm.ini.get(name.as_bytes()).is_none() {
-                vm.ini.insert(ZStr::from(name), ZStr::from(value));
+                vm.ini.insert(ZStr::from(name), ZStr::from(value.clone()));
+            }
+            // main.c:2396: a set allow_url_include is deprecated
+            if name == "allow_url_include" && ini_on_value(&value) {
+                vm.error_at(
+                    crate::vm::E::DEPRECATED,
+                    "Directive 'allow_url_include' is deprecated",
+                    ZStr::from("Unknown"),
+                    0,
+                );
             }
         }
     }
+}
+
+fn ini_on_value(v: &str) -> bool {
+    !matches!(
+        v,
+        "" | "0" | "off" | "Off" | "false" | "no" | "None" | "none"
+    )
 }
 
 fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {

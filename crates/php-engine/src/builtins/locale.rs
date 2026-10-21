@@ -130,6 +130,21 @@ fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
+fn strcoll(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let s1 = vm.zval_to_bytes_silent(&arg(a, 0));
+    let s2 = vm.zval_to_bytes_silent(&arg(a, 1));
+    let (Ok(c1), Ok(c2)) = (
+        std::ffi::CString::new(s1.clone()),
+        std::ffi::CString::new(s2.clone()),
+    ) else {
+        // strcoll() stops at an embedded NUL: compare those prefixes
+        let p1: Vec<u8> = s1.iter().take_while(|&&c| c != 0).copied().collect();
+        let p2: Vec<u8> = s2.iter().take_while(|&&c| c != 0).copied().collect();
+        return Zval::Long(crate::vm::ops::strcmp_norm(&p1, &p2) as i64);
+    };
+    Zval::Long(unsafe { libc::strcoll(c1.as_ptr(), c2.as_ptr()) } as i64)
+}
+
 fn try_setlocale(cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
     let query = loc == b"0";
     if !query && loc.len() >= 255 {
@@ -158,4 +173,5 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("ctype_xdigit", ctype_xdigit),
     ("ctype_cntrl", ctype_cntrl),
     ("setlocale", setlocale),
+    ("strcoll", strcoll),
 ];

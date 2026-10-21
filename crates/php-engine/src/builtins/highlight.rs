@@ -113,12 +113,16 @@ fn highlight_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn highlight_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
-    let Ok(src) = std::fs::read(String::from_utf8_lossy(&path).as_ref()) else {
-        vm.warn(format!(
-            "highlight_file({}): Failed to open stream: No such file or directory",
-            String::from_utf8_lossy(&path)
-        ));
-        return Zval::Bool(false);
+    let src = match super::streams::open_for_scanning(vm, &path) {
+        Ok(s) => s,
+        Err(()) => {
+            // ZMSG_FAILED_HIGHLIGHT_FOPEN; the stream warning came first
+            vm.warn(format!(
+                "highlight_file(): Failed opening '{}' for highlighting",
+                String::from_utf8_lossy(&path)
+            ));
+            return Zval::Bool(false);
+        }
     };
     let o = highlight(vm, &src);
     if has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1)) {

@@ -81,11 +81,17 @@ fn temp_mode(mode: &[u8]) -> (bool, bool) {
 
 /// `data://` RFC2397: [mediatype][;base64],<data> (php_fopen_wrapper.c:641).
 fn data_url_decode(path: &[u8]) -> Result<Vec<u8>, String> {
+    // path is what follows "data:"; "//" is optional (memory.c:631)
+    let path = path.strip_prefix(b"//").unwrap_or(path);
     let Some(comma) = path.iter().position(|&b| b == b',') else {
-        return Err("rfc2397: illegal URL".into());
+        return Err("rfc2397: no comma in URL".into());
     };
     let (meta, data) = (&path[..comma], &path[comma + 1..]);
-    if meta.is_empty() || meta == b";base64" {
+    // parameters are only allowed after a mediatype (memory.c:668)
+    if !meta.is_empty() && !meta.contains(&b';') && !meta.contains(&b'/') {
+        return Err("rfc2397: illegal media type".into());
+    }
+    if meta.starts_with(b";") && !meta.starts_with(b";base64,") && meta != b";base64" {
         return Err("rfc2397: illegal media type".into());
     }
     let base64 = meta.ends_with(b";base64");
@@ -215,10 +221,77 @@ fn open_wrapper(
     readable: bool,
     writable: bool,
 ) -> Option<StreamData> {
+    open_wrapper_as(vm, path, mode, readable, writable, "fopen")
+}
+
+/// `zend_stream_fixup` -> `php_stream_open_wrapper_ex` for `highlight_file`:
+/// same wrappers and warnings, but the message names the caller.
+pub fn open_for_scanning(vm: &mut Vm, path: &[u8]) -> Result<Vec<u8>, ()> {
+    let lower = path.to_ascii_lowercase();
+    let shown = String::from_utf8_lossy(path);
+    // STREAM_OPEN_FOR_INCLUDE: a URL wrapper needs allow_url_include
+    if lower.starts_with(b"data:") && !ini_on(vm, "allow_url_include") {
+        vm.warn(
+            "highlight_file(): data:// wrapper is disabled in the server configuration by allow_url_include=0",
+        );
+        vm.warn(format!(
+            "highlight_file({shown}): Failed to open stream: no suitable wrapper could be found"
+        ));
+        return Err(());
+    }
+    if lower.starts_with(b"data:") {
+        return match data_url_decode(&path[5..]) {
+            Ok(buf) => Ok(buf),
+            Err(msg) => {
+                vm.warn(format!(
+                    "highlight_file({shown}): Failed to open stream: {msg}"
+                ));
+                Err(())
+            }
+        };
+    }
+    let Some(data) = open_wrapper_as(vm, path, b"rb", true, false, "highlight_file") else {
+        return Err(());
+    };
+    let mut s = Stream {
+        data,
+        path: ZStr::from_slice(path),
+        mode: ZStr::from_slice(b"rb"),
+        readable: true,
+        writable: false,
+        eof: false,
+        position: 0,
+    };
+    let mut out = Vec::new();
+    loop {
+        match s.read_exact_up_to(8192) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => out.extend_from_slice(&b),
+            None => return Err(()),
+        }
+    }
+    Ok(out)
+}
+
+fn ini_on(vm: &Vm, name: &str) -> bool {
+    match vm.ini.get(name.as_bytes()) {
+        Some(v) => !matches!(v.as_bytes(), b"" | b"0" | b"Off" | b"off" | b"false"),
+        None => false,
+    }
+}
+
+fn open_wrapper_as(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    readable: bool,
+    writable: bool,
+    fname: &str,
+) -> Option<StreamData> {
     let lower = path.to_ascii_lowercase();
     let shown = String::from_utf8_lossy(path);
     if lower.starts_with(b"php://") {
-        return open_php(vm, path, &lower[6..], &path[6..]);
+        return open_php(vm, path, &lower[6..], &path[6..], fname);
     }
     if lower.starts_with(b"data://") {
         return match data_url_decode(&path[7..]) {
@@ -230,7 +303,7 @@ fn open_wrapper(
             }),
             Err(msg) => {
                 // php_stream_wrapper_log_error -> wrapper error list -> caption
-                vm.warn(format!("fopen({shown}): Failed to open stream: {msg}"));
+                vm.warn(format!("{fname}({shown}): Failed to open stream: {msg}"));
                 None
             }
         };
@@ -241,10 +314,10 @@ fn open_wrapper(
         let rest = &path[7..];
         if !rest.starts_with(b"/") {
             vm.warn(format!(
-                "fopen(): Remote host file access not supported, {shown}"
+                "{fname}(): Remote host file access not supported, {shown}"
             ));
             vm.warn(format!(
-                "fopen({shown}): Failed to open stream: no suitable wrapper could be found"
+                "{fname}({shown}): Failed to open stream: no suitable wrapper could be found"
             ));
             return None;
         }
@@ -261,7 +334,7 @@ fn open_wrapper(
         // which tries to open the whole URL as a path (and fails with ENOENT).
         let scheme_end = lower.windows(3).position(|w| w == b"://").unwrap();
         vm.warn(format!(
-            "fopen(): Unable to find the wrapper \"{}\" - did you forget to enable it when you configured PHP?",
+            "{fname}(): Unable to find the wrapper \"{}\" - did you forget to enable it when you configured PHP?",
             String::from_utf8_lossy(&lower[..scheme_end])
         ));
     }
@@ -270,26 +343,51 @@ fn open_wrapper(
         .write(writable)
         .truncate(mode.starts_with(b"w"))
         .create(mode.starts_with(b"w") || mode.starts_with(b"a") || mode.starts_with(b"c"))
-        .open(std::ffi::OsStr::from_bytes(path))
+        .open(std::ffi::OsStr::from_bytes(&abs_path(vm, path)))
     {
         Ok(f) => Some(StreamData::File(f)),
         Err(e) => {
-            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
-            vm.warn(format!("fopen({shown}): Failed to open stream: {text}"));
+            let text = if path.len() >= 1023 {
+                // expand_filepath rejects MAXPATHLEN-1 with EINVAL (zend_virtual_cwd.c:1022)
+                os_error_text(libc::EINVAL)
+            } else {
+                e.raw_os_error().map(os_error_text).unwrap_or(e.to_string())
+            };
+            vm.warn(format!("{fname}({shown}): Failed to open stream: {text}"));
             None
         }
     }
 }
 
+/// PHP resolves relative paths against the VM cwd, not the process cwd.
+fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
+    if p.starts_with(b"/") {
+        p.to_vec()
+    } else {
+        let mut out = vm.cwd.as_bytes().to_vec();
+        if !out.ends_with(b"/") {
+            out.push(b'/');
+        }
+        out.extend_from_slice(p);
+        out
+    }
+}
+
 /// php:// sub-wrappers (ext/standard/php_fopen_wrapper.c:158).
 /// `lower`/`orig` are the URL part after `php://` (lowercased / original).
-fn open_php(vm: &mut Vm, path: &[u8], lower: &[u8], orig: &[u8]) -> Option<StreamData> {
+fn open_php(
+    vm: &mut Vm,
+    path: &[u8],
+    lower: &[u8],
+    orig: &[u8],
+    fname: &str,
+) -> Option<StreamData> {
     let shown = String::from_utf8_lossy(path);
     let fail = |vm: &mut Vm, msg: &str| {
         // wrapper log error + the generic caption (streams.c:2367)
-        vm.warn(format!("fopen(): {msg}"));
+        vm.warn(format!("{fname}(): {msg}"));
         vm.warn(format!(
-            "fopen({shown}): Failed to open stream: operation failed"
+            "{fname}({shown}): Failed to open stream: operation failed"
         ));
     };
     if lower.starts_with(b"temp") {
@@ -337,7 +435,7 @@ fn open_php(vm: &mut Vm, path: &[u8], lower: &[u8], orig: &[u8]) -> Option<Strea
             if fd < 0 {
                 let err = std::io::Error::last_os_error();
                 vm.warn(format!(
-                    "fopen({shown}): Failed to open stream: Error duping file descriptor {n}; possibly it doesn't exist: [{}]: {}",
+                    "{fname}({shown}): Failed to open stream: Error duping file descriptor {n}; possibly it doesn't exist: [{}]: {}",
                     err.raw_os_error().unwrap_or(0),
                     os_error_text(err.raw_os_error().unwrap_or(0))
                 ));
