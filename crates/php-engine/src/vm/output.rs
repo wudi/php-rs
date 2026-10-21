@@ -40,8 +40,8 @@ impl Vm {
 
     /// Write directly to the next level down (or stdout).
     fn output_write_below(&mut self, level: usize, b: &[u8]) {
-        // the buffer stack may have been torn down by a fatal inside a handler
-        match self.ob.get_mut(level.wrapping_sub(1)).filter(|_| level > 0) {
+        // a fatal inside the handler may have torn the whole stack down
+        match level.checked_sub(1).and_then(|i| self.ob.get_mut(i)) {
             Some(buf) => buf.data.extend_from_slice(b),
             None => {
                 let _ = self.out.write_all(b);
