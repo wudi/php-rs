@@ -273,6 +273,14 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"auto_prepend_file" => "",
         b"auto_append_file" => "",
         b"mbstring.language" => "neutral",
+        b"mbstring.internal_encoding" => "",
+        b"mbstring.detect_order" => "",
+        b"mbstring.encoding_translation" => "0",
+        b"mbstring.http_input" => "",
+        b"mbstring.http_output" => "",
+        b"mbstring.substitute_character" => "?",
+        b"mbstring.strict_detection" => "0",
+        b"mbstring.http_output_conv_mimetypes" => "^(text/|application/xhtml\\+xml)",
         b"zend.enable_gc" => "1",
         b"internal_encoding" => "",
         b"input_encoding" => "",
@@ -577,6 +585,32 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     }
 }
 
+/// C `strtol(s, NULL, 0)`, for INI handlers that parse codepoints
+fn ini_strtol(s: &str) -> Option<i64> {
+    let t = s.trim_start();
+    let (neg, t) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (radix, digits) = if t.starts_with("0x") || t.starts_with("0X") {
+        (16, &t[2..])
+    } else if t.starts_with('0') && t.len() > 1 {
+        (8, &t[1..])
+    } else {
+        (10, t)
+    };
+    let end = digits
+        .find(|c: char| !c.is_digit(radix as u32))
+        .unwrap_or(digits.len());
+    let end = digits[..end].trim_end_matches('\0').len();
+    if end == 0 {
+        return Some(0);
+    }
+    let v = i64::from_str_radix(&digits[..end], radix as u32).ok()?;
+    Some(if neg { -v } else { v })
+}
+
 fn ini_on_value(v: &str) -> bool {
     !matches!(
         v,
@@ -619,6 +653,54 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             vm.assertions = nv;
         }
         b"include_path" => vm.include_path = vs.clone(),
+        // OnUpdate_mbstring_internal_encoding: deprecated, and an unknown
+        // name falls back to UTF-8 with a startup warning
+        b"mbstring.internal_encoding" => {
+            vm.ext.mb_internal = None;
+            if !vs.is_empty() {
+                // the handler runs during module startup, which prefixes
+                // "PHP Startup: " to the message
+                let pfx = if startup { "PHP Startup: " } else { "" };
+                vm.error_at(
+                    crate::vm::E::DEPRECATED,
+                    &format!("{pfx}Use of mbstring.internal_encoding is deprecated"),
+                    ZStr::from("Unknown"),
+                    0,
+                );
+                match crate::builtins::mbstring::lookup(vs.as_bytes()) {
+                    Some(e) => vm.ext.mb_internal = Some(e),
+                    None => {
+                        vm.error_at(
+                            crate::vm::E::WARNING,
+                            &format!(
+                                "{pfx}Unknown encoding \"{}\" in ini setting",
+                                vs.to_string_lossy()
+                            ),
+                            ZStr::from("Unknown"),
+                            0,
+                        );
+                        vm.ext.mb_internal =
+                            Some(crate::builtins::mbstring::lookup(b"UTF-8").unwrap());
+                    }
+                }
+            }
+        }
+        b"mbstring.substitute_character" => {
+            let v = vs.to_ascii_lowercase();
+            vm.ext.mb_substitute = match v.as_bytes() {
+                b"none" => -1,
+                b"long" => -2,
+                b"entity" => -3,
+                b"" => 63,
+                _ => {
+                    // the INI handler uses strtol with base 0
+                    let c = ini_strtol(&vs.to_string_lossy())
+                        .unwrap_or_else(|| to_long(&Zval::Str(vs.clone())));
+                    vm.ext.mb_subst_char = c as u32;
+                    c
+                }
+            };
+        }
         // OnChangeMaxMemoryLimit: PHP_INI_SYSTEM, and it resets memory_limit
         b"max_memory_limit" => {
             if !startup {

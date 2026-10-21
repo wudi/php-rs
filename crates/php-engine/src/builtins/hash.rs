@@ -197,8 +197,11 @@ fn base64_decode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// ext/standard/quot_print.c
 fn quoted_printable_encode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    zs(qp_encode_pub(&s(vm, args, 0)))
+}
+
+pub(crate) fn qp_encode_pub(st: &[u8]) -> Vec<u8> {
     const MAXL: usize = 75;
-    let st = s(vm, args, 0);
     let mut out = Vec::with_capacity(st.len() + st.len() / 3);
     let mut i = 0;
     let mut lp = 0usize;
@@ -240,11 +243,14 @@ fn quoted_printable_encode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             out.push(c);
         }
     }
-    zs(out)
+    out
 }
 
 fn quoted_printable_decode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let st = s(vm, args, 0);
+    zs(qp_decode_pub(&s(vm, args, 0)))
+}
+
+pub(crate) fn qp_decode_pub(st: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
     let mut i = 0;
     while i < st.len() {
@@ -267,7 +273,7 @@ fn quoted_printable_decode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         out.push(st[i]);
         i += 1;
     }
-    zs(out)
+    out
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[

@@ -24,6 +24,7 @@ pub mod json;
 pub mod lazy;
 pub mod locale;
 pub mod math;
+pub mod mb_tables;
 pub mod mbstring;
 pub mod output;
 pub mod pack;
@@ -90,6 +91,19 @@ pub struct ExtState {
     /// JsonSerializable objects inside jsonSerialize() (ZEND_GUARD JSON)
     pub json_guard: Vec<usize>,
     pub preg_last_error: i64,
+    /// mbstring's current internal encoding (MBSTRG(current_internal_encoding))
+    pub mb_internal: Option<&'static mb_tables::Info>,
+    /// last encoding name passed to a function taking $encoding
+    /// (MBSTRG(last_used_encoding_name))
+    pub mb_last_encoding: Option<Vec<u8>>,
+    /// mb_detect_order() list (MBSTRG(current_detect_order_list))
+    pub mb_detect_order: Option<Vec<&'static mb_tables::Info>>,
+    /// mb_substitute_character()
+    pub mb_substitute: i64,
+    /// MBSTRG(current_filter_illegal_substchar), used with long/entity modes
+    pub mb_subst_char: u32,
+    /// MBSTRG(illegalchars)
+    pub mb_illegal_chars: i64,
     pub strtok: Option<(Vec<u8>, usize)>,
     pub clone_stack: Vec<*const crate::object::ZObject>,
     pub var_dump_depth: usize,

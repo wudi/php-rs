@@ -611,11 +611,14 @@ fn quoted_ok(cp: u32, flags: i64) -> bool {
     (cp != 0x27 || flags & QUOTE_SINGLE != 0) && (cp != 0x22 || flags & QUOTE_DOUBLE != 0)
 }
 
+/// `get_default_charset`: internal_encoding, then default_charset
 fn default_charset(vm: &Vm) -> Vec<u8> {
-    match vm.ini.get(b"default_charset".as_slice()) {
-        Some(v) if !v.is_empty() => v.to_vec(),
-        _ => b"UTF-8".to_vec(),
+    for k in [b"internal_encoding".as_slice(), b"default_charset"] {
+        if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty()) {
+            return v.to_vec();
+        }
     }
+    b"UTF-8".to_vec()
 }
 
 fn charset_arg(vm: &mut Vm, args: &[Zval]) -> Charset {

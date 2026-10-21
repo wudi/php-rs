@@ -66,10 +66,23 @@ pub fn unescape_single(text: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Encodes by hand like `zend_scan_escape_string`: surrogates come out as
+/// CESU-8 rather than being rejected.
 fn push_utf8(out: &mut Vec<u8>, cp: u32) {
-    if let Some(c) = char::from_u32(cp) {
-        let mut buf = [0u8; 4];
-        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    match cp {
+        0x80..=0x7FF => out.extend_from_slice(&[(cp >> 6) as u8 | 0xC0, (cp & 0x3F) as u8 | 0x80]),
+        0x800..=0xFFFF => out.extend_from_slice(&[
+            (cp >> 12) as u8 | 0xE0,
+            ((cp >> 6) & 0x3F) as u8 | 0x80,
+            (cp & 0x3F) as u8 | 0x80,
+        ]),
+        0x1_0000..=0x10_FFFF => out.extend_from_slice(&[
+            (cp >> 18) as u8 | 0xF0,
+            ((cp >> 12) & 0x3F) as u8 | 0x80,
+            ((cp >> 6) & 0x3F) as u8 | 0x80,
+            (cp & 0x3F) as u8 | 0x80,
+        ]),
+        _ => out.push(cp as u8),
     }
 }
 
@@ -173,5 +186,7 @@ mod tests {
         );
         assert_eq!(unescape_double(br#"\""#, 0), br#"\""#);
         assert_eq!(unescape_double(br"\q\x", b'"'), br"\q\x");
+        // surrogates are emitted as CESU-8, not dropped
+        assert_eq!(unescape_double(br"\u{d800}", b'"'), b"\xed\xa0\x80");
     }
 }
