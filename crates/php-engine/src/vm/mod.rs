@@ -236,6 +236,10 @@ pub struct Vm {
     /// fatal error raised: stop executing
     pub bailout: bool,
     pub ob: Vec<ObBuffer>,
+    /// OG(running): an output handler is executing, so ob_* is locked
+    pub ob_running: bool,
+    /// PHP_OUTPUT_HANDLER_PRODUCED_OUTPUT: the running handler echoed
+    pub ob_produced_output: bool,
     pub out: std::io::BufWriter<std::io::Stdout>,
     /// bytes written to the real stdout so far
     pub headers_sent: bool,
@@ -321,6 +325,8 @@ impl Vm {
             exit_status: 0,
             bailout: false,
             ob: Vec::new(),
+            ob_running: false,
+            ob_produced_output: false,
             out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
             headers_sent: false,
             error_reporting: E::ALL,
@@ -468,6 +474,24 @@ impl Vm {
     /// The innermost frame running user code.
     pub fn user_frame_idx(&self) -> Option<usize> {
         self.frames.iter().rposition(|f| f.is_user())
+    }
+
+    /// `php_output_lock_error(PHP_OUTPUT_HANDLER_START)`: starting a buffer
+    /// from inside an output handler is fatal (main/output.c:768).
+    pub fn ob_start_locked(&mut self, fname: &str) -> bool {
+        if !self.ob_running {
+            return false;
+        }
+        // php_output_deactivate() drops every buffer and clears OG(running), so
+        // the handler's own output goes straight out
+        self.ob.clear();
+        self.ob_running = false;
+        self.fatal_at(
+            &format!("{fname}(): Cannot use output buffering in output buffering display handlers"),
+            self.current_location().0,
+            self.current_location().1,
+        );
+        true
     }
 
     /// Whether a boolean ini directive is on.

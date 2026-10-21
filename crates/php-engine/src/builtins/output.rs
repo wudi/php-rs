@@ -8,6 +8,9 @@ use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    if vm.ob_start_locked("ob_start") {
+        return Zval::Null;
+    }
     let cb = if has_arg(args, 0) && !arg(args, 0).is_null() {
         Some(arg(args, 0))
     } else {

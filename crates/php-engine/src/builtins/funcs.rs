@@ -277,20 +277,35 @@ pub fn closure_debug_info(vm: &mut Vm, o: &ZObj) -> ZArray {
             c.fake,
         )
     });
-    let Some((f, this, statics, _fake)) = info else {
+    let Some((f, this, statics, fake)) = info else {
         return a;
     };
-    let name = match f.scope {
-        Some(s) if !f.is_closure() => {
-            let mut v = crate::class::class_by_id(s).name.to_vec();
-            v.extend_from_slice(b"::");
-            v.extend_from_slice(&f.name);
-            ZStr::new(v)
-        }
-        _ => f.name.clone(),
-    };
-    a.set(Key::from("name"), Zval::Str(name));
-    if let Some(oa) = f.op_array() {
+    if fake {
+        // ZEND_ACC_FAKE_CLOSURE: the dump says "function", and file/line are
+        // omitted (zend_closures.c:614)
+        let name = match f.scope {
+            Some(s) => {
+                let mut v = crate::class::class_by_id(s).name.to_vec();
+                v.extend_from_slice(b"::");
+                v.extend_from_slice(&f.name);
+                ZStr::new(v)
+            }
+            None => f.name.clone(),
+        };
+        a.set(Key::from("function"), Zval::Str(name));
+    } else {
+        let name = match f.scope {
+            Some(s) if !f.is_closure() => {
+                let mut v = crate::class::class_by_id(s).name.to_vec();
+                v.extend_from_slice(b"::");
+                v.extend_from_slice(&f.name);
+                ZStr::new(v)
+            }
+            _ => f.name.clone(),
+        };
+        a.set(Key::from("name"), Zval::Str(name));
+    }
+    if !fake && let Some(oa) = f.op_array() {
         if !oa.filename.is_empty() {
             a.set(Key::from("file"), Zval::Str(oa.filename.clone()));
             a.set(Key::from("line"), Zval::Long(f.line_start as i64));

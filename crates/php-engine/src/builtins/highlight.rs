@@ -140,6 +140,9 @@ fn strip(src: &[u8]) -> Vec<u8> {
 
 fn php_strip_whitespace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    if vm.ob_start_locked("php_strip_whitespace") {
+        return Zval::Null;
+    }
     match super::streams::open_for_scanning(vm, &path, "php_strip_whitespace") {
         Some(src) => Zval::Str(ZStr::new(strip(&src))),
         None => Zval::Str(ZStr::empty()),
@@ -147,12 +150,16 @@ fn php_strip_whitespace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn highlight_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let want = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    if want && vm.ob_start_locked("highlight_string") {
+        return Zval::Null;
+    }
     let st = match arg(args, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
     };
     let o = highlight(vm, &st);
-    if has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1)) {
+    if want {
         return Zval::Str(ZStr::new(o));
     }
     vm.echo_bytes(&o);
@@ -161,6 +168,12 @@ fn highlight_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn highlight_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    if has_arg(args, 1)
+        && crate::vm::ops::truthy(&arg(args, 1))
+        && vm.ob_start_locked("highlight_file")
+    {
+        return Zval::Null;
+    }
     let src = match super::streams::open_for_scanning(vm, &path, "highlight_file") {
         Some(s) => s,
         None => {

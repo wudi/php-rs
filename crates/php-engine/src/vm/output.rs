@@ -18,6 +18,9 @@ impl Vm {
             return;
         }
         match self.ob.last_mut() {
+            // php_output_op drops output produced by a running handler, and
+            // reports it instead (main/output.c:990)
+            Some(_) if self.ob_running => self.ob_produced_output = true,
             Some(buf) => {
                 buf.data.extend_from_slice(b);
                 if buf.chunk_size > 0 && buf.data.len() >= buf.chunk_size {
@@ -25,6 +28,7 @@ impl Vm {
                     self.ob_flush_level(lvl, OB_WRITE);
                 }
             }
+            None if self.ob_running => self.ob_produced_output = true,
             None => {
                 let _ = self.out.write_all(b);
                 // plain_wrapper writes are unbuffered: each output call is
@@ -36,10 +40,12 @@ impl Vm {
 
     /// Write directly to the next level down (or stdout).
     fn output_write_below(&mut self, level: usize, b: &[u8]) {
-        if level == 0 {
-            let _ = self.out.write_all(b);
-        } else {
-            self.ob[level - 1].data.extend_from_slice(b);
+        // the buffer stack may have been torn down by a fatal inside a handler
+        match self.ob.get_mut(level.wrapping_sub(1)).filter(|_| level > 0) {
+            Some(buf) => buf.data.extend_from_slice(b),
+            None => {
+                let _ = self.out.write_all(b);
+            }
         }
     }
 
@@ -56,13 +62,27 @@ impl Vm {
             flags |= OB_START;
             self.ob[level].flags |= 0x100;
         }
-        // output from the handler itself is discarded (it runs "inside" the buffer)
+        // output from the handler itself is discarded (it runs "inside" the
+        // buffer) and the handler is disabled afterwards (main/output.c:982)
         let saved_len = self.ob.len();
+        let was_running = std::mem::replace(&mut self.ob_running, true);
         let r = self.call_value(
             &cb,
             vec![Zval::Str(ZStr::new(data.clone())), Zval::Long(flags)],
         );
+        self.ob_running = was_running;
         self.ob.truncate(saved_len.max(level + 1));
+        if self.ob_produced_output {
+            self.ob_produced_output = false;
+            let name = self.ob.get(level).map(|b| b.name.clone());
+            if let Some(name) = name {
+                self.ob[level].disabled = true;
+                self.deprecated(format!(
+                    "main(): Producing output from user output handler {} is deprecated",
+                    name.to_string_lossy()
+                ));
+            }
+        }
         // a handler that threw is disabled (main/output.c: FAILURE) and its
         // buffer content passes through untouched
         if self.exception.is_some() {
