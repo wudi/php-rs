@@ -23,6 +23,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::enums::UNIT_ENUM,
     &super::enums::BACKED_ENUM,
     &super::classobj::STDCLASS,
+    &super::classobj::SENSITIVE_PARAMETER_VALUE,
     &super::fiber::FIBER,
     &super::fiber::FIBER_ERROR,
     &super::spl_array::ARRAY_OBJECT,
