@@ -84,6 +84,34 @@ pub fn lookup(name: &[u8]) -> Option<Enc> {
         })
 }
 
+/// `mbfl_name2encoding`'s `strlen(name)`: the name stops at a NUL byte.
+fn cstr(b: &[u8]) -> &[u8] {
+    &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
+}
+
+/// `php_mb_get_encoding`: the name is read as a C string, and a bad one is a
+/// ValueError. `None` means the caller must return without a value.
+fn get_encoding(vm: &mut Vm, name: &[u8], argno: usize) -> Option<Enc> {
+    let name = cstr(name);
+    match lookup(name) {
+        Some(e) => {
+            deprecate_codec(vm, e);
+            Some(e)
+        }
+        None => {
+            vm.arg_error(
+                "ValueError",
+                argno,
+                &format!(
+                    "must be a valid encoding, \"{}\" given",
+                    String::from_utf8_lossy(name)
+                ),
+            );
+            None
+        }
+    }
+}
+
 fn utf8() -> Enc {
     lookup(b"UTF-8").unwrap()
 }
@@ -111,21 +139,8 @@ pub fn current(vm: &Vm) -> Enc {
 /// The encoding argument of the function `name`; None means a ValueError
 /// was raised.
 fn enc_arg(vm: &mut Vm, a: &[Zval], idx: usize, argno: usize) -> Option<Enc> {
-    let f = vm.current_function_name();
     match a.get(idx) {
-        Some(Zval::Str(s)) => match lookup(s.as_bytes()) {
-            Some(e) => {
-                deprecate_codec(vm, e);
-                Some(e)
-            }
-            None => {
-                vm.value_error(format!(
-                    "{f}(): Argument #{argno} ($encoding) must be a valid encoding, \"{}\" given",
-                    String::from_utf8_lossy(s.as_bytes())
-                ));
-                None
-            }
-        },
+        Some(Zval::Str(s)) => get_encoding(vm, s.as_bytes(), argno),
         _ => Some(current(vm)),
     }
 }
@@ -1483,7 +1498,17 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
         }
         Kind::Utf16Be => utf16_units(s, false),
         Kind::Utf16Le => utf16_units(s, true),
-        Kind::Ucs2 | Kind::Ucs2Be => ucs2_units(s, false),
+        // a leading BOM picks the byte order for UCS-2 (and is dropped)
+        Kind::Ucs2 => {
+            if s.starts_with(&[0xFF, 0xFE]) {
+                ucs2_units(&s[2..], true)
+            } else if s.starts_with(&[0xFE, 0xFF]) {
+                ucs2_units(&s[2..], false)
+            } else {
+                ucs2_units(s, false)
+            }
+        }
+        Kind::Ucs2Be => ucs2_units(s, false),
         Kind::Ucs2Le => ucs2_units(s, true),
         Kind::Utf32 => utf32_bom(s, false),
         Kind::Utf32Be => utf32_units(s, false, false),
@@ -1629,6 +1654,47 @@ struct Encoder {
     /// SJIS-mac: codepoints held back while a combining form or an Apple
     /// transcoding hint is still incomplete
     mac_pend: Vec<u32>,
+}
+
+/// The `mb_convert_buf` side of `mb_decode_mimeheader`: a codec output is
+/// collected and encoded by the `end` pass at finish. UUEncode still opens
+/// its stream there, so even empty input produces the `begin` line.
+struct CodecOut {
+    inner: Encoder,
+    /// the bytes (base64/qprint/uuencode) or codepoints (entities) to encode
+    pend: Vec<u32>,
+}
+
+impl CodecOut {
+    fn new(enc: Enc, mode: Mode) -> CodecOut {
+        CodecOut {
+            inner: Encoder::new(enc, mode),
+            pend: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, cp: u32) {
+        match self.inner.enc.kind {
+            Kind::Uuencode | Kind::Base64 | Kind::QPrint | Kind::HtmlEntities => self.pend.push(cp),
+            _ => self.inner.push(cp),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let kind = self.inner.enc.kind;
+        if !is_codec(kind) {
+            return self.inner.finish();
+        }
+        let CodecOut { mut inner, pend } = self;
+        if kind == Kind::Uuencode && pend.is_empty() {
+            // `!buf->state`: the `end` pass writes the header and a zero
+            // length byte, and there is no group left to close the line
+            inner.out.extend_from_slice(b"begin 0644 filename\n ");
+            return inner.out;
+        }
+        inner.out.extend_from_slice(&codec_encode(kind, &pend));
+        inner.finish()
+    }
 }
 
 impl Encoder {
@@ -1877,10 +1943,12 @@ impl Encoder {
         let e = self.enc;
         match e.kind {
             Kind::Utf8 => {
-                let c = char::from_u32(cp)?;
-                let mut buf = [0u8; 4];
-                self.out
-                    .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                // surrogates (from UCS-2/4 or numeric entities) are written
+                // out as ordinary 3-byte sequences, like mb_wchar_to_utf8
+                if cp >= 0x110000 {
+                    return None;
+                }
+                self.out.extend_from_slice(&utf8_bytes(cp));
                 Some(())
             }
             Kind::Utf7 => (cp < 0x110000).then(|| self.utf7(cp, false)),
@@ -2062,6 +2130,16 @@ impl Encoder {
             }
         }
         self.out
+    }
+}
+
+/// `mb_convert_buf_result`: output produced for UTF-8 is flagged valid
+/// (`IS_STR_VALID_UTF8`), even when it contains encoded surrogates.
+fn out_zstr(enc: Enc, bytes: Vec<u8>) -> ZStr {
+    if enc.kind == Kind::Utf8 {
+        ZStr::new_valid_utf8(bytes)
+    } else {
+        ZStr::new(bytes)
     }
 }
 
@@ -2516,6 +2594,42 @@ fn deprecate_codec(vm: &mut Vm, enc: Enc) {
     vm.deprecated(format!("{f}(): {msg}"));
 }
 
+/// `php_mb_parse_encoding_list` in INI context (`arg_num == 0`): a bad name
+/// warns and the setting keeps its old value. `startup` picks the message
+/// prefix, like every other startup diagnostic.
+pub(crate) fn ini_encoding_list(vm: &mut Vm, text: &[u8], startup: bool) -> Option<Vec<Enc>> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for n in text.split(|&c| c == b',') {
+        let n = n.trim_ascii();
+        // an empty entry compares as "auto": `strncasecmp(p, "auto", 0)`
+        if n.is_empty() || n.eq_ignore_ascii_case(b"auto") {
+            out.extend(detect_order(vm));
+        } else if let Some(e) = lookup(n) {
+            out.push(e);
+        } else {
+            let msg = format!(
+                "INI setting contains invalid encoding \"{}\"",
+                String::from_utf8_lossy(cstr(n))
+            );
+            if startup {
+                vm.error_at(
+                    crate::vm::E::WARNING,
+                    &format!("PHP Startup: {msg}"),
+                    ZStr::from("Unknown"),
+                    0,
+                );
+            } else {
+                vm.warn(format!("{}(): {msg}", vm.current_function_name()));
+            }
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn detect_order(vm: &Vm) -> Vec<Enc> {
     if let Some(list) = &vm.ext.mb_detect_order {
         return list.clone();
@@ -2541,31 +2655,49 @@ fn detect_order(vm: &Vm) -> Vec<Enc> {
 
 fn parse_encoding_list(vm: &mut Vm, v: &Zval, argno: usize, pname: &str) -> Option<Vec<Enc>> {
     let f = vm.current_function_name();
-    let names: Vec<Vec<u8>> = match v {
-        Zval::Arr(arr) => arr
-            .iter()
-            .map(|(_, x)| vm.zval_to_bytes_silent(x))
-            .collect(),
-        other => vm
-            .zval_to_bytes_silent(other)
-            .split(|&c| c == b',')
-            .map(|s| s.trim_ascii().to_vec())
-            .collect(),
-    };
+    // an array entry is read with `zval_try_get_tmp_string` (warning on an
+    // array, __toString on an object) and as a C string, so it stops at a NUL
+    // byte; the comma-separated form is split first. Names are checked one at
+    // a time, so the first bad one ends the walk.
     let mut out = Vec::new();
-    for n in names {
+    let mut add = |vm: &mut Vm, n: &[u8]| -> bool {
         if n.eq_ignore_ascii_case(b"auto") {
             out.extend(detect_order(vm));
-        } else if n.is_empty() {
-            continue;
-        } else if let Some(e) = lookup(&n) {
+            true
+        } else if let Some(e) = lookup(n) {
             out.push(e);
+            true
         } else {
             vm.value_error(format!(
                 "{f}(): Argument #{argno} (${pname}) contains invalid encoding \"{}\"",
-                String::from_utf8_lossy(&n)
+                String::from_utf8_lossy(cstr(n))
             ));
-            return None;
+            false
+        }
+    };
+    match v {
+        Zval::Arr(arr) => {
+            for (_, x) in arr.iter() {
+                let s = vm.to_zstr(x)?;
+                let b = s.as_bytes();
+                let n = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
+                if !add(vm, n) {
+                    return None;
+                }
+            }
+        }
+        other => {
+            let text = vm.zval_to_bytes_silent(other);
+            if text.is_empty() {
+                return Some(Vec::new());
+            }
+            for n in text.split(|&c| c == b',') {
+                // an empty entry compares as "auto": `strncasecmp(p, "auto", 0)`
+                let n = n.trim_ascii();
+                if !add(vm, if n.is_empty() { b"auto" } else { n }) {
+                    return None;
+                }
+            }
         }
     }
     Some(out)
@@ -2611,7 +2743,9 @@ fn guess_many(
         return None;
     }
     if list.len() == 1 {
-        if strict && strings.iter().any(|s| enc_check(list[0], s) == Some(false)) {
+        // `php_mb_check_encoding`: the encoding's own check, else a decode
+        // pass looking for bad input
+        if strict && strings.iter().any(|s| !valid(list[0], s)) {
             return None;
         }
         return Some(list[0]);
@@ -2645,7 +2779,7 @@ fn guess_many(
     for (i, (e, pre)) in cands.iter().enumerate() {
         let mut demerits = *pre;
         for s in strings {
-            for x in units(*e, s) {
+            for x in units(*e, skip_bom(*e, s)) {
                 if x.is_bad() {
                     if strict {
                         demerits = u64::MAX;
@@ -2660,8 +2794,6 @@ fn guess_many(
         if demerits == u64::MAX {
             continue;
         }
-        // shortcut: the BOM skip in start_string is not modelled; upgrade if
-        // detection of a BOM-prefixed string is wrong.
         let multiplier = if order_significant {
             1.0 + (0.3 * i as f64) / cands.len() as f64
         } else {
@@ -2673,6 +2805,17 @@ fn guess_many(
         }
     }
     best.map(|(i, _)| cands[i].0)
+}
+
+/// `start_string`: UTF-8 and the explicit-endian UTF-16 candidates skip their
+/// own byte order mark before scoring.
+fn skip_bom(e: Enc, s: &[u8]) -> &[u8] {
+    match e.kind {
+        Kind::Utf8 if s.starts_with(&[0xEF, 0xBB, 0xBF]) => &s[3..],
+        Kind::Utf16Be if s.starts_with(&[0xFE, 0xFF]) => &s[2..],
+        Kind::Utf16Le if s.starts_with(&[0xFF, 0xFE]) => &s[2..],
+        _ => s,
+    }
 }
 
 fn guess(s: &[u8], list: &[Enc], strict: bool, order_significant: bool) -> Option<Enc> {
@@ -2925,13 +3068,109 @@ fn mb_http_input(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 );
                 return Zval::Bool(false);
             }
-            Zval::Str(ZStr::from(match s.as_bytes()[0] {
-                b'G' | b'g' | b'P' | b'p' | b'C' | b'c' | b'S' | b's' => "UTF-8",
-                _ => "pass",
-            }))
+            match s.as_bytes()[0] {
+                b'G' | b'g' | b'P' | b'p' | b'C' | b'c' | b'S' | b's' => {
+                    Zval::Str(ZStr::from("UTF-8"))
+                }
+                b'I' | b'i' => Zval::arr(ZArray::from_list(
+                    mb_http_input_list(vm).into_iter().map(Zval::Str).collect(),
+                )),
+                // 'L': the list as a comma-separated string, false when unset
+                _ => {
+                    let list = mb_http_input_list(vm);
+                    if list.is_empty() {
+                        return Zval::Bool(false);
+                    }
+                    let mut out = Vec::new();
+                    for (i, n) in list.iter().enumerate() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        out.extend_from_slice(n.as_bytes());
+                    }
+                    Zval::Str(ZStr::new(out))
+                }
+            }
         }
         _ => Zval::Bool(false),
     }
+}
+
+/// `MBSTRG(http_input_list)`: the encodings mbstring.http_input holds, else
+/// the one `php_get_input_encoding()` names. An unknown name leaves it empty
+/// (`_php_mb_ini_mbstring_http_input_set` fails and the list stays unset).
+pub(crate) fn mb_http_input_list(vm: &Vm) -> Vec<ZStr> {
+    if let Some(list) = &vm.ext.mb_http_input {
+        return list.clone();
+    }
+    match encoding_or_pass(input_encoding_name(vm)) {
+        Some(Some(name)) => vec![name],
+        // `pass` is only listed when mbstring.http_input named it itself
+        _ => Vec::new(),
+    }
+}
+
+/// `_php_mb_ini_mbstring_http_input_set(php_get_input_encoding())`, run at
+/// startup: an unknown name warns.
+pub(crate) fn startup_http_input(vm: &mut Vm) {
+    let name = cstr(input_encoding_name(vm));
+    if encoding_or_pass(name).is_none() {
+        vm.error_at(
+            crate::vm::E::WARNING,
+            &format!(
+                "PHP Startup: INI setting contains invalid encoding \"{}\"",
+                String::from_utf8_lossy(name)
+            ),
+            ZStr::from("Unknown"),
+            0,
+        );
+    }
+}
+
+/// `php_get_input_encoding`: input_encoding, then default_charset, then UTF-8.
+pub(crate) fn input_encoding_name(vm: &Vm) -> &[u8] {
+    for k in [b"input_encoding".as_slice(), b"default_charset"] {
+        if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty()) {
+            return v.as_bytes();
+        }
+    }
+    b"UTF-8"
+}
+
+/// `_php_mb_ini_mbstring_internal_encoding_set`: an unknown name falls back
+/// to UTF-8 with a warning.
+pub(crate) fn set_internal_encoding(vm: &mut Vm, name: &[u8], startup: bool) {
+    match lookup(name) {
+        Some(e) => vm.ext.mb_internal = Some(e),
+        None => {
+            let msg = format!(
+                "Unknown encoding \"{}\" in ini setting",
+                String::from_utf8_lossy(cstr(name))
+            );
+            if startup {
+                vm.error_at(
+                    crate::vm::E::WARNING,
+                    &format!("PHP Startup: {msg}"),
+                    ZStr::from("Unknown"),
+                    0,
+                );
+            } else {
+                vm.warn(format!("{}(): {msg}", vm.current_function_name()));
+            }
+            vm.ext.mb_internal = Some(utf8());
+        }
+    }
+}
+
+/// `php_get_internal_encoding` by name: internal_encoding, default_charset,
+/// then UTF-8.
+pub(crate) fn internal_encoding_name(vm: &Vm) -> &[u8] {
+    for k in [b"internal_encoding".as_slice(), b"default_charset"] {
+        if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty()) {
+            return v.as_bytes();
+        }
+    }
+    b"UTF-8"
 }
 
 fn mb_list_encodings(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -3384,7 +3623,7 @@ fn mb_str_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let mut i = 0;
     while i < u.len() {
         let j = (i + n as usize).min(u.len());
-        out.push(Zval::Str(ZStr::new(encode(e, &u[i..j], m))));
+        out.push(Zval::Str(out_zstr(e, encode(e, &u[i..j], m))));
         i = j;
     }
     Zval::arr(ZArray::from_list(out))
@@ -3540,9 +3779,9 @@ fn strstr_common(vm: &mut Vm, a: &mut [Zval], reverse: bool, ci: bool) -> Zval {
     };
     let m = mode(vm);
     if before {
-        Zval::Str(ZStr::new(encode(e, &hu[..i], m)))
+        Zval::Str(out_zstr(e, encode(e, &hu[..i], m)))
     } else {
-        Zval::Str(ZStr::new(encode(e, &hu[i..], m)))
+        Zval::Str(out_zstr(e, encode(e, &hu[i..], m)))
     }
 }
 
@@ -3599,10 +3838,32 @@ fn utf8_form(u: &[Unit]) -> Vec<u8> {
     for x in u {
         if x.is_bad() {
             out.push(0xFF);
-        } else if let Some(c) = char::from_u32(x.cp) {
-            let mut b = [0u8; 4];
-            out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+        } else {
+            // BADUTF8 mode writes surrogates out like any other codepoint,
+            // keeping them distinct from each other
+            out.extend_from_slice(&utf8_bytes(x.cp));
         }
+    }
+    out
+}
+
+/// UTF-8 bytes for a codepoint, surrogates included.
+fn utf8_bytes(cp: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4);
+    if cp < 0x80 {
+        out.push(cp as u8);
+    } else if cp < 0x800 {
+        out.push(((cp >> 6) & 0x1F) as u8 | 0xC0);
+        out.push((cp & 0x3F) as u8 | 0x80);
+    } else if cp < 0x10000 {
+        out.push(((cp >> 12) & 0xF) as u8 | 0xE0);
+        out.push(((cp >> 6) & 0x3F) as u8 | 0x80);
+        out.push((cp & 0x3F) as u8 | 0x80);
+    } else if cp < 0x110000 {
+        out.push(((cp >> 18) & 0x7) as u8 | 0xF0);
+        out.push(((cp >> 12) & 0x3F) as u8 | 0x80);
+        out.push(((cp >> 6) & 0x3F) as u8 | 0x80);
+        out.push((cp & 0x3F) as u8 | 0x80);
     }
     out
 }
@@ -3742,7 +4003,7 @@ fn trim(vm: &mut Vm, a: &mut [Zval], mut sides: u8) -> Zval {
     // a fully trimmed string has left + right > len; Zend's huge size_t
     // length yields an empty substring
     let end = u.len().saturating_sub(right).max(left);
-    Zval::Str(ZStr::new(encode(e, &u[left..end], mode(vm))))
+    Zval::Str(out_zstr(e, encode(e, &u[left..end], mode(vm))))
 }
 
 /// `php_mb_ulcfirst`: case-map only the first character, keep the rest.
@@ -3853,7 +4114,7 @@ fn convert_case(vm: &mut Vm, st: &[u8], m: i64, e: Enc) -> Zval {
             }),
         }
     }
-    Zval::Str(ZStr::new(encode_cps(e, &cps, mode(vm))))
+    Zval::Str(out_zstr(e, encode_cps(e, &cps, mode(vm))))
 }
 
 /// LOWER: a capital sigma at the end of a word becomes final sigma.
@@ -3903,19 +4164,12 @@ fn final_sigma(u: &[Unit], i: usize) -> bool {
 
 fn mb_convert_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let to = match arg(a, 1) {
-        Zval::Str(s) => match lookup(s.as_bytes()) {
+        Zval::Str(s) => match get_encoding(vm, s.as_bytes(), 2) {
             Some(e) => e,
-            None => {
-                vm.value_error(format!(
-                    "mb_convert_encoding(): Argument #2 ($to_encoding) must be a valid encoding, \"{}\" given",
-                    String::from_utf8_lossy(s.as_bytes())
-                ));
-                return Zval::Bool(false);
-            }
+            None => return Zval::Bool(false),
         },
         _ => return Zval::Bool(false),
     };
-    deprecate_codec(vm, to);
     let list = if has_arg(a, 2) && !matches!(arg(a, 2), Zval::Null) {
         match parse_encoding_list(vm, &arg(a, 2), 3, "from_encoding") {
             Some(l) => l,
@@ -3945,7 +4199,7 @@ fn mb_convert_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             Zval::arr(out.unwrap_or_default())
         }
         _ => match convert_one(vm, to, &list, &input) {
-            Some(s) => Zval::Str(ZStr::new(s)),
+            Some(s) => Zval::Str(out_zstr(to, s)),
             None => Zval::Bool(false),
         },
     }
@@ -4016,33 +4270,54 @@ fn convert_recursive(
 }
 
 /// `mb_recursive_convert_variable`: convert every string in a variable in
-/// place (through the reference it was passed as). Returns true on a
-/// recursive reference.
-fn convert_variable(vm: &mut Vm, v: &Zval, from: Enc, to: Enc, seen: &mut Vec<usize>) -> bool {
-    match v {
-        Zval::Ref(r) => {
-            let cur = r.get();
-            let rec = convert_variable(vm, &cur, from, to, seen);
-            let new = match &cur {
-                Zval::Str(s) => Some(Zval::Str(ZStr::new(convert(vm, from, to, s.as_bytes())))),
-                Zval::Arr(a) => Some(Zval::arr(convert_arr(vm, a, from, to, seen))),
-                _ => None,
-            };
-            if let Some(n) = new {
-                r.set(n);
+/// place. Returns true on a recursive reference.
+///
+/// `v` is the zval to modify: a string replaces it outright (which, for a
+/// reference held by an array element or property slot, drops that reference
+/// instead of writing through it), an array is separated first, and an object
+/// is modified where it lives.
+fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Vec<usize>) -> bool {
+    // ZVAL_DEREF: an array or object behind a reference is still reached
+    // through it, but a string is written to the slot itself.
+    if let Zval::Ref(r) = v {
+        let cur = r.get();
+        return match &cur {
+            Zval::Str(s) => {
+                *v = Zval::Str(out_zstr(to, convert(vm, from, to, s.as_bytes())));
+                false
             }
-            rec
+            Zval::Arr(_) | Zval::Obj(_) => {
+                let mut inner = cur;
+                let rec = convert_variable(vm, &mut inner, from, to, seen);
+                if !rec {
+                    r.set(inner);
+                }
+                rec
+            }
+            _ => false,
+        };
+    }
+    match v {
+        Zval::Str(s) => {
+            *v = Zval::Str(out_zstr(to, convert(vm, from, to, s.as_bytes())));
+            false
         }
+        // SEPARATE_ARRAY: the copy is converted and then stored back, so
+        // arrays shared with other variables are left untouched.
         Zval::Arr(a) => {
             let id = std::rc::Rc::as_ptr(a) as usize;
             if seen.contains(&id) {
                 return true;
             }
             seen.push(id);
-            let rec = a
-                .iter()
-                .any(|(_, v)| convert_variable(vm, v, from, to, seen));
+            let mut own = (**a).clone();
+            let rec = own
+                .values_mut()
+                .any(|x| convert_variable(vm, x, from, to, seen));
             seen.pop();
+            if !rec {
+                *v = Zval::arr(own);
+            }
             rec
         }
         Zval::Obj(o) => {
@@ -4054,30 +4329,22 @@ fn convert_variable(vm: &mut Vm, v: &Zval, from: Enc, to: Enc, seen: &mut Vec<us
             let slots: Vec<u32> = o.ce().slots.iter().map(|i| i.slot).collect();
             let mut rec = false;
             for slot in slots {
-                let cur = o.props.borrow()[slot as usize].clone();
-                if convert_variable(vm, &cur, from, to, seen) {
+                let mut cur = o.props.borrow()[slot as usize].clone();
+                if convert_variable(vm, &mut cur, from, to, seen) {
                     rec = true;
                     break;
                 }
-                if let Some(n) = convert_value(vm, &cur, from, to, seen) {
-                    o.props.borrow_mut()[slot as usize] = n;
-                }
+                o.props.borrow_mut()[slot as usize] = cur;
             }
             if !rec {
-                if let Some(d) = o.dyn_props.borrow().as_ref() {
-                    let items: Vec<(Key, Zval)> =
-                        d.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    let mut out = ZArray::new();
-                    for (k, v) in items {
-                        if convert_variable(vm, &v, from, to, seen) {
-                            rec = true;
-                            break;
-                        }
-                        let v = convert_value(vm, &v, from, to, seen).unwrap_or(v);
-                        out.set(k, v);
-                    }
+                let mut d = o.dyn_props.borrow_mut();
+                if let Some(props) = d.as_mut() {
+                    let mut own = (**props).clone();
+                    rec = own
+                        .values_mut()
+                        .any(|x| convert_variable(vm, x, from, to, seen));
                     if !rec {
-                        *o.dyn_props.borrow_mut() = Some(Box::new(out));
+                        **props = own;
                     }
                 }
             }
@@ -4091,7 +4358,7 @@ fn convert_variable(vm: &mut Vm, v: &Zval, from: Enc, to: Enc, seen: &mut Vec<us
 /// the converted copy of a string or array value, `None` for other types
 fn convert_value(vm: &mut Vm, v: &Zval, from: Enc, to: Enc, seen: &mut Vec<usize>) -> Option<Zval> {
     match v {
-        Zval::Str(s) => Some(Zval::Str(ZStr::new(convert(vm, from, to, s.as_bytes())))),
+        Zval::Str(s) => Some(Zval::Str(out_zstr(to, convert(vm, from, to, s.as_bytes())))),
         Zval::Arr(a) => Some(Zval::arr(convert_arr(vm, a, from, to, seen))),
         _ => None,
     }
@@ -4115,15 +4382,9 @@ fn convert_arr(
 /// `mb_convert_variables`
 fn mb_convert_variables(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let to = match arg(a, 0) {
-        Zval::Str(s) => match lookup(s.as_bytes()) {
+        Zval::Str(s) => match get_encoding(vm, s.as_bytes(), 1) {
             Some(e) => e,
-            None => {
-                vm.value_error(format!(
-                    "mb_convert_variables(): Argument #1 ($to_encoding) must be a valid encoding, \"{}\" given",
-                    String::from_utf8_lossy(s.as_bytes())
-                ));
-                return Zval::Bool(false);
-            }
+            None => return Zval::Bool(false),
         },
         _ => return Zval::Bool(false),
     };
@@ -4154,8 +4415,22 @@ fn mb_convert_variables(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
         }
     };
-    for v in &a[2..] {
-        if convert_variable(vm, v, from, to, &mut Vec::new()) {
+    for v in &mut a[2..] {
+        // the caller dereferences the arguments before converting them, so a
+        // reference passed directly is converted through, not dropped
+        let mut seen = Vec::new();
+        let rec = match v {
+            Zval::Ref(r) => {
+                let mut cur = r.get();
+                let rec = convert_variable(vm, &mut cur, from, to, &mut seen);
+                if !rec {
+                    r.set(cur);
+                }
+                rec
+            }
+            other => convert_variable(vm, other, from, to, &mut seen),
+        };
+        if rec {
             vm.warn("mb_convert_variables(): Cannot handle recursive references");
             return Zval::Bool(false);
         }
@@ -4204,7 +4479,7 @@ fn mb_scrub(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Str(ZStr::empty());
     };
-    Zval::Str(ZStr::new(convert(vm, e, e, &st)))
+    Zval::Str(out_zstr(e, convert(vm, e, e, &st)))
 }
 
 /// mbfl encodings without a fast `to_wchar` (`php_mb_is_unsupported_no_encoding`).
@@ -4355,7 +4630,7 @@ fn mb_strimwidth(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if from == 0 && !u.iter().any(|x| x.is_bad()) {
         return Zval::Str(ZStr::new(st));
     }
-    Zval::Str(ZStr::new(encode(e, &u[from as usize..], mode(vm))))
+    Zval::Str(out_zstr(e, encode(e, &u[from as usize..], mode(vm))))
 }
 
 /// `php_mb_check_encoding` for one string.
@@ -4366,6 +4641,13 @@ pub(crate) fn valid(enc: Enc, b: &[u8]) -> bool {
         Kind::Utf7Imap => check_utf7(b, true),
         _ => units(enc, b).iter().all(|u| !u.is_bad()),
     }
+}
+
+/// `mb_check_str_encoding`: for UTF-8, a string carrying `IS_STR_VALID_UTF8`
+/// is valid without decoding (that is how encoded surrogates mbstring wrote
+/// out pass the check).
+pub(crate) fn valid_str(enc: Enc, s: &ZStr) -> bool {
+    (enc.kind == Kind::Utf8 && s.is_valid_utf8()) || valid(enc, s.as_bytes())
 }
 
 /// `php_mb_mbchar_bytes`: byte length of the character starting at `b`.
@@ -4402,7 +4684,7 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         let mut ok = true;
         for (k, v) in arr.iter() {
             if let Key::Str(s) = k {
-                if !valid(enc, s.as_bytes()) {
+                if !valid_str(enc, s) {
                     ok = false;
                     break;
                 }
@@ -4413,7 +4695,7 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             };
             match &val {
                 Zval::Str(s) => {
-                    if !valid(enc, s.as_bytes()) {
+                    if !valid_str(enc, s) {
                         ok = false;
                         break;
                     }
@@ -4441,7 +4723,7 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             );
             Zval::Bool(vm.ext.mb_illegal_chars == 0)
         }
-        Some(Zval::Str(s)) => Zval::Bool(valid(enc, s.as_bytes())),
+        Some(Zval::Str(s)) => Zval::Bool(valid_str(enc, s)),
         Some(Zval::Arr(arr)) => {
             let mut seen = Vec::new();
             let arr = arr.clone();
@@ -4575,7 +4857,7 @@ fn mb_encode_numericentity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         out.extend(digits.bytes().map(|b| b as u32));
         out.push(b';' as u32);
     }
-    Zval::Str(ZStr::new(encode_cps(e, &out, mode(vm))))
+    Zval::Str(out_zstr(e, encode_cps(e, &out, mode(vm))))
 }
 
 fn mb_decode_numericentity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -4646,7 +4928,7 @@ fn mb_decode_numericentity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         }
         p = p2;
     }
-    Zval::Str(ZStr::new(encode_cps(e, &out, mode(vm))))
+    Zval::Str(out_zstr(e, encode_cps(e, &out, mode(vm))))
 }
 
 /// `mime_char_needs_qencode`: only `!*+-/` and alphanumerics stay as they are.
@@ -4934,7 +5216,7 @@ impl<'a> Mime<'a> {
 }
 
 /// `mime_header_decode_encoded_word`; returns the offset just past the word.
-fn decode_encoded_word(src: &[u8], p: usize, enc: &mut Encoder) -> Option<usize> {
+fn decode_encoded_word(src: &[u8], p: usize, enc: &mut CodecOut) -> Option<usize> {
     let e = src.len();
     if e - p < 6 {
         return None;
@@ -5036,7 +5318,9 @@ fn base64_val(c: u8) -> Option<u32> {
 fn mb_decode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let e = st.len();
-    let mut enc = Encoder::new(current(vm), Mode::Char(b'?' as u32));
+    // mb_convert_buf: the output codec's from_wchar, flushed with `end` even
+    // when nothing was written, which is what emits uuencode's "begin" line
+    let mut out = CodecOut::new(current(vm), Mode::Char(b'?' as u32));
     let mut p = 0usize;
     let mut space_pending = false;
     while p < e {
@@ -5044,7 +5328,7 @@ fn mb_decode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         if c == b'=' && e - p >= 6 && st[p + 1] == b'?' {
             if let Some(i) = st[p + 2..].iter().position(|&x| x == b'?') {
                 if e - (p + 2 + i) >= 3 {
-                    if let Some(np) = decode_encoded_word(&st, p, &mut enc) {
+                    if let Some(np) = decode_encoded_word(&st, p, &mut out) {
                         p = np;
                         space_pending = false;
                         if p < e && matches!(st[p], b'\n' | b'\r' | b'\t' | b' ') {
@@ -5059,7 +5343,7 @@ fn mb_decode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
         }
         if space_pending {
-            enc.push(b' ' as u32);
+            out.push(b' ' as u32);
             space_pending = false;
         }
         if c != b'\n' && c != b'\r' {
@@ -5069,7 +5353,7 @@ fn mb_decode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
             // a run of ASCII; bytes >= 0x80 are not
             for &b in &st[p..end] {
-                enc.push(if b < 0x80 { b as u32 } else { BAD });
+                out.push(if b < 0x80 { b as u32 } else { BAD });
             }
             p = end;
         }
@@ -5079,11 +5363,12 @@ fn mb_decode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
             // a whitespace run at the very end is dropped
             if p < e {
-                enc.push(b' ' as u32);
+                out.push(b' ' as u32);
             }
         }
     }
-    Zval::Str(ZStr::new(enc.finish()))
+    let out = out.finish();
+    Zval::Str(out_zstr(current(vm), out))
 }
 
 fn mb_encode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -5160,12 +5445,20 @@ fn current_utf8() -> Enc {
 // ---- output encoding -------------------------------------------------------------------
 
 /// `php_mb_get_encoding_or_pass`: outer None = unknown, inner None = `pass`.
-/// `pass` is a case-sensitive prefix match, as in php-src.
+/// The `pass` test is `strncmp(name, "pass", name_len)`, so a prefix shorter
+/// than the name compares only its own bytes.
 pub(crate) fn encoding_or_pass(name: &[u8]) -> Option<Option<ZStr>> {
-    if name.starts_with(b"pass") {
+    let n = name.len().min(4);
+    if name[..n] == b"pass"[..n] {
         return Some(None);
     }
     lookup(name).map(|e| Some(ZStr::from(e.name)))
+}
+
+/// `_php_mb_ini_mbstring_http_output_set`: `pass` or an encoding name, read
+/// at the value's full length; an unknown name fails without a message.
+pub(crate) fn ini_encoding(name: &[u8]) -> Option<Option<ZStr>> {
+    encoding_or_pass(name)
 }
 
 /// `php_get_output_encoding`: output_encoding, then default_charset, then UTF-8.

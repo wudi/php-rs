@@ -43,13 +43,24 @@ fn main() -> ExitCode {
     }
     let new_vm = || {
         let mut vm = php_engine::Vm::new();
-        // Zend applies ini values in registration order, not in `-d` order;
-        // max_memory_limit is registered just before memory_limit and caps it
+        // Zend applies ini values in registration order, not in `-d` order:
+        // max_memory_limit is registered just before memory_limit and caps it,
+        // and the mbstring handlers run before internal_encoding
+        let rank = |k: &str| match k.trim() {
+            "max_memory_limit" => 0,
+            // core's handlers run before mbstring's, so error_reporting is
+            // already in effect when they warn
+            "error_reporting" => 1,
+            "mbstring.detect_order" | "mbstring.http_input" | "mbstring.http_output" => 2,
+            "mbstring.internal_encoding" => 4,
+            _ => 3,
+        };
         let mut ordered: Vec<&(String, String)> = ini.iter().collect();
-        ordered.sort_by_key(|(k, _)| (k.trim() != "max_memory_limit", 0));
+        ordered.sort_by_key(|(k, _)| rank(k));
         for (k, v) in ordered {
             php_engine::builtins::errfuncs::startup_ini(&mut vm, k, v);
         }
+        php_engine::builtins::errfuncs::startup_ini_finish(&mut vm);
         vm
     };
     match args.as_slice() {

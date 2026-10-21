@@ -11,18 +11,30 @@ use crate::resource::Resource;
 
 /// A refcounted, copy-on-write byte string (`zend_string`).
 #[derive(Clone, Default)]
-pub struct ZStr(Rc<Vec<u8>>);
+pub struct ZStr(Rc<Vec<u8>>, bool);
 
 impl ZStr {
     pub fn new(v: Vec<u8>) -> ZStr {
-        ZStr(Rc::new(v))
+        // the interned empty string carries IS_STR_VALID_UTF8
+        let valid = v.is_empty();
+        ZStr(Rc::new(v), valid)
+    }
+    /// A string known to be valid UTF-8 (`IS_STR_VALID_UTF8`).
+    pub fn new_valid_utf8(v: Vec<u8>) -> ZStr {
+        ZStr(Rc::new(v), true)
     }
     pub fn from_slice(b: &[u8]) -> ZStr {
-        ZStr(Rc::new(b.to_vec()))
+        // the interned empty string carries IS_STR_VALID_UTF8
+        ZStr(Rc::new(b.to_vec()), b.is_empty())
     }
     pub fn empty() -> ZStr {
-        thread_local!(static EMPTY: ZStr = ZStr(Rc::new(Vec::new())));
+        thread_local!(static EMPTY: ZStr = ZStr(Rc::new(Vec::new()), true));
         EMPTY.with(|e| e.clone())
+    }
+    /// `ZSTR_IS_VALID_UTF8`: a flag on the string, copied along with it.
+    #[inline]
+    pub fn is_valid_utf8(&self) -> bool {
+        self.1
     }
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
@@ -31,6 +43,7 @@ impl ZStr {
     /// Mutable access, separating first if shared (`zend_string_separate`).
     #[inline]
     pub fn make_mut(&mut self) -> &mut Vec<u8> {
+        self.1 = false;
         Rc::make_mut(&mut self.0)
     }
     pub fn into_vec(self) -> Vec<u8> {
