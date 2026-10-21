@@ -182,40 +182,100 @@ fn halfwidth(c: u32) -> bool {
     (0xFF61..=0xFF9F).contains(&c)
 }
 
+/// `mb_utf8_to_wchar`: an ill-formed sequence yields one bad unit per byte it
+/// rejects, so a bad lead byte is re-examined from the next byte on.
 fn utf8_units(s: &[u8]) -> Vec<Unit> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < s.len() {
-        let b = s[i];
-        let n = match b {
-            0x00..=0x7F => 1,
-            0xC2..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF4 => 4,
-            _ => 0,
-        };
-        if n > 0 && i + n <= s.len() {
-            if let Ok(t) = std::str::from_utf8(&s[i..i + n]) {
-                out.push(Unit {
-                    cp: t.chars().next().unwrap() as u32,
-                    start: i,
-                    len: n,
-                });
-                i += n;
-                continue;
+    let e = s.len();
+    let mut p = 0;
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        let cp = if c < 0x80 {
+            c as u32
+        } else if c < 0xC2 {
+            BAD
+        } else if c <= 0xDF {
+            if p < e {
+                let c2 = s[p];
+                p += 1;
+                if c2 & 0xC0 != 0x80 {
+                    p -= 1;
+                    BAD
+                } else {
+                    (((c & 0x1F) as u32) << 6) | (c2 & 0x3F) as u32
+                }
+            } else {
+                BAD
             }
-        }
-        // maximal ill-formed subpart, as PHP's UTF-8 decoder consumes it
-        let mut k = 1;
-        while n > k && i + k < s.len() && (s[i + k] & 0xC0) == 0x80 {
-            k += 1;
-        }
+        } else if c <= 0xEF {
+            if e - p >= 2 {
+                let (c2, c3) = (s[p], s[p + 1]);
+                p += 2;
+                if c2 & 0xC0 != 0x80 || (c == 0xE0 && c2 < 0xA0) || (c == 0xED && c2 >= 0xA0) {
+                    p -= 2;
+                    BAD
+                } else if c3 & 0xC0 != 0x80 {
+                    p -= 1;
+                    BAD
+                } else {
+                    (((c & 0xF) as u32) << 12) | (((c2 & 0x3F) as u32) << 6) | (c3 & 0x3F) as u32
+                }
+            } else {
+                if p < e
+                    && (c != 0xE0 || s[p] >= 0xA0)
+                    && (c != 0xED || s[p] < 0xA0)
+                    && (s[p] & 0xC0) == 0x80
+                {
+                    p += 1;
+                    if p < e && (s[p] & 0xC0) == 0x80 {
+                        p += 1;
+                    }
+                }
+                BAD
+            }
+        } else if c <= 0xF4 {
+            if e - p >= 3 {
+                let (c2, c3, c4) = (s[p], s[p + 1], s[p + 2]);
+                p += 3;
+                if c2 & 0xC0 != 0x80 || (c == 0xF0 && c2 < 0x90) || (c == 0xF4 && c2 >= 0x90) {
+                    p -= 3;
+                    BAD
+                } else if c3 & 0xC0 != 0x80 {
+                    p -= 2;
+                    BAD
+                } else if c4 & 0xC0 != 0x80 {
+                    p -= 1;
+                    BAD
+                } else {
+                    (((c & 0x7) as u32) << 18)
+                        | (((c2 & 0x3F) as u32) << 12)
+                        | (((c3 & 0x3F) as u32) << 6)
+                        | (c4 & 0x3F) as u32
+                }
+            } else {
+                if p < e {
+                    let c2 = s[p];
+                    if (c == 0xF0 && c2 >= 0x90)
+                        || (c == 0xF4 && c2 < 0x90)
+                        || (0xF1..=0xF3).contains(&c)
+                    {
+                        while p < e && (s[p] & 0xC0) == 0x80 {
+                            p += 1;
+                        }
+                    }
+                }
+                BAD
+            }
+        } else {
+            BAD
+        };
         out.push(Unit {
-            cp: BAD,
-            start: i,
-            len: k,
+            cp,
+            start,
+            len: p - start,
         });
-        i += k;
     }
     out
 }
@@ -335,6 +395,28 @@ fn ucs2_units(s: &[u8], le: bool) -> Vec<Unit> {
     out
 }
 
+/// UCS-4/UTF-32 with no explicit byte order: a leading BOM picks one and is
+/// consumed; without one the big-endian decoder is used.
+fn utf32_bom(s: &[u8], ucs4: bool) -> Vec<Unit> {
+    let mut le = false;
+    let mut skip = 0;
+    if s.len() >= 4 {
+        match u32::from_be_bytes([s[0], s[1], s[2], s[3]]) {
+            0xFFFE_0000 => {
+                le = true;
+                skip = 4;
+            }
+            0x0000_FEFF => skip = 4,
+            _ => {}
+        }
+    }
+    let mut out = utf32_units(&s[skip..], le, ucs4);
+    for u in &mut out {
+        u.start += skip;
+    }
+    out
+}
+
 fn utf32_units(s: &[u8], le: bool, ucs4: bool) -> Vec<Unit> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -350,7 +432,8 @@ fn utf32_units(s: &[u8], le: bool, ucs4: bool) -> Vec<Unit> {
         } else {
             (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]
         };
-        let ok = cp < 0x110000 && !(ucs4 && (0xD800..0xE000).contains(&cp));
+        // UCS-4 stores any 32-bit value; UTF-32 rejects surrogates and >0x10FFFF
+        let ok = ucs4 || (cp < 0x110000 && !(0xD800..0xE000).contains(&cp));
         out.push(Unit {
             cp: if ok { cp } else { BAD },
             start: i,
@@ -672,9 +755,11 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
         Kind::Utf16Le => utf16_units(s, true),
         Kind::Ucs2 | Kind::Ucs2Be => ucs2_units(s, false),
         Kind::Ucs2Le => ucs2_units(s, true),
-        Kind::Utf32 | Kind::Utf32Be => utf32_units(s, false, false),
+        Kind::Utf32 => utf32_bom(s, false),
+        Kind::Utf32Be => utf32_units(s, false, false),
         Kind::Utf32Le => utf32_units(s, true, false),
-        Kind::Ucs4 | Kind::Ucs4Be => utf32_units(s, false, true),
+        Kind::Ucs4 => utf32_bom(s, true),
+        Kind::Ucs4Be => utf32_units(s, false, true),
         Kind::Ucs4Le => utf32_units(s, true, true),
         Kind::Sjis => sjis_units(s, enc.name == "SJIS-mac"),
         Kind::EucJp => eucjp_units(s),
