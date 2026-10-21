@@ -8,6 +8,7 @@ use std::rc::Rc;
 use allthehashes::get_algorithm;
 
 use super::{BuiltinClass, arg, has_arg};
+use crate::array::Key;
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
@@ -87,36 +88,127 @@ fn algo_info(name: &[u8]) -> Option<(&'static str, usize, usize, bool)> {
         .find(|(n, ..)| n.as_bytes() == lc.as_slice())
 }
 
+/// `hash_init()`'s `$options` for the algorithms that take them.
+#[derive(Default, Clone)]
+struct Opts {
+    seed: Option<u64>,
+    /// xxh3/xxh128 only; `Err(())` once init raised (e.g. seed+secret)
+    secret: Option<Vec<u8>>,
+}
+
+/// Read `['seed' => int, 'secret' => string]`, with Zend's deprecations.
+fn opts_from(vm: &mut Vm, algo: &str, options: Option<&Zval>) -> Option<Opts> {
+    let Some(Zval::Arr(a)) = options else {
+        return Some(Opts::default());
+    };
+    let mut o = Opts::default();
+    let get = |k: &str| a.get(&Key::from(k)).map(|v| v.deref());
+    let seed = get("seed");
+    let secret = get("secret");
+    if algo == "xxh3" || algo == "xxh128" {
+        if seed.is_some() && secret.is_some() {
+            vm.throw_error(
+                "Error",
+                format!("{algo}: Only one of seed or secret is to be passed for initialization"),
+            );
+            return None;
+        }
+        if let Some(s) = seed {
+            match s {
+                Zval::Long(l) => o.seed = Some(l as u64),
+                _ => vm.deprecated(
+                    "hash_init(): Passing a seed of a type other than int is deprecated because it is ignored",
+                ),
+            }
+        } else if let Some(s) = secret {
+            if !matches!(s, Zval::Str(_)) {
+                vm.deprecated("hash_init(): Passing a secret of a type other than string is deprecated because it implicitly converts to a string, potentially hiding bugs");
+            }
+            let bytes = match vm.to_zstr(&s) {
+                Some(b) => b.to_vec(),
+                None => return None,
+            };
+            // hash_xxhash.c: PHP_XXH3_SECRET_SIZE_MIN
+            if bytes.len() < 136 {
+                vm.throw_error(
+                    "Error",
+                    format!(
+                        "{algo}: Secret length must be >= 136 bytes, {} bytes passed",
+                        bytes.len()
+                    ),
+                );
+                return None;
+            }
+            o.secret = Some(bytes);
+        }
+        return Some(o);
+    }
+    // murmur3a/c/f and xxh32/xxh64 accept only a seed
+    let _ = secret;
+    if let Some(s) = seed {
+        match s {
+            Zval::Long(l) => o.seed = Some(l as u64),
+            _ => vm.deprecated(
+                "hash_init(): Passing a seed of a type other than int is deprecated because it is the same as setting the seed to 0",
+            ),
+        }
+    }
+    Some(o)
+}
+
 /// Raw digest of `data` under `algo` (already validated).
 fn digest(algo: &str, data: &[u8]) -> Vec<u8> {
+    digest_opts(algo, data, &Opts::default())
+}
+
+fn digest_opts(algo: &str, data: &[u8], o: &Opts) -> Vec<u8> {
+    let seed32 = o.seed.unwrap_or(0) as u32;
     match algo {
-        "murmur3a" => {
-            let mut out = murmur3a(data);
-            out.to_be_bytes().to_vec()
+        // hash_murmur.c writes each lane big-endian, but the lanes come out in
+        // reverse order from the crate's little-endian packing
+        "murmur3a" => murmur3a(data, seed32).to_be_bytes().to_vec(),
+        "murmur3c" => (0..4)
+            .flat_map(|i| ((murmur3c(data, seed32) >> (i * 32)) as u32).to_be_bytes())
+            .collect(),
+        "murmur3f" => (0..2)
+            .flat_map(|i| ((murmur3f(data, seed32) >> (i * 64)) as u64).to_be_bytes())
+            .collect(),
+        "xxh32" => xxhash_rust::xxh32::xxh32(data, seed32)
+            .to_be_bytes()
+            .to_vec(),
+        "xxh64" => xxhash_rust::xxh64::xxh64(data, o.seed.unwrap_or(0))
+            .to_be_bytes()
+            .to_vec(),
+        "xxh3" => {
+            let h = match (&o.secret, o.seed) {
+                (Some(s), _) => xxhash_rust::xxh3::xxh3_64_with_secret(data, s),
+                (_, seed) => xxhash_rust::xxh3::xxh3_64_with_seed(data, seed.unwrap_or(0)),
+            };
+            h.to_be_bytes().to_vec()
         }
-        "murmur3c" => murmur3c(data).to_be_bytes().to_vec(),
-        "murmur3f" => murmur3f(data).to_be_bytes().to_vec(),
-        "xxh32" => xxhash_rust::xxh32::xxh32(data, 0).to_be_bytes().to_vec(),
-        "xxh64" => xxhash_rust::xxh64::xxh64(data, 0).to_be_bytes().to_vec(),
-        "xxh3" => xxhash_rust::xxh3::xxh3_64(data).to_be_bytes().to_vec(),
-        "xxh128" => xxhash_rust::xxh3::xxh3_128(data).to_be_bytes().to_vec(),
-        // ext/hash/hash_murmur.c: PHP's murmur3 uses seed 0 and big-endian output
+        "xxh128" => {
+            let h = match (&o.secret, o.seed) {
+                (Some(s), _) => xxhash_rust::xxh3::xxh3_128_with_secret(data, s),
+                (_, seed) => xxhash_rust::xxh3::xxh3_128_with_seed(data, seed.unwrap_or(0)),
+            };
+            h.to_be_bytes().to_vec()
+        }
         _ => get_algorithm(algo)
             .and_then(|a| a.hash(data))
             .unwrap_or_default(),
     }
 }
 
-// PHP's murmur3a/c/f (hash_murmur.c) are MurmurHash3_x86_32 / _x86_128 / _x64_128
-// with seed 0; the `murmur3` crate exposes exactly those.
-fn murmur3a(data: &[u8]) -> u32 {
-    murmur3::murmur3_32(&mut &data[..], 0).unwrap()
+// PHP's murmur3a/c/f (hash_murmur.c) are MurmurHash3_x86_32 / _x86_128 / _x64_128;
+// the `murmur3` crate exposes exactly those.
+fn murmur3a(data: &[u8], seed: u32) -> u32 {
+    murmur3::murmur3_32(&mut &data[..], seed).unwrap()
 }
-fn murmur3c(data: &[u8]) -> u128 {
-    murmur3::murmur3_x86_128(&mut &data[..], 0).unwrap()
+fn murmur3c(data: &[u8], seed: u32) -> u128 {
+    murmur3::murmur3_x86_128(&mut &data[..], seed).unwrap()
 }
-fn murmur3f(data: &[u8]) -> u128 {
-    murmur3::murmur3_x64_128(&mut &data[..], 0).unwrap()
+fn murmur3f(data: &[u8], seed: u32) -> u128 {
+    murmur3::murmur3_x64_128(&mut &data[..], seed).unwrap()
 }
 
 fn hex(v: &[u8]) -> Vec<u8> {
@@ -208,7 +300,15 @@ fn hash(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let data = s(vm, args, 1);
-    out(digest(algo, &data), raw_flag(args, 2))
+    let opts = if has_arg(args, 3) {
+        Some(arg(args, 3))
+    } else {
+        None
+    };
+    let Some(o) = opts_from(vm, algo, opts.as_ref()) else {
+        return Zval::Null;
+    };
+    out(digest_opts(algo, &data, &o), raw_flag(args, 2))
 }
 
 fn hash_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -216,8 +316,16 @@ fn hash_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let path = s(vm, args, 1);
+    let opts = if has_arg(args, 3) {
+        Some(arg(args, 3))
+    } else {
+        None
+    };
+    let Some(o) = opts_from(vm, algo, opts.as_ref()) else {
+        return Zval::Null;
+    };
     match super::streams::open_for_read(vm, &path, "hash_file") {
-        Some(data) => out(digest(algo, &data), raw_flag(args, 2)),
+        Some(data) => out(digest_opts(algo, &data, &o), raw_flag(args, 2)),
         None => Zval::Bool(false),
     }
 }
@@ -236,6 +344,10 @@ fn hash_hmac_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let path = s(vm, args, 1);
+    if path.contains(&0) {
+        vm.arg_value_error(2, "must not contain any null bytes");
+        return Zval::Null;
+    }
     let key = s(vm, args, 2);
     match super::streams::open_for_read(vm, &path, "hash_hmac_file") {
         Some(data) => out(hmac(algo, block, &key, &data), raw_flag(args, 3)),
@@ -422,7 +534,12 @@ struct HashCtx {
     block: usize,
     /// HMAC key when HASH_HMAC was requested
     key: Option<Vec<u8>>,
+    opts: Opts,
     buf: Vec<u8>,
+    /// hash_final() frees the context; further use is a TypeError
+    finalized: bool,
+    /// hash_init() allocated the context; a freshly unserialized object has none
+    initialized: bool,
 }
 
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
@@ -430,7 +547,10 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         algo: "md5",
         block: 64,
         key: None,
+        opts: Opts::default(),
         buf: Vec::new(),
+        finalized: false,
+        initialized: false,
     })))
 }
 
@@ -464,26 +584,42 @@ fn hash_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         hmac_key = Some(key);
     }
+    let opts = if has_arg(args, 3) {
+        Some(arg(args, 3))
+    } else {
+        None
+    };
+    let Some(o) = opts_from(vm, algo, opts.as_ref()) else {
+        return Zval::Null;
+    };
     let Some(ce) = vm.find_class(b"HashContext") else {
         return Zval::Null;
     };
-    let o = vm.instantiate_raw(&ce);
-    with_ctx(&o, |c| {
+    let ctx = vm.instantiate_raw(&ce);
+    with_ctx(&ctx, |c| {
         c.algo = algo;
         c.block = block;
         c.key = hmac_key;
+        c.opts = o;
+        c.initialized = true;
     });
-    Zval::Obj(o)
+    Zval::Obj(ctx)
 }
 
 fn ctx_from(vm: &mut Vm, args: &[Zval]) -> Option<ZObj> {
-    match arg(args, 0).deref() {
-        Zval::Obj(o) if with_ctx(&o, |_| ()).is_some() => Some(o),
+    let o = match arg(args, 0).deref() {
+        Zval::Obj(o) if with_ctx(&o, |_| ()).is_some() => o,
         _ => {
             vm.arg_type_error(1, "must be of type HashContext");
-            None
+            return None;
         }
+    };
+    // PHP_HASHCONTEXT_VERIFY (ext/hash/hash.c:684)
+    if with_ctx(&o, |c| c.finalized) == Some(true) {
+        vm.arg_type_error(1, "must be a valid, non-finalized HashContext");
+        return None;
     }
+    Some(o)
 }
 
 fn hash_update(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -498,7 +634,7 @@ fn hash_update(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn ctx_digest(c: &HashCtx) -> Vec<u8> {
     match &c.key {
         Some(k) => hmac(c.algo, c.block, k, &c.buf),
-        None => digest(c.algo, &c.buf),
+        None => digest_opts(c.algo, &c.buf, &c.opts),
     }
 }
 
@@ -507,7 +643,11 @@ fn hash_final(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let raw = raw_flag(args, 1);
-    let d = with_ctx(&o, |c| ctx_digest(c)).unwrap_or_default();
+    let d = with_ctx(&o, |c| {
+        c.finalized = true;
+        ctx_digest(c)
+    })
+    .unwrap_or_default();
     out(d, raw)
 }
 
@@ -520,11 +660,18 @@ fn hash_copy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let copy = vm.instantiate_raw(&ce);
     with_ctx(&o, |c| {
-        let (algo, block, key, buf) = (c.algo, c.block, c.key.clone(), c.buf.clone());
+        let (algo, block, key, opts, buf) = (
+            c.algo,
+            c.block,
+            c.key.clone(),
+            c.opts.clone(),
+            c.buf.clone(),
+        );
         with_ctx(&copy, |n| {
             n.algo = algo;
             n.block = block;
             n.key = key;
+            n.opts = opts;
             n.buf = buf;
         });
     });
@@ -535,10 +682,36 @@ fn hash_update_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = ctx_from(vm, args) else {
         return Zval::Null;
     };
-    // the stream argument is read through stream_get_contents semantics
-    let data = s(vm, args, 1);
+    // hash.c:720 reads 1024-byte chunks until EOF or `length` bytes
+    let v = arg(args, 1);
+    let Some(mut st) = crate::resource::stream_of(vm, &v) else {
+        return Zval::Null;
+    };
+    let mut length = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        -1
+    };
+    let mut data = Vec::new();
+    while length != 0 {
+        let n = if length > 0 {
+            (length as usize).min(1024)
+        } else {
+            1024
+        };
+        match st.read_exact_up_to(n) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => {
+                length -= b.len() as i64;
+                data.extend_from_slice(&b);
+            }
+            None => break,
+        }
+    }
+    drop(st);
+    let n = data.len() as i64;
     with_ctx(&o, |c| c.buf.extend_from_slice(&data));
-    Zval::Long(data.len() as i64)
+    Zval::Long(n)
 }
 
 fn hash_update_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -555,6 +728,184 @@ fn hash_update_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
+fn hash_context_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let o = match vm.this() {
+        Some(o) => o,
+        None => return Zval::Null,
+    };
+    let Some((algo, key, finalized, buf, opts)) = with_ctx(&o, |c| {
+        (
+            c.algo,
+            c.key.clone(),
+            c.finalized,
+            c.buf.clone(),
+            c.opts.clone(),
+        )
+    }) else {
+        return Zval::Null;
+    };
+    if key.is_some() {
+        vm.throw_error(
+            "Exception",
+            "HashContext with HASH_HMAC option cannot be serialized",
+        );
+        return Zval::Null;
+    }
+    // a finalized context has no serializable state (hash.c:1471)
+    if finalized {
+        vm.throw_error(
+            "Exception",
+            format!("HashContext for algorithm \"{algo}\" cannot be serialized"),
+        );
+        return Zval::Null;
+    }
+    // O:... layout is [algo, options, state, magic, members]. Zend stores the
+    // algorithm's raw context here; we keep the streamed bytes and options so
+    // our own round-trip reproduces the digest.
+    let mut state = crate::array::ZArray::new();
+    state.set(Key::from("buf"), Zval::Str(ZStr::new(buf)));
+    if let Some(seed) = opts.seed {
+        state.set(Key::from("seed"), Zval::Long(seed as i64));
+    }
+    if let Some(secret) = opts.secret {
+        state.set(Key::from("secret"), Zval::Str(ZStr::new(secret)));
+    }
+    Zval::Arr(Rc::new(crate::array::ZArray::from_iter([
+        Zval::from(algo),
+        Zval::Long(0),
+        Zval::arr(state),
+        Zval::Long(2),
+        Zval::new_arr(),
+    ])))
+}
+
+/// `php_hashcontext_clone`: a deep copy, refused once finalized.
+pub fn clone_ctx(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    let (algo, block, key, opts, buf, finalized) = with_ctx(o, |c| {
+        (
+            c.algo,
+            c.block,
+            c.key.clone(),
+            c.opts.clone(),
+            c.buf.clone(),
+            c.finalized,
+        )
+    })?;
+    if finalized {
+        vm.value_error("Cannot clone a finalized HashContext");
+        return None;
+    }
+    Some(Extra::Native(Box::new(RefCell::new(HashCtx {
+        algo,
+        block,
+        key,
+        opts,
+        buf,
+        finalized: false,
+        initialized: true,
+    }))))
+}
+
+fn hash_context_debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let algo = vm
+        .this()
+        .and_then(|o| with_ctx(&o, |c| c.algo))
+        .unwrap_or("md5");
+    let mut a = crate::array::ZArray::new();
+    a.set(Key::from("algo"), Zval::from(algo));
+    Zval::arr(a)
+}
+
+fn hash_context_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = vm.this() else {
+        return Zval::Null;
+    };
+    if with_ctx(&o, |c| c.initialized).unwrap_or(false) {
+        vm.throw_error(
+            "Exception",
+            "HashContext::__unserialize called on initialized object",
+        );
+        return Zval::Null;
+    }
+    let Zval::Arr(data) = arg(args, 0) else {
+        return Zval::Null;
+    };
+    let idx = |i: i64| data.get_int(i).map(|v| v.deref());
+    let (algo, options, state) = match (idx(0), idx(1), idx(2), idx(3), idx(4)) {
+        (
+            Some(Zval::Str(a)),
+            Some(Zval::Long(opt)),
+            Some(st),
+            Some(Zval::Long(_)),
+            Some(Zval::Arr(_)),
+        ) => (a.clone(), opt, st),
+        _ => {
+            vm.throw_error("Exception", "Incomplete or ill-formed serialization data");
+            return Zval::Null;
+        }
+    };
+    if options & 1 != 0 {
+        vm.throw_error(
+            "Exception",
+            "HashContext with HASH_HMAC option cannot be serialized",
+        );
+        return Zval::Null;
+    }
+    let Some((name, ..)) = algo_info(&algo) else {
+        vm.throw_error("Exception", "Unknown hash algorithm");
+        return Zval::Null;
+    };
+    // the digest state is the algorithm's context blob; we only understand our
+    // own `buf`/`seed`/`secret` form
+    let Zval::Arr(st) = state else {
+        vm.throw_error(
+            "Exception",
+            format!("Incomplete or ill-formed serialization data (\"{name}\" code -1)"),
+        );
+        return Zval::Null;
+    };
+    let (buf, seed, secret) = match (st.get(&Key::from("buf")), st.get(&Key::from("seed"))) {
+        (Some(Zval::Str(b)), seed) => {
+            let seed = match seed {
+                Some(Zval::Long(l)) => Some(*l as u64),
+                _ => None,
+            };
+            let secret = match st.get(&Key::from("secret")) {
+                Some(Zval::Str(s)) => Some(s.to_vec()),
+                _ => None,
+            };
+            (b.to_vec(), seed, secret)
+        }
+        _ => {
+            // Zend's own context blob: a scalar of the wrong type inside the
+            // state is reported at its byte offset (BYTE_OFFSET_POS_ERROR)
+            let wrong = st
+                .iter()
+                .take(st.len().saturating_sub(1))
+                .any(|(_, v)| matches!(v.deref(), Zval::Str(_)));
+            vm.throw_error(
+                "Exception",
+                format!(
+                    "Incomplete or ill-formed serialization data (\"{name}\" code {})",
+                    if wrong { -1024 } else { -1 }
+                ),
+            );
+            return Zval::Null;
+        }
+    };
+    let Some((_, _, block, _)) = algo_info(name.as_bytes()) else {
+        return Zval::Null;
+    };
+    with_ctx(&o, |c| {
+        c.algo = name;
+        c.block = block;
+        c.buf = buf;
+        c.opts = Opts { seed, secret };
+        c.initialized = true;
+    });
+    Zval::Null
+}
+
 fn hash_context_construct(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     vm.throw_error(
         "Error",
@@ -565,7 +916,12 @@ fn hash_context_construct(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 pub static HASH_CONTEXT: BuiltinClass = BuiltinClass {
     name: "hashcontext",
-    methods: &[("__construct", hash_context_construct)],
+    methods: &[
+        ("__construct", hash_context_construct),
+        ("__serialize", hash_context_serialize),
+        ("__unserialize", hash_context_unserialize),
+        ("__debuginfo", hash_context_debug_info),
+    ],
     create: Some(create),
     no_new: false,
     no_clone: false,

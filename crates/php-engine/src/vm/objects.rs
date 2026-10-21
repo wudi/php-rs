@@ -1484,7 +1484,7 @@ impl Vm {
             crate::builtins::lazy::init_lazy(self, o)?;
         }
         let props = o.props.borrow().clone();
-        let extra = crate::builtins::classes::clone_extra(self, o);
+        let extra = crate::builtins::classes::clone_extra(self, o)?;
         let n = ZObj::new(ce.clone(), props, extra);
         *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
         *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
