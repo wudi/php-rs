@@ -25,6 +25,7 @@ pub mod lazy;
 pub mod locale;
 pub mod math;
 pub mod mb_tables;
+pub mod mbregex;
 pub mod mbstring;
 pub mod output;
 pub mod pack;
@@ -95,6 +96,8 @@ pub struct ExtState {
     pub mb_internal: Option<&'static mb_tables::Info>,
     /// mbstring's current language name (MBSTRG(language))
     pub mb_language: Option<&'static str>,
+    /// MBSTRG(mb_regex_globals)
+    pub mb_regex: mbregex::RegexState,
     /// last encoding name passed to a function taking $encoding
     /// (MBSTRG(last_used_encoding_name))
     pub mb_last_encoding: Option<Vec<u8>>,
@@ -149,6 +152,7 @@ pub fn register(vm: &mut Vm) {
         datetime::FUNCS,
         locale::FUNCS,
         mbstring::FUNCS,
+        mbregex::FUNCS,
         output::FUNCS,
         funcs::FUNCS,
         classobj::FUNCS,
@@ -171,6 +175,7 @@ pub fn register(vm: &mut Vm) {
     curl::register(vm);
     streams::register_stdio(vm);
     pcre::register(vm);
+    mbregex::register(vm);
 }
 
 /// Builtin arguments whose runtime ZPP type differs from the generated stub

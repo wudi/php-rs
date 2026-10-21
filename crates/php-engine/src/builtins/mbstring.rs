@@ -2717,6 +2717,20 @@ fn mb_strimwidth(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(encode(e, &u[from as usize..], mode(vm))))
 }
 
+/// `php_mb_check_encoding` for one string.
+pub(crate) fn valid(enc: Enc, b: &[u8]) -> bool {
+    units(enc, b).iter().all(|u| !u.is_bad())
+}
+
+/// `php_mb_mbchar_bytes`: byte length of the character starting at `b`.
+pub(crate) fn char_bytes(enc: Enc, b: u8) -> usize {
+    match enc.kind {
+        Kind::Ucs2 | Kind::Ucs2Be | Kind::Ucs2Le => 2,
+        Kind::Ucs4 | Kind::Ucs4Be | Kind::Ucs4Le | Kind::Utf32 | Kind::Utf32Be | Kind::Utf32Le => 4,
+        k => mb_tables::mblen(k).map_or(1, |t| t[b as usize] as usize),
+    }
+}
+
 fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let enc = match a.get(1) {
         Some(Zval::Str(s)) if !s.is_empty() => match lookup(s.as_bytes()) {
@@ -2732,9 +2746,6 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         _ => current(vm),
     };
     deprecate_codec(vm, enc);
-    fn valid(enc: Enc, b: &[u8]) -> bool {
-        units(enc, b).iter().all(|u| !u.is_bad())
-    }
     fn walk(vm: &mut Vm, arr: &std::rc::Rc<ZArray>, enc: Enc, seen: &mut Vec<usize>) -> bool {
         let id = std::rc::Rc::as_ptr(arr) as usize;
         if seen.contains(&id) {

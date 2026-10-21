@@ -281,6 +281,8 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"mbstring.substitute_character" => "?",
         b"mbstring.strict_detection" => "0",
         b"mbstring.http_output_conv_mimetypes" => "^(text/|application/xhtml\\+xml)",
+        b"mbstring.regex_stack_limit" => "100000",
+        b"mbstring.regex_retry_limit" => "1000000",
         b"zend.enable_gc" => "1",
         b"internal_encoding" => "",
         b"input_encoding" => "",
