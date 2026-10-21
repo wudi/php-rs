@@ -5,6 +5,9 @@
 //! covers, the rest use the generated tables in `mb_tables`.
 //! `shortcut: ISO-2022-JP-MS/CP5022x decode as ISO-2022-JP; UTF-7, HZ,
 //! EUC-TW and ISO-2022-KR are recognized names but pass bytes through`.
+//!
+//! `mb_output_handler()` reuses the same conversion machinery to transcode
+//! the output buffer to `mb_http_output()`.
 
 use encoding_rs::{DecoderResult, EncoderResult, Encoding};
 
@@ -17,6 +20,10 @@ use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 pub type Enc = &'static Info;
+
+/// PHP_OUTPUT_HANDLER_START / _FINAL
+const OB_START: i64 = 1;
+const OB_FINAL: i64 = 8;
 
 /// marker for a byte sequence that is invalid in its encoding
 const BAD: u32 = 0xFFFF_FFFF;
@@ -1992,19 +1999,17 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             .map(|e| Zval::Str(ZStr::from(e.name)))
             .collect(),
     ));
-    let http_out = vm
-        .ini
-        .get(b"mbstring.http_output".as_slice())
-        .filter(|v| !v.is_empty())
-        .and_then(|v| lookup(v.as_bytes()))
-        .unwrap_or_else(|| current(vm));
+    let http_out = match http_output_encoding(vm) {
+        Some(e) => e,
+        None => ZStr::from("pass"),
+    };
     let strict = ini_on(vm, b"mbstring.strict_detection");
     let key = ty.as_slice();
     if key != b"all" {
         return match key {
             b"internal_encoding" => Zval::Str(ZStr::from(current(vm).name)),
             b"http_input" => Zval::Null,
-            b"http_output" => Zval::Str(ZStr::from(http_out.name)),
+            b"http_output" => Zval::Str(http_out.clone()),
             b"http_output_conv_mimetypes" => Zval::Str(
                 vm.ini
                     .get(b"mbstring.http_output_conv_mimetypes".as_slice())
@@ -2034,7 +2039,7 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let mut out = ZArray::new();
     let entries: Vec<(&str, Zval)> = vec![
         ("internal_encoding", Zval::Str(ZStr::from(current(vm).name))),
-        ("http_output", Zval::Str(ZStr::from(http_out.name))),
+        ("http_output", Zval::Str(http_out.clone())),
         (
             "http_output_conv_mimetypes",
             Zval::Str(
@@ -2180,36 +2185,6 @@ fn mb_language(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
         },
         None => Zval::Str(ZStr::from(language(vm))),
-    }
-}
-
-fn mb_http_output(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    match a.first() {
-        Some(Zval::Str(s)) if !s.is_empty() => match lookup(s.as_bytes()) {
-            Some(e) => {
-                vm.ini
-                    .insert(ZStr::from("mbstring.http_output"), ZStr::from(e.name));
-                Zval::Bool(true)
-            }
-            None => {
-                vm.value_error(format!(
-                    "mb_http_output(): Argument #1 ($encoding) must be a valid encoding, \"{}\" given",
-                    String::from_utf8_lossy(s.as_bytes())
-                ));
-                Zval::Bool(false)
-            }
-        },
-        Some(Zval::Str(_)) => Zval::Bool(true),
-        Some(Zval::Null) | None => {
-            let v = vm
-                .ini
-                .get(b"mbstring.http_output".as_slice())
-                .filter(|v| !v.is_empty())
-                .and_then(|v| lookup(v.as_bytes()))
-                .unwrap_or_else(utf8);
-            Zval::Str(ZStr::from(v.name))
-        }
-        _ => Zval::Bool(false),
     }
 }
 
@@ -4135,6 +4110,110 @@ fn current_utf8() -> Enc {
     lookup(b"UTF-8").unwrap()
 }
 
+// ---- output encoding -------------------------------------------------------------------
+
+/// `php_mb_get_encoding_or_pass`: outer None = unknown, inner None = `pass`.
+/// `pass` is a case-sensitive prefix match, as in php-src.
+pub(crate) fn encoding_or_pass(name: &[u8]) -> Option<Option<ZStr>> {
+    if name.starts_with(b"pass") {
+        return Some(None);
+    }
+    lookup(name).map(|e| Some(ZStr::from(e.name)))
+}
+
+/// `php_get_output_encoding`: output_encoding, then default_charset, then UTF-8.
+fn output_encoding_name(vm: &Vm) -> &[u8] {
+    for k in [b"output_encoding".as_slice(), b"default_charset"] {
+        if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty()) {
+            return v.as_bytes();
+        }
+    }
+    b"UTF-8"
+}
+
+/// `MBSTRG(current_http_output_encoding)`: None = `pass`.
+pub(crate) fn http_output_encoding(vm: &Vm) -> Option<ZStr> {
+    if vm.ext.mb_http_output_set {
+        return vm.ext.mb_http_output.clone();
+    }
+    encoding_or_pass(output_encoding_name(vm)).unwrap_or(None)
+}
+
+fn mb_http_output(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    match a.first() {
+        Some(Zval::Null) | None => match http_output_encoding(vm) {
+            Some(e) => Zval::Str(e),
+            None => Zval::from("pass"),
+        },
+        Some(Zval::Str(s)) => match encoding_or_pass(s.as_bytes()) {
+            Some(enc) => {
+                vm.ext.mb_http_output_set = true;
+                vm.ext.mb_http_output = enc;
+                Zval::Bool(true)
+            }
+            None => {
+                vm.value_error(format!(
+                    "mb_http_output(): Argument #1 ($encoding) must be a valid encoding, \"{}\" given",
+                    String::from_utf8_lossy(s.as_bytes())
+                ));
+                Zval::Bool(false)
+            }
+        },
+        _ => Zval::Bool(false),
+    }
+}
+
+fn mb_output_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let str = match arg(a, 0) {
+        Zval::Str(s) => s,
+        _ => return Zval::Str(ZStr::empty()),
+    };
+    let status = to_long(&arg(a, 1));
+    let Some(out_name) = http_output_encoding(vm) else {
+        return Zval::Str(str);
+    };
+
+    if status & OB_START != 0 && (vm.send_default_content_type || conv_mimetype(vm).is_some()) {
+        vm.ext.mb_outconv_enabled = true;
+    }
+    if !vm.ext.mb_outconv_enabled {
+        return Zval::Str(str);
+    }
+
+    let out_enc = lookup(out_name.as_bytes()).unwrap_or_else(utf8);
+    let out = convert(vm, current(vm), out_enc, str.as_bytes());
+    if status & OB_FINAL != 0 {
+        vm.ext.mb_outconv_enabled = false;
+    }
+    Zval::Str(ZStr::new(out))
+}
+
+/// `mbstring.http_output_conv_mimetypes` matched against the Content-Type.
+fn conv_mimetype(vm: &mut Vm) -> Option<Vec<u8>> {
+    let pattern = match vm
+        .ini
+        .get(b"mbstring.http_output_conv_mimetypes".as_slice())
+    {
+        Some(v) => {
+            let t = v.as_bytes();
+            let start = t.iter().position(|c| !c.is_ascii_whitespace())?;
+            let end = t.iter().rposition(|c| !c.is_ascii_whitespace())? + 1;
+            t[start..end].to_vec()
+        }
+        None => b"^(text/|application/xhtml\\+xml)".to_vec(),
+    };
+    let mimetype = vm.mimetype.clone()?;
+    if super::pcre::match_caseless(vm, &pattern, mimetype.as_bytes())? {
+        let m = mimetype.as_bytes();
+        Some(match m.iter().position(|&c| c == b';') {
+            Some(i) => m[..i].to_vec(),
+            None => m.to_vec(),
+        })
+    } else {
+        None
+    }
+}
+
 pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_internal_encoding", mb_internal_encoding),
     ("mb_get_info", mb_get_info),
@@ -4179,4 +4258,5 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_chr", mb_chr),
     ("mb_strwidth", mb_strwidth),
     ("mb_strimwidth", mb_strimwidth),
+    ("mb_output_handler", mb_output_handler),
 ];

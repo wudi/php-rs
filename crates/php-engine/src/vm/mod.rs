@@ -243,6 +243,10 @@ pub struct Vm {
     pub out: std::io::BufWriter<std::io::Stdout>,
     /// bytes written to the real stdout so far
     pub headers_sent: bool,
+    /// `SG(sapi_headers).mimetype`: the Content-Type set by header()
+    pub mimetype: Option<ZStr>,
+    /// `SG(sapi_headers).send_default_content_type`
+    pub send_default_content_type: bool,
     pub error_reporting: i64,
     /// stack of (handler, mask)
     pub error_handlers: Vec<(Zval, i64)>,
@@ -329,6 +333,8 @@ impl Vm {
             ob_produced_output: false,
             out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
             headers_sent: false,
+            mimetype: None,
+            send_default_content_type: true,
             error_reporting: E::ALL,
             error_handlers: Vec::new(),
             exception_handlers: Vec::new(),
@@ -645,6 +651,7 @@ impl Vm {
                 f.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(f);
                 self.init_superglobals();
+                self.start_output_handler();
                 self.execute(0);
                 if self.exception.is_some() && !self.exiting {
                     self.uncaught_exception();
@@ -654,6 +661,22 @@ impl Vm {
         }
         self.shutdown();
         self.exit_status
+    }
+
+    /// `output_handler` INI: start a buffer with that handler at request startup.
+    fn start_output_handler(&mut self) {
+        let Some(name) = self.ini.get(b"output_handler".as_slice()).cloned() else {
+            return;
+        };
+        if name.as_bytes().is_empty() {
+            return;
+        }
+        let cb = Zval::Str(name);
+        if !self.is_callable(&cb, None) {
+            return;
+        }
+        let display = crate::vm::calls::callable_name(&cb);
+        self.ob_start(Some(cb), 0, 112, display);
     }
 
     /// php_hash_environment / php_register_server_variables for the CLI.

@@ -49,7 +49,7 @@ use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
-use crate::zval::Zval;
+use crate::zval::{ZStr, Zval};
 
 /// Native behavior attached to a builtin class.
 pub struct BuiltinClass {
@@ -130,6 +130,12 @@ pub struct ExtState {
     pub umask: u32,
     /// filestat.c stat cache, keyed by the path string passed in
     pub stat_cache: std::collections::HashMap<Vec<u8>, fs::StatBuf>,
+    /// `MBSTRG(current_http_output_encoding)`, None = `pass`
+    pub mb_http_output: Option<ZStr>,
+    /// `MBSTRG(http_output_set)`: mbstring.http_output was set explicitly
+    pub mb_http_output_set: bool,
+    /// `MBSTRG(outconv_enabled)`
+    pub mb_outconv_enabled: bool,
 }
 
 /// Register every native function name.

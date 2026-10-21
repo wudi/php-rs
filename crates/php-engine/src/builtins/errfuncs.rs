@@ -692,6 +692,25 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 }
             }
         }
+        // OnUpdate_mbstring_http_output: deprecated; empty falls back to
+        // php_get_output_encoding(), anything else is set explicitly
+        b"mbstring.http_output" => {
+            let pfx = if startup { "PHP Startup: " } else { "" };
+            vm.error_at(
+                crate::vm::E::DEPRECATED,
+                &format!("{pfx}Use of mbstring.http_output is deprecated"),
+                ZStr::from("Unknown"),
+                0,
+            );
+            if vs.is_empty() {
+                vm.ext.mb_http_output_set = false;
+                vm.ext.mb_http_output = crate::builtins::mbstring::http_output_encoding(vm);
+            } else {
+                vm.ext.mb_http_output_set = true;
+                vm.ext.mb_http_output =
+                    crate::builtins::mbstring::encoding_or_pass(vs.as_bytes()).unwrap_or(None);
+            }
+        }
         b"mbstring.language" => {
             match crate::builtins::mbstring::language_name(vs.as_bytes()) {
                 Some(n) => {
@@ -754,8 +773,21 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         }
         _ => {}
     }
-    vm.ini.insert(ZStr::new(n), vs);
+    vm.ini.insert(ZStr::new(n.clone()), vs);
+    mb_encoding_changed_hook(vm, &n);
     old
+}
+
+/// `mbstring_internal_encoding_changed_hook`: output_encoding drives the
+/// http output encoding until mbstring.http_output is set explicitly.
+fn mb_encoding_changed_hook(vm: &mut Vm, n: &[u8]) {
+    if matches!(
+        n,
+        b"output_encoding" | b"internal_encoding" | b"default_charset"
+    ) && !vm.ext.mb_http_output_set
+    {
+        vm.ext.mb_http_output = crate::builtins::mbstring::http_output_encoding(vm);
+    }
 }
 
 fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1041,6 +1073,26 @@ fn noop_null(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+/// `header()`: only the Content-Type side effect matters for CLI output.
+fn header(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let line = vm.zval_to_bytes_silent(&arg(a, 0));
+    let Some(colon) = line.iter().position(|&c| c == b':') else {
+        return Zval::Null;
+    };
+    if !line[..colon].eq_ignore_ascii_case(b"content-type") {
+        return Zval::Null;
+    }
+    let mimetype = line[colon + 1..]
+        .iter()
+        .position(|&c| c != b' ')
+        .map_or(&b""[..], |i| &line[colon + 1 + i..]);
+    if vm.mimetype.is_none() {
+        vm.mimetype = Some(ZStr::from_slice(mimetype));
+    }
+    vm.send_default_content_type = false;
+    Zval::Null
+}
+
 fn assert_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let v = arg(a, 0);
     if crate::vm::ops::truthy(&v) {
@@ -1113,7 +1165,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("chdir", chdir),
     ("sys_get_temp_dir", sys_get_temp_dir),
     ("headers_sent", noop_false),
-    ("header", noop_null),
+    ("header", header),
     ("ignore_user_abort", noop_false),
     ("connection_status", noop_false),
     ("ob_implicit_flush_dummy", noop_true),
