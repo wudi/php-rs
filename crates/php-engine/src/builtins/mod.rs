@@ -93,6 +93,8 @@ pub struct ExtState {
     pub preg_last_error: i64,
     /// mbstring's current internal encoding (MBSTRG(current_internal_encoding))
     pub mb_internal: Option<&'static mb_tables::Info>,
+    /// mbstring's current language name (MBSTRG(language))
+    pub mb_language: Option<&'static str>,
     /// last encoding name passed to a function taking $encoding
     /// (MBSTRG(last_used_encoding_name))
     pub mb_last_encoding: Option<Vec<u8>>,

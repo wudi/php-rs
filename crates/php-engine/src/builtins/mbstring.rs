@@ -464,6 +464,74 @@ fn eucjp_units(s: &[u8]) -> Vec<Unit> {
     out
 }
 
+/// GB2312 pair of 7-bit bytes, as `mbfl_filt_conv_hz_wchar` computes it.
+fn hz_pair(c: u8, c2: u8) -> u32 {
+    if !(c > 0x20 && c < 0x7F && c2 > 0x20 && c2 < 0x7F) {
+        return BAD;
+    }
+    let s = (c as u32 - 1) * 192 + c2 as u32 + 0x40;
+    match s {
+        0x1864 => 0x30FB,
+        0x186A => 0x2015,
+        0x186C => 0x2225,
+        0x1920..=0x192A | 0x1963 | 0x1C60..=0x1C7F | 0x1DBB..=0x1DC4 => BAD,
+        _ => gbk_pair(c | 0x80, c2 | 0x80).unwrap_or(BAD),
+    }
+}
+
+fn gbk_pair(b1: u8, b2: u8) -> Option<u32> {
+    let pair = [b1, b2];
+    let (cow, bad) = encoding_rs::GBK.decode_without_bom_handling(&pair);
+    let mut it = cow.chars();
+    // the php table drops the CP936/GB18030 private-use mappings
+    match (it.next(), it.next()) {
+        (Some(c), None) if !bad && !(0xE000..=0xF8FF).contains(&(c as u32)) => Some(c as u32),
+        _ => None,
+    }
+}
+
+fn hz_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut gb = false;
+    while i < s.len() {
+        let c = s[i];
+        let start = i;
+        if c == b'~' {
+            let Some(&c2) = s.get(i + 1) else {
+                break;
+            };
+            i += 2;
+            let cp = if c2 == b'}' && gb {
+                gb = false;
+                continue;
+            } else if c2 == b'{' && !gb {
+                gb = true;
+                continue;
+            } else if c2 == b'~' && !gb {
+                b'~' as u32
+            } else if c2 == b'\n' {
+                continue;
+            } else {
+                BAD
+            };
+            out.push(Unit { cp, start, len: 2 });
+            continue;
+        }
+        let two = gb && ((c > 0x20 && c <= 0x29) || (0x30..=0x77).contains(&c)) && i + 1 < s.len();
+        if two {
+            let cp = hz_pair(c, s[i + 1]);
+            out.push(Unit { cp, start, len: 2 });
+            i += 2;
+        } else {
+            let cp = if c < 0x80 && !gb { c as u32 } else { BAD };
+            out.push(Unit { cp, start, len: 1 });
+            i += 1;
+        }
+    }
+    out
+}
+
 fn iso2022jp_units(s: &[u8]) -> Vec<Unit> {
     #[derive(PartialEq, Clone, Copy)]
     enum St {
@@ -614,6 +682,7 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
         Kind::Gbk | Kind::Gb18030 | Kind::Big5 | Kind::EucKr => {
             rs_units(rs_encoding(enc.kind).unwrap(), s)
         }
+        Kind::Hz => hz_units(s),
         Kind::Base64 | Kind::Uuencode | Kind::QPrint | Kind::HtmlEntities | Kind::Unsupported => s
             .iter()
             .enumerate()
@@ -649,6 +718,48 @@ fn jis_pos(cp: u32) -> Option<(u32, u32)> {
     Some((0x21 + (i / 94) as u32, 0x21 + (i % 94) as u32))
 }
 
+/// Encodes to GB2312 as `mbfl_filt_conv_wchar_hz` does, returning `s` with
+/// the 0x80 bits stripped.
+fn gbk_pos(cp: u32) -> Option<u32> {
+    if cp < 0x80 {
+        return Some(cp);
+    }
+    let code = match cp {
+        0x30FB => 0xA1A4,
+        0x2015 => 0xA1AA,
+        0xFF04 => 0xA1E7,
+        0xFF5E => 0xA1AB,
+        0xFF01..=0xFF5D => cp - 0xFF01 + 0xA3A1,
+        0xFFE0 => 0xA1E9,
+        0xFFE1 => 0xA1EA,
+        0xFFE3 => 0xA3FE,
+        0xFFE5 => 0xA3A4,
+        // code points the HZ table deliberately leaves unassigned
+        0xB7 | 0x144 | 0x148 | 0x251 | 0x261 | 0x2CA | 0x2CB | 0x2D9 => return None,
+        0x3006 | 0x3007 | 0x3012 | 0x3231 | 0x32A3 => return None,
+        0x3018..=0x3040 | 0x309B..=0x309E | 0x30FC..=0x30FE | 0x3300..=0x33D9 => return None,
+        _ => {
+            let c = char::from_u32(cp)?;
+            let mut buf = [0u8; 4];
+            // the `_to_vec_` helper writes into spare capacity only
+            let mut out = Vec::with_capacity(4);
+            let (r, _) = encoding_rs::GBK
+                .new_encoder()
+                .encode_from_utf8_to_vec_without_replacement(
+                    c.encode_utf8(&mut buf),
+                    &mut out,
+                    true,
+                );
+            if matches!(r, EncoderResult::Unmappable(_)) || out.len() != 2 {
+                return None;
+            }
+            ((out[0] as u32) << 8) | out[1] as u32
+        }
+    };
+    let s = code & !0x8080;
+    (0x2121..=0x8080).contains(&s).then_some(s)
+}
+
 fn jis_to_sjis(row: u32, cell: u32) -> (u8, u8) {
     let half = (row - 0x21) / 2;
     let lead = if half <= 0x1E {
@@ -671,6 +782,8 @@ struct Encoder {
     out: Vec<u8>,
     /// ISO-2022-JP: currently in the JIS X 0208 state
     jis: bool,
+    /// HZ: currently in the GB2312 state
+    gb: bool,
     /// MBSTRG(illegalchars) contribution
     errors: usize,
 }
@@ -682,6 +795,7 @@ impl Encoder {
             mode,
             out: Vec::new(),
             jis: false,
+            gb: false,
             errors: 0,
         }
     }
@@ -837,6 +951,30 @@ impl Encoder {
                 self.out.push(cell as u8);
                 Some(())
             }
+            Kind::Hz => {
+                let s = match gbk_pos(cp) {
+                    Some(s) => s,
+                    None => return None,
+                };
+                if s < 0x80 {
+                    if self.gb {
+                        self.out.extend_from_slice(b"~}");
+                        self.gb = false;
+                    }
+                    if s == b'~' as u32 {
+                        self.out.push(b'~');
+                    }
+                    self.out.push(s as u8);
+                } else {
+                    if !self.gb {
+                        self.out.extend_from_slice(b"~{");
+                        self.gb = true;
+                    }
+                    self.out.push(((s >> 8) & 0x7F) as u8);
+                    self.out.push((s & 0x7F) as u8);
+                }
+                Some(())
+            }
             Kind::Gbk | Kind::Gb18030 | Kind::Big5 | Kind::EucKr => {
                 let rs = rs_encoding(e.kind).unwrap();
                 let c = char::from_u32(cp)?;
@@ -868,6 +1006,10 @@ impl Encoder {
         if self.enc.kind == Kind::Iso2022Jp && self.jis {
             self.out.extend_from_slice(b"\x1b(B");
             self.jis = false;
+        }
+        if self.enc.kind == Kind::Hz && self.gb {
+            self.out.extend_from_slice(b"~}");
+            self.gb = false;
         }
         self.out
     }
@@ -1255,7 +1397,7 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             b"substitute_character" => subst,
             b"strict_detection" => Zval::Str(ZStr::from(if strict { "On" } else { "Off" })),
             _ => {
-                vm.warn("mb_get_info(): Argument #1 ($type) must be a valid type");
+                vm.warn("mb_get_info(): argument #1 ($type) must be a valid type");
                 Zval::Bool(false)
             }
         };
@@ -1357,19 +1499,58 @@ fn mb_substitute_character(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+/// `mbfl_language_ptr_table`: long name, short name and aliases.
+pub(crate) fn language_name(v: &[u8]) -> Option<&'static str> {
+    const LANGS: &[(&str, &str, &[&str])] = &[
+        ("uni", "uni", &["universal"]),
+        ("Japanese", "ja", &[]),
+        ("Korean", "ko", &[]),
+        ("Simplified Chinese", "zh-cn", &[]),
+        ("Traditional Chinese", "zh-tw", &[]),
+        ("English", "en", &[]),
+        ("German", "de", &["Deutsch"]),
+        ("Russian", "ru", &[]),
+        ("Ukrainian", "ua", &[]),
+        ("Armenian", "hy", &[]),
+        ("Turkish", "tr", &[]),
+        ("neutral", "neutral", &[]),
+    ];
+    let eq = |a: &str| a.as_bytes().eq_ignore_ascii_case(v);
+    LANGS
+        .iter()
+        .find(|(n, _, _)| eq(n))
+        .or_else(|| LANGS.iter().find(|(_, s, _)| eq(s)))
+        .or_else(|| LANGS.iter().find(|(_, _, al)| al.iter().any(|a| eq(a))))
+        .map(|(n, _, _)| *n)
+}
+
+fn language(vm: &Vm) -> &'static str {
+    vm.ext.mb_language.unwrap_or("neutral")
+}
+
 fn mb_language(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let cur = vm
-        .ini
-        .get(b"mbstring.language".as_slice())
-        .cloned()
-        .unwrap_or_else(|| ZStr::from("neutral"));
-    match a.first() {
-        Some(Zval::Str(s)) => {
-            vm.ini.insert(ZStr::from("mbstring.language"), s.clone());
-            Zval::Bool(true)
-        }
-        Some(Zval::Null) | None => Zval::Str(cur),
-        _ => Zval::Bool(false),
+    let set = match a.first() {
+        Some(Zval::Str(s)) => Some(s.to_vec()),
+        _ => None,
+    };
+    match set {
+        Some(name) => match language_name(&name) {
+            Some(n) => {
+                vm.ext.mb_language = Some(n);
+                vm.ini
+                    .insert(ZStr::from("mbstring.language"), ZStr::new(name));
+                Zval::Bool(true)
+            }
+            None => {
+                vm.ext.mb_language = None;
+                vm.value_error(format!(
+                    "mb_language(): Argument #1 ($language) must be a valid language, \"{}\" given",
+                    String::from_utf8_lossy(&name)
+                ));
+                Zval::Bool(false)
+            }
+        },
+        None => Zval::Str(ZStr::from(language(vm))),
     }
 }
 
@@ -1734,6 +1915,7 @@ fn mb_strcut(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                         mode: enc.mode,
                         out: enc.out.clone(),
                         jis: enc.jis,
+                        gb: enc.gb,
                         errors: enc.errors,
                     };
                     let flushed = probe.finish();
@@ -2324,26 +2506,56 @@ fn mb_convert_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         }
     };
     match arg(a, 0) {
-        Zval::Arr(arr) => Zval::arr(convert_recursive(vm, &arr, to, from)),
+        Zval::Arr(arr) => {
+            let mut seen = Vec::new();
+            match convert_recursive(vm, &arr, to, from, &mut seen) {
+                Some(a) => Zval::arr(a),
+                None => Zval::new_arr(),
+            }
+        }
         _ => Zval::Str(ZStr::new(convert(vm, from, to, &input))),
     }
 }
 
-fn convert_recursive(vm: &mut Vm, arr: &ZArray, to: Enc, from: Enc) -> ZArray {
+fn convert_recursive(
+    vm: &mut Vm,
+    arr: &std::rc::Rc<ZArray>,
+    to: Enc,
+    from: Enc,
+    seen: &mut Vec<usize>,
+) -> Option<ZArray> {
+    let id = std::rc::Rc::as_ptr(arr) as usize;
+    if seen.contains(&id) {
+        vm.warn("mb_convert_encoding(): Cannot convert recursively referenced values");
+        return None;
+    }
+    seen.push(id);
     let mut out = ZArray::new();
     for (k, v) in arr.iter() {
         let key = match k {
             Key::Str(s) => Key::Str(ZStr::new(convert(vm, from, to, s.as_bytes()))),
             other => other.clone(),
         };
-        let val = match v {
-            Zval::Str(s) => Zval::Str(ZStr::new(convert(vm, from, to, s.as_bytes()))),
-            Zval::Arr(inner) => Zval::arr(convert_recursive(vm, inner, to, from)),
+        let v = match v {
+            Zval::Ref(r) => r.get(),
             other => other.clone(),
+        };
+        let val = match &v {
+            Zval::Str(s) => Zval::Str(ZStr::new(convert(vm, from, to, s.as_bytes()))),
+            Zval::Arr(inner) => match convert_recursive(vm, inner, to, from, seen) {
+                Some(a) => Zval::arr(a),
+                None => Zval::new_arr(),
+            },
+            Zval::Long(_) | Zval::Double(_) | Zval::Null | Zval::Bool(_) => v.clone(),
+            _ => {
+                vm.warn("mb_convert_encoding(): Object is not supported");
+                continue;
+            }
         };
         out.set(key, val);
     }
-    out
+    seen.pop();
+    Some(out)
 }
 
 fn mb_scrub(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2523,33 +2735,61 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     fn valid(enc: Enc, b: &[u8]) -> bool {
         units(enc, b).iter().all(|u| !u.is_bad())
     }
-    fn walk(arr: &ZArray, enc: Enc) -> bool {
+    fn walk(vm: &mut Vm, arr: &std::rc::Rc<ZArray>, enc: Enc, seen: &mut Vec<usize>) -> bool {
+        let id = std::rc::Rc::as_ptr(arr) as usize;
+        if seen.contains(&id) {
+            vm.warn("mb_check_encoding(): Cannot not handle circular references");
+            return false;
+        }
+        seen.push(id);
+        let mut ok = true;
         for (k, v) in arr.iter() {
             if let Key::Str(s) = k {
                 if !valid(enc, s.as_bytes()) {
-                    return false;
+                    ok = false;
+                    break;
                 }
             }
-            match v {
+            let val = match v {
+                Zval::Ref(r) => r.get(),
+                other => other.clone(),
+            };
+            match &val {
                 Zval::Str(s) => {
                     if !valid(enc, s.as_bytes()) {
-                        return false;
+                        ok = false;
+                        break;
                     }
                 }
                 Zval::Arr(inner) => {
-                    if !walk(inner, enc) {
-                        return false;
+                    if !walk(vm, inner, enc, seen) {
+                        ok = false;
+                        break;
                     }
                 }
-                _ => {}
+                Zval::Long(_) | Zval::Double(_) | Zval::Null | Zval::Bool(_) => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
             }
         }
-        true
+        seen.pop();
+        ok
     }
-    match arg(a, 0) {
-        Zval::Null => Zval::Bool(true),
-        Zval::Str(s) => Zval::Bool(valid(enc, s.as_bytes())),
-        Zval::Arr(arr) => Zval::Bool(walk(&arr, enc)),
+    match a.first() {
+        None | Some(Zval::Null) => {
+            vm.deprecated(
+                "mb_check_encoding(): Calling mb_check_encoding() without argument is deprecated",
+            );
+            Zval::Bool(vm.ext.mb_illegal_chars == 0)
+        }
+        Some(Zval::Str(s)) => Zval::Bool(valid(enc, s.as_bytes())),
+        Some(Zval::Arr(arr)) => {
+            let mut seen = Vec::new();
+            let arr = arr.clone();
+            Zval::Bool(walk(vm, &arr, enc, &mut seen))
+        }
         _ => Zval::Bool(true),
     }
 }

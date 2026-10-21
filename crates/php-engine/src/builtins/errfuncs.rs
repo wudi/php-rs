@@ -555,6 +555,11 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     // `-d "name = value"`: the ini scanner trims around the key
     let name = name.trim();
     let value = value.trim();
+    // php's ini scanner removes one pair of surrounding double quotes
+    let value = value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value);
     match name {
         "zend.assertions" => {
             vm.assertions = value.trim().parse().unwrap_or(1);
@@ -681,6 +686,21 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                         );
                         vm.ext.mb_internal =
                             Some(crate::builtins::mbstring::lookup(b"UTF-8").unwrap());
+                    }
+                }
+            }
+        }
+        b"mbstring.language" => {
+            match crate::builtins::mbstring::language_name(vs.as_bytes()) {
+                Some(n) => {
+                    vm.ext.mb_language = Some(n);
+                    vm.ini.insert(ZStr::from("mbstring.language"), vs.clone());
+                }
+                None => {
+                    // the handler sets the language to neutral and fails
+                    vm.ext.mb_language = None;
+                    if !startup {
+                        return Zval::Bool(false);
                     }
                 }
             }
