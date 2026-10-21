@@ -3,7 +3,7 @@
 //! Decoding yields `(codepoint, byte span)` units so the character-oriented
 //! functions can index and slice; `encoding_rs` backs the CJK tables it
 //! covers, the rest use the generated tables in `mb_tables`.
-//! `shortcut: ISO-2022-JP-MS/CP5022x decode as ISO-2022-JP; UTF-7, HZ,
+//! `shortcut: ISO-2022-JP-MS/CP5022x decode as ISO-2022-JP; HZ,
 //! EUC-TW and ISO-2022-KR are recognized names but pass bytes through`.
 //!
 //! `mb_output_handler()` reuses the same conversion machinery to transcode
@@ -887,6 +887,464 @@ fn hz_units(s: &[u8]) -> Vec<Unit> {
     out
 }
 
+/// The ways a Base64 section can end (`utf7_helper.h`).
+const DASH: u8 = 0xFC;
+const DIRECT: u8 = 0xFD;
+const ASCII: u8 = 0xFE;
+const ILLEGAL: u8 = 0xFF;
+
+/// A character `can_end_base64` in UTF-7.
+fn can_end_base64(c: u8) -> bool {
+    matches!(
+        c,
+        b' ' | b'\t' | b'\r' | b'\n' | b'\'' | b'(' | b')' | b',' | b'.' | b':' | b'?'
+    )
+}
+
+fn is_optional_direct(c: u8) -> bool {
+    matches!(
+        c,
+        b'!' | b'"'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'*'
+            | b';'
+            | b'<'
+            | b'='
+            | b'>'
+            | b'@'
+            | b'['
+            | b']'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'{'
+            | b'|'
+            | b'}'
+    )
+}
+
+/// `should_direct_encode` of the UTF-7 encoder.
+fn utf7_direct(w: u32) -> bool {
+    (w < 0x80)
+        && ((w as u8).is_ascii_alphanumeric()
+            || w == 0
+            || w == b'/' as u32
+            || w == b'-' as u32
+            || can_end_base64(w as u8))
+}
+
+/// `decode_base64` of the fast decoder: a 6-bit value, or DASH/DIRECT/ASCII/
+/// ILLEGAL for a byte which ends the section.
+fn utf7_b64(c: u8, imap: bool) -> u8 {
+    let n = match c {
+        b'A'..=b'Z' => c - 65,
+        b'a'..=b'z' => c - 71,
+        b'0'..=b'9' => c + 4,
+        b'+' => 62,
+        b'/' if !imap => 63,
+        b',' if imap => 63,
+        _ => {
+            if c == b'-' {
+                DASH
+            } else if imap {
+                ILLEGAL
+            } else if can_end_base64(c) || is_optional_direct(c) || c == 0 {
+                DIRECT
+            } else if c <= 0x7F {
+                ASCII
+            } else {
+                ILLEGAL
+            }
+        }
+    };
+    n
+}
+
+fn is_base64_end(n: u8) -> bool {
+    n >= DASH
+}
+
+/// The state of `mb_utf7_to_wchar` / `mb_utf7imap_to_wchar`.
+struct Utf7Dec<'a> {
+    s: &'a [u8],
+    imap: bool,
+    p: usize,
+    /// inside a Base64 section
+    base64: bool,
+    /// first half of a surrogate pair still waiting for its second half
+    surr: u32,
+    out: Vec<Unit>,
+}
+
+impl Utf7Dec<'_> {
+    fn at_end(&self) -> bool {
+        self.p == self.s.len()
+    }
+
+    fn push(&mut self, cp: u32, start: usize) {
+        self.out.push(Unit {
+            cp,
+            start,
+            len: self.p - start,
+        });
+    }
+
+    /// the next Base64 byte, which may be a section terminator
+    fn b64(&mut self) -> u8 {
+        let n = utf7_b64(self.s[self.p], self.imap);
+        self.p += 1;
+        n
+    }
+
+    /// `handle_base64_end`: report an abruptly ended section and leave the mode.
+    fn b64_end(&mut self, n: u8, start: usize, abrupt: bool) {
+        if self.imap {
+            if abrupt || n == ILLEGAL || self.surr != 0 {
+                self.push(BAD, start);
+                self.surr = 0;
+            }
+        } else {
+            if abrupt || self.surr != 0 {
+                self.push(BAD, start);
+                self.surr = 0;
+            }
+            if n == ILLEGAL {
+                self.push(BAD, start);
+            } else if n == DIRECT || n == ASCII {
+                self.p -= 1; // unconsumed; handled as an ASCII character
+            }
+        }
+        self.base64 = false;
+    }
+
+    /// `handle_utf16_cp`: fold a UTF-16 code unit into the output, keeping a
+    /// high surrogate pending until its low half arrives.
+    fn utf16_cp(&mut self, cp: u32, start: usize) {
+        if self.surr != 0 {
+            if (0xDC00..=0xDFFF).contains(&cp) {
+                let s = ((self.surr & 0x3FF) << 10) + (cp & 0x3FF) + 0x10000;
+                self.push(s, start);
+                self.surr = 0;
+            } else {
+                // the pair was never completed; this unit is decoded again
+                self.push(BAD, start);
+                self.surr = 0;
+                self.utf16_cp(cp, start);
+            }
+        } else if (0xD800..=0xDBFF).contains(&cp) {
+            self.surr = cp;
+        } else if (0xDC00..=0xDFFF).contains(&cp) {
+            // the second half of a surrogate pair came first
+            self.push(BAD, start);
+        } else if self.imap && (0x20..=0x7E).contains(&cp) && cp != b'&' as u32 {
+            // characters which can be written directly must not be Base64
+            self.push(BAD, start);
+        } else {
+            self.push(cp, start);
+        }
+    }
+
+    fn run(mut self) -> Vec<Unit> {
+        let e = self.s.len();
+        while self.p < e {
+            let start = self.p;
+            if self.base64 {
+                let n1 = self.b64();
+                if is_base64_end(n1) {
+                    self.b64_end(n1, start, false);
+                    continue;
+                } else if self.at_end() {
+                    self.b64_end(n1, start, true);
+                    continue;
+                }
+                let n2 = self.b64();
+                if is_base64_end(n2) || self.at_end() {
+                    self.b64_end(n2, start, true);
+                    continue;
+                }
+                let n3 = self.b64();
+                if is_base64_end(n3) {
+                    self.b64_end(n3, start, true);
+                    continue;
+                }
+                let cp = ((n1 as u32) << 10) | ((n2 as u32) << 4) | ((n3 as u32 & 0x3C) >> 2);
+                self.utf16_cp(cp, start);
+                if self.at_end() {
+                    if n3 & 0x3 != 0 || self.surr != 0 {
+                        self.push(BAD, start);
+                        self.surr = 0;
+                    }
+                    break;
+                }
+
+                let n4 = self.b64();
+                if is_base64_end(n4) {
+                    let abrupt = n3 & 0x3 != 0;
+                    self.b64_end(n4, start, abrupt);
+                    continue;
+                } else if self.at_end() {
+                    self.b64_end(n4, start, true);
+                    continue;
+                }
+                let n5 = self.b64();
+                if is_base64_end(n5) || self.at_end() {
+                    self.b64_end(n5, start, true);
+                    continue;
+                }
+                let n6 = self.b64();
+                if is_base64_end(n6) {
+                    self.b64_end(n6, start, true);
+                    continue;
+                }
+                // the C code keeps this in a uint16_t, dropping the high bits
+                let cp = (((n3 as u32) << 14)
+                    | ((n4 as u32) << 8)
+                    | ((n5 as u32) << 2)
+                    | ((n6 as u32 & 0x30) >> 4))
+                    & 0xFFFF;
+                self.utf16_cp(cp, start);
+                if self.at_end() {
+                    if n6 & 0xF != 0 || self.surr != 0 {
+                        self.push(BAD, start);
+                        self.surr = 0;
+                    }
+                    break;
+                }
+
+                let n7 = self.b64();
+                if is_base64_end(n7) {
+                    let abrupt = n6 & 0xF != 0;
+                    self.b64_end(n7, start, abrupt);
+                    continue;
+                } else if self.at_end() {
+                    self.b64_end(n7, start, true);
+                    continue;
+                }
+                let n8 = self.b64();
+                if is_base64_end(n8) {
+                    self.b64_end(n8, start, true);
+                    continue;
+                }
+                // as above, the C code keeps this in a uint16_t
+                let cp = (((n6 as u32) << 12) | ((n7 as u32) << 6) | n8 as u32) & 0xFFFF;
+                self.utf16_cp(cp, start);
+            } else {
+                let c = self.s[self.p];
+                self.p += 1;
+                if c == if self.imap { b'&' } else { b'+' } {
+                    if self.imap {
+                        if self.p < e && self.s[self.p] == b'-' {
+                            self.p += 1;
+                            self.push(b'&' as u32, start);
+                        } else {
+                            self.base64 = true;
+                        }
+                    } else if self.p < e {
+                        if self.s[self.p] == b'-' {
+                            self.p += 1;
+                            self.push(b'+' as u32, start);
+                        } else {
+                            self.base64 = true;
+                        }
+                    }
+                    // a shift character at the very end of the input is ignored
+                } else if if self.imap {
+                    (0x20..=0x7E).contains(&c)
+                } else {
+                    c <= 0x7F
+                } {
+                    self.push(c as u32, start);
+                } else {
+                    self.push(BAD, start);
+                }
+            }
+        }
+        if self.p == e {
+            // UTF-7: a high surrogate which never got its low half.
+            // UTF7-IMAP: a string must not end inside a Base64 section.
+            if if self.imap {
+                self.base64
+            } else {
+                self.surr != 0
+            } {
+                self.out.push(Unit {
+                    cp: BAD,
+                    start: e,
+                    len: 0,
+                });
+            }
+        }
+        self.out
+    }
+}
+
+/// `mb_utf7_to_wchar` / `mb_utf7imap_to_wchar`: direct ASCII, `+`/`&` shifted
+/// Base64 sections of UTF-16BE, `-` terminator.
+fn utf7_units(s: &[u8], imap: bool) -> Vec<Unit> {
+    Utf7Dec {
+        s,
+        imap,
+        p: 0,
+        base64: false,
+        surr: 0,
+        out: Vec::new(),
+    }
+    .run()
+}
+
+/// `can_encode_directly`: the bytes a UTF-7 string may hold outside a Base64
+/// section.
+fn utf7_can_encode_directly(c: u8) -> bool {
+    utf7_direct(c as u32) || is_optional_direct(c) || c == 0
+}
+
+/// `mb_check_utf7` / `mb_check_utf7imap`: a stricter validator than decoding,
+/// used by `mb_check_encoding` and encoding detection.
+fn check_utf7(s: &[u8], imap: bool) -> bool {
+    let e = s.len();
+    let mut p = 0;
+    let mut base64 = false;
+    let mut surrogate = false;
+    let end_valid = |n: u8, gap: bool, surr: bool| !(gap || surr || n == ASCII || n == ILLEGAL);
+    let cp_valid = |cp: u32, surr: bool| {
+        if surr {
+            (0xDC00..=0xDFFF).contains(&cp)
+        } else if (0xDC00..=0xDFFF).contains(&cp) {
+            false
+        } else {
+            !imap || !(0x20..=0x7E).contains(&cp) || cp == b'&' as u32
+        }
+    };
+    let has_surrogate = |cp: u32, surr: bool| !surr && (0xD800..=0xDBFF).contains(&cp);
+    while p < e {
+        if base64 {
+            let n1 = utf7_b64(s[p], imap);
+            p += 1;
+            if is_base64_end(n1) {
+                if !end_valid(n1, false, surrogate) {
+                    return false;
+                }
+                base64 = false;
+                continue;
+            } else if p == e {
+                return false;
+            }
+            let n2 = utf7_b64(s[p], imap);
+            p += 1;
+            if is_base64_end(n2) || p == e {
+                return false;
+            }
+            let n3 = utf7_b64(s[p], imap);
+            p += 1;
+            if is_base64_end(n3) {
+                return false;
+            }
+            let cp = ((n1 as u32) << 10) | ((n2 as u32) << 4) | ((n3 as u32 & 0x3C) >> 2);
+            if !cp_valid(cp, surrogate) {
+                return false;
+            }
+            surrogate = has_surrogate(cp, surrogate);
+            if p == e {
+                if imap {
+                    return false;
+                }
+                return n3 & 0x3 == 0 && !surrogate;
+            }
+
+            let n4 = utf7_b64(s[p], imap);
+            p += 1;
+            if is_base64_end(n4) {
+                if !end_valid(n4, n3 & 0x3 != 0, surrogate) {
+                    return false;
+                }
+                base64 = false;
+                continue;
+            } else if p == e {
+                return false;
+            }
+            let n5 = utf7_b64(s[p], imap);
+            p += 1;
+            if is_base64_end(n5) || p == e {
+                return false;
+            }
+            let n6 = utf7_b64(s[p], imap);
+            p += 1;
+            if is_base64_end(n6) {
+                return false;
+            }
+            let cp = (((n3 as u32) << 14)
+                | ((n4 as u32) << 8)
+                | ((n5 as u32) << 2)
+                | ((n6 as u32 & 0x30) >> 4))
+                & 0xFFFF;
+            if !cp_valid(cp, surrogate) {
+                return false;
+            }
+            surrogate = has_surrogate(cp, surrogate);
+            if p == e {
+                if imap {
+                    return false;
+                }
+                return n6 & 0xF == 0 && !surrogate;
+            }
+
+            let n7 = utf7_b64(s[p], imap);
+            p += 1;
+            if is_base64_end(n7) {
+                if !end_valid(n7, n6 & 0xF != 0, surrogate) {
+                    return false;
+                }
+                base64 = false;
+                continue;
+            } else if p == e {
+                return false;
+            }
+            let n8 = utf7_b64(s[p], imap);
+            p += 1;
+            if is_base64_end(n8) {
+                return false;
+            }
+            let cp = (((n6 as u32) << 12) | ((n7 as u32) << 6) | n8 as u32) & 0xFFFF;
+            if !cp_valid(cp, surrogate) {
+                return false;
+            }
+            surrogate = has_surrogate(cp, surrogate);
+        } else {
+            let c = s[p];
+            p += 1;
+            if c == if imap { b'&' } else { b'+' } {
+                if p == e {
+                    if imap {
+                        return false;
+                    }
+                    base64 = true;
+                    return !surrogate;
+                }
+                let n = utf7_b64(s[p], imap);
+                if n == DASH {
+                    p += 1;
+                } else if if imap { n == ILLEGAL } else { n > DASH } {
+                    return false;
+                } else {
+                    base64 = true;
+                }
+            } else if if imap {
+                (0x20..=0x7E).contains(&c)
+            } else {
+                utf7_can_encode_directly(c)
+            } {
+                continue;
+            } else {
+                return false;
+            }
+        }
+    }
+    if imap { !base64 } else { !surrogate }
+}
+
 fn iso2022jp_units(s: &[u8]) -> Vec<Unit> {
     #[derive(PartialEq, Clone, Copy)]
     enum St {
@@ -1040,6 +1498,8 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
             rs_units(rs_encoding(enc.kind).unwrap(), s)
         }
         Kind::Hz => hz_units(s),
+        Kind::Utf7 => utf7_units(s, false),
+        Kind::Utf7Imap => utf7_units(s, true),
         // the codec filters decode to raw bytes; BASE64 flags a non-base64
         // character as bad input (`mb_base64_to_wchar`)
         Kind::Base64 => s
@@ -1158,6 +1618,12 @@ struct Encoder {
     jis: bool,
     /// HZ: currently in the GB2312 state
     gb: bool,
+    /// UTF-7: inside a Base64 section
+    b64: bool,
+    /// UTF-7: cached bits, 0, 2 or 4
+    nbits: u8,
+    /// UTF-7: the cached bits themselves
+    cache: u32,
     /// MBSTRG(illegalchars) contribution
     errors: usize,
     /// SJIS-mac: codepoints held back while a combining form or an Apple
@@ -1173,6 +1639,9 @@ impl Encoder {
             out: Vec::new(),
             jis: false,
             gb: false,
+            b64: false,
+            nbits: 0,
+            cache: 0,
             errors: 0,
             mac_pend: Vec::new(),
         }
@@ -1306,6 +1775,66 @@ impl Encoder {
         }
     }
 
+    /// `mb_wchar_to_utf7{,imap}`: direct ASCII, `+`/`&` Base64 sections of
+    /// UTF-16BE, `-` terminator (left out when the next character ends a
+    /// section by itself).
+    fn utf7(&mut self, w: u32, imap: bool) {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let b64char = |i: u32| if imap && i == 63 { b',' } else { T[i as usize] };
+        let direct = if imap {
+            (0x20..=0x7E).contains(&w)
+        } else {
+            utf7_direct(w)
+        };
+        if self.b64 {
+            if direct {
+                self.b64 = false;
+                if self.nbits != 0 {
+                    let i = (self.cache << (6 - self.nbits)) & 0x3F;
+                    self.out.push(b64char(i));
+                }
+                self.nbits = 0;
+                self.cache = 0;
+                if imap || !can_end_base64(w as u8) {
+                    self.out.push(b'-');
+                }
+            } else {
+                let (bits, add) = if w >= 0x10000 {
+                    let w = w - 0x10000;
+                    (
+                        ((self.cache as u64) << 32)
+                            | 0xD800DC00
+                            | (((w & 0xFFC00) as u64) << 6)
+                            | (w & 0x3FF) as u64,
+                        32,
+                    )
+                } else {
+                    (((self.cache as u64) << 16) | w as u64, 16)
+                };
+                let mut nbits = self.nbits + add;
+                while nbits >= 6 {
+                    self.out
+                        .push(b64char(((bits >> (nbits - 6)) & 0x3F) as u32));
+                    nbits -= 6;
+                }
+                self.nbits = nbits;
+                self.cache = bits as u32;
+                return;
+            }
+        }
+        if direct {
+            if imap && w == b'&' as u32 {
+                self.out.extend_from_slice(b"&-");
+            } else {
+                self.out.push(w as u8);
+            }
+        } else {
+            self.out.push(if imap { b'&' } else { b'+' });
+            self.b64 = true;
+            self.utf7(w, imap);
+        }
+    }
+
     /// the substitute character / marker for an error
     fn subst(&mut self, bad_cp: u32) {
         self.errors += 1;
@@ -1354,6 +1883,8 @@ impl Encoder {
                     .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                 Some(())
             }
+            Kind::Utf7 => (cp < 0x110000).then(|| self.utf7(cp, false)),
+            Kind::Utf7Imap => (cp < 0x110000).then(|| self.utf7(cp, true)),
             Kind::Ascii | Kind::SevenBit => (cp < 0x80).then(|| self.out.push(cp as u8)),
             Kind::EightBit => (cp < 0x100).then(|| self.out.push(cp as u8)),
             Kind::Single(t) => t
@@ -1516,6 +2047,20 @@ impl Encoder {
             self.out.extend_from_slice(b"~}");
             self.gb = false;
         }
+        if matches!(self.enc.kind, Kind::Utf7 | Kind::Utf7Imap) {
+            if self.nbits != 0 {
+                let i = (self.cache << (6 - self.nbits)) & 0x3F;
+                let imap = self.enc.kind == Kind::Utf7Imap;
+                self.out.push(if imap && i == 63 {
+                    b','
+                } else {
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i as usize]
+                });
+            }
+            if self.b64 {
+                self.out.push(b'-');
+            }
+        }
         self.out
     }
 }
@@ -1562,210 +2107,6 @@ fn is_non_encoding(e: Enc) -> bool {
 // ---- the encodings which carry their own `check` (mbfilter_utf7.c,
 // mbfilter_utf7imap.c, mbfilter_cjk.c); `count_demerits` and
 // `php_mb_check_encoding` both go through them.
-
-/// `decode_base64` of utf7_helper.h: DASH/DIRECT/ASCII/ILLEGAL are 0xFC..0xFF.
-fn utf7_decode(c: u8) -> u8 {
-    match c {
-        b'A'..=b'Z' => c - b'A',
-        b'a'..=b'z' => c - b'a' + 26,
-        b'0'..=b'9' => c - b'0' + 52,
-        b'+' => 62,
-        b'/' => 63,
-        b'-' => 0xFC,
-        _ if matches!(
-            c,
-            b' ' | b'\t' | b'\r' | b'\n' | b'\'' | b'(' | b')' | b',' | b'.' | b':' | b'?'
-        ) || matches!(
-            c,
-            b'!' | b'"'
-                | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'*'
-                | b';'
-                | b'<'
-                | b'='
-                | b'>'
-                | b'@'
-                | b'['
-                | b']'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'{'
-                | b'|'
-                | b'}'
-        ) || c == 0 =>
-        {
-            0xFD
-        }
-        _ if c <= 0x7F => 0xFE,
-        _ => 0xFF,
-    }
-}
-
-fn utf7_is_end(n: u8) -> bool {
-    n >= 0xFC
-}
-
-fn utf7_end_valid(n: u8, gap: bool, is_surrogate: bool) -> bool {
-    !(gap || is_surrogate || n == 0xFE || n == 0xFF)
-}
-
-fn utf7_has_surrogate(cp: u32, is_surrogate: bool) -> bool {
-    !is_surrogate && (0xD800..=0xDBFF).contains(&cp)
-}
-
-fn utf7_cp_valid(cp: u32, is_surrogate: bool) -> bool {
-    if is_surrogate {
-        (0xDC00..=0xDFFF).contains(&cp)
-    } else {
-        !(0xDC00..=0xDFFF).contains(&cp)
-    }
-}
-
-/// `should_direct_encode` / `can_encode_directly` of mbfilter_utf7.c.
-fn utf7_can_encode_directly(c: u8) -> bool {
-    matches!(c,
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'\0' | b'/'
-        | b' ' | b'\t' | b'\r' | b'\n' | b'\'' | b'(' | b')' | b',' | b'.' | b':' | b'?'
-        | b'!' | b'"' | b'#' | b'$' | b'%' | b'&' | b'*' | b';' | b'<' | b'=' | b'>'
-        | b'@' | b'[' | b']' | b'^' | b'_' | b'`' | b'{' | b'|' | b'}')
-}
-
-/// `mb_check_utf7`
-fn check_utf7(s: &[u8], imap: bool) -> bool {
-    let (mut p, e) = (0usize, s.len());
-    let (mut base64, mut is_surrogate) = (false, false);
-    while p < e {
-        if base64 {
-            let n1 = utf7_decode(s[p]);
-            p += 1;
-            if utf7_is_end(n1) {
-                if !utf7_end_valid(n1, false, is_surrogate) {
-                    return false;
-                }
-                base64 = false;
-                continue;
-            } else if p == e {
-                return false;
-            }
-            let n2 = utf7_decode(s[p]);
-            p += 1;
-            if utf7_is_end(n2) || p == e {
-                return false;
-            }
-            let n3 = utf7_decode(s[p]);
-            p += 1;
-            if utf7_is_end(n3) {
-                return false;
-            }
-            let cp1 = ((n1 as u32) << 10) | ((n2 as u32) << 4) | (((n3 & 0x3C) as u32) >> 2);
-            if !utf7_cp_valid(cp1, is_surrogate) {
-                return false;
-            }
-            is_surrogate = utf7_has_surrogate(cp1, is_surrogate);
-            if p == e {
-                // the IMAP variant always rejects an unterminated section
-                return !imap && !((n3 & 0x3 != 0) || is_surrogate);
-            }
-            let n4 = utf7_decode(s[p]);
-            p += 1;
-            if utf7_is_end(n4) {
-                if !utf7_end_valid(n4, n3 & 0x3 != 0, is_surrogate) {
-                    return false;
-                }
-                base64 = false;
-                continue;
-            } else if p == e {
-                return false;
-            }
-            let n5 = utf7_decode(s[p]);
-            p += 1;
-            if utf7_is_end(n5) || p == e {
-                return false;
-            }
-            let n6 = utf7_decode(s[p]);
-            p += 1;
-            if utf7_is_end(n6) {
-                return false;
-            }
-            let cp2 = ((n3 as u32) << 14)
-                | ((n4 as u32) << 8)
-                | ((n5 as u32) << 2)
-                | (((n6 & 0x30) as u32) >> 4);
-            if !utf7_cp_valid(cp2, is_surrogate) {
-                return false;
-            }
-            is_surrogate = utf7_has_surrogate(cp2, is_surrogate);
-            if p == e {
-                return !imap && !((n6 & 0xF != 0) || is_surrogate);
-            }
-            let n7 = utf7_decode(s[p]);
-            p += 1;
-            if utf7_is_end(n7) {
-                if !utf7_end_valid(n7, n6 & 0xF != 0, is_surrogate) {
-                    return false;
-                }
-                base64 = false;
-                continue;
-            } else if p == e {
-                return false;
-            }
-            let n8 = utf7_decode(s[p]);
-            p += 1;
-            if utf7_is_end(n8) {
-                return false;
-            }
-            let cp3 = ((n6 as u32) << 12) | ((n7 as u32) << 6) | n8 as u32;
-            if !utf7_cp_valid(cp3, is_surrogate) {
-                return false;
-            }
-            is_surrogate = utf7_has_surrogate(cp3, is_surrogate);
-        } else {
-            let c = s[p];
-            p += 1;
-            if imap {
-                if c == b'&' {
-                    if p == e {
-                        return false;
-                    }
-                    let n = utf7_decode(s[p]);
-                    if n == 0xFC {
-                        p += 1;
-                    } else if n == 0xFF {
-                        return false;
-                    } else {
-                        base64 = true;
-                    }
-                } else if (0x20..=0x7E).contains(&c) {
-                    continue;
-                } else {
-                    return false;
-                }
-            } else if c == b'+' {
-                if p == e {
-                    base64 = true;
-                    return !is_surrogate;
-                }
-                let n = utf7_decode(s[p]);
-                if n == 0xFC {
-                    p += 1;
-                } else if n > 0xFC {
-                    return false;
-                } else {
-                    base64 = true;
-                }
-            } else if utf7_can_encode_directly(c) {
-                continue;
-            } else {
-                return false;
-            }
-        }
-    }
-    if imap { !base64 } else { !is_surrogate }
-}
 
 /// `mb_check_iso2022jp`
 fn check_iso2022jp(s: &[u8]) -> bool {
@@ -2964,22 +3305,11 @@ fn mb_strcut(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                     if x.cp == BAD {
                         continue;
                     }
-                    let save = (enc.out.len(), enc.jis, enc.errors);
+                    let save = enc.clone();
                     enc.push(x.cp);
-                    let probe = Encoder {
-                        enc: enc.enc,
-                        mode: enc.mode,
-                        out: enc.out.clone(),
-                        jis: enc.jis,
-                        gb: enc.gb,
-                        errors: enc.errors,
-                        mac_pend: Vec::new(),
-                    };
-                    let flushed = probe.finish();
+                    let flushed = enc.clone().finish();
                     if flushed.len() > len {
-                        enc.out.truncate(save.0);
-                        enc.jis = save.1;
-                        enc.errors = save.2;
+                        enc = save;
                         break;
                     }
                     out = flushed;
@@ -4030,7 +4360,12 @@ fn mb_strimwidth(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `php_mb_check_encoding` for one string.
 pub(crate) fn valid(enc: Enc, b: &[u8]) -> bool {
-    units(enc, b).iter().all(|u| !u.is_bad())
+    match enc.kind {
+        // these encodings have a dedicated check function in libmbfl
+        Kind::Utf7 => check_utf7(b, false),
+        Kind::Utf7Imap => check_utf7(b, true),
+        _ => units(enc, b).iter().all(|u| !u.is_bad()),
+    }
 }
 
 /// `php_mb_mbchar_bytes`: byte length of the character starting at `b`.
