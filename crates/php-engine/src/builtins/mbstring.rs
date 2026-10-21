@@ -836,6 +836,15 @@ impl Encoder {
         }
     }
 
+    /// the 4-byte little/big-endian codepoint used by UCS-4 and UTF-32
+    fn write32(&mut self, cp: u32) {
+        if matches!(self.enc.kind, Kind::Utf32Le | Kind::Ucs4Le) {
+            self.out.extend_from_slice(&cp.to_le_bytes());
+        } else {
+            self.out.extend_from_slice(&cp.to_be_bytes());
+        }
+    }
+
     /// encode one codepoint without error substitution
     fn raw(&mut self, cp: u32) -> Option<()> {
         let e = self.enc;
@@ -887,20 +896,17 @@ impl Encoder {
                 }
                 Some(())
             }
-            Kind::Utf32
-            | Kind::Utf32Be
-            | Kind::Utf32Le
-            | Kind::Ucs4
-            | Kind::Ucs4Be
-            | Kind::Ucs4Le => {
-                if cp > 0x10FFFF || (e.kind == Kind::Ucs4 && (0xD800..0xE000).contains(&cp)) {
+            Kind::Utf32 | Kind::Utf32Be | Kind::Utf32Le => {
+                // MBFL_WCSPLANE_UTF32MAX
+                if cp >= 0x110000 {
                     return None;
                 }
-                if matches!(e.kind, Kind::Utf32Le | Kind::Ucs4Le) {
-                    self.out.extend_from_slice(&cp.to_le_bytes());
-                } else {
-                    self.out.extend_from_slice(&cp.to_be_bytes());
-                }
+                self.write32(cp);
+                Some(())
+            }
+            // UCS-4 writes any codepoint but the bad-input marker
+            Kind::Ucs4 | Kind::Ucs4Be | Kind::Ucs4Le => {
+                self.write32(cp);
                 Some(())
             }
             Kind::Sjis => {
@@ -2828,6 +2834,175 @@ fn mb_detect_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+/// `make_conversion_map`: `$map` is read as flat groups of
+/// (lo, hi, offset, mask).
+fn convmap(vm: &mut Vm, a: &[Zval]) -> Option<Vec<u32>> {
+    let Zval::Arr(arr) = arg(a, 1) else {
+        return Some(Vec::new());
+    };
+    if arr.len() % 4 != 0 {
+        vm.arg_value_error(2, "must have a multiple of 4 elements");
+        return None;
+    }
+    let mut m = Vec::with_capacity(arr.len());
+    for v in arr.values() {
+        let Some(n) = try_long(&v.deref()) else {
+            vm.arg_value_error(2, "must only be composed of values of type int");
+            return None;
+        };
+        m.push(n as u32);
+    }
+    Some(m)
+}
+
+/// `zval_try_get_long`
+fn try_long(v: &Zval) -> Option<i64> {
+    match v {
+        Zval::Long(i) => Some(*i),
+        Zval::Null | Zval::Bool(false) => Some(0),
+        Zval::Bool(true) => Some(1),
+        Zval::Double(d) => Some(*d as i64),
+        Zval::Str(s) => match crate::vm::ops::is_numeric_str(s.as_bytes(), true) {
+            Some(n) => Some(match n.num {
+                crate::vm::ops::Num::Long(i) => i,
+                crate::vm::ops::Num::Double(d) => d as i64,
+            }),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// `html_numeric_entity_convert`
+fn entity_convert(w: u32, map: &[u32]) -> Option<u32> {
+    map.chunks_exact(4)
+        .find_map(|m| (w >= m[0] && w <= m[1]).then(|| w.wrapping_add(m[2]) & m[3]))
+}
+
+/// `html_numeric_entity_deconvert`
+fn entity_deconvert(n: u32, map: &[u32]) -> Option<u32> {
+    map.chunks_exact(4).find_map(|m| {
+        let cp = n.wrapping_sub(m[2]);
+        (cp >= m[0] && cp <= m[1]).then_some(cp)
+    })
+}
+
+const DEC_ENTITY_MINLEN: usize = 3;
+const HEX_ENTITY_MINLEN: usize = 4;
+const DEC_ENTITY_MAXLEN: usize = 12;
+const HEX_ENTITY_MAXLEN: usize = 11;
+
+fn hex_val(w: u32) -> Option<u32> {
+    match w {
+        0x30..=0x39 => Some(w - 0x30),
+        0x41..=0x46 => Some(w - 0x41 + 10),
+        0x61..=0x66 => Some(w - 0x61 + 10),
+        _ => None,
+    }
+}
+
+fn mb_encode_numericentity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let Some(e) = enc_arg(vm, a, 2, 3) else {
+        return Zval::Null;
+    };
+    let Some(map) = convmap(vm, a) else {
+        return Zval::Null;
+    };
+    let hex = has_arg(a, 3) && crate::vm::ops::truthy(&arg(a, 3));
+    let mut out: Vec<u32> = Vec::new();
+    for u in units(e, &st) {
+        let Some(w) = entity_convert(u.cp, &map) else {
+            out.push(u.cp);
+            continue;
+        };
+        out.push(b'&' as u32);
+        out.push(b'#' as u32);
+        if hex {
+            out.push(b'x' as u32);
+        }
+        let digits = if hex {
+            format!("{w:X}")
+        } else {
+            format!("{w}")
+        };
+        out.extend(digits.bytes().map(|b| b as u32));
+        out.push(b';' as u32);
+    }
+    Zval::Str(ZStr::new(encode_cps(e, &out, mode(vm))))
+}
+
+fn mb_decode_numericentity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let Some(e) = enc_arg(vm, a, 2, 3) else {
+        return Zval::Null;
+    };
+    let Some(map) = convmap(vm, a) else {
+        return Zval::Null;
+    };
+    let w: Vec<u32> = units(e, &st).iter().map(|u| u.cp).collect();
+    let n = w.len();
+    let mut out: Vec<u32> = Vec::new();
+    let mut p = 0;
+    while p < n {
+        if w[p] != b'&' as u32 {
+            out.push(w[p]);
+            p += 1;
+            continue;
+        }
+        let mut p2 = p + 1;
+        if p2 < n && w[p2] == b'#' as u32 {
+            p2 += 1;
+            let hex = p2 < n && w[p2] == b'x' as u32;
+            if hex {
+                p2 += 1;
+                while p2 < n && hex_val(w[p2]).is_some() {
+                    p2 += 1;
+                }
+            } else {
+                while p2 < n && (0x30..=0x39).contains(&w[p2]) {
+                    p2 += 1;
+                }
+            }
+            let len = p2 - p;
+            let (min, max) = if hex {
+                (HEX_ENTITY_MINLEN, HEX_ENTITY_MAXLEN)
+            } else {
+                (DEC_ENTITY_MINLEN, DEC_ENTITY_MAXLEN)
+            };
+            let mut valid = (min..=max).contains(&len);
+            let mut value: u32 = 0;
+            if valid {
+                for &d in &w[p + if hex { 3 } else { 2 }..p2] {
+                    if !hex && value > 0x1999_9999 {
+                        valid = false;
+                        break;
+                    }
+                    value = value * if hex { 16 } else { 10 }
+                        + if hex {
+                            hex_val(d).unwrap()
+                        } else {
+                            d - b'0' as u32
+                        };
+                }
+            }
+            match entity_deconvert(value, &map).filter(|_| valid) {
+                Some(cp) => {
+                    out.push(cp);
+                    if p2 < n && w[p2] == b';' as u32 {
+                        p2 += 1;
+                    }
+                }
+                None => out.extend_from_slice(&w[p..p2]),
+            }
+        } else {
+            out.push(b'&' as u32);
+        }
+        p = p2;
+    }
+    Zval::Str(ZStr::new(encode_cps(e, &out, mode(vm))))
+}
+
 pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_internal_encoding", mb_internal_encoding),
     ("mb_get_info", mb_get_info),
@@ -2841,6 +3016,8 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_detect_order", mb_detect_order),
     ("mb_detect_encoding", mb_detect_encoding),
     ("mb_check_encoding", mb_check_encoding),
+    ("mb_encode_numericentity", mb_encode_numericentity),
+    ("mb_decode_numericentity", mb_decode_numericentity),
     ("mb_convert_encoding", mb_convert_encoding),
     ("mb_strlen", mb_strlen),
     ("mb_substr", mb_substr),
