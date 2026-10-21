@@ -28,6 +28,12 @@ const OB_FINAL: i64 = 8;
 /// marker for a byte sequence that is invalid in its encoding
 const BAD: u32 = 0xFFFF_FFFF;
 
+/// the escape state of `mb_wchar_to_iso2022jp_kddi` (`JISX0201_KANA`,
+/// `JISX0208_KANJI` in `mbfilter_cjk.c`)
+const JIS_ASCII: u8 = 0;
+const JIS_KANA: u8 = 1;
+const JIS_KANJI: u8 = 2;
+
 #[derive(Clone, Copy)]
 pub enum Mode {
     None,
@@ -845,6 +851,616 @@ fn sjismac_units(s: &[u8]) -> Vec<Unit> {
     out
 }
 
+// ---- mobile phone (emoji) encodings: mbfilter_cjk.c / mbfilter_utf8.c
+
+/// the two-emoji kuten index for a codepoint, from the vendor tables
+fn emoji_uni2kuten(kind: Kind, c: u32) -> Option<u32> {
+    let s = match (kind, c) {
+        (Kind::SjisDocomo | Kind::Utf8Docomo, 0xA9) => 0x29B5,
+        (Kind::SjisDocomo | Kind::Utf8Docomo, 0xAE) => 0x29BA,
+        (Kind::SjisKddi | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Iso2022JpKddi, 0xA9) => 0x27DC,
+        (Kind::SjisKddi | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Iso2022JpKddi, 0xAE) => 0x27DD,
+        (Kind::SjisSb | Kind::Utf8Sb, 0xA9) => 0x2855,
+        (Kind::SjisSb | Kind::Utf8Sb, 0xAE) => 0x2856,
+        _ => emoji_uni2code(kind, c)?,
+    };
+    Some(s)
+}
+
+/// `NFLAGS`: an uppercase letter as its Regional Indicator codepoint.
+fn nflags(c: u8) -> u32 {
+    0x1F1A5 + c as u32
+}
+
+/// `nflags_s` (`mbfilter_cjk.c`): the country codes the vendors cover.
+const NFLAGS_S: [[u8; 2]; 10] = [
+    *b"CN", *b"DE", *b"ES", *b"FR", *b"GB", *b"IT", *b"JP", *b"KR", *b"RU", *b"US",
+];
+const NFLAGS_CODE_KDDI: [u32; 10] = [
+    0x2549, 0x2546, 0x24C0, 0x2545, 0x2548, 0x2547, 0x2750, 0x254A, 0x24C1, 0x27F7,
+];
+const NFLAGS_CODE_SB: [u32; 10] = [
+    0x2B0A, 0x2B05, 0x2B08, 0x2B04, 0x2B07, 0x2B06, 0x2B02, 0x2B0B, 0x2B09, 0x2B03,
+];
+
+fn flag_codes(table: &[u32; 10], w: u32, w2: u32) -> Option<u32> {
+    if !(nflags(b'B')..=nflags(b'U')).contains(&w2) {
+        return None;
+    }
+    (0..10)
+        .find(|&i| w == nflags(NFLAGS_S[i][0]) && w2 == nflags(NFLAGS_S[i][1]))
+        .map(|i| table[i])
+}
+
+/// `convert_emoji_cp`: the 16-bit tables store the low bits of the codepoint.
+fn convert_emoji_cp(cp: u32) -> u32 {
+    if cp > 0xF000 {
+        cp + 0x10000
+    } else if cp > 0xE000 {
+        cp + 0xF0000
+    } else {
+        cp
+    }
+}
+
+/// `mbfilter_conv_r_map_tbl`: a Private Use codepoint back to its kuten index.
+fn pua_rev(c: u32, map: &[[u16; 3]]) -> Option<u32> {
+    map.iter()
+        .find(|r| {
+            let (lo, hi, base) = (r[0] as u32, r[1] as u32, r[2] as u32);
+            (base..=base + hi - lo).contains(&c)
+        })
+        .map(|r| c + r[0] as u32 - r[2] as u32)
+}
+
+/// `mbfilter_conv_map_tbl`: a kuten index as its Private Use codepoint.
+fn pua_fwd(s: u32, map: &[[u16; 3]]) -> Option<u32> {
+    map.iter()
+        .find(|r| (r[0] as u32..=r[1] as u32).contains(&s))
+        .map(|r| s - r[0] as u32 + r[2] as u32)
+}
+
+/// `mbfilter_conv_uni2code_tbl`: `c` with the vendor key/value tables.
+fn uni2code(c: u32, keys: &[u16], codes: &[u16], shift: u32) -> Option<u32> {
+    keys.binary_search_by(|&k| (k as u32).cmp(&(c - shift)))
+        .ok()
+        .map(|i| codes[i] as u32)
+}
+
+/// The vendor emoji kuten index for a codepoint (`mb_tbl_uni_<vendor>2code*`).
+fn emoji_uni2code(vendor: Kind, c: u32) -> Option<u32> {
+    let (k2, v2, k3, v3, k5, v5) = match vendor {
+        Kind::SjisDocomo | Kind::Utf8Docomo => (
+            &mb_tables::EMOJI_UNI2CODE_DOCOMO2_KEY[..],
+            &mb_tables::EMOJI_UNI2CODE_DOCOMO2_CODE[..],
+            &mb_tables::EMOJI_UNI2CODE_DOCOMO3_KEY[..],
+            &mb_tables::EMOJI_UNI2CODE_DOCOMO3_CODE[..],
+            &mb_tables::EMOJI_UNI2CODE_DOCOMO5_KEY[..],
+            &mb_tables::EMOJI_UNI2CODE_DOCOMO5_CODE[..],
+        ),
+        Kind::SjisKddi | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Iso2022JpKddi => (
+            &mb_tables::EMOJI_UNI2CODE_KDDI2_KEY[..],
+            &mb_tables::EMOJI_UNI2CODE_KDDI2_CODE[..],
+            &mb_tables::EMOJI_UNI2CODE_KDDI3_KEY[..],
+            &mb_tables::EMOJI_UNI2CODE_KDDI3_CODE[..],
+            &mb_tables::EMOJI_UNI2CODE_KDDI5_KEY[..],
+            &mb_tables::EMOJI_UNI2CODE_KDDI5_CODE[..],
+        ),
+        _ => (
+            &mb_tables::EMOJI_UNI2CODE_SB2_KEY[..],
+            &mb_tables::EMOJI_UNI2CODE_SB2_CODE[..],
+            &mb_tables::EMOJI_UNI2CODE_SB3_KEY[..],
+            &mb_tables::EMOJI_UNI2CODE_SB3_CODE[..],
+            &mb_tables::EMOJI_UNI2CODE_SB5_KEY[..],
+            &mb_tables::EMOJI_UNI2CODE_SB5_CODE[..],
+        ),
+    };
+    if (0x2000..0x10000).contains(&c) {
+        uni2code(c, k2, v2, 0)
+    } else if (0x10000..0x20000).contains(&c) {
+        uni2code(c, k3, v3, 0x10000)
+    } else if c >= 0xF0000 {
+        uni2code(c, k5, v5, 0xF0000)
+    } else {
+        None
+    }
+}
+
+/// `mbfl_bisec_srch2` over the `mb_tbl_code2uni_*` arrays: `s` as a
+/// codepoint, or None when it falls outside the vendor's emoji ranges.
+fn emoji_code2uni(kind: Kind, s: u32) -> Option<u32> {
+    use mb_tables::*;
+    let table = match kind {
+        Kind::SjisDocomo | Kind::Utf8Docomo => {
+            if (EMOJI_DOCOMO1_MIN..=EMOJI_DOCOMO1_MAX).contains(&s) {
+                return EMOJI_CODE2UNI_DOCOMO1
+                    .get((s - EMOJI_DOCOMO1_MIN) as usize)
+                    .map(|&c| c as u32);
+            }
+            return None;
+        }
+        Kind::SjisKddi | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Iso2022JpKddi => {
+            if (EMOJI_KDDI1_MIN..=EMOJI_KDDI1_MAX).contains(&s) {
+                (EMOJI_CODE2UNI_KDDI1, EMOJI_KDDI1_MIN)
+            } else if (EMOJI_KDDI2_MIN..=EMOJI_KDDI2_MAX).contains(&s) {
+                (EMOJI_CODE2UNI_KDDI2, EMOJI_KDDI2_MIN)
+            } else {
+                return None;
+            }
+        }
+        _ => {
+            if (EMOJI_SB1_MIN..=EMOJI_SB1_MAX).contains(&s) {
+                (EMOJI_CODE2UNI_SB1, EMOJI_SB1_MIN)
+            } else if (EMOJI_SB2_MIN..=EMOJI_SB2_MAX).contains(&s) {
+                (EMOJI_CODE2UNI_SB2, EMOJI_SB2_MIN)
+            } else if (EMOJI_SB3_MIN..=EMOJI_SB3_MAX).contains(&s) {
+                (EMOJI_CODE2UNI_SB3, EMOJI_SB3_MIN)
+            } else {
+                return None;
+            }
+        }
+    };
+    table.0.get((s - table.1) as usize).map(|&c| c as u32)
+}
+
+/// `mbfl_illegal_marker` as the decoder writes it: a kuten index of 0 means
+/// the byte has no emoji mapping.
+fn code2uni(kind: Kind, s: u32) -> Option<u32> {
+    emoji_code2uni(kind, s).filter(|&c| c != 0)
+}
+
+/// `mbfilter_sjis_emoji_{docomo,kddi,sb}2unicode`: an emoji kuten index as
+/// one or two codepoints, `(snd, w)`; the keypad and flag forms put the
+/// combining mark or the first Regional Indicator in `snd`.
+fn emoji_decode(kind: Kind, s: u32) -> Option<(u32, u32)> {
+    use mb_tables::*;
+    let keypad = |c: u32| Some((c, 0x20E3));
+    let flag = |a: u8, b: u8| Some((nflags(a), nflags(b)));
+    match kind {
+        Kind::SjisDocomo | Kind::Utf8Docomo => {
+            let c = code2uni(kind, s)?;
+            if (0x2966..=0x296F).contains(&s) || s == 0x2964 {
+                keypad(convert_emoji_cp(c))
+            } else {
+                Some((0, convert_emoji_cp(c)))
+            }
+        }
+        Kind::SjisKddi | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Iso2022JpKddi => match s {
+            0x24C0 => flag(b'E', b'S'),
+            0x24C1 => flag(b'R', b'U'),
+            0x2545..=0x254A => {
+                // nflags_kddi: FR DE IT GB CN KR
+                let c = *b"FDIGCK".get((s - 0x2545) as usize)?;
+                let i = NFLAGS_S.iter().position(|f| f[0] == c)?;
+                flag(NFLAGS_S[i][0], NFLAGS_S[i][1])
+            }
+            0x25BC => keypad(b'#' as u32),
+            0x2750 => flag(b'J', b'P'),
+            0x27A6..=0x27AE => keypad(s - 0x27A6 + b'1' as u32),
+            0x27F7 => flag(b'U', b'S'),
+            0x2830 => keypad(b'0' as u32),
+            _ => {
+                let c = code2uni(kind, s)?;
+                Some((0, convert_emoji_cp(c)))
+            }
+        },
+        _ => {
+            if (EMOJI_SB1_MIN..=EMOJI_SB1_MAX).contains(&s) {
+                if s == 0x2817 || (0x2823..=0x282C).contains(&s) {
+                    keypad(code2uni(kind, s)?)
+                } else {
+                    Some((0, convert_emoji_cp(code2uni(kind, s)?)))
+                }
+            } else if (EMOJI_SB2_MIN..=EMOJI_SB2_MAX).contains(&s) {
+                Some((0, convert_emoji_cp(code2uni(kind, s)?)))
+            } else if (EMOJI_SB3_MIN..=EMOJI_SB3_MAX).contains(&s) {
+                if (0x2B02..=0x2B0B).contains(&s) {
+                    let c = NFLAGS_SB[(s - 0x2B02) as usize];
+                    flag(c[0], c[1])
+                } else {
+                    Some((0, convert_emoji_cp(code2uni(kind, s)?)))
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `nflags_sb` (`mbfilter_cjk.c`): the SoftBank flag order.
+const NFLAGS_SB: [[u8; 2]; 10] = [
+    *b"JP", *b"US", *b"FR", *b"DE", *b"IT", *b"GB", *b"ES", *b"RU", *b"CN", *b"KR",
+];
+
+/// the kitei of a flag the vendor supports, as its kuten index
+fn flag_kuten(kind: Kind, w: u32, w2: u32) -> Option<u32> {
+    let table = match kind {
+        Kind::SjisKddi | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Iso2022JpKddi => {
+            &NFLAGS_CODE_KDDI
+        }
+        _ => &NFLAGS_CODE_SB,
+    };
+    flag_codes(table, w, w2)
+}
+
+/// keypad emoji (digit or `#` followed by U+20E3) as its kuten index
+fn keypad_kuten(kind: Kind, w: u32) -> u32 {
+    let (hash, zero, one) = match kind {
+        Kind::SjisDocomo | Kind::Utf8Docomo => (0x2964, 0x296F, 0x2966),
+        Kind::SjisKddi | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Iso2022JpKddi => {
+            (0x25BC, 0x2830, 0x27A6)
+        }
+        _ => (0x2817, 0x282C, 0x2823),
+    };
+    match w {
+        w if w == b'#' as u32 => hash,
+        w if w == b'0' as u32 => zero,
+        w => one + (w - b'1' as u32),
+    }
+}
+
+/// the vendor emoji Private Use map (`mbfl_*2uni_pua`)
+fn mob_pua(kind: Kind) -> &'static [[u16; 3]] {
+    match kind {
+        Kind::Utf8Docomo => &mb_tables::PUA_DOCOMO,
+        Kind::Utf8KddiA => &mb_tables::PUA_KDDI_A,
+        Kind::Utf8KddiB => &mb_tables::PUA_KDDI_B,
+        _ => &mb_tables::PUA_SB,
+    }
+}
+
+/// `sjis_mobile_decode_tbl1` + `sjis_decode_tbl2` as one kuten index; the
+/// tables are `0xFFFF` outside their ranges, so the sum leaves them there.
+fn sjis_mobile_kuten(lead: u8, trail: u8) -> i64 {
+    let t1: i64 = if lead < 0x80 {
+        0
+    } else if lead == 0x80 || lead == 0xA0 || lead >= 0xFD {
+        0xFFFF
+    } else if lead <= 0x9F {
+        (lead as i64 - 0x81) * 188
+    } else {
+        (lead as i64 - 0xC1) * 188
+    };
+    let t2: i64 = match trail {
+        0x40..=0x7E => trail as i64 - 0x40,
+        0x80..=0xFC => trail as i64 - 0x41,
+        _ => 0xFFFF,
+    };
+    t1 + t2
+}
+
+/// the JIS X 0208 cell for a kuten index, 0 when unassigned
+fn jis0208_idx(i: u32) -> u32 {
+    match mb_tables::JIS0208.get(i as usize) {
+        Some(&cp) => cp as u32,
+        None => 0,
+    }
+}
+
+fn cp932ext(t: &[u16], i: u32) -> Option<u32> {
+    t.get(i as usize)
+        .copied()
+        .map(|c| c as u32)
+        .filter(|&c| c != 0)
+}
+
+/// the first index `c` holds in a cp932 vendor table
+fn ext_position(t: &[u16], c: u32) -> Option<u32> {
+    t.iter().position(|&x| x as u32 == c).map(|i| i as u32)
+}
+
+/// `mb_sjis_docomo_to_wchar`: `s` is the kuten index of a character pair.
+fn sjis_mobile_decode(kind: Kind, c: u8, c2: u8) -> Vec<u32> {
+    let w = sjis_mobile_kuten(c, c2);
+    let special = match w {
+        31 => Some(0xFF3C),
+        32 => Some(0xFF5E),
+        33 => Some(0x2225),
+        60 => Some(0xFF0D),
+        80 => Some(0xFFE0),
+        81 => Some(0xFFE1),
+        137 => Some(0xFFE2),
+        _ => None,
+    };
+    if let Some(cp) = special {
+        return vec![cp];
+    }
+    let w = w as u32;
+    use mb_tables::*;
+    let emoji = || match kind {
+        Kind::SjisDocomo => (EMOJI_DOCOMO1_MIN..=EMOJI_DOCOMO1_MAX).contains(&w),
+        Kind::SjisKddi => (EMOJI_KDDI1_MIN..=EMOJI_KDDI2_MAX).contains(&w),
+        _ => (EMOJI_SB1_MIN..=EMOJI_SB3_MAX).contains(&w),
+    };
+    let mut out = Vec::new();
+    let w = if emoji() {
+        match emoji_decode(kind, w) {
+            Some((snd, w)) => {
+                if snd != 0 {
+                    out.push(snd);
+                }
+                w
+            }
+            // in the vendor range but unassigned: the kddi/sb decoders fall
+            // back to cp932ext3 and the user area
+            None => {
+                if let Some(cp) = cp932ext(&mb_tables::CP932EXT3, w.wrapping_sub(10716)) {
+                    cp
+                } else if (8836..10716).contains(&w) {
+                    w - 8836 + 0xE000
+                } else {
+                    0
+                }
+            }
+        }
+    } else if let Some(cp) = cp932ext(&mb_tables::CP932EXT1, w.wrapping_sub(1128)) {
+        cp
+    } else if w < 7808 {
+        jis0208_idx(w)
+    } else if let Some(cp) = cp932ext(&mb_tables::CP932EXT2, w.wrapping_sub(8272)) {
+        cp
+    } else if let Some(cp) = cp932ext(&mb_tables::CP932EXT3, w.wrapping_sub(10716)) {
+        cp
+    } else if (8836..10716).contains(&w) {
+        w - 8836 + 0xE000
+    } else {
+        0
+    };
+    out.push(if w == 0 { BAD } else { w });
+    out
+}
+
+/// `mb_sjis_{docomo,kddi,sb}_to_wchar`: ASCII, halfwidth kana, pairs and the
+/// SoftBank escape sequences for its older emoji.
+fn sjis_mobile_units(s: &[u8], kind: Kind) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        let mut push = |out: &mut Vec<Unit>, cp: u32, start: usize, len: usize| {
+            out.push(Unit { cp, start, len });
+        };
+        if c == 0x1B && kind == Kind::SjisSb {
+            // ESC $ [EGFO PQ] [0x21..] .. 0x0F
+            let mut j = i + 1;
+            let bad = |out: &mut Vec<Unit>, j: usize| {
+                out.push(Unit {
+                    cp: BAD,
+                    start: i,
+                    len: j - i,
+                })
+            };
+            if j >= s.len() {
+                bad(&mut out, j);
+                i = j;
+                continue;
+            }
+            let d = s[j];
+            j += 1;
+            if d != b'$' {
+                bad(&mut out, j);
+                i = j;
+                continue;
+            }
+            if j >= s.len() {
+                bad(&mut out, j);
+                i = j;
+                continue;
+            }
+            let e = s[j];
+            j += 1;
+            let (ku, max) = match e {
+                b'E' => (0x8D, 0x7A),
+                b'F' => (0x8E, 0x7A),
+                b'G' => (0x91, 0x7A),
+                b'O' => (0x92, 0x6D),
+                b'P' => (0x95, 0x6C),
+                b'Q' => (0x96, 0x5E),
+                _ => {
+                    bad(&mut out, j);
+                    i = j;
+                    continue;
+                }
+            };
+            let base = (ku - 0x21) * 94;
+            while j < s.len() {
+                let c = s[j];
+                j += 1;
+                if c == 0x0F {
+                    break;
+                }
+                let hit = if (0x21..=max).contains(&c) {
+                    emoji_decode(Kind::SjisSb, base + c as u32 - 0x21)
+                } else {
+                    None
+                };
+                match hit {
+                    Some((snd, w)) => {
+                        if snd != 0 {
+                            push(&mut out, snd, j - 1, 1);
+                        }
+                        push(&mut out, w, j - 1, 1);
+                    }
+                    None => {
+                        push(&mut out, BAD, j - 1, 1);
+                        break;
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        if c <= 0x7F {
+            push(&mut out, c as u32, i, 1);
+            i += 1;
+        } else if (0xA1..=0xDF).contains(&c) {
+            push(&mut out, 0xFEC0 + c as u32, i, 1);
+            i += 1;
+        } else {
+            if i + 1 >= s.len() {
+                push(&mut out, BAD, i, 1);
+                i += 1;
+                continue;
+            }
+            for cp in sjis_mobile_decode(kind, c, s[i + 1]) {
+                push(&mut out, cp, i, 2);
+            }
+            // an invalid lead byte leaves the second byte to be re-read
+            i += if c == 0x80 || c == 0xA0 || c >= 0xFD {
+                1
+            } else {
+                2
+            };
+        }
+    }
+    out
+}
+
+/// `mb_mobile_utf8_to_wchar`: UTF-8, then the vendor Private Use map and the
+/// emoji it stands for.
+fn mobile_utf8_units(s: &[u8], kind: Kind) -> Vec<Unit> {
+    let map = mob_pua(kind);
+    let mut out = Vec::new();
+    for u in utf8_units(s) {
+        let w = u.cp;
+        if w == BAD {
+            out.push(u);
+            continue;
+        }
+        let Some(code) = pua_rev(w, map) else {
+            out.push(u);
+            continue;
+        };
+        match emoji_decode(kind, code) {
+            Some((snd, c)) => {
+                if snd != 0 {
+                    out.push(Unit { cp: snd, ..u });
+                }
+                out.push(Unit { cp: c, ..u });
+            }
+            None => out.push(Unit { cp: BAD, ..u }),
+        }
+    }
+    out
+}
+
+/// `mb_iso2022jp_kddi_to_wchar`: JIS X 0208 with the KDDI emoji rows.
+fn iso2022jp_kddi_units(s: &[u8]) -> Vec<Unit> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum St {
+        Ascii,
+        Kana,
+        Jis,
+    }
+    use St::*;
+    let mut out = Vec::new();
+    let mut st = Ascii;
+    let mut i = 0;
+    let mut push = |out: &mut Vec<Unit>, cp: u32, start: usize, len: usize| {
+        out.push(Unit { cp, start, len });
+    };
+    while i < s.len() {
+        let c = s[i];
+        if c == 0x1B {
+            if s.len() - i < 3 {
+                push(&mut out, BAD, i, s.len() - i);
+                break;
+            }
+            let (c2, c3) = (s[i + 1], s[i + 2]);
+            let mut len = 3;
+            if c2 == b'$' {
+                if c3 == b'@' || c3 == b'B' {
+                    st = Jis;
+                } else if c3 == b'(' {
+                    if i + 3 >= s.len() {
+                        push(&mut out, BAD, i, 3);
+                        break;
+                    }
+                    len = 4;
+                    if !matches!(s[i + 3], b'@' | b'B') {
+                        push(&mut out, BAD, i, 4);
+                    } else {
+                        st = Jis;
+                    }
+                } else {
+                    push(&mut out, BAD, i, 3);
+                }
+            } else if c2 == b'(' {
+                match c3 {
+                    b'B' | b'J' => st = Ascii,
+                    b'I' => st = Kana,
+                    _ => push(&mut out, BAD, i, 3),
+                }
+            } else {
+                // the byte after `$`/`(` is examined again
+                push(&mut out, BAD, i, 2);
+                len = 2;
+            }
+            i += len;
+            continue;
+        }
+        if st == Kana && (0x21..=0x5F).contains(&c) {
+            push(&mut out, 0xFF40 + c as u32, i, 1);
+            i += 1;
+        } else if st == Jis && (0x21..=0x7F).contains(&c) {
+            if i + 1 >= s.len() {
+                push(&mut out, BAD, i, 1);
+                i += 1;
+                continue;
+            }
+            let c2 = s[i + 1];
+            i += 2;
+            if !(0x21..=0x7E).contains(&c2) {
+                push(&mut out, BAD, i - 2, 2);
+                continue;
+            }
+            let mut k = (c as u32 - 0x21) * 94 + c2 as u32 - 0x21;
+            let mut w = match k {
+                31 => 0xFF3C,
+                32 => 0xFF5E,
+                33 => 0x2225,
+                60 => 0xFF0D,
+                80 => 0xFFE0,
+                81 => 0xFFE1,
+                137 => 0xFFE2,
+                _ => 0,
+            };
+            if (84 * 94..91 * 94).contains(&k) {
+                k += 22 * 94;
+                match emoji_decode(Kind::Iso2022JpKddi, k) {
+                    Some((snd, e)) => {
+                        if snd != 0 {
+                            push(&mut out, snd, i - 2, 2);
+                        }
+                        w = e;
+                    }
+                    None => w = 0,
+                }
+            }
+            if w == 0 {
+                w = if let Some(cp) = cp932ext(&mb_tables::CP932EXT1, k.wrapping_sub(1128)) {
+                    cp
+                } else if k < 7808 {
+                    jis0208_idx(k)
+                } else {
+                    0
+                };
+            }
+            push(&mut out, if w == 0 { BAD } else { w }, i - 2, 2);
+        } else if c <= 0x7F {
+            push(&mut out, c as u32, i, 1);
+            i += 1;
+        } else if (0xA1..=0xDF).contains(&c) {
+            push(&mut out, 0xFEC0 + c as u32, i, 1);
+            i += 1;
+        } else {
+            push(&mut out, BAD, i, 1);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn eucjp_units(s: &[u8]) -> Vec<Unit> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -1514,6 +2130,9 @@ fn iso2022jp_units(s: &[u8]) -> Vec<Unit> {
 fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
     match enc.kind {
         Kind::Utf8 => utf8_units(s),
+        Kind::Utf8Docomo | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Utf8Sb => {
+            mobile_utf8_units(s, enc.kind)
+        }
         Kind::Ascii | Kind::SevenBit => s
             .iter()
             .enumerate()
@@ -1578,6 +2197,8 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
         Kind::Ucs4Be => utf32_units(s, false, true),
         Kind::Ucs4Le => utf32_units(s, true, true),
         Kind::Sjis => sjis_units(s, enc.name == "SJIS-mac"),
+        Kind::SjisDocomo | Kind::SjisKddi | Kind::SjisSb => sjis_mobile_units(s, enc.kind),
+        Kind::Iso2022JpKddi => iso2022jp_kddi_units(s),
         Kind::EucJp => eucjp_units(s),
         Kind::Iso2022Jp => iso2022jp_units(s),
         Kind::Gbk | Kind::Gb18030 | Kind::Big5 | Kind::EucKr => {
@@ -1700,8 +2321,11 @@ struct Encoder {
     enc: Enc,
     mode: Mode,
     out: Vec<u8>,
-    /// ISO-2022-JP: currently in the JIS X 0208 state
+    /// ISO-2022-JP: currently in the JIS X 0208 set
     jis: bool,
+    /// ISO-2022-JP-MOBILE#KDDI: the current character set state, one of the
+    /// `JIS_*` constants
+    mob_jis: u8,
     /// HZ: currently in the GB2312 state
     gb: bool,
     /// UTF-7: inside a Base64 section
@@ -1715,6 +2339,10 @@ struct Encoder {
     /// SJIS-mac: codepoints held back while a combining form or an Apple
     /// transcoding hint is still incomplete
     mac_pend: Vec<u32>,
+    /// mobile encodings: a keypad digit or `#` waiting for U+20E3
+    mob_keypad: Option<u32>,
+    /// mobile encodings: the first of a Regional Indicator pair
+    mob_flag: Option<u32>,
 }
 
 /// The `mb_convert_buf` side of `mb_decode_mimeheader`: a codec output is
@@ -1765,23 +2393,201 @@ impl Encoder {
             mode,
             out: Vec::new(),
             jis: false,
+            mob_jis: JIS_ASCII,
             gb: false,
             b64: false,
             nbits: 0,
             cache: 0,
             errors: 0,
             mac_pend: Vec::new(),
+            mob_keypad: None,
+            mob_flag: None,
         }
     }
 
     fn push(&mut self, cp: u32) {
-        if self.enc.name == "SJIS-mac" {
-            self.mac_pend.push(cp);
-            self.mac_step();
+        match self.enc.kind {
+            _ if self.enc.name == "SJIS-mac" => {
+                self.mac_pend.push(cp);
+                self.mac_step();
+            }
+            Kind::SjisDocomo | Kind::SjisKddi | Kind::SjisSb => self.mob_sjis_push(cp),
+            Kind::Utf8Docomo | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Utf8Sb => {
+                self.mob_utf8_push(cp)
+            }
+            Kind::Iso2022JpKddi => self.mob_iso_push(cp),
+            _ => {
+                if cp == BAD {
+                    self.subst(BAD);
+                } else if self.raw(cp).is_none() {
+                    self.subst(cp);
+                }
+            }
+        }
+    }
+
+    /// `mb_wchar_to_sjis_*`: a keypad digit or `#` and the first of a
+    /// Regional Indicator pair wait for the next codepoint (`buf->state`).
+    fn mob_sjis_push(&mut self, cp: u32) {
+        let keypad = cp == b'#' as u32 || (b'0' as u32..=b'9' as u32).contains(&cp);
+        if let Some(c1) = self.mob_keypad.take() {
+            if cp == 0x20E3 {
+                let k = keypad_kuten(self.enc.kind, c1);
+                self.write_code(kuten_code(k));
+                return;
+            }
+            self.mob_emit_keypad(c1);
+        }
+        if let Some(c1) = self.mob_flag.take() {
+            match flag_kuten(self.enc.kind, c1, cp) {
+                Some(k) => {
+                    self.write_code(kuten_code(k));
+                    return;
+                }
+                // an unmatched Regional Indicator has no representation
+                None => self.subst(c1),
+            }
+        }
+        if keypad {
+            self.mob_keypad = Some(cp);
+        } else if cp >= nflags(b'C') && cp <= nflags(b'U') && self.enc.kind != Kind::SjisDocomo {
+            self.mob_flag = Some(cp);
         } else if cp == BAD {
             self.subst(BAD);
-        } else if self.raw(cp).is_none() {
+        } else if self.mob_sjis_cp(cp).is_none() {
             self.subst(cp);
+        }
+    }
+
+    /// a held-back digit or `#` is ASCII in Shift_JIS
+    fn mob_emit_keypad(&mut self, c: u32) {
+        self.out.push(c as u8);
+    }
+
+    fn mob_utf8_push(&mut self, cp: u32) {
+        let kind = self.enc.kind;
+        let keypad = cp == b'#' as u32 || (b'0' as u32..=b'9' as u32).contains(&cp);
+        if let Some(c1) = self.mob_keypad.take() {
+            if cp == 0x20E3 {
+                let k = keypad_kuten(kind, c1);
+                if let Some(c) = pua_fwd(k, mob_pua(kind)) {
+                    self.mob_write_utf8(c);
+                    return;
+                }
+            }
+            self.mob_write_utf8(c1);
+        }
+        if let Some(c1) = self.mob_flag.take() {
+            if cp >= nflags(b'B') && cp <= nflags(b'U') {
+                if let Some(k) = flag_kuten(kind, c1, cp) {
+                    if let Some(c) = pua_fwd(k, mob_pua(kind)) {
+                        self.mob_write_utf8(c);
+                        return;
+                    }
+                }
+            }
+            self.subst(c1);
+        }
+        if keypad {
+            self.mob_keypad = Some(cp);
+        } else if cp >= nflags(b'C') && cp <= nflags(b'U') && kind != Kind::Utf8Docomo {
+            self.mob_flag = Some(cp);
+        } else if cp == BAD {
+            self.subst(BAD);
+        } else if self.mob_utf8_cp(cp).is_none() {
+            self.subst(cp);
+        }
+    }
+
+    fn mob_iso_push(&mut self, cp: u32) {
+        let keypad = cp == b'#' as u32 || (b'0' as u32..=b'9' as u32).contains(&cp);
+        if let Some(c1) = self.mob_keypad.take() {
+            if cp == 0x20E3 {
+                let k = keypad_kuten(Kind::Iso2022JpKddi, c1);
+                self.mob_iso_emit((((k / 94) + 0x21) << 8) + (k % 94) + 0x21 - 0x1600);
+                return;
+            }
+            self.mob_iso_one(c1);
+        }
+        if let Some(c1) = self.mob_flag.take() {
+            if cp >= nflags(b'B') && cp <= nflags(b'U') {
+                if let Some(k) = flag_kuten(Kind::Iso2022JpKddi, c1, cp) {
+                    self.mob_iso_emit((((k / 94) + 0x21) << 8) + (k % 94) + 0x21 - 0x1600);
+                    return;
+                }
+            }
+            self.mob_iso_one(c1);
+        }
+        if keypad {
+            self.mob_keypad = Some(cp);
+        } else if cp >= nflags(b'C') && cp <= nflags(b'U') {
+            self.mob_flag = Some(cp);
+        } else if cp == BAD {
+            self.subst(BAD);
+        } else if self.mob_iso_cp(cp).is_none() {
+            self.subst(cp);
+        }
+    }
+
+    fn mob_iso_one(&mut self, cp: u32) {
+        if cp == BAD {
+            self.subst(BAD);
+        } else if self.mob_iso_cp(cp).is_none() {
+            self.subst(cp);
+        }
+    }
+
+    /// the held-back codepoints are written before the flush, and an
+    /// unmatched Regional Indicator is an error (`mb_wchar_to_sjis_*_flush`,
+    /// `mb_wchar_to_utf8_*` at the end of the input).
+    fn mob_flush(&mut self) {
+        if let Some(c1) = self.mob_keypad.take() {
+            match self.enc.kind {
+                Kind::SjisDocomo | Kind::SjisKddi | Kind::SjisSb => self.mob_emit_keypad(c1),
+                Kind::Utf8Docomo | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Utf8Sb => {
+                    self.mob_write_utf8(c1);
+                }
+                _ => self.mob_iso_one(c1),
+            }
+        }
+        if let Some(c1) = self.mob_flag.take() {
+            match self.enc.kind {
+                Kind::Iso2022JpKddi => self.mob_iso_one(c1),
+                _ => self.subst(c1),
+            }
+        }
+    }
+
+    fn mob_write_utf8(&mut self, cp: u32) -> Option<()> {
+        let c = char::from_u32(cp)?;
+        let mut buf = [0u8; 4];
+        self.out
+            .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        Some(())
+    }
+
+    /// the character-set switches `mb_wchar_to_iso2022jp_kddi` writes around
+    /// each character.
+    fn mob_iso_emit(&mut self, s: u32) {
+        if s <= 0x7F {
+            if self.mob_jis != JIS_ASCII {
+                self.out.extend_from_slice(b"\x1b(B");
+                self.mob_jis = JIS_ASCII;
+            }
+            self.out.push(s as u8);
+        } else if (0xA1..=0xDF).contains(&s) {
+            if self.mob_jis != JIS_KANA {
+                self.out.extend_from_slice(b"\x1b(I");
+                self.mob_jis = JIS_KANA;
+            }
+            self.out.push((s & 0x7F) as u8);
+        } else {
+            if self.mob_jis != JIS_KANJI {
+                self.out.extend_from_slice(b"\x1b$B");
+                self.mob_jis = JIS_KANJI;
+            }
+            self.out.push((s >> 8) as u8);
+            self.out.push(s as u8);
         }
     }
 
@@ -1990,6 +2796,116 @@ impl Encoder {
         }
     }
 
+    /// `mb_wchar_to_sjis_{docomo,kddi,sb}`: JIS X 0208, the vendor cp932 rows
+    /// and the vendor emoji, as Shift_JIS bytes.
+    fn mob_sjis_cp(&mut self, w: u32) -> Option<()> {
+        let kind = self.enc.kind;
+        if w < 0x80 {
+            self.out.push(w as u8);
+            return Some(());
+        }
+        if halfwidth(w) {
+            self.out.push((w - 0xFF61 + 0xA1) as u8);
+            return Some(());
+        }
+        if w == 0 {
+            // the tables' own entry for U+0000 is a NUL byte
+            self.out.push(0);
+            return Some(());
+        }
+        let mut s = match w {
+            0x203E | 0xAF => Some(0x2131),
+            0xFF5E => Some(0x2141),
+            0xE000..0xE758 => {
+                let i = w - 0xE000;
+                Some((((i / 94) + 0x7F) << 8) | ((i % 94) + 0x21))
+            }
+            _ => jis_pos(w).map(|(row, cell)| (row << 8) | cell),
+        };
+        if s.is_none() {
+            s = match w {
+                0xA5 => Some(0x216F),
+                0xFF3C => Some(0x2140),
+                0x2225 => Some(0x2142),
+                0xFF0D => Some(0x215D),
+                0xFFE0 => Some(0x2171),
+                0xFFE1 => Some(0x2172),
+                0xFFE2 => Some(0x224C),
+                _ => None,
+            };
+        }
+        // cp932 vendor rows: ext1 in row 0x2D, ext2 from row 0x79
+        if s.is_none() {
+            if let Some(i) = ext_position(&mb_tables::CP932EXT1, w) {
+                s = Some(((i / 94) + 0x2D) << 8 | (i % 94) + 0x21);
+            } else if let Some(i) = ext_position(&mb_tables::CP932EXT2, w) {
+                s = Some(((i / 94) + 0x79) << 8 | (i % 94) + 0x21);
+            }
+        }
+        if let Some(k) = emoji_uni2kuten(kind, w) {
+            s = Some((((k / 94) + 0x21) << 8) | ((k % 94) + 0x21));
+        }
+        let s = s?;
+        let (lead, trail) = jis_to_sjis(s >> 8, s & 0xFF);
+        self.out.push(lead);
+        self.out.push(trail);
+        Some(())
+    }
+
+    /// `mb_wchar_to_utf8_{docomo,kddi,sb}`: the emoji become their Private
+    /// Use codepoints, everything else is plain UTF-8.
+    fn mob_utf8_cp(&mut self, w: u32) -> Option<()> {
+        if w >= 0x110000 {
+            return None;
+        }
+        let kind = self.enc.kind;
+        let mapped = emoji_uni2kuten(kind, w)
+            .and_then(|s| pua_fwd(s, mob_pua(kind)))
+            .unwrap_or(w);
+        self.mob_write_utf8(mapped)
+    }
+
+    /// `mb_wchar_to_iso2022jp_kddi`: the vendor emoji are their kuten index
+    /// shifted by 0x1600, JIS X 0208 rows otherwise.
+    fn mob_iso_cp(&mut self, w: u32) -> Option<()> {
+        if w == 0 {
+            self.mob_iso_emit(0);
+            return Some(());
+        }
+        let mut s = match w {
+            0..=0x7F => Some(w),
+            0x203E | 0xAF => Some(0x2131),
+            0xFF5E => Some(0x2141),
+            _ => jis_pos(w).map(|(row, cell)| (row << 8) | cell),
+        };
+        if s.is_none() {
+            s = match w {
+                0xA5 => Some(0x216F),
+                0xFF3C => Some(0x2140),
+                0x2225 => Some(0x2142),
+                0xFF0D => Some(0x215D),
+                0xFFE0 => Some(0x2171),
+                0xFFE1 => Some(0x2172),
+                0xFFE2 => Some(0x224C),
+                _ => None,
+            };
+        }
+        if let Some(k) = emoji_uni2kuten(Kind::Iso2022JpKddi, w) {
+            s = Some((((k / 94) + 0x21) << 8) + (k % 94) + 0x21 - 0x1600);
+        }
+        let s = match s {
+            Some(s) if s != 0 && s < 0xA1A1 => s,
+            _ => ext_position(&mb_tables::CP932EXT1, w)
+                .map(|i| (((i / 94) + 0x2D) << 8) + (i % 94) + 0x21)
+                .unwrap_or(0),
+        };
+        if s == 0 {
+            return None;
+        }
+        self.mob_iso_emit(s);
+        Some(())
+    }
+
     /// the 4-byte little/big-endian codepoint used by UCS-4 and UTF-32
     fn write32(&mut self, cp: u32) {
         if matches!(self.enc.kind, Kind::Utf32Le | Kind::Ucs4Le) {
@@ -2012,6 +2928,12 @@ impl Encoder {
                 self.out.extend_from_slice(&utf8_bytes(cp));
                 Some(())
             }
+            // the substitute character, written without the emoji lookahead
+            Kind::SjisDocomo | Kind::SjisKddi | Kind::SjisSb => self.mob_sjis_cp(cp),
+            Kind::Utf8Docomo | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Utf8Sb => {
+                self.mob_utf8_cp(cp)
+            }
+            Kind::Iso2022JpKddi => self.mob_iso_cp(cp),
             Kind::Utf7 => (cp < 0x110000).then(|| self.utf7(cp, false)),
             Kind::Utf7Imap => (cp < 0x110000).then(|| self.utf7(cp, true)),
             Kind::Ascii | Kind::SevenBit => (cp < 0x80).then(|| self.out.push(cp as u8)),
@@ -2168,9 +3090,14 @@ impl Encoder {
 
     fn finish(mut self) -> Vec<u8> {
         self.mac_flush();
+        self.mob_flush();
         if self.enc.kind == Kind::Iso2022Jp && self.jis {
             self.out.extend_from_slice(b"\x1b(B");
             self.jis = false;
+        }
+        if self.enc.kind == Kind::Iso2022JpKddi && self.mob_jis != JIS_ASCII {
+            self.out.extend_from_slice(b"\x1b(B");
+            self.mob_jis = JIS_ASCII;
         }
         if self.enc.kind == Kind::Hz && self.gb {
             self.out.extend_from_slice(b"~}");
@@ -2209,6 +3136,9 @@ fn encode_counted(enc: Enc, units: &[Unit], mode: Mode) -> (Vec<u8>, usize) {
     for u in units {
         e.push(u.cp);
     }
+    // the held-back codepoints are flushed as errors only at the end
+    e.mac_flush();
+    e.mob_flush();
     let errors = e.errors;
     (e.finish(), errors)
 }
@@ -2222,6 +3152,8 @@ fn encode_cps_counted(enc: Enc, cps: &[u32], mode: Mode) -> (Vec<u8>, usize) {
     for &c in cps {
         e.push(c);
     }
+    e.mac_flush();
+    e.mob_flush();
     let errors = e.errors;
     (e.finish(), errors)
 }
