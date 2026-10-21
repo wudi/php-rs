@@ -309,10 +309,10 @@ impl Vm {
         func: &Rc<Func>,
         argno: usize,
     ) -> Option<Zval> {
+        // variadic arguments have no individual arg_info, so no name
         let pname = func
             .params
             .get(argno - 1)
-            .or(func.params.last())
             .map(|p| p.name.to_string_lossy())
             .unwrap_or_default();
         let fname = super::errors::func_display_name(func);
@@ -347,8 +347,13 @@ impl Vm {
                         );
                         return None;
                     }
+                    let pn = if pname.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (${pname})")
+                    };
                     self.type_error(format!(
-                        "{fname}(): Argument #{argno} (${pname}) must be of type {}, {} given",
+                        "{fname}(): Argument #{argno}{pn} must be of type {}, {} given",
                         frameless
                             .map(str::to_string)
                             .unwrap_or_else(|| t.to_string_plain()),
@@ -386,11 +391,13 @@ impl Vm {
                 if self.exception.is_some() {
                     return None;
                 }
-                let p = func.params.get(i).or(func.params.last());
-                let pname = p.map(|p| p.name.to_string_lossy()).unwrap_or_default();
                 let need = self.type_display(t, func, fi);
+                let pname = match func.params.get(i) {
+                    Some(p) => format!(" (${})", p.name.to_string_lossy()),
+                    None => String::new(),
+                };
                 let mut msg = format!(
-                    "{}(): Argument #{} (${pname}) must be of type {need}, {} given",
+                    "{}(): Argument #{}{pname} must be of type {need}, {} given",
                     super::errors::func_display_name(func),
                     i + 1,
                     v.value_name()

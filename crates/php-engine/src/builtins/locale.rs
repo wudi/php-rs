@@ -78,6 +78,43 @@ fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let cat = to_long(&arg(a, 0)) as libc::c_int;
+    // each $locales is array|string|null; strict mode rejects ints outright,
+    // weak mode converts scalars and objects with __toString()
+    let strict = vm.frames.last().is_some_and(|f| match &f.oa {
+        Some(oa) => oa.strict_types,
+        None => false,
+    }) || vm
+        .frames
+        .iter()
+        .rev()
+        .skip(1)
+        .find_map(|f| f.oa.as_ref())
+        .is_some_and(|oa| oa.strict_types);
+    for (i, loc_arg) in a.iter().skip(1).enumerate() {
+        let ok = match loc_arg.deref() {
+            Zval::Arr(_) | Zval::Null | Zval::Str(_) => true,
+            Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) => !strict,
+            Zval::Obj(o) => !strict && o.ce().magic.tostring.is_some(),
+            Zval::Resource(_) | Zval::Undef => false,
+            Zval::Ref(r) => {
+                let v = r.get();
+                matches!(v, Zval::Arr(_) | Zval::Null | Zval::Str(_))
+                    || (!strict && !matches!(v, Zval::Resource(_) | Zval::Undef))
+            }
+        };
+        if !ok {
+            // #2 is the declared $locales parameter; the rest are the
+            // variadic, which has no per-argument arg_info name
+            let pn = if i == 0 { " ($locales)" } else { "" };
+            let msg = format!(
+                "setlocale(): Argument #{}{pn} must be of type array|string|null, {} given",
+                i + 2,
+                loc_arg.deref().value_name()
+            );
+            vm.throw_error("TypeError", &msg);
+            return Zval::Null;
+        }
+    }
     for loc_arg in a[1..].to_vec() {
         let cands: Vec<Zval> = match loc_arg.deref() {
             Zval::Arr(arr) => arr.values().map(|v| v.deref()).collect(),

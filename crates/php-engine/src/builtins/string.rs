@@ -461,21 +461,34 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                     _ => None,
                 };
                 for (i, sv) in sa.values().enumerate() {
-                    let sb = vm.zval_to_bytes_silent(sv);
+                    let sb = vm
+                        .to_zstr(&sv.deref())
+                        .map(|s| s.to_vec())
+                        .unwrap_or_default();
                     let rb = match &reps {
                         Some(r) => r
                             .get(i)
-                            .map(|v| vm.zval_to_bytes_silent(v))
+                            .and_then(|v| vm.to_zstr(&v.deref()))
+                            .map(|s| s.to_vec())
                             .unwrap_or_default(),
-                        None => vm.zval_to_bytes_silent(&replace),
+                        None => vm
+                            .to_zstr(&replace.deref())
+                            .map(|s| s.to_vec())
+                            .unwrap_or_default(),
                     };
                     cur = str_replace_one(&cur, &sb, &rb, ci, count);
                 }
                 cur
             }
             sv => {
-                let sb = vm.zval_to_bytes_silent(sv);
-                let rb = vm.zval_to_bytes_silent(&replace);
+                let sb = vm
+                    .to_zstr(&sv.deref())
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
+                let rb = vm
+                    .to_zstr(&replace.deref())
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
                 str_replace_one(subj, &sb, &rb, ci, count)
             }
         }
@@ -502,7 +515,10 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
             Zval::arr(out)
         }
         v => {
-            let sb = vm.zval_to_bytes_silent(v);
+            let sb = vm
+                .to_zstr(&v.deref())
+                .map(|s| s.to_vec())
+                .unwrap_or_default();
             zs(do_subject(vm, &sb, &mut count))
         }
     };
@@ -899,9 +915,16 @@ fn strcmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn strcasecmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let a = s(args, 0).as_bytes().to_ascii_lowercase();
-    let c = s(args, 1).as_bytes().to_ascii_lowercase();
-    Zval::Long(crate::vm::ops::strcmp_norm(&a, &c) as i64)
+    let a = s(args, 0);
+    let c = s(args, 1);
+    let n = a.len().min(c.len());
+    for i in 0..n {
+        let d = a[i].to_ascii_lowercase() as i32 - c[i].to_ascii_lowercase() as i32;
+        if d != 0 {
+            return Zval::Long(d as i64);
+        }
+    }
+    Zval::Long(crate::vm::ops::strcmp_norm(&a[n..], &c[n..]) as i64)
 }
 
 fn strncmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -913,7 +936,22 @@ fn strncmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = s(args, 0);
     let c = s(args, 1);
     let n = n as usize;
-    Zval::Long(crate::vm::ops::strcmp_norm(&a[..n.min(a.len())], &c[..n.min(c.len())]) as i64)
+    // zend_binary_strncmp: memcmp of the common prefix, then lengths
+    let common = n.min(a.len()).min(c.len());
+    for i in 0..common {
+        if a[i] != c[i] {
+            return Zval::Long(a[i] as i32 as i64 - c[i] as i32 as i64);
+        }
+    }
+    // ZEND_THREEWAY_COMPARE(MIN(length, len1), MIN(length, len2))
+    let (la, lc) = (n.min(a.len()), n.min(c.len()));
+    Zval::Long(if la < lc {
+        -1
+    } else if la > lc {
+        1
+    } else {
+        0
+    })
 }
 
 fn strncasecmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -922,15 +960,29 @@ fn strncasecmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(3, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    let a = s(args, 0).as_bytes().to_ascii_lowercase();
-    let c = s(args, 1).as_bytes().to_ascii_lowercase();
+    let a = s(args, 0);
+    let c = s(args, 1);
     let n = n as usize;
-    Zval::Long(crate::vm::ops::strcmp_norm(&a[..n.min(a.len())], &c[..n.min(c.len())]) as i64)
+    // zend_binary_strncasecmp returns the lowercased byte difference
+    let common = n.min(a.len()).min(c.len());
+    for i in 0..common {
+        let d = a[i].to_ascii_lowercase() as i32 - c[i].to_ascii_lowercase() as i32;
+        if d != 0 {
+            return Zval::Long(d as i64);
+        }
+    }
+    let (la, lc) = (n.min(a.len()), n.min(c.len()));
+    Zval::Long(if la < lc {
+        -1
+    } else if la > lc {
+        1
+    } else {
+        0
+    })
 }
 
 /// strnatcmp_ex from ext/standard/strnatcmp.c.
 pub fn strnatcmp_ex(a: &[u8], b: &[u8], fold: bool) -> i32 {
-    let (mut ai, mut bi) = (0usize, 0usize);
     let (aend, bend) = (a.len(), b.len());
     if aend == 0 || bend == 0 {
         return if aend == bend {
@@ -941,78 +993,99 @@ pub fn strnatcmp_ex(a: &[u8], b: &[u8], fold: bool) -> i32 {
             -1
         };
     }
-    // skip leading zeros/spaces handled per chunk
+    // compare_right: the longest digit run wins, otherwise the first
+    // difference is remembered in `bias`
+    let compare_right = |mut ap: usize, mut bp: usize| -> i32 {
+        let mut bias = 0;
+        loop {
+            let da = ap < aend && a[ap].is_ascii_digit();
+            let db = bp < bend && b[bp].is_ascii_digit();
+            if !da && !db {
+                return bias;
+            } else if !da {
+                return -1;
+            } else if !db {
+                return 1;
+            } else if a[ap] < b[bp] {
+                if bias == 0 {
+                    bias = -1;
+                }
+            } else if a[ap] > b[bp] && bias == 0 {
+                bias = 1;
+            }
+            ap += 1;
+            bp += 1;
+        }
+    };
+    // compare_left: left-aligned numbers, first difference wins
+    let compare_left = |mut ap: usize, mut bp: usize| -> i32 {
+        loop {
+            let da = ap < aend && a[ap].is_ascii_digit();
+            let db = bp < bend && b[bp].is_ascii_digit();
+            if !da && !db {
+                return 0;
+            } else if !da {
+                return -1;
+            } else if !db {
+                return 1;
+            } else if a[ap] < b[bp] {
+                return -1;
+            } else if a[ap] > b[bp] {
+                return 1;
+            }
+            ap += 1;
+            bp += 1;
+        }
+    };
+    let mut ap = 0usize;
+    let mut bp = 0usize;
+    let mut ca = a[ap];
+    let mut cb = b[bp];
+    // skip over leading zeros
+    while ca == b'0' && ap + 1 < aend && a[ap + 1].is_ascii_digit() {
+        ap += 1;
+        ca = a[ap];
+    }
+    while cb == b'0' && bp + 1 < bend && b[bp + 1].is_ascii_digit() {
+        bp += 1;
+        cb = b[bp];
+    }
     loop {
-        // skip whitespace
-        while ai < aend && a[ai].is_ascii_whitespace() {
-            ai += 1;
+        // skip consecutive whitespace
+        while ca.is_ascii_whitespace() {
+            ap += 1;
+            ca = if ap < aend { a[ap] } else { 0 };
         }
-        while bi < bend && b[bi].is_ascii_whitespace() {
-            bi += 1;
+        while cb.is_ascii_whitespace() {
+            bp += 1;
+            cb = if bp < bend { b[bp] } else { 0 };
         }
-        if ai >= aend || bi >= bend {
-            break;
-        }
-        let ca = a[ai];
-        let cb = b[bi];
         if ca.is_ascii_digit() && cb.is_ascii_digit() {
             let fractional = ca == b'0' || cb == b'0';
-            if fractional {
-                // compare left-aligned
-                loop {
-                    let da = ai < aend && a[ai].is_ascii_digit();
-                    let db = bi < bend && b[bi].is_ascii_digit();
-                    if !da && !db {
-                        break;
-                    }
-                    if !da {
-                        return -1;
-                    }
-                    if !db {
-                        return 1;
-                    }
-                    if a[ai] < b[bi] {
-                        return -1;
-                    }
-                    if a[ai] > b[bi] {
-                        return 1;
-                    }
-                    ai += 1;
-                    bi += 1;
-                }
+            let result = if fractional {
+                compare_left(ap, bp)
             } else {
-                // compare right-aligned: longest run wins, else first difference
-                let mut bias = 0;
-                loop {
-                    let da = ai < aend && a[ai].is_ascii_digit();
-                    let db = bi < bend && b[bi].is_ascii_digit();
-                    if !da && !db {
-                        if bias != 0 {
-                            return bias;
-                        }
-                        break;
-                    }
-                    if !da {
-                        return -1;
-                    }
-                    if !db {
-                        return 1;
-                    }
-                    if bias == 0 {
-                        if a[ai] < b[bi] {
-                            bias = -1;
-                        } else if a[ai] > b[bi] {
-                            bias = 1;
-                        }
-                    }
-                    ai += 1;
-                    bi += 1;
-                }
+                compare_right(ap, bp)
+            };
+            // the helpers leave the cursors on the first non-digit
+            if result != 0 {
+                return result;
             }
-            if ai >= aend && bi >= bend {
+            while ap < aend && a[ap].is_ascii_digit() {
+                ap += 1;
+            }
+            while bp < bend && b[bp].is_ascii_digit() {
+                bp += 1;
+            }
+            if ap == aend && bp == bend {
                 return 0;
+            } else if ap == aend {
+                return -1;
+            } else if bp == bend {
+                return 1;
             }
-            continue;
+            ca = a[ap];
+            cb = b[bp];
         }
         let (x, y) = if fold {
             (ca.to_ascii_uppercase(), cb.to_ascii_uppercase())
@@ -1025,19 +1098,17 @@ pub fn strnatcmp_ex(a: &[u8], b: &[u8], fold: bool) -> i32 {
         if x > y {
             return 1;
         }
-        ai += 1;
-        bi += 1;
-    }
-    let ra = aend - ai.min(aend);
-    let rb = bend - bi.min(bend);
-    if ra == 0 && rb == 0 {
-        0
-    } else if ra == 0 {
-        -1
-    } else if rb == 0 {
-        1
-    } else {
-        0
+        ap += 1;
+        bp += 1;
+        if ap >= aend && bp >= bend {
+            return 0;
+        } else if ap >= aend {
+            return -1;
+        } else if bp >= bend {
+            return 1;
+        }
+        ca = a[ap];
+        cb = b[bp];
     }
 }
 
@@ -1459,6 +1530,10 @@ fn stripslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
+    // shortcut for empty string, before any warning
+    if st.is_empty() {
+        return Zval::empty_str();
+    }
     // strtr() is frameless: the 2-arg form parses $from as array, the 3-arg
     // form as string, so the reported type differs by arity
     if args.len() == 2 || !has_arg(args, 2) {
@@ -1479,7 +1554,10 @@ fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 vm.warn("strtr(): Ignoring replacement of empty string");
                 continue;
             }
-            pairs.push((kb, vm.zval_to_bytes_silent(v)));
+            match vm.to_zstr(&v.deref()) {
+                Some(s) => pairs.push((kb, s.to_vec())),
+                None => return Zval::Null,
+            }
         }
         if pairs.is_empty() {
             return Zval::Str(st);
@@ -1898,6 +1976,20 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
             .and_then(|x| x.parse::<i64>().ok())
             .unwrap_or(i64::MAX)
     };
+    // an explicit "N$" after a '*' picks the width/precision argument
+    let explicit_argnum = |fmt: &[u8], i: &mut usize| -> Option<i64> {
+        let mut j = *i;
+        while j < fmt.len() && fmt[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j < fmt.len() && fmt[j] == b'$' {
+            let n = getnum(fmt, i);
+            *i += 1;
+            Some(n)
+        } else {
+            None
+        }
+    };
     while i < fmt.len() {
         let c = fmt[i];
         if c != b'%' {
@@ -1959,8 +2051,18 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
             // width
             if i < fmt.len() && fmt[i] == b'*' {
                 i += 1;
-                let wn = currarg;
-                currarg += 1;
+                let wn = match explicit_argnum(fmt, &mut i) {
+                    Some(n) if n <= 0 || n >= i32::MAX as i64 => {
+                        vm.value_error("Argument number specifier must be greater than zero and less than 2147483647");
+                        return None;
+                    }
+                    Some(n) => n as usize - 1,
+                    None => {
+                        let n = currarg;
+                        currarg += 1;
+                        n
+                    }
+                };
                 if wn >= argc {
                     max_missing = max_missing.max(wn as i64);
                     continue;
@@ -1991,8 +2093,18 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                 i += 1;
                 if i < fmt.len() && fmt[i] == b'*' {
                     i += 1;
-                    let pn = currarg;
-                    currarg += 1;
+                    let pn = match explicit_argnum(fmt, &mut i) {
+                        Some(n) if n <= 0 || n >= i32::MAX as i64 => {
+                            vm.value_error("Argument number specifier must be greater than zero and less than 2147483647");
+                            return None;
+                        }
+                        Some(n) => n as usize - 1,
+                        None => {
+                            let n = currarg;
+                            currarg += 1;
+                            n
+                        }
+                    };
                     if pn >= argc {
                         max_missing = max_missing.max(pn as i64);
                         continue;
@@ -2131,7 +2243,10 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                     precision
                 };
                 if prec > 53 {
-                    vm.notice(format!("Requested precision of {prec} digits was truncated to PHP maximum of 53 digits"));
+                    let f = vm.current_function_name();
+                    vm.notice(format!(
+                        "{f}(): Requested precision of {prec} digits was truncated to PHP maximum of 53 digits"
+                    ));
                     prec = 53;
                 }
                 if f.is_nan() {
@@ -2357,47 +2472,47 @@ fn str_word_count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         Vec::new()
     };
+    if !(0..=2).contains(&fmt) {
+        vm.arg_value_error(2, "must be a valid format value");
+        return Zval::Null;
+    }
+    if st.is_empty() {
+        return if fmt == 0 {
+            Zval::Long(0)
+        } else {
+            Zval::new_arr()
+        };
+    }
     let is_word = |c: u8| c.is_ascii_alphabetic() || c == b'\'' || c == b'-' || extra.contains(&c);
+    let mut p = 0;
+    let mut e = st.len();
+    // the first ' or - and the last - are not part of a word
+    if (st[p] == b'\'' && !extra.contains(&b'\'')) || (st[p] == b'-' && !extra.contains(&b'-')) {
+        p += 1;
+    }
+    if st[e - 1] == b'-' && !extra.contains(&b'-') {
+        e -= 1;
+    }
     let mut words: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut i = 0;
-    let n = st.len();
-    while i < n {
-        while i < n && (!is_word(st[i]) || (st[i] == b'-' && !extra.contains(&b'-')) && false) {
-            i += 1;
+    while p < e {
+        let s0 = p;
+        while p < e && is_word(st[p]) {
+            p += 1;
         }
-        // leading '-' and trailing '-' are not part of words; leading "'" allowed
-        let start = i;
-        while i < n && is_word(st[i]) {
-            i += 1;
+        if p > s0 {
+            words.push((s0, st[s0..p].to_vec()));
         }
-        let mut s0 = start;
-        let mut e0 = i;
-        while s0 < e0 && st[s0] == b'-' && !extra.contains(&b'-') {
-            s0 += 1;
-        }
-        while e0 > s0 && st[e0 - 1] == b'-' && !extra.contains(&b'-') {
-            e0 -= 1;
-        }
-        if e0 > s0 {
-            words.push((s0, st[s0..e0].to_vec()));
-        }
-        if i == start {
-            i += 1;
-        }
+        p += 1;
     }
     match fmt {
         0 => Zval::Long(words.len() as i64),
         1 => Zval::arr(words.into_iter().map(|(_, w)| zs(w)).collect()),
-        2 => {
+        _ => {
             let mut a = ZArray::new();
             for (p, w) in words {
                 a.set(Key::Int(p as i64), zs(w));
             }
             Zval::arr(a)
-        }
-        _ => {
-            vm.arg_value_error(2, "must be a valid format value");
-            Zval::Null
         }
     }
 }

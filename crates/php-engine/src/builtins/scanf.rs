@@ -556,6 +556,20 @@ fn sscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         None
     };
+    // every supplied variable must be assigned exactly once
+    if let Some(vs) = vars {
+        if let Some(n) = validate_format(vm, &format) {
+            if vs.len() > n {
+                vm.throw_error_bytes(
+                    "ValueError",
+                    b"Variable is not assigned by any conversion specifiers",
+                );
+                return Zval::Null;
+            }
+        } else {
+            return Zval::Null;
+        }
+    }
     let (r, conversions) = scan(vm, &string, &format, vars);
     if vars.is_some() {
         // with by-reference variables Zend returns the conversion count
