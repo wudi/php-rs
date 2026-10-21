@@ -861,6 +861,7 @@ fn jis_to_sjis(row: u32, cell: u32) -> (u8, u8) {
     (lead as u8, trail as u8)
 }
 
+#[derive(Clone)]
 struct Encoder {
     enc: Enc,
     mode: Mode,
@@ -3235,6 +3236,514 @@ fn mb_decode_numericentity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(encode_cps(e, &out, mode(vm))))
 }
 
+/// `mime_char_needs_qencode`: only `!*+-/` and alphanumerics stay as they are.
+fn needs_qencode(c: u8) -> bool {
+    !matches!(c, b'!' | b'*' | b'+' | b'-' | b'/' | b'A'..=b'Z' | b'a'..=b'z')
+}
+
+/// `transfer_encoded_size`.
+fn transfer_size(src: &[u8], base64: bool) -> usize {
+    if base64 {
+        src.len().div_ceil(3) * 4
+    } else {
+        src.iter()
+            .map(|&c| if needs_qencode(c) { 3 } else { 1 })
+            .sum()
+    }
+}
+
+/// `transfer_encode_mime_bytes`.
+fn transfer_encode(src: &[u8], out: &mut Vec<u8>, base64: bool) {
+    if base64 {
+        use base64::Engine;
+        out.extend_from_slice(
+            base64::engine::general_purpose::STANDARD
+                .encode(src)
+                .as_bytes(),
+        );
+    } else {
+        for &c in src {
+            if needs_qencode(c) {
+                out.extend_from_slice(format!("={c:02X}").as_bytes());
+            } else {
+                out.push(c);
+            }
+        }
+    }
+}
+
+/// `mb_mime_header_encode`.
+fn mime_header_encode(
+    input: &[u8],
+    incode: Enc,
+    outcode: Enc,
+    base64: bool,
+    linefeed: &[u8],
+    indent: i64,
+) -> Vec<u8> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let indent = if (0..74).contains(&indent) {
+        indent as usize
+    } else {
+        0
+    };
+    let lf: Vec<u8> = linefeed
+        .iter()
+        .take(8)
+        .take_while(|&&c| c != 0)
+        .copied()
+        .collect();
+    let wchars: Vec<u32> = units(incode, input).iter().map(|u| u.cp).collect();
+
+    // an ASCII string with no spaces (bar leading ones) passes through untouched
+    let mut leading = true;
+    for &w in &wchars {
+        if leading {
+            if w == b' ' as u32 {
+                continue;
+            }
+            leading = false;
+        }
+        if !(0x21..=0x7E).contains(&w) || w == b'=' as u32 || w == b'?' as u32 || w == b'_' as u32 {
+            return mime_encode_wchars(&wchars, outcode, base64, &lf, indent);
+        }
+    }
+    input.to_vec()
+}
+
+/// the ASCII prefix of `mb_mime_header_encode`, then its transfer encoding.
+/// `wchar_buf` is only 90 codepoints wide, which decides where a word that is
+/// too long for one buffer switches to transfer encoding.
+fn mime_encode_wchars(
+    wchars: &[u32],
+    outcode: Enc,
+    base64: bool,
+    lf: &[u8],
+    indent0: usize,
+) -> Vec<u8> {
+    const BUF: usize = 90;
+    const MIN: usize = 5;
+    let all = wchars.len();
+    let mut wbuf = vec![0u32; BUF];
+    let mut in_pos = 0usize;
+    let mut offset = 0usize;
+    let mut out: Vec<u8> = Vec::new();
+    let mut indent = indent0;
+    let mut line_start = 0usize;
+
+    while in_pos < all {
+        let fill = (BUF - offset).min(all - in_pos);
+        wbuf[offset..offset + fill].copy_from_slice(&wchars[in_pos..in_pos + fill]);
+        in_pos += fill;
+        let e = offset + fill;
+        let mut p = 0usize;
+        let mut word_start = 0usize;
+
+        while p < e && wbuf[p] == b' ' as u32 && p - word_start <= 74 {
+            p += 1;
+        }
+        let mut mime = false;
+        while p < e {
+            let w = wbuf[p];
+            p += 1;
+            if w < 0x20
+                || w > 0x7E
+                || w == b'?' as u32
+                || w == b'=' as u32
+                || w == b'_' as u32
+                || (w == b' ' as u32 && p - word_start > 74)
+            {
+                mime = true;
+                break;
+            } else if w == b' ' as u32 {
+                if out.len() - line_start + (p - word_start) + indent > 75 {
+                    out.extend_from_slice(lf);
+                    out.push(b' ');
+                    indent = 0;
+                    line_start = out.len();
+                } else if !out.is_empty() {
+                    out.push(b' ');
+                }
+                while word_start < p - 1 {
+                    out.push((wbuf[word_start] & 0xFF) as u8);
+                    word_start += 1;
+                }
+                word_start += 1;
+                while p < e && wbuf[p] == b' ' as u32 {
+                    p += 1;
+                }
+            }
+        }
+        if mime || (in_pos < all && word_start < MIN) {
+            // feed_and_mime_encode, then transfer-encode the rest of the input
+            if out.len() - line_start + indent + outcode.mime.len() > 55 {
+                out.extend_from_slice(lf);
+                out.push(b' ');
+                indent = 0;
+                line_start = out.len();
+            } else if !out.is_empty() {
+                out.push(b' ');
+            }
+            return Mime::new(wchars, in_pos, out, outcode, base64, lf, indent, line_start)
+                .run(wbuf, e, word_start);
+        }
+        if in_pos < all {
+            offset = e - word_start;
+            if offset > 0 {
+                wbuf.copy_within(word_start..e, 0);
+            }
+        } else {
+            if word_start < e && !out.is_empty() {
+                if out.len() - line_start + (p - word_start) + indent > 74 {
+                    out.extend_from_slice(lf);
+                    out.push(b' ');
+                } else {
+                    out.push(b' ');
+                }
+            }
+            while word_start < e {
+                out.push((wbuf[word_start] & 0xFF) as u8);
+                word_start += 1;
+            }
+            return out;
+        }
+    }
+    out
+}
+
+const MIME_BUF: usize = 90;
+const MIME_MIN: usize = 5;
+
+/// the `mime_encoding_needed` loop: `=?charset?B|Q?…?=` lines of at most 76
+/// characters. Each line is a binary search for the most characters which fit.
+struct Mime<'a> {
+    wchars: &'a [u32],
+    in_pos: usize,
+    outcode: Enc,
+    base64: bool,
+    lf: &'a [u8],
+    out: Vec<u8>,
+    indent: usize,
+    line_start: usize,
+}
+
+impl<'a> Mime<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        wchars: &'a [u32],
+        in_pos: usize,
+        out: Vec<u8>,
+        outcode: Enc,
+        base64: bool,
+        lf: &'a [u8],
+        indent: usize,
+        line_start: usize,
+    ) -> Mime<'a> {
+        Mime {
+            wchars,
+            in_pos,
+            outcode,
+            base64,
+            lf,
+            out,
+            indent,
+            line_start,
+        }
+    }
+
+    /// `wbuf[..e]` holds the codepoints left to encode, starting at `p`
+    fn run(mut self, mut wbuf: Vec<u32>, mut e: usize, mut p: usize) -> Vec<u8> {
+        let all = self.wchars.len();
+        let mut offset = e - p;
+        let mut refill = MIME_BUF - offset >= MIME_MIN;
+        if refill {
+            wbuf.copy_within(p..e, 0);
+        }
+        loop {
+            if refill {
+                let fill = (MIME_BUF - offset).min(all - self.in_pos);
+                wbuf[offset..offset + fill]
+                    .copy_from_slice(&self.wchars[self.in_pos..self.in_pos + fill]);
+                self.in_pos += fill;
+                p = 0;
+                e = offset + fill;
+                refill = false;
+            }
+            self.out.extend_from_slice(b"=?");
+            self.out.extend_from_slice(self.outcode.mime.as_bytes());
+            self.out
+                .extend_from_slice(if self.base64 { b"?B?" } else { b"?Q?" });
+            let mut n = 12usize;
+            // the C computes this in size_t, so an indent past the margin fits anything
+            let avail = 73i64 - self.indent as i64 - (self.out.len() - self.line_start) as i64;
+            let fits = |sz: usize| avail < 0 || sz as i64 <= avail;
+            let mut enc = Encoder::new(self.outcode, Mode::Char(b'?' as u32));
+            loop {
+                n = n.min(e - p);
+                let mut trial = enc.clone();
+                for &w in &wbuf[p..p + n] {
+                    trial.push(w);
+                }
+                let flushed = trial.clone().finish();
+                if fits(transfer_size(&flushed, self.base64)) || (n == 1 && enc.out.is_empty()) {
+                    p += n;
+                    if p == e {
+                        transfer_encode(&flushed, &mut self.out, self.base64);
+                        self.out.extend_from_slice(b"?=");
+                        return self.out;
+                    }
+                    enc = trial;
+                } else if n == 1 {
+                    let last = enc.finish();
+                    transfer_encode(&last, &mut self.out, self.base64);
+                    self.out.extend_from_slice(b"?=");
+                    self.indent = 0;
+                    if self.in_pos >= all && p >= e {
+                        return self.out;
+                    }
+                    self.out.extend_from_slice(self.lf);
+                    self.out.push(b' ');
+                    self.line_start = self.out.len();
+                    offset = e - p;
+                    if self.in_pos < all && MIME_BUF - offset >= MIME_MIN {
+                        wbuf.copy_within(p..e, 0);
+                        refill = true;
+                    }
+                    break;
+                } else {
+                    n = (n >> 1).max(1);
+                }
+            }
+        }
+    }
+}
+
+/// `mime_header_decode_encoded_word`; returns the offset just past the word.
+fn decode_encoded_word(src: &[u8], p: usize, enc: &mut Encoder) -> Option<usize> {
+    let e = src.len();
+    if e - p < 6 {
+        return None;
+    }
+    let cs = p + 2;
+    let cs_end = cs + src[cs..].iter().position(|&c| c == b'?')?;
+    let kind = src[cs_end + 1];
+    if cs_end + 2 >= e || src[cs_end + 2] != b'?' {
+        return None;
+    }
+    let incode = lookup(&src[cs..cs_end])?;
+    let start = cs_end + 3;
+    let end = match src[start..].windows(2).position(|w| w == b"?=") {
+        Some(i) => start + i,
+        None if src[e - 1] == b'?' => e - 1,
+        None => e,
+    }
+    .max(start);
+
+    let data = start..end;
+    let bytes: Vec<u8> = if kind == b'Q' || kind == b'q' {
+        let mut out = Vec::new();
+        let mut p = data.start;
+        while p < data.end {
+            let c = src[p];
+            p += 1;
+            if c == b'_' {
+                out.push(b' ');
+            } else if c == b'=' && data.end - p >= 2 {
+                let (c2, c3) = (src[p], src[p + 1]);
+                p += 2;
+                match (hex_val(c2 as u32), hex_val(c3 as u32)) {
+                    (Some(a), Some(b)) => out.push((a << 4 | b) as u8),
+                    _ if c2 == b'\r' => {
+                        if c3 != b'\n' {
+                            p -= 1;
+                        }
+                    }
+                    _ if c2 == b'\n' => p -= 1,
+                    _ => out.push(b'='),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if kind == b'B' || kind == b'b' {
+        let mut out = Vec::new();
+        let mut bits = 0u32;
+        let mut cache = 0u32;
+        for &c in &src[data] {
+            if matches!(c, b'\r' | b'\n' | b' ' | b'\t' | b'=') {
+                continue;
+            }
+            let Some(d) = base64_val(c) else {
+                out.push(b'?');
+                continue;
+            };
+            bits += 6;
+            cache = (cache << 6) | d;
+            if bits == 24 {
+                out.push((cache >> 16) as u8);
+                out.push((cache >> 8) as u8);
+                out.push(cache as u8);
+                bits = 0;
+                cache = 0;
+            }
+        }
+        if bits == 18 {
+            out.push((cache >> 10) as u8);
+            out.push((cache >> 2) as u8);
+        } else if bits == 12 {
+            out.push((cache >> 4) as u8);
+        }
+        out
+    } else {
+        return None;
+    };
+
+    for u in units(incode, &bytes) {
+        enc.push(u.cp);
+    }
+    // the word is terminated by `?=` when it was found, otherwise by e
+    Some(if end + 2 <= e { end + 2 } else { e })
+}
+
+fn base64_val(c: u8) -> Option<u32> {
+    match c {
+        b'A'..=b'Z' => Some((c - b'A') as u32),
+        b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+        b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// `mb_mime_header_decode`.
+fn mb_decode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let e = st.len();
+    let mut enc = Encoder::new(current(vm), Mode::Char(b'?' as u32));
+    let mut p = 0usize;
+    let mut space_pending = false;
+    while p < e {
+        let c = st[p];
+        if c == b'=' && e - p >= 6 && st[p + 1] == b'?' {
+            if let Some(i) = st[p + 2..].iter().position(|&x| x == b'?') {
+                if e - (p + 2 + i) >= 3 {
+                    if let Some(np) = decode_encoded_word(&st, p, &mut enc) {
+                        p = np;
+                        space_pending = false;
+                        if p < e && matches!(st[p], b'\n' | b'\r' | b'\t' | b' ') {
+                            while p < e && matches!(st[p], b'\n' | b'\r' | b'\t' | b' ') {
+                                p += 1;
+                            }
+                            space_pending = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if space_pending {
+            enc.push(b' ' as u32);
+            space_pending = false;
+        }
+        if c != b'\n' && c != b'\r' {
+            let mut end = p + 1;
+            while end < e && st[end] != b'=' && st[end] != b'\n' && st[end] != b'\r' {
+                end += 1;
+            }
+            // a run of ASCII; bytes >= 0x80 are not
+            for &b in &st[p..end] {
+                enc.push(if b < 0x80 { b as u32 } else { BAD });
+            }
+            p = end;
+        }
+        if p < e && (st[p] == b'\n' || st[p] == b'\r') {
+            while p < e && matches!(st[p], b'\n' | b'\r' | b'\t' | b' ') {
+                p += 1;
+            }
+            // a whitespace run at the very end is dropped
+            if p < e {
+                enc.push(b' ' as u32);
+            }
+        }
+    }
+    Zval::Str(ZStr::new(enc.finish()))
+}
+
+fn mb_encode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let mut base64 = true;
+    let charset = match a.get(1) {
+        Some(Zval::Str(s)) => {
+            let name = s.to_vec();
+            let Some(e) = lookup(&name) else {
+                vm.value_error(format!(
+                    "mb_encode_mimeheader(): Argument #2 ($encoding) must be a valid encoding, \"{}\" given",
+                    String::from_utf8_lossy(&name)
+                ));
+                return Zval::Null;
+            };
+            if e.mime.is_empty() || e.kind == Kind::QPrint {
+                vm.value_error(format!(
+                    "mb_encode_mimeheader(): Argument #2 ($charset) \"{}\" cannot be used for MIME header encoding",
+                    String::from_utf8_lossy(&name)
+                ));
+                return Zval::Null;
+            }
+            e
+        }
+        _ => {
+            let (e, b) = language_mail(language(vm));
+            base64 = b;
+            e
+        }
+    };
+    if let Some(Zval::Str(s)) = a.get(2) {
+        if !s.is_empty() {
+            base64 = !matches!(s.as_bytes()[0], b'Q' | b'q');
+        }
+    }
+    let lf = match a.get(3) {
+        Some(Zval::Str(s)) => s.to_vec(),
+        _ => b"\r\n".to_vec(),
+    };
+    let indent = match a.get(4) {
+        Some(v) if has_arg(a, 4) => to_long(v),
+        _ => 0,
+    };
+    Zval::Str(ZStr::new(mime_header_encode(
+        &st,
+        current(vm),
+        charset,
+        base64,
+        &lf,
+        indent,
+    )))
+}
+
+/// the `mail_charset` and `mail_header_encoding` of `mbfl_language_ptr_table`
+fn language_mail(lang: &str) -> (Enc, bool) {
+    match lang {
+        "Japanese" => (lookup(b"ISO-2022-JP").unwrap(), true),
+        "Korean" => (lookup(b"ISO-2022-KR").unwrap_or(current_utf8()), true),
+        "Simplified Chinese" | "Traditional Chinese" => (lookup(b"Big5").unwrap(), true),
+        "English" => (lookup(b"ISO-8859-1").unwrap(), false),
+        "German" => (lookup(b"ISO-8859-15").unwrap(), false),
+        "Russian" => (lookup(b"KOI8-R").unwrap(), false),
+        "Ukrainian" => (lookup(b"KOI8-U").unwrap(), false),
+        "Armenian" => (lookup(b"ArmSCII-8").unwrap(), false),
+        "Turkish" => (lookup(b"ISO-8859-9").unwrap(), false),
+        _ => (lookup(b"UTF-8").unwrap(), true),
+    }
+}
+
+fn current_utf8() -> Enc {
+    lookup(b"UTF-8").unwrap()
+}
+
 pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_internal_encoding", mb_internal_encoding),
     ("mb_get_info", mb_get_info),
@@ -3245,6 +3754,8 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_list_encodings", mb_list_encodings),
     ("mb_encoding_aliases", mb_encoding_aliases),
     ("mb_preferred_mime_name", mb_preferred_mime_name),
+    ("mb_encode_mimeheader", mb_encode_mimeheader),
+    ("mb_decode_mimeheader", mb_decode_mimeheader),
     ("mb_detect_order", mb_detect_order),
     ("mb_detect_encoding", mb_detect_encoding),
     ("mb_check_encoding", mb_check_encoding),
