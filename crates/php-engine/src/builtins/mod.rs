@@ -5,6 +5,7 @@ pub mod array;
 pub mod classes;
 pub mod classobj;
 pub mod constants;
+pub mod crypt;
 pub mod csv;
 pub mod curl;
 pub mod datetime;
@@ -28,7 +29,6 @@ pub mod pack;
 pub mod parse_error;
 pub mod pcre;
 pub mod phonetic;
-pub mod uuencode;
 pub mod reflection;
 pub mod scanf;
 pub mod serialize;
@@ -37,6 +37,7 @@ pub mod spl_array;
 pub mod streams;
 pub mod string;
 pub mod stubs;
+pub mod uuencode;
 pub mod var;
 
 use std::rc::Rc;
@@ -117,6 +118,7 @@ pub fn register(vm: &mut Vm) {
         string::FUNCS,
         highlight::FUNCS,
         hash::FUNCS,
+        crypt::FUNCS,
         phonetic::FUNCS,
         uuencode::FUNCS,
         pack::FUNCS,

@@ -54,11 +54,7 @@ fn uuencode(src: &[u8]) -> Vec<u8> {
         } else {
             enc(0)
         });
-        out.push(if e - s > 2 {
-            enc(c2 & 0o77)
-        } else {
-            enc(0)
-        });
+        out.push(if e - s > 2 { enc(c2 & 0o77) } else { enc(0) });
     }
     if len < 45 {
         out.push(b'\n');
@@ -96,7 +92,11 @@ fn uudecode(src: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         total_len += len;
-        let mut ee = s + if len == 45 { 60 } else { (len as f64 * 1.33).floor() as usize };
+        let mut ee = s + if len == 45 {
+            60
+        } else {
+            (len as f64 * 1.33).floor() as usize
+        };
         if ee > e {
             return None;
         }

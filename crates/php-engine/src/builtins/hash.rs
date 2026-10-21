@@ -25,7 +25,7 @@ const MD5_S: [u32; 64] = [
     21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
 ];
 
-fn md5_digest(data: &[u8]) -> [u8; 16] {
+pub(crate) fn md5_digest(data: &[u8]) -> [u8; 16] {
     let mut k = [0u32; 64];
     for (i, slot) in k.iter_mut().enumerate() {
         *slot = ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32;

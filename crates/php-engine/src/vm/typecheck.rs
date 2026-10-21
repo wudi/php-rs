@@ -349,7 +349,9 @@ impl Vm {
                     }
                     self.type_error(format!(
                         "{fname}(): Argument #{argno} (${pname}) must be of type {}, {} given",
-                        frameless.map(str::to_string).unwrap_or_else(|| t.to_string_plain()),
+                        frameless
+                            .map(str::to_string)
+                            .unwrap_or_else(|| t.to_string_plain()),
                         v.value_name()
                     ));
                 }

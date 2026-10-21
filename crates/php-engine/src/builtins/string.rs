@@ -350,9 +350,13 @@ pub fn char_mask(vm: &mut Vm, m: &[u8]) -> [bool; 256] {
             // php_error_docref prefixes the calling function's name
             let f = vm.current_function_name();
             if i == 0 {
-                vm.warn(format!("{f}(): Invalid '..'-range, no character to the left of '..'"));
+                vm.warn(format!(
+                    "{f}(): Invalid '..'-range, no character to the left of '..'"
+                ));
             } else if i + 2 >= n {
-                vm.warn(format!("{f}(): Invalid '..'-range, no character to the right of '..'"));
+                vm.warn(format!(
+                    "{f}(): Invalid '..'-range, no character to the right of '..'"
+                ));
             } else if m[i - 1] > m[i + 2] {
                 vm.warn(format!(
                     "{f}(): Invalid '..'-range, '..'-range needs to be incrementing"

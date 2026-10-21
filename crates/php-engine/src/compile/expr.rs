@@ -461,11 +461,12 @@ impl<'e> Compiler<'e> {
                     // zend_compile_encaps_list warns only for the AST shapes
                     // the grammar produces for `${...}`
                     let msg = if *var_var {
-                        Some("Using ${expr} (variable variables) in strings is deprecated, use {${expr}} instead")
-                    } else {
-                        matches!(e.kind, ExprKind::Var(_) | ExprKind::Dim(..)).then_some(
-                            "Using ${var} in strings is deprecated, use {$var} instead",
+                        Some(
+                            "Using ${expr} (variable variables) in strings is deprecated, use {${expr}} instead",
                         )
+                    } else {
+                        matches!(e.kind, ExprKind::Var(_) | ExprKind::Dim(..))
+                            .then_some("Using ${var} in strings is deprecated, use {$var} instead")
                     };
                     if let Some(m) = msg {
                         self.compile_warning(crate::vm::errors::E::DEPRECATED, m, e.line);
