@@ -224,35 +224,9 @@ fn open_wrapper(
     open_wrapper_as(vm, path, mode, readable, writable, "fopen")
 }
 
-/// `zend_stream_fixup` -> `php_stream_open_wrapper_ex` for `highlight_file`:
-/// same wrappers and warnings, but the message names the caller.
-pub fn open_for_scanning(vm: &mut Vm, path: &[u8]) -> Result<Vec<u8>, ()> {
-    let lower = path.to_ascii_lowercase();
-    let shown = String::from_utf8_lossy(path);
-    // STREAM_OPEN_FOR_INCLUDE: a URL wrapper needs allow_url_include
-    if lower.starts_with(b"data:") && !ini_on(vm, "allow_url_include") {
-        vm.warn(
-            "highlight_file(): data:// wrapper is disabled in the server configuration by allow_url_include=0",
-        );
-        vm.warn(format!(
-            "highlight_file({shown}): Failed to open stream: no suitable wrapper could be found"
-        ));
-        return Err(());
-    }
-    if lower.starts_with(b"data:") {
-        return match data_url_decode(&path[5..]) {
-            Ok(buf) => Ok(buf),
-            Err(msg) => {
-                vm.warn(format!(
-                    "highlight_file({shown}): Failed to open stream: {msg}"
-                ));
-                Err(())
-            }
-        };
-    }
-    let Some(data) = open_wrapper_as(vm, path, b"rb", true, false, "highlight_file") else {
-        return Err(());
-    };
+/// `php_stream_open_wrapper_ex` as `file_get_contents` and friends use it.
+pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
+    let data = open_wrapper_as(vm, path, b"rb", true, false, fname)?;
     let mut s = Stream {
         data,
         path: ZStr::from_slice(path),
@@ -267,10 +241,37 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8]) -> Result<Vec<u8>, ()> {
         match s.read_exact_up_to(8192) {
             Some(b) if b.is_empty() => break,
             Some(b) => out.extend_from_slice(&b),
-            None => return Err(()),
+            None => return None,
         }
     }
-    Ok(out)
+    Some(out)
+}
+
+/// `zend_stream_fixup` -> `php_stream_open_wrapper_ex` as the highlight and
+/// strip builtins use it: same wrappers and warnings, but the message names
+/// the caller. A URL wrapper needs allow_url_include (STREAM_OPEN_FOR_INCLUDE).
+pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
+    let lower = path.to_ascii_lowercase();
+    let shown = String::from_utf8_lossy(path);
+    if lower.starts_with(b"data:") {
+        if !ini_on(vm, "allow_url_include") {
+            vm.warn(format!(
+                "{fname}(): data:// wrapper is disabled in the server configuration by allow_url_include=0"
+            ));
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open stream: no suitable wrapper could be found"
+            ));
+            return None;
+        }
+        return match data_url_decode(&path[5..]) {
+            Ok(buf) => Some(buf),
+            Err(msg) => {
+                vm.warn(format!("{fname}({shown}): Failed to open stream: {msg}"));
+                None
+            }
+        };
+    }
+    open_for_read(vm, path, fname)
 }
 
 fn ini_on(vm: &Vm, name: &str) -> bool {

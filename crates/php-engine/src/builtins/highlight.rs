@@ -98,6 +98,54 @@ pub fn highlight(vm: &Vm, src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `zend_strip`: whitespace runs collapse to one space, comments vanish, and
+/// an open/close tag keeps its trailing newline.
+fn strip(src: &[u8]) -> Vec<u8> {
+    use php_lexer::TokenKind as K;
+    let toks = php_lexer::tokenize(src);
+    let mut out = Vec::new();
+    let mut prev_space = false;
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        i += 1;
+        match t.kind {
+            K::Whitespace => {
+                if !prev_space {
+                    out.push(b' ');
+                }
+                prev_space = true;
+                continue;
+            }
+            // a comment leaves prev_space alone: the whitespace on either
+            // side of it still collapses to one space (zend_highlight.c:180)
+            K::Comment | K::DocComment => continue,
+            K::EndHeredoc => {
+                out.extend_from_slice(t.text(src));
+                // the token after the closing marker is a newline or ';'
+                if i < toks.len() && toks[i].kind != K::Whitespace {
+                    out.extend_from_slice(toks[i].text(src));
+                    i += 1;
+                }
+                out.push(b'\n');
+                prev_space = true;
+                continue;
+            }
+            _ => out.extend_from_slice(t.text(src)),
+        }
+        prev_space = false;
+    }
+    out
+}
+
+fn php_strip_whitespace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    match super::streams::open_for_scanning(vm, &path, "php_strip_whitespace") {
+        Some(src) => Zval::Str(ZStr::new(strip(&src))),
+        None => Zval::Str(ZStr::empty()),
+    }
+}
+
 fn highlight_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = match arg(args, 0) {
         Zval::Str(s) => s,
@@ -113,9 +161,9 @@ fn highlight_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn highlight_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
-    let src = match super::streams::open_for_scanning(vm, &path) {
-        Ok(s) => s,
-        Err(()) => {
+    let src = match super::streams::open_for_scanning(vm, &path, "highlight_file") {
+        Some(s) => s,
+        None => {
             // ZMSG_FAILED_HIGHLIGHT_FOPEN; the stream warning came first
             vm.warn(format!(
                 "highlight_file(): Failed opening '{}' for highlighting",
@@ -135,5 +183,6 @@ fn highlight_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("highlight_string", highlight_string),
     ("highlight_file", highlight_file),
+    ("php_strip_whitespace", php_strip_whitespace),
     ("show_source", highlight_file),
 ];
