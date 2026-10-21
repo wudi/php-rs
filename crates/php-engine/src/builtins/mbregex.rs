@@ -370,6 +370,15 @@ fn compile(vm: &mut Vm, pat: &[u8], opts: u32, syntax: usize, ei: usize) -> Opti
         ));
         return None;
     }
+    // php_mbregex_compile_pattern: a cache hit on the same pattern compiled
+    // with other options replaces the regex MBREX(search_re) points at
+    if let Some((p, o, s, e)) = &vm.ext.mb_regex.search_re_key {
+        if p.as_slice() == pat && (*o, *s, *e) != (opts, syntax, ei) {
+            vm.ext.mb_regex.search_re = None;
+            vm.ext.mb_regex.search_re_key = None;
+            vm.ext.mb_regex.search_regs = None;
+        }
+    }
     Some(Box::new(Re(reg)))
 }
 
@@ -385,6 +394,10 @@ pub struct RegexState {
     syntax: usize,
     /// MBREX(search_re)
     search_re: Option<Box<Re>>,
+    /// Pattern/options behind `search_re`: php-src's ht_rc cache drops
+    /// MBREX(search_re) when a pattern is recompiled with other options
+    /// (bug #72399).
+    search_re_key: Option<(Vec<u8>, u32, usize, usize)>,
     /// MBREX(search_str)
     search_str: Option<Vec<u8>>,
     /// MBREX(search_pos)
@@ -401,6 +414,7 @@ impl Default for RegexState {
             opts: MULTILINE | SINGLELINE,
             syntax: SYNTAX_RUBY,
             search_re: None,
+            search_re_key: None,
             search_str: None,
             search_pos: 0,
             search_regs: None,
@@ -938,6 +952,12 @@ fn ereg_search(vm: &mut Vm, a: &mut [Zval], mode: u8) -> Zval {
     if let Some(p) = &pat {
         let re = compile(vm, p, opts.0, opts.1, ei);
         vm.ext.mb_regex.search_re = re;
+        vm.ext.mb_regex.search_re_key = vm
+            .ext
+            .mb_regex
+            .search_re
+            .is_some()
+            .then(|| (p.clone(), opts.0, opts.1, ei));
         if vm.ext.mb_regex.search_re.is_none() {
             return Zval::Bool(false);
         }
@@ -1037,6 +1057,12 @@ fn mb_ereg_search_init(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if let Some(p) = &pat {
         let re = compile(vm, p, opts.0, opts.1, ei);
         vm.ext.mb_regex.search_re = re;
+        vm.ext.mb_regex.search_re_key = vm
+            .ext
+            .mb_regex
+            .search_re
+            .is_some()
+            .then(|| (p.clone(), opts.0, opts.1, ei));
         if vm.ext.mb_regex.search_re.is_none() {
             return Zval::Bool(false);
         }

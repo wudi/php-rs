@@ -1040,7 +1040,18 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
             rs_units(rs_encoding(enc.kind).unwrap(), s)
         }
         Kind::Hz => hz_units(s),
-        Kind::Base64 | Kind::Uuencode | Kind::QPrint | Kind::HtmlEntities | Kind::Unsupported => s
+        // the codec filters decode to raw bytes; BASE64 flags a non-base64
+        // character as bad input (`mb_base64_to_wchar`)
+        Kind::Base64 => s
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| Unit {
+                cp: if is_base64(c) { c as u32 } else { BAD },
+                start: i,
+                len: 1,
+            })
+            .collect(),
+        Kind::Uuencode | Kind::QPrint | Kind::HtmlEntities | Kind::Unsupported => s
             .iter()
             .enumerate()
             .map(|(i, &c)| Unit {
@@ -1050,6 +1061,11 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
             })
             .collect(),
     }
+}
+
+/// `decode_base64`: the alphabet plus the whitespace and `=` it skips.
+fn is_base64(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'\r' | b'\n' | b' ' | b'\t')
 }
 
 // ---------------------------------------------------------------- encoding
@@ -1537,6 +1553,293 @@ fn is_codec(k: Kind) -> bool {
     )
 }
 
+/// `remove_non_encodings_from_elist`: "byte encodings" (no_encoding at or
+/// below mbfl_no_encoding_charset_min) never take part in detection.
+fn is_non_encoding(e: Enc) -> bool {
+    is_codec(e.kind) || matches!(e.kind, Kind::SevenBit | Kind::EightBit)
+}
+
+// ---- the encodings which carry their own `check` (mbfilter_utf7.c,
+// mbfilter_utf7imap.c, mbfilter_cjk.c); `count_demerits` and
+// `php_mb_check_encoding` both go through them.
+
+/// `decode_base64` of utf7_helper.h: DASH/DIRECT/ASCII/ILLEGAL are 0xFC..0xFF.
+fn utf7_decode(c: u8) -> u8 {
+    match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        b'-' => 0xFC,
+        _ if matches!(
+            c,
+            b' ' | b'\t' | b'\r' | b'\n' | b'\'' | b'(' | b')' | b',' | b'.' | b':' | b'?'
+        ) || matches!(
+            c,
+            b'!' | b'"'
+                | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'*'
+                | b';'
+                | b'<'
+                | b'='
+                | b'>'
+                | b'@'
+                | b'['
+                | b']'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'{'
+                | b'|'
+                | b'}'
+        ) || c == 0 =>
+        {
+            0xFD
+        }
+        _ if c <= 0x7F => 0xFE,
+        _ => 0xFF,
+    }
+}
+
+fn utf7_is_end(n: u8) -> bool {
+    n >= 0xFC
+}
+
+fn utf7_end_valid(n: u8, gap: bool, is_surrogate: bool) -> bool {
+    !(gap || is_surrogate || n == 0xFE || n == 0xFF)
+}
+
+fn utf7_has_surrogate(cp: u32, is_surrogate: bool) -> bool {
+    !is_surrogate && (0xD800..=0xDBFF).contains(&cp)
+}
+
+fn utf7_cp_valid(cp: u32, is_surrogate: bool) -> bool {
+    if is_surrogate {
+        (0xDC00..=0xDFFF).contains(&cp)
+    } else {
+        !(0xDC00..=0xDFFF).contains(&cp)
+    }
+}
+
+/// `should_direct_encode` / `can_encode_directly` of mbfilter_utf7.c.
+fn utf7_can_encode_directly(c: u8) -> bool {
+    matches!(c,
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'\0' | b'/'
+        | b' ' | b'\t' | b'\r' | b'\n' | b'\'' | b'(' | b')' | b',' | b'.' | b':' | b'?'
+        | b'!' | b'"' | b'#' | b'$' | b'%' | b'&' | b'*' | b';' | b'<' | b'=' | b'>'
+        | b'@' | b'[' | b']' | b'^' | b'_' | b'`' | b'{' | b'|' | b'}')
+}
+
+/// `mb_check_utf7`
+fn check_utf7(s: &[u8], imap: bool) -> bool {
+    let (mut p, e) = (0usize, s.len());
+    let (mut base64, mut is_surrogate) = (false, false);
+    while p < e {
+        if base64 {
+            let n1 = utf7_decode(s[p]);
+            p += 1;
+            if utf7_is_end(n1) {
+                if !utf7_end_valid(n1, false, is_surrogate) {
+                    return false;
+                }
+                base64 = false;
+                continue;
+            } else if p == e {
+                return false;
+            }
+            let n2 = utf7_decode(s[p]);
+            p += 1;
+            if utf7_is_end(n2) || p == e {
+                return false;
+            }
+            let n3 = utf7_decode(s[p]);
+            p += 1;
+            if utf7_is_end(n3) {
+                return false;
+            }
+            let cp1 = ((n1 as u32) << 10) | ((n2 as u32) << 4) | (((n3 & 0x3C) as u32) >> 2);
+            if !utf7_cp_valid(cp1, is_surrogate) {
+                return false;
+            }
+            is_surrogate = utf7_has_surrogate(cp1, is_surrogate);
+            if p == e {
+                // the IMAP variant always rejects an unterminated section
+                return !imap && !((n3 & 0x3 != 0) || is_surrogate);
+            }
+            let n4 = utf7_decode(s[p]);
+            p += 1;
+            if utf7_is_end(n4) {
+                if !utf7_end_valid(n4, n3 & 0x3 != 0, is_surrogate) {
+                    return false;
+                }
+                base64 = false;
+                continue;
+            } else if p == e {
+                return false;
+            }
+            let n5 = utf7_decode(s[p]);
+            p += 1;
+            if utf7_is_end(n5) || p == e {
+                return false;
+            }
+            let n6 = utf7_decode(s[p]);
+            p += 1;
+            if utf7_is_end(n6) {
+                return false;
+            }
+            let cp2 = ((n3 as u32) << 14)
+                | ((n4 as u32) << 8)
+                | ((n5 as u32) << 2)
+                | (((n6 & 0x30) as u32) >> 4);
+            if !utf7_cp_valid(cp2, is_surrogate) {
+                return false;
+            }
+            is_surrogate = utf7_has_surrogate(cp2, is_surrogate);
+            if p == e {
+                return !imap && !((n6 & 0xF != 0) || is_surrogate);
+            }
+            let n7 = utf7_decode(s[p]);
+            p += 1;
+            if utf7_is_end(n7) {
+                if !utf7_end_valid(n7, n6 & 0xF != 0, is_surrogate) {
+                    return false;
+                }
+                base64 = false;
+                continue;
+            } else if p == e {
+                return false;
+            }
+            let n8 = utf7_decode(s[p]);
+            p += 1;
+            if utf7_is_end(n8) {
+                return false;
+            }
+            let cp3 = ((n6 as u32) << 12) | ((n7 as u32) << 6) | n8 as u32;
+            if !utf7_cp_valid(cp3, is_surrogate) {
+                return false;
+            }
+            is_surrogate = utf7_has_surrogate(cp3, is_surrogate);
+        } else {
+            let c = s[p];
+            p += 1;
+            if imap {
+                if c == b'&' {
+                    if p == e {
+                        return false;
+                    }
+                    let n = utf7_decode(s[p]);
+                    if n == 0xFC {
+                        p += 1;
+                    } else if n == 0xFF {
+                        return false;
+                    } else {
+                        base64 = true;
+                    }
+                } else if (0x20..=0x7E).contains(&c) {
+                    continue;
+                } else {
+                    return false;
+                }
+            } else if c == b'+' {
+                if p == e {
+                    base64 = true;
+                    return !is_surrogate;
+                }
+                let n = utf7_decode(s[p]);
+                if n == 0xFC {
+                    p += 1;
+                } else if n > 0xFC {
+                    return false;
+                } else {
+                    base64 = true;
+                }
+            } else if utf7_can_encode_directly(c) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+    }
+    if imap { !base64 } else { !is_surrogate }
+}
+
+/// `mb_check_iso2022jp`
+fn check_iso2022jp(s: &[u8]) -> bool {
+    #[derive(PartialEq)]
+    enum St {
+        Ascii,
+        Jisx0208,
+        Latin,
+    }
+    let (mut p, e) = (0usize, s.len());
+    let mut state = St::Ascii;
+    while p < e {
+        let c = s[p];
+        p += 1;
+        if c == 0x1B {
+            if e - p < 2 {
+                return false;
+            }
+            let c2 = s[p];
+            p += 1;
+            let c3 = s[p];
+            p += 1;
+            if c2 == b'$' {
+                if c3 == b'@' || c3 == b'B' {
+                    state = St::Jisx0208;
+                } else {
+                    return false;
+                }
+            } else if c2 == b'(' {
+                if c3 == b'B' {
+                    state = St::Ascii;
+                } else if c3 == b'J' {
+                    state = St::Latin;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else if c == 0xE || c == 0xF {
+            return false;
+        } else if state == St::Jisx0208 && c > 0x20 && c < 0x7F {
+            if p == e {
+                return false;
+            }
+            let c2 = s[p];
+            p += 1;
+            if !(c2 > 0x20 && c2 < 0x7F) {
+                return false;
+            }
+            let idx = (c as u32 - 0x21) * 94 + c2 as u32 - 0x21;
+            if jis0208(0x21 + (idx / 94), 0x21 + (idx % 94)) == BAD {
+                return false;
+            }
+        } else if c < 0x80 {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    state == St::Ascii
+}
+
+/// The encoding's own `mb_check_fn`, when it has one.
+fn enc_check(e: Enc, s: &[u8]) -> Option<bool> {
+    match e.name {
+        "UTF-8" => Some(std::str::from_utf8(s).is_ok()),
+        "UTF-7" => Some(check_utf7(s, false)),
+        "UTF7-IMAP" => Some(check_utf7(s, true)),
+        "JIS" | "ISO-2022-JP" | "ISO-2022-JP-2004" | "ISO-2022-JP-MS" => Some(check_iso2022jp(s)),
+        _ => None,
+    }
+}
+
 /// `php_mb_convert_encoding_ex`: decode to codepoints, then encode.
 fn convert(vm: &mut Vm, from: Enc, to: Enc, input: &[u8]) -> Vec<u8> {
     let m = mode(vm);
@@ -1927,28 +2230,112 @@ fn parse_encoding_list(vm: &mut Vm, v: &Zval, argno: usize, pname: &str) -> Opti
     Some(out)
 }
 
-/// `mb_guess_encoding`: strict mode rejects any candidate with bad input;
-/// otherwise fewest bad units then fewest decoded characters.
-fn guess(s: &[u8], list: &[Enc], strict: bool) -> Option<Enc> {
+/// Whether `$encodings` is exactly `mb_list_encodings()`'s list, in order:
+/// php-src compares the array pointer against its cached list.
+fn list_is_all_encodings(v: &Zval) -> bool {
+    let Zval::Arr(arr) = v else {
+        return false;
+    };
+    arr.len() == mb_tables::ENCODINGS.len()
+        && arr
+            .values()
+            .zip(mb_tables::ENCODINGS)
+            .all(|(v, e)| matches!(v.deref(), Zval::Str(s) if s.as_bytes() == e.name.as_bytes()))
+}
+
+/// `estimate_demerits`: 40 for non-BMP, 6 for ASCII punctuation, 30 for
+/// codepoints in `common_codepoints.txt`'s complement, 1 otherwise.
+fn estimate_demerits(w: u32) -> u64 {
+    if w > 0xFFFF {
+        40
+    } else if (0x21..=0x2F).contains(&w) {
+        6
+    } else if (mb_tables::RARE_CP[(w >> 5) as usize] >> (w & 0x1F)) & 1 != 0 {
+        30
+    } else {
+        1
+    }
+}
+
+/// `mb_guess_encoding_for_strings`: strict mode drops candidates that decode
+/// with bad input; otherwise each candidate collects demerits over all the
+/// strings. `order_significant` weights earlier candidates more heavily.
+fn guess_many(
+    strings: &[&[u8]],
+    list: &[Enc],
+    strict: bool,
+    order_significant: bool,
+) -> Option<Enc> {
+    if list.is_empty() {
+        return None;
+    }
     if list.len() == 1 {
-        if strict && units(list[0], s).iter().any(|u| u.is_bad()) {
+        if strict && strings.iter().any(|s| enc_check(list[0], s) == Some(false)) {
             return None;
         }
         return Some(list[0]);
     }
-    let mut best: Option<(usize, usize)> = None;
-    for (i, e) in list.iter().enumerate() {
-        let u = units(*e, s);
-        let bad = u.iter().filter(|x| x.is_bad()).count();
-        if strict && bad > 0 {
+    if strings.len() == 1 && strings[0].is_empty() {
+        return Some(list[0]);
+    }
+    // init_candidate_array: a candidate whose own check() rejects a string
+    // is dropped (strict) or given 500 demerits (non-strict) before scoring.
+    let mut cands: Vec<(Enc, u64)> = Vec::with_capacity(list.len());
+    for e in list {
+        let mut pre = 0;
+        let mut drop = false;
+        for s in strings {
+            if enc_check(*e, s) == Some(false) {
+                if strict {
+                    drop = true;
+                    break;
+                }
+                pre += 500;
+            }
+        }
+        if !drop {
+            cands.push((*e, pre));
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, u64)> = None;
+    for (i, (e, pre)) in cands.iter().enumerate() {
+        let mut demerits = *pre;
+        for s in strings {
+            for x in units(*e, s) {
+                if x.is_bad() {
+                    if strict {
+                        demerits = u64::MAX;
+                        break;
+                    }
+                    demerits += 1000;
+                } else {
+                    demerits += estimate_demerits(x.cp);
+                }
+            }
+        }
+        if demerits == u64::MAX {
             continue;
         }
-        let score = bad * 1000 + u.len();
-        if best.is_none_or(|(bi, bs)| score < bs || (score == bs && i < bi)) {
+        // shortcut: the BOM skip in start_string is not modelled; upgrade if
+        // detection of a BOM-prefixed string is wrong.
+        let multiplier = if order_significant {
+            1.0 + (0.3 * i as f64) / cands.len() as f64
+        } else {
+            1.0
+        };
+        let score = (demerits as f64 * multiplier) as u64;
+        if best.is_none_or(|(_, bs)| score < bs) {
             best = Some((i, score));
         }
     }
-    best.map(|(i, _)| list[i])
+    best.map(|(i, _)| cands[i].0)
+}
+
+fn guess(s: &[u8], list: &[Enc], strict: bool, order_significant: bool) -> Option<Enc> {
+    guess_many(&[s], list, strict, order_significant)
 }
 
 // ---------------------------------------------------------------- functions
@@ -2191,8 +2578,10 @@ fn mb_language(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn mb_http_input(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     match a.first() {
         Some(Zval::Str(s)) if !s.is_empty() => {
-            if s.len() != 1 {
-                vm.value_error("mb_http_input(): Argument #1 ($type) must be a single character");
+            if s.len() != 1 || !b"GgPpCcSsIiLl".contains(&s.as_bytes()[0]) {
+                vm.value_error(
+                    "mb_http_input(): Argument #1 ($type) must be one of \"G\", \"P\", \"C\", \"S\", \"I\", or \"L\"",
+                );
                 return Zval::Bool(false);
             }
             Zval::Str(ZStr::from(match s.as_bytes()[0] {
@@ -2285,7 +2674,15 @@ fn mb_strlen(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Long(0);
     };
-    Zval::Long(units(e, &st).len() as i64)
+    Zval::Long(strlen_of(e, &st) as i64)
+}
+
+/// `mb_get_strlen`: fixed-width encodings just divide the byte length.
+fn strlen_of(e: Enc, st: &[u8]) -> usize {
+    match fixed_width(e) {
+        Some(w) => st.len() / w,
+        None => units(e, st).len(),
+    }
 }
 
 fn mb_substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2293,31 +2690,86 @@ fn mb_substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(e) = enc_arg(vm, a, 3, 4) else {
         return Zval::Str(ZStr::empty());
     };
-    let u = units(e, &st);
-    let len = u.len() as i64;
-    let mut start = to_long(&arg(a, 1));
-    if start < 0 {
-        start = (start + len).max(0);
-    }
-    if start >= len {
+    let start = to_long(&arg(a, 1));
+    if start == i64::MIN {
+        vm.value_error("mb_substr(): Argument #2 ($start) must be between -9223372036854775807 and 9223372036854775807");
         return Zval::Str(ZStr::empty());
     }
-    let end = match a.get(2).map(|v| v.deref()) {
-        None | Some(Zval::Null) => len,
+    let length = match a.get(2).map(|v| v.deref()) {
+        None | Some(Zval::Null) => None,
         Some(v) => {
             let l = to_long(&v);
-            if l < 0 {
-                (len + l).max(start)
+            if l == i64::MIN {
+                vm.value_error("mb_substr(): Argument #3 ($length) must be between -9223372036854775807 and 9223372036854775807");
+                return Zval::Str(ZStr::empty());
+            }
+            Some(l)
+        }
+    };
+    // MBFL_SUBSTR_UNTIL_END: the length when none is given
+    let until_end = usize::MAX;
+    let mblen = if start < 0 || length.is_some_and(|l| l < 0) {
+        strlen_of(e, &st)
+    } else {
+        0
+    };
+    let real_from = if start >= 0 {
+        start as usize
+    } else if (-start as u64) < mblen as u64 {
+        mblen - (-start) as usize
+    } else {
+        0
+    };
+    let real_len = match length {
+        None => until_end,
+        Some(l) if l >= 0 => l as usize,
+        Some(l) => {
+            let back = (-l) as usize;
+            if real_from < mblen && back < mblen - real_from {
+                mblen - real_from - back
             } else {
-                (start + l).min(len)
+                0
             }
         }
     };
-    Zval::Str(ZStr::new(encode(
-        e,
-        &u[start as usize..end as usize],
-        mode(vm),
-    )))
+    Zval::Str(ZStr::new(get_substr(e, &st, real_from, real_len, mode(vm))))
+}
+
+/// `mb_get_substr`: fixed-width encodings are sliced on raw bytes, the rest
+/// are decoded and re-encoded.
+fn get_substr(e: Enc, st: &[u8], from: usize, len: usize, m: Mode) -> Vec<u8> {
+    if len == 0 || (from >= st.len() && e.name != "SJIS-mac") {
+        return Vec::new();
+    }
+    if let Some(w) = fixed_width(e) {
+        let mut from = from * w;
+        let mut len = len.saturating_mul(w);
+        if from >= st.len() {
+            return Vec::new();
+        }
+        from = from.min(st.len());
+        len = len.min(st.len() - from);
+        return st[from..from + len].to_vec();
+    }
+    let u = units(e, st);
+    if from >= u.len() {
+        return Vec::new();
+    }
+    let end = u.len().min(from.saturating_add(len));
+    encode(e, &u[from..end], m)
+}
+
+/// `MBFL_ENCTYPE_SBCS`/`WCS2`/`WCS4`: the bytes per codepoint, if fixed.
+fn fixed_width(e: Enc) -> Option<usize> {
+    match e.kind {
+        Kind::Utf32 | Kind::Utf32Be | Kind::Utf32Le | Kind::Ucs4 | Kind::Ucs4Be | Kind::Ucs4Le => {
+            Some(4)
+        }
+        Kind::Utf16 | Kind::Utf16Be | Kind::Utf16Le | Kind::Ucs2 | Kind::Ucs2Be | Kind::Ucs2Le => {
+            Some(2)
+        }
+        _ => None,
+    }
 }
 
 /// Raw byte slice ending on a character boundary: `mb_cut_utf8`.
@@ -2849,6 +3301,56 @@ fn mb_lcfirst(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ulcfirst(vm, a, false)
 }
 
+fn mb_str_pad(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let input = bytes_arg(vm, a, 0);
+    let pad_to = to_long(&arg(a, 1));
+    let pad = match a.get(2).map(|v| v.deref()) {
+        None | Some(Zval::Null) => b" ".to_vec(),
+        Some(Zval::Str(s)) => s.to_vec(),
+        Some(v) => vm.zval_to_bytes_silent(&v),
+    };
+    // STR_PAD_LEFT = 0, STR_PAD_RIGHT = 1, STR_PAD_BOTH = 2
+    let pad_type = match a.get(3).map(|v| v.deref()) {
+        None | Some(Zval::Null) => 1,
+        Some(v) => to_long(&v),
+    };
+    let Some(e) = enc_arg(vm, a, 4, 5) else {
+        return Zval::Str(ZStr::empty());
+    };
+    let input_len = strlen_of(e, &input) as i64;
+    if pad_to < 0 || pad_to <= input_len {
+        return Zval::Str(ZStr::new(input));
+    }
+    if pad.is_empty() {
+        vm.arg_value_error(3, "must not be empty");
+        return Zval::Str(ZStr::empty());
+    }
+    if !(0..=2).contains(&pad_type) {
+        vm.arg_value_error(4, "must be STR_PAD_LEFT, STR_PAD_RIGHT, or STR_PAD_BOTH");
+        return Zval::Str(ZStr::empty());
+    }
+    let pad_len = strlen_of(e, &pad);
+    if pad_len == 0 {
+        // the padding string is invalid in this encoding
+        vm.arg_value_error(3, "must not be empty");
+        return Zval::Str(ZStr::empty());
+    }
+    let n = (pad_to - input_len) as usize;
+    let (left, right) = match pad_type {
+        0 => (n, 0),
+        2 => (n / 2, n - n / 2),
+        _ => (0, n),
+    };
+    let m = mode(vm);
+    let mut out = Vec::with_capacity(input.len() + n * pad.len());
+    out.extend(std::iter::repeat_n(pad.as_slice(), left / pad_len).flatten());
+    out.extend(get_substr(e, &pad, 0, left % pad_len, m));
+    out.extend(&input);
+    out.extend(std::iter::repeat_n(pad.as_slice(), right / pad_len).flatten());
+    out.extend(get_substr(e, &pad, 0, right % pad_len, m));
+    Zval::Str(ZStr::new(out))
+}
+
 const MB_LTRIM: u8 = 1;
 const MB_RTRIM: u8 = 2;
 
@@ -3092,6 +3594,11 @@ fn mb_convert_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     } else {
         vec![current(vm)]
     };
+    // remove_non_encodings_from_elist: byte encodings never win detection
+    let mut list = list;
+    if list.len() > 1 {
+        list.retain(|e| !is_non_encoding(*e));
+    }
     if list.is_empty() {
         vm.value_error(
             "mb_convert_encoding(): Argument #3 ($from_encoding) must specify at least one encoding",
@@ -3099,34 +3606,43 @@ fn mb_convert_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let input = bytes_arg(vm, a, 0);
+    match arg(a, 0) {
+        Zval::Arr(arr) => {
+            // the warning is emitted for a self-referencing array, but the
+            // converted array is still returned
+            let mut seen = Vec::new();
+            let out = convert_recursive(vm, &arr, to, &list, &mut seen);
+            Zval::arr(out.unwrap_or_default())
+        }
+        _ => match convert_one(vm, to, &list, &input) {
+            Some(s) => Zval::Str(ZStr::new(s)),
+            None => Zval::Bool(false),
+        },
+    }
+}
+
+/// `php_mb_convert_encoding`: detect the source encoding per string, then
+/// convert. `None` is php's NULL, i.e. "detection failed".
+fn convert_one(vm: &mut Vm, to: Enc, list: &[Enc], s: &[u8]) -> Option<Vec<u8>> {
     let from = if list.len() == 1 {
         list[0]
     } else {
-        match guess(&input, &list, false) {
+        match guess(s, list, ini_on(vm, b"mbstring.strict_detection"), true) {
             Some(e) => e,
             None => {
                 vm.warn("mb_convert_encoding(): Unable to detect character encoding");
-                return Zval::Bool(false);
+                return None;
             }
         }
     };
-    match arg(a, 0) {
-        Zval::Arr(arr) => {
-            let mut seen = Vec::new();
-            match convert_recursive(vm, &arr, to, from, &mut seen) {
-                Some(a) => Zval::arr(a),
-                None => Zval::new_arr(),
-            }
-        }
-        _ => Zval::Str(ZStr::new(convert(vm, from, to, &input))),
-    }
+    Some(convert(vm, from, to, s))
 }
 
 fn convert_recursive(
     vm: &mut Vm,
     arr: &std::rc::Rc<ZArray>,
     to: Enc,
-    from: Enc,
+    list: &[Enc],
     seen: &mut Vec<usize>,
 ) -> Option<ZArray> {
     let id = std::rc::Rc::as_ptr(arr) as usize;
@@ -3138,7 +3654,10 @@ fn convert_recursive(
     let mut out = ZArray::new();
     for (k, v) in arr.iter() {
         let key = match k {
-            Key::Str(s) => Key::Str(ZStr::new(convert(vm, from, to, s.as_bytes()))),
+            Key::Str(s) => match convert_one(vm, to, list, s.as_bytes()) {
+                Some(b) => Key::Str(ZStr::new(b)),
+                None => continue,
+            },
             other => other.clone(),
         };
         let v = match v {
@@ -3146,8 +3665,11 @@ fn convert_recursive(
             other => other.clone(),
         };
         let val = match &v {
-            Zval::Str(s) => Zval::Str(ZStr::new(convert(vm, from, to, s.as_bytes()))),
-            Zval::Arr(inner) => match convert_recursive(vm, inner, to, from, seen) {
+            Zval::Str(s) => match convert_one(vm, to, list, s.as_bytes()) {
+                Some(b) => Zval::Str(ZStr::new(b)),
+                None => continue,
+            },
+            Zval::Arr(inner) => match convert_recursive(vm, inner, to, list, seen) {
                 Some(a) => Zval::arr(a),
                 None => Zval::new_arr(),
             },
@@ -3161,6 +3683,190 @@ fn convert_recursive(
     }
     seen.pop();
     Some(out)
+}
+
+/// `mb_recursive_convert_variable`: convert every string in a variable in
+/// place (through the reference it was passed as). Returns true on a
+/// recursive reference.
+fn convert_variable(vm: &mut Vm, v: &Zval, from: Enc, to: Enc, seen: &mut Vec<usize>) -> bool {
+    match v {
+        Zval::Ref(r) => {
+            let cur = r.get();
+            let rec = convert_variable(vm, &cur, from, to, seen);
+            let new = match &cur {
+                Zval::Str(s) => Some(Zval::Str(ZStr::new(convert(vm, from, to, s.as_bytes())))),
+                Zval::Arr(a) => Some(Zval::arr(convert_arr(vm, a, from, to, seen))),
+                _ => None,
+            };
+            if let Some(n) = new {
+                r.set(n);
+            }
+            rec
+        }
+        Zval::Arr(a) => {
+            let id = std::rc::Rc::as_ptr(a) as usize;
+            if seen.contains(&id) {
+                return true;
+            }
+            seen.push(id);
+            let rec = a
+                .iter()
+                .any(|(_, v)| convert_variable(vm, v, from, to, seen));
+            seen.pop();
+            rec
+        }
+        Zval::Obj(o) => {
+            let id = o.as_ptr() as usize;
+            if seen.contains(&id) {
+                return true;
+            }
+            seen.push(id);
+            let slots: Vec<u32> = o.ce().slots.iter().map(|i| i.slot).collect();
+            let mut rec = false;
+            for slot in slots {
+                let cur = o.props.borrow()[slot as usize].clone();
+                if convert_variable(vm, &cur, from, to, seen) {
+                    rec = true;
+                    break;
+                }
+                if let Some(n) = convert_value(vm, &cur, from, to, seen) {
+                    o.props.borrow_mut()[slot as usize] = n;
+                }
+            }
+            if !rec {
+                if let Some(d) = o.dyn_props.borrow().as_ref() {
+                    let items: Vec<(Key, Zval)> =
+                        d.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let mut out = ZArray::new();
+                    for (k, v) in items {
+                        if convert_variable(vm, &v, from, to, seen) {
+                            rec = true;
+                            break;
+                        }
+                        let v = convert_value(vm, &v, from, to, seen).unwrap_or(v);
+                        out.set(k, v);
+                    }
+                    if !rec {
+                        *o.dyn_props.borrow_mut() = Some(Box::new(out));
+                    }
+                }
+            }
+            seen.pop();
+            rec
+        }
+        _ => false,
+    }
+}
+
+/// the converted copy of a string or array value, `None` for other types
+fn convert_value(vm: &mut Vm, v: &Zval, from: Enc, to: Enc, seen: &mut Vec<usize>) -> Option<Zval> {
+    match v {
+        Zval::Str(s) => Some(Zval::Str(ZStr::new(convert(vm, from, to, s.as_bytes())))),
+        Zval::Arr(a) => Some(Zval::arr(convert_arr(vm, a, from, to, seen))),
+        _ => None,
+    }
+}
+
+fn convert_arr(
+    vm: &mut Vm,
+    a: &std::rc::Rc<ZArray>,
+    from: Enc,
+    to: Enc,
+    seen: &mut Vec<usize>,
+) -> ZArray {
+    let mut out = ZArray::new();
+    for (k, v) in a.iter() {
+        let v = convert_value(vm, v, from, to, seen).unwrap_or_else(|| v.clone());
+        out.set(k.clone(), v);
+    }
+    out
+}
+
+/// `mb_convert_variables`
+fn mb_convert_variables(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let to = match arg(a, 0) {
+        Zval::Str(s) => match lookup(s.as_bytes()) {
+            Some(e) => e,
+            None => {
+                vm.value_error(format!(
+                    "mb_convert_variables(): Argument #1 ($to_encoding) must be a valid encoding, \"{}\" given",
+                    String::from_utf8_lossy(s.as_bytes())
+                ));
+                return Zval::Bool(false);
+            }
+        },
+        _ => return Zval::Bool(false),
+    };
+    let Some(mut list) = parse_encoding_list(vm, &arg(a, 1), 2, "from_encoding") else {
+        return Zval::Bool(false);
+    };
+    if list.is_empty() {
+        vm.value_error(
+            "mb_convert_variables(): Argument #2 ($from_encoding) must specify at least one encoding",
+        );
+        return Zval::Bool(false);
+    }
+    let from = if list.len() == 1 {
+        list[0]
+    } else {
+        list.retain(|e| !is_non_encoding(*e));
+        // all strings in all variables are scored together
+        let mut strings: Vec<Vec<u8>> = Vec::new();
+        for v in &a[2..] {
+            collect_strings(v, &mut strings, &mut Vec::new());
+        }
+        let refs: Vec<&[u8]> = strings.iter().map(|s| s.as_slice()).collect();
+        match guess_many(&refs, &list, ini_on(vm, b"mbstring.strict_detection"), true) {
+            Some(e) => e,
+            None => {
+                vm.warn("mb_convert_variables(): Unable to detect encoding");
+                return Zval::Bool(false);
+            }
+        }
+    };
+    for v in &a[2..] {
+        if convert_variable(vm, v, from, to, &mut Vec::new()) {
+            vm.warn("mb_convert_variables(): Cannot handle recursive references");
+            return Zval::Bool(false);
+        }
+    }
+    Zval::Str(ZStr::from(from.name))
+}
+
+/// `mb_recursive_find_strings`, minus the recursion bookkeeping.
+fn collect_strings(v: &Zval, out: &mut Vec<Vec<u8>>, seen: &mut Vec<usize>) {
+    match v {
+        Zval::Ref(r) => collect_strings(&r.get(), out, seen),
+        Zval::Str(s) => out.push(s.to_vec()),
+        Zval::Arr(arr) => {
+            let id = std::rc::Rc::as_ptr(arr) as usize;
+            if seen.contains(&id) {
+                return;
+            }
+            seen.push(id);
+            for (_, v) in arr.iter() {
+                collect_strings(&v, out, seen);
+            }
+            seen.pop();
+        }
+        Zval::Obj(o) => {
+            let id = o.as_ptr() as usize;
+            if seen.contains(&id) {
+                return;
+            }
+            seen.push(id);
+            for info in o.ce().slots.iter() {
+                collect_strings(&o.props.borrow()[info.slot as usize].clone(), out, seen);
+            }
+            if let Some(d) = o.dyn_props.borrow().as_ref() {
+                for (_, v) in d.iter() {
+                    collect_strings(v, out, seen);
+                }
+            }
+            seen.pop();
+        }
+        _ => {}
+    }
 }
 
 fn mb_scrub(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -3427,7 +4133,13 @@ fn mb_detect_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let strict = has_arg(a, 2) && crate::vm::ops::truthy(&arg(a, 2));
-    match guess(&st, &list, strict) {
+    // remove_non_encodings_from_elist: byte encodings never win detection
+    let mut list = list;
+    list.retain(|e| !is_non_encoding(*e));
+    // mb_detect_encoding(): passing mb_list_encodings() itself means the order
+    // of the candidates is not significant
+    let order_significant = !list_is_all_encodings(&arg(a, 1));
+    match guess(&st, &list, strict, order_significant) {
         Some(e) => Zval::Str(ZStr::from(e.name)),
         None => Zval::Bool(false),
     }
@@ -4232,6 +4944,7 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_encode_numericentity", mb_encode_numericentity),
     ("mb_decode_numericentity", mb_decode_numericentity),
     ("mb_convert_encoding", mb_convert_encoding),
+    ("mb_convert_variables", mb_convert_variables),
     ("mb_strlen", mb_strlen),
     ("mb_substr", mb_substr),
     ("mb_strcut", mb_strcut),
@@ -4250,6 +4963,7 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_strtolower", mb_strtolower),
     ("mb_ucfirst", mb_ucfirst),
     ("mb_lcfirst", mb_lcfirst),
+    ("mb_str_pad", mb_str_pad),
     ("mb_trim", mb_trim),
     ("mb_ltrim", mb_ltrim),
     ("mb_rtrim", mb_rtrim),
