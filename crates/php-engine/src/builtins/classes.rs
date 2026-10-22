@@ -43,6 +43,13 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::spl_heap::SPL_MAX_HEAP,
     &super::spl_heap::SPL_PRIORITY_QUEUE,
     &super::spl_array::RECURSIVE_ARRAY_ITERATOR,
+    &super::spl_directory::SPL_FILE_INFO,
+    &super::spl_directory::DIRECTORY_ITERATOR,
+    &super::spl_directory::FILESYSTEM_ITERATOR,
+    &super::spl_directory::RECURSIVE_DIRECTORY_ITERATOR,
+    &super::spl_directory::GLOB_ITERATOR,
+    &super::spl_directory::SPL_FILE_OBJECT,
+    &super::spl_directory::SPL_TEMP_FILE_OBJECT,
     &super::reflection::REFLECTION_CLASS,
     &super::reflection::REFLECTION_OBJECT,
     &super::reflection::REFLECTION_FUNCTION_ABSTRACT,
@@ -399,6 +406,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(e);
     }
     if let Some(e) = super::spl_heap::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::spl_directory::clone_data(o) {
         return Some(e);
     }
     Some(match &*o.extra.borrow() {

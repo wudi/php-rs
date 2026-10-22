@@ -8,6 +8,8 @@
 //! state, so `getFilename()`, `getPath()` and the directory iterator all read
 //! the same fields the C code does.
 
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 
 use super::fs;
@@ -244,11 +246,25 @@ pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
 
 /// `spl_filesystem_info_set_filename`.
 fn set_info_filename(d: &mut FsData, path: &[u8]) {
-    d.file_name = Some(ZStr::from_slice(path));
-    // spl_filesystem_object_get_path on an info object is its own directory
-    let mut p = path.to_vec();
-    fs::zend_dirname(&mut p);
-    d.path = Some(ZStr::new(p));
+    let mut n = path.len();
+    if n > 1 && path[n - 1] == b'/' {
+        loop {
+            n -= 1;
+            if n <= 1 || path[n - 1] != b'/' {
+                break;
+            }
+        }
+        d.file_name = Some(ZStr::from_slice(&path[..n]));
+    } else {
+        d.file_name = Some(ZStr::from_slice(path));
+    }
+    while n > 1 && path[n - 1] != b'/' {
+        n -= 1;
+    }
+    if n > 0 {
+        n -= 1;
+    }
+    d.path = Some(ZStr::from_slice(&path[..n]));
 }
 
 /// `spl_filesystem_dir_open`: build the entry list (no I/O stream needed).
@@ -465,6 +481,7 @@ fn get_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         Some(p) => Zval::Str(p),
         None => Zval::empty_str(),
     })
+    .unwrap_or(Zval::Null)
 }
 
 fn get_filename(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -484,6 +501,7 @@ fn get_filename(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         }
         Zval::Str(ZStr::new(entry_basename(d)))
     })
+    .unwrap_or(Zval::Null)
 }
 
 fn get_basename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -510,6 +528,7 @@ fn get_basename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         Zval::Str(ZStr::new(fs::php_basename(&name, &suffix)))
     })
+    .unwrap_or(Zval::Null)
 }
 
 fn get_extension(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -535,6 +554,7 @@ fn get_extension(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             None => Zval::empty_str(),
         }
     })
+    .unwrap_or(Zval::Null)
 }
 
 fn get_pathname(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -550,15 +570,40 @@ fn get_pathname(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             None => Zval::empty_str(),
         }
     })
+    .unwrap_or(Zval::Null)
 }
 
-fn stat_method(kind: StatKind) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
-    move |vm, _args| {
-        let Some(o) = this_fs(vm) else {
-            return Zval::Null;
-        };
-        with_fs(&o, |d| stat_call(vm, d, kind)).unwrap_or(Zval::Null)
-    }
+fn stat_method(vm: &mut Vm, kind: StatKind) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| stat_call(vm, d, kind)).unwrap_or(Zval::Null)
+}
+
+macro_rules! stat_fns {
+    ($($name:ident => $kind:ident),* $(,)?) => {
+        $(fn $name(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+            stat_method(vm, StatKind::$kind)
+        })*
+    };
+}
+
+stat_fns! {
+    get_perms => Perms,
+    get_inode => Inode,
+    get_size => Size,
+    get_owner => Owner,
+    get_group => Group,
+    get_atime => ATime,
+    get_mtime => MTime,
+    get_ctime => CTime,
+    get_type => Type,
+    is_writable => IsW,
+    is_readable => IsR,
+    is_executable => IsX,
+    is_file => IsFile,
+    is_dir => IsDir,
+    is_link => IsLink,
 }
 
 fn get_link_target(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -624,33 +669,43 @@ fn to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     get_pathname(vm, _args)
 }
 
+/// `zend_parse_arg_class` for the "|C" of setFileClass/setInfoClass.
+fn parse_class_arg(vm: &mut Vm, args: &[Zval], base: &str, default: &str) -> Option<Rc<str>> {
+    if !has_arg(args, 0) {
+        return Some(Rc::from(default));
+    }
+    let name = vm.zval_to_bytes_silent(&arg(args, 0));
+    let Some(ce) = vm.find_class(&name) else {
+        vm.arg_type_error(
+            1,
+            &format!(
+                "must be a valid class name, {} given",
+                String::from_utf8_lossy(&name)
+            ),
+        );
+        return None;
+    };
+    if !ce.is_subclass_of_name(base.as_bytes()) {
+        vm.arg_type_error(
+            1,
+            &format!(
+                "must be a class name derived from {}, {} given",
+                base,
+                String::from_utf8_lossy(&name)
+            ),
+        );
+        return None;
+    }
+    Some(Rc::from(String::from_utf8_lossy(ce.name.as_bytes()).into_owned()))
+}
+
 fn set_file_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
-    let name = if has_arg(args, 0) {
-        vm.zval_to_bytes_silent(&arg(args, 0))
-    } else {
-        b"SplFileObject".to_vec()
-    };
-    let Some(ce) = vm.find_class(&name) else {
-        vm.throw_error(
-            "Error",
-            format!("Class \"{}\" not found", String::from_utf8_lossy(&name)),
-        );
-        return Zval::Null;
-    };
-    if !ce.is_subclass_of_name(b"splfileobject") && ce.lcname.as_bytes() != b"splfileobject" {
-        vm.arg_type_error(
-            1,
-            &format!(
-                "must be a class name derived from SplFileObject, {} given",
-                ce.name.to_string_lossy()
-            ),
-        );
-        return Zval::Null;
+    if let Some(class) = parse_class_arg(vm, args, "SplFileObject", "SplFileObject") {
+        with_fs(&o, |d| d.file_class = class);
     }
-    with_fs(&o, |d| d.file_class = Rc::from(ce.lcname.as_str()));
     Zval::Null
 }
 
@@ -658,29 +713,9 @@ fn set_info_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
-    let name = if has_arg(args, 0) {
-        vm.zval_to_bytes_silent(&arg(args, 0))
-    } else {
-        b"SplFileInfo".to_vec()
-    };
-    let Some(ce) = vm.find_class(&name) else {
-        vm.throw_error(
-            "Error",
-            format!("Class \"{}\" not found", String::from_utf8_lossy(&name)),
-        );
-        return Zval::Null;
-    };
-    if !ce.is_subclass_of_name(b"splfileinfo") && ce.lcname.as_bytes() != b"splfileinfo" {
-        vm.arg_type_error(
-            1,
-            &format!(
-                "must be a class name derived from SplFileInfo, {} given",
-                ce.name.to_string_lossy()
-            ),
-        );
-        return Zval::Null;
+    if let Some(class) = parse_class_arg(vm, args, "SplFileInfo", "SplFileInfo") {
+        with_fs(&o, |d| d.info_class = class);
     }
-    with_fs(&o, |d| d.info_class = Rc::from(ce.lcname.as_str()));
     Zval::Null
 }
 
@@ -1287,7 +1322,7 @@ fn read_line_ex(vm: &mut Vm, o: &ZObj, silent: bool) -> bool {
         }
         o.ce()
             .methods
-            .get(b"getcurrentline")
+            .get(b"getcurrentline".as_slice())
             .and_then(|f| f.scope)
             .is_some_and(|id| class_by_id(id).lcname.as_bytes() != b"splfileobject")
     })
@@ -1367,12 +1402,16 @@ fn read_csv(vm: &mut Vm, o: &ZObj, delim: u8, encl: u8, esc: i32, silent: bool) 
         }
     }
     let line = with_fs(o, |d| d.current_line.clone()).flatten().unwrap_or_default();
-    let mut s = with_fs(o, |d| stream_mut(vm, d)).flatten();
-    let values = super::csv::php_fgetcsv_stream(vm, &mut s, delim, encl, esc, line.to_vec());
-    drop(s);
-    let values = values.unwrap_or_else(super::csv::php_bc_fgetcsv_empty_line);
+    let values = with_fs(o, |d| {
+        let Some(mut s) = stream_mut(vm, d) else {
+            return None;
+        };
+        super::csv::php_fgetcsv(vm, &mut Some(&mut s), delim, encl, esc, line.to_vec())
+    })
+    .flatten();
+    let values = values.map_or_else(super::csv::php_bc_fgetcsv_empty_line, Zval::arr);
     with_fs(o, |d| {
-        d.current_zval = Some(Zval::arr(values));
+        d.current_zval = Some(values);
     });
     true
 }
@@ -1417,20 +1456,28 @@ fn file_open(vm: &mut Vm, d: &mut FsData, use_include_path: bool) -> bool {
         return false;
     }
     let mode = d.open_mode.clone();
-    let path = name.to_vec();
-    let z = match open_stream(vm, &path, mode.as_bytes(), use_include_path) {
-        Some(z) => z,
-        None => {
+    // spl_filesystem_file_open runs under EH_THROW(RuntimeException): every
+    // warning the stream layer raises becomes that exception instead.
+    let saved = vm.error_throw.replace(b"RuntimeException");
+    let z = open_stream(vm, &name, mode.as_bytes(), use_include_path);
+    vm.error_throw = saved;
+    let Some(z) = z else {
+        if vm.exception.is_none() {
             vm.throw_error(
                 "RuntimeException",
-                format!("{}", vm.last_warning_text().unwrap_or_default()),
+                format!("Cannot open file '{}'", name.to_string_lossy()),
             );
-            return false;
         }
+        d.open_mode = ZStr::empty();
+        d.file_name = None;
+        return false;
     };
     d.stream = Some(z);
-    d.orig_path = Some(ZStr::from_slice(&path));
-    let mut p = path.clone();
+    d.orig_path = Some(name.clone());
+    if name.len() > 1 && name.ends_with(b"/") {
+        d.file_name = Some(ZStr::from_slice(&name[..name.len() - 1]));
+    }
+    let mut p = name.to_vec();
     // the path is the directory part of the stream's orig_path
     if p.len() > 1 && p.ends_with(b"/") {
         p.pop();
@@ -1445,87 +1492,38 @@ fn file_open(vm: &mut Vm, d: &mut FsData, use_include_path: bool) -> bool {
     true
 }
 
-/// Open a stream the way `php_stream_open_wrapper_ex` would, without leaving
-/// a resource behind in the user's scope.
+/// `php_stream_open_wrapper_ex` for `SplFileObject::__construct`: the wrapper
+/// machinery builds the stream, this wraps it in a resource of our own so the
+/// object does not leak a user-visible handle.
 fn open_stream(vm: &mut Vm, path: &[u8], mode: &[u8], _use_include_path: bool) -> Option<Zval> {
-    let Some((r, w, opts)) = super::streams::parse_mode(mode) else {
-        vm.warn(format!(
-            "SplFileObject::__construct({}): Failed to open stream: `{}' is not a valid mode for fopen",
-            String::from_utf8_lossy(path),
-            String::from_utf8_lossy(mode)
-        ));
+    if path.is_empty() {
+        vm.value_error("Path must not be empty");
         return None;
-    };
-    let lower = path.to_ascii_lowercase();
-    if lower.starts_with(b"php://") || lower.starts_with(b"data:") {
-        // php://memory, php://temp and data:// need the wrapper machinery
-        let o = super::streams::open_wrapper_pub(vm, path, mode, r, w, "SplFileObject")?;
-        return Some(make_resource(
-            vm,
-            ResourceKind::Stream(Stream {
-                data: o.data,
-                path: ZStr::from_slice(path),
-                mode: o.mode,
-                readable: r,
-                writable: w,
-                eof: false,
-                position: 0,
-                stream_type: o.stream_type,
-                wrapper_type: o.wrapper_type,
-                wrapper_data: o.wrapper_data,
-                rbuf: Vec::new(),
-                readpos: 0,
-                writepos: 0,
-                pending_read: None,
-                buffered: false,
-                context: None,
-                persistent: false,
-            }),
-        ));
     }
-    let mut opts2 = std::fs::OpenOptions::new();
-    opts2
-        .read(r)
-        .write(w)
-        .truncate(mode.starts_with(b"w"))
-        .create(mode.starts_with(b"w") || mode.starts_with(b"a") || mode.starts_with(b"c"));
-    if mode.starts_with(b"x") {
-        opts2.create_new(true);
-    }
-    let _ = opts;
-    match opts2.open(std::ffi::OsStr::from_bytes(&fs::abs_path(vm, path))) {
-        Ok(f) => Some(make_resource(
-            vm,
-            ResourceKind::Stream(Stream {
-                data: StreamData::File(f),
-                path: ZStr::from_slice(path),
-                mode: ZStr::from_slice(mode),
-                readable: r,
-                writable: w,
-                eof: false,
-                position: 0,
-                stream_type: "STDIO",
-                wrapper_type: Some("plainfile"),
-                wrapper_data: None,
-                rbuf: Vec::new(),
-                readpos: 0,
-                writepos: 0,
-                pending_read: None,
-                buffered: false,
-                context: None,
-                persistent: false,
-            }),
-        )),
-        Err(e) => {
-            let code = e.raw_os_error().unwrap_or(0);
-            vm.warn(format!(
-                "SplFileObject::__construct({}): Failed to open stream: {}",
-                String::from_utf8_lossy(path),
-                super::streams::os_error_text(code)
-            ));
-            None
-        }
-    }
+    let (r, w) = super::streams::stream_mode_of(path, mode)?;
+    let o = super::streams::open_wrapper_as(vm, path, mode, r, w, "SplFileObject")?;
+    Some(make_resource(
+        vm,
+        ResourceKind::Stream(Stream {
+            data: o.data,
+            path: ZStr::from_slice(path),
+            mode: o.mode,
+            readable: r,
+            writable: w,
+            eof: false,
+            position: 0,
+            stream_type: o.stream_type,
+            wrapper_type: o.wrapper_type,
+            wrapper_data: o.wrapper_data,
+            rbuf: Vec::new(),
+            readpos: 0,
+            writepos: 0,
+            pending_read: None,
+            buffered: false,
+            context: None,
+            persistent: false,
+        }),
+    ))
 }
 
 fn file_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1762,7 +1760,10 @@ fn csv_escape(vm: &mut Vm, v: Option<Zval>, argno: usize, d: &FsData) -> Option<
             }
             Some(d.escape)
         }
-        Some(v) => super::csv::handle_escape_pub(vm, Some(v), argno, "fgetcsv"),
+        Some(v) => {
+            let e = super::csv::handle_escape(vm, Some(v), argno, "fgetcsv");
+            (e != -2).then_some(e)
+        }
     }
 }
 
@@ -1847,14 +1848,16 @@ fn file_fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         b"\n".to_vec()
     };
     let line = super::csv::build_csv_line(vm, &fields, delim, encl, esc, &eol);
-    let Some(mut s) = with_fs(&o, |d| stream_mut(vm, d)).flatten() else {
-        vm.plain_error("Object not initialized");
-        return Zval::Null;
-    };
-    match s.write(&line, vm) {
-        Some(n) => Zval::Long(n as i64),
-        None => Zval::Bool(false),
-    }
+    with_fs(&o, |d| {
+        let Some(mut s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        match s.write(&line, vm) {
+            Some(n) => Zval::Long(n as i64),
+            None => Zval::Bool(false),
+        }
+    })
+    .unwrap_or(Zval::Null)
 }
 
 fn file_set_csv_control(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1879,10 +1882,15 @@ fn file_set_csv_control(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         encl = b[0];
     }
-    let esc = match super::csv::handle_escape_pub(vm, has_arg(args, 2).then(|| arg(args, 2)), 3, "setCsvControl") {
-        Some(e) => e,
-        None => return Zval::Null,
-    };
+    let esc = super::csv::handle_escape(
+        vm,
+        has_arg(args, 2).then(|| arg(args, 2)),
+        3,
+        "setCsvControl",
+    );
+    if esc == -2 {
+        return Zval::Null;
+    }
     let explicit = has_arg(args, 2);
     with_fs(&o, |d| {
         if explicit {
@@ -1925,7 +1933,47 @@ fn file_flock(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.plain_error("Object not initialized");
         return Zval::Null;
     }
-    super::streams::flock_stream(vm, &o, op, has_arg(args, 1).then(|| arg(args, 1)))
+    // php_flock_common (file.c:185)
+    let act = op & 3;
+    if !(1..=3).contains(&act) {
+        vm.arg_value_error(1, "must be one of LOCK_SH, LOCK_EX, or LOCK_UN");
+        return Zval::Null;
+    }
+    let wouldblock = has_arg(args, 1).then(|| arg(args, 1));
+    if let Some(Zval::Ref(r)) = &wouldblock {
+        *r.0.val.borrow_mut() = Zval::Long(0);
+    }
+    let mut mode = match act {
+        1 => libc::LOCK_SH,
+        2 => libc::LOCK_EX,
+        _ => libc::LOCK_UN,
+    };
+    if op & 4 != 0 {
+        mode |= libc::LOCK_NB;
+    }
+    let rc = with_fs(&o, |d| {
+        let Some(s) = stream_mut(vm, d) else {
+            return None;
+        };
+        // a memory stream has no set_option handler: NOTIMPL fails the lock
+        let StreamData::File(f) = &s.data else {
+            return Some(-1);
+        };
+        use std::os::unix::io::AsRawFd;
+        Some(unsafe { libc::flock(f.as_raw_fd(), mode) })
+    })
+    .flatten();
+    match rc {
+        Some(0) => Zval::Bool(true),
+        _ => {
+            if op != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+                if let Some(Zval::Ref(r)) = &wouldblock {
+                    *r.0.val.borrow_mut() = Zval::Long(1);
+                }
+            }
+            Zval::Bool(false)
+        }
+    }
 }
 
 fn file_fflush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -1989,7 +2037,9 @@ fn file_fgetc(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         match s.read_some(1, vm) {
             Some(b) if b.is_empty() => Zval::Bool(false),
             Some(b) => {
-                if b[0] == b'\n' {
+                let newline = b[0] == b'\n';
+                drop(s);
+                if newline {
                     d.current_line_num += 1;
                 }
                 Zval::Str(ZStr::new(b))
@@ -2081,7 +2131,7 @@ fn file_fstat(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         };
         match f.metadata() {
             Ok(md) => {
-                let b = fs::StatBuf::of(&md);
+                let b = fs::stat_of(&md);
                 Zval::arr(b.to_array())
             }
             Err(_) => {
@@ -2182,21 +2232,21 @@ const INFO_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("getbasename", get_basename),
     ("getextension", get_extension),
     ("getpathname", get_pathname),
-    ("getperms", stat_method(StatKind::Perms)),
-    ("getinode", stat_method(StatKind::Inode)),
-    ("getsize", stat_method(StatKind::Size)),
-    ("getowner", stat_method(StatKind::Owner)),
-    ("getgroup", stat_method(StatKind::Group)),
-    ("getatime", stat_method(StatKind::ATime)),
-    ("getmtime", stat_method(StatKind::MTime)),
-    ("getctime", stat_method(StatKind::CTime)),
-    ("gettype", stat_method(StatKind::Type)),
-    ("iswritable", stat_method(StatKind::IsW)),
-    ("isreadable", stat_method(StatKind::IsR)),
-    ("isexecutable", stat_method(StatKind::IsX)),
-    ("isfile", stat_method(StatKind::IsFile)),
-    ("isdir", stat_method(StatKind::IsDir)),
-    ("islink", stat_method(StatKind::IsLink)),
+    ("getperms", get_perms),
+    ("getinode", get_inode),
+    ("getsize", get_size),
+    ("getowner", get_owner),
+    ("getgroup", get_group),
+    ("getatime", get_atime),
+    ("getmtime", get_mtime),
+    ("getctime", get_ctime),
+    ("gettype", get_type),
+    ("iswritable", is_writable),
+    ("isreadable", is_readable),
+    ("isexecutable", is_executable),
+    ("isfile", is_file),
+    ("isdir", is_dir),
+    ("islink", is_link),
     ("getlinktarget", get_link_target),
     ("getrealpath", get_real_path),
     ("getfileinfo", get_file_info),
@@ -2326,32 +2376,31 @@ const FILE_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
 
 const TEMP_METHODS: &[(&str, crate::func::BuiltinFn)] = &[("__construct", temp_construct)];
 
-fn class(
-    name: &'static str,
-    methods: &'static [(&'static str, crate::func::BuiltinFn)],
-    create: fn(&mut Vm, &Rc<ClassEntry>) -> Extra,
-) -> BuiltinClass {
-    BuiltinClass {
-        name,
-        methods,
-        create: Some(create),
-        no_new: false,
-        no_clone: false,
-        inherit_to_implementors: false,
-        on_inherit: None,
-    }
+macro_rules! fs_class {
+    ($name:literal, $methods:ident, $create:ident) => {
+        BuiltinClass {
+            name: $name,
+            methods: $methods,
+            create: Some($create),
+            no_new: false,
+            no_clone: false,
+            inherit_to_implementors: false,
+            on_inherit: None,
+            ctor_error: None,
+        }
+    };
 }
 
-pub static SPL_FILE_INFO: BuiltinClass = class("splfileinfo", INFO_METHODS, create_info);
-pub static DIRECTORY_ITERATOR: BuiltinClass = class("directoryiterator", DIR_METHODS, create_dir);
+pub static SPL_FILE_INFO: BuiltinClass = fs_class!("splfileinfo", INFO_METHODS, create_info);
+pub static DIRECTORY_ITERATOR: BuiltinClass = fs_class!("directoryiterator", DIR_METHODS, create_dir);
 pub static FILESYSTEM_ITERATOR: BuiltinClass =
-    class("filesystemiterator", FS_ITER_METHODS, create_dir);
+    fs_class!("filesystemiterator", FS_ITER_METHODS, create_dir);
 pub static RECURSIVE_DIRECTORY_ITERATOR: BuiltinClass =
-    class("recursivedirectoryiterator", RDI_METHODS, create_dir);
-pub static GLOB_ITERATOR: BuiltinClass = class("globiterator", GLOB_METHODS, create_dir);
-pub static SPL_FILE_OBJECT: BuiltinClass = class("splfileobject", FILE_METHODS, create_file);
+    fs_class!("recursivedirectoryiterator", RDI_METHODS, create_dir);
+pub static GLOB_ITERATOR: BuiltinClass = fs_class!("globiterator", GLOB_METHODS, create_dir);
+pub static SPL_FILE_OBJECT: BuiltinClass = fs_class!("splfileobject", FILE_METHODS, create_file);
 pub static SPL_TEMP_FILE_OBJECT: BuiltinClass =
-    class("spltempfileobject", TEMP_METHODS, create_file);
+    fs_class!("spltempfileobject", TEMP_METHODS, create_file);
 
 /// True when the class uses the native filesystem iterator protocol.
 pub(crate) fn is_fs_object(o: &ZObj) -> bool {

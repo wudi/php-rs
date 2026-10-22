@@ -43,6 +43,7 @@ pub mod signature;
 pub mod sockets;
 pub mod sockext;
 pub mod spl_array;
+pub mod spl_directory;
 pub mod spl_dllist;
 pub mod spl_fixed;
 pub mod spl_heap;

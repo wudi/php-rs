@@ -533,7 +533,7 @@ pub struct StatBuf {
     pub(crate) blocks: i64,
 }
 
-fn stat_of(md: &std::fs::Metadata) -> StatBuf {
+pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
     StatBuf {
         dev: md.dev() as i64,
         ino: md.ino() as i64,

@@ -276,6 +276,9 @@ pub struct Vm {
     /// return value handed back by a nested execute
     pub nested_ret: Zval,
     pub last_error: Option<(i64, String, ZStr, u32)>,
+    /// `EG(error_handling)`: EH_THROW turns warnings into an exception of
+    /// this class instead of reporting them (main.c:1368).
+    pub error_throw: Option<&'static [u8]>,
     /// the typed property an `ASSIGN_REF` target resolved to
     /// (`zend_assign_to_property_reference`'s prop_info)
     pub ref_prop: Option<Rc<crate::class::PropInfo>>,
@@ -381,6 +384,7 @@ impl Vm {
             autoloading: HashSet::new(),
             nested_ret: Zval::Null,
             last_error: None,
+            error_throw: None,
             ref_prop: None,
             builtin_fns: HashMap::new(),
             cwd: ZStr::empty(),

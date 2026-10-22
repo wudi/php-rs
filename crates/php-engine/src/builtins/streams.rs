@@ -79,6 +79,25 @@ pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, std::fs::OpenOptions)> {
 
 /// php_stream_mode_from_str (main/streams/memory.c:271): 'a' append,
 /// 'w' or '+' writable, otherwise read-only.
+/// Readability/writability of `mode` for `path`: URL wrappers interpret the
+/// mode themselves and never reject it, plain files use fopen mode parsing.
+pub(crate) fn stream_mode_of(path: &[u8], mode: &[u8]) -> Option<(bool, bool)> {
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with(b"php://") {
+        // php_stream_mode_from_str (memory.c:271)
+        return Some(temp_mode(mode));
+    }
+    if lower.starts_with(b"data:") {
+        // memory.c:602: the RFC2397 ops have no write at all
+        return Some((true, false));
+    }
+    if lower.starts_with(b"http://") || lower.starts_with(b"https://") {
+        // the http wrapper rejects "awx+" itself and opens read-only
+        return Some((true, false));
+    }
+    parse_mode(mode).map(|(r, w, _)| (r, w))
+}
+
 fn temp_mode(mode: &[u8]) -> (bool, bool) {
     let w = mode.contains(&b'a') || mode.contains(&b'w') || mode.contains(&b'+');
     let r = !mode.contains(&b'w') || mode.contains(&b'+');
@@ -181,34 +200,15 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None
     };
     let shown = String::from_utf8_lossy(&path);
-    // URL wrappers (php://, data://) interpret the mode themselves and never
-    // reject it (php_fopen_wrapper.c); plain files use fopen mode parsing.
-    let lower = path.to_ascii_lowercase();
-    let url_wrap = lower.starts_with(b"php://")
-        || lower.starts_with(b"data:")
-        || lower.starts_with(b"http://")
-        || lower.starts_with(b"https://");
-    let (readable, writable) = if url_wrap {
-        // data:// stays read-only for "r" (php_fopen_wrapper.c:731); php://
-        // memory/temp use php_stream_mode_from_str (memory.c:271).
-        if lower.starts_with(b"data:") {
-            // memory.c:602: the RFC2397 ops have no write at all
-            (true, false)
-        } else if lower.starts_with(b"http") {
-            // the http wrapper rejects "awx+" itself and opens read-only
-            (true, false)
-        } else {
-            temp_mode(&mode)
-        }
-    } else {
-        let Some((r, w, _)) = parse_mode(&mode) else {
+    let (readable, writable) = match stream_mode_of(&path, &mode) {
+        Some(m) => m,
+        None => {
             vm.warn(format!(
                 "fopen({shown}): Failed to open stream: `{mode}' is not a valid mode for fopen",
                 mode = String::from_utf8_lossy(&mode)
             ));
             return Zval::Bool(false);
-        };
-        (r, w)
+        }
     };
     match open_wrapper(vm, &path, &mode, readable, writable, &ctx) {
         Some(o) => make_resource(
@@ -390,7 +390,7 @@ fn ini_on(vm: &Vm, name: &str) -> bool {
     vm.ini_on(name.as_bytes())
 }
 
-fn open_wrapper_as(
+pub(crate) fn open_wrapper_as(
     vm: &mut Vm,
     path: &[u8],
     mode: &[u8],
