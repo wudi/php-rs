@@ -636,7 +636,7 @@ fn iterator_overridden(it: &ZObj) -> bool {
 
 pub fn native_iter_array(vm: &mut Vm, it: &ZObj) -> Option<Rc<ZArray>> {
     if super::spl_array::is_spl_array(it) && !iterator_overridden(it) {
-        return Some(super::spl_array::store_array(it));
+        return Some(super::spl_array::store_iter_array(it));
     }
     let _ = vm;
     None

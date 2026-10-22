@@ -286,6 +286,14 @@ pub(crate) fn iter_entries(o: &ZObj) -> Vec<(Key, Zval)> {
     }
 }
 
+/// The store as a foreach iterates it (protected entries hidden).
+pub(crate) fn store_iter_array(o: &ZObj) -> Rc<ZArray> {
+    match store(o) {
+        Store::Arr(_, a) => a,
+        Store::Obj(_) => Rc::new(ZArray::from_entries(iter_entries(o))),
+    }
+}
+
 fn entry_at(o: &ZObj, pos: usize) -> Option<(Key, Zval)> {
     iter_entries(o).into_iter().nth(pos)
 }
