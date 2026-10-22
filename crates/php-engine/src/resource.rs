@@ -360,13 +360,14 @@ impl Stream {
                     // a zero-length recv does, and that is propagated above
                     Err(_) => return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
                 };
+                let empty = raw.is_empty();
                 let out = match &mut self.dechunk {
                     Some(f) => f.feed(&raw),
                     None => raw,
                 };
                 got += out.len();
                 self.rbuf.extend_from_slice(&out);
-                if got > 0 || self.eof {
+                if got > 0 || empty || self.eof {
                     break;
                 }
             }
