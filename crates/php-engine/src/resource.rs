@@ -379,6 +379,8 @@ impl Stream {
             2 => (offset, 2),
             _ => return false,
         };
+        // read-ahead bytes belong to the old position
+        self.pushback.clear();
         let ok = match whence {
             0 => self.data.seek(SeekFrom::Start(abs as u64)).is_ok(),
             _ => self.data.seek(SeekFrom::End(abs)).is_ok(),
@@ -412,7 +414,12 @@ impl Stream {
             // streams.c tracks position separately from memory.c's fpos
             return Some(self.position as u64);
         }
-        self.data.stream_position().ok()
+        // read-ahead bytes are logically still unread
+        let pushback = self.pushback.len() as u64;
+        self.data
+            .stream_position()
+            .ok()
+            .map(|p| p.saturating_sub(pushback))
     }
 
     pub fn flush(&mut self) -> bool {
