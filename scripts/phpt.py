@@ -339,13 +339,19 @@ def _check_locked(secs, path, d, timeout, verbose):
         ini, why = ini_args(secs, d)
         if why:
             return ("skip", path, why)
+        def clean():
+            # run-tests.php runs CLEAN with the harness defaults, not the
+            # test's --INI--; CLEAN's own output is ignored.
+            if b"CLEAN" in secs:
+                _write(clean_file, php_trim(secs[b"CLEAN"]))
+                run([REF, "-n", clean_file], d, timeout, env)
+
         ref = run([REF, "-n", "-d", "display_errors=1"] + ini + [test_file], d, timeout, env)
+        # both interpreters run the same FILE, so the reference's leftovers
+        # (mkdir/touch) must go before ours starts
+        clean()
         got = run([BIN] + ini + ["--run", test_file], d, timeout, env)
-        if b"CLEAN" in secs:
-            # run-tests.php runs CLEAN with the harness defaults, not the test's
-            # --INI--; CLEAN's own output is ignored.
-            _write(clean_file, php_trim(secs[b"CLEAN"]))
-            run([REF, "-n", clean_file], d, timeout, env)
+        clean()
     finally:
         for f in (test_file, skip_file, clean_file):
             if os.path.exists(f):

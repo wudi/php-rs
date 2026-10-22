@@ -553,7 +553,7 @@ pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
 
 /// filestat.c:php_stat — `follow` is false for lstat.
 pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], follow: bool) -> Option<StatBuf> {
-    let key = path.to_vec();
+    let key = (path.to_vec(), follow);
     if let Some(hit) = vm.ext.stat_cache.get(&key) {
         return Some(*hit);
     }
@@ -786,7 +786,8 @@ fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if has_arg(args, 1) {
         let path = path_bytes(vm, &arg(args, 1));
-        vm.ext.stat_cache.remove(&path);
+        vm.ext.stat_cache.remove(&(path.clone(), true));
+        vm.ext.stat_cache.remove(&(path, false));
     } else {
         vm.ext.stat_cache.clear();
     }
