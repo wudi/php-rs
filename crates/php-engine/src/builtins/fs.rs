@@ -13,11 +13,22 @@ use crate::zval::{ZStr, Zval};
 /// Open directory handles (dir.c). Kept out of `resource.rs`, which this
 /// branch must not touch: the resource is an ordinary stream and the entry
 /// list lives here, keyed by the resource id.
-fn dir_table() -> &'static std::sync::Mutex<std::collections::HashMap<i64, DirData>> {
-    use std::sync::OnceLock;
-    static DIRS: OnceLock<std::sync::Mutex<std::collections::HashMap<i64, DirData>>> =
-        OnceLock::new();
-    DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+///
+/// Thread-local, not process-global: resource ids restart at 1 for every `Vm`,
+/// so a shared table would let two workers (or two requests on one worker)
+/// see each other's handles under the same id.
+thread_local! {
+    static DIRS: std::cell::RefCell<std::collections::HashMap<i64, DirData>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn with_dirs<R>(f: impl FnOnce(&mut std::collections::HashMap<i64, DirData>) -> R) -> R {
+    DIRS.with(|d| f(&mut d.borrow_mut()))
+}
+
+/// Drop a finished request's directory handles (`reset_thread_state`).
+pub fn reset_dirs() {
+    DIRS.with(|d| d.borrow_mut().clear());
 }
 
 /// `Zval::Arr` from a freshly built array.
@@ -1023,6 +1034,11 @@ fn umask(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let old = vm.ext.umask;
     if has_arg(args, 0) {
         vm.ext.umask = crate::vm::ops::to_long(&arg(args, 0)) as u32 & 0o777;
+        // umask(2) is process-global and racy: a concurrent worker's
+        // open()/mkdir() could pick up this value. Serialize the call (the
+        // window is tiny, but it is a correctness hole, not a perf one).
+        static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             libc::umask(vm.ext.umask as libc::mode_t);
         }
@@ -1213,10 +1229,7 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
     let Zval::Resource(r) = &z else {
         unreachable!()
     };
-    dir_table()
-        .lock()
-        .unwrap()
-        .insert(r.id, DirData { names, pos: 0 });
+    with_dirs(|d| d.insert(r.id, DirData { names, pos: 0 }));
     z
 }
 
@@ -1249,7 +1262,7 @@ fn dir_id(vm: &mut Vm, v: &Zval) -> Option<i64> {
         );
         return None;
     };
-    if r.is_closed() || !dir_table().lock().unwrap().contains_key(&r.id) {
+    if r.is_closed() || !with_dirs(|d| d.contains_key(&r.id)) {
         vm.arg_type_error(1, "must be an open directory resource");
         return None;
     }
@@ -1261,14 +1274,15 @@ fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(id) = dir_id(vm, &v) else {
         return Zval::Bool(false);
     };
-    let mut dirs = dir_table().lock().unwrap();
-    let d = dirs.get_mut(&id).unwrap();
-    if d.pos >= d.names.len() {
-        return Zval::Bool(false);
-    }
-    let name = d.names[d.pos].clone();
-    d.pos += 1;
-    Zval::Str(ZStr::new(name))
+    with_dirs(|dirs| {
+        let d = dirs.get_mut(&id).unwrap();
+        if d.pos >= d.names.len() {
+            return Zval::Bool(false);
+        }
+        let name = d.names[d.pos].clone();
+        d.pos += 1;
+        Zval::Str(ZStr::new(name))
+    })
 }
 
 fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1276,7 +1290,7 @@ fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(id) = dir_id(vm, &v) else {
         return Zval::Bool(false);
     };
-    dir_table().lock().unwrap().get_mut(&id).unwrap().pos = 0;
+    with_dirs(|d| d.get_mut(&id).unwrap().pos = 0);
     Zval::Null
 }
 
@@ -1285,7 +1299,7 @@ fn closedir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(id) = dir_id(vm, &v) else {
         return Zval::Null;
     };
-    dir_table().lock().unwrap().remove(&id);
+    with_dirs(|d| d.remove(&id));
     if let Zval::Resource(r) = &v {
         *r.kind.borrow_mut() = ResourceKind::Closed;
     }

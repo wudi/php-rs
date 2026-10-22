@@ -143,7 +143,7 @@ fn strcoll(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Long(crate::vm::ops::strcmp_norm(&p1, &p2) as i64);
     };
     // reads the same process-global collation state setlocale writes
-    let _guard = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = locale_lock();
     Zval::Long(unsafe { libc::strcoll(c1.as_ptr(), c2.as_ptr()) } as i64)
 }
 
@@ -154,13 +154,19 @@ fn strcoll(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// in php-fpm, where workers are separate processes and it does not.
 static LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Hold while calling a libc function that reads the process locale
+/// (`strcoll`, `strftime`): a concurrent `setlocale` may not race it.
+pub(crate) fn locale_lock() -> std::sync::MutexGuard<'static, ()> {
+    LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn try_setlocale(cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
     let query = loc == b"0";
     if !query && loc.len() >= 255 {
         return None;
     }
     let c = std::ffi::CString::new(loc).ok()?;
-    let _guard = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = locale_lock();
     let r = unsafe { libc::setlocale(cat, if query { std::ptr::null() } else { c.as_ptr() }) };
     if r.is_null() {
         None

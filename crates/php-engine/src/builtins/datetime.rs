@@ -3688,6 +3688,8 @@ fn strftime_impl(vm: &mut Vm, args: &mut [Zval], gmt: bool) -> Zval {
     let mut reallocs = 5;
     let mut buf: Vec<u8> = vec![0; buf_len];
     let mut real_len;
+    // reads LC_TIME, which a concurrent setlocale may rewrite
+    let _locale = crate::builtins::locale::locale_lock();
     loop {
         real_len =
             unsafe { tl::strftime(buf.as_mut_ptr() as *mut c_char, buf_len, cfmt.as_ptr(), &ta) };

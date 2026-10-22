@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use php_lexer::tokenize_with;
 
-mod worker;
+use php_cli::worker;
 
 /// Escape control characters so one token is exactly one line of output.
 fn escape(text: &[u8]) -> String {

@@ -772,6 +772,8 @@ impl Vm {
         let has = |c: u8| order.iter().any(|x| x.to_ascii_uppercase() == c);
         let mut env = ZArray::new();
         if has(b'E') {
+            // same lock as getenv/putenv: `set_var` may not race `vars_os`
+            let _env = crate::builtins::errfuncs::env_lock();
             for (k, v) in std::env::vars_os() {
                 use std::os::unix::ffi::OsStrExt;
                 env.set(

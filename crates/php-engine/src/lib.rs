@@ -29,13 +29,13 @@ pub use vm::Vm;
 ///
 /// What is deliberately *not* reset: `mem::LIMIT` (a `-d memory_limit`),
 /// the process-global allocator counters (they are shared by every thread and
-/// only feed `memory_get_usage`), the tokio runtime, and `fs`'s directory
-/// table (keyed by resource id, which restarts with each `Vm`).
+/// only feed `memory_get_usage`), and the tokio runtime.
 pub fn reset_thread_state() {
     object::reset_store();
     class::reset_classes();
     vm::gc::reset();
     builtins::pcre::reset();
+    builtins::fs::reset_dirs();
     compile::reset_rtd_key();
     Vm::reset_stderr();
 }
