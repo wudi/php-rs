@@ -21,29 +21,46 @@ time. Read this before starting a task.
 | script | what it does |
 |---|---|
 | `tests/run.sh` | every `tests/cases/**/*.php` through php-rs and `$REF_PHP -n`; merged output must match. `REF_PHP=/opt/homebrew/bin/php tests/run.sh` |
-| `tests/run_phpt.sh` | a PHPT directory under the same differential rule; `--INI--` forwarded as `-d` |
-| `scripts/diff_phpt.py` | parallel PHPT runner. `-j N`, `-v`, `-o failures.txt`. Honors `--SKIPIF--` via the reference and copies fixture dirs. **Prefer this over a hand-rolled bash loop.** |
+| `scripts/phpt.py` | **the PHPT runner.** `-j N`, `-t SECONDS`, `-v`, `-o failures.txt`, `--self-test`. Parses every section, honors `--EXTENSIONS--`/`--SKIPIF--`/`--ENV--`/`--INI--`/`--CLEAN--`, translates `--EXPECTF--` exactly as `run-tests.php` does. Prints `passed N, failed M, skipped K, stale S`. `REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 16 DIR...` |
+| `tests/run_phpt.sh` | older PHPT shell runner; no `--EXTENSIONS--`, no stale verdict, fixed `/tmp` paths. Superseded by `scripts/phpt.py`. |
+| `scripts/diff_phpt.py` | older Python PHPT runner. Still correct for a single test (`-v path/to/x.phpt`), but it skips every `--EXTENSIONS--` test and has no stale verdict. Prefer `phpt.py`. |
+| `scripts/check_expect.sh` | one file at a time: does the reference agree with the test's own `--EXPECT--`? `phpt.py`'s `stale` verdict does this for every test. |
 | `scripts/diff_lexer.py`, `scripts/diff_parser.py` | lexer/parser differential runs |
 | `scripts/gen_mbstring_tables.php` | regenerates `mb_tables.rs` from php-src; must reproduce byte-identically |
 | `scripts/dump_tokens.php` | reference token dump for lexer work |
 
-`scripts/diff_phpt.py` is the one to reach for. The ad-hoc bash runners agents
-keep writing are slower, single-threaded, and (see next section) unsafe to run
-in parallel.
+`scripts/phpt.py` is the one to reach for; import it rather than copying its
+sections. It is parallel per test file (not per directory), gives each test an
+exclusive lock on its `.phpt` so several agents can run the same php-src
+checkout at once, and writes the `--FILE--` to `<name>.php` next to the test
+because ~28 tests print their own basename and ~65 expectations contain an
+absolute `__DIR__` path. Verify a change to it with `--self-test`.
+
+### Reading the verdicts
+
+`passed` / `failed` / `skipped` are as expected, but **`stale` is not a
+failure**: the two interpreters disagreed *and* the reference also disagrees
+with the test's own `--EXPECT--`/`--EXPECTF--`/`--EXPECTREGEX--`, so the test
+is wrong, not php-rs. A timeout on either side is a `fail`, never a pass or a
+skip. `-v` prints a first-diff line for every fail/stale, and the skip reason
+for every skip.
 
 ### Running two agents at once
 
 Ad-hoc runners that write fixed paths (`/tmp/d_actual.txt`, `/tmp/d_ref.txt`)
 **corrupt each other**: two concurrent runs overwrite the same files and you get
 invented counts (one run reported "92 passed / 313 failed" on a suite that was
-actually ~400 passing). If you must copy a runner, `sed` every temp path to
-include your own agent id. Better: use `scripts/diff_phpt.py`, which uses
-per-test temp dirs.
+actually ~400 passing). `scripts/phpt.py` is safe here — it uses no fixed temp
+paths, writes atomically, and locks each test while it runs. Verified: two
+concurrent runs of mbstring+iconv report identical counts.
 
-Counts from different runners are **not comparable**. `diff_phpt.py`, the old
-bash runners, and php-src's own `run-tests.php` disagree because they treat
-`--SKIPIF--` and section support differently. Always compare before/after with
-the *same* harness, or re-measure the baseline yourself.
+Counts from different runners are **not comparable**. `phpt.py`, the older
+`diff_phpt.py`/`run_phpt.sh`, and php-src's own `run-tests.php` disagree because
+they treat `--EXTENSIONS--`, `--SKIPIF--` and section support differently (e.g.
+`diff_phpt.py` skips all 466 mbstring tests that carry `--EXTENSIONS--`; the
+hand-rolled shadow-copy trick in the add-extension skill strips the section so
+the reference runs them, at the cost of not honoring it). Always compare
+before/after with the *same* harness, or re-measure the baseline yourself.
 
 ## Traps that have already burned us
 
@@ -84,7 +101,8 @@ table should follow the same pattern and be documented in `CLAUDE.md`.
 ## Stale or nondeterministic tests
 
 Acceptance is "our output == reference output", so a test whose `--EXPECT--`
-does not match what the reference prints is **not our bug**. Known cases:
+does not match what the reference prints is **not our bug** — `scripts/phpt.py`
+reports those as `stale`, not `failed`. Known cases:
 
 - `gh23106.phpt` — the reference returns uninitialized memory; the values vary
   run to run. Untouchable, always skipped.
@@ -93,10 +111,11 @@ does not match what the reference prints is **not our bug**. Known cases:
 - `tests/cases/exec/proc_open.php` — pre-existing intermittent flake, unrelated
   to any change. Re-run before investigating.
 
-Check a suspicious failure by running the reference by hand:
+Check a suspicious failure with the harness itself (`-v` prints the first
+differing line of reference vs php-rs output):
 
 ```bash
-cd /tmp && php -n <(sed -n '/^--FILE--$/,/^--[A-Z]*--$/p' the.phpt) 2>&1 | diff - <(sed -n '/^--EXPECT--$/,$p' the.phpt)
+python3 -I scripts/phpt.py -j 1 -v the.phpt   # STALE = the test is wrong
 ```
 
 ## Adding behavior

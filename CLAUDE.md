@@ -29,22 +29,21 @@ target/release/php-rs --parse-all *.php
 # Differential suite: every tests/cases/**/*.php is run through php-rs and `$REF_PHP -n`;
 # merged stdout+stderr must match. No expected-output files are stored.
 REF_PHP=/opt/homebrew/bin/php tests/run.sh
-REF_PHP=/opt/homebrew/bin/php tests/run_phpt.sh /Users/eagle/Sourcecode/php-src/tests/lang
-scripts/diff_phpt.py -v /Users/eagle/Sourcecode/php-src/tests/lang/example.phpt
+python3 -I scripts/phpt.py -j 16 DIR_OR_FILE...  # PHPT differential runner; --self-test
+python3 -I scripts/phpt.py -v -o failures.txt /Users/eagle/Sourcecode/php-src/tests/lang
 python3 -I scripts/diff_lexer.py  [php-src dir] [ref php]   # lexer vs PhpToken::tokenize
 scripts/diff_parser.py [php-src dir] [ref php]   # parser accept/reject vs php -l
-scripts/check_expect.sh f.phpt                   # does the reference agree with its own --EXPECT--?
 ```
 
-`scripts/check_expect.sh` separates *our* bugs from stale tests: a differential failure whose
-reference run also mismatches `--EXPECT--` is not ours to fix. See `AGENTS.md` for the workflow
-notes, the shared-temp-file hazard when running agents in parallel, and the list of known
-flaky/stale tests.
+`scripts/phpt.py` is the PHPT harness: it parses every section, honors `--EXTENSIONS--`,
+`--SKIPIF--`, `--ENV--`, `--INI--` and `--CLEAN--`, and translates `--EXPECTF--` exactly as
+`run-tests.php` does. It separates *our* bugs (`failed`) from stale tests (`stale`: the
+reference itself mismatches the test's own `--EXPECT--`). See `AGENTS.md` for the workflow
+notes and the list of known flaky/stale tests.
 
 `tests/run.sh` discovers `tests/cases/**/*.php`, builds no binary itself, and compares merged
 stdout/stderr against `REF_PHP -n`; build release first. A `// requires: extension` line skips
-a case when the reference PHP lacks that extension. `tests/run_phpt.sh` only supports the PHPT
-sections it does not skip and forwards each `--INI--` entry as `-d`. To check one differential
+a case when the reference PHP lacks that extension. To check one differential
 case, compare `target/release/php-rs --run x.php` with `php -n x.php` directly. Formatting uses
 `rustfmt.toml` (edition 2024).
 
