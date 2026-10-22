@@ -10,6 +10,7 @@ pub mod class;
 pub mod compile;
 pub mod constexpr;
 pub mod func;
+pub mod mem;
 pub mod object;
 pub mod opcode;
 pub mod resource;

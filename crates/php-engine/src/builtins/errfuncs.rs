@@ -251,6 +251,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"error_log" => "",
         b"arg_separator.output" => "&",
         b"zend.exception_ignore_args" => "0",
+        b"fatal_error_backtraces" => "1",
         b"zend.exception_string_param_max_len" => "15",
         b"auto_detect_line_endings" => "0",
         b"default_socket_timeout" => "60",
@@ -666,7 +667,7 @@ fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ini_set_impl(vm, a, false)
 }
 
-fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
+pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     let v = arg(a, 1);
     let vs = match &v {
@@ -870,6 +871,20 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                     return old;
                 }
             }
+            // zend_set_memory_limit: lowering below the live heap warns and
+            // fails (the caller then keeps the old value)
+            let want = if v < 0 { usize::MAX } else { v as usize };
+            if !crate::mem::set_limit(want) {
+                vm.warn(format!(
+                    "Failed to set memory limit to {v} bytes (Current memory usage is {} bytes)",
+                    crate::mem::real_usage_now()
+                ));
+                // keep the entry so `startup_ini`'s fallback does not store it
+                if let Zval::Str(o) = &old {
+                    vm.ini.insert(ZStr::new(n), o.clone());
+                }
+                return Zval::Bool(false);
+            }
         }
         _ => {}
     }
@@ -1009,8 +1024,29 @@ fn gc_status(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn memory_get_usage(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::Long(2097152)
+fn memory_get_usage(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let real = to_long(&arg(a, 0)) != 0;
+    let n = if real {
+        crate::mem::real_usage_now()
+    } else {
+        crate::mem::usage_now()
+    };
+    Zval::Long(n as i64)
+}
+
+fn memory_get_peak_usage(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let real = to_long(&arg(a, 0)) != 0;
+    let n = if real {
+        crate::mem::peak_real_usage()
+    } else {
+        crate::mem::peak_usage()
+    };
+    Zval::Long(n as i64)
+}
+
+fn memory_reset_peak_usage(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    crate::mem::reset_peak();
+    Zval::Null
 }
 
 fn php_sapi_name(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -1272,8 +1308,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("gc_mem_caches", gc_mem_caches),
     ("gc_status", gc_status),
     ("memory_get_usage", memory_get_usage),
-    ("memory_get_peak_usage", memory_get_usage),
-    ("memory_reset_peak_usage", noop_null),
+    ("memory_get_peak_usage", memory_get_peak_usage),
+    ("memory_reset_peak_usage", memory_reset_peak_usage),
     ("php_sapi_name", php_sapi_name),
     ("phpversion", phpversion),
     ("zend_version", zend_version),

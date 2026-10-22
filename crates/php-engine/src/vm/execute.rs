@@ -174,6 +174,11 @@ impl Vm {
             if self.exiting || self.bailout {
                 return;
             }
+            // a tripped memory_limit aborts at the allocating opcode
+            if crate::mem::overflow_pending() {
+                self.memory_overflow();
+                return;
+            }
             if crate::object::dtors_pending() {
                 self.run_dtors();
                 if self.exception.is_some()

@@ -1325,6 +1325,9 @@ fn mime_encode(
     let Some(out_enc) = lookup_iconv(out_charset) else {
         return Err(IErr::WrongCharset);
     };
+    // `safe_emalloc(1, max_line_len, 5)`: `line-length => PHP_INT_MAX` makes
+    // the addition wrap, and the huge request trips memory_limit
+    crate::mem::demand(max_line_len.wrapping_mul(1).wrapping_add(5));
 
     let mut out = Vec::new();
     let mut char_cnt = max_line_len;

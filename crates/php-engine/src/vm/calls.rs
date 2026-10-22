@@ -893,6 +893,12 @@ impl Vm {
                 }
                 let args_ptr: *mut [Zval] = &mut self.frames[idx].args[..];
                 let r = h(self, unsafe { &mut *args_ptr });
+                // Zend's bailout aborts inside the builtin, so its frame is
+                // still there for the fatal error's trace
+                if crate::mem::overflow_pending() {
+                    self.memory_overflow();
+                    return None;
+                }
                 // drop the internal frame in place (the handler left it on
                 // top): popping it copies the whole frame out first
                 self.frames.truncate(idx);

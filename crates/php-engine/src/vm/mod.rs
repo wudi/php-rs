@@ -390,6 +390,13 @@ impl Vm {
             .map(|p| ZStr::from(p.to_string_lossy().into_owned()))
             .unwrap_or_default();
         crate::builtins::register(&mut vm);
+        // REGISTER_INI_ENTRIES: memory_limit starts at its default before any
+        // `-d` value; OnChangeMemoryLimit then applies it
+        let _ = crate::builtins::errfuncs::ini_set_impl(
+            &mut vm,
+            &mut [Zval::from("memory_limit"), Zval::from("128M")],
+            true,
+        );
         vm
     }
 
@@ -673,6 +680,9 @@ impl Vm {
                 f.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(f);
                 self.init_superglobals();
+                // the engine's own footprint (compiler, stub tables, globals)
+                // is outside the counter, as Zend's persistent allocations are
+                crate::mem::calibrate();
                 self.start_output_handler();
                 self.execute(0);
                 if self.exception.is_some() && !self.exiting {

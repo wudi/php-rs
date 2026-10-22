@@ -124,9 +124,19 @@ impl Vm {
         if is_fatal && self.exception.is_some() {
             self.uncaught_exception_with(E::WARNING);
         }
-        let backtrace = if is_fatal && level != E::PARSE {
+        // fatal_error_backtraces=0 (run-tests' default) omits the trace
+        let traces = self
+            .ini
+            .get(b"fatal_error_backtraces".as_slice())
+            .is_none_or(|v| {
+                !matches!(
+                    v.as_bytes(),
+                    b"" | b"0" | b"off" | b"Off" | b"false" | b"no"
+                )
+            });
+        let backtrace = if is_fatal && level != E::PARSE && traces {
             Some(self.backtrace_string())
-        } else if is_fatal {
+        } else if is_fatal && traces {
             Some("#0 {main}".to_string())
         } else {
             None
