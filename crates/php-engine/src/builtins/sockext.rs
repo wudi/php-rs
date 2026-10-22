@@ -20,8 +20,7 @@ use crate::zval::{ZStr, Zval};
 
 // libc's crate has no bindings for these on macOS
 unsafe extern "C" {
-    fn inet_pton(af: libc::c_int, src: *const libc::c_char, dst: *mut libc::c_void)
-    -> libc::c_int;
+    fn inet_pton(af: libc::c_int, src: *const libc::c_char, dst: *mut libc::c_void) -> libc::c_int;
     fn inet_ntop(
         af: libc::c_int,
         src: *const libc::c_void,
@@ -72,7 +71,9 @@ struct AddrState {
 
 fn with_sock<R>(o: &ZObj, f: impl FnOnce(&mut SockState) -> R) -> Option<R> {
     match &mut *o.extra.borrow_mut() {
-        Extra::Native(b) => b.downcast_mut::<RefCell<SockState>>().map(|c| f(&mut c.borrow_mut())),
+        Extra::Native(b) => b
+            .downcast_mut::<RefCell<SockState>>()
+            .map(|c| f(&mut c.borrow_mut())),
         _ => None,
     }
 }
@@ -348,12 +349,16 @@ fn if_index_to_addr4(vm: &mut Vm, st: &mut SockState, index: u32) -> Option<u32>
     let name = unsafe { libc::if_indextoname(index, req.ifr_name.as_mut_ptr()) };
     if name.is_null() {
         let e = errno();
-        vm.warn(format!("Failed obtaining address for interface {index}: error {e}"));
+        vm.warn(format!(
+            "Failed obtaining address for interface {index}: error {e}"
+        ));
         return None;
     }
     if unsafe { libc::ioctl(st.fd, libc::SIOCGIFADDR, &mut req) } == -1 {
         let e = errno();
-        vm.warn(format!("Failed obtaining address for interface {index}: error {e}"));
+        vm.warn(format!(
+            "Failed obtaining address for interface {index}: error {e}"
+        ));
         return None;
     }
     let sa = unsafe { &req.ifr_ifru.ifru_addr as *const libc::sockaddr };
@@ -1255,7 +1260,9 @@ fn mcast_req(
         }
     };
     // php_get_address_from_array
-    let mut get_addr = |vm: &mut Vm, key: &str| -> Result<(libc::sockaddr_storage, libc::socklen_t), ()> {
+    let mut get_addr = |vm: &mut Vm,
+                        key: &str|
+     -> Result<(libc::sockaddr_storage, libc::socklen_t), ()> {
         let Some(val) = ht.get_str(key.as_bytes()).map(|v| v.deref()) else {
             vm.value_error(format!("No key \"{key}\" passed in optval"));
             return Err(());
@@ -1423,9 +1430,14 @@ fn socket_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 socket_error(vm, st, "Unable to retrieve socket option", e);
                 return Zval::Bool(false);
             }
-            return arr(st, ["l_onoff", "l_linger"], [lv.l_onoff as i64, lv.l_linger as i64]);
+            return arr(
+                st,
+                ["l_onoff", "l_linger"],
+                [lv.l_onoff as i64, lv.l_linger as i64],
+            );
         }
-        if level == libc::SOL_SOCKET && (optname == libc::SO_RCVTIMEO || optname == libc::SO_SNDTIMEO)
+        if level == libc::SOL_SOCKET
+            && (optname == libc::SO_RCVTIMEO || optname == libc::SO_SNDTIMEO)
         {
             let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
             let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
@@ -1487,7 +1499,9 @@ fn socket_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let mut a = ZArray::new();
             a.set(
                 Key::from("addr"),
-                Zval::Str(ZStr::from(ntop(libc::AF_INET6, &pi.ipi6_addr.s6_addr).as_str())),
+                Zval::Str(ZStr::from(
+                    ntop(libc::AF_INET6, &pi.ipi6_addr.s6_addr).as_str(),
+                )),
             );
             a.set(Key::from("ifindex"), Zval::Long(pi.ipi6_ifindex as i64));
             return Zval::arr(a);
@@ -1535,7 +1549,8 @@ fn socket_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             socket_error(vm, st, "Unable to set socket option", e);
             Zval::Bool(false)
         };
-        if level == libc::IPPROTO_IP && (optname == libc::IP_ADD_MEMBERSHIP || optname == libc::IP_DROP_MEMBERSHIP)
+        if level == libc::IPPROTO_IP
+            && (optname == libc::IP_ADD_MEMBERSHIP || optname == libc::IP_DROP_MEMBERSHIP)
         {
             return match mcast_req(vm, st, level, optname, &val) {
                 Ok(()) => Zval::Bool(true),
@@ -1734,7 +1749,8 @@ fn socket_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 Err(e) => failed(vm, st, e),
             };
         }
-        if level == libc::SOL_SOCKET && (optname == libc::SO_RCVTIMEO || optname == libc::SO_SNDTIMEO)
+        if level == libc::SOL_SOCKET
+            && (optname == libc::SO_RCVTIMEO || optname == libc::SO_SNDTIMEO)
         {
             let name = if optname == libc::SO_RCVTIMEO {
                 "SO_RCVTIMEO"
@@ -2079,7 +2095,11 @@ fn socket_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut tv: Option<libc::timeval> = None;
     if !(has_arg(args, 3) && matches!(arg(args, 3), Zval::Null)) {
         let sec = to_i64(&arg(args, 3));
-        let usec = if has_arg(args, 4) { to_i64(&arg(args, 4)) } else { 0 };
+        let usec = if has_arg(args, 4) {
+            to_i64(&arg(args, 4))
+        } else {
+            0
+        };
         let (s, u) = if usec > 999999 {
             (sec + usec / 1_000_000, usec % 1_000_000)
         } else {
@@ -2104,14 +2124,19 @@ fn socket_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             &mut sets[0],
             &mut sets[1],
             &mut sets[2],
-            tv.as_mut().map(|t| t as *mut libc::timeval).unwrap_or(std::ptr::null_mut()),
+            tv.as_mut()
+                .map(|t| t as *mut libc::timeval)
+                .unwrap_or(std::ptr::null_mut()),
         )
     };
     if ret < 0 {
         let e = errno();
         *last_error(vm) = e;
         let fname = vm.current_function_name();
-        vm.warn(format!("{fname}(): Unable to select [{e}]: {}", strerror(e)));
+        vm.warn(format!(
+            "{fname}(): Unable to select [{e}]: {}",
+            strerror(e)
+        ));
         return Zval::Bool(false);
     }
     for i in 0..3 {
@@ -2354,10 +2379,15 @@ fn socket_addrinfo_explain(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     match family {
         libc::AF_INET => {
             let sin = unsafe { &*(addr.as_ptr() as *const libc::sockaddr_in) };
-            sa.set(Key::from("sin_port"), Zval::Long(u16::from_be(sin.sin_port) as i64));
+            sa.set(
+                Key::from("sin_port"),
+                Zval::Long(u16::from_be(sin.sin_port) as i64),
+            );
             sa.set(
                 Key::from("sin_addr"),
-                Zval::Str(ZStr::from(ntop(libc::AF_INET, &sin.sin_addr.s_addr.to_ne_bytes()).as_str())),
+                Zval::Str(ZStr::from(
+                    ntop(libc::AF_INET, &sin.sin_addr.s_addr.to_ne_bytes()).as_str(),
+                )),
             );
         }
         libc::AF_INET6 => {
@@ -2368,7 +2398,9 @@ fn socket_addrinfo_explain(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             );
             sa.set(
                 Key::from("sin6_addr"),
-                Zval::Str(ZStr::from(ntop(libc::AF_INET6, &sin6.sin6_addr.s6_addr).as_str())),
+                Zval::Str(ZStr::from(
+                    ntop(libc::AF_INET6, &sin6.sin6_addr.s6_addr).as_str(),
+                )),
             );
         }
         _ => {}
@@ -2381,7 +2413,11 @@ fn socket_addrinfo_explain(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn socket_cmsg_space(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let level = to_i64(&arg(args, 0)) as libc::c_int;
     let ty = to_i64(&arg(args, 1)) as libc::c_int;
-    let num = if has_arg(args, 2) { to_i64(&arg(args, 2)) } else { 0 };
+    let num = if has_arg(args, 2) {
+        to_i64(&arg(args, 2))
+    } else {
+        0
+    };
     if num < 0 {
         vm.arg_value_error(3, "must be greater than or equal to 0");
         return Zval::Null;
@@ -2453,9 +2489,7 @@ pub static ADDRESS_INFO: BuiltinClass = BuiltinClass {
     no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
-    ctor_error: Some(
-        "Cannot directly construct AddressInfo, use socket_addrinfo_lookup() instead",
-    ),
+    ctor_error: Some("Cannot directly construct AddressInfo, use socket_addrinfo_lookup() instead"),
 };
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
