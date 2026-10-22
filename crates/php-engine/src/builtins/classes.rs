@@ -259,7 +259,24 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
     super::spl_array::unset_property(vm, o, name).is_some()
 }
 
+/// `has_property` with `ZEND_PROPERTY_EXISTS` (property_exists): true even for
+/// a null value.
+pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    if super::datetime::read_property(vm, o, name).is_some() {
+        return Some(true);
+    }
+    super::spl_array::has_property(vm, o, name, false, true)
+}
+
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    // date_interval_has_property / date_period_has_property read the property
+    // first and fall back to the std handler
+    if let Some(v) = super::datetime::read_property(vm, o, _name) {
+        if !_empty {
+            return Some(!v.deref().is_null());
+        }
+        return Some(crate::vm::ops::truthy(&v));
+    }
     if let Some(r) = super::spl_array::has_property(vm, o, _name, _empty, false) {
         return Some(r);
     }

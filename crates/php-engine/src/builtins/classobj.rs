@@ -260,6 +260,10 @@ fn property_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(true);
     }
     if let Some(o) = obj {
+        let name = ZStr::from_slice(&p);
+        if let Some(r) = super::classes::property_exists_hook(vm, &o, &name) {
+            return Zval::Bool(r);
+        }
         if let Some(d) = o.dyn_props.borrow().as_ref() {
             return Zval::Bool(d.get_str(&p).is_some());
         }
