@@ -70,7 +70,6 @@ struct Store {
 thread_local! {
     static STORE: RefCell<Store> = const { RefCell::new(Store { objects: Vec::new(), free: Vec::new() }) };
     static DTOR_QUEUE: RefCell<Vec<Rc<ZObject>>> = const { RefCell::new(Vec::new()) };
-    static DTOR_PENDING: Cell<bool> = const { Cell::new(false) };
     /// destructors are not queued during shutdown's final free
     static NO_DTORS: Cell<bool> = const { Cell::new(false) };
 }
@@ -97,7 +96,7 @@ impl Drop for ZObj {
                 .set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
             let rc = self.0.clone();
             DTOR_QUEUE.with(|q| q.borrow_mut().push(rc));
-            DTOR_PENDING.with(|p| p.set(true));
+            DTOR_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
         } else if Rc::strong_count(&self.0) > 1 {
             crate::vm::gc::possible_root(&self.0);
         }
@@ -219,19 +218,23 @@ impl std::ops::Deref for ZObj {
     }
 }
 
-/// Take the queued destructor candidates (cheap check first).
-#[inline]
+/// Set whenever a destructor is queued; read on every VM op, so it is a plain
+/// atomic load rather than a thread-local (the engine is single-threaded).
+static DTOR_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Ask the VM to stop at the next safepoint (destructors / GC).
+#[inline]
 pub fn request_safepoint() {
-    DTOR_PENDING.with(|p| p.set(true));
+    DTOR_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[inline]
 pub fn dtors_pending() -> bool {
-    DTOR_PENDING.with(|p| p.get())
+    DTOR_PENDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn take_dtor_queue() -> Vec<Rc<ZObject>> {
-    DTOR_PENDING.with(|p| p.set(false));
+    DTOR_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
     DTOR_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
