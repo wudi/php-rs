@@ -682,13 +682,8 @@ impl Vm {
                 self.included.insert(canon_z.clone());
                 self.included_order.push(canon_z.clone());
             }
-            // a relative path is reported as resolved
-            let shown = if path.is_absolute() {
-                ZStr::from_slice(path.as_os_str().as_bytes())
-            } else {
-                canon_z.clone()
-            };
-            (src, shown, false)
+            // expand_filepath: the reported name is the realpath of the found file
+            (src, canon_z.clone(), false)
         };
         let Some(oa) = self.compile_source(&src, &fname, is_eval) else {
             if self.exception.is_none() && !self.bailout {
