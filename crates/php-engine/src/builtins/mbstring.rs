@@ -1,14 +1,10 @@
 //! ext/mbstring.
 //!
 //! Decoding yields `(codepoint, byte span)` units so the character-oriented
-//! functions can index and slice; `encoding_rs` backs the CJK tables it
-//! covers, the rest use the generated tables in `mb_tables`.
-//! `shortcut: EUC-TW is a recognized name but passes bytes through`.
+//! functions can index and slice; the CJK tables live in `mb_tables`.
 //!
 //! `mb_output_handler()` reuses the same conversion machinery to transcode
 //! the output buffer to `mb_http_output()`.
-
-use encoding_rs::{DecoderResult, EncoderResult, Encoding};
 
 use super::mb_tables::{self, Info, Kind};
 use super::{arg, has_arg};
@@ -218,15 +214,6 @@ impl Unit {
     }
 }
 
-fn rs_encoding(k: Kind) -> Option<&'static Encoding> {
-    Some(match k {
-        Kind::Gbk => encoding_rs::GBK,
-        Kind::Gb18030 => encoding_rs::GB18030,
-        Kind::EucKr | Kind::Uhc => encoding_rs::EUC_KR,
-        _ => return None,
-    })
-}
-
 // ---------------------------------------------------------------- decoding
 
 fn jis0208(row: u32, cell: u32) -> u32 {
@@ -357,253 +344,6 @@ fn utf8_units(s: &[u8]) -> Vec<Unit> {
             start,
             len: p - start,
         });
-    }
-    out
-}
-
-/// `mb_big5_to_wchar` / `mb_cp950_to_wchar`
-fn big5_units(s: &[u8], cp950: bool) -> Vec<Unit> {
-    let n = s.len();
-    let mut out = Vec::new();
-    let (mut p, end) = (0usize, n.saturating_sub(1));
-    while p < end {
-        let start = p;
-        let c = s[p];
-        p += 1;
-        let lead = if cp950 {
-            c > 0x80 && c <= 0xFE
-        } else {
-            c > 0xA0 && c <= 0xF9
-        };
-        if c <= 0x7F {
-            out.push(Unit {
-                cp: c as u32,
-                start,
-                len: 1,
-            });
-        } else if lead {
-            let c2 = s[p];
-            p += 1;
-            if (0x40..=0x7E).contains(&c2) || (0xA1..=0xFE).contains(&c2) {
-                let idx = (c as i64 - 0xA1) * 157 + c2 as i64
-                    - if c2 <= 0x7E { 0x40 } else { 0xA1 - 0x3F };
-                let mut w = usize::try_from(idx)
-                    .ok()
-                    .and_then(|i| mb_tables::BIG5_DEC.get(i))
-                    .copied()
-                    .unwrap_or(0) as u32;
-                if cp950 {
-                    w = cp950_pua(c, c2, w);
-                }
-                if w == 0 && c == 0xC8 && !cp950 {
-                    // push the trail byte back to be read as a fresh lead
-                    p -= 1;
-                    out.push(Unit {
-                        cp: BAD,
-                        start,
-                        len: 1,
-                    });
-                } else {
-                    out.push(Unit {
-                        cp: if w == 0 { BAD } else { w },
-                        start,
-                        len: p - start,
-                    });
-                }
-            } else {
-                out.push(Unit {
-                    cp: BAD,
-                    start,
-                    len: 2,
-                });
-            }
-        } else {
-            out.push(Unit {
-                cp: BAD,
-                start,
-                len: 1,
-            });
-        }
-    }
-    // the final byte is a character of its own
-    if p == end && n > 0 {
-        let c = s[p];
-        out.push(Unit {
-            cp: if c <= 0x7F { c as u32 } else { BAD },
-            start: p,
-            len: 1,
-        });
-    }
-    out
-}
-
-/// `cp950_pua_tbl`: `(first codepoint, last codepoint, first code, last code)`
-const CP950_PUA: [[u32; 4]; 5] = [
-    [0xE000, 0xE310, 0xFA40, 0xFEFE],
-    [0xE311, 0xEEB7, 0x8E40, 0xA0FE],
-    [0xEEB8, 0xF6B0, 0x8140, 0x8DFE],
-    [0xF6B1, 0xF70E, 0xC6A1, 0xC6FE],
-    [0xF70F, 0xF848, 0xC740, 0xC8FE],
-];
-
-/// `is_in_cp950_pua`
-fn in_cp950_pua(c1: u8, c: u8) -> bool {
-    let two = (0x40..=0x7E).contains(&c) || (0xA1..=0xFE).contains(&c);
-    if (0xFA..=0xFE).contains(&c1)
-        || (0x8E..=0xA0).contains(&c1)
-        || (0x81..=0x8D).contains(&c1)
-        || (0xC7..=0xC8).contains(&c1)
-    {
-        two
-    } else if c1 == 0xC6 {
-        (0xA1..=0xFE).contains(&c)
-    } else {
-        false
-    }
-}
-
-/// the decoded codepoint of a CP950 pair, preferring the Private Use mapping
-/// and the hand-written fixes for the rows the Big5 table leaves undefined
-fn cp950_pua(c1: u8, c: u8, mut w: u32) -> u32 {
-    if in_cp950_pua(c1, c) {
-        let s = ((c1 as u32) << 8) | c as u32;
-        let k = CP950_PUA.iter().position(|r| s >= r[2] && s <= r[3]);
-        if let Some(k) = k {
-            let r = CP950_PUA[k];
-            w = if r[2] & 0xFF == 0x40 {
-                157 * (c1 as u32 - (r[2] >> 8)) + c as u32 - if c >= 0xA1 { 0x62 } else { 0x40 }
-                    + r[0]
-            } else {
-                s - r[2] + r[0]
-            };
-        }
-    } else if c1 == 0xA1 {
-        w = match c {
-            0x45 => 0x2027,
-            0x4E => 0xFE51,
-            0x5A => 0x2574,
-            0xC2 => 0x00AF,
-            0xC3 => 0xFFE3,
-            0xC5 => 0x2CD,
-            0xE3 => 0xFF5E,
-            0xF2 => 0x2295,
-            0xF3 => 0x2299,
-            0xFE => 0xFF0F,
-            _ => w,
-        };
-    } else if c1 == 0xA2 {
-        w = match c {
-            0x40 => 0xFF3C,
-            0x41 => 0x2215,
-            0x42 => 0xFE68,
-            0x46 => 0xFFE0,
-            0x47 => 0xFFE1,
-            0xCC => 0x5341,
-            0xCE => 0x5345,
-            _ => w,
-        };
-    }
-    w
-}
-
-/// `mb_wchar_to_big5` / `mb_wchar_to_cp950`: the `ucs_*_big5_table` chain
-fn big5_encode(cp: u32, cp950: bool) -> Option<u16> {
-    // `mb_wchar_to_big5` writes a zero byte for U+0000; U+0020 is not in
-    // the table but `ucs_a1_big5_table` covers 0x0000..0x0451 as identity
-    if cp < 0x80 {
-        return Some(cp as u16);
-    }
-    if cp950 && (0xE000..=0xF848).contains(&cp) {
-        let r = *CP950_PUA.iter().find(|r| cp <= r[1])?;
-        let c1 = cp - r[0];
-        return Some(if r[2] & 0xFF == 0x40 {
-            let lead = c1 / 157 + (r[2] >> 8);
-            let rem = c1 % 157;
-            ((lead << 8) | rem + if rem >= 0x3F { 0x62 } else { 0x40 }) as u16
-        } else {
-            (c1 + r[2]) as u16
-        });
-    }
-    let table = mb_tables::BIG5_ENC
-        .binary_search_by_key(&cp, |&(c, _)| c)
-        .ok()
-        .map(|i| mb_tables::BIG5_ENC[i].1);
-    if !cp950 {
-        return table;
-    }
-    // the CP950 rows override some of the table's entries
-    match cp {
-        0xA2
-        | 0xA3
-        | 0x401
-        | 0x414..=0x41C
-        | 0x423..=0x44F
-        | 0x451
-        | 0x2022
-        | 0x203E
-        | 0x223C
-        | 0x2460..=0x247D
-        | 0x2609
-        | 0x2641
-        | 0x3005
-        | 0x302A..=0x30FF
-        | 0xFF64 => None,
-        0xAF => Some(0xA1C2),
-        0x2CD => Some(0xA1C5),
-        0x2027 => Some(0xA145),
-        0x2215 => Some(0xA241),
-        0x2295 => Some(0xA1F2),
-        0x2299 => Some(0xA1F3),
-        0x2574 => Some(0xA15A),
-        0xFE51 => Some(0xA14E),
-        0xFE68 => Some(0xA242),
-        0xFF3C => Some(0xA240),
-        0xFF5E => Some(0xA1E3),
-        0xFFE0 => Some(0xA246),
-        0xFFE1 => Some(0xA247),
-        0xFFE3 => Some(0xA1C3),
-        0xFF0F => Some(0xA1FE),
-        _ => table,
-    }
-}
-
-fn rs_units(rs: &'static Encoding, s: &[u8]) -> Vec<Unit> {
-    let mut out = Vec::new();
-    let mut d = rs.new_decoder_without_bom_handling();
-    let mut i = 0;
-    // start of the bytes buffered for a character not yet completed
-    let mut pend = 0;
-    while i < s.len() {
-        let mut buf = String::new();
-        buf.reserve(8);
-        let (r, read) =
-            d.decode_to_string_without_replacement(&s[i..i + 1], &mut buf, i + 1 == s.len());
-        let read = read.clamp(1, s.len() - i);
-        let end = i + read;
-        match r {
-            DecoderResult::Malformed(first, after) => {
-                let start = end
-                    .saturating_sub(first as usize + after as usize)
-                    .max(pend);
-                out.push(Unit {
-                    cp: BAD,
-                    start,
-                    len: end - start,
-                });
-                pend = end;
-            }
-            _ => {
-                if let Some(c) = buf.chars().next() {
-                    out.push(Unit {
-                        cp: c as u32,
-                        start: pend,
-                        len: end - pend,
-                    });
-                    pend = end;
-                }
-            }
-        }
-        i = end;
     }
     out
 }
@@ -1592,30 +1332,20 @@ fn eucjp_units(s: &[u8]) -> Vec<Unit> {
     out
 }
 
-/// GB2312 pair of 7-bit bytes, as `mbfl_filt_conv_hz_wchar` computes it.
+/// GB2312 pair of 7-bit bytes, as `mb_hz_to_wchar` computes it.
 fn hz_pair(c: u8, c2: u8) -> u32 {
     if !(c > 0x20 && c < 0x7F && c2 > 0x20 && c2 < 0x7F) {
         return BAD;
     }
     let s = (c as u32 - 1) * 192 + c2 as u32 + 0x40;
-    match s {
+    let w = match s {
         0x1864 => 0x30FB,
         0x186A => 0x2015,
         0x186C => 0x2225,
-        0x1920..=0x192A | 0x1963 | 0x1C60..=0x1C7F | 0x1DBB..=0x1DC4 => BAD,
-        _ => gbk_pair(c | 0x80, c2 | 0x80).unwrap_or(BAD),
-    }
-}
-
-fn gbk_pair(b1: u8, b2: u8) -> Option<u32> {
-    let pair = [b1, b2];
-    let (cow, bad) = encoding_rs::GBK.decode_without_bom_handling(&pair);
-    let mut it = cow.chars();
-    // the php table drops the CP936/GB18030 private-use mappings
-    match (it.next(), it.next()) {
-        (Some(c), None) if !bad && !(0xE000..=0xF8FF).contains(&(c as u32)) => Some(c as u32),
-        _ => None,
-    }
+        0x1920..=0x192A | 0x1963 | 0x1C60..=0x1C7F | 0x1DBB..=0x1DC4 => 0,
+        _ => tbl_at(&mb_tables::CP936_UCS, s as usize),
+    };
+    if w == 0 { BAD } else { w }
 }
 
 fn hz_units(s: &[u8]) -> Vec<Unit> {
@@ -3146,6 +2876,556 @@ fn iso2022kr_units(s: &[u8]) -> Vec<Unit> {
     out
 }
 
+// ------------------------------------------------- Chinese and Korean legacy
+//
+// `mb_big5_to_wchar` and friends (`mbfilter_cjk.c`). Each one consumes bytes
+// with a small lookahead: a lead byte with no room for its trail byte is bad
+// input on its own, and the whole incomplete sequence is one bad unit.
+
+fn unit(cp: u32, start: usize, len: usize) -> Unit {
+    Unit { cp, start, len }
+}
+
+/// `mb_big5_to_wchar`
+fn big5_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let (mut p, e) = (0usize, s.len());
+    // `e--`: the loop stops one byte short of the end so a pair can always be
+    // read
+    let last = e.saturating_sub(1);
+    while p < last {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c <= 0x7F {
+            out.push(unit(c as u32, start, 1));
+        } else if (0xA1..=0xF9).contains(&c) {
+            let c2 = s[p];
+            p += 1;
+            if (0x40..=0x7E).contains(&c2) || (0xA1..=0xFE).contains(&c2) {
+                let i = (c as usize - 0xA1) * 157 + c2 as usize
+                    - if c2 <= 0x7E { 0x40 } else { 0xA1 - 0x3F };
+                let w = tbl_at(&mb_tables::BIG5_UCS, i);
+                if w == 0 {
+                    // 0xC8 is never a valid lead byte; it is reprocessed alone
+                    if c == 0xC8 {
+                        p -= 1;
+                        out.push(unit(BAD, start, 1));
+                        continue;
+                    }
+                    out.push(unit(BAD, start, 2));
+                } else {
+                    out.push(unit(w, start, 2));
+                }
+            } else {
+                out.push(unit(BAD, start, 2));
+            }
+        } else {
+            out.push(unit(BAD, start, 1));
+        }
+    }
+    if p == last && e > 0 {
+        let c = s[p];
+        out.push(unit(if c <= 0x7F { c as u32 } else { BAD }, p, 1));
+    }
+    out
+}
+
+/// `is_in_cp950_pua`
+fn in_cp950_pua(c1: u8, c: u8) -> bool {
+    let pair = (0x40..=0x7E).contains(&c) || (0xA1..=0xFE).contains(&c);
+    match c1 {
+        0xFA..=0xFE | 0x8E..=0xA0 | 0x81..=0x8D | 0xC7..=0xC8 => pair,
+        0xC6 => (0xA1..=0xFE).contains(&c),
+        _ => false,
+    }
+}
+
+/// `mb_cp950_to_wchar`
+fn cp950_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let (mut p, e) = (0usize, s.len());
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c <= 0x7F {
+            out.push(unit(c as u32, start, 1));
+        } else if c > 0x80 && c <= 0xFE && p < e {
+            let c2 = s[p];
+            p += 1;
+            if !((0x40..=0x7E).contains(&c2) || (0xA1..=0xFE).contains(&c2)) {
+                out.push(unit(BAD, start, 2));
+                continue;
+            }
+            let i = (c as usize - 0xA1) * 157 + c2 as usize
+                - if c2 <= 0x7E { 0x40 } else { 0xA1 - 0x3F };
+            let mut w = tbl_at(&mb_tables::BIG5_UCS, i);
+            if in_cp950_pua(c, c2) {
+                let sv = ((c as u32) << 8) | c2 as u32;
+                let row = mb_tables::CP950_PUA
+                    .iter()
+                    .find(|r| (r[2] as u32) <= sv && sv <= r[3] as u32);
+                if let Some(r) = row {
+                    w = if (r[2] & 0xFF) == 0x40 {
+                        // `157*(c1 - lead) + c - offset + base`
+                        let lead = (r[2] >> 8) as u32;
+                        157 * (c as u32 - lead) + c2 as u32 - if c2 >= 0xA1 { 0x62 } else { 0x40 }
+                            + r[0] as u32
+                    } else {
+                        sv - r[2] as u32 + r[0] as u32
+                    };
+                }
+            } else if c == 0xA1 {
+                w = match c2 {
+                    0x45 => 0x2027,
+                    0x4E => 0xFE51,
+                    0x5A => 0x2574,
+                    0xC2 => 0x00AF,
+                    0xC3 => 0xFFE3,
+                    0xC5 => 0x02CD,
+                    0xE3 => 0xFF5E,
+                    0xF2 => 0x2295,
+                    0xF3 => 0x2299,
+                    0xFE => 0xFF0F,
+                    _ => w,
+                };
+            } else if c == 0xA2 {
+                w = match c2 {
+                    0x40 => 0xFF3C,
+                    0x41 => 0x2215,
+                    0x42 => 0xFE68,
+                    0x46 => 0xFFE0,
+                    0x47 => 0xFFE1,
+                    0xCC => 0x5341,
+                    0xCE => 0x5345,
+                    _ => w,
+                };
+            }
+            out.push(unit(if w == 0 { BAD } else { w }, start, 2));
+        } else {
+            out.push(unit(BAD, start, 1));
+        }
+    }
+    out
+}
+
+/// the CP936 pair-to-codepoint value shared by EUC-CN, CP936 and HZ, after
+/// the fixed point overrides have been applied to `w`
+fn cp936_pair(w: u32) -> u32 {
+    if w >= 0x192B {
+        if w <= 0x1EBE {
+            return tbl_at(&mb_tables::CP936_PUA1, (w - 0x192B) as usize);
+        } else if w >= 0x413A {
+            if w <= 0x413E {
+                return tbl_at(&mb_tables::CP936_PUA2, (w - 0x413A) as usize);
+            }
+            if (0x5DD0..=0x5E20).contains(&w) {
+                let c = tbl_at(&mb_tables::CP936_PUA3, (w - 0x5DD0) as usize);
+                if c != 0 {
+                    return c;
+                }
+            }
+        }
+    }
+    tbl_at(&mb_tables::CP936_UCS, w as usize)
+}
+
+/// `mb_euccn_to_wchar`: EUC-CN only accepts the GB2312 lead bytes and drops
+/// the CP936 extensions of the shared table.
+fn euccn_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let (mut p, e) = (0usize, s.len());
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c < 0x80 {
+            out.push(unit(c as u32, start, 1));
+        } else if ((0xA1..=0xA9).contains(&c) || (0xB0..=0xF7).contains(&c)) && p < e {
+            let c2 = s[p];
+            p += 1;
+            if (0xA1..=0xFE).contains(&c2) {
+                let w = (c as u32 - 0x81) * 192 + c2 as u32 - 0x40;
+                let cp = match w {
+                    0x1864 => 0x30FB,
+                    0x186A => 0x2015,
+                    0x1921..=0x192A | 0x1963 | 0x1C59..=0x1C7E | 0x1DBB..=0x1DC4 => 0,
+                    _ => tbl_at(&mb_tables::CP936_UCS, w as usize),
+                };
+                out.push(unit(if cp == 0 { BAD } else { cp }, start, 2));
+            } else {
+                out.push(unit(BAD, start, 2));
+            }
+        } else {
+            out.push(unit(BAD, start, 1));
+        }
+    }
+    out
+}
+
+/// `mb_cp936_to_wchar`
+fn gbk_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let (mut p, e) = (0usize, s.len());
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c < 0x80 {
+            out.push(unit(c as u32, start, 1));
+        } else if c == 0x80 {
+            out.push(unit(0x20AC, start, 1));
+        } else if c < 0xFF {
+            if p >= e {
+                out.push(unit(BAD, start, 1));
+                continue;
+            }
+            let c2 = s[p];
+            p += 1;
+            if c2 < 0x40 || c2 == 0x7F || c2 == 0xFF {
+                out.push(unit(BAD, start, 2));
+                continue;
+            }
+            let cp = if ((0xAA..=0xAF).contains(&c) || (0xF8..=0xFE).contains(&c)) && c2 >= 0xA1 {
+                94 * (if c >= 0xF8 {
+                    c as u32 - 0xF2
+                } else {
+                    c as u32 - 0xAA
+                }) + (c2 as u32 - 0xA1)
+                    + 0xE000
+            } else if (0xA1..=0xA7).contains(&c) && c2 < 0xA1 {
+                96 * (c as u32 - 0xA1) + c2 as u32 - if c2 >= 0x80 { 0x41 } else { 0x40 } + 0xE4C6
+            } else {
+                cp936_pair((c as u32 - 0x81) * 192 + c2 as u32 - 0x40)
+            };
+            out.push(unit(cp, start, 2));
+        } else {
+            out.push(unit(0xF8F5, start, 1));
+        }
+    }
+    out
+}
+
+/// the 4-byte BMP value of `mb_gb18030_to_wchar` for the 2022 revision
+fn gb18030_2022_bmp(w: u32) -> u32 {
+    match w {
+        0x98A4 => 0xE78D,
+        0x98A6 => 0xE78E,
+        0x98A5 => 0xE78F,
+        0x98A7..=0x98AD => w + (0xE790 - 0x98A7),
+        0x1D21 => 0xE7C7,
+        0x4A71 => 0xE81E,
+        0x4A72 => 0xE826,
+        0x4A73..=0x4A74 => w + (0xE82B - 0x4A73),
+        0x4A75 => 0xE832,
+        0x4A76 => 0xE843,
+        0x4A77 => 0xE854,
+        0x4A78 => 0xE864,
+        w if w <= 0x99FB => {
+            let i = bisec(w, &mb_tables::GB2UNI_TBL).unwrap_or(0);
+            w + mb_tables::GB_UNI_OFST[i] as u32
+        }
+        _ => BAD,
+    }
+}
+
+/// `mb_gb18030_to_wchar` / `mb_gb18030_2022_to_wchar`
+fn gb18030_units(s: &[u8], rev2022: bool) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let (mut p, e) = (0usize, s.len());
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c < 0x80 {
+            out.push(unit(c as u32, start, 1));
+            continue;
+        }
+        if c == 0x80 || c == 0xFF {
+            out.push(unit(BAD, start, 1));
+            continue;
+        }
+        if p == e {
+            out.push(unit(BAD, start, 1));
+            break;
+        }
+        let c2 = s[p];
+        p += 1;
+        if ((0x81..=0x84).contains(&c) || (0x90..=0xE3).contains(&c)) && (0x30..=0x39).contains(&c2)
+        {
+            // a 4-byte code: the BMP and supplementary ranges differ only in
+            // where the count starts
+            if p == e {
+                out.push(unit(BAD, start, p - start));
+                break;
+            }
+            let c3 = s[p];
+            p += 1;
+            if !(0x81..=0xFE).contains(&c3) || p == e {
+                out.push(unit(BAD, start, p - start));
+                continue;
+            }
+            let c4 = s[p];
+            p += 1;
+            if !(0x30..=0x39).contains(&c4) {
+                out.push(unit(BAD, start, p - start));
+                continue;
+            }
+            let cp = if (0x90..=0xE3).contains(&c) {
+                let w = (((c as u32 - 0x90) * 10 + (c2 as u32 - 0x30)) * 126 + (c3 as u32 - 0x81))
+                    * 10
+                    + (c4 as u32 - 0x30)
+                    + 0x10000;
+                if w > 0x10FFFF { BAD } else { w }
+            } else {
+                let w = (((c as u32 - 0x81) * 10 + (c2 as u32 - 0x30)) * 126 + (c3 as u32 - 0x81))
+                    * 10
+                    + (c4 as u32 - 0x30);
+                if rev2022 {
+                    gb18030_2022_bmp(w)
+                } else if w <= 39419 {
+                    let i = bisec(w, &mb_tables::GB2UNI_TBL).unwrap_or(0);
+                    w + mb_tables::GB_UNI_OFST[i] as u32
+                } else {
+                    BAD
+                }
+            };
+            out.push(unit(cp, start, 4));
+        } else if ((0xAA..=0xAF).contains(&c) || (0xF8..=0xFE).contains(&c))
+            && (0xA1..=0xFE).contains(&c2)
+        {
+            // UDA part 1, 2: U+E000-U+E4C5
+            out.push(unit(
+                94 * (if c >= 0xF8 {
+                    c as u32 - 0xF2
+                } else {
+                    c as u32 - 0xAA
+                }) + (c2 as u32 - 0xA1)
+                    + 0xE000,
+                start,
+                2,
+            ));
+        } else if (0xA1..=0xA7).contains(&c) && (0x40..=0xA0).contains(&c2) && c2 != 0x7F {
+            // UDA part 3: U+E4C6-U+E765
+            out.push(unit(
+                96 * (c as u32 - 0xA1) + c2 as u32 - if c2 >= 0x80 { 0x41 } else { 0x40 } + 0xE4C6,
+                start,
+                2,
+            ));
+        } else if c2 >= 0x40 && c2 != 0x7F && c2 != 0xFF {
+            let w = (c as u32 - 0x81) * 192 + c2 as u32 - 0x40;
+            let mut done = false;
+            if w >= 0x192B {
+                if w <= 0x1EBE {
+                    if rev2022 {
+                        if w != 0x1963
+                            && w != 0x1DBF
+                            && !(0x1E49..=0x1E55).contains(&w)
+                            && w != 0x1E7F
+                        {
+                            out.push(unit(
+                                tbl_at(&mb_tables::GB18030_2022_PUA1, (w - 0x192B) as usize),
+                                start,
+                                2,
+                            ));
+                            done = true;
+                        }
+                    } else if w != 0x1963
+                        && w != 0x1DBF
+                        && !(0x1E49..=0x1E55).contains(&w)
+                        && w != 0x1E7F
+                    {
+                        out.push(unit(
+                            tbl_at(&mb_tables::CP936_PUA1, (w - 0x192B) as usize),
+                            start,
+                            2,
+                        ));
+                        done = true;
+                    }
+                } else if w >= 0x413A {
+                    if w <= 0x413E {
+                        out.push(unit(
+                            tbl_at(&mb_tables::CP936_PUA2, (w - 0x413A) as usize),
+                            start,
+                            2,
+                        ));
+                        done = true;
+                    } else if (0x5DD0..=0x5E20).contains(&w) {
+                        let t = if rev2022 {
+                            &mb_tables::GB18030_2022_PUA3[..]
+                        } else {
+                            &mb_tables::GB18030_PUA3[..]
+                        };
+                        let cc = tbl_at(t, (w - 0x5DD0) as usize);
+                        if cc != 0 {
+                            out.push(unit(cc, start, 2));
+                            done = true;
+                        }
+                    }
+                }
+            }
+            if done {
+                continue;
+            }
+            let cp = if (0x81..=0xA9).contains(&c)
+                || ((0xB0..=0xF7).contains(&c) && c2 >= 0xA1)
+                || ((0xAA..=0xFE).contains(&c) && c2 <= 0xA0)
+            {
+                tbl_at(&mb_tables::CP936_UCS, w as usize)
+            } else {
+                BAD
+            };
+            out.push(unit(cp, start, 2));
+        } else {
+            out.push(unit(BAD, start, 2));
+        }
+    }
+    out
+}
+
+/// `mb_euctw_to_wchar`
+fn euctw_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let (mut p, e) = (0usize, s.len());
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c < 0x80 {
+            out.push(unit(c as u32, start, 1));
+        } else if ((0xA1..=0xA6).contains(&c) || (0xC2..=0xFD).contains(&c)) && c != 0xC3 && p < e {
+            let c2 = s[p];
+            p += 1;
+            if (0xA1..=0xFE).contains(&c2) {
+                let i = (c as usize - 0xA1) * 94 + c2 as usize - 0xA1;
+                let w = tbl_at(&mb_tables::CNS11643_1, i);
+                out.push(unit(if w == 0 { BAD } else { w }, start, 2));
+            } else {
+                out.push(unit(BAD, start, 2));
+            }
+        } else if c == 0x8E && p < e {
+            let c2 = s[p];
+            p += 1;
+            if let (0xA1 | 0xA2 | 0xAE, true) = (c2, p < e) {
+                // the plane number is a byte of its own
+                let plane = c2 as usize - 0xA1;
+                let c3 = s[p];
+                p += 1;
+                let ok3 = (0xA1..=0xA6).contains(&c3) || (0xC2..=0xFD).contains(&c3);
+                if (plane == 0 && ok3 && c3 != 0xC3)
+                    || (plane == 1 && c3 >= 0xA1 && c3 <= 0xF2)
+                    || (plane == 13 && c3 >= 0xA1 && c3 <= 0xE7)
+                {
+                    if p < e {
+                        let c4 = s[p];
+                        p += 1;
+                        if (0xA1..=0xFE).contains(&c4) {
+                            let i = (c3 as usize - 0xA1) * 94 + c4 as usize - 0xA1;
+                            let t = match plane {
+                                0 => &mb_tables::CNS11643_1[..],
+                                1 => &mb_tables::CNS11643_2[..],
+                                _ => &mb_tables::CNS11643_14[..],
+                            };
+                            let w = tbl_at(t, i);
+                            out.push(unit(if w == 0 { BAD } else { w }, start, p - start));
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push(unit(BAD, start, p - start));
+        } else {
+            out.push(unit(BAD, start, 1));
+        }
+    }
+    out
+}
+
+/// `uhc1_ucs_table` / `uhc3_ucs_table` lookup shared by EUC-KR and UHC
+fn uhc_pair(c: u8, c2: u8) -> u32 {
+    if c <= 0xC6 {
+        tbl_at(
+            &mb_tables::UHC1,
+            (c as usize - 0x81) * 190 + c2 as usize - 0x41,
+        )
+    } else if c2 >= 0xA1 {
+        tbl_at(
+            &mb_tables::UHC3,
+            (c as usize - 0xC7) * 94 + c2 as usize - 0xA1,
+        )
+    } else {
+        0
+    }
+}
+
+/// `mb_euckr_to_wchar`
+fn euckr_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let (mut p, e) = (0usize, s.len());
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c < 0x80 {
+            out.push(unit(c as u32, start, 1));
+        } else if ((0xA1..=0xAC).contains(&c) || (0xB0..=0xFD).contains(&c)) && c != 0xC9 && p < e {
+            let c2 = s[p];
+            p += 1;
+            if c2 < 0xA1 || c2 == 0xFF {
+                out.push(unit(BAD, start, 2));
+                continue;
+            }
+            let w = uhc_pair(c, c2);
+            out.push(unit(if w == 0 { BAD } else { w }, start, 2));
+        } else {
+            out.push(unit(BAD, start, 1));
+        }
+    }
+    out
+}
+
+/// `mb_uhc_to_wchar`
+fn uhc_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let (mut p, e) = (0usize, s.len());
+    let last = e.saturating_sub(1);
+    while p < last {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c < 0x80 {
+            out.push(unit(c as u32, start, 1));
+        } else if (0x81..=0xFD).contains(&c) {
+            let c2 = s[p];
+            p += 1;
+            if c2 < 0x41 || c2 == 0xFF {
+                out.push(unit(BAD, start, 2));
+                continue;
+            }
+            let w = uhc_pair(c, c2);
+            if w == 0 {
+                // 0xC9 before a trail below 0xA1 belongs to the next character
+                if c == 0xC9 {
+                    p -= 1;
+                    out.push(unit(BAD, start, 1));
+                    continue;
+                }
+                out.push(unit(BAD, start, 2));
+            } else {
+                out.push(unit(w, start, 2));
+            }
+        } else {
+            out.push(unit(BAD, start, 1));
+        }
+    }
+    if p == last && e > 0 {
+        let c = s[p];
+        out.push(unit(if c < 0x80 { c as u32 } else { BAD }, p, 1));
+    }
+    out
+}
+
 fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
     match enc.kind {
         Kind::Utf8 => utf8_units(s),
@@ -3224,10 +3504,15 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
         Kind::Iso2022JpKddi => kddi_units(s),
         Kind::Cp50220 | Kind::Cp50221 | Kind::Cp50222 => cp5022x_units(s),
         Kind::Iso2022Kr => iso2022kr_units(s),
-        Kind::Gbk | Kind::Gb18030 | Kind::EucKr | Kind::Uhc => {
-            rs_units(rs_encoding(enc.kind).unwrap(), s)
-        }
-        Kind::Big5 => big5_units(s, enc.name == "CP950"),
+        Kind::Gbk => gbk_units(s),
+        Kind::Gb18030 => gb18030_units(s, false),
+        Kind::Gb18030_2022 => gb18030_units(s, true),
+        Kind::Big5 => big5_units(s),
+        Kind::Cp950 => cp950_units(s),
+        Kind::EucCn => euccn_units(s),
+        Kind::EucTw => euctw_units(s),
+        Kind::EucKr => euckr_units(s),
+        Kind::Uhc => uhc_units(s),
         Kind::Hz => hz_units(s),
         Kind::Utf7 => utf7_units(s, false),
         Kind::Utf7Imap => utf7_units(s, true),
@@ -3745,51 +4030,397 @@ fn jis_index(cp: u32) -> Option<usize> {
     rev.get(&cp).copied()
 }
 
+/// the shared prefix of the CP936-based encoders: U+0000, U+2000 and U+3000,
+/// plus the CJK block
+fn cjk_bmp(k: Kind, w: u32) -> u32 {
+    match k {
+        Kind::EucCn => {
+            if w < 0x452 {
+                if matches!(w, 0xB7 | 0x144 | 0x148 | 0x251 | 0x261) {
+                    return 0;
+                }
+                tbl_at(&mb_tables::UCS_A1_CP936, w as usize)
+            } else if (0x2000..0x2000 + 1603).contains(&w) {
+                if w == 0x2015 {
+                    0xA1AA
+                } else if w == 0x2014 || (0x2170..=0x2179).contains(&w) {
+                    0
+                } else {
+                    tbl_at(&mb_tables::UCS_A2_CP936, (w - 0x2000) as usize)
+                }
+            } else if (0x3000..0x3000 + 982).contains(&w) {
+                if w == 0x30FB {
+                    0xA1A4
+                } else {
+                    tbl_at(&mb_tables::UCS_A3_CP936, (w - 0x3000) as usize)
+                }
+            } else if (0x4E00..0x4E00 + 20992).contains(&w) {
+                tbl_at(&mb_tables::UCS_I_CP936, (w - 0x4E00) as usize)
+            } else if (0xFF00..=0xFFFF).contains(&w) {
+                cp936_hff(w)
+            } else {
+                0
+            }
+        }
+        Kind::Gbk => {
+            if w < 0x452 {
+                tbl_at(&mb_tables::UCS_A1_CP936, w as usize)
+            } else if (0x2000..0x2000 + 1603).contains(&w) {
+                match w {
+                    0x203E => 0xA3FE,
+                    0x2218 => 0xA1E3,
+                    0x223C => 0xA1AB,
+                    _ => tbl_at(&mb_tables::UCS_A2_CP936, (w - 0x2000) as usize),
+                }
+            } else if (0x3000..0x3000 + 982).contains(&w) {
+                tbl_at(&mb_tables::UCS_A3_CP936, (w - 0x3000) as usize)
+            } else if (0x4E00..0x4E00 + 20992).contains(&w) {
+                tbl_at(&mb_tables::UCS_I_CP936, (w - 0x4E00) as usize)
+            } else if (0xE000..=0xE864).contains(&w) {
+                cp936_pua(w, &mb_tables::CP936_PUA)
+            } else if w == 0xF8F5 {
+                0xFF
+            } else if (0xF900..0xFA2F).contains(&w) {
+                tbl_at(&mb_tables::UCS_CI_CP936, (w - 0xF900) as usize)
+            } else if (0xFE30..0xFE30 + 32).contains(&w) {
+                tbl_at(&mb_tables::UCS_CF_CP936, (w - 0xFE30) as usize)
+            } else if (0xFE50..0xFE50 + 32).contains(&w) {
+                tbl_at(&mb_tables::UCS_SFV_CP936, (w - 0xFE50) as usize)
+            } else if (0xFF00..=0xFFFF).contains(&w) {
+                cp936_hff(w)
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// the code `mb_wchar_to_*` gives a codepoint, or `None` when it has none
+fn cjk_code(k: Kind, w: u32) -> Option<u32> {
+    let s = match k {
+        Kind::Big5 | Kind::Cp950 => {
+            let mut s = [
+                (0x0000u32, &mb_tables::UCS_A1_BIG5[..]),
+                (0x2000, &mb_tables::UCS_A2_BIG5[..]),
+                (0x2F00, &mb_tables::UCS_A3_BIG5[..]),
+                (0x4D00, &mb_tables::UCS_I_BIG5[..]),
+                (0xFA00, &mb_tables::UCS_R1_BIG5[..]),
+                (0xFE00, &mb_tables::UCS_R2_BIG5[..]),
+            ]
+            .iter()
+            .find_map(|(lo, t)| {
+                (w >= *lo && ((w - lo) as usize) < t.len()).then(|| t[(w - lo) as usize] as u32)
+            })
+            .unwrap_or(0);
+            if k == Kind::Cp950 {
+                if (0xE000..=0xF848).contains(&w) {
+                    let r = mb_tables::CP950_PUA.iter().find(|r| w <= r[1] as u32)?;
+                    let c1 = w - r[0] as u32;
+                    s = if (r[2] & 0xFF) == 0x40 {
+                        let m = c1 % 157;
+                        ((c1 / 157 + (r[2] >> 8) as u32) << 8)
+                            | (m + if m >= 0x3F { 0x62 } else { 0x40 })
+                    } else {
+                        c1 + r[2] as u32
+                    };
+                } else if cp950_unmapped(w) {
+                    s = 0;
+                } else {
+                    s = match w {
+                        0xAF => 0xA1C2,
+                        0x2CD => 0xA1C5,
+                        0x2027 => 0xA145,
+                        0x2215 => 0xA241,
+                        0x2295 => 0xA1F2,
+                        0x2299 => 0xA1F3,
+                        0x2574 => 0xA15A,
+                        0xFE51 => 0xA14E,
+                        0xFE68 => 0xA242,
+                        0xFF3C => 0xA240,
+                        0xFF5E => 0xA1E3,
+                        0xFFE0 => 0xA246,
+                        0xFFE1 => 0xA247,
+                        0xFFE3 => 0xA1C3,
+                        0xFF0F => 0xA1FE,
+                        _ => s,
+                    };
+                }
+            }
+            s
+        }
+        Kind::EucCn => {
+            let mut s = cjk_bmp(k, w);
+            // `mb_wchar_to_euccn` drops the CP936 extensions
+            if (s >> 8) & 0xFF < 0xA1 || s & 0xFF < 0xA1 {
+                s = 0;
+            }
+            if s == 0 && w < 0x80 {
+                return Some(w);
+            }
+            s
+        }
+        Kind::Gbk => cjk_bmp(k, w),
+        Kind::Gb18030 | Kind::Gb18030_2022 => {
+            let rev = k == Kind::Gb18030_2022;
+            let mut s = if w < 0x452 {
+                if w == 0x1F9 {
+                    0xA8BF
+                } else {
+                    tbl_at(&mb_tables::UCS_A1_CP936, w as usize)
+                }
+            } else if (0x2000..0x2000 + 1603).contains(&w) {
+                if w == 0x20AC {
+                    0xA2E3
+                } else {
+                    tbl_at(&mb_tables::UCS_A2_CP936, (w - 0x2000) as usize)
+                }
+            } else if (0x3000..0x3000 + 982).contains(&w) {
+                tbl_at(&mb_tables::UCS_A3_CP936, (w - 0x3000) as usize)
+            } else if rev && (0x9FB4..=0x9FBB).contains(&w) {
+                // newly mapped in GB18030-2022
+                [
+                    0xFE59, 0xFE61, 0xFE66, 0xFE67, 0xFE6D, 0xFE7E, 0xFE90, 0xFEA0,
+                ][(w - 0x9FB4) as usize]
+            } else if (0x4E00..0x4E00 + 20992).contains(&w) {
+                tbl_at(&mb_tables::UCS_I_CP936, (w - 0x4E00) as usize)
+            } else if (0xF900..0xFA2F).contains(&w) {
+                match w {
+                    0xF92C => 0xFD9C,
+                    0xF979 => 0xFD9D,
+                    0xF995 => 0xFD9E,
+                    0xF9E7 => 0xFD9F,
+                    0xF9F1 => 0xFDA0,
+                    0xFA0C..=0xFA29 => tbl_at(&mb_tables::UCS_CI_S_CP936, (w - 0xFA0C) as usize),
+                    _ => 0,
+                }
+            } else if (0xFE30..0xFE30 + 32).contains(&w) {
+                tbl_at(&mb_tables::UCS_CF_CP936, (w - 0xFE30) as usize)
+            } else if (0xFE50..0xFE50 + 32).contains(&w) {
+                tbl_at(&mb_tables::UCS_SFV_CP936, (w - 0xFE50) as usize)
+            } else if (0xFF00..=0xFFFF).contains(&w) {
+                cp936_hff(w)
+            } else if (0xE000..=0xE864).contains(&w) {
+                cp936_pua(
+                    w,
+                    if rev {
+                        &mb_tables::GB18030_2022_PUA
+                    } else {
+                        &mb_tables::GB18030_PUA
+                    },
+                )
+            } else if rev && (0xFE10..=0xFE19).contains(&w) {
+                match w {
+                    0xFE11 => 0xA6DB,
+                    0xFE12 => 0xA6DA,
+                    0xFE10..=0xFE16 => w - (0xFE10 - 0xA6D9),
+                    0xFE17..=0xFE18 => w - (0xFE17 - 0xA6EC),
+                    _ => 0xA6F3,
+                }
+            } else if rev && w == 0x1E3F {
+                0xA8BC
+            } else {
+                0
+            };
+            if s == 0 && w >= mb_tables::GB18030_C_TBL_KEY[0] as u32 {
+                if let Some(i) = bisec2(w, &mb_tables::GB18030_C_TBL_KEY) {
+                    s = mb_tables::GB18030_C_TBL_VAL[i] as u32;
+                }
+            }
+            // 4-byte codes: the BMP ranges count upwards from 0x81308130
+            if s == 0 && (0x80..=0xFFFF).contains(&w) {
+                let (tbl, ofst) = if rev {
+                    (
+                        &mb_tables::UNI2GB2022_TBL[..],
+                        &mb_tables::GB2022_UNI_OFST[..],
+                    )
+                } else {
+                    (&mb_tables::UNI2GB_TBL[..], &mb_tables::GB_UNI_OFST[..])
+                };
+                if let Some(i) = bisec(w, tbl) {
+                    s = gb18030_4byte(w - ofst[i] as u32, 0x81);
+                }
+            } else if (0x10000..=0x10FFFF).contains(&w) {
+                s = gb18030_4byte(w - 0x10000, 0x90);
+            }
+            s
+        }
+        Kind::EucTw => [
+            (0x0000u32, &mb_tables::UCS_A1_CNS11643[..]),
+            (0x2000, &mb_tables::UCS_A2_CNS11643[..]),
+            (0x2F00, &mb_tables::UCS_A3_CNS11643[..]),
+            (0x4D00, &mb_tables::UCS_I_CNS11643[..]),
+            (0xFE00, &mb_tables::UCS_R_CNS11643[..]),
+        ]
+        .iter()
+        .find_map(|(lo, t)| {
+            (w >= *lo && ((w - lo) as usize) < t.len()).then(|| t[(w - lo) as usize])
+        })
+        .unwrap_or(0),
+        Kind::EucKr => {
+            let mut s = lookup_uhc(w);
+            // `mb_wchar_to_euckr` excludes the UHC extension area
+            if (s >> 8) & 0xFF < 0xA1 || s & 0xFF < 0xA1 {
+                s = 0;
+            }
+            if s == 0 && w < 0x80 {
+                return Some(w);
+            }
+            s
+        }
+        Kind::Uhc => lookup_uhc(w),
+        _ => 0,
+    };
+    // `s == 0` is both "unmapped" and the code of U+0000, which every
+    // encoder writes out
+    if s == 0 {
+        return (w == 0).then_some(0);
+    }
+    Some(s)
+}
+
+/// a GB18030 4-byte code: `c1` counts up from `lead`
+fn gb18030_4byte(mut c1: u32, lead: u32) -> u32 {
+    let mut s = (c1 % 10) + 0x30;
+    c1 /= 10;
+    s |= ((c1 % 126) + 0x81) << 8;
+    c1 /= 126;
+    s |= ((c1 % 10) + 0x30) << 16;
+    c1 /= 10;
+    s | ((c1 + lead) << 24)
+}
+
+/// the CP936 PUA range of `mb_wchar_to_cp936`, or 0
+fn cp936_pua(w: u32, tbl: &[[u16; 3]]) -> u32 {
+    if w < 0xE766 {
+        return if w < 0xE4C6 {
+            let mut c1 = w - 0xE000;
+            let mut s = (c1 % 94) + 0xA1;
+            c1 /= 94;
+            s |= (if c1 < 0x06 { c1 + 0xAA } else { c1 + 0xF2 }) << 8;
+            s
+        } else {
+            let mut c1 = w - 0xE4C6;
+            let mut s = ((c1 / 96) + 0xA1) << 8;
+            c1 %= 96;
+            s |= c1 + if c1 >= 0x3F { 0x41 } else { 0x40 };
+            s
+        };
+    }
+    match tbl.iter().find(|r| (r[0] as u32) <= w && w <= r[1] as u32) {
+        Some(r) => w - r[0] as u32 + r[2] as u32,
+        None => 0,
+    }
+}
+
+/// `ucs_hff_cp936_table` (U+FF00-U+FFFF): only the fullwidth forms are mapped
+fn cp936_hff(w: u32) -> u32 {
+    match w {
+        0xFF04 => 0xA1E7,
+        0xFF5E => 0xA1AB,
+        0xFF01..=0xFF5D => w - 0xFF01 + 0xA3A1,
+        0xFFE0..=0xFFE5 => tbl_at(&mb_tables::UCS_HFF_S_CP936, (w - 0xFFE0) as usize),
+        _ => 0,
+    }
+}
+
+/// codepoints `mb_wchar_to_cp950` deliberately leaves unmapped
+fn cp950_unmapped(w: u32) -> bool {
+    matches!(
+        w,
+        0xA2 | 0xA3 | 0x401 | 0x451 | 0x2022 | 0x203E | 0x223C | 0x2609 | 0x2641 | 0x3005 | 0xFF64
+    ) || (0x414..=0x41C).contains(&w)
+        || (0x423..=0x44F).contains(&w)
+        || (0x2460..=0x247D).contains(&w)
+        || (0x302A..=0x30FF).contains(&w)
+}
+
 fn jis_pos(cp: u32) -> Option<(u32, u32)> {
     let i = jis_index(cp)?;
     Some((0x21 + (i / 94) as u32, 0x21 + (i % 94) as u32))
 }
 
-/// Encodes to GB2312 as `mbfl_filt_conv_wchar_hz` does, returning `s` with
-/// the 0x80 bits stripped.
+/// Encodes to GB2312 as `mb_wchar_to_hz` does, returning `s` with the 0x80
+/// bits stripped.
 fn gbk_pos(cp: u32) -> Option<u32> {
-    if cp < 0x80 {
-        return Some(cp);
-    }
-    let code = match cp {
-        0x30FB => 0xA1A4,
-        0x2015 => 0xA1AA,
-        0xFF04 => 0xA1E7,
-        0xFF5E => 0xA1AB,
-        0xFF01..=0xFF5D => cp - 0xFF01 + 0xA3A1,
-        0xFFE0 => 0xA1E9,
-        0xFFE1 => 0xA1EA,
-        0xFFE3 => 0xA3FE,
-        0xFFE5 => 0xA3A4,
-        // code points the HZ table deliberately leaves unassigned
-        0xB7 | 0x144 | 0x148 | 0x251 | 0x261 | 0x2CA | 0x2CB | 0x2D9 => return None,
-        0x3006 | 0x3007 | 0x3012 | 0x3231 | 0x32A3 => return None,
-        0x3018..=0x3040 | 0x309B..=0x309E | 0x30FC..=0x30FE | 0x3300..=0x33D9 => return None,
-        _ => {
-            let c = char::from_u32(cp)?;
-            let mut buf = [0u8; 4];
-            // the `_to_vec_` helper writes into spare capacity only
-            let mut out = Vec::with_capacity(4);
-            let (r, _) = encoding_rs::GBK
-                .new_encoder()
-                .encode_from_utf8_to_vec_without_replacement(
-                    c.encode_utf8(&mut buf),
-                    &mut out,
-                    true,
-                );
-            if matches!(r, EncoderResult::Unmappable(_)) || out.len() != 2 {
-                return None;
-            }
-            ((out[0] as u32) << 8) | out[1] as u32
+    let s = if cp < 0x452 {
+        if matches!(
+            cp,
+            0xB7 | 0x144 | 0x148 | 0x251 | 0x261 | 0x2CA | 0x2CB | 0x2D9
+        ) {
+            0
+        } else {
+            tbl_at(&mb_tables::UCS_A1_CP936, cp as usize)
         }
+    } else if (0x2000..0x2000 + 1603).contains(&cp) {
+        if cp == 0x2015 {
+            0xA1AA
+        } else if matches!(
+            cp,
+            0x2010
+                | 0x2013
+                | 0x2014
+                | 0x2016
+                | 0x2025
+                | 0x2035
+                | 0x2105
+                | 0x2109
+                | 0x2121
+                | 0x2215
+                | 0x221F
+                | 0x2223
+                | 0x2252
+                | 0x2266
+                | 0x2267
+                | 0x2295
+                | 0x22BF
+                | 0x2609
+                | 0x25BC
+                | 0x25BD
+        ) || (0x2170..=0x2179).contains(&cp)
+            || (0x2196..=0x2199).contains(&cp)
+            || (0x2550..=0x2573).contains(&cp)
+            || (0x2581..=0x258F).contains(&cp)
+            || (0x2593..=0x2595).contains(&cp)
+            || (0x25E2..=0x25E5).contains(&cp)
+        {
+            0
+        } else {
+            tbl_at(&mb_tables::UCS_A2_CP936, (cp - 0x2000) as usize)
+        }
+    } else if (0x3000..0x3000 + 982).contains(&cp) {
+        if cp == 0x30FB {
+            0xA1A4
+        } else if matches!(cp, 0x3006 | 0x3007 | 0x3012 | 0x3231 | 0x32A3)
+            || cp >= 0x3300
+            || (0x3018..=0x3040).contains(&cp)
+            || (0x309B..=0x309E).contains(&cp)
+            || (0x30FC..=0x30FE).contains(&cp)
+        {
+            0
+        } else {
+            tbl_at(&mb_tables::UCS_A3_CP936, (cp - 0x3000) as usize)
+        }
+    } else if (0x4E00..0x4E00 + 20904).contains(&cp) {
+        tbl_at(&mb_tables::UCS_I_GB2312, (cp - 0x4E00) as usize)
+    } else if (0xFF00..=0xFFFF).contains(&cp) {
+        match cp {
+            0xFF04 => 0xA1E7,
+            0xFF5E => 0xA1AB,
+            0xFF01..=0xFF5D => cp - 0xFF01 + 0xA3A1,
+            0xFFE0 | 0xFFE1 | 0xFFE3 | 0xFFE5 => {
+                tbl_at(&mb_tables::UCS_HFF_S_CP936, (cp - 0xFFE0) as usize)
+            }
+            _ => 0,
+        }
+    } else {
+        0
     };
-    let s = code & !0x8080;
-    (0x2121..=0x8080).contains(&s).then_some(s)
+    let s = s & !0x8080;
+    if (s == 0 && cp != 0) || (0x80..0x2121).contains(&s) {
+        return None;
+    }
+    Some(s)
 }
 
 fn jis_to_sjis(row: u32, cell: u32) -> (u8, u8) {
@@ -4485,33 +5116,46 @@ impl Encoder {
                 }
                 Some(())
             }
-            Kind::Big5 => {
-                let s = big5_encode(cp, e.name == "CP950")?;
-                if s <= 0x80 {
-                    self.out.push(s as u8);
-                } else {
-                    self.out.push((s >> 8) as u8);
-                    self.out.push(s as u8);
+            Kind::Gbk
+            | Kind::Gb18030
+            | Kind::Gb18030_2022
+            | Kind::Big5
+            | Kind::Cp950
+            | Kind::EucCn
+            | Kind::EucTw
+            | Kind::EucKr
+            | Kind::Uhc => {
+                let s = cjk_code(e.kind, cp)?;
+                match e.kind {
+                    // `mb_wchar_to_euctw`: only planes 2+ take the 0x8E form
+                    Kind::EucTw if s > 0x1FFFF => {
+                        self.out.extend_from_slice(&[
+                            0x8E,
+                            0xA0 + (s >> 16) as u8,
+                            ((s >> 8) & 0xFF) as u8 | 0x80,
+                            (s & 0xFF) as u8 | 0x80,
+                        ]);
+                    }
+                    Kind::EucTw if s >= 0x80 => {
+                        self.out.extend_from_slice(&[
+                            ((s >> 8) & 0xFF) as u8 | 0x80,
+                            (s & 0xFF) as u8 | 0x80,
+                        ]);
+                    }
+                    _ if s > 0xFFFFFF => {
+                        self.out.extend_from_slice(&[
+                            (s >> 24) as u8,
+                            (s >> 16) as u8,
+                            (s >> 8) as u8,
+                            s as u8,
+                        ]);
+                    }
+                    _ if s > 0xFF => {
+                        self.out.push((s >> 8) as u8);
+                        self.out.push(s as u8);
+                    }
+                    _ => self.out.push(s as u8),
                 }
-                Some(())
-            }
-            Kind::Gbk | Kind::Gb18030 | Kind::EucKr | Kind::Uhc => {
-                let rs = rs_encoding(e.kind).unwrap();
-                let c = char::from_u32(cp)?;
-                let mut buf = [0u8; 4];
-                // the `_to_vec_` helper writes into spare capacity only
-                let mut out = Vec::with_capacity(16);
-                let (r, _) = rs
-                    .new_encoder()
-                    .encode_from_utf8_to_vec_without_replacement(
-                        c.encode_utf8(&mut buf),
-                        &mut out,
-                        true,
-                    );
-                if matches!(r, EncoderResult::Unmappable(_)) || out.is_empty() {
-                    return None;
-                }
-                self.out.extend_from_slice(&out);
                 Some(())
             }
             Kind::Base64
