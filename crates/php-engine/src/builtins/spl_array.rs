@@ -305,6 +305,9 @@ fn asort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((o, _)) = this_data(vm) else {
         return Zval::Null;
     };
+    if sort_fn_missing(vm, "asort") {
+        return Zval::Null;
+    }
     let flags = match arg(args, 0) {
         Zval::Long(f) => f,
         _ => 0,
@@ -324,6 +327,9 @@ fn ksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((o, _)) = this_data(vm) else {
         return Zval::Null;
     };
+    if sort_fn_missing(vm, "ksort") {
+        return Zval::Null;
+    }
     let flags = match arg(args, 0) {
         Zval::Long(f) => f,
         _ => 0,
@@ -343,6 +349,9 @@ fn uasort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((o, _)) = this_data(vm) else {
         return Zval::Null;
     };
+    if sort_fn_missing(vm, "uasort") {
+        return Zval::Null;
+    }
     let cb = arg(args, 0);
     let call = match crate::builtins::array::prepare_cb(vm, &cb) {
         Some(c) => c,
@@ -360,6 +369,9 @@ fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((o, _)) = this_data(vm) else {
         return Zval::Null;
     };
+    if sort_fn_missing(vm, "uksort") {
+        return Zval::Null;
+    }
     let cb = arg(args, 0);
     let call = match crate::builtins::array::prepare_cb(vm, &cb) {
         Some(c) => c,
@@ -373,7 +385,18 @@ fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-/// `spl_array_method`: `nApplyCount` guards writes made from the comparator.
+/// `spl_array_method`: the global sort function must still exist (it can be
+/// removed with `disable_functions`); then `nApplyCount` guards writes.
+fn sort_fn_missing(vm: &mut Vm, name: &str) -> bool {
+    if vm.find_function(name.as_bytes()).is_some() {
+        return false;
+    }
+    vm.plain_error(format!(
+        "Cannot call method {name} when function {name} is disabled"
+    ));
+    true
+}
+
 fn sort_with(
     vm: &mut Vm,
     o: &ZObj,
@@ -400,6 +423,9 @@ fn natsort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some((o, _)) = this_data(vm) else {
         return Zval::Null;
     };
+    if sort_fn_missing(vm, "natsort") {
+        return Zval::Null;
+    }
     with_data(&o, |d| {
         let mut entries = Rc::make_mut(&mut d.storage).take_entries();
         entries.sort_by(|a, b| {
@@ -416,6 +442,9 @@ fn natcasesort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some((o, _)) = this_data(vm) else {
         return Zval::Null;
     };
+    if sort_fn_missing(vm, "natcasesort") {
+        return Zval::Null;
+    }
     with_data(&o, |d| {
         let mut entries = Rc::make_mut(&mut d.storage).take_entries();
         entries.sort_by(|a, b| {

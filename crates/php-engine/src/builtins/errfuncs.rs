@@ -589,6 +589,23 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
             crate::vm::gc::set_enabled(!matches!(value.trim(), "0" | "" | "off" | "Off" | "false"));
             vm.ini.insert(ZStr::from(name), ZStr::from(value));
         }
+        // zend_disable_functions: PHP_INI_SYSTEM, so only -d reaches it
+        "disable_functions" => {
+            for f in value.split([',', ' ']).filter(|f| !f.is_empty()) {
+                let lc = f.to_ascii_lowercase();
+                if matches!(lc.as_str(), "exit" | "die" | "clone") {
+                    vm.error_at(
+                        crate::vm::E::WARNING,
+                        &format!("Cannot disable function {f}()"),
+                        ZStr::from("Unknown"),
+                        0,
+                    );
+                    continue;
+                }
+                vm.builtin_fns.remove(lc.as_bytes());
+            }
+            vm.ini.insert(ZStr::from(name), ZStr::from(value));
+        }
         _ => {
             // only the startup ini scanner evaluates `|`, `&`, `^`, `~`, `!`
             let value = if literal {
