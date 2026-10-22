@@ -737,6 +737,20 @@ impl Stream {
             .map(|p| p.saturating_sub(unread))
     }
 
+    /// The OS descriptor behind a stream, when it has one (proc_open's
+    /// `php_stream_cast(PHP_STREAM_AS_FD)`).
+    pub fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        match &self.data {
+            StreamData::File(f) | StreamData::Duplex(f) => Some(f.as_raw_fd()),
+            StreamData::Popen { file, .. } => Some(file.as_raw_fd()),
+            StreamData::Stdin => Some(0),
+            StreamData::Stdout => Some(1),
+            StreamData::Stderr => Some(2),
+            _ => None,
+        }
+    }
+
     pub fn flush(&mut self) -> bool {
         match &mut self.data {
             StreamData::File(f) => f.flush().is_ok(),
