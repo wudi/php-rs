@@ -36,6 +36,12 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::spl_dllist::SPL_DOUBLY_LINKED_LIST,
     &super::spl_dllist::SPL_QUEUE,
     &super::spl_dllist::SPL_STACK,
+    &super::spl_storage::SPL_OBJECT_STORAGE,
+    &super::spl_fixed::SPL_FIXED_ARRAY,
+    &super::spl_heap::SPL_HEAP,
+    &super::spl_heap::SPL_MIN_HEAP,
+    &super::spl_heap::SPL_MAX_HEAP,
+    &super::spl_heap::SPL_PRIORITY_QUEUE,
     &super::spl_array::RECURSIVE_ARRAY_ITERATOR,
     &super::reflection::REFLECTION_CLASS,
     &super::reflection::REFLECTION_OBJECT,
@@ -244,7 +250,13 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
             if x.ce().lcname.as_bytes() == b"closure" {
                 return Some(if ZObj::ptr_eq(x, y) { 0 } else { 1 });
             }
-            let _ = vm;
+            // spl_object_storage_compare_objects: only the exact class
+            // compares by content; subclasses are uncomparable
+            if x.ce().lcname.as_bytes() == b"splobjectstorage"
+                && y.ce().lcname.as_bytes() == b"splobjectstorage"
+            {
+                return Some(super::spl_storage::compare_storages(vm, x, y));
+            }
             None
         }
         (Zval::Obj(x), _) | (_, Zval::Obj(x)) if x.ce().is_enum() => {
@@ -276,23 +288,90 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
     None
 }
 
-pub fn dim_read_hook(_vm: &mut Vm, _o: &ZObj, _d: &Zval, _is: bool) -> Option<Zval> {
+pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
+    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetget") {
+        // BP_VAR_IS on a missing index is uninitialized, not an exception
+        if is {
+            return Some(if super::spl_fixed::has_at(vm, o, d, false) {
+                super::spl_fixed::read_at(vm, o, d).unwrap_or(Zval::Null)
+            } else {
+                Zval::Undef
+            });
+        }
+        return Some(super::spl_fixed::read_at(vm, o, d).unwrap_or(Zval::Null));
+    }
+    if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
+        let Zval::Obj(key) = d.deref() else {
+            // zend_std_read_dimension -> offsetGet
+            return None;
+        };
+        return Some(super::spl_storage::read_dim(vm, o, &key, is));
+    }
     None
 }
 
-pub fn dim_write_fetch_hook(_vm: &mut Vm, _o: &ZObj, _d: &Zval) -> Option<Zval> {
+pub fn dim_write_fetch_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
+    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetget") {
+        return Some(super::spl_fixed::read_at(vm, o, d).unwrap_or(Zval::Null));
+    }
+    if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
+        let Zval::Obj(key) = d.deref() else {
+            return None;
+        };
+        // BP_VAR_W/RW return a non-reference copy (spl_object_storage_read_dimension)
+        let v = super::spl_storage::read_dim(vm, o, &key, false);
+        if vm.exception.is_none() && !matches!(v, Zval::Undef) {
+            vm.notice(format!(
+                "Indirect modification of overloaded element of {} has no effect",
+                o.class_name().to_string_lossy()
+            ));
+        }
+        return Some(v);
+    }
     None
 }
 
-pub fn dim_write_hook(_vm: &mut Vm, _o: &ZObj, _d: Option<&Zval>, _v: &Zval) -> bool {
+pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool {
+    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetset") {
+        super::spl_fixed::write_at(vm, o, d, v.clone());
+        return true;
+    }
+    if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_write_dim(o) {
+        match d.map(|d| d.deref()) {
+            Some(Zval::Obj(key)) => {
+                super::spl_storage::write_dim(vm, o, &key, v.clone());
+                return true;
+            }
+            _ => return false,
+        }
+    }
     false
 }
 
-pub fn dim_isset_hook(_vm: &mut Vm, _o: &ZObj, _d: &Zval, _empty: bool) -> Option<bool> {
+pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
+    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetexists") {
+        return Some(super::spl_fixed::has_at(vm, o, d, empty));
+    }
+    if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
+        let Zval::Obj(key) = d.deref() else {
+            return None;
+        };
+        return Some(super::spl_storage::has_dim(vm, o, &key, empty));
+    }
     None
 }
 
-pub fn dim_unset_hook(_vm: &mut Vm, _o: &ZObj, _d: &Zval) -> bool {
+pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
+    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetunset") {
+        super::spl_fixed::unset_at(vm, o, d);
+        return true;
+    }
+    if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_unset_dim(o) {
+        if let Zval::Obj(key) = d.deref() {
+            super::spl_storage::unset_dim(vm, o, &key);
+            return true;
+        }
+    }
     false
 }
 
@@ -304,6 +383,15 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(e);
     }
     if let Some(e) = super::datetime::clone_native(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::spl_storage::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::spl_fixed::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::spl_heap::clone_data(o) {
         return Some(e);
     }
     Some(match &*o.extra.borrow() {
@@ -334,7 +422,10 @@ pub fn in_clone_scope(vm: &Vm, o: &ZObj) -> bool {
 }
 
 pub fn has_native_iterator(o: &ZObj) -> bool {
-    super::spl_array::is_spl_array(o) || super::spl_dllist::is_dll(o)
+    super::spl_array::is_spl_array(o)
+        || super::spl_dllist::is_dll(o)
+        || super::spl_storage::is_storage(o)
+        || super::spl_heap::is_heap(o)
 }
 
 pub fn native_iterate(
@@ -362,6 +453,46 @@ pub fn native_iterate(
             };
             super::spl_dllist::advance(it, &mut cur, &mut pos, flags);
             if !f(vm, key, v) {
+                break;
+            }
+        }
+        return Some(());
+    }
+    if super::spl_heap::is_heap(it) {
+        // foreach on a heap consumes it: valid/current/key/next are the
+        // object's own methods (spl_heap_it_move_forward deletes the top)
+        loop {
+            if vm.exception.is_some() {
+                break;
+            }
+            if !super::spl_heap::iter_valid(it) {
+                break;
+            }
+            let k = super::spl_heap::iter_key(it);
+            let v = super::spl_heap::iter_current(vm, it);
+            if !f(vm, k, v) {
+                break;
+            }
+            if vm.exception.is_some() {
+                break;
+            }
+            super::spl_heap::iter_next(vm, it);
+        }
+        return Some(());
+    }
+    if super::spl_storage::is_storage(it) {
+        // rewind() first: the C iterator uses the object's own index
+        super::spl_storage::with_storage(it, |d| d.index = 0);
+        loop {
+            let Some(obj) = super::spl_storage::with_storage(it, |d| {
+                d.items.get(d.index).map(|(k, _, _)| k.clone())
+            })
+            .flatten() else {
+                break;
+            };
+            let k = super::spl_storage::with_storage(it, |d| d.index as i64).unwrap_or(0);
+            super::spl_storage::with_storage(it, |d| d.index += 1);
+            if !f(vm, Zval::Long(k), Zval::Obj(obj)) {
                 break;
             }
         }
