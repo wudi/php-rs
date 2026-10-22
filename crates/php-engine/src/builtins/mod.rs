@@ -21,6 +21,7 @@ pub mod hash;
 pub mod hashext;
 pub mod highlight;
 pub mod html;
+pub mod http;
 pub mod iconv;
 pub mod json;
 pub mod lazy;
@@ -169,6 +170,8 @@ pub struct ExtState {
     pub user_wrappers: Vec<ZStr>,
     /// `PG(have_called_openlog)`
     pub have_called_openlog: bool,
+    /// `BG(last_http_headers)`: the array the last http wrapper call filled
+    pub last_http_headers: Option<Zval>,
 }
 
 impl Default for ExtState {
@@ -216,6 +219,7 @@ impl Default for ExtState {
                 .collect(),
             user_wrappers: Vec::new(),
             have_called_openlog: false,
+            last_http_headers: None,
         }
     }
 }
@@ -257,6 +261,7 @@ pub fn register(vm: &mut Vm) {
         sockext::FUNCS,
         csv::FUNCS,
         fs::FUNCS,
+        http::FUNCS,
         curl::FUNCS,
     ];
     for t in tables {

@@ -100,6 +100,7 @@ fn make_stream(
             wrapper_type: None,
             wrapper_data: None,
             rbuf: Vec::new(),
+            dechunk: None,
             readpos: 0,
             writepos: 0,
             pending_read: None,
@@ -163,7 +164,7 @@ fn err_or_unknown(msg: &str) -> &str {
 
 /// The `ssl` options a stream's context carries (xp_ssl.c reads them from
 /// `PHP_STREAM_CONTEXT(stream)`).
-fn tls_options(vm: &Vm, ctx: &Option<Zval>, server: bool) -> net::TlsOptions {
+pub(crate) fn tls_options(vm: &Vm, ctx: &Option<Zval>, server: bool) -> net::TlsOptions {
     let mut o = if server {
         net::TlsOptions::server_default()
     } else {

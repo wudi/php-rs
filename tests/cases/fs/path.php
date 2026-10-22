@@ -1,5 +1,10 @@
 <?php
-function show($l, $v) { echo $l, " => "; var_export($v); echo "\n"; }
+function show($l, $v) {
+    // the probe dir is unique per run; mask it so both runs compare equal
+    global $d;
+    if (is_string($d) && is_string($v)) { $v = str_replace($d, 'PROBE', $v); }
+    echo $l, " => "; var_export($v); echo "\n";
+}
 
 foreach ([
     ["a/b/c.php", ""],
@@ -47,7 +52,7 @@ echo "flag f: "; var_export(pathinfo("a/b/c.php", PATHINFO_FILENAME)); echo "\n"
 echo "flag e: "; var_export(pathinfo("a/b/c", PATHINFO_EXTENSION)); echo "\n";
 echo "flag dot: "; var_export(pathinfo(".gitignore", PATHINFO_EXTENSION)); echo "\n";
 
-$d = sys_get_temp_dir() . "/fsprobe_path";
+$d = sys_get_temp_dir() . "/fsprobe_path_" . getmypid() . "_" . mt_rand();
 @mkdir($d);
 file_put_contents("$d/f.txt", "hi");
 chdir($d);

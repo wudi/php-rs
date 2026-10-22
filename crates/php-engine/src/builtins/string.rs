@@ -109,15 +109,15 @@ fn rawurldecode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// ext/standard/url.c:php_url_parse_ex2, goto targets turned into a mode.
 #[derive(Default)]
-struct UrlParts {
-    scheme: Option<Vec<u8>>,
-    host: Option<Vec<u8>>,
-    port: Option<u16>,
-    user: Option<Vec<u8>>,
-    pass: Option<Vec<u8>>,
-    path: Option<Vec<u8>>,
-    query: Option<Vec<u8>>,
-    fragment: Option<Vec<u8>>,
+pub(crate) struct UrlParts {
+    pub(crate) scheme: Option<Vec<u8>>,
+    pub(crate) host: Option<Vec<u8>>,
+    pub(crate) port: Option<u16>,
+    pub(crate) user: Option<Vec<u8>>,
+    pub(crate) pass: Option<Vec<u8>>,
+    pub(crate) path: Option<Vec<u8>>,
+    pub(crate) query: Option<Vec<u8>>,
+    pub(crate) fragment: Option<Vec<u8>>,
 }
 
 fn ctrl_strip(v: &[u8]) -> Vec<u8> {
@@ -154,7 +154,7 @@ enum Flow {
     Path(usize),
 }
 
-fn url_parse(s: &[u8]) -> Option<UrlParts> {
+pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts> {
     let ue = s.len();
     let mut ret = UrlParts::default();
     let mut has_port = false;

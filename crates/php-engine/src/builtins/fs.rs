@@ -303,49 +303,38 @@ fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         None
     };
-    let shown = String::from_utf8_lossy(&path);
     // the CLI has no request body, so php://input is an empty temp stream
     if path.as_slice().eq_ignore_ascii_case(b"php://input") {
         return Zval::Str(crate::zval::ZStr::empty());
     }
-    let f = match std::fs::File::open(os_path(&abs_path(vm, &path))) {
-        Ok(f) => f,
-        Err(e) => {
-            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
-            vm.warn(format!(
-                "file_get_contents({shown}): Failed to open stream: {text}"
-            ));
-            return Zval::Bool(false);
-        }
+    let ctx = if has_arg(args, 2) {
+        Some(arg(args, 2))
+    } else {
+        None
     };
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = f;
-    if offset > 0 && f.seek(SeekFrom::Start(offset as u64)).is_err() {
-        vm.warn(format!(
-            "file_get_contents(): Failed to seek to position {offset} in the stream"
-        ));
+    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "file_get_contents", &ctx)
+    else {
         return Zval::Bool(false);
-    }
-    if offset < 0 {
-        // streams.c:php_stream_seek: a negative position is an error, not a
-        // clamp; the warning names the requested offset, not the file size
-        let end = f.seek(SeekFrom::End(0)).unwrap_or(0) as i64;
-        if end + offset < 0 {
+    };
+    if offset != 0 {
+        let whence = if offset > 0 { 0 } else { 2 };
+        if !s.seek_sync(offset, whence, vm) {
+            drop(s);
             vm.warn(format!(
                 "file_get_contents(): Failed to seek to position {offset} in the stream"
             ));
             return Zval::Bool(false);
         }
-        let _ = f.seek(SeekFrom::Start((end + offset) as u64));
     }
+    let max = length.unwrap_or(u64::MAX);
     let mut buf = Vec::new();
-    let res = match length {
-        Some(n) => f.take(n).read_to_end(&mut buf),
-        None => f.read_to_end(&mut buf),
-    };
-    if res.is_err() {
-        vm.warn(format!("file_get_contents({shown}): Failed to read stream"));
-        return Zval::Bool(false);
+    while (buf.len() as u64) < max {
+        let n = (max - buf.len() as u64).min(8192) as usize;
+        match s.read_some(n, vm) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => buf.extend_from_slice(&b),
+            None => break, // copy_to_mem treats a failed read as end of data
+        }
     }
     Zval::Str(ZStr::new(buf))
 }
@@ -360,32 +349,28 @@ fn file_put_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let data = flatten_data(vm, &arg(args, 1));
     let append = flags & 8 != 0;
     let shown = String::from_utf8_lossy(&path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true);
-    if append {
-        opts.append(true);
+    let ctx = if has_arg(args, 3) {
+        Some(arg(args, 3))
     } else {
-        opts.truncate(true);
-    }
-    let mut f = match opts.open(os_path(&abs_path(vm, &path))) {
-        Ok(f) => f,
-        Err(e) => {
-            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
-            vm.warn(format!(
-                "file_put_contents({shown}): Failed to open stream: {text}"
-            ));
-            return Zval::Bool(false);
-        }
+        None
+    };
+    let mode: &[u8] = if append { b"ab" } else { b"wb" };
+    let Some(mut s) =
+        crate::builtins::streams::open_write(vm, &path, mode, "file_put_contents", &ctx)
+    else {
+        return Zval::Bool(false);
     };
     // LOCK_EX (2): best-effort exclusive lock around the write (file.c)
     if flags & 2 != 0 {
         use std::os::unix::io::AsRawFd;
-        let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        if let StreamData::File(f) = &s.data {
+            let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        }
     }
-    use std::io::Write;
-    match f.write_all(&data) {
-        Ok(()) => Zval::Long(data.len() as i64),
-        Err(_) => {
+    match s.write(&data, vm) {
+        Some(n) => Zval::Long(n as i64),
+        None => {
+            drop(s);
             vm.warn(format!(
                 "file_put_contents({shown}): Failed to write stream"
             ));
@@ -415,40 +400,26 @@ fn file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let shown = String::from_utf8_lossy(&path);
-    let bytes = match std::fs::read(os_path(&abs_path(vm, &path))) {
-        Ok(b) => b,
-        Err(e) => {
-            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
-            vm.warn(format!("file({shown}): Failed to open stream: {text}"));
-            return Zval::Bool(false);
-        }
+    let ctx = if has_arg(args, 2) {
+        Some(arg(args, 2))
+    } else {
+        None
     };
+    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "file", &ctx) else {
+        return Zval::Bool(false);
+    };
+    let mut bytes = Vec::new();
+    loop {
+        match s.read_some(8192, vm) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => bytes.extend_from_slice(&b),
+            None => break,
+        }
+    }
     let ignore_nl = flags & 2 != 0;
     let skip_empty = flags & 4 != 0;
     let mut lines = ZArray::new();
     for line in split_lines(&bytes) {
-        let trimmed = if ignore_nl {
-            line.strip_suffix(b"\n")
-                .unwrap_or(line)
-                .strip_suffix(b"\r")
-                .unwrap_or(line)
-        } else {
-            line
-        };
-        let trimmed = if ignore_nl {
-            let mut t = line;
-            if t.ends_with(b"\n") {
-                t = &t[..t.len() - 1];
-            }
-            if t.ends_with(b"\r") {
-                t = &t[..t.len() - 1];
-            }
-            t
-        } else {
-            line
-        };
-        let _ = trimmed;
         if skip_empty && trimmed_empty(line) {
             continue;
         }
@@ -495,18 +466,27 @@ fn trimmed_empty(line: &[u8]) -> bool {
 
 fn readfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    let shown = String::from_utf8_lossy(&path);
-    match std::fs::read(os_path(&abs_path(vm, &path))) {
-        Ok(b) => {
-            vm.output_write(&b);
-            Zval::Long(b.len() as i64)
-        }
-        Err(e) => {
-            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
-            vm.warn(format!("readfile({shown}): Failed to open stream: {text}"));
-            Zval::Bool(false)
+    let ctx = if has_arg(args, 2) {
+        Some(arg(args, 2))
+    } else {
+        None
+    };
+    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "readfile", &ctx) else {
+        return Zval::Bool(false);
+    };
+    let mut total = 0i64;
+    loop {
+        match s.read_some(8192, vm) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => {
+                total += b.len() as i64;
+                vm.output_write(&b);
+            }
+            // php_stream_passthru returns -1 only when nothing was read
+            None => return Zval::Long(if total == 0 { -1 } else { total }),
         }
     }
+    Zval::Long(total)
 }
 
 fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1046,13 +1026,117 @@ fn umask(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(old as i64)
 }
 
+/// `expand_filepath_ex` (main/fopen_wrappers.c:788): resolve a path against
+/// `relative_to` (the VM cwd when None). `CWD_FILEPATH` only follows the
+/// components that exist, so a nonexistent tail is kept verbatim; an empty
+/// path is an error.
+fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) -> Option<Vec<u8>> {
+    if path.is_empty() {
+        return None;
+    }
+    let full = match relative_to {
+        Some(dir) => {
+            let mut out = dir.to_vec();
+            if !out.ends_with(b"/") {
+                out.push(b'/');
+            }
+            out.extend_from_slice(path);
+            out
+        }
+        None => abs_path(vm, path),
+    };
+    expand_kept_tail(&full, 0)
+}
+
+/// The `CWD_FILEPATH` walk of `tsrm_realpath_r` (zend_virtual_cwd.c:489):
+/// existing components are canonicalized, the first one that is missing is
+/// kept as written along with everything after it, so `nope/../f.txt` survives
+/// while a trailing slash still requires the last component to be a directory.
+fn expand_kept_tail(path: &[u8], depth: u32) -> Option<Vec<u8>> {
+    if depth > 40 {
+        return None; // LINK_MAX
+    }
+    let comps: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    let trailing = path.ends_with(b"/");
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i < comps.len() {
+        let comp = comps[i];
+        if comp.is_empty() || comp == b"." {
+            i += 1;
+            continue;
+        }
+        if comp == b".." {
+            out.pop();
+            i += 1;
+            continue;
+        }
+        let mut cur = b"/".to_vec();
+        for c in &out {
+            cur.extend_from_slice(c);
+            cur.push(b'/');
+        }
+        cur.extend_from_slice(comp);
+        let md = std::fs::symlink_metadata(os_path(&cur)).ok();
+        match md {
+            Some(md) if md.file_type().is_symlink() => {
+                let target = std::fs::read_link(os_path(&cur)).ok()?;
+                let tb = target.as_os_str().as_bytes();
+                let mut rest = if tb.starts_with(b"/") {
+                    tb.to_vec()
+                } else {
+                    let mut j = cur[..cur.len() - comp.len()].to_vec();
+                    j.extend_from_slice(tb);
+                    j
+                };
+                for c in &comps[i + 1..] {
+                    rest.push(b'/');
+                    rest.extend_from_slice(c);
+                }
+                return expand_kept_tail(&rest, depth + 1);
+            }
+            Some(md) => {
+                // a non-final component has to be a directory
+                if i + 1 != comps.len() && !md.is_dir() {
+                    return None;
+                }
+                if trailing && i + 1 == comps.len() && !md.is_dir() {
+                    return None;
+                }
+                out.push(comp.to_vec());
+                i += 1;
+            }
+            None => {
+                // the first missing component is kept as written; the walk goes
+                // on so a later `..` can still pop it
+                out.push(comp.to_vec());
+                i += 1;
+            }
+        }
+    }
+    let mut res = b"/".to_vec();
+    for (n, c) in out.iter().enumerate() {
+        if n > 0 {
+            res.push(b'/');
+        }
+        res.extend_from_slice(c);
+    }
+    // virtual_file_ex's add_slash puts the trailing slash back
+    if trailing && res.last() != Some(&b'/') {
+        res.push(b'/');
+    }
+    Some(res)
+}
+
 fn link_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let target = path_bytes(vm, &arg(args, 0));
     let link = path_bytes(vm, &arg(args, 1));
-    match std::fs::hard_link(
-        os_path(&abs_path(vm, &target)),
-        os_path(&abs_path(vm, &link)),
-    ) {
+    // link.c:187: both paths must expand, then link(2) gets the original ones
+    if expand_filepath(vm, &target, None).is_none() || expand_filepath(vm, &link, None).is_none() {
+        vm.warn("link(): No such file or directory");
+        return Zval::Bool(false);
+    }
+    match std::fs::hard_link(os_path(&target), os_path(&link)) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
             let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
@@ -1065,8 +1149,21 @@ fn link_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn symlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let target = path_bytes(vm, &arg(args, 0));
     let link = path_bytes(vm, &arg(args, 1));
-    // symlink stores the target verbatim; only the link path is resolved
-    match std::os::unix::fs::symlink(os_path(&target), os_path(&abs_path(vm, &link))) {
+    // link.c:130: the link expands against the cwd, then the target expands
+    // relative to the link's directory; both must succeed
+    let Some(source) = expand_filepath(vm, &link, None) else {
+        vm.warn("symlink(): No such file or directory");
+        return Zval::Bool(false);
+    };
+    let mut dirname = source.clone();
+    let n = zend_dirname(&mut dirname);
+    dirname.truncate(n);
+    if expand_filepath(vm, &target, Some(&dirname)).is_none() {
+        vm.warn("symlink(): No such file or directory");
+        return Zval::Bool(false);
+    }
+    // symlink stores the target verbatim; the link path is the expanded one
+    match std::os::unix::fs::symlink(os_path(&target), os_path(&source)) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
             let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
@@ -1165,6 +1262,7 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                         wrapper_type: None,
                         wrapper_data: None,
                         rbuf: Vec::new(),
+                        dechunk: None,
                         readpos: 0,
                         writepos: 0,
                         pending_read: None,
@@ -1218,6 +1316,7 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             wrapper_type: None,
             wrapper_data: None,
             rbuf: Vec::new(),
+            dechunk: None,
             readpos: 0,
             writepos: 0,
             pending_read: None,

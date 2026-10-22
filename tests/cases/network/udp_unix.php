@@ -1,7 +1,12 @@
 <?php
 // udp:// and unix:///udg:// transports, plus stream_socket_sendto/recvfrom.
+// a per-run suffix keeps concurrent runs apart; it is masked out of the output
+// below so the reference and php-rs still compare equal
+$uniq = getmypid() . "-" . mt_rand();
 function norm(string $s): string
 {
+    global $uniq;
+    $s = str_replace($uniq, 'UNIQ', $s);
     $s = preg_replace('/resource\(\d+\)/', 'resource(N)', $s);
     $s = preg_replace('/Resource id #\d+/', 'Resource id #N', $s);
     return preg_replace('/127\.0\.0\.1:\d+/', '127.0.0.1:PORT', $s);
@@ -41,12 +46,12 @@ var_dump(stream_socket_sendto($c, "x", 0, $rname));
 var_dump(fwrite($u, "nope"));
 
 // unix stream sockets
-$path = sys_get_temp_dir() . "/php-rs-net-test.sock";
+$path = sys_get_temp_dir() . "/php-rs-net-test-$uniq.sock";
 @unlink($path);
 $s = stream_socket_server("unix://$path", $e, $m);
 var_dump(norm(print_r($s, true)), $e, $m);
 var_dump(stream_get_meta_data($s)["stream_type"]);
-var_dump(stream_socket_get_name($s, false));
+var_dump(norm(var_export(stream_socket_get_name($s, false), true)));
 $c = stream_socket_client("unix://$path", $e, $m, 2);
 var_dump(norm(print_r($c, true)), $e, $m);
 var_dump(stream_get_meta_data($c)["stream_type"]);
@@ -60,7 +65,7 @@ fclose($s);
 @unlink($path);
 
 // unix datagram sockets
-$upath = sys_get_temp_dir() . "/php-rs-net-test.udg";
+$upath = sys_get_temp_dir() . "/php-rs-net-test-$uniq.udg";
 @unlink($upath);
 $d = stream_socket_server("udg://$upath", $e, $m, STREAM_SERVER_BIND);
 var_dump(norm(print_r($d, true)), $e, $m);
@@ -75,11 +80,13 @@ fclose($dc);
 fclose($d);
 @unlink($upath);
 
-// binding twice fails; the unix failure text has no errno
-$path2 = sys_get_temp_dir() . "/php-rs-net-test2.sock";
+// binding twice fails; the unix failure text has no errno. The warning is
+// captured instead of printed because it embeds the per-run path.
+$path2 = sys_get_temp_dir() . "/php-rs-net-test2-$uniq.sock";
 @unlink($path2);
 $s1 = stream_socket_server("unix://$path2", $e, $m);
-$s2 = stream_socket_server("unix://$path2", $e, $m);
+$s2 = @stream_socket_server("unix://$path2", $e, $m);
+echo norm(error_get_last()["message"]), "\n";
 var_dump($s2, $e, $m);
 
 // shutdown constants: an invalid $how is a ValueError

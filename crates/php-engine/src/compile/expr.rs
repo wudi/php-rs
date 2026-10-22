@@ -207,7 +207,7 @@ impl<'e> Compiler<'e> {
                     self.emit_ext(Opcode::FetchR, n, Operand::Unused, t, FETCH_GLOBAL);
                     return Ok(t);
                 }
-                Ok(Operand::Cv(self.lookup_cv(name)))
+                Ok(Operand::Cv(self.var_read(name, line)))
             }
             ExprKind::VarVar(inner) => {
                 let n = self.compile_expr(inner)?;
@@ -342,6 +342,7 @@ impl<'e> Compiler<'e> {
                 // the silenced section (zend_compile_silence).
                 let v = match &a.kind {
                     ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
+                        self.var_read(n, a.line);
                         let lit = self.lit_str(n);
                         self.emit_tmp(Opcode::FetchR, lit, Operand::Unused)
                     }
@@ -1002,7 +1003,15 @@ impl<'e> Compiler<'e> {
                 Ok(self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused))
             }
             ExprKind::Var(n) if n == b"GLOBALS" => self.compile_expr(e),
-            ExprKind::Var(n) => Ok(Operand::Cv(self.lookup_cv(n))),
+            ExprKind::Var(n) => {
+                // BP_VAR_IS (isset/??) never warns
+                let cv = if is {
+                    self.lookup_cv(n)
+                } else {
+                    self.var_read(n, line)
+                };
+                Ok(Operand::Cv(cv))
+            }
             _ => {
                 // not delayable: compile now (calls, literals, ...)
                 let pending = std::mem::take(d);
@@ -1221,7 +1230,7 @@ impl<'e> Compiler<'e> {
                 "$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax",
                 line,
             ),
-            ExprKind::Var(n) => Ok(Operand::Cv(self.lookup_cv(n))),
+            ExprKind::Var(n) => Ok(Operand::Cv(self.var_write(n))),
             ExprKind::VarVar(_)
             | ExprKind::Dim(..)
             | ExprKind::Prop(..)
@@ -1257,7 +1266,7 @@ impl<'e> Compiler<'e> {
         let line = base.line;
         match &base.kind {
             ExprKind::Var(n) if n == b"this" => Ok(Operand::Unused),
-            ExprKind::Var(n) => Ok(Operand::Cv(self.lookup_cv(n))),
+            ExprKind::Var(n) => Ok(Operand::Cv(self.var_write(n))),
             ExprKind::VarVar(_)
             | ExprKind::Dim(..)
             | ExprKind::Prop(..)
@@ -1417,7 +1426,7 @@ impl<'e> Compiler<'e> {
                         line,
                     );
                 }
-                Ok(WTarget::Cv(self.lookup_cv(n)))
+                Ok(WTarget::Cv(self.var_write(n)))
             }
             ExprKind::VarVar(inner) => {
                 let n = self.compile_expr(inner)?;
@@ -1740,7 +1749,7 @@ impl<'e> Compiler<'e> {
         } else {
             match &source.kind {
                 ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
-                    Operand::Cv(self.lookup_cv(n))
+                    Operand::Cv(self.var_write(n))
                 }
                 ExprKind::Var(n) if n == b"this" => {
                     self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused)
@@ -2218,7 +2227,7 @@ impl<'e> Compiler<'e> {
             } else if Self::is_variable(v) && !Self::contains_nullsafe(v) {
                 match &v.kind {
                     ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
-                        let cv = self.lookup_cv(n);
+                        let cv = self.var_read(n, line);
                         self.emit_ext(
                             Opcode::SendVarEx,
                             Operand::Cv(cv),

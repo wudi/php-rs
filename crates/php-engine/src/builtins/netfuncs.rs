@@ -1565,7 +1565,10 @@ fn stream_copy_to_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     if pos > 0 {
-        let ok = stream_of(vm, &from).is_some_and(|mut s| s.seek_sync(pos, 0));
+        let ok = match stream_of(vm, &from) {
+            Some(mut s) => s.seek_sync(pos, 0, vm),
+            None => false,
+        };
         if !ok {
             vm.warn(format!(
                 "stream_copy_to_stream(): Failed to seek to position {pos} in the stream"

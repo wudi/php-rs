@@ -266,6 +266,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"syslog.ident" => "php",
         b"syslog.facility" => "LOG_USER",
         b"user_agent" => "",
+        b"from" => "",
         b"open_basedir" => "",
         b"disable_functions" => "",
         b"max_input_time" => "-1",

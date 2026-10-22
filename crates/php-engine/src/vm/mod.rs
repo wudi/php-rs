@@ -584,15 +584,17 @@ impl Vm {
         true
     }
 
-    /// Whether a boolean ini directive is on.
+    /// Whether a boolean ini directive is on. The map is sparse, so an unset
+    /// directive falls back to its registered default.
     pub fn ini_on(&self, name: &[u8]) -> bool {
-        match self.ini.get(name) {
-            Some(v) => !matches!(
-                v.as_bytes(),
-                b"" | b"0" | b"off" | b"Off" | b"false" | b"no" | b"none"
-            ),
-            None => false,
-        }
+        let v = match self.ini.get(name) {
+            Some(v) => v.as_bytes(),
+            None => match crate::builtins::errfuncs::ini_default(name) {
+                Some(d) => d.as_bytes(),
+                None => return false,
+            },
+        };
+        !matches!(v, b"" | b"0" | b"off" | b"Off" | b"false" | b"no" | b"none")
     }
 
     /// Current file and line (of the innermost user frame).

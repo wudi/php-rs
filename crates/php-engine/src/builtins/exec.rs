@@ -433,8 +433,19 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let fd = *fd as usize;
         let v = v.deref();
         let Some(a) = v.as_arr().cloned() else {
-            vm.arg_value_error(2, "must only contain arrays and streams");
-            return Zval::Bool(false);
+            // proc_open.c:1315: a stream is dup'd onto the child's fd
+            if !matches!(v, Zval::Resource(_)) {
+                vm.arg_value_error(2, "must only contain arrays and streams");
+                return Zval::Bool(false);
+            }
+            let raw = crate::resource::stream_of(vm, &v).and_then(|s| s.as_raw_fd());
+            match raw.and_then(|raw| dup_fd(vm, raw, fd)) {
+                Some(f) => {
+                    entries.push((fd, ProcDesc::Raw(f)));
+                    continue;
+                }
+                None => return Zval::Bool(false),
+            }
         };
         // proc_open.c:832 get_string_parameter
         let Some(t) = a.get_int(0).map(|z| vm.zval_to_bytes_silent(&z.deref())) else {
@@ -695,6 +706,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     wrapper_type: None,
                     wrapper_data: None,
                     rbuf: Vec::new(),
+                    dechunk: None,
                     readpos: 0,
                     writepos: 0,
                     pending_read: None,
@@ -723,6 +735,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     wrapper_type: None,
                     wrapper_data: None,
                     rbuf: Vec::new(),
+                    dechunk: None,
                     readpos: 0,
                     writepos: 0,
                     pending_read: None,
@@ -1047,6 +1060,7 @@ fn popen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             wrapper_type: None,
             wrapper_data: None,
             rbuf: Vec::new(),
+            dechunk: None,
             readpos: 0,
             writepos: 0,
             pending_read: None,

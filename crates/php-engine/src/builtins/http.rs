@@ -1,0 +1,1064 @@
+//! ext/standard/http_fopen_wrapper.c: the `http://` and `https://` wrapper.
+
+use std::rc::Rc;
+
+use super::context::get_option;
+use super::streams::Opened;
+use crate::array::ZArray;
+use crate::func::BuiltinFn;
+use crate::net;
+use crate::resource::StreamData;
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+const REDIRECT_MAX: i64 = 20;
+const MAX_LOCATION: usize = 8182;
+/// `sizeof(tmp_line) - 1` for the status line
+const STATUS_MAX: usize = 127;
+/// `(double) PHP_TIMEOUT_ULL_MAX / 1000000.0`
+const TIMEOUT_MAX: f64 = u64::MAX as f64 / 1000000.0;
+
+const HEADER_INIT: u32 = 1;
+const REDIRECTED: u32 = 2;
+const KEEP_METHOD: u32 = 4;
+const STRIP_AUTH: u32 = 8;
+
+const H_USER_AGENT: u32 = 1;
+const H_HOST: u32 = 2;
+const H_AUTH: u32 = 4;
+const H_FROM: u32 = 8;
+const H_CONTENT_LENGTH: u32 = 16;
+const H_TYPE: u32 = 32;
+const H_CONNECTION: u32 = 64;
+
+/// The `dechunk` read filter's state machine (ext/standard/filters.c:1699).
+#[derive(Clone, Copy, PartialEq)]
+enum DState {
+    SizeStart,
+    Size,
+    SizeExt,
+    SizeCr,
+    SizeLf,
+    Body,
+    BodyCr,
+    BodyLf,
+    Trailer,
+    Error,
+}
+
+#[derive(Clone)]
+pub struct Dechunk {
+    state: DState,
+    size: usize,
+}
+
+impl Dechunk {
+    fn new() -> Dechunk {
+        Dechunk {
+            state: DState::SizeStart,
+            size: 0,
+        }
+    }
+
+    /// Decode one buffer, carrying the state machine across calls.
+    pub fn feed(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let end = input.len();
+        let mut p = 0;
+        while p < end {
+            match self.state {
+                DState::SizeStart | DState::Size => {
+                    if self.state == DState::SizeStart {
+                        self.size = 0;
+                    }
+                    while p < end {
+                        let c = input[p];
+                        let digit = match c {
+                            b'0'..=b'9' => Some(c - b'0'),
+                            b'A'..=b'F' => Some(c - b'A' + 10),
+                            b'a'..=b'f' => Some(c - b'a' + 10),
+                            _ => None,
+                        };
+                        let Some(d) = digit else {
+                            self.state = if self.state == DState::SizeStart {
+                                DState::Error
+                            } else {
+                                DState::SizeExt
+                            };
+                            break;
+                        };
+                        if self.size > usize::MAX / 16 {
+                            self.state = DState::Error;
+                            break;
+                        }
+                        self.size = self.size * 16 + d as usize;
+                        self.state = DState::Size;
+                        p += 1;
+                    }
+                    if self.state == DState::Error {
+                        continue;
+                    }
+                    if p == end {
+                        return out;
+                    }
+                    self.state = DState::SizeExt;
+                }
+                DState::SizeExt => {
+                    while p < end && input[p] != b'\r' && input[p] != b'\n' {
+                        p += 1;
+                    }
+                    if p == end {
+                        return out;
+                    }
+                    self.state = DState::SizeCr;
+                }
+                DState::SizeCr => {
+                    if input[p] == b'\r' {
+                        p += 1;
+                        if p == end {
+                            self.state = DState::SizeLf;
+                            return out;
+                        }
+                    }
+                    self.state = DState::SizeLf;
+                }
+                DState::SizeLf => {
+                    if input[p] == b'\n' {
+                        p += 1;
+                        if self.size == 0 {
+                            self.state = DState::Trailer;
+                            continue;
+                        }
+                        if p == end {
+                            self.state = DState::Body;
+                            return out;
+                        }
+                    } else {
+                        self.state = DState::Error;
+                        continue;
+                    }
+                    self.state = DState::Body;
+                }
+                DState::Body => {
+                    let avail = end - p;
+                    if avail >= self.size {
+                        out.extend_from_slice(&input[p..p + self.size]);
+                        p += self.size;
+                        if p == end {
+                            self.state = DState::BodyCr;
+                            return out;
+                        }
+                    } else {
+                        out.extend_from_slice(&input[p..]);
+                        self.size -= avail;
+                        return out;
+                    }
+                    self.state = DState::BodyCr;
+                }
+                DState::BodyCr => {
+                    if input[p] == b'\r' {
+                        p += 1;
+                        if p == end {
+                            self.state = DState::BodyLf;
+                            return out;
+                        }
+                    }
+                    self.state = DState::BodyLf;
+                }
+                DState::BodyLf => {
+                    if input[p] == b'\n' {
+                        p += 1;
+                        self.state = DState::SizeStart;
+                        continue;
+                    }
+                    self.state = DState::Error;
+                }
+                DState::Trailer => p = end,
+                DState::Error => {
+                    out.extend_from_slice(&input[p..]);
+                    return out;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A connected http response before it is wrapped in a `Stream`.
+struct HttpStream {
+    sock: net::NetSocket,
+    /// the response body that arrived together with the headers
+    rbuf: Vec<u8>,
+    dechunk: Option<Dechunk>,
+}
+
+/// `php_stream_url_wrap_http` (http_fopen_wrapper.c:1279).
+pub(crate) fn open_http(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    ctx: &Option<Zval>,
+    fname: &str,
+) -> Result<Opened, Vec<String>> {
+    // zval_ptr_dtor(&BG(last_http_headers)); ZVAL_UNDEF(...)
+    vm.ext.last_http_headers = None;
+    let mut headers = ZArray::new();
+    let mut errors = Vec::new();
+    let mut sent = false;
+    let r = wrap(
+        vm,
+        path,
+        mode,
+        ctx,
+        fname,
+        REDIRECT_MAX,
+        HEADER_INIT,
+        &mut headers,
+        &mut errors,
+        &mut sent,
+    );
+    // `if (!Z_ISUNDEF_P(headers))`: the array exists once the request was sent
+    if sent {
+        let arr = Zval::arr(headers);
+        vm.ext.last_http_headers = Some(arr.clone());
+        set_local_var(vm, b"http_response_header", arr.clone());
+        if let Some(h) = r {
+            let mut o = Opened::new(
+                StreamData::Net(h.sock),
+                Some("http"),
+                "tcp_socket/ssl",
+                mode,
+            );
+            o.wrapper_data = Some(Rc::new(vec![(ZStr::from("wrapper_data"), arr)]));
+            o.rbuf = h.rbuf;
+            o.dechunk = h.dechunk;
+            o.context = ctx.clone();
+            return Ok(o);
+        }
+    }
+    match r {
+        Some(_) => unreachable!(),
+        None => Err(errors),
+    }
+}
+
+/// `zend_set_local_var_str(name, ..., value, 0)`: write the variable only if
+/// the nearest user frame already has a slot for it.
+fn set_local_var(vm: &mut Vm, name: &[u8], v: Zval) {
+    let Some(fi) = vm.user_frame_idx() else {
+        return;
+    };
+    let exists = {
+        let f = &vm.frames[fi];
+        f.oa.as_ref().is_some_and(|oa| oa.var_index(name).is_some())
+            || f.sym.as_ref().is_some_and(|s| s.get_str(name).is_some())
+    };
+    if exists {
+        *vm.var_slot(fi, name) = v;
+    }
+}
+
+/// `php_stream_url_wrap_http_ex`.
+#[allow(clippy::too_many_arguments)]
+fn wrap(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    ctx: &Option<Zval>,
+    fname: &str,
+    redirect_max: i64,
+    flags: u32,
+    headers: &mut ZArray,
+    errors: &mut Vec<String>,
+    sent: &mut bool,
+) -> Option<HttpStream> {
+    if redirect_max < 1 {
+        errors.push("Redirection limit reached, aborting".into());
+        return None;
+    }
+    let header_init = flags & HEADER_INIT != 0;
+    let redirected = flags & REDIRECTED != 0;
+    let keep_method = flags & KEEP_METHOD != 0;
+
+    let u = super::string::url_parse(path)?;
+    let scheme = u.scheme.clone().unwrap_or_default();
+    let use_ssl = scheme.len() > 4 && scheme[4] == b's';
+    if mode.iter().any(|c| b"awx+".contains(c)) {
+        errors.push("HTTP wrapper does not support writeable connections".into());
+        return None;
+    }
+    let request_fulluri = opt(vm, ctx, "request_fulluri").is_some_and(|v| truthy(&v));
+    if request_fulluri && path.iter().any(|&c| c == b'\n' || c == b'\r') {
+        errors.push("HTTP wrapper full URI path does not allow CR or LF characters".into());
+        return None;
+    }
+    let host = u.host.clone().unwrap_or_default();
+    let port = match u.port {
+        Some(p) if p != 0 => p,
+        _ => {
+            if use_ssl {
+                443
+            } else {
+                80
+            }
+        }
+    };
+
+    let timeout = match opt(vm, ctx, "timeout") {
+        Some(v) => {
+            let d = crate::vm::ops::to_double(&v);
+            if d > TIMEOUT_MAX {
+                errors.push(format!("timeout must be lower than {}", TIMEOUT_MAX as u64));
+                return None;
+            }
+            net::dur(d as i64, ((d - (d as i64) as f64) * 1_000_000.0) as i64)
+        }
+        None => {
+            let secs = ini_str(vm, "default_socket_timeout")
+                .parse::<f64>()
+                .unwrap_or(60.0);
+            net::dur(secs as i64, 0)
+        }
+    };
+
+    // php_stream_xport_create(STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT)
+    let sock = match net::connect(net::Family::Tcp, &host, port, Some(timeout)) {
+        Ok(s) => s,
+        Err((_, msg)) => {
+            // streams.c prints a resolution failure as its own warning first
+            if msg.starts_with("php_network_getaddresses:") {
+                vm.warn(format!("{fname}(): {msg}"));
+            }
+            errors.push(msg);
+            return None;
+        }
+    };
+    let sock = if use_ssl {
+        let net::Sock::Tcp(s) = sock else {
+            unreachable!()
+        };
+        let o = super::sockets::tls_options(vm, ctx, false);
+        let cfg = match net::client_config(&o) {
+            Ok(c) => c,
+            Err(e) => {
+                vm.warn(format!("{fname}(): {e}"));
+                vm.warn(format!("{fname}(): Failed to enable crypto"));
+                return None;
+            }
+        };
+        let name = o.peer_name.clone().unwrap_or_else(|| {
+            String::from_utf8_lossy(&host)
+                .trim_end_matches('.')
+                .to_string()
+        });
+        match net::tls_handshake(s, name.as_bytes(), cfg, Some(timeout)) {
+            Ok(t) => net::Sock::Tls(Box::new(t)),
+            Err((_, _, msg)) => {
+                vm.warn(format!("{fname}(): {msg}"));
+                vm.warn(format!("{fname}(): Failed to enable crypto"));
+                return None;
+            }
+        }
+    } else {
+        sock
+    };
+    let mut sock = net::NetSocket::new(sock);
+    sock.timeout = Some(timeout);
+
+    let redirect_max = if header_init {
+        match opt(vm, ctx, "max_redirects") {
+            Some(v) => crate::vm::ops::to_long(&v),
+            None => redirect_max,
+        }
+    } else {
+        redirect_max
+    };
+
+    // ---- request -----------------------------------------------------------
+    let mut req: Vec<u8> = Vec::new();
+    let mut custom_method = false;
+    if let Some(Zval::Str(m)) = opt(vm, ctx, "method") {
+        let m = m.as_bytes();
+        if !m.is_empty() && (!redirected || keep_method || m == b"GET" || m == b"HEAD") {
+            custom_method = true;
+            req.extend_from_slice(m);
+            req.push(b' ');
+        }
+    }
+    if !custom_method {
+        req.extend_from_slice(b"GET ");
+    }
+    if request_fulluri {
+        req.extend_from_slice(path);
+    } else {
+        match &u.path {
+            Some(p) if !p.is_empty() => req.extend_from_slice(p),
+            _ => req.push(b'/'),
+        }
+        if let Some(q) = &u.query {
+            req.push(b'?');
+            req.extend_from_slice(q);
+        }
+    }
+    match opt(vm, ctx, "protocol_version") {
+        Some(v) => req.extend_from_slice(
+            format!(" HTTP/{:.1}\r\n", crate::vm::ops::to_double(&v)).as_bytes(),
+        ),
+        None => req.extend_from_slice(b" HTTP/1.1\r\n"),
+    }
+
+    let mut have = 0u32;
+    let mut user_headers: Option<Vec<u8>> = None;
+    if let Some(hv) = opt(vm, ctx, "header") {
+        let raw = match &hv {
+            Zval::Arr(a) => {
+                let mut s = Vec::new();
+                for (_, v) in a.iter() {
+                    if let Zval::Str(x) = v {
+                        s.extend_from_slice(x.as_bytes());
+                        s.extend_from_slice(b"\r\n");
+                    }
+                }
+                Some(s)
+            }
+            Zval::Str(s) if !s.is_empty() => Some(s.as_bytes().to_vec()),
+            _ => None,
+        };
+        if let Some(mut raw) = raw {
+            php_trim(&mut raw);
+            if !raw.is_empty() {
+                let mut lc = raw.to_ascii_lowercase();
+                if !header_init && !keep_method {
+                    strip_header(&mut raw, &mut lc, b"content-length");
+                    strip_header(&mut raw, &mut lc, b"content-type");
+                }
+                if flags & STRIP_AUTH != 0 {
+                    strip_header(&mut raw, &mut lc, b"authorization");
+                    strip_header(&mut raw, &mut lc, b"cookie");
+                    strip_header(&mut raw, &mut lc, b"proxy-authorization");
+                }
+                if !raw.is_empty() {
+                    for (bit, name) in [
+                        (H_USER_AGENT, "user-agent:"),
+                        (H_HOST, "host:"),
+                        (H_FROM, "from:"),
+                        (H_AUTH, "authorization:"),
+                        (H_CONTENT_LENGTH, "content-length:"),
+                        (H_TYPE, "content-type:"),
+                        (H_CONNECTION, "connection:"),
+                    ] {
+                        if check_has_header(&lc, name.as_bytes()) {
+                            have |= bit;
+                        }
+                    }
+                    user_headers = Some(raw);
+                }
+            }
+        }
+    }
+
+    // Authorization from the URL's userinfo
+    if have & H_AUTH == 0
+        && let Some(user) = &u.user
+    {
+        let mut scratch = super::string::url_decode(user, false);
+        scratch.push(b':');
+        if let Some(p) = &u.pass {
+            scratch.extend_from_slice(&super::string::url_decode(p, false));
+        }
+        req.extend_from_slice(b"Authorization: Basic ");
+        req.extend_from_slice(&b64(&scratch));
+        req.extend_from_slice(b"\r\n");
+    }
+    if have & H_FROM == 0 {
+        let from = ini_str(vm, "from");
+        if !from.is_empty() {
+            req.extend_from_slice(b"From: ");
+            req.extend_from_slice(from.as_bytes());
+            req.extend_from_slice(b"\r\n");
+        }
+    }
+    if have & H_HOST == 0 {
+        req.extend_from_slice(b"Host: ");
+        req.extend_from_slice(&host);
+        if (use_ssl && port != 443) || (!use_ssl && port != 80) {
+            req.extend_from_slice(format!(":{port}").as_bytes());
+        }
+        req.extend_from_slice(b"\r\n");
+    }
+    if have & H_CONNECTION == 0 {
+        req.extend_from_slice(b"Connection: close\r\n");
+    }
+    let ua = match opt(vm, ctx, "user_agent") {
+        Some(Zval::Str(s)) => Some(s.as_bytes().to_vec()),
+        _ => {
+            let ua = ini_str(vm, "user_agent");
+            if ua.is_empty() {
+                None
+            } else {
+                Some(ua.into_bytes())
+            }
+        }
+    };
+    if have & H_USER_AGENT == 0
+        && let Some(ua) = ua.filter(|u| !u.is_empty())
+    {
+        req.extend_from_slice(b"User-Agent: ");
+        req.extend_from_slice(&ua);
+        req.extend_from_slice(b"\r\n");
+    }
+    let content = match opt(vm, ctx, "content") {
+        Some(Zval::Str(s)) if !s.is_empty() => Some(s.as_bytes().to_vec()),
+        _ => None,
+    };
+    if let Some(uh) = &user_headers {
+        // bug #44603: Content-Length has to precede the user's Content-Type
+        if (header_init || keep_method)
+            && have & H_CONTENT_LENGTH == 0
+            && let Some(c) = &content
+        {
+            req.extend_from_slice(format!("Content-Length: {}\r\n", c.len()).as_bytes());
+            have |= H_CONTENT_LENGTH;
+        }
+        req.extend_from_slice(uh);
+        req.extend_from_slice(b"\r\n");
+    }
+    if (header_init || keep_method) && content.is_some() {
+        let c = content.as_ref().unwrap();
+        if have & H_CONTENT_LENGTH == 0 {
+            req.extend_from_slice(format!("Content-Length: {}\r\n", c.len()).as_bytes());
+        }
+        if have & H_TYPE == 0 {
+            req.extend_from_slice(b"Content-Type: application/x-www-form-urlencoded\r\n");
+            vm.notice(format!(
+                "{fname}(): Content-type not specified assuming application/x-www-form-urlencoded"
+            ));
+        }
+        req.extend_from_slice(b"\r\n");
+        req.extend_from_slice(c);
+    } else {
+        req.extend_from_slice(b"\r\n");
+    }
+
+    let _ = sock.write(&req);
+    *sent = true;
+
+    // ---- response ----------------------------------------------------------
+    let mut rd = Rd {
+        sock,
+        buf: Vec::new(),
+        pos: 0,
+        eof: false,
+    };
+    let mut raw_status = match rd.line(Some(STATUS_MAX)) {
+        Some(l) => l,
+        None => {
+            errors.push("HTTP request failed!".into());
+            return None;
+        }
+    };
+    let mut code = atoi9(&raw_status);
+    let ignore_errors = opt(vm, ctx, "ignore_errors").is_some_and(|v| truthy(&v));
+    let mut reqok = ignore_errors;
+    if (100..200).contains(&code) && code != 101 {
+        // skip ahead to the "real" status (RFC 7231)
+        let mut line = raw_status.clone();
+        while !rd.eof {
+            let Some(l) = rd.line(Some(STATUS_MAX)) else {
+                break;
+            };
+            line = l;
+            // sizeof("HTTP/1") - 1 == 6
+            if line.len() >= 6 && line[..6].eq_ignore_ascii_case(b"HTTP/1") {
+                break;
+            }
+        }
+        code = if line.len() > 9 { atoi9(&line) } else { 0 };
+        // the skipped-to line replaces the informational one everywhere
+        raw_status = line;
+    }
+    if raw_status.last() != Some(&b'\n') {
+        // read and discard the rest of the status line
+        let _ = rd.line(None);
+    }
+    if (200..400).contains(&code) {
+        reqok = true;
+    }
+    // the array entry loses one trailing \n and an optional \r; the raw line
+    // (CRLF included) is what the failure message prints
+    headers.push(Zval::Str(ZStr::new(trim_status(&raw_status))));
+
+    let mut st = HState {
+        follow_location: true,
+        location: None,
+        dechunk: None,
+    };
+    let mut pending: Option<Vec<u8>> = None;
+    while !rd.eof {
+        let Some(mut line) = rd.line(None) else { break };
+        let last_line = if line.first() == Some(&b'\r') {
+            if line.get(1) != Some(&b'\n') {
+                errors.push("HTTP invalid header name (cannot start with CR character)!".into());
+                return None;
+            }
+            true
+        } else {
+            line.first() == Some(&b'\n')
+        };
+        // the trim is in place before the line is parsed *and* stored
+        let mut had_space = false;
+        if !last_line {
+            if pending.is_none() && (line.first() == Some(&b' ') || line.first() == Some(&b'\t')) {
+                errors.push("HTTP invalid response format (folding header at the start)!".into());
+                return None;
+            }
+            had_space = trim_trailing(&mut line);
+        }
+        if let Some(p) = pending.take() {
+            match parse_header(
+                &p,
+                Some((&line, had_space)),
+                &mut st,
+                ctx,
+                vm,
+                code,
+                headers,
+            ) {
+                Parsed::Fold(p) => {
+                    pending = Some(p);
+                    continue;
+                }
+                Parsed::Done => {}
+                Parsed::Error(e) => {
+                    errors.push(e);
+                    return None;
+                }
+            }
+        }
+        if last_line {
+            break;
+        }
+        pending = Some(line);
+    }
+    if let Some(p) = pending
+        && let Parsed::Error(e) = parse_header(&p, None, &mut st, ctx, vm, code, headers)
+    {
+        errors.push(e);
+        return None;
+    }
+
+    if !reqok || (st.location.is_some() && st.follow_location) {
+        // a redirect is followed unless the caller said no, or asked to see
+        // the error and has no redirect budget left
+        if !st.follow_location || (ignore_errors && redirect_max <= 1) {
+            // fall through to the live stream
+        } else if let Some(loc) = st.location.take() {
+            let new_path = redirect_path(&u, use_ssl, port, &loc);
+            let Some(new_u) = super::string::url_parse(&new_path) else {
+                errors.push(format!(
+                    "Invalid redirect URL! {}",
+                    String::from_utf8_lossy(&new_path)
+                ));
+                return None;
+            };
+            let default_port = if use_ssl { 443 } else { 80 };
+            let same_origin = u.scheme.is_some()
+                && new_u.scheme.is_some()
+                && eq_ci(u.scheme.as_ref().unwrap(), new_u.scheme.as_ref().unwrap())
+                && u.host.is_some()
+                && new_u.host.is_some()
+                && eq_ci(u.host.as_ref().unwrap(), new_u.host.as_ref().unwrap())
+                && u.port.filter(|&p| p != 0).unwrap_or(default_port)
+                    == new_u.port.filter(|&p| p != 0).unwrap_or(default_port);
+            let mut new_flags = REDIRECTED | (flags & STRIP_AUTH);
+            if !same_origin {
+                new_flags |= STRIP_AUTH;
+            }
+            if code == 307 || code == 308 {
+                new_flags |= KEEP_METHOD;
+            }
+            return wrap(
+                vm,
+                &new_path,
+                mode,
+                ctx,
+                fname,
+                redirect_max - 1,
+                new_flags,
+                headers,
+                errors,
+                sent,
+            );
+        } else {
+            errors.push(format!(
+                "HTTP request failed! {}",
+                String::from_utf8_lossy(&raw_status)
+            ));
+            return None;
+        }
+    }
+
+    // the leftover read-ahead is the new buffer; the dechunk filter appended
+    // after the headers runs over it immediately
+    let mut rbuf = rd.buf[rd.pos..].to_vec();
+    if let Some(f) = &mut st.dechunk {
+        rbuf = f.feed(&rbuf);
+    }
+    Some(HttpStream {
+        sock: rd.sock,
+        rbuf,
+        dechunk: st.dechunk,
+    })
+}
+
+/// State carried across the header lines of one response.
+struct HState {
+    follow_location: bool,
+    location: Option<Vec<u8>>,
+    dechunk: Option<Dechunk>,
+}
+
+enum Parsed {
+    Done,
+    Fold(Vec<u8>),
+    Error(String),
+}
+
+/// `php_stream_http_response_headers_parse` (http_fopen_wrapper.c:240).
+#[allow(clippy::too_many_arguments)]
+fn parse_header(
+    pending: &[u8],
+    next: Option<(&[u8], bool)>,
+    st: &mut HState,
+    ctx: &Option<Zval>,
+    vm: &mut Vm,
+    code: i32,
+    headers: &mut ZArray,
+) -> Parsed {
+    if let Some((n, had_space)) = next
+        && n.first().is_some_and(|&c| c != b'\n' && c != b'\r')
+    {
+        if n.is_empty() {
+            // only spaces: an empty folding header
+            if had_space {
+                return Parsed::Fold(pending.to_vec());
+            }
+        } else if n[0] == b' ' || n[0] == b'\t' {
+            let s = n.iter().position(|&c| c != b' ' && c != b'\t').unwrap();
+            let mut folded = pending.to_vec();
+            folded.push(b' ');
+            folded.extend_from_slice(&n[s..]);
+            return Parsed::Fold(folded);
+        }
+    }
+    let Some(colon) = pending.iter().position(|&b| b == b':') else {
+        return Parsed::Error("HTTP invalid response format (no colon in header line)!".into());
+    };
+    // `last_header_line + 1`: a space in the first position is not checked
+    if pending[1..colon].iter().any(|&b| b == b' ' || b == b'\t') {
+        return Parsed::Error("HTTP invalid response format (space in header name)!".into());
+    }
+    let mut value = &pending[colon + 1..];
+    while value.first().is_some_and(|&c| c == b' ' || c == b'\t') {
+        value = &value[1..];
+    }
+
+    let mut store = true;
+    if starts_ci(pending, b"Location:") {
+        st.follow_location = match opt(vm, ctx, "follow_location") {
+            Some(v) => truthy(&v),
+            None => (300..304).contains(&code) || code == 307 || code == 308,
+        };
+        if value.len() > MAX_LOCATION {
+            return Parsed::Error(format!(
+                "HTTP Location header size is over the limit of {MAX_LOCATION} bytes"
+            ));
+        }
+        st.location = Some(value.to_vec());
+    } else if starts_ci(pending, b"Transfer-Encoding:") && starts_ci(value, b"Chunked") {
+        let decode = opt(vm, ctx, "auto_decode").is_none_or(|v| truthy(&v));
+        if decode {
+            st.dechunk = Some(Dechunk::new());
+            store = false;
+        }
+    }
+    if store {
+        headers.push(Zval::Str(ZStr::new(pending.to_vec())));
+    }
+    Parsed::Done
+}
+
+/// The redirect target for a `Location` header (http_fopen_wrapper.c:1120).
+fn redirect_path(u: &super::string::UrlParts, use_ssl: bool, port: u16, loc: &[u8]) -> Vec<u8> {
+    let absolute = loc.len() >= 8
+        && [b"http://".as_slice(), b"https://", b"ftp://", b"ftps://"]
+            .iter()
+            .any(|p| loc[..p.len()].eq_ignore_ascii_case(p));
+    if absolute {
+        return loc.to_vec();
+    }
+    let loc_path = if loc.first() == Some(&b'/') {
+        loc.to_vec()
+    } else if loc.len() > 1 && u.path.is_some() {
+        // the directory of the current path, trailing slash forced
+        let p = u.path.as_deref().unwrap();
+        let dir = match p.iter().rposition(|&b| b == b'/') {
+            Some(i) => p[..=i].to_vec(),
+            None => b"/".to_vec(),
+        };
+        if dir == b"/" {
+            [dir.as_slice(), loc].concat()
+        } else {
+            [dir.as_slice(), b"/", loc].concat()
+        }
+    } else {
+        [b"/".as_slice(), loc].concat()
+    };
+    let mut out = u.scheme.as_deref().unwrap_or(b"http").to_vec();
+    out.extend_from_slice(b"://");
+    out.extend_from_slice(u.host.as_deref().unwrap_or(b""));
+    if (use_ssl && port != 443) || (!use_ssl && port != 80) {
+        out.extend_from_slice(format!(":{port}").as_bytes());
+    }
+    out.extend_from_slice(&loc_path);
+    out
+}
+
+/// The response reader: `php_stream_get_line` over the socket's 8K buffer.
+struct Rd {
+    sock: net::NetSocket,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl Rd {
+    fn fill(&mut self) -> bool {
+        match self.sock.read(crate::resource::CHUNK_SIZE) {
+            Ok(b) if b.is_empty() => {
+                self.eof = true;
+                false
+            }
+            Ok(b) => {
+                self.buf.extend_from_slice(&b);
+                true
+            }
+            Err(_) => {
+                self.eof = true;
+                false
+            }
+        }
+    }
+
+    /// `_php_stream_get_line`: `max` is the grow-mode NULL buffer vs a fixed
+    /// `maxlen`; a trailing partial line is returned at EOF.
+    fn line(&mut self, max: Option<usize>) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            if self.pos < self.buf.len() {
+                let avail = self.buf.len() - self.pos;
+                let eol = self.buf[self.pos..].iter().position(|&b| b == b'\n');
+                let (mut cpysz, mut done) = match eol {
+                    Some(i) => (i + 1, true),
+                    None => (avail, false),
+                };
+                if let Some(max) = max
+                    && cpysz >= max - out.len()
+                {
+                    cpysz = max - out.len();
+                    done = true;
+                }
+                out.extend_from_slice(&self.buf[self.pos..self.pos + cpysz]);
+                self.pos += cpysz;
+                if done {
+                    break;
+                }
+            } else if self.eof {
+                break;
+            } else {
+                self.fill();
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+}
+
+/// An ini value, falling back to the registered default (the map is sparse).
+fn ini_str(vm: &Vm, name: &str) -> String {
+    match vm.ini.get(name.as_bytes()) {
+        Some(v) => String::from_utf8_lossy(v.as_bytes()).into_owned(),
+        None => super::errfuncs::ini_default(name.as_bytes())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+fn opt(vm: &Vm, ctx: &Option<Zval>, name: &str) -> Option<Zval> {
+    ctx.as_ref().and_then(|c| get_option(vm, c, "http", name))
+}
+
+fn truthy(v: &Zval) -> bool {
+    crate::vm::ops::truthy(v)
+}
+
+/// `atoi(tmp_line + 9)`
+fn atoi9(line: &[u8]) -> i32 {
+    if line.len() <= 9 {
+        return 0;
+    }
+    let s = &line[9..];
+    let mut i = 0;
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let (neg, i2) = match s.get(i) {
+        Some(b'-') => (true, i + 1),
+        Some(b'+') => (false, i + 1),
+        _ => (false, i),
+    };
+    let n = s[i2..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let v: i32 = std::str::from_utf8(&s[i2..i2 + n])
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0);
+    if neg { -v } else { v }
+}
+
+/// The status line as the header array stores it: one trailing `\n` and an
+/// optional `\r` removed.
+fn trim_status(line: &[u8]) -> Vec<u8> {
+    let mut l = line;
+    if l.last() == Some(&b'\n') {
+        l = &l[..l.len() - 1];
+        if l.last() == Some(&b'\r') {
+            l = &l[..l.len() - 1];
+        }
+    }
+    l.to_vec()
+}
+
+/// `php_stream_http_response_header_trim`: drop trailing CR/LF then trailing
+/// blanks; true when blanks were removed.
+fn trim_trailing(line: &mut Vec<u8>) -> bool {
+    while line.last().is_some_and(|&c| c == b'\n' || c == b'\r') {
+        line.pop();
+    }
+    let mut space = false;
+    while line.last().is_some_and(|&c| c == b' ' || c == b'\t') {
+        line.pop();
+        space = true;
+    }
+    space
+}
+
+fn starts_ci(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// `check_has_header` (http_fopen_wrapper.c:152): the name must start a line.
+fn check_has_header(lc: &[u8], name: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(p) = find(&lc[i..], name) {
+        let at = i + p;
+        if at == 0 || (lc.get(at - 1) == Some(&b'\n') && lc.get(at - 2) == Some(&b'\r')) {
+            return true;
+        }
+        i = at + 1;
+    }
+    false
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.len() > hay.len() {
+        return None;
+    }
+    (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+fn next_header_line(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && s[i] != b'\r' && s[i] != b'\n' {
+        i += 1;
+    }
+    if s.get(i) == Some(&b'\r') {
+        i += 1;
+    }
+    if s.get(i) == Some(&b'\n') {
+        i += 1;
+    }
+    i
+}
+
+/// `strip_header` (http_fopen_wrapper.c:108): drop a header and its folded
+/// continuations from both the original and the lowercased bag.
+fn strip_header(bag: &mut Vec<u8>, lc: &mut Vec<u8>, name: &[u8]) {
+    let mut lc_line = 0;
+    while lc_line < lc.len() {
+        if !lc[lc_line..].starts_with(name) {
+            lc_line = next_header_line(lc, lc_line);
+            continue;
+        }
+        let mut colon = lc_line + name.len();
+        while colon < lc.len() && (lc[colon] == b' ' || lc[colon] == b'\t') {
+            colon += 1;
+        }
+        if lc.get(colon) != Some(&b':') {
+            lc_line = next_header_line(lc, lc_line);
+            continue;
+        }
+        let mut next = next_header_line(lc, lc_line);
+        while next < lc.len() && (lc[next] == b' ' || lc[next] == b'\t') {
+            next = next_header_line(lc, next);
+        }
+        if next >= lc.len() {
+            while lc_line > 0 && (lc[lc_line - 1] == b'\r' || lc[lc_line - 1] == b'\n') {
+                lc_line -= 1;
+            }
+        }
+        bag.drain(lc_line..next);
+        lc.drain(lc_line..next);
+    }
+}
+
+/// `php_trim(s, NULL, 0, 3)`
+fn php_trim(s: &mut Vec<u8>) {
+    let ws = |c: u8| matches!(c, b' ' | b'\n' | b'\r' | b'\t' | 0x0b | 0);
+    while s.first().is_some_and(|&c| ws(c)) {
+        s.remove(0);
+    }
+    while s.last().is_some_and(|&c| ws(c)) {
+        s.pop();
+    }
+}
+
+fn b64(data: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .encode(data)
+        .into_bytes()
+}
+
+// ---- http_get_last_response_headers / http_clear_last_response_headers ----
+
+fn get_last_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    match &vm.ext.last_http_headers {
+        Some(v) => v.clone(),
+        None => Zval::Null,
+    }
+}
+
+fn clear_last_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    vm.ext.last_http_headers = None;
+    Zval::Null
+}
+
+pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("http_get_last_response_headers", get_last_response_headers),
+    (
+        "http_clear_last_response_headers",
+        clear_last_response_headers,
+    ),
+];
