@@ -84,9 +84,7 @@ pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
 pub fn dur(secs: i64, usecs: i64) -> std::time::Duration {
     let usecs = usecs.max(0);
     std::time::Duration::new(secs.max(0) as u64, (usecs % 1_000_000) as u32)
-        .saturating_add(std::time::Duration::from_micros(
-            (usecs / 1_000_000) as u64,
-        ))
+        .saturating_add(std::time::Duration::from_micros((usecs / 1_000_000) as u64))
 }
 
 /// A short human label for an errno, as `strerror` gives it.
@@ -158,7 +156,9 @@ pub fn atoi(s: &[u8]) -> u16 {
     for &c in &s[start..i] {
         v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
     }
-    if neg { v = -v }
+    if neg {
+        v = -v
+    }
     (v & 0xffff) as u16
 }
 
@@ -313,10 +313,9 @@ pub fn tcp_connect(
         }
         let res = block_on(async {
             match left {
-                Some(r) => match tokio::time::timeout(r, TcpStream::connect(addr)).await {
-                    Ok(v) => Ok(v),
-                    Err(_) => Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)),
-                },
+                Some(r) => tokio::time::timeout(r, TcpStream::connect(addr))
+                    .await
+                    .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))),
                 None => TcpStream::connect(addr).await,
             }
         });
@@ -343,10 +342,9 @@ pub fn unix_connect(
     let fut = UnixStream::connect(std::ffi::OsStr::from_bytes(path));
     let res = block_on(async {
         match timeout {
-            Some(t) => match tokio::time::timeout(t, fut).await {
-                Ok(v) => Ok(v),
-                Err(_) => Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)),
-            },
+            Some(t) => tokio::time::timeout(t, fut)
+                .await
+                .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))),
             None => fut.await,
         }
     });
@@ -361,10 +359,10 @@ pub fn unix_connect(
 pub fn tls_handshake(
     stream: TcpStream,
     server_name: &[u8],
-    cfg: std::sync::Arc<rustls::ClientConfig>,
+    cfg: std::sync::Arc<tokio_rustls::rustls::ClientConfig>,
     timeout: Option<std::time::Duration>,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, (i32, String, String)> {
-    use rustls::pki_types::ServerName;
+    use tokio_rustls::rustls::pki_types::ServerName;
     let name = String::from_utf8_lossy(server_name).into_owned();
     let sni = match ServerName::try_from(name.clone()) {
         Ok(n) => n,
@@ -380,10 +378,9 @@ pub fn tls_handshake(
     let fut = connector.connect(sni, stream);
     let res = block_on(async {
         match timeout {
-            Some(t) => match tokio::time::timeout(t, fut).await {
-                Ok(v) => Ok(v),
-                Err(_) => Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)),
-            },
+            Some(t) => tokio::time::timeout(t, fut)
+                .await
+                .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))),
             None => fut.await,
         }
     });
@@ -562,7 +559,9 @@ impl NetSocket {
         NetSocket {
             sock,
             blocked: true,
-            timeout: Some(std::time::Duration::from_secs(DEFAULT_SOCKET_TIMEOUT as u64)),
+            timeout: Some(std::time::Duration::from_secs(
+                DEFAULT_SOCKET_TIMEOUT as u64,
+            )),
             timed_out: false,
             eof: false,
             fatal: false,
@@ -608,10 +607,9 @@ impl NetSocket {
                 let fut = tokio::io::AsyncReadExt::read(s, &mut buf);
                 let r = block_on(async {
                     match self.timeout {
-                        Some(t) if self.blocked => match tokio::time::timeout(t, fut).await {
-                            Ok(v) => Ok(v),
-                            Err(_) => Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)),
-                        },
+                        Some(t) if self.blocked => tokio::time::timeout(t, fut)
+                            .await
+                            .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))),
                         _ => fut.await,
                     }
                 });
@@ -655,10 +653,9 @@ impl NetSocket {
                 let fut = tokio::io::AsyncWriteExt::write(s, data);
                 let r = block_on(async {
                     match self.timeout {
-                        Some(t) if self.blocked => match tokio::time::timeout(t, fut).await {
-                            Ok(v) => Ok(v),
-                            Err(_) => Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)),
-                        },
+                        Some(t) if self.blocked => tokio::time::timeout(t, fut)
+                            .await
+                            .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))),
                         _ => fut.await,
                     }
                 });
@@ -697,13 +694,15 @@ impl NetSocket {
         let (host, port) = parse_host_port(addr, false).map_err(|_| libc::EINVAL)?;
         match &mut self.sock {
             Sock::Udp(s) => {
-                let sa = resolve(&host, port).into_iter().next().ok_or(libc::EHOSTUNREACH)?;
+                let sa = resolve(&host, port)
+                    .into_iter()
+                    .next()
+                    .ok_or(libc::EHOSTUNREACH)?;
                 s.try_send_to(data, sa).map_err(io_code)
             }
             Sock::UnixDgram(s) => {
                 let p = std::path::Path::new(std::ffi::OsStr::from_bytes(&host));
-                let a = tokio::net::unix::SocketAddr::from_pathname(p).map_err(|_| libc::EINVAL)?;
-                s.try_send_to(data, a).map_err(io_code)
+                s.try_send_to(data, p).map_err(io_code)
             }
             Sock::Tcp(s) => s.try_write(data).map_err(io_code),
             Sock::Unix(s) => s.try_write(data).map_err(io_code),
@@ -733,7 +732,7 @@ impl NetSocket {
                         buf.truncate(k);
                         Ok((buf, Some(sockaddr_text(&a))))
                     }
-                    Err(e) if is_transient(io_code(&e)) => Err(0),
+                    // a transient miss and a hard error are both "no data"
                     Err(_) => Err(0),
                 }
             }

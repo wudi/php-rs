@@ -212,6 +212,7 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 readpos: 0,
                 writepos: 0,
                 pending_read: None,
+                buffered: false,
             }),
         ),
         None => Zval::Bool(false),
@@ -275,6 +276,7 @@ pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
         readpos: 0,
         writepos: 0,
         pending_read: None,
+        buffered: false,
     };
     let mut out = Vec::new();
     loop {
@@ -1083,6 +1085,7 @@ pub fn register_stdio(vm: &mut Vm) {
                 readpos: 0,
                 writepos: 0,
                 pending_read: None,
+                buffered: false,
             }),
         );
         vm.define_constant(ZStr::from(name), r, true);
