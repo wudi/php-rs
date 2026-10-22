@@ -20,6 +20,10 @@ const XPORT_BIND: i64 = 4;
 const XPORT_LISTEN: i64 = 8;
 /// `STREAM_XPORT_CLIENT` / `STREAM_XPORT_CONNECT`
 const XPORT_CONNECT: i64 = 4;
+/// `STREAM_CLIENT_PERSISTENT`
+const XPORT_PERSISTENT: i64 = 1;
+/// `STREAM_CLIENT_ASYNC_CONNECT`
+const XPORT_CONNECT_ASYNC: i64 = 2;
 /// `PHP_FILE_NO_DEFAULT_CONTEXT` (ext/standard/file.h)
 const NO_DEFAULT_CONTEXT: i64 = 16;
 
@@ -79,6 +83,7 @@ fn make_stream(
     orig: &[u8],
     label: &'static str,
     context: Option<Zval>,
+    persistent: bool,
 ) -> Zval {
     make_resource(
         vm,
@@ -100,18 +105,39 @@ fn make_stream(
             pending_read: None,
             buffered: false,
             context,
+            persistent,
         }),
     )
+}
+
+/// `EG(persistent_list)`: one open stream per `pfsockopen` /
+/// `STREAM_CLIENT_PERSISTENT` id.  Every handle to the same id is the same
+/// resource, so closing one closes them all (streams.c:378).
+fn persistent_stream(vm: &mut Vm, id: &str) -> Option<Zval> {
+    let key = vm.ext.net_persistent.iter().position(|(k, _)| k == id)?;
+    let v = vm.ext.net_persistent[key].1.clone();
+    // a handle whose zval is gone has already been closed
+    match &v {
+        Zval::Resource(r) if !r.is_closed() => Some(v),
+        _ => {
+            vm.ext.net_persistent.remove(key);
+            None
+        }
+    }
+}
+
+fn store_persistent(vm: &mut Vm, id: &str, v: &Zval) {
+    vm.ext.net_persistent.retain(|(k, _)| k != id);
+    vm.ext.net_persistent.push((id.to_string(), v.clone()));
 }
 
 /// A `?float $timeout`: `None` for "never time out" (a negative value, the C's
 /// `tv_sec == -1`).
 fn timeout_arg(secs: f64) -> Option<std::time::Duration> {
-    if secs < 0.0 {
-        None
-    } else {
-        Some(std::time::Duration::from_secs_f64(secs))
-    }
+    // a negative or oversized value leaves the C's tv_pointer NULL
+    (0.0..TIMEOUT_MAX)
+        .contains(&secs)
+        .then(|| std::time::Duration::from_secs_f64(secs))
 }
 
 fn timeout_or_default(args: &[Zval], i: usize) -> f64 {
@@ -120,6 +146,9 @@ fn timeout_or_default(args: &[Zval], i: usize) -> f64 {
         Some(v) => crate::vm::ops::to_double(&v.deref()),
     }
 }
+
+/// `PHP_TIMEOUT_ULL_MAX / 1000000`: the largest accepted timeout in seconds.
+const TIMEOUT_MAX: f64 = u64::MAX as f64 / 1000000.0;
 
 /// Assign a by-ref argument, ignoring a non-reference (ZEND_TRY_ASSIGN_REF).
 fn set_ref(args: &[Zval], i: usize, v: Zval) {
@@ -166,6 +195,7 @@ fn tls_connect(
     ctx: &Option<Zval>,
     timeout: Option<std::time::Duration>,
     shown: &str,
+    fname: &str,
 ) -> Result<Sock, ()> {
     if tls != Tls::On {
         return Ok(sock);
@@ -177,10 +207,10 @@ fn tls_connect(
     let cfg = match net::client_config(&o) {
         Ok(c) => c,
         Err(e) => {
-            vm.warn(format!("stream_socket_client(): {e}"));
-            vm.warn("stream_socket_client(): Failed to enable crypto");
+            vm.warn(format!("{fname}(): {e}"));
+            vm.warn(format!("{fname}(): Failed to enable crypto"));
             vm.warn(format!(
-                "stream_socket_client(): Unable to connect to {shown} (Unknown error)"
+                "{fname}(): Unable to connect to {shown} (Unknown error)"
             ));
             return Err(());
         }
@@ -193,10 +223,10 @@ fn tls_connect(
     match net::tls_handshake(stream, name.as_bytes(), cfg, timeout) {
         Ok(s) => Ok(Sock::Tls(Box::new(s))),
         Err((_, _, msg)) => {
-            vm.warn(format!("stream_socket_client(): {msg}"));
-            vm.warn("stream_socket_client(): Failed to enable crypto");
+            vm.warn(format!("{fname}(): {msg}"));
+            vm.warn(format!("{fname}(): Failed to enable crypto"));
             vm.warn(format!(
-                "stream_socket_client(): Unable to connect to {shown} (Unknown error)"
+                "{fname}(): Unable to connect to {shown} (Unknown error)"
             ));
             Err(())
         }
@@ -257,6 +287,10 @@ fn mark_tls(v: &Zval) {
 fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let addr = vm.zval_to_bytes_silent(&arg(args, 0));
     let timeout = timeout_or_default(args, 3);
+    if !timeout.is_finite() {
+        vm.arg_value_error(4, "must be a finite value");
+        return Zval::Bool(false);
+    }
     let flags = if has_arg(args, 4) {
         crate::vm::ops::to_long(&arg(args, 4))
     } else {
@@ -282,10 +316,20 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Bool(false);
         }
     };
+    // a persistent id that is still alive is handed back as-is (transports.c
+    // caches it before the protocol is even parsed)
+    let pid = (flags & XPORT_PERSISTENT != 0).then(|| format!("stream_socket_client__{shown}"));
+    if let Some(id) = &pid
+        && let Some(v) = persistent_stream(vm, id)
+    {
+        set_ref(args, 1, Zval::Long(0));
+        set_ref(args, 2, Zval::Str(ZStr::from("")));
+        return v;
+    }
     // without CONNECT the transport is created but never connected, so the
     // stream's socket stays -1 (xp_socket.c's `sock->socket == -1`)
-    if flags & XPORT_CONNECT == 0 {
-        return make_stream(vm, Sock::None, &addr, fam.label(), ctx);
+    if flags & (XPORT_CONNECT | XPORT_CONNECT_ASYNC) == 0 {
+        return make_stream(vm, Sock::None, &addr, fam.label(), ctx, false);
     }
     // unix paths are the whole remainder (xp_socket.c's AF_UNIX branch)
     let (host, port) = if matches!(fam, Family::Unix | Family::UnixDgram) {
@@ -302,9 +346,29 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     };
-    match net::connect(fam, &host, port, timeout_arg(timeout)) {
-        Ok(s) => match tls_connect(vm, s, tls, &host, &ctx, timeout_arg(timeout), &shown) {
-            Ok(sock) => make_stream(vm, sock, &addr, fam.label(), ctx),
+    let connected = if flags & XPORT_CONNECT_ASYNC != 0 && fam == Family::Tcp {
+        net::tcp_connect_async(&host, port).map(Sock::Tcp)
+    } else {
+        net::connect(fam, &host, port, timeout_arg(timeout))
+    };
+    match connected {
+        Ok(s) => match tls_connect(
+            vm,
+            s,
+            tls,
+            &host,
+            &ctx,
+            timeout_arg(timeout),
+            &shown,
+            "stream_socket_client",
+        ) {
+            Ok(sock) => {
+                let r = make_stream(vm, sock, &addr, fam.label(), ctx, pid.is_some());
+                if let Some(id) = &pid {
+                    store_persistent(vm, id, &r);
+                }
+                r
+            }
             Err(()) => {
                 set_ref(args, 2, Zval::Str(ZStr::from("")));
                 Zval::Bool(false)
@@ -360,7 +424,7 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // without BIND no socket is created at all; the stream would still be
     // returned by the C (bind is the only op), so mirror that with Sock::None
     if flags & XPORT_BIND == 0 {
-        return make_stream(vm, Sock::None, &addr, fam.label(), ctx);
+        return make_stream(vm, Sock::None, &addr, fam.label(), ctx, false);
     }
     let (host, port) = if matches!(fam, Family::Unix | Family::UnixDgram) {
         (rest.to_vec(), 0)
@@ -373,7 +437,7 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let backlog = (flags & XPORT_LISTEN != 0).then_some(32);
     match net::bind_socket(fam, &host, port, backlog) {
         Ok(s) => {
-            let r = make_stream(vm, s, &addr, fam.label(), ctx);
+            let r = make_stream(vm, s, &addr, fam.label(), ctx, false);
             if tls == Tls::On {
                 mark_tls(&r);
             }
@@ -411,7 +475,7 @@ fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 Ok(c) => c,
                 Err(()) => return Zval::Bool(false),
             };
-            let r = make_stream(vm, client, b"", label, ctx);
+            let r = make_stream(vm, client, b"", label, ctx, false);
             if let Some(p) = peer {
                 set_ref(args, 2, Zval::Str(ZStr::new(p)));
             }
@@ -570,7 +634,7 @@ fn stream_socket_pair(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         };
         // `generic_socket` ops, no orig_path: meta data has no uri
-        let r = make_stream(vm, s, b"", "generic_socket", None);
+        let r = make_stream(vm, s, b"", "generic_socket", None, false);
         out.push(r);
     }
     Zval::arr(out)
@@ -585,6 +649,19 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
         -1
     };
     let timeout = timeout_or_default(args, 4);
+    let fname = if persistent {
+        "pfsockopen"
+    } else {
+        "fsockopen"
+    };
+    // fsock.c rejects an out-of-range timeout before it builds the address
+    if timeout != -1.0 && !(0.0..=TIMEOUT_MAX).contains(&timeout) {
+        vm.arg_value_error(
+            5,
+            &format!("must be -1 or between 0 and {}", TIMEOUT_MAX as u64),
+        );
+        return Zval::Bool(false);
+    }
     let name = if port > 0 {
         let mut n = host.clone();
         n.extend_from_slice(format!(":{port}").as_bytes());
@@ -592,16 +669,22 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
     } else {
         host.clone()
     };
-    let fname = if persistent {
-        "pfsockopen"
-    } else {
-        "fsockopen"
-    };
     let shown = String::from_utf8_lossy(&host).into_owned();
-    let (fam, rest) = split(&name).unwrap_or((Family::Tcp, &name[..]));
-    let _ = fam;
-    let (h, p) = match net::parse_host_port(rest, true) {
-        Ok(hp) => hp,
+    // a live persistent id is handed back before the address is even parsed
+    let pid = persistent.then(|| format!("pfsockopen__{shown}:{port}"));
+    if let Some(id) = &pid
+        && let Some(v) = persistent_stream(vm, id)
+    {
+        set_ref(args, 2, Zval::Long(0));
+        set_ref(args, 3, Zval::Str(ZStr::from("")));
+        return v;
+    }
+    // fsockopen is the xport client without a context argument, so the wrapper
+    // starts from the default context and honours its socket/ssl options
+    let ctx = crate::builtins::context::default_context(vm);
+    let ctx = (!matches!(ctx, Zval::Null)).then_some(ctx);
+    let (fam, tls, rest) = match split_tls(&name) {
+        Ok(x) => x,
         Err(e) => {
             vm.warn(format!(
                 "{fname}(): Unable to connect to {shown}:{port} ({e})"
@@ -611,12 +694,40 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
             return Zval::Bool(false);
         }
     };
-    match net::connect(Family::Tcp, &h, p, timeout_arg(timeout)) {
+    let (h, p) = if matches!(fam, Family::Unix | Family::UnixDgram) {
+        (rest.to_vec(), 0)
+    } else {
+        match net::parse_host_port(rest, true) {
+            Ok(hp) => hp,
+            Err(e) => {
+                vm.warn(format!(
+                    "{fname}(): Unable to connect to {shown}:{port} ({e})"
+                ));
+                set_ref(args, 2, Zval::Long(0));
+                set_ref(args, 3, Zval::Str(ZStr::from(e.as_str())));
+                return Zval::Bool(false);
+            }
+        }
+    };
+    match net::connect(fam, &h, p, timeout_arg(timeout)) {
         Ok(s) => {
-            set_ref(args, 2, Zval::Long(0));
-            set_ref(args, 3, Zval::Str(ZStr::from("")));
-            // fsock.c passes no context: only FG(default_context) applies
-            make_stream(vm, s, &name, Family::Tcp.label(), None)
+            let dest = format!("{shown}:{port}");
+            match tls_connect(vm, s, tls, &h, &ctx, timeout_arg(timeout), &dest, fname) {
+                Ok(sock) => {
+                    set_ref(args, 2, Zval::Long(0));
+                    set_ref(args, 3, Zval::Str(ZStr::from("")));
+                    let r = make_stream(vm, sock, &name, fam.label(), ctx, pid.is_some());
+                    if let Some(id) = &pid {
+                        store_persistent(vm, id, &r);
+                    }
+                    r
+                }
+                Err(()) => {
+                    set_ref(args, 2, Zval::Long(0));
+                    set_ref(args, 3, Zval::Str(ZStr::from("")));
+                    Zval::Bool(false)
+                }
+            }
         }
         Err((code, msg)) => {
             if msg.starts_with("php_network_getaddresses:") {

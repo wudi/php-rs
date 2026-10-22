@@ -173,6 +173,8 @@ pub struct Stream {
     pub buffered: bool,
     /// `stream->ctx`: the context resource the opener was given, if any.
     pub context: Option<Zval>,
+    /// `stream->is_persistent`: `STREAM_CLIENT_PERSISTENT` / `pfsockopen`
+    pub persistent: bool,
 }
 
 /// The chunk size streams.c uses for its read buffer (`FG(def_chunk_size)`),
@@ -350,10 +352,9 @@ impl Stream {
                     self.eof |= s.eof;
                     k
                 }
-                Err(_) => {
-                    self.eof = true;
-                    return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
-                }
+                // php_sockop_read returning -1 does not set stream->eof; only a
+                // zero-length recv does, and that is propagated above
+                Err(_) => return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
             };
             self.writepos += got;
             return Ok(got);
@@ -807,7 +808,13 @@ impl Resource {
     }
     pub fn type_name(&self) -> &'static str {
         match &*self.kind.borrow() {
-            ResourceKind::Stream(_) => "stream",
+            ResourceKind::Stream(s) => {
+                if s.persistent {
+                    "persistent stream"
+                } else {
+                    "stream"
+                }
+            }
             ResourceKind::Process(_) => "process",
             ResourceKind::Context(_) => "stream-context",
             ResourceKind::Closed => "Unknown",

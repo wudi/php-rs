@@ -217,6 +217,7 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 // php_stream_context_set (streams.c:2387), so a plain file
                 // never records the context it was opened with
                 context: None,
+                persistent: false,
             }),
         ),
         None => Zval::Bool(false),
@@ -282,6 +283,7 @@ pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
         pending_read: None,
         buffered: false,
         context: None,
+        persistent: false,
     };
     let mut out = Vec::new();
     loop {
@@ -1129,6 +1131,7 @@ pub fn register_stdio(vm: &mut Vm) {
                 pending_read: None,
                 buffered: false,
                 context: None,
+                persistent: false,
             }),
         );
         vm.define_constant(ZStr::from(name), r, true);

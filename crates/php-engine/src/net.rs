@@ -361,6 +361,70 @@ pub fn tcp_connect(
     Err(last)
 }
 
+/// `STREAM_CLIENT_ASYNC_CONNECT`: a non-blocking `connect` that reports
+/// success for EINPROGRESS and lets the later read/write surface the error.
+pub fn tcp_connect_async(host: &[u8], port: u16) -> Result<TcpStream, (i32, String)> {
+    use std::os::unix::io::FromRawFd;
+    let Some(addr) = resolve(host, port).into_iter().next() else {
+        return Err((0, resolve_error(host)));
+    };
+    let sa = sockaddr_of(&addr);
+    let fd = unsafe { libc::socket(sa.0 as i32, libc::SOCK_STREAM, libc::IPPROTO_TCP) };
+    if fd < 0 {
+        let c = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err((c, err_text(c)));
+    }
+    // the socket must be non-blocking before connect for EINPROGRESS
+    unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+    let rc = unsafe { libc::connect(fd, sa.1.as_ptr().cast(), sa.2) };
+    if rc != 0 {
+        let e = io::Error::last_os_error();
+        let c = e.raw_os_error().unwrap_or(0);
+        if c != libc::EINPROGRESS {
+            unsafe { libc::close(fd) };
+            return Err((c, err_text(c)));
+        }
+    }
+    let _enter = runtime().enter();
+    // SAFETY: the fd is a fresh non-blocking TCP socket owned by this call
+    let std = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    TcpStream::from_std(std).map_err(|e| {
+        let c = e.raw_os_error().unwrap_or(0);
+        (c, err_text(c))
+    })
+}
+
+/// The `(family, sockaddr storage, len)` a libc call wants.
+fn sockaddr_of(a: &SocketAddr) -> (u8, [u8; 128], libc::socklen_t) {
+    let mut buf = [0u8; 128];
+    match a {
+        SocketAddr::V4(v4) => {
+            let sin = unsafe { &mut *buf.as_mut_ptr().cast::<libc::sockaddr_in>() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = v4.port().to_be();
+            sin.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+            (
+                libc::AF_INET as u8,
+                buf,
+                std::mem::size_of::<libc::sockaddr_in>() as _,
+            )
+        }
+        SocketAddr::V6(v6) => {
+            let sin = unsafe { &mut *buf.as_mut_ptr().cast::<libc::sockaddr_in6>() };
+            sin.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin.sin6_port = v6.port().to_be();
+            sin.sin6_addr.s6_addr = v6.ip().octets();
+            sin.sin6_flowinfo = v6.flowinfo();
+            sin.sin6_scope_id = v6.scope_id();
+            (
+                libc::AF_INET6 as u8,
+                buf,
+                std::mem::size_of::<libc::sockaddr_in6>() as _,
+            )
+        }
+    }
+}
+
 /// Connect a Unix-domain stream socket (xp_socket.c's AF_UNIX branch).
 pub fn unix_connect(
     path: &[u8],

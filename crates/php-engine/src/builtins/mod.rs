@@ -153,6 +153,9 @@ pub struct ExtState {
     /// `guess_timezone()`: the zone set by date_default_timezone_set() or the
     /// `date.timezone` ini entry
     pub date_timezone: Vec<u8>,
+    /// `EG(persistent_list)` entries for the socket transports: every open
+    /// handle to a persistent id is the same resource
+    pub net_persistent: Vec<(String, Zval)>,
 }
 
 impl Default for ExtState {
@@ -192,6 +195,7 @@ impl Default for ExtState {
             mb_encoding_translation: false,
             mb_outconv_enabled: false,
             date_timezone: b"UTC".to_vec(),
+            net_persistent: Vec::new(),
         }
     }
 }
