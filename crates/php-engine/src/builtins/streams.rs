@@ -1187,6 +1187,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ftruncate", ftruncate),
     ("stream_get_contents", stream_get_contents),
     ("stream_get_meta_data", stream_get_meta_data),
+    // basic_functions_arginfo.h: a raw fentry alias of stream_get_meta_data
+    ("socket_get_status", stream_get_meta_data),
     ("stream_is_local", stream_is_local),
     ("stream_get_wrappers", stream_get_wrappers),
 ];

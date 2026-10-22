@@ -167,6 +167,8 @@ pub struct ExtState {
     pub wrappers: Vec<ZStr>,
     /// the protocols registered by stream_wrapper_register()
     pub user_wrappers: Vec<ZStr>,
+    /// `PG(have_called_openlog)`
+    pub have_called_openlog: bool,
 }
 
 impl Default for ExtState {
@@ -213,6 +215,7 @@ impl Default for ExtState {
                 .map(|w| ZStr::from(*w))
                 .collect(),
             user_wrappers: Vec::new(),
+            have_called_openlog: false,
         }
     }
 }

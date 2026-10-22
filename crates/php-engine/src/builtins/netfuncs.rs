@@ -174,6 +174,225 @@ fn pton(family: libc::c_int, s: &[u8]) -> Option<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
+// syslog (ext/standard/syslog.c, main/php_syslog.c)
+// ---------------------------------------------------------------------------
+
+fn openlog(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(ident) = path_arg(vm, args, 0) else {
+        return Zval::Null;
+    };
+    let option = crate::vm::ops::to_long(&arg(args, 1)) as libc::c_int;
+    let facility = crate::vm::ops::to_long(&arg(args, 2)) as libc::c_int;
+    unsafe { libc::openlog(cstr(&ident).as_ptr(), option, facility) };
+    vm.ext.have_called_openlog = true;
+    Zval::Bool(true)
+}
+
+fn closelog(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    unsafe { libc::closelog() };
+    vm.ext.have_called_openlog = false;
+    Zval::Bool(true)
+}
+
+fn syslog_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let priority = crate::vm::ops::to_long(&arg(args, 0)) as libc::c_int;
+    let message = vm.zval_to_bytes_silent(&arg(args, 1));
+    // php_syslog(): call openlog() ourselves when PHP never did
+    if !vm.ext.have_called_openlog {
+        unsafe { libc::openlog(cstr(b"php").as_ptr(), 0, libc::LOG_USER) };
+        vm.ext.have_called_openlog = true;
+    }
+    // php_syslog_str with the default syslog.filter=no-ctrl
+    if ini_get_str(vm, "syslog.filter") == "raw" {
+        // the C format string is "%s": the message ends at its first NUL
+        let end = message
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(message.len());
+        let m = cstr(&message[..end]);
+        unsafe { libc::syslog(priority, c"%s".as_ptr(), m.as_ptr()) };
+        return Zval::Bool(true);
+    }
+    let ascii = ini_get_str(vm, "syslog.filter") == "ascii";
+    let mut sbuf: Vec<u8> = Vec::new();
+    let flush = |sbuf: &[u8]| {
+        let m = cstr(sbuf);
+        unsafe {
+            libc::syslog(
+                priority,
+                c"%.*s".as_ptr(),
+                sbuf.len() as libc::c_int,
+                m.as_ptr(),
+            )
+        };
+    };
+    for &c in &message {
+        if (0x20..=0x7e).contains(&c) {
+            sbuf.push(c);
+        } else if c >= 0x80 && !ascii {
+            sbuf.push(c);
+        } else if c == b'\n' {
+            flush(&sbuf);
+            sbuf.clear();
+        } else if c < 0x20 && ini_get_str(vm, "syslog.filter") == "all" {
+            sbuf.push(c);
+        } else {
+            const XDIGITS: &[u8; 16] = b"0123456789abcdef";
+            sbuf.extend_from_slice(b"\\x");
+            sbuf.push(XDIGITS[(c >> 4) as usize]);
+            sbuf.push(XDIGITS[(c & 0xf) as usize]);
+        }
+    }
+    flush(&sbuf);
+    Zval::Bool(true)
+}
+
+/// An ini entry's string value, falling back to the registered default.
+fn ini_get_str(vm: &Vm, name: &str) -> String {
+    match vm.ini.get(name.as_bytes()) {
+        Some(v) => String::from_utf8_lossy(v.as_bytes()).into_owned(),
+        None => super::errfuncs::ini_default(name.as_bytes())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// net_get_interfaces (ext/standard/net.c)
+// ---------------------------------------------------------------------------
+
+/// `php_inet_ntop`: AF_INET/AF_INET6 via inet_ntop, else getnameinfo without
+/// the scope-id suffix.
+unsafe fn sockaddr_ntop(sa: *const libc::sockaddr) -> Option<String> {
+    if sa.is_null() {
+        return None;
+    }
+    let family = (*sa).sa_family as libc::c_int;
+    let addr: &[u8] = match family {
+        libc::AF_INET => {
+            let sin = sa.cast::<libc::sockaddr_in>();
+            std::slice::from_raw_parts(std::ptr::addr_of!((*sin).sin_addr).cast(), 4)
+        }
+        libc::AF_INET6 => {
+            let sin6 = sa.cast::<libc::sockaddr_in6>();
+            &(*sin6).sin6_addr.s6_addr
+        }
+        _ => &[],
+    };
+    if !addr.is_empty()
+        && let Some(s) = ntop(family, addr)
+    {
+        return Some(s);
+    }
+    if !matches!(family, libc::AF_INET | libc::AF_INET6) {
+        return None;
+    }
+    let len = if family == libc::AF_INET6 {
+        std::mem::size_of::<libc::sockaddr_in6>()
+    } else {
+        std::mem::size_of::<libc::sockaddr_in>()
+    } as libc::socklen_t;
+    let mut buf = [0 as libc::c_char; 1025]; // NI_MAXHOST
+    if libc::getnameinfo(
+        sa,
+        len,
+        buf.as_mut_ptr(),
+        buf.len() as libc::socklen_t,
+        std::ptr::null_mut(),
+        0,
+        libc::NI_NUMERICHOST,
+    ) != 0
+    {
+        return None;
+    }
+    let mut s = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
+    if let Some(i) = s.find('%') {
+        s.truncate(i);
+    }
+    Some(s)
+}
+
+/// `iface_append_unicast`.
+unsafe fn iface_append_unicast(
+    unicast: &mut ZArray,
+    flags: i64,
+    addr: *const libc::sockaddr,
+    netmask: *const libc::sockaddr,
+    broadcast: *const libc::sockaddr,
+    ptp: *const libc::sockaddr,
+) {
+    let mut u = ZArray::new();
+    u.set(Key::from("flags"), Zval::Long(flags));
+    if !addr.is_null() {
+        u.set(Key::from("family"), Zval::Long((*addr).sa_family as i64));
+        if let Some(h) = sockaddr_ntop(addr) {
+            u.set(Key::from("address"), Zval::Str(ZStr::from(h.as_str())));
+        }
+    }
+    for (k, sa) in [("netmask", netmask), ("broadcast", broadcast), ("ptp", ptp)] {
+        if let Some(h) = sockaddr_ntop(sa) {
+            u.set(Key::from(k), Zval::Str(ZStr::from(h.as_str())));
+        }
+    }
+    unicast.push(Zval::arr(u));
+}
+
+fn net_get_interfaces(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 {
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        vm.warn(format!(
+            "getifaddrs() failed {e}: {}",
+            crate::builtins::streams::os_error_text(e)
+        ));
+        return Zval::Bool(false);
+    }
+    let mut out = ZArray::new();
+    let mut p = addrs;
+    while !p.is_null() {
+        unsafe {
+            let name = CStr::from_ptr((*p).ifa_name).to_string_lossy().into_owned();
+            let flags = (*p).ifa_flags as i64;
+            // the interface entry and its "unicast" list are created on demand
+            if out.get_str(name.as_bytes()).is_none() {
+                out.set(Key::from(name.as_str()), Zval::arr(ZArray::new()));
+            }
+            let Zval::Arr(iface) = out.get_str_mut(name.as_bytes()).unwrap() else {
+                unreachable!()
+            };
+            let iface = std::rc::Rc::make_mut(iface);
+            if iface.get_str(b"unicast").is_none() {
+                iface.set(Key::from("unicast"), Zval::arr(ZArray::new()));
+            }
+            let Zval::Arr(unicast) = iface.get_str_mut(b"unicast").unwrap() else {
+                unreachable!()
+            };
+            let unicast = std::rc::Rc::make_mut(unicast);
+            let broad = if flags & libc::IFF_BROADCAST as i64 != 0 {
+                (*p).ifa_dstaddr
+            } else {
+                std::ptr::null_mut()
+            };
+            let ptp = if flags & libc::IFF_POINTOPOINT as i64 != 0 {
+                (*p).ifa_dstaddr
+            } else {
+                std::ptr::null_mut()
+            };
+            iface_append_unicast(unicast, flags, (*p).ifa_addr, (*p).ifa_netmask, broad, ptp);
+            if iface.get_str(b"up").is_none() {
+                iface.set(
+                    Key::from("up"),
+                    Zval::Bool(flags & libc::IFF_UP as i64 != 0),
+                );
+            }
+            p = (*p).ifa_next;
+        }
+    }
+    unsafe { libc::freeifaddrs(addrs) };
+    Zval::arr(out)
+}
+
+// ---------------------------------------------------------------------------
 // gethostby* / gethostname (dns.c)
 // ---------------------------------------------------------------------------
 
@@ -1416,4 +1635,8 @@ pub static FUNCS: &[(&str, super::BuiltinFn)] = &[
     ("stream_wrapper_unregister", stream_wrapper_unregister),
     ("stream_wrapper_restore", stream_wrapper_restore),
     ("stream_copy_to_stream", stream_copy_to_stream),
+    ("openlog", openlog),
+    ("closelog", closelog),
+    ("syslog", syslog_fn),
+    ("net_get_interfaces", net_get_interfaces),
 ];
