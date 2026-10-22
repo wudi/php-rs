@@ -63,21 +63,51 @@ fn bad_subst(m: Mode) -> Option<u32> {
 
 /// `mbfl_name2encoding_ex`: canonical name, then MIME name, then aliases.
 pub fn lookup(name: &[u8]) -> Option<Enc> {
-    let s = std::str::from_utf8(name).ok()?;
-    mb_tables::ENCODINGS
-        .iter()
-        .find(|e| e.name.eq_ignore_ascii_case(s))
-        .or_else(|| {
-            mb_tables::ENCODINGS
-                .iter()
-                .find(|e| !e.mime.is_empty() && e.mime.eq_ignore_ascii_case(s))
+    // the table is sorted by lowercased name: binary search, comparing
+    // case-insensitively without allocating or hashing
+    let i = ENCODING_MAP
+        .binary_search_by(|(k, _)| {
+            let a = k.as_bytes();
+            let n = a.len().min(name.len());
+            for i in 0..n {
+                let o = a[i].cmp(&name[i].to_ascii_lowercase());
+                if o != std::cmp::Ordering::Equal {
+                    return o;
+                }
+            }
+            a.len().cmp(&name.len())
         })
-        .or_else(|| {
-            mb_tables::ENCODINGS
-                .iter()
-                .find(|e| e.aliases.iter().any(|a| a.eq_ignore_ascii_case(s)))
-        })
+        .ok()?;
+    Some(ENCODING_MAP[i].1)
 }
+
+/// Lowercased canonical names, MIME names and aliases, sorted for lookup.
+/// Scanning the 80-entry table three times per call showed up in
+/// conversion-heavy profiles.
+static ENCODING_MAP: std::sync::LazyLock<Vec<(String, Enc)>> = std::sync::LazyLock::new(|| {
+    let mut v: Vec<(String, Enc)> = Vec::new();
+    let mut push = |k: &str, e: Enc| {
+        if !v.iter().any(|(have, _)| have.eq_ignore_ascii_case(k)) {
+            v.push((k.to_ascii_lowercase(), e));
+        }
+    };
+    // canonical names win over MIME names, which win over aliases
+    for e in mb_tables::ENCODINGS {
+        push(e.name, e);
+    }
+    for e in mb_tables::ENCODINGS {
+        if !e.mime.is_empty() {
+            push(e.mime, e);
+        }
+    }
+    for e in mb_tables::ENCODINGS {
+        for a in e.aliases {
+            push(a, e);
+        }
+    }
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+});
 
 /// `mbfl_name2encoding`'s `strlen(name)`: the name stops at a NUL byte.
 fn cstr(b: &[u8]) -> &[u8] {
@@ -86,6 +116,43 @@ fn cstr(b: &[u8]) -> &[u8] {
 
 /// `php_mb_get_encoding`: the name is read as a C string, and a bad one is a
 /// ValueError. `None` means the caller must return without a value.
+/// Reverse map (codepoint -> first byte) for a single-byte encoding table,
+/// built once per table. The linear scan it replaces dominated conversion
+/// profiles; the cache is a short vec keyed by table address because there are
+/// only ~20 tables and a hash map cost more than the scan.
+fn single_rev(t: &'static [u16; 256]) -> std::rc::Rc<Vec<(u32, u8)>> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(usize, std::rc::Rc<Vec<(u32, u8)>>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let key = t.as_ptr() as usize;
+        if let Some((_, m)) = c.iter().find(|(k, _)| *k == key) {
+            return m.clone();
+        }
+        let mut m: Vec<(u32, u8)> = Vec::with_capacity(256);
+        for (b, &cp) in t.iter().enumerate() {
+            if cp != 0xFFFF {
+                m.push((cp as u32, b as u8));
+            }
+        }
+        m.sort_by_key(|&(cp, _)| cp);
+        // first occurrence wins, like the `position` scan it replaces
+        m.dedup_by_key(|&mut (cp, _)| cp);
+        let m = std::rc::Rc::new(m);
+        c.push((key, m.clone()));
+        m
+    })
+}
+
+/// First byte encoding `cp` in a `single_rev` map.
+fn single_byte(m: &[(u32, u8)], cp: u32) -> Option<u8> {
+    m.binary_search_by_key(&cp, |&(c, _)| c)
+        .ok()
+        .map(|i| m[i].1)
+}
+
 fn get_encoding(vm: &mut Vm, name: &[u8], argno: usize) -> Option<Enc> {
     let name = cstr(name);
     match lookup(name) {
@@ -4924,6 +4991,8 @@ struct Encoder {
     enc: Enc,
     mode: Mode,
     out: Vec<u8>,
+    /// reverse table of a single-byte encoding, resolved once per encoder
+    rev: Option<std::rc::Rc<Vec<(u32, u8)>>>,
     /// the ISO-2022 state of the current encoding (`buf->state`)
     iso: u32,
     /// the codepoints of the current `from_wchar` call
@@ -5000,6 +5069,10 @@ impl Encoder {
             enc,
             mode,
             out: Vec::new(),
+            rev: match enc.kind {
+                Kind::Single(t) => Some(single_rev(t)),
+                _ => None,
+            },
             iso: 0,
             buf: Vec::new(),
             u2: None,
@@ -5679,7 +5752,7 @@ impl Encoder {
             Kind::EightBit => (cp < 0x100).then(|| self.out.push(cp as u8)),
             // `mb_wchar_to_armscii8` maps 0x28..0x2F through its own table
             // before the reverse lookup
-            Kind::Single(t) if e.name == "ArmSCII-8" => {
+            Kind::Single(_) if e.name == "ArmSCII-8" => {
                 const UCS_ARMSCII8: [u8; 8] = [0xA5, 0xA4, 0x2A, 0x2B, 0xAB, 0xAC, 0xA9, 0x2F];
                 if (0x28..=0x2F).contains(&cp) {
                     self.out.push(UCS_ARMSCII8[(cp - 0x28) as usize]);
@@ -5688,19 +5761,14 @@ impl Encoder {
                     self.out.push(cp as u8);
                     Some(())
                 } else {
-                    t.iter()
-                        .position(|&c| c != 0xFFFF && c as u32 == cp)
-                        .map(|b| {
-                            self.out.push(b as u8);
-                        })
+                    let rev = self.rev.clone().unwrap_or_default();
+                    single_byte(&rev, cp).map(|b| self.out.push(b))
                 }
             }
-            Kind::Single(t) => t
-                .iter()
-                .position(|&c| c != 0xFFFF && c as u32 == cp)
-                .map(|b| {
-                    self.out.push(b as u8);
-                }),
+            Kind::Single(_) => {
+                let rev = self.rev.clone().unwrap_or_default();
+                single_byte(&rev, cp).map(|b| self.out.push(b))
+            }
             Kind::Utf16 | Kind::Utf16Be | Kind::Utf16Le => {
                 let le = e.kind == Kind::Utf16Le;
                 if cp < 0x10000 {
@@ -7148,7 +7216,6 @@ fn detect_order(vm: &Vm) -> Vec<Enc> {
 }
 
 fn parse_encoding_list(vm: &mut Vm, v: &Zval, argno: usize, pname: &str) -> Option<Vec<Enc>> {
-    let f = vm.current_function_name();
     // an array entry is read with `zval_try_get_tmp_string` (warning on an
     // array, __toString on an object) and as a C string, so it stops at a NUL
     // byte; the comma-separated form is split first. Names are checked one at
@@ -7162,6 +7229,7 @@ fn parse_encoding_list(vm: &mut Vm, v: &Zval, argno: usize, pname: &str) -> Opti
             out.push(e);
             true
         } else {
+            let f = vm.current_function_name();
             vm.value_error(format!(
                 "{f}(): Argument #{argno} (${pname}) contains invalid encoding \"{}\"",
                 String::from_utf8_lossy(cstr(n))

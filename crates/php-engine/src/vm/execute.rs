@@ -163,9 +163,6 @@ impl Vm {
                 return;
             }
             if self.frames.len() != fi + 1 {
-                if crate::object::dtors_pending() && self.frames.len() > fi + 1 {
-                    // a call was pushed; destructors run after it returns
-                }
                 return;
             }
             if self.exception.is_some() {

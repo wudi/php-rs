@@ -113,12 +113,20 @@ pub struct Stream {
     /// memory.c while this keeps the computed target; ftruncate only clamps
     /// fpos). ftell reports this, reads/writes go through fpos.
     pub position: i64,
+    /// bytes read ahead by `read_line` on a stream that cannot seek back
+    pub pushback: Vec<u8>,
 }
 
 impl Stream {
     /// Read up to `n` bytes. Returns None on a hard error.
     pub fn read_some(&mut self, n: usize) -> Option<Vec<u8>> {
         let n = n.max(1);
+        if !self.pushback.is_empty() {
+            let k = n.min(self.pushback.len());
+            let r: Vec<u8> = self.pushback.drain(..k).collect();
+            self.position = self.position.saturating_add(r.len() as i64);
+            return Some(r);
+        }
         let r = self.read_1(n)?;
         self.position = self.position.saturating_add(r.len() as i64);
         Some(r)
@@ -181,20 +189,52 @@ impl Stream {
     /// EOF (no bytes read).
     pub fn read_line(&mut self, len: usize) -> Option<Vec<u8>> {
         let mut out = Vec::new();
+        // Fill a buffer once and serve the following lines from it: a
+        // per-byte read went through the whole stream machinery, and table
+        // readers call this tens of thousands of times.
         while out.len() + 1 < len {
-            match self.read_some(1) {
-                Some(b) if b.is_empty() => break,
-                Some(b) => {
-                    let nl = b[0] == b'\n';
-                    out.extend_from_slice(&b);
-                    if nl {
+            let want = (len - 1 - out.len()).min(8192);
+            if !self.pushback.is_empty() {
+                let k = want.min(self.pushback.len());
+                let chunk: Vec<u8> = self.pushback.drain(..k).collect();
+                self.position = self.position.saturating_add(chunk.len() as i64);
+                match chunk.iter().position(|&c| c == b'\n') {
+                    Some(i) => {
+                        out.extend_from_slice(&chunk[..=i]);
+                        self.pushback.splice(..0, chunk[i + 1..].iter().copied());
+                        self.position = self.position.saturating_sub((chunk.len() - i - 1) as i64);
                         break;
                     }
+                    None => out.extend_from_slice(&chunk),
                 }
+                continue;
+            }
+            match self.read_some(want) {
+                Some(b) if b.is_empty() => break,
+                Some(b) => match b.iter().position(|&c| c == b'\n') {
+                    Some(i) => {
+                        out.extend_from_slice(&b[..=i]);
+                        // the rest of the chunk stays buffered for the next call
+                        self.unread(&b[i + 1..]);
+                        break;
+                    }
+                    None => out.extend_from_slice(&b),
+                },
                 None => return None,
             }
         }
         Some(out)
+    }
+
+    /// Keep read-ahead bytes for the next read. The file position is not
+    /// rewound (a seek per line is a syscall); `position` is decremented so
+    /// ftell still reports the logical offset.
+    fn unread(&mut self, b: &[u8]) {
+        if b.is_empty() {
+            return;
+        }
+        self.position = self.position.saturating_sub(b.len() as i64);
+        self.pushback.extend_from_slice(b);
     }
 
     /// `_php_stream_get_line` (streams.c:948) for the non-grow case: at most
@@ -339,6 +379,8 @@ impl Stream {
             2 => (offset, 2),
             _ => return false,
         };
+        // read-ahead bytes belong to the old position
+        self.pushback.clear();
         let ok = match whence {
             0 => self.data.seek(SeekFrom::Start(abs as u64)).is_ok(),
             _ => self.data.seek(SeekFrom::End(abs)).is_ok(),
@@ -372,7 +414,12 @@ impl Stream {
             // streams.c tracks position separately from memory.c's fpos
             return Some(self.position as u64);
         }
-        self.data.stream_position().ok()
+        // read-ahead bytes are logically still unread
+        let pushback = self.pushback.len() as u64;
+        self.data
+            .stream_position()
+            .ok()
+            .map(|p| p.saturating_sub(pushback))
     }
 
     pub fn flush(&mut self) -> bool {

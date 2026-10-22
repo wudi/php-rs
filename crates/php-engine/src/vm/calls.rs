@@ -866,12 +866,12 @@ impl Vm {
                 f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
                 self.frames.push(f);
                 let idx = self.frames.len() - 1;
-                // ZPP runs inside the internal frame, so argument errors show it in traces
-                let mut args = self.frames[idx].args.clone();
-                let named = self.frames[idx].named_extra.clone();
-                let ok = self.prepare_builtin_args(&func, &mut args, named.as_deref(), strict);
-                self.frames[idx].num_args = args.len() as u32;
-                self.frames[idx].args = args;
+                // ZPP runs inside the internal frame, so argument errors show it in traces.
+                // Coerce in place: a trace only reads the args after ZPP fails,
+                // and that path has already replaced them with the coerced ones.
+                let named = self.frames[idx].named_extra.take();
+                let ok = self.prepare_builtin_args(&func, idx, named.as_deref(), strict);
+                self.frames[idx].named_extra = named;
                 if !ok {
                     self.frames.pop();
                     return None;
@@ -989,25 +989,28 @@ impl Vm {
     }
 
     /// ZPP for builtins: argument count, named-arg defaults, type coercion.
+    /// Coerces the args of frame `idx` in place (no per-call clone).
     fn prepare_builtin_args(
         &mut self,
         func: &Rc<Func>,
-        args: &mut Vec<Zval>,
+        idx: usize,
         named: Option<&ZArray>,
         strict: bool,
     ) -> bool {
         let nparams = func.num_params();
         let variadic = func.is_variadic();
         let required = func.required as usize;
-        let n = args.len();
-        let fname = super::errors::func_display_name(func);
+        let n = self.frames[idx].args.len();
+        // formatted lazily: only the error paths below need it
+        let fname = || super::errors::func_display_name(func);
         if func.flags & acc::USER_ARG_INFO == 0 {
             if n < required {
                 let exact = !variadic && required == nparams;
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
-                        "{fname}() expects {} {required} argument{}, {n} given",
+                        "{}() expects {} {required} argument{}, {n} given",
+                        fname(),
                         if exact { "exactly" } else { "at least" },
                         if required == 1 { "" } else { "s" }
                     ),
@@ -1019,7 +1022,8 @@ impl Vm {
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
-                        "{fname}() expects {} {nparams} argument{}, {n} given",
+                        "{}() expects {} {nparams} argument{}, {n} given",
+                        fname(),
                         if exact { "exactly" } else { "at most" },
                         if nparams == 1 { "" } else { "s" }
                     ),
@@ -1029,7 +1033,7 @@ impl Vm {
         }
         // named-arg gaps: defaults
         for i in 0..n.min(nparams) {
-            if args[i].is_undef() {
+            if self.frames[idx].args[i].is_undef() {
                 let p = &func.params[i];
                 match &p.default {
                     Some(d) => {
@@ -1037,13 +1041,14 @@ impl Vm {
                         let Some(v) = self.eval_const_expr(&d, None, None) else {
                             return false;
                         };
-                        args[i] = v;
+                        self.frames[idx].args[i] = v;
                     }
                     None => {
                         self.throw_error(
                             "ArgumentCountError",
                             format!(
-                                "{fname}(): Argument #{} (${}) not passed",
+                                "{}(): Argument #{} (${}) not passed",
+                                fname(),
                                 i + 1,
                                 p.name.to_string_lossy()
                             ),
@@ -1055,7 +1060,7 @@ impl Vm {
         }
         let _ = named;
         // coercion
-        for i in 0..args.len() {
+        for i in 0..n {
             let p = if i < nparams {
                 &func.params[i]
             } else if variadic {
@@ -1069,16 +1074,23 @@ impl Vm {
             // per-arg ZPP overrides (strtr's frameless forms, the raw-"zz"
             // hash_equals): the native side declares them, vm only applies
             let over = crate::builtins::zpp_arg_override(func, i + 1, n);
-            let t = over.clone().or(p.ty.clone());
-            if let Some(t) = t {
-                let declared = over
-                    .as_ref()
-                    .and(p.ty.as_ref().map(|d| d.to_string_plain()));
-                let v = std::mem::take(&mut args[i]);
-                match self.coerce_arg(&v, &t, strict, true, func, i + 1, declared) {
-                    Some(nv) => args[i] = nv,
-                    None => return false,
-                }
+            let t = match (&over, &p.ty) {
+                (Some(o), _) => o,
+                (None, Some(d)) => d,
+                (None, None) => continue,
+            };
+            // `Option::and` would format the declared type on every call;
+            // only an override ever reads it
+            let declared = match (&over, &p.ty) {
+                (Some(_), Some(d)) => Some(d.to_string_plain()),
+                _ => None,
+            };
+            // the frame keeps the arg: a trace rendered by the type error
+            // below reads it
+            let v = self.frames[idx].args[i].clone();
+            match self.coerce_arg(&v, t, strict, true, func, i + 1, declared) {
+                Some(nv) => self.frames[idx].args[i] = nv,
+                None => return false,
             }
         }
         true

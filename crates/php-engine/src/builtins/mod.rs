@@ -200,16 +200,19 @@ pub fn zpp_arg_override(
     nargs: usize,
 ) -> Option<crate::types::TypeDecl> {
     use crate::types::{TypeDecl, mask};
-    let name = func.name.to_ascii_lowercase();
-    let m = match (name.as_bytes(), argno) {
+    // runs for every argument of every builtin call: compare without
+    // allocating a lowercased name
+    let name = func.name.as_bytes();
+    let eq = |s: &[u8]| name.eq_ignore_ascii_case(s);
+    let m = match argno {
         // the 3-arg form only takes a string here, but the null deprecation
         // still names the declared `array|string`
-        (b"strtr", 2) if nargs == 2 => mask::ARRAY,
-        (b"strtr", 2 | 3) => mask::STRING,
+        2 if eq(b"strtr") && nargs == 2 => mask::ARRAY,
+        2 | 3 if eq(b"strtr") => mask::STRING,
         // only its own strict check may report the type
-        (b"hash_equals", 1 | 2) => mask::MIXED,
+        1 | 2 if eq(b"hash_equals") => mask::MIXED,
         // Z_PARAM_STR_OR_NULL (file.c:1647): null is taken silently
-        (b"fputcsv", 6) => mask::STRING | mask::NULL,
+        6 if eq(b"fputcsv") => mask::STRING | mask::NULL,
         _ => return None,
     };
     Some(TypeDecl::simple(m))
