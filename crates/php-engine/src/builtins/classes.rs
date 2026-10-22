@@ -537,6 +537,19 @@ pub fn native_iterate(
 
 pub fn native_iter_array(vm: &mut Vm, it: &ZObj) -> Option<Rc<ZArray>> {
     if super::spl_array::is_spl_array(it) {
+        // zend_implement_iterator keeps the internal get_iterator only while
+        // no Iterator method is overridden; otherwise the VM calls them.
+        let ce = it.ce();
+        let overridden = ["rewind", "valid", "key", "current", "next"]
+            .iter()
+            .any(|m| {
+                ce.methods
+                    .get(m.as_bytes())
+                    .is_some_and(|f| f.is_user() || f.scope != Some(ce.id))
+            });
+        if overridden {
+            return None;
+        }
         return super::spl_array::with_data(it, |d| d.storage.clone());
     }
     let _ = vm;

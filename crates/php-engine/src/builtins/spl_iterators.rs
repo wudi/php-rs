@@ -1845,7 +1845,9 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                                 if let Some(it) = its.get_mut(r.level as usize) {
                                     it.zobject = Zval::Undef;
                                 }
-                                its.truncate(r.level as usize + 1);
+                                // C reuses this slot: erealloc keeps level+1
+                                // entries after the decrement, then writes over it
+                                its.truncate(r.level as usize);
                             }
                             r.level -= 1;
                         });
@@ -1960,7 +1962,7 @@ fn rii_rewind_ex(vm: &mut Vm, o: &ZObj) {
                 if let Some(it) = its.get_mut(r.level as usize) {
                     it.zobject = Zval::Undef;
                 }
-                its.truncate(r.level as usize + 1);
+                its.truncate(r.level as usize);
             }
             r.level -= 1;
         });
