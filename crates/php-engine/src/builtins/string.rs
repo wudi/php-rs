@@ -46,7 +46,7 @@ fn strlen(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// ext/standard/url.c `php_url_encode_impl`; `raw` keeps `~` and encodes space.
-fn url_encode(st: &[u8], raw: bool) -> Vec<u8> {
+pub(crate) fn url_encode(st: &[u8], raw: bool) -> Vec<u8> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = Vec::with_capacity(st.len());
     for &c in st {

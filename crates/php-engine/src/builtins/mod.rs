@@ -29,6 +29,7 @@ pub mod math;
 pub mod mb_tables;
 pub mod mbregex;
 pub mod mbstring;
+pub mod netfuncs;
 pub mod output;
 pub mod pack;
 pub mod parse_error;
@@ -162,6 +163,10 @@ pub struct ExtState {
     pub net_persistent: Vec<(String, Zval)>,
     /// `SOCKETS_G(last_error)` (ext/sockets/sockets.c)
     pub sockets_last_error: i32,
+    /// the volatile wrapper hash (`FG(stream_wrappers)`), in registration order
+    pub wrappers: Vec<ZStr>,
+    /// the protocols registered by stream_wrapper_register()
+    pub user_wrappers: Vec<ZStr>,
 }
 
 impl Default for ExtState {
@@ -203,6 +208,11 @@ impl Default for ExtState {
             date_timezone: b"UTC".to_vec(),
             net_persistent: Vec::new(),
             sockets_last_error: 0,
+            wrappers: streams::BUILTIN_WRAPPERS
+                .iter()
+                .map(|w| ZStr::from(*w))
+                .collect(),
+            user_wrappers: Vec::new(),
         }
     }
 }
@@ -239,6 +249,7 @@ pub fn register(vm: &mut Vm) {
         exec::FUNCS,
         context::FUNCS,
         streams::FUNCS,
+        netfuncs::FUNCS,
         sockets::FUNCS,
         sockext::FUNCS,
         csv::FUNCS,

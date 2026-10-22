@@ -1276,24 +1276,95 @@ fn noop_null(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-/// `header()`: only the Content-Type side effect matters for CLI output.
+/// `header()`: `sapi_header_op`, whose only surviving side effect here is
+/// the Content-Type and response-code bookkeeping.
 fn header(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let line = vm.zval_to_bytes_silent(&arg(a, 0));
-    let Some(colon) = line.iter().position(|&c| c == b':') else {
+    vm.header_op(&line);
+    Zval::Null
+}
+
+/// `header_remove()`: `SAPI_HEADER_DELETE`/`DELETE_ALL`.
+fn header_remove(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let name = if has_arg(a, 0) && !arg(a, 0).is_null() {
+        Some(vm.zval_to_bytes_silent(&arg(a, 0)))
+    } else {
+        None
+    };
+    if vm.headers_sent {
+        vm.header_op(name.as_deref().unwrap_or(b"")); // "already sent" warning
+        return Zval::Null;
+    }
+    let Some(name) = name else {
+        vm.headers.clear();
         return Zval::Null;
     };
-    if !line[..colon].eq_ignore_ascii_case(b"content-type") {
+    if name.contains(&b':') {
+        vm.warn("Header to delete may not contain colon.");
         return Zval::Null;
     }
-    let mimetype = line[colon + 1..]
-        .iter()
-        .position(|&c| c != b' ')
-        .map_or(&b""[..], |i| &line[colon + 1 + i..]);
-    if vm.mimetype.is_none() {
-        vm.mimetype = Some(ZStr::from_slice(mimetype));
-    }
-    vm.send_default_content_type = false;
+    let n = name.len();
+    vm.headers
+        .retain(|h| !(h.len() > n && h[n] == b':' && h[..n].eq_ignore_ascii_case(&name)));
     Zval::Null
+}
+
+/// `headers_sent()`: reports where output started once the SAPI saw any.
+fn headers_sent(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let (file, line) = match (&vm.output_start, vm.headers_sent) {
+        (Some((f, l)), true) => (f.clone(), *l),
+        _ => (ZStr::empty(), 0),
+    };
+    if a.len() >= 2 {
+        if let Zval::Ref(r) = &a[1] {
+            r.set(Zval::Long(line as i64));
+        }
+    }
+    if let Some(Zval::Ref(r)) = a.first() {
+        r.set(Zval::Str(file));
+    }
+    Zval::Bool(vm.headers_sent)
+}
+
+/// `headers_list()`: the CLI's header handler drops every line.
+fn headers_list(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::arr(ZArray::new())
+}
+
+/// `http_response_code()` (head.c:370).
+fn http_response_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let code = if has_arg(a, 0) {
+        crate::vm::ops::to_long(&arg(a, 0))
+    } else {
+        0
+    };
+    if code != 0 {
+        if vm.headers_sent {
+            let msg = match &vm.output_start {
+                Some((f, l)) => format!(
+                    "http_response_code(): Cannot set response code - headers already sent \
+                     (output started at {}:{l})",
+                    f.to_string_lossy()
+                ),
+                None => "http_response_code(): Cannot set response code - headers already sent"
+                    .to_string(),
+            };
+            vm.warn(msg);
+            return Zval::Bool(false);
+        }
+        let old = vm.response_code;
+        vm.response_code = code;
+        return if old != 0 {
+            Zval::Long(old)
+        } else {
+            Zval::Bool(true)
+        };
+    }
+    if vm.response_code == 0 {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(vm.response_code)
+    }
 }
 
 fn assert_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1367,8 +1438,11 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("getcwd", getcwd),
     ("chdir", chdir),
     ("sys_get_temp_dir", sys_get_temp_dir),
-    ("headers_sent", noop_false),
+    ("headers_sent", headers_sent),
+    ("headers_list", headers_list),
     ("header", header),
+    ("header_remove", header_remove),
+    ("http_response_code", http_response_code),
     ("ignore_user_abort", noop_false),
     ("connection_status", noop_false),
     ("ob_implicit_flush_dummy", noop_true),

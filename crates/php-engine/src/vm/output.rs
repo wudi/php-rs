@@ -107,8 +107,7 @@ impl Vm {
         // SAPI, otherwise the write is dropped and reported (main/output.c:946)
         if self.ob_running {
             if self.ob.last().is_some_and(|buf| buf.disabled) {
-                let _ = self.out.write_all(b);
-                let _ = self.out.flush();
+                self.sapi_write(b);
             } else {
                 self.ob_produced_output = true;
             }
@@ -122,13 +121,22 @@ impl Vm {
                     self.ob_flush_level(lvl, OB_WRITE);
                 }
             }
-            None => {
-                let _ = self.out.write_all(b);
-                // plain_wrapper writes are unbuffered: each output call is
-                // visible immediately (stderr/other processes interleave)
-                let _ = self.out.flush();
-            }
+            None => self.sapi_write(b),
         }
+    }
+
+    /// The real SAPI write: records where output started, then writes.
+    fn sapi_write(&mut self, b: &[u8]) {
+        if !self.headers_sent {
+            if self.output_start.is_none() {
+                self.output_start = Some(self.current_location());
+            }
+            self.headers_sent = true;
+        }
+        let _ = self.out.write_all(b);
+        // plain_wrapper writes are unbuffered: each output call is
+        // visible immediately (stderr/other processes interleave)
+        let _ = self.out.flush();
     }
 
     /// Write directly to the next level down (or stdout).
@@ -136,11 +144,72 @@ impl Vm {
         // a fatal inside the handler may have torn the whole stack down
         match level.checked_sub(1).and_then(|i| self.ob.get_mut(i)) {
             Some(buf) => buf.data.extend_from_slice(b),
-            None => {
-                let _ = self.out.write_all(b);
-                let _ = self.out.flush();
-            }
+            None => self.sapi_write(b),
         }
+    }
+
+    /// `sapi_header_op` for the CLI: validate the line and keep the
+    /// Content-Type side effect. The CLI's header handler returns 0, so the
+    /// line is dropped and `headers_list()` stays empty.
+    pub fn header_op(&mut self, line: &[u8]) -> bool {
+        if self.headers_sent {
+            let msg = match &self.output_start {
+                Some((f, l)) => format!(
+                    "Cannot modify header information - headers already sent by \
+                     (output started at {}:{l})",
+                    f.to_string_lossy()
+                ),
+                None => "Cannot modify header information - headers already sent".to_string(),
+            };
+            self.warn(msg);
+            return false;
+        }
+        // cut off trailing spaces, linefeeds and carriage-returns
+        let mut n = line.len();
+        while n > 0 && matches!(line[n - 1], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            n -= 1;
+        }
+        if n == 0 {
+            return false;
+        }
+        let line = &line[..n];
+        // RFC 7230 ch. 3.2.4 deprecates folding support
+        if line.iter().any(|&c| c == b'\n' || c == b'\r') {
+            self.warn("Header may not contain more than a single header, new line detected");
+            return false;
+        }
+        if line.contains(&0) {
+            self.warn("Header may not contain NUL bytes");
+            return false;
+        }
+        if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"HTTP/") {
+            // sapi_extract_response_code: the first space followed by non-space
+            self.response_code = line
+                .windows(2)
+                .position(|w| w[0] == b' ' && w[1] != b' ')
+                .map_or(200, |i| {
+                    let d: Vec<u8> = line[i + 1..]
+                        .iter()
+                        .copied()
+                        .take_while(u8::is_ascii_digit)
+                        .collect();
+                    String::from_utf8_lossy(&d).parse().unwrap_or(0)
+                });
+            return true;
+        }
+        if let Some(colon) = line.iter().position(|&c| c == b':')
+            && line[..colon].eq_ignore_ascii_case(b"Content-Type")
+        {
+            let mimetype = line[colon + 1..]
+                .iter()
+                .position(|&c| c != b' ')
+                .map_or(&b""[..], |i| &line[colon + 1 + i..]);
+            if self.mimetype.is_none() {
+                self.mimetype = Some(ZStr::from_slice(mimetype));
+            }
+            self.send_default_content_type = false;
+        }
+        true
     }
 
     /// Run a buffer's handler over `data` with mode flags.
