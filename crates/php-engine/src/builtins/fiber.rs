@@ -448,6 +448,7 @@ pub static FIBER: BuiltinClass = BuiltinClass {
     no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static FIBER_ERROR: BuiltinClass =

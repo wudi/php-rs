@@ -56,6 +56,8 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::reflection::REFLECTION_CLASS_CONSTANT,
     &super::reflection::REFLECTION_EXCEPTION,
     &super::hashext::HASH_CONTEXT,
+    &super::sockext::SOCKET,
+    &super::sockext::ADDRESS_INFO,
     &super::curl::CURL_HANDLE,
     &super::curl::CURL_MULTI_HANDLE,
 ];

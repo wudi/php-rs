@@ -787,4 +787,5 @@ pub static SPL_OBJECT_STORAGE: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };

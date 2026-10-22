@@ -927,6 +927,7 @@ pub static HASH_CONTEXT: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[

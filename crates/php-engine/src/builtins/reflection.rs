@@ -751,6 +751,7 @@ pub static REFLECTION_CLASS: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_OBJECT: BuiltinClass = BuiltinClass {
     name: "reflectionobject",
@@ -760,6 +761,7 @@ pub static REFLECTION_OBJECT: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_FUNCTION_ABSTRACT: BuiltinClass = BuiltinClass {
     name: "reflectionfunctionabstract",
@@ -780,6 +782,7 @@ pub static REFLECTION_FUNCTION_ABSTRACT: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_METHOD: BuiltinClass = BuiltinClass {
     name: "reflectionmethod",
@@ -805,6 +808,7 @@ pub static REFLECTION_METHOD: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_FUNCTION: BuiltinClass = BuiltinClass {
     name: "reflectionfunction",
@@ -821,6 +825,7 @@ pub static REFLECTION_FUNCTION: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_PARAMETER: BuiltinClass = BuiltinClass {
     name: "reflectionparameter",
@@ -835,6 +840,7 @@ pub static REFLECTION_PARAMETER: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_PROPERTY: BuiltinClass = BuiltinClass {
     name: "reflectionproperty",
@@ -849,6 +855,7 @@ pub static REFLECTION_PROPERTY: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_TYPE: BuiltinClass = BuiltinClass {
     name: "reflectiontype",
@@ -858,6 +865,7 @@ pub static REFLECTION_TYPE: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_NAMED_TYPE: BuiltinClass = BuiltinClass {
     name: "reflectionnamedtype",
@@ -867,6 +875,7 @@ pub static REFLECTION_NAMED_TYPE: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_ATTRIBUTE: BuiltinClass = BuiltinClass {
     name: "reflectionattribute",
@@ -876,6 +885,7 @@ pub static REFLECTION_ATTRIBUTE: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_CLASS_CONSTANT: BuiltinClass = BuiltinClass {
     name: "reflectionclassconstant",
@@ -897,6 +907,7 @@ pub static REFLECTION_CLASS_CONSTANT: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 pub static REFLECTION_EXCEPTION: BuiltinClass = BuiltinClass {
     name: "reflectionexception",
@@ -906,4 +917,5 @@ pub static REFLECTION_EXCEPTION: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };

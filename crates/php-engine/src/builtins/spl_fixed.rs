@@ -457,4 +457,5 @@ pub static SPL_FIXED_ARRAY: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };

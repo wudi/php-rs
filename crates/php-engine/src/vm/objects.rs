@@ -1454,6 +1454,10 @@ impl Vm {
             return None;
         }
         if let Some(b) = ce.builtin {
+            if let Some(msg) = b.ctor_error {
+                self.plain_error(msg);
+                return None;
+            }
             if b.no_new {
                 self.plain_error(format!(
                     "Instantiation of class {} is not allowed",

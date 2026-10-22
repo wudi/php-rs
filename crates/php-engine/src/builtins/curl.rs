@@ -1337,6 +1337,7 @@ pub static CURL_HANDLE: BuiltinClass = BuiltinClass {
     no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static CURL_MULTI_HANDLE: BuiltinClass = BuiltinClass {
@@ -1347,6 +1348,7 @@ pub static CURL_MULTI_HANDLE: BuiltinClass = BuiltinClass {
     no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
