@@ -1232,23 +1232,50 @@ fn mime_encode(
             if out_size <= 4 {
                 return Err(IErr::TooBig);
             }
-            let (mut lo, mut hi) = (1usize, cps.len() - start);
-            let mut best = None;
-            while lo <= hi {
-                let mid = (lo + hi) / 2;
+            let remaining = cps.len() - start;
+            let fits = |n: usize| {
                 let (bytes, errs) = mbstring::encode_cps_counted(
                     out_enc,
-                    &cps[start..start + mid],
+                    &cps[start..start + n],
                     mbstring::Mode::None,
                 );
                 // the reset sequence is produced by the flush pass, so it is
                 // budgeted separately from `out_size - out_reserved`
                 let flush = flush_len(out_enc, &bytes);
-                if errs == 0 && bytes.len() <= out_size && bytes.len() - flush <= out_size - 4 {
-                    best = Some((mid, bytes));
-                    lo = mid + 1;
-                } else {
-                    hi = mid - 1;
+                (errs == 0 && bytes.len() <= out_size && bytes.len() - flush <= out_size - 4)
+                    .then_some((n, bytes))
+            };
+            // gallop from 1, then bisect the gap: probing the midpoint of the
+            // whole remaining input first costs O(n^2) over the value's words
+            let mut best = None;
+            let mut bad = remaining + 1;
+            let mut size = 1usize;
+            loop {
+                match fits(size) {
+                    Some(r) => {
+                        best = Some(r);
+                        if size == remaining {
+                            break;
+                        }
+                        size = (size * 2).min(remaining);
+                    }
+                    None => {
+                        bad = size;
+                        break;
+                    }
+                }
+            }
+            if let Some((ok, _)) = &best {
+                let (mut lo, mut hi) = (ok + 1, bad - 1);
+                while lo <= hi {
+                    let mid = (lo + hi) / 2;
+                    match fits(mid) {
+                        Some(r) => {
+                            best = Some(r);
+                            lo = mid + 1;
+                        }
+                        None => hi = mid - 1,
+                    }
                 }
             }
             let Some((n, bytes)) = best else {
