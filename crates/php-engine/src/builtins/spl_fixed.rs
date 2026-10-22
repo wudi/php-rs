@@ -271,7 +271,8 @@ fn from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Arr(data) = arg(args, 0) else {
         return Zval::Null;
     };
-    let preserve = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    // `bool $preserveKeys = true`
+    let preserve = !has_arg(args, 1) || crate::vm::ops::truthy(&arg(args, 1));
     let n = data.len();
     let mut elems: Vec<Zval> = Vec::new();
     if n > 0 && preserve {
