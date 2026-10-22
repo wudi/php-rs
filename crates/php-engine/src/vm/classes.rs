@@ -1456,15 +1456,51 @@ impl Vm {
         true
     }
 
+    /// `zend_deprecated_class_constant` for a `#[\Deprecated]` constant.
+    fn deprecated_class_constant(&mut self, c: &ClassConst, name: &[u8]) {
+        let Some(a) = c
+            .attrs
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
+        else {
+            return;
+        };
+        let mut since = String::new();
+        let mut message = String::new();
+        for (i, (k, v)) in a.args.iter().enumerate() {
+            let CExpr::Lit(Zval::Str(s)) = v else {
+                continue;
+            };
+            match (k.as_ref().map(|k| k.to_string_lossy()).as_deref(), i) {
+                (Some("since"), _) | (None, 1) => since = s.to_string_lossy(),
+                (Some("message"), _) | (None, 0) => message = s.to_string_lossy(),
+                _ => {}
+            }
+        }
+        let mut msg = format!(
+            "Constant {}::{} is deprecated",
+            class_by_id(c.ce).name.to_string_lossy(),
+            String::from_utf8_lossy(name)
+        );
+        if !since.is_empty() {
+            msg.push_str(&format!(" since {since}"));
+        }
+        if !message.is_empty() {
+            msg.push_str(&format!(", {message}"));
+        }
+        self.deprecated(msg);
+    }
+
     /// Class constant fetch with visibility (`zend_get_class_constant_ex`).
     pub(crate) fn class_constant(
         &mut self,
         fi: usize,
         ce: &Rc<ClassEntry>,
         name: &[u8],
+        silent: bool,
     ) -> Option<Zval> {
         let scope = self.scope_of(fi);
-        self.class_constant_scoped(ce, name, scope.as_ref())
+        self.class_constant_scoped(ce, name, scope.as_ref(), silent)
     }
 
     pub fn class_constant_scoped(
@@ -1472,6 +1508,7 @@ impl Vm {
         ce: &Rc<ClassEntry>,
         name: &[u8],
         scope: Option<&Rc<ClassEntry>>,
+        silent: bool,
     ) -> Option<Zval> {
         let Some(c) = ce.consts.get(name).cloned() else {
             let mut m = b"Undefined constant ".to_vec();
@@ -1494,8 +1531,8 @@ impl Vm {
                 return None;
             }
         }
-        if c.flags & acc::DEPRECATED != 0 {
-            // #[\Deprecated] on constants
+        if !silent && !self.const_eval_silent {
+            self.deprecated_class_constant(&c, name);
         }
         self.const_value(ce, &c)
     }
@@ -1514,6 +1551,7 @@ impl Vm {
             return Some(Zval::Null);
         };
         if c.evaluating.get() {
+            // a self-referencing constant is still reported before evaluation
             let owner = class_by_id(c.ce);
             self.plain_error(format!(
                 "Cannot declare self-referencing constant {}::{}",
@@ -1524,7 +1562,11 @@ impl Vm {
         }
         c.evaluating.set(true);
         let owner = class_by_id(c.ce);
+        // `zend_update_class_constant` evaluates the AST without deprecation
+        // diagnostics; only later fetches report them (GH-18461)
+        let saved = std::mem::replace(&mut self.const_eval_silent, true);
         let r = self.eval_const_expr(&e, Some(&owner), Some(ce));
+        self.const_eval_silent = saved;
         c.evaluating.set(false);
         let v = r?;
         if let Some(t) = &c.ty {

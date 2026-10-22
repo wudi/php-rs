@@ -194,6 +194,12 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     None
 }
 
+/// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
+pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+    super::datetime::period_write_error(vm, o, name);
+    None
+}
+
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
     if let Some(r) = super::datetime::write_property(vm, o, _name, _v) {
         return Some(r);

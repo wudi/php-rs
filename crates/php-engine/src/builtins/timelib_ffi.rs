@@ -189,8 +189,10 @@ unsafe extern "C" {
         tzdb: *const timelib_tzdb,
         count: *mut c_int,
     ) -> *const timelib_tzdb_index_entry;
-    pub fn timelib_timezone_id_is_valid(timezone: *const c_char, tzdb: *const timelib_tzdb)
-        -> c_int;
+    pub fn timelib_timezone_id_is_valid(
+        timezone: *const c_char,
+        tzdb: *const timelib_tzdb,
+    ) -> c_int;
     pub fn timelib_parse_tzfile(
         timezone: *const c_char,
         tzdb: *const timelib_tzdb,
@@ -265,14 +267,12 @@ unsafe extern "C" {
 
     pub fn timelib_diff(one: *mut timelib_time, two: *mut timelib_time) -> *mut timelib_rel_time;
     pub fn timelib_diff_days(one: *mut timelib_time, two: *mut timelib_time) -> c_int;
-    pub fn timelib_add(t: *mut timelib_time, interval: *mut timelib_rel_time)
-    -> *mut timelib_time;
+    pub fn timelib_add(t: *mut timelib_time, interval: *mut timelib_rel_time) -> *mut timelib_time;
     pub fn timelib_add_wall(
         t: *mut timelib_time,
         interval: *mut timelib_rel_time,
     ) -> *mut timelib_time;
-    pub fn timelib_sub(t: *mut timelib_time, interval: *mut timelib_rel_time)
-    -> *mut timelib_time;
+    pub fn timelib_sub(t: *mut timelib_time, interval: *mut timelib_rel_time) -> *mut timelib_time;
     pub fn timelib_sub_wall(
         t: *mut timelib_time,
         interval: *mut timelib_rel_time,
@@ -289,8 +289,11 @@ unsafe extern "C" {
         iw: *mut timelib_sll,
         iy: *mut timelib_sll,
     );
-    pub fn timelib_daynr_from_weeknr(iy: timelib_sll, iw: timelib_sll, id: timelib_sll)
-    -> timelib_sll;
+    pub fn timelib_daynr_from_weeknr(
+        iy: timelib_sll,
+        iw: timelib_sll,
+        id: timelib_sll,
+    ) -> timelib_sll;
     pub fn timelib_valid_date(y: timelib_sll, m: timelib_sll, d: timelib_sll) -> c_int;
     pub fn timelib_valid_time(h: timelib_sll, i: timelib_sll, s: timelib_sll) -> c_int;
 
@@ -351,12 +354,7 @@ pub struct tm {
 }
 
 unsafe extern "C" {
-    pub fn strftime(
-        s: *mut c_char,
-        max: usize,
-        format: *const c_char,
-        tm: *const tm,
-    ) -> usize;
+    pub fn strftime(s: *mut c_char, max: usize, format: *const c_char, tm: *const tm) -> usize;
 }
 
 /// `timelib_posix_transitions` from `timelib.h`.

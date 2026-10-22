@@ -1154,13 +1154,13 @@ impl Vm {
             },
         );
         let Zval::Str(name) = name else { return };
-        if let Some(v) = self.lookup_constant(&name) {
+        if let Some(v) = self.lookup_constant(&name, false) {
             self.set(fi, op.result, v);
             return;
         }
         if let Operand::Const(i) = op.op2 {
             if let Zval::Str(fb) = self.lit(fi, i) {
-                if let Some(v) = self.lookup_constant(&fb) {
+                if let Some(v) = self.lookup_constant(&fb, false) {
                     self.set(fi, op.result, v);
                     return;
                 }
@@ -1183,7 +1183,7 @@ impl Vm {
             ));
             return;
         };
-        if let Some(v) = self.class_constant(fi, &ce, &name) {
+        if let Some(v) = self.class_constant(fi, &ce, &name, false) {
             self.set(fi, op.result, v);
         }
     }

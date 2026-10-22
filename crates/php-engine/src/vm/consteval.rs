@@ -56,9 +56,12 @@ impl Vm {
         Some(match e {
             CExpr::Lit(v) => v.clone(),
             CExpr::Const { name, fallback } => {
-                if let Some(v) = self.lookup_constant(name) {
+                if let Some(v) = self.lookup_constant(name, false) {
                     v
-                } else if let Some(v) = fallback.as_ref().and_then(|f| self.lookup_constant(f)) {
+                } else if let Some(v) = fallback
+                    .as_ref()
+                    .and_then(|f| self.lookup_constant(f, false))
+                {
                     v
                 } else {
                     if self.exception.is_none() {
@@ -80,7 +83,7 @@ impl Vm {
                     ));
                     return None;
                 };
-                self.class_constant_scoped(&ce, &n, scope)?
+                self.class_constant_scoped(&ce, &n, scope, false)?
             }
             CExpr::ClassName(c) => {
                 let ce = self.cclass(c, scope, called)?;

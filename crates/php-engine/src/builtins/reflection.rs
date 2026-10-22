@@ -202,7 +202,7 @@ fn rc_get_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     for owner in chain {
         for (name, constant) in &ce.consts {
             if constant.ce == owner.id && out.get_str(name.as_bytes()).is_none() {
-                if let Some(value) = vm.class_constant_scoped(&ce, name, None) {
+                if let Some(value) = vm.class_constant_scoped(&ce, name, None, true) {
                     out.set(Key::Str(name.clone()), value);
                 }
             }

@@ -232,6 +232,8 @@ pub struct Vm {
     pub class_order: Vec<ZStr>,
     pub constants: HashMap<ZStr, Constant>,
     pub constant_order: Vec<ZStr>,
+    /// evaluating a builtin class's constant AST: constant fetches are silent
+    pub const_eval_silent: bool,
     pub exception: Option<ZObj>,
     /// exit() was called: unwinding
     pub exiting: bool,
@@ -341,6 +343,7 @@ impl Vm {
             class_order: Vec::new(),
             constants: HashMap::new(),
             constant_order: Vec::new(),
+            const_eval_silent: false,
             exception: None,
             exiting: false,
             exit_status: 0,
@@ -471,17 +474,45 @@ impl Vm {
         self.classes.get(&lc).cloned()
     }
 
-    pub fn lookup_constant(&mut self, name: &[u8]) -> Option<Zval> {
+    /// `zend_deprecated_constant` at the current location.
+    pub fn deprecated_constant(&mut self, name: &[u8]) {
+        let Some((since, message)) = crate::builtins::stubs::deprecated_const(name) else {
+            return;
+        };
+        let mut msg = b"Constant ".to_vec();
+        msg.extend_from_slice(name);
+        msg.extend_from_slice(b" is deprecated");
+        if !since.is_empty() {
+            msg.extend_from_slice(b" since ");
+            msg.extend_from_slice(since.as_bytes());
+        }
+        if !message.is_empty() {
+            msg.extend_from_slice(b", ");
+            msg.extend_from_slice(message.as_bytes());
+        }
+        let (file, line) = self.current_location();
+        self.error_at_bytes(crate::vm::errors::E::DEPRECATED, &msg, file, line);
+    }
+
+    pub fn lookup_constant(&mut self, name: &[u8], silent: bool) -> Option<Zval> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         if let Some(c) = self.constants.get(name) {
-            return Some(c.value.clone());
+            let v = c.value.clone();
+            if !silent && !self.const_eval_silent {
+                self.deprecated_constant(name);
+            }
+            return Some(v);
         }
         // namespaced constants: namespace part is case-insensitive
         if let Some(p) = name.iter().rposition(|&c| c == b'\\') {
             let mut k = name[..p].to_ascii_lowercase();
             k.extend_from_slice(&name[p..]);
             if let Some(c) = self.constants.get(k.as_slice()) {
-                return Some(c.value.clone());
+                let v = c.value.clone();
+                if !silent && !self.const_eval_silent {
+                    self.deprecated_constant(&k);
+                }
+                return Some(v);
             }
         }
         crate::builtins::constants::lazy_constant(self, name)

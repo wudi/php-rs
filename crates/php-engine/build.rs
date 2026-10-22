@@ -33,6 +33,18 @@ fn indent_of(l: &str) -> usize {
     l.len() - l.trim_start().len()
 }
 
+/// One `key: 'value'` argument of a `#[\Deprecated(...)]` attribute.
+fn attr_arg(attr: &str, key: &str) -> Option<String> {
+    let p = attr.find(&format!("{key}:"))? + key.len() + 1;
+    let rest = attr[p..].trim_start();
+    let q = rest.chars().next()?;
+    if q != '\'' && q != '"' {
+        return None;
+    }
+    let end = rest[1..].find(q)?;
+    Some(rest[1..1 + end].to_string())
+}
+
 /// Vendored timelib (php-src `ext/date/lib`), compiled as a C static library so
 /// the date extension parses and resolves timezones exactly like the reference.
 fn build_timelib() {
@@ -76,6 +88,7 @@ fn main() {
     let mut classes: BTreeMap<String, String> = BTreeMap::new();
     let mut not_serializable: Vec<String> = Vec::new();
     let mut strict_properties: Vec<String> = Vec::new();
+    let mut deprecated_consts: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut files: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -112,6 +125,28 @@ fn main() {
                 }
                 j
             };
+            // `#[\Deprecated]` on a top-level constant (only `since`/`message` are used)
+            if ns.is_empty() && t.starts_with("const ") {
+                let attr = &lines[attr_start..i];
+                if attr.iter().any(|l| l.contains("Deprecated")) {
+                    let attr = attr.join(" ");
+                    let name = t["const ".len()..]
+                        .split(['=', ';'])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    deprecated_consts.insert(
+                        name,
+                        (
+                            attr_arg(&attr, "since").unwrap_or_default(),
+                            attr_arg(&attr, "message").unwrap_or_default(),
+                        ),
+                    );
+                }
+                i += 1;
+                continue;
+            }
             if let Some(name) = func_name(t) {
                 let mut j = i;
                 while j < lines.len() && !lines[j].trim_end().ends_with("{}") {
@@ -198,6 +233,11 @@ fn main() {
     out.push_str(&format!(
         "pub static STRICT_PROPERTIES: &[&str] = &{strict_properties:?};\n"
     ));
+    out.push_str("pub static DEPRECATED_CONSTS: &[(&str, &str, &str)] = &[\n");
+    for (k, (since, message)) in &deprecated_consts {
+        out.push_str(&format!("    ({k:?}, {since:?}, {message:?}),\n"));
+    }
+    out.push_str("];\n");
     let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("stubs_gen.rs");
     fs::write(dest, out).unwrap();
 

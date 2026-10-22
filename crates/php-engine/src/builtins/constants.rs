@@ -356,7 +356,8 @@ fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if let Zval::Obj(_) = v {
         // objects are allowed since 8.1
     }
-    if vm.lookup_constant(&name).is_some() || name.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__")
+    if vm.lookup_constant(&name, true).is_some()
+        || name.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__")
     {
         let mut m = b"Constant ".to_vec();
         m.extend_from_slice(&name);
@@ -399,7 +400,7 @@ fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         }
         return Zval::Bool(true);
     }
-    Zval::Bool(vm.lookup_constant(&name).is_some())
+    Zval::Bool(vm.lookup_constant(&name, true).is_some())
 }
 
 fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -410,10 +411,10 @@ fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         let fi = vm.caller_frame_idx();
         return vm
-            .class_constant(fi, &ce, &name[p + 2..])
+            .class_constant(fi, &ce, &name[p + 2..], false)
             .unwrap_or(Zval::Null);
     }
-    match vm.lookup_constant(&name) {
+    match vm.lookup_constant(&name, false) {
         Some(v) => v,
         None => {
             let mut m = b"Undefined constant \"".to_vec();
