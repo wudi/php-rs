@@ -23,6 +23,15 @@ pub(crate) struct FixedData {
     inited: bool,
 }
 
+impl FixedData {
+    /// `spl_fixedarray_get_gc`.
+    pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        for v in &self.elems {
+            f(v);
+        }
+    }
+}
+
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(FixedData {
         elems: Vec::new(),

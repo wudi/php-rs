@@ -18,6 +18,11 @@ pub struct SplArrayData {
 }
 
 impl SplArrayData {
+    /// `spl_array_get_gc`: the backing array is the only collectable value.
+    pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        f(&Zval::Arr(self.storage.clone()));
+    }
+
     fn new(storage: Rc<ZArray>, flags: i64, iterator_class: &str) -> Self {
         Self {
             storage,

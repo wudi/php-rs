@@ -23,6 +23,14 @@ pub(crate) struct StorageData {
 }
 
 impl StorageData {
+    /// `spl_object_storage_get_gc`: every stored object and its info.
+    pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        for (o, v, _) in &self.items {
+            f(&Zval::Obj(o.clone()));
+            f(v);
+        }
+    }
+
     /// The bucket matching `key`: object handle, or the `getHash()` string.
     fn find(&self, key: &Key) -> Option<usize> {
         match key {
