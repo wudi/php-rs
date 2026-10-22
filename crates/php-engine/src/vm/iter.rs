@@ -36,6 +36,12 @@ pub enum FeIter {
         flags: i64,
         first: bool,
     },
+    /// SPL array iterator: the object's own `ht_iter` position
+    SplArr {
+        obj: ZObj,
+        by_ref: bool,
+        first: bool,
+    },
     /// Iterator object
     Iter { obj: ZObj, first: bool },
     /// Generator
@@ -154,7 +160,7 @@ impl Vm {
                     // before any user code runs, except SPL's array ones
                     // (zend_user_it_get_iterator, spl_dllist_get_iterator)
                     if by_ref
-                        && !crate::builtins::spl_array::is_spl_array(&it)
+                        && !crate::builtins::classes::native_iter_spl_array(&it)
                         && (crate::builtins::spl_dllist::is_dll(&it)
                             || it.ce().is_subclass_of_name(b"iterator"))
                     {
@@ -185,13 +191,23 @@ impl Vm {
                         );
                         return;
                     }
-                    if let Some(a) = crate::builtins::classes::native_iter_array(self, &it) {
-                        // builtin iterators over an array store
-                        if a.is_empty() {
+                    if crate::builtins::classes::native_iter_spl_array(&it) {
+                        // spl_array_get_iterator: the object's own cursor is
+                        // the iteration state (shared with current()/next())
+                        crate::builtins::spl_array::it_rewind(&it);
+                        if crate::builtins::spl_array::it_current(&it).is_none() {
                             self.frames[fi].ip = op.jmp;
                             return;
                         }
-                        self.set_iter(fi, slot, FeIter::Arr { arr: a, pos: 0 });
+                        self.set_iter(
+                            fi,
+                            slot,
+                            FeIter::SplArr {
+                                obj: it,
+                                by_ref,
+                                first: true,
+                            },
+                        );
                         return;
                     }
                     if crate::builtins::spl_dllist::native_iter(it.ce()) {
@@ -469,6 +485,25 @@ impl Vm {
                 let id = (*cur)?;
                 let v = crate::builtins::spl_dllist::value_of(obj, id)?;
                 Some((Zval::Long(*pos), v))
+            }
+            FeIter::SplArr {
+                obj,
+                by_ref,
+                first,
+            } => {
+                // the cursor was rewound by FE_RESET; `move_forward` runs at
+                // the start of every later fetch, so the body still sees the
+                // element it was handed through current()/key()
+                if !*first {
+                    crate::builtins::spl_array::it_next(obj);
+                }
+                *first = false;
+                let (k, v) = if *by_ref {
+                    crate::builtins::spl_array::it_current_ref(obj)
+                } else {
+                    crate::builtins::spl_array::it_current(obj)
+                }?;
+                Some((k.to_zval(), v))
             }
             FeIter::Iter { obj, first } => {
                 let itv = Zval::Obj(obj.clone());

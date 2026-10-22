@@ -286,12 +286,45 @@ pub(crate) fn iter_entries(o: &ZObj) -> Vec<(Key, Zval)> {
     }
 }
 
-/// The store as a foreach iterates it (protected entries hidden).
-pub(crate) fn store_iter_array(o: &ZObj) -> Rc<ZArray> {
-    match store(o) {
-        Store::Arr(_, a) => a,
-        Store::Obj(_) => Rc::new(ZArray::from_entries(iter_entries(o))),
-    }
+/// `spl_array_it_rewind`: the object's own cursor goes back to the first
+/// visible entry (the cursor lives in `pos`, shared with `current`/`next`).
+pub(crate) fn it_rewind(o: &ZObj) {
+    with_data(o, |d| d.pos = 0);
+}
+
+/// `spl_array_it_valid` + `spl_array_it_get_current_data`/`_key`.
+pub(crate) fn it_current(o: &ZObj) -> Option<(Key, Zval)> {
+    let pos = with_data(o, |d| d.pos)?;
+    entry_at(o, pos)
+}
+
+/// `spl_array_it_get_current_data` for `foreach ... as &$v`: the entry
+/// becomes a reference into the store.
+pub(crate) fn it_current_ref(o: &ZObj) -> Option<(Key, Zval)> {
+    let pos = with_data(o, |d| d.pos)?;
+    let (k, _) = entry_at(o, pos)?;
+    let r = match store(o) {
+        Store::Arr(owner, _) => with_data(&owner, |d| {
+            let arr = Rc::make_mut(&mut d.storage);
+            let p = arr.valid_pos(pos);
+            crate::vm::make_ref(arr.entry_at_pos_mut(p))
+        })?,
+        Store::Obj(obj) => {
+            if let Some(i) = obj_slot(&obj, &k) {
+                crate::vm::make_ref(&mut obj.props.borrow_mut()[i])
+            } else {
+                let mut d = obj.dyn_props.borrow_mut();
+                let slot = d.as_mut()?.get_mut(&k)?;
+                crate::vm::make_ref(slot)
+            }
+        }
+    };
+    Some((k, Zval::Ref(r)))
+}
+
+/// `spl_array_it_move_forward`.
+pub(crate) fn it_next(o: &ZObj) {
+    with_data(o, |d| d.pos += 1);
 }
 
 fn entry_at(o: &ZObj, pos: usize) -> Option<(Key, Zval)> {

@@ -509,8 +509,9 @@ pub fn in_clone_scope(vm: &Vm, o: &ZObj) -> bool {
 }
 
 pub fn has_native_iterator(o: &ZObj) -> bool {
-    super::spl_array::is_spl_array(o)
-        || super::spl_dllist::is_dll(o)
+    // ArrayObject is an IteratorAggregate: its getIterator() hands out a real
+    // ArrayIterator, which the `iterator` check below picks up
+    super::spl_dllist::is_dll(o)
         || super::spl_storage::is_storage(o)
         || super::spl_heap::is_heap(o)
 }
@@ -520,15 +521,6 @@ pub fn native_iterate(
     it: &ZObj,
     f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool,
 ) -> Option<()> {
-    if super::spl_array::is_spl_array(it) && !iterator_overridden(it) {
-        super::spl_array::with_data(it, |d| d.pos = 0);
-        for (k, v) in super::spl_array::iter_entries(it) {
-            if !f(vm, k.to_zval(), v) {
-                break;
-            }
-        }
-        return Some(());
-    }
     if super::spl_dllist::is_dll(it) {
         let (mut cur, mut pos, flags) = super::spl_dllist::iter_start(it)?;
         while let Some(id) = cur {
@@ -634,10 +626,8 @@ fn iterator_overridden(it: &ZObj) -> bool {
         })
 }
 
-pub fn native_iter_array(vm: &mut Vm, it: &ZObj) -> Option<Rc<ZArray>> {
-    if super::spl_array::is_spl_array(it) && !iterator_overridden(it) {
-        return Some(super::spl_array::store_iter_array(it));
-    }
-    let _ = vm;
-    None
+/// `spl_array_get_iterator` (an SPL array iterator whose Iterator methods
+/// are not overridden) — the object itself is its own cursor.
+pub fn native_iter_spl_array(it: &ZObj) -> bool {
+    super::spl_array::is_spl_array(it) && !iterator_overridden(it)
 }
