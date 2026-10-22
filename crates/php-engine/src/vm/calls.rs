@@ -1067,7 +1067,9 @@ impl Vm {
             let over = crate::builtins::zpp_arg_override(func, i + 1, n);
             let t = over.clone().or(p.ty.clone());
             if let Some(t) = t {
-                let declared = over.and(p.ty.as_ref().map(|d| d.to_string_plain()));
+                let declared = over
+                    .as_ref()
+                    .and(p.ty.as_ref().map(|d| d.to_string_plain()));
                 let v = std::mem::take(&mut args[i]);
                 match self.coerce_arg(&v, &t, strict, true, func, i + 1, declared) {
                     Some(nv) => args[i] = nv,
