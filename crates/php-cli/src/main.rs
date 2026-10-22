@@ -100,6 +100,7 @@ fn main() -> ExitCode {
             let mut stdout = std::io::stdout();
             for o in outcomes {
                 let _ = stdout.write_all(&o.output);
+                let _ = std::io::stderr().write_all(&o.stderr);
                 if status == 0 {
                     status = o.status;
                 }
