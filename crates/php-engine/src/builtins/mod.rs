@@ -39,6 +39,7 @@ pub mod serialize;
 pub mod signature;
 pub mod spl_array;
 pub mod spl_dllist;
+pub mod spl_storage;
 pub mod streams;
 pub mod string;
 pub mod stub_consts;

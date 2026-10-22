@@ -227,6 +227,16 @@ fn children(k: Key) -> Vec<Key> {
                             None => {}
                         }
                     }
+                    Extra::Native(b) => {
+                        // native object state that holds zvals (SplObjectStorage)
+                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_storage::StorageData>()
+                        {
+                            for (o, v, _) in &d.items {
+                                out.push(Key::Obj(o.as_ptr()));
+                                zval_key(v, &mut out);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
