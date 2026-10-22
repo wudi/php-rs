@@ -101,9 +101,17 @@ fn zval_to_key(v: &Zval) -> Key {
     }
 }
 
+/// `zend_illegal_container_offset`'s `type` argument.
+#[derive(Clone, Copy)]
+pub(crate) enum OffsetCtx {
+    Read,
+    Unset,
+    Isset,
+}
+
 /// `get_hash_key` + `zend_illegal_container_offset`: None means the offset type
 /// is illegal and the TypeError has been thrown.
-fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, unset: bool) -> Option<Key> {
+fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
     let v = v.deref();
     match &v {
         Zval::Null => {
@@ -117,10 +125,10 @@ fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, unset: bool) -> Option<Key> {
         _ => {
             let ty = v.type_name();
             let class = o.class_name().to_string_lossy();
-            let msg = if unset {
-                format!("Cannot unset offset of type {ty} on {class}")
-            } else {
-                format!("Cannot access offset of type {ty} on {class}")
+            let msg = match ctx {
+                OffsetCtx::Isset => format!("Cannot access offset of type {ty} in isset or empty"),
+                OffsetCtx::Unset => format!("Cannot unset offset of type {ty} on {class}"),
+                OffsetCtx::Read => format!("Cannot access offset of type {ty} on {class}"),
             };
             vm.throw_error("TypeError", msg);
             None
@@ -183,7 +191,7 @@ fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let raw = arg(args, 0);
-    let Some(key) = hash_key(vm, &o, &raw, false) else {
+    let Some(key) = hash_key(vm, &o, &raw, OffsetCtx::Isset) else {
         return Zval::Bool(false);
     };
     Zval::Bool(arr.contains_key(&key))
@@ -194,7 +202,7 @@ fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let raw = arg(args, 0);
-    let Some(key) = hash_key(vm, &o, &raw, false) else {
+    let Some(key) = hash_key(vm, &o, &raw, OffsetCtx::Read) else {
         return Zval::Null;
     };
     match arr.get(&key) {
@@ -222,6 +230,9 @@ fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let k = arg(args, 0);
     let v = arg(args, 1);
+    if !k.is_null() && hash_key(vm, &o, &k, OffsetCtx::Read).is_none() {
+        return Zval::Null;
+    }
     with_data(&o, |d| {
         let mut arr = (*d.storage).clone();
         if k.is_null() {
@@ -242,10 +253,13 @@ fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         sorting_error(vm);
         return Zval::Null;
     }
-    let key = arg(args, 0);
+    let raw = arg(args, 0);
+    let Some(key) = hash_key(vm, &o, &raw, OffsetCtx::Unset) else {
+        return Zval::Null;
+    };
     with_data(&o, |d| {
         let mut arr = (*d.storage).clone();
-        arr.remove(&zval_to_key(&key));
+        arr.remove(&key);
         d.storage = Rc::new(arr);
     });
     Zval::Null
