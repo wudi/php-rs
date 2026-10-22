@@ -1183,17 +1183,13 @@ fn infinite_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 fn append_storage(d: &DitData) -> Rc<ZArray> {
     d.zarrayit
         .as_ref()
-        .and_then(|o| super::spl_array::with_data(o, |a| a.storage.clone()))
+        .map(super::spl_array::store_array)
         .unwrap_or_else(|| Rc::new(ZArray::new()))
 }
 
 fn append_push(d: &DitData, v: Zval) {
     let Some(o) = &d.zarrayit else { return };
-    super::spl_array::with_data(o, |a| {
-        let mut arr = (*a.storage).clone();
-        arr.push(v);
-        a.storage = Rc::new(arr);
-    });
+    super::spl_array::store_push(o, v);
 }
 
 /// `spl_append_it_next_iterator`.

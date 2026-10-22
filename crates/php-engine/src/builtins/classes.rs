@@ -306,8 +306,8 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
             // spl_array_compare_objects: compare the stores, then the
             // std properties (unless that is the same table).
             if super::spl_array::is_spl_array(x) && super::spl_array::is_spl_array(y) {
-                let a = super::spl_array::storage_of(x);
-                let b = super::spl_array::storage_of(y);
+                let a = super::spl_array::store_array(x);
+                let b = super::spl_array::store_array(y);
                 let r = vm.compare_arrays(&a, &b);
                 return Some(if r != 0 { r } else { vm.compare_objects(x, y) });
             }
@@ -347,7 +347,7 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
     if super::spl_array::is_spl_array(o) && !super::spl_array::std_prop_list(o) && !for_debug {
         // spl_array_get_properties_for: array cast, var_export and json all see
         // the backing store. var_dump uses get_debug_info instead (var.rs).
-        return Some((*super::spl_array::storage_of(o)).clone());
+        return Some(super::spl_array::store_symtable(o));
     }
     None
 }
@@ -521,14 +521,12 @@ pub fn native_iterate(
     f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool,
 ) -> Option<()> {
     if super::spl_array::is_spl_array(it) && !iterator_overridden(it) {
-        super::spl_array::with_data(it, |d| {
-            d.pos = 0;
-            for (k, v) in d.storage.iter() {
-                if !f(vm, k.to_zval(), v.clone()) {
-                    break;
-                }
+        super::spl_array::with_data(it, |d| d.pos = 0);
+        for (k, v) in super::spl_array::iter_entries(it) {
+            if !f(vm, k.to_zval(), v) {
+                break;
             }
-        });
+        }
         return Some(());
     }
     if super::spl_dllist::is_dll(it) {
@@ -638,7 +636,7 @@ fn iterator_overridden(it: &ZObj) -> bool {
 
 pub fn native_iter_array(vm: &mut Vm, it: &ZObj) -> Option<Rc<ZArray>> {
     if super::spl_array::is_spl_array(it) && !iterator_overridden(it) {
-        return super::spl_array::with_data(it, |d| d.storage.clone());
+        return Some(super::spl_array::store_array(it));
     }
     let _ = vm;
     None
