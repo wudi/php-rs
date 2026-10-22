@@ -251,6 +251,10 @@ impl Vm {
             crate::builtins::serialize::incomplete_throw(self, o, "call a method");
             return None;
         }
+        // SPL delegating iterators replace the standard handler entirely
+        if crate::builtins::spl_iterators::precheck(self, o) {
+            return None;
+        }
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
         match self.find_method(&ce, name, scope.as_ref()) {
@@ -270,6 +274,19 @@ impl Vm {
                 Some(c)
             }
             MethodLookup::NotFound => {
+                if let Some((inner, f, magic)) =
+                    crate::builtins::spl_iterators::forward(self, o, name)
+                {
+                    let mut c = Call::new(f);
+                    if magic {
+                        c.magic_name = Some(ZStr::from_slice(name));
+                    }
+                    if !c.func.is_static() {
+                        c.this = Some(inner.clone());
+                    }
+                    c.called_scope = Some(inner.ce().clone());
+                    return Some(c);
+                }
                 let mut m = b"Call to undefined method ".to_vec();
                 m.extend_from_slice(&ce.name);
                 m.extend_from_slice(b"::");
@@ -1607,13 +1624,13 @@ impl Vm {
                     _ => false,
                 }
             }
-            None => {
-                if obj.is_some() {
-                    ce.magic.call.is_some()
-                } else {
-                    ce.magic.callstatic.is_some()
+            None => match obj {
+                Some(o) => {
+                    crate::builtins::spl_iterators::forward(self, o, m).is_some()
+                        || ce.magic.call.is_some()
                 }
-            }
+                None => ce.magic.callstatic.is_some(),
+            },
         }
     }
 

@@ -266,6 +266,16 @@ fn children(k: Key) -> Vec<Key> {
                         if let Some(d) = b.downcast_ref::<crate::builtins::spl_fixed::FixedData>() {
                             d.for_each_zval(&mut |v| zval_key(v, &mut out));
                         }
+                        if let Some(d) =
+                            b.downcast_ref::<crate::builtins::spl_iterators::DitData>()
+                        {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
+                        if let Some(d) =
+                            b.downcast_ref::<crate::builtins::spl_iterators::RiiData>()
+                        {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
                     }
                     _ => {}
                 }

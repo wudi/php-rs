@@ -144,6 +144,9 @@ impl Vm {
                         );
                         return;
                     }
+                    if crate::builtins::spl_iterators::fe_precheck(self, &o, by_ref) {
+                        return;
+                    }
                     let Some(it) = self.get_iterator(&o) else {
                         return;
                     };

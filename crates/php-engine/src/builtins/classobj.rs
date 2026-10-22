@@ -230,6 +230,10 @@ fn method_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         if o.ce().lcname.as_bytes() == b"closure" && m == b"__invoke" {
             return Zval::Bool(true);
         }
+        // SPL delegating iterators forward to the inner iterator
+        if super::spl_iterators::forward(vm, &o, &m).is_some() {
+            return Zval::Bool(true);
+        }
     }
     Zval::Bool(false)
 }
