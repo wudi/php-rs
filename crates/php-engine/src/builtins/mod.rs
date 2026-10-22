@@ -42,6 +42,7 @@ pub mod spl_dllist;
 pub mod streams;
 pub mod string;
 pub mod stubs;
+pub mod timelib_ffi;
 pub mod uuencode;
 pub mod var;
 
@@ -86,7 +87,6 @@ impl BuiltinClass {
 }
 
 /// Per-extension mutable state.
-#[derive(Default)]
 pub struct ExtState {
     pub json_last_error: i64,
     /// arrays/objects being encoded (GC_PROTECT_RECURSION)
@@ -144,6 +144,50 @@ pub struct ExtState {
     pub mb_encoding_translation: bool,
     /// `MBSTRG(outconv_enabled)`
     pub mb_outconv_enabled: bool,
+    /// `guess_timezone()`: the zone set by date_default_timezone_set() or the
+    /// `date.timezone` ini entry
+    pub date_timezone: Vec<u8>,
+}
+
+impl Default for ExtState {
+    fn default() -> Self {
+        ExtState {
+            json_last_error: 0,
+            json_protect: Vec::new(),
+            json_guard: Vec::new(),
+            preg_last_error: 0,
+            mb_internal: None,
+            mb_language: None,
+            mb_regex: Default::default(),
+            mb_last_encoding: None,
+            mb_detect_order: None,
+            mb_substitute: 0,
+            mb_subst_char: 0,
+            mb_illegal_chars: 0,
+            strtok: None,
+            clone_stack: Vec::new(),
+            var_dump_depth: 0,
+            dump_objects: Vec::new(),
+            serialize_nesting: 0,
+            serialize_lock: 0,
+            ser_level: 0,
+            ser_data: None,
+            unser_level: 0,
+            unser_data: None,
+            mt_seeded: false,
+            fiber_chain: Vec::new(),
+            ini_error_reporting: None,
+            umask: 0,
+            stat_cache: Default::default(),
+            mb_http_output: None,
+            mb_http_output_set: false,
+            mb_http_input: None,
+            mb_http_input_identify: None,
+            mb_encoding_translation: false,
+            mb_outconv_enabled: false,
+            date_timezone: b"UTC".to_vec(),
+        }
+    }
 }
 
 /// Register every native function name.
@@ -187,6 +231,7 @@ pub fn register(vm: &mut Vm) {
         }
     }
     constants::register(vm);
+    datetime::register(vm);
     curl::register(vm);
     streams::register_stdio(vm);
     pcre::register(vm);

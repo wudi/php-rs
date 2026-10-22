@@ -858,6 +858,7 @@ version = "0.1.0"
 dependencies = [
  "allthehashes",
  "base64",
+ "cc",
  "corosensei",
  "crc32fast",
  "curl",

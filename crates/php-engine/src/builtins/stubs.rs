@@ -29,6 +29,15 @@ pub fn is_not_serializable(lcname: &[u8]) -> bool {
     std::str::from_utf8(lcname).is_ok_and(|k| NOT_SERIALIZABLE.binary_search(&k).is_ok())
 }
 
+/// `(since, message)` of a top-level stub constant's `#[\Deprecated]`.
+pub fn deprecated_const(name: &[u8]) -> Option<(&'static str, &'static str)> {
+    let k = std::str::from_utf8(name).ok()?;
+    let i = DEPRECATED_CONSTS
+        .binary_search_by(|(n, _, _)| (*n).cmp(k))
+        .ok()?;
+    Some((DEPRECATED_CONSTS[i].1, DEPRECATED_CONSTS[i].2))
+}
+
 /// Classes whose stub docblock says `@strict-properties` (no dynamic properties).
 pub fn is_strict_properties(lcname: &[u8]) -> bool {
     std::str::from_utf8(lcname).is_ok_and(|k| STRICT_PROPERTIES.binary_search(&k).is_ok())

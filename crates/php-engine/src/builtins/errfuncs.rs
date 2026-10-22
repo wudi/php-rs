@@ -683,6 +683,31 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         },
     };
     match n.as_slice() {
+        // OnUpdate_date_timezone: an invalid id is rejected with a warning
+        b"date.timezone" => {
+            let prev = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
+            if !crate::builtins::datetime::tz_valid(vs.as_bytes()) {
+                let msg = format!(
+                    "Invalid date.timezone value '{}', using '{prev}' instead",
+                    vs.to_string_lossy()
+                );
+                if startup {
+                    vm.error_at(
+                        crate::vm::E::WARNING,
+                        &format!("PHP Startup: {msg}"),
+                        ZStr::from("Unknown"),
+                        0,
+                    );
+                } else {
+                    let fname = vm.current_function_name();
+                    vm.warn(format!("{fname}(): {msg}"));
+                }
+                // the directive keeps its previous value
+                vm.ini.insert(ZStr::new(n), ZStr::from(prev));
+                return Zval::Bool(false);
+            }
+            vm.ext.date_timezone = vs.to_vec();
+        }
         // OnUpdateMaxAllowedStackSize / OnUpdateReservedStackSize: they only
         // move the limit `zend_call_stack_overflowed` compares against
         b"zend.max_allowed_stack_size" => {

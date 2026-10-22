@@ -74,21 +74,21 @@ const DATE_W3C = DATE_RFC3339;
  * @cvalue SUNFUNCS_RET_TIMESTAMP
  */
 #[\Deprecated(since: '8.4', message: 'as date_sunrise() and date_sunset() were deprecated in 8.1')]
-const SUNFUNCS_RET_TIMESTAMP = UNKNOWN;
+const SUNFUNCS_RET_TIMESTAMP = 0;
 
 /**
  * @var int
  * @cvalue SUNFUNCS_RET_STRING
  */
 #[\Deprecated(since: '8.4', message: 'as date_sunrise() and date_sunset() were deprecated in 8.1')]
-const SUNFUNCS_RET_STRING = UNKNOWN;
+const SUNFUNCS_RET_STRING = 1;
 
 /**
  * @var int
  * @cvalue SUNFUNCS_RET_DOUBLE
  */
 #[\Deprecated(since: '8.4', message: 'as date_sunrise() and date_sunset() were deprecated in 8.1')]
-const SUNFUNCS_RET_DOUBLE = UNKNOWN;
+const SUNFUNCS_RET_DOUBLE = 2;
 
 function strtotime(string $datetime, ?int $baseTimestamp = null): int|false {}
 
@@ -560,33 +560,33 @@ class DateTimeImmutable implements DateTimeInterface
 class DateTimeZone
 {
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_AFRICA */
-    public const int AFRICA = UNKNOWN;
+    public const int AFRICA = 1;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_AMERICA */
-    public const int AMERICA = UNKNOWN;
+    public const int AMERICA = 2;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_ANTARCTICA */
-    public const int ANTARCTICA = UNKNOWN;
+    public const int ANTARCTICA = 4;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_ARCTIC */
-    public const int ARCTIC = UNKNOWN;
+    public const int ARCTIC = 8;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_ASIA */
-    public const int ASIA = UNKNOWN;
+    public const int ASIA = 16;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_ATLANTIC */
-    public const int ATLANTIC = UNKNOWN;
+    public const int ATLANTIC = 32;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_AUSTRALIA */
-    public const int AUSTRALIA = UNKNOWN;
+    public const int AUSTRALIA = 64;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_EUROPE */
-    public const int EUROPE = UNKNOWN;
+    public const int EUROPE = 128;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_INDIAN */
-    public const int INDIAN = UNKNOWN;
+    public const int INDIAN = 256;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_PACIFIC */
-    public const int PACIFIC = UNKNOWN;
+    public const int PACIFIC = 512;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_UTC */
-    public const int UTC = UNKNOWN;
+    public const int UTC = 1024;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_ALL */
-    public const int ALL = UNKNOWN;
+    public const int ALL = 2047;
     /** @cvalue PHP_DATE_TIMEZONE_GROUP_ALL_W_BC */
-    public const int ALL_WITH_BC = UNKNOWN;
+    public const int ALL_WITH_BC = 4095;
     /** @cvalue PHP_DATE_TIMEZONE_PER_COUNTRY */
-    public const int PER_COUNTRY = UNKNOWN;
+    public const int PER_COUNTRY = 4096;
 
     public function __construct(string $timezone) {}
 
@@ -657,9 +657,9 @@ class DateInterval
      */
     public function format(string $format): string {}
 
-    public function __serialize(): array;
+    public function __serialize(): array {}
 
-    public function __unserialize(array $data): void;
+    public function __unserialize(array $data): void {}
 
     /** @tentative-return-type */
     #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')]
@@ -672,9 +672,9 @@ class DateInterval
 class DatePeriod implements IteratorAggregate
 {
     /** @cvalue PHP_DATE_PERIOD_EXCLUDE_START_DATE */
-    public const int EXCLUDE_START_DATE = UNKNOWN;
+    public const int EXCLUDE_START_DATE = 1;
     /** @cvalue PHP_DATE_PERIOD_INCLUDE_END_DATE */
-    public const int INCLUDE_END_DATE = UNKNOWN;
+    public const int INCLUDE_END_DATE = 2;
 
     /**
      * @readonly
@@ -720,7 +720,7 @@ class DatePeriod implements IteratorAggregate
      * @param DateTimeInterface|int $end
      * @param int $options
      */
-    public function __construct($start, $interval = UNKNOWN, $end = UNKNOWN, $options = UNKNOWN) {}
+    public function __construct($start, $interval = null, $end = null, $options = 0) {}
 
     /** @tentative-return-type */
     public function getStartDate(): DateTimeInterface {}
@@ -734,9 +734,9 @@ class DatePeriod implements IteratorAggregate
     /** @tentative-return-type */
     public function getRecurrences(): ?int {}
 
-    public function __serialize(): array;
+    public function __serialize(): array {}
 
-    public function __unserialize(array $data): void;
+    public function __unserialize(array $data): void {}
 
     /** @tentative-return-type */
     #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')]

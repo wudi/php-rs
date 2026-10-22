@@ -630,6 +630,10 @@ impl Vm {
             crate::builtins::serialize::incomplete_throw(self, o, "modify a property");
             return Loc::Err;
         }
+        crate::builtins::classes::property_ptr_hook(self, o, name);
+        if self.exception.is_some() || self.bailout {
+            return Loc::Err;
+        }
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, scope.as_ref()) {
@@ -713,6 +717,20 @@ impl Vm {
                         d.as_mut().unwrap().get_str_mut(name).unwrap() as *mut Zval
                     };
                     return Loc::Ptr(unsafe { follow(p, keep) });
+                }
+                // `read_property` handlers own names they expose but that have
+                // no storage (DateInterval's fields): writes go through
+                // `write_property` instead of creating a dynamic property
+                if let Some(cur) =
+                    crate::builtins::classes::read_property_hook(self, o, name, false)
+                {
+                    if self.exception.is_some() {
+                        return Loc::Err;
+                    }
+                    if mode == FetchMode::Unset {
+                        return Loc::Stop;
+                    }
+                    return Loc::Temp(cur);
                 }
                 if ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
                     let quiet = mode == FetchMode::RwQuiet;

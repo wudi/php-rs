@@ -18,6 +18,11 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::exceptions::ERROR,
     &super::exceptions::ERROR_EXCEPTION,
     &super::datetime::DATETIME,
+    &super::datetime::DATETIME_IMMUTABLE,
+    &super::datetime::DATETIME_ZONE,
+    &super::datetime::DATE_INTERVAL,
+    &super::datetime::DATE_PERIOD,
+    &super::datetime::INTERNAL_ITERATOR,
     &super::funcs::CLOSURE,
     &super::funcs::GENERATOR,
     &super::enums::UNIT_ENUM,
@@ -179,6 +184,9 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
 // ---- hook dispatch (all default to "not handled") -------------------------------------------
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    if let Some(v) = super::datetime::read_property(vm, o, _name) {
+        return Some(v);
+    }
     if super::serialize::is_incomplete_obj(o) {
         super::serialize::incomplete_access_warning(vm, o);
         return Some(Zval::Null);
@@ -186,7 +194,16 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     None
 }
 
+/// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
+pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+    super::datetime::period_write_error(vm, o, name);
+    None
+}
+
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    if let Some(r) = super::datetime::write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
     if super::serialize::is_incomplete_obj(o) {
         super::serialize::incomplete_throw(vm, o, "modify a property");
         return Some(None);
@@ -211,6 +228,9 @@ pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
 }
 
 pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
+    if let Some(r) = super::datetime::compare(vm, a, b) {
+        return Some(r);
+    }
     // closures compare by identity only; enums are uncomparable unless identical
     match (a, b) {
         (Zval::Obj(x), Zval::Obj(y)) => {
@@ -243,6 +263,9 @@ pub fn has_string_cast(_o: &ZObj) -> bool {
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if let Some(a) = super::datetime::object_properties(vm, o) {
+        return Some(a);
+    }
     if o.ce().lcname.as_bytes() == b"closure" && for_debug {
         return Some(super::funcs::closure_debug_info(vm, o));
     }
@@ -274,6 +297,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(e);
     }
     if let Some(e) = super::spl_dllist::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::datetime::clone_native(o) {
         return Some(e);
     }
     Some(match &*o.extra.borrow() {
