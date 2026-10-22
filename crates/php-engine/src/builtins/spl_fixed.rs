@@ -215,11 +215,17 @@ pub(crate) fn iter_at(o: &ZObj, pos: i64) -> Option<(Zval, Zval)> {
 
 /// `spl_fixedarray_object_get_properties_for`: the elements are not real
 /// properties, so `get_object_vars` skips them and everything else sees them.
-pub(crate) fn object_properties(o: &ZObj) -> ZArray {
+/// `for_debug` keeps the raw string keys (var_dump); the array cast goes
+/// through `zend_proptable_to_symtable`, which folds numeric-string keys.
+pub(crate) fn object_properties(o: &ZObj, for_debug: bool) -> ZArray {
     let elems = with_fixed(o, |d| d.elems.clone()).unwrap_or_default();
     let mut a = ZArray::from_list(elems);
     for (k, v) in own_props(o).iter() {
-        a.set(k.clone(), v.clone());
+        let k = match k {
+            Key::Str(s) if !for_debug => Key::from_zstr(s),
+            k => k.clone(),
+        };
+        a.set(k, v.clone());
     }
     a
 }
@@ -433,7 +439,6 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if with_fixed(&o, |d| d.inited || d.resize.is_some()).unwrap_or(true) {
         return Zval::Null;
     }
-    let n = data.len();
     let mut elems: Vec<Zval> = Vec::new();
     let mut members = ZArray::new();
     for (k, v) in data.iter() {
@@ -444,7 +449,6 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     }
-    elems.resize(n, Zval::Null);
     with_fixed(&o, |d| {
         d.elems = elems;
         d.inited = true;
