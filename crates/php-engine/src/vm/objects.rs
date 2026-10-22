@@ -648,14 +648,36 @@ impl Vm {
                         return Loc::Stop;
                     }
                     if let Some(t) = &info.ty {
-                        // typed: auto-init to array only if the type accepts arrays
-                        if t.mask & (crate::types::mask::ARRAY | crate::types::mask::MIXED) == 0 {
-                            self.plain_error(format!(
-                                "Typed property {}::${} must not be accessed before initialization",
-                                crate::class::class_by_id(info.ce).name.to_string_lossy(),
-                                name.to_string_lossy()
-                            ));
-                            return Loc::Err;
+                        match mode {
+                            // get_property_ptr_ptr never reports an
+                            // uninitialized typed property
+                            FetchMode::RefAssign => {}
+                            // ZEND_FETCH_REF: only a non-nullable type refuses
+                            FetchMode::Ref if !t.allows_null() => {
+                                self.plain_error(format!(
+                                    "Cannot access uninitialized non-nullable property {}::${} by reference",
+                                    crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                                    name.to_string_lossy()
+                                ));
+                                return Loc::Err;
+                            }
+                            FetchMode::Ref => {
+                                let p: *mut Zval = &mut o.props.borrow_mut()[i];
+                                *unsafe { &mut *p } = Zval::Null;
+                            }
+                            // typed: auto-init to array only if the type accepts arrays
+                            _ if t.mask
+                                & (crate::types::mask::ARRAY | crate::types::mask::MIXED)
+                                == 0 =>
+                            {
+                                self.plain_error(format!(
+                                    "Typed property {}::${} must not be accessed before initialization",
+                                    crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                                    name.to_string_lossy()
+                                ));
+                                return Loc::Err;
+                            }
+                            _ => {}
                         }
                     } else if mode == FetchMode::Rw {
                         self.undefined_property(o, name);
@@ -800,22 +822,25 @@ impl Vm {
         }
     }
 
+    /// `$x = &$o->p` (`FETCH_OBJ_W` with `ZEND_FETCH_REF`): the slot itself,
+    /// plus the typed property that will be bound to the new reference.
     pub(crate) fn property_slot_for_ref(
         &mut self,
         fi: usize,
         o: &ZObj,
         name: &ZStr,
+        mode: FetchMode,
         keep: &mut Vec<Keep>,
-    ) -> Loc {
-        let loc = self.property_location(fi, o, name, FetchMode::W, keep);
+    ) -> (Loc, Option<Rc<PropInfo>>) {
+        let loc = self.property_location(fi, o, name, mode, keep);
         // property_location follows refs; we need the slot itself
         if let Loc::Ptr(_) = loc {
             let scope = self.scope_of(fi);
             let ce = o.ce().clone();
             match self.prop_lookup(&ce, name, scope.as_ref()) {
-                PropLookup::Slot(i, _) => {
+                PropLookup::Slot(i, info) => {
                     let p: *mut Zval = &mut o.props.borrow_mut()[i];
-                    return Loc::Ptr(p);
+                    return (Loc::Ptr(p), info.ty.clone().map(|_| info));
                 }
                 PropLookup::Dynamic => {
                     let p: *mut Zval = {
@@ -824,12 +849,12 @@ impl Vm {
                         let (pos, _) = d.lookup_or_insert(Key::Str(name.clone()), Zval::Null);
                         d.entry_at_pos_mut(pos) as *mut Zval
                     };
-                    return Loc::Ptr(p);
+                    return (Loc::Ptr(p), None);
                 }
                 _ => {}
             }
         }
-        loc
+        (loc, None)
     }
 
     pub(crate) fn property_compound_assign(

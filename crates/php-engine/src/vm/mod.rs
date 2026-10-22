@@ -265,6 +265,9 @@ pub struct Vm {
     /// return value handed back by a nested execute
     pub nested_ret: Zval,
     pub last_error: Option<(i64, String, ZStr, u32)>,
+    /// the typed property an `ASSIGN_REF` target resolved to
+    /// (`zend_assign_to_property_reference`'s prop_info)
+    pub ref_prop: Option<Rc<crate::class::PropInfo>>,
     /// lowercase builtin function name -> handler
     pub builtin_fns: HashMap<&'static [u8], crate::func::BuiltinFn>,
     pub cwd: ZStr,
@@ -273,6 +276,8 @@ pub struct Vm {
     pub include_path: ZStr,
     /// depth of nested native->VM calls (stack overflow guard)
     pub depth: u32,
+    /// `EG(stack_limit)`: address below which the stack counts as exhausted
+    pub stack_limit: usize,
     pub assertions: i64,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::math::RandState,
@@ -358,11 +363,13 @@ impl Vm {
             autoloading: HashSet::new(),
             nested_ret: Zval::Null,
             last_error: None,
+            ref_prop: None,
             builtin_fns: HashMap::new(),
             cwd: ZStr::empty(),
             argv: Vec::new(),
             include_path: ZStr::from(".:/usr/share/php"),
             depth: 0,
+            stack_limit: 0,
             assertions: 1,
             rand: Default::default(),
             ext: Default::default(),
@@ -1014,6 +1021,86 @@ impl Default for Vm {
     fn default() -> Self {
         Vm::new()
     }
+}
+
+thread_local! {
+    /// `EG(max_allowed_stack_size)` and `EG(reserved_stack_size)`
+    static MAX_ALLOWED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// `EG(reserved_stack_size)`; 0 means the 32K default is in effect
+    static RESERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `EG(call_stack).base`: the main thread's stack base
+    static STACK_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn set_reserved_stack(size: usize) {
+    RESERVED.with(|r| r.set(size));
+}
+
+pub fn max_allowed_stack() -> i64 {
+    MAX_ALLOWED.with(|m| m.get())
+}
+
+/// `zend_call_stack_position`: an approximation of the current stack pointer.
+#[inline(always)]
+pub fn stack_position() -> usize {
+    let a = 0u8;
+    std::hint::black_box(&a) as *const u8 as usize
+}
+
+/// `zend_call_stack_init` + `zend_call_stack_limit` for `size` (0 = detect
+/// the stack size, -1 = unchecked). Cached in the thread-local so every
+/// check is a single comparison.
+pub fn stack_limit(size: i64) -> usize {
+    MAX_ALLOWED.with(|m| m.set(size));
+    // 0 means the 32K default minimum (OnUpdateReservedStackSize)
+    let reserved = RESERVED.with(|r| match r.get() {
+        0 => 32 * 1024,
+        n => n,
+    });
+    if size == -1 {
+        return 0;
+    }
+    let base = STACK_BASE.with(|b| {
+        if b.get() == 0 {
+            b.set(stack_position());
+        }
+        b.get()
+    });
+    let size = if size == 0 {
+        stack_size()
+    } else {
+        size as usize
+    };
+    if size > base {
+        return 0;
+    }
+    let below = base - size;
+    if usize::MAX - below < reserved {
+        return usize::MAX;
+    }
+    below + reserved
+}
+
+/// `zend_call_stack_get`: the main thread's stack bounds.
+fn stack_size() -> usize {
+    unsafe {
+        let top = libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize;
+        let len = libc::pthread_get_stacksize_np(libc::pthread_self());
+        if top != 0 && len > 0 {
+            return len;
+        }
+    }
+    8 * 1024 * 1024
+}
+
+/// `zend_call_stack_size_error`: throws the "Maximum call stack size" Error.
+pub fn stack_size_error(vm: &mut Vm) {
+    let limit = vm.stack_limit;
+    let base = STACK_BASE.with(|b| b.get());
+    let max = base.saturating_sub(limit);
+    vm.plain_error(format!(
+        "Maximum call stack size of {max} bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?"
+    ));
 }
 
 /// Turn a slot into a reference (ZVAL_MAKE_REF) and return it.

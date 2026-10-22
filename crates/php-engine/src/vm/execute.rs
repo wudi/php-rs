@@ -475,7 +475,7 @@ impl Vm {
             CaseStrict => {
                 let a = self.peek(fi, op.op1);
                 let b = self.rd(fi, op.op2);
-                let r = super::ops::is_identical(&a, &b);
+                let r = super::ops::is_identical(self, &a, &b);
                 self.set(fi, op.result, Zval::Bool(r));
             }
             MatchError => {

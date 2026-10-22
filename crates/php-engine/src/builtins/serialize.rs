@@ -1622,7 +1622,7 @@ impl<'a> Parser<'a> {
                 let v = r.get();
                 let had_sources = r.has_sources();
                 match vm.coerce_prop_value_strict(info, &t, v.clone(), true) {
-                    Some(nv) if crate::vm::ops::is_identical(&nv, &v) => {}
+                    Some(nv) if crate::vm::ops::is_identical(vm, &nv, &v) => {}
                     Some(nv) => {
                         if had_sources {
                             let first = r.0.sources.borrow()[0].clone();
@@ -1663,7 +1663,7 @@ impl<'a> Parser<'a> {
             }
             v => match vm.coerce_prop_value_strict(info, &t, v.clone(), true) {
                 Some(nv) => {
-                    if !crate::vm::ops::is_identical(&nv, &v) {
+                    if !crate::vm::ops::is_identical(vm, &nv, &v) {
                         cell.set(nv);
                     }
                     self.st

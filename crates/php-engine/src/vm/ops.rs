@@ -7,6 +7,11 @@ use crate::array::{Key, ZArray};
 use crate::opcode::Opcode;
 use crate::zval::{ZStr, Zval};
 
+thread_local! {
+    /// Arrays currently being compared, mirroring `GC_PROTECT_RECURSION`.
+    static COMPARING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Result of `_is_numeric_string_ex`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Num {
@@ -277,10 +282,16 @@ pub fn truthy(v: &Zval) -> bool {
 }
 
 /// `zend_is_identical`.
-pub fn is_identical(a: &Zval, b: &Zval) -> bool {
+pub fn is_identical(vm: &mut Vm, a: &Zval, b: &Zval) -> bool {
     match (a, b) {
-        (Zval::Ref(r), _) => is_identical(&r.borrow(), b),
-        (_, Zval::Ref(r)) => is_identical(a, &r.borrow()),
+        (Zval::Ref(r), _) => {
+            let a = r.borrow();
+            return is_identical(vm, &a, b);
+        }
+        (_, Zval::Ref(r)) => {
+            let b = r.borrow();
+            return is_identical(vm, a, &b);
+        }
         (Zval::Undef | Zval::Null, Zval::Undef | Zval::Null) => true,
         (Zval::Bool(x), Zval::Bool(y)) => x == y,
         (Zval::Long(x), Zval::Long(y)) => x == y,
@@ -293,10 +304,20 @@ pub fn is_identical(a: &Zval, b: &Zval) -> bool {
             if x.len() != y.len() {
                 return false;
             }
-            // same order, same keys, identical values
-            x.iter()
+            // same order, same keys, identical values; like zend_hash_compare,
+            // a cycle back into an array under comparison is an error
+            let id = Rc::as_ptr(x) as usize;
+            if COMPARING.with(|c| c.borrow().contains(&id)) {
+                vm.plain_error("Nesting level too deep - recursive dependency?");
+                return false;
+            }
+            COMPARING.with(|c| c.borrow_mut().push(id));
+            let r = x
+                .iter()
                 .zip(y.iter())
-                .all(|((ka, va), (kb, vb))| ka == kb && is_identical(va, vb))
+                .all(|((ka, va), (kb, vb))| ka == kb && is_identical(vm, va, vb));
+            COMPARING.with(|c| c.borrow_mut().pop());
+            r
         }
         (Zval::Obj(x), Zval::Obj(y)) => crate::object::ZObj::ptr_eq(x, y),
         (Zval::Resource(x), Zval::Resource(y)) => Rc::ptr_eq(x, y),
@@ -861,8 +882,8 @@ impl Vm {
             }
             Opcode::IsEqual => Bool(self.is_equal(a, b)),
             Opcode::IsNotEqual => Bool(!self.is_equal(a, b)),
-            Opcode::IsIdentical => Bool(is_identical(a, b)),
-            Opcode::IsNotIdentical => Bool(!is_identical(a, b)),
+            Opcode::IsIdentical => Bool(is_identical(self, a, b)),
+            Opcode::IsNotIdentical => Bool(!is_identical(self, a, b)),
             Opcode::IsSmaller => Bool(self.compare(a, b) < 0),
             Opcode::IsSmallerOrEqual => Bool(self.compare(a, b) <= 0),
             Opcode::Spaceship => Long(self.compare(a, b) as i64),
@@ -1226,6 +1247,20 @@ impl Vm {
         if Rc::ptr_eq(x, y) {
             return 0;
         }
+        // GC_IS_RECURSIVE: only the left array is protected, so a cycle that
+        // runs back into it is an error rather than a stack overflow.
+        let id = Rc::as_ptr(x) as usize;
+        if COMPARING.with(|c| c.borrow().contains(&id)) {
+            self.plain_error("Nesting level too deep - recursive dependency?");
+            return 1;
+        }
+        COMPARING.with(|c| c.borrow_mut().push(id));
+        let r = self.compare_arrays_impl(x, y);
+        COMPARING.with(|c| c.borrow_mut().pop());
+        r
+    }
+
+    fn compare_arrays_impl(&mut self, x: &Rc<ZArray>, y: &Rc<ZArray>) -> i32 {
         let d = x.len() as i64 - y.len() as i64;
         if d != 0 {
             return if d > 0 { 1 } else { -1 };
