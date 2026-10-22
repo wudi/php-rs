@@ -591,6 +591,8 @@ impl Vm {
             }
             b.props.insert(pd.name.clone(), info);
         }
+        // `properties_info` is child-first (own props, then inherited ones)
+        b.props = own_first(b.props, |p: &Rc<PropInfo>| p.ce == id);
 
         // own constants (+ interface constants)
         for c in &decl.consts {
@@ -881,6 +883,10 @@ impl Vm {
         {
             flags |= cflags::NO_DYNAMIC_PROPERTIES;
         }
+        // Zend's function_table / constants_table are child-first: inherited
+        // entries are appended after the class's own.
+        b.methods = own_first(b.methods, |f: &Rc<Func>| f.scope == Some(id));
+        b.consts = own_first(b.consts, |c: &Rc<ClassConst>| c.ce == id);
         let magic = build_magic(&b.methods);
         let n_slots = b.slots.len();
         let builtin = own_builtin.or(match &parent {
@@ -1598,6 +1604,22 @@ impl Vm {
         *c.value.borrow_mut() = v.clone();
         Some(v)
     }
+}
+
+/// Zend appends inherited members after the class's own, so a listing walks
+/// own entries first (in declaration order) then the inherited ones.
+fn own_first<T>(map: IndexMap<ZStr, T>, own: impl Fn(&T) -> bool) -> IndexMap<ZStr, T> {
+    let mut mine = IndexMap::with_capacity(map.len());
+    let mut rest = Vec::new();
+    for (k, v) in map {
+        if own(&v) {
+            mine.insert(k, v);
+        } else {
+            rest.push((k, v));
+        }
+    }
+    mine.extend(rest);
+    mine
 }
 
 fn vis_rank(flags: u32) -> u8 {
