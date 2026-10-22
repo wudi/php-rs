@@ -325,6 +325,10 @@ fn wrap(
     let sock = match net::connect(net::Family::Tcp, &host, port, Some(timeout)) {
         Ok(s) => s,
         Err((_, msg)) => {
+            // streams.c prints a resolution failure as its own warning first
+            if msg.starts_with("php_network_getaddresses:") {
+                vm.warn(format!("{fname}(): {msg}"));
+            }
             errors.push(msg);
             return None;
         }

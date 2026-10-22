@@ -73,6 +73,29 @@ if (($argv[1] ?? "") === "server") {
             case "/big":
                 $body = str_repeat("x", 10000);
                 break;
+            case "/lead":
+                $extra = " Lead: x\r\n";
+                break;
+            case "/cr":
+                $extra = "\rX\r\n";
+                break;
+            case "/nothttp":
+                fwrite($c, "garbage line\r\n\r\n");
+                fclose($c);
+                continue 2;
+            case "/nolen":
+                fwrite($c, "HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\nbody-until-eof");
+                fclose($c);
+                continue 2;
+            case "/longloc":
+                fwrite($c, "HTTP/1.1 302 Found\r\nLocation: /" .
+                    str_repeat("a", 9000) . "\r\n\r\n");
+                fclose($c);
+                continue 2;
+            case "/trunc":
+                fwrite($c, "HTTP/1.1 200 OK\r\nX-A: 1");
+                fclose($c);
+                continue 2;
         }
         fwrite($c, "HTTP/1.1 200 OK\r\n{$extra}Content-Length: " .
             strlen($body) . "\r\n\r\n$body");
@@ -115,6 +138,18 @@ $f = fopen("$base/post?q=1", "r", false, $ctx);
 show("post", fread($f, 100));
 fclose($f);
 
+// the URL userinfo becomes Basic auth unless the caller sent Authorization
+$f = fopen("http://us%20er:p%40ss@$addr/auth", "r");
+fclose($f);
+// ini values supply From and User-Agent
+ini_set("from", "me@example.com");
+ini_set("user_agent", "iniua/1");
+$f = fopen("$base/ini", "r");
+fclose($f);
+ini_set("user_agent", "");
+$f = fopen("$base/noua", "r");
+fclose($f);
+
 // 3. redirects: relative, absolute, and the 20-hop limit
 $f = fopen("$base/redir-rel", "r");
 show("rel", fread($f, 100));
@@ -135,8 +170,14 @@ show("fold", implode("|", http_get_last_response_headers()));
 show("badname", @file_get_contents("$base/badname"));
 show("nocolon", @file_get_contents("$base/nocolon"));
 show("continue", file_get_contents("$base/continue"));
+show("lead", @file_get_contents("$base/lead"));
+show("cr", @file_get_contents("$base/cr"));
+show("nothttp", @file_get_contents("$base/nothttp"));
 
-// 6. a body larger than one read still arrives whole
+// 6. body shapes: close-delimited, a truncated header block, a bad Location
+show("nolen", file_get_contents("$base/nolen"));
+show("trunc", file_get_contents("$base/trunc"));
+show("longloc", @file_get_contents("$base/longloc"));
 show("big", strlen(file_get_contents("$base/big")));
 
 // 7. fseek/ftell on a socket stream: in-buffer moves and forward SEEK_CUR
