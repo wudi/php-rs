@@ -23,6 +23,12 @@ const REAL_PAGE: usize = 16384;
 /// a Rust `Vec` does not. Keeps the reported allocation sizes aligned with the
 /// reference.
 const ZEND_OVERHEAD: usize = 25;
+/// A zval and a hash slot cost this engine about twice what Zend's do (a
+/// 100k-element int-keyed array measures 4.2 MB here against 2.1 MB in the
+/// reference), so bin-sized allocations are charged at half their request to
+/// keep the counter — and the point where the limit trips — in PHP's units.
+/// Large and huge requests are real payload and are charged in full.
+const SMALL_SCALE: usize = 2;
 
 /// Live bytes in bin-sized allocations (`heap->size` terms).
 static SMALL_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -51,6 +57,17 @@ fn align(x: usize, a: usize) -> usize {
 #[inline]
 fn zend_size(n: usize) -> usize {
     align(n + ZEND_OVERHEAD, 8)
+}
+
+/// The bytes this allocation contributes to the heap counters.
+#[inline]
+fn charged(n: usize) -> usize {
+    let req = zend_size(n);
+    if req > MAX_SMALL {
+        req
+    } else {
+        req.div_ceil(SMALL_SCALE)
+    }
 }
 
 #[inline]
@@ -135,16 +152,11 @@ fn take_pages(pages: usize) {
     }
 }
 
-/// Saturating `sub` on a counter: frees never wrap it negative.
+/// Saturating `sub` on a counter: frees never wrap it negative. The VM is
+/// single-threaded, so the load/store needs no CAS (a racing free would only
+/// skew a usage figure by a few bytes).
 fn sub(counter: &AtomicUsize, bytes: usize) {
-    let mut cur = counter.load(Relaxed);
-    while cur != 0 {
-        let next = cur.saturating_sub(bytes);
-        match counter.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
-            Ok(_) => return,
-            Err(seen) => cur = seen,
-        }
-    }
+    counter.store(counter.load(Relaxed).saturating_sub(bytes), Relaxed);
 }
 
 /// Account a live allocation of `n` bytes.
@@ -163,7 +175,16 @@ pub fn note_alloc(n: usize) {
         LARGE_PAGES.fetch_add(pages, Relaxed);
         take_pages(pages);
     } else {
-        SMALL_BYTES.fetch_add(req, Relaxed);
+        // bin-sized blocks share pages: Zend grabs a new page run whenever the
+        // bins run out, and that is where the limit is checked
+        let ch = charged(n);
+        let before = SMALL_BYTES.load(Relaxed);
+        let pages_before = pages_for(before);
+        SMALL_BYTES.fetch_add(ch, Relaxed);
+        let pages = pages_for(before + ch) - pages_before;
+        if pages > 0 {
+            take_pages(pages);
+        }
     }
     raise_peaks();
 }
@@ -194,12 +215,13 @@ pub fn note_free(n: usize) {
         sub(&LARGE_PAGES, pages);
         FREE_PAGES.fetch_add(pages, Relaxed);
     } else {
+        let ch = charged(n);
         let before = SMALL_BYTES.load(Relaxed);
-        if req > before {
+        if ch > before {
             SMALL_BYTES.store(0, Relaxed);
         } else {
-            sub(&SMALL_BYTES, req);
-            FREE_PAGES.fetch_add(pages_for(before) - pages_for(before - req), Relaxed);
+            sub(&SMALL_BYTES, ch);
+            FREE_PAGES.fetch_add(pages_for(before) - pages_for(before - ch), Relaxed);
         }
     }
 }
@@ -268,6 +290,8 @@ impl crate::vm::Vm {
         if self.in_shutdown || self.bailout {
             return;
         }
+        // the allocator is out of memory, so buffered output is dropped
+        self.ob_discard_all();
         let msg = format!(
             "Allowed memory size of {} bytes exhausted (tried to allocate {tried} bytes)",
             limit()

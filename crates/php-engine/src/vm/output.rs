@@ -181,4 +181,10 @@ impl Vm {
         }
         let _ = self.out.flush();
     }
+
+    /// `php_output_discard_all`: a memory_limit bailout throws the buffers
+    /// away instead of flushing them (main.c:1406).
+    pub fn ob_discard_all(&mut self) {
+        self.ob.clear();
+    }
 }
