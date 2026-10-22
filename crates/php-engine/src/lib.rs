@@ -11,6 +11,7 @@ pub mod compile;
 pub mod constexpr;
 pub mod func;
 pub mod mem;
+pub mod net;
 pub mod object;
 pub mod opcode;
 pub mod resource;

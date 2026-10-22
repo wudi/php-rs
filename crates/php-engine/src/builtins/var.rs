@@ -694,8 +694,15 @@ fn get_debug_type(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Zval::Arr(_) => "array",
             Zval::Resource(r) => {
                 return Zval::from(match &*r.kind.borrow() {
-                    crate::resource::ResourceKind::Stream(_) => "resource (stream)",
+                    crate::resource::ResourceKind::Stream(s) => {
+                        if s.persistent {
+                            "resource (persistent stream)"
+                        } else {
+                            "resource (stream)"
+                        }
+                    }
                     crate::resource::ResourceKind::Process(_) => "resource (process)",
+                    crate::resource::ResourceKind::Context(_) => "resource (stream-context)",
                     crate::resource::ResourceKind::Closed => "resource (closed)",
                 });
             }

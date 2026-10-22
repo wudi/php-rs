@@ -35,6 +35,8 @@ pub enum StreamData {
         file: std::fs::File,
         fp: PopenFp,
     },
+    /// A tokio-owned socket (`net.rs`): tcp/udp/unix/udg, or TLS over TCP.
+    Net(crate::net::NetSocket),
 }
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
@@ -166,6 +168,13 @@ pub struct Stream {
     pub writepos: usize,
     /// the bytes the last `ops_read` produced; moved into `rbuf` on success
     pub pending_read: Option<Vec<u8>>,
+    /// `stream->has_buffered_data` (streams.c): a socket only waits for data
+    /// when this is set and the read buffer is empty.
+    pub buffered: bool,
+    /// `stream->ctx`: the context resource the opener was given, if any.
+    pub context: Option<Zval>,
+    /// `stream->is_persistent`: `STREAM_CLIENT_PERSISTENT` / `pfsockopen`
+    pub persistent: bool,
 }
 
 /// The chunk size streams.c uses for its read buffer (`FG(def_chunk_size)`),
@@ -213,6 +222,17 @@ impl Stream {
             StreamData::PipeRead(p) => p.read(&mut buf),
             StreamData::Duplex(f) => f.read(&mut buf),
             StreamData::Popen { file, .. } => file.read(&mut buf),
+            StreamData::Net(sock) => match sock.read(n) {
+                Ok(b) => {
+                    let k = b.len();
+                    buf[..k].copy_from_slice(&b);
+                    Ok(k)
+                }
+                // -1: the error is not an errno here (a timeout is reported
+                // through stream_get_meta_data, not a notice), so report a
+                // code the notice path suppresses
+                Err(_) => Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+            },
             StreamData::Memory {
                 buf: m, pos, spill, ..
             } => {
@@ -276,19 +296,26 @@ impl Stream {
                     break;
                 }
             }
+            // streams.c:800: bytes already copied out of the read buffer mean
+            // the next socket read must not wait for more (php_sockop_read
+            // polls with a zero timeout when has_buffered_data is set)
+            self.buffered = !out.is_empty();
             // fill the buffer with one chunk-sized OS read
             match self.fill_read_buffer(vm) {
-                Ok(0) => break, // EOF or temporary end of data
+                Ok(0) => {
+                    self.buffered = false;
+                    break; // EOF or temporary end of data
+                }
                 Ok(_) => {}
                 Err(_) if out.is_empty() => return Err(std::io::Error::last_os_error()),
                 Err(_) => break,
             }
+            if self.writepos > self.readpos {
+                let take = (n - out.len()).min(self.writepos - self.readpos);
+                out.extend_from_slice(&self.buffered_take(take));
+            }
             if !self.greedy() {
                 // just break anyway, to avoid greedy reads on pipes/sockets
-                if out.is_empty() {
-                    let take = n.min(self.writepos - self.readpos);
-                    out.extend_from_slice(&self.buffered_take(take));
-                }
                 break;
             }
         }
@@ -297,7 +324,41 @@ impl Stream {
 
     /// `_php_stream_fill_read_buffer` for an unfiltered stream (streams.c:690):
     /// move the live bytes down and read one chunk into the tail.
+    ///
+    /// A socket has no `plain_wrapper` error reporting: `php_sockop_read`
+    /// reports a timeout through `timed_out` and a hard error through `eof`,
+    /// never through a notice.  Ticking `buffered` also keeps the
+    /// "has buffered data" branch of `php_sockop_read` fed.
     fn fill_read_buffer(&mut self, vm: &mut Vm) -> std::io::Result<usize> {
+        if let StreamData::Net(s) = &mut self.data {
+            if self.writepos > self.readpos {
+                self.rbuf.drain(..self.readpos);
+                self.writepos -= self.readpos;
+                self.readpos = 0;
+            } else {
+                self.rbuf.clear();
+                self.readpos = 0;
+                self.writepos = 0;
+            }
+            // xp_socket.c's php_sockop_read waits only when neither the
+            // caller copied buffered bytes (streams.c:800) nor an earlier
+            // read left data in stream->readbuf (streams.c:755)
+            s.buffered = self.buffered;
+            let got = match s.read(CHUNK_SIZE) {
+                Ok(b) => {
+                    let k = b.len();
+                    self.rbuf.extend_from_slice(&b);
+                    // php_sockop_read sets stream->eof on a zero-length recv
+                    self.eof |= s.eof;
+                    k
+                }
+                // php_sockop_read returning -1 does not set stream->eof; only a
+                // zero-length recv does, and that is propagated above
+                Err(_) => return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+            };
+            self.writepos += got;
+            return Ok(got);
+        }
         if self.writepos > self.readpos {
             self.rbuf.drain(..self.readpos);
             self.writepos -= self.readpos;
@@ -460,6 +521,39 @@ impl Stream {
             StreamData::PipeWrite(p) => os_write(p.write_all(data), vm),
             StreamData::Duplex(f) => os_write(f.write_all(data), vm),
             StreamData::Popen { file, .. } => os_write(file.write_all(data), vm),
+            // streams.c:1209 loops until the op has taken everything; a
+            // failed op with nothing written makes fwrite return false
+            StreamData::Net(s) => {
+                let mut done = 0;
+                let mut failed = false;
+                while done < data.len() {
+                    match s.write(&data[done..]) {
+                        Ok(0) => break,
+                        Ok(k) => done += k,
+                        Err(code) => {
+                            failed = true;
+                            // php_sockop_write's E_NOTICE; EAGAIN/EINTR on a
+                            // non-blocking stream is a 0-byte write
+                            if code != libc::EAGAIN && code != libc::EINTR {
+                                let fname = vm.current_function_name();
+                                vm.notice(format!(
+                                    "{fname}(): Send of {} bytes failed with errno={code} {}",
+                                    data.len() - done,
+                                    super::builtins::streams::os_error_text(code)
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+                // streams.c:1215 returns the op's own 0/negative result when
+                // nothing was written, so a 0-byte send is a 0-byte fwrite
+                if failed && done == 0 {
+                    None
+                } else {
+                    Some(done)
+                }
+            }
             StreamData::Memory {
                 buf,
                 pos,
@@ -575,6 +669,10 @@ impl Stream {
         if self.position < 0 {
             return None; // the last seek failed: php reports -1/false
         }
+        if let StreamData::Net(_) = self.data {
+            // a socket has no seek op, but streams.c tracks its position
+            return Some(self.position as u64);
+        }
         if let StreamData::Memory {
             pos, spill: None, ..
         } = &self.data
@@ -672,6 +770,12 @@ fn tempfile_in() -> Option<std::fs::File> {
     }
 }
 
+/// A stream context: the options table and its params.
+pub struct ContextData {
+    pub options: crate::array::ZArray,
+    pub params: crate::array::ZArray,
+}
+
 pub struct ProcessData {
     pub child: std::process::Child,
     pub command: Vec<u8>,
@@ -687,6 +791,9 @@ pub struct ProcessData {
 pub enum ResourceKind {
     Stream(Stream),
     Process(ProcessData),
+    /// `stream_context_create` (main/streams/streams.c): a nested
+    /// `options[wrapper][name] = value` array plus a params array.
+    Context(ContextData),
     Closed,
 }
 
@@ -701,8 +808,15 @@ impl Resource {
     }
     pub fn type_name(&self) -> &'static str {
         match &*self.kind.borrow() {
-            ResourceKind::Stream(_) => "stream",
+            ResourceKind::Stream(s) => {
+                if s.persistent {
+                    "persistent stream"
+                } else {
+                    "stream"
+                }
+            }
             ResourceKind::Process(_) => "process",
+            ResourceKind::Context(_) => "stream-context",
             ResourceKind::Closed => "Unknown",
         }
     }

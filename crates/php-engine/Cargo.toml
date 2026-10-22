@@ -27,6 +27,10 @@ murmur3 = "0.5.2"
 xxhash-rust = { version = "0.8.19", features = ["xxh32", "xxh64", "xxh3"] }
 onig = "6.5.3"
 onig_sys = { version = "69.9.3", default-features = false }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-util"] }
+tokio-rustls = "0.26.6"
+rustls-native-certs = "0.8.5"
+rustls-pemfile = "2.2.0"
 
 [build-dependencies]
 cc = "1"

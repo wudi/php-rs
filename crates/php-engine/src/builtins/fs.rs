@@ -1157,6 +1157,9 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                         readpos: 0,
                         writepos: 0,
                         pending_read: None,
+                        buffered: false,
+                        context: None,
+                        persistent: false,
                     }),
                 );
             }
@@ -1207,6 +1210,9 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             readpos: 0,
             writepos: 0,
             pending_read: None,
+            buffered: false,
+            context: None,
+            persistent: false,
         }),
     );
     let Zval::Resource(r) = &z else {
@@ -1453,11 +1459,21 @@ fn fdatasync(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn stream_set_write_buffer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    if stream_of(vm, &v).is_none() {
+    let Some(s) = stream_of(vm, &v) else {
         return Zval::Long(-1);
-    }
-    // buffering is a no-op: writes already flush. 0 = success (file.c).
-    Zval::Long(0)
+    };
+    // streamsfuncs.c:1414: the ops answer 0 or EOF; only the plain-files ops
+    // implement WRITE_BUFFER, and memory/temp inherit streams.c's NOTIMPL,
+    // which is also EOF.  A regular file therefore reports success.
+    Zval::Long(match &s.data {
+        crate::resource::StreamData::File(_)
+        | crate::resource::StreamData::Stdout
+        | crate::resource::StreamData::Stderr
+        | crate::resource::StreamData::PipeWrite(_)
+        | crate::resource::StreamData::Duplex(_)
+        | crate::resource::StreamData::Popen { .. } => 0,
+        _ => -1,
+    })
 }
 
 fn disk_space(vm: &mut Vm, args: &mut [Zval], free: bool) -> Zval {

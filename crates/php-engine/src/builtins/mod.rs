@@ -5,6 +5,7 @@ pub mod array;
 pub mod classes;
 pub mod classobj;
 pub mod constants;
+pub mod context;
 pub mod crypt;
 pub mod csv;
 pub mod curl;
@@ -37,6 +38,7 @@ pub mod reflection;
 pub mod scanf;
 pub mod serialize;
 pub mod signature;
+pub mod sockets;
 pub mod spl_array;
 pub mod spl_dllist;
 pub mod spl_fixed;
@@ -151,6 +153,9 @@ pub struct ExtState {
     /// `guess_timezone()`: the zone set by date_default_timezone_set() or the
     /// `date.timezone` ini entry
     pub date_timezone: Vec<u8>,
+    /// `EG(persistent_list)` entries for the socket transports: every open
+    /// handle to a persistent id is the same resource
+    pub net_persistent: Vec<(String, Zval)>,
 }
 
 impl Default for ExtState {
@@ -190,6 +195,7 @@ impl Default for ExtState {
             mb_encoding_translation: false,
             mb_outconv_enabled: false,
             date_timezone: b"UTC".to_vec(),
+            net_persistent: Vec::new(),
         }
     }
 }
@@ -224,7 +230,9 @@ pub fn register(vm: &mut Vm) {
         json::FUNCS,
         pcre::FUNCS,
         exec::FUNCS,
+        context::FUNCS,
         streams::FUNCS,
+        sockets::FUNCS,
         csv::FUNCS,
         fs::FUNCS,
         curl::FUNCS,

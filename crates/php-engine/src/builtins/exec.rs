@@ -698,6 +698,9 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     readpos: 0,
                     writepos: 0,
                     pending_read: None,
+                    buffered: false,
+                    context: None,
+                    persistent: false,
                 }),
             ),
         ));
@@ -723,6 +726,9 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     readpos: 0,
                     writepos: 0,
                     pending_read: None,
+                    buffered: false,
+                    context: None,
+                    persistent: false,
                 }),
             ),
         ));
@@ -1044,6 +1050,9 @@ fn popen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             readpos: 0,
             writepos: 0,
             pending_read: None,
+            buffered: false,
+            context: None,
+            persistent: false,
         }),
     )
 }
