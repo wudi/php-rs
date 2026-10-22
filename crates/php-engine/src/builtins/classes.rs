@@ -316,6 +316,11 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
     if o.ce().lcname.as_bytes() == b"closure" && for_debug {
         return Some(super::funcs::closure_debug_info(vm, o));
     }
+    if super::spl_fixed::is_fixed(o) {
+        // spl_fixedarray_object_get_properties_for: the elements lead, then
+        // the real properties.
+        return Some(super::spl_fixed::object_properties(o));
+    }
     if super::spl_array::is_spl_array(o) && !super::spl_array::std_prop_list(o) && !for_debug {
         // spl_array_get_properties_for: array cast, var_export and json all see
         // the backing store. var_dump uses get_debug_info instead (var.rs).

@@ -194,6 +194,17 @@ pub(crate) fn has_at(vm: &mut Vm, o: &ZObj, index: &Zval, empty: bool) -> bool {
     .unwrap_or(false)
 }
 
+/// `spl_fixedarray_object_get_properties_for`: the elements are not real
+/// properties, so `get_object_vars` skips them and everything else sees them.
+pub(crate) fn object_properties(o: &ZObj) -> ZArray {
+    let elems = with_fixed(o, |d| d.elems.clone()).unwrap_or_default();
+    let mut a = ZArray::from_list(elems);
+    for (k, v) in own_props(o).iter() {
+        a.set(k.clone(), v.clone());
+    }
+    a
+}
+
 /// The object's declared and dynamic properties (`zend_std_get_properties`).
 fn own_props(o: &ZObj) -> ZArray {
     let ce = o.ce().clone();
@@ -423,22 +434,6 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_fixed(vm) else {
-        return Zval::Arr(Rc::new(ZArray::new()));
-    };
-    let elems = with_fixed(&o, |d| d.elems.clone()).unwrap_or_default();
-    let mut a = ZArray::from_list(elems);
-    for (k, v) in own_props(&o).iter() {
-        a.set(k.clone(), v.clone());
-    }
-    Zval::Arr(Rc::new(a))
-}
-
-fn debug_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    debug_info(vm, _args)
-}
-
 const FIXED_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("__construct", construct),
     ("count", count),
@@ -454,7 +449,6 @@ const FIXED_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("jsonserialize", to_array),
     ("__serialize", php_serialize),
     ("__unserialize", php_unserialize),
-    ("__debuginfo", debug_serialize),
 ];
 
 pub static SPL_FIXED_ARRAY: BuiltinClass = BuiltinClass {
