@@ -352,12 +352,18 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     None
 }
 
-pub fn dim_write_fetch_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
+pub fn dim_write_fetch_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<Zval> {
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetget") {
-        return Some(super::spl_fixed::read_at(vm, o, d).unwrap_or(Zval::Null));
+        let Some(d) = d else {
+            vm.plain_error("[] operator not supported for SplFixedArray");
+            return Some(Zval::Undef);
+        };
+        // read_dimension returns NULL on error, which the VM turns into an
+        // undefined result without the indirect-modification notice
+        return Some(super::spl_fixed::read_at(vm, o, d).unwrap_or(Zval::Undef));
     }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
-        let Zval::Obj(key) = d.deref() else {
+        let Zval::Obj(key) = d?.deref() else {
             return None;
         };
         // BP_VAR_W/RW return a non-reference copy (spl_object_storage_read_dimension)
@@ -382,8 +388,7 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetset") {
         super::spl_fixed::write_at(vm, o, d, v.clone());
         return true;
-    }
-    if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_write_dim(o) {
+    }    if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_write_dim(o) {
         match d.map(|d| d.deref()) {
             Some(Zval::Obj(key)) => {
                 super::spl_storage::write_dim(vm, o, &key, v.clone());

@@ -1650,7 +1650,9 @@ impl Vm {
     }
 
     /// offsetGet for a W/RW fetch: keeps references; notices on temporaries.
-    pub(crate) fn array_access_get_w(&mut self, o: &ZObj, d: &Zval, mode: FetchMode) -> Zval {
+    /// `d` is None for a missing offset (`$a[] = ...`), which handlers see as
+    /// a NULL `zval *offset`.
+    pub(crate) fn array_access_get_w(&mut self, o: &ZObj, d: Option<&Zval>, mode: FetchMode) -> Zval {
         if let Some(r) = crate::builtins::classes::dim_write_fetch_hook(self, o, d) {
             return r;
         }
@@ -1661,7 +1663,8 @@ impl Vm {
             ));
             return Zval::Undef;
         }
-        let r = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()]);
+        let d = d.cloned().unwrap_or(Zval::Null);
+        let r = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d]);
         match r {
             None => Zval::Undef,
             Some(Zval::Ref(r)) => Zval::Ref(r),

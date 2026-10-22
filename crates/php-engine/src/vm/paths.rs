@@ -251,8 +251,8 @@ impl Vm {
             Zval::Obj(o) => {
                 let o = o.clone();
                 keep.push(Keep::Obj(o.clone()));
-                let d = k.unwrap_or(Zval::Null);
-                let r = self.array_access_get_w(&o, &d, mode);
+                let d = k;
+                let r = self.array_access_get_w(&o, d.as_ref(), mode);
                 match r {
                     Zval::Undef => Loc::Err,
                     Zval::Ref(r) => {
@@ -648,12 +648,18 @@ impl Vm {
             }
             Zval::Obj(o) => {
                 let o = o.clone();
-                self.notice(format!(
-                    "Indirect modification of overloaded element of {} has no effect",
-                    o.class_name().to_string_lossy()
-                ));
-                let _ = keep;
-                Loc::Stop
+                keep.push(Keep::Obj(o.clone()));
+                // zend_fetch_dimension_address: read_dimension sees the NULL
+                // offset of `&$a[]`, and a non-reference result only warns
+                match self.array_access_get_w(&o, k.as_ref(), FetchMode::Ref) {
+                    Zval::Undef => Loc::Err,
+                    Zval::Ref(r) => {
+                        let q = r.0.val.as_ptr();
+                        keep.push(Keep::Ref(r));
+                        Loc::Ptr(q)
+                    }
+                    v => Loc::Temp(v),
+                }
             }
             Zval::Str(_) => {
                 self.plain_error("Cannot create references to/from string offsets");
@@ -892,16 +898,9 @@ impl Vm {
             Zval::Str(_) => self.assign_string_offset(p, key, v),
             Zval::Obj(o) => {
                 let o = o.clone();
-                let d = key.unwrap_or(Zval::Null);
-                self.array_access_set(
-                    &o,
-                    if matches!(d, Zval::Null) && false {
-                        None
-                    } else {
-                        Some(d)
-                    },
-                    v.clone(),
-                );
+                // a missing offset stays NULL: SplFixedArray's write handler
+                // distinguishes `$a[] = v` from `$a[null] = v`
+                self.array_access_set(&o, key, v.clone());
                 Some(v)
             }
             _ => {
