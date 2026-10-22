@@ -171,6 +171,8 @@ pub struct Stream {
     /// `stream->has_buffered_data` (streams.c): a socket only waits for data
     /// when this is set and the read buffer is empty.
     pub buffered: bool,
+    /// the `dechunk` read filter a chunked http response appended
+    pub dechunk: Option<crate::builtins::http::Dechunk>,
     /// `stream->ctx`: the context resource the opener was given, if any.
     pub context: Option<Zval>,
     /// `stream->is_persistent`: `STREAM_CLIENT_PERSISTENT` / `pfsockopen`
@@ -343,19 +345,31 @@ impl Stream {
             // xp_socket.c's php_sockop_read waits only when neither the
             // caller copied buffered bytes (streams.c:800) nor an earlier
             // read left data in stream->readbuf (streams.c:755)
-            s.buffered = self.buffered;
-            let got = match s.read(CHUNK_SIZE) {
-                Ok(b) => {
-                    let k = b.len();
-                    self.rbuf.extend_from_slice(&b);
-                    // php_sockop_read sets stream->eof on a zero-length recv
-                    self.eof |= s.eof;
-                    k
+            // the dechunk read filter runs over each raw chunk and writepos
+            // counts what it emitted, so a chunk header alone keeps reading
+            let mut got = 0;
+            loop {
+                s.buffered = self.buffered;
+                let raw = match s.read(CHUNK_SIZE) {
+                    Ok(b) => {
+                        // php_sockop_read sets stream->eof on a zero-length recv
+                        self.eof |= s.eof;
+                        b
+                    }
+                    // php_sockop_read returning -1 does not set stream->eof; only
+                    // a zero-length recv does, and that is propagated above
+                    Err(_) => return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+                };
+                let out = match &mut self.dechunk {
+                    Some(f) => f.feed(&raw),
+                    None => raw,
+                };
+                got += out.len();
+                self.rbuf.extend_from_slice(&out);
+                if got > 0 || self.eof {
+                    break;
                 }
-                // php_sockop_read returning -1 does not set stream->eof; only a
-                // zero-length recv does, and that is propagated above
-                Err(_) => return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
-            };
+            }
             self.writepos += got;
             return Ok(got);
         }
@@ -605,7 +619,28 @@ impl Stream {
     /// negative SEEK_SET fails before the op runs, and the op reports the
     /// new offset through the position — -1 on memory failure, unchanged
     /// on plain-file failure (plain_wrapper.c:632 leaves *newoffset alone).
-    pub fn seek(&mut self, offset: i64, whence: i64) -> bool {
+    pub fn seek(&mut self, offset: i64, whence: i64, vm: &mut Vm) -> bool {
+        // streams.c:1395: a SEEK_CUR/SEEK_SET inside the read buffer just moves
+        // readpos. A socket has no seek op, so this is the only seek it has.
+        match whence {
+            1 if offset > 0 && offset as u64 <= (self.writepos - self.readpos) as u64 => {
+                self.readpos += offset as usize;
+                self.position += offset;
+                self.eof = false;
+                return true;
+            }
+            0 if offset > self.position
+                && offset <= self.position + (self.writepos - self.readpos) as i64 =>
+            {
+                self.readpos += (offset - self.position) as usize;
+                self.position = offset;
+                self.eof = false;
+                return true;
+            }
+            _ => {}
+        }
+        // a socket has no seek op, so the emulation sees the original whence
+        let orig_whence = whence;
         let (abs, whence) = match whence {
             0 => {
                 if offset < 0 {
@@ -638,6 +673,21 @@ impl Stream {
             2 => (offset, 2),
             _ => return false,
         };
+        if let StreamData::Net(_) = self.data {
+            // streams.c:1460: emulate a forward SEEK_CUR with reads
+            if orig_whence == 1 && offset >= 0 {
+                let mut left = offset;
+                while left > 0 {
+                    match self.read_impl(left.min(1024) as usize, vm) {
+                        Ok(b) if !b.is_empty() => left -= b.len() as i64,
+                        _ => return false,
+                    }
+                }
+                self.eof = false;
+                return true;
+            }
+            return false;
+        }
         // read-ahead bytes belong to the old position (streams.c:1451)
         self.rbuf.clear();
         self.readpos = 0;
@@ -660,8 +710,8 @@ impl Stream {
     }
 
     /// Old name for `seek`.
-    pub fn seek_sync(&mut self, offset: i64, whence: i64) -> bool {
-        self.seek(offset, whence)
+    pub fn seek_sync(&mut self, offset: i64, whence: i64, vm: &mut Vm) -> bool {
+        self.seek(offset, whence, vm)
     }
 
     pub fn tell(&mut self) -> Option<u64> {

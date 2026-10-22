@@ -727,7 +727,7 @@ impl<'e> Compiler<'e> {
         let fetch_at = self.next_op();
         self.line = value.line;
         let simple_cv = match &value.kind {
-            ExprKind::Var(n) if n != b"this" => Some(self.lookup_cv(n)),
+            ExprKind::Var(n) if n != b"this" => Some(self.var_read(n, value.line)),
             _ => None,
         };
         let key_tmp = if key.is_some() {
@@ -1117,7 +1117,7 @@ impl<'e> Compiler<'e> {
                     if name == b"this" {
                         return err("Cannot use $this as global variable", v.line);
                     }
-                    let cv = self.lookup_cv(name);
+                    let cv = self.var_read(name, v.line);
                     let n = self.lit_str(name);
                     self.emit(Opcode::BindGlobal, Operand::Cv(cv), n, Operand::Unused);
                 }

@@ -427,6 +427,9 @@ impl<'e> Compiler<'e> {
             if p.name == b"this" {
                 return err("Cannot use $this as parameter", line);
             }
+            if p.name == b"http_response_header" {
+                self.cur().has_assigned_to_http_response_header = true;
+            }
             let cv = self.lookup_cv(&p.name);
             if cv as usize != i {
                 return err(

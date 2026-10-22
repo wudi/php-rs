@@ -199,6 +199,9 @@ pub(crate) struct FnCtx {
     pub cur_try: Option<u32>,
     pub line_start: u32,
     pub is_static_closure: bool,
+    /// `CG(context).has_assigned_to_http_response_header`: a write or a
+    /// parameter of that name silences the read deprecation
+    pub has_assigned_to_http_response_header: bool,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -239,6 +242,7 @@ impl FnCtx {
             cur_try: None,
             line_start: line,
             is_static_closure: false,
+            has_assigned_to_http_response_header: false,
         }
     }
 }
@@ -482,6 +486,27 @@ impl<'e> Compiler<'e> {
 
     pub(crate) fn lit_str(&mut self, s: &[u8]) -> Operand {
         self.lit(Zval::Str(ZStr::from_slice(s)))
+    }
+
+    /// `zend_compile_simple_var` with BP_VAR_R.
+    pub(crate) fn var_read(&mut self, name: &[u8], line: u32) -> u32 {
+        if name == b"http_response_header" && !self.cur().has_assigned_to_http_response_header {
+            self.compile_warning(
+                crate::vm::errors::E::DEPRECATED,
+                "The predefined locally scoped $http_response_header variable is deprecated, \
+                 call http_get_last_response_headers() instead",
+                line,
+            );
+        }
+        self.lookup_cv(name)
+    }
+
+    /// BP_VAR_W: the assignment silences the deprecation for the whole body.
+    pub(crate) fn var_write(&mut self, name: &[u8]) -> u32 {
+        if name == b"http_response_header" {
+            self.cur().has_assigned_to_http_response_header = true;
+        }
+        self.lookup_cv(name)
     }
 
     pub(crate) fn lookup_cv(&mut self, name: &[u8]) -> u32 {
