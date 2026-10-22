@@ -369,7 +369,9 @@ impl Vm {
                 if let (Operand::Cv(_) | Operand::Tmp(_), Operand::Cv(_) | Operand::Tmp(_)) =
                     (op.op1, op.op2)
                 {
-                    if let (Zval::Long(x), Zval::Long(y)) = (&self.slot(fi, op.op1), &self.slot(fi, op.op2)) {
+                    if let (Zval::Long(x), Zval::Long(y)) =
+                        (&self.slot(fi, op.op1), &self.slot(fi, op.op2))
+                    {
                         let r = match op.code {
                             Add => x.checked_add(*y).map(Zval::Long),
                             Sub => x.checked_sub(*y).map(Zval::Long),
@@ -432,8 +434,7 @@ impl Vm {
                 // shape; `assign_to_slot` would clone `v` only to return it.
                 if op.result.is_unused() && op.op2 != Operand::Path {
                     if let Operand::Cv(i) = op.op1 {
-                        let plain =
-                            !matches!(self.frames[fi].slots[i as usize], Zval::Ref(_));
+                        let plain = !matches!(self.frames[fi].slots[i as usize], Zval::Ref(_));
                         if plain {
                             let v = self.rd(fi, op.op2);
                             if self.exception.is_some() {
@@ -460,20 +461,20 @@ impl Vm {
                 let fast = match op.op1 {
                     // a post-inc whose result *is* the CV would need the old
                     // value left in place; leave that to the generic path
-                    Operand::Cv(i) if op.result != op.op1 => match unsafe {
-                        self.frames[fi].slots.get_unchecked_mut(i as usize)
-                    } {
-                        Zval::Long(l) => {
-                            let inc = matches!(op.code, PreInc | PostInc);
-                            let n = if inc {
-                                l.checked_add(1)
-                            } else {
-                                l.checked_sub(1)
-                            };
-                            n.map(|n| (*l, n))
+                    Operand::Cv(i) if op.result != op.op1 => {
+                        match unsafe { self.frames[fi].slots.get_unchecked_mut(i as usize) } {
+                            Zval::Long(l) => {
+                                let inc = matches!(op.code, PreInc | PostInc);
+                                let n = if inc {
+                                    l.checked_add(1)
+                                } else {
+                                    l.checked_sub(1)
+                                };
+                                n.map(|n| (*l, n))
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    },
+                    }
                     _ => None,
                 };
                 match fast {
@@ -483,7 +484,9 @@ impl Vm {
                         } else {
                             Zval::Long(old)
                         };
-                        let Operand::Cv(i) = op.op1 else { unreachable!() };
+                        let Operand::Cv(i) = op.op1 else {
+                            unreachable!()
+                        };
                         self.set(fi, Operand::Cv(i), Zval::Long(new));
                         self.set(fi, op.result, v);
                     }
@@ -502,13 +505,13 @@ impl Vm {
                 // `JMPNZ` on a TMP is the loop back-edge; a bool/long needs no
                 // `is_true` (NaN warning) call and no Zval clone.
                 let taken = match op.op1 {
-                    Operand::Tmp(i) => match unsafe {
-                        self.frames[fi].slots.get_unchecked(i as usize)
-                    } {
-                        Zval::Bool(b) => Some(*b == nz),
-                        Zval::Long(l) => Some((*l != 0) == nz),
-                        _ => None,
-                    },
+                    Operand::Tmp(i) => {
+                        match unsafe { self.frames[fi].slots.get_unchecked(i as usize) } {
+                            Zval::Bool(b) => Some(*b == nz),
+                            Zval::Long(l) => Some((*l != 0) == nz),
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 };
                 let taken = match taken {
@@ -642,6 +645,26 @@ impl Vm {
             }
             FetchObjR | FetchObjIs | FetchObjFuncArg => {
                 let is = op.code == FetchObjIs;
+                // `$cv->prop` where the property name is a literal: borrow the
+                // object and the frame scope instead of cloning both per read
+                // (Zend's SPEC_CV/SPEC_CONST FETCH_OBJ_R).
+                if !is {
+                    if let (Operand::Cv(i), Operand::Const(li)) = (op.op1, op.op2) {
+                        let scope = self.frames[fi].scope.clone();
+                        let obj = self.frames[fi].slots[i as usize].clone();
+                        if let Zval::Obj(o) = obj {
+                            let name = self.lit(fi, li);
+                            if let Zval::Str(name) = name {
+                                let r = self.read_property(&o, &name, scope.as_ref(), false);
+                                if self.exception.is_none() {
+                                    self.set(fi, op.result, r);
+                                    return;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 let obj = match op.op1 {
                     Operand::Unused => match self.this_or_error(fi) {
                         Some(t) => Zval::Obj(t),
