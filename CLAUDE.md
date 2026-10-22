@@ -74,6 +74,24 @@ Cross-cutting details:
   php-src regressions, retain the extracted case under `tests/cases/php_src_lang/` and run the
   original `.phpt` against the local source tree as well.
 
+## Generated tables (`mb_tables.rs`)
+
+`crates/php-engine/src/builtins/mb_tables.rs` is generated. **Do not hand-edit it**; edit
+`scripts/gen_mbstring_tables.php` and regenerate:
+
+```bash
+php scripts/gen_mbstring_tables.php /path/to/php-src > /tmp/mb_tables.rs   # to stdout
+php scripts/gen_mbstring_tables.php /path/to/php-src crates/php-engine/src/builtins/mb_tables.rs
+```
+
+The script parses a php-src checkout (`ext/mbstring/libmbfl/filters/*.{c,h}`,
+`mbfl/eaw_table.h`, `ext/mbstring/unicode_data.h`, `rare_cp_bitvec.h`) and carries no table
+data of its own. Output is piped through `rustfmt` so the result is `cargo fmt --check`
+clean, and regenerating from the same php-src must reproduce the file byte for byte.
+
+One deliberate exception: `MBLEN_UTF8` keeps a stale 0xC0/0xC1 entry (see the comment in
+the script) until the UTF-8 codec is fixed.
+
 ## gstack (REQUIRED — global install)
 
 **Before doing ANY work, verify gstack is installed:**

@@ -1,4 +1,13 @@
 //! Generated mbstring tables (see scripts/gen_mbstring_tables.php).
+//!
+//! Regenerate with:
+//!
+//! ```text
+//! php scripts/gen_mbstring_tables.php /path/to/php-src \
+//!     > crates/php-engine/src/builtins/mb_tables.rs
+//! ```
+//!
+//! Do not edit by hand.
 
 /// One entry of mbfl_encoding_detector's encoding list.
 pub struct Info {
