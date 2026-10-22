@@ -37,6 +37,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::spl_dllist::SPL_QUEUE,
     &super::spl_dllist::SPL_STACK,
     &super::spl_storage::SPL_OBJECT_STORAGE,
+    &super::spl_fixed::SPL_FIXED_ARRAY,
     &super::spl_array::RECURSIVE_ARRAY_ITERATOR,
     &super::reflection::REFLECTION_CLASS,
     &super::reflection::REFLECTION_OBJECT,
@@ -284,6 +285,17 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
 }
 
 pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
+    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetget") {
+        // BP_VAR_IS on a missing index is uninitialized, not an exception
+        if is {
+            return Some(if super::spl_fixed::has_at(vm, o, d, false) {
+                super::spl_fixed::read_at(vm, o, d).unwrap_or(Zval::Null)
+            } else {
+                Zval::Undef
+            });
+        }
+        return Some(super::spl_fixed::read_at(vm, o, d).unwrap_or(Zval::Null));
+    }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
         let Zval::Obj(key) = d.deref() else {
             // zend_std_read_dimension -> offsetGet
@@ -295,6 +307,9 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
 }
 
 pub fn dim_write_fetch_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
+    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetget") {
+        return Some(super::spl_fixed::read_at(vm, o, d).unwrap_or(Zval::Null));
+    }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
         let Zval::Obj(key) = d.deref() else {
             return None;
@@ -313,6 +328,10 @@ pub fn dim_write_fetch_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
 }
 
 pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool {
+    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetset") {
+        super::spl_fixed::write_at(vm, o, d, v.clone());
+        return true;
+    }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_write_dim(o) {
         match d.map(|d| d.deref()) {
             Some(Zval::Obj(key)) => {
@@ -326,6 +345,9 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
 }
 
 pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
+    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetexists") {
+        return Some(super::spl_fixed::has_at(vm, o, d, empty));
+    }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
         let Zval::Obj(key) = d.deref() else {
             return None;
@@ -336,6 +358,10 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
 }
 
 pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
+    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetunset") {
+        super::spl_fixed::unset_at(vm, o, d);
+        return true;
+    }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_unset_dim(o) {
         if let Zval::Obj(key) = d.deref() {
             super::spl_storage::unset_dim(vm, o, &key);
@@ -356,6 +382,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(e);
     }
     if let Some(e) = super::spl_storage::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::spl_fixed::clone_data(o) {
         return Some(e);
     }
     Some(match &*o.extra.borrow() {

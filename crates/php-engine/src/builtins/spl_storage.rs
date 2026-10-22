@@ -151,7 +151,7 @@ fn want_storage(vm: &mut Vm, argno: usize, v: &Zval) -> Option<ZObj> {
 }
 
 /// `object_properties_load`.
-fn load_members(o: &ZObj, members: &Rc<ZArray>) {
+pub(crate) fn load_members(o: &ZObj, members: &Rc<ZArray>) {
     let ce = o.ce().clone();
     for (k, v) in members.iter() {
         let Key::Str(s) = k else { continue };
