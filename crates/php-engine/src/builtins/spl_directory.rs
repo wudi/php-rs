@@ -462,7 +462,7 @@ fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
             let l = if kind.is_link_operation() { "L" } else { "" };
             vm.throw_error(
                 "RuntimeException",
-                format!("{fname}: {l}stat failed for {}", name.to_string_lossy()),
+                format!("{fname}(): {l}stat failed for {}", name.to_string_lossy()),
             );
         }
         return Zval::Bool(false);
@@ -786,10 +786,11 @@ fn parse_class_arg(vm: &mut Vm, args: &[Zval], base: &str, default: &str) -> Opt
         return Some(Rc::from(default));
     }
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
+    let lc = name.to_ascii_lowercase();
     let ce = vm.find_class(&name);
     if !ce
         .as_ref()
-        .is_some_and(|ce| ce.is_subclass_of_name(base.as_bytes()))
+        .is_some_and(|ce| ce.is_subclass_of_name(&lc))
     {
         vm.arg_type_error(
             1,
@@ -860,10 +861,11 @@ fn info_class_arg(vm: &mut Vm, args: &mut [Zval], o: &ZObj) -> Option<String> {
         return with_fs(o, |d| d.info_class.to_string());
     }
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
+    let lc = name.to_ascii_lowercase();
     let ce = vm.find_class(&name);
     if !ce
         .as_ref()
-        .is_some_and(|ce| ce.is_subclass_of_name(b"splfileinfo"))
+        .is_some_and(|ce| ce.is_subclass_of_name(&lc))
     {
         vm.arg_type_error(
             1,
@@ -1894,9 +1896,10 @@ fn csv_escape(vm: &mut Vm, v: Option<Zval>, argno: usize, d: &FsData) -> Option<
         None => {
             if d.is_escape_default {
                 let (file, line) = vm.current_location();
+                let f = vm.current_function_name();
                 vm.error_at(
                     crate::vm::E::DEPRECATED,
-                    "the $escape parameter must be provided, as its default value will change, either explicitly or via SplFileObject::setCsvControl()",
+                    &format!("{f}(): the $escape parameter must be provided, as its default value will change, either explicitly or via SplFileObject::setCsvControl()"),
                     file,
                     line,
                 );
@@ -1907,7 +1910,7 @@ fn csv_escape(vm: &mut Vm, v: Option<Zval>, argno: usize, d: &FsData) -> Option<
             Some(d.escape)
         }
         Some(v) => {
-            let e = super::csv::handle_escape(vm, Some(v), argno, "fgetcsv");
+            let e = super::csv::handle_escape(vm, Some(v), argno);
             (e != -2).then_some(e)
         }
     }
@@ -2028,12 +2031,7 @@ fn file_set_csv_control(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         encl = b[0];
     }
-    let esc = super::csv::handle_escape(
-        vm,
-        has_arg(args, 2).then(|| arg(args, 2)),
-        3,
-        "setCsvControl",
-    );
+    let esc = super::csv::handle_escape(vm, has_arg(args, 2).then(|| arg(args, 2)), 3);
     if esc == -2 {
         return Zval::Null;
     }
