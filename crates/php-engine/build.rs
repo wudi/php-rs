@@ -33,6 +33,23 @@ fn indent_of(l: &str) -> usize {
     l.len() - l.trim_start().len()
 }
 
+/// Extension a stub file belongs to (`ext_reflection_php_reflection.stub.php`
+/// → `Reflection`), the module name Zend records on every declaration.
+fn module_of(path: &Path) -> String {
+    let base = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("")
+        .strip_suffix(".stub.php")
+        .unwrap_or("");
+    match base.strip_prefix("ext_").and_then(|r| r.split('_').next()) {
+        Some("reflection") => "Reflection".into(),
+        Some("spl") => "SPL".into(),
+        Some(m) => m.to_string(),
+        None => "Core".into(),
+    }
+}
+
 /// One `key: 'value'` argument of a `#[\Deprecated(...)]` attribute.
 fn attr_arg(attr: &str, key: &str) -> Option<String> {
     let p = attr.find(&format!("{key}:"))? + key.len() + 1;
@@ -90,6 +107,8 @@ fn main() {
     println!("cargo:rerun-if-changed=stubs");
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();
     let mut classes: BTreeMap<String, String> = BTreeMap::new();
+    // lowercase class/function name -> extension name
+    let mut modules: BTreeMap<String, String> = BTreeMap::new();
     let mut not_serializable: Vec<String> = Vec::new();
     let mut strict_properties: Vec<String> = Vec::new();
     let mut deprecated_consts: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -101,6 +120,7 @@ fn main() {
     for path in files {
         println!("cargo:rerun-if-changed={}", path.display());
         let src = fs::read_to_string(&path).unwrap();
+        let module = module_of(&path);
         let lines: Vec<&str> = src.lines().collect();
         let mut ns = String::new();
         let mut i = 0;
@@ -167,6 +187,9 @@ fn main() {
                 } else {
                     format!("namespace {ns};\n{body}")
                 };
+                modules
+                    .entry(full.to_ascii_lowercase())
+                    .or_insert_with(|| module.clone());
                 funcs.entry(full.to_ascii_lowercase()).or_insert(snippet);
                 i = j + 1;
                 continue;
@@ -211,6 +234,9 @@ fn main() {
                 } else {
                     format!("namespace {ns};\n{body}")
                 };
+                modules
+                    .entry(full.to_ascii_lowercase())
+                    .or_insert_with(|| module.clone());
                 classes.entry(full.to_ascii_lowercase()).or_insert(snippet);
                 i = j + 1;
                 continue;
@@ -227,6 +253,11 @@ fn main() {
     out.push_str("pub static CLASS_STUBS: &[(&str, &str)] = &[\n");
     for (k, v) in &classes {
         out.push_str(&format!("    ({k:?}, r####\"{v}\"####),\n"));
+    }
+    out.push_str("];\n");
+    out.push_str("pub static MODULES: &[(&str, &str)] = &[\n");
+    for (k, v) in &modules {
+        out.push_str(&format!("    ({k:?}, {v:?}),\n"));
     }
     out.push_str("];\n");
     not_serializable.sort();
