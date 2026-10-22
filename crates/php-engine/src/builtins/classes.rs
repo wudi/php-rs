@@ -37,6 +37,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::spl_dllist::SPL_QUEUE,
     &super::spl_dllist::SPL_STACK,
     &super::spl_storage::SPL_OBJECT_STORAGE,
+    &super::spl_multiple::MULTIPLE_ITERATOR,
     &super::spl_fixed::SPL_FIXED_ARRAY,
     &super::spl_heap::SPL_HEAP,
     &super::spl_heap::SPL_MIN_HEAP,
@@ -373,6 +374,11 @@ pub fn dim_write_fetch_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
 }
 
 pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool {
+    if super::spl_multiple::is_mi(o) {
+        if let Some(k) = d {
+            return super::spl_multiple::write_dim(vm, o, k, v.clone());
+        }
+    }
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetset") {
         super::spl_fixed::write_at(vm, o, d, v.clone());
         return true;
@@ -427,6 +433,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(e);
     }
     if let Some(e) = super::spl_storage::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::spl_multiple::clone_data(o) {
         return Some(e);
     }
     if let Some(e) = super::spl_fixed::clone_data(o) {
@@ -524,6 +533,39 @@ pub fn native_iterate(
                 break;
             }
             super::spl_heap::iter_next(vm, it);
+        }
+        return Some(());
+    }
+    if super::spl_multiple::is_mi(it) && !iterator_overridden(it) {
+        // MultipleIterator has its own get_iterator: the five methods drive it
+        if vm.call_method_by_name(&Zval::Obj(it.clone()), b"rewind", vec![]).is_none()
+            && vm.exception.is_some()
+        {
+            return Some(());
+        }
+        loop {
+            if vm.exception.is_some() {
+                break;
+            }
+            let ok = vm
+                .call_method_by_name(&Zval::Obj(it.clone()), b"valid", vec![])
+                .is_some_and(|v| crate::vm::ops::truthy(&v));
+            if !ok {
+                break;
+            }
+            let k = vm
+                .call_method_by_name(&Zval::Obj(it.clone()), b"key", vec![])
+                .unwrap_or(Zval::Null);
+            let v = vm
+                .call_method_by_name(&Zval::Obj(it.clone()), b"current", vec![])
+                .unwrap_or(Zval::Null);
+            if !f(vm, k, v) {
+                break;
+            }
+            if vm.exception.is_some() {
+                break;
+            }
+            vm.call_method_by_name(&Zval::Obj(it.clone()), b"next", vec![]);
         }
         return Some(());
     }

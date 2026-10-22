@@ -48,6 +48,7 @@ pub mod spl_dllist;
 pub mod spl_fixed;
 pub mod spl_heap;
 pub mod spl_iterators;
+pub mod spl_multiple;
 pub mod spl_storage;
 pub mod streams;
 pub mod string;

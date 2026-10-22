@@ -249,6 +249,9 @@ fn children(k: Key) -> Vec<Key> {
                         {
                             d.for_each_zval(&mut |v| zval_key(v, &mut out));
                         }
+                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_multiple::MiData>() {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
                         if let Some(d) = b.downcast_ref::<crate::builtins::spl_heap::HeapData>() {
                             for e in &d.elems {
                                 e.for_each_zval(&mut |v| zval_key(v, &mut out));
