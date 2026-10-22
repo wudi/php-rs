@@ -222,7 +222,6 @@ fn rs_encoding(k: Kind) -> Option<&'static Encoding> {
     Some(match k {
         Kind::Gbk => encoding_rs::GBK,
         Kind::Gb18030 => encoding_rs::GB18030,
-        Kind::Big5 => encoding_rs::BIG5,
         Kind::EucKr | Kind::Uhc => encoding_rs::EUC_KR,
         _ => return None,
     })
@@ -360,6 +359,212 @@ fn utf8_units(s: &[u8]) -> Vec<Unit> {
         });
     }
     out
+}
+
+/// `mb_big5_to_wchar` / `mb_cp950_to_wchar`
+fn big5_units(s: &[u8], cp950: bool) -> Vec<Unit> {
+    let n = s.len();
+    let mut out = Vec::new();
+    let (mut p, end) = (0usize, n.saturating_sub(1));
+    while p < end {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        let lead = if cp950 {
+            c > 0x80 && c <= 0xFE
+        } else {
+            c > 0xA0 && c <= 0xF9
+        };
+        if c <= 0x7F {
+            out.push(Unit {
+                cp: c as u32,
+                start,
+                len: 1,
+            });
+        } else if lead {
+            let c2 = s[p];
+            p += 1;
+            if (0x40..=0x7E).contains(&c2) || (0xA1..=0xFE).contains(&c2) {
+                let idx = (c as i64 - 0xA1) * 157 + c2 as i64
+                    - if c2 <= 0x7E { 0x40 } else { 0xA1 - 0x3F };
+                let mut w = usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| mb_tables::BIG5_DEC.get(i))
+                    .copied()
+                    .unwrap_or(0) as u32;
+                if cp950 {
+                    w = cp950_pua(c, c2, w);
+                }
+                if w == 0 && c == 0xC8 && !cp950 {
+                    // push the trail byte back to be read as a fresh lead
+                    p -= 1;
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: 1,
+                    });
+                } else {
+                    out.push(Unit {
+                        cp: if w == 0 { BAD } else { w },
+                        start,
+                        len: p - start,
+                    });
+                }
+            } else {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 2,
+                });
+            }
+        } else {
+            out.push(Unit {
+                cp: BAD,
+                start,
+                len: 1,
+            });
+        }
+    }
+    // the final byte is a character of its own
+    if p == end && n > 0 {
+        let c = s[p];
+        out.push(Unit {
+            cp: if c <= 0x7F { c as u32 } else { BAD },
+            start: p,
+            len: 1,
+        });
+    }
+    out
+}
+
+/// `cp950_pua_tbl`: `(first codepoint, last codepoint, first code, last code)`
+const CP950_PUA: [[u32; 4]; 5] = [
+    [0xE000, 0xE310, 0xFA40, 0xFEFE],
+    [0xE311, 0xEEB7, 0x8E40, 0xA0FE],
+    [0xEEB8, 0xF6B0, 0x8140, 0x8DFE],
+    [0xF6B1, 0xF70E, 0xC6A1, 0xC6FE],
+    [0xF70F, 0xF848, 0xC740, 0xC8FE],
+];
+
+/// `is_in_cp950_pua`
+fn in_cp950_pua(c1: u8, c: u8) -> bool {
+    let two = (0x40..=0x7E).contains(&c) || (0xA1..=0xFE).contains(&c);
+    if (0xFA..=0xFE).contains(&c1)
+        || (0x8E..=0xA0).contains(&c1)
+        || (0x81..=0x8D).contains(&c1)
+        || (0xC7..=0xC8).contains(&c1)
+    {
+        two
+    } else if c1 == 0xC6 {
+        (0xA1..=0xFE).contains(&c)
+    } else {
+        false
+    }
+}
+
+/// the decoded codepoint of a CP950 pair, preferring the Private Use mapping
+/// and the hand-written fixes for the rows the Big5 table leaves undefined
+fn cp950_pua(c1: u8, c: u8, mut w: u32) -> u32 {
+    if in_cp950_pua(c1, c) {
+        let s = ((c1 as u32) << 8) | c as u32;
+        let k = CP950_PUA.iter().position(|r| s >= r[2] && s <= r[3]);
+        if let Some(k) = k {
+            let r = CP950_PUA[k];
+            w = if r[2] & 0xFF == 0x40 {
+                157 * (c1 as u32 - (r[2] >> 8)) + c as u32 - if c >= 0xA1 { 0x62 } else { 0x40 }
+                    + r[0]
+            } else {
+                s - r[2] + r[0]
+            };
+        }
+    } else if c1 == 0xA1 {
+        w = match c {
+            0x45 => 0x2027,
+            0x4E => 0xFE51,
+            0x5A => 0x2574,
+            0xC2 => 0x00AF,
+            0xC3 => 0xFFE3,
+            0xC5 => 0x2CD,
+            0xE3 => 0xFF5E,
+            0xF2 => 0x2295,
+            0xF3 => 0x2299,
+            0xFE => 0xFF0F,
+            _ => w,
+        };
+    } else if c1 == 0xA2 {
+        w = match c {
+            0x40 => 0xFF3C,
+            0x41 => 0x2215,
+            0x42 => 0xFE68,
+            0x46 => 0xFFE0,
+            0x47 => 0xFFE1,
+            0xCC => 0x5341,
+            0xCE => 0x5345,
+            _ => w,
+        };
+    }
+    w
+}
+
+/// `mb_wchar_to_big5` / `mb_wchar_to_cp950`: the `ucs_*_big5_table` chain
+fn big5_encode(cp: u32, cp950: bool) -> Option<u16> {
+    // `mb_wchar_to_big5` writes a zero byte for U+0000; U+0020 is not in
+    // the table but `ucs_a1_big5_table` covers 0x0000..0x0451 as identity
+    if cp < 0x80 {
+        return Some(cp as u16);
+    }
+    if cp950 && (0xE000..=0xF848).contains(&cp) {
+        let r = *CP950_PUA.iter().find(|r| cp <= r[1])?;
+        let c1 = cp - r[0];
+        return Some(if r[2] & 0xFF == 0x40 {
+            let lead = c1 / 157 + (r[2] >> 8);
+            let rem = c1 % 157;
+            ((lead << 8) | rem + if rem >= 0x3F { 0x62 } else { 0x40 }) as u16
+        } else {
+            (c1 + r[2]) as u16
+        });
+    }
+    let table = mb_tables::BIG5_ENC
+        .binary_search_by_key(&cp, |&(c, _)| c)
+        .ok()
+        .map(|i| mb_tables::BIG5_ENC[i].1);
+    if !cp950 {
+        return table;
+    }
+    // the CP950 rows override some of the table's entries
+    match cp {
+        0xA2
+        | 0xA3
+        | 0x401
+        | 0x414..=0x41C
+        | 0x423..=0x44F
+        | 0x451
+        | 0x2022
+        | 0x203E
+        | 0x223C
+        | 0x2460..=0x247D
+        | 0x2609
+        | 0x2641
+        | 0x3005
+        | 0x302A..=0x30FF
+        | 0xFF64 => None,
+        0xAF => Some(0xA1C2),
+        0x2CD => Some(0xA1C5),
+        0x2027 => Some(0xA145),
+        0x2215 => Some(0xA241),
+        0x2295 => Some(0xA1F2),
+        0x2299 => Some(0xA1F3),
+        0x2574 => Some(0xA15A),
+        0xFE51 => Some(0xA14E),
+        0xFE68 => Some(0xA242),
+        0xFF3C => Some(0xA240),
+        0xFF5E => Some(0xA1E3),
+        0xFFE0 => Some(0xA246),
+        0xFFE1 => Some(0xA247),
+        0xFFE3 => Some(0xA1C3),
+        0xFF0F => Some(0xA1FE),
+        _ => table,
+    }
 }
 
 fn rs_units(rs: &'static Encoding, s: &[u8]) -> Vec<Unit> {
@@ -3019,9 +3224,10 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
         Kind::Iso2022JpKddi => kddi_units(s),
         Kind::Cp50220 | Kind::Cp50221 | Kind::Cp50222 => cp5022x_units(s),
         Kind::Iso2022Kr => iso2022kr_units(s),
-        Kind::Gbk | Kind::Gb18030 | Kind::Big5 | Kind::EucKr | Kind::Uhc => {
+        Kind::Gbk | Kind::Gb18030 | Kind::EucKr | Kind::Uhc => {
             rs_units(rs_encoding(enc.kind).unwrap(), s)
         }
+        Kind::Big5 => big5_units(s, enc.name == "CP950"),
         Kind::Hz => hz_units(s),
         Kind::Utf7 => utf7_units(s, false),
         Kind::Utf7Imap => utf7_units(s, true),
@@ -3099,25 +3305,259 @@ const HANKANA2ZENKANA: [u8; 64] = [
     0xDF, 0xE0, 0xE1, 0xE2, 0xE4, 0xE6, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEF, 0xF3, 0x9B, 0x9C,
 ];
 
+const HANKANA2ZENHIRA: [u8; 64] = [
+    0x00, 0x02, 0x0C, 0x0D, 0x01, 0xFB, 0x92, 0x41, 0x43, 0x45, 0x47, 0x49, 0x83, 0x85, 0x87, 0x63,
+    0xFC, 0x42, 0x44, 0x46, 0x48, 0x4A, 0x4B, 0x4D, 0x4F, 0x51, 0x53, 0x55, 0x57, 0x59, 0x5B, 0x5D,
+    0x5F, 0x61, 0x64, 0x66, 0x68, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x72, 0x75, 0x78, 0x7B, 0x7E,
+    0x7F, 0x80, 0x81, 0x82, 0x84, 0x86, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8F, 0x93, 0x9B, 0x9C,
+];
+
+const ZENKANA2HANKANA: [[u8; 2]; 84] = [
+    [0x67, 0x00],
+    [0x71, 0x00],
+    [0x68, 0x00],
+    [0x72, 0x00],
+    [0x69, 0x00],
+    [0x73, 0x00],
+    [0x6A, 0x00],
+    [0x74, 0x00],
+    [0x6B, 0x00],
+    [0x75, 0x00],
+    [0x76, 0x00],
+    [0x76, 0x9E],
+    [0x77, 0x00],
+    [0x77, 0x9E],
+    [0x78, 0x00],
+    [0x78, 0x9E],
+    [0x79, 0x00],
+    [0x79, 0x9E],
+    [0x7A, 0x00],
+    [0x7A, 0x9E],
+    [0x7B, 0x00],
+    [0x7B, 0x9E],
+    [0x7C, 0x00],
+    [0x7C, 0x9E],
+    [0x7D, 0x00],
+    [0x7D, 0x9E],
+    [0x7E, 0x00],
+    [0x7E, 0x9E],
+    [0x7F, 0x00],
+    [0x7F, 0x9E],
+    [0x80, 0x00],
+    [0x80, 0x9E],
+    [0x81, 0x00],
+    [0x81, 0x9E],
+    [0x6F, 0x00],
+    [0x82, 0x00],
+    [0x82, 0x9E],
+    [0x83, 0x00],
+    [0x83, 0x9E],
+    [0x84, 0x00],
+    [0x84, 0x9E],
+    [0x85, 0x00],
+    [0x86, 0x00],
+    [0x87, 0x00],
+    [0x88, 0x00],
+    [0x89, 0x00],
+    [0x8A, 0x00],
+    [0x8A, 0x9E],
+    [0x8A, 0x9F],
+    [0x8B, 0x00],
+    [0x8B, 0x9E],
+    [0x8B, 0x9F],
+    [0x8C, 0x00],
+    [0x8C, 0x9E],
+    [0x8C, 0x9F],
+    [0x8D, 0x00],
+    [0x8D, 0x9E],
+    [0x8D, 0x9F],
+    [0x8E, 0x00],
+    [0x8E, 0x9E],
+    [0x8E, 0x9F],
+    [0x8F, 0x00],
+    [0x90, 0x00],
+    [0x91, 0x00],
+    [0x92, 0x00],
+    [0x93, 0x00],
+    [0x6C, 0x00],
+    [0x94, 0x00],
+    [0x6D, 0x00],
+    [0x95, 0x00],
+    [0x6E, 0x00],
+    [0x96, 0x00],
+    [0x97, 0x00],
+    [0x98, 0x00],
+    [0x99, 0x00],
+    [0x9A, 0x00],
+    [0x9B, 0x00],
+    [0x9C, 0x00],
+    [0x9C, 0x00],
+    [0x72, 0x00],
+    [0x74, 0x00],
+    [0x66, 0x00],
+    [0x9D, 0x00],
+    [0x73, 0x9E],
+];
+
+// `translit_kana_jisx0201_jisx0208.h`
+const HAN2ZEN_ALL: u32 = 0x1;
+const HAN2ZEN_ALPHA: u32 = 0x2;
+const HAN2ZEN_NUMERIC: u32 = 0x4;
+const HAN2ZEN_SPACE: u32 = 0x8;
+const HAN2ZEN_KATAKANA: u32 = 0x10;
+const HAN2ZEN_HIRAGANA: u32 = 0x20;
+const HAN2ZEN_SPECIAL: u32 = 0x40;
+const HIRA2KATA: u32 = 0x80;
+const ZEN2HAN_ALL: u32 = 0x100;
+const ZEN2HAN_ALPHA: u32 = 0x200;
+const ZEN2HAN_NUMERIC: u32 = 0x400;
+const ZEN2HAN_SPACE: u32 = 0x800;
+const ZEN2HAN_KATAKANA: u32 = 0x1000;
+const ZEN2HAN_HIRAGANA: u32 = 0x2000;
+const ZEN2HAN_SPECIAL: u32 = 0x4000;
+const KATA2HIRA: u32 = 0x8000;
+const HAN2ZEN_GLUE: u32 = 0x10000;
+
+/// `mb_convert_kana_codepoint`: returns the converted codepoint, whether
+/// `next` was consumed, and an optional second output codepoint.
+fn convert_kana_codepoint(c: u32, next: u32, mode: u32) -> (u32, bool, u32) {
+    let (mut second, mut consumed) = (0, false);
+    let half = (0xFF61..=0xFF9F).contains(&c);
+    if mode & HAN2ZEN_ALL != 0
+        && (0x21..=0x7D).contains(&c)
+        && c != '"' as u32
+        && c != '\'' as u32
+        && c != '\\' as u32
+    {
+        return (c + 0xFEE0, consumed, second);
+    }
+    if mode & HAN2ZEN_ALPHA != 0 && (c < 0x80 && (c as u8).is_ascii_alphabetic()) {
+        return (c + 0xFEE0, consumed, second);
+    }
+    if mode & HAN2ZEN_NUMERIC != 0 && (c < 0x80 && (c as u8).is_ascii_digit()) {
+        return (c + 0xFEE0, consumed, second);
+    }
+    if mode & HAN2ZEN_SPACE != 0 && c == ' ' as u32 {
+        return (0x3000, consumed, second);
+    }
+    if mode & (HAN2ZEN_KATAKANA | HAN2ZEN_HIRAGANA) != 0 && half {
+        let n = (c - 0xFF60) as usize;
+        let glued = (0xFF61..=0xFF9F).contains(&next);
+        let voiced = next == 0xFF9E && ((22..=36).contains(&n) || (42..=46).contains(&n));
+        let semi = next == 0xFF9F && (42..=46).contains(&n);
+        if mode & HAN2ZEN_KATAKANA != 0 && mode & HAN2ZEN_GLUE != 0 {
+            if glued && voiced {
+                return (0x3001 + HANKANA2ZENKANA[n] as u32, true, 0);
+            }
+            if glued && next == 0xFF9E && n == 19 {
+                return (0x30F4, true, 0);
+            }
+            if glued && semi {
+                return (0x3002 + HANKANA2ZENKANA[n] as u32, true, 0);
+            }
+            return (0x3000 + HANKANA2ZENKANA[n] as u32, false, 0);
+        }
+        if mode & HAN2ZEN_HIRAGANA != 0 && mode & HAN2ZEN_GLUE != 0 {
+            if glued && voiced {
+                return (0x3001 + HANKANA2ZENHIRA[n] as u32, true, 0);
+            }
+            if glued && semi {
+                return (0x3002 + HANKANA2ZENHIRA[n] as u32, true, 0);
+            }
+            return (0x3000 + HANKANA2ZENHIRA[n] as u32, false, 0);
+        }
+        if mode & HAN2ZEN_KATAKANA != 0 {
+            return (0x3000 + HANKANA2ZENKANA[n] as u32, false, 0);
+        }
+        if mode & HAN2ZEN_HIRAGANA != 0 {
+            return (0x3000 + HANKANA2ZENHIRA[n] as u32, false, 0);
+        }
+    }
+    if mode & HAN2ZEN_SPECIAL != 0 {
+        match c {
+            0x5C | 0xA5 => return (0xFFE5, consumed, second),
+            0x7E | 0x203E => return (0xFFE3, consumed, second),
+            0x27 => return (0x2019, consumed, second),
+            0x22 => return (0x201D, consumed, second),
+            _ => {}
+        }
+    }
+    if mode & (ZEN2HAN_ALL | ZEN2HAN_ALPHA | ZEN2HAN_NUMERIC | ZEN2HAN_SPACE) != 0 {
+        if mode & ZEN2HAN_ALL != 0
+            && (0xFF01..=0xFF5D).contains(&c)
+            && c != 0xFF02
+            && c != 0xFF07
+            && c != 0xFF3C
+        {
+            return (c - 0xFEE0, consumed, second);
+        }
+        if mode & ZEN2HAN_ALPHA != 0
+            && ((0xFF21..=0xFF3A).contains(&c) || (0xFF41..=0xFF5A).contains(&c))
+        {
+            return (c - 0xFEE0, consumed, second);
+        }
+        if mode & ZEN2HAN_NUMERIC != 0 && (0xFF10..=0xFF19).contains(&c) {
+            return (c - 0xFEE0, consumed, second);
+        }
+        if mode & ZEN2HAN_SPACE != 0 && c == 0x3000 {
+            return (' ' as u32, consumed, second);
+        }
+        if mode & ZEN2HAN_ALL != 0 && c == 0x2212 {
+            return ('-' as u32, consumed, second);
+        }
+    }
+    if mode & (ZEN2HAN_KATAKANA | ZEN2HAN_HIRAGANA) != 0 {
+        let n = if mode & ZEN2HAN_KATAKANA != 0 && (0x30A1..=0x30F4).contains(&c) {
+            Some((c - 0x30A1) as usize)
+        } else if mode & ZEN2HAN_HIRAGANA != 0 && (0x3041..=0x3093).contains(&c) {
+            Some((c - 0x3041) as usize)
+        } else {
+            None
+        };
+        if let Some(n) = n {
+            let t = ZENKANA2HANKANA[n];
+            if t[1] != 0 {
+                second = 0xFF00 + t[1] as u32;
+            }
+            return (0xFF00 + t[0] as u32, consumed, second);
+        }
+        match c {
+            0x3001 => return (0xFF64, consumed, second),
+            0x3002 => return (0xFF61, consumed, second),
+            0x300C => return (0xFF62, consumed, second),
+            0x300D => return (0xFF63, consumed, second),
+            0x309B => return (0xFF9E, consumed, second),
+            0x309C => return (0xFF9F, consumed, second),
+            0x30FC => return (0xFF70, consumed, second),
+            0x30FB => return (0xFF65, consumed, second),
+            _ => {}
+        }
+    }
+    if mode & (HIRA2KATA | KATA2HIRA) != 0 {
+        if mode & HIRA2KATA != 0 && ((0x3041..=0x3093).contains(&c) || c == 0x309D || c == 0x309E) {
+            return (c + 0x60, consumed, second);
+        }
+        if mode & KATA2HIRA != 0 && ((0x30A1..=0x30F3).contains(&c) || c == 0x30FD || c == 0x30FE) {
+            return (c - 0x60, consumed, second);
+        }
+    }
+    if mode & ZEN2HAN_SPECIAL != 0 {
+        match c {
+            0xFFE5 | 0xFF3C => return (0x5C, consumed, second),
+            0xFFE3 | 0x203E => return (0x7E, consumed, second),
+            0x2018 | 0x2019 => return (0x27, consumed, second),
+            0x201C | 0x201D => return (0x22, consumed, second),
+            _ => {}
+        }
+    }
+    (c, consumed, second)
+}
+
 /// `mb_convert_kana_codepoint` with `MBFL_HAN2ZEN_KATAKANA|MBFL_HAN2ZEN_GLUE`:
 /// halfwidth katakana becomes fullwidth, merging a following sound mark.
 fn han2zen(c: u32, next: u32) -> (u32, bool) {
-    if !(0xFF61..=0xFF9F).contains(&c) {
-        return (c, false);
-    }
-    let n = (c - 0xFF60) as usize;
-    if (0xFF61..=0xFF9F).contains(&next) {
-        if next == 0xFF9E && ((22..=36).contains(&n) || (42..=46).contains(&n)) {
-            return (0x3001 + HANKANA2ZENKANA[n] as u32, true);
-        }
-        if next == 0xFF9E && n == 19 {
-            return (0x30F4, true);
-        }
-        if next == 0xFF9F && (42..=46).contains(&n) {
-            return (0x3002 + HANKANA2ZENKANA[n] as u32, true);
-        }
-    }
-    (0x3000 + HANKANA2ZENKANA[n] as u32, false)
+    let (w, consumed, _) = convert_kana_codepoint(c, next, HAN2ZEN_KATAKANA | HAN2ZEN_GLUE);
+    (w, consumed)
 }
 
 /// the `ucs_*_jis_table` chain shared by the ISO-2022-JP encoders
@@ -3910,6 +4350,24 @@ impl Encoder {
             Kind::Utf7Imap => (cp < 0x110000).then(|| self.utf7(cp, true)),
             Kind::Ascii | Kind::SevenBit => (cp < 0x80).then(|| self.out.push(cp as u8)),
             Kind::EightBit => (cp < 0x100).then(|| self.out.push(cp as u8)),
+            // `mb_wchar_to_armscii8` maps 0x28..0x2F through its own table
+            // before the reverse lookup
+            Kind::Single(t) if e.name == "ArmSCII-8" => {
+                const UCS_ARMSCII8: [u8; 8] = [0xA5, 0xA4, 0x2A, 0x2B, 0xAB, 0xAC, 0xA9, 0x2F];
+                if (0x28..=0x2F).contains(&cp) {
+                    self.out.push(UCS_ARMSCII8[(cp - 0x28) as usize]);
+                    Some(())
+                } else if cp < 0xA0 {
+                    self.out.push(cp as u8);
+                    Some(())
+                } else {
+                    t.iter()
+                        .position(|&c| c != 0xFFFF && c as u32 == cp)
+                        .map(|b| {
+                            self.out.push(b as u8);
+                        })
+                }
+            }
             Kind::Single(t) => t
                 .iter()
                 .position(|&c| c != 0xFFFF && c as u32 == cp)
@@ -4027,7 +4485,17 @@ impl Encoder {
                 }
                 Some(())
             }
-            Kind::Gbk | Kind::Gb18030 | Kind::Big5 | Kind::EucKr | Kind::Uhc => {
+            Kind::Big5 => {
+                let s = big5_encode(cp, e.name == "CP950")?;
+                if s <= 0x80 {
+                    self.out.push(s as u8);
+                } else {
+                    self.out.push((s >> 8) as u8);
+                    self.out.push(s as u8);
+                }
+                Some(())
+            }
+            Kind::Gbk | Kind::Gb18030 | Kind::EucKr | Kind::Uhc => {
                 let rs = rs_encoding(e.kind).unwrap();
                 let c = char::from_u32(cp)?;
                 let mut buf = [0u8; 4];
@@ -5562,19 +6030,21 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         b"german" | b"de" => ("ISO-8859-15", "Quoted-Printable", "8bit"),
         _ => ("UTF-8", "BASE64", "BASE64"),
     };
-    let subst = match mode(vm) {
+    let subst = || match mode(vm) {
         Mode::None => Zval::Str(ZStr::from("none")),
         Mode::Long(_) => Zval::Str(ZStr::from("long")),
         Mode::Entity(_) => Zval::Str(ZStr::from("entity")),
         Mode::Char(c) => Zval::Long(c as i64),
     };
-    let detect = Zval::arr(ZArray::from_list(
-        detect_order(vm)
-            .iter()
-            .map(|e| Zval::Str(ZStr::from(e.name)))
-            .collect(),
-    ));
-    let http_out = match http_output_encoding(vm) {
+    let detect = || {
+        Zval::arr(ZArray::from_list(
+            detect_order(vm)
+                .iter()
+                .map(|e| Zval::Str(ZStr::from(e.name)))
+                .collect(),
+        ))
+    };
+    let http_out = || match http_output_encoding(vm) {
         Some(e) => e,
         None => ZStr::from("pass"),
     };
@@ -5587,7 +6057,7 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 Some(n) => Zval::Str(n),
                 None => Zval::Null,
             },
-            b"http_output" => Zval::Str(http_out.clone()),
+            b"http_output" => Zval::Str(http_out()),
             b"http_output_conv_mimetypes" => Zval::Str(
                 vm.ini
                     .get(b"mbstring.http_output_conv_mimetypes".as_slice())
@@ -5605,8 +6075,8 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                     .cloned()
                     .unwrap_or_else(|| ZStr::from("neutral")),
             ),
-            b"detect_order" => detect,
-            b"substitute_character" => subst,
+            b"detect_order" => detect(),
+            b"substitute_character" => subst(),
             b"strict_detection" => Zval::Str(ZStr::from(if strict { "On" } else { "Off" })),
             _ => {
                 vm.warn("mb_get_info(): argument #1 ($type) must be a valid type");
@@ -5622,7 +6092,7 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         entries.push(("http_input", Zval::Str(n)));
     }
     entries.extend([
-        ("http_output", Zval::Str(http_out.clone())),
+        ("http_output", Zval::Str(http_out())),
         (
             "http_output_conv_mimetypes",
             Zval::Str(
@@ -5646,8 +6116,8 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                     .unwrap_or_else(|| ZStr::from("neutral")),
             ),
         ),
-        ("detect_order", detect),
-        ("substitute_character", subst),
+        ("detect_order", detect()),
+        ("substitute_character", subst()),
         (
             "strict_detection",
             Zval::Str(ZStr::from(if strict { "On" } else { "Off" })),
@@ -8601,6 +9071,98 @@ fn ulcfirst(vm: &mut Vm, a: &mut [Zval], title: bool) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
+/// `mb_convert_kana_flags`: the `i`th flag is bit `1 << i`.
+const KANA_FLAGS: [u8; 17] = [
+    b'A', b'R', b'N', b'S', b'K', b'H', b'M', b'C', b'a', b'r', b'n', b's', b'k', b'h', b'm', b'c',
+    b'V',
+];
+
+/// `PHP_FUNCTION(mb_convert_kana)`
+fn mb_convert_kana(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let mut opt = HAN2ZEN_KATAKANA | HAN2ZEN_GLUE;
+    if let Some(Zval::Str(s)) = a.get(1).map(|v| v.deref()) {
+        opt = 0;
+        for &c in s.as_bytes() {
+            match c {
+                b'A' => opt |= HAN2ZEN_ALL | HAN2ZEN_ALPHA | HAN2ZEN_NUMERIC,
+                b'a' => opt |= ZEN2HAN_ALL | ZEN2HAN_ALPHA | ZEN2HAN_NUMERIC,
+                _ => match KANA_FLAGS.iter().position(|&f| f == c) {
+                    Some(i) => opt |= 1 << i,
+                    None => {
+                        vm.arg_value_error(2, &format!("contains invalid flag: '{}'", c as char));
+                        return Zval::Str(ZStr::empty());
+                    }
+                },
+            }
+        }
+        // the same kind of character cannot be converted both ways
+        let bad = ((opt & 0xFF00) >> 8) & opt;
+        if bad != 0 {
+            let i = bad.trailing_zeros() as usize;
+            let mut f1 = KANA_FLAGS[i];
+            let mut f2 = KANA_FLAGS[i + 8];
+            if (f1 == b'R' || f1 == b'N') && opt & HAN2ZEN_ALL != 0 {
+                f1 = b'A';
+            }
+            if (f2 == b'r' || f2 == b'n') && opt & ZEN2HAN_ALL != 0 {
+                f2 = b'a';
+            }
+            vm.arg_value_error(
+                2,
+                &format!(
+                    "must not combine '{}' and '{}' flags",
+                    f1 as char, f2 as char
+                ),
+            );
+            return Zval::Str(ZStr::empty());
+        }
+        if opt & HAN2ZEN_HIRAGANA != 0 && opt & HAN2ZEN_KATAKANA != 0 {
+            vm.arg_value_error(2, "must not combine 'H' and 'K' flags");
+            return Zval::Str(ZStr::empty());
+        }
+        if opt & ZEN2HAN_HIRAGANA != 0 {
+            if opt & HIRA2KATA != 0 {
+                vm.arg_value_error(2, "must not combine 'h' and 'C' flags");
+                return Zval::Str(ZStr::empty());
+            } else if opt & KATA2HIRA != 0 {
+                vm.arg_value_error(2, "must not combine 'h' and 'c' flags");
+                return Zval::Str(ZStr::empty());
+            }
+        } else if opt & ZEN2HAN_KATAKANA != 0 {
+            if opt & HIRA2KATA != 0 {
+                vm.arg_value_error(2, "must not combine 'k' and 'C' flags");
+                return Zval::Str(ZStr::empty());
+            } else if opt & KATA2HIRA != 0 {
+                vm.arg_value_error(2, "must not combine 'k' and 'c' flags");
+                return Zval::Str(ZStr::empty());
+            }
+        }
+    }
+    let Some(e) = enc_arg(vm, a, 2, 3) else {
+        return Zval::Str(ZStr::empty());
+    };
+    // `jp_kana_convert` decodes to wchars, converts, then re-encodes
+    let cps: Vec<u32> = units(e, &st)
+        .iter()
+        .map(|u| if u.is_bad() { BAD } else { u.cp })
+        .collect();
+    let mut out = Vec::with_capacity(cps.len());
+    let mut i = 0;
+    while i < cps.len() {
+        let next = cps.get(i + 1).copied().unwrap_or(0);
+        let (w, consumed, second) = convert_kana_codepoint(cps[i], next, opt);
+        out.push(w);
+        if second != 0 {
+            out.push(second);
+        }
+        i += if consumed { 2 } else { 1 };
+    }
+    let (bytes, err) = encode_cps_counted(e, &out, mode(vm));
+    vm.ext.mb_illegal_chars += err as i64;
+    Zval::Str(out_zstr(e, bytes))
+}
+
 fn mb_convert_case(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let m = to_long(&arg(a, 1));
@@ -10170,6 +10732,7 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_strrichr", mb_strrichr),
     ("mb_substr_count", mb_substr_count),
     ("mb_convert_case", mb_convert_case),
+    ("mb_convert_kana", mb_convert_kana),
     ("mb_strtoupper", mb_strtoupper),
     ("mb_strtolower", mb_strtolower),
     ("mb_ucfirst", mb_ucfirst),

@@ -664,14 +664,12 @@ fn array_pop(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         let k = k.clone();
         let v = a.remove(&k).unwrap_or(Zval::Null);
-        // nNextFreeElement is reset to the largest int key + 1
-        let next = a
-            .keys()
-            .filter_map(|k| if let Key::Int(i) = k { Some(*i) } else { None })
-            .max()
-            .map(|m| m + 1)
-            .unwrap_or(0);
-        a.set_next_free(next);
+        // nNextFreeElement only decreases when the popped key was the last one
+        if let Key::Int(i) = k {
+            if i + 1 == a.next_index() {
+                a.set_next_free(i);
+            }
+        }
         a.reset_ip();
         v.unref()
     })
