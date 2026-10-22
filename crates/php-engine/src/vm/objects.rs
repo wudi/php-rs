@@ -1588,10 +1588,15 @@ impl Vm {
 
     /// Properties as an array with mangled names (`(array)` cast,
     /// `get_properties`), slots first then dynamic.
-    pub fn object_to_array(&mut self, o: &ZObj, _for_debug: bool) -> ZArray {
-        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, _for_debug) {
+    pub fn object_to_array(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
+        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, for_debug) {
             return a;
         }
+        self.object_std_props(o, for_debug)
+    }
+
+    /// The declared + dynamic properties, without any `get_properties` handler.
+    pub fn object_std_props(&mut self, o: &ZObj, _for_debug: bool) -> ZArray {
         if crate::builtins::lazy::is_lazy_uninit(o) && !_for_debug {
             let _ = crate::builtins::lazy::init_lazy(self, o);
         }

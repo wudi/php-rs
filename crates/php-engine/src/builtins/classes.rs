@@ -316,6 +316,11 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
     if o.ce().lcname.as_bytes() == b"closure" && for_debug {
         return Some(super::funcs::closure_debug_info(vm, o));
     }
+    if super::spl_array::is_spl_array(o) && !super::spl_array::std_prop_list(o) && !for_debug {
+        // spl_array_get_properties_for: array cast, var_export and json all see
+        // the backing store. var_dump uses get_debug_info instead (var.rs).
+        return Some((*super::spl_array::storage_of(o)).clone());
+    }
     None
 }
 
@@ -467,7 +472,7 @@ pub fn native_iterate(
     it: &ZObj,
     f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool,
 ) -> Option<()> {
-    if super::spl_array::is_spl_array(it) {
+    if super::spl_array::is_spl_array(it) && !iterator_overridden(it) {
         super::spl_array::with_data(it, |d| {
             d.pos = 0;
             for (k, v) in d.storage.iter() {
@@ -535,21 +540,21 @@ pub fn native_iterate(
     None
 }
 
+/// `zend_implement_iterator` keeps an internal `get_iterator` only while no
+/// Iterator method is overridden; otherwise the VM has to call them.
+fn iterator_overridden(it: &ZObj) -> bool {
+    let ce = it.ce();
+    ["rewind", "valid", "key", "current", "next"]
+        .iter()
+        .any(|m| {
+            ce.methods
+                .get(m.as_bytes())
+                .is_some_and(|f| f.is_user() || f.scope != Some(ce.id))
+        })
+}
+
 pub fn native_iter_array(vm: &mut Vm, it: &ZObj) -> Option<Rc<ZArray>> {
-    if super::spl_array::is_spl_array(it) {
-        // zend_implement_iterator keeps the internal get_iterator only while
-        // no Iterator method is overridden; otherwise the VM calls them.
-        let ce = it.ce();
-        let overridden = ["rewind", "valid", "key", "current", "next"]
-            .iter()
-            .any(|m| {
-                ce.methods
-                    .get(m.as_bytes())
-                    .is_some_and(|f| f.is_user() || f.scope != Some(ce.id))
-            });
-        if overridden {
-            return None;
-        }
+    if super::spl_array::is_spl_array(it) && !iterator_overridden(it) {
         return super::spl_array::with_data(it, |d| d.storage.clone());
     }
     let _ = vm;

@@ -39,6 +39,10 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
             .map(|(k, v)| (k.clone(), v.clone(), None))
             .collect();
     }
+    debug_props_std(vm, o)
+}
+
+pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
     let ce = o.ce().clone();
     let mut out = Vec::new();
     let props = o.props.borrow();

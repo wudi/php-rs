@@ -57,6 +57,15 @@ fn this_data(vm: &Vm) -> Option<(ZObj, Rc<ZArray>)> {
     with_data(&o, |d| (o.clone(), d.storage.clone()))
 }
 
+/// `SPL_ARRAY_STD_PROP_LIST`: dump the object's own properties, not the store.
+pub(crate) fn std_prop_list(o: &ZObj) -> bool {
+    with_data(o, |d| d.flags & 1 != 0).unwrap_or(false)
+}
+
+pub(crate) fn storage_of(o: &ZObj) -> Rc<ZArray> {
+    with_data(o, |d| d.storage.clone()).unwrap_or_else(|| Rc::new(ZArray::new()))
+}
+
 fn zval_to_key(v: &Zval) -> Key {
     match v {
         Zval::Long(i) => Key::Int(*i),
@@ -423,10 +432,25 @@ fn get_iterator_class(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    Zval::Arr(arr)
+    // spl_array_get_debug_info: std props plus a private `storage` member
+    let mut arr = ZArray::new();
+    for (k, v, _) in super::var::debug_props_std(vm, &o) {
+        arr.set(k, v);
+    }
+    let is_self = with_data(&o, |d| d.flags & SPL_ARRAY_IS_SELF != 0).unwrap_or(false);
+    if !is_self {
+        let name = if o.ce().is_subclass_of_name(b"arrayiterator") {
+            "ArrayIterator"
+        } else {
+            "ArrayObject"
+        };
+        let key = ZStr::new([&[0u8][..], name.as_bytes(), &[0u8][..], b"storage"].concat());
+        arr.set(Key::Str(key), Zval::Arr(storage_of(&o)));
+    }
+    Zval::Arr(Rc::new(arr))
 }
 
 // ---- ArrayIterator methods ------------------------------------------------------------------
@@ -561,6 +585,7 @@ fn get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 const SPL_ARRAY_CHILD_ARRAYS_ONLY: i64 = 0x0000_0004;
+const SPL_ARRAY_IS_SELF: i64 = 0x0100_0000;
 
 const RECURSIVE_ARRAY_ITERATOR_METHODS: &[(&str, crate::func::BuiltinFn)] =
     &[("haschildren", has_children), ("getchildren", get_children)];
