@@ -995,10 +995,10 @@ fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let Some(Zval::Long(flags)) = u.value(vm) else {
             break 'parse;
         };
-        if u.peek() != b';' {
+        // the flags value already consumed its ';' (`--p` in the C code)
+        if u.pos() == 0 || u.byte_at(u.pos() - 1) != b';' {
             break 'parse;
         }
-        u.skip();
         if flags & SPL_ARRAY_IS_SELF != 0 {
             with_data(&o, |d| {
                 d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);

@@ -350,9 +350,14 @@ impl Vm {
                     } else {
                         format!(" (${})", pname.to_string_lossy())
                     };
+                    // ZPP 'A' accepts objects but still names the type "array"
+                    let mut need = t.to_string_plain();
+                    let ab = crate::types::mask::ARRAY | crate::types::mask::OBJECT;
+                    if internal && t.classes.is_empty() && t.mask & !crate::types::mask::NULL == ab {
+                        need = if t.allows_null() { "?array" } else { "array" }.into();
+                    }
                     self.type_error(format!(
-                        "{fname}(): Argument #{argno}{pn} must be of type {}, {} given",
-                        t.to_string_plain(),
+                        "{fname}(): Argument #{argno}{pn} must be of type {need}, {} given",
                         v.value_name()
                     ));
                 }

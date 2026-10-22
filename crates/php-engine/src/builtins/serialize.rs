@@ -562,7 +562,11 @@ impl SeqUnser {
     }
 
     pub fn peek(&self) -> u8 {
-        self.buf.get(self.p).copied().unwrap_or(0)
+        self.byte_at(self.p)
+    }
+
+    pub fn byte_at(&self, i: usize) -> u8 {
+        self.buf.get(i).copied().unwrap_or(0)
     }
 
     pub fn skip(&mut self) {
