@@ -43,11 +43,7 @@ pub enum FeIter {
         first: bool,
     },
     /// SplFixedArray's own iterator: a private cursor over the live elements
-    Fixed {
-        obj: ZObj,
-        pos: i64,
-        first: bool,
-    },
+    Fixed { obj: ZObj, pos: i64, first: bool },
     /// Iterator object
     Iter { obj: ZObj, first: bool },
     /// Generator
@@ -515,11 +511,7 @@ impl Vm {
                 let v = crate::builtins::spl_dllist::value_of(obj, id)?;
                 Some((Zval::Long(*pos), v))
             }
-            FeIter::SplArr {
-                obj,
-                by_ref,
-                first,
-            } => {
+            FeIter::SplArr { obj, by_ref, first } => {
                 // the cursor was rewound by FE_RESET; `move_forward` runs at
                 // the start of every later fetch, so the body still sees the
                 // element it was handed through current()/key()

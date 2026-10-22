@@ -96,7 +96,8 @@ enum Store {
 }
 
 fn store(o: &ZObj) -> Store {
-    let Some((storage, back, flags)) = with_data(o, |d| (d.storage.clone(), d.back.clone(), d.flags))
+    let Some((storage, back, flags)) =
+        with_data(o, |d| (d.storage.clone(), d.back.clone(), d.flags))
     else {
         return Store::Arr(o.clone(), Rc::new(ZArray::new()));
     };
@@ -190,7 +191,11 @@ fn obj_get(obj: &ZObj, key: &Key) -> Option<Zval> {
         let v = &obj.props.borrow()[i];
         return (!v.is_undef()).then(|| v.clone());
     }
-    obj.dyn_props.borrow().as_ref().and_then(|d| d.get(key)).cloned()
+    obj.dyn_props
+        .borrow()
+        .as_ref()
+        .and_then(|d| d.get(key))
+        .cloned()
 }
 
 fn obj_set(obj: &ZObj, key: &Key, v: Zval) {
@@ -538,7 +543,9 @@ fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
     };
     // object stores key their property table by string
     Some(match key {
-        Key::Int(i) if matches!(store(o), Store::Obj(_)) => Key::Str(ZStr::new(i.to_string().into_bytes())),
+        Key::Int(i) if matches!(store(o), Store::Obj(_)) => {
+            Key::Str(ZStr::new(i.to_string().into_bytes()))
+        }
         k => k,
     })
 }
@@ -1096,7 +1103,8 @@ fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     });
     a.push(Zval::Arr(Rc::new(vm.object_std_props(&o, false))));
     a.push(
-        match with_data(&o, |d| d.iterator_class.clone()).unwrap_or_else(|| Rc::from("ArrayIterator"))
+        match with_data(&o, |d| d.iterator_class.clone())
+            .unwrap_or_else(|| Rc::from("ArrayIterator"))
         {
             c if c.as_ref() == "ArrayIterator" => Zval::Null,
             c => Zval::Str(ZStr::new(c.as_bytes().to_vec())),
@@ -1348,7 +1356,8 @@ fn has_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some((o, v)) = current_entry(vm) else {
         return Zval::Bool(false);
     };
-    let arrays_only = with_data(&o, |d| d.flags & SPL_ARRAY_CHILD_ARRAYS_ONLY != 0).unwrap_or(false);
+    let arrays_only =
+        with_data(&o, |d| d.flags & SPL_ARRAY_CHILD_ARRAYS_ONLY != 0).unwrap_or(false);
     Zval::Bool(matches!(v, Zval::Arr(_)) || (matches!(v, Zval::Obj(_)) && !arrays_only))
 }
 

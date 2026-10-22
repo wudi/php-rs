@@ -164,7 +164,7 @@ fn want_storage(vm: &mut Vm, argno: usize, v: &Zval) -> Option<ZObj> {
 }
 
 /// `object_properties_load`.
-pub(crate) fn load_members(o: &ZObj, members: &Rc<ZArray>) {
+pub(crate) fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
     let ce = o.ce().clone();
     for (k, v) in members.iter() {
         let Key::Str(s) = k else { continue };
@@ -175,6 +175,10 @@ pub(crate) fn load_members(o: &ZObj, members: &Rc<ZArray>) {
         }) {
             Some(info) => o.props.borrow_mut()[info.slot as usize] = v.clone(),
             None => {
+                // object_properties_load: dynamic creation still warns
+                if !vm.check_dynamic_creation_unser(o, plain).unwrap_or(false) {
+                    return;
+                }
                 let mut d = o.dyn_props.borrow_mut();
                 d.get_or_insert_with(|| Box::new(ZArray::new()))
                     .set(Key::Str(s.clone()), v.clone());
@@ -587,7 +591,7 @@ fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     if !bad {
                         u.skip();
                         match u.value(vm) {
-                            Some(Zval::Arr(m)) => load_members(&o, &m),
+                            Some(Zval::Arr(m)) => load_members(vm, &o, &m),
                             _ => bad = true,
                         }
                     }
@@ -651,7 +655,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         attach_keyed(&o, &key, &obj, vv.deref());
     }
-    load_members(&o, &members);
+    load_members(vm, &o, &members);
     Zval::Null
 }
 

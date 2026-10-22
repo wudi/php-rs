@@ -454,7 +454,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         d.inited = true;
         d.resize = None;
     });
-    super::spl_storage::load_members(&o, &Rc::new(members));
+    super::spl_storage::load_members(vm, &o, &Rc::new(members));
     Zval::Null
 }
 

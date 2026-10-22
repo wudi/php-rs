@@ -382,7 +382,16 @@ pub fn dim_write_fetch_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<Z
         };
         // read_dimension returns NULL on error, which the VM turns into an
         // undefined result without the indirect-modification notice
-        return Some(super::spl_fixed::read_at(vm, o, d).unwrap_or(Zval::Undef));
+        let Some(v) = super::spl_fixed::read_at(vm, o, d) else {
+            return Some(Zval::Undef);
+        };
+        if !matches!(v.deref(), Zval::Obj(_)) {
+            vm.notice(format!(
+                "Indirect modification of overloaded element of {} has no effect",
+                o.class_name().to_string_lossy()
+            ));
+        }
+        return Some(v);
     }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
         let Zval::Obj(key) = d?.deref() else {
@@ -520,9 +529,7 @@ pub fn in_clone_scope(vm: &Vm, o: &ZObj) -> bool {
 pub fn has_native_iterator(o: &ZObj) -> bool {
     // ArrayObject is an IteratorAggregate: its getIterator() hands out a real
     // ArrayIterator, which the `iterator` check below picks up
-    super::spl_dllist::is_dll(o)
-        || super::spl_storage::is_storage(o)
-        || super::spl_heap::is_heap(o)
+    super::spl_dllist::is_dll(o) || super::spl_storage::is_storage(o) || super::spl_heap::is_heap(o)
 }
 
 pub fn native_iterate(
