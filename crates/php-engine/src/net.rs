@@ -59,6 +59,7 @@ use tokio::net::{
     TcpListener, TcpSocket, TcpStream, UdpSocket, UnixDatagram, UnixListener, UnixStream,
 };
 use tokio::runtime::Runtime;
+use tokio_rustls::rustls::pki_types as rustls_pki_types;
 
 /// `FG(default_socket_timeout)`: the fallback for a null `$timeout`.
 pub const DEFAULT_SOCKET_TIMEOUT: i64 = 60;
@@ -253,7 +254,7 @@ pub enum Sock {
     ListenerTcp(TcpListener),
     ListenerUnix(UnixListener),
     /// TLS over an already-connected `TcpStream`; the handshake already ran
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Tls(Box<tokio_rustls::TlsStream<TcpStream>>),
 }
 
 impl Sock {
@@ -447,6 +448,178 @@ pub fn connect(
     }
 }
 
+/// The `ssl` context options that change TLS setup (xp_ssl.c).
+#[derive(Default, Clone)]
+pub struct TlsOptions {
+    pub verify_peer: bool,
+    pub verify_peer_name: bool,
+    /// `local_cert`: a PEM file (or `file://` path) holding the certificate.
+    pub local_cert: Option<String>,
+    /// `local_pk`: the private key, when it is not in `local_cert`.
+    pub local_pk: Option<String>,
+    /// `passphrase` for an encrypted key.
+    pub passphrase: Option<String>,
+    /// `SNI_enabled` (default on) and `peer_name` / `SNI_server_name`.
+    pub sni_enabled: bool,
+    pub peer_name: Option<String>,
+}
+
+impl TlsOptions {
+    /// OpenSSL's defaults: a client verifies both the chain and the name.
+    pub fn client_default() -> TlsOptions {
+        TlsOptions {
+            verify_peer: true,
+            verify_peer_name: true,
+            sni_enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// A server does not verify the client unless `verify_peer` is set.
+    pub fn server_default() -> TlsOptions {
+        TlsOptions {
+            sni_enabled: true,
+            ..Default::default()
+        }
+    }
+}
+
+fn load_pem_certs(path: &str) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("Unable to read certificate file: {e}"))?;
+    let mut rd = std::io::BufReader::new(&data[..]);
+    let certs: Result<Vec<_>, _> = rustls_pemfile::certs(&mut rd).collect();
+    certs.map_err(|e| format!("Unable to parse certificate file: {e}"))
+}
+
+fn load_pem_key(path: &str) -> Result<rustls_pki_types::PrivateKeyDer<'static>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("Unable to read key file: {e}"))?;
+    let mut rd = std::io::BufReader::new(&data[..]);
+    match rustls_pemfile::private_key(&mut rd) {
+        Ok(Some(k)) => Ok(k),
+        Ok(None) => Err("Unable to find a private key in the key file".to_string()),
+        Err(e) => Err(format!("Unable to parse key file: {e}")),
+    }
+}
+
+/// The client config: the platform roots, with verification switched off when
+/// `verify_peer` / `verify_peer_name` is.
+pub fn client_config(
+    o: &TlsOptions,
+) -> Result<std::sync::Arc<tokio_rustls::rustls::ClientConfig>, String> {
+    use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
+    use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use tokio_rustls::rustls::{DigitallySignedStruct, SignatureScheme};
+
+    /// verify_peer/verify_peer_name off: accept any certificate (OpenSSL's
+    /// SSL_VERIFY_NONE), optionally still checking the name.
+    #[derive(Debug)]
+    struct NoVerify {
+        check_name: bool,
+        inner: Option<std::sync::Arc<tokio_rustls::rustls::client::WebPkiServerVerifier>>,
+        provider: std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
+    }
+
+    impl tokio_rustls::rustls::client::danger::ServerCertVerifier for NoVerify {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            ocsp: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, tokio_rustls::rustls::Error> {
+            if self.check_name
+                && let Some(v) = &self.inner
+            {
+                v.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
+            }
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+            tokio_rustls::rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+            tokio_rustls::rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.provider
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    for c in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(c);
+    }
+    let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    if !o.verify_peer || !o.verify_peer_name {
+        let inner = tokio_rustls::rustls::client::WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .ok();
+        cfg.dangerous()
+            .set_certificate_verifier(std::sync::Arc::new(NoVerify {
+                check_name: o.verify_peer_name,
+                inner,
+                provider,
+            }));
+    }
+    Ok(std::sync::Arc::new(cfg))
+}
+
+/// The server config: `local_cert` (+ `local_pk`) are required; without them
+/// the reference's OpenSSL has no certificate and the handshake fails with
+/// SSL_R_NO_SHARED_CIPHER.
+pub fn server_config(
+    o: &TlsOptions,
+) -> Result<std::sync::Arc<tokio_rustls::rustls::ServerConfig>, String> {
+    let cert = o
+        .local_cert
+        .as_deref()
+        .ok_or_else(|| "no local_cert".to_string())?;
+    let certs = load_pem_certs(cert)?;
+    let key = match o.local_pk.as_deref() {
+        Some(k) => load_pem_key(k)?,
+        None => load_pem_key(cert)?,
+    };
+    let cfg = tokio_rustls::rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| e.to_string())?;
+    Ok(std::sync::Arc::new(cfg))
+}
+
 /// Wrap a connected TCP stream in TLS.  Err carries the *failure the reference
 /// would print*; on success the socket is ready.
 pub fn tls_handshake(
@@ -454,7 +627,7 @@ pub fn tls_handshake(
     server_name: &[u8],
     cfg: std::sync::Arc<tokio_rustls::rustls::ClientConfig>,
     timeout: Option<std::time::Duration>,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, (i32, String, String)> {
+) -> Result<tokio_rustls::TlsStream<TcpStream>, (i32, String, String)> {
     use tokio_rustls::rustls::pki_types::ServerName;
     let name = String::from_utf8_lossy(server_name).into_owned();
     let sni = match ServerName::try_from(name.clone()) {
@@ -477,12 +650,46 @@ pub fn tls_handshake(
             None => fut.await,
         }
     });
-    res.map_err(|e| {
-        // The reference prints OpenSSL's text here; we print rustls's.  Both
-        // are "SSL operation failed with code N" style messages, and the exact
-        // wording cannot match without OpenSSL.
-        (0, format!("{e}"), "SSL operation failed".to_string())
-    })
+    res.map(|s| tokio_rustls::TlsStream::Client(s))
+        .map_err(|e| {
+            // xp_ssl.c's "SSL: Handshake timed out" (php_openssl_enable_crypto);
+            // any other failure is "SSL operation failed with code N. OpenSSL
+            // Error messages:\n<openssl text>", whose text rustls cannot
+            // reproduce — shortcut: only the timeout wording matches, upgrade
+            // by mapping rustls alerts onto OpenSSL's strings.
+            if e.raw_os_error() == Some(libc::ETIMEDOUT) {
+                (0, String::new(), "SSL: Handshake timed out".to_string())
+            } else {
+                (0, format!("{e}"), "SSL operation failed".to_string())
+            }
+        })
+}
+
+/// The server side of `tls_handshake`, used by `stream_socket_accept` on an
+/// `ssl://` listener.
+pub fn tls_accept(
+    stream: TcpStream,
+    cfg: std::sync::Arc<tokio_rustls::rustls::ServerConfig>,
+    timeout: Option<std::time::Duration>,
+) -> Result<tokio_rustls::TlsStream<TcpStream>, (i32, String, String)> {
+    let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+    let fut = acceptor.accept(stream);
+    let res = block_on(async {
+        match timeout {
+            Some(t) => tokio::time::timeout(t, fut)
+                .await
+                .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))),
+            None => fut.await,
+        }
+    });
+    res.map(|s| tokio_rustls::TlsStream::Server(s))
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ETIMEDOUT) {
+                (0, String::new(), "SSL: Handshake timed out".to_string())
+            } else {
+                (0, format!("{e}"), "SSL operation failed".to_string())
+            }
+        })
 }
 
 /// Bind a socket.  `Err` is (errno, message).  `backlog` is the
@@ -662,6 +869,9 @@ pub struct NetSocket {
     pub fatal: bool,
     /// `stream->has_buffered_data` (xp_socket.c:php_sockop_read)
     pub buffered: bool,
+    /// an `ssl://`/`tls://` transport: a listener runs the handshake in
+    /// ACCEPT, and `tls_connect` has already wrapped a client connection
+    pub tls: bool,
 }
 
 impl NetSocket {
@@ -676,6 +886,7 @@ impl NetSocket {
             eof: false,
             fatal: false,
             buffered: false,
+            tls: false,
         }
     }
 
@@ -733,6 +944,12 @@ impl NetSocket {
                 } else {
                     Ok(Vec::new())
                 }
+            }
+            // rustls reports a peer close without close_notify as UnexpectedEof;
+            // OpenSSL's SSL_read just returns 0 there, so it is a normal eof
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                self.eof = true;
+                Ok(Vec::new())
             }
             Err(_) => {
                 self.eof = true;

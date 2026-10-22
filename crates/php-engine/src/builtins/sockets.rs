@@ -20,11 +20,25 @@ const XPORT_BIND: i64 = 4;
 const XPORT_LISTEN: i64 = 8;
 /// `STREAM_XPORT_CLIENT` / `STREAM_XPORT_CONNECT`
 const XPORT_CONNECT: i64 = 4;
+/// `PHP_FILE_NO_DEFAULT_CONTEXT` (ext/standard/file.h)
+const NO_DEFAULT_CONTEXT: i64 = 16;
+
+/// Whether the transport is one of xp_ssl.c's: those set
+/// `enable_on_connect`, so the handshake runs as part of CONNECT/ACCEPT.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tls {
+    Plain,
+    On,
+}
 
 /// `scheme://rest` -> transport family and the address part.  transports.c
 /// truncates the scheme to 31 bytes for the error text and does not lowercase
 /// it, so neither do we.
 fn split(addr: &[u8]) -> Result<(Family, &[u8]), String> {
+    split_tls(addr).map(|(f, _, r)| (f, r))
+}
+
+fn split_tls(addr: &[u8]) -> Result<(Family, Tls, &[u8]), String> {
     let n = addr
         .iter()
         .position(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')))
@@ -35,7 +49,6 @@ fn split(addr: &[u8]) -> Result<(Family, &[u8]), String> {
             b"udp" => Family::Udp,
             b"unix" => Family::Unix,
             b"udg" => Family::UnixDgram,
-            // the tls family is TCP with a handshake; see `tls_kind`
             b"ssl" | b"tls" | b"tlsv1.0" | b"tlsv1.1" | b"tlsv1.2" | b"tlsv1.3" => Family::Tcp,
             _ => {
                 let name = String::from_utf8_lossy(&addr[..n.min(31)]).into_owned();
@@ -44,15 +57,29 @@ fn split(addr: &[u8]) -> Result<(Family, &[u8]), String> {
                 ));
             }
         };
-        return Ok((fam, &addr[n + 3..]));
+        let tls = if matches!(
+            &addr[..n],
+            b"ssl" | b"tls" | b"tlsv1.0" | b"tlsv1.1" | b"tlsv1.2" | b"tlsv1.3"
+        ) {
+            Tls::On
+        } else {
+            Tls::Plain
+        };
+        return Ok((fam, tls, &addr[n + 3..]));
     }
     // no scheme: transports.c defaults to tcp
-    Ok((Family::Tcp, addr))
+    Ok((Family::Tcp, Tls::Plain, addr))
 }
 
 /// Wrap a socket as a PHP stream.  `orig` is the address as passed
 /// (`stream->orig_path`, reported as `uri`), and `label` its ops label.
-fn make_stream(vm: &mut Vm, sock: Sock, orig: &[u8], label: &'static str) -> Zval {
+fn make_stream(
+    vm: &mut Vm,
+    sock: Sock,
+    orig: &[u8],
+    label: &'static str,
+    context: Option<Zval>,
+) -> Zval {
     make_resource(
         vm,
         ResourceKind::Stream(Stream {
@@ -72,6 +99,7 @@ fn make_stream(vm: &mut Vm, sock: Sock, orig: &[u8], label: &'static str) -> Zva
             writepos: 0,
             pending_read: None,
             buffered: false,
+            context,
         }),
     )
 }
@@ -104,6 +132,127 @@ fn err_or_unknown(msg: &str) -> &str {
     if msg.is_empty() { "Unknown error" } else { msg }
 }
 
+/// The `ssl` options a stream's context carries (xp_ssl.c reads them from
+/// `PHP_STREAM_CONTEXT(stream)`).
+fn tls_options(vm: &Vm, ctx: &Option<Zval>, server: bool) -> net::TlsOptions {
+    let mut o = if server {
+        net::TlsOptions::server_default()
+    } else {
+        net::TlsOptions::client_default()
+    };
+    let Some(c) = ctx else { return o };
+    o.verify_peer = crate::builtins::context::get_bool(vm, c, "ssl", "verify_peer", o.verify_peer);
+    o.verify_peer_name =
+        crate::builtins::context::get_bool(vm, c, "ssl", "verify_peer_name", o.verify_peer_name);
+    o.sni_enabled = crate::builtins::context::get_bool(vm, c, "ssl", "SNI_enabled", true);
+    let s = |n: &str| {
+        crate::builtins::context::get_option(vm, c, "ssl", n)
+            .map(|v| String::from_utf8_lossy(&vm.zval_to_bytes_silent(&v)).into_owned())
+    };
+    o.local_cert = s("local_cert");
+    o.local_pk = s("local_pk");
+    o.passphrase = s("passphrase");
+    o.peer_name = s("peer_name").or_else(|| s("SNI_server_name"));
+    o
+}
+
+/// `ssl://` handshakes as part of CONNECT (xp_ssl.c `enable_on_connect`); the
+/// warnings match `php_openssl_enable_crypto`'s caller.
+fn tls_connect(
+    vm: &mut Vm,
+    sock: Sock,
+    tls: Tls,
+    host: &[u8],
+    ctx: &Option<Zval>,
+    timeout: Option<std::time::Duration>,
+    shown: &str,
+) -> Result<Sock, ()> {
+    if tls != Tls::On {
+        return Ok(sock);
+    }
+    let Sock::Tcp(stream) = sock else {
+        return Ok(sock);
+    };
+    let o = tls_options(vm, ctx, false);
+    let cfg = match net::client_config(&o) {
+        Ok(c) => c,
+        Err(e) => {
+            vm.warn(format!("stream_socket_client(): {e}"));
+            vm.warn("stream_socket_client(): Failed to enable crypto");
+            vm.warn(format!(
+                "stream_socket_client(): Unable to connect to {shown} (Unknown error)"
+            ));
+            return Err(());
+        }
+    };
+    let name = o.peer_name.clone().unwrap_or_else(|| {
+        String::from_utf8_lossy(host)
+            .trim_end_matches('.')
+            .to_string()
+    });
+    match net::tls_handshake(stream, name.as_bytes(), cfg, timeout) {
+        Ok(s) => Ok(Sock::Tls(Box::new(s))),
+        Err((_, _, msg)) => {
+            vm.warn(format!("stream_socket_client(): {msg}"));
+            vm.warn("stream_socket_client(): Failed to enable crypto");
+            vm.warn(format!(
+                "stream_socket_client(): Unable to connect to {shown} (Unknown error)"
+            ));
+            Err(())
+        }
+    }
+}
+
+/// `ssl://`'s server handshake (xp_ssl.c's ACCEPT): the warnings are
+/// "Failed to enable crypto" and then ACCEPT's "Cannot enable crypto".
+fn tls_accept(
+    vm: &mut Vm,
+    sock: Sock,
+    tls: bool,
+    ctx: &Option<Zval>,
+    timeout: Option<std::time::Duration>,
+) -> Result<Sock, ()> {
+    if !tls {
+        return Ok(sock);
+    }
+    let Sock::Tcp(stream) = sock else {
+        return Ok(sock);
+    };
+    let o = tls_options(vm, ctx, true);
+    let cfg = match net::server_config(&o) {
+        Ok(c) => c,
+        Err(_) => {
+            // no local_cert: OpenSSL's server has no shared cipher to offer
+            vm.warn(
+                "stream_socket_accept(): SSL_R_NO_SHARED_CIPHER: no suitable shared cipher could be used.  \
+                 This could be because the server is missing an SSL certificate (local_cert context option)",
+            );
+            vm.warn("stream_socket_accept(): Failed to enable crypto");
+            vm.warn("stream_socket_accept(): Accept failed: Cannot enable crypto");
+            return Err(());
+        }
+    };
+    match net::tls_accept(stream, cfg, timeout) {
+        Ok(s) => Ok(Sock::Tls(Box::new(s))),
+        Err((_, _, msg)) => {
+            vm.warn(format!("stream_socket_accept(): {msg}"));
+            vm.warn("stream_socket_accept(): Failed to enable crypto");
+            vm.warn("stream_socket_accept(): Accept failed: Cannot enable crypto");
+            Err(())
+        }
+    }
+}
+
+/// Flag a stream as an `ssl://` transport, so ACCEPT runs the handshake.
+fn mark_tls(v: &Zval) {
+    if let Zval::Resource(r) = v
+        && let ResourceKind::Stream(s) = &mut *r.kind.borrow_mut()
+        && let StreamData::Net(n) = &mut s.data
+    {
+        n.tls = true;
+    }
+}
+
 /// `stream_socket_client` (streamsfuncs.c).
 fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let addr = vm.zval_to_bytes_silent(&arg(args, 0));
@@ -115,8 +264,15 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     set_ref(args, 1, Zval::Long(0));
     set_ref(args, 2, Zval::Str(ZStr::from("")));
+    // php_stream_context_from_zval($context, flags & FILE_NO_DEFAULT_CONTEXT)
+    let ctx = crate::builtins::context::resolve(vm, args, 5, flags & NO_DEFAULT_CONTEXT != 0);
+    let ctx = if matches!(ctx, Zval::Null) {
+        None
+    } else {
+        Some(ctx)
+    };
     let shown = String::from_utf8_lossy(&addr).into_owned();
-    let (fam, rest) = match split(&addr) {
+    let (fam, tls, rest) = match split_tls(&addr) {
         Ok(x) => x,
         Err(e) => {
             vm.warn(format!(
@@ -129,7 +285,7 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // without CONNECT the transport is created but never connected, so the
     // stream's socket stays -1 (xp_socket.c's `sock->socket == -1`)
     if flags & XPORT_CONNECT == 0 {
-        return make_stream(vm, Sock::None, &addr, fam.label());
+        return make_stream(vm, Sock::None, &addr, fam.label(), ctx);
     }
     // unix paths are the whole remainder (xp_socket.c's AF_UNIX branch)
     let (host, port) = if matches!(fam, Family::Unix | Family::UnixDgram) {
@@ -147,7 +303,13 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     };
     match net::connect(fam, &host, port, timeout_arg(timeout)) {
-        Ok(s) => make_stream(vm, s, &addr, fam.label()),
+        Ok(s) => match tls_connect(vm, s, tls, &host, &ctx, timeout_arg(timeout), &shown) {
+            Ok(sock) => make_stream(vm, sock, &addr, fam.label(), ctx),
+            Err(()) => {
+                set_ref(args, 2, Zval::Str(ZStr::from("")));
+                Zval::Bool(false)
+            }
+        },
         Err((code, msg)) => {
             // network.c prints a resolution failure as its own warning first
             if msg.starts_with("php_network_getaddresses:") {
@@ -175,6 +337,12 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     set_ref(args, 1, Zval::Long(0));
     set_ref(args, 2, Zval::Str(ZStr::from("")));
+    let ctx = crate::builtins::context::resolve(vm, args, 4, flags & NO_DEFAULT_CONTEXT != 0);
+    let ctx = if matches!(ctx, Zval::Null) {
+        None
+    } else {
+        Some(ctx)
+    };
     let shown = String::from_utf8_lossy(&addr).into_owned();
     let fail = |vm: &mut Vm, args: &mut [Zval], code: i32, msg: &str| -> Zval {
         vm.warn(format!(
@@ -185,14 +353,14 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         set_ref(args, 2, Zval::Str(ZStr::from(msg)));
         Zval::Bool(false)
     };
-    let (fam, rest) = match split(&addr) {
+    let (fam, tls, rest) = match split_tls(&addr) {
         Ok(x) => x,
         Err(e) => return fail(vm, args, 0, &e),
     };
     // without BIND no socket is created at all; the stream would still be
     // returned by the C (bind is the only op), so mirror that with Sock::None
     if flags & XPORT_BIND == 0 {
-        return make_stream(vm, Sock::None, &addr, fam.label());
+        return make_stream(vm, Sock::None, &addr, fam.label(), ctx);
     }
     let (host, port) = if matches!(fam, Family::Unix | Family::UnixDgram) {
         (rest.to_vec(), 0)
@@ -204,7 +372,13 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let backlog = (flags & XPORT_LISTEN != 0).then_some(32);
     match net::bind_socket(fam, &host, port, backlog) {
-        Ok(s) => make_stream(vm, s, &addr, fam.label()),
+        Ok(s) => {
+            let r = make_stream(vm, s, &addr, fam.label(), ctx);
+            if tls == Tls::On {
+                mark_tls(&r);
+            }
+            r
+        }
         // php_stream_xport_bind has no error_code out-param, so $errno keeps
         // the 0 stream_socket_server initialised it to
         Err((_, msg)) => fail(vm, args, 0, &msg),
@@ -225,12 +399,19 @@ fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.warn("stream_socket_accept(): Accept failed: Unknown error");
         return Zval::Bool(false);
     };
+    // xp_socket.c ACCEPT copies the listener's ctx to the client
+    let ctx = s.context.clone();
+    let tls = n.tls;
     match net::accept(&n.sock, timeout_arg(timeout)) {
         Ok((client, peer)) => {
             drop(s);
             let label = client.label();
             let peer = peer.map(|a| net::sockaddr_text(&a));
-            let r = make_stream(vm, client, b"", label);
+            let client = match tls_accept(vm, client, tls, &ctx, timeout_arg(timeout)) {
+                Ok(c) => c,
+                Err(()) => return Zval::Bool(false),
+            };
+            let r = make_stream(vm, client, b"", label, ctx);
             if let Some(p) = peer {
                 set_ref(args, 2, Zval::Str(ZStr::new(p)));
             }
@@ -346,17 +527,19 @@ fn stream_socket_recvfrom(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `stream_socket_shutdown`.
 fn stream_socket_shutdown(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    // the parameter parser validates $stream before the body checks $mode
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
     let how = crate::vm::ops::to_long(&arg(args, 1));
     if !matches!(how, 0..=2) {
+        drop(s);
         vm.arg_value_error(
             2,
             "must be one of STREAM_SHUT_RD, STREAM_SHUT_WR, or STREAM_SHUT_RDWR",
         );
         return Zval::Bool(false);
     }
-    let Some(mut s) = stream_of(vm, &v) else {
-        return Zval::Bool(false);
-    };
     let StreamData::Net(n) = &mut s.data else {
         return Zval::Bool(false);
     };
@@ -387,7 +570,7 @@ fn stream_socket_pair(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         };
         // `generic_socket` ops, no orig_path: meta data has no uri
-        let r = make_stream(vm, s, b"", "generic_socket");
+        let r = make_stream(vm, s, b"", "generic_socket", None);
         out.push(r);
     }
     Zval::arr(out)
@@ -432,7 +615,8 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
         Ok(s) => {
             set_ref(args, 2, Zval::Long(0));
             set_ref(args, 3, Zval::Str(ZStr::from("")));
-            make_stream(vm, s, &name, Family::Tcp.label())
+            // fsock.c passes no context: only FG(default_context) applies
+            make_stream(vm, s, &name, Family::Tcp.label(), None)
         }
         Err((code, msg)) => {
             if msg.starts_with("php_network_getaddresses:") {

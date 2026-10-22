@@ -297,6 +297,8 @@ pub struct Vm {
     pub pending_builtin: Option<&'static crate::builtins::BuiltinClass>,
     /// next id handed out by `resource::make_resource` (ids start at 1)
     pub next_resource_id: i64,
+    /// `FG(default_context)`, created on first use
+    pub default_context: Option<Zval>,
 }
 
 pub(crate) struct Env<'a> {
@@ -386,6 +388,7 @@ impl Vm {
             main_finished: false,
             pending_builtin: None,
             next_resource_id: 1,
+            default_context: None,
         };
         // zend_reset_lc_ctype_locale()
         unsafe {

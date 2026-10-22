@@ -213,6 +213,10 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 writepos: 0,
                 pending_read: None,
                 buffered: false,
+                // only transports and the http/ftp wrappers call
+                // php_stream_context_set (streams.c:2387), so a plain file
+                // never records the context it was opened with
+                context: None,
             }),
         ),
         None => Zval::Bool(false),
@@ -277,6 +281,7 @@ pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
         writepos: 0,
         pending_read: None,
         buffered: false,
+        context: None,
     };
     let mut out = Vec::new();
     loop {
@@ -877,7 +882,11 @@ fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             0
         };
         if whence == 1 && offset >= 0 {
-            return Zval::Long(-1); // the read-based emulation hits eof
+            // streams.c:1546 emulates a forward SEEK_CUR with reads: a zero
+            // offset needs none, any positive one hits eof on a socket
+            // shortcut: buffered bytes are not consumed, upgrade if a seek
+            // inside unread socket data ever matters
+            return Zval::Long(if offset == 0 { 0 } else { -1 });
         }
         vm.warn("fseek(): Stream does not support seeking");
         return Zval::Long(-1);
@@ -1119,6 +1128,7 @@ pub fn register_stdio(vm: &mut Vm) {
                 writepos: 0,
                 pending_read: None,
                 buffered: false,
+                context: None,
             }),
         );
         vm.define_constant(ZStr::from(name), r, true);

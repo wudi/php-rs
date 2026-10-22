@@ -5,6 +5,7 @@ pub mod array;
 pub mod classes;
 pub mod classobj;
 pub mod constants;
+pub mod context;
 pub mod crypt;
 pub mod csv;
 pub mod curl;
@@ -225,6 +226,7 @@ pub fn register(vm: &mut Vm) {
         json::FUNCS,
         pcre::FUNCS,
         exec::FUNCS,
+        context::FUNCS,
         streams::FUNCS,
         sockets::FUNCS,
         csv::FUNCS,

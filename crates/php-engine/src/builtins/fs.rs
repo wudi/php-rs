@@ -1158,6 +1158,7 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                         writepos: 0,
                         pending_read: None,
                         buffered: false,
+                        context: None,
                     }),
                 );
             }
@@ -1209,6 +1210,7 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             writepos: 0,
             pending_read: None,
             buffered: false,
+            context: None,
         }),
     );
     let Zval::Resource(r) = &z else {

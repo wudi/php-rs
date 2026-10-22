@@ -171,6 +171,8 @@ pub struct Stream {
     /// `stream->has_buffered_data` (streams.c): a socket only waits for data
     /// when this is set and the read buffer is empty.
     pub buffered: bool,
+    /// `stream->ctx`: the context resource the opener was given, if any.
+    pub context: Option<Zval>,
 }
 
 /// The chunk size streams.c uses for its read buffer (`FG(def_chunk_size)`),
@@ -344,6 +346,8 @@ impl Stream {
                 Ok(b) => {
                     let k = b.len();
                     self.rbuf.extend_from_slice(&b);
+                    // php_sockop_read sets stream->eof on a zero-length recv
+                    self.eof |= s.eof;
                     k
                 }
                 Err(_) => {
@@ -765,6 +769,12 @@ fn tempfile_in() -> Option<std::fs::File> {
     }
 }
 
+/// A stream context: the options table and its params.
+pub struct ContextData {
+    pub options: crate::array::ZArray,
+    pub params: crate::array::ZArray,
+}
+
 pub struct ProcessData {
     pub child: std::process::Child,
     pub command: Vec<u8>,
@@ -780,6 +790,9 @@ pub struct ProcessData {
 pub enum ResourceKind {
     Stream(Stream),
     Process(ProcessData),
+    /// `stream_context_create` (main/streams/streams.c): a nested
+    /// `options[wrapper][name] = value` array plus a params array.
+    Context(ContextData),
     Closed,
 }
 
@@ -796,6 +809,7 @@ impl Resource {
         match &*self.kind.borrow() {
             ResourceKind::Stream(_) => "stream",
             ResourceKind::Process(_) => "process",
+            ResourceKind::Context(_) => "stream-context",
             ResourceKind::Closed => "Unknown",
         }
     }
