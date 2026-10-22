@@ -523,6 +523,74 @@ fn sleep_props(vm: &mut Vm, o: &ZObj, names: &Rc<ZArray>) -> Option<Vec<(ZStr, Z
     Some(out)
 }
 
+/// Serialize several values into one buffer sharing a var_hash
+/// (`PHP_VAR_SERIALIZE_INIT` .. `DESTROY`), as SPL's `serialize()` does.
+pub fn serialize_seq(vm: &mut Vm, f: impl FnOnce(&mut Vm, &mut Vec<u8>)) -> ZStr {
+    let st = ser_init(vm);
+    let mut buf = Vec::new();
+    f(vm, &mut buf);
+    ser_destroy(vm);
+    ZStr::new(buf)
+}
+
+/// `php_var_serialize` of one value into an existing buffer.
+pub fn ser_value(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval) {
+    let st = vm.ext.ser_data.clone().unwrap_or_else(|| ser_init(vm));
+    ser_intern(vm, buf, v, &st);
+}
+
+/// Unserialize several values from one buffer sharing a var_hash
+/// (`PHP_VAR_UNSERIALIZE_INIT` .. `DESTROY`), as SPL's `unserialize()` does.
+pub struct SeqUnser {
+    st: Rc<RefCell<UnserState>>,
+    buf: Vec<u8>,
+    p: usize,
+}
+
+impl SeqUnser {
+    pub fn new(vm: &mut Vm, data: &[u8]) -> SeqUnser {
+        let st = unser_init(vm);
+        SeqUnser {
+            st,
+            buf: data.to_vec(),
+            p: 0,
+        }
+    }
+
+    pub fn pos(&self) -> usize {
+        self.p
+    }
+
+    pub fn peek(&self) -> u8 {
+        self.buf.get(self.p).copied().unwrap_or(0)
+    }
+
+    pub fn skip(&mut self) {
+        self.p += 1;
+    }
+
+    /// One value; `None` on a parse error (cursor left where it stopped).
+    pub fn value(&mut self, vm: &mut Vm) -> Option<Zval> {
+        let parser = Parser {
+            buf: &self.buf,
+            max: self.buf.len(),
+            st: self.st.clone(),
+        };
+        let root = parser.new_cell(Zval::Null);
+        if !parser.unser(vm, &mut self.p, &root) {
+            return None;
+        }
+        let mut v = Zval::Ref(root);
+        Fixup::new(&self.st).fix(&mut v);
+        Some(v.unref())
+    }
+
+    /// Release the context: runs the delayed `__wakeup`/`__unserialize` calls.
+    pub fn finish(self, vm: &mut Vm) {
+        unser_destroy(vm, &self.st);
+    }
+}
+
 pub fn serialize_value(vm: &mut Vm, v: &Zval) -> Option<ZStr> {
     let st = ser_init(vm);
     let mut buf = Vec::new();

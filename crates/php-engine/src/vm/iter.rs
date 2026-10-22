@@ -28,6 +28,14 @@ pub enum FeIter {
         pos: usize,
         by_ref: bool,
     },
+    /// SplDoublyLinkedList's native iterator (own cursor)
+    Dll {
+        obj: ZObj,
+        cur: Option<u64>,
+        pos: i64,
+        flags: i64,
+        first: bool,
+    },
     /// Iterator object
     Iter { obj: ZObj, first: bool },
     /// Generator
@@ -131,6 +139,17 @@ impl Vm {
                     let Some(it) = self.get_iterator(&o) else {
                         return;
                     };
+                    // every object iterator rejects by-reference foreach
+                    // before any user code runs, except SPL's array ones
+                    // (zend_user_it_get_iterator, spl_dllist_get_iterator)
+                    if by_ref
+                        && !crate::builtins::spl_array::is_spl_array(&it)
+                        && (crate::builtins::spl_dllist::is_dll(&it)
+                            || it.ce().is_subclass_of_name(b"iterator"))
+                    {
+                        self.plain_error("An iterator cannot be used with foreach by reference");
+                        return;
+                    }
                     if Self::is_generator(&it) {
                         if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced(&it)
                         {
@@ -162,6 +181,30 @@ impl Vm {
                             return;
                         }
                         self.set_iter(fi, slot, FeIter::Arr { arr: a, pos: 0 });
+                        return;
+                    }
+                    if crate::builtins::spl_dllist::native_iter(it.ce()) {
+                        // spl_dllist_it_helper_rewind: its own cursor, not the
+                        // object's
+                        let Some((cur, pos, flags)) = crate::builtins::spl_dllist::iter_start(&it)
+                        else {
+                            return;
+                        };
+                        if cur.is_none() {
+                            self.frames[fi].ip = op.jmp;
+                            return;
+                        }
+                        self.set_iter(
+                            fi,
+                            slot,
+                            FeIter::Dll {
+                                obj: it,
+                                cur,
+                                pos,
+                                flags,
+                                first: true,
+                            },
+                        );
                         return;
                     }
                     let itv = Zval::Obj(it.clone());
@@ -399,6 +442,22 @@ impl Vm {
                         }
                     }
                 }
+            }
+            FeIter::Dll {
+                obj,
+                cur,
+                pos,
+                flags,
+                first,
+            } => {
+                // the iterator was rewound by FE_RESET; step after yielding
+                if !*first {
+                    crate::builtins::spl_dllist::advance(obj, cur, pos, *flags);
+                }
+                *first = false;
+                let id = (*cur)?;
+                let v = crate::builtins::spl_dllist::value_of(obj, id)?;
+                Some((Zval::Long(*pos), v))
             }
             FeIter::Iter { obj, first } => {
                 let itv = Zval::Obj(obj.clone());

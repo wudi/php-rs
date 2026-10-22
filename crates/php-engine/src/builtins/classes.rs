@@ -28,6 +28,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::fiber::FIBER_ERROR,
     &super::spl_array::ARRAY_OBJECT,
     &super::spl_array::ARRAY_ITERATOR,
+    &super::spl_dllist::SPL_DOUBLY_LINKED_LIST,
+    &super::spl_dllist::SPL_QUEUE,
+    &super::spl_dllist::SPL_STACK,
     &super::reflection::REFLECTION_CLASS,
     &super::reflection::REFLECTION_OBJECT,
     &super::reflection::REFLECTION_FUNCTION_ABSTRACT,
@@ -61,6 +64,31 @@ fn not_implemented(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let name = vm.current_function_name();
     vm.plain_error(format!("{name}() is not implemented in php-rs"));
     Zval::Null
+}
+
+/// `@cvalue NAME = UNKNOWN` constants of the builtin classes implemented
+/// natively here; the stub parser leaves them unresolved.
+static BUILTIN_CONST_VALUES: &[(&str, &str, i64)] = &[
+    ("spldoublylinkedlist", "it_mode_lifo", 2),
+    ("spldoublylinkedlist", "it_mode_fifo", 0),
+    ("spldoublylinkedlist", "it_mode_delete", 1),
+    ("spldoublylinkedlist", "it_mode_keep", 0),
+];
+
+fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
+    let lc = d.name.to_ascii_lowercase();
+    for c in &mut d.consts {
+        let Some((_, _, v)) = BUILTIN_CONST_VALUES.iter().find(|(cls, name, _)| {
+            cls.as_bytes() == lc.as_bytes()
+                && name.as_bytes() == c.name.to_ascii_lowercase().as_bytes()
+        }) else {
+            continue;
+        };
+        if matches!(&c.expr, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN")
+        {
+            c.expr = crate::constexpr::CExpr::Lit(Zval::Long(*v));
+        }
+    }
 }
 
 /// Compile and declare a builtin class from its stub.
@@ -105,6 +133,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         .or_else(|| cf.main.classes.first().cloned())?;
     let mut d = (*decl).clone();
     d.flags |= cflags::INTERNAL;
+    resolve_cvalues(&mut d);
     let builtin = find_builtin(lc);
     // bind native method bodies
     let methods: Vec<Rc<crate::func::Func>> = d
@@ -234,6 +263,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::hashext::clone_ctx(vm, o) {
         return Some(e);
     }
+    if let Some(e) = super::spl_dllist::clone_data(o) {
+        return Some(e);
+    }
     Some(match &*o.extra.borrow() {
         Extra::Closure(c) => Extra::Closure(Box::new(crate::vm::closure::ClosureData {
             func: c.func.clone(),
@@ -262,7 +294,7 @@ pub fn in_clone_scope(vm: &Vm, o: &ZObj) -> bool {
 }
 
 pub fn has_native_iterator(o: &ZObj) -> bool {
-    super::spl_array::is_spl_array(o)
+    super::spl_array::is_spl_array(o) || super::spl_dllist::is_dll(o)
 }
 
 pub fn native_iterate(
@@ -279,6 +311,20 @@ pub fn native_iterate(
                 }
             }
         });
+        return Some(());
+    }
+    if super::spl_dllist::is_dll(it) {
+        let (mut cur, mut pos, flags) = super::spl_dllist::iter_start(it)?;
+        while let Some(id) = cur {
+            let key = Zval::Long(pos);
+            let Some(v) = super::spl_dllist::value_of(it, id) else {
+                break;
+            };
+            super::spl_dllist::advance(it, &mut cur, &mut pos, flags);
+            if !f(vm, key, v) {
+                break;
+            }
+        }
         return Some(());
     }
     None
