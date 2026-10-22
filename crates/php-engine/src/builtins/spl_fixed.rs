@@ -202,6 +202,17 @@ pub(crate) fn has_at(vm: &mut Vm, o: &ZObj, index: &Zval, empty: bool) -> bool {
     .unwrap_or(false)
 }
 
+/// `spl_fixedarray_it_valid` / `_get_current_data` / `_get_current_key`.
+pub(crate) fn iter_at(o: &ZObj, pos: i64) -> Option<(Zval, Zval)> {
+    with_fixed(o, |d| {
+        if pos < 0 || pos as usize >= d.elems.len() {
+            return None;
+        }
+        Some((Zval::Long(pos), d.elems[pos as usize].deref()))
+    })
+    .flatten()
+}
+
 /// `spl_fixedarray_object_get_properties_for`: the elements are not real
 /// properties, so `get_object_vars` skips them and everything else sees them.
 pub(crate) fn object_properties(o: &ZObj) -> ZArray {

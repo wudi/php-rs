@@ -42,6 +42,12 @@ pub enum FeIter {
         by_ref: bool,
         first: bool,
     },
+    /// SplFixedArray's own iterator: a private cursor over the live elements
+    Fixed {
+        obj: ZObj,
+        pos: i64,
+        first: bool,
+    },
     /// Iterator object
     Iter { obj: ZObj, first: bool },
     /// Generator
@@ -136,6 +142,29 @@ impl Vm {
                         slot,
                         FeIter::Gen {
                             obj: o,
+                            first: true,
+                        },
+                    );
+                    return;
+                }
+                if crate::builtins::spl_fixed::is_fixed(&o)
+                    && !crate::builtins::spl_fixed::overrides(&o, b"getiterator")
+                {
+                    // spl_fixedarray_get_iterator: its own cursor, no by-ref
+                    if by_ref {
+                        self.plain_error("An iterator cannot be used with foreach by reference");
+                        return;
+                    }
+                    if crate::builtins::spl_fixed::iter_at(&o, 0).is_none() {
+                        self.frames[fi].ip = op.jmp;
+                        return;
+                    }
+                    self.set_iter(
+                        fi,
+                        slot,
+                        FeIter::Fixed {
+                            obj: o,
+                            pos: 0,
                             first: true,
                         },
                     );
@@ -504,6 +533,15 @@ impl Vm {
                     crate::builtins::spl_array::it_current(obj)
                 }?;
                 Some((k.to_zval(), v))
+            }
+            FeIter::Fixed { obj, pos, first } => {
+                // spl_fixedarray_it: the cursor is the iterator's own, and
+                // `valid` re-checks the live size every time
+                if !*first {
+                    *pos += 1;
+                }
+                *first = false;
+                crate::builtins::spl_fixed::iter_at(obj, *pos)
             }
             FeIter::Iter { obj, first } => {
                 let itv = Zval::Obj(obj.clone());
