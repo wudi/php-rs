@@ -1122,7 +1122,18 @@ fn php_uname(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::from(s)
 }
 
+/// The environment is process-global, and `std::env::set_var` is not safe to
+/// race with `std::env::vars`: take the same lock for reads and writes.
+/// A `putenv` still leaks across workers (php-fpm's are separate processes).
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Hold while reading or writing the process environment.
+pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn getenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let _guard = env_lock();
     if !has_arg(a, 0) || arg(a, 0).is_null() {
         let mut out = ZArray::new();
         for (k, v) in std::env::vars() {
@@ -1140,6 +1151,7 @@ fn getenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn putenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     let s = String::from_utf8_lossy(&s).into_owned();
+    let _guard = env_lock();
     match s.split_once('=') {
         Some((k, v)) => unsafe { std::env::set_var(k, v) },
         None => unsafe { std::env::remove_var(&s) },

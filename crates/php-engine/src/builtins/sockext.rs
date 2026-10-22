@@ -98,6 +98,11 @@ fn last_error(vm: &mut Vm) -> &mut i32 {
     &mut vm.ext.sockets_last_error
 }
 
+/// `gethostbyname` returns a pointer to static storage, `hstrerror` to a
+/// static message, and this binding reads `h_errno` as a plain global:
+/// serialize them so two workers cannot read each other's result.
+static HOST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `sockets_strerror` (sockets.c:421).
 fn strerror(code: i32) -> String {
     if code < -10000 {
@@ -106,6 +111,7 @@ fn strerror(code: i32) -> String {
         } else {
             -code - 10000
         };
+        let _guard = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let p = unsafe { libc::hstrerror(h) };
         return if p.is_null() {
             String::new()
@@ -244,21 +250,44 @@ fn set_inet_addr(vm: &mut Vm, st: &mut SockState, s: &[u8]) -> Option<[u8; 4]> {
         return Some([v[0], v[1], v[2], v[3]]);
     }
     let c = std::ffi::CString::new(s).ok()?;
-    let he = unsafe { gethostbyname(c.as_ptr()) };
-    if he.is_null() || unsafe { (*he).h_addrtype } != libc::AF_INET {
+    enum Lookup {
+        Addr([u8; 4]),
+        NoAddr,
+        WrongFamily,
+        Failed(i32),
+    }
+    // hold the lock only across the call and copy the answer out (strerror
+    // takes the same lock, so it must not be held here)
+    let got = {
+        let _guard = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let he = unsafe { gethostbyname(c.as_ptr()) };
         if he.is_null() {
-            let h = unsafe { h_errno };
-            socket_error(vm, st, "Host lookup failed", -10000 - h);
+            Lookup::Failed(unsafe { h_errno })
+        } else if unsafe { (*he).h_addrtype } != libc::AF_INET {
+            Lookup::WrongFamily
         } else {
-            vm.warn("Host lookup failed: Non AF_INET domain returned on AF_INET socket");
+            let p = unsafe { *(*he).h_addr_list };
+            if p.is_null() {
+                Lookup::NoAddr
+            } else {
+                Lookup::Addr(unsafe {
+                    [*p as u8, *p.add(1) as u8, *p.add(2) as u8, *p.add(3) as u8]
+                })
+            }
         }
-        return None;
+    };
+    match got {
+        Lookup::Addr(a) => Some(a),
+        Lookup::NoAddr => None,
+        Lookup::WrongFamily => {
+            vm.warn("Host lookup failed: Non AF_INET domain returned on AF_INET socket");
+            None
+        }
+        Lookup::Failed(h) => {
+            socket_error(vm, st, "Host lookup failed", -10000 - h);
+            None
+        }
     }
-    let p = unsafe { *(*he).h_addr_list };
-    if p.is_null() {
-        return None;
-    }
-    Some(unsafe { [*p as u8, *p.add(1) as u8, *p.add(2) as u8, *p.add(3) as u8] })
 }
 
 /// `php_set_inet6_addr` (sockaddr_conv.c:16). Returns the 16 address bytes
@@ -279,7 +308,10 @@ fn set_inet6_addr(vm: &mut Vm, st: &mut SockState, s: &[u8]) -> Option<([u8; 16]
         let ch = std::ffi::CString::new(host).ok()?;
         unsafe { libc::getaddrinfo(ch.as_ptr(), std::ptr::null(), &hints, &mut res) };
         if res.is_null() {
-            let h = unsafe { h_errno };
+            let h = {
+                let _guard = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                unsafe { h_errno }
+            };
             socket_error(vm, st, "Host lookup failed", -10000 - h);
             return None;
         }
