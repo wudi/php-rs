@@ -408,7 +408,10 @@ fn class_rel(vm: &mut Vm, args: &[Zval], which: u8) -> Zval {
                 1 => "class_parents",
                 _ => "class_uses",
             };
-            vm.type_error(format!("{fname}(): Argument #1 ($object_or_class) must be of type object|string, {} given", other.value_name()));
+            vm.type_error(format!(
+                "{fname}(): Argument #1 ($object_or_class) must be of type object|string, {} given",
+                other.value_name()
+            ));
             return Zval::Null;
         }
     };
@@ -463,9 +466,11 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if !has_arg(a, 0) || arg(a, 0).is_null() {
         // the default `spl_autoload` loader
         let cb = Zval::str("spl_autoload".to_string());
-        if !vm.autoloaders.iter().any(|x| {
-            matches!(x.deref(), Zval::Str(s) if s.as_bytes() == b"spl_autoload")
-        }) {
+        if !vm
+            .autoloaders
+            .iter()
+            .any(|x| matches!(x.deref(), Zval::Str(s) if s.as_bytes() == b"spl_autoload"))
+        {
             vm.autoloaders.push(cb);
         }
         return Zval::Bool(true);
@@ -623,20 +628,61 @@ fn spl_autoload_extensions(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn spl_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     const NAMES: &[&str] = &[
-        "AppendIterator", "ArrayIterator", "ArrayObject", "BadFunctionCallException",
-        "BadMethodCallException", "CachingIterator", "CallbackFilterIterator",
-        "DirectoryIterator", "DomainException", "EmptyIterator", "FilesystemIterator",
-        "FilterIterator", "GlobIterator", "InfiniteIterator", "InvalidArgumentException",
-        "IteratorIterator", "LengthException", "LimitIterator", "LogicException",
-        "MultipleIterator", "NoRewindIterator", "OuterIterator", "OutOfBoundsException",
-        "OutOfRangeException", "OverflowException", "ParentIterator", "RangeException",
-        "RecursiveArrayIterator", "RecursiveCachingIterator", "RecursiveCallbackFilterIterator",
-        "RecursiveDirectoryIterator", "RecursiveFilterIterator", "RecursiveIterator",
-        "RecursiveIteratorIterator", "RecursiveRegexIterator", "RecursiveTreeIterator",
-        "RegexIterator", "RuntimeException", "SeekableIterator", "SplDoublyLinkedList",
-        "SplFileInfo", "SplFileObject", "SplFixedArray", "SplHeap", "SplMinHeap", "SplMaxHeap",
-        "SplObjectStorage", "SplObserver", "SplPriorityQueue", "SplQueue", "SplStack",
-        "SplSubject", "SplTempFileObject", "UnderflowException", "UnexpectedValueException",
+        "AppendIterator",
+        "ArrayIterator",
+        "ArrayObject",
+        "BadFunctionCallException",
+        "BadMethodCallException",
+        "CachingIterator",
+        "CallbackFilterIterator",
+        "DirectoryIterator",
+        "DomainException",
+        "EmptyIterator",
+        "FilesystemIterator",
+        "FilterIterator",
+        "GlobIterator",
+        "InfiniteIterator",
+        "InvalidArgumentException",
+        "IteratorIterator",
+        "LengthException",
+        "LimitIterator",
+        "LogicException",
+        "MultipleIterator",
+        "NoRewindIterator",
+        "OuterIterator",
+        "OutOfBoundsException",
+        "OutOfRangeException",
+        "OverflowException",
+        "ParentIterator",
+        "RangeException",
+        "RecursiveArrayIterator",
+        "RecursiveCachingIterator",
+        "RecursiveCallbackFilterIterator",
+        "RecursiveDirectoryIterator",
+        "RecursiveFilterIterator",
+        "RecursiveIterator",
+        "RecursiveIteratorIterator",
+        "RecursiveRegexIterator",
+        "RecursiveTreeIterator",
+        "RegexIterator",
+        "RuntimeException",
+        "SeekableIterator",
+        "SplDoublyLinkedList",
+        "SplFileInfo",
+        "SplFileObject",
+        "SplFixedArray",
+        "SplHeap",
+        "SplMinHeap",
+        "SplMaxHeap",
+        "SplObjectStorage",
+        "SplObserver",
+        "SplPriorityQueue",
+        "SplQueue",
+        "SplStack",
+        "SplSubject",
+        "SplTempFileObject",
+        "UnderflowException",
+        "UnexpectedValueException",
     ];
     let mut out = ZArray::new();
     for n in NAMES {

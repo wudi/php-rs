@@ -638,7 +638,11 @@ pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
             None => Some(StatBuf {
                 dev: 0xC,
                 ino: 0,
-                mode: if s.mode.as_bytes() == b"rb" { 0o444 } else { 0o666 } | 0o100000,
+                mode: if s.mode.as_bytes() == b"rb" {
+                    0o444
+                } else {
+                    0o666
+                } | 0o100000,
                 nlink: 1,
                 uid: 0,
                 gid: 0,
@@ -1304,10 +1308,7 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- Group E: directory iteration (dir.c) ----
 
-pub(crate) fn dir_entries(
-    vm: &mut Vm,
-    path: &[u8],
-) -> Result<Vec<Vec<u8>>, std::io::Error> {
+pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std::io::Error> {
     let full = abs_path(vm, path);
     let rd = std::fs::read_dir(os_path(&full))?;
     let mut names = vec![b".".to_vec(), b"..".to_vec()];

@@ -1073,6 +1073,9 @@ impl Vm {
             crate::builtins::serialize::incomplete_throw(self, o, "modify a property");
             return;
         }
+        if crate::builtins::classes::unset_property_hook(self, o, name) {
+            return;
+        }
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, scope.as_ref()) {
@@ -1125,6 +1128,9 @@ impl Vm {
                 drop(old);
             }
             PropLookup::Dynamic => {
+                if crate::builtins::classes::unset_property_hook(self, o, name) {
+                    return;
+                }
                 let removed = {
                     let mut d = o.dyn_props.borrow_mut();
                     d.as_mut().and_then(|d| d.remove(&Key::Str(name.clone())))
@@ -1652,7 +1658,12 @@ impl Vm {
     /// offsetGet for a W/RW fetch: keeps references; notices on temporaries.
     /// `d` is None for a missing offset (`$a[] = ...`), which handlers see as
     /// a NULL `zval *offset`.
-    pub(crate) fn array_access_get_w(&mut self, o: &ZObj, d: Option<&Zval>, mode: FetchMode) -> Zval {
+    pub(crate) fn array_access_get_w(
+        &mut self,
+        o: &ZObj,
+        d: Option<&Zval>,
+        mode: FetchMode,
+    ) -> Zval {
         if let Some(r) = crate::builtins::classes::dim_write_fetch_hook(self, o, d) {
             return r;
         }

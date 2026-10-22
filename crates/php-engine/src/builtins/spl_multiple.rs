@@ -112,16 +112,23 @@ fn attach_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Null
     };
     if !info.is_null() {
-        let infos = with_mi(&o, |d| d.items.iter().map(|(_, v)| v.deref()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        if infos.iter().any(|v| crate::vm::ops::is_identical(vm, v, &info)) {
+        let infos = with_mi(&o, |d| {
+            d.items.iter().map(|(_, v)| v.deref()).collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        if infos
+            .iter()
+            .any(|v| crate::vm::ops::is_identical(vm, v, &info))
+        {
             vm.throw_error("InvalidArgumentException", "Key duplication error");
             return Zval::Null;
         }
     }
-    with_mi(&o, |d| match d.items.iter().position(|(x, _)| ZObj::ptr_eq(x, &it)) {
-        Some(i) => d.items[i].1 = info,
-        None => d.items.push((it, info)),
+    with_mi(&o, |d| {
+        match d.items.iter().position(|(x, _)| ZObj::ptr_eq(x, &it)) {
+            Some(i) => d.items[i].1 = info,
+            None => d.items.push((it, info)),
+        }
     });
     Zval::Null
 }
@@ -329,9 +336,11 @@ pub(crate) fn write_dim(vm: &mut Vm, o: &ZObj, key: &Zval, info: Zval) -> bool {
 
 fn attach_keyed(vm: &mut Vm, o: &ZObj, it: &ZObj, info: Zval) {
     let _ = vm;
-    with_mi(o, |d| match d.items.iter().position(|(x, _)| ZObj::ptr_eq(x, it)) {
-        Some(i) => d.items[i].1 = info,
-        None => d.items.push((it.clone(), info)),
+    with_mi(o, |d| {
+        match d.items.iter().position(|(x, _)| ZObj::ptr_eq(x, it)) {
+            Some(i) => d.items[i].1 = info,
+            None => d.items.push((it.clone(), info)),
+        }
     });
 }
 

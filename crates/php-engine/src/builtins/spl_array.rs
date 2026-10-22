@@ -78,6 +78,141 @@ pub(crate) fn storage_of(o: &ZObj) -> Rc<ZArray> {
     with_data(o, |d| d.storage.clone()).unwrap_or_else(|| Rc::new(ZArray::new()))
 }
 
+/// `SPL_ARRAY_ARRAY_AS_PROPS`: property access falls back to the store.
+fn array_as_props(o: &ZObj) -> bool {
+    with_data(o, |d| d.flags & 2 != 0).unwrap_or(false)
+}
+
+/// The store the property handlers use: `ARRAY_AS_PROPS` set and
+/// `zend_std_has_property(..., ZEND_PROPERTY_EXISTS)` false. A property the
+/// current scope cannot see counts as absent (the handler then falls back to
+/// the dimension instead of raising a visibility error).
+fn props_fallback(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<ZArray>> {
+    if !array_as_props(o) {
+        return None;
+    }
+    let scope = vm.frames.last().and_then(|f| f.scope.clone());
+    let ce = o.ce().clone();
+    let has = match vm.prop_lookup(&ce, name.as_bytes(), scope.as_ref()) {
+        crate::vm::objects::PropLookup::Slot(i, _) => !o.props.borrow()[i].is_undef(),
+        crate::vm::objects::PropLookup::Hooked(_) => true,
+        crate::vm::objects::PropLookup::Dynamic => o
+            .dyn_props
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.get_str(name.as_bytes()).is_some()),
+        crate::vm::objects::PropLookup::Wrong(_) => false,
+    };
+    (!has).then(|| storage_of(o))
+}
+
+fn undefined_key(vm: &mut Vm, key: &Key) {
+    vm.error(
+        crate::vm::E::WARNING,
+        match key {
+            Key::Int(i) => format!("Undefined array key {i}"),
+            Key::Str(s) => format!("Undefined array key \"{}\"", s.to_string_lossy()),
+        },
+    );
+}
+
+/// `spl_array_read_property` with `ARRAY_AS_PROPS`.
+pub(crate) fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, is: bool) -> Option<Zval> {
+    let arr = props_fallback(vm, o, name)?;
+    let key = Key::from_bytes(name.as_bytes());
+    match arr.get(&key) {
+        Some(v) => Some(v.clone()),
+        // BP_VAR_IS on a missing key is uninitialized, without a warning
+        None if is => Some(Zval::Undef),
+        None => {
+            undefined_key(vm, &key);
+            Some(Zval::Null)
+        }
+    }
+}
+
+/// `spl_array_write_property` with `ARRAY_AS_PROPS`.
+pub(crate) fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<()> {
+    props_fallback(vm, o, name)?;
+    with_data(o, |d| {
+        let mut arr = (*d.storage).clone();
+        arr.set(Key::from_bytes(name.as_bytes()), v.clone());
+        d.storage = Rc::new(arr);
+    });
+    Some(())
+}
+
+/// `spl_array_unset_property` with `ARRAY_AS_PROPS`.
+pub(crate) fn unset_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+    props_fallback(vm, o, name)?;
+    with_data(o, |d| {
+        let mut arr = (*d.storage).clone();
+        arr.remove(&Key::from_bytes(name.as_bytes()));
+        d.storage = Rc::new(arr);
+    });
+    Some(())
+}
+
+/// `spl_array_has_property` with `ARRAY_AS_PROPS`. `exists` is
+/// `ZEND_PROPERTY_EXISTS` (true for `property_exists`, which reports a key
+/// holding NULL as present).
+pub(crate) fn has_property(
+    vm: &mut Vm,
+    o: &ZObj,
+    name: &ZStr,
+    empty: bool,
+    exists: bool,
+) -> Option<bool> {
+    let arr = props_fallback(vm, o, name)?;
+    Some(has_dimension_in(
+        vm,
+        o,
+        &arr,
+        &Zval::Str(name.clone()),
+        empty,
+        exists,
+    ))
+}
+
+/// `spl_array_has_dimension_ex` for a class without its own offsetExists()
+/// or offsetGet(): the store answers directly.
+pub(crate) fn has_dimension(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
+    if overrides(o, b"offsetexists") || overrides(o, b"offsetget") {
+        return None;
+    }
+    let arr = storage_of(o);
+    Some(has_dimension_in(vm, o, &arr, d, empty, false))
+}
+
+fn has_dimension_in(
+    vm: &mut Vm,
+    o: &ZObj,
+    arr: &Rc<ZArray>,
+    d: &Zval,
+    empty: bool,
+    exists: bool,
+) -> bool {
+    let Some(key) = hash_key(vm, o, d, OffsetCtx::Isset) else {
+        return false;
+    };
+    match arr.get(&key) {
+        Some(v) if exists => true,
+        Some(v) if empty => !crate::vm::ops::truthy(&v.deref()),
+        Some(v) => !v.deref().is_null(),
+        None => empty,
+    }
+}
+
+/// `HAS_SPL_ARRAY_OVERRIDE`: a subclass declared the method.
+pub(crate) fn overrides(o: &ZObj, name: &[u8]) -> bool {
+    o.ce().methods.get(name).is_some_and(|f| {
+        f.scope.is_some_and(|id| {
+            let lc = &crate::class::class_by_id(id).lcname;
+            !matches!(lc.as_bytes(), b"arrayobject" | b"arrayiterator")
+        })
+    })
+}
+
 /// `spl_array_object_clone`: flags and the iterator class carry over, the
 /// backing store is duplicated (ArrayObject) or shared (ArrayIterator).
 /// shortcut: Rc + copy-on-write shares nothing after a write, so an
@@ -115,8 +250,11 @@ fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
     let v = v.deref();
     match &v {
         Zval::Null => {
-            vm.error(crate::vm::E::DEPRECATED,
-                "Using null as an array offset is deprecated, use an empty string instead".to_string());
+            vm.error(
+                crate::vm::E::DEPRECATED,
+                "Using null as an array offset is deprecated, use an empty string instead"
+                    .to_string(),
+            );
             Some(Key::Str(ZStr::new(Vec::new())))
         }
         Zval::Bool(b) => Some(Key::Int(*b as i64)),
@@ -440,8 +578,13 @@ fn sort_with(
     cmp: impl Fn(&mut Vm, &(Key, Zval), &(Key, Zval)) -> Option<Zval>,
 ) -> Zval {
     with_data(o, |d| d.sorting += 1);
-    let mut entries = with_data(o, |d| d.storage.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>())
-        .unwrap_or_default();
+    let mut entries = with_data(o, |d| {
+        d.storage
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
     entries.sort_by(|a, b| match cmp(vm, a, b) {
         Some(r) => crate::vm::ops::to_long(&r).cmp(&0),
         None => std::cmp::Ordering::Equal,

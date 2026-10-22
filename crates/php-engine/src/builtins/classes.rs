@@ -224,6 +224,9 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     if let Some(v) = super::datetime::read_property(vm, o, _name) {
         return Some(v);
     }
+    if let Some(v) = super::spl_array::read_property(vm, o, _name, _is) {
+        return Some(v);
+    }
     if super::serialize::is_incomplete_obj(o) {
         super::serialize::incomplete_access_warning(vm, o);
         return Some(Zval::Null);
@@ -241,6 +244,9 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
     if let Some(r) = super::datetime::write_property(vm, o, _name, _v) {
         return Some(r);
     }
+    if super::spl_array::write_property(vm, o, _name, _v).is_some() {
+        return Some(Some(_v.clone()));
+    }
     if super::serialize::is_incomplete_obj(o) {
         super::serialize::incomplete_throw(vm, o, "modify a property");
         return Some(None);
@@ -248,7 +254,15 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
     None
 }
 
+/// `spl_array_unset_property`: true when the store handled the unset.
+pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    super::spl_array::unset_property(vm, o, name).is_some()
+}
+
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    if let Some(r) = super::spl_array::has_property(vm, o, _name, _empty, false) {
+        return Some(r);
+    }
     if super::serialize::is_incomplete_obj(o) {
         super::serialize::incomplete_access_warning(vm, o);
         return Some(false);
@@ -288,6 +302,14 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
                 && y.ce().lcname.as_bytes() == b"splobjectstorage"
             {
                 return Some(super::spl_storage::compare_storages(vm, x, y));
+            }
+            // spl_array_compare_objects: compare the stores, then the
+            // std properties (unless that is the same table).
+            if super::spl_array::is_spl_array(x) && super::spl_array::is_spl_array(y) {
+                let a = super::spl_array::storage_of(x);
+                let b = super::spl_array::storage_of(y);
+                let r = vm.compare_arrays(&a, &b);
+                return Some(if r != 0 { r } else { vm.compare_objects(x, y) });
             }
             None
         }
@@ -388,7 +410,8 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetset") {
         super::spl_fixed::write_at(vm, o, d, v.clone());
         return true;
-    }    if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_write_dim(o) {
+    }
+    if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_write_dim(o) {
         match d.map(|d| d.deref()) {
             Some(Zval::Obj(key)) => {
                 super::spl_storage::write_dim(vm, o, &key, v.clone());
@@ -409,6 +432,9 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
             return None;
         };
         return Some(super::spl_storage::has_dim(vm, o, &key, empty));
+    }
+    if let Some(r) = super::spl_array::has_dimension(vm, o, d, empty) {
+        return Some(r);
     }
     None
 }
@@ -543,7 +569,9 @@ pub fn native_iterate(
     }
     if super::spl_multiple::is_mi(it) && !iterator_overridden(it) {
         // MultipleIterator has its own get_iterator: the five methods drive it
-        if vm.call_method_by_name(&Zval::Obj(it.clone()), b"rewind", vec![]).is_none()
+        if vm
+            .call_method_by_name(&Zval::Obj(it.clone()), b"rewind", vec![])
+            .is_none()
             && vm.exception.is_some()
         {
             return Some(());

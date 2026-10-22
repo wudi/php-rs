@@ -193,26 +193,25 @@ fn rc_get_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return empty();
     };
     let mut out = ZArray::new();
-    let mut chain = Vec::new();
-    let mut current = Some(ce.clone());
-    while let Some(c) = current {
-        chain.push(c.clone());
-        current = c.parent.clone();
-    }
-    // parents first: inheritance appends the parent's constants to the child's table
-    for owner in chain.into_iter().rev() {
-        for (name, constant) in &ce.consts {
-            if constant.ce == owner.id && out.get_str(name.as_bytes()).is_none() {
-                if let Some(value) = vm.class_constant_scoped(&ce, name, None, true) {
-                    out.set(Key::Str(name.clone()), value);
-                }
-            }
+    for (name, _) in constants_of(&ce) {
+        if let Some(value) = vm.class_constant_scoped(&ce, name.as_bytes(), None, true) {
+            out.set(Key::Str(name.clone()), value);
         }
     }
     Zval::arr(out)
 }
-/// Class constants in child-first declaration order (`getReflectionConstants`).
+/// The constants table order. Internal classes declare their own constants
+/// after `zend_do_inheritance` appended the parent's, so their table already
+/// is the reflection order; user classes are inherited at bind time, which
+/// appends the parent's after the child's own.
 fn constants_of(ce: &Rc<ClassEntry>) -> Vec<(ZStr, Rc<ClassConst>)> {
+    if ce.flags & crate::class::cflags::INTERNAL != 0 {
+        return ce
+            .consts
+            .iter()
+            .map(|(n, k)| (n.clone(), k.clone()))
+            .collect();
+    }
     let mut out = Vec::new();
     let mut current = Some(ce.clone());
     while let Some(c) = current {

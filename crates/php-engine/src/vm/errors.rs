@@ -122,8 +122,7 @@ impl Vm {
         // EH_THROW (main.c:1368): only warnings become exceptions, and only
         // when nothing is pending. Fatal errors are still reported.
         if let Some(class) = self.error_throw {
-            if level & (E::WARNING | E::CORE_WARNING | E::COMPILE_WARNING | E::USER_WARNING) != 0
-            {
+            if level & (E::WARNING | E::CORE_WARNING | E::COMPILE_WARNING | E::USER_WARNING) != 0 {
                 if self.exception.is_none() {
                     let o = self.new_exception(class, msg, 0);
                     self.throw(o);

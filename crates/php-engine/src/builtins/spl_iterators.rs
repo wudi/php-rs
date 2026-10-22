@@ -23,10 +23,8 @@ const CIT_CATCH_GET_CHILD: i64 = 0x0010;
 const CIT_FULL_CACHE: i64 = 0x0100;
 const CIT_PUBLIC: i64 = 0xffff;
 const CIT_VALID: i64 = 0x10000;
-const CIT_STRING_FLAGS: i64 = CIT_CALL_TOSTRING
-    | CIT_TOSTRING_USE_KEY
-    | CIT_TOSTRING_USE_CURRENT
-    | CIT_TOSTRING_USE_INNER;
+const CIT_STRING_FLAGS: i64 =
+    CIT_CALL_TOSTRING | CIT_TOSTRING_USE_KEY | CIT_TOSTRING_USE_CURRENT | CIT_TOSTRING_USE_INNER;
 
 const REGIT_USE_KEY: i64 = 0x1;
 const REGIT_INVERTED: i64 = 0x2;
@@ -286,10 +284,15 @@ fn iterator_from_aggregate(vm: &mut Vm, o: &ZObj, ce: &Rc<ClassEntry>) -> Option
 }
 
 fn cit_check_flags(flags: i64) -> bool {
-    [CIT_CALL_TOSTRING, CIT_TOSTRING_USE_KEY, CIT_TOSTRING_USE_CURRENT, CIT_TOSTRING_USE_INNER]
-        .iter()
-        .filter(|f| flags & **f != 0)
-        .count()
+    [
+        CIT_CALL_TOSTRING,
+        CIT_TOSTRING_USE_KEY,
+        CIT_TOSTRING_USE_CURRENT,
+        CIT_TOSTRING_USE_INNER,
+    ]
+    .iter()
+    .filter(|f| flags & **f != 0)
+    .count()
         <= 1
 }
 
@@ -329,8 +332,16 @@ fn dit_construct(vm: &mut Vm, args: &mut [Zval], dit_type: i32) {
     let mut inner_ce: Option<Rc<ClassEntry>> = None;
     match dit_type {
         DIT_LIMIT => {
-            let offset = if has_arg(args, 1) { to_long(&arg(args, 1)) } else { 0 };
-            let count = if has_arg(args, 2) { to_long(&arg(args, 2)) } else { -1 };
+            let offset = if has_arg(args, 1) {
+                to_long(&arg(args, 1))
+            } else {
+                0
+            };
+            let count = if has_arg(args, 2) {
+                to_long(&arg(args, 2))
+            } else {
+                -1
+            };
             if offset < 0 {
                 vm.arg_value_error(2, "must be greater than or equal to 0");
                 return;
@@ -360,13 +371,25 @@ fn dit_construct(vm: &mut Vm, args: &mut [Zval], dit_type: i32) {
             });
         }
         DIT_REGEX | DIT_RECURSIVE_REGEX => {
-            let mode = if has_arg(args, 2) { to_long(&arg(args, 2)) } else { 0 };
+            let mode = if has_arg(args, 2) {
+                to_long(&arg(args, 2))
+            } else {
+                0
+            };
             if !(0..REGIT_MODE_MAX).contains(&mode) {
                 vm.arg_value_error(3, REGEX_MODE_MSG);
                 return;
             }
-            let flags = if has_arg(args, 3) { to_long(&arg(args, 3)) } else { 0 };
-            let preg_flags = if has_arg(args, 4) { to_long(&arg(args, 4)) } else { 0 };
+            let flags = if has_arg(args, 3) {
+                to_long(&arg(args, 3))
+            } else {
+                0
+            };
+            let preg_flags = if has_arg(args, 4) {
+                to_long(&arg(args, 4))
+            } else {
+                0
+            };
             let regex = match &arg(args, 1) {
                 Zval::Str(s) => s.clone(),
                 v => vm.to_zstr(v).unwrap_or_default(),
@@ -393,9 +416,9 @@ fn dit_construct(vm: &mut Vm, args: &mut [Zval], dit_type: i32) {
                 && let Some(name) = args.get(1).filter(|v| !v.is_null())
             {
                 let n = vm.to_zstr(name).unwrap_or_default();
-                let ok = vm.find_class(&n).filter(|t| {
-                    o.ce().instance_of(t) && t.is_subclass_of_name(b"traversable")
-                });
+                let ok = vm
+                    .find_class(&n)
+                    .filter(|t| o.ce().instance_of(t) && t.is_subclass_of_name(b"traversable"));
                 match ok {
                     Some(t) => inner_ce = Some(t),
                     None => {
@@ -663,7 +686,9 @@ fn callback_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if data.is_undef() || key.is_undef() {
         return Zval::Bool(false);
     }
-    let Some(cb) = cb else { return Zval::Bool(false) };
+    let Some(cb) = cb else {
+        return Zval::Bool(false);
+    };
     match vm.call_value(&cb, vec![data, key, inner]) {
         Some(v) => v.deref(),
         None => Zval::Bool(false),
@@ -802,7 +827,11 @@ fn caching_next(vm: &mut Vm, this: &ZObj) {
     }
     let (key, data, flags) = with_dit(this, |d| {
         d.caching_flags |= CIT_VALID;
-        (d.current_key.clone(), d.current_data.clone(), d.caching_flags)
+        (
+            d.current_key.clone(),
+            d.current_data.clone(),
+            d.caching_flags,
+        )
     })
     .unwrap();
     if flags & CIT_FULL_CACHE != 0 {
@@ -1319,7 +1348,10 @@ fn append_get_array_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
-    with_dit(&o, |d| d.zarrayit.clone().map(Zval::Obj).unwrap_or(Zval::Null)).unwrap()
+    with_dit(&o, |d| {
+        d.zarrayit.clone().map(Zval::Obj).unwrap_or(Zval::Null)
+    })
+    .unwrap()
 }
 
 // ---- RegexIterator --------------------------------------------------------------------------
@@ -1422,7 +1454,9 @@ fn regex_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let Some(pce) = pce else { return Zval::Bool(false) };
+    let Some(pce) = pce else {
+        return Zval::Bool(false);
+    };
     let mut ret = match mode {
         REGIT_MODE_GET_MATCH | REGIT_MODE_ALL_MATCHES => {
             let (n, out) = super::pcre::regex_matches(
@@ -1479,7 +1513,9 @@ fn recursive_regex_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             .find_class(b"RegexIterator")
             .and_then(|re| re.methods.get(b"accept".as_slice()).cloned())
         {
-            Some(f) => vm.call_method_func(o.clone(), f, vec![]).unwrap_or(Zval::Null),
+            Some(f) => vm
+                .call_method_func(o.clone(), f, vec![])
+                .unwrap_or(Zval::Null),
             None => Zval::Null,
         },
     }
@@ -1694,12 +1730,7 @@ pub(crate) fn forward(
     if is_dit(&inner) || is_rii(&inner) {
         return forward(vm, &inner, name);
     }
-    inner
-        .ce()
-        .magic
-        .call
-        .clone()
-        .map(|f| (inner, f, true))
+    inner.ce().magic.call.clone().map(|f| (inner, f, true))
 }
 
 /// Every method on an uninitialized RecursiveIteratorIterator throws
@@ -1869,7 +1900,14 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                 if has.is_some_and(|h| truthy(&h)) {
                     let (max_depth, mode) = with_rii(o, |r| (r.max_depth, r.mode)).unwrap();
                     if max_depth == -1 || max_depth > cur_level(o) {
-                        set_state(o, if mode == RIT_SELF_FIRST { RS_SELF } else { RS_CHILD });
+                        set_state(
+                            o,
+                            if mode == RIT_SELF_FIRST {
+                                RS_SELF
+                            } else {
+                                RS_CHILD
+                            },
+                        );
                         continue 'outer;
                     }
                     if mode == 0 {
@@ -1895,7 +1933,14 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                 if next_el && (mode == RIT_SELF_FIRST || mode == RIT_CHILD_FIRST) {
                     call_hook(vm, o, b"nextelement");
                 }
-                set_state(o, if mode == RIT_SELF_FIRST { RS_CHILD } else { RS_NEXT });
+                set_state(
+                    o,
+                    if mode == RIT_SELF_FIRST {
+                        RS_CHILD
+                    } else {
+                        RS_NEXT
+                    },
+                );
                 return;
             }
             _ => {
@@ -1925,7 +1970,14 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                     return;
                 };
                 let mode = with_rii(o, |r| r.mode).unwrap();
-                set_state(o, if mode == RIT_CHILD_FIRST { RS_SELF } else { RS_NEXT });
+                set_state(
+                    o,
+                    if mode == RIT_CHILD_FIRST {
+                        RS_SELF
+                    } else {
+                        RS_NEXT
+                    },
+                );
                 with_rii(o, |r| {
                     if let Some(its) = r.iterators.as_mut() {
                         its.push(SubIterator {
@@ -2023,8 +2075,16 @@ fn rii_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         target = n;
         (mode, flags)
     } else {
-        let mode = if has_arg(args, 1) { to_long(&arg(args, 1)) } else { 0 };
-        let flags = if has_arg(args, 2) { to_long(&arg(args, 2)) } else { 0 };
+        let mode = if has_arg(args, 1) {
+            to_long(&arg(args, 1))
+        } else {
+            0
+        };
+        let flags = if has_arg(args, 2) {
+            to_long(&arg(args, 2))
+        } else {
+            0
+        };
         if let Zval::Obj(o) = &target
             && o.ce().is_subclass_of_name(b"iteratoraggregate")
         {
@@ -2153,8 +2213,10 @@ fn rii_get_inner_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if !sub_ready(vm, &o) {
         return Zval::Null;
     }
-    with_rii(&o, |r| sub_at(r, r.level).map(Zval::Obj).unwrap_or(Zval::Null))
-        .unwrap_or(Zval::Null)
+    with_rii(&o, |r| {
+        sub_at(r, r.level).map(Zval::Obj).unwrap_or(Zval::Null)
+    })
+    .unwrap_or(Zval::Null)
 }
 
 fn rii_set_max_depth(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -2412,7 +2474,8 @@ const RECURSIVE_CALLBACK_FILTER_METHODS: &[(&str, H)] = &[
     ("getchildren", recursive_callback_get_children),
 ];
 
-const PARENT_METHODS: &[(&str, H)] = &[("__construct", construct_filter), ("accept", parent_accept)];
+const PARENT_METHODS: &[(&str, H)] =
+    &[("__construct", construct_filter), ("accept", parent_accept)];
 
 const LIMIT_METHODS: &[(&str, H)] = &[
     ("__construct", construct_limit),
@@ -2455,10 +2518,8 @@ const NOREWIND_METHODS: &[(&str, H)] = &[
     ("next", norewind_next),
 ];
 
-const INFINITE_METHODS: &[(&str, H)] = &[
-    ("__construct", construct_infinite),
-    ("next", infinite_next),
-];
+const INFINITE_METHODS: &[(&str, H)] =
+    &[("__construct", construct_infinite), ("next", infinite_next)];
 
 const APPEND_METHODS: &[(&str, H)] = &[
     ("__construct", construct_append),
