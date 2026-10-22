@@ -37,11 +37,57 @@ pub const OB_FLUSH: i64 = 4;
 pub const OB_CLEAN: i64 = 2;
 pub const OB_FINAL: i64 = 8;
 
+thread_local! {
+    // The current request's stderr when a worker thread owns it. Set by
+    // `capture_stderr`, cleared by `take_stderr`. Thread-local because the
+    // engine's stderr writes (`error_log`, "Could not open input file") are
+    // not routed through the `Vm`.
+    //
+    // shortcut: an embedded null in error_log()'s message is written as-is,
+    // where the reference's %s stops at it; upgrade if a test needs it.
+    static STDERR: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Write to the request's stderr: the capture buffer when one is installed,
+/// otherwise the process stderr (the CLI's `--run`, which writes straight
+/// through as the reference does).
+pub fn stderr_write(b: &[u8]) {
+    STDERR.with(|s| match &mut *s.borrow_mut() {
+        Some(v) => v.extend_from_slice(b),
+        None => {
+            let _ = std::io::stderr().write_all(b);
+        }
+    });
+}
+
 impl Vm {
     /// Collect this request's output in memory instead of writing stdout.
     /// Used by worker threads, which run several Vms in one process.
     pub fn capture_output(&mut self) {
         self.out = std::io::BufWriter::new(Out::Capture(Vec::new()));
+    }
+
+    /// Route this thread's stderr writes into a buffer instead of the process
+    /// stderr. One worker thread runs one request at a time, so the buffer is
+    /// the request's.
+    pub fn capture_stderr() {
+        STDERR.with(|s| *s.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// Stop capturing and return the bytes written since `capture_stderr`.
+    pub fn take_stderr() -> Vec<u8> {
+        STDERR.with(|s| s.borrow_mut().take()).unwrap_or_default()
+    }
+
+    /// `eprintln!` for the engine: goes to the request's stderr.
+    pub fn stderr_write(&self, b: &[u8]) {
+        stderr_write(b);
+    }
+
+    /// Drop the stderr buffer a previous request left installed on this
+    /// thread (called by `reset_thread_state`).
+    pub fn reset_stderr() {
+        STDERR.with(|s| *s.borrow_mut() = None);
     }
 
     /// Flush and return what `capture_output` collected.

@@ -8,14 +8,19 @@ use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
 /// `strerror` text, which is what PHP prints (Rust's adds "(os error N)").
+/// Uses the thread-safe `strerror_r`: `strerror` returns a shared static
+/// buffer, so two worker threads formatting a warning could tear it.
 pub(crate) fn os_error_text(code: i32) -> String {
-    let p = unsafe { libc::strerror(code) };
-    if p.is_null() {
-        return format!("Unknown error {code}");
+    // macOS's strerror_r is the POSIX-int variant (returns 0 or an errno and
+    // always fills `buf`); libc models the GNU pointer variant, so call it
+    // directly and ignore the return value.
+    let mut buf = [0 as libc::c_char; 256];
+    unsafe {
+        libc::strerror_r(code, buf.as_mut_ptr(), buf.len());
+        std::ffi::CStr::from_ptr(buf.as_ptr())
+            .to_string_lossy()
+            .into_owned()
     }
-    unsafe { std::ffi::CStr::from_ptr(p) }
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// fopen mode -> (readable, writable, OpenOptions setup). None = bad mode.

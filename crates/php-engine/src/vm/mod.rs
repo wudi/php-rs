@@ -390,12 +390,15 @@ impl Vm {
             next_resource_id: 1,
             default_context: None,
         };
-        // zend_reset_lc_ctype_locale()
-        unsafe {
+        // zend_reset_lc_ctype_locale(): process-global, so once per process,
+        // not once per Vm. macOS's setlocale mutates shared libc state and
+        // concurrent calls corrupt the heap (worker pool: SIGABRT).
+        static CTYPE_LOCALE: std::sync::Once = std::sync::Once::new();
+        CTYPE_LOCALE.call_once(|| unsafe {
             if libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()).is_null() {
                 libc::setlocale(libc::LC_CTYPE, c"C".as_ptr());
             }
-        }
+        });
         vm.cwd = std::env::current_dir()
             .map(|p| ZStr::from(p.to_string_lossy().into_owned()))
             .unwrap_or_default();
@@ -693,7 +696,7 @@ impl Vm {
         let src = match std::fs::read(path) {
             Ok(s) => s,
             Err(_) => {
-                eprintln!("Could not open input file: {path}");
+                self.stderr_write(format!("Could not open input file: {path}\n").as_bytes());
                 return 1;
             }
         };

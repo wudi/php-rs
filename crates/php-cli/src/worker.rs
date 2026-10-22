@@ -39,13 +39,28 @@ pub struct Job {
     pub ini: Vec<(String, String)>,
 }
 
-/// What a request produced: the bytes it wrote (warnings included — the engine
-/// formats those into the output stream, like Zend's display_errors) and the
-/// exit status.
+/// What a request produced. `output` is what a SAPI would send as the body
+/// (warnings included — the engine formats those into the output stream, like
+/// Zend's display_errors). `stderr` is the request's error-log stream:
+/// `error_log()` and "Could not open input file", which the reference writes
+/// to fd 2. The differential harness compares them merged; a server would put
+/// `stderr` in its log and `output` in the response.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
     pub output: Vec<u8>,
+    pub stderr: Vec<u8>,
     pub status: i32,
+}
+
+impl Outcome {
+    /// stdout and stderr interleaved as the CLI writes them: stdout first,
+    /// then the error log (they are separate buffers, so the true interleaving
+    /// is gone — the differential tests never mix the two for one request).
+    pub fn merged(&self) -> Vec<u8> {
+        let mut m = self.output.clone();
+        m.extend_from_slice(&self.stderr);
+        m
+    }
 }
 
 enum Msg {
@@ -144,7 +159,12 @@ pub fn run_job(job: &Job) -> Outcome {
     let mut vm = build_vm(job);
     let status = vm.run_main(&job.path);
     let output = vm.take_output();
-    Outcome { output, status }
+    let stderr = php_engine::Vm::take_stderr();
+    Outcome {
+        output,
+        stderr,
+        status,
+    }
 }
 
 fn build_vm(job: &Job) -> php_engine::Vm {
@@ -167,6 +187,7 @@ fn build_vm(job: &Job) -> php_engine::Vm {
     }
     php_engine::builtins::errfuncs::startup_ini_finish(&mut vm);
     vm.capture_output();
+    php_engine::Vm::capture_stderr();
     vm
 }
 

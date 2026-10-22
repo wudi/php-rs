@@ -119,7 +119,9 @@ fn error_log(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
     };
-    eprintln!("{}", String::from_utf8_lossy(&m));
+    let mut line = m.to_vec();
+    line.push(b'\n');
+    crate::vm::output::stderr_write(&line);
     Zval::Bool(true)
 }
 
@@ -1005,7 +1007,7 @@ fn chdir(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn chdir_error(vm: &mut Vm, errno: libc::c_int) -> Zval {
-    let msg = unsafe { std::ffi::CStr::from_ptr(libc::strerror(errno)) }.to_string_lossy();
+    let msg = crate::builtins::streams::os_error_text(errno);
     vm.warn(format!("chdir(): {msg} (errno {errno})"));
     Zval::Bool(false)
 }

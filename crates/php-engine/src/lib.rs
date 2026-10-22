@@ -37,4 +37,5 @@ pub fn reset_thread_state() {
     vm::gc::reset();
     builtins::pcre::reset();
     compile::reset_rtd_key();
+    Vm::reset_stderr();
 }

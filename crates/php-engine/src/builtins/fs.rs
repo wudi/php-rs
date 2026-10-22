@@ -26,14 +26,9 @@ fn arr(a: ZArray) -> Zval {
 }
 
 /// `strerror` text, which is what PHP prints (Rust's adds "(os error N)").
+/// Thread-safe via `strerror_r` (see `streams::os_error_text`).
 fn os_error_text(code: i32) -> String {
-    let p = unsafe { libc::strerror(code) };
-    if p.is_null() {
-        return format!("Unknown error {code}");
-    }
-    unsafe { std::ffi::CStr::from_ptr(p) }
-        .to_string_lossy()
-        .into_owned()
+    crate::builtins::streams::os_error_text(code)
 }
 
 fn path_bytes(vm: &Vm, v: &Zval) -> Vec<u8> {
