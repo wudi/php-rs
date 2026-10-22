@@ -29,6 +29,14 @@ pub(crate) struct HeapElem {
     priority: Zval,
 }
 
+impl HeapElem {
+    /// `spl_heap_object_get_gc`: every zval the heap keeps alive.
+    pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        f(&self.data);
+        f(&self.priority);
+    }
+}
+
 pub(crate) struct HeapData {
     pub(crate) elems: Vec<HeapElem>,
     flags: u32,
@@ -155,8 +163,8 @@ fn insert_raw(vm: &mut Vm, o: &ZObj, elem: HeapElem) {
     // `pos` starts at the new slot, which is one past the end
     let mut pos = with_heap(o, |d| d.elems.len()).unwrap_or(0);
     while pos > 0 {
-        let parent = with_heap(o, |d| d.elems[(pos - 1) / 2].priority.deref())
-            .unwrap_or(Zval::Null);
+        let parent =
+            with_heap(o, |d| d.elems[(pos - 1) / 2].priority.deref()).unwrap_or(Zval::Null);
         if compare(vm, o, &parent, &elem.priority, min) >= 0 {
             break;
         }
@@ -198,6 +206,8 @@ fn delete_top(vm: &mut Vm, o: &ZObj) -> Option<HeapElem> {
     }
     let limit = (count - 1) / 2;
     let top = with_heap(o, |d| d.elems[0].clone())?;
+    // `bottom = spl_heap_elem(heap, --heap->count)`: the old last slot, which is
+    // outside the new count but still holds the element
     let bottom = with_heap(o, |d| d.elems.pop()).flatten();
     let mut parent = 0usize;
     while parent < limit {
@@ -227,12 +237,12 @@ fn delete_top(vm: &mut Vm, o: &ZObj) -> Option<HeapElem> {
             break;
         }
     }
+    // `if (to != bottom) copy(to, bottom)`: when the sift stopped at the slot the
+    // bottom element already occupies there is nothing to move
     if let Some(b) = bottom {
         with_heap(o, |d| {
             if parent < d.elems.len() {
                 d.elems[parent] = b;
-            } else {
-                d.elems.push(b);
             }
         });
     }
@@ -505,12 +515,15 @@ fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     if with_heap(&o, |d| d.flags & WRITE_LOCKED != 0).unwrap_or(false) {
-        vm.throw_error("RuntimeException", "Cannot serialize heap while it is being modified.");
+        vm.throw_error(
+            "RuntimeException",
+            "Cannot serialize heap while it is being modified.",
+        );
         return Zval::Null;
     }
     let props = vm.object_to_array(&o, false);
-    let (flags, elems, pqueue) = with_heap(&o, |d| (d.extract, d.elems.clone(), d.pqueue))
-        .unwrap_or((0, Vec::new(), false));
+    let (flags, elems, pqueue) =
+        with_heap(&o, |d| (d.extract, d.elems.clone(), d.pqueue)).unwrap_or((0, Vec::new(), false));
     let mut state = ZArray::new();
     state.set(Key::from_bytes(b"flags"), Zval::Long(flags));
     let mut list = ZArray::new();
@@ -562,14 +575,7 @@ fn unserialize_state(vm: &mut Vm, o: &ZObj, state: &ZArray, pqueue: bool) -> boo
             ) else {
                 return false;
             };
-            insert_raw(
-                vm,
-                o,
-                HeapElem {
-                    data,
-                    priority,
-                },
-            );
+            insert_raw(vm, o, HeapElem { data, priority });
         } else {
             insert_raw(
                 vm,
@@ -676,7 +682,10 @@ const PQUEUE_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("getextractflags", get_extract_flags),
 ];
 
-const fn builtin(name: &'static str, methods: &'static [(&'static str, crate::func::BuiltinFn)]) -> BuiltinClass {
+const fn builtin(
+    name: &'static str,
+    methods: &'static [(&'static str, crate::func::BuiltinFn)],
+) -> BuiltinClass {
     BuiltinClass {
         name,
         methods,

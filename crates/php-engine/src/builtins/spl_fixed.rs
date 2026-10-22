@@ -96,9 +96,7 @@ fn to_index(vm: &mut Vm, v: &Zval) -> Option<u64> {
                 vm.arg_error(
                     "TypeError",
                     usize::MAX,
-                    &format!(
-                        "Cannot access offset of type string on SplFixedArray"
-                    ),
+                    &format!("Cannot access offset of type string on SplFixedArray"),
                 );
                 None
             }
@@ -198,7 +196,10 @@ fn own_props(o: &ZObj) -> ZArray {
         if v.is_undef() {
             continue;
         }
-        a.set(Key::Str(crate::vm::objects::mangle_prop_name(info)), v.clone());
+        a.set(
+            Key::Str(crate::vm::objects::mangle_prop_name(info)),
+            v.clone(),
+        );
     }
     drop(props);
     if let Some(d) = o.dyn_props.borrow().as_ref() {
@@ -288,7 +289,10 @@ fn from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else if n > 0 {
         elems = data.iter().map(|(_, v)| v.deref()).collect();
     }
-    let Some(arr) = vm.find_class(b"splfixedarray").map(|ce| vm.instantiate_raw(&ce)) else {
+    let Some(arr) = vm
+        .find_class(b"splfixedarray")
+        .map(|ce| vm.instantiate_raw(&ce))
+    else {
         return Zval::Null;
     };
     with_fixed(&arr, |d| {
@@ -454,4 +458,3 @@ pub static SPL_FIXED_ARRAY: BuiltinClass = BuiltinClass {
     inherit_to_implementors: false,
     on_inherit: None,
 };
-

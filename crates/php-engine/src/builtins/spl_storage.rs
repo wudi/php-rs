@@ -26,7 +26,10 @@ impl StorageData {
     /// The bucket matching `key`: object handle, or the `getHash()` string.
     fn find(&self, key: &Key) -> Option<usize> {
         match key {
-            Key::Int(h) => self.items.iter().position(|(o, _, _)| o.handle() == *h as u32),
+            Key::Int(h) => self
+                .items
+                .iter()
+                .position(|(o, _, _)| o.handle() == *h as u32),
             Key::Str(s) => self
                 .items
                 .iter()
@@ -95,11 +98,13 @@ fn hash_of(vm: &mut Vm, o: &ZObj, obj: &ZObj) -> Option<Key> {
     if !overrides_get_hash(o.ce()) {
         return Some(Key::Int(obj.handle() as i64));
     }
-    let r = vm.call_method_by_name(&Zval::Obj(o.clone()), b"gethash", vec![Zval::Obj(obj.clone())])?;
+    let r = vm.call_method_by_name(
+        &Zval::Obj(o.clone()),
+        b"gethash",
+        vec![Zval::Obj(obj.clone())],
+    )?;
     match r.deref() {
-        Zval::Str(s) => {
-            Some(Key::Str(s))
-        }
+        Zval::Str(s) => Some(Key::Str(s)),
         v => {
             if vm.exception.is_none() {
                 vm.type_error(format!(
@@ -179,7 +184,11 @@ fn attach(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(obj) = want_object(vm, 1, &arg(args, 0)) else {
         return Zval::Null;
     };
-    let info = if has_arg(args, 1) { arg(args, 1) } else { Zval::Null };
+    let info = if has_arg(args, 1) {
+        arg(args, 1)
+    } else {
+        Zval::Null
+    };
     if let Some(key) = hash_of(vm, &o, &obj) {
         attach_keyed(&o, &key, &obj, info);
     }
@@ -225,8 +234,7 @@ fn count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if matches!(arg(args, 0), Zval::Long(1)) {
         let n = with_storage(&o, |d| {
             let mut n = d.items.len();
-            if d
-                .items
+            if d.items
                 .iter()
                 .any(|(_, v, _)| matches!(v.deref(), Zval::Arr(_) | Zval::Obj(_)))
             {
@@ -299,7 +307,10 @@ fn remove_all_except(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let keep: Vec<ObjHandleKey> = with_storage(&other, |d| {
-        d.items.iter().map(|(k, _, s)| (k.handle(), s.clone())).collect()
+        d.items
+            .iter()
+            .map(|(k, _, s)| (k.handle(), s.clone()))
+            .collect()
     })
     .unwrap_or_default();
     with_storage(&o, |d| {
@@ -337,7 +348,10 @@ fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
-    let v = with_storage(&o, |d| d.items.get(d.index).map(|(k, _, _)| Zval::Obj(k.clone()))).flatten();
+    let v = with_storage(&o, |d| {
+        d.items.get(d.index).map(|(k, _, _)| Zval::Obj(k.clone()))
+    })
+    .flatten();
     match v {
         Some(v) => v,
         None => {
@@ -646,7 +660,9 @@ pub(crate) fn compare_storages(vm: &mut Vm, a: &ZObj, b: &ZObj) -> i32 {
     }
     for (obj, info, _) in &ia {
         let Some(i) = with_storage(b, |d| {
-            d.items.iter().position(|(o, _, _)| o.handle() == obj.handle())
+            d.items
+                .iter()
+                .position(|(o, _, _)| o.handle() == obj.handle())
         })
         .flatten() else {
             return 1;
