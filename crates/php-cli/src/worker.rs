@@ -172,15 +172,14 @@ fn build_vm(job: &Job) -> php_engine::Vm {
 
 // `Vm` must stay `!Send`: it holds `Rc`/`RefCell` zvals, objects, arrays and
 // the class table, and it is the *point* of the design that one `Vm` lives on
-// one thread. These two functions do not compile, so they are commented out —
-// uncomment either to confirm (a `trybuild`-free compile check; the pool only
-// compiles because it never moves a `Vm`):
+// one thread. The pool only compiles because it never moves a `Vm`.
 //
-//     fn vm_is_send(vm: php_engine::Vm) {
-//         std::thread::spawn(move || drop(vm)); // error[E0277]: `Rc<...>` cannot be sent
-//     }
+// The claim is checked by `tests/vm_is_not_send.rs`, which compiles this
+// program with `rustc` and asserts it fails with E0277 (`Rc<Vec<u8>>` cannot
+// be sent — that is the compiler's own report, not a comment):
+//
 //     fn assert_send<T: Send>() {}
-//     fn vm_is_send_static() { assert_send::<php_engine::Vm>() } // error[E0277]
+//     fn main() { assert_send::<php_engine::Vm>(); }
 //
 // The non-`Send` members, innermost first:
 //   * `ZStr(Rc<Vec<u8>>)`                    — zval.rs
