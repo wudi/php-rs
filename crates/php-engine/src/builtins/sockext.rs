@@ -1037,8 +1037,8 @@ fn socket_sendto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     return Zval::Null;
                 }
                 let (sa, _) = sockaddr_un(&addr);
-                // SUN_LEN: the full sun_path length
-                let base = std::mem::size_of::<libc::sa_family_t>();
+                // SUN_LEN: offsetof(sun_path) + strlen, same as sockaddr_un
+                let base = std::mem::offset_of!(libc::sockaddr_un, sun_path);
                 let boxed = Box::new(sa);
                 let len = (base + addr.len()) as libc::socklen_t;
                 (Box::into_raw(boxed) as *const libc::sockaddr, len)
@@ -1375,6 +1375,15 @@ fn mcast_req(
     Ok(())
 }
 
+/// `err_msg_dispose`: `php_error_docref(NULL, E_WARNING, ...)` of a
+/// conversion error.
+fn conv_warn(vm: &mut Vm, path: &str, msg: &str) {
+    let fname = vm.current_function_name();
+    vm.warn(format!(
+        "{fname}(): error converting user data (path: {path}): {msg}"
+    ));
+}
+
 fn mcast_opt_name(optname: libc::c_int) -> &'static str {
     if optname == libc::IP_ADD_MEMBERSHIP {
         "MCAST_JOIN_GROUP"
@@ -1613,28 +1622,26 @@ fn socket_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             // php_do_setsockopt_ipv6_rfc3542 (sendrecvmsg.c:330)
             let mut pi: libc::in6_pktinfo = unsafe { std::mem::zeroed() };
             let Zval::Arr(a) = &val else {
-                vm.warn(
-                    "error converting user data (path: in6_pktinfo): expected an array here",
-                );
+                conv_warn(vm, "in6_pktinfo", "expected an array here");
                 return Zval::Bool(false);
             };
             let a = (**a).clone();
             let Some(addr) = a.get_str(b"addr").map(|v| v.deref()) else {
-                vm.warn(
-                    "error converting user data (path: in6_pktinfo > addr): \
-                     The key 'addr' is required",
-                );
+                conv_warn(vm, "in6_pktinfo", "The key 'addr' is required");
                 return Zval::Bool(false);
             };
             let Some(s) = vm.to_zstr(&addr) else {
                 return Zval::Null;
             };
             let Some((bytes, _)) = set_inet6_addr(vm, st, s.as_bytes()) else {
-                vm.warn(format!(
-                    "error converting user data (path: in6_pktinfo > addr): could not \
-                     resolve address '{}' to get an AF_INET6 address",
-                    String::from_utf8_lossy(s.as_bytes())
-                ));
+                conv_warn(
+                    vm,
+                    "in6_pktinfo > addr",
+                    &format!(
+                        "could not resolve address '{}' to get an AF_INET6 address",
+                        String::from_utf8_lossy(s.as_bytes())
+                    ),
+                );
                 return Zval::Bool(false);
             };
             pi.ipi6_addr.s6_addr = bytes;
