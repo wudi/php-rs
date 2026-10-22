@@ -12,7 +12,7 @@ use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
-use crate::zval::{ZStr, Zval};
+use crate::zval::{ZRef, ZStr, Zval};
 
 const PREG_PATTERN_ORDER: i64 = 1;
 const PREG_SET_ORDER: i64 = 2;
@@ -1690,7 +1690,8 @@ pub fn regex_matches(
     global: bool,
     flags: i64,
 ) -> (i64, Zval) {
-    let out = Zval::new_arr();
+    // php_pcre_match_impl writes through a reference (`&intern->current.data`)
+    let out = Zval::Ref(ZRef::new(Zval::new_arr()));
     let r = match_impl(vm, pce, subject, Some(&out), global, flags, 0);
     let n = match r {
         Zval::Long(n) => n,

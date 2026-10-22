@@ -1432,7 +1432,7 @@ fn regex_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                 mode == REGIT_MODE_ALL_MATCHES,
                 preg_flags,
             );
-            with_dit(&o, |d| d.current_data = out);
+            with_dit(&o, |d| d.current_data = out.deref());
             Zval::Bool(n > 0)
         }
         REGIT_MODE_SPLIT => {
@@ -1441,7 +1441,7 @@ fn regex_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                 Zval::Arr(a) => a.len() as i64,
                 _ => 0,
             };
-            with_dit(&o, |d| d.current_data = out);
+            with_dit(&o, |d| d.current_data = out.deref());
             Zval::Bool(n > 1)
         }
         REGIT_MODE_REPLACE => {
