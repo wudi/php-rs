@@ -5,6 +5,31 @@ use std::io::Write;
 use super::{ObBuffer, Vm};
 use crate::zval::{ZStr, Zval};
 
+/// Where `Vm::out` writes: the process stdout, or a buffer a worker thread
+/// hands back as the request's output.
+pub enum Out {
+    Stdout(std::io::Stdout),
+    Capture(Vec<u8>),
+}
+
+impl Write for Out {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Out::Stdout(s) => s.write(b),
+            Out::Capture(v) => {
+                v.extend_from_slice(b);
+                Ok(b.len())
+            }
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Out::Stdout(s) => s.flush(),
+            Out::Capture(_) => Ok(()),
+        }
+    }
+}
+
 /// ob handler flags (PHP_OUTPUT_HANDLER_*)
 pub const OB_START: i64 = 1;
 pub const OB_WRITE: i64 = 0;
@@ -13,6 +38,21 @@ pub const OB_CLEAN: i64 = 2;
 pub const OB_FINAL: i64 = 8;
 
 impl Vm {
+    /// Collect this request's output in memory instead of writing stdout.
+    /// Used by worker threads, which run several Vms in one process.
+    pub fn capture_output(&mut self) {
+        self.out = std::io::BufWriter::new(Out::Capture(Vec::new()));
+    }
+
+    /// Flush and return what `capture_output` collected.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        let _ = self.out.flush();
+        match std::mem::replace(self.out.get_mut(), Out::Stdout(std::io::stdout())) {
+            Out::Capture(v) => v,
+            Out::Stdout(_) => Vec::new(),
+        }
+    }
+
     pub fn output_write(&mut self, b: &[u8]) {
         if b.is_empty() {
             return;

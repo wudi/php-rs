@@ -245,7 +245,7 @@ pub struct Vm {
     pub ob_running: bool,
     /// PHP_OUTPUT_HANDLER_PRODUCED_OUTPUT: the running handler echoed
     pub ob_produced_output: bool,
-    pub out: std::io::BufWriter<std::io::Stdout>,
+    pub out: std::io::BufWriter<output::Out>,
     /// bytes written to the real stdout so far
     pub headers_sent: bool,
     /// `SG(sapi_headers).mimetype`: the Content-Type set by header()
@@ -353,7 +353,7 @@ impl Vm {
             ob: Vec::new(),
             ob_running: false,
             ob_produced_output: false,
-            out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
+            out: std::io::BufWriter::with_capacity(1 << 16, output::Out::Stdout(std::io::stdout())),
             headers_sent: false,
             mimetype: None,
             send_default_content_type: true,

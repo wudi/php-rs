@@ -573,6 +573,12 @@ thread_local! {
     static VALID_UTF8: RefCell<Vec<ZStr>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Drop the pointer-keyed UTF-8 cache; a reused thread must not match strings
+/// by address against the previous request's freed heap.
+pub fn reset() {
+    VALID_UTF8.with(|v| v.borrow_mut().clear());
+}
+
 fn is_known_valid_utf8(s: &ZStr, start: usize) -> bool {
     VALID_UTF8.with(|v| v.borrow().iter().any(|x| ZStr::ptr_eq(x, s)))
         && (start == s.len() || s[start] & 0xc0 != 0x80)

@@ -295,3 +295,9 @@ pub fn register_unlinked(
 pub fn class_by_id(id: ClassId) -> Rc<ClassEntry> {
     CLASSES.with(|c| c.borrow()[id as usize].clone())
 }
+
+/// Drop every registered class. A worker thread reusing this thread for the
+/// next request must not let stale ids resolve (the previous Vm is gone).
+pub fn reset_classes() {
+    CLASSES.with(|c| c.borrow_mut().clear());
+}
