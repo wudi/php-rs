@@ -10730,6 +10730,10 @@ fn convert_recursive(
 /// instead of writing through it), an array is separated first, and an object
 /// is modified where it lives.
 fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Vec<usize>) -> bool {
+    if vm.stack_limit != 0 && crate::vm::stack_position() <= vm.stack_limit {
+        crate::vm::stack_size_error(vm);
+        return true;
+    }
     // ZVAL_DEREF: an array or object behind a reference is still reached
     // through it, but a string is written to the slot itself.
     if let Zval::Ref(r) = v {
@@ -10857,7 +10861,9 @@ fn mb_convert_variables(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         // all strings in all variables are scored together
         let mut strings: Vec<Vec<u8>> = Vec::new();
         for v in &a[2..] {
-            collect_strings(v, &mut strings, &mut Vec::new());
+            if collect_strings(vm, v, &mut strings, &mut Vec::new()) {
+                return Zval::Bool(false);
+            }
         }
         let refs: Vec<&[u8]> = strings.iter().map(|s| s.as_slice()).collect();
         match guess_many(&refs, &list, ini_on(vm, b"mbstring.strict_detection"), true) {
@@ -10884,7 +10890,10 @@ fn mb_convert_variables(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             other => convert_variable(vm, other, from, to, &mut seen),
         };
         if rec {
-            vm.warn("mb_convert_variables(): Cannot handle recursive references");
+            // a stack-limit Error is already thrown and is not a recursion warning
+            if vm.exception.is_none() {
+                vm.warn("mb_convert_variables(): Cannot handle recursive references");
+            }
             return Zval::Bool(false);
         }
     }
@@ -10892,38 +10901,66 @@ fn mb_convert_variables(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `mb_recursive_find_strings`, minus the recursion bookkeeping.
-fn collect_strings(v: &Zval, out: &mut Vec<Vec<u8>>, seen: &mut Vec<usize>) {
+fn collect_strings(vm: &mut Vm, v: &Zval, out: &mut Vec<Vec<u8>>, seen: &mut Vec<usize>) -> bool {
+    // `mb_check_stack_limit`: a C stack overflow throws here, and the caller
+    // reports it as a failure instead of recursing further
+    if vm.stack_limit != 0 && crate::vm::stack_position() <= vm.stack_limit {
+        crate::vm::stack_size_error(vm);
+        return true;
+    }
     match v {
-        Zval::Ref(r) => collect_strings(&r.get(), out, seen),
-        Zval::Str(s) => out.push(s.to_vec()),
+        Zval::Ref(r) => {
+            let v = r.get();
+            return collect_strings(vm, &v, out, seen);
+        }
+        Zval::Str(s) => {
+            out.push(s.to_vec());
+            return false;
+        }
         Zval::Arr(arr) => {
             let id = std::rc::Rc::as_ptr(arr) as usize;
             if seen.contains(&id) {
-                return;
+                return false;
             }
             seen.push(id);
+            let mut over = false;
             for (_, v) in arr.iter() {
-                collect_strings(&v, out, seen);
+                if collect_strings(vm, &v, out, seen) {
+                    over = true;
+                    break;
+                }
             }
             seen.pop();
+            return over;
         }
         Zval::Obj(o) => {
             let id = o.as_ptr() as usize;
             if seen.contains(&id) {
-                return;
+                return false;
             }
             seen.push(id);
+            let mut over = false;
             for info in o.ce().slots.iter() {
-                collect_strings(&o.props.borrow()[info.slot as usize].clone(), out, seen);
+                let v = o.props.borrow()[info.slot as usize].clone();
+                if collect_strings(vm, &v, out, seen) {
+                    over = true;
+                    break;
+                }
             }
-            if let Some(d) = o.dyn_props.borrow().as_ref() {
-                for (_, v) in d.iter() {
-                    collect_strings(v, out, seen);
+            if !over {
+                if let Some(d) = o.dyn_props.borrow().as_ref() {
+                    for (_, v) in d.iter() {
+                        if collect_strings(vm, v, out, seen) {
+                            over = true;
+                            break;
+                        }
+                    }
                 }
             }
             seen.pop();
+            return over;
         }
-        _ => {}
+        _ => return false,
     }
 }
 

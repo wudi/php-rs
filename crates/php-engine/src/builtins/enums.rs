@@ -154,7 +154,7 @@ fn from_impl(vm: &mut Vm, args: &[Zval], try_: bool) -> Zval {
             return Zval::Null;
         };
         if let Zval::Obj(o) = &case {
-            if crate::vm::ops::is_identical(&case_value(o), &v) {
+            if crate::vm::ops::is_identical(vm, &case_value(o), &v) {
                 return case;
             }
         }

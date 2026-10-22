@@ -790,6 +790,10 @@ impl Vm {
                 return None;
             }
         }
+        if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
+            crate::vm::stack_size_error(self);
+            return None;
+        }
         if self.frames.len() >= MAX_FRAMES {
             self.plain_error(
                 "Maximum call stack size of 8339456 bytes reached. Infinite recursion?",

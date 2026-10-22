@@ -469,10 +469,13 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let prepend = has_arg(a, 2) && crate::vm::ops::truthy(&arg(a, 2));
     // duplicates are ignored
-    let dup = vm
-        .autoloaders
-        .iter()
-        .any(|x| crate::vm::ops::is_identical(x, &cb));
+    let mut dup = false;
+    for x in vm.autoloaders.clone() {
+        if crate::vm::ops::is_identical(vm, &x, &cb) {
+            dup = true;
+            break;
+        }
+    }
     if !dup {
         if prepend {
             vm.autoloaders.insert(0, cb);
@@ -486,8 +489,11 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn spl_autoload_unregister(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let cb = arg(a, 0);
     let before = vm.autoloaders.len();
-    vm.autoloaders
-        .retain(|x| !crate::vm::ops::is_identical(x, &cb));
+    let old = std::mem::take(&mut vm.autoloaders);
+    vm.autoloaders = old
+        .into_iter()
+        .filter(|x| !crate::vm::ops::is_identical(vm, x, &cb))
+        .collect();
     Zval::Bool(vm.autoloaders.len() != before)
 }
 

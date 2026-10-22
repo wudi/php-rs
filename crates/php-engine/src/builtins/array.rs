@@ -100,7 +100,7 @@ fn array_keys(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         for (k, v) in a.iter() {
             let v = v.deref();
             let eq = if strict {
-                crate::vm::ops::is_identical(&v, &needle)
+                crate::vm::ops::is_identical(vm, &v, &needle)
             } else {
                 vm.is_equal(&v, &needle)
             };
@@ -563,7 +563,7 @@ fn in_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     for v in a.values() {
         let v = v.deref();
         if if strict {
-            crate::vm::ops::is_identical(&v, &needle)
+            crate::vm::ops::is_identical(vm, &v, &needle)
         } else {
             vm.is_equal(&v, &needle)
         } {
@@ -580,7 +580,7 @@ fn array_search(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     for (k, v) in a.iter() {
         let v = v.deref();
         if if strict {
-            crate::vm::ops::is_identical(&v, &needle)
+            crate::vm::ops::is_identical(vm, &v, &needle)
         } else {
             vm.is_equal(&v, &needle)
         } {

@@ -281,6 +281,8 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"mbstring.substitute_character" => "?",
         b"mbstring.strict_detection" => "0",
         b"mbstring.http_output_conv_mimetypes" => "^(text/|application/xhtml\\+xml)",
+        b"zend.max_allowed_stack_size" => "0",
+        b"zend.reserved_stack_size" => "0",
         b"mbstring.regex_stack_limit" => "100000",
         b"mbstring.regex_retry_limit" => "1000000",
         b"zend.enable_gc" => "1",
@@ -676,6 +678,37 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         },
     };
     match n.as_slice() {
+        // OnUpdateMaxAllowedStackSize / OnUpdateReservedStackSize: they only
+        // move the limit `zend_call_stack_overflowed` compares against
+        b"zend.max_allowed_stack_size" => {
+            // ZEND_INI_SYSTEM: only -d / the ini file may change it
+            if !startup {
+                return Zval::Bool(false);
+            }
+            let (size, _) = parse_quantity(vs.as_bytes());
+            if size < -1 {
+                vm.warn(format!(
+                    "Invalid \"zend.max_allowed_stack_size\" setting. Value must be >= -1, but got {size}"
+                ));
+                return Zval::Bool(false);
+            }
+            vm.stack_limit = crate::vm::stack_limit(size);
+        }
+        b"zend.reserved_stack_size" => {
+            if !startup {
+                return Zval::Bool(false);
+            }
+            let (size, _) = parse_quantity(vs.as_bytes());
+            if size != 0 && size < 32 * 1024 {
+                vm.warn(format!(
+                    "Invalid \"zend.reserved_stack_size\" setting. Value must be >= {}, but got {size}",
+                    32 * 1024
+                ));
+                return Zval::Bool(false);
+            }
+            crate::vm::set_reserved_stack(size.max(0) as usize);
+            vm.stack_limit = crate::vm::stack_limit(crate::vm::max_allowed_stack());
+        }
         b"precision" => vm.precision = to_long(&Zval::Str(vs.clone())) as i32,
         b"serialize_precision" => vm.serialize_precision = to_long(&Zval::Str(vs.clone())) as i32,
         b"error_reporting" => {
