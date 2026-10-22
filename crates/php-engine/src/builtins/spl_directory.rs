@@ -1,0 +1,2359 @@
+//! SPL file and directory classes (`ext/spl/spl_directory.c`):
+//! SplFileInfo, DirectoryIterator, FilesystemIterator, RecursiveDirectoryIterator,
+//! GlobIterator, SplFileObject and SplTempFileObject.
+//!
+//! Zend keeps one `spl_filesystem_object` for all seven classes and switches on
+//! `intern->type` (info / dir / file). The same shape is used here: `FsData`
+//! holds the path, the lazily-computed current entry name, and the per-type
+//! state, so `getFilename()`, `getPath()` and the directory iterator all read
+//! the same fields the C code does.
+
+use std::rc::Rc;
+
+use super::fs;
+use super::{BuiltinClass, arg, has_arg, this_obj};
+use crate::array::{Key, ZArray};
+use crate::class::{ClassEntry, class_by_id};
+use crate::object::{Extra, ZObj};
+use crate::resource::{ResourceKind, Stream, StreamData, make_resource};
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+// spl_directory.h flags
+const SPL_FILE_OBJECT_DROP_NEW_LINE: i64 = 0x1;
+const SPL_FILE_OBJECT_READ_AHEAD: i64 = 0x2;
+const SPL_FILE_OBJECT_SKIP_EMPTY: i64 = 0x4;
+const SPL_FILE_OBJECT_READ_CSV: i64 = 0x8;
+const SPL_FILE_OBJECT_MASK: i64 = 0xf;
+
+const SPL_FILE_DIR_CURRENT_AS_SELF: i64 = 0x10;
+const SPL_FILE_DIR_CURRENT_AS_PATHNAME: i64 = 0x20;
+const SPL_FILE_DIR_CURRENT_MODE_MASK: i64 = 0xf0;
+const SPL_FILE_DIR_KEY_AS_FILENAME: i64 = 0x100;
+const SPL_FILE_DIR_KEY_MODE_MASK: i64 = 0xf00;
+const SPL_FILE_DIR_SKIPDOTS: i64 = 0x1000;
+const SPL_FILE_DIR_UNIXPATHS: i64 = 0x2000;
+const SPL_FILE_DIR_FOLLOW_SYMLINKS: i64 = 0x4000;
+const SPL_FILE_DIR_OTHERS_MASK: i64 = 0x7000;
+
+const DIT_CTOR_FLAGS: i64 = 0x1;
+const DIT_CTOR_GLOB: i64 = 0x2;
+
+#[derive(Clone, Copy, PartialEq)]
+enum FsType {
+    Info,
+    Dir,
+    File,
+}
+
+pub(crate) struct FsData {
+    ty: FsType,
+    /// `intern->path`
+    path: Option<ZStr>,
+    /// `intern->file_name`: the full name of the current entry
+    file_name: Option<ZStr>,
+    /// `intern->orig_path` (SplFileObject only)
+    orig_path: Option<ZStr>,
+    flags: i64,
+    info_class: Rc<str>,
+    file_class: Rc<str>,
+    // directory state
+    dir_names: Vec<Vec<u8>>,
+    /// index into `dir_names`; == len() means "past the end"
+    dir_index: usize,
+    sub_path: Option<ZStr>,
+    glob: bool,
+    // file state: the open stream resource
+    stream: Option<Zval>,
+    open_mode: ZStr,
+    current_line: Option<ZStr>,
+    current_zval: Option<Zval>,
+    current_line_num: i64,
+    max_line_len: i64,
+    delimiter: u8,
+    enclosure: u8,
+    escape: i32,
+    is_escape_default: bool,
+    /// the `getCurrentLine` override was looked up (cached like `func_getCurr`)
+    user_get_current_line: bool,
+}
+
+/// `php_csv_handle_escape_argument`: -1 is "no escape" (PHP_CSV_NO_ESCAPE).
+const NO_ESCAPE: i32 = -1;
+
+impl FsData {
+    fn new(ty: FsType) -> FsData {
+        FsData {
+            ty,
+            path: None,
+            file_name: None,
+            orig_path: None,
+            flags: 0,
+            info_class: Rc::from("SplFileInfo"),
+            file_class: Rc::from("SplFileObject"),
+            dir_names: Vec::new(),
+            dir_index: 0,
+            sub_path: None,
+            glob: false,
+            stream: None,
+            open_mode: ZStr::from("r"),
+            current_line: None,
+            current_zval: None,
+            current_line_num: 0,
+            max_line_len: 0,
+            delimiter: b',',
+            enclosure: b'"',
+            escape: b'\\' as i32,
+            is_escape_default: true,
+            user_get_current_line: false,
+        }
+    }
+
+    /// `spl_filesystem_object_get_path`: the directory the entry lives in.
+    fn get_path(&self) -> Option<ZStr> {
+        self.path.clone()
+    }
+
+    /// `spl_filesystem_object_get_file_name`: the full path of the current entry.
+    fn file_name(&self) -> Option<ZStr> {
+        if let Some(n) = &self.file_name {
+            return Some(n.clone());
+        }
+        match self.ty {
+            FsType::Dir => {
+                let name = self.entry_name()?;
+                let slash = if self.flags & SPL_FILE_DIR_UNIXPATHS != 0 {
+                    b'/'
+                } else {
+                    std::path::MAIN_SEPARATOR as u8
+                };
+                let mut full = match self.get_path() {
+                    Some(p) => {
+                        let mut v = p.to_vec();
+                        v.push(slash);
+                        v
+                    }
+                    None => Vec::new(),
+                };
+                full.extend_from_slice(name);
+                Some(ZStr::new(full))
+            }
+            _ => None,
+        }
+    }
+
+    /// `intern->u.dir.entry.d_name` — the name of the entry at `dir_index`.
+    fn entry_name(&self) -> Option<&[u8]> {
+        self.dir_names.get(self.dir_index).map(|v| v.as_slice())
+    }
+
+    /// `spl_filesystem_dir_read`: move to the next name.
+    fn dir_read(&mut self) {
+        self.file_name = None;
+        if self.dir_index < self.dir_names.len() {
+            self.dir_index += 1;
+        }
+    }
+
+    fn skip_dots(&self) -> bool {
+        self.flags & SPL_FILE_DIR_SKIPDOTS != 0
+    }
+
+    /// Advance to the next non-dot entry when SKIP_DOTS is set.
+    fn dir_read_skipping_dots(&mut self) {
+        loop {
+            self.dir_read();
+            if !self.skip_dots() || !is_dot(self.entry_name().unwrap_or(b"")) {
+                break;
+            }
+        }
+    }
+
+    fn is_dot(&self) -> bool {
+        is_dot(self.entry_name().unwrap_or(b""))
+    }
+
+    fn initialized(&self) -> bool {
+        self.path.is_some()
+    }
+}
+
+fn is_dot(name: &[u8]) -> bool {
+    name == b"." || name == b".."
+}
+
+fn is_invalid_or_dot(name: &[u8]) -> bool {
+    name.is_empty() || is_dot(name)
+}
+
+/// `spl_filesystem_is_dot`.
+fn create_info(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+    Extra::Native(Box::new(FsData::new(FsType::Info)))
+}
+
+fn create_dir(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+    Extra::Native(Box::new(FsData::new(FsType::Dir)))
+}
+
+fn create_file(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+    Extra::Native(Box::new(FsData::new(FsType::File)))
+}
+
+pub(crate) fn is_fs(o: &ZObj) -> bool {
+    o.native::<FsData, ()>(|_| ()).is_some()
+}
+
+pub(crate) fn with_fs<R>(o: &ZObj, f: impl FnOnce(&mut FsData) -> R) -> Option<R> {
+    o.native::<FsData, R>(f)
+}
+
+fn this_fs(vm: &Vm) -> Option<ZObj> {
+    let o = this_obj(vm)?;
+    is_fs(&o).then_some(o)
+}
+
+pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
+    let d = with_fs(o, |d| FsData {
+        ty: d.ty,
+        path: d.path.clone(),
+        file_name: d.file_name.clone(),
+        orig_path: d.orig_path.clone(),
+        flags: d.flags,
+        info_class: d.info_class.clone(),
+        file_class: d.file_class.clone(),
+        dir_names: d.dir_names.clone(),
+        dir_index: d.dir_index,
+        sub_path: d.sub_path.clone(),
+        glob: d.glob,
+        stream: d.stream.clone(),
+        open_mode: d.open_mode.clone(),
+        current_line: d.current_line.clone(),
+        current_zval: d.current_zval.clone(),
+        current_line_num: d.current_line_num,
+        max_line_len: d.max_line_len,
+        delimiter: d.delimiter,
+        enclosure: d.enclosure,
+        escape: d.escape,
+        is_escape_default: d.is_escape_default,
+        user_get_current_line: d.user_get_current_line,
+    })?;
+    Some(Extra::Native(Box::new(d)))
+}
+
+// ---- construction ---------------------------------------------------------------------------
+
+/// `spl_filesystem_info_set_filename`.
+fn set_info_filename(d: &mut FsData, path: &[u8]) {
+    d.file_name = Some(ZStr::from_slice(path));
+    // spl_filesystem_object_get_path on an info object is its own directory
+    let mut p = path.to_vec();
+    fs::zend_dirname(&mut p);
+    d.path = Some(ZStr::new(p));
+}
+
+/// `spl_filesystem_dir_open`: build the entry list (no I/O stream needed).
+fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
+    d.ty = FsType::Dir;
+    let names = fs::dir_entries(vm, path);
+    match names {
+        Some(mut names) => {
+            if !d.glob {
+                // readdir() yields "." and ".." first (dir.c)
+            }
+            if path.len() > 1 && path.ends_with(b"/") {
+                d.path = Some(ZStr::from_slice(&path[..path.len() - 1]));
+            } else {
+                d.path = Some(ZStr::from_slice(path));
+            }
+            d.dir_index = 0;
+            if d.skip_dots() {
+                names.retain(|n| !is_dot(n));
+            }
+            d.dir_names = names;
+            d.dir_index = 0;
+            if d.dir_names.is_empty() {
+                d.dir_index = 0;
+            }
+            d.file_name = None;
+        }
+        None => {
+            d.dir_names.clear();
+            d.dir_index = 0;
+            if path.len() > 1 && path.ends_with(b"/") {
+                d.path = Some(ZStr::from_slice(&path[..path.len() - 1]));
+            } else {
+                d.path = Some(ZStr::from_slice(path));
+            }
+            vm.throw_error(
+                "UnexpectedValueException",
+                format!("Failed to open directory \"{}\"", String::from_utf8_lossy(path)),
+            );
+        }
+    }
+}
+
+/// `spl_filesystem_object_construct`.
+fn fs_construct(vm: &mut Vm, args: &mut [Zval], ctor_flags: i64) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    let mut flags = ctor_flags & !DIT_CTOR_FLAGS;
+    if ctor_flags & DIT_CTOR_FLAGS != 0 {
+        flags |= SPL_FILE_DIR_KEY_AS_FILENAME & !SPL_FILE_DIR_KEY_AS_FILENAME;
+        flags |= SPL_FILE_DIR_CURRENT_AS_SELF & !SPL_FILE_DIR_CURRENT_AS_SELF;
+        if has_arg(args, 1) {
+            flags |= crate::vm::ops::to_long(&arg(args, 1))
+                & (SPL_FILE_DIR_KEY_MODE_MASK
+                    | SPL_FILE_DIR_CURRENT_MODE_MASK
+                    | SPL_FILE_DIR_OTHERS_MASK);
+        }
+    }
+    if path.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
+    let already = with_fs(&o, |d| d.path.is_some()).unwrap_or(false);
+    if already {
+        vm.plain_error("Directory object is already initialized");
+        return Zval::Null;
+    }
+    with_fs(&o, |d| d.flags = flags);
+    let mut full = path.clone();
+    if ctor_flags & DIT_CTOR_GLOB != 0 && !path.starts_with(b"glob://") {
+        full = b"glob://".to_vec();
+        full.extend_from_slice(&path);
+    }
+    with_fs(&o, |d| {
+        d.glob = full.starts_with(b"glob://");
+    });
+    // a glob:// path is expanded to its matches
+    let entries = if full.starts_with(b"glob://") {
+        glob_entries(vm, &full[7..])
+    } else {
+        None
+    };
+    let _ = entries;
+    with_fs(&o, |d| dir_open(vm, d, &full));
+    Zval::Null
+}
+
+/// Expand a glob pattern to the entry list `php_glob_stream` would produce.
+fn glob_entries(vm: &mut Vm, pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let c = std::ffi::CString::new(pattern.to_vec()).ok()?;
+    let mut gl = unsafe { std::mem::zeroed::<libc::glob_t>() };
+    let rc = unsafe { libc::glob(c.as_ptr(), 0, None, &mut gl) };
+    let mut out = Vec::new();
+    if rc == 0 {
+        for i in 0..gl.gl_pathc {
+            let p = unsafe { std::ffi::CStr::from_ptr(*gl.gl_pathv.add(i)) };
+            out.push(p.to_bytes().to_vec());
+        }
+    }
+    unsafe { libc::globfree(&mut gl) };
+    let _ = vm;
+    Some(out)
+}
+
+// ---- SplFileInfo ----------------------------------------------------------------------------
+
+/// `FileInfoFunction`: run php_stat and promote its warning to RuntimeException.
+fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
+    let Some(name) = d.file_name() else {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    };
+    let shown = name.to_string_lossy();
+    let fname = vm.current_function_name();
+    let follow = !matches!(kind, StatKind::Lperms | StatKind::IsLink | StatKind::Type);
+    let st = fs::do_stat(vm, name.as_bytes(), follow);
+    let Some(b) = st else {
+        // FileInfoFunction turns the E_WARNING into a RuntimeException
+        vm.throw_error("RuntimeException", format!("{fname}: stat failed for {shown}"));
+        return Zval::Null;
+    };
+    const S_IFMT: i64 = 0o170000;
+    match kind {
+        StatKind::Perms => Zval::Long(b.mode),
+        StatKind::Inode => Zval::Long(b.ino),
+        StatKind::Size => Zval::Long(b.size),
+        StatKind::Owner => Zval::Long(b.uid),
+        StatKind::Group => Zval::Long(b.gid),
+        StatKind::ATime => Zval::Long(b.atime),
+        StatKind::MTime => Zval::Long(b.mtime),
+        StatKind::CTime => Zval::Long(b.ctime),
+        StatKind::Type => Zval::Str(ZStr::from(file_type_name(b.mode))),
+        StatKind::IsW | StatKind::IsR | StatKind::IsX => {
+            let mask = match kind {
+                StatKind::IsW => 0o222,
+                StatKind::IsR => 0o444,
+                _ => 0o111,
+            };
+            Zval::Bool(b.mode & mask != 0)
+        }
+        StatKind::IsFile => Zval::Bool(b.mode & S_IFMT == 0o100000),
+        StatKind::IsDir => Zval::Bool(b.mode & S_IFMT == 0o040000),
+        StatKind::IsLink => Zval::Bool(b.mode & S_IFMT == 0o120000),
+        StatKind::Lperms => Zval::Long(b.mode),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StatKind {
+    Perms,
+    Inode,
+    Size,
+    Owner,
+    Group,
+    ATime,
+    MTime,
+    CTime,
+    Type,
+    IsW,
+    IsR,
+    IsX,
+    IsFile,
+    IsDir,
+    IsLink,
+    Lperms,
+}
+
+/// `php_stat`'s FS_TYPE branch.
+fn file_type_name(mode: i64) -> &'static str {
+    const S_IFMT: i64 = 0o170000;
+    if mode & S_IFMT == 0o120000 {
+        return "link";
+    }
+    match mode & S_IFMT {
+        0o010000 => "fifo",
+        0o020000 => "char",
+        0o040000 => "dir",
+        0o060000 => "block",
+        0o100000 => "file",
+        0o140000 => "socket",
+        _ => "unknown",
+    }
+}
+
+fn info_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    with_fs(&o, |d| set_info_filename(d, &path));
+    Zval::Null
+}
+
+/// The basename of the current file name, after stripping `path`.
+fn entry_basename(d: &FsData) -> Vec<u8> {
+    let Some(full) = &d.file_name else {
+        return Vec::new();
+    };
+    match d.get_path() {
+        Some(p) if !p.is_empty() && p.len() < full.len() => {
+            full.as_bytes()[p.len() + 1..].to_vec()
+        }
+        _ => full.to_vec(),
+    }
+}
+
+fn get_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| match d.get_path() {
+        Some(p) => Zval::Str(p),
+        None => Zval::empty_str(),
+    })
+}
+
+fn get_filename(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        if d.ty == FsType::Dir {
+            return match d.entry_name() {
+                Some(n) => Zval::Str(ZStr::from_slice(n)),
+                None => Zval::empty_str(),
+            };
+        }
+        if d.file_name.is_none() {
+            vm.plain_error("Object not initialized");
+            return Zval::Null;
+        }
+        Zval::Str(ZStr::new(entry_basename(d)))
+    })
+}
+
+fn get_basename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let suffix = if has_arg(args, 0) {
+        vm.zval_to_bytes_silent(&arg(args, 0))
+    } else {
+        Vec::new()
+    };
+    with_fs(&o, |d| {
+        let name = if d.ty == FsType::Dir {
+            match d.entry_name() {
+                Some(n) => n.to_vec(),
+                None => Vec::new(),
+            }
+        } else {
+            if d.file_name.is_none() {
+                vm.plain_error("Object not initialized");
+                return Zval::Null;
+            }
+            entry_basename(d)
+        };
+        Zval::Str(ZStr::new(fs::php_basename(&name, &suffix)))
+    })
+}
+
+fn get_extension(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        let name = if d.ty == FsType::Dir {
+            match d.entry_name() {
+                Some(n) => n.to_vec(),
+                None => Vec::new(),
+            }
+        } else {
+            if d.file_name.is_none() {
+                vm.plain_error("Object not initialized");
+                return Zval::Null;
+            }
+            entry_basename(d)
+        };
+        let base = fs::php_basename(&name, &[]);
+        match base.iter().rposition(|&c| c == b'.') {
+            Some(i) => Zval::Str(ZStr::from_slice(&base[i + 1..])),
+            None => Zval::empty_str(),
+        }
+    })
+}
+
+fn get_pathname(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        if d.ty == FsType::Dir && d.entry_name().is_none() {
+            return Zval::empty_str();
+        }
+        match d.file_name() {
+            Some(n) => Zval::Str(n),
+            None => Zval::empty_str(),
+        }
+    })
+}
+
+fn stat_method(kind: StatKind) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
+    move |vm, _args| {
+        let Some(o) = this_fs(vm) else {
+            return Zval::Null;
+        };
+        with_fs(&o, |d| stat_call(vm, d, kind)).unwrap_or(Zval::Null)
+    }
+}
+
+fn get_link_target(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let Some(name) = with_fs(&o, |d| d.file_name()) else {
+        return Zval::Null;
+    };
+    let name = match name {
+        Some(n) => n,
+        None => {
+            vm.plain_error("Object not initialized");
+            return Zval::Null;
+        }
+    };
+    let full = fs::abs_path(vm, name.as_bytes());
+    match std::fs::read_link(std::ffi::OsStr::from_bytes(&full)) {
+        Ok(t) => Zval::Str(ZStr::new(
+            std::os::unix::ffi::OsStrExt::as_bytes(t.as_os_str()).to_vec(),
+        )),
+        Err(e) => {
+            let code = e.raw_os_error().unwrap_or(0);
+            vm.throw_error(
+                "RuntimeException",
+                format!(
+                    "Unable to read link {}, error: {}",
+                    name.to_string_lossy(),
+                    super::streams::os_error_text(code)
+                ),
+            );
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn get_real_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let name = with_fs(&o, |d| {
+        if d.ty == FsType::Dir && d.file_name.is_none() && d.entry_name().is_some() {
+            d.file_name()
+        } else {
+            d.orig_path.clone().or_else(|| d.file_name.clone())
+        }
+    });
+    let Some(Some(name)) = name else {
+        return Zval::Bool(false);
+    };
+    match std::fs::canonicalize(std::ffi::OsStr::from_bytes(&fs::abs_path(
+        vm,
+        name.as_bytes(),
+    ))) {
+        Ok(p) => Zval::Str(ZStr::new(
+            std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()).to_vec(),
+        )),
+        Err(_) => Zval::Bool(false),
+    }
+}
+
+fn to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    get_pathname(vm, _args)
+}
+
+fn set_file_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let name = if has_arg(args, 0) {
+        vm.zval_to_bytes_silent(&arg(args, 0))
+    } else {
+        b"SplFileObject".to_vec()
+    };
+    let Some(ce) = vm.find_class(&name) else {
+        vm.throw_error(
+            "Error",
+            format!("Class \"{}\" not found", String::from_utf8_lossy(&name)),
+        );
+        return Zval::Null;
+    };
+    if !ce.is_subclass_of_name(b"splfileobject") && ce.lcname.as_bytes() != b"splfileobject" {
+        vm.arg_type_error(
+            1,
+            &format!(
+                "must be a class name derived from SplFileObject, {} given",
+                ce.name.to_string_lossy()
+            ),
+        );
+        return Zval::Null;
+    }
+    with_fs(&o, |d| d.file_class = Rc::from(ce.lcname.as_str()));
+    Zval::Null
+}
+
+fn set_info_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let name = if has_arg(args, 0) {
+        vm.zval_to_bytes_silent(&arg(args, 0))
+    } else {
+        b"SplFileInfo".to_vec()
+    };
+    let Some(ce) = vm.find_class(&name) else {
+        vm.throw_error(
+            "Error",
+            format!("Class \"{}\" not found", String::from_utf8_lossy(&name)),
+        );
+        return Zval::Null;
+    };
+    if !ce.is_subclass_of_name(b"splfileinfo") && ce.lcname.as_bytes() != b"splfileinfo" {
+        vm.arg_type_error(
+            1,
+            &format!(
+                "must be a class name derived from SplFileInfo, {} given",
+                ce.name.to_string_lossy()
+            ),
+        );
+        return Zval::Null;
+    }
+    with_fs(&o, |d| d.info_class = Rc::from(ce.lcname.as_str()));
+    Zval::Null
+}
+
+/// `spl_filesystem_object_create_info`: build a new SplFileInfo (or subclass).
+fn create_info_of(vm: &mut Vm, path: &[u8], class: &str) -> Option<Zval> {
+    let ce = vm.find_class(class.as_bytes())?;
+    let o = vm.instantiate(&ce)?;
+    let is_plain = ce.lcname.as_bytes() == b"splfileinfo";
+    if is_plain {
+        with_fs(&o, |d| set_info_filename(d, path));
+    } else {
+        vm.call_method_by_name(&Zval::Obj(o.clone()), b"__construct", vec![Zval::Str(ZStr::from_slice(path))]);
+    }
+    Some(Zval::Obj(o))
+}
+
+fn get_file_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let class = if has_arg(args, 0) && !matches!(arg(args, 0), Zval::Null) {
+        vm.zval_to_bytes_silent(&arg(args, 0))
+    } else {
+        with_fs(&o, |d| d.info_class.to_string()).unwrap_or_default().into_bytes()
+    };
+    let name = with_fs(&o, |d| d.file_name());
+    let Some(Some(name)) = name else {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    };
+    create_info_of(vm, name.as_bytes(), &String::from_utf8_lossy(&class)).unwrap_or(Zval::Null)
+}
+
+fn get_path_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let class = if has_arg(args, 0) && !matches!(arg(args, 0), Zval::Null) {
+        vm.zval_to_bytes_silent(&arg(args, 0))
+    } else {
+        with_fs(&o, |d| d.info_class.to_string()).unwrap_or_default().into_bytes()
+    };
+    let name = with_fs(&o, |d| d.file_name());
+    let Some(Some(name)) = name else {
+        return Zval::Null;
+    };
+    let mut dir = name.to_vec();
+    fs::zend_dirname(&mut dir);
+    if dir.is_empty() {
+        return Zval::Null;
+    }
+    create_info_of(vm, &dir, &String::from_utf8_lossy(&class)).unwrap_or(Zval::Null)
+}
+
+fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let mut a = ZArray::new();
+    let (path_name, file_name, is_dir, sub_path, glob, is_file, open_mode, delim, encl) =
+        with_fs(&o, |d| {
+            let pn = if d.ty == FsType::Dir && d.entry_name().is_none() {
+                None
+            } else {
+                d.file_name()
+            };
+            let fnm = d.file_name.as_ref().map(|full| {
+                match d.get_path() {
+                    Some(p) if !p.is_empty() && p.len() < full.len() => {
+                        full.as_bytes()[p.len() + 1..].to_vec()
+                    }
+                    _ => full.to_vec(),
+                }
+            });
+            (
+                pn,
+                fnm,
+                d.ty == FsType::Dir,
+                d.sub_path.clone(),
+                d.glob,
+                d.ty == FsType::File,
+                d.open_mode.clone(),
+                d.delimiter,
+                d.enclosure,
+            )
+        })
+        .unwrap_or((None, None, false, None, false, false, ZStr::empty(), b',', b'"'));
+    // private properties use the declaring class's mangled name
+    let p = |name: &str, cls: &str| Key::Str(ZStr::new(mangle(name, cls)));
+    a.set(
+        p("pathName", "SplFileInfo"),
+        match path_name {
+            Some(n) => Zval::Str(n),
+            None => Zval::empty_str(),
+        },
+    );
+    if let Some(n) = file_name {
+        a.set(p("fileName", "SplFileInfo"), Zval::Str(ZStr::new(n)));
+    }
+    if is_dir {
+        a.set(
+            p("glob", "DirectoryIterator"),
+            if glob {
+                with_fs(&o, |d| match d.get_path() {
+                    Some(p) => Zval::Str(p),
+                    None => Zval::empty_str(),
+                })
+                .unwrap_or(Zval::Bool(false))
+            } else {
+                Zval::Bool(false)
+            },
+        );
+        a.set(
+            p("subPathName", "RecursiveDirectoryIterator"),
+            match sub_path {
+                Some(s) => Zval::Str(s),
+                None => Zval::empty_str(),
+            },
+        );
+    }
+    if is_file {
+        a.set(p("openMode", "SplFileObject"), Zval::Str(open_mode));
+        a.set(
+            p("delimiter", "SplFileObject"),
+            Zval::Str(ZStr::from(vec![delim])),
+        );
+        a.set(
+            p("enclosure", "SplFileObject"),
+            Zval::Str(ZStr::from(vec![encl])),
+        );
+    }
+    Zval::arr(a)
+}
+
+fn mangle(name: &str, class: &str) -> Vec<u8> {
+    format!("\0{class}\0{name}").into_bytes()
+}
+
+fn bad_state_ex(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    vm.plain_error("The parent constructor was not called: the object is in an invalid state");
+    Zval::Null
+}
+
+// ---- DirectoryIterator ----------------------------------------------------------------------
+
+fn dir_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        if !d.initialized() {
+            vm.plain_error("Object not initialized");
+            return;
+        }
+        d.dir_index = 0;
+        if d.skip_dots() {
+            if d.dir_names.first().is_some_and(|n| is_dot(n)) {
+                d.dir_index = d.dir_names.iter().position(|n| !is_dot(n)).unwrap_or(d.dir_names.len());
+            }
+        }
+        d.file_name = None;
+    });
+    Zval::Null
+}
+
+fn dir_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        if !d.initialized() {
+            vm.plain_error("Object not initialized");
+            return;
+        }
+        d.dir_read_skipping_dots();
+    });
+    Zval::Null
+}
+
+fn dir_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        if !d.initialized() {
+            vm.plain_error("Object not initialized");
+            return Zval::Null;
+        }
+        Zval::Bool(d.entry_name().is_some())
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn dir_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        if !d.initialized() {
+            vm.plain_error("Object not initialized");
+            return Zval::Null;
+        }
+        Zval::Long(d.dir_index as i64)
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn dir_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    if !with_fs(&o, |d| d.initialized()).unwrap_or(false) {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    }
+    Zval::Obj(o)
+}
+
+fn dir_is_dot(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        if !d.initialized() {
+            vm.plain_error("Object not initialized");
+            return Zval::Null;
+        }
+        Zval::Bool(d.is_dot())
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn dir_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let pos = crate::vm::ops::to_long(&arg(args, 0));
+    with_fs(&o, |d| {
+        if !d.initialized() {
+            vm.plain_error("Object not initialized");
+            return;
+        }
+        if pos < 0 {
+            vm.arg_value_error(1, "must be greater than or equal to 0");
+            return;
+        }
+        d.dir_index = 0;
+        if d.skip_dots() && d.dir_names.first().is_some_and(|n| is_dot(n)) {
+            d.dir_index = d.dir_names.iter().position(|n| !is_dot(n)).unwrap_or(d.dir_names.len());
+        }
+        d.file_name = None;
+        let mut cur = 0i64;
+        while cur < pos {
+            if d.entry_name().is_none() {
+                vm.throw_error(
+                    "OutOfBoundsException",
+                    format!("Seek position {pos} is out of range"),
+                );
+                return;
+            }
+            d.dir_read_skipping_dots();
+            cur += 1;
+        }
+    });
+    Zval::Null
+}
+
+fn dir_to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        if !d.initialized() {
+            vm.plain_error("Object not initialized");
+            return Zval::Null;
+        }
+        match d.entry_name() {
+            Some(n) => Zval::Str(ZStr::from_slice(n)),
+            None => Zval::empty_str(),
+        }
+    })
+    .unwrap_or(Zval::Null)
+}
+
+// ---- FilesystemIterator ---------------------------------------------------------------------
+
+fn fs_dir_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    fs_construct(vm, args, DIT_CTOR_FLAGS | SPL_FILE_DIR_SKIPDOTS)
+}
+
+fn fs_get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        Zval::Long(d.flags & (SPL_FILE_DIR_KEY_MODE_MASK | SPL_FILE_DIR_CURRENT_MODE_MASK | SPL_FILE_DIR_OTHERS_MASK))
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn fs_set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let flags = crate::vm::ops::to_long(&arg(args, 0));
+    with_fs(&o, |d| {
+        d.flags &= !(SPL_FILE_DIR_KEY_MODE_MASK
+            | SPL_FILE_DIR_CURRENT_MODE_MASK
+            | SPL_FILE_DIR_OTHERS_MASK);
+        d.flags |= (SPL_FILE_DIR_KEY_MODE_MASK
+            | SPL_FILE_DIR_CURRENT_MODE_MASK
+            | SPL_FILE_DIR_OTHERS_MASK)
+            & flags;
+    });
+    Zval::Null
+}
+
+fn fs_dir_rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    dir_rewind(vm, args)
+}
+
+fn fs_dir_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        if d.flags & SPL_FILE_DIR_KEY_MODE_MASK == SPL_FILE_DIR_KEY_AS_FILENAME {
+            return match d.entry_name() {
+                Some(n) => Zval::Str(ZStr::from_slice(n)),
+                None => Zval::empty_str(),
+            };
+        }
+        match d.file_name() {
+            Some(n) => Zval::Str(n),
+            None => Zval::Null,
+        }
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn fs_dir_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let mode = with_fs(&o, |d| d.flags & SPL_FILE_DIR_CURRENT_MODE_MASK).unwrap_or(0);
+    if mode == SPL_FILE_DIR_CURRENT_AS_PATHNAME {
+        return with_fs(&o, |d| match d.file_name() {
+            Some(n) => Zval::Str(n),
+            None => Zval::Null,
+        })
+        .unwrap_or(Zval::Null);
+    }
+    if mode == SPL_FILE_DIR_CURRENT_AS_SELF & 0 {
+        // unreachable: CURRENT_AS_SELF is 0x10 and handled below
+    }
+    if mode == SPL_FILE_DIR_CURRENT_AS_SELF {
+        return Zval::Obj(o);
+    }
+    // CURRENT_AS_FILEINFO (0)
+    let name = with_fs(&o, |d| d.file_name());
+    let Some(Some(name)) = name else {
+        return Zval::Null;
+    };
+    let class = with_fs(&o, |d| d.info_class.to_string()).unwrap_or_default();
+    create_info_of(vm, name.as_bytes(), &class).unwrap_or(Zval::Null)
+}
+
+// ---- RecursiveDirectoryIterator -------------------------------------------------------------
+
+fn rdi_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    fs_construct(vm, args, DIT_CTOR_FLAGS)
+}
+
+fn rdi_has_children(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let allow_links = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
+    with_fs(&o, |d| {
+        let name = d.entry_name().unwrap_or(b"").to_vec();
+        if is_invalid_or_dot(&name) {
+            return Zval::Bool(false);
+        }
+        let Some(full) = d.file_name() else {
+            return Zval::Bool(false);
+        };
+        let Some(st) = fs::do_stat(vm, full.as_bytes(), false) else {
+            return Zval::Bool(false);
+        };
+        const S_IFMT: i64 = 0o170000;
+        if st.mode & S_IFMT == 0o120000 {
+            if !allow_links && d.flags & SPL_FILE_DIR_FOLLOW_SYMLINKS == 0 {
+                return Zval::Bool(false);
+            }
+            return match fs::do_stat(vm, full.as_bytes(), true) {
+                Some(t) => Zval::Bool(t.mode & S_IFMT == 0o040000),
+                None => Zval::Bool(false),
+            };
+        }
+        Zval::Bool(st.mode & S_IFMT == 0o040000)
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn rdi_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let info = with_fs(&o, |d| {
+        (
+            d.file_name(),
+            d.entry_name().map(|n| n.to_vec()),
+            d.flags,
+            d.sub_path.clone(),
+            d.info_class.clone(),
+            d.file_class.clone(),
+        )
+    });
+    let Some((Some(full), Some(entry), flags, sub_path, info_class, file_class)) = info else {
+        return Zval::Null;
+    };
+    let ce = o.ce().clone();
+    let Some(sub) = vm.instantiate(&ce) else {
+        return Zval::Null;
+    };
+    let ctor = Zval::Str(full.clone());
+    vm.call_method_by_name(
+        &Zval::Obj(sub.clone()),
+        b"__construct",
+        vec![ctor, Zval::Long(flags)],
+    );
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    let slash = if flags & SPL_FILE_DIR_UNIXPATHS != 0 {
+        b'/'
+    } else {
+        std::path::MAIN_SEPARATOR as u8
+    };
+    let new_sub = match sub_path {
+        Some(sp) if !sp.is_empty() => {
+            let mut v = sp.to_vec();
+            v.push(slash);
+            v.extend_from_slice(&entry);
+            ZStr::new(v)
+        }
+        _ => ZStr::from_slice(&entry),
+    };
+    with_fs(&sub, |d| {
+        d.sub_path = Some(new_sub);
+        d.info_class = info_class;
+        d.file_class = file_class;
+    });
+    Zval::Obj(sub)
+}
+
+fn rdi_get_sub_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| match &d.sub_path {
+        Some(s) => Zval::Str(s.clone()),
+        None => Zval::empty_str(),
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn rdi_get_sub_pathname(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        let slash = if d.flags & SPL_FILE_DIR_UNIXPATHS != 0 {
+            b'/'
+        } else {
+            std::path::MAIN_SEPARATOR as u8
+        };
+        let entry = d.entry_name().unwrap_or(b"").to_vec();
+        match &d.sub_path {
+            Some(sp) => {
+                let mut v = sp.to_vec();
+                v.push(slash);
+                v.extend_from_slice(&entry);
+                Zval::Str(ZStr::new(v))
+            }
+            None => Zval::Str(ZStr::from_slice(&entry)),
+        }
+    })
+    .unwrap_or(Zval::Null)
+}
+
+// ---- GlobIterator ---------------------------------------------------------------------------
+
+fn glob_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    fs_construct(vm, args, DIT_CTOR_FLAGS | DIT_CTOR_GLOB)
+}
+
+fn glob_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        if !d.glob {
+            vm.plain_error("GlobIterator is not initialized");
+            return Zval::Null;
+        }
+        Zval::Long(d.dir_names.len() as i64)
+    })
+    .unwrap_or(Zval::Null)
+}
+
+// ---- SplFileObject --------------------------------------------------------------------------
+
+/// `spl_filesystem_file_free_line`.
+fn free_line(d: &mut FsData) {
+    d.current_line = None;
+    d.current_zval = None;
+}
+
+fn cannot_read(vm: &mut Vm, d: &FsData) -> Zval {
+    let name = d.file_name.as_ref().map(|n| n.to_string_lossy()).unwrap_or_default();
+    vm.throw_error("RuntimeException", format!("Cannot read from file {name}"));
+    Zval::Null
+}
+
+/// The open stream, or the "Object not initialized" error.
+fn stream_mut<'a>(
+    vm: &mut Vm,
+    d: &'a FsData,
+) -> Option<std::cell::RefMut<'a, Stream>> {
+    let Some(Zval::Resource(r)) = &d.stream else {
+        vm.plain_error("Object not initialized");
+        return None;
+    };
+    Some(std::cell::RefMut::map(r.kind.borrow_mut(), |k| match k {
+        ResourceKind::Stream(s) => s,
+        _ => unreachable!(),
+    }))
+}
+
+/// `spl_filesystem_file_read_ex`: read one line into `current_line`.
+fn read_ex(vm: &mut Vm, d: &mut FsData, silent: bool, line_add: i64, csv: bool) -> bool {
+    free_line(d);
+    let eof = {
+        let Some(s) = stream_mut(vm, d) else {
+            return false;
+        };
+        s.eof
+    };
+    if eof {
+        if !silent {
+            cannot_read(vm, d);
+        }
+        return false;
+    }
+    let maxlen = d.max_line_len;
+    let buf = {
+        let Some(mut s) = stream_mut(vm, d) else {
+            return false;
+        };
+        if maxlen > 0 {
+            s.get_line(maxlen as usize + 1, vm)
+        } else {
+            // grow mode: no cap (streams.c:1030 reads chunk_size at a time)
+            s.get_line(usize::MAX, vm)
+        }
+    };
+    match buf {
+        None => d.current_line = Some(ZStr::empty()),
+        Some(mut b) => {
+            if !csv && d.flags & SPL_FILE_OBJECT_DROP_NEW_LINE != 0 {
+                if b.last() == Some(&b'\n') {
+                    b.pop();
+                    if b.last() == Some(&b'\r') {
+                        b.pop();
+                    }
+                }
+            }
+            d.current_line = Some(ZStr::new(b));
+        }
+    }
+    d.current_line_num += line_add;
+    true
+}
+
+fn is_line_empty(d: &FsData) -> bool {
+    let line = d.current_line.as_ref().map(|s| s.as_bytes()).unwrap_or(b"");
+    line.is_empty()
+        || (d.flags & SPL_FILE_OBJECT_READ_CSV != 0
+            && d.flags & SPL_FILE_OBJECT_DROP_NEW_LINE != 0
+            && (line == b"\n" || line == b"\r\n"))
+}
+
+fn read_line_ex(vm: &mut Vm, o: &ZObj, silent: bool) -> bool {
+    let csv = with_fs(o, |d| d.flags & SPL_FILE_OBJECT_READ_CSV != 0).unwrap_or(false);
+    if csv {
+        let (delim, encl, esc) = with_fs(o, |d| (d.delimiter, d.enclosure, d.escape)).unwrap();
+        return read_csv(vm, o, delim, encl, esc, silent);
+    }
+    // a subclass overriding getCurrentLine() drives the read
+    let overridden = with_fs(o, |d| {
+        if !d.user_get_current_line {
+            d.user_get_current_line = true;
+        }
+        o.ce()
+            .methods
+            .get(b"getcurrentline")
+            .and_then(|f| f.scope)
+            .is_some_and(|id| class_by_id(id).lcname.as_bytes() != b"splfileobject")
+    })
+    .unwrap_or(false);
+    if overridden {
+        let eof = with_fs(o, |d| {
+            free_line(d);
+            d.stream.is_some() && {
+                let mut s = stream_mut(vm, d);
+                s.as_ref().map(|s| s.eof).unwrap_or(true)
+            }
+        })
+        .unwrap_or(true);
+        if eof {
+            if !silent {
+                with_fs(o, |d| cannot_read(vm, d));
+            }
+            return false;
+        }
+        let r = vm.call_method_by_name(&Zval::Obj(o.clone()), b"getcurrentline", vec![]);
+        let Some(v) = r else {
+            return false;
+        };
+        let line = match v {
+            Zval::Str(s) => s,
+            other => {
+                vm.type_error(format!(
+                    "{}::getCurrentLine(): Return value must be of type string, {} returned",
+                    o.class_name().to_string_lossy(),
+                    other.value_name()
+                ));
+                return false;
+            }
+        };
+        with_fs(o, |d| {
+            if d.current_line.is_some() || d.current_zval.is_some() {
+                d.current_line_num += 1;
+            }
+            free_line(d);
+            d.current_line = Some(line);
+        });
+        return true;
+    }
+    let d_line_add = with_fs(o, |d| if d.current_line.is_some() { 1 } else { 0 }).unwrap_or(0);
+    with_fs(o, |d| read_ex(vm, d, silent, d_line_add, false)).unwrap_or(false)
+}
+
+fn read_line(vm: &mut Vm, o: &ZObj, silent: bool) -> bool {
+    let mut ret = read_line_ex(vm, o, silent);
+    loop {
+        let skip = with_fs(o, |d| {
+            d.flags & SPL_FILE_OBJECT_SKIP_EMPTY != 0 && is_line_empty(d)
+        })
+        .unwrap_or(false);
+        if !skip || !ret {
+            break;
+        }
+        with_fs(o, |d| free_line(d));
+        ret = read_line_ex(vm, o, silent);
+    }
+    ret
+}
+
+/// `spl_filesystem_file_read_csv`.
+fn read_csv(vm: &mut Vm, o: &ZObj, delim: u8, encl: u8, esc: i32, silent: bool) -> bool {
+    loop {
+        let ok = with_fs(o, |d| read_ex(vm, d, silent, 1, true)).unwrap_or(false);
+        if !ok {
+            return false;
+        }
+        let skip = with_fs(o, |d| {
+            is_line_empty(d) && d.flags & SPL_FILE_OBJECT_SKIP_EMPTY != 0
+        })
+        .unwrap_or(false);
+        if !skip {
+            break;
+        }
+    }
+    let line = with_fs(o, |d| d.current_line.clone()).flatten().unwrap_or_default();
+    let mut s = with_fs(o, |d| stream_mut(vm, d)).flatten();
+    let values = super::csv::php_fgetcsv_stream(vm, &mut s, delim, encl, esc, line.to_vec());
+    drop(s);
+    let values = values.unwrap_or_else(super::csv::php_bc_fgetcsv_empty_line);
+    with_fs(o, |d| {
+        d.current_zval = Some(Zval::arr(values));
+    });
+    true
+}
+
+fn file_rewind(vm: &mut Vm, o: &ZObj) -> bool {
+    let ok = with_fs(o, |d| {
+        let Some(mut s) = stream_mut(vm, d) else {
+            return None;
+        };
+        Some(s.seek(0, 0))
+    })
+    .flatten();
+    let Some(ok) = ok else {
+        return false;
+    };
+    if !ok {
+        let name = with_fs(o, |d| d.file_name.as_ref().map(|n| n.to_string_lossy()))
+            .flatten()
+            .unwrap_or_default();
+        vm.throw_error("RuntimeException", format!("Cannot rewind file {name}"));
+        return false;
+    }
+    with_fs(o, |d| {
+        free_line(d);
+        d.current_line_num = 0;
+    });
+    if with_fs(o, |d| d.flags & SPL_FILE_OBJECT_READ_AHEAD != 0).unwrap_or(false) {
+        read_line(vm, o, true);
+    }
+    true
+}
+
+/// `spl_filesystem_file_open`.
+fn file_open(vm: &mut Vm, d: &mut FsData, use_include_path: bool) -> bool {
+    d.ty = FsType::File;
+    let name = d.file_name.clone().unwrap_or_default();
+    // directories are refused before the open
+    if fs::do_stat(vm, name.as_bytes(), true).is_some_and(|b| b.mode & 0o170000 == 0o040000) {
+        d.open_mode = ZStr::empty();
+        d.file_name = None;
+        vm.throw_error("LogicException", "Cannot use SplFileObject with directories");
+        return false;
+    }
+    let mode = d.open_mode.clone();
+    let path = name.to_vec();
+    let z = match open_stream(vm, &path, mode.as_bytes(), use_include_path) {
+        Some(z) => z,
+        None => {
+            vm.throw_error(
+                "RuntimeException",
+                format!("{}", vm.last_warning_text().unwrap_or_default()),
+            );
+            return false;
+        }
+    };
+    d.stream = Some(z);
+    d.orig_path = Some(ZStr::from_slice(&path));
+    let mut p = path.clone();
+    // the path is the directory part of the stream's orig_path
+    if p.len() > 1 && p.ends_with(b"/") {
+        p.pop();
+    }
+    while p.len() > 1 && !p.ends_with(b"/") {
+        p.pop();
+    }
+    if !p.is_empty() {
+        p.pop();
+    }
+    d.path = Some(ZStr::new(p));
+    true
+}
+
+/// Open a stream the way `php_stream_open_wrapper_ex` would, without leaving
+/// a resource behind in the user's scope.
+fn open_stream(vm: &mut Vm, path: &[u8], mode: &[u8], _use_include_path: bool) -> Option<Zval> {
+    let Some((r, w, opts)) = super::streams::parse_mode(mode) else {
+        vm.warn(format!(
+            "SplFileObject::__construct({}): Failed to open stream: `{}' is not a valid mode for fopen",
+            String::from_utf8_lossy(path),
+            String::from_utf8_lossy(mode)
+        ));
+        return None;
+    };
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with(b"php://") || lower.starts_with(b"data:") {
+        // php://memory, php://temp and data:// need the wrapper machinery
+        let o = super::streams::open_wrapper_pub(vm, path, mode, r, w, "SplFileObject")?;
+        return Some(make_resource(
+            vm,
+            ResourceKind::Stream(Stream {
+                data: o.data,
+                path: ZStr::from_slice(path),
+                mode: o.mode,
+                readable: r,
+                writable: w,
+                eof: false,
+                position: 0,
+                stream_type: o.stream_type,
+                wrapper_type: o.wrapper_type,
+                wrapper_data: o.wrapper_data,
+                rbuf: Vec::new(),
+                readpos: 0,
+                writepos: 0,
+                pending_read: None,
+                buffered: false,
+                context: None,
+                persistent: false,
+            }),
+        ));
+    }
+    let mut opts2 = std::fs::OpenOptions::new();
+    opts2
+        .read(r)
+        .write(w)
+        .truncate(mode.starts_with(b"w"))
+        .create(mode.starts_with(b"w") || mode.starts_with(b"a") || mode.starts_with(b"c"));
+    if mode.starts_with(b"x") {
+        opts2.create_new(true);
+    }
+    let _ = opts;
+    match opts2.open(std::ffi::OsStr::from_bytes(&fs::abs_path(vm, path))) {
+        Ok(f) => Some(make_resource(
+            vm,
+            ResourceKind::Stream(Stream {
+                data: StreamData::File(f),
+                path: ZStr::from_slice(path),
+                mode: ZStr::from_slice(mode),
+                readable: r,
+                writable: w,
+                eof: false,
+                position: 0,
+                stream_type: "STDIO",
+                wrapper_type: Some("plainfile"),
+                wrapper_data: None,
+                rbuf: Vec::new(),
+                readpos: 0,
+                writepos: 0,
+                pending_read: None,
+                buffered: false,
+                context: None,
+                persistent: false,
+            }),
+        )),
+        Err(e) => {
+            let code = e.raw_os_error().unwrap_or(0);
+            vm.warn(format!(
+                "SplFileObject::__construct({}): Failed to open stream: {}",
+                String::from_utf8_lossy(path),
+                super::streams::os_error_text(code)
+            ));
+            None
+        }
+    }
+}
+
+fn file_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let name = vm.zval_to_bytes_silent(&arg(args, 0));
+    let mode = if has_arg(args, 1) {
+        vm.zval_to_bytes_silent(&arg(args, 1))
+    } else {
+        b"r".to_vec()
+    };
+    let already = with_fs(&o, |d| d.stream.is_some()).unwrap_or(false);
+    if already {
+        vm.plain_error("Cannot call constructor twice");
+        return Zval::Null;
+    }
+    with_fs(&o, |d| {
+        d.open_mode = ZStr::from_slice(&mode);
+        d.file_name = Some(ZStr::from_slice(&name));
+    });
+    let ok = with_fs(&o, |d| file_open(vm, d, false)).unwrap_or(false);
+    let _ = ok;
+    Zval::Null
+}
+
+fn temp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let max_memory = if has_arg(args, 0) {
+        crate::vm::ops::to_long(&arg(args, 0))
+    } else {
+        2 * 1024 * 1024
+    };
+    let already = with_fs(&o, |d| d.stream.is_some()).unwrap_or(false);
+    if already {
+        vm.plain_error("Cannot call constructor twice");
+        return Zval::Null;
+    }
+    let name: Vec<u8> = if max_memory < 0 {
+        b"php://memory".to_vec()
+    } else if has_arg(args, 0) {
+        format!("php://temp/maxmemory:{max_memory}").into_bytes()
+    } else {
+        b"php://temp".to_vec()
+    };
+    with_fs(&o, |d| {
+        d.file_name = Some(ZStr::from_slice(&name));
+        d.open_mode = ZStr::from("wb");
+    });
+    let ok = with_fs(&o, |d| file_open(vm, d, false)).unwrap_or(false);
+    if ok {
+        with_fs(&o, |d| d.path = Some(ZStr::empty()));
+    }
+    Zval::Null
+}
+
+fn file_rewind_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    file_rewind(vm, &o);
+    Zval::Null
+}
+
+fn file_eof(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        let Some(s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        Zval::Bool(s.eof)
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    if with_fs(&o, |d| d.flags & SPL_FILE_OBJECT_READ_AHEAD != 0).unwrap_or(false) {
+        return with_fs(&o, |d| {
+            Zval::Bool(d.current_line.is_some() || d.current_zval.is_some())
+        })
+        .unwrap_or(Zval::Null);
+    }
+    with_fs(&o, |d| {
+        if d.stream.is_none() {
+            return Zval::Bool(false);
+        }
+        let Some(s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        Zval::Bool(!s.eof)
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_fgets(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    if with_fs(&o, |d| d.stream.is_none()).unwrap_or(true) {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    }
+    let ok = with_fs(&o, |d| read_ex(vm, d, false, 1, false)).unwrap_or(false);
+    if !ok {
+        return Zval::Null;
+    }
+    with_fs(&o, |d| match &d.current_line {
+        Some(s) => Zval::Str(s.clone()),
+        None => Zval::empty_str(),
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    if with_fs(&o, |d| d.stream.is_none()).unwrap_or(true) {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    }
+    let none = with_fs(&o, |d| d.current_line.is_none() && d.current_zval.is_none()).unwrap_or(true);
+    if none {
+        read_line(vm, &o, true);
+    }
+    with_fs(&o, |d| {
+        let csv = d.flags & SPL_FILE_OBJECT_READ_CSV != 0;
+        if d.current_line.is_some() && (!csv || d.current_zval.is_none()) {
+            Zval::Str(d.current_line.clone().unwrap())
+        } else if let Some(z) = &d.current_zval {
+            z.clone()
+        } else {
+            Zval::Bool(false)
+        }
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| Zval::Long(d.current_line_num)).unwrap_or(Zval::Null)
+}
+
+fn file_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    if with_fs(&o, |d| d.stream.is_none()).unwrap_or(true) {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    }
+    let read_ahead = with_fs(&o, |d| {
+        free_line(d);
+        d.flags & SPL_FILE_OBJECT_READ_AHEAD != 0
+    })
+    .unwrap_or(false);
+    if read_ahead {
+        read_line(vm, &o, true);
+    }
+    with_fs(&o, |d| d.current_line_num += 1);
+    Zval::Null
+}
+
+fn file_set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let f = crate::vm::ops::to_long(&arg(args, 0));
+    with_fs(&o, |d| d.flags = f);
+    Zval::Null
+}
+
+fn file_get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| Zval::Long(d.flags & SPL_FILE_OBJECT_MASK)).unwrap_or(Zval::Null)
+}
+
+fn file_set_max_line_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let n = crate::vm::ops::to_long(&arg(args, 0));
+    if n < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    with_fs(&o, |d| d.max_line_len = n);
+    Zval::Null
+}
+
+fn file_get_max_line_len(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| Zval::Long(d.max_line_len)).unwrap_or(Zval::Null)
+}
+
+fn file_has_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _ = vm;
+    Zval::Bool(false)
+}
+
+fn file_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _ = vm;
+    Zval::Null
+}
+
+/// `spl_csv_enclosure_param_handling` / `php_csv_handle_escape_argument`.
+fn csv_escape(vm: &mut Vm, v: Option<Zval>, argno: usize, d: &FsData) -> Option<i32> {
+    match v {
+        None => {
+            if d.is_escape_default {
+                let (file, line) = vm.current_location();
+                vm.error_at(
+                    crate::vm::E::DEPRECATED,
+                    "the $escape parameter must be provided, as its default value will change, either explicitly or via SplFileObject::setCsvControl()",
+                    file,
+                    line,
+                );
+                if vm.exception.is_some() {
+                    return None;
+                }
+            }
+            Some(d.escape)
+        }
+        Some(v) => super::csv::handle_escape_pub(vm, Some(v), argno, "fgetcsv"),
+    }
+}
+
+fn file_fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let (mut delim, mut encl, esc) = with_fs(&o, |d| (d.delimiter, d.enclosure, d.escape)).unwrap();
+    if has_arg(args, 0) && !matches!(arg(args, 0), Zval::Null) {
+        let b = vm.zval_to_bytes_silent(&arg(args, 0));
+        if b.len() != 1 {
+            vm.arg_value_error(1, "must be a single character");
+            return Zval::Null;
+        }
+        delim = b[0];
+    }
+    if has_arg(args, 1) && !matches!(arg(args, 1), Zval::Null) {
+        let b = vm.zval_to_bytes_silent(&arg(args, 1));
+        if b.len() != 1 {
+            vm.arg_value_error(2, "must be a single character");
+            return Zval::Null;
+        }
+        encl = b[0];
+    }
+    let esc = {
+        let d = with_fs(&o, |d| (d.escape, d.is_escape_default)).unwrap();
+        let mut tmp = FsData::new(FsType::File);
+        tmp.escape = d.0;
+        tmp.is_escape_default = d.1;
+        match csv_escape(vm, has_arg(args, 2).then(|| arg(args, 2)), 3, &tmp) {
+            Some(e) => e,
+            None => return Zval::Null,
+        }
+    };
+    let _ = esc;
+    if with_fs(&o, |d| d.stream.is_none()).unwrap_or(true) {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    }
+    if !read_csv(vm, &o, delim, encl, esc, true) {
+        return Zval::Bool(false);
+    }
+    with_fs(&o, |d| d.current_zval.clone()).flatten().unwrap_or(Zval::Bool(false))
+}
+
+fn file_fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let Some(fields) = arg(args, 0).as_arr().cloned() else {
+        vm.arg_type_error(1, "must be of type array");
+        return Zval::Null;
+    };
+    let (mut delim, mut encl) = with_fs(&o, |d| (d.delimiter, d.enclosure)).unwrap();
+    if has_arg(args, 1) && !matches!(arg(args, 1), Zval::Null) {
+        let b = vm.zval_to_bytes_silent(&arg(args, 1));
+        if b.len() != 1 {
+            vm.arg_value_error(2, "must be a single character");
+            return Zval::Null;
+        }
+        delim = b[0];
+    }
+    if has_arg(args, 2) && !matches!(arg(args, 2), Zval::Null) {
+        let b = vm.zval_to_bytes_silent(&arg(args, 2));
+        if b.len() != 1 {
+            vm.arg_value_error(3, "must be a single character");
+            return Zval::Null;
+        }
+        encl = b[0];
+    }
+    let (esc_def, esc_val) = with_fs(&o, |d| (d.is_escape_default, d.escape)).unwrap();
+    let mut tmp = FsData::new(FsType::File);
+    tmp.escape = esc_val;
+    tmp.is_escape_default = esc_def;
+    let esc = match csv_escape(vm, has_arg(args, 3).then(|| arg(args, 3)), 4, &tmp) {
+        Some(e) => e,
+        None => return Zval::Null,
+    };
+    let eol = if has_arg(args, 4) && !matches!(arg(args, 4), Zval::Null) {
+        vm.zval_to_bytes_silent(&arg(args, 4))
+    } else {
+        b"\n".to_vec()
+    };
+    let line = super::csv::build_csv_line(vm, &fields, delim, encl, esc, &eol);
+    let Some(mut s) = with_fs(&o, |d| stream_mut(vm, d)).flatten() else {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    };
+    match s.write(&line, vm) {
+        Some(n) => Zval::Long(n as i64),
+        None => Zval::Bool(false),
+    }
+}
+
+fn file_set_csv_control(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let mut delim = b',';
+    let mut encl = b'"';
+    if has_arg(args, 0) && !matches!(arg(args, 0), Zval::Null) {
+        let b = vm.zval_to_bytes_silent(&arg(args, 0));
+        if b.len() != 1 {
+            vm.arg_value_error(1, "must be a single character");
+            return Zval::Null;
+        }
+        delim = b[0];
+    }
+    if has_arg(args, 1) && !matches!(arg(args, 1), Zval::Null) {
+        let b = vm.zval_to_bytes_silent(&arg(args, 1));
+        if b.len() != 1 {
+            vm.arg_value_error(2, "must be a single character");
+            return Zval::Null;
+        }
+        encl = b[0];
+    }
+    let esc = match super::csv::handle_escape_pub(vm, has_arg(args, 2).then(|| arg(args, 2)), 3, "setCsvControl") {
+        Some(e) => e,
+        None => return Zval::Null,
+    };
+    let explicit = has_arg(args, 2);
+    with_fs(&o, |d| {
+        if explicit {
+            d.is_escape_default = false;
+        }
+        d.delimiter = delim;
+        d.enclosure = encl;
+        d.escape = esc;
+    });
+    Zval::Null
+}
+
+fn file_get_csv_control(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        let mut a = ZArray::new();
+        a.set(Key::Int(0), Zval::Str(ZStr::from(vec![d.delimiter])));
+        a.set(Key::Int(1), Zval::Str(ZStr::from(vec![d.enclosure])));
+        a.set(
+            Key::Int(2),
+            Zval::Str(ZStr::from(if d.escape == NO_ESCAPE {
+                Vec::new()
+            } else {
+                vec![d.escape as u8]
+            })),
+        );
+        Zval::arr(a)
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_flock(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let op = crate::vm::ops::to_long(&arg(args, 0));
+    if with_fs(&o, |d| d.stream.is_none()).unwrap_or(true) {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    }
+    super::streams::flock_stream(vm, &o, op, has_arg(args, 1).then(|| arg(args, 1)))
+}
+
+fn file_fflush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        let Some(mut s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        Zval::Bool(s.flush())
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_ftell(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        let Some(mut s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        match s.tell() {
+            Some(p) => Zval::Long(p as i64),
+            None => Zval::Bool(false),
+        }
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let pos = crate::vm::ops::to_long(&arg(args, 0));
+    let whence = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        0
+    };
+    with_fs(&o, |d| {
+        free_line(d);
+        let Some(mut s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        Zval::Long(if s.seek(pos, whence) { 0 } else { -1 })
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_fgetc(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        free_line(d);
+        let Some(mut s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        match s.read_some(1, vm) {
+            Some(b) if b.is_empty() => Zval::Bool(false),
+            Some(b) => {
+                if b[0] == b'\n' {
+                    d.current_line_num += 1;
+                }
+                Zval::Str(ZStr::new(b))
+            }
+            None => Zval::Bool(false),
+        }
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_fpassthru(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let mut out = Vec::new();
+    with_fs(&o, |d| {
+        let Some(mut s) = stream_mut(vm, d) else {
+            return;
+        };
+        loop {
+            match s.read_some(8192, vm) {
+                Some(b) if b.is_empty() => break,
+                Some(b) => out.extend_from_slice(&b),
+                None => break,
+            }
+        }
+    });
+    let n = out.len();
+    vm.output_write(&out);
+    Zval::Long(n as i64)
+}
+
+fn file_fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let mut data = vm.zval_to_bytes_silent(&arg(args, 0));
+    if has_arg(args, 1) && !matches!(arg(args, 1), Zval::Null) {
+        let l = crate::vm::ops::to_long(&arg(args, 1));
+        data.truncate(if l < 0 { 0 } else { l as usize });
+    }
+    if data.is_empty() {
+        return Zval::Long(0);
+    }
+    with_fs(&o, |d| {
+        let Some(mut s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        match s.write(&data, vm) {
+            Some(n) => Zval::Long(n as i64),
+            None => Zval::Bool(false),
+        }
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let len = crate::vm::ops::to_long(&arg(args, 0));
+    if len <= 0 {
+        vm.arg_value_error(1, "must be greater than 0");
+        return Zval::Null;
+    }
+    with_fs(&o, |d| {
+        let Some(mut s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        match s.read_some(len as usize, vm) {
+            Some(b) => Zval::Str(ZStr::new(b)),
+            None => Zval::Bool(false),
+        }
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_fstat(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    with_fs(&o, |d| {
+        let Some(s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        let StreamData::File(f) = &s.data else {
+            vm.warn("fstat(): stat failed");
+            return Zval::Bool(false);
+        };
+        match f.metadata() {
+            Ok(md) => {
+                let b = fs::StatBuf::of(&md);
+                Zval::arr(b.to_array())
+            }
+            Err(_) => {
+                vm.warn("fstat(): stat failed");
+                Zval::Bool(false)
+            }
+        }
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let size = crate::vm::ops::to_long(&arg(args, 0));
+    if size < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    with_fs(&o, |d| {
+        let name = d.file_name.as_ref().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let Some(mut s) = stream_mut(vm, d) else {
+            return Zval::Null;
+        };
+        match &mut s.data {
+            StreamData::File(f) => {
+                let r = f.set_len(size as u64);
+                Zval::Bool(r.is_ok())
+            }
+            _ => {
+                vm.throw_error("LogicException", format!("Can't truncate file {name}"));
+                Zval::Null
+            }
+        }
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn file_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let line_pos = crate::vm::ops::to_long(&arg(args, 0));
+    if line_pos < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    if with_fs(&o, |d| d.stream.is_none()).unwrap_or(true) {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    }
+    if !file_rewind(vm, &o) {
+        return Zval::Null;
+    }
+    let mut i = 0;
+    while i < line_pos {
+        if !read_line(vm, &o, true) {
+            return Zval::Null;
+        }
+        i += 1;
+    }
+    if line_pos > 0 && with_fs(&o, |d| d.flags & SPL_FILE_OBJECT_READ_AHEAD == 0).unwrap_or(false) {
+        with_fs(&o, |d| {
+            d.current_line_num += 1;
+            free_line(d);
+        });
+    }
+    Zval::Null
+}
+
+fn file_to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    if with_fs(&o, |d| d.stream.is_none()).unwrap_or(true) {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    }
+    if with_fs(&o, |d| d.current_line.is_none()).unwrap_or(false) {
+        if !read_line(vm, &o, false) {
+            return Zval::Null;
+        }
+    }
+    with_fs(&o, |d| match &d.current_line {
+        Some(s) => Zval::Str(s.clone()),
+        None => Zval::empty_str(),
+    })
+    .unwrap_or(Zval::Null)
+}
+
+// ---- class tables ---------------------------------------------------------------------------
+
+const INFO_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
+    ("__construct", info_construct),
+    ("getpath", get_path),
+    ("getfilename", get_filename),
+    ("getbasename", get_basename),
+    ("getextension", get_extension),
+    ("getpathname", get_pathname),
+    ("getperms", stat_method(StatKind::Perms)),
+    ("getinode", stat_method(StatKind::Inode)),
+    ("getsize", stat_method(StatKind::Size)),
+    ("getowner", stat_method(StatKind::Owner)),
+    ("getgroup", stat_method(StatKind::Group)),
+    ("getatime", stat_method(StatKind::ATime)),
+    ("getmtime", stat_method(StatKind::MTime)),
+    ("getctime", stat_method(StatKind::CTime)),
+    ("gettype", stat_method(StatKind::Type)),
+    ("iswritable", stat_method(StatKind::IsW)),
+    ("isreadable", stat_method(StatKind::IsR)),
+    ("isexecutable", stat_method(StatKind::IsX)),
+    ("isfile", stat_method(StatKind::IsFile)),
+    ("isdir", stat_method(StatKind::IsDir)),
+    ("islink", stat_method(StatKind::IsLink)),
+    ("getlinktarget", get_link_target),
+    ("getrealpath", get_real_path),
+    ("getfileinfo", get_file_info),
+    ("getpathinfo", get_path_info),
+    ("openfile", open_file),
+    ("setfileclass", set_file_class),
+    ("setinfoclass", set_info_class),
+    ("__tostring", to_string),
+    ("__debuginfo", debug_info),
+    ("_bad_state_ex", bad_state_ex),
+];
+
+fn open_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    let mode = if has_arg(args, 0) {
+        vm.zval_to_bytes_silent(&arg(args, 0))
+    } else {
+        b"r".to_vec()
+    };
+    let name = with_fs(&o, |d| d.file_name());
+    let class = with_fs(&o, |d| d.file_class.to_string()).unwrap_or_default();
+    let Some(Some(name)) = name else {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    };
+    let Some(ce) = vm.find_class(class.as_bytes()) else {
+        return Zval::Null;
+    };
+    let Some(n) = vm.instantiate(&ce) else {
+        return Zval::Null;
+    };
+    if ce.lcname.as_bytes() == b"splfileobject" {
+        with_fs(&n, |d| {
+            d.file_name = Some(name.clone());
+            d.open_mode = ZStr::from_slice(&mode);
+        });
+        with_fs(&n, |d| file_open(vm, d, false));
+    } else {
+        vm.call_method_by_name(
+            &Zval::Obj(n.clone()),
+            b"__construct",
+            vec![Zval::Str(name), Zval::Str(ZStr::from_slice(&mode))],
+        );
+    }
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    Zval::Obj(n)
+}
+
+const DIR_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
+    ("__construct", dir_construct),
+    ("getfilename", get_filename),
+    ("getextension", get_extension),
+    ("getbasename", get_basename),
+    ("isdot", dir_is_dot),
+    ("rewind", dir_rewind),
+    ("valid", dir_valid),
+    ("key", dir_key),
+    ("current", dir_current),
+    ("next", dir_next),
+    ("seek", dir_seek),
+    ("__tostring", dir_to_string),
+];
+
+fn dir_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    fs_construct(vm, args, 0)
+}
+
+const FS_ITER_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
+    ("__construct", fs_dir_construct),
+    ("rewind", fs_dir_rewind),
+    ("key", fs_dir_key),
+    ("current", fs_dir_current),
+    ("getflags", fs_get_flags),
+    ("setflags", fs_set_flags),
+];
+
+const RDI_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
+    ("__construct", rdi_construct),
+    ("haschildren", rdi_has_children),
+    ("getchildren", rdi_get_children),
+    ("getsubpath", rdi_get_sub_path),
+    ("getsubpathname", rdi_get_sub_pathname),
+];
+
+const GLOB_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
+    ("__construct", glob_construct),
+    ("count", glob_count),
+];
+
+const FILE_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
+    ("__construct", file_construct),
+    ("rewind", file_rewind_m),
+    ("eof", file_eof),
+    ("valid", file_valid),
+    ("fgets", file_fgets),
+    ("fread", file_fread),
+    ("fgetcsv", file_fgetcsv),
+    ("fputcsv", file_fputcsv),
+    ("setcsvcontrol", file_set_csv_control),
+    ("getcsvcontrol", file_get_csv_control),
+    ("flock", file_flock),
+    ("fflush", file_fflush),
+    ("ftell", file_ftell),
+    ("fseek", file_fseek),
+    ("fgetc", file_fgetc),
+    ("fpassthru", file_fpassthru),
+    ("fwrite", file_fwrite),
+    ("fstat", file_fstat),
+    ("ftruncate", file_ftruncate),
+    ("current", file_current),
+    ("key", file_key),
+    ("next", file_next),
+    ("setflags", file_set_flags),
+    ("getflags", file_get_flags),
+    ("setmaxlinelen", file_set_max_line_len),
+    ("getmaxlinelen", file_get_max_line_len),
+    ("haschildren", file_has_children),
+    ("getchildren", file_get_children),
+    ("seek", file_seek),
+    ("getcurrentline", file_fgets),
+    ("__tostring", file_to_string),
+];
+
+const TEMP_METHODS: &[(&str, crate::func::BuiltinFn)] = &[("__construct", temp_construct)];
+
+fn class(
+    name: &'static str,
+    methods: &'static [(&'static str, crate::func::BuiltinFn)],
+    create: fn(&mut Vm, &Rc<ClassEntry>) -> Extra,
+) -> BuiltinClass {
+    BuiltinClass {
+        name,
+        methods,
+        create: Some(create),
+        no_new: false,
+        no_clone: false,
+        inherit_to_implementors: false,
+        on_inherit: None,
+    }
+}
+
+pub static SPL_FILE_INFO: BuiltinClass = class("splfileinfo", INFO_METHODS, create_info);
+pub static DIRECTORY_ITERATOR: BuiltinClass = class("directoryiterator", DIR_METHODS, create_dir);
+pub static FILESYSTEM_ITERATOR: BuiltinClass =
+    class("filesystemiterator", FS_ITER_METHODS, create_dir);
+pub static RECURSIVE_DIRECTORY_ITERATOR: BuiltinClass =
+    class("recursivedirectoryiterator", RDI_METHODS, create_dir);
+pub static GLOB_ITERATOR: BuiltinClass = class("globiterator", GLOB_METHODS, create_dir);
+pub static SPL_FILE_OBJECT: BuiltinClass = class("splfileobject", FILE_METHODS, create_file);
+pub static SPL_TEMP_FILE_OBJECT: BuiltinClass =
+    class("spltempfileobject", TEMP_METHODS, create_file);
+
+/// True when the class uses the native filesystem iterator protocol.
+pub(crate) fn is_fs_object(o: &ZObj) -> bool {
+    is_fs(o)
+}

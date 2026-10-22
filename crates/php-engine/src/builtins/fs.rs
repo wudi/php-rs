@@ -51,7 +51,7 @@ fn os_path(b: &[u8]) -> &std::ffi::OsStr {
 }
 
 /// PHP resolves relative paths against the VM cwd, not the process cwd.
-fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
+pub(crate) fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
     // an empty path is the cwd, same as "." (vcwd_realpath)
     if p.starts_with(b"/") {
         p.to_vec()
@@ -68,7 +68,7 @@ fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
 // ---- Group A: path strings (string.c:php_basename, zend_compile.c:zend_dirname) ----
 
 /// php_basename (string.c:1368), ASCII-compatible locale path only.
-fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
+pub(crate) fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
     if s.is_empty() {
         return Vec::new();
     }
@@ -92,7 +92,7 @@ fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
 
 /// zend_dirname (zend_compile.c:2177): mutates `path` in place and returns the
 /// new length. One level only; the caller loops for `$levels`.
-fn zend_dirname(path: &mut Vec<u8>) -> usize {
+pub(crate) fn zend_dirname(path: &mut Vec<u8>) -> usize {
     let len = path.len();
     if len == 0 {
         return 0;
@@ -518,19 +518,19 @@ fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// Cached `stat` result. Keyed by the path string PHP was given.
 #[derive(Clone, Copy)]
 pub struct StatBuf {
-    dev: i64,
-    ino: i64,
-    mode: i64,
-    nlink: i64,
-    uid: i64,
-    gid: i64,
-    rdev: i64,
-    size: i64,
-    atime: i64,
-    mtime: i64,
-    ctime: i64,
-    blksize: i64,
-    blocks: i64,
+    pub(crate) dev: i64,
+    pub(crate) ino: i64,
+    pub(crate) mode: i64,
+    pub(crate) nlink: i64,
+    pub(crate) uid: i64,
+    pub(crate) gid: i64,
+    pub(crate) rdev: i64,
+    pub(crate) size: i64,
+    pub(crate) atime: i64,
+    pub(crate) mtime: i64,
+    pub(crate) ctime: i64,
+    pub(crate) blksize: i64,
+    pub(crate) blocks: i64,
 }
 
 fn stat_of(md: &std::fs::Metadata) -> StatBuf {
@@ -552,7 +552,7 @@ fn stat_of(md: &std::fs::Metadata) -> StatBuf {
 }
 
 /// filestat.c:php_stat — `follow` is false for lstat.
-fn do_stat(vm: &mut Vm, path: &[u8], follow: bool) -> Option<StatBuf> {
+pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], follow: bool) -> Option<StatBuf> {
     let key = path.to_vec();
     if let Some(hit) = vm.ext.stat_cache.get(&key) {
         return Some(*hit);
@@ -576,7 +576,7 @@ fn do_stat(vm: &mut Vm, path: &[u8], follow: bool) -> Option<StatBuf> {
 impl StatBuf {
     /// filestat.c: the array is numeric 0..12 interleaved with the named keys,
     /// in the order PHP's `stat` macro emits them.
-    fn to_array(&self) -> ZArray {
+    pub(crate) fn to_array(&self) -> ZArray {
         let mut a = ZArray::new();
         let pairs: &[(&str, i64)] = &[
             ("dev", self.dev),
@@ -1280,7 +1280,7 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- Group E: directory iteration (dir.c) ----
 
-fn dir_entries(vm: &mut Vm, path: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Option<Vec<Vec<u8>>> {
     let full = abs_path(vm, path);
     match std::fs::read_dir(os_path(&full)) {
         Ok(rd) => {
