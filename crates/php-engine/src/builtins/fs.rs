@@ -628,18 +628,41 @@ fn lstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     stat_fn("lstat", false)(vm, args)
 }
 
+/// `php_stream_stat` for the ops that implement it: the plain file wrapper and
+/// memory.c's synthetic stat (TEMP forwards to its inner stream).
+pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
+    match &s.data {
+        StreamData::File(f) => f.metadata().ok().map(|m| stat_of(&m)),
+        StreamData::Memory { buf, spill, .. } => match spill {
+            Some(f) => f.metadata().ok().map(|m| stat_of(&m)),
+            None => Some(StatBuf {
+                dev: 0xC,
+                ino: 0,
+                mode: if s.mode.as_bytes() == b"rb" { 0o444 } else { 0o666 } | 0o100000,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: -1,
+                size: buf.len() as i64,
+                atime: 0,
+                mtime: 0,
+                ctime: 0,
+                blksize: -1,
+                blocks: -1,
+            }),
+        },
+        _ => None,
+    }
+}
+
 fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let StreamData::File(f) = &s.data else {
-        vm.warn("fstat(): stat failed");
-        return Zval::Bool(false);
-    };
-    match f.metadata() {
-        Ok(md) => arr(stat_of(&md).to_array()),
-        Err(_) => {
+    match stream_stat(&s) {
+        Some(b) => arr(b.to_array()),
+        None => {
             vm.warn("fstat(): stat failed");
             Zval::Bool(false)
         }
@@ -1280,18 +1303,17 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- Group E: directory iteration (dir.c) ----
 
-pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn dir_entries(
+    vm: &mut Vm,
+    path: &[u8],
+) -> Result<Vec<Vec<u8>>, std::io::Error> {
     let full = abs_path(vm, path);
-    match std::fs::read_dir(os_path(&full)) {
-        Ok(rd) => {
-            let mut names = vec![b".".to_vec(), b"..".to_vec()];
-            for e in rd.flatten() {
-                names.push(e.file_name().as_bytes().to_vec());
-            }
-            Some(names)
-        }
-        Err(_) => None,
+    let rd = std::fs::read_dir(os_path(&full))?;
+    let mut names = vec![b".".to_vec(), b"..".to_vec()];
+    for e in rd.flatten() {
+        names.push(e.file_name().as_bytes().to_vec());
     }
+    Ok(names)
 }
 
 /// A directory handle is a stream resource (resource.rs has no dir variant on
@@ -1335,12 +1357,13 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
 fn opendir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     match dir_entries(vm, &path) {
-        Some(names) => dir_resource(vm, names),
-        None => {
+        Ok(names) => dir_resource(vm, names),
+        Err(e) => {
+            let code = e.raw_os_error().unwrap_or(libc::ENOENT);
             vm.warn(format!(
                 "opendir({}): {}",
                 String::from_utf8_lossy(&path),
-                os_error_text(libc::ENOENT)
+                os_error_text(code)
             ));
             Zval::Bool(false)
         }
@@ -1412,13 +1435,17 @@ fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let Some(mut names) = dir_entries(vm, &path) else {
-        vm.warn(format!(
-            "scandir({}): {}",
-            String::from_utf8_lossy(&path),
-            os_error_text(libc::ENOENT)
-        ));
-        return Zval::Bool(false);
+    let mut names = match dir_entries(vm, &path) {
+        Ok(n) => n,
+        Err(e) => {
+            let code = e.raw_os_error().unwrap_or(libc::ENOENT);
+            vm.warn(format!(
+                "scandir({}): {}",
+                String::from_utf8_lossy(&path),
+                os_error_text(code)
+            ));
+            return Zval::Bool(false);
+        }
     };
     if order == 0 {
         names.sort();

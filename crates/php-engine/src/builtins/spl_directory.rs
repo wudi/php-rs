@@ -28,9 +28,11 @@ const SPL_FILE_OBJECT_SKIP_EMPTY: i64 = 0x4;
 const SPL_FILE_OBJECT_READ_CSV: i64 = 0x8;
 const SPL_FILE_OBJECT_MASK: i64 = 0xf;
 
+const SPL_FILE_DIR_CURRENT_AS_FILEINFO: i64 = 0x0;
 const SPL_FILE_DIR_CURRENT_AS_SELF: i64 = 0x10;
 const SPL_FILE_DIR_CURRENT_AS_PATHNAME: i64 = 0x20;
 const SPL_FILE_DIR_CURRENT_MODE_MASK: i64 = 0xf0;
+const SPL_FILE_DIR_KEY_AS_PATHNAME: i64 = 0x0;
 const SPL_FILE_DIR_KEY_AS_FILENAME: i64 = 0x100;
 const SPL_FILE_DIR_KEY_MODE_MASK: i64 = 0xf00;
 const SPL_FILE_DIR_SKIPDOTS: i64 = 0x1000;
@@ -61,10 +63,17 @@ pub(crate) struct FsData {
     file_class: Rc<str>,
     // directory state
     dir_names: Vec<Vec<u8>>,
-    /// index into `dir_names`; == len() means "past the end"
+    /// `intern->u.dir.index`: the key DirectoryIterator reports
     dir_index: usize,
+    /// the next `dir_names` slot readdir will hand out
+    dir_cursor: usize,
+    /// the slot `d_name` currently holds; None is the empty `d_name`
+    dir_pos: Option<usize>,
     sub_path: Option<ZStr>,
     glob: bool,
+    /// `pglob->path` of a glob stream: the directory of the current match,
+    /// freed (None) on rewind and once the list runs out
+    glob_path: Option<ZStr>,
     // file state: the open stream resource
     stream: Option<Zval>,
     open_mode: ZStr,
@@ -95,8 +104,11 @@ impl FsData {
             file_class: Rc::from("SplFileObject"),
             dir_names: Vec::new(),
             dir_index: 0,
+            dir_cursor: 0,
+            dir_pos: None,
             sub_path: None,
             glob: false,
+            glob_path: None,
             stream: None,
             open_mode: ZStr::from("r"),
             current_line: None,
@@ -112,7 +124,12 @@ impl FsData {
     }
 
     /// `spl_filesystem_object_get_path`: the directory the entry lives in.
+    /// For a glob stream it is `pglob->path`, which the wrapper refreshes (and
+    /// frees) on every read.
     fn get_path(&self) -> Option<ZStr> {
+        if self.glob {
+            return self.glob_path.clone();
+        }
         self.path.clone()
     }
 
@@ -144,16 +161,32 @@ impl FsData {
         }
     }
 
-    /// `intern->u.dir.entry.d_name` — the name of the entry at `dir_index`.
+    /// `intern->u.dir.entry.d_name`: the entry the last `dir_read` fetched.
+    /// php_glob_stream_read stores the basename of each match, not the match.
     fn entry_name(&self) -> Option<&[u8]> {
-        self.dir_names.get(self.dir_index).map(|v| v.as_slice())
+        let name = self.dir_pos.and_then(|p| self.dir_names.get(p))?.as_slice();
+        if !self.glob {
+            return Some(name);
+        }
+        Some(match name.iter().rposition(|&c| c == b'/') {
+            Some(i) => &name[i + 1..],
+            None => name,
+        })
     }
 
-    /// `spl_filesystem_dir_read`: move to the next name.
+    /// `spl_filesystem_dir_read`: fetch the next name into `d_name`.
     fn dir_read(&mut self) {
         self.file_name = None;
-        if self.dir_index < self.dir_names.len() {
-            self.dir_index += 1;
+        if self.dir_cursor < self.dir_names.len() {
+            self.dir_pos = Some(self.dir_cursor);
+            self.dir_cursor += 1;
+        } else {
+            self.dir_pos = None;
+        }
+        if self.glob {
+            // php_glob_stream_read refreshes pglob->path per match and frees it
+            // once the list runs out
+            self.glob_path = self.dir_pos.map(|p| ZStr::new(glob_path_split(&self.dir_names[p])));
         }
     }
 
@@ -225,8 +258,11 @@ pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
         file_class: d.file_class.clone(),
         dir_names: d.dir_names.clone(),
         dir_index: d.dir_index,
+        dir_cursor: d.dir_cursor,
+        dir_pos: d.dir_pos,
         sub_path: d.sub_path.clone(),
         glob: d.glob,
+        glob_path: d.glob_path.clone(),
         stream: d.stream.clone(),
         open_mode: d.open_mode.clone(),
         current_line: d.current_line.clone(),
@@ -270,41 +306,66 @@ fn set_info_filename(d: &mut FsData, path: &[u8]) {
 /// `spl_filesystem_dir_open`: build the entry list (no I/O stream needed).
 fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
     d.ty = FsType::Dir;
-    let names = fs::dir_entries(vm, path);
-    match names {
-        Some(mut names) => {
-            if !d.glob {
-                // readdir() yields "." and ".." first (dir.c)
-            }
-            if path.len() > 1 && path.ends_with(b"/") {
-                d.path = Some(ZStr::from_slice(&path[..path.len() - 1]));
-            } else {
-                d.path = Some(ZStr::from_slice(path));
-            }
-            d.dir_index = 0;
-            if d.skip_dots() {
-                names.retain(|n| !is_dot(n));
-            }
-            d.dir_names = names;
-            d.dir_index = 0;
-            if d.dir_names.is_empty() {
-                d.dir_index = 0;
-            }
-            d.file_name = None;
-        }
-        None => {
+    // glob:// is expanded by the glob wrapper; everything else is readdir
+    let pattern = path.strip_prefix(b"glob://").unwrap_or(path);
+    let names = if d.glob {
+        glob_entries(vm, pattern).ok_or(0)
+    } else {
+        fs::dir_entries(vm, path).map_err(|e| e.raw_os_error().unwrap_or(0))
+    };
+    if path.len() > 1 && path.ends_with(b"/") {
+        d.path = Some(ZStr::from_slice(&path[..path.len() - 1]));
+    } else {
+        d.path = Some(ZStr::from_slice(path));
+    }
+    d.dir_index = 0;
+    d.dir_cursor = 0;
+    d.dir_pos = None;
+    d.file_name = None;
+    let names = match names {
+        Ok(n) => n,
+        Err(e) => {
             d.dir_names.clear();
-            d.dir_index = 0;
-            if path.len() > 1 && path.ends_with(b"/") {
-                d.path = Some(ZStr::from_slice(&path[..path.len() - 1]));
+            // php_stream_opendir(REPORT_ERRORS): the wrapper's warning text is
+            // promoted to the exception by EH_THROW. The glob wrapper has no
+            // error list, so it reports "operation failed".
+            let msg = if d.glob {
+                "operation failed".to_string()
             } else {
-                d.path = Some(ZStr::from_slice(path));
+                super::streams::os_error_text(e).to_string()
+            };
+            vm.warn(format!(
+                "{}({}): Failed to open directory: {msg}",
+                vm.current_function_name(),
+                String::from_utf8_lossy(path)
+            ));
+            if vm.exception.is_none() {
+                vm.throw_error(
+                    "UnexpectedValueException",
+                    format!(
+                        "Failed to open directory \"{}\"",
+                        String::from_utf8_lossy(path)
+                    ),
+                );
             }
-            vm.throw_error(
-                "UnexpectedValueException",
-                format!("Failed to open directory \"{}\"", String::from_utf8_lossy(path)),
-            );
+            return;
         }
+    };
+    d.dir_names = names;
+    let skip = d.skip_dots();
+    loop {
+        d.dir_read();
+        if !skip || !is_dot(d.entry_name().unwrap_or(b"")) {
+            break;
+        }
+    }
+}
+
+/// `php_glob_stream_path_split`: the directory part of one match.
+fn glob_path_split(m: &[u8]) -> Vec<u8> {
+    match m.iter().rposition(|&c| c == b'/') {
+        Some(i) => m[..if i > 1 { i } else { i + 1 }].to_vec(),
+        None => Vec::new(),
     }
 }
 
@@ -314,16 +375,23 @@ fn fs_construct(vm: &mut Vm, args: &mut [Zval], ctor_flags: i64) -> Zval {
         return Zval::Null;
     };
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    // spl_filesystem_object_construct: the defaults come first, then the
+    // caller's $flags override only the masked bits
     let mut flags = ctor_flags & !DIT_CTOR_FLAGS;
     if ctor_flags & DIT_CTOR_FLAGS != 0 {
-        flags |= SPL_FILE_DIR_KEY_AS_FILENAME & !SPL_FILE_DIR_KEY_AS_FILENAME;
-        flags |= SPL_FILE_DIR_CURRENT_AS_SELF & !SPL_FILE_DIR_CURRENT_AS_SELF;
+        flags |= SPL_FILE_DIR_KEY_AS_PATHNAME | SPL_FILE_DIR_CURRENT_AS_FILEINFO;
         if has_arg(args, 1) {
-            flags |= crate::vm::ops::to_long(&arg(args, 1))
-                & (SPL_FILE_DIR_KEY_MODE_MASK
-                    | SPL_FILE_DIR_CURRENT_MODE_MASK
-                    | SPL_FILE_DIR_OTHERS_MASK);
+            // ZPP writes $flags straight into the variable: the defaults are
+            // gone, SKIPDOTS included
+            flags = crate::vm::ops::to_long(&arg(args, 1));
         }
+    } else {
+        flags |= SPL_FILE_DIR_KEY_AS_PATHNAME | SPL_FILE_DIR_CURRENT_AS_SELF;
+    }
+    // ZPP's "P" rejects NUL bytes before anything else
+    if path.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
     }
     if path.is_empty() {
         vm.arg_value_error(1, "must not be empty");
@@ -343,14 +411,10 @@ fn fs_construct(vm: &mut Vm, args: &mut [Zval], ctor_flags: i64) -> Zval {
     with_fs(&o, |d| {
         d.glob = full.starts_with(b"glob://");
     });
-    // a glob:// path is expanded to its matches
-    let entries = if full.starts_with(b"glob://") {
-        glob_entries(vm, &full[7..])
-    } else {
-        None
-    };
-    let _ = entries;
+    // dir_open can warn: EH_THROW(UnexpectedValueException) around it
+    let saved = vm.error_throw.replace(b"UnexpectedValueException");
     with_fs(&o, |d| dir_open(vm, d, &full));
+    vm.error_throw = saved;
     Zval::Null
 }
 
@@ -379,18 +443,33 @@ fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
         vm.plain_error("Object not initialized");
         return Zval::Null;
     };
-    let shown = name.to_string_lossy();
-    let fname = vm.current_function_name();
+    let path = name.as_bytes();
+    // an empty path is refused by every branch of php_stat (filestat.c:752)
+    if path.is_empty() {
+        return Zval::Bool(false);
+    }
+    // IS_ABLE_CHECK: access(2) on the plain-files path, never a stat warning
+    if let Some(amode) = kind.access_mode() {
+        let full = fs::abs_path(vm, path);
+        let c = std::ffi::CString::new(full).unwrap_or_default();
+        return Zval::Bool(unsafe { libc::access(c.as_ptr(), amode) } == 0);
+    }
     let follow = !matches!(kind, StatKind::Lperms | StatKind::IsLink | StatKind::Type);
-    let st = fs::do_stat(vm, name.as_bytes(), follow);
-    let Some(b) = st else {
-        // FileInfoFunction turns the E_WARNING into a RuntimeException
-        vm.throw_error("RuntimeException", format!("{fname}: stat failed for {shown}"));
-        return Zval::Null;
+    let Some(b) = fs::do_stat(vm, path, follow) else {
+        // IS_EXISTS_CHECK suppresses the warning entirely
+        if !kind.is_exists_check() {
+            let fname = vm.current_function_name();
+            let l = if kind.is_link_operation() { "L" } else { "" };
+            vm.throw_error(
+                "RuntimeException",
+                format!("{fname}: {l}stat failed for {}", name.to_string_lossy()),
+            );
+        }
+        return Zval::Bool(false);
     };
     const S_IFMT: i64 = 0o170000;
     match kind {
-        StatKind::Perms => Zval::Long(b.mode),
+        StatKind::Perms | StatKind::Lperms => Zval::Long(b.mode),
         StatKind::Inode => Zval::Long(b.ino),
         StatKind::Size => Zval::Long(b.size),
         StatKind::Owner => Zval::Long(b.uid),
@@ -399,18 +478,10 @@ fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
         StatKind::MTime => Zval::Long(b.mtime),
         StatKind::CTime => Zval::Long(b.ctime),
         StatKind::Type => Zval::Str(ZStr::from(file_type_name(b.mode))),
-        StatKind::IsW | StatKind::IsR | StatKind::IsX => {
-            let mask = match kind {
-                StatKind::IsW => 0o222,
-                StatKind::IsR => 0o444,
-                _ => 0o111,
-            };
-            Zval::Bool(b.mode & mask != 0)
-        }
+        StatKind::IsW | StatKind::IsR | StatKind::IsX => unreachable!("access check above"),
         StatKind::IsFile => Zval::Bool(b.mode & S_IFMT == 0o100000),
         StatKind::IsDir => Zval::Bool(b.mode & S_IFMT == 0o040000),
         StatKind::IsLink => Zval::Bool(b.mode & S_IFMT == 0o120000),
-        StatKind::Lperms => Zval::Long(b.mode),
     }
 }
 
@@ -432,6 +503,36 @@ enum StatKind {
     IsDir,
     IsLink,
     Lperms,
+}
+
+impl StatKind {
+    /// IS_ABLE_CHECK: the R/W/X check runs access(2) instead of stat.
+    fn access_mode(self) -> Option<i32> {
+        match self {
+            StatKind::IsR => Some(libc::R_OK),
+            StatKind::IsW => Some(libc::W_OK),
+            StatKind::IsX => Some(libc::X_OK),
+            _ => None,
+        }
+    }
+    fn is_exists_check(self) -> bool {
+        matches!(
+            self,
+            StatKind::IsW
+                | StatKind::IsR
+                | StatKind::IsX
+                | StatKind::IsFile
+                | StatKind::IsDir
+                | StatKind::IsLink
+                | StatKind::Lperms
+        )
+    }
+    fn is_link_operation(self) -> bool {
+        matches!(
+            self,
+            StatKind::Type | StatKind::IsLink | StatKind::Lperms
+        )
+    }
 }
 
 /// `php_stat`'s FS_TYPE branch.
@@ -456,6 +557,10 @@ fn info_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    if path.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
     with_fs(&o, |d| set_info_filename(d, &path));
     Zval::Null
 }
@@ -620,6 +725,12 @@ fn get_link_target(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
+    // expand_filepath("") fails, which only warns
+    if name.is_empty() {
+        let f = vm.current_function_name();
+        vm.warn(format!("{f}(): No such file or directory"));
+        return Zval::Bool(false);
+    }
     let full = fs::abs_path(vm, name.as_bytes());
     match std::fs::read_link(std::ffi::OsStr::from_bytes(&full)) {
         Ok(t) => Zval::Str(ZStr::new(
@@ -675,17 +786,11 @@ fn parse_class_arg(vm: &mut Vm, args: &[Zval], base: &str, default: &str) -> Opt
         return Some(Rc::from(default));
     }
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let Some(ce) = vm.find_class(&name) else {
-        vm.arg_type_error(
-            1,
-            &format!(
-                "must be a valid class name, {} given",
-                String::from_utf8_lossy(&name)
-            ),
-        );
-        return None;
-    };
-    if !ce.is_subclass_of_name(base.as_bytes()) {
+    let ce = vm.find_class(&name);
+    if !ce
+        .as_ref()
+        .is_some_and(|ce| ce.is_subclass_of_name(base.as_bytes()))
+    {
         vm.arg_type_error(
             1,
             &format!(
@@ -696,7 +801,9 @@ fn parse_class_arg(vm: &mut Vm, args: &[Zval], base: &str, default: &str) -> Opt
         );
         return None;
     }
-    Some(Rc::from(String::from_utf8_lossy(ce.name.as_bytes()).into_owned()))
+    Some(Rc::from(
+        String::from_utf8_lossy(ce.unwrap().name.as_bytes()).into_owned(),
+    ))
 }
 
 fn set_file_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -736,27 +843,46 @@ fn get_file_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
-    let class = if has_arg(args, 0) && !matches!(arg(args, 0), Zval::Null) {
-        vm.zval_to_bytes_silent(&arg(args, 0))
-    } else {
-        with_fs(&o, |d| d.info_class.to_string()).unwrap_or_default().into_bytes()
+    let Some(class) = info_class_arg(vm, args, &o) else {
+        return Zval::Null;
     };
     let name = with_fs(&o, |d| d.file_name());
     let Some(Some(name)) = name else {
         vm.plain_error("Object not initialized");
         return Zval::Null;
     };
-    create_info_of(vm, name.as_bytes(), &String::from_utf8_lossy(&class)).unwrap_or(Zval::Null)
+    create_info_of(vm, name.as_bytes(), &class).unwrap_or(Zval::Null)
+}
+
+/// The "|C!" of getFileInfo/getPathInfo.
+fn info_class_arg(vm: &mut Vm, args: &mut [Zval], o: &ZObj) -> Option<String> {
+    if !has_arg(args, 0) || matches!(arg(args, 0), Zval::Null) {
+        return with_fs(o, |d| d.info_class.to_string());
+    }
+    let name = vm.zval_to_bytes_silent(&arg(args, 0));
+    let ce = vm.find_class(&name);
+    if !ce
+        .as_ref()
+        .is_some_and(|ce| ce.is_subclass_of_name(b"splfileinfo"))
+    {
+        vm.arg_type_error(
+            1,
+            &format!(
+                "must be a class name derived from SplFileInfo or null, {} given",
+                String::from_utf8_lossy(&name)
+            ),
+        );
+        return None;
+    }
+    Some(String::from_utf8_lossy(ce.unwrap().name.as_bytes()).into_owned())
 }
 
 fn get_path_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
-    let class = if has_arg(args, 0) && !matches!(arg(args, 0), Zval::Null) {
-        vm.zval_to_bytes_silent(&arg(args, 0))
-    } else {
-        with_fs(&o, |d| d.info_class.to_string()).unwrap_or_default().into_bytes()
+    let Some(class) = info_class_arg(vm, args, &o) else {
+        return Zval::Null;
     };
     let name = with_fs(&o, |d| d.file_name());
     let Some(Some(name)) = name else {
@@ -767,7 +893,7 @@ fn get_path_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if dir.is_empty() {
         return Zval::Null;
     }
-    create_info_of(vm, &dir, &String::from_utf8_lossy(&class)).unwrap_or(Zval::Null)
+    create_info_of(vm, &dir, &class).unwrap_or(Zval::Null)
 }
 
 fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -780,7 +906,13 @@ fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             let pn = if d.ty == FsType::Dir && d.entry_name().is_none() {
                 None
             } else {
-                d.file_name()
+                // get_pathname() fills intern->file_name as a side effect,
+                // which is what makes the fileName property show up
+                let n = d.file_name();
+                if d.file_name.is_none() {
+                    d.file_name = n.clone();
+                }
+                n
             };
             let fnm = d.file_name.as_ref().map(|full| {
                 match d.get_path() {
@@ -819,7 +951,8 @@ fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         a.set(
             p("glob", "DirectoryIterator"),
             if glob {
-                with_fs(&o, |d| match d.get_path() {
+                // intern->path, i.e. the "glob://..." string
+                with_fs(&o, |d| match d.path.clone() {
                     Some(p) => Zval::Str(p),
                     None => Zval::empty_str(),
                 })
@@ -871,12 +1004,15 @@ fn dir_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             return;
         }
         d.dir_index = 0;
-        if d.skip_dots() {
-            if d.dir_names.first().is_some_and(|n| is_dot(n)) {
-                d.dir_index = d.dir_names.iter().position(|n| !is_dot(n)).unwrap_or(d.dir_names.len());
+        d.dir_cursor = 0;
+        d.dir_pos = None;
+        let skip = d.skip_dots();
+        loop {
+            d.dir_read();
+            if !skip || !is_dot(d.entry_name().unwrap_or(b"")) {
+                break;
             }
         }
-        d.file_name = None;
     });
     Zval::Null
 }
@@ -890,6 +1026,7 @@ fn dir_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             vm.plain_error("Object not initialized");
             return;
         }
+        d.dir_index += 1;
         d.dir_read_skipping_dots();
     });
     Zval::Null
@@ -958,17 +1095,20 @@ fn dir_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             vm.plain_error("Object not initialized");
             return;
         }
-        if pos < 0 {
-            vm.arg_value_error(1, "must be greater than or equal to 0");
-            return;
+        // DirectoryIterator::seek: rewind only when going backwards
+        if (d.dir_index as i64) > pos {
+            d.dir_index = 0;
+            d.dir_cursor = 0;
+            d.dir_pos = None;
+            let skip = d.skip_dots();
+            loop {
+                d.dir_read();
+                if !skip || !is_dot(d.entry_name().unwrap_or(b"")) {
+                    break;
+                }
+            }
         }
-        d.dir_index = 0;
-        if d.skip_dots() && d.dir_names.first().is_some_and(|n| is_dot(n)) {
-            d.dir_index = d.dir_names.iter().position(|n| !is_dot(n)).unwrap_or(d.dir_names.len());
-        }
-        d.file_name = None;
-        let mut cur = 0i64;
-        while cur < pos {
+        while (d.dir_index as i64) < pos {
             if d.entry_name().is_none() {
                 vm.throw_error(
                     "OutOfBoundsException",
@@ -976,8 +1116,8 @@ fn dir_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 );
                 return;
             }
+            d.dir_index += 1;
             d.dir_read_skipping_dots();
-            cur += 1;
         }
     });
     Zval::Null
@@ -1448,8 +1588,10 @@ fn file_rewind(vm: &mut Vm, o: &ZObj) -> bool {
 fn file_open(vm: &mut Vm, d: &mut FsData, use_include_path: bool) -> bool {
     d.ty = FsType::File;
     let name = d.file_name.clone().unwrap_or_default();
-    // directories are refused before the open
-    if fs::do_stat(vm, name.as_bytes(), true).is_some_and(|b| b.mode & 0o170000 == 0o040000) {
+    // directories are refused before the open (php_stat("") is false)
+    if !name.is_empty()
+        && fs::do_stat(vm, name.as_bytes(), true).is_some_and(|b| b.mode & 0o170000 == 0o040000)
+    {
         d.open_mode = ZStr::empty();
         d.file_name = None;
         vm.throw_error("LogicException", "Cannot use SplFileObject with directories");
@@ -1531,6 +1673,10 @@ fn file_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
+    if name.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
     let mode = if has_arg(args, 1) {
         vm.zval_to_bytes_silent(&arg(args, 1))
     } else {
@@ -2125,16 +2271,9 @@ fn file_fstat(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         let Some(s) = stream_mut(vm, d) else {
             return Zval::Null;
         };
-        let StreamData::File(f) = &s.data else {
-            vm.warn("fstat(): stat failed");
-            return Zval::Bool(false);
-        };
-        match f.metadata() {
-            Ok(md) => {
-                let b = fs::stat_of(&md);
-                Zval::arr(b.to_array())
-            }
-            Err(_) => {
+        match fs::stream_stat(&s) {
+            Some(b) => Zval::arr(b.to_array()),
+            None => {
                 vm.warn("fstat(): stat failed");
                 Zval::Bool(false)
             }
@@ -2157,16 +2296,11 @@ fn file_ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let Some(mut s) = stream_mut(vm, d) else {
             return Zval::Null;
         };
-        match &mut s.data {
-            StreamData::File(f) => {
-                let r = f.set_len(size as u64);
-                Zval::Bool(r.is_ok())
-            }
-            _ => {
-                vm.throw_error("LogicException", format!("Can't truncate file {name}"));
-                Zval::Null
-            }
+        if !s.truncate_supported() {
+            vm.throw_error("LogicException", format!("Can't truncate file {name}"));
+            return Zval::Null;
         }
+        Zval::Bool(s.truncate(size as u64))
     })
     .unwrap_or(Zval::Null)
 }

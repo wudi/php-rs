@@ -1013,7 +1013,7 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be greater than or equal to 0");
         return Zval::Bool(false);
     }
-    if matches!(s.data, StreamData::Net(_)) {
+    if !s.truncate_supported() {
         drop(s);
         vm.warn("ftruncate(): Can't truncate this stream!");
         return Zval::Bool(false);

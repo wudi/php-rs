@@ -767,6 +767,17 @@ impl Stream {
         }
     }
 
+    /// `php_stream_truncate_supported` (streams.c:1039): the ops answer
+    /// PHP_STREAM_TRUNCATE_SUPPORTED. plain_wrapper refuses fd == -1; memory.c
+    /// refuses a read-only buffer.
+    pub fn truncate_supported(&self) -> bool {
+        match &self.data {
+            StreamData::File(_) => true,
+            StreamData::Memory { spill, .. } => spill.is_some() || self.mode.as_bytes() != b"rb",
+            _ => false,
+        }
+    }
+
     pub fn truncate(&mut self, size: u64) -> bool {
         match &mut self.data {
             StreamData::File(f) => f.set_len(size).is_ok(),
