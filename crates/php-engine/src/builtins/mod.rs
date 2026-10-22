@@ -20,6 +20,7 @@ pub mod hash;
 pub mod hashext;
 pub mod highlight;
 pub mod html;
+pub mod iconv;
 pub mod json;
 pub mod lazy;
 pub mod locale;
@@ -164,6 +165,7 @@ pub fn register(vm: &mut Vm) {
         datetime::FUNCS,
         locale::FUNCS,
         mbstring::FUNCS,
+        iconv::FUNCS,
         mbregex::FUNCS,
         output::FUNCS,
         funcs::FUNCS,

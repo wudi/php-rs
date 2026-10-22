@@ -269,10 +269,10 @@ fn enc_arg(vm: &mut Vm, a: &[Zval], idx: usize, argno: usize) -> Option<Enc> {
 }
 
 #[derive(Clone, Copy)]
-struct Unit {
-    cp: u32,
-    start: usize,
-    len: usize,
+pub(crate) struct Unit {
+    pub(crate) cp: u32,
+    pub(crate) start: usize,
+    pub(crate) len: usize,
 }
 
 impl Unit {
@@ -3959,7 +3959,7 @@ fn uhc_units(s: &[u8]) -> Vec<Unit> {
     out
 }
 
-fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
+pub(crate) fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
     match enc.kind {
         Kind::Utf8 => utf8_units(s),
         Kind::Utf8Docomo | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Utf8Sb => {
@@ -6609,7 +6609,7 @@ fn encode(enc: Enc, units: &[Unit], mode: Mode) -> Vec<u8> {
     encode_counted(enc, units, mode).0
 }
 
-fn encode_cps_counted(enc: Enc, cps: &[u32], mode: Mode) -> (Vec<u8>, usize) {
+pub(crate) fn encode_cps_counted(enc: Enc, cps: &[u32], mode: Mode) -> (Vec<u8>, usize) {
     let mut e = Encoder::new(enc, mode);
     for &c in cps {
         e.push(c);
@@ -7801,7 +7801,8 @@ pub(crate) fn mb_http_input_list(vm: &Vm) -> Vec<ZStr> {
 /// `_php_mb_ini_mbstring_http_input_set(php_get_input_encoding())`, run at
 /// startup: an unknown name warns.
 pub(crate) fn startup_http_input(vm: &mut Vm) {
-    let name = cstr(input_encoding_name(vm));
+    // the list handler trims spaces around each entry
+    let name = cstr(input_encoding_name(vm)).trim_ascii();
     if encoding_or_pass(name).is_none() {
         vm.error_at(
             crate::vm::E::WARNING,
@@ -7823,6 +7824,30 @@ pub(crate) fn input_encoding_name(vm: &Vm) -> &[u8] {
         }
     }
     b"UTF-8"
+}
+
+/// `mbstring_internal_encoding_changed_hook`: a core encoding directive
+/// changed, so re-derive the mbstring side from it — an unknown name warns
+/// (internal encoding) or reports an invalid list (input encoding).
+pub(crate) fn encoding_changed(vm: &mut Vm, startup: bool) {
+    // MBSTRG(internal_encoding_set) / (http_input_set) are only set by the
+    // deprecated mbstring.* directives, which take precedence
+    if vm
+        .ini
+        .get(b"mbstring.internal_encoding".as_slice())
+        .is_none()
+    {
+        let name = internal_encoding_name(vm).to_vec();
+        if !name.is_empty() {
+            set_internal_encoding(vm, &name, startup);
+        }
+    }
+    if vm.ini.get(b"mbstring.http_input".as_slice()).is_none() {
+        let name = input_encoding_name(vm).to_vec();
+        if !name.is_empty() && lookup(&name).is_none() {
+            ini_encoding_list(vm, &name, startup);
+        }
+    }
 }
 
 /// `_php_mb_ini_mbstring_internal_encoding_set`: an unknown name falls back

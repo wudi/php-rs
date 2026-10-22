@@ -17,6 +17,28 @@ fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None
     };
     let mut name = ZStr::from("default output handler");
+    // ob_iconv_handler is an internal handler alias, not a callable
+    let internal_iconv = matches!(cb.as_ref(), Some(Zval::Str(s))
+        if s.as_bytes().eq_ignore_ascii_case(b"ob_iconv_handler"));
+    if internal_iconv {
+        name = ZStr::from("ob_iconv_handler");
+        let flags = if has_arg(args, 2) {
+            to_long(&arg(args, 2))
+        } else {
+            112
+        };
+        vm.ob_start(
+            None,
+            if has_arg(args, 1) {
+                to_long(&arg(args, 1)).max(0) as usize
+            } else {
+                0
+            },
+            flags,
+            name,
+        );
+        return Zval::Bool(true);
+    }
     if let Some(c) = &cb {
         if !vm.is_callable(c, None) {
             vm.warn("ob_start(): Invalid callback, no array or string given");

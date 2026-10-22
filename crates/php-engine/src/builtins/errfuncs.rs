@@ -272,6 +272,9 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"error_append_string" => "",
         b"auto_prepend_file" => "",
         b"auto_append_file" => "",
+        b"iconv.input_encoding" => "",
+        b"iconv.output_encoding" => "",
+        b"iconv.internal_encoding" => "",
         b"mbstring.language" => "neutral",
         b"mbstring.internal_encoding" => "",
         b"mbstring.detect_order" => "",
@@ -561,9 +564,10 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     // in it (`-d arg_separator.input=&`).
     let literal = !matches!(value.as_bytes().first(),
         None | Some(b'"' | b'\'') | Some(b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z'));
-    // `-d "name = value"`: the ini scanner trims around the key
+    // `-d "name = value"`: the ini scanner trims around the key but keeps the
+    // leading whitespace of the value (only the trailing run is dropped)
     let name = name.trim();
-    let value = value.trim();
+    let value = value.trim_end();
     // php's ini scanner removes one pair of surrounding double quotes
     let value = value
         .strip_prefix('"')
@@ -870,6 +874,16 @@ fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         _ => {}
     }
     vm.ini.insert(ZStr::new(n.clone()), vs);
+    // the mbstring hook re-derives its encodings and warns when unknown; at
+    // startup `startup_ini_finish` already runs it for the whole set
+    if !startup
+        && matches!(
+            n.as_slice(),
+            b"internal_encoding" | b"input_encoding" | b"output_encoding" | b"default_charset"
+        )
+    {
+        crate::builtins::mbstring::encoding_changed(vm, false);
+    }
     mb_encoding_changed_hook(vm, &n);
     old
 }

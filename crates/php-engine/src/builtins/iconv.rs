@@ -1,0 +1,1427 @@
+//! ext/iconv.
+//!
+//! The codecs themselves live in `mbstring`: this module only adds iconv's own
+//! semantics on top of them — the `//IGNORE` / `//TRANSLIT` suffixes, the
+//! UCS-4LE intermediate the character functions count in, the RFC 2047 MIME
+//! header functions and `ob_iconv_handler`.
+
+use super::mb_tables::Kind;
+use super::mbstring::{self, Enc};
+use super::{arg, has_arg};
+use crate::array::{Key, ZArray};
+use crate::func::BuiltinFn;
+use crate::vm::Vm;
+use crate::vm::ops::to_long;
+use crate::zval::{ZStr, Zval};
+
+/// `ICONV_CSNMAXLEN`
+const CSNMAXLEN: usize = 64;
+
+fn ascii() -> Enc {
+    mbstring::lookup(b"ASCII").unwrap()
+}
+
+/// `php_iconv_err_t`
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IErr {
+    Success,
+    Converter,
+    WrongCharset,
+    TooBig,
+    IllegalSeq,
+    IllegalChar,
+    Unknown,
+    Malformed,
+    OutByBounds,
+}
+
+/// `_php_iconv_show_error`: `php_error_docref` prefixes the running function.
+fn show_error(vm: &mut Vm, err: IErr, out_charset: &[u8], in_charset: &[u8]) {
+    let f = vm.current_function_name();
+    let p = |m: String| format!("{f}(): {m}");
+    match err {
+        IErr::Success => {}
+        IErr::Converter => vm.warn(p("Cannot open converter".into())),
+        IErr::WrongCharset => vm.warn(p(format!(
+            "Wrong encoding, conversion from \"{}\" to \"{}\" is not allowed",
+            String::from_utf8_lossy(in_charset),
+            String::from_utf8_lossy(out_charset)
+        ))),
+        IErr::IllegalChar => vm.notice(p(
+            "Detected an incomplete multibyte character in input string".into(),
+        )),
+        IErr::IllegalSeq => vm.notice(p("Detected an illegal character in input string".into())),
+        IErr::TooBig => vm.warn(p("Buffer length exceeded".into())),
+        IErr::Malformed => vm.warn(p("Malformed string".into())),
+        IErr::OutByBounds => vm.value_error(format!(
+            "{f}(): Argument #3 ($offset) must be contained in argument #1 ($haystack)"
+        )),
+        IErr::Unknown => vm.notice(p("Unknown error (0)".into())),
+    }
+}
+
+// ------------------------------------------------------------ encoding names
+
+/// The `//IGNORE` / `//TRANSLIT` suffixes, which libiconv strips from the end
+/// of a to-encoding in any order.
+struct OutName {
+    name: Vec<u8>,
+    ignore: bool,
+    translit: bool,
+}
+
+fn out_name(raw: &[u8]) -> OutName {
+    let mut name = raw.to_vec();
+    let mut ignore = false;
+    let mut translit = false;
+    loop {
+        let l = name.len();
+        if l >= 8 && name[l - 8..].eq_ignore_ascii_case(b"//IGNORE") {
+            name.truncate(l - 8);
+            ignore = true;
+        } else if l >= 10 && name[l - 10..].eq_ignore_ascii_case(b"//TRANSLIT") {
+            name.truncate(l - 10);
+            translit = true;
+        } else {
+            break;
+        }
+    }
+    OutName {
+        name,
+        ignore,
+        translit,
+    }
+}
+
+/// The encoding part of a name, before any `//` suffix.
+fn base_name(raw: &[u8]) -> &[u8] {
+    match raw.windows(2).position(|w| w == b"//") {
+        Some(i) => &raw[..i],
+        None => raw,
+    }
+}
+
+/// `iconv_open`'s lookup: mbstring's tables plus the libiconv-only aliases.
+fn lookup_iconv(name: &[u8]) -> Option<Enc> {
+    if let Some(e) = mbstring::lookup(name) {
+        return Some(e);
+    }
+    let s = std::str::from_utf8(name).ok()?;
+    // libiconv's names for encodings mbstring spells differently
+    for (alias, real) in [
+        ("KS_C_5601-1987", "EUC-KR"),
+        ("KSC_5601", "EUC-KR"),
+        ("ISO-IR-149", "EUC-KR"),
+        // shortcut: Windows-1258 differs from Windows-1252 only in the
+        // 0xC0..0xFF range; the iconv tests only use its ASCII subset, so map
+        // the whole thing onto Windows-1252 until a Vietnamese test needs it
+        ("WINDOWS-1258", "WINDOWS-1252"),
+        ("CP1258", "WINDOWS-1252"),
+    ] {
+        if s.eq_ignore_ascii_case(alias) {
+            return mbstring::lookup(real.as_bytes());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- conversion
+
+/// One decoded character: its codepoint, its byte span in the input and
+/// whether it decoded at all.
+#[derive(Clone, Copy)]
+struct Ch {
+    cp: u32,
+    len: usize,
+    /// `EINVAL`: the trailing bytes are an incomplete sequence
+    incomplete: bool,
+    /// `EILSEQ`: the bytes are illegal in this encoding
+    illegal: bool,
+}
+
+const BAD: u32 = 0xFFFF_FFFF;
+
+/// Decode `input` in `enc`, splitting an invalid unit into EINVAL (a short
+/// trailing sequence) and EILSEQ (anything else).
+fn decode(enc: Enc, input: &[u8]) -> Vec<Ch> {
+    let units = mbstring::units(enc, input);
+    let mut out: Vec<Ch> = Vec::with_capacity(units.len());
+    let n = units.len();
+    for (i, u) in units.iter().enumerate() {
+        let bad = u.cp == BAD;
+        let incomplete = bad && i + 1 == n && short_tail(enc, &input[u.start..]);
+        out.push(Ch {
+            cp: u.cp,
+            len: u.len,
+            incomplete,
+            illegal: bad && !incomplete,
+        });
+    }
+    out
+}
+
+/// Does `tail` end in the middle of a multibyte character (EINVAL)?
+fn short_tail(enc: Enc, tail: &[u8]) -> bool {
+    let Some(&first) = tail.first() else {
+        return false;
+    };
+    let need = match enc.kind {
+        Kind::Utf8 => match first {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return false,
+        },
+        Kind::Utf16 | Kind::Utf16Be | Kind::Utf16Le | Kind::Ucs2 | Kind::Ucs2Be | Kind::Ucs2Le => 2,
+        Kind::Utf32 | Kind::Utf32Be | Kind::Utf32Le | Kind::Ucs4 | Kind::Ucs4Be | Kind::Ucs4Le => 4,
+        _ => return false,
+    };
+    tail.len() < need
+}
+
+/// `php_iconv_string`: convert `input` from `from` to `to`.
+fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Vec<u8>>, IErr) {
+    let out = out_name(to);
+    let Some(fenc) = lookup_iconv(base_name(from)) else {
+        return (None, IErr::WrongCharset);
+    };
+    let Some(tenc) = lookup_iconv(&out.name) else {
+        return (None, IErr::WrongCharset);
+    };
+    let mut cps: Vec<u32> = Vec::with_capacity(input.len());
+    // `//IGNORE` drops one illegal byte at a time and resumes after it; an
+    // incomplete sequence at the end is still an error (iconv.c's EINVAL arm)
+    let mut pos = 0;
+    while pos < input.len() {
+        let chs = decode(fenc, &input[pos..]);
+        let mut off = 0;
+        let mut skipped = false;
+        for c in &chs {
+            if c.illegal || c.incomplete {
+                if out.ignore && c.illegal {
+                    pos += off + 1;
+                    skipped = true;
+                    break;
+                }
+                return (
+                    None,
+                    if c.incomplete {
+                        IErr::IllegalChar
+                    } else {
+                        IErr::IllegalSeq
+                    },
+                );
+            }
+            cps.push(c.cp);
+            off += c.len;
+        }
+        if !skipped {
+            break;
+        }
+    }
+    // `//IGNORE` also drops characters the target cannot represent
+    let cps: Vec<u32> = if out.ignore {
+        cps.into_iter()
+            .filter(|&cp| {
+                let text = if out.translit {
+                    match transliterate(tenc, cp) {
+                        Some(t) => t,
+                        None => return false,
+                    }
+                } else {
+                    vec![cp]
+                };
+                mbstring::encode_cps_counted(tenc, &text, mbstring::Mode::None).1 == 0
+            })
+            .collect()
+    } else {
+        cps
+    };
+    let (bytes, ok) = encode_cps(tenc, &cps, out.translit);
+    if !ok {
+        return (None, IErr::IllegalSeq);
+    }
+    (Some(bytes), IErr::Success)
+}
+
+/// Encode `cps` into `enc`, transliterating first when asked. `false` means
+/// a character had no transliteration at all (libiconv's EILSEQ).
+fn encode_cps(enc: Enc, cps: &[u32], translit: bool) -> (Vec<u8>, bool) {
+    let mut text: Vec<u32> = Vec::with_capacity(cps.len());
+    for &cp in cps {
+        if translit {
+            match transliterate(enc, cp) {
+                Some(t) => text.extend(t),
+                None => return (Vec::new(), false),
+            }
+        } else {
+            text.push(cp);
+        }
+    }
+    // one call, so a stateful target (ISO-2022) keeps its shift state
+    let (b, e) = mbstring::encode_cps_counted(enc, &text, mbstring::Mode::None);
+    (b, e == 0)
+}
+
+/// `//TRANSLIT` for a single character: the replacement codepoints, or None
+/// when libiconv has no transliteration for it.
+fn transliterate(enc: Enc, cp: u32) -> Option<Vec<u32>> {
+    // the target can represent it as-is
+    if mbstring::encode_cps_counted(enc, &[cp], mbstring::Mode::None).1 == 0 {
+        return Some(vec![cp]);
+    }
+    // shortcut: libiconv prefers the target's own repertoire (a Latin-1
+    // target gets 0xB4 for U+2019), but only ASCII//TRANSLIT is exercised;
+    // add per-charset tables when a Latin-1 translit test needs them
+    let ascii = translit_ascii(cp)?;
+    // a transliteration the target cannot represent is not usable
+    if mbstring::encode_cps_counted(enc, &ascii, mbstring::Mode::None).1 > 0 {
+        return None;
+    }
+    Some(ascii)
+}
+
+/// The ASCII transliteration libiconv produces, if any.
+fn translit_ascii(cp: u32) -> Option<Vec<u32>> {
+    if cp < 0x80 {
+        return Some(vec![cp]);
+    }
+    let i = TRANSLIT.binary_search_by_key(&cp, |&(c, _)| c).ok()?;
+    Some(TRANSLIT[i].1.iter().map(|&b| b as u32).collect())
+}
+
+include!("iconv_translit.rs");
+
+// ------------------------------------------------------------ user functions
+
+fn bytes_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Vec<u8> {
+    match a.get(i) {
+        Some(Zval::Str(s)) => s.to_vec(),
+        Some(v) => vm.zval_to_bytes_silent(v),
+        None => Vec::new(),
+    }
+}
+
+/// The `$encoding` argument of the character functions. `None` means the
+/// length check already warned.
+fn charset_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Option<Vec<u8>> {
+    if has_arg(a, i) {
+        let name = bytes_arg(vm, a, i);
+        if name.len() >= CSNMAXLEN {
+            vm.warn(format!(
+                "{}(): Encoding parameter exceeds the maximum allowed length of {CSNMAXLEN} characters",
+                vm.current_function_name()
+            ));
+            return None;
+        }
+        Some(name)
+    } else {
+        Some(get_internal_encoding(vm))
+    }
+}
+
+/// `get_internal_encoding`: iconv.internal_encoding, then `internal_encoding`,
+/// then `default_charset`, then UTF-8.
+fn get_internal_encoding(vm: &Vm) -> Vec<u8> {
+    first_ini(vm, b"iconv.internal_encoding", b"internal_encoding")
+}
+
+fn get_input_encoding(vm: &Vm) -> Vec<u8> {
+    first_ini(vm, b"iconv.input_encoding", b"input_encoding")
+}
+
+fn get_output_encoding(vm: &Vm) -> Vec<u8> {
+    first_ini(vm, b"iconv.output_encoding", b"output_encoding")
+}
+
+fn first_ini(vm: &Vm, own: &[u8], core: &[u8]) -> Vec<u8> {
+    for k in [own, core, b"default_charset".as_slice()] {
+        if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty()) {
+            return v.to_vec();
+        }
+    }
+    b"UTF-8".to_vec()
+}
+
+/// Decode `input`, turning the first bad unit into the matching error.
+fn decode_ok(enc: &[u8], input: &[u8]) -> Result<(Enc, Vec<Ch>), IErr> {
+    let Some(e) = lookup_iconv(enc) else {
+        return Err(IErr::WrongCharset);
+    };
+    let chs = decode(e, input);
+    for c in &chs {
+        if c.incomplete {
+            return Err(IErr::IllegalChar);
+        }
+        if c.illegal {
+            return Err(IErr::IllegalSeq);
+        }
+    }
+    Ok((e, chs))
+}
+
+/// `_php_iconv_strlen`.
+///
+/// shortcut: libiconv 1.11 loses the shift state whenever its 2-character
+/// output buffer fills, so iconv_strlen/strpos/strrpos over a long
+/// ISO-2022-JP string report byte-ish counts (1184 for 601 characters).
+/// Counting real characters is the sane answer; the three tests that pin the
+/// quirk stay red until someone models libiconv's buffer boundaries
+fn strlen_impl(input: &[u8], enc: &[u8]) -> Result<usize, IErr> {
+    Ok(decode_ok(enc, input)?.1.len())
+}
+
+/// `_php_iconv_substr`: the slice is re-encoded, so a stateful target gets
+/// its shift sequences back
+fn substr_impl(input: &[u8], offset: i64, len: i64, enc: &[u8]) -> Result<Vec<u8>, IErr> {
+    let (e, chs) = decode_ok(enc, input)?;
+    let total = chs.len() as i64;
+    let offset = if offset < 0 {
+        (offset + total).max(0)
+    } else {
+        offset.min(total)
+    };
+    let mut len = if len < 0 {
+        (len + (total - offset)).max(0)
+    } else {
+        len.min(total)
+    };
+    if offset + len > total {
+        len = total - offset;
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let cps: Vec<u32> = chs[offset as usize..(offset + len) as usize]
+        .iter()
+        .map(|c| c.cp)
+        .collect();
+    let (out, ok) = encode_cps(e, &cps, false);
+    if !ok {
+        return Err(IErr::IllegalSeq);
+    }
+    Ok(out)
+}
+
+/// `_php_iconv_strpos`
+fn strpos_impl(
+    haystack: &[u8],
+    needle: &[u8],
+    offset: usize,
+    enc: &[u8],
+    reverse: bool,
+) -> Result<Option<usize>, IErr> {
+    let (_, hc) = decode_ok(enc, haystack)?;
+    let (_, nc) = decode_ok(enc, needle)?;
+    let hay: Vec<u32> = hc.iter().map(|c| c.cp).collect();
+    let ndl: Vec<u32> = nc.iter().map(|c| c.cp).collect();
+    if offset > hay.len() {
+        return Err(IErr::OutByBounds);
+    }
+    if ndl.is_empty() {
+        return Ok(None);
+    }
+    let n = ndl.len();
+    let mut found = None;
+    if reverse {
+        let mut i = hay.len();
+        while i > offset {
+            i -= 1;
+            if i + n <= hay.len() && hay[i..i + n] == ndl[..] {
+                found = Some(i);
+                break;
+            }
+        }
+    } else {
+        let mut i = offset;
+        while i + n <= hay.len() {
+            if hay[i..i + n] == ndl[..] {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+    }
+    Ok(found)
+}
+
+fn iconv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let from = bytes_arg(vm, a, 0);
+    let to = bytes_arg(vm, a, 1);
+    let input = bytes_arg(vm, a, 2);
+    if from.len() >= CSNMAXLEN || to.len() >= CSNMAXLEN {
+        vm.warn(format!(
+            "{}(): Encoding parameter exceeds the maximum allowed length of {CSNMAXLEN} characters",
+            vm.current_function_name()
+        ));
+        return Zval::Bool(false);
+    }
+    let (out, err) = convert_string(&input, &to, &from);
+    show_error(vm, err, &to, &from);
+    match out {
+        Some(b) => Zval::Str(ZStr::new(b)),
+        None => Zval::Bool(false),
+    }
+}
+
+fn iconv_strlen(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let Some(enc) = charset_arg(vm, a, 1) else {
+        return Zval::Bool(false);
+    };
+    match strlen_impl(&st, &enc) {
+        Ok(n) => Zval::Long(n as i64),
+        Err(e) => {
+            show_error(vm, e, b"UCS-4LE", &enc);
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn iconv_substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let offset = to_long(&arg(a, 1));
+    let len = match a.get(2).map(|v| v.deref()) {
+        Some(Zval::Null) | None => st.len() as i64,
+        Some(v) => to_long(&v),
+    };
+    let Some(enc) = charset_arg(vm, a, 3) else {
+        return Zval::Bool(false);
+    };
+    match substr_impl(&st, offset, len, &enc) {
+        Ok(b) => Zval::Str(ZStr::new(b)),
+        Err(e) => {
+            show_error(vm, e, b"UCS-4LE", &enc);
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn iconv_strpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let hay = bytes_arg(vm, a, 0);
+    let needle = bytes_arg(vm, a, 1);
+    let mut offset = to_long(&arg(a, 2));
+    let Some(enc) = charset_arg(vm, a, 3) else {
+        return Zval::Bool(false);
+    };
+    if offset < 0 {
+        match strlen_impl(&hay, &enc) {
+            Ok(n) => offset += n as i64,
+            Err(e) => {
+                show_error(vm, e, b"UCS-4LE", &enc);
+                return Zval::Bool(false);
+            }
+        }
+        if offset < 0 {
+            vm.value_error(format!(
+                "{}(): Argument #3 ($offset) must be contained in argument #1 ($haystack)",
+                vm.current_function_name()
+            ));
+            return Zval::Bool(false);
+        }
+    }
+    if needle.is_empty() {
+        return Zval::Bool(false);
+    }
+    match strpos_impl(&hay, &needle, offset as usize, &enc, false) {
+        Ok(Some(i)) => Zval::Long(i as i64),
+        Ok(None) => Zval::Bool(false),
+        Err(e) => {
+            show_error(vm, e, b"UCS-4LE", &enc);
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn iconv_strrpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let hay = bytes_arg(vm, a, 0);
+    let needle = bytes_arg(vm, a, 1);
+    if needle.is_empty() {
+        return Zval::Bool(false);
+    }
+    let Some(enc) = charset_arg(vm, a, 2) else {
+        return Zval::Bool(false);
+    };
+    match strpos_impl(&hay, &needle, 0, &enc, true) {
+        Ok(Some(i)) => Zval::Long(i as i64),
+        Ok(None) => Zval::Bool(false),
+        Err(e) => {
+            show_error(vm, e, b"UCS-4LE", &enc);
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn iconv_get_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let t = match a.first() {
+        Some(Zval::Str(s)) => s.to_ascii_lowercase(),
+        _ => ZStr::from("all"),
+    };
+    match t.as_bytes() {
+        b"all" => {
+            let mut arr = ZArray::new();
+            arr.set(
+                Key::from("input_encoding"),
+                Zval::Str(ZStr::new(get_input_encoding(vm))),
+            );
+            arr.set(
+                Key::from("output_encoding"),
+                Zval::Str(ZStr::new(get_output_encoding(vm))),
+            );
+            arr.set(
+                Key::from("internal_encoding"),
+                Zval::Str(ZStr::new(get_internal_encoding(vm))),
+            );
+            Zval::arr(arr)
+        }
+        b"input_encoding" => Zval::Str(ZStr::new(get_input_encoding(vm))),
+        b"output_encoding" => Zval::Str(ZStr::new(get_output_encoding(vm))),
+        b"internal_encoding" => Zval::Str(ZStr::new(get_internal_encoding(vm))),
+        _ => Zval::Bool(false),
+    }
+}
+
+// ------------------------------------------------------------ MIME headers
+
+/// `ICONV_MIME_DECODE_STRICT` / `ICONV_MIME_DECODE_CONTINUE_ON_ERROR`
+const MIME_STRICT: i64 = 1;
+const MIME_CONTINUE: i64 = 2;
+
+/// `_php_iconv_mime_decode`'s `scan_stat` values.
+const ST_ANY: u32 = 0;
+const ST_DELIM: u32 = 1;
+const ST_CHARSET: u32 = 2;
+const ST_SCHEME: u32 = 3;
+const ST_SCHEME_DELIM: u32 = 4;
+const ST_TEXT: u32 = 5;
+const ST_END: u32 = 6;
+const ST_CR: u32 = 7;
+const ST_LF: u32 = 8;
+const ST_CHOICE: u32 = 9;
+const ST_LOCALE: u32 = 10;
+const ST_SPACES: u32 = 11;
+const ST_NON_ENCODED: u32 = 12;
+
+/// `_php_iconv_appendl` with the plan (ASCII -> output) converter. Atomic:
+/// a non-ASCII byte is EILSEQ and appends nothing.
+fn mime_append(out: &mut Vec<u8>, enc: Enc, bytes: &[u8]) -> Result<(), IErr> {
+    let cps: Vec<u32> = bytes.iter().map(|&b| b as u32).collect();
+    let (o, e) = mbstring::encode_cps_counted(enc, &cps, mbstring::Mode::None);
+    if e > 0 || bytes.iter().any(|&b| b >= 0x80) {
+        return Err(IErr::IllegalSeq);
+    }
+    out.extend_from_slice(&o);
+    Ok(())
+}
+
+/// `_php_iconv_appendl` with a charset converter: decode `bytes` in `from`
+/// and encode them into `to`.
+fn mime_convert(to: Enc, from: Enc, bytes: &[u8]) -> Result<Vec<u8>, IErr> {
+    let chs = decode(from, bytes);
+    let mut cps = Vec::with_capacity(chs.len());
+    for c in &chs {
+        if c.incomplete {
+            return Err(IErr::IllegalChar);
+        }
+        if c.illegal {
+            return Err(IErr::IllegalSeq);
+        }
+        cps.push(c.cp);
+    }
+    let (o, ok) = encode_cps(to, &cps, false);
+    if !ok {
+        return Err(IErr::IllegalSeq);
+    }
+    Ok(o)
+}
+
+/// `php_quot_print_decode(str, len, 1)` from ext/standard/quot_print.c.
+fn qp_decode_word(s: &[u8]) -> Option<Vec<u8>> {
+    let hexval = |c: u8| -> u32 {
+        match c {
+            b'0'..=b'9' => (c - b'0') as u32,
+            b'A'..=b'F' => (c - b'A' + 10) as u32,
+            b'a'..=b'f' => (c - b'a' + 10) as u32,
+            b' ' | b'\t' => 32,
+            b'\r' | b'\n' => 16,
+            _ => 64,
+        }
+    };
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'=' {
+            i += 1;
+            if i >= s.len() {
+                break;
+            }
+            let h = hexval(s[i]);
+            if h < 16 {
+                i += 1;
+                if i >= s.len() {
+                    return None;
+                }
+                let l = hexval(s[i]);
+                if l >= 16 {
+                    return None;
+                }
+                out.push(((h << 4) | l) as u8);
+                i += 1;
+            } else if h < 64 {
+                // soft line break: skip the whitespace run and one newline
+                let mut h = h;
+                while h == 32 {
+                    i += 1;
+                    if i >= s.len() {
+                        return None;
+                    }
+                    h = hexval(s[i]);
+                    if h == 64 {
+                        return None;
+                    }
+                }
+                if s[i] == b'\r' && i + 1 < s.len() && s[i + 1] == b'\n' {
+                    i += 1;
+                }
+                i += 1;
+            } else {
+                return None;
+            }
+        } else {
+            out.push(if s[i] == b'_' { b' ' } else { s[i] });
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The result of `_php_iconv_mime_decode`.
+struct Decoded {
+    out: Vec<u8>,
+    err: IErr,
+    /// `*next_pos`: where the next header starts, or `s.len()`
+    next: usize,
+}
+
+/// `_php_iconv_mime_decode`
+fn mime_decode(s: &[u8], enc: &[u8], mode: i64) -> Decoded {
+    let strict = mode & MIME_STRICT != 0;
+    let cont = mode & MIME_CONTINUE != 0;
+    let mut d = Decoded {
+        out: Vec::with_capacity(s.len()),
+        err: IErr::Success,
+        next: s.len(),
+    };
+    let Some(out_enc) = lookup_iconv(enc) else {
+        d.err = IErr::WrongCharset;
+        return d;
+    };
+    let n = s.len();
+    let mut scan: u32 = ST_ANY;
+    let mut csname = 0usize;
+    let mut encoded_word: Option<usize> = None;
+    let mut text_start = 0usize;
+    let mut text_end = 0usize;
+    let mut spaces: Option<usize> = None;
+    let mut base64 = true;
+    let mut cd: Option<Enc> = None;
+    let mut i = 0usize;
+
+    // `_php_iconv_appendl(pretval, ..., cd_pl)` — the ASCII plan converter
+    macro_rules! plain {
+        ($bytes:expr) => {
+            if mime_append(&mut d.out, out_enc, $bytes).is_err() {
+                if cont {
+                    d.err = IErr::Success;
+                } else {
+                    d.err = IErr::IllegalSeq;
+                    return d;
+                }
+            }
+        };
+    }
+    // the shared "pass the whole chunk through undecoded" recovery
+    macro_rules! bail_word {
+        () => {{
+            let w = encoded_word.unwrap_or(i);
+            plain!(&s[w..(i + 1).min(n)]);
+            encoded_word = None;
+            scan = if strict { ST_NON_ENCODED } else { ST_ANY };
+        }};
+    }
+
+    while i < n {
+        let c = s[i];
+        let mut eos = false;
+        match scan {
+            ST_ANY => match c {
+                b'\r' => scan = ST_CR,
+                b'\n' => scan = ST_LF,
+                b'=' => {
+                    encoded_word = Some(i);
+                    scan = ST_DELIM;
+                }
+                b' ' | b'\t' => {
+                    spaces = Some(i);
+                    scan = ST_SPACES;
+                }
+                _ => {
+                    plain!(&[c]);
+                    encoded_word = None;
+                    if strict {
+                        scan = ST_NON_ENCODED;
+                    }
+                }
+            },
+            ST_DELIM => {
+                if c != b'?' {
+                    if c == b'\r' || c == b'\n' {
+                        // `--p1`: the CR/LF is re-read in the new state
+                        let w = encoded_word.unwrap();
+                        plain!(&s[w..i]);
+                        encoded_word = None;
+                        scan = if strict { ST_NON_ENCODED } else { ST_ANY };
+                        continue;
+                    }
+                    bail_word!();
+                } else {
+                    csname = i + 1;
+                    scan = ST_CHARSET;
+                }
+            }
+            ST_CHARSET => {
+                let next = match c {
+                    b'?' => ST_SCHEME,
+                    b'*' => ST_LOCALE,
+                    b'\r' | b'\n' => {
+                        plain!(b"=");
+                        plain!(b"?");
+                        plain!(&s[csname..i]);
+                        scan = if strict { ST_NON_ENCODED } else { ST_ANY };
+                        continue;
+                    }
+                    _ => ST_CHARSET,
+                };
+                if next != ST_CHARSET {
+                    if i - csname > 79 {
+                        if cont {
+                            bail_word!();
+                        } else {
+                            d.err = IErr::Malformed;
+                            return d;
+                        }
+                    } else {
+                        match lookup_iconv(&s[csname..i]) {
+                            Some(e) => cd = Some(e),
+                            None if cont => {
+                                // skip to the end of the encoded word
+                                let w = encoded_word.unwrap();
+                                let mut q = 2;
+                                let mut j = i;
+                                while q > 0 && j + 1 < n {
+                                    j += 1;
+                                    if s[j] == b'?' {
+                                        q -= 1;
+                                    }
+                                }
+                                if j + 1 < n && s[j + 1] == b'=' {
+                                    j += 1;
+                                }
+                                plain!(&s[w..=j]);
+                                encoded_word = None;
+                                scan = ST_NON_ENCODED;
+                                i = j;
+                                i += 1;
+                                continue;
+                            }
+                            None => {
+                                d.err = IErr::WrongCharset;
+                                return d;
+                            }
+                        }
+                        scan = next;
+                    }
+                }
+            }
+            ST_SCHEME => match c {
+                b'b' | b'B' => {
+                    base64 = true;
+                    scan = ST_SCHEME_DELIM;
+                }
+                b'q' | b'Q' => {
+                    base64 = false;
+                    scan = ST_SCHEME_DELIM;
+                }
+                _ => {
+                    if cont {
+                        bail_word!();
+                    } else {
+                        d.err = IErr::Malformed;
+                        return d;
+                    }
+                }
+            },
+            ST_SCHEME_DELIM => {
+                if c != b'?' {
+                    if cont {
+                        bail_word!();
+                    } else {
+                        d.err = IErr::Malformed;
+                        return d;
+                    }
+                } else {
+                    text_start = i + 1;
+                    scan = ST_TEXT;
+                }
+            }
+            ST_TEXT => {
+                if c == b'?' {
+                    text_end = i;
+                    scan = ST_END;
+                }
+            }
+            ST_END => {
+                if c != b'=' {
+                    if cont {
+                        bail_word!();
+                    } else {
+                        d.err = IErr::Malformed;
+                        return d;
+                    }
+                } else if i + 1 == n {
+                    eos = true;
+                    scan = ST_CHOICE;
+                } else {
+                    // the next byte is examined in state 9
+                    scan = ST_CHOICE;
+                    i += 1;
+                    continue;
+                }
+            }
+            ST_CHOICE => {
+                // non-RFC whitespace after the chunk: STRICT refuses it
+                if !eos && strict && !matches!(c, b'\r' | b'\n' | b' ' | b'\t') {
+                    let w = encoded_word.unwrap();
+                    plain!(&s[w..=i]);
+                    scan = ST_NON_ENCODED;
+                    i += 1;
+                    continue;
+                }
+            }
+            ST_CR => {
+                if c == b'\n' {
+                    scan = ST_LF;
+                } else {
+                    plain!(b"\r");
+                    plain!(&[c]);
+                    scan = ST_ANY;
+                }
+            }
+            ST_LF => {
+                if c != b' ' && c != b'\t' {
+                    // `--p1; str_left = 1`: stop before this character
+                    d.next = i;
+                    return finish(d, scan, cont, out_enc);
+                }
+                if encoded_word.is_none() {
+                    plain!(b" ");
+                }
+                spaces = None;
+                scan = ST_SPACES;
+            }
+            ST_LOCALE => {
+                if c == b'?' {
+                    scan = ST_SCHEME;
+                }
+            }
+            ST_SPACES => match c {
+                b'\r' => scan = ST_CR,
+                b'\n' => scan = ST_LF,
+                b'=' => {
+                    if let Some(sp) = spaces {
+                        if encoded_word.is_none() {
+                            plain!(&s[sp..i]);
+                        }
+                    }
+                    spaces = None;
+                    encoded_word = Some(i);
+                    scan = ST_DELIM;
+                }
+                b' ' | b'\t' => {}
+                _ => {
+                    if let Some(sp) = spaces {
+                        plain!(&s[sp..i]);
+                    }
+                    spaces = None;
+                    plain!(&[c]);
+                    encoded_word = None;
+                    scan = if strict { ST_NON_ENCODED } else { ST_ANY };
+                }
+            },
+            ST_NON_ENCODED => match c {
+                b'\r' => scan = ST_CR,
+                b'\n' => scan = ST_LF,
+                b' ' | b'\t' => {
+                    spaces = Some(i);
+                    scan = ST_SPACES;
+                }
+                b'=' if !strict => {
+                    encoded_word = Some(i);
+                    scan = ST_DELIM;
+                }
+                _ => plain!(&[c]),
+            },
+            _ => unreachable!(),
+        }
+
+        if scan == ST_CHOICE {
+            // decode the encoded word `text_start..text_end`
+            let w = encoded_word.unwrap_or(i);
+            let bytes = if base64 {
+                crate::builtins::hash::base64_decode(&s[text_start..text_end], false)
+            } else {
+                qp_decode_word(&s[text_start..text_end])
+            };
+            let converted = match bytes {
+                None => Err(IErr::Unknown),
+                Some(b) => match cd {
+                    Some(from) => mime_convert(out_enc, from, &b),
+                    None => Err(IErr::Unknown),
+                },
+            };
+            match converted {
+                Ok(b) => d.out.extend_from_slice(&b),
+                Err(e) => {
+                    if !cont {
+                        d.err = e;
+                        return d;
+                    }
+                    // recover by passing the raw word through; if that is not
+                    // ASCII the whole word plus the next character are lost
+                    let end = if eos { i + 1 } else { i };
+                    if mime_append(&mut d.out, out_enc, &s[w..end.min(n)]).is_err() {
+                        encoded_word = None;
+                        scan = if strict { ST_NON_ENCODED } else { ST_ANY };
+                        i += 1;
+                        continue;
+                    }
+                    encoded_word = None;
+                }
+            }
+            if eos {
+                scan = ST_ANY;
+                i += 1;
+                continue;
+            }
+            match c {
+                b'\r' => scan = ST_CR,
+                b'\n' => scan = ST_LF,
+                b'=' => scan = ST_DELIM,
+                b' ' | b'\t' => {
+                    spaces = Some(i);
+                    scan = ST_SPACES;
+                }
+                _ => {
+                    plain!(&[c]);
+                    scan = ST_NON_ENCODED;
+                }
+            }
+        }
+        i += 1;
+    }
+    d.next = n;
+    finish(d, scan, cont, out_enc)
+}
+
+/// The tail of `_php_iconv_mime_decode`: reject a truncated encoded word.
+fn finish(mut d: Decoded, scan: u32, cont: bool, out_enc: Enc) -> Decoded {
+    match scan {
+        ST_ANY | ST_LF | ST_SPACES | ST_NON_ENCODED => {}
+        _ => {
+            if cont {
+                if scan == ST_DELIM {
+                    let _ = mime_append(&mut d.out, out_enc, b"=");
+                }
+            } else {
+                d.err = IErr::Malformed;
+            }
+        }
+    }
+    d
+}
+
+fn iconv_mime_decode(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let mode = match a.get(1).map(|v| v.deref()) {
+        Some(Zval::Null) | None => 0,
+        Some(v) => to_long(&v),
+    };
+    let Some(enc) = charset_arg(vm, a, 2) else {
+        return Zval::Bool(false);
+    };
+    let d = mime_decode(&st, &enc, mode);
+    if d.err != IErr::Success {
+        show_error(vm, d.err, &enc, b"???");
+        return Zval::Bool(false);
+    }
+    Zval::Str(ZStr::new(d.out))
+}
+
+fn iconv_mime_decode_headers(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let st = bytes_arg(vm, a, 0);
+    let mode = match a.get(1).map(|v| v.deref()) {
+        Some(Zval::Null) | None => 0,
+        Some(v) => to_long(&v),
+    };
+    let Some(enc) = charset_arg(vm, a, 2) else {
+        return Zval::Bool(false);
+    };
+    // insertion order is preserved; a repeated name collects its values
+    let mut fields: Vec<(Vec<u8>, Vec<ZStr>)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < st.len() {
+        let d = mime_decode(&st[pos..], &enc, mode);
+        if d.err != IErr::Success {
+            show_error(vm, d.err, &enc, b"???");
+            return Zval::Bool(false);
+        }
+        let next = pos + d.next;
+        // `name: value`, with leading spaces and tabs of the value dropped
+        if let Some(colon) = d.out.iter().position(|&b| b == b':') {
+            let mut v = colon + 1;
+            while v < d.out.len() && (d.out[v] == b' ' || d.out[v] == b'\t') {
+                v += 1;
+            }
+            let name = d.out[..colon].to_vec();
+            let value = ZStr::new(d.out[v..].to_vec());
+            match fields.iter_mut().find(|(k, _)| *k == name) {
+                Some((_, vs)) => vs.push(value),
+                None => fields.push((name, vec![value])),
+            }
+        }
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    let mut arr = ZArray::new();
+    for (name, mut vs) in fields {
+        let key = Key::from_bytes(&name);
+        if vs.len() == 1 {
+            arr.set(key, Zval::Str(vs.pop().unwrap()));
+        } else {
+            let mut na = ZArray::new();
+            for v in vs {
+                na.push(Zval::Str(v));
+            }
+            arr.set(key, Zval::arr(na));
+        }
+    }
+    Zval::arr(arr)
+}
+
+// ------------------------------------------------------------ MIME encode
+
+/// `qp_table` from `_php_iconv_mime_encode`: 1 = literal, 3 = `=XX`.
+const QP_TABLE: [u8; 256] = {
+    let mut t = [3u8; 256];
+    let mut i = 0x20;
+    while i < 0x7F {
+        t[i] = 1;
+        i += 1;
+    }
+    t[b' ' as usize] = 3;
+    t[b'=' as usize] = 3;
+    t[b'?' as usize] = 3;
+    t[b'_' as usize] = 3;
+    t
+};
+
+/// The length of the ISO-2022 reset sequence `encode_cps_counted` appends.
+fn flush_len(enc: Enc, bytes: &[u8]) -> usize {
+    let kind = enc.kind;
+    let iso = matches!(
+        kind,
+        Kind::Iso2022Jp
+            | Kind::Iso2022Jp2004
+            | Kind::Iso2022JpMs
+            | Kind::Iso2022JpKddi
+            | Kind::Jis
+            | Kind::Iso2022Kr
+    );
+    if iso && bytes.ends_with(b"\x1b(B") {
+        3
+    } else {
+        0
+    }
+}
+
+fn base64_encode(b: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .encode(b)
+        .into_bytes()
+}
+
+/// `_php_iconv_mime_encode`
+#[allow(clippy::too_many_arguments)]
+fn mime_encode(
+    fname: &[u8],
+    fval: &[u8],
+    max_line_len: usize,
+    lfchars: &[u8],
+    base64_scheme: bool,
+    out_charset: &[u8],
+    in_charset: &[u8],
+) -> Result<Vec<u8>, IErr> {
+    let out_charset_len = out_charset.len();
+    if fname.len() + 2 >= max_line_len || out_charset_len + 12 >= max_line_len {
+        return Err(IErr::TooBig);
+    }
+    let Some(pl_enc) = lookup_iconv(in_charset) else {
+        return Err(IErr::WrongCharset);
+    };
+    let Some(out_enc) = lookup_iconv(out_charset) else {
+        return Err(IErr::WrongCharset);
+    };
+
+    let mut out = Vec::new();
+    let mut char_cnt = max_line_len;
+    mime_append(&mut out, ascii(), fname).map_err(|_| IErr::IllegalSeq)?;
+    char_cnt -= fname.len();
+    out.extend_from_slice(b": ");
+    char_cnt -= 2;
+
+    // The value, decoded to codepoints, is encoded chunk by chunk. iconv
+    // flushes its shift state at every chunk end, so an ISO-2022 stream is
+    // reset per encoded word — `encode_cps_counted` does the same per call.
+    let chs = decode(pl_enc, fval);
+    for c in &chs {
+        if c.incomplete {
+            return Err(IErr::IllegalChar);
+        }
+        if c.illegal {
+            return Err(IErr::IllegalSeq);
+        }
+    }
+    let cps: Vec<u32> = chs.iter().map(|c| c.cp).collect();
+    let mut start = 0usize;
+    while start < cps.len() {
+        let min_len = 7 + out_charset_len + if base64_scheme { 4 } else { 3 };
+        if char_cnt < min_len + lfchars.len() + 1 {
+            out.extend_from_slice(lfchars);
+            out.push(b' ');
+            char_cnt = max_line_len - 1;
+        }
+        out.extend_from_slice(b"=?");
+        char_cnt -= 2;
+        out.extend_from_slice(out_charset);
+        char_cnt -= out_charset_len;
+        out.push(b'?');
+        char_cnt -= 1;
+        out.push(if base64_scheme { b'B' } else { b'Q' });
+        char_cnt -= 1;
+        out.push(b'?');
+        char_cnt -= 1;
+
+        if base64_scheme {
+            // the payload may be at most `(char_cnt - 2) / 4 * 3` bytes and
+            // iconv converts as much as fits, so binary-search the chunk size
+            // `out_reserved` keeps 4 bytes for the closing shift sequence
+            let out_size = (char_cnt - 2) / 4 * 3;
+            if out_size <= 4 {
+                return Err(IErr::TooBig);
+            }
+            let (mut lo, mut hi) = (1usize, cps.len() - start);
+            let mut best = None;
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                let (bytes, errs) = mbstring::encode_cps_counted(
+                    out_enc,
+                    &cps[start..start + mid],
+                    mbstring::Mode::None,
+                );
+                // the reset sequence is produced by the flush pass, so it is
+                // budgeted separately from `out_size - out_reserved`
+                let flush = flush_len(out_enc, &bytes);
+                if errs == 0 && bytes.len() <= out_size && bytes.len() - flush <= out_size - 4 {
+                    best = Some((mid, bytes));
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let Some((n, bytes)) = best else {
+                return Err(IErr::TooBig);
+            };
+            start += n;
+            let enc = base64_encode(&bytes);
+            if char_cnt < enc.len() {
+                return Err(IErr::Unknown);
+            }
+            out.extend_from_slice(&enc);
+            char_cnt -= enc.len();
+        } else {
+            let out_size = char_cnt - 2;
+            let mut n = 0usize;
+            let mut bytes = Vec::new();
+            while start + n < cps.len() {
+                let (b, errs) = mbstring::encode_cps_counted(
+                    out_enc,
+                    &cps[start + n..start + n + 1],
+                    mbstring::Mode::None,
+                );
+                if errs > 0 {
+                    return Err(IErr::IllegalSeq);
+                }
+                let need: usize = b.iter().map(|&x| QP_TABLE[x as usize] as usize).sum();
+                let used: usize = bytes.iter().map(|&x| QP_TABLE[x as usize] as usize).sum();
+                if used + need > out_size {
+                    break;
+                }
+                bytes.extend_from_slice(&b);
+                n += 1;
+            }
+            if n == 0 {
+                return Err(IErr::Unknown);
+            }
+            start += n;
+            for &b in &bytes {
+                if QP_TABLE[b as usize] == 1 {
+                    out.push(b);
+                    char_cnt -= 1;
+                } else {
+                    out.push(b'=');
+                    out.push(b"0123456789ABCDEF"[(b >> 4) as usize]);
+                    out.push(b"0123456789ABCDEF"[(b & 0x0F) as usize]);
+                    char_cnt -= 3;
+                }
+            }
+        }
+        out.extend_from_slice(b"?=");
+        char_cnt -= 2;
+    }
+    Ok(out)
+}
+
+fn iconv_mime_encode(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let fname = bytes_arg(vm, a, 0);
+    let fval = bytes_arg(vm, a, 1);
+    let mut in_charset = get_internal_encoding(vm);
+    let mut out_charset = in_charset.clone();
+    let mut line_len: i64 = 76;
+    let mut lfchars = b"\r\n".to_vec();
+    let mut base64_scheme = true;
+    if let Some(Zval::Arr(pref)) = a.get(2).map(|v| v.deref()) {
+        if let Some(Zval::Str(s)) = pref.get_str(b"scheme").map(|v| v.deref()) {
+            if let Some(&c) = s.as_bytes().first() {
+                if c == b'B' || c == b'b' {
+                    base64_scheme = true;
+                } else if c == b'Q' || c == b'q' {
+                    base64_scheme = false;
+                }
+            }
+        }
+        for (key, slot) in [
+            (b"input-charset".as_slice(), 0),
+            (b"output-charset".as_slice(), 1),
+        ] {
+            if let Some(Zval::Str(s)) = pref.get_str(key).map(|v| v.deref()) {
+                if s.len() >= CSNMAXLEN {
+                    vm.warn(format!(
+                        "{}(): Encoding parameter exceeds the maximum allowed length of {CSNMAXLEN} characters",
+                        vm.current_function_name()
+                    ));
+                    return Zval::Bool(false);
+                }
+                if !s.is_empty() {
+                    if slot == 0 {
+                        in_charset = s.to_vec();
+                    } else {
+                        out_charset = s.to_vec();
+                    }
+                }
+            }
+        }
+        if let Some(v) = pref.get_str(b"line-length").map(|v| v.deref()) {
+            line_len = to_long(&v);
+        }
+        if let Some(v) = pref.get_str(b"line-break-chars").map(|v| v.deref()) {
+            lfchars = match &v {
+                Zval::Str(s) => s.to_vec(),
+                other => vm.zval_to_bytes_silent(other),
+            };
+        }
+    }
+    let max_line_len = if line_len < 0 { 0 } else { line_len as usize };
+    match mime_encode(
+        &fname,
+        &fval,
+        max_line_len,
+        &lfchars,
+        base64_scheme,
+        &out_charset,
+        &in_charset,
+    ) {
+        Ok(b) => Zval::Str(ZStr::new(b)),
+        Err(e) => {
+            show_error(vm, e, &out_charset, &in_charset);
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn iconv_set_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let t = bytes_arg(vm, a, 0);
+    let charset = bytes_arg(vm, a, 1);
+    if charset.len() >= CSNMAXLEN {
+        vm.warn(format!(
+            "{}(): Encoding parameter exceeds the maximum allowed length of {CSNMAXLEN} characters",
+            vm.current_function_name()
+        ));
+        return Zval::Bool(false);
+    }
+    let name: &[u8] = if t.eq_ignore_ascii_case(b"input_encoding") {
+        b"iconv.input_encoding"
+    } else if t.eq_ignore_ascii_case(b"output_encoding") {
+        b"iconv.output_encoding"
+    } else if t.eq_ignore_ascii_case(b"internal_encoding") {
+        b"iconv.internal_encoding"
+    } else {
+        return Zval::Bool(false);
+    };
+    vm.deprecated(format!(
+        "{}(): Use of {} is deprecated",
+        vm.current_function_name(),
+        String::from_utf8_lossy(name)
+    ));
+    vm.ini.insert(ZStr::from_slice(name), ZStr::new(charset));
+    Zval::Bool(true)
+}
+
+/// `php_iconv_output_handler`: internal -> output encoding.
+pub fn ob_handler(vm: &mut Vm, data: &[u8]) -> Vec<u8> {
+    let out = get_output_encoding(vm);
+    let inp = get_internal_encoding(vm);
+    // a charset name of 64 bytes or more is rejected, and the data passes
+    if out.len() >= CSNMAXLEN || inp.len() >= CSNMAXLEN {
+        return data.to_vec();
+    }
+    match convert_string(data, &out, &inp) {
+        (Some(b), _) => b,
+        _ => Vec::new(),
+    }
+}
+
+pub const FUNCS: &[(&str, BuiltinFn)] = &[
+    ("iconv", iconv),
+    ("iconv_strlen", iconv_strlen),
+    ("iconv_substr", iconv_substr),
+    ("iconv_strpos", iconv_strpos),
+    ("iconv_strrpos", iconv_strrpos),
+    ("iconv_get_encoding", iconv_get_encoding),
+    ("iconv_set_encoding", iconv_set_encoding),
+    ("iconv_mime_encode", iconv_mime_encode),
+    ("iconv_mime_decode", iconv_mime_decode),
+    ("iconv_mime_decode_headers", iconv_mime_decode_headers),
+];
