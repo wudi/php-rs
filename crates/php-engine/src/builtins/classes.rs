@@ -72,28 +72,32 @@ fn not_implemented(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-/// `@cvalue NAME = UNKNOWN` constants of the builtin classes implemented
-/// natively here; the stub parser leaves them unresolved.
-static BUILTIN_CONST_VALUES: &[(&str, &str, i64)] = &[
-    ("spldoublylinkedlist", "it_mode_lifo", 2),
-    ("spldoublylinkedlist", "it_mode_fifo", 0),
-    ("spldoublylinkedlist", "it_mode_delete", 1),
-    ("spldoublylinkedlist", "it_mode_keep", 0),
-];
-
+/// Fill in `@cvalue NAME = UNKNOWN` class constants from the generated table
+/// (scripts/gen_stub_constants.php); the stub parser leaves them unresolved.
 fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
+    use super::stub_consts::{CLASS_CONSTANTS, ConstVal};
     let lc = d.name.to_ascii_lowercase();
+    let strip_ns = lc.rsplit(|&b| b == b'\\').next().unwrap_or(&lc);
     for c in &mut d.consts {
-        let Some((_, _, v)) = BUILTIN_CONST_VALUES.iter().find(|(cls, name, _)| {
-            cls.as_bytes() == lc.as_bytes()
-                && name.as_bytes() == c.name.to_ascii_lowercase().as_bytes()
-        }) else {
+        if !matches!(&c.expr, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN")
+        {
+            continue;
+        }
+        // the table is keyed by the declaration's name; constant names keep
+        // their case, so a direct comparison is enough
+        let Some((_, _, v)) = CLASS_CONSTANTS
+            .iter()
+            .find(|(cls, n, _)| cls.as_bytes() == strip_ns && n.as_bytes() == c.name.as_bytes())
+        else {
             continue;
         };
-        if matches!(&c.expr, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN")
-        {
-            c.expr = crate::constexpr::CExpr::Lit(Zval::Long(*v));
-        }
+        c.expr = crate::constexpr::CExpr::Lit(match *v {
+            ConstVal::Int(i) => Zval::Long(i),
+            ConstVal::Float(f) => Zval::Double(f),
+            ConstVal::Str(s) => Zval::from(s),
+            ConstVal::Bool(b) => Zval::Bool(b),
+            ConstVal::Null => Zval::Null,
+        });
     }
 }
 

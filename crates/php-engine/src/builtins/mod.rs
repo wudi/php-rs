@@ -41,6 +41,7 @@ pub mod spl_array;
 pub mod spl_dllist;
 pub mod streams;
 pub mod string;
+pub mod stub_consts;
 pub mod stubs;
 pub mod timelib_ffi;
 pub mod uuencode;

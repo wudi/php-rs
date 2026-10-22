@@ -95,6 +95,30 @@ The script parses a php-src checkout (`ext/mbstring/libmbfl/filters/*.{c,h}`,
 data of its own. Output is piped through `rustfmt` so the result is `cargo fmt --check`
 clean, and regenerating from the same php-src must reproduce the file byte for byte.
 
+## Generated tables (`stub_consts.rs`)
+
+`crates/php-engine/src/builtins/stub_consts.rs` is generated. **Do not hand-edit it**; edit
+`scripts/gen_stub_constants.php` and regenerate:
+
+```bash
+php scripts/gen_stub_constants.php /opt/homebrew/bin/php > /tmp/stub_consts.rs   # to stdout
+php scripts/gen_stub_constants.php /opt/homebrew/bin/php crates/php-engine/src/builtins/stub_consts.rs
+```
+
+The stubs declare many constants as `@cvalue C_NAME` + `= UNKNOWN` (their values live in
+php-src's C headers). The script reads every such declaration from `stubs/*.php` and asks
+the reference PHP binary for the value under the declared name (`constant()` for globals,
+`ReflectionClass::getConstant()` for class constants), so no values are copied into the
+script. Constants the reference build does not define are reported to stderr and left out
+(they stay undefined, as in that build), so regenerating with the same reference binary
+reproduces the file byte for byte. Run it with the same `/opt/homebrew/bin/php` the
+differential suite uses: a different build changes paths, versions and platform flag values.
+
+`GLOBAL_CONSTANTS` is registered after the hand-written table in
+`builtins/constants.rs`, which keeps the values that belong to the running build (install
+paths, `PHP_BINARY`, `PCRE_VERSION`). `CLASS_CONSTANTS` is substituted into the stub class
+declaration by `builtins/classes.rs`.
+
 ## gstack (REQUIRED — global install)
 
 **Before doing ANY work, verify gstack is installed:**

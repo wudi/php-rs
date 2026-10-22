@@ -1331,23 +1331,10 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let full = abs_path(vm, &pattern);
     let c = cstring(&full);
     let mut gl = unsafe { std::mem::zeroed::<libc::glob_t>() };
-    let mut gflags = 0;
-    if flags & 2 != 0 {
-        gflags |= libc::GLOB_MARK;
-    }
-    if flags & 4 != 0 {
-        gflags |= libc::GLOB_NOSORT;
-    }
-    if flags & 16 != 0 {
-        gflags |= libc::GLOB_NOCHECK;
-    }
-    if flags & 64 != 0 {
-        gflags |= libc::GLOB_NOESCAPE;
-    }
-    if flags & 1 != 0 {
-        gflags |= libc::GLOB_ERR;
-    }
-    let rc = unsafe { libc::glob(c.as_ptr(), gflags, None, &mut gl) };
+    // PHP_GLOB_* are the system's GLOB_* (main/php_glob.h), so pass the flags
+    // through; ONLYDIR is PHP's own bit, masked off and filtered below.
+    const ONLYDIR: i64 = 1 << 30;
+    let rc = unsafe { libc::glob(c.as_ptr(), (flags & !ONLYDIR) as i32, None, &mut gl) };
     if rc != 0 {
         unsafe { libc::globfree(&mut gl) };
         return arr(ZArray::new());
@@ -1365,7 +1352,7 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 .map(|r| r.strip_prefix(b"/").unwrap_or(r).to_vec())
                 .unwrap_or_else(|| b.to_vec())
         };
-        if flags & 8192 != 0 {
+        if flags & ONLYDIR != 0 {
             let md = std::fs::metadata(os_path(b));
             if !md.map(|m| m.is_dir()).unwrap_or(false) {
                 continue;
@@ -1389,24 +1376,11 @@ fn fnmatch_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let mut f = 0;
-    if flags & 1 != 0 {
-        f |= libc::FNM_PATHNAME;
-    }
-    if flags & 2 != 0 {
-        f |= libc::FNM_NOESCAPE;
-    }
-    if flags & 4 != 0 {
-        f |= libc::FNM_PERIOD;
-    }
-    let (pat, name) = if flags & 16 != 0 {
-        (pat.to_ascii_lowercase(), name.to_ascii_lowercase())
-    } else {
-        (pat, name)
-    };
+    // the FNM_* constants are the system's; php passes them straight through
+    // (ext/standard/file.c:2263), case folding included via FNM_CASEFOLD
     let pc = cstring(&pat);
     let nc = cstring(&name);
-    Zval::Bool(unsafe { libc::fnmatch(pc.as_ptr(), nc.as_ptr(), f) } == 0)
+    Zval::Bool(unsafe { libc::fnmatch(pc.as_ptr(), nc.as_ptr(), flags as i32) } == 0)
 }
 
 fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
