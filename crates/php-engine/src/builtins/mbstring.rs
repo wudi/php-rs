@@ -689,8 +689,6 @@ fn sjis_units(s: &[u8], mac: bool) -> Vec<Unit> {
     }
     let mut out = Vec::new();
     let mut i = 0;
-    let lead = |c: u8| (0x81..=0x9F).contains(&c) || (0xE0..=0xFC).contains(&c);
-    let trail = |c: u8| (0x40..=0xFC).contains(&c) && c != 0x7F;
     while i < s.len() {
         let c = s[i];
         let mut unit = |cp: u32, len: usize| {
@@ -702,28 +700,29 @@ fn sjis_units(s: &[u8], mac: bool) -> Vec<Unit> {
         } else if (0xA1..=0xDF).contains(&c) {
             unit(0xFF61 + (c as u32 - 0xA1), 1);
             i += 1;
-        } else if lead(c) {
-            match s.get(i + 1) {
-                Some(&t) if trail(t) => {
-                    unit(sjis_pair(c, t), 2);
-                    i += 2;
-                }
-                Some(&t) if lead(t) => {
-                    unit(BAD, 1);
-                    i += 1;
-                }
-                Some(_) => {
-                    unit(BAD, 2);
-                    i += 2;
-                }
-                None => {
-                    unit(BAD, 1);
-                    i += 1;
-                }
-            }
         } else {
-            unit(BAD, 1);
-            i += 1;
+            // SJIS only uses leads 0x81-0x9F and 0xE0-0xEF
+            let lead = (0x81..=0x9F).contains(&c) || (0xE0..=0xEF).contains(&c);
+            let Some(&t) = s.get(i + 1) else {
+                unit(BAD, 1);
+                i += 1;
+                continue;
+            };
+            let idx = sjis_mobile_kuten(c, t);
+            let w = if lead && (0..7808).contains(&idx) {
+                jis0208_idx(idx as u32)
+            } else {
+                0
+            };
+            if w != 0 {
+                unit(w, 2);
+                i += 2;
+            } else {
+                // a bad lead byte is not consumed with its trail
+                let n = if lead { 2 } else { 1 };
+                unit(BAD, n);
+                i += n;
+            }
         }
     }
     out
@@ -1324,12 +1323,479 @@ fn eucjp_units(s: &[u8]) -> Vec<Unit> {
                     i += 1;
                 }
             }
+        } else if c == 0x8F {
+            // JIS X 0212
+            if s.len() - i < 3 {
+                unit(BAD, 1);
+                i = s.len();
+                continue;
+            }
+            let (c2, c3) = (s[i + 1], s[i + 2]);
+            unit(
+                if kanji(c3) && kanji(c2) {
+                    let idx = (c2 as usize - 0xA1) * 94 + c3 as usize - 0xA1;
+                    match tbl_at(&mb_tables::JIS0212, idx) {
+                        0 => BAD,
+                        w => w,
+                    }
+                } else {
+                    BAD
+                },
+                3,
+            );
+            i += 3;
         } else {
             unit(BAD, 1);
             i += 1;
         }
     }
     out
+}
+
+/// `mb_cp932_to_wchar`: CP932 ignores the JIS X 0208 disagreements and adds
+/// the vendor rows and the user area.
+fn cp932_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        let mut unit = |cp: u32, len: usize| {
+            out.push(Unit { cp, start: i, len });
+        };
+        if c < 0x80 {
+            unit(c as u32, 1);
+            i += 1;
+        } else if c > 0xA0 && c < 0xE0 {
+            unit(0xFEC0 + c as u32, 1);
+            i += 1;
+        } else if i + 1 >= s.len() {
+            unit(BAD, 1);
+            i += 1;
+        } else {
+            let t = s[i + 1];
+            match cp932_pair(c, t) {
+                Some(w) => {
+                    unit(w, 2);
+                    i += 2;
+                }
+                None => {
+                    // a bad lead byte is not consumed with its trail
+                    let n = if c == 0x80 || c == 0xA0 || c >= 0xFD {
+                        1
+                    } else {
+                        2
+                    };
+                    unit(BAD, n);
+                    i += n;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// one CP932 pair; `None` when the byte pair is not a character
+fn cp932_pair(c: u8, t: u8) -> Option<u32> {
+    let s = sjis_mobile_kuten(c, t);
+    let w: u32 = match s {
+        31 => 0xFF3C,
+        32 => 0xFF5E,
+        33 => 0x2225,
+        60 => 0xFF0D,
+        80 => 0xFFE0,
+        81 => 0xFFE1,
+        137 => 0xFFE2,
+        _ if (12 * 94..13 * 94).contains(&s) => {
+            tbl_at(&mb_tables::CP932EXT1, (s - 12 * 94) as usize)
+        }
+        _ if (0..7808).contains(&s) => jis0208_idx(s as u32),
+        _ if (88 * 94..92 * 94).contains(&s) => {
+            tbl_at(&mb_tables::CP932EXT2, (s - 88 * 94) as usize)
+        }
+        _ if (114 * 94..114 * 94 + 388).contains(&s) => {
+            tbl_at(&mb_tables::CP932EXT3, (s - 114 * 94) as usize)
+        }
+        // the user area 0xF040-0xF9FC maps to U+E000-E757
+        _ if (94 * 94..114 * 94).contains(&s) => (s - 94 * 94) as u32 + 0xE000,
+        _ => 0,
+    };
+    (w != 0).then_some(w)
+}
+
+/// `mb_sjis2004_to_wchar`: JIS X 0213 plane 1 and 2, with 0x5C/0x7E as
+/// Yen/overline.
+fn sjis2004_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        let mut unit = |cp: u32, len: usize| {
+            out.push(Unit { cp, start: i, len });
+        };
+        if c <= 0x7F {
+            unit(
+                match c {
+                    0x5C => 0xA5,
+                    0x7E => 0x203E,
+                    _ => c as u32,
+                },
+                1,
+            );
+            i += 1;
+        } else if (0xA1..=0xDF).contains(&c) {
+            unit(0xFEC0 + c as u32, 1);
+            i += 1;
+        } else if i + 1 >= s.len() {
+            unit(BAD, 1);
+            i += 1;
+        } else {
+            let t = s[i + 1];
+            let s1 = sjis_mobile_kuten(c, t);
+            match jis0213_plane1(s1 as u32) {
+                Some((w1, w2)) => {
+                    unit(w1, 2);
+                    if let Some(w2) = w2 {
+                        unit(w2, 2);
+                    }
+                }
+                None => {
+                    let n = if c == 0x80 || c == 0xA0 || c >= 0xFD {
+                        1
+                    } else {
+                        2
+                    };
+                    unit(BAD, n);
+                    i += n;
+                    continue;
+                }
+            }
+            i += 2;
+        }
+    }
+    out
+}
+
+/// A Shift_JIS-2004 character as its codepoint(s): a combining form yields
+/// two. `s` is the flat kuten index the byte tables produce.
+fn jis0213_plane1(s: u32) -> Option<(u32, Option<u32>)> {
+    if (0x170..=0x3F1).contains(&s) {
+        if let Some(k) = bisec2(s, &mb_tables::JISX0213_U2_KEY_B) {
+            return Some((
+                mb_tables::JISX0213_U2_TBL[2 * k] as u32,
+                Some(mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32),
+            ));
+        }
+    }
+    let w = jis0213_at(s);
+    (w != 0).then_some((w, None))
+}
+
+/// `jisx0213_ucs_table`, falling back to the extension B list.
+fn jis0213_at(i: u32) -> u32 {
+    let mut w = tbl_at(&mb_tables::JISX0213, i as usize);
+    if w == 0 {
+        if let Some(k) = bisec2(i, &mb_tables::JISX0213_JIS_U5_KEY) {
+            w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
+        }
+    }
+    w
+}
+
+/// `mb_eucjpwin_to_wchar`
+fn eucjpwin_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        let mut unit = |cp: u32, len: usize| {
+            out.push(Unit { cp, start: i, len });
+        };
+        if c < 0x80 {
+            unit(c as u32, 1);
+            i += 1;
+            continue;
+        }
+        let rest = &s[i + 1..];
+        if c == 0x8E {
+            let (cp, n) = match rest.first() {
+                Some(&t) if (0xA1..=0xDF).contains(&t) => (0xFEC0 + t as u32, 2),
+                Some(_) => (BAD, 2),
+                None => (BAD, 1),
+            };
+            unit(cp, n);
+            i += n;
+        } else if c == 0x8F {
+            if rest.len() < 2 {
+                unit(BAD, if rest.is_empty() { 1 } else { 2 });
+                i += if rest.is_empty() { 1 } else { 2 };
+                continue;
+            }
+            let (c2, c3) = (rest[0], rest[1]);
+            let w = if (0xA1..=0xFE).contains(&c2) && (0xA1..=0xFE).contains(&c3) {
+                eucjpwin_212(c2, c3)
+            } else {
+                BAD
+            };
+            unit(w, 3);
+            i += 3;
+        } else if (0xA1..=0xFE).contains(&c) {
+            match rest.first() {
+                Some(&t) if (0xA1..=0xFE).contains(&t) => {
+                    unit(eucjpwin_0208(c - 0x80, t - 0x80), 2);
+                    i += 2;
+                }
+                Some(_) => {
+                    unit(BAD, 2);
+                    i += 2;
+                }
+                None => {
+                    unit(BAD, 1);
+                    i += 1;
+                }
+            }
+        } else {
+            unit(BAD, 1);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `mb_eucjpwin_to_wchar`'s JIS X 0208 row, plus the CP932 vendor row 13.
+fn eucjpwin_0208(r: u8, c: u8) -> u32 {
+    let s = (r as u32 - 0x21) * 94 + c as u32 - 0x21;
+    let w = match s {
+        31 => 0xFF3C,
+        32 => 0xFF5E,
+        33 => 0x2225,
+        60 => 0xFF0D,
+        80 => 0xFFE0,
+        81 => 0xFFE1,
+        137 => 0xFFE2,
+        _ if (12 * 94..13 * 94).contains(&s) => {
+            tbl_at(&mb_tables::CP932EXT1, (s - 12 * 94) as usize)
+        }
+        _ if s < 7808 => jis0208_idx(s),
+        _ if (84 * 94..104 * 94).contains(&s) => s - 84 * 94 + 0xE000,
+        _ => 0,
+    };
+    if w == 0 { BAD } else { w }
+}
+
+/// `mb_eucjpwin_to_wchar`'s JIS X 0212 row.
+fn eucjpwin_212(c2: u8, c3: u8) -> u32 {
+    let s = (c2 as u32 - 0xA1) * 94 + c3 as u32 - 0xA1;
+    let w = if s < 7211 {
+        match tbl_at(&mb_tables::JIS0212, s as usize) {
+            0x7E => 0xFF5E,
+            w => w,
+        }
+    } else if (82 * 94..84 * 94).contains(&s) {
+        // the vendor rows 115-119 use the EUC byte pair as their key
+        let key = ((c2 as u32) << 8) | c3 as u32;
+        match cp932ext3_eucjp(key) {
+            Some(w) => w,
+            None => 0,
+        }
+    } else if (84 * 94..94 * 94).contains(&s) {
+        s - 84 * 94 + 0xE000 + 94 * 10
+    } else {
+        0
+    };
+    match w {
+        0xA6 => 0xFFE4,
+        0 => BAD,
+        w => w,
+    }
+}
+
+/// `cp932ext3_eucjp_table`/`cp932ext3_ucs_table` lookup by EUC byte pair.
+fn cp932ext3_eucjp(key: u32) -> Option<u32> {
+    const EUC: [u16; 388] = mb_tables::CP932EXT3_EUCJP;
+    EUC.iter()
+        .position(|&k| k as u32 == key)
+        .map(|i| mb_tables::CP932EXT3[i] as u32)
+}
+
+/// `mb_cp51932_to_wchar`
+fn cp51932_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        let mut unit = |cp: u32, len: usize| {
+            out.push(Unit { cp, start: i, len });
+        };
+        if c < 0x80 {
+            unit(c as u32, 1);
+            i += 1;
+        } else if (0xA1..=0xFE).contains(&c) {
+            match s.get(i + 1) {
+                Some(&t) if (0xA1..=0xFE).contains(&t) => {
+                    let s1 = (c as u32 - 0xA1) * 94 + t as u32 - 0xA1;
+                    let w = match s1 {
+                        31 => 0xFF3C,
+                        32 => 0xFF5E,
+                        33 => 0x2225,
+                        60 => 0xFF0D,
+                        80 => 0xFFE0,
+                        81 => 0xFFE1,
+                        137 => 0xFFE2,
+                        _ if (12 * 94..13 * 94).contains(&s1) => {
+                            tbl_at(&mb_tables::CP932EXT1, (s1 - 12 * 94) as usize)
+                        }
+                        _ if s1 < 7808 => jis0208_idx(s1),
+                        _ if (88 * 94..92 * 94).contains(&s1) => {
+                            tbl_at(&mb_tables::CP932EXT2, (s1 - 88 * 94) as usize)
+                        }
+                        _ => 0,
+                    };
+                    unit(if w == 0 { BAD } else { w }, 2);
+                    i += 2;
+                }
+                Some(_) => {
+                    unit(BAD, 2);
+                    i += 2;
+                }
+                None => {
+                    unit(BAD, 1);
+                    i += 1;
+                }
+            }
+        } else if c == 0x8E {
+            match s.get(i + 1) {
+                Some(&t) if (0xA1..=0xDF).contains(&t) => {
+                    unit(0xFEC0 + t as u32, 2);
+                    i += 2;
+                }
+                Some(_) => {
+                    unit(BAD, 2);
+                    i += 2;
+                }
+                None => {
+                    unit(BAD, 1);
+                    i += 1;
+                }
+            }
+        } else {
+            unit(BAD, 1);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `mb_eucjp2004_to_wchar`
+fn eucjp2004_units(s: &[u8]) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        let mut unit = |cp: u32, len: usize| {
+            out.push(Unit { cp, start: i, len });
+        };
+        if c <= 0x7F {
+            unit(c as u32, 1);
+            i += 1;
+            continue;
+        }
+        let rest = &s[i + 1..];
+        if (0xA1..=0xFE).contains(&c) {
+            match rest.first() {
+                Some(&t) if t > 0xA0 && t != 0xFF => {
+                    // the combining check uses the byte pair minus 0x80
+                    let w1 = (((c as u32) - 0x80) << 8) | (t as u32 - 0x80);
+                    let pairs = (0x2477..=0x2479).contains(&w1)
+                        || (0x2479..=0x247B).contains(&w1)
+                        || (0x2577..=0x257E).contains(&w1)
+                        || w1 == 0x2678
+                        || w1 == 0x2B44
+                        || (0x2B48..=0x2B4F).contains(&w1)
+                        || (0x2B65..=0x2B66).contains(&w1);
+                    if pairs {
+                        if let Some(k) = bisec2(w1, &mb_tables::JISX0213_U2_KEY) {
+                            unit(mb_tables::JISX0213_U2_TBL[2 * k] as u32, 2);
+                            unit(mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32, 2);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    let idx = (c as u32 - 0xA1) * 94 + t as u32 - 0xA1;
+                    let w = jis0213_at(idx);
+                    unit(if w == 0 { BAD } else { w }, 2);
+                    i += 2;
+                }
+                Some(_) => {
+                    unit(BAD, 2);
+                    i += 2;
+                }
+                None => {
+                    unit(BAD, 1);
+                    i += 1;
+                }
+            }
+        } else if c == 0x8E {
+            let (cp, n) = match rest.first() {
+                Some(&t) if (0xA1..=0xDF).contains(&t) => (0xFEC0 + t as u32, 2),
+                Some(_) => (BAD, 2),
+                None => (BAD, 1),
+            };
+            unit(cp, n);
+            i += n;
+        } else if c == 0x8F {
+            match rest.first() {
+                Some(&c2)
+                    if c2 == 0xA1
+                        || (0xA3..=0xA5).contains(&c2)
+                        || c2 == 0xA8
+                        || (0xAC..=0xAF).contains(&c2)
+                        || (0xEE..=0xFE).contains(&c2) =>
+                {
+                    match rest.get(1) {
+                        Some(&c3) if (0xA1..=0xFE).contains(&c3) => {
+                            let w = jis0213_plane2(c2 as u32 - 0xA1, c3 as u32 - 0xA1);
+                            unit(if w == 0 { BAD } else { w }, 3);
+                            i += 3;
+                        }
+                        Some(_) => {
+                            unit(BAD, 3);
+                            i += 3;
+                        }
+                        None => {
+                            unit(BAD, 2);
+                            i += 2;
+                        }
+                    }
+                }
+                Some(_) => {
+                    unit(BAD, 2);
+                    i += 2;
+                }
+                None => {
+                    unit(BAD, 1);
+                    i += 1;
+                }
+            }
+        } else {
+            unit(BAD, 1);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A JIS X 0213 plane 2 kuten row/cell as a codepoint; 0 when unassigned.
+fn jis0213_plane2(s1: u32, s2: u32) -> u32 {
+    let ok = ((s1 <= 4 && s1 != 1) || s1 == 7 || (11..=14).contains(&s1) || (77..94).contains(&s1))
+        && s2 < 94;
+    if !ok {
+        return 0;
+    }
+    let mut k = (0..mb_tables::JISX0213_P2_OFS.len())
+        .find(|&k| s1 == mb_tables::JISX0213_P2_OFS[k] as u32)
+        .unwrap_or(0);
+    k -= mb_tables::JISX0213_P2_OFS[k] as usize;
+    jis0213_at(((s1 + 94 + k as u32) * 94 + s2) as u32)
 }
 
 /// GB2312 pair of 7-bit bytes, as `mb_hz_to_wchar` computes it.
@@ -3496,8 +3962,13 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
         Kind::Ucs4Be => utf32_units(s, false, true),
         Kind::Ucs4Le => utf32_units(s, true, true),
         Kind::Sjis => sjis_units(s, enc.name == "SJIS-mac"),
+        Kind::Cp932 => cp932_units(s),
+        Kind::Sjis2004 => sjis2004_units(s),
         Kind::SjisDocomo | Kind::SjisKddi | Kind::SjisSb => sjis_mobile_units(s, enc.kind),
         Kind::EucJp => eucjp_units(s),
+        Kind::EucJpWin => eucjpwin_units(s),
+        Kind::EucJp2004 => eucjp2004_units(s),
+        Kind::Cp51932 => cp51932_units(s),
         Kind::Iso2022Jp | Kind::Jis => iso2022jp_units(s),
         Kind::Iso2022Jp2004 => iso2022jp2004_units(s),
         Kind::Iso2022JpMs => iso2022jpms_units(s),
@@ -4423,6 +4894,15 @@ fn gbk_pos(cp: u32) -> Option<u32> {
     Some(s)
 }
 
+/// the first codepoint of a JIS X 0213 combining form
+fn combines_2004(w: u32) -> bool {
+    w == 0xE6
+        || (0x254..=0x2E9).contains(&w)
+        || (0x304B..=0x3053).contains(&w)
+        || (0x30AB..=0x30C8).contains(&w)
+        || w == 0x31F7
+}
+
 fn jis_to_sjis(row: u32, cell: u32) -> (u8, u8) {
     let half = (row - 0x21) / 2;
     let lead = if half <= 0x1E {
@@ -4469,6 +4949,8 @@ struct Encoder {
     mob_keypad: Option<u32>,
     /// mobile encodings: the first of a Regional Indicator pair
     mob_flag: Option<u32>,
+    /// SJIS-2004/EUC-JP-2004: codepoints held back for a combining form
+    jis2004_pend: Vec<u32>,
 }
 
 /// The `mb_convert_buf` side of `mb_decode_mimeheader`: a codec output is
@@ -4530,6 +5012,7 @@ impl Encoder {
             mac_pend: Vec::new(),
             mob_keypad: None,
             mob_flag: None,
+            jis2004_pend: Vec::new(),
         }
     }
 
@@ -4545,6 +5028,11 @@ impl Encoder {
                 Kind::SjisDocomo | Kind::SjisKddi | Kind::SjisSb => self.mob_sjis_push(cp),
                 Kind::Utf8Docomo | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Utf8Sb => {
                     self.mob_utf8_push(cp)
+                }
+                // JIS X 0213 has combining forms that need the next codepoint
+                Kind::Sjis2004 | Kind::EucJp2004 => {
+                    self.jis2004_pend.push(cp);
+                    self.jis2004_step();
                 }
                 _ => {
                     if cp == BAD {
@@ -4655,12 +5143,220 @@ impl Encoder {
         }
     }
 
+    /// A kuten code as EUC bytes; JIS X 0212 rows are three bytes.
+    fn write_euc(&mut self, s: u32) {
+        if s < 0x80 {
+            self.out.push(s as u8);
+        } else if s < 0x100 {
+            self.out.push(0x8E);
+            self.out.push(s as u8);
+        } else if s < 0x8080 {
+            self.out.push(((s >> 8) & 0xFF) as u8 | 0x80);
+            self.out.push((s & 0xFF) as u8 | 0x80);
+        } else {
+            self.out.push(0x8F);
+            self.out.push(((s >> 8) & 0xFF) as u8 | 0x80);
+            self.out.push((s & 0xFF) as u8 | 0x80);
+        }
+    }
+
+    /// a Shift_JIS byte pair, as `write_code` takes it
     fn write_code(&mut self, s: u32) {
         if s < 0x100 {
             self.out.push(s as u8);
         } else {
             self.out.push((s >> 8) as u8);
             self.out.push(s as u8);
+        }
+    }
+
+    /// `mb_wchar_to_sjis`, `_sjiswin`, `_cp932`, `_cp51932`, `_eucjp` and
+    /// `_eucjpwin`: write the bytes for one codepoint, `None` when unmapped.
+    fn jp_write(&mut self, w: u32) -> Option<()> {
+        let k = self.enc.kind;
+        // `SJIS-win` shares CP932's tables but keeps the older A5/203E rules
+        let sjiswin = self.enc.name == "SJIS-win";
+        let euc = matches!(
+            k,
+            Kind::EucJp | Kind::EucJpWin | Kind::Cp51932 | Kind::EucJp2004
+        );
+        let mut s = match k {
+            Kind::EucJp | Kind::EucJpWin if w == 0xAF => 0xA2B4,
+            Kind::EucJpWin if w == 0x203E => 0x7E,
+            Kind::Cp932 if !sjiswin && w == 0x203E => 0x7E,
+            _ => ucs_jis(w),
+        };
+        // the CP932 user area sits at 0xE000..0xE758, eucJP-win's below it
+        let mut user = false;
+        if s == 0 && k == Kind::Cp932 && (0xE000..0xE000 + 20 * 94).contains(&w) {
+            let i = w - 0xE000;
+            s = ((i / 94 + 0x7F) << 8) | (i % 94 + 0x21);
+            user = true;
+        }
+        if s == 0 && k == Kind::EucJpWin {
+            s = if (0xE000..0xE000 + 10 * 94).contains(&w) {
+                let i = w - 0xE000;
+                ((i / 94 + 0x75) << 8) | (i % 94 + 0x21)
+            } else if (0xE000 + 10 * 94..0xE000 + 20 * 94).contains(&w) {
+                let i = w - (0xE000 + 10 * 94);
+                ((i / 94 + 0xF5) << 8) | (i % 94 + 0xA1)
+            } else {
+                0
+            };
+        }
+        if s == 0xA2F1 && k == Kind::EucJpWin {
+            s = 0x2D62;
+        }
+        // JIS X 0212 codes only exist in EUC-JP and eucJP-win
+        if s >= 0x8080 && !user && (k == Kind::Cp51932 || !euc) {
+            s = 0;
+        }
+        if s == 0 {
+            let cp932 = k == Kind::Cp932 && !sjiswin;
+            s = match w {
+                0xA5 if k == Kind::EucJp => 0,
+                0xA5 if k == Kind::EucJpWin || cp932 => 0x5C,
+                0xA5 => 0x216F,
+                0x2014 if k == Kind::EucJpWin => 0x213D,
+                0xAF | 0x203E if !cp932 => 0x2131,
+                0xFF3C => 0x2140,
+                0x2225 => 0x2142,
+                0xFF0D => 0x215D,
+                0xFFE0 => 0x2171,
+                0xFFE1 => 0x2172,
+                0xFFE2 => 0x224C,
+                _ => 0,
+            };
+        }
+        if s == 0 && w != 0 {
+            s = self.jp_vendor(w)?;
+        }
+        if euc {
+            self.write_euc(s);
+        } else if s < 0x100 {
+            self.out.push(s as u8);
+        } else {
+            let (lead, trail) = jis_to_sjis((s >> 8) & 0xFF, s & 0xFF);
+            self.out.push(lead);
+            self.out.push(trail);
+        }
+        Some(())
+    }
+
+    /// `mb_wchar_to_sjis2004`/`_eucjp2004`: a combining form needs the next
+    /// codepoint, so one is held back until the input ends.
+    fn jis2004_step(&mut self) {
+        loop {
+            let Some(&w) = self.jis2004_pend.first() else {
+                return;
+            };
+            if combines_2004(w) {
+                if let Some(k) = u2_index(w) {
+                    if self.jis2004_pend.len() < 2 {
+                        return;
+                    }
+                    let w2 = self.jis2004_pend[1];
+                    let mut k2 = k;
+                    if matches!(w, 0x254 | 0x28C | 0x259 | 0x25A) && w2 == 0x301 {
+                        k2 += 1;
+                    }
+                    if w2 == mb_tables::JISX0213_U2_TBL[2 * k2 + 1] as u32 {
+                        self.jis2004_pend.drain(..2);
+                        self.write_2004(mb_tables::JISX0213_U2_KEY[k2] as u32);
+                    } else {
+                        // the first codepoint falls back, the second is retried
+                        self.jis2004_pend.drain(..1);
+                        self.write_2004(mb_tables::JISX0213_U2_FB_TBL[k] as u32);
+                    }
+                    continue;
+                }
+            }
+            self.jis2004_pend.drain(..1);
+            match jis2004_s(w) {
+                s if s != 0 || w == 0 => self.write_2004(s),
+                _ => self.subst(w),
+            }
+        }
+    }
+
+    /// the flush of the JIS X 0213 encoders: a lone combining form takes its
+    /// fallback codepoint
+    fn jis2004_flush(&mut self) {
+        if self.jis2004_pend.len() == 1 {
+            let w = self.jis2004_pend[0];
+            if let Some(k) = u2_index(w) {
+                self.jis2004_pend.clear();
+                self.write_2004(mb_tables::JISX0213_U2_FB_TBL[k] as u32);
+            }
+        }
+        self.jis2004_step();
+    }
+
+    /// A JIS X 0213 kuten code as SJIS-2004 or EUC-JP-2004 bytes.
+    fn write_2004(&mut self, s: u32) {
+        let sjis = self.enc.kind == Kind::Sjis2004;
+        if s < 0x80 {
+            self.out.push(s as u8);
+        } else if s < 0x100 {
+            if sjis {
+                if (0xA1..=0xDF).contains(&s) {
+                    self.out.push(s as u8);
+                } else {
+                    self.subst(s);
+                }
+            } else {
+                self.out.push(0x8E);
+                self.out.push(s as u8);
+            }
+        } else if s < 0x7F00 {
+            if sjis {
+                let (lead, trail) = jis_to_sjis((s >> 8) & 0xFF, s & 0xFF);
+                self.out.push(lead);
+                self.out.push(trail);
+            } else {
+                self.out.push(((s >> 8) & 0xFF) as u8 | 0x80);
+                self.out.push((s & 0xFF) as u8 | 0x80);
+            }
+        } else if sjis {
+            let (lead, trail) = jis_to_sjis((s >> 8) & 0xFF, s & 0xFF);
+            self.out.push(lead);
+            self.out.push(trail);
+        } else {
+            let k = (((s >> 8) & 0xFF) - 0x7F) as usize;
+            let s1 = mb_tables::JISX0213_P2_OFS[k] as u32 + 0x21;
+            self.out.push(0x8F);
+            self.out.push(s1 as u8 | 0x80);
+            self.out.push((s & 0xFF) as u8 | 0x80);
+        }
+    }
+
+    /// the CP932 vendor rows an encoding adds after JIS X 0208
+    fn jp_vendor(&self, w: u32) -> Option<u32> {
+        match self.enc.kind {
+            Kind::Sjis | Kind::EucJp => None,
+            Kind::Cp932 => {
+                if let Some(i) = ext_position(&mb_tables::CP932EXT1, w) {
+                    return Some(((i / 94 + 0x2D) << 8) + (i % 94) + 0x21);
+                }
+                ext_position(&mb_tables::CP932EXT3, w)
+                    .map(|i| ((i / 94 + 0x93) << 8) + (i % 94) + 0x21)
+            }
+            Kind::Cp51932 => {
+                if let Some(i) = ext_position(&mb_tables::CP932EXT1, w) {
+                    return Some(((i / 94 + 0x2D) << 8) + (i % 94) + 0x21);
+                }
+                ext_position(&mb_tables::CP932EXT2, w)
+                    .map(|i| ((i / 94 + 0x79) << 8) + (i % 94) + 0x21)
+            }
+            Kind::EucJpWin => {
+                if let Some(i) = ext_position(&mb_tables::CP932EXT1, w) {
+                    return Some(((i / 94 + 0x2D) << 8) + (i % 94) + 0x21);
+                }
+                (0..mb_tables::CP932EXT3.len())
+                    .find(|&i| mb_tables::CP932EXT3[i] as u32 == w)
+                    .map(|i| mb_tables::CP932EXT3_EUCJP[i] as u32)
+            }
+            _ => None,
         }
     }
 
@@ -5050,34 +5746,19 @@ impl Encoder {
                 self.write32(cp);
                 Some(())
             }
-            Kind::Sjis => {
-                if cp < 0x80 {
-                    self.out.push(cp as u8);
-                    return Some(());
-                }
-                if halfwidth(cp) {
-                    self.out.push((cp - 0xFF61 + 0xA1) as u8);
-                    return Some(());
-                }
-                let (row, cell) = jis_pos(cp)?;
-                let (lead, trail) = jis_to_sjis(row, cell);
-                self.out.push(lead);
-                self.out.push(trail);
-                Some(())
+            Kind::Sjis | Kind::Cp932 | Kind::EucJp | Kind::Cp51932 | Kind::EucJpWin => {
+                self.jp_write(cp)
             }
-            Kind::EucJp => {
-                if cp < 0x80 {
-                    self.out.push(cp as u8);
-                    return Some(());
+            // the substitute character, without the combining lookahead
+            Kind::Sjis2004 | Kind::EucJp2004 => {
+                if cp == BAD {
+                    return None;
                 }
-                if halfwidth(cp) {
-                    self.out.push(0x8E);
-                    self.out.push((cp - 0xFF61 + 0xA1) as u8);
-                    return Some(());
+                let s = jis2004_s(cp);
+                if s == 0 && cp != 0 {
+                    return None;
                 }
-                let (row, cell) = jis_pos(cp)?;
-                self.out.push((row + 0x80) as u8);
-                self.out.push((cell + 0x80) as u8);
+                self.write_2004(s);
                 Some(())
             }
             Kind::Iso2022Jp
@@ -5796,6 +6477,7 @@ impl Encoder {
     fn finish(mut self) -> Vec<u8> {
         self.mac_flush();
         self.mob_flush();
+        self.jis2004_flush();
         if is_iso2022(self.enc.kind) {
             let buf = std::mem::take(&mut self.buf);
             self.iso_flush(&buf);
@@ -5840,6 +6522,7 @@ fn encode_counted(enc: Enc, units: &[Unit], mode: Mode) -> (Vec<u8>, usize) {
     // the held-back codepoints are flushed as errors only at the end
     e.mac_flush();
     e.mob_flush();
+    e.jis2004_flush();
     // the ISO-2022 encoders only report an error when they emit a marker, but
     // `mb_illegal_output` counts every unmappable codepoint
     let extra = if is_iso2022(enc.kind) {
@@ -5865,6 +6548,7 @@ fn encode_cps_counted(enc: Enc, cps: &[u32], mode: Mode) -> (Vec<u8>, usize) {
     }
     e.mac_flush();
     e.mob_flush();
+    e.jis2004_flush();
     let extra = if is_iso2022(enc.kind) {
         let mut probe = Encoder::new(enc, Mode::None);
         probe.iso_encode(enc.kind, cps, true);
