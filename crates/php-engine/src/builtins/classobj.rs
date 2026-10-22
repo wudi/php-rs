@@ -401,7 +401,12 @@ fn class_rel(vm: &mut Vm, args: &[Zval], which: u8) -> Zval {
             }
         }
         other => {
-            vm.type_error(format!("class_implements(): Argument #1 ($object_or_class) must be of type object|string, {} given", other.value_name()));
+            let fname = match which {
+                0 => "class_implements",
+                1 => "class_parents",
+                _ => "class_uses",
+            };
+            vm.type_error(format!("{fname}(): Argument #1 ($object_or_class) must be of type object|string, {} given", other.value_name()));
             return Zval::Null;
         }
     };

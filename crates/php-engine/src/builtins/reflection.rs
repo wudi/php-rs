@@ -199,7 +199,8 @@ fn rc_get_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         chain.push(c.clone());
         current = c.parent.clone();
     }
-    for owner in chain {
+    // parents first: inheritance appends the parent's constants to the child's table
+    for owner in chain.into_iter().rev() {
         for (name, constant) in &ce.consts {
             if constant.ce == owner.id && out.get_str(name.as_bytes()).is_none() {
                 if let Some(value) = vm.class_constant_scoped(&ce, name, None, true) {

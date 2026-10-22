@@ -775,6 +775,20 @@ impl Vm {
             }
         }
 
+        // `add_stringable_interface`: declaring __toString() adds Stringable
+        // (traits do not; an importing class picks it up from its methods)
+        if decl.kind != php_ast::ClassKind::Trait
+            && b.methods.contains_key(&b"__tostring"[..])
+            && !b
+                .interfaces
+                .iter()
+                .any(|i| i.lcname.as_bytes() == b"stringable")
+        {
+            if let Some(sc) = self.find_class(b"Stringable") {
+                b.interfaces.push(sc);
+            }
+        }
+
         // enum builtin methods
         if decl.kind == php_ast::ClassKind::Enum {
             crate::builtins::enums::add_enum_methods(
