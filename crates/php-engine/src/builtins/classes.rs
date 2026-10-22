@@ -430,6 +430,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::spl_heap::clone_data(o) {
         return Some(e);
     }
+    if let Some(e) = super::spl_array::clone_data(o) {
+        return Some(e);
+    }
     if let Some(e) = super::spl_directory::clone_data(o) {
         return Some(e);
     }

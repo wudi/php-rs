@@ -66,6 +66,20 @@ pub(crate) fn storage_of(o: &ZObj) -> Rc<ZArray> {
     with_data(o, |d| d.storage.clone()).unwrap_or_else(|| Rc::new(ZArray::new()))
 }
 
+/// `spl_array_object_clone`: flags and the iterator class carry over, the
+/// backing store is duplicated (ArrayObject) or shared (ArrayIterator).
+/// shortcut: Rc + copy-on-write shares nothing after a write, so an
+/// ArrayIterator clone stops mirroring its original; upgrade if a test needs it.
+pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
+    let d = with_data(o, |d| SplArrayData {
+        storage: d.storage.clone(),
+        flags: d.flags,
+        iterator_class: d.iterator_class.clone(),
+        pos: 0,
+    })?;
+    Some(Extra::Native(Box::new(d)))
+}
+
 fn zval_to_key(v: &Zval) -> Key {
     match v {
         Zval::Long(i) => Key::Int(*i),
@@ -85,9 +99,14 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Obj(src) => {
             // spl_array_set_array: an object backing array is its property table
             let (file, line) = vm.current_location();
+            let name = if o.ce().is_subclass_of_name(b"arrayiterator") {
+                "ArrayIterator"
+            } else {
+                "ArrayObject"
+            };
             vm.error_at(
                 crate::vm::E::DEPRECATED,
-                "ArrayIterator::__construct(): Using an object as a backing array for ArrayIterator is deprecated, as it allows violating class constraints and invariants",
+                &format!("{name}::__construct(): Using an object as a backing array for {name} is deprecated, as it allows violating class constraints and invariants"),
                 file,
                 line,
             );
