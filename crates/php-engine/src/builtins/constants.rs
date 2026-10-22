@@ -54,9 +54,7 @@ pub fn register(vm: &mut Vm) {
         ("PHP_INT_MIN", i64::MIN),
         ("PHP_INT_SIZE", 8),
         ("PHP_FLOAT_DIG", 15),
-        ("PHP_DEBUG", 0),
-        ("PHP_ZTS", 0),
-        ("PHP_MAXPATHLEN", 4096),
+        ("PHP_MAXPATHLEN", libc::PATH_MAX as i64),
         ("PHP_FD_SETSIZE", 1024),
         ("E_ERROR", 1),
         ("E_WARNING", 2),
@@ -248,17 +246,6 @@ pub fn register(vm: &mut Vm) {
         ("SCANDIR_SORT_ASCENDING", 0),
         ("SCANDIR_SORT_DESCENDING", 1),
         ("SCANDIR_SORT_NONE", 2),
-        ("GLOB_BRACE", 1024),
-        ("GLOB_MARK", 2),
-        ("GLOB_NOSORT", 4),
-        ("GLOB_NOCHECK", 16),
-        ("GLOB_NOESCAPE", 64),
-        ("GLOB_ERR", 1),
-        ("GLOB_ONLYDIR", 8192),
-        ("FNM_NOESCAPE", 2),
-        ("FNM_PATHNAME", 1),
-        ("FNM_PERIOD", 4),
-        ("FNM_CASEFOLD", 16),
         ("ARRAY_UNIQUE_REGULAR", 0),
     ];
     for (n, v) in ints {
@@ -328,6 +315,25 @@ pub fn register(vm: &mut Vm) {
     def(vm, "PCRE_JIT_SUPPORT", Zval::Bool(true));
     def(vm, "ICONV_MIME_DECODE_STRICT", Zval::Long(1));
     def(vm, "ICONV_MIME_DECODE_CONTINUE_ON_ERROR", Zval::Long(2));
+    register_stub_constants(vm);
+}
+
+/// Global `@cvalue` constants from the stubs (regenerated from the reference
+/// PHP by scripts/gen_stub_constants.php). Constants whose value depends on the
+/// build — paths, versions, the running binary — are already defined above and
+/// keep that value.
+fn register_stub_constants(vm: &mut Vm) {
+    use super::stub_consts::{ConstVal, GLOBAL_CONSTANTS};
+    for (name, v) in GLOBAL_CONSTANTS {
+        let z = match *v {
+            ConstVal::Int(i) => Zval::Long(i),
+            ConstVal::Float(f) => Zval::Double(f),
+            ConstVal::Str(s) => Zval::from(s),
+            ConstVal::Bool(b) => Zval::Bool(b),
+            ConstVal::Null => Zval::Null,
+        };
+        def(vm, name, z);
+    }
 }
 
 /// Constants computed on demand.
