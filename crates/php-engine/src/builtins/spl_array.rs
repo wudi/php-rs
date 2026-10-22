@@ -167,11 +167,13 @@ pub(crate) fn store_symtable(o: &ZObj) -> ZArray {
     }
 }
 
-fn store_zval(o: &ZObj) -> Zval {
-    match store(o) {
-        Store::Arr(_, a) => Zval::Arr(a),
-        Store::Obj(obj) => Zval::Obj(obj),
-    }
+/// `intern->array` as a zval, unresolved (used by `__debugInfo`/`__serialize`).
+fn back_zval(o: &ZObj) -> Zval {
+    with_data(o, |d| match &d.back {
+        Some(b) => Zval::Obj(b.clone()),
+        None => Zval::Arr(d.storage.clone()),
+    })
+    .unwrap_or(Zval::Null)
 }
 
 fn obj_slot(obj: &ZObj, key: &Key) -> Option<usize> {
@@ -938,7 +940,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     a.push(if flags & SPL_ARRAY_IS_SELF != 0 {
         Zval::Null
     } else {
-        store_zval(&o)
+        back_zval(&o)
     });
     a.push(Zval::Arr(Rc::new(vm.object_std_props(&o, false))));
     a.push(
@@ -976,11 +978,13 @@ fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(ce) = vm.find_class(cname.as_bytes()) else {
         return Zval::Null;
     };
+    let flags = with_data(&o, |d| d.flags).unwrap_or(0);
     let iter = vm.instantiate_raw(&ce);
     // spl_array_object_new_ex(ce, this, 0): the iterator shares this store
+    // and keeps the clone-mask flags
     with_data(&iter, |d| {
         d.back = Some(o.clone());
-        d.flags |= SPL_ARRAY_USE_OTHER;
+        d.flags |= SPL_ARRAY_USE_OTHER | flags & SPL_ARRAY_CLONE_MASK;
     });
     Zval::Obj(iter)
 }
@@ -1045,7 +1049,7 @@ fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             "ArrayObject"
         };
         let key = ZStr::new([&[0u8][..], name.as_bytes(), &[0u8][..], b"storage"].concat());
-        arr.set(Key::Str(key), store_zval(&o));
+        arr.set(Key::Str(key), back_zval(&o));
     }
     Zval::Arr(Rc::new(arr))
 }
