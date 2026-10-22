@@ -11,7 +11,7 @@ use crate::zval::{ZStr, Zval};
 impl Vm {
     // ---- operand access ---------------------------------------------------------------------
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn lit(&self, fi: usize, i: u32) -> Zval {
         self.frames[fi].oa.as_ref().unwrap().literals[i as usize].clone()
     }
@@ -22,7 +22,7 @@ impl Vm {
     }
 
     /// BP_VAR_R read (dereferenced).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn rd(&mut self, fi: usize, o: Operand) -> Zval {
         match o {
             Operand::Const(i) => self.lit(fi, i),
@@ -69,7 +69,18 @@ impl Vm {
         }
     }
 
-    #[inline]
+    /// Borrow of a CV/TMP slot, no dereference and no warning.
+    #[inline(always)]
+    fn slot(&self, fi: usize, o: Operand) -> &Zval {
+        match o {
+            Operand::Cv(i) | Operand::Tmp(i) => unsafe {
+                self.frames[fi].slots.get_unchecked(i as usize)
+            },
+            _ => &Zval::Undef,
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn set(&mut self, fi: usize, o: Operand, v: Zval) {
         match o {
             Operand::Tmp(i) | Operand::Cv(i) => self.frames[fi].slots[i as usize] = v,
@@ -78,6 +89,7 @@ impl Vm {
     }
 
     /// Assign by value to a variable slot (zend_assign_to_variable).
+    #[inline(always)]
     pub(crate) fn assign_to_slot(&mut self, slot: *mut Zval, v: Zval) -> Zval {
         let v = v.unref();
         unsafe {
@@ -344,6 +356,7 @@ impl Vm {
 
     // ---- dispatch ---------------------------------------------------------------------------------
 
+    #[inline(always)]
     fn dispatch(&mut self, fi: usize, op: &Op, ip: usize) {
         use Opcode::*;
         match op.code {
@@ -351,6 +364,26 @@ impl Vm {
             Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow
             | BoolXor | IsIdentical | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller
             | IsSmallerOrEqual | Spaceship => {
+                // Zend's SPEC_CV/SPEC_TMP handlers: two initialized int slots
+                // need none of `rd`'s warning, reference or unref machinery.
+                if let (Operand::Cv(_) | Operand::Tmp(_), Operand::Cv(_) | Operand::Tmp(_)) =
+                    (op.op1, op.op2)
+                {
+                    if let (Zval::Long(x), Zval::Long(y)) = (&self.slot(fi, op.op1), &self.slot(fi, op.op2)) {
+                        let r = match op.code {
+                            Add => x.checked_add(*y).map(Zval::Long),
+                            Sub => x.checked_sub(*y).map(Zval::Long),
+                            Mul => x.checked_mul(*y).map(Zval::Long),
+                            IsSmaller => Some(Zval::Bool(x < y)),
+                            IsSmallerOrEqual => Some(Zval::Bool(x <= y)),
+                            _ => None,
+                        };
+                        if let Some(r) = r {
+                            self.set(fi, op.result, r);
+                            return;
+                        }
+                    }
+                }
                 let a = self.rd(fi, op.op1);
                 let b = self.rd(fi, op.op2);
                 let r = self.binary_op(op.code, &a, &b);
@@ -394,14 +427,69 @@ impl Vm {
                     drop(v);
                 }
             }
-            Assign => self.op_assign(fi, op),
+            Assign => {
+                // `$cv = v` with the result unused is the hottest assignment
+                // shape; `assign_to_slot` would clone `v` only to return it.
+                if op.result.is_unused() && op.op2 != Operand::Path {
+                    if let Operand::Cv(i) = op.op1 {
+                        let plain =
+                            !matches!(self.frames[fi].slots[i as usize], Zval::Ref(_));
+                        if plain {
+                            let v = self.rd(fi, op.op2);
+                            if self.exception.is_some() {
+                                return;
+                            }
+                            let slot =
+                                unsafe { self.frames[fi].slots.get_unchecked_mut(i as usize) };
+                            drop(std::mem::replace(slot, v.unref()));
+                            return;
+                        }
+                    }
+                }
+                self.op_assign(fi, op)
+            }
             AssignOp => self.op_assign_op(fi, op),
             AssignRef => self.op_assign_ref(fi, op),
             AssignDim | AssignDimOp => self.op_assign_dim(fi, op, ip),
             AssignObj | AssignObjOp => self.op_assign_obj(fi, op, ip),
             AssignStaticProp | AssignStaticPropOp => self.op_assign_static_prop(fi, op, ip),
             OpData => {}
-            PreInc | PreDec | PostInc | PostDec => self.op_incdec_var(fi, op),
+            PreInc | PreDec | PostInc | PostDec => {
+                // Zend's SPEC_CV in-place increment: a plain int CV needs no
+                // reference following, warning, or overflow path.
+                let fast = match op.op1 {
+                    // a post-inc whose result *is* the CV would need the old
+                    // value left in place; leave that to the generic path
+                    Operand::Cv(i) if op.result != op.op1 => match unsafe {
+                        self.frames[fi].slots.get_unchecked_mut(i as usize)
+                    } {
+                        Zval::Long(l) => {
+                            let inc = matches!(op.code, PreInc | PostInc);
+                            let n = if inc {
+                                l.checked_add(1)
+                            } else {
+                                l.checked_sub(1)
+                            };
+                            n.map(|n| (*l, n))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match fast {
+                    Some((old, new)) => {
+                        let v = if matches!(op.code, PreInc | PreDec) {
+                            Zval::Long(new)
+                        } else {
+                            Zval::Long(old)
+                        };
+                        let Operand::Cv(i) = op.op1 else { unreachable!() };
+                        self.set(fi, Operand::Cv(i), Zval::Long(new));
+                        self.set(fi, op.result, v);
+                    }
+                    None => self.op_incdec_var(fi, op),
+                }
+            }
             PreIncObj | PreDecObj | PostIncObj | PostDecObj => self.op_incdec_obj(fi, op),
             PreIncStaticProp | PreDecStaticProp | PostIncStaticProp | PostDecStaticProp => {
                 self.op_incdec_static_prop(fi, op)
@@ -409,15 +497,28 @@ impl Vm {
             IncDecDim => self.op_incdec_dim(fi, op),
 
             Jmp => self.frames[fi].ip = op.jmp,
-            JmpZ => {
-                let a = self.rd(fi, op.op1);
-                if !self.is_true(&a) {
-                    self.frames[fi].ip = op.jmp;
-                }
-            }
-            JmpNz => {
-                let a = self.rd(fi, op.op1);
-                if self.is_true(&a) {
+            JmpZ | JmpNz => {
+                let nz = op.code == JmpNz;
+                // `JMPNZ` on a TMP is the loop back-edge; a bool/long needs no
+                // `is_true` (NaN warning) call and no Zval clone.
+                let taken = match op.op1 {
+                    Operand::Tmp(i) => match unsafe {
+                        self.frames[fi].slots.get_unchecked(i as usize)
+                    } {
+                        Zval::Bool(b) => Some(*b == nz),
+                        Zval::Long(l) => Some((*l != 0) == nz),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let taken = match taken {
+                    Some(t) => t,
+                    None => {
+                        let a = self.rd(fi, op.op1);
+                        self.is_true(&a) == nz
+                    }
+                };
+                if taken {
                     self.frames[fi].ip = op.jmp;
                 }
             }
