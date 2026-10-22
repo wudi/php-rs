@@ -31,11 +31,17 @@ Per-test timeout defaults to 60 s: the same value run-tests.php uses
 (TEST_TIMEOUT), and comfortably above the slowest test in the php-src suites
 (iso8859_encodings.phpt, ~2.5 s). Override with -t or PHPT_TIMEOUT.
 
-Each test's --FILE-- is written to `<test dir>/<name>.php` -- the name
-run-tests.php uses, which matters because ~28 php-src tests print their own
-basename in the expectation -- and removed afterwards. Two runs of the same
-suite in the same directory can race on that file, exactly as two concurrent
-`run-tests.php` runs do; keep concurrent agents on separate suite copies.
+Scratch files: each test's --FILE-- is written to `<test dir>/<name>.php`, the
+name run-tests.php uses, and removed afterwards. That name is not optional --
+~28 php-src tests print their own basename, and ~65 expectations contain an
+absolute `__DIR__` path -- so a temp directory or a unique suffix would change
+the output under test. To stay safe when several agents run suites over the
+same php-src checkout at once, each test holds an exclusive flock on its .phpt
+for the whole write/run/cleanup window. The lock is per test, not per
+directory, so tests in one directory still run in parallel. The one visible
+side effect: while a test runs, its `<name>.php` briefly exists next to it, so
+a test that lists its own directory can see that entry (run-tests.php has the
+same behaviour with its `<name>.php`).
 """
 import fcntl
 import os
@@ -288,10 +294,11 @@ def _check_locked(secs, path, d, timeout, verbose):
     test_file = os.path.join(d, base + ".php")
     skip_file = os.path.join(d, base + ".skip.php")
     clean_file = os.path.join(d, base + ".clean.php")
-    # Lock the test directory: another process (a second agent running the same
-    # suite in place) would otherwise overwrite <base>.php between our write and
-    # our run. The name must stay <base>.php because tests print their own path.
-    lock = open(os.path.join(d, ".phpt.lock"), "w")
+    # Lock the .phpt itself, so two processes running this suite in place (the
+    # normal case: every agent tests against the same php-src checkout) cannot
+    # overwrite each other's <base>.php. A per-test lock, not a per-directory
+    # one, so tests in one directory still run in parallel.
+    lock = open(path, "rb")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         _write(test_file, secs[b"FILE"])
@@ -316,12 +323,12 @@ def _check_locked(secs, path, d, timeout, verbose):
             if os.path.exists(f):
                 os.unlink(f)
         lock.close()  # releases the flock
-    if ref == got:
-        return ("pass", path, "")
     if ref is None:
         return ("skip", path, "reference timeout")
     if got is None:
         return ("fail", path, "php-rs timed out")
+    if ref == got:
+        return ("pass", path, "")
     detail = _first_diff(ref, got) if verbose else ""
     if not matches(secs, ref):
         return ("stale", path, detail)
