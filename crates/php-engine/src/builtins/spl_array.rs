@@ -915,19 +915,130 @@ fn natcasesort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+fn serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
+    let flags = with_data(&o, |d| d.flags & SPL_ARRAY_CLONE_MASK).unwrap_or(0);
+    let members = vm.object_std_props(&o, false);
+    let s = super::serialize::serialize_seq(vm, |vm, buf| {
+        buf.extend_from_slice(b"x:");
+        super::serialize::ser_value(vm, buf, &Zval::Long(flags));
+        if flags & SPL_ARRAY_IS_SELF == 0 {
+            super::serialize::ser_value(vm, buf, &back_zval(&o));
+            buf.push(b';');
+        }
+        buf.extend_from_slice(b"m:");
+        super::serialize::ser_value(vm, buf, &Zval::Arr(Rc::new(members)));
+    });
+    Zval::Str(s)
+}
+
+/// `object_properties_load`: match the mangled name, else a public property by
+/// plain name, else a dynamic property.
+fn load_members(o: &ZObj, members: &Rc<ZArray>) {
+    let ce = o.ce().clone();
+    for (k, v) in members.iter() {
+        let Key::Str(s) = k else { continue };
+        let (_, plain) = crate::vm::objects::unmangle(s.as_bytes());
+        match ce.slots.iter().find(|p| {
+            crate::vm::objects::mangle_prop_name(p).as_bytes() == s.as_bytes()
+                || (p.flags & crate::func::acc::PUBLIC != 0 && p.name.as_bytes() == plain)
+        }) {
+            Some(info) => {
+                o.props.borrow_mut()[info.slot as usize] = v.clone();
+                o.slot_flags.borrow_mut()[info.slot as usize] &= !crate::object::SLOT_UNSET;
+            }
+            None => {
+                let mut d = o.dyn_props.borrow_mut();
+                d.get_or_insert_with(|| Box::new(ZArray::new()))
+                    .set(Key::Str(s.clone()), v.clone());
+            }
+        }
+    }
+}
+
 fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let _ = arg(args, 0);
-    // shortcut: minimal unserialize stub
-    with_data(&o, |d| d.storage = Rc::new(ZArray::new()));
+    let data = match arg(args, 0) {
+        Zval::Str(s) => s,
+        _ => return Zval::Null,
+    };
+    if data.is_empty() {
+        return Zval::Null;
+    }
+    if sorting(&o) {
+        sorting_error(vm);
+        return Zval::Null;
+    }
+    let mut u = super::serialize::SeqUnser::new(vm, &data);
+    let mut err = true;
+    'parse: {
+        if u.peek() != b'x' {
+            break 'parse;
+        }
+        u.skip();
+        if u.peek() != b':' {
+            break 'parse;
+        }
+        u.skip();
+        let Some(Zval::Long(flags)) = u.value(vm) else {
+            break 'parse;
+        };
+        if u.peek() != b';' {
+            break 'parse;
+        }
+        u.skip();
+        if flags & SPL_ARRAY_IS_SELF != 0 {
+            with_data(&o, |d| {
+                d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);
+                d.storage = Rc::new(ZArray::new());
+                d.back = None;
+            });
+        } else {
+            if !matches!(u.peek(), b'a' | b'O' | b'C' | b'r') {
+                break 'parse;
+            }
+            let Some(arr) = u.value(vm) else {
+                break 'parse;
+            };
+            if !matches!(arr.deref(), Zval::Arr(_) | Zval::Obj(_)) {
+                break 'parse;
+            }
+            with_data(&o, |d| {
+                d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);
+            });
+            set_array(vm, &o, &arr, 0, true);
+            if u.peek() != b';' {
+                break 'parse;
+            }
+            u.skip();
+        }
+        if u.peek() != b'm' {
+            break 'parse;
+        }
+        u.skip();
+        if u.peek() != b':' {
+            break 'parse;
+        }
+        u.skip();
+        let Some(Zval::Arr(members)) = u.value(vm) else {
+            break 'parse;
+        };
+        load_members(&o, &members);
+        err = false;
+    }
+    let at = u.pos();
+    u.finish(vm);
+    if err {
+        vm.throw_error(
+            "UnexpectedValueException",
+            format!("Error at offset {at} of {} bytes", data.len()),
+        );
+    }
     Zval::Null
-}
-
-fn serialize(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    // shortcut: minimal stub
-    Zval::Str(ZStr::new(b"x:i:0;".to_vec()))
 }
 
 fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -957,14 +1068,80 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let data = arg(args, 0);
-    match data {
-        Zval::Arr(a) => {
-            with_data(&o, |d| d.storage = a);
+    let Zval::Arr(data) = arg(args, 0) else {
+        return Zval::Null;
+    };
+    let (flags, storage, members, iter) = (
+        data.get_int(0).map(|v| v.deref()),
+        data.get_int(1).map(|v| v.deref()),
+        data.get_int(2).map(|v| v.deref()),
+        data.get_int(3).map(|v| v.deref()),
+    );
+    let flags_ok = matches!(flags, Some(Zval::Long(_)));
+    let members_ok = matches!(members, Some(Zval::Arr(_)));
+    let iter_ok = match iter {
+        None | Some(Zval::Null) | Some(Zval::Str(_)) => true,
+        _ => false,
+    };
+    if !flags_ok || !members_ok || storage.is_none() || !iter_ok {
+        vm.throw_error(
+            "UnexpectedValueException",
+            "Incomplete or ill-typed serialization data",
+        );
+        return Zval::Null;
+    }
+    let Some(Zval::Long(flags)) = flags else {
+        return Zval::Null;
+    };
+    let Some(Zval::Arr(members)) = members else {
+        return Zval::Null;
+    };
+    with_data(&o, |d| {
+        d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);
+    });
+    if flags & SPL_ARRAY_IS_SELF != 0 {
+        with_data(&o, |d| {
+            d.storage = Rc::new(ZArray::new());
+            d.back = None;
+        });
+    } else {
+        let storage = storage.unwrap();
+        if !matches!(storage, Zval::Arr(_) | Zval::Obj(_)) {
+            vm.throw_error(
+                "InvalidArgumentException",
+                "Passed variable is not an array or object",
+            );
+            return Zval::Null;
         }
-        _ => {
-            with_data(&o, |d| d.storage = Rc::new(ZArray::new()));
+        set_array(vm, &o, &storage, 0, true);
+    }
+    load_members(&o, &members);
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    if let Some(Zval::Str(name)) = iter {
+        let Some(ce) = vm.find_class(name.as_bytes()) else {
+            vm.throw_error(
+                "UnexpectedValueException",
+                format!(
+                    "Cannot deserialize ArrayObject with iterator class '{}'; no such class exists",
+                    name.to_string_lossy()
+                ),
+            );
+            return Zval::Null;
+        };
+        if !ce.is_subclass_of_name(b"iterator") {
+            vm.throw_error(
+                "UnexpectedValueException",
+                format!(
+                    "Cannot deserialize ArrayObject with iterator class '{}'; this class does not implement the Iterator interface",
+                    name.to_string_lossy()
+                ),
+            );
+            return Zval::Null;
         }
+        let name = String::from_utf8_lossy(ce.name.as_bytes()).into_owned();
+        with_data(&o, |d| d.iterator_class = Rc::from(name.as_str()));
     }
     Zval::Null
 }
