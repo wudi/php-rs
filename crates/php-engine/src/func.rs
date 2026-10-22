@@ -54,6 +54,8 @@ pub mod acc {
     pub const FAKE_CLOSURE: u32 = 1 << 27;
     /// abstract via interface (methods only)
     pub const IMPLICIT_ABSTRACT: u32 = 1 << 28;
+    /// internal method: `@tentative-return-type` (ZEND_ACC_TENTATIVE_RETURN_TYPE)
+    pub const TENTATIVE_RETURN_TYPE: u32 = 1 << 29;
 }
 
 /// A declared attribute (`#[Name(args)]`), arguments as constant exprs.
@@ -175,6 +177,9 @@ impl Func {
     }
     pub fn is_user(&self) -> bool {
         matches!(self.body, FuncBody::User(_))
+    }
+    pub fn is_tentative_return(&self) -> bool {
+        self.flags & acc::TENTATIVE_RETURN_TYPE != 0
     }
     pub fn is_closure(&self) -> bool {
         self.flags & acc::CLOSURE != 0

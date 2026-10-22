@@ -129,7 +129,15 @@ impl Vm {
             self.link_error(msg, decl);
             return None;
         }
-        let ce = self.link_class(decl)?;
+        let ce = match self.link_class(decl) {
+            Some(ce) => ce,
+            None => {
+                // a failed link leaves no entry behind (the reserved slot keeps
+                // the name for diagnostics)
+                self.linking.remove(&lc);
+                return None;
+            }
+        };
         self.classes.insert(lc.clone(), ce.clone());
         self.class_order.push(lc);
         Some(ce)
@@ -336,6 +344,10 @@ impl Vm {
         }
 
         let id = reserve_class_id(&name);
+        // Signature checks run before the class is registered; `instanceof`
+        // against it must already work (covariant `self`/own-class returns).
+        crate::class::register_unlinked(id, &name, parent.clone(), ifaces.clone());
+        self.linking.insert(name.to_ascii_lowercase(), id);
         let mut b = Builder {
             props: IndexMap::new(),
             slots: Vec::new(),
@@ -921,6 +933,7 @@ impl Vm {
         });
         let _ = b.defaults_n;
         register_class(ce.clone());
+        self.linking.remove(&name.to_ascii_lowercase());
         if let Some(bc) = builtin {
             if let Some(on_inherit) = bc.on_inherit {
                 on_inherit(self, &ce);
@@ -1280,21 +1293,42 @@ impl Vm {
             );
             return false;
         }
-        if child.scope != parent.scope
-            && !crate::builtins::signature::compatible(self, child, parent)
-        {
-            let msg = format!(
-                "Declaration of {} must be compatible with {}",
-                crate::builtins::signature::declaration(self, child),
-                crate::builtins::signature::declaration(self, parent)
-            );
-            let line = child.line_start;
-            let file = child
-                .op_array()
-                .map(|o| o.filename.clone())
-                .unwrap_or(decl.filename.clone());
-            self.error_at(E::COMPILE_ERROR, &msg, file, line);
-            return false;
+        if child.scope != parent.scope {
+            let status = crate::builtins::signature::compatible(self, child, parent);
+            if status != crate::builtins::signature::Compat::Ok {
+                let child_proto = crate::builtins::signature::declaration(self, child);
+                let parent_proto = crate::builtins::signature::declaration(self, parent);
+                let line = child.line_start;
+                let file = child
+                    .op_array()
+                    .map(|o| o.filename.clone())
+                    .unwrap_or(decl.filename.clone());
+                if status == crate::builtins::signature::Compat::Warning {
+                    // `#[\ReturnTypeWillChange]` suppresses the notice
+                    let silent = child
+                        .attrs
+                        .iter()
+                        .any(|a| a.name.eq_ignore_ascii_case(b"ReturnTypeWillChange"));
+                    if !silent {
+                        self.error_at(
+                            E::DEPRECATED,
+                            &format!(
+                                "Return type of {child_proto} should either be compatible with {parent_proto}, or the #[\\ReturnTypeWillChange] attribute should be used to temporarily suppress the notice"
+                            ),
+                            file,
+                            line,
+                        );
+                    }
+                    return true;
+                }
+                self.error_at(
+                    E::COMPILE_ERROR,
+                    &format!("Declaration of {child_proto} must be compatible with {parent_proto}"),
+                    file,
+                    line,
+                );
+                return false;
+            }
         }
         true
     }

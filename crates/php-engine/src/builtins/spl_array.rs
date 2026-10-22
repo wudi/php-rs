@@ -68,9 +68,20 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let arr = match arg(args, 0) {
         Zval::Arr(a) => a,
-        Zval::Obj(_) => {
-            // shortcut: treat object as empty array (full props copy belongs elsewhere)
-            Rc::new(ZArray::new())
+        Zval::Obj(src) => {
+            // spl_array_set_array: an object backing array is its property table
+            let (file, line) = vm.current_location();
+            vm.error_at(
+                crate::vm::E::DEPRECATED,
+                "ArrayIterator::__construct(): Using an object as a backing array for ArrayIterator is deprecated, as it allows violating class constraints and invariants",
+                file,
+                line,
+            );
+            if src.ce().is_subclass_of_name(b"arrayobject") {
+                with_data(&src, |d| d.storage.clone()).unwrap_or_else(|| Rc::new(ZArray::new()))
+            } else {
+                Rc::new(vm.object_to_array(&src, false))
+            }
         }
         _ => Rc::new(ZArray::new()),
     };
@@ -497,6 +508,58 @@ fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+// ---- RecursiveArrayIterator -------------------------------------------------------------------
+
+/// The current element, dereferenced (`spl_array_get_current_data`).
+fn current_entry(vm: &mut Vm) -> Option<(ZObj, Rc<ZArray>, Zval)> {
+    let (o, arr) = this_data(vm)?;
+    let pos = with_data(&o, |d| d.pos)?;
+    let v = arr.iter().nth(pos).map(|(_, v)| v.deref())?;
+    Some((o, arr, v))
+}
+
+fn has_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((o, _, v)) = current_entry(vm) else {
+        return Zval::Bool(false);
+    };
+    let arrays_only =
+        with_data(&o, |d| d.flags & SPL_ARRAY_CHILD_ARRAYS_ONLY != 0).unwrap_or(false);
+    Zval::Bool(matches!(v, Zval::Arr(_)) || (matches!(v, Zval::Obj(_)) && !arrays_only))
+}
+
+fn get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some((o, _, v)) = current_entry(vm) else {
+        return Zval::Null;
+    };
+    let flags = with_data(&o, |d| d.flags).unwrap_or(0);
+    let ce = o.ce().clone();
+    if let Zval::Obj(child) = &v {
+        if flags & SPL_ARRAY_CHILD_ARRAYS_ONLY == 0 && child.ce().instance_of(&ce) {
+            return v.clone();
+        }
+    }
+    // spl_instantiate_child_arg: new self(current, flags), constructor errors fatal
+    let Some(iter) = vm.instantiate(&ce) else {
+        return Zval::Null;
+    };
+    if let Some(ctor) = ce.magic.ctor.clone() {
+        let mut call = crate::vm::Call::new(ctor);
+        call.this = Some(iter.clone());
+        call.called_scope = Some(ce);
+        call.is_ctor = true;
+        vm.invoke_call(call, vec![v, Zval::Long(flags)]);
+        if vm.exception.is_some() {
+            return Zval::Null;
+        }
+    }
+    Zval::Obj(iter)
+}
+
+const SPL_ARRAY_CHILD_ARRAYS_ONLY: i64 = 0x0000_0004;
+
+const RECURSIVE_ARRAY_ITERATOR_METHODS: &[(&str, crate::func::BuiltinFn)] =
+    &[("haschildren", has_children), ("getchildren", get_children)];
+
 const ARRAY_OBJECT_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("__construct", construct),
     ("offsetexists", offset_exists),
@@ -568,6 +631,16 @@ pub static ARRAY_OBJECT: BuiltinClass = BuiltinClass {
 pub static ARRAY_ITERATOR: BuiltinClass = BuiltinClass {
     name: "arrayiterator",
     methods: ARRAY_ITERATOR_METHODS,
+    create: Some(create),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+};
+
+pub static RECURSIVE_ARRAY_ITERATOR: BuiltinClass = BuiltinClass {
+    name: "recursivearrayiterator",
+    methods: RECURSIVE_ARRAY_ITERATOR_METHODS,
     create: Some(create),
     no_new: false,
     no_clone: false,

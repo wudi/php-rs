@@ -533,6 +533,18 @@ fn fa_parameters(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 fn fa_return_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     get_func(&this(vm))
+        .filter(|f| !f.is_tentative_return())
+        .and_then(|f| f.ret_type.as_ref().map(|t| named_type(vm, t)))
+        .unwrap_or(Zval::Null)
+}
+fn fa_has_return_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    Zval::Bool(
+        get_func(&this(vm)).is_some_and(|f| f.ret_type.is_some() && !f.is_tentative_return()),
+    )
+}
+fn fa_tentative_return_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    get_func(&this(vm))
+        .filter(|f| f.is_tentative_return())
         .and_then(|f| f.ret_type.as_ref().map(|t| named_type(vm, t)))
         .unwrap_or(Zval::Null)
 }
@@ -757,6 +769,8 @@ pub static REFLECTION_FUNCTION_ABSTRACT: BuiltinClass = BuiltinClass {
         ("getnumberofrequiredparameters", fa_required),
         ("getparameters", fa_parameters),
         ("getreturntype", fa_return_type),
+        ("hasreturntype", fa_has_return_type),
+        ("gettentativereturntype", fa_tentative_return_type),
         ("isstatic", rm_static),
         ("getattributes", fa_attrs),
         ("getdoccomment", doc_comment),
@@ -776,6 +790,8 @@ pub static REFLECTION_METHOD: BuiltinClass = BuiltinClass {
         ("getnumberofrequiredparameters", fa_required),
         ("getparameters", fa_parameters),
         ("getreturntype", fa_return_type),
+        ("hasreturntype", fa_has_return_type),
+        ("gettentativereturntype", fa_tentative_return_type),
         ("invoke", rm_invoke),
         ("ispublic", rm_public),
         ("isprivate", rm_private),

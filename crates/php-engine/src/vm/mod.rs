@@ -226,6 +226,9 @@ pub struct Vm {
     /// user functions in declaration order (get_defined_functions)
     pub user_function_order: Vec<ZStr>,
     pub classes: HashMap<ZStr, Rc<ClassEntry>>,
+    /// classes mid-link (name -> reserved id): only their parent and interfaces
+    /// are known, but `instanceof` checks still need to find them
+    pub linking: HashMap<ZStr, crate::class::ClassId>,
     pub class_order: Vec<ZStr>,
     pub constants: HashMap<ZStr, Constant>,
     pub constant_order: Vec<ZStr>,
@@ -334,6 +337,7 @@ impl Vm {
             functions: HashMap::new(),
             user_function_order: Vec::new(),
             classes: HashMap::new(),
+            linking: HashMap::new(),
             class_order: Vec::new(),
             constants: HashMap::new(),
             constant_order: Vec::new(),
@@ -428,6 +432,11 @@ impl Vm {
         let lc = name.to_ascii_lowercase();
         if let Some(c) = self.classes.get(lc.as_slice()) {
             return Some(c.clone());
+        }
+        // A class mid-link: only its parent/interfaces are known so far, but a
+        // signature check against a covariant own-class return still needs it.
+        if let Some(&id) = self.linking.get(lc.as_slice()) {
+            return Some(crate::class::class_by_id(id));
         }
         crate::builtins::classes::load_builtin_class(self, &lc)
     }

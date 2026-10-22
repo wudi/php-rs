@@ -123,21 +123,31 @@ fn subtype(
     true
 }
 
+/// Result of `zend_do_perform_implementation_check`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Compat {
+    Ok,
+    /// Only a tentative (internal) return type is missing or incompatible:
+    /// this deprecates instead of failing.
+    Warning,
+    Error,
+}
+
 /// Child method `c` compatible with parent prototype `p`?
-pub fn compatible(vm: &mut Vm, c: &Func, p: &Func) -> bool {
+pub fn compatible(vm: &mut Vm, c: &Func, p: &Func) -> Compat {
     if c.required > p.required {
-        return false;
+        return Compat::Error;
     }
     if p.returns_ref() && !c.returns_ref() {
-        return false;
+        return Compat::Error;
     }
     let pn = p.num_params();
     let cn = c.num_params();
     if !c.is_variadic() && pn > cn {
-        return false;
+        return Compat::Error;
     }
     if p.is_variadic() && !c.is_variadic() {
-        return false;
+        return Compat::Error;
     }
     let max = pn.max(if p.is_variadic() { cn } else { pn });
     for i in 0..max {
@@ -159,40 +169,46 @@ pub fn compatible(vm: &mut Vm, c: &Func, p: &Func) -> bool {
             continue;
         };
         if pp.by_ref != cp.by_ref {
-            return false;
+            return Compat::Error;
         }
         // contravariant parameter types
         match (&cp.ty, &pp.ty) {
             (None, _) => {}
             (Some(ct), None) => {
                 if !ct.is_mixed() {
-                    return false;
+                    return Compat::Error;
                 }
             }
             (Some(ct), Some(pt)) => {
                 if !subtype(vm, pt, ct, p.scope, c.scope) {
-                    return false;
+                    return Compat::Error;
                 }
             }
         }
     }
-    // covariant return types
+    // covariant return types: dropping or narrowing a tentative one deprecates
     if let Some(pt) = &p.ret_type {
+        let tentative = p.is_tentative_return();
         match &c.ret_type {
             None => {
-                // tentative internal return types only deprecate
-                if p.is_user() {
-                    return false;
-                }
+                return if tentative {
+                    Compat::Warning
+                } else {
+                    Compat::Error
+                };
             }
             Some(ct) => {
                 if !subtype(vm, ct, pt, c.scope, p.scope) {
-                    return false;
+                    return if tentative {
+                        Compat::Warning
+                    } else {
+                        Compat::Error
+                    };
                 }
             }
         }
     }
-    true
+    Compat::Ok
 }
 
 fn type_text(t: &TypeDecl, scope: Option<u32>) -> String {

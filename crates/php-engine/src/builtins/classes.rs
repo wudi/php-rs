@@ -31,6 +31,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::spl_dllist::SPL_DOUBLY_LINKED_LIST,
     &super::spl_dllist::SPL_QUEUE,
     &super::spl_dllist::SPL_STACK,
+    &super::spl_array::RECURSIVE_ARRAY_ITERATOR,
     &super::reflection::REFLECTION_CLASS,
     &super::reflection::REFLECTION_OBJECT,
     &super::reflection::REFLECTION_FUNCTION_ABSTRACT,
@@ -141,6 +142,15 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         .iter()
         .map(|m| {
             let mut f = (**m).clone();
+            // php-src arginfo marks these tentative (they only deprecate when an
+            // override drops them, and Reflection hides them from hasReturnType)
+            const TENTATIVE: &[u8] = b"@tentative-return-type";
+            if f.doc
+                .as_ref()
+                .is_some_and(|d| d.windows(TENTATIVE.len()).any(|w| w == TENTATIVE))
+            {
+                f.flags |= crate::func::acc::TENTATIVE_RETURN_TYPE;
+            }
             if !matches!(f.body, crate::func::FuncBody::None) {
                 let lcm = f.name.to_ascii_lowercase();
                 let h: BuiltinFn = builtin

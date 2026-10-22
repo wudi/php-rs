@@ -268,11 +268,28 @@ pub fn reserve_class_id(name: &ZStr) -> ClassId {
     })
 }
 
+/// Fill a reserved slot with the linked entry.
 pub fn register_class(ce: Rc<ClassEntry>) {
     CLASSES.with(|c| {
         let id = ce.id as usize;
         c.borrow_mut()[id] = ce;
     })
+}
+
+/// The *unlinked* view of a class being linked (`zend_lookup_class_ex` with
+/// `ZEND_FETCH_CLASS_ALLOW_UNLINKED`): own name, parent and declared
+/// interfaces, but no methods or properties. `instanceof` on it is what lets a
+/// covariant `self`/own-class return type satisfy a signature check mid-link.
+pub fn register_unlinked(
+    id: ClassId,
+    name: &ZStr,
+    parent: Option<Rc<ClassEntry>>,
+    interfaces: Vec<Rc<ClassEntry>>,
+) {
+    let mut ce = ClassEntry::placeholder(id, name.clone());
+    ce.parent = parent;
+    ce.interfaces = interfaces;
+    CLASSES.with(|c| c.borrow_mut()[id as usize] = Rc::new(ce));
 }
 
 pub fn class_by_id(id: ClassId) -> Rc<ClassEntry> {
