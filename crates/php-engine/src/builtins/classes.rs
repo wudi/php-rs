@@ -38,6 +38,10 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::spl_dllist::SPL_STACK,
     &super::spl_storage::SPL_OBJECT_STORAGE,
     &super::spl_fixed::SPL_FIXED_ARRAY,
+    &super::spl_heap::SPL_HEAP,
+    &super::spl_heap::SPL_MIN_HEAP,
+    &super::spl_heap::SPL_MAX_HEAP,
+    &super::spl_heap::SPL_PRIORITY_QUEUE,
     &super::spl_array::RECURSIVE_ARRAY_ITERATOR,
     &super::reflection::REFLECTION_CLASS,
     &super::reflection::REFLECTION_OBJECT,
@@ -387,6 +391,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::spl_fixed::clone_data(o) {
         return Some(e);
     }
+    if let Some(e) = super::spl_heap::clone_data(o) {
+        return Some(e);
+    }
     Some(match &*o.extra.borrow() {
         Extra::Closure(c) => Extra::Closure(Box::new(crate::vm::closure::ClosureData {
             func: c.func.clone(),
@@ -418,6 +425,7 @@ pub fn has_native_iterator(o: &ZObj) -> bool {
     super::spl_array::is_spl_array(o)
         || super::spl_dllist::is_dll(o)
         || super::spl_storage::is_storage(o)
+        || super::spl_heap::is_heap(o)
 }
 
 pub fn native_iterate(
@@ -447,6 +455,28 @@ pub fn native_iterate(
             if !f(vm, key, v) {
                 break;
             }
+        }
+        return Some(());
+    }
+    if super::spl_heap::is_heap(it) {
+        // foreach on a heap consumes it: valid/current/key/next are the
+        // object's own methods (spl_heap_it_move_forward deletes the top)
+        loop {
+            if vm.exception.is_some() {
+                break;
+            }
+            if !super::spl_heap::iter_valid(it) {
+                break;
+            }
+            let k = super::spl_heap::iter_key(it);
+            let v = super::spl_heap::iter_current(vm, it);
+            if !f(vm, k, v) {
+                break;
+            }
+            if vm.exception.is_some() {
+                break;
+            }
+            super::spl_heap::iter_next(vm, it);
         }
         return Some(());
     }

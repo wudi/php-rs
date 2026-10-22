@@ -40,6 +40,7 @@ pub mod signature;
 pub mod spl_array;
 pub mod spl_dllist;
 pub mod spl_fixed;
+pub mod spl_heap;
 pub mod spl_storage;
 pub mod streams;
 pub mod string;
