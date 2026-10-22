@@ -138,9 +138,44 @@ fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
 
 // ---- ArrayObject / ArrayIterator ------------------------------------------------------------
 
+/// `Z_PARAM_CLASS` with `ArrayIterator` as the base class.
+fn parse_class_arg(vm: &mut Vm, args: &mut [Zval], argno: usize, base: &str) -> Option<String> {
+    let name = vm.zval_to_bytes_silent(&arg(args, argno - 1));
+    let ce = vm.find_class(&name);
+    let lc = base.to_ascii_lowercase();
+    if !ce
+        .as_ref()
+        .is_some_and(|ce| ce.is_subclass_of_name(lc.as_bytes()))
+    {
+        vm.arg_type_error(
+            argno,
+            &format!(
+                "must be a class name derived from {}, {} given",
+                base,
+                String::from_utf8_lossy(&name)
+            ),
+        );
+        return None;
+    }
+    Some(String::from_utf8_lossy(ce.unwrap().name.as_bytes()).into_owned())
+}
+
 fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
+    };
+    // zend_parse_parameters("|AlC") validates every argument before the body
+    let flags = match arg(args, 1) {
+        Zval::Long(i) => i,
+        _ => 0,
+    };
+    let iter_class = if has_arg(args, 2) {
+        match parse_class_arg(vm, args, 3, "ArrayIterator") {
+            Some(c) => c,
+            None => return Zval::Null,
+        }
+    } else {
+        "ArrayIterator".to_string()
     };
     let arr = match arg(args, 0) {
         Zval::Arr(a) => a,
@@ -165,18 +200,6 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
         _ => Rc::new(ZArray::new()),
-    };
-    let flags = match arg(args, 1) {
-        Zval::Long(i) => i,
-        _ => 0,
-    };
-    let iter_class = if has_arg(args, 2) {
-        match vm.to_zstr(&arg(args, 2)) {
-            Some(s) => s.to_string_lossy().to_string(),
-            None => "ArrayIterator".to_string(),
-        }
-    } else {
-        "ArrayIterator".to_string()
     };
     with_data(&o, |d| {
         d.storage = arr;
@@ -544,10 +567,10 @@ fn set_iterator_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let class = vm
-        .to_zstr(&arg(args, 0))
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "ArrayIterator".to_string());
+    let class = match parse_class_arg(vm, args, 1, "ArrayIterator") {
+        Some(c) => c,
+        None => return Zval::Null,
+    };
     with_data(&o, |d| d.iterator_class = Rc::from(class.as_str()));
     Zval::Null
 }
@@ -651,19 +674,20 @@ fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let offset = match arg(args, 0) {
-        Zval::Long(i) => i.max(0) as usize,
+    let opos = match arg(args, 0) {
+        Zval::Long(i) => i,
         _ => 0,
     };
+    // negative positions are not supported
     with_data(&o, |d| {
-        if offset >= d.storage.len() {
+        if opos < 0 || opos as usize >= d.storage.len() {
             vm.throw_error(
                 "OutOfBoundsException",
-                format!("Seek position {} is out of range", offset),
+                format!("Seek position {opos} is out of range"),
             );
             return;
         }
-        d.pos = offset;
+        d.pos = opos as usize;
     });
     Zval::Null
 }
