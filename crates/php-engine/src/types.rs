@@ -61,6 +61,31 @@ impl TypeDecl {
         !self.classes.is_empty() || self.mask & (mask::ITERABLE | mask::STATIC) != 0
     }
 
+    /// Does a value of type `ty` satisfy this declaration without coercion?
+    /// Only for class-free declarations; `callable` is not handled here
+    /// (the caller's `is_callable` check decides it).
+    pub fn accepts_scalar(&self, ty: crate::zval::Ty) -> bool {
+        use crate::zval::Ty;
+        if !self.classes.is_empty() {
+            return false;
+        }
+        let m = self.mask;
+        if m & mask::MIXED != 0 {
+            return true;
+        }
+        match ty {
+            Ty::Null | Ty::Undef => m & mask::NULL != 0,
+            Ty::False => m & mask::FALSE != 0,
+            Ty::True => m & mask::TRUE != 0,
+            Ty::Long => m & mask::LONG != 0,
+            Ty::Double => m & mask::DOUBLE != 0,
+            Ty::String => m & mask::STRING != 0,
+            Ty::Array => m & mask::ARRAY != 0,
+            Ty::Object => m & mask::OBJECT != 0,
+            Ty::Resource => m & mask::RESOURCE != 0,
+        }
+    }
+
     /// `zend_type_to_string_resolved`. `self_name`/`parent_name` resolve
     /// `self`/`parent`; `static_name` replaces `static` (runtime messages).
     pub fn to_string_resolved(

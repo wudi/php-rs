@@ -878,9 +878,9 @@ impl Vm {
                 }
                 let args_ptr: *mut [Zval] = &mut self.frames[idx].args[..];
                 let r = h(self, unsafe { &mut *args_ptr });
-                // pop the internal frame (it must be on top again)
-                let f = self.frames.pop();
-                drop(f);
+                // drop the internal frame in place (the handler left it on
+                // top): popping it copies the whole frame out first
+                self.frames.truncate(idx);
                 if crate::object::dtors_pending() {
                     self.run_dtors_safe();
                 }
@@ -1079,6 +1079,10 @@ impl Vm {
                 (None, Some(d)) => d,
                 (None, None) => continue,
             };
+            // already the declared type: skip the coercion/error scaffolding
+            if over.is_none() && t.accepts_scalar(self.frames[idx].args[i].ty()) {
+                continue;
+            }
             // `Option::and` would format the declared type on every call;
             // only an override ever reads it
             let declared = match (&over, &p.ty) {
