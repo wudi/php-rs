@@ -38,6 +38,7 @@ pub mod reflection;
 pub mod scanf;
 pub mod serialize;
 pub mod signature;
+pub mod sockext;
 pub mod sockets;
 pub mod spl_array;
 pub mod spl_dllist;
@@ -73,6 +74,8 @@ pub struct BuiltinClass {
     /// classes implementing this interface get its hooks
     pub inherit_to_implementors: bool,
     pub on_inherit: Option<fn(&mut Vm, &Rc<ClassEntry>)>,
+    /// `get_constructor` that refuses: the Error message `new X` throws
+    pub ctor_error: Option<&'static str>,
 }
 
 impl BuiltinClass {
@@ -88,6 +91,7 @@ impl BuiltinClass {
             no_clone: false,
             inherit_to_implementors: false,
             on_inherit: None,
+            ctor_error: None,
         }
     }
 }
@@ -156,6 +160,8 @@ pub struct ExtState {
     /// `EG(persistent_list)` entries for the socket transports: every open
     /// handle to a persistent id is the same resource
     pub net_persistent: Vec<(String, Zval)>,
+    /// `SOCKETS_G(last_error)` (ext/sockets/sockets.c)
+    pub sockets_last_error: i32,
 }
 
 impl Default for ExtState {
@@ -196,6 +202,7 @@ impl Default for ExtState {
             mb_outconv_enabled: false,
             date_timezone: b"UTC".to_vec(),
             net_persistent: Vec::new(),
+            sockets_last_error: 0,
         }
     }
 }
@@ -233,6 +240,7 @@ pub fn register(vm: &mut Vm) {
         context::FUNCS,
         streams::FUNCS,
         sockets::FUNCS,
+        sockext::FUNCS,
         csv::FUNCS,
         fs::FUNCS,
         curl::FUNCS,

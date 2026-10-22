@@ -3599,6 +3599,7 @@ pub static INTERNAL_ITERATOR: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 // ---- plain functions ---------------------------------------------------------
@@ -4929,6 +4930,7 @@ pub static DATETIME: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static DATETIME_IMMUTABLE: BuiltinClass = BuiltinClass {
@@ -4939,6 +4941,7 @@ pub static DATETIME_IMMUTABLE: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static DATETIME_ZONE: BuiltinClass = BuiltinClass {
@@ -4961,6 +4964,7 @@ pub static DATETIME_ZONE: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static DATE_INTERVAL: BuiltinClass = BuiltinClass {
@@ -4979,6 +4983,7 @@ pub static DATE_INTERVAL: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static DATE_PERIOD: BuiltinClass = BuiltinClass {
@@ -5001,6 +5006,7 @@ pub static DATE_PERIOD: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 fn not_impl(vm: &mut Vm, _args: &mut [Zval]) -> Zval {

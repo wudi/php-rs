@@ -674,6 +674,7 @@ pub static SPL_DOUBLY_LINKED_LIST: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static SPL_QUEUE: BuiltinClass = BuiltinClass {
@@ -684,6 +685,7 @@ pub static SPL_QUEUE: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static SPL_STACK: BuiltinClass = BuiltinClass {
@@ -694,4 +696,5 @@ pub static SPL_STACK: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };

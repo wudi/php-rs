@@ -694,6 +694,7 @@ const fn builtin(
         no_clone: false,
         inherit_to_implementors: false,
         on_inherit: None,
+        ctor_error: None,
     }
 }
 

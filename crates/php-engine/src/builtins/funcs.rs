@@ -592,6 +592,7 @@ pub static CLOSURE: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 // ---- Generator -------------------------------------------------------------------------------------------
@@ -710,6 +711,7 @@ pub static GENERATOR: BuiltinClass = BuiltinClass {
     no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 impl Vm {

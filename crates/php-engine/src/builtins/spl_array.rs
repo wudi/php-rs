@@ -626,6 +626,7 @@ pub static ARRAY_OBJECT: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static ARRAY_ITERATOR: BuiltinClass = BuiltinClass {
@@ -636,6 +637,7 @@ pub static ARRAY_ITERATOR: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
 
 pub static RECURSIVE_ARRAY_ITERATOR: BuiltinClass = BuiltinClass {
@@ -646,4 +648,5 @@ pub static RECURSIVE_ARRAY_ITERATOR: BuiltinClass = BuiltinClass {
     no_clone: false,
     inherit_to_implementors: false,
     on_inherit: None,
+    ctor_error: None,
 };
