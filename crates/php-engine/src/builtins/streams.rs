@@ -1003,8 +1003,11 @@ fn stream_is_local(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .then(|| &lower[..n]);
     Zval::Bool(match scheme {
         // local wrappers have is_url == 0; data/ftp/http/https do not
+        // data/ftp/http/https are URLs, the rest are registered local wrappers
         None => true,
-        Some(b"phar" | b"compress.zlib" | b"compress.bzip2" | b"zip") => true,
+        Some(
+            b"file" | b"php" | b"glob" | b"phar" | b"compress.zlib" | b"compress.bzip2" | b"zip",
+        ) => true,
         Some(b"data" | b"http" | b"https" | b"ftp" | b"ftps") => false,
         Some(name) => {
             // an unknown scheme warns, then falls back to the plain-files
