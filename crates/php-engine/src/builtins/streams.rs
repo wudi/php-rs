@@ -194,11 +194,9 @@ fn data_url_decode(path: &[u8]) -> Result<Vec<u8>, String> {
 fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let mode = vm.zval_to_bytes_silent(&arg(args, 1));
-    let ctx = if has_arg(args, 3) {
-        Some(arg(args, 3))
-    } else {
-        None
-    };
+    // php_stream_context_from_zval allocates the default context even though a
+    // plain file never stores it on the stream
+    let ctx = super::context::resolve(vm, args, 3, false);
     let shown = String::from_utf8_lossy(&path);
     let (readable, writable) = match stream_mode_of(&path, &mode) {
         Some(m) => m,
@@ -210,7 +208,7 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Bool(false);
         }
     };
-    match open_wrapper(vm, &path, &mode, readable, writable, &ctx) {
+    match open_wrapper(vm, &path, &mode, readable, writable, &Some(ctx)) {
         Some(o) => make_resource(
             vm,
             ResourceKind::Stream(o.into_stream(&path, readable, writable)),

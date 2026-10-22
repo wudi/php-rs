@@ -424,8 +424,17 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
 }
 
 pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
-    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetexists") {
-        return Some(super::spl_fixed::has_at(vm, o, d, empty));
+    if super::spl_fixed::is_fixed(o) {
+        // the helper returns "truthy"; the VM negates it for empty()
+        let r = if super::spl_fixed::overrides(o, b"offsetexists") {
+            // spl_fixedarray_object_has_dimension ignores check_empty when
+            // offsetExists is overridden: no offsetGet call happens
+            vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![d.clone()])
+                .is_some_and(|v| crate::vm::ops::truthy(&v))
+        } else {
+            super::spl_fixed::has_at(vm, o, d, empty)
+        };
+        return Some(if empty { !r } else { r });
     }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
         let Zval::Obj(key) = d.deref() else {
@@ -617,12 +626,14 @@ pub fn native_iterate(
 /// Iterator method is overridden; otherwise the VM has to call them.
 fn iterator_overridden(it: &ZObj) -> bool {
     let ce = it.ce();
+    // only a method *this* class declares counts: inherited internal ones
+    // (RecursiveArrayIterator) keep the native get_iterator
     ["rewind", "valid", "key", "current", "next"]
         .iter()
         .any(|m| {
             ce.methods
                 .get(m.as_bytes())
-                .is_some_and(|f| f.is_user() || f.scope != Some(ce.id))
+                .is_some_and(|f| f.is_user() && f.scope == Some(ce.id))
         })
 }
 

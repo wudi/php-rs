@@ -90,30 +90,38 @@ pub(crate) fn overrides(o: &ZObj, name: &[u8]) -> bool {
     })
 }
 
-/// `spl_offset_convert_to_ulong`: non-numeric offsets raise and yield 0.
+/// `spl_offset_convert_to_ulong`: illegal offsets raise and yield 0.
 fn to_index(vm: &mut Vm, v: &Zval) -> Option<u64> {
     let v = v.deref();
     match &v {
         Zval::Long(i) => Some(*i as u64),
         Zval::Bool(b) => Some(*b as u64),
-        Zval::Double(f) => Some(*f as i64 as u64),
-        Zval::Null | Zval::Undef => Some(0),
-        Zval::Str(s) => {
-            if let Some(i) = crate::array::numeric_key(s.as_bytes()) {
-                Some(i as u64)
-            } else {
+        Zval::Double(f) => Some(vm.dval_to_lval_safe(*f) as u64),
+        Zval::Str(s) => match crate::array::numeric_key(s.as_bytes()) {
+            Some(i) => Some(i as u64),
+            None => {
                 vm.throw_error(
                     "TypeError",
                     "Cannot access offset of type string on SplFixedArray",
                 );
                 None
             }
-        }
-        _ => {
-            vm.plain_error(format!(
-                "Cannot access offset of type {} on SplFixedArray",
-                v.type_name()
+        },
+        Zval::Resource(r) => {
+            vm.warn(format!(
+                "Resource ID#{} used as offset, casting to integer ({})",
+                r.id, r.id
             ));
+            Some(r.id as u64)
+        }
+        other => {
+            vm.throw_error(
+                "TypeError",
+                format!(
+                    "Cannot access offset of type {} on SplFixedArray",
+                    other.value_name()
+                ),
+            );
             None
         }
     }
