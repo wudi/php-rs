@@ -136,6 +136,14 @@ impl Vm {
                     return;
                 }
                 if o.ce().is_subclass_of_name(b"traversable") {
+                    // `date_object_period_get_iterator`: no by-reference iteration
+                    if by_ref && o.ce().is_subclass_of_name(b"dateperiod") {
+                        self.throw_error(
+                            "Error",
+                            "An iterator cannot be used with foreach by reference",
+                        );
+                        return;
+                    }
                     let Some(it) = self.get_iterator(&o) else {
                         return;
                     };

@@ -33,7 +33,43 @@ fn indent_of(l: &str) -> usize {
     l.len() - l.trim_start().len()
 }
 
+/// Vendored timelib (php-src `ext/date/lib`), compiled as a C static library so
+/// the date extension parses and resolves timezones exactly like the reference.
+fn build_timelib() {
+    let dir = Path::new("third_party/timelib");
+    let sources = [
+        "astro.c",
+        "dow.c",
+        "interval.c",
+        "parse_date.c",
+        "parse_iso_intervals.c",
+        "parse_posix.c",
+        "parse_tz.c",
+        "timelib.c",
+        "tm2unixtime.c",
+        "unixtime2tm.c",
+    ];
+    let mut b = cc::Build::new();
+    b.include(dir);
+    for s in sources {
+        b.file(dir.join(s));
+        println!("cargo:rerun-if-changed={}", dir.join(s).display());
+    }
+    for h in [
+        "timelib.h",
+        "timelib_private.h",
+        "timelib_config.h",
+        "timezonedb.h",
+        "timezonemap.h",
+        "fallbackmap.h",
+    ] {
+        println!("cargo:rerun-if-changed={}", dir.join(h).display());
+    }
+    b.warnings(false).opt_level(2).compile("timelib");
+}
+
 fn main() {
+    build_timelib();
     let dir = Path::new("stubs");
     println!("cargo:rerun-if-changed=stubs");
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();
