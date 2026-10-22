@@ -3,8 +3,7 @@
 //! Decoding yields `(codepoint, byte span)` units so the character-oriented
 //! functions can index and slice; `encoding_rs` backs the CJK tables it
 //! covers, the rest use the generated tables in `mb_tables`.
-//! `shortcut: ISO-2022-JP-MS/CP5022x decode as ISO-2022-JP; HZ,
-//! EUC-TW and ISO-2022-KR are recognized names but pass bytes through`.
+//! `shortcut: EUC-TW is a recognized name but passes bytes through`.
 //!
 //! `mb_output_handler()` reuses the same conversion machinery to transcode
 //! the output buffer to `mb_http_output()`.
@@ -27,12 +26,6 @@ const OB_FINAL: i64 = 8;
 
 /// marker for a byte sequence that is invalid in its encoding
 const BAD: u32 = 0xFFFF_FFFF;
-
-/// the escape state of `mb_wchar_to_iso2022jp_kddi` (`JISX0201_KANA`,
-/// `JISX0208_KANJI` in `mbfilter_cjk.c`)
-const JIS_ASCII: u8 = 0;
-const JIS_KANA: u8 = 1;
-const JIS_KANJI: u8 = 2;
 
 #[derive(Clone, Copy)]
 pub enum Mode {
@@ -230,7 +223,7 @@ fn rs_encoding(k: Kind) -> Option<&'static Encoding> {
         Kind::Gbk => encoding_rs::GBK,
         Kind::Gb18030 => encoding_rs::GB18030,
         Kind::Big5 => encoding_rs::BIG5,
-        Kind::EucKr => encoding_rs::EUC_KR,
+        Kind::EucKr | Kind::Uhc => encoding_rs::EUC_KR,
         _ => return None,
     })
 }
@@ -1344,123 +1337,6 @@ fn mobile_utf8_units(s: &[u8], kind: Kind) -> Vec<Unit> {
     out
 }
 
-/// `mb_iso2022jp_kddi_to_wchar`: JIS X 0208 with the KDDI emoji rows.
-fn iso2022jp_kddi_units(s: &[u8]) -> Vec<Unit> {
-    #[derive(PartialEq, Clone, Copy)]
-    enum St {
-        Ascii,
-        Kana,
-        Jis,
-    }
-    use St::*;
-    let mut out = Vec::new();
-    let mut st = Ascii;
-    let mut i = 0;
-    let mut push = |out: &mut Vec<Unit>, cp: u32, start: usize, len: usize| {
-        out.push(Unit { cp, start, len });
-    };
-    while i < s.len() {
-        let c = s[i];
-        if c == 0x1B {
-            if s.len() - i < 3 {
-                push(&mut out, BAD, i, s.len() - i);
-                break;
-            }
-            let (c2, c3) = (s[i + 1], s[i + 2]);
-            let mut len = 3;
-            if c2 == b'$' {
-                if c3 == b'@' || c3 == b'B' {
-                    st = Jis;
-                } else if c3 == b'(' {
-                    if i + 3 >= s.len() {
-                        push(&mut out, BAD, i, 3);
-                        break;
-                    }
-                    len = 4;
-                    if !matches!(s[i + 3], b'@' | b'B') {
-                        push(&mut out, BAD, i, 4);
-                    } else {
-                        st = Jis;
-                    }
-                } else {
-                    push(&mut out, BAD, i, 3);
-                }
-            } else if c2 == b'(' {
-                match c3 {
-                    b'B' | b'J' => st = Ascii,
-                    b'I' => st = Kana,
-                    _ => push(&mut out, BAD, i, 3),
-                }
-            } else {
-                // the byte after `$`/`(` is examined again
-                push(&mut out, BAD, i, 2);
-                len = 2;
-            }
-            i += len;
-            continue;
-        }
-        if st == Kana && (0x21..=0x5F).contains(&c) {
-            push(&mut out, 0xFF40 + c as u32, i, 1);
-            i += 1;
-        } else if st == Jis && (0x21..=0x7F).contains(&c) {
-            if i + 1 >= s.len() {
-                push(&mut out, BAD, i, 1);
-                i += 1;
-                continue;
-            }
-            let c2 = s[i + 1];
-            i += 2;
-            if !(0x21..=0x7E).contains(&c2) {
-                push(&mut out, BAD, i - 2, 2);
-                continue;
-            }
-            let mut k = (c as u32 - 0x21) * 94 + c2 as u32 - 0x21;
-            let mut w = match k {
-                31 => 0xFF3C,
-                32 => 0xFF5E,
-                33 => 0x2225,
-                60 => 0xFF0D,
-                80 => 0xFFE0,
-                81 => 0xFFE1,
-                137 => 0xFFE2,
-                _ => 0,
-            };
-            if (84 * 94..91 * 94).contains(&k) {
-                k += 22 * 94;
-                match emoji_decode(Kind::Iso2022JpKddi, k) {
-                    Some((snd, e)) => {
-                        if snd != 0 {
-                            push(&mut out, snd, i - 2, 2);
-                        }
-                        w = e;
-                    }
-                    None => w = 0,
-                }
-            }
-            if w == 0 {
-                w = if let Some(cp) = cp932ext(&mb_tables::CP932EXT1, k.wrapping_sub(1128)) {
-                    cp
-                } else if k < 7808 {
-                    jis0208_idx(k)
-                } else {
-                    0
-                };
-            }
-            push(&mut out, if w == 0 { BAD } else { w }, i - 2, 2);
-        } else if c <= 0x7F {
-            push(&mut out, c as u32, i, 1);
-            i += 1;
-        } else if (0xA1..=0xDF).contains(&c) {
-            push(&mut out, 0xFEC0 + c as u32, i, 1);
-            i += 1;
-        } else {
-            push(&mut out, BAD, i, 1);
-            i += 1;
-        }
-    }
-    out
-}
-
 fn eucjp_units(s: &[u8]) -> Vec<Unit> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -2037,91 +1913,1029 @@ fn check_utf7(s: &[u8], imap: bool) -> bool {
     if imap { !base64 } else { !surrogate }
 }
 
-fn iso2022jp_units(s: &[u8]) -> Vec<Unit> {
-    #[derive(PartialEq, Clone, Copy)]
-    enum St {
-        Ascii,
-        Roman,
-        Katakana,
-        Jis,
+// ---------------------------------------------------------------- ISO-2022 family
+
+/// table lookup that treats an out-of-range index as "unmapped"
+fn tbl_at(t: &[u16], i: usize) -> u32 {
+    t.get(i).copied().unwrap_or(0) as u32
+}
+
+/// `mbfl_bisec_srch2`: exact match in a sorted table of single values
+fn bisec2(w: u32, t: &[u16]) -> Option<usize> {
+    t.binary_search_by(|&v| (v as u32).cmp(&w)).ok()
+}
+
+/// `mbfl_bisec_srch`: match in a sorted table of inclusive ranges
+fn bisec(w: u32, t: &[u16]) -> Option<usize> {
+    (0..t.len() / 2).find(|&i| (t[2 * i] as u32) <= w && w <= (t[2 * i + 1] as u32))
+}
+
+const NFLAGS_KDDI: [&[u8; 2]; 6] = [b"FR", b"DE", b"IT", b"GB", b"CN", b"KR"];
+
+/// `mbfilter_sjis_emoji_kddi2unicode`: the KDDI emoji code to codepoint, plus
+/// the second codepoint of a two-codepoint emoji (flags, keypad digits).
+fn kddi2unicode(s: u32) -> (u32, u32) {
+    if (0x24B8..=0x25C6).contains(&s) {
+        let flag = |c: &[u8; 2]| (nflags(c[1]), nflags(c[0]));
+        match s {
+            0x24C0 => return flag(b"ES"),
+            0x24C1 => return flag(b"RU"),
+            0x2545..=0x254A => return flag(NFLAGS_KDDI[(s - 0x2545) as usize]),
+            0x25BC => return (0x20E3, b'#' as u32),
+            _ => {
+                return (
+                    convert_emoji_cp(tbl_at(
+                        &mb_tables::EMOJI_CODE2UNI_KDDI1,
+                        (s - 0x24B8) as usize,
+                    )),
+                    0,
+                );
+            }
+        }
     }
-    use St::*;
+    if (0x26EC..=0x2863).contains(&s) {
+        match s {
+            0x2750 => return (nflags(b'P'), nflags(b'J')),
+            0x27A6..=0x27AE => return (0x20E3, (s - 0x27A6) + b'1' as u32),
+            0x27F7 => return (nflags(b'S'), nflags(b'U')),
+            0x2830 => return (0x20E3, b'0' as u32),
+            _ => {
+                return (
+                    convert_emoji_cp(tbl_at(
+                        &mb_tables::EMOJI_CODE2UNI_KDDI2,
+                        (s - 0x26EC) as usize,
+                    )),
+                    0,
+                );
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// `mb_iso2022jp_to_wchar`: shared by JIS and ISO-2022-JP.
+fn iso2022jp_units(s: &[u8]) -> Vec<Unit> {
+    const ASCII: u32 = 0;
+    const LATIN: u32 = 1;
+    const KANA: u32 = 2;
+    const X0208: u32 = 3;
+    const X0212: u32 = 4;
+    let e = s.len();
+    let (mut p, mut st) = (0usize, ASCII);
     let mut out = Vec::new();
-    let mut st = Ascii;
-    let mut i = 0;
-    let push = |out: &mut Vec<Unit>, cp: u32, start: usize, len: usize| {
-        out.push(Unit { cp, start, len });
-    };
-    while i < s.len() {
-        let c = s[i];
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
         if c == 0x1B {
-            match (s.get(i + 1), s.get(i + 2)) {
-                (Some(b'$'), Some(b'B')) | (Some(b'$'), Some(b'@')) => {
-                    st = Jis;
-                    i += 3;
+            if e - p < 2 {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                if p != e && (s[p] == b'$' || s[p] == b'(') {
+                    p += 1;
                 }
-                (Some(b'('), Some(b'B')) => {
-                    st = Ascii;
-                    i += 3;
+                continue;
+            }
+            let c2 = s[p];
+            p += 1;
+            if c2 == b'$' {
+                let c3 = s[p];
+                p += 1;
+                if c3 == b'@' || c3 == b'B' {
+                    st = X0208;
+                } else if c3 == b'(' {
+                    if p == e {
+                        out.push(Unit {
+                            cp: BAD,
+                            start,
+                            len: p - start,
+                        });
+                        break;
+                    }
+                    let c4 = s[p];
+                    p += 1;
+                    if c4 == b'@' || c4 == b'B' {
+                        st = X0208;
+                    } else if c4 == b'D' {
+                        st = X0212;
+                    } else {
+                        // the '$' and '(' are data; the fourth byte is re-read
+                        out.push(Unit {
+                            cp: BAD,
+                            start,
+                            len: 1,
+                        });
+                        out.push(Unit {
+                            cp: b'$' as u32,
+                            start: start + 1,
+                            len: 1,
+                        });
+                        out.push(Unit {
+                            cp: b'(' as u32,
+                            start: start + 2,
+                            len: 1,
+                        });
+                        p -= 1;
+                    }
+                } else {
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: 1,
+                    });
+                    out.push(Unit {
+                        cp: b'$' as u32,
+                        start: start + 1,
+                        len: 1,
+                    });
+                    p -= 1;
                 }
-                (Some(b'('), Some(b'J')) => {
-                    st = Roman;
-                    i += 3;
+            } else if c2 == b'(' {
+                let c3 = s[p];
+                p += 1;
+                if c3 == b'B' || c3 == b'H' {
+                    st = ASCII;
+                } else if c3 == b'J' {
+                    st = LATIN;
+                } else if c3 == b'I' {
+                    st = KANA;
+                } else {
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: 1,
+                    });
+                    out.push(Unit {
+                        cp: b'(' as u32,
+                        start: start + 1,
+                        len: 1,
+                    });
+                    p -= 1;
                 }
-                (Some(b'('), Some(b'I')) => {
-                    st = Katakana;
-                    i += 3;
+            } else {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                p -= 1;
+            }
+        } else if c == 0xE {
+            st = KANA;
+        } else if c == 0xF {
+            st = ASCII;
+        } else if st == LATIN && c == 0x5C {
+            out.push(Unit {
+                cp: 0xA5,
+                start,
+                len: 1,
+            });
+        } else if st == LATIN && c == 0x7E {
+            out.push(Unit {
+                cp: 0x203E,
+                start,
+                len: 1,
+            });
+        } else if st == KANA && c > 0x20 && c < 0x60 {
+            out.push(Unit {
+                cp: 0xFF40 + c as u32,
+                start,
+                len: 1,
+            });
+        } else if st >= X0208 && c > 0x20 && c < 0x7F {
+            if p == e {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                break;
+            }
+            let c2 = s[p];
+            p += 1;
+            let cp = if c2 > 0x20 && c2 < 0x7F {
+                let i = (c as usize - 0x21) * 94 + c2 as usize - 0x21;
+                let w = if st == X0208 {
+                    tbl_at(&mb_tables::JIS0208, i)
+                } else {
+                    tbl_at(&mb_tables::JIS0212, i)
+                };
+                if w == 0 { BAD } else { w }
+            } else {
+                BAD
+            };
+            out.push(Unit { cp, start, len: 2 });
+        } else if c < 0x80 {
+            out.push(Unit {
+                cp: c as u32,
+                start,
+                len: 1,
+            });
+        } else if (0xA1..=0xDF).contains(&c) {
+            out.push(Unit {
+                cp: 0xFEC0 + c as u32,
+                start,
+                len: 1,
+            });
+        } else {
+            out.push(Unit {
+                cp: BAD,
+                start,
+                len: 1,
+            });
+        }
+    }
+    out
+}
+
+/// `mb_iso2022jp2004_to_wchar`
+fn iso2022jp2004_units(s: &[u8]) -> Vec<Unit> {
+    const ASCII: u32 = 0;
+    const X0208: u32 = 1;
+    const PLANE1: u32 = 2;
+    const PLANE2: u32 = 3;
+    let e = s.len();
+    let (mut p, mut st) = (0usize, ASCII);
+    let mut out = Vec::new();
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c > 0x7F {
+            out.push(Unit {
+                cp: BAD,
+                start,
+                len: 1,
+            });
+            continue;
+        }
+        if c == 0x1B {
+            if e - p < 2 {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                p = e;
+                break;
+            }
+            let c2 = s[p];
+            let c3 = s[p + 1];
+            p += 2;
+            if c2 == b'$' {
+                if c3 == b'B' {
+                    st = X0208;
+                } else if c3 == b'(' {
+                    if p == e {
+                        out.push(Unit {
+                            cp: BAD,
+                            start,
+                            len: p - start,
+                        });
+                        break;
+                    }
+                    let c4 = s[p];
+                    p += 1;
+                    if c4 == b'Q' {
+                        st = PLANE1;
+                    } else if c4 == b'P' {
+                        st = PLANE2;
+                    } else {
+                        out.push(Unit {
+                            cp: BAD,
+                            start,
+                            len: p - start,
+                        });
+                    }
+                } else {
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: p - start,
+                    });
                 }
-                (Some(b'('), Some(_)) => {
-                    st = Ascii;
-                    i += 3;
+            } else if c2 == b'(' {
+                if c3 == b'B' {
+                    st = ASCII;
+                } else {
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: p - start,
+                    });
                 }
-                _ => {
-                    push(&mut out, BAD, i, 1);
-                    i += 1;
-                }
+            } else {
+                p -= 1;
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
             }
             continue;
         }
-        match st {
-            Jis => match s.get(i + 1) {
-                Some(&t) if (0x21..=0x7E).contains(&c) && (0x21..=0x7E).contains(&t) => {
-                    push(&mut out, jis0208(c as u32, t as u32), i, 2);
-                    i += 2;
+        if st < X0208 || c <= 0x20 || c >= 0x7F {
+            out.push(Unit {
+                cp: c as u32,
+                start,
+                len: 1,
+            });
+            continue;
+        }
+        if p == e {
+            out.push(Unit {
+                cp: BAD,
+                start,
+                len: 1,
+            });
+            break;
+        }
+        let c2 = s[p];
+        p += 1;
+        if !(0x21..=0x7E).contains(&c2) {
+            out.push(Unit {
+                cp: BAD,
+                start,
+                len: 2,
+            });
+            continue;
+        }
+        if st == PLANE1 {
+            let w1 = ((c as u32) << 8) | c2 as u32;
+            let comb = (0x2477..=0x2479).contains(&w1)
+                || (0x2479..=0x247B).contains(&w1)
+                || (0x2577..=0x257E).contains(&w1)
+                || w1 == 0x2678
+                || w1 == 0x2B44
+                || (0x2B48..=0x2B4F).contains(&w1)
+                || (0x2B65..=0x2B66).contains(&w1);
+            if comb {
+                if let Some(k) = bisec2(w1, &mb_tables::JISX0213_U2_KEY) {
+                    for &u in &mb_tables::JISX0213_U2_TBL[2 * k..2 * k + 2] {
+                        out.push(Unit {
+                            cp: u as u32,
+                            start,
+                            len: 2,
+                        });
+                    }
+                    continue;
                 }
-                Some(_) => {
-                    push(&mut out, BAD, i, 2);
-                    i += 2;
+            }
+            let i = (c as usize - 0x21) * 94 + c2 as usize - 0x21;
+            let mut w = tbl_at(&mb_tables::JISX0213, i);
+            if w == 0 {
+                if let Some(k) = bisec2(i as u32, &mb_tables::JISX0213_JIS_U5_KEY) {
+                    w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
                 }
-                None => {
-                    push(&mut out, BAD, i, 1);
-                    i += 1;
+            }
+            out.push(Unit {
+                cp: if w == 0 { BAD } else { w },
+                start,
+                len: 2,
+            });
+        } else if st == PLANE2 {
+            let s1 = c as u32 - 0x21;
+            let s2 = c2 as u32 - 0x21;
+            let ok = ((s1 <= 4 && s1 != 1)
+                || s1 == 7
+                || (11..=14).contains(&s1)
+                || (77..94).contains(&s1))
+                && s2 < 94;
+            if !ok {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 2,
+                });
+                continue;
+            }
+            let mut k = (0..mb_tables::JISX0213_P2_OFS.len())
+                .find(|&k| s1 == mb_tables::JISX0213_P2_OFS[k] as u32)
+                .unwrap_or(0);
+            k -= mb_tables::JISX0213_P2_OFS[k] as usize;
+            let idx = (s1 as usize + 94 + k) * 94 + s2 as usize;
+            let mut w = tbl_at(&mb_tables::JISX0213, idx);
+            if w == 0 {
+                if let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY) {
+                    w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
                 }
-            },
-            Katakana => {
-                let cp = if (0x21..=0x5F).contains(&c) {
-                    0xFF61 + c as u32 - 0x21
+            }
+            out.push(Unit {
+                cp: if w == 0 { BAD } else { w },
+                start,
+                len: 2,
+            });
+        } else {
+            let i = (c as usize - 0x21) * 94 + c2 as usize - 0x21;
+            let w = tbl_at(&mb_tables::JIS0208, i);
+            out.push(Unit {
+                cp: if w == 0 { BAD } else { w },
+                start,
+                len: 2,
+            });
+        }
+    }
+    out
+}
+
+/// `mb_iso2022jpms_to_wchar`
+fn iso2022jpms_units(s: &[u8]) -> Vec<Unit> {
+    const ASCII: u32 = 0;
+    const KANA: u32 = 0x20;
+    const KANJI: u32 = 0x80;
+    const UDC: u32 = 0xA0;
+    let e = s.len();
+    let (mut p, mut st) = (0usize, ASCII);
+    let mut out = Vec::new();
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c == 0x1B {
+            if e - p < 2 {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                p = e;
+                break;
+            }
+            let c2 = s[p];
+            let c3 = s[p + 1];
+            p += 2;
+            if c2 == b'$' {
+                if c3 == b'@' || c3 == b'B' {
+                    st = KANJI;
+                } else if c3 == b'(' && p < e {
+                    let c4 = s[p];
+                    p += 1;
+                    if c4 == b'@' || c4 == b'B' {
+                        st = KANJI;
+                    } else if c4 == b'?' {
+                        st = UDC;
+                    } else {
+                        out.push(Unit {
+                            cp: BAD,
+                            start,
+                            len: p - start,
+                        });
+                    }
                 } else {
-                    BAD
-                };
-                push(&mut out, cp, i, 1);
-                i += 1;
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: p - start,
+                    });
+                }
+            } else if c2 == b'(' {
+                if c3 == b'B' || c3 == b'J' {
+                    st = ASCII;
+                } else if c3 == b'I' {
+                    st = KANA;
+                } else {
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: p - start,
+                    });
+                }
+            } else {
+                p -= 1;
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
             }
-            Roman => {
-                let cp = match c {
-                    0x5C => 0xA5,
-                    0x7E => 0x203E,
-                    0x00..=0x7F => c as u32,
-                    _ => BAD,
-                };
-                push(&mut out, cp, i, 1);
-                i += 1;
+        } else if st == KANA && (0x21..=0x5F).contains(&c) {
+            out.push(Unit {
+                cp: 0xFF40 + c as u32,
+                start,
+                len: 1,
+            });
+        } else if (st == KANJI || st == UDC) && (0x21..=0x7F).contains(&c) {
+            if p == e {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                break;
             }
-            Ascii => {
-                let cp = if c < 0x80 { c as u32 } else { BAD };
-                push(&mut out, cp, i, 1);
-                i += 1;
+            let c2 = s[p];
+            p += 1;
+            let cp = if (0x21..=0x7E).contains(&c2) {
+                let i = (c as usize - 0x21) * 94 + c2 as usize - 0x21;
+                let mut w = 0;
+                if st == KANJI {
+                    if i <= 137 {
+                        w = match i {
+                            31 => 0xFF3C,
+                            32 => 0xFF5E,
+                            33 => 0x2225,
+                            60 => 0xFF0D,
+                            80 => 0xFFE0,
+                            81 => 0xFFE1,
+                            137 => 0xFFE2,
+                            _ => 0,
+                        };
+                    }
+                    if w == 0 {
+                        if (12 * 94..13 * 94).contains(&i) {
+                            w = tbl_at(&mb_tables::CP932EXT1, i - 12 * 94);
+                        } else if i < 7808 {
+                            w = tbl_at(&mb_tables::JIS0208, i);
+                        } else if (88 * 94..88 * 94 + 376).contains(&i) {
+                            w = tbl_at(&mb_tables::CP932EXT2, i - 88 * 94);
+                        }
+                    }
+                } else if (0x21..=0x34).contains(&c) {
+                    w = 0xE000 + ((c as u32 - 0x21) * 94) + c2 as u32 - 0x21;
+                }
+                w
+            } else {
+                0
+            };
+            out.push(Unit {
+                cp: if cp == 0 { BAD } else { cp },
+                start,
+                len: 2,
+            });
+        } else if c <= 0x7F {
+            out.push(Unit {
+                cp: c as u32,
+                start,
+                len: 1,
+            });
+        } else if (0xA1..=0xDF).contains(&c) {
+            out.push(Unit {
+                cp: 0xFEC0 + c as u32,
+                start,
+                len: 1,
+            });
+        } else {
+            out.push(Unit {
+                cp: BAD,
+                start,
+                len: 1,
+            });
+        }
+    }
+    out
+}
+
+/// `mb_iso2022jp_kddi_to_wchar`
+fn kddi_units(s: &[u8]) -> Vec<Unit> {
+    const ASCII: u32 = 0;
+    const KANA: u32 = 0x20;
+    const KANJI: u32 = 0x80;
+    let e = s.len();
+    let (mut p, mut st) = (0usize, ASCII);
+    let mut out = Vec::new();
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c == 0x1B {
+            if e - p < 2 {
+                p = e;
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                break;
             }
+            let c2 = s[p];
+            let c3 = s[p + 1];
+            p += 2;
+            if c2 == b'$' {
+                if c3 == b'@' || c3 == b'B' {
+                    st = KANJI;
+                } else if c3 == b'(' {
+                    if p == e {
+                        out.push(Unit {
+                            cp: BAD,
+                            start,
+                            len: p - start,
+                        });
+                        break;
+                    }
+                    let c4 = s[p];
+                    p += 1;
+                    if c4 == b'@' || c4 == b'B' {
+                        st = KANJI;
+                    } else {
+                        out.push(Unit {
+                            cp: BAD,
+                            start,
+                            len: p - start,
+                        });
+                    }
+                } else {
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: p - start,
+                    });
+                }
+            } else if c2 == b'(' {
+                if c3 == b'B' || c3 == b'J' {
+                    st = ASCII;
+                } else if c3 == b'I' {
+                    st = KANA;
+                } else {
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: p - start,
+                    });
+                }
+            } else {
+                p -= 1;
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+            }
+        } else if st == KANA && (0x21..=0x5F).contains(&c) {
+            out.push(Unit {
+                cp: 0xFF40 + c as u32,
+                start,
+                len: 1,
+            });
+        } else if st == KANJI && (0x21..=0x7F).contains(&c) {
+            if p == e {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                break;
+            }
+            let c2 = s[p];
+            p += 1;
+            let cp = if (0x21..=0x7E).contains(&c2) {
+                let mut idx = (c as usize - 0x21) * 94 + c2 as usize - 0x21;
+                let mut w = 0;
+                if idx <= 137 {
+                    w = match idx {
+                        31 => 0xFF3C,
+                        32 => 0xFF5E,
+                        33 => 0x2225,
+                        60 => 0xFF0D,
+                        80 => 0xFFE0,
+                        81 => 0xFFE1,
+                        137 => 0xFFE2,
+                        _ => 0,
+                    };
+                }
+                let mut snd = 0;
+                if (84 * 94..91 * 94).contains(&idx) {
+                    idx += 22 * 94;
+                    let (a, b) = kddi2unicode(idx as u32);
+                    w = a;
+                    snd = b;
+                    if w != 0 && snd != 0 {
+                        out.push(Unit {
+                            cp: snd,
+                            start,
+                            len: 2,
+                        });
+                    }
+                }
+                if w == 0 {
+                    if (12 * 94..13 * 94).contains(&idx) {
+                        w = tbl_at(&mb_tables::CP932EXT1, idx - 12 * 94);
+                    } else if idx < 7808 {
+                        w = tbl_at(&mb_tables::JIS0208, idx);
+                    }
+                }
+                w
+            } else {
+                0
+            };
+            out.push(Unit {
+                cp: if cp == 0 { BAD } else { cp },
+                start,
+                len: 2,
+            });
+        } else if c <= 0x7F {
+            out.push(Unit {
+                cp: c as u32,
+                start,
+                len: 1,
+            });
+        } else if (0xA1..=0xDF).contains(&c) {
+            out.push(Unit {
+                cp: 0xFEC0 + c as u32,
+                start,
+                len: 1,
+            });
+        } else {
+            out.push(Unit {
+                cp: BAD,
+                start,
+                len: 1,
+            });
+        }
+    }
+    out
+}
+
+/// `mb_cp5022x_to_wchar`
+fn cp5022x_units(s: &[u8]) -> Vec<Unit> {
+    const ASCII: u32 = 0;
+    const LATIN: u32 = 1;
+    const KANA: u32 = 2;
+    const X0208: u32 = 3;
+    const X0212: u32 = 4;
+    let e = s.len();
+    let (mut p, mut st) = (0usize, ASCII);
+    let mut out = Vec::new();
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c == 0x1B {
+            if e - p < 2 {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                if p < e && (s[p] == b'(' || s[p] == b'$') {
+                    p += 1;
+                }
+                continue;
+            }
+            let c2 = s[p];
+            p += 1;
+            if c2 == b'$' {
+                let c3 = s[p];
+                p += 1;
+                if c3 == b'@' || c3 == b'B' {
+                    st = X0208;
+                } else if c3 == b'(' {
+                    if p == e {
+                        out.push(Unit {
+                            cp: BAD,
+                            start,
+                            len: p - start,
+                        });
+                        break;
+                    }
+                    let c4 = s[p];
+                    p += 1;
+                    if c4 == b'@' || c4 == b'B' {
+                        st = X0208;
+                    } else if c4 == b'D' {
+                        st = X0212;
+                    } else {
+                        out.push(Unit {
+                            cp: BAD,
+                            start,
+                            len: 1,
+                        });
+                        out.push(Unit {
+                            cp: b'$' as u32,
+                            start: start + 1,
+                            len: 1,
+                        });
+                        out.push(Unit {
+                            cp: b'(' as u32,
+                            start: start + 2,
+                            len: 1,
+                        });
+                        p -= 1;
+                    }
+                } else {
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: 1,
+                    });
+                    out.push(Unit {
+                        cp: b'$' as u32,
+                        start: start + 1,
+                        len: 1,
+                    });
+                    p -= 1;
+                }
+            } else if c2 == b'(' {
+                let c3 = s[p];
+                p += 1;
+                if c3 == b'B' || c3 == b'H' {
+                    st = ASCII;
+                } else if c3 == b'J' {
+                    st = LATIN;
+                } else if c3 == b'I' {
+                    st = KANA;
+                } else {
+                    out.push(Unit {
+                        cp: BAD,
+                        start,
+                        len: 1,
+                    });
+                    out.push(Unit {
+                        cp: b'(' as u32,
+                        start: start + 1,
+                        len: 1,
+                    });
+                    p -= 1;
+                }
+            } else {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                p -= 1;
+            }
+        } else if c == 0xE {
+            st = KANA;
+        } else if c == 0xF {
+            st = ASCII;
+        } else if st == LATIN && c == 0x5C {
+            out.push(Unit {
+                cp: 0xA5,
+                start,
+                len: 1,
+            });
+        } else if st == LATIN && c == 0x7E {
+            out.push(Unit {
+                cp: 0x203E,
+                start,
+                len: 1,
+            });
+        } else if st == KANA && c > 0x20 && c < 0x60 {
+            out.push(Unit {
+                cp: 0xFF40 + c as u32,
+                start,
+                len: 1,
+            });
+        } else if st >= X0208 && c > 0x20 && c <= 0x97 {
+            if p == e {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                break;
+            }
+            let c2 = s[p];
+            p += 1;
+            let cp = if c2 > 0x20 && c2 < 0x7F {
+                let i = (c as usize - 0x21) * 94 + c2 as usize - 0x21;
+                let mut w = 0;
+                if st == X0208 {
+                    if (12 * 94..13 * 94).contains(&i) {
+                        w = tbl_at(&mb_tables::CP932EXT1, i - 12 * 94);
+                    } else if i < 7808 {
+                        w = tbl_at(&mb_tables::JIS0208, i);
+                    } else if (88 * 94..88 * 94 + 376).contains(&i) {
+                        w = tbl_at(&mb_tables::CP932EXT2, i - 88 * 94);
+                    } else if (114 * 94..114 * 94 + 388).contains(&i) {
+                        w = tbl_at(&mb_tables::CP932EXT3, i - 114 * 94);
+                    } else if (94 * 94..114 * 94).contains(&i) {
+                        w = i as u32 - 94 * 94 + 0xE000;
+                    }
+                } else if i < 7211 {
+                    w = tbl_at(&mb_tables::JIS0212, i);
+                }
+                w
+            } else {
+                0
+            };
+            out.push(Unit {
+                cp: if cp == 0 { BAD } else { cp },
+                start,
+                len: 2,
+            });
+        } else if c < 0x80 {
+            out.push(Unit {
+                cp: c as u32,
+                start,
+                len: 1,
+            });
+        } else if (0xA1..=0xDF).contains(&c) {
+            out.push(Unit {
+                cp: 0xFEC0 + c as u32,
+                start,
+                len: 1,
+            });
+        } else {
+            out.push(Unit {
+                cp: BAD,
+                start,
+                len: 1,
+            });
+        }
+    }
+    out
+}
+
+/// `mb_iso2022kr_to_wchar`
+fn iso2022kr_units(s: &[u8]) -> Vec<Unit> {
+    const ASCII: u32 = 0;
+    const KSC5601: u32 = 1;
+    let e = s.len();
+    let (mut p, mut st) = (0usize, ASCII);
+    let mut out = Vec::new();
+    while p < e {
+        let start = p;
+        let c = s[p];
+        p += 1;
+        if c == 0x1B {
+            if e - p < 3 {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                if p < e {
+                    let d = s[p];
+                    p += 1;
+                    if d == b'$' && p < e {
+                        p += 1;
+                    }
+                }
+                continue;
+            }
+            let c2 = s[p];
+            let c3 = s[p + 1];
+            let c4 = s[p + 2];
+            p += 3;
+            if c2 == b'$' && c3 == b')' && c4 == b'C' {
+                st = ASCII;
+            } else {
+                if c3 != b')' {
+                    p -= 1;
+                    if c2 != b'$' {
+                        p -= 1;
+                    }
+                }
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+            }
+        } else if c == 0xF {
+            st = ASCII;
+        } else if c == 0xE {
+            st = KSC5601;
+        } else if (0x21..=0x7E).contains(&c) && st == KSC5601 {
+            if p == e {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 1,
+                });
+                break;
+            }
+            let c2 = s[p];
+            p += 1;
+            if !(0x21..=0x7E).contains(&c2) {
+                out.push(Unit {
+                    cp: BAD,
+                    start,
+                    len: 2,
+                });
+                continue;
+            }
+            let mut w = 0;
+            if c < 0x47 {
+                if c != 0x22 || c2 <= 0x65 {
+                    let i = (c as usize - 1) * 190 + c2 as usize - 0x41 + 0x80;
+                    w = tbl_at(&mb_tables::UHC1, i);
+                }
+            } else if c != 0x49 && c <= 0x7D {
+                let i = (c as usize - 0x47) * 94 + c2 as usize - 0x21;
+                w = tbl_at(&mb_tables::UHC3, i);
+            }
+            out.push(Unit {
+                cp: if w == 0 { BAD } else { w },
+                start,
+                len: 2,
+            });
+        } else if c < 0x80 && st == ASCII {
+            out.push(Unit {
+                cp: c as u32,
+                start,
+                len: 1,
+            });
+        } else {
+            out.push(Unit {
+                cp: BAD,
+                start,
+                len: 1,
+            });
         }
     }
     out
@@ -2198,10 +3012,14 @@ fn units(enc: Enc, s: &[u8]) -> Vec<Unit> {
         Kind::Ucs4Le => utf32_units(s, true, true),
         Kind::Sjis => sjis_units(s, enc.name == "SJIS-mac"),
         Kind::SjisDocomo | Kind::SjisKddi | Kind::SjisSb => sjis_mobile_units(s, enc.kind),
-        Kind::Iso2022JpKddi => iso2022jp_kddi_units(s),
         Kind::EucJp => eucjp_units(s),
-        Kind::Iso2022Jp => iso2022jp_units(s),
-        Kind::Gbk | Kind::Gb18030 | Kind::Big5 | Kind::EucKr => {
+        Kind::Iso2022Jp | Kind::Jis => iso2022jp_units(s),
+        Kind::Iso2022Jp2004 => iso2022jp2004_units(s),
+        Kind::Iso2022JpMs => iso2022jpms_units(s),
+        Kind::Iso2022JpKddi => kddi_units(s),
+        Kind::Cp50220 | Kind::Cp50221 | Kind::Cp50222 => cp5022x_units(s),
+        Kind::Iso2022Kr => iso2022kr_units(s),
+        Kind::Gbk | Kind::Gb18030 | Kind::Big5 | Kind::EucKr | Kind::Uhc => {
             rs_units(rs_encoding(enc.kind).unwrap(), s)
         }
         Kind::Hz => hz_units(s),
@@ -2236,6 +3054,240 @@ fn is_base64(c: u8) -> bool {
 }
 
 // ---------------------------------------------------------------- encoding
+
+/// `mbfl_hexchar_table` digits of `cp`, upper case, without leading zeros
+fn push_hex(out: &mut Vec<u32>, cp: u32) {
+    let mut nonzero = false;
+    for shift in (0..=28).rev().step_by(4) {
+        let n = (cp >> shift) & 0xF;
+        if n != 0 || nonzero {
+            nonzero = true;
+            out.push(b"0123456789ABCDEF"[n as usize] as u32);
+        }
+    }
+    if !nonzero {
+        out.push(b'0' as u32);
+    }
+}
+
+/// the `kddi_code` shift shared by every KDDI emoji mapping
+fn kddi_code(s1: u32) -> u32 {
+    (((s1 / 94) + 0x21) << 8) + (s1 % 94) + 0x21 - 0x1600
+}
+// ------------------------------------------------- ISO-2022 family encoders
+
+/// the encodings which share the ISO-2022 state machine
+fn is_iso2022(k: Kind) -> bool {
+    matches!(
+        k,
+        Kind::Jis
+            | Kind::Iso2022Jp
+            | Kind::Iso2022Jp2004
+            | Kind::Iso2022JpMs
+            | Kind::Iso2022JpKddi
+            | Kind::Cp50220
+            | Kind::Cp50221
+            | Kind::Cp50222
+            | Kind::Iso2022Kr
+    )
+}
+
+const HANKANA2ZENKANA: [u8; 64] = [
+    0x00, 0x02, 0x0C, 0x0D, 0x01, 0xFB, 0xF2, 0xA1, 0xA3, 0xA5, 0xA7, 0xA9, 0xE3, 0xE5, 0xE7, 0xC3,
+    0xFC, 0xA2, 0xA4, 0xA6, 0xA8, 0xAA, 0xAB, 0xAD, 0xAF, 0xB1, 0xB3, 0xB5, 0xB7, 0xB9, 0xBB, 0xBD,
+    0xBF, 0xC1, 0xC4, 0xC6, 0xC8, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF, 0xD2, 0xD5, 0xD8, 0xDB, 0xDE,
+    0xDF, 0xE0, 0xE1, 0xE2, 0xE4, 0xE6, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEF, 0xF3, 0x9B, 0x9C,
+];
+
+/// `mb_convert_kana_codepoint` with `MBFL_HAN2ZEN_KATAKANA|MBFL_HAN2ZEN_GLUE`:
+/// halfwidth katakana becomes fullwidth, merging a following sound mark.
+fn han2zen(c: u32, next: u32) -> (u32, bool) {
+    if !(0xFF61..=0xFF9F).contains(&c) {
+        return (c, false);
+    }
+    let n = (c - 0xFF60) as usize;
+    if (0xFF61..=0xFF9F).contains(&next) {
+        if next == 0xFF9E && ((22..=36).contains(&n) || (42..=46).contains(&n)) {
+            return (0x3001 + HANKANA2ZENKANA[n] as u32, true);
+        }
+        if next == 0xFF9E && n == 19 {
+            return (0x30F4, true);
+        }
+        if next == 0xFF9F && (42..=46).contains(&n) {
+            return (0x3002 + HANKANA2ZENKANA[n] as u32, true);
+        }
+    }
+    (0x3000 + HANKANA2ZENKANA[n] as u32, false)
+}
+
+/// the `ucs_*_jis_table` chain shared by the ISO-2022-JP encoders
+fn ucs_jis(w: u32) -> u32 {
+    let t = |tab: &[u16], min: u32| -> u32 {
+        if w >= min && ((w - min) as usize) < tab.len() {
+            tab[(w - min) as usize] as u32
+        } else {
+            0
+        }
+    };
+    if w < 0x0000 + 1120 {
+        t(&mb_tables::UCS_A1_JIS, 0x0000)
+    } else if (0x2000..0x2000 + 4352).contains(&w) {
+        t(&mb_tables::UCS_A2_JIS, 0x2000)
+    } else if (0x4E00..0x4E00 + 20992).contains(&w) {
+        t(&mb_tables::UCS_I_JIS, 0x4E00)
+    } else if (0xFF00..0xFF00 + 230).contains(&w) {
+        t(&mb_tables::UCS_R_JIS, 0xFF00)
+    } else {
+        0
+    }
+}
+
+/// the JIS X 0208 kuten code for a codepoint, as `lookup_wchar` finds it
+fn lookup_wchar(w: u32) -> u32 {
+    let mut s = if (0x2000..0x2000 + 4352).contains(&w) {
+        0
+    } else {
+        ucs_jis(w)
+    };
+    if s == 0 && w == 0x203E {
+        s = 0x1007E;
+    }
+    if s == 0 && (0x2000..0x2000 + 4352).contains(&w) {
+        s = mb_tables::UCS_A2_JIS[(w - 0x2000) as usize] as u32;
+    }
+    if s == 0 && (0xE000..=0xE757).contains(&w) {
+        let i = w - 0xE000;
+        s = (((i / 94) + 0x7F) << 8) | ((i % 94) + 0x21);
+    }
+    if s == 0 {
+        s = match w {
+            0xA5 => 0x1005C,
+            0xFF3C => 0x2140,
+            0x2225 => 0x2142,
+            0xFF0D => 0x215D,
+            0xFFE0 => 0x2171,
+            0xFFE1 => 0x2172,
+            0xFFE2 => 0x224C,
+            _ => 0,
+        };
+        if w == 0 {
+            return 0;
+        }
+    }
+    if s == 0 || s >= 0x8080 {
+        for (i, &c) in mb_tables::CP932EXT1.iter().enumerate() {
+            if c as u32 == w {
+                return ((((i / 94) + 12 + 0x21) << 8) + (i % 94) + 0x21) as u32;
+            }
+        }
+        for (i, &c) in mb_tables::CP932EXT2.iter().enumerate() {
+            if c as u32 == w {
+                return ((((i / 94) + 88 + 0x21) << 8) + (i % 94) + 0x21) as u32;
+            }
+        }
+    }
+    s
+}
+
+fn cp932ext1_index(w: u32) -> Option<usize> {
+    mb_tables::CP932EXT1.iter().position(|&c| c as u32 == w)
+}
+
+fn sjistoidx(c1: i32, c2: i32) -> i32 {
+    let base = if c1 > 0x9F {
+        (c1 - 0xC1) * 188
+    } else {
+        (c1 - 0x81) * 188
+    };
+    base + c2 - if c2 > 0x7E { 0x41 } else { 0x40 }
+}
+
+/// `cp932ext3_cp932ext2_jis`
+fn cp932ext3_jis(c: i32) -> u32 {
+    let mut idx = sjistoidx(0xFA, 0x40) + c;
+    if idx >= sjistoidx(0xFA, 0x5C) {
+        idx -= sjistoidx(0xFA, 0x5C) - sjistoidx(0xED, 0x40);
+    } else if idx >= sjistoidx(0xFA, 0x55) {
+        idx -= sjistoidx(0xFA, 0x55) - sjistoidx(0xEE, 0xFA);
+    } else if idx >= sjistoidx(0xFA, 0x40) {
+        idx -= sjistoidx(0xFA, 0x40) - sjistoidx(0xEE, 0xEF);
+    }
+    ((((idx / 94) + 0x21) << 8) | ((idx % 94) + 0x21)) as u32
+}
+
+/// the index of a combining-form first codepoint in `jisx0213_u2_tbl`
+fn u2_index(w: u32) -> Option<usize> {
+    (0..mb_tables::JISX0213_U2_TBL.len() / 2)
+        .find(|&k| mb_tables::JISX0213_U2_TBL[2 * k] as u32 == w)
+}
+
+/// the UHC kuten code for a codepoint
+fn lookup_uhc(w: u32) -> u32 {
+    let t = |tab: &[u16], min: u32| -> u32 {
+        if w >= min && ((w - min) as usize) < tab.len() {
+            tab[(w - min) as usize] as u32
+        } else {
+            0
+        }
+    };
+    if w < 1106 {
+        t(&mb_tables::UCS_A1_UHC, 0x0000)
+    } else if (0x2000..0x2000 + 1646).contains(&w) {
+        t(&mb_tables::UCS_A2_UHC, 0x2000)
+    } else if (0x2F00..0x2F00 + 1246).contains(&w) {
+        t(&mb_tables::UCS_A3_UHC, 0x2F00)
+    } else if (0x4D00..0x4D00 + 21149).contains(&w) {
+        t(&mb_tables::UCS_I_UHC, 0x4D00)
+    } else if (0xAB00..0xAB00 + 11428).contains(&w) {
+        t(&mb_tables::UCS_S_UHC, 0xAB00)
+    } else if (0xF800..0xF800 + 524).contains(&w) {
+        t(&mb_tables::UCS_R1_UHC, 0xF800)
+    } else if (0xFF00..0xFF00 + 231).contains(&w) {
+        t(&mb_tables::UCS_R2_UHC, 0xFF00)
+    } else {
+        0
+    }
+}
+
+/// the JIS X 0213 plane 1/2 code for a codepoint (`mb_wchar_to_iso2022jp2004`)
+fn jis2004_s(w: u32) -> u32 {
+    let mut s = 0;
+    for (tab, lo, hi) in [
+        (&mb_tables::UCS_A1_JISX0213[..], 0x0000u32, 0x045Fu32),
+        (&mb_tables::UCS_HK_JISX0213[..], 0x3000, 0x30FF),
+        (&mb_tables::UCS_I_JISX0213[..], 0x4E00, 0x9FFF),
+        (&mb_tables::UCS_R_JISX0213[..], 0xFF00, 0xFFE5),
+        (&mb_tables::UCS_R2_JISX0213[..], 0xFA0F, 0xFA6A),
+    ] {
+        if (lo..=hi).contains(&w) {
+            s = tab.get((w - lo) as usize).copied().unwrap_or(0) as u32;
+            break;
+        }
+    }
+    if s == 0 && (0x1E00..=0x4DBF).contains(&w) {
+        if let Some(k) = bisec(w, &mb_tables::UCS_C1_JISX0213_TBL) {
+            s = mb_tables::UCS_C1_JISX0213_OFS[k] as u32 + w
+                - mb_tables::UCS_C1_JISX0213_TBL[2 * k] as u32;
+        }
+    }
+    if s == 0 && (0x2000B..=0x2A6B2).contains(&w) {
+        if let Some(k) = bisec2(w - 0x20000, &mb_tables::JISX0213_U5_JIS_KEY) {
+            s = mb_tables::JISX0213_U5_JIS_TBL[k] as u32;
+        }
+    }
+    if s == 0 {
+        if w == 0xFE45 {
+            s = 0x233E;
+        } else if w == 0xFE46 {
+            s = 0x233D;
+        } else if (0xF91D..=0xF9DC).contains(&w) {
+            if let Some(k) = bisec2(w, &mb_tables::UCS_R2B_JISX0213_CMAP_KEY) {
+                s = mb_tables::UCS_R2B_JISX0213_CMAP_VAL[k] as u32;
+            }
+        }
+    }
+    s
+}
 
 fn jis_index(cp: u32) -> Option<usize> {
     use std::collections::HashMap;
@@ -2321,11 +3373,14 @@ struct Encoder {
     enc: Enc,
     mode: Mode,
     out: Vec<u8>,
-    /// ISO-2022-JP: currently in the JIS X 0208 set
-    jis: bool,
-    /// ISO-2022-JP-MOBILE#KDDI: the current character set state, one of the
-    /// `JIS_*` constants
-    mob_jis: u8,
+    /// the ISO-2022 state of the current encoding (`buf->state`)
+    iso: u32,
+    /// the codepoints of the current `from_wchar` call
+    buf: Vec<u32>,
+    /// ISO-2022-JP-2004: the pending combining-form index
+    u2: Option<usize>,
+    /// CP50220: the halfwidth katakana held back for the next call
+    pend: Option<u32>,
     /// HZ: currently in the GB2312 state
     gb: bool,
     /// UTF-7: inside a Base64 section
@@ -2392,8 +3447,10 @@ impl Encoder {
             enc,
             mode,
             out: Vec::new(),
-            jis: false,
-            mob_jis: JIS_ASCII,
+            iso: 0,
+            buf: Vec::new(),
+            u2: None,
+            pend: None,
             gb: false,
             b64: false,
             nbits: 0,
@@ -2406,21 +3463,24 @@ impl Encoder {
     }
 
     fn push(&mut self, cp: u32) {
-        match self.enc.kind {
-            _ if self.enc.name == "SJIS-mac" => {
-                self.mac_pend.push(cp);
-                self.mac_step();
-            }
-            Kind::SjisDocomo | Kind::SjisKddi | Kind::SjisSb => self.mob_sjis_push(cp),
-            Kind::Utf8Docomo | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Utf8Sb => {
-                self.mob_utf8_push(cp)
-            }
-            Kind::Iso2022JpKddi => self.mob_iso_push(cp),
-            _ => {
-                if cp == BAD {
-                    self.subst(BAD);
-                } else if self.raw(cp).is_none() {
-                    self.subst(cp);
+        if is_iso2022(self.enc.kind) {
+            // the ISO-2022 family sees the whole buffer so it can look ahead
+            self.buf.push(cp);
+        } else if self.enc.name == "SJIS-mac" {
+            self.mac_pend.push(cp);
+            self.mac_step();
+        } else {
+            match self.enc.kind {
+                Kind::SjisDocomo | Kind::SjisKddi | Kind::SjisSb => self.mob_sjis_push(cp),
+                Kind::Utf8Docomo | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Utf8Sb => {
+                    self.mob_utf8_push(cp)
+                }
+                _ => {
+                    if cp == BAD {
+                        self.subst(BAD);
+                    } else if self.raw(cp).is_none() {
+                        self.subst(cp);
+                    }
                 }
             }
         }
@@ -2499,42 +3559,12 @@ impl Encoder {
         }
     }
 
-    fn mob_iso_push(&mut self, cp: u32) {
-        let keypad = cp == b'#' as u32 || (b'0' as u32..=b'9' as u32).contains(&cp);
-        if let Some(c1) = self.mob_keypad.take() {
-            if cp == 0x20E3 {
-                let k = keypad_kuten(Kind::Iso2022JpKddi, c1);
-                self.mob_iso_emit((((k / 94) + 0x21) << 8) + (k % 94) + 0x21 - 0x1600);
-                return;
-            }
-            self.mob_iso_one(c1);
-        }
-        if let Some(c1) = self.mob_flag.take() {
-            if cp >= nflags(b'B') && cp <= nflags(b'U') {
-                if let Some(k) = flag_kuten(Kind::Iso2022JpKddi, c1, cp) {
-                    self.mob_iso_emit((((k / 94) + 0x21) << 8) + (k % 94) + 0x21 - 0x1600);
-                    return;
-                }
-            }
-            self.mob_iso_one(c1);
-        }
-        if keypad {
-            self.mob_keypad = Some(cp);
-        } else if cp >= nflags(b'C') && cp <= nflags(b'U') {
-            self.mob_flag = Some(cp);
-        } else if cp == BAD {
-            self.subst(BAD);
-        } else if self.mob_iso_cp(cp).is_none() {
-            self.subst(cp);
-        }
-    }
-
-    fn mob_iso_one(&mut self, cp: u32) {
-        if cp == BAD {
-            self.subst(BAD);
-        } else if self.mob_iso_cp(cp).is_none() {
-            self.subst(cp);
-        }
+    fn mob_write_utf8(&mut self, cp: u32) -> Option<()> {
+        let c = char::from_u32(cp)?;
+        let mut buf = [0u8; 4];
+        self.out
+            .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        Some(())
     }
 
     /// the held-back codepoints are written before the flush, and an
@@ -2544,50 +3574,13 @@ impl Encoder {
         if let Some(c1) = self.mob_keypad.take() {
             match self.enc.kind {
                 Kind::SjisDocomo | Kind::SjisKddi | Kind::SjisSb => self.mob_emit_keypad(c1),
-                Kind::Utf8Docomo | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Utf8Sb => {
+                _ => {
                     self.mob_write_utf8(c1);
                 }
-                _ => self.mob_iso_one(c1),
             }
         }
         if let Some(c1) = self.mob_flag.take() {
-            match self.enc.kind {
-                Kind::Iso2022JpKddi => self.mob_iso_one(c1),
-                _ => self.subst(c1),
-            }
-        }
-    }
-
-    fn mob_write_utf8(&mut self, cp: u32) -> Option<()> {
-        let c = char::from_u32(cp)?;
-        let mut buf = [0u8; 4];
-        self.out
-            .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-        Some(())
-    }
-
-    /// the character-set switches `mb_wchar_to_iso2022jp_kddi` writes around
-    /// each character.
-    fn mob_iso_emit(&mut self, s: u32) {
-        if s <= 0x7F {
-            if self.mob_jis != JIS_ASCII {
-                self.out.extend_from_slice(b"\x1b(B");
-                self.mob_jis = JIS_ASCII;
-            }
-            self.out.push(s as u8);
-        } else if (0xA1..=0xDF).contains(&s) {
-            if self.mob_jis != JIS_KANA {
-                self.out.extend_from_slice(b"\x1b(I");
-                self.mob_jis = JIS_KANA;
-            }
-            self.out.push((s & 0x7F) as u8);
-        } else {
-            if self.mob_jis != JIS_KANJI {
-                self.out.extend_from_slice(b"\x1b$B");
-                self.mob_jis = JIS_KANJI;
-            }
-            self.out.push((s >> 8) as u8);
-            self.out.push(s as u8);
+            self.subst(c1);
         }
     }
 
@@ -2768,6 +3761,27 @@ impl Encoder {
         }
     }
 
+    /// `from_wchar(..., end = true)`: encode the whole buffer and close the
+    /// shift state
+    fn iso_flush(&mut self, cps: &[u32]) {
+        let k = self.enc.kind;
+        self.iso_encode(k, cps, true);
+    }
+
+    fn iso_encode(&mut self, k: Kind, cps: &[u32], end: bool) {
+        match k {
+            Kind::Cp50220 => self.enc_cp50220(cps, end),
+            Kind::Cp50221 => self.enc_cp50221(cps, end),
+            Kind::Cp50222 => self.enc_cp50222(cps, end),
+            Kind::Iso2022Kr => self.enc_kr(cps, end),
+            Kind::Jis => self.enc_jis(cps, end),
+            Kind::Iso2022JpMs => self.enc_jpms(cps, end),
+            Kind::Iso2022Jp2004 => self.enc_2004(cps, end),
+            Kind::Iso2022JpKddi => self.enc_kddi(cps, end),
+            _ => self.enc_2022jp(cps, end),
+        }
+    }
+
     /// the substitute character / marker for an error
     fn subst(&mut self, bad_cp: u32) {
         self.errors += 1;
@@ -2865,47 +3879,6 @@ impl Encoder {
         self.mob_write_utf8(mapped)
     }
 
-    /// `mb_wchar_to_iso2022jp_kddi`: the vendor emoji are their kuten index
-    /// shifted by 0x1600, JIS X 0208 rows otherwise.
-    fn mob_iso_cp(&mut self, w: u32) -> Option<()> {
-        if w == 0 {
-            self.mob_iso_emit(0);
-            return Some(());
-        }
-        let mut s = match w {
-            0..=0x7F => Some(w),
-            0x203E | 0xAF => Some(0x2131),
-            0xFF5E => Some(0x2141),
-            _ => jis_pos(w).map(|(row, cell)| (row << 8) | cell),
-        };
-        if s.is_none() {
-            s = match w {
-                0xA5 => Some(0x216F),
-                0xFF3C => Some(0x2140),
-                0x2225 => Some(0x2142),
-                0xFF0D => Some(0x215D),
-                0xFFE0 => Some(0x2171),
-                0xFFE1 => Some(0x2172),
-                0xFFE2 => Some(0x224C),
-                _ => None,
-            };
-        }
-        if let Some(k) = emoji_uni2kuten(Kind::Iso2022JpKddi, w) {
-            s = Some((((k / 94) + 0x21) << 8) + (k % 94) + 0x21 - 0x1600);
-        }
-        let s = match s {
-            Some(s) if s != 0 && s < 0xA1A1 => s,
-            _ => ext_position(&mb_tables::CP932EXT1, w)
-                .map(|i| (((i / 94) + 0x2D) << 8) + (i % 94) + 0x21)
-                .unwrap_or(0),
-        };
-        if s == 0 {
-            return None;
-        }
-        self.mob_iso_emit(s);
-        Some(())
-    }
-
     /// the 4-byte little/big-endian codepoint used by UCS-4 and UTF-32
     fn write32(&mut self, cp: u32) {
         if matches!(self.enc.kind, Kind::Utf32Le | Kind::Ucs4Le) {
@@ -2933,7 +3906,6 @@ impl Encoder {
             Kind::Utf8Docomo | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Utf8Sb => {
                 self.mob_utf8_cp(cp)
             }
-            Kind::Iso2022JpKddi => self.mob_iso_cp(cp),
             Kind::Utf7 => (cp < 0x110000).then(|| self.utf7(cp, false)),
             Kind::Utf7Imap => (cp < 0x110000).then(|| self.utf7(cp, true)),
             Kind::Ascii | Kind::SevenBit => (cp < 0x80).then(|| self.out.push(cp as u8)),
@@ -3019,22 +3991,16 @@ impl Encoder {
                 self.out.push((cell + 0x80) as u8);
                 Some(())
             }
-            Kind::Iso2022Jp => {
-                if cp < 0x80 {
-                    if self.jis {
-                        self.out.extend_from_slice(b"\x1b(B");
-                        self.jis = false;
-                    }
-                    self.out.push(cp as u8);
-                    return Some(());
-                }
-                let (row, cell) = jis_pos(cp)?;
-                if !self.jis {
-                    self.out.extend_from_slice(b"\x1b$B");
-                    self.jis = true;
-                }
-                self.out.push(row as u8);
-                self.out.push(cell as u8);
+            Kind::Iso2022Jp
+            | Kind::Jis
+            | Kind::Iso2022Jp2004
+            | Kind::Iso2022JpMs
+            | Kind::Iso2022JpKddi
+            | Kind::Cp50220
+            | Kind::Cp50221
+            | Kind::Cp50222
+            | Kind::Iso2022Kr => {
+                self.buf.push(cp);
                 Some(())
             }
             Kind::Hz => {
@@ -3061,7 +4027,7 @@ impl Encoder {
                 }
                 Some(())
             }
-            Kind::Gbk | Kind::Gb18030 | Kind::Big5 | Kind::EucKr => {
+            Kind::Gbk | Kind::Gb18030 | Kind::Big5 | Kind::EucKr | Kind::Uhc => {
                 let rs = rs_encoding(e.kind).unwrap();
                 let c = char::from_u32(cp)?;
                 let mut buf = [0u8; 4];
@@ -3088,16 +4054,639 @@ impl Encoder {
         }
     }
 
+    /// `mb_illegal_output`: encode the marker for `bad` through the encoder
+    fn illegal(&mut self, bad: u32, k: Kind) {
+        self.errors += 1;
+        let saved = self.mode;
+        let mut temp = Vec::new();
+        match saved {
+            Mode::None => {}
+            Mode::Char(c) => temp.push(c),
+            Mode::Long(c) => {
+                if bad == BAD {
+                    temp.push(c);
+                } else {
+                    temp.extend(b"U+".iter().map(|&b| b as u32));
+                    push_hex(&mut temp, bad);
+                }
+            }
+            Mode::Entity(c) => {
+                if bad == BAD {
+                    temp.push(c);
+                } else {
+                    temp.extend(b"&#x".iter().map(|&b| b as u32));
+                    push_hex(&mut temp, bad);
+                    temp.push(b';' as u32);
+                }
+            }
+        }
+        // avoid an infinite loop when the substitute character cannot be encoded
+        self.mode = if matches!(saved, Mode::Char(c) if c != 63) {
+            Mode::Char(63)
+        } else {
+            Mode::None
+        };
+        match k {
+            Kind::Jis => self.enc_jis(&temp, false),
+            Kind::Iso2022Jp2004 => self.enc_2004(&temp, false),
+            Kind::Iso2022JpMs => self.enc_jpms(&temp, false),
+            Kind::Iso2022JpKddi => self.enc_kddi(&temp, false),
+            Kind::Cp50220 | Kind::Cp50221 => self.enc_cp50221(&temp, false),
+            Kind::Cp50222 => self.enc_cp50222(&temp, false),
+            Kind::Iso2022Kr => self.enc_kr(&temp, false),
+            _ => self.enc_2022jp(&temp, false),
+        }
+        self.mode = saved;
+    }
+
+    fn esc3(&mut self, a: u8, b: u8) {
+        self.out.extend_from_slice(&[0x1B, a, b]);
+    }
+
+    fn esc4(&mut self, a: u8, b: u8, c: u8) {
+        self.out.extend_from_slice(&[0x1B, a, b, c]);
+    }
+
+    /// `mb_wchar_to_iso2022jp`
+    fn enc_2022jp(&mut self, cps: &[u32], end: bool) {
+        for &w in cps {
+            let mut s = ucs_jis(w);
+            if s == 0 {
+                s = match w {
+                    0xA5 => 0x1005C,
+                    0xFF3C => 0x2140,
+                    0x2225 => 0x2142,
+                    0xFF0D => 0x215D,
+                    0xFFE0 => 0x2171,
+                    0xFFE1 => 0x2172,
+                    0xFFE2 => 0x224C,
+                    _ => 0,
+                };
+                if s == 0 && w != 0 {
+                    self.illegal(w, Kind::Iso2022Jp);
+                    continue;
+                }
+            } else if (0x80..0x2121).contains(&s) || s > 0x8080 {
+                self.illegal(w, Kind::Iso2022Jp);
+                continue;
+            }
+            if s < 0x80 {
+                if self.iso != 0 {
+                    self.esc3(b'(', b'B');
+                    self.iso = 0;
+                }
+                self.out.push(s as u8);
+            } else if s < 0x8080 {
+                if self.iso != 3 {
+                    self.esc3(b'$', b'B');
+                    self.iso = 3;
+                }
+                self.out.push(((s >> 8) & 0x7F) as u8);
+                self.out.push((s & 0x7F) as u8);
+            } else if s < 0x10000 {
+                if self.iso != 4 {
+                    self.esc4(b'$', b'(', b'D');
+                    self.iso = 4;
+                }
+                self.out.push(((s >> 8) & 0x7F) as u8);
+                self.out.push((s & 0x7F) as u8);
+            } else {
+                if self.iso != 1 {
+                    self.esc3(b'(', b'J');
+                    self.iso = 1;
+                }
+                self.out.push((s & 0x7F) as u8);
+            }
+        }
+        if end && self.iso != 0 {
+            self.esc3(b'(', b'B');
+        }
+    }
+
+    /// `mb_wchar_to_jis`
+    fn enc_jis(&mut self, cps: &[u32], end: bool) {
+        for &w in cps {
+            let mut s = if (0x2000..0x2000 + 4352).contains(&w) {
+                0
+            } else {
+                ucs_jis(w)
+            };
+            if s == 0 && w == 0x203E {
+                s = 0x1007E;
+            }
+            if s == 0 && (0x2000..0x2000 + 4352).contains(&w) {
+                s = mb_tables::UCS_A2_JIS[(w - 0x2000) as usize] as u32;
+            }
+            if s == 0 {
+                s = match w {
+                    0xA5 => 0x1005C,
+                    0xFF3C => 0x2140,
+                    0x2225 => 0x2142,
+                    0xFF0D => 0x215D,
+                    0xFFE0 => 0x2171,
+                    0xFFE1 => 0x2172,
+                    0xFFE2 => 0x224C,
+                    _ => 0,
+                };
+                if s == 0 && w != 0 {
+                    self.illegal(w, Kind::Jis);
+                    continue;
+                }
+            }
+            if s < 0x80 {
+                if self.iso != 0 {
+                    self.esc3(b'(', b'B');
+                    self.iso = 0;
+                }
+                self.out.push(s as u8);
+            } else if (0xA1..=0xDF).contains(&s) {
+                if self.iso != 2 {
+                    self.esc3(b'(', b'I');
+                    self.iso = 2;
+                }
+                self.out.push((s & 0x7F) as u8);
+            } else if s < 0x8080 {
+                if self.iso != 3 {
+                    self.esc3(b'$', b'B');
+                    self.iso = 3;
+                }
+                self.out.push(((s >> 8) & 0x7F) as u8);
+                self.out.push((s & 0x7F) as u8);
+            } else if s < 0x10000 {
+                if self.iso != 4 {
+                    self.esc4(b'$', b'(', b'D');
+                    self.iso = 4;
+                }
+                self.out.push(((s >> 8) & 0x7F) as u8);
+                self.out.push((s & 0x7F) as u8);
+            } else {
+                if self.iso != 1 {
+                    self.esc3(b'(', b'J');
+                    self.iso = 1;
+                }
+                self.out.push((s & 0x7F) as u8);
+            }
+        }
+        if end && self.iso != 0 {
+            self.esc3(b'(', b'B');
+        }
+    }
+
+    /// `mb_wchar_to_iso2022jp_kddi`
+    fn enc_kddi(&mut self, cps: &[u32], end: bool) {
+        let mut i = 0;
+        while i < cps.len() {
+            let w = cps[i];
+            i += 1;
+            let mut s = ucs_jis(w);
+            if s == 0 {
+                s = match w {
+                    0xA5 => 0x216F,
+                    0xFF3C => 0x2140,
+                    0x2225 => 0x2142,
+                    0xFF0D => 0x215D,
+                    0xFFE0 => 0x2171,
+                    0xFFE1 => 0x2172,
+                    0xFFE2 => 0x224C,
+                    _ => 0,
+                };
+            }
+            if (w == b'#' as u32 || (b'0' as u32..=b'9' as u32).contains(&w)) && i < cps.len() {
+                let w2 = cps[i];
+                i += 1;
+                if w2 == 0x20E3 {
+                    let s1 = if w == b'#' as u32 {
+                        0x25BC
+                    } else if w == b'0' as u32 {
+                        0x2830
+                    } else {
+                        0x27A6 + (w - b'1' as u32)
+                    };
+                    s = kddi_code(s1);
+                } else {
+                    i -= 1;
+                }
+            } else if (nflags(b'C')..=nflags(b'U')).contains(&w) && i < cps.len() {
+                let w2 = cps[i];
+                i += 1;
+                if (nflags(b'B')..=nflags(b'U')).contains(&w2) {
+                    for (n, code) in NFLAGS_S.iter().zip(NFLAGS_CODE_KDDI.iter()) {
+                        if w == nflags(n[0]) && w2 == nflags(n[1]) {
+                            s = kddi_code(*code as u32);
+                            break;
+                        }
+                    }
+                } else {
+                    i -= 1;
+                }
+            }
+            if w == 0xA9 {
+                s = kddi_code(0x27DC);
+            } else if w == 0xAE {
+                s = kddi_code(0x27DD);
+            } else if (0x2002..=0x3299).contains(&w) {
+                if let Some(k) = bisec2(w, &mb_tables::EMOJI_UNI2CODE_KDDI2_KEY) {
+                    s = kddi_code(mb_tables::EMOJI_UNI2CODE_KDDI2_CODE[k] as u32);
+                }
+            } else if (0x1F004..=0x1F6C0).contains(&w) {
+                if let Some(k) = bisec2(w - 0x10000, &mb_tables::EMOJI_UNI2CODE_KDDI3_KEY) {
+                    s = kddi_code(mb_tables::EMOJI_UNI2CODE_KDDI3_CODE[k] as u32);
+                }
+            } else if (0xFE82D..=0xFEE4A).contains(&w) {
+                if let Some(k) = bisec2(w - 0xF0000, &mb_tables::EMOJI_UNI2CODE_KDDI5_KEY) {
+                    s = kddi_code(mb_tables::EMOJI_UNI2CODE_KDDI5_CODE[k] as u32);
+                }
+            }
+            if s == 0 || s >= 0xA1A1 {
+                s = 0;
+                if let Some(k) = cp932ext1_index(w) {
+                    s = ((((k / 94) + 0x2D) << 8) + (k % 94) + 0x21) as u32;
+                }
+                if w == 0 {
+                    s = 0;
+                }
+            }
+            if s == 0 && w != 0 {
+                self.illegal(w, Kind::Iso2022JpKddi);
+            } else if s <= 0x7F {
+                if self.iso != 0 {
+                    self.esc3(b'(', b'B');
+                    self.iso = 0;
+                }
+                self.out.push(s as u8);
+            } else if (0xA1..=0xDF).contains(&s) {
+                if self.iso != 2 {
+                    self.esc3(b'(', b'I');
+                    self.iso = 2;
+                }
+                self.out.push((s & 0x7F) as u8);
+            } else if s <= 0x7E7E {
+                if self.iso != 3 {
+                    self.esc3(b'$', b'B');
+                    self.iso = 3;
+                }
+                self.out.push(((s >> 8) & 0xFF) as u8);
+                self.out.push((s & 0xFF) as u8);
+            } else {
+                self.illegal(w, Kind::Iso2022JpKddi);
+            }
+        }
+        if end && self.iso != 0 {
+            self.esc3(b'(', b'B');
+        }
+    }
+
+    /// `mb_wchar_to_iso2022jpms`
+    fn enc_jpms(&mut self, cps: &[u32], end: bool) {
+        for &w in cps {
+            let mut s = ucs_jis(w);
+            if s == 0 && (0xE000..0xE000 + 20 * 94).contains(&w) {
+                s = ((((w - 0xE000) / 94) + 0x7F) << 8) | (((w - 0xE000) % 94) + 0x21);
+            }
+            if s == 0 {
+                s = match w {
+                    0xA5 => 0x216F,
+                    0xFF3C => 0x2140,
+                    0x2225 => 0x2142,
+                    0xFF0D => 0x215D,
+                    0xFFE0 => 0x2171,
+                    0xFFE1 => 0x2172,
+                    0xFFE2 => 0x224C,
+                    _ => 0,
+                };
+            }
+            if s >= 0xA1A1 {
+                s = 0;
+            }
+            if s == 0 && w != 0 {
+                if let Some(k) = cp932ext1_index(w) {
+                    s = ((((k / 94) + 0x2D) << 8) + (k % 94) + 0x21) as u32;
+                }
+                if s == 0 {
+                    if let Some(k) = mb_tables::CP932EXT3.iter().position(|&c| c as u32 == w) {
+                        s = cp932ext3_jis(k as i32);
+                    }
+                }
+            }
+            if s == 0 && w != 0 {
+                self.illegal(w, Kind::Iso2022JpMs);
+            } else if s <= 0x7F {
+                if self.iso != 0 {
+                    self.esc3(b'(', b'B');
+                    self.iso = 0;
+                }
+                self.out.push(s as u8);
+            } else if (0xA1..=0xDF).contains(&s) {
+                if self.iso != 2 {
+                    self.esc3(b'(', b'I');
+                    self.iso = 2;
+                }
+                self.out.push((s & 0x7F) as u8);
+            } else if s <= 0x7E7E {
+                if self.iso != 3 {
+                    self.esc3(b'$', b'B');
+                    self.iso = 3;
+                }
+                self.out.push(((s >> 8) & 0xFF) as u8);
+                self.out.push((s & 0x7F) as u8);
+            } else if s < 0x927F {
+                if self.iso != 5 {
+                    self.esc4(b'$', b'(', b'?');
+                    self.iso = 5;
+                }
+                self.out.push((((s >> 8) - 0x5E) & 0x7F) as u8);
+                self.out.push((s & 0x7F) as u8);
+            } else {
+                self.illegal(w, Kind::Iso2022JpMs);
+            }
+        }
+        if end && self.iso != 0 {
+            self.esc3(b'(', b'B');
+        }
+    }
+
+    /// `mb_wchar_to_iso2022jp2004`
+    fn enc_2004(&mut self, cps: &[u32], end: bool) {
+        let mut i = 0;
+        let mut cached = self.u2.take();
+        loop {
+            let w = match cached.take() {
+                Some(k) => mb_tables::JISX0213_U2_TBL[2 * k] as u32,
+                None => {
+                    if i >= cps.len() {
+                        break;
+                    }
+                    i += 1;
+                    cps[i - 1]
+                }
+            };
+            let mut s = 0;
+            if w == 0xE6
+                || (0x254..=0x2E9).contains(&w)
+                || (0x304B..=0x3053).contains(&w)
+                || (0x30AB..=0x30C8).contains(&w)
+                || w == 0x31F7
+            {
+                if let Some(k) = u2_index(w) {
+                    if i == cps.len() {
+                        if !end {
+                            self.u2 = Some(k);
+                            return;
+                        }
+                    } else {
+                        let w2 = cps[i];
+                        i += 1;
+                        let mut k = k;
+                        if matches!(w, 0x254 | 0x28C | 0x259 | 0x25A) && w2 == 0x301 {
+                            k += 1;
+                        }
+                        if w2 == mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32 {
+                            s = mb_tables::JISX0213_U2_KEY[k] as u32;
+                        } else {
+                            i -= 1;
+                            s = mb_tables::JISX0213_U2_FB_TBL[k] as u32;
+                        }
+                    }
+                }
+            }
+            if s == 0 {
+                s = jis2004_s(w);
+            }
+            if s == 0 && w != 0 {
+                self.illegal(w, Kind::Iso2022Jp2004);
+                continue;
+            }
+            self.put_2004(s, w);
+        }
+        if end && self.iso != 0 {
+            self.esc3(b'(', b'B');
+        }
+    }
+
+    fn put_2004(&mut self, s: u32, w: u32) {
+        if s <= 0x7F {
+            if self.iso != 0 {
+                self.esc3(b'(', b'B');
+                self.iso = 0;
+            }
+            self.out.push(s as u8);
+        } else if s <= 0xFF {
+            self.illegal(w, Kind::Iso2022Jp2004);
+        } else if s <= 0x7EFF {
+            if self.iso != 6 {
+                self.esc4(b'$', b'(', b'Q');
+                self.iso = 6;
+            }
+            self.out.push(((s >> 8) & 0xFF) as u8);
+            self.out.push((s & 0xFF) as u8);
+        } else {
+            if self.iso != 7 {
+                self.esc4(b'$', b'(', b'P');
+                self.iso = 7;
+            }
+            let s2 = s & 0xFF;
+            let k = (((s >> 8) & 0xFF) - 0x7F) as usize;
+            let s1 = mb_tables::JISX0213_P2_OFS[k] as u32 + 0x21;
+            self.out.push(s1 as u8);
+            self.out.push(s2 as u8);
+        }
+    }
+
+    /// `mb_wchar_to_cp50220`
+    fn enc_cp50220(&mut self, cps: &[u32], end: bool) {
+        let mut i = 0;
+        let mut cached = self.pend.take();
+        loop {
+            let w = match cached.take() {
+                Some(w) => w,
+                None => {
+                    if i >= cps.len() {
+                        break;
+                    }
+                    i += 1;
+                    cps[i - 1]
+                }
+            };
+            if (0xFF61..=0xFF9F).contains(&w) && i >= cps.len() && !end {
+                self.pend = Some(w);
+                break;
+            }
+            let next = if i < cps.len() { cps[i] } else { 0 };
+            let (w, consumed) = han2zen(w, next);
+            if consumed {
+                i += 1;
+            }
+            let s = lookup_wchar(w);
+            if s == 0 && w != 0 {
+                self.illegal(w, Kind::Cp50221);
+            } else if s < 0x80 {
+                if self.iso != 0 {
+                    self.esc3(b'(', b'B');
+                    self.iso = 0;
+                }
+                self.out.push(s as u8);
+            } else if (0xA0..0xE0).contains(&s) {
+                if self.iso != 2 {
+                    self.esc3(b'(', b'I');
+                    self.iso = 2;
+                }
+                self.out.push((s - 0x80) as u8);
+            } else if s <= 0x927E {
+                if self.iso != 3 {
+                    self.esc3(b'$', b'B');
+                    self.iso = 3;
+                }
+                self.out.push(((s >> 8) & 0xFF) as u8);
+                self.out.push((s & 0xFF) as u8);
+            } else if s >= 0x10000 {
+                if self.iso != 1 {
+                    self.esc3(b'(', b'J');
+                    self.iso = 1;
+                }
+                self.out.push((s & 0x7F) as u8);
+            } else {
+                self.illegal(w, Kind::Cp50221);
+            }
+        }
+        if end && self.iso != 0 {
+            self.esc3(b'(', b'B');
+        }
+    }
+
+    /// `mb_wchar_to_cp50221`
+    fn enc_cp50221(&mut self, cps: &[u32], end: bool) {
+        for &w in cps {
+            let s = lookup_wchar(w);
+            if s == 0 && w != 0 {
+                self.illegal(w, Kind::Cp50221);
+            } else if s < 0x80 {
+                if self.iso != 0 {
+                    self.esc3(b'(', b'B');
+                    self.iso = 0;
+                }
+                self.out.push(s as u8);
+            } else if (0xA0..0xE0).contains(&s) {
+                if self.iso != 2 {
+                    self.esc3(b'(', b'I');
+                    self.iso = 2;
+                }
+                self.out.push((s - 0x80) as u8);
+            } else if s <= 0x927E {
+                if self.iso != 3 {
+                    self.esc3(b'$', b'B');
+                    self.iso = 3;
+                }
+                self.out.push(((s >> 8) & 0xFF) as u8);
+                self.out.push((s & 0xFF) as u8);
+            } else if s >= 0x10000 {
+                if self.iso != 1 {
+                    self.esc3(b'(', b'J');
+                    self.iso = 1;
+                }
+                self.out.push((s & 0x7F) as u8);
+            } else {
+                self.illegal(w, Kind::Cp50221);
+            }
+        }
+        if end && self.iso != 0 {
+            self.esc3(b'(', b'B');
+        }
+    }
+
+    /// `mb_wchar_to_cp50222`
+    fn enc_cp50222(&mut self, cps: &[u32], end: bool) {
+        for &w in cps {
+            let s = lookup_wchar(w);
+            if s == 0 && w != 0 {
+                self.illegal(w, Kind::Cp50222);
+            } else if s < 0x80 {
+                if self.iso == 2 {
+                    self.out.push(0xF);
+                    self.iso = 0;
+                } else if self.iso != 0 {
+                    self.esc3(b'(', b'B');
+                    self.iso = 0;
+                }
+                self.out.push(s as u8);
+            } else if (0xA0..0xE0).contains(&s) {
+                if self.iso != 2 {
+                    self.out.push(0xE);
+                    self.iso = 2;
+                }
+                self.out.push((s - 0x80) as u8);
+            } else if s <= 0x927E {
+                if self.iso == 2 {
+                    self.out.push(0xF);
+                }
+                if self.iso != 3 {
+                    self.esc3(b'$', b'B');
+                    self.iso = 3;
+                }
+                self.out.push(((s >> 8) & 0xFF) as u8);
+                self.out.push((s & 0xFF) as u8);
+            } else if s >= 0x10000 {
+                if self.iso == 2 {
+                    self.out.push(0xF);
+                }
+                if self.iso != 1 {
+                    self.esc3(b'(', b'J');
+                    self.iso = 1;
+                }
+                self.out.push((s & 0x7F) as u8);
+            } else {
+                self.illegal(w, Kind::Cp50222);
+            }
+        }
+        if end {
+            if self.iso == 2 {
+                self.out.push(0xF);
+            } else if self.iso != 0 {
+                self.esc3(b'(', b'B');
+            }
+        }
+    }
+
+    /// `mb_wchar_to_iso2022kr`
+    fn enc_kr(&mut self, cps: &[u32], end: bool) {
+        if !cps.is_empty() && self.iso & 0x10 == 0 {
+            self.out.extend_from_slice(b"\x1b$)C");
+            self.iso |= 0x10;
+        }
+        for &w in cps {
+            let mut s = lookup_uhc(w);
+            if ((s >> 8) & 0xFF) < 0xA1 || (s & 0xFF) < 0xA1 {
+                s = w;
+            } else {
+                s -= 0x8080;
+            }
+            if (0x80..0x2121).contains(&s) || s > 0x8080 {
+                self.illegal(w, Kind::Iso2022Kr);
+            } else if s < 0x80 {
+                if self.iso & 1 != 0 {
+                    self.out.push(0xF);
+                    self.iso &= !1;
+                }
+                self.out.push(s as u8);
+            } else {
+                if self.iso & 1 == 0 {
+                    self.out.push(0xE);
+                    self.iso |= 1;
+                }
+                self.out.push(((s >> 8) & 0xFF) as u8);
+                self.out.push((s & 0xFF) as u8);
+            }
+        }
+        if end && self.iso & 1 != 0 {
+            self.out.push(0xF);
+        }
+    }
+
     fn finish(mut self) -> Vec<u8> {
         self.mac_flush();
         self.mob_flush();
-        if self.enc.kind == Kind::Iso2022Jp && self.jis {
-            self.out.extend_from_slice(b"\x1b(B");
-            self.jis = false;
-        }
-        if self.enc.kind == Kind::Iso2022JpKddi && self.mob_jis != JIS_ASCII {
-            self.out.extend_from_slice(b"\x1b(B");
-            self.mob_jis = JIS_ASCII;
+        if is_iso2022(self.enc.kind) {
+            let buf = std::mem::take(&mut self.buf);
+            self.iso_flush(&buf);
         }
         if self.enc.kind == Kind::Hz && self.gb {
             self.out.extend_from_slice(b"~}");
@@ -3139,7 +4728,17 @@ fn encode_counted(enc: Enc, units: &[Unit], mode: Mode) -> (Vec<u8>, usize) {
     // the held-back codepoints are flushed as errors only at the end
     e.mac_flush();
     e.mob_flush();
-    let errors = e.errors;
+    // the ISO-2022 encoders only report an error when they emit a marker, but
+    // `mb_illegal_output` counts every unmappable codepoint
+    let extra = if is_iso2022(enc.kind) {
+        let cps: Vec<u32> = units.iter().map(|u| u.cp).collect();
+        let mut probe = Encoder::new(enc, Mode::None);
+        probe.iso_encode(enc.kind, &cps, true);
+        probe.errors
+    } else {
+        0
+    };
+    let errors = e.errors + extra;
     (e.finish(), errors)
 }
 
@@ -3154,7 +4753,14 @@ fn encode_cps_counted(enc: Enc, cps: &[u32], mode: Mode) -> (Vec<u8>, usize) {
     }
     e.mac_flush();
     e.mob_flush();
-    let errors = e.errors;
+    let extra = if is_iso2022(enc.kind) {
+        let mut probe = Encoder::new(enc, Mode::None);
+        probe.iso_encode(enc.kind, cps, true);
+        probe.errors
+    } else {
+        0
+    };
+    let errors = e.errors + extra;
     (e.finish(), errors)
 }
 
@@ -3241,13 +4847,112 @@ fn check_iso2022jp(s: &[u8]) -> bool {
     state == St::Ascii
 }
 
+/// `mb_check_jis`: like `mb_check_iso2022jp` but it also accepts JIS X 0212,
+/// ESC ( H, Shift In/Out and GR-invoked kana.
+fn check_jis(s: &[u8]) -> bool {
+    #[derive(PartialEq)]
+    enum St {
+        Ascii,
+        Latin,
+        Kana,
+        So,
+        X0208,
+        X0212,
+    }
+    let (mut p, e) = (0usize, s.len());
+    let mut state = St::Ascii;
+    while p < e {
+        let c = s[p];
+        p += 1;
+        if c == 0x1B {
+            if state == St::So || e - p < 2 {
+                return false;
+            }
+            let c2 = s[p];
+            p += 1;
+            if c2 == b'$' {
+                let c3 = s[p];
+                p += 1;
+                if c3 == b'@' || c3 == b'B' {
+                    state = St::X0208;
+                } else if c3 == b'(' {
+                    if p == e {
+                        return false;
+                    }
+                    let c4 = s[p];
+                    p += 1;
+                    if c4 == b'@' || c4 == b'B' {
+                        state = St::X0208;
+                    } else if c4 == b'D' {
+                        state = St::X0212;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            } else if c2 == b'(' {
+                let c3 = s[p];
+                p += 1;
+                if c3 == b'B' || c3 == b'H' {
+                    state = St::Ascii;
+                } else if c3 == b'J' {
+                    state = St::Latin;
+                } else if c3 == b'I' {
+                    state = St::Kana;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else if c == 0xE {
+            if state != St::Ascii {
+                return false;
+            }
+            state = St::So;
+        } else if c == 0xF {
+            if state != St::So {
+                return false;
+            }
+            state = St::Ascii;
+        } else if (state == St::X0208 || state == St::X0212) && (0x20 < c && c < 0x7F) {
+            if p == e {
+                return false;
+            }
+            let c2 = s[p];
+            p += 1;
+            if !(0x20 < c2 && c2 < 0x7F) {
+                return false;
+            }
+            let i = (c as usize - 0x21) * 94 + c2 as usize - 0x21;
+            let tab = if state == St::X0208 {
+                &mb_tables::JIS0208[..]
+            } else {
+                &mb_tables::JIS0212[..]
+            };
+            if tab.get(i).copied().unwrap_or(0) == 0 {
+                return false;
+            }
+        } else if c < 0x80 {
+            continue;
+        } else if (0xA1..=0xDF).contains(&c) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    state == St::Ascii
+}
+
 /// The encoding's own `mb_check_fn`, when it has one.
 fn enc_check(e: Enc, s: &[u8]) -> Option<bool> {
     match e.name {
         "UTF-8" => Some(std::str::from_utf8(s).is_ok()),
         "UTF-7" => Some(check_utf7(s, false)),
         "UTF7-IMAP" => Some(check_utf7(s, true)),
-        "JIS" | "ISO-2022-JP" | "ISO-2022-JP-2004" | "ISO-2022-JP-MS" => Some(check_iso2022jp(s)),
+        "JIS" => Some(check_jis(s)),
+        "ISO-2022-JP" => Some(check_iso2022jp(s)),
         _ => None,
     }
 }
@@ -4551,6 +6256,1735 @@ fn cut_gb18030(st: &[u8], from: usize, len: usize) -> Vec<u8> {
     st[start..end].to_vec()
 }
 
+// ------------------------------------------ mbfl_strcut's streaming filters
+//
+// `mbfl_strcut` drives the legacy per-byte conversion filters rather than the
+// `to_wchar`/`from_wchar` pair, and the two disagree on unmappable characters:
+// the ISO-2022-JP encoder drops them silently and errors surface mid-stream.
+// It chains one decoding filter into one encoding filter, so a backup covers
+// both filters plus the output position.
+
+/// the two filters `mbfl_strcut` chains, minus the output device
+#[derive(Clone)]
+struct Filt {
+    /// the byte decoder's `status` and `cache`
+    dst: u32,
+    dcache: u32,
+    /// the codepoint encoder's `status` and `cache`
+    est: u32,
+    ecache: u32,
+    /// the codepoint encoder's `illegal_mode` and `illegal_substchar`
+    mode: Mode,
+    subst: u32,
+}
+
+struct Scut {
+    kind: Kind,
+    f: Filt,
+    out: Vec<u8>,
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_IMAP: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+
+impl Scut {
+    fn new(kind: Kind) -> Scut {
+        Scut {
+            kind,
+            f: Filt {
+                dst: 0,
+                dcache: 0,
+                est: 0,
+                ecache: 0,
+                mode: Mode::Char(63),
+                subst: 63,
+            },
+            out: Vec::new(),
+        }
+    }
+
+    /// one byte through the decoding filter; `to_enc` also drains its
+    /// codepoints into the encoding filter
+    fn dec_feed(&mut self, b: u8, to_enc: bool) {
+        let mut cps = [0u32; 8];
+        let n = dec_step(self.kind, &mut self.f, b as u32, &mut cps);
+        if to_enc {
+            for &cp in cps.iter().take(n) {
+                self.enc_step(cp);
+            }
+        }
+    }
+
+    /// `encoder->filter_flush`, which chains into the encoding filter's flush
+    fn flush(&mut self) {
+        self.dec_flush();
+        self.enc_flush();
+    }
+
+    /// every decoding filter but UTF-7 reports a truncated sequence
+    fn dec_flush(&mut self) {
+        match self.kind {
+            Kind::Utf7 => {
+                if self.f.dcache != 0 {
+                    self.f.dcache = 0;
+                    self.enc_step(BAD);
+                }
+            }
+            Kind::Utf7Imap => {
+                if self.f.dst != 0 {
+                    self.f.dst = 0;
+                    self.enc_step(BAD);
+                }
+            }
+            _ => {
+                if self.f.dst & 0xF != 0 {
+                    self.enc_step(BAD);
+                }
+                self.f.dst = 0;
+            }
+        }
+    }
+
+    fn esc3(&mut self, a: u8, b: u8) {
+        self.out.extend_from_slice(&[0x1b, a, b]);
+    }
+
+    fn esc4(&mut self, a: u8, b: u8, c: u8) {
+        self.out.extend_from_slice(&[0x1b, a, b, c]);
+    }
+
+    fn enc_flush(&mut self) {
+        match self.kind {
+            Kind::Iso2022JpKddi => {
+                if self.f.est & 0xFF00 != 0 {
+                    self.esc3(b'(', b'B');
+                }
+                let c = self.f.ecache;
+                if self.f.est & 0xFF == 1
+                    && (c == b'#' as u32 || (b'0' as u32..=b'9' as u32).contains(&c))
+                {
+                    self.out.push(c as u8);
+                }
+                self.f.est = 0;
+                self.f.ecache = 0;
+            }
+            Kind::Iso2022Jp2004 => {
+                let k = self.f.ecache as usize;
+                self.f.ecache = 0;
+                if self.f.est == 1 && k <= mb_tables::JISX0213_U2_FB_TBL.len() {
+                    let s = mb_tables::JISX0213_U2_FB_TBL[k] as u32;
+                    if self.f.est & 0xff00 != 0x200 {
+                        self.esc4(b'$', b'(', b'Q');
+                    }
+                    self.f.est = 0x200;
+                    self.out.push(((s >> 8) & 0x7f) as u8);
+                    self.out.push((s & 0x7f) as u8);
+                }
+                if self.f.est & 0xff00 != 0 {
+                    self.esc3(b'(', b'B');
+                }
+                self.f.est = 0;
+            }
+            Kind::Cp50220 => {
+                if self.f.ecache != 0 {
+                    let (s, _) = han2zen(self.f.ecache, 0);
+                    self.enc_cp50221(s);
+                    self.f.ecache = 0;
+                }
+                self.any_jis_flush();
+            }
+            Kind::Cp50222 => {
+                if self.f.est & 0xff00 == 0x500 {
+                    self.out.push(0x0f);
+                } else if self.f.est & 0xff00 != 0 {
+                    self.esc3(b'(', b'B');
+                }
+                self.f.est = 0;
+            }
+            Kind::Iso2022Kr => {
+                if self.f.est & 0xF != 0 {
+                    self.out.push(0xFF);
+                }
+                if self.f.est & 0x10 != 0 {
+                    self.out.push(0x0f);
+                }
+                self.f.est = 0;
+                self.f.ecache = 0;
+            }
+            Kind::Utf7 | Kind::Utf7Imap => {
+                let b64 = if self.kind == Kind::Utf7Imap {
+                    B64_IMAP
+                } else {
+                    B64
+                };
+                let s = self.f.ecache;
+                let st = self.f.est;
+                self.f.est = 0;
+                self.f.ecache = 0;
+                match st {
+                    1 => {
+                        self.out.push(b64[((s >> 10) & 0x3f) as usize]);
+                        self.out.push(b64[((s >> 4) & 0x3f) as usize]);
+                        self.out.push(b64[((s << 2) & 0x3c) as usize]);
+                        self.out.push(b'-');
+                    }
+                    2 => {
+                        self.out.push(b64[((s >> 14) & 0x3f) as usize]);
+                        self.out.push(b64[((s >> 8) & 0x3f) as usize]);
+                        self.out.push(b64[((s >> 2) & 0x3f) as usize]);
+                        self.out.push(b64[((s << 4) & 0x30) as usize]);
+                        self.out.push(b'-');
+                    }
+                    3 => {
+                        self.out.push(b64[((s >> 12) & 0x3f) as usize]);
+                        self.out.push(b64[((s >> 6) & 0x3f) as usize]);
+                        self.out.push(b64[(s & 0x3f) as usize]);
+                        self.out.push(b'-');
+                    }
+                    _ => {}
+                }
+            }
+            _ => self.any_jis_flush(),
+        }
+    }
+
+    fn any_jis_flush(&mut self) {
+        if self.f.est & 0xff00 != 0 {
+            self.esc3(b'(', b'B');
+        }
+        self.f.est = 0;
+    }
+
+    /// `mbfl_filt_conv_illegal_output`
+    fn enc_illegal(&mut self, c: u32) {
+        let mode = self.f.mode;
+        let subst = self.f.subst;
+        if matches!(mode, Mode::Char(s) if s != 63) {
+            self.f.subst = 63;
+        } else {
+            self.f.mode = Mode::None;
+        }
+        let digits = |this: &mut Scut, head: &[u8], tail: &[u8]| {
+            let mut v: Vec<u32> = head.iter().map(|&b| b as u32).collect();
+            push_hex(&mut v, c);
+            v.extend(tail.iter().map(|&b| b as u32));
+            for d in v {
+                this.enc_retry(d);
+            }
+        };
+        match mode {
+            Mode::None => {}
+            Mode::Char(_) => self.enc_retry(subst),
+            Mode::Long(_) if c == BAD => self.enc_retry(subst),
+            Mode::Long(_) => digits(self, b"U+", b""),
+            Mode::Entity(_) if c == BAD => self.enc_retry(subst),
+            Mode::Entity(_) => digits(self, b"&#x", b";"),
+        }
+        self.f.mode = mode;
+        self.f.subst = subst;
+    }
+
+    /// the illegal character fed back through the filter function
+    fn enc_retry(&mut self, c: u32) {
+        if self.kind == Kind::Cp50220 {
+            self.enc_cp50221(c);
+        } else {
+            self.enc_step(c);
+        }
+    }
+
+    fn enc_step(&mut self, c: u32) {
+        match self.kind {
+            Kind::Jis => self.enc_jis(c),
+            Kind::Iso2022Jp => self.enc_2022jp(c),
+            Kind::Iso2022JpMs => self.enc_jpms(c),
+            Kind::Iso2022JpKddi => self.enc_kddi(c),
+            Kind::Iso2022Jp2004 => self.enc_2004(c),
+            Kind::Cp50220 => self.enc_cp50220(c),
+            Kind::Cp50221 => self.enc_cp50221(c),
+            Kind::Cp50222 => self.enc_cp50222(c),
+            Kind::Iso2022Kr => self.enc_kr(c),
+            Kind::Utf7 => self.enc_utf7(c, false),
+            Kind::Utf7Imap => self.enc_utf7(c, true),
+            _ => {}
+        }
+    }
+
+    /// `mbfl_filt_conv_wchar_jis`
+    fn enc_jis(&mut self, c: u32) {
+        let mut s = if (0x2000..0x2000 + 4352).contains(&c) {
+            0
+        } else {
+            ucs_jis(c)
+        } as i64;
+        if s == 0 && c == 0x203E {
+            s = 0x1007E;
+        }
+        if s == 0 && (0x2000..0x2000 + 4352).contains(&c) {
+            s = mb_tables::UCS_A2_JIS[(c - 0x2000) as usize] as i64;
+        }
+        if s <= 0 {
+            s = match c {
+                0xA5 => 0x1005C,
+                0xFF3C => 0x2140,
+                0x2225 => 0x2142,
+                0xFF0D => 0x215D,
+                0xFFE0 => 0x2171,
+                0xFFE1 => 0x2172,
+                0xFFE2 => 0x224C,
+                _ => 0,
+            };
+            if c == 0 {
+                s = 0;
+            } else if s <= 0 {
+                s = -1;
+            }
+        }
+        if s < 0 {
+            self.enc_illegal(c);
+            return;
+        }
+        let s = s as u32;
+        if s < 0x80 {
+            if self.f.est & 0xff00 != 0 {
+                self.esc3(b'(', b'B');
+            }
+            self.f.est = 0;
+            self.out.push(s as u8);
+        } else if s < 0x8080 {
+            if self.f.est & 0xff00 != 0x200 {
+                self.esc3(b'$', b'B');
+            }
+            self.f.est = 0x200;
+            self.out.push(((s >> 8) & 0x7F) as u8);
+            self.out.push((s & 0x7F) as u8);
+        } else if s < 0x10000 {
+            if self.f.est & 0xff00 != 0x300 {
+                self.esc4(b'$', b'(', b'D');
+            }
+            self.f.est = 0x300;
+            self.out.push(((s >> 8) & 0x7F) as u8);
+            self.out.push((s & 0x7F) as u8);
+        } else {
+            if self.f.est & 0xff00 != 0x400 {
+                self.esc3(b'(', b'J');
+            }
+            self.f.est = 0x400;
+            self.out.push((s & 0x7F) as u8);
+        }
+    }
+
+    /// `mbfl_filt_conv_wchar_2022jp`: an unmappable codepoint is dropped
+    /// without any error marker
+    fn enc_2022jp(&mut self, c: u32) {
+        let mut s = ucs_jis(c) as i64;
+        if s <= 0 {
+            s = match c {
+                0xA5 => 0x1005C,
+                0xFF3C => 0x2140,
+                0x2225 => 0x2142,
+                0xFF0D => 0x215D,
+                0xFFE0 => 0x2171,
+                0xFFE1 => 0x2172,
+                0xFFE2 => 0x224C,
+                _ => 0,
+            };
+            if c == 0 {
+                s = 0;
+            } else if s <= 0 {
+                s = -1;
+            }
+        } else if (0x80..0x2121).contains(&s) || s > 0x8080 {
+            s = -1;
+        }
+        if s < 0 {
+            return;
+        }
+        let s = s as u32;
+        if s < 0x80 {
+            if self.f.est & 0xff00 != 0 {
+                self.esc3(b'(', b'B');
+            }
+            self.f.est = 0;
+            self.out.push(s as u8);
+        } else if s < 0x10000 {
+            if self.f.est & 0xff00 != 0x200 {
+                self.esc3(b'$', b'B');
+            }
+            self.f.est = 0x200;
+            self.out.push(((s >> 8) & 0x7F) as u8);
+            self.out.push((s & 0x7F) as u8);
+        } else {
+            if self.f.est & 0xff00 != 0x400 {
+                self.esc3(b'(', b'J');
+            }
+            self.f.est = 0x400;
+            self.out.push((s & 0x7F) as u8);
+        }
+    }
+
+    /// `mbfl_filt_conv_wchar_2022jpms`
+    fn enc_jpms(&mut self, c: u32) {
+        let mut s1 = ucs_jis(c) as i64;
+        if s1 == 0 && (0xE000..0xE000 + 20 * 94).contains(&c) {
+            let s = c - 0xE000;
+            s1 = ((((s / 94) + 0x7f) << 8) | ((s % 94) + 0x21)) as i64;
+        }
+        if s1 <= 0 {
+            s1 = match c {
+                0xA5 => 0x216F,
+                0xFF3C => 0x2140,
+                0x2225 => 0x2142,
+                0xFF0D => 0x215D,
+                0xFFE0 => 0x2171,
+                0xFFE1 => 0x2172,
+                0xFFE2 => 0x224C,
+                _ => 0,
+            };
+        }
+        if s1 <= 0 || s1 >= 0xA1A1 {
+            s1 = -1;
+            if let Some(k) = cp932ext1_index(c) {
+                s1 = ((((k / 94) + 0x2D) << 8) + (k % 94) + 0x21) as i64;
+            }
+            if s1 <= 0 {
+                if let Some(k) = mb_tables::CP932EXT3.iter().position(|&x| x as u32 == c) {
+                    s1 = cp932ext3_jis(k as i32) as i64;
+                }
+            }
+            if c == 0 {
+                s1 = 0;
+            }
+        }
+        if s1 < 0 {
+            self.enc_illegal(c);
+            return;
+        }
+        let s1 = s1 as u32;
+        if s1 < 0x80 {
+            if self.f.est & 0xFF00 != 0 {
+                self.esc3(b'(', b'B');
+            }
+            self.out.push(s1 as u8);
+            self.f.est = 0;
+        } else if s1 > 0xA0 && s1 < 0xE0 {
+            if self.f.est & 0xFF00 != 0x100 {
+                self.esc3(b'(', b'I');
+            }
+            self.f.est = 0x100;
+            self.out.push((s1 & 0x7F) as u8);
+        } else if s1 < 0x7E7F {
+            if self.f.est & 0xFF00 != 0x200 {
+                self.esc3(b'$', b'B');
+            }
+            self.f.est = 0x200;
+            self.out.push(((s1 >> 8) & 0xFF) as u8);
+            self.out.push((s1 & 0x7F) as u8);
+        } else if s1 < 0x927F {
+            if self.f.est & 0xFF00 != 0x800 {
+                self.esc4(b'$', b'(', b'?');
+            }
+            self.f.est = 0x800;
+            self.out.push((((s1 >> 8) - 0x5E) & 0x7F) as u8);
+            self.out.push((s1 & 0x7F) as u8);
+        }
+    }
+
+    /// `mbfilter_unicode2sjis_emoji_kddi`: true when `c` was a KDDI emoji code
+    fn unicode2sjis_kddi(&mut self, c: u32, s1: &mut i64) -> bool {
+        if self.f.est & 0xf == 1 {
+            let c1 = self.f.ecache;
+            self.f.ecache = 0;
+            self.f.est &= !0xFF;
+            if c == 0x20E3 {
+                *s1 = if c1 == b'#' as u32 {
+                    0x25BC
+                } else if c1 == b'0' as u32 {
+                    0x2830
+                } else {
+                    0x27A6 + (c1 - b'1' as u32)
+                } as i64;
+                return true;
+            }
+            if self.f.est & 0xFF00 != 0 {
+                self.esc3(b'(', b'B');
+            }
+            self.out.push(c1 as u8);
+            self.f.est = 0;
+        }
+        if c == b'#' as u32 || (b'0' as u32..=b'9' as u32).contains(&c) {
+            self.f.est |= 1;
+            self.f.ecache = c;
+            return false;
+        }
+        if c == 0xA9 {
+            *s1 = 0x27DC;
+            return true;
+        }
+        if c == 0xAE {
+            *s1 = 0x27DD;
+            return true;
+        }
+        let hit = if (0x2002..=0x3299).contains(&c) {
+            bisec2(c, &mb_tables::EMOJI_UNI2CODE_KDDI2_KEY)
+                .map(|k| mb_tables::EMOJI_UNI2CODE_KDDI2_CODE[k])
+        } else if (0x1F004..=0x1F6C0).contains(&c) {
+            bisec2(c - 0x10000, &mb_tables::EMOJI_UNI2CODE_KDDI3_KEY)
+                .map(|k| mb_tables::EMOJI_UNI2CODE_KDDI3_CODE[k])
+        } else if (0xFE82D..=0xFEE4A).contains(&c) {
+            bisec2(c - 0xF0000, &mb_tables::EMOJI_UNI2CODE_KDDI5_KEY)
+                .map(|k| mb_tables::EMOJI_UNI2CODE_KDDI5_CODE[k])
+        } else {
+            None
+        };
+        match hit {
+            Some(v) => {
+                *s1 = v as i64;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `mbfl_filt_conv_wchar_2022jp_mobile`
+    fn enc_kddi(&mut self, c: u32) {
+        let mut s1 = ucs_jis(c) as i64;
+        if s1 <= 0 {
+            s1 = match c {
+                0xA5 => 0x216F,
+                0xFF3C => 0x2140,
+                0x2225 => 0x2142,
+                0xFF0D => 0x215D,
+                0xFFE0 => 0x2171,
+                0xFFE1 => 0x2172,
+                0xFFE2 => 0x224C,
+                _ => 0,
+            };
+        }
+        if self.unicode2sjis_kddi(c, &mut s1) {
+            s1 = kddi_code(s1 as u32) as i64;
+        } else if self.f.est & 0xFF == 1 && self.f.ecache != 0 {
+            // still waiting for the second half of a keypad emoji
+            return;
+        }
+        if s1 <= 0 || s1 >= 0xA1A1 {
+            s1 = -1;
+            if let Some(k) = cp932ext1_index(c) {
+                s1 = ((((k / 94) + 0x2D) << 8) + (k % 94) + 0x21) as i64;
+            }
+            if c == 0 {
+                s1 = 0;
+            }
+        }
+        if s1 < 0 {
+            self.enc_illegal(c);
+            return;
+        }
+        let s1 = s1 as u32;
+        if s1 < 0x80 {
+            if self.f.est & 0xFF00 != 0 {
+                self.esc3(b'(', b'B');
+            }
+            self.out.push(s1 as u8);
+            self.f.est = 0;
+        } else if s1 > 0xA0 && s1 < 0xE0 {
+            if self.f.est & 0xFF00 != 0x100 {
+                self.esc3(b'(', b'I');
+            }
+            self.f.est = 0x100;
+            self.out.push((s1 & 0x7F) as u8);
+        } else if s1 < 0x7E7F {
+            if self.f.est & 0xFF00 != 0x200 {
+                self.esc3(b'$', b'B');
+            }
+            self.f.est = 0x200;
+            self.out.push(((s1 >> 8) & 0xFF) as u8);
+            self.out.push((s1 & 0x7F) as u8);
+        }
+    }
+
+    /// `mbfl_filt_conv_wchar_jis2004`, ISO-2022-JP-2004 destination
+    fn enc_2004(&mut self, c: u32) {
+        loop {
+            let mut s1: i64 = 0;
+            if self.f.est & 0xf == 0
+                && (c == 0xE6
+                    || (0x254..=0x2E9).contains(&c)
+                    || (0x304B..=0x3053).contains(&c)
+                    || (0x30AB..=0x30C8).contains(&c)
+                    || c == 0x31F7)
+            {
+                if let Some(k) = u2_index(c) {
+                    self.f.est += 1;
+                    self.f.ecache = k as u32;
+                    return;
+                }
+            }
+            if self.f.est & 0xf == 1
+                && (self.f.ecache as usize) <= mb_tables::JISX0213_U2_TBL.len() / 2
+            {
+                let mut k = self.f.ecache as usize;
+                self.f.est &= !0xf;
+                self.f.ecache = 0;
+                let c1 = mb_tables::JISX0213_U2_TBL[2 * k] as u32;
+                if matches!(c1, 0x254 | 0x28C | 0x259 | 0x25A) && c == 0x301 {
+                    k += 1;
+                }
+                if c == mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32 {
+                    s1 = mb_tables::JISX0213_U2_KEY[k] as i64;
+                } else {
+                    let s = mb_tables::JISX0213_U2_FB_TBL[k] as u32;
+                    if self.f.est != 0x200 {
+                        self.esc4(b'$', b'(', b'Q');
+                    }
+                    self.f.est = 0x200;
+                    self.out.push(((s >> 8) & 0xff) as u8);
+                    self.out.push((s & 0xff) as u8);
+                    continue;
+                }
+            }
+            if s1 <= 0 {
+                s1 = jis2004_s(c) as i64;
+            }
+            if s1 <= 0 {
+                s1 = if c == 0 { 0 } else { -1 };
+            }
+            if s1 < 0 {
+                self.enc_illegal(c);
+            } else {
+                let s1 = s1 as u32;
+                if s1 < 0x80 {
+                    if self.f.est & 0xff00 != 0 {
+                        self.esc3(b'(', b'B');
+                    }
+                    self.f.est = 0;
+                    self.out.push(s1 as u8);
+                } else if s1 < 0x100 {
+                    self.enc_illegal(c);
+                } else if s1 < 0x7f00 {
+                    if self.f.est & 0xff00 != 0x200 {
+                        self.esc4(b'$', b'(', b'Q');
+                    }
+                    self.f.est = 0x200;
+                    self.out.push(((s1 >> 8) & 0xff) as u8);
+                    self.out.push((s1 & 0xff) as u8);
+                } else {
+                    let s2 = s1 & 0xff;
+                    let k = (((s1 >> 8) & 0xff) - 0x7f) as usize;
+                    let s1 = mb_tables::JISX0213_P2_OFS[k] as u32 + 0x21;
+                    if self.f.est & 0xff00 != 0x200 {
+                        self.esc4(b'$', b'(', b'P');
+                    }
+                    self.f.est = 0x200;
+                    self.out.push(s1 as u8);
+                    self.out.push(s2 as u8);
+                }
+            }
+            return;
+        }
+    }
+
+    /// `mbfl_filt_conv_wchar_cp50220`: halfwidth katakana are held back so a
+    /// following sound mark can be merged
+    fn enc_cp50220(&mut self, c: u32) {
+        if self.f.ecache != 0 {
+            let (s, consumed) = han2zen(self.f.ecache, c);
+            self.f.ecache = if consumed { 0 } else { c };
+            self.enc_cp50221(s);
+            if c == 0 && !consumed {
+                self.out.push(0);
+            }
+        } else if c == 0 {
+            self.out.push(0);
+        } else {
+            self.f.ecache = c;
+        }
+    }
+
+    /// `mbfl_filt_conv_wchar_cp50221`
+    fn enc_cp50221(&mut self, c: u32) {
+        let s = lookup_wchar(c);
+        if s == 0 && c != 0 {
+            self.enc_illegal(c);
+            return;
+        }
+        if s < 0x80 {
+            if self.f.est & 0xff00 != 0 {
+                self.esc3(b'(', b'B');
+                self.f.est = 0;
+            }
+            self.out.push(s as u8);
+        } else if (0xA0..0xE0).contains(&s) {
+            if self.f.est & 0xff00 != 0x500 {
+                self.esc3(b'(', b'I');
+                self.f.est = 0x500;
+            }
+            self.out.push((s - 0x80) as u8);
+        } else if s <= 0x927E {
+            if self.f.est & 0xff00 != 0x200 {
+                self.esc3(b'$', b'B');
+                self.f.est = 0x200;
+            }
+            self.out.push(((s >> 8) & 0xff) as u8);
+            self.out.push((s & 0xff) as u8);
+        } else if s < 0x10000 {
+            self.enc_illegal(c);
+        } else {
+            if self.f.est & 0xff00 != 0x400 {
+                self.esc3(b'(', b'J');
+            }
+            self.f.est = 0x400;
+            self.out.push((s & 0x7f) as u8);
+        }
+    }
+
+    /// `mbfl_filt_conv_wchar_cp50222`
+    fn enc_cp50222(&mut self, c: u32) {
+        let s = lookup_wchar(c);
+        if s == 0 && c != 0 {
+            self.enc_illegal(c);
+            return;
+        }
+        if s < 0x80 {
+            if self.f.est & 0xff00 == 0x500 {
+                self.out.push(0x0f);
+                self.f.est = 0;
+            } else if self.f.est & 0xff00 != 0 {
+                self.esc3(b'(', b'B');
+                self.f.est = 0;
+            }
+            self.out.push(s as u8);
+        } else if (0xA0..0xE0).contains(&s) {
+            if self.f.est & 0xff00 != 0x500 {
+                self.out.push(0x0e);
+                self.f.est = 0x500;
+            }
+            self.out.push((s - 0x80) as u8);
+        } else if s <= 0x927E {
+            if self.f.est & 0xff00 == 0x500 {
+                self.out.push(0x0f);
+                self.f.est = 0;
+            }
+            if self.f.est & 0xff00 != 0x200 {
+                self.esc3(b'$', b'B');
+                self.f.est = 0x200;
+            }
+            self.out.push(((s >> 8) & 0xff) as u8);
+            self.out.push((s & 0xff) as u8);
+        } else if s < 0x10000 {
+            self.enc_illegal(c);
+        } else {
+            if self.f.est & 0xff00 == 0x500 {
+                self.out.push(0x0f);
+                self.f.est = 0;
+            }
+            if self.f.est & 0xff00 != 0x400 {
+                self.esc3(b'(', b'J');
+            }
+            self.f.est = 0x400;
+            self.out.push((s & 0x7f) as u8);
+        }
+    }
+
+    /// `mbfl_filt_conv_wchar_2022kr`
+    fn enc_kr(&mut self, c: u32) {
+        if self.f.est & 0x100 == 0 {
+            self.out.extend_from_slice(b"\x1b$)C");
+            self.f.est |= 0x100;
+        }
+        let mut s = lookup_uhc(c);
+        let (c1, c2) = ((s >> 8) & 0xff, s & 0xff);
+        if c1 < 0xa1 || c2 < 0xa1 {
+            s = c;
+        } else if s & 0x8000 != 0 {
+            s -= 0x8080;
+        }
+        if s == 0 && c != 0 {
+            self.enc_illegal(c);
+            return;
+        }
+        if (0x80..0x2121).contains(&s) || s > 0x8080 {
+            self.enc_illegal(c);
+            return;
+        }
+        if s < 0x80 {
+            if self.f.est & 0x10 != 0 {
+                self.out.push(0x0f);
+                self.f.est &= !0x10;
+            }
+            self.out.push(s as u8);
+        } else {
+            if self.f.est & 0x10 == 0 {
+                self.out.push(0x0e);
+                self.f.est |= 0x10;
+            }
+            self.out.push(((s >> 8) & 0xff) as u8);
+            self.out.push((s & 0xff) as u8);
+        }
+    }
+
+    /// `mbfl_filt_conv_wchar_utf7` / `_utf7imap`
+    fn enc_utf7(&mut self, c: u32, imap: bool) {
+        let mut n = 0;
+        if imap {
+            if c == b'&' as u32 {
+                n = 1;
+            } else if (0x20..=0x7e).contains(&c) || c == 0 {
+                n = 2;
+            }
+        } else if c < 0x80 {
+            let alnum = (b'A' as u32..=b'Z' as u32).contains(&c)
+                || (b'a' as u32..=b'z' as u32).contains(&c)
+                || (b'0' as u32..=b'9' as u32).contains(&c);
+            if alnum || c == 0 || c == b'/' as u32 || c == b'-' as u32 {
+                n = 1;
+            } else if matches!(
+                c,
+                0x20 | 0x09 | 0x0d | 0x0a | 0x27 | 0x28 | 0x29 | 0x2c | 0x2e | 0x3a | 0x3f
+            ) {
+                n = 2;
+            }
+        }
+        if (0x10000..0x110000).contains(&c) {
+            self.enc_step(((c >> 10) - 0x40) | 0xd800);
+            self.enc_step((c & 0x3ff) | 0xdc00);
+            return;
+        }
+        if c >= 0x110000 {
+            self.enc_illegal(c);
+            return;
+        }
+        let b64 = if imap { B64_IMAP } else { B64 };
+        let shift = if imap { b'&' } else { b'+' };
+        let s = self.f.ecache;
+        match self.f.est {
+            0 => {
+                if n != 0 {
+                    self.out.push(c as u8);
+                    if imap && n == 1 {
+                        self.out.push(b'-');
+                    }
+                } else {
+                    self.out.push(shift);
+                    self.f.est = 1;
+                    self.f.ecache = c;
+                }
+            }
+            1 => {
+                self.out.push(b64[((s >> 10) & 0x3f) as usize]);
+                self.out.push(b64[((s >> 4) & 0x3f) as usize]);
+                if n != 0 {
+                    self.out.push(b64[((s << 2) & 0x3c) as usize]);
+                    if imap {
+                        self.out.push(b'-');
+                        self.out.push(c as u8);
+                        if n == 1 {
+                            self.out.push(b'-');
+                        }
+                    } else {
+                        if n == 1 {
+                            self.out.push(b'-');
+                        }
+                        self.out.push(c as u8);
+                    }
+                    self.f.est = 0;
+                } else {
+                    self.f.est = 2;
+                    self.f.ecache = ((s & 0xf) << 16) | c;
+                }
+            }
+            2 => {
+                self.out.push(b64[((s >> 14) & 0x3f) as usize]);
+                self.out.push(b64[((s >> 8) & 0x3f) as usize]);
+                self.out.push(b64[((s >> 2) & 0x3f) as usize]);
+                if n != 0 {
+                    self.out.push(b64[((s << 4) & 0x30) as usize]);
+                    if imap {
+                        self.out.push(b'-');
+                        self.out.push(c as u8);
+                        if n == 1 {
+                            self.out.push(b'-');
+                        }
+                    } else {
+                        if n == 1 {
+                            self.out.push(b'-');
+                        }
+                        self.out.push(c as u8);
+                    }
+                    self.f.est = 0;
+                } else {
+                    self.f.est = 3;
+                    self.f.ecache = ((s & 0x3) << 16) | c;
+                }
+            }
+            _ => {
+                self.out.push(b64[((s >> 12) & 0x3f) as usize]);
+                self.out.push(b64[((s >> 6) & 0x3f) as usize]);
+                self.out.push(b64[(s & 0x3f) as usize]);
+                if n != 0 {
+                    if imap {
+                        self.out.push(b'-');
+                        self.out.push(c as u8);
+                        if n == 1 {
+                            self.out.push(b'-');
+                        }
+                    } else {
+                        if n == 1 {
+                            self.out.push(b'-');
+                        }
+                        self.out.push(c as u8);
+                    }
+                    self.f.est = 0;
+                } else {
+                    self.f.est = 1;
+                    self.f.ecache = c;
+                }
+            }
+        }
+    }
+}
+
+/// the byte decoding filters, one byte at a time; returns the number of
+/// codepoints written to `out`
+fn dec_step(kind: Kind, f: &mut Filt, c: u32, out: &mut [u32; 8]) -> usize {
+    let mut n = 0;
+    match kind {
+        Kind::Jis | Kind::Iso2022Jp => dec_jis(f, c, out, &mut n, false),
+        Kind::Cp50220 | Kind::Cp50221 | Kind::Cp50222 => dec_jis(f, c, out, &mut n, true),
+        Kind::Iso2022JpMs => dec_jpms(f, c, out, &mut n),
+        Kind::Iso2022JpKddi => dec_kddi(f, c, out, &mut n),
+        Kind::Iso2022Jp2004 => dec_2004(f, c, out, &mut n),
+        Kind::Iso2022Kr => dec_kr(f, c, out, &mut n),
+        Kind::Utf7 => dec_utf7(f, c, out, &mut n, false),
+        Kind::Utf7Imap => dec_utf7(f, c, out, &mut n, true),
+        _ => {
+            out[0] = c;
+            n = 1;
+        }
+    }
+    n
+}
+
+/// `mbfl_filt_conv_jis_wchar`, also used by the CP5022x encodings
+fn dec_jis(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize, cp5022x: bool) {
+    loop {
+        match f.dst & 0xf {
+            0 => {
+                if c == 0x1B {
+                    f.dst += 2;
+                } else if c == 0x0E {
+                    f.dst = 0x20;
+                } else if c == 0x0F {
+                    f.dst = 0;
+                } else if f.dst == 0x10 && c == 0x5C {
+                    out[*n] = 0xA5;
+                    *n += 1;
+                } else if f.dst == 0x10 && c == 0x7E {
+                    out[*n] = 0x203E;
+                    *n += 1;
+                } else if f.dst == 0x20 && c > 0x20 && c < 0x60 {
+                    out[*n] = 0xFF40 + c;
+                    *n += 1;
+                } else if (f.dst == 0x80 || f.dst == 0x90)
+                    && c > 0x20
+                    && (if cp5022x { c <= 0x97 } else { c < 0x7F })
+                {
+                    f.dcache = c;
+                    f.dst += 1;
+                } else if c < 0x80 {
+                    out[*n] = c;
+                    *n += 1;
+                } else if c > 0xA0 && c < 0xE0 {
+                    out[*n] = 0xFEC0 + c;
+                    *n += 1;
+                } else {
+                    out[*n] = BAD;
+                    *n += 1;
+                }
+                return;
+            }
+            1 => {
+                f.dst &= !0xf;
+                let c1 = f.dcache as usize;
+                let mut w = 0;
+                if c > 0x20 && c < 0x7F {
+                    let s = (c1 - 0x21) * 94 + c as usize - 0x21;
+                    if f.dst == 0x80 {
+                        if cp5022x {
+                            if (12 * 94..13 * 94).contains(&s) {
+                                w = tbl_at(&mb_tables::CP932EXT1, s - 12 * 94);
+                            } else if s < 7808 {
+                                w = tbl_at(&mb_tables::JIS0208, s);
+                            } else if (88 * 94..88 * 94 + 376).contains(&s) {
+                                w = tbl_at(&mb_tables::CP932EXT2, s - 88 * 94);
+                            } else if (114 * 94..114 * 94 + 388).contains(&s) {
+                                w = tbl_at(&mb_tables::CP932EXT3, s - 114 * 94);
+                            } else if (94 * 94..114 * 94).contains(&s) {
+                                w = s as u32 - 94 * 94 + 0xE000;
+                            }
+                        } else if s < 7808 {
+                            w = tbl_at(&mb_tables::JIS0208, s);
+                        }
+                    } else if s < 7211 {
+                        w = tbl_at(&mb_tables::JIS0212, s);
+                    }
+                }
+                out[*n] = if w == 0 { BAD } else { w };
+                *n += 1;
+                return;
+            }
+            2 => {
+                if c == 0x24 {
+                    f.dst += 1;
+                    return;
+                }
+                if c == 0x28 {
+                    f.dst += 3;
+                    return;
+                }
+                f.dst &= !0xf;
+                out[*n] = BAD;
+                *n += 1;
+            }
+            3 => {
+                if c == 0x40 || c == 0x42 {
+                    f.dst = 0x80;
+                    return;
+                }
+                if c == 0x28 {
+                    f.dst += 1;
+                    return;
+                }
+                f.dst &= !0xf;
+                out[*n] = BAD;
+                *n += 1;
+                out[*n] = 0x24;
+                *n += 1;
+            }
+            4 => {
+                if c == 0x40 || c == 0x42 {
+                    f.dst = 0x80;
+                    return;
+                }
+                if c == 0x44 {
+                    f.dst = 0x90;
+                    return;
+                }
+                f.dst &= !0xf;
+                out[*n] = BAD;
+                *n += 1;
+                out[*n] = 0x24;
+                *n += 1;
+                out[*n] = 0x28;
+                *n += 1;
+            }
+            _ => {
+                if c == 0x42 || c == 0x48 {
+                    f.dst = 0;
+                    return;
+                }
+                if c == 0x4A {
+                    f.dst = 0x10;
+                    return;
+                }
+                if c == 0x49 {
+                    f.dst = 0x20;
+                    return;
+                }
+                f.dst &= !0xf;
+                out[*n] = BAD;
+                *n += 1;
+                out[*n] = 0x28;
+                *n += 1;
+            }
+        }
+    }
+}
+
+/// `mbfl_filt_conv_2022jpms_wchar`
+fn dec_jpms(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize) {
+    match f.dst & 0xF {
+        0 => {
+            if c == 0x1B {
+                f.dst += 2;
+            } else if f.dst == 0x20 && c > 0x20 && c < 0x60 {
+                out[*n] = 0xFF40 + c;
+                *n += 1;
+            } else if (f.dst == 0x80 || f.dst == 0xA0) && c > 0x20 && c < 0x80 {
+                f.dcache = c;
+                f.dst += 1;
+            } else if c < 0x80 {
+                out[*n] = c;
+                *n += 1;
+            } else if c > 0xA0 && c < 0xE0 {
+                out[*n] = 0xFEC0 + c;
+                *n += 1;
+            } else {
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        1 => {
+            let mut w = 0;
+            f.dst &= !0xF;
+            let c1 = f.dcache as usize;
+            if c > 0x20 && c < 0x7F {
+                let s = (c1 - 0x21) * 94 + c as usize - 0x21;
+                if s <= 137 {
+                    w = match s {
+                        31 => 0xFF3C,
+                        32 => 0xFF5E,
+                        33 => 0x2225,
+                        60 => 0xFF0D,
+                        80 => 0xFFE0,
+                        81 => 0xFFE1,
+                        137 => 0xFFE2,
+                        _ => 0,
+                    };
+                }
+                if f.dst == 0x80 {
+                    if w == 0 {
+                        if (12 * 94..13 * 94).contains(&s) {
+                            w = tbl_at(&mb_tables::CP932EXT1, s - 12 * 94);
+                        } else if s < 7808 {
+                            w = tbl_at(&mb_tables::JIS0208, s);
+                        } else if (88 * 94..88 * 94 + 376).contains(&s) {
+                            w = tbl_at(&mb_tables::CP932EXT2, s - 88 * 94);
+                        }
+                    }
+                } else {
+                    // the UDC area
+                    w = if (0x21..0x35).contains(&c1) {
+                        0xE000 + ((c1 as u32 - 0x21) * 94) + c - 0x21
+                    } else {
+                        BAD
+                    };
+                }
+            }
+            out[*n] = if w == 0 { BAD } else { w };
+            *n += 1;
+        }
+        2 => {
+            if c == 0x24 {
+                f.dst += 1;
+            } else if c == 0x28 {
+                f.dst += 3;
+            } else {
+                f.dst &= !0xF;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        3 => {
+            if c == 0x40 || c == 0x42 {
+                f.dst = 0x80;
+            } else if c == 0x28 {
+                f.dst += 1;
+            } else {
+                f.dst &= !0xF;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        4 => {
+            if c == 0x40 || c == 0x42 {
+                f.dst = 0x80;
+            } else if c == 0x3F {
+                f.dst = 0xA0;
+            } else {
+                f.dst &= !0xF;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        _ => {
+            if c == 0x42 || c == 0x4A {
+                f.dst = 0;
+            } else if c == 0x49 {
+                f.dst = 0x20;
+            } else {
+                f.dst &= !0xF;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+    }
+}
+
+/// `mbfl_filt_conv_2022jp_mobile_wchar`
+fn dec_kddi(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize) {
+    match f.dst & 0xF {
+        0 => {
+            if c == 0x1B {
+                f.dst += 2;
+            } else if f.dst == 0x20 && c > 0x20 && c < 0x60 {
+                out[*n] = 0xFF40 + c;
+                *n += 1;
+            } else if f.dst == 0x80 && c > 0x20 && c < 0x80 {
+                f.dcache = c;
+                f.dst += 1;
+            } else if c < 0x80 {
+                out[*n] = c;
+                *n += 1;
+            } else if c > 0xA0 && c < 0xE0 {
+                out[*n] = 0xFEC0 + c;
+                *n += 1;
+            } else {
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        1 => {
+            let mut w = 0;
+            f.dst &= !0xF;
+            let c1 = f.dcache as usize;
+            if c > 0x20 && c < 0x7F {
+                let mut s = (c1 - 0x21) * 94 + c as usize - 0x21;
+                if s <= 137 {
+                    w = match s {
+                        31 => 0xFF3C,
+                        32 => 0xFF5E,
+                        33 => 0x2225,
+                        60 => 0xFF0D,
+                        80 => 0xFFE0,
+                        81 => 0xFFE1,
+                        137 => 0xFFE2,
+                        _ => 0,
+                    };
+                }
+                if (84 * 94..91 * 94).contains(&s) {
+                    s += 22 * 94;
+                    let (a, b) = kddi2unicode(s as u32);
+                    w = a;
+                    if w > 0 && b > 0 {
+                        out[*n] = b;
+                        *n += 1;
+                    }
+                }
+                if w == 0 {
+                    if (12 * 94..13 * 94).contains(&s) {
+                        w = tbl_at(&mb_tables::CP932EXT1, s - 12 * 94);
+                    } else if s < 7808 {
+                        w = tbl_at(&mb_tables::JIS0208, s);
+                    }
+                }
+            }
+            out[*n] = if w == 0 { BAD } else { w };
+            *n += 1;
+        }
+        2 => {
+            if c == 0x24 {
+                f.dst += 1;
+            } else if c == 0x28 {
+                f.dst += 3;
+            } else {
+                f.dst &= !0xF;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        3 => {
+            if c == 0x40 || c == 0x42 {
+                f.dst = 0x80;
+            } else if c == 0x28 {
+                f.dst += 1;
+            } else {
+                f.dst &= !0xF;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        4 => {
+            if c == 0x40 || c == 0x42 {
+                f.dst = 0x80;
+            } else {
+                f.dst &= !0xF;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        _ => {
+            if c == 0x42 || c == 0x4A {
+                f.dst = 0;
+            } else if c == 0x49 {
+                f.dst = 0x20;
+            } else {
+                f.dst &= !0xF;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+    }
+}
+
+/// `mbfl_filt_conv_jis2004_wchar`, ISO-2022-JP-2004 source
+fn dec_2004(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize) {
+    match f.dst & 0xf {
+        0 => {
+            if c < 0x80 {
+                if c == 0x1B {
+                    f.dst += 6;
+                } else if (f.dst == 0x80 || f.dst == 0x90 || f.dst == 0xA0) && c > 0x20 && c < 0x7F
+                {
+                    f.dcache = c;
+                    if f.dst == 0x90 {
+                        f.dst += 1;
+                    } else if f.dst == 0xA0 {
+                        f.dst += 4;
+                    } else {
+                        f.dst += 5;
+                    }
+                } else {
+                    out[*n] = c;
+                    *n += 1;
+                }
+            } else {
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        1 => {
+            f.dst &= !0xf;
+            let c1 = f.dcache as u32;
+            if !(0x21..=0x7E).contains(&c) {
+                out[*n] = BAD;
+                *n += 1;
+                return;
+            }
+            let w1 = (c1 << 8) | c;
+            let mut w = 0;
+            if (0x2477..=0x2479).contains(&w1)
+                || (0x2479..=0x247B).contains(&w1)
+                || (0x2577..=0x257E).contains(&w1)
+                || w1 == 0x2678
+                || w1 == 0x2B44
+                || (0x2B48..=0x2B4F).contains(&w1)
+                || (0x2B65..=0x2B66).contains(&w1)
+            {
+                if let Some(k) = bisec2(w1, &mb_tables::JISX0213_U2_KEY) {
+                    out[*n] = mb_tables::JISX0213_U2_TBL[2 * k] as u32;
+                    *n += 1;
+                    w = mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32;
+                }
+            }
+            let idx = (c1 as usize - 0x21) * 94 + c as usize - 0x21;
+            if w == 0 {
+                w = tbl_at(&mb_tables::JISX0213, idx);
+            }
+            if w == 0 {
+                if let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY) {
+                    w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
+                }
+            }
+            out[*n] = if w == 0 { BAD } else { w };
+            *n += 1;
+        }
+        4 => {
+            f.dst &= !0xF;
+            let c1 = f.dcache as u32;
+            if !(0x21..=0x7E).contains(&c) {
+                out[*n] = BAD;
+                *n += 1;
+                return;
+            }
+            let s1 = c1 - 0x21;
+            let s2 = c - 0x21;
+            let ok = ((s1 <= 4 && s1 != 1)
+                || s1 == 7
+                || (11..=14).contains(&s1)
+                || (77..94).contains(&s1))
+                && s2 < 94;
+            if !ok {
+                out[*n] = BAD;
+                *n += 1;
+                return;
+            }
+            let mut k = (0..mb_tables::JISX0213_P2_OFS.len())
+                .find(|&k| s1 == mb_tables::JISX0213_P2_OFS[k] as u32)
+                .unwrap_or(0);
+            k -= mb_tables::JISX0213_P2_OFS[k] as usize;
+            let idx = (s1 as usize + 94 + k) * 94 + s2 as usize;
+            let mut w = tbl_at(&mb_tables::JISX0213, idx);
+            if w == 0 {
+                if let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY) {
+                    w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
+                }
+            }
+            out[*n] = if w == 0 { BAD } else { w };
+            *n += 1;
+        }
+        5 => {
+            f.dst &= !0xf;
+            let c1 = f.dcache as usize;
+            let mut w = 0;
+            if c > 0x20 && c < 0x7F {
+                let s = (c1 - 0x21) * 94 + c as usize - 0x21;
+                if s < 7808 {
+                    w = tbl_at(&mb_tables::JIS0208, s);
+                }
+            }
+            out[*n] = if w == 0 { BAD } else { w };
+            *n += 1;
+        }
+        6 => {
+            if c == 0x24 {
+                f.dst += 1;
+            } else if c == 0x28 {
+                f.dst += 3;
+            } else {
+                f.dst &= !0xf;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        7 => {
+            if c == 0x42 {
+                f.dst = 0x80;
+            } else if c == 0x28 {
+                f.dst += 1;
+            } else {
+                f.dst &= !0xf;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        8 => {
+            if c == 0x51 {
+                f.dst = 0x90;
+            } else if c == 0x50 {
+                f.dst = 0xA0;
+            } else {
+                f.dst &= !0xf;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        _ => {
+            if c == 0x42 {
+                f.dst = 0;
+            } else {
+                f.dst &= !0xf;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+    }
+}
+
+/// `mbfl_filt_conv_2022kr_wchar`
+fn dec_kr(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize) {
+    match f.dst & 0xf {
+        0 => {
+            if c == 0x1B {
+                f.dst += 2;
+            } else if c == 0x0F {
+                f.dst = 0;
+            } else if c == 0x0E {
+                f.dst = 0x10;
+            } else if f.dst & 0x10 != 0 && c > 0x20 && c < 0x7F {
+                f.dcache = c;
+                f.dst = 0x11;
+            } else if f.dst & 0x10 == 0 && c < 0x80 {
+                out[*n] = c;
+                *n += 1;
+            } else {
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        1 => {
+            f.dst = 0x10;
+            let c1 = f.dcache as u32;
+            let flag = if (0x20..0x47).contains(&c1) {
+                1
+            } else if (0x47..=0x7E).contains(&c1) && c1 != 0x49 {
+                2
+            } else {
+                0
+            };
+            let mut w = 0;
+            if flag > 0 && c > 0x20 && c < 0x7F {
+                if flag == 1 {
+                    if c1 != 0x22 || c <= 0x65 {
+                        let i = (c1 as usize - 1) * 190 + (0x80 + c as usize - 0x41);
+                        w = tbl_at(&mb_tables::UHC1, i);
+                    }
+                } else {
+                    let i = (c1 as usize - 0x47) * 94 + c as usize - 0x21;
+                    w = if i < 5170 {
+                        tbl_at(&mb_tables::UHC3, i)
+                    } else {
+                        BAD
+                    };
+                }
+            }
+            out[*n] = if w == 0 { BAD } else { w };
+            *n += 1;
+        }
+        2 => {
+            if c == 0x24 {
+                f.dst += 1;
+            } else {
+                f.dst &= !0xF;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        3 => {
+            if c == 0x29 {
+                f.dst += 1;
+            } else {
+                f.dst &= !0xF;
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+        _ => {
+            f.dst = 0;
+            if c != 0x43 {
+                out[*n] = BAD;
+                *n += 1;
+            }
+        }
+    }
+}
+
+/// `mbfl_filt_conv_utf7_wchar` / `_utf7imap_wchar`
+fn dec_utf7(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize, imap: bool) {
+    let b64 = |c: u32| -> i64 {
+        match c {
+            0x41..=0x5A => c as i64 - 65,
+            0x61..=0x7A => c as i64 - 71,
+            0x30..=0x39 => c as i64 + 4,
+            0x2B => 62,
+            0x2F if !imap => 63,
+            0x2C if imap => 63,
+            _ => -1,
+        }
+    };
+    let mut nv = -1i64;
+    if f.dst != 0 {
+        nv = b64(c);
+        if nv < 0 {
+            if imap {
+                if c == 0x2D {
+                    if f.dst == 1 {
+                        f.dcache = 0;
+                        f.dst = 0;
+                        out[*n] = b'&' as u32;
+                        *n += 1;
+                    } else if f.dcache != 0 {
+                        f.dcache = 0;
+                        f.dst = 0;
+                        out[*n] = BAD;
+                        *n += 1;
+                    } else {
+                        f.dcache = 0;
+                        f.dst = 0;
+                    }
+                } else {
+                    f.dcache = 0;
+                    f.dst = 0;
+                    out[*n] = BAD;
+                    *n += 1;
+                }
+            } else {
+                if f.dcache != 0 {
+                    out[*n] = BAD;
+                    *n += 1;
+                }
+                if c == 0x2D {
+                    if f.dst == 1 {
+                        out[*n] = b'+' as u32;
+                        *n += 1;
+                    }
+                } else if c < 0x80 {
+                    out[*n] = c;
+                    *n += 1;
+                } else {
+                    out[*n] = BAD;
+                    *n += 1;
+                }
+                f.dcache = 0;
+                f.dst = 0;
+            }
+            return;
+        }
+    }
+    let s;
+    match f.dst {
+        0 => {
+            let shift = if imap { 0x26 } else { 0x2B };
+            let direct = if imap {
+                (0x20..=0x7E).contains(&c)
+            } else {
+                c < 0x80
+            };
+            if c == shift {
+                f.dst = 1;
+            } else if direct {
+                out[*n] = c;
+                *n += 1;
+            } else {
+                out[*n] = BAD;
+                *n += 1;
+            }
+            return;
+        }
+        1 | 2 => {
+            f.dcache |= (nv as u32) << 10;
+            f.dst = 3;
+            return;
+        }
+        3 => {
+            f.dcache |= (nv as u32) << 4;
+            f.dst = 4;
+            return;
+        }
+        5 => {
+            f.dcache |= (nv as u32) << 8;
+            f.dst = 6;
+            return;
+        }
+        6 => {
+            f.dcache |= (nv as u32) << 2;
+            f.dst = 7;
+            return;
+        }
+        8 => {
+            f.dcache |= (nv as u32) << 6;
+            f.dst = 9;
+            return;
+        }
+        4 => {
+            s = ((nv as u32 >> 2) & 0xf) | (f.dcache & 0xffff);
+            nv = (((nv as u32) & 0x3) << 14) as i64;
+            f.dst = 5;
+        }
+        7 => {
+            s = ((nv as u32 >> 4) & 0x3) | (f.dcache & 0xffff);
+            nv = (((nv as u32) & 0xf) << 12) as i64;
+            f.dst = 8;
+        }
+        _ => {
+            s = (nv as u32) | (f.dcache & 0xffff);
+            nv = 0;
+            f.dst = 2;
+        }
+    }
+    let nv2 = nv as u32;
+    if (0xd800..0xdc00).contains(&s) {
+        // the first half of a surrogate pair
+        if !imap && f.dcache & 0xfff0000 != 0 {
+            out[*n] = BAD;
+            *n += 1;
+        }
+        f.dcache = (((s & 0x3ff) << 16) + 0x400000) | nv2;
+    } else if (0xdc00..0xe000).contains(&s) {
+        if f.dcache & 0xfff0000 != 0 {
+            let s = (s & 0x3ff) | ((f.dcache & 0xfff0000) >> 6);
+            f.dcache = nv2;
+            out[*n] = s;
+            *n += 1;
+        } else {
+            out[*n] = BAD;
+            *n += 1;
+            if !imap {
+                f.dcache = nv2;
+            }
+        }
+    } else if imap {
+        f.dcache = nv2;
+        if !(0x20..=0x7E).contains(&s) || s == b'&' as u32 {
+            out[*n] = s;
+        } else {
+            out[*n] = BAD;
+        }
+        *n += 1;
+    } else {
+        if f.dcache & 0xfff0000 != 0 {
+            out[*n] = BAD;
+            *n += 1;
+        }
+        f.dcache = nv2;
+        out[*n] = s;
+        *n += 1;
+    }
+}
+
+/// `mbfl_strcut` for encodings with no `cut` handler, no mblen table and no
+/// fixed character width
+fn strcut_legacy(e: Enc, st: &[u8], from: usize, length: usize) -> Vec<u8> {
+    let mut f = Scut::new(e.kind);
+    let q = st.len();
+
+    // search the start position; the drained output is discarded
+    for &b in &st[..from] {
+        f.dec_feed(b, false);
+    }
+
+    let mut p = from;
+    let length = length.min(q - p);
+
+    // the state of both filters plus the output position
+    let mut bk = (f.f.clone(), p, 0usize);
+    let mut ubk = bk.clone();
+
+    if length >= 20 {
+        // the constant was picked by php-src on heuristics alone
+        let r = p + length - 20;
+        while p < r {
+            f.dec_feed(st[p], true);
+            p += 1;
+        }
+        if f.out.len() > length {
+            f.f = ubk.0.clone();
+            p = ubk.1;
+            f.out.truncate(ubk.2);
+            bk = ubk.clone();
+        } else {
+            bk = (f.f.clone(), p, f.out.len());
+            f.flush();
+            if f.out.len() > length {
+                f.f = ubk.0.clone();
+                p = ubk.1;
+                f.out.truncate(ubk.2);
+                bk = ubk.clone();
+            } else {
+                f.f = bk.0.clone();
+                p = bk.1;
+                f.out.truncate(bk.2);
+            }
+        }
+    }
+
+    // detect the end position
+    while p < q {
+        f.dec_feed(st[p], true);
+        if f.out.len() > length {
+            f.f = bk.0.clone();
+            f.out.truncate(bk.2);
+            break;
+        }
+        p += 1;
+        ubk = (f.f.clone(), p, f.out.len());
+        f.flush();
+        if f.out.len() > length {
+            f.f = bk.0.clone();
+            f.out.truncate(bk.2);
+            break;
+        }
+        f.f = ubk.0.clone();
+        p = ubk.1;
+        f.out.truncate(ubk.2);
+        bk = ubk.clone();
+    }
+
+    f.f.mode = Mode::None;
+    f.flush();
+    f.out
+}
+
 fn mb_strcut(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 3, 4) else {
@@ -4603,6 +8037,8 @@ fn mb_strcut(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         | Kind::Ucs4
         | Kind::Ucs4Be
         | Kind::Ucs4Le
+        | Kind::SevenBit
+        | Kind::EightBit
         | Kind::Ascii => {
             let cl = match e.kind {
                 Kind::Ucs2 | Kind::Ucs2Be | Kind::Ucs2Le => 2,
@@ -4618,6 +8054,18 @@ fn mb_strcut(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             let len = len.min(st.len() - from);
             st[from..from + (len & !(cl - 1))].to_vec()
         }
+        // libmbfl only takes this path for the stateful encodings
+        Kind::Jis
+        | Kind::Iso2022Jp
+        | Kind::Iso2022Jp2004
+        | Kind::Iso2022JpMs
+        | Kind::Iso2022JpKddi
+        | Kind::Cp50220
+        | Kind::Cp50221
+        | Kind::Cp50222
+        | Kind::Iso2022Kr
+        | Kind::Utf7
+        | Kind::Utf7Imap => strcut_legacy(e, &st, from, len),
         _ => match mb_tables::mblen(e.kind) {
             Some(tab) => {
                 let (mut p, q) = (0usize, from);
@@ -4644,20 +8092,18 @@ fn mb_strcut(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                     st[start..p].to_vec()
                 }
             }
-            // stateful encodings (ISO-2022-JP): re-encode characters until the
-            // output would pass `len` bytes
+            // the remaining encodings have neither a `cut` handler nor an
+            // mblen table
             None => {
                 let len = len.min(st.len() - from);
                 let u = units(e, &st);
-                let m = mode(vm);
                 let first = u
                     .iter()
                     .position(|x| x.start + x.len > from)
                     .unwrap_or(u.len());
-                let mut enc = Encoder::new(e, m);
+                let mut enc = Encoder::new(e, mode(vm));
                 let mut out = Vec::new();
                 for x in &u[first..] {
-                    // bad input bytes produce no output in the filter chain
                     if x.cp == BAD {
                         continue;
                     }
@@ -5601,7 +9047,19 @@ fn mb_scrub(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// mbfl encodings without a fast `to_wchar` (`php_mb_is_unsupported_no_encoding`).
 fn ord_chr_supported(e: Enc) -> bool {
-    e.kind != Kind::Iso2022Jp && !matches!(e.name, "UTF-7" | "UTF7-IMAP")
+    !matches!(
+        e.kind,
+        Kind::Jis
+            | Kind::Iso2022Jp
+            | Kind::Iso2022Jp2004
+            | Kind::Iso2022JpMs
+            | Kind::Iso2022JpKddi
+            | Kind::Cp50220
+            | Kind::Cp50221
+            | Kind::Cp50222
+            | Kind::Utf7
+            | Kind::Utf7Imap
+    )
 }
 
 fn mb_ord(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -5756,6 +9214,8 @@ pub(crate) fn valid(enc: Enc, b: &[u8]) -> bool {
         // these encodings have a dedicated check function in libmbfl
         Kind::Utf7 => check_utf7(b, false),
         Kind::Utf7Imap => check_utf7(b, true),
+        Kind::Jis => check_jis(b),
+        Kind::Iso2022Jp => check_iso2022jp(b),
         _ => units(enc, b).iter().all(|u| !u.is_bad()),
     }
 }
@@ -6299,7 +9759,11 @@ impl<'a> Mime<'a> {
                     trial.push(w);
                 }
                 let flushed = trial.clone().finish();
-                if fits(transfer_size(&flushed, self.base64)) || (n == 1 && enc.out.is_empty()) {
+                // `tmppos == 0`: nothing accepted on this line yet. The ISO-2022
+                // encoders defer their bytes to `finish`, so `out` can be empty
+                // even after accepting characters.
+                let empty = enc.out.is_empty() && enc.buf.is_empty();
+                if fits(transfer_size(&flushed, self.base64)) || (n == 1 && empty) {
                     p += n;
                     if p == e {
                         transfer_encode(&flushed, &mut self.out, self.base64);
