@@ -28,10 +28,6 @@
  *
  * The JIS X 0208 table is `jisx0208_ucs_table` from unicode_table_jis.h, zero
  * padded to 8836 entries because php-rs indexes it as a full 94x94 grid.
- *
- * Known deviation: `MBLEN_UTF8` keeps 2 at 0xC0/0xC1 although php-src has had 1
- * there since 2011 (71a94c2225b). The value is preserved so regenerating does
- * not change behavior; see the override below.
  */
 
 if ($argc < 2) {

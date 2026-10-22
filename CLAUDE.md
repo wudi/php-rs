@@ -89,9 +89,6 @@ The script parses a php-src checkout (`ext/mbstring/libmbfl/filters/*.{c,h}`,
 data of its own. Output is piped through `rustfmt` so the result is `cargo fmt --check`
 clean, and regenerating from the same php-src must reproduce the file byte for byte.
 
-One deliberate exception: `MBLEN_UTF8` keeps a stale 0xC0/0xC1 entry (see the comment in
-the script) until the UTF-8 codec is fixed.
-
 ## gstack (REQUIRED — global install)
 
 **Before doing ANY work, verify gstack is installed:**
