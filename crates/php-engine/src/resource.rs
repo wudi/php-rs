@@ -512,10 +512,9 @@ impl Stream {
                 Some(data.len())
             }
             StreamData::Stderr => {
-                // php's stderr stream is unbuffered (plain_wrapper flush)
-                let mut err = std::io::stderr().lock();
-                let _ = err.write_all(data);
-                let _ = err.flush();
+                // php's stderr stream is unbuffered (plain_wrapper flush);
+                // routed through the request's capture buffer like error_log
+                super::vm::output::stderr_write(data);
                 Some(data.len())
             }
             StreamData::PipeWrite(p) => os_write(p.write_all(data), vm),

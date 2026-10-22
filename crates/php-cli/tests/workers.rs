@@ -130,7 +130,7 @@ fn workers_match_the_reference_concurrently() {
     for (i, (script, outcome)) in scripts.iter().zip(&got).enumerate() {
         let (want, status) = reference(&php, script);
         assert_eq!(
-            String::from_utf8_lossy(&outcome.output),
+            String::from_utf8_lossy(&outcome.merged()),
             String::from_utf8_lossy(&want),
             "worker output differs from the reference for {} (job {i})",
             script.display()
@@ -153,6 +153,14 @@ fn one_worker_reuses_no_state() {
         return;
     };
     let dir = scratch("reuse");
+    // two directories with different entries: a directory handle left over
+    // from the previous request would collide on resource id 1
+    for (sub, files) in [("ls-a", &["a1", "a2"][..]), ("ls-b", &["b1", "b2", "b3"])] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+        for f in files {
+            std::fs::write(dir.join(sub).join(f), "").unwrap();
+        }
+    }
     // A declares a class, sets a static, leaks a cyclic object and prints
     // handles; a fresh process must number them from 1 again.
     let a = write_script(
@@ -166,6 +174,11 @@ echo spl_object_id(new stdClass), " ", Once::$n, " ", function_exists("str_repea
 $GLOBALS["leak"] = "A";
 var_dump(isset($GLOBALS["leak"]));
 echo ini_get("precision"), " ", gc_status()["runs"], "\n";
+$d = opendir(__DIR__ . "/ls-a");
+$n = [];
+while (($e = readdir($d)) !== false) { $n[] = $e; }
+sort($n);
+echo implode(",", $n), "\n";
 "#,
     );
     let b = write_script(
@@ -178,6 +191,11 @@ class B2 { public $self; }
 $o = new B2; $o->self = $o; unset($o);
 gc_collect_cycles();
 echo gc_status()["runs"], " ", gc_status()["collected"], "\n";
+$d = opendir(__DIR__ . "/ls-b");
+$n = [];
+while (($e = readdir($d)) !== false) { $n[] = $e; }
+sort($n);
+echo implode(",", $n), "\n";
 "#,
     );
     let jobs = vec![job(&a), job(&b), job(&a), job(&b)];
@@ -185,7 +203,7 @@ echo gc_status()["runs"], " ", gc_status()["collected"], "\n";
     for (i, (script, outcome)) in [&a, &b, &a, &b].iter().zip(&got).enumerate() {
         let (want, status) = reference(&php, script);
         assert_eq!(
-            String::from_utf8_lossy(&outcome.output),
+            String::from_utf8_lossy(&outcome.merged()),
             String::from_utf8_lossy(&want),
             "request {i} on the reused worker differs from a fresh process ({})",
             script.display()
@@ -195,6 +213,57 @@ echo gc_status()["runs"], " ", gc_status()["collected"], "\n";
     // and the two runs of the same script are identical to each other
     assert_eq!(got[0], got[2]);
     assert_eq!(got[1], got[3]);
+}
+
+/// Two workers, two distinct warnings: each `Outcome` must carry only its own
+/// stderr (the pool never writes to the process's stderr itself).
+#[test]
+fn concurrent_workers_keep_their_stderr_separate() {
+    let Some(php) = ref_php() else {
+        eprintln!("skipping: no reference php at REF_PHP");
+        return;
+    };
+    let dir = scratch("stderr");
+    let a = write_script(&dir, "a.php", "<?php error_log('only-A'); echo \"a\\n\";");
+    let b = write_script(&dir, "b.php", "<?php error_log('only-B'); echo \"b\\n\";");
+    let jobs = vec![job(&a), job(&b), job(&a), job(&b)];
+    let got = Pool::new(2).run_all(&jobs);
+    for (i, (script, outcome)) in [&a, &b, &a, &b].iter().zip(&got).enumerate() {
+        let (want, _) = reference(&php, script);
+        assert_eq!(
+            String::from_utf8_lossy(&outcome.merged()),
+            String::from_utf8_lossy(&want),
+            "request {i} stderr+stdout differs from the reference"
+        );
+        let other = if i % 2 == 0 { "only-B" } else { "only-A" };
+        assert!(
+            !String::from_utf8_lossy(&outcome.stderr).contains(other),
+            "request {i} picked up the other worker's error_log"
+        );
+    }
+}
+
+/// A missing script must make the worker report "Could not open input file"
+/// into its own `Outcome` and exit 1 — the concurrency bug this guards against
+/// killed the process with SIGABRT (exit 134) instead.
+#[test]
+fn missing_files_never_abort_the_pool() {
+    let dir = scratch("missing");
+    let missing: Vec<PathBuf> = (0..4)
+        .map(|i| dir.join(format!("absent-{i}.php")))
+        .collect();
+    let mut pool = Pool::new(4);
+    for round in 0..10 {
+        let got = pool.run_all(&missing.iter().map(|p| job(p)).collect::<Vec<_>>());
+        for (i, o) in got.iter().enumerate() {
+            assert_eq!(o.status, 1, "round {round}, job {i}");
+            assert_eq!(
+                String::from_utf8_lossy(&o.stderr),
+                format!("Could not open input file: {}\n", missing[i].display()),
+                "round {round}, job {i}"
+            );
+        }
+    }
 }
 
 /// Throughput: N workers on N copies of a CPU-bound script should beat one
@@ -224,7 +293,7 @@ echo $n, " ", strlen(md5($s)), "\n";
     let t = std::time::Instant::now();
     let one = Pool::new(1).run_all(&[job(&empty)]);
     let startup = t.elapsed();
-    assert_eq!(one[0].output, b"");
+    assert_eq!(one[0].merged(), b"");
     println!("startup (thread + Vm + empty script): {startup:?}");
 
     let t = std::time::Instant::now();
@@ -271,7 +340,7 @@ echo $n, " ", strlen(md5($s)), "\n";
     // sanity: the reference agrees on the busy script
     let (want, _) = reference(&php, &busy);
     let got = Pool::new(1).run_all(&[job(&busy)]);
-    assert_eq!(got[0].output, want);
+    assert_eq!(got[0].merged(), want);
     let mut out = std::io::stdout();
     let _ = out.flush();
 }

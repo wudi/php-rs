@@ -14,11 +14,10 @@
 //!
 //! What is process-wide, as in php-fpm: the allocator counters
 //! (`php_engine::mem`, diagnostic only) and the tokio runtime (`Send + Sync`).
-//! Stderr is process-wide too: the engine writes `error_log()` and
-//! "Could not open input file" straight to the process's stderr, not into a
-//! request's `Outcome`. A real SAPI redirects that per request; that is a
-//! gap this pool does not close (the reference merges them, so the
-//! differential tests do not see it).
+//! Output and the error log are per request: [`build_vm`] redirects both into
+//! buffers the request owns, so two workers' `error_log()` and
+//! "Could not open input file" land in their own `Outcome`, never in each
+//! other's and never in the process's stderr.
 //!
 //! `shortcut: memory_limit is process-wide (mem::LIMIT), so every worker
 //! shares one limit and one usage counter — fine while php-fpm's real shape
