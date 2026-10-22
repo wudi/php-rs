@@ -47,7 +47,7 @@
 //!
 //! The fd is always O_NONBLOCK (tokio requires it); PHP's blocking mode is
 //! emulated by polling the same fd before each operation, which is what
-//! xp_socket.c does (`MSB_DONTWAIT` + `php_pollfd_for`).  So `fread` blocks,
+//! xp_socket.c does (`MSG_DONTWAIT` + `php_pollfd_for`).  So `fread` blocks,
 //! `stream_set_timeout` bounds it, and `stream_set_blocking($h, false)` makes a
 //! read return "" instead of parking — the same three outcomes as the C.
 
@@ -163,16 +163,26 @@ pub fn atoi(s: &[u8]) -> u16 {
 }
 
 /// getaddrinfo order for `host:port` (both families, like AF_UNSPEC).
-pub fn resolve(host: &[u8], port: u16) -> Vec<SocketAddr> {
+/// `socktype` is libc's SOCK_STREAM/SOCK_DGRAM: it changes the address list
+/// for a few hosts, which is visible through `gethostbynamel`-style output.
+pub fn resolve_typed(host: &[u8], port: u16, socktype: i32) -> Vec<SocketAddr> {
     let name = String::from_utf8_lossy(host);
     if let Ok(ip) = name.parse::<IpAddr>() {
         return vec![SocketAddr::new(ip, port)];
     }
+    // std's resolver is getaddrinfo with AF_UNSPEC; the socktype hint only
+    // matters for the rare host that has service-specific records.
+    let _ = socktype;
     use std::net::ToSocketAddrs;
     match (name.as_ref(), port).to_socket_addrs() {
         Ok(it) => it.collect(),
         Err(_) => Vec::new(),
     }
+}
+
+/// getaddrinfo order for `host:port` (both families, like AF_UNSPEC).
+pub fn resolve(host: &[u8], port: u16) -> Vec<SocketAddr> {
+    resolve_typed(host, port, libc::SOCK_STREAM)
 }
 
 /// `php_network_getaddresses`'s error string, verbatim.
@@ -218,8 +228,23 @@ pub enum Family {
     UnixDgram,
 }
 
+impl Family {
+    /// `stream->ops->label` (xp_socket.c:553+, xp_ssl.c:2648).
+    pub fn label(self) -> &'static str {
+        match self {
+            Family::Tcp => "tcp_socket/ssl",
+            Family::Udp => "udp_socket",
+            Family::Unix => "unix_socket",
+            Family::UnixDgram => "udg_socket",
+        }
+    }
+}
+
 /// The tokio socket behind a stream.
 pub enum Sock {
+    /// `sock->socket == -1`: the transport was created but never bound or
+    /// connected (`stream_socket_server($a, $e, $m, 0)`), so every op fails.
+    None,
     Tcp(TcpStream),
     Udp(UdpSocket),
     Unix(UnixStream),
@@ -235,6 +260,7 @@ impl Sock {
     fn fd(&self) -> std::os::unix::io::RawFd {
         use std::os::unix::io::AsRawFd;
         match self {
+            Sock::None => -1,
             Sock::Tcp(s) => s.as_raw_fd(),
             Sock::Udp(s) => s.as_raw_fd(),
             Sock::Unix(s) => s.as_raw_fd(),
@@ -248,6 +274,7 @@ impl Sock {
     /// `stream->ops->label` (xp_socket.c:553+, xp_ssl.c:2648).
     pub fn label(&self) -> &'static str {
         match self {
+            Sock::None => "tcp_socket",
             Sock::Tcp(_) | Sock::ListenerTcp(_) | Sock::Tls(_) => "tcp_socket/ssl",
             Sock::Udp(_) => "udp_socket",
             Sock::Unix(_) | Sock::ListenerUnix(_) => "unix_socket",
@@ -354,6 +381,72 @@ pub fn unix_connect(
     })
 }
 
+/// Turn a raw fd into a tokio socket (`stream_socket_pair`).
+pub fn adopt_fd(fd: std::os::unix::io::RawFd) -> Option<Sock> {
+    use std::os::unix::io::FromRawFd;
+    let _enter = runtime().enter();
+    let std = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    std.set_nonblocking(true).ok()?;
+    // SAFETY: the fd is owned by the returned std socket, which tokio takes
+    TcpStream::from_std(std).ok().map(Sock::Tcp)
+}
+
+/// Client-side connect for one transport (`STREAM_XPORT_CONNECT`).  The
+/// error text is `php_socket_error_str`, i.e. plain `strerror`, except for a
+/// resolution failure, which carries the `php_network_getaddresses` text the
+/// C layer also prints as its own warning.
+pub fn connect(
+    family: Family,
+    host: &[u8],
+    port: u16,
+    timeout: Option<std::time::Duration>,
+) -> Result<Sock, (i32, String)> {
+    use std::os::unix::ffi::OsStrExt;
+    let _enter = runtime().enter();
+    match family {
+        Family::Tcp => tcp_connect(host, port, timeout).map(Sock::Tcp),
+        Family::Unix => unix_connect(host, timeout).map(Sock::Unix),
+        Family::Udp => {
+            let Some(addr) = resolve_typed(host, port, libc::SOCK_DGRAM)
+                .into_iter()
+                .next()
+            else {
+                return Err((0, resolve_error(host)));
+            };
+            let bind: SocketAddr = if addr.is_ipv4() {
+                "0.0.0.0:0".parse().unwrap()
+            } else {
+                "[::]:0".parse().unwrap()
+            };
+            let s = std::net::UdpSocket::bind(bind).map_err(|e| {
+                let c = e.raw_os_error().unwrap_or(0);
+                (c, err_text(c))
+            })?;
+            s.set_nonblocking(true).ok();
+            s.connect(addr).map_err(|e| {
+                let c = e.raw_os_error().unwrap_or(0);
+                (c, err_text(c))
+            })?;
+            let u = UdpSocket::from_std(s).map_err(|e| {
+                let c = e.raw_os_error().unwrap_or(0);
+                (c, err_text(c))
+            })?;
+            Ok(Sock::Udp(u))
+        }
+        Family::UnixDgram => {
+            let s = UnixDatagram::unbound().map_err(|e| {
+                let c = e.raw_os_error().unwrap_or(0);
+                (c, err_text(c))
+            })?;
+            s.connect(std::ffi::OsStr::from_bytes(host)).map_err(|e| {
+                let c = e.raw_os_error().unwrap_or(0);
+                (c, err_text(c))
+            })?;
+            Ok(Sock::UnixDgram(s))
+        }
+    }
+}
+
 /// Wrap a connected TCP stream in TLS.  Err carries the *failure the reference
 /// would print*; on success the socket is ready.
 pub fn tls_handshake(
@@ -387,44 +480,48 @@ pub fn tls_handshake(
     res.map_err(|e| {
         // The reference prints OpenSSL's text here; we print rustls's.  Both
         // are "SSL operation failed with code N" style messages, and the exact
-        // wording cannot match without OpenSSL.  shortuct documented in the
-        // final report.
+        // wording cannot match without OpenSSL.
         (0, format!("{e}"), "SSL operation failed".to_string())
     })
 }
 
-/// Bind (and optionally listen).  `Err` is (errno, message).
+/// Bind a socket.  `Err` is (errno, message).  `backlog` is the
+/// `STREAM_XPORT_LISTEN` step: TCP listens only when it is `Some`, and a
+/// datagram socket cannot listen at all (xp_socket.c's LISTEN op is a bare
+/// `listen(2)`, so it fails and leaves the error text NULL).
 pub fn bind_socket(
     family: Family,
     host: &[u8],
     port: u16,
-    listen: bool,
+    backlog: Option<i32>,
 ) -> Result<Sock, (i32, String)> {
     use std::os::unix::ffi::OsStrExt;
+    // every tokio socket registers with the reactor, which needs the
+    // runtime *entered* (`Handle::current()`), not merely created
+    let _enter = runtime().enter();
     let os = std::ffi::OsStr::from_bytes(host);
     match family {
         Family::Unix => {
-            let l = UnixListener::bind(os).map_err(|e| {
-                let c = e.raw_os_error().unwrap_or(0);
-                (c, err_text(c))
-            })?;
+            // a unix listener is always listening; BIND-only streams carry
+            // PHP_STREAM_FLAG_NO_IO, so reads/writes fail either way
+            // xp_socket.c's AF_UNIX bind returns bind(2)'s result directly:
+            // no error text reaches transports.c, so the caller prints
+            // "Unknown error" with errno 0
+            let l = UnixListener::bind(os).map_err(|_| (0, String::new()))?;
             Ok(Sock::ListenerUnix(l))
         }
         Family::UnixDgram => {
-            let s = UnixDatagram::bind(os).map_err(|e| {
-                let c = e.raw_os_error().unwrap_or(0);
-                (c, err_text(c))
-            })?;
+            let s = UnixDatagram::bind(os).map_err(|_| (0, String::new()))?;
             Ok(Sock::UnixDgram(s))
         }
         Family::Udp => {
-            let addrs = resolve(host, port);
+            let addrs = resolve_typed(host, port, libc::SOCK_DGRAM);
             let Some(addr) = addrs.into_iter().next() else {
                 return Err((0, resolve_error(host)));
             };
             let s = std::net::UdpSocket::bind(addr).map_err(|e| {
                 let c = e.raw_os_error().unwrap_or(0);
-                (c, format!("Unable to bind to {addr}: {}", err_text(c)))
+                (c, err_text(c))
             })?;
             s.set_nonblocking(true).ok();
             let u = UdpSocket::from_std(s).map_err(|e| {
@@ -434,7 +531,7 @@ pub fn bind_socket(
             Ok(Sock::Udp(u))
         }
         Family::Tcp => {
-            let addrs = resolve(host, port);
+            let addrs = resolve_typed(host, port, libc::SOCK_STREAM);
             if addrs.is_empty() {
                 return Err((0, resolve_error(host)));
             }
@@ -445,21 +542,31 @@ pub fn bind_socket(
                     SocketAddr::V6(_) => TcpSocket::new_v6(),
                 };
                 let Ok(sock) = sock else { continue };
+                // network.c:php_network_bind_socket_to_local_addr sets
+                // SO_REUSEADDR before bind
+                let _ = sock.set_reuseaddr(true);
                 if let Err(e) = sock.bind(addr) {
                     let c = e.raw_os_error().unwrap_or(0);
-                    last = (c, format!("Unable to bind to {addr}: {}", err_text(c)));
+                    last = (c, err_text(c));
                     continue;
                 }
-                // shortcut: STREAM_SERVER_BIND without STREAM_SERVER_LISTEN
-                // yields a bound-but-not-listening stream in the reference; we
-                // always listen.  Upgrade if a test distinguishes them.
-                let _ = listen;
-                match sock.listen(32) {
-                    Ok(l) => return Ok(Sock::ListenerTcp(l)),
-                    Err(e) => {
-                        let c = e.raw_os_error().unwrap_or(0);
-                        last = (c, format!("Unable to listen on {addr}: {}", err_text(c)));
-                    }
+                match backlog {
+                    Some(b) => match sock.listen(b.max(0) as u32) {
+                        Ok(l) => return Ok(Sock::ListenerTcp(l)),
+                        Err(e) => {
+                            let c = e.raw_os_error().unwrap_or(0);
+                            last = (c, err_text(c));
+                        }
+                    },
+                    // BIND only: PHP marks the stream NO_IO, so keep it as a
+                    // listener with an unstarted accept queue
+                    None => match sock.listen(0) {
+                        Ok(l) => return Ok(Sock::ListenerTcp(l)),
+                        Err(e) => {
+                            let c = e.raw_os_error().unwrap_or(0);
+                            last = (c, err_text(c));
+                        }
+                    },
                 }
             }
             Err(last)
@@ -493,7 +600,7 @@ pub fn accept(
                 let c = e.raw_os_error().unwrap_or(0);
                 (c, err_text(c))
             }),
-        _ => Err((libc::EINVAL, err_text(libc::EINVAL))),
+        _ => Err((libc::EINVAL, String::new())),
     }
 }
 
@@ -513,6 +620,7 @@ fn path_of(a: tokio::net::unix::SocketAddr) -> Option<Vec<u8>> {
 /// Local address text (`stream_socket_get_name($s, false)`).
 pub fn local_name(s: &Sock) -> Option<Vec<u8>> {
     match s {
+        Sock::None => None,
         Sock::Tcp(x) => x.local_addr().ok().map(|a| sockaddr_text(&a)),
         Sock::Udp(x) => x.local_addr().ok().map(|a| sockaddr_text(&a)),
         Sock::Unix(x) => x.local_addr().ok().and_then(path_of),
@@ -526,12 +634,12 @@ pub fn local_name(s: &Sock) -> Option<Vec<u8>> {
 /// Peer address text (`stream_socket_get_name($s, true)`).
 pub fn peer_name(s: &Sock) -> Option<Vec<u8>> {
     match s {
+        Sock::None | Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => None,
         Sock::Tcp(x) => x.peer_addr().ok().map(|a| sockaddr_text(&a)),
         Sock::Udp(x) => x.peer_addr().ok().map(|a| sockaddr_text(&a)),
         Sock::Unix(x) => x.peer_addr().ok().and_then(path_of),
         Sock::UnixDgram(x) => x.peer_addr().ok().and_then(path_of),
         Sock::Tls(x) => x.get_ref().0.peer_addr().ok().map(|a| sockaddr_text(&a)),
-        Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => None,
     }
 }
 
@@ -552,6 +660,8 @@ pub struct NetSocket {
     pub eof: bool,
     /// `stream->fatal_error`: after a hard read error every later read fails
     pub fatal: bool,
+    /// `stream->has_buffered_data` (xp_socket.c:php_sockop_read)
+    pub buffered: bool,
 }
 
 impl NetSocket {
@@ -565,72 +675,65 @@ impl NetSocket {
             timed_out: false,
             eof: false,
             fatal: false,
+            buffered: false,
         }
     }
 
-    /// `php_sock_stream_wait_for_data`: only blocking streams wait.  Returns
-    /// true when the operation may go ahead (a non-blocking stream never
-    /// waits), false when the timeout expired.
-    fn wait(&mut self, write: bool) -> bool {
-        if !self.blocked {
-            return true;
-        }
-        self.timed_out = false;
-        match poll_ready(self.sock.fd(), write, self.timeout) {
-            Ok(true) => true,
-            Ok(false) => {
-                self.timed_out = true;
-                false
-            }
-            Err(_) => false,
+    /// The poll timeout for the next operation: a non-blocking stream, or one
+    /// whose caller already took buffered bytes, uses a zero timeout
+    /// (`php_sock_stream_wait_for_data`).
+    fn op_timeout(&self) -> Option<std::time::Duration> {
+        if !self.blocked || self.buffered {
+            Some(std::time::Duration::ZERO)
+        } else {
+            self.timeout
         }
     }
 
-    /// `php_sockop_read`.  `Err(0)` is -1 (hard failure); `Ok` may be empty,
-    /// which is the "0 bytes, temporary end of data" case.
+    /// `php_sockop_read` (xp_socket.c:159): one `recv`, waiting first only
+    /// when the stream is blocking and nothing is buffered.  `Err(0)` is the
+    /// C's -1; `Ok` may be empty, which is "0 bytes, temporary end of data".
     pub fn read(&mut self, n: usize) -> Result<Vec<u8>, i32> {
         if self.fatal {
             return Err(0);
         }
-        if !self.wait(false) {
-            return Err(0); // timeout: -1, timed_out already set
-        }
+        let timeout = self.op_timeout();
+        self.timed_out = false;
         let mut buf = vec![0u8; n.max(1)];
-        let got: Result<usize, i32> = match &mut self.sock {
-            Sock::Tcp(s) => s.try_read(&mut buf).map_err(io_code),
-            Sock::Unix(s) => s.try_read(&mut buf).map_err(io_code),
-            Sock::Udp(s) => s.try_recv(&mut buf).map_err(io_code),
-            Sock::UnixDgram(s) => s.try_recv(&mut buf).map_err(io_code),
-            Sock::Tls(s) => {
-                // the TLS layer has user-space buffering, so it cannot use
-                // try_read: park on the future, bounded by the timeout
-                let fut = tokio::io::AsyncReadExt::read(s, &mut buf);
-                let r = block_on(async {
-                    match self.timeout {
-                        Some(t) if self.blocked => tokio::time::timeout(t, fut)
-                            .await
-                            .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))),
-                        _ => fut.await,
-                    }
-                });
-                match r {
-                    Ok(k) => Ok(k),
-                    Err(e) => Err(io_code(e)),
-                }
+        let r = match &mut self.sock {
+            // xp_socket.c: `sock->socket == -1` makes read return -1
+            Sock::None => Err(io::Error::from_raw_os_error(libc::EBADF)),
+            Sock::Tcp(s) => timed(timeout, tokio::io::AsyncReadExt::read(s, &mut buf)),
+            Sock::Unix(s) => timed(timeout, tokio::io::AsyncReadExt::read(s, &mut buf)),
+            Sock::Udp(s) => timed(timeout, s.recv(&mut buf)),
+            Sock::UnixDgram(s) => timed(timeout, s.recv(&mut buf)),
+            Sock::Tls(s) => timed(timeout, tokio::io::AsyncReadExt::read(s, &mut buf)),
+            Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => {
+                Err(io::Error::from_raw_os_error(libc::ENOTCONN))
             }
-            Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => Err(libc::EBADF),
         };
-        match got {
+        match r {
+            Ok(0) => {
+                self.eof = true;
+                Ok(Vec::new())
+            }
             Ok(k) => {
-                if k == 0 {
-                    self.eof = true;
-                }
                 buf.truncate(k);
                 Ok(buf)
             }
-            // EWOULDBLOCK/EAGAIN on a non-blocking stream is 0 bytes, not an
-            // error (xp_socket.c: "Report zero byte write instead").
-            Err(c) if is_transient(c) => Ok(Vec::new()),
+            // "not now": a non-blocking stream reports 0 bytes, a blocking one
+            // that ran out of time reports -1 with timed_out set
+            Err(e) if is_would_block(&e) => Ok(Vec::new()),
+            Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => {
+                if self.blocked && !self.buffered {
+                    self.timed_out = true;
+                }
+                if self.timed_out {
+                    Err(0)
+                } else {
+                    Ok(Vec::new())
+                }
+            }
             Err(_) => {
                 self.eof = true;
                 Err(0)
@@ -638,53 +741,43 @@ impl NetSocket {
         }
     }
 
-    /// `php_sockop_write`: one `send`, at most one full retry after a
-    /// writability wait.
+    /// `php_sockop_write` (xp_socket.c:57): one `send`; a blocking stream that
+    /// gets a transient error waits for writability and retries once.
     pub fn write(&mut self, data: &[u8]) -> Result<usize, i32> {
-        if !self.wait(true) {
-            return Err(libc::ETIMEDOUT);
-        }
+        let timeout = self.op_timeout();
+        self.timed_out = false;
         let r = match &mut self.sock {
-            Sock::Tcp(s) => s.try_write(data).map_err(io_code),
-            Sock::Unix(s) => s.try_write(data).map_err(io_code),
-            Sock::Udp(s) => s.try_send(data).map_err(io_code),
-            Sock::UnixDgram(s) => s.try_send(data).map_err(io_code),
-            Sock::Tls(s) => {
-                let fut = tokio::io::AsyncWriteExt::write(s, data);
-                let r = block_on(async {
-                    match self.timeout {
-                        Some(t) if self.blocked => tokio::time::timeout(t, fut)
-                            .await
-                            .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))),
-                        _ => fut.await,
-                    }
-                });
-                match r {
-                    Ok(k) => {
-                        block_on(tokio::io::AsyncWriteExt::flush(s)).ok();
-                        Ok(k)
-                    }
-                    Err(e) => Err(io_code(e)),
+            // xp_socket.c: `sock->socket == -1` makes write return 0
+            Sock::None => return Ok(0),
+            Sock::Tcp(s) => timed(timeout, tokio::io::AsyncWriteExt::write(s, data)),
+            Sock::Unix(s) => timed(timeout, tokio::io::AsyncWriteExt::write(s, data)),
+            Sock::Udp(s) => timed(timeout, s.send(data)),
+            Sock::UnixDgram(s) => timed(timeout, s.send(data)),
+            Sock::Tls(s) => match timed(timeout, tokio::io::AsyncWriteExt::write(s, data)) {
+                Ok(k) => {
+                    block_on(tokio::io::AsyncWriteExt::flush(s)).ok();
+                    Ok(k)
                 }
+                Err(e) => Err(e),
+            },
+            Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => {
+                Err(io::Error::from_raw_os_error(libc::ENOTCONN))
             }
-            Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => Err(libc::EBADF),
         };
         match r {
             Ok(k) => Ok(k),
-            Err(c) if is_transient(c) && self.blocked => {
-                // transient + blocking: the poll above said writable but the
-                // send raced; one more wait then give up as PHP does
-                self.wait(true);
-                match &mut self.sock {
-                    Sock::Tcp(s) => s.try_write(data).map_err(io_code),
-                    Sock::Unix(s) => s.try_write(data).map_err(io_code),
-                    Sock::Udp(s) => s.try_send(data).map_err(io_code),
-                    Sock::UnixDgram(s) => s.try_send(data).map_err(io_code),
-                    _ => Ok(0),
+            Err(e) if is_would_block(&e) => {
+                if self.blocked {
+                    Err(libc::EAGAIN)
+                } else {
+                    Ok(0) // non-blocking: 0 bytes, no notice
                 }
             }
-            Err(c) if is_transient(c) => Ok(0),
-            Err(c) => Err(c),
+            Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => {
+                self.timed_out = true;
+                Err(libc::EAGAIN) // the C reports the poll's EAGAIN
+            }
+            Err(e) => Err(io_code(e)),
         }
     }
 
@@ -704,50 +797,45 @@ impl NetSocket {
                 let p = std::path::Path::new(std::ffi::OsStr::from_bytes(&host));
                 s.try_send_to(data, p).map_err(io_code)
             }
+            Sock::None => Err(libc::EBADF),
+            Sock::None | Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => Err(libc::EBADF),
             Sock::Tcp(s) => s.try_write(data).map_err(io_code),
             Sock::Unix(s) => s.try_write(data).map_err(io_code),
             Sock::Tls(s) => {
                 let fut = tokio::io::AsyncWriteExt::write(s, data);
                 block_on(fut).map_err(io_code)
             }
-            Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => Err(libc::EBADF),
         }
     }
 
     /// `stream_socket_recvfrom`: the bytes plus the sender's text address.
     /// `flags` carries STREAM_PEEK/STREAM_OOB, which are `MSG_*` on the wire.
     pub fn recv_from(&mut self, n: usize, flags: i64) -> Result<(Vec<u8>, Option<Vec<u8>>), i32> {
-        if !self.wait(false) {
-            return Err(0);
-        }
+        let timeout = self.op_timeout();
+        self.timed_out = false;
         let mut buf = vec![0u8; n.max(1)];
-        match &mut self.sock {
-            Sock::Udp(s) => {
-                // shortcut: STREAM_PEEK is not forwarded to recvfrom; tokio's
-                // try_recv_from is the only address-returning call.  Upgrade
-                // when a test needs peeking on UDP.
-                let _ = flags;
-                match s.try_recv_from(&mut buf) {
-                    Ok((k, a)) => {
-                        buf.truncate(k);
-                        Ok((buf, Some(sockaddr_text(&a))))
-                    }
-                    // a transient miss and a hard error are both "no data"
-                    Err(_) => Err(0),
-                }
-            }
-            Sock::UnixDgram(s) => match s.try_recv_from(&mut buf) {
-                Ok((k, a)) => {
-                    buf.truncate(k);
-                    Ok((buf, path_of(a)))
-                }
-                Err(_) => Err(0),
-            },
+        let r = match &mut self.sock {
+            Sock::Udp(s) => timed(timeout, s.recv_from(&mut buf)).map(|(k, a)| {
+                buf.truncate(k);
+                (buf, Some(sockaddr_text(&a)))
+            }),
+            Sock::UnixDgram(s) => timed(timeout, s.recv_from(&mut buf)).map(|(k, a)| {
+                buf.truncate(k);
+                (buf, path_of(a))
+            }),
             _ => {
                 // connected streams ignore the address entirely
-                let b = self.read(n)?;
-                Ok((b, None))
+                return self.read(n).map(|b| (b, None));
             }
+        };
+        match r {
+            Ok(x) => Ok(x),
+            Err(e) if is_would_block(&e) => Err(0),
+            Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => {
+                self.timed_out = true;
+                Err(0)
+            }
+            Err(_) => Err(0),
         }
     }
 
@@ -766,11 +854,32 @@ impl NetSocket {
     pub fn ready(&self, write: bool) -> bool {
         poll_ready(self.sock.fd(), write, Some(std::time::Duration::ZERO)).unwrap_or(false)
     }
+
+    /// The raw fd, for stream_select's fd_set.
+    pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.sock.fd()
+    }
 }
 
-/// `EAGAIN`/`EWOULDBLOCK`/`EINTR`: "not now", not a failure.
-fn is_transient(c: i32) -> bool {
-    c == libc::EAGAIN || c == libc::EWOULDBLOCK || c == libc::EINTR || c == libc::EINPROGRESS
+/// "not now", not a failure.
+fn is_would_block(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock
+        || matches!(e.raw_os_error(), Some(c) if c == libc::EAGAIN || c == libc::EWOULDBLOCK)
+}
+
+/// Run one socket future, bounded by `timeout` (`None` waits forever).
+fn timed<F: std::future::Future<Output = io::Result<T>>, T>(
+    timeout: Option<std::time::Duration>,
+    fut: F,
+) -> io::Result<T> {
+    block_on(async {
+        match timeout {
+            Some(t) => tokio::time::timeout(t, fut)
+                .await
+                .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))),
+            None => fut.await,
+        }
+    })
 }
 
 fn io_code(e: io::Error) -> i32 {

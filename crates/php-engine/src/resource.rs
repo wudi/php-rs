@@ -292,19 +292,26 @@ impl Stream {
                     break;
                 }
             }
+            // streams.c:800: bytes already copied out of the read buffer mean
+            // the next socket read must not wait for more (php_sockop_read
+            // polls with a zero timeout when has_buffered_data is set)
+            self.buffered = !out.is_empty();
             // fill the buffer with one chunk-sized OS read
             match self.fill_read_buffer(vm) {
-                Ok(0) => break, // EOF or temporary end of data
+                Ok(0) => {
+                    self.buffered = false;
+                    break; // EOF or temporary end of data
+                }
                 Ok(_) => {}
                 Err(_) if out.is_empty() => return Err(std::io::Error::last_os_error()),
                 Err(_) => break,
             }
+            if self.writepos > self.readpos {
+                let take = (n - out.len()).min(self.writepos - self.readpos);
+                out.extend_from_slice(&self.buffered_take(take));
+            }
             if !self.greedy() {
                 // just break anyway, to avoid greedy reads on pipes/sockets
-                if out.is_empty() {
-                    let take = n.min(self.writepos - self.readpos);
-                    out.extend_from_slice(&self.buffered_take(take));
-                }
                 break;
             }
         }
@@ -329,6 +336,10 @@ impl Stream {
                 self.readpos = 0;
                 self.writepos = 0;
             }
+            // xp_socket.c's php_sockop_read waits only when neither the
+            // caller copied buffered bytes (streams.c:800) nor an earlier
+            // read left data in stream->readbuf (streams.c:755)
+            s.buffered = self.buffered;
             let got = match s.read(CHUNK_SIZE) {
                 Ok(b) => {
                     let k = b.len();
@@ -505,22 +516,39 @@ impl Stream {
             StreamData::PipeWrite(p) => os_write(p.write_all(data), vm),
             StreamData::Duplex(f) => os_write(f.write_all(data), vm),
             StreamData::Popen { file, .. } => os_write(file.write_all(data), vm),
-            StreamData::Net(s) => match s.write(data) {
-                Ok(k) => Some(k),
-                Err(code) => {
-                    // php_sockop_write's E_NOTICE; EAGAIN/EINTR on a
-                    // non-blocking stream is a 0-byte write, not a failure
-                    if code != libc::EAGAIN && code != libc::EINTR {
-                        let fname = vm.current_function_name();
-                        vm.notice(format!(
-                            "{fname}(): Send of {} bytes failed with errno={code} {}",
-                            data.len(),
-                            super::builtins::streams::os_error_text(code)
-                        ));
+            // streams.c:1209 loops until the op has taken everything; a
+            // failed op with nothing written makes fwrite return false
+            StreamData::Net(s) => {
+                let mut done = 0;
+                let mut failed = false;
+                while done < data.len() {
+                    match s.write(&data[done..]) {
+                        Ok(0) => break,
+                        Ok(k) => done += k,
+                        Err(code) => {
+                            failed = true;
+                            // php_sockop_write's E_NOTICE; EAGAIN/EINTR on a
+                            // non-blocking stream is a 0-byte write
+                            if code != libc::EAGAIN && code != libc::EINTR {
+                                let fname = vm.current_function_name();
+                                vm.notice(format!(
+                                    "{fname}(): Send of {} bytes failed with errno={code} {}",
+                                    data.len() - done,
+                                    super::builtins::streams::os_error_text(code)
+                                ));
+                            }
+                            break;
+                        }
                     }
-                    Some(0)
                 }
-            },
+                // streams.c:1215 returns the op's own 0/negative result when
+                // nothing was written, so a 0-byte send is a 0-byte fwrite
+                if failed && done == 0 {
+                    None
+                } else {
+                    Some(done)
+                }
+            }
             StreamData::Memory {
                 buf,
                 pos,
@@ -635,6 +663,10 @@ impl Stream {
     pub fn tell(&mut self) -> Option<u64> {
         if self.position < 0 {
             return None; // the last seek failed: php reports -1/false
+        }
+        if let StreamData::Net(_) = self.data {
+            // a socket has no seek op, but streams.c tracks its position
+            return Some(self.position as u64);
         }
         if let StreamData::Memory {
             pos, spill: None, ..

@@ -37,6 +37,7 @@ pub mod reflection;
 pub mod scanf;
 pub mod serialize;
 pub mod signature;
+pub mod sockets;
 pub mod spl_array;
 pub mod spl_dllist;
 pub mod spl_fixed;
@@ -225,6 +226,7 @@ pub fn register(vm: &mut Vm) {
         pcre::FUNCS,
         exec::FUNCS,
         streams::FUNCS,
+        sockets::FUNCS,
         csv::FUNCS,
         fs::FUNCS,
         curl::FUNCS,

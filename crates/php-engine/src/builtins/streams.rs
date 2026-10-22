@@ -866,6 +866,22 @@ fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Long(-1);
     };
+    if matches!(s.data, StreamData::Net(_)) {
+        // streams.c:1546 falls through to the emulation, which only handles
+        // forward SEEK_CUR, so everything else warns
+        drop(s);
+        let offset = crate::vm::ops::to_long(&arg(args, 1));
+        let whence = if has_arg(args, 2) {
+            crate::vm::ops::to_long(&arg(args, 2))
+        } else {
+            0
+        };
+        if whence == 1 && offset >= 0 {
+            return Zval::Long(-1); // the read-based emulation hits eof
+        }
+        vm.warn("fseek(): Stream does not support seeking");
+        return Zval::Long(-1);
+    }
     let offset = crate::vm::ops::to_long(&arg(args, 1));
     let whence = if has_arg(args, 2) {
         crate::vm::ops::to_long(&arg(args, 2))
@@ -880,6 +896,11 @@ fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    if matches!(s.data, StreamData::Net(_)) {
+        drop(s);
+        vm.warn("rewind(): Stream does not support seeking");
+        return Zval::Bool(false);
+    }
     Zval::Bool(s.seek_sync(0, 0))
 }
 
@@ -901,6 +922,11 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be greater than or equal to 0");
         return Zval::Bool(false);
     }
+    if matches!(s.data, StreamData::Net(_)) {
+        drop(s);
+        vm.warn("ftruncate(): Can't truncate this stream!");
+        return Zval::Bool(false);
+    }
     Zval::Bool(s.truncate(size as u64))
 }
 
@@ -916,7 +942,12 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // the 3 defaults appear only when the ops' set_option does not implement
     // META_DATA_API: MEMORY, Input and Output. TEMP and RFC2397 answer OK
     // (memory.c:526), so they start straight from their meta array.
-    if !matches!(s.stream_type, "TEMP" | "RFC2397") {
+    if let StreamData::Net(n) = &s.data {
+        // xp_socket.c's META_DATA_API
+        a.set(Key::from("timed_out"), Zval::Bool(n.timed_out));
+        a.set(Key::from("blocked"), Zval::Bool(n.blocked));
+        a.set(Key::from("eof"), Zval::Bool(s.eof));
+    } else if !matches!(s.stream_type, "TEMP" | "RFC2397") {
         a.set(Key::from("timed_out"), Zval::Bool(false));
         a.set(Key::from("blocked"), Zval::Bool(true));
         a.set(Key::from("eof"), Zval::Bool(s.eof));
@@ -947,6 +978,8 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// for FIFOs and character devices, which is why a piped STDOUT is unseekable.
 fn is_seekable(s: &Stream) -> bool {
     match &s.data {
+        // the socket ops have no seek at all (xp_socket.c: `NULL, /* seek */`)
+        StreamData::Net(_) => false,
         StreamData::PipeRead(_)
         | StreamData::PipeWrite(_)
         | StreamData::Duplex(_)
