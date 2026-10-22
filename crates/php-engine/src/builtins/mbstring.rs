@@ -1972,6 +1972,86 @@ fn utf7_direct(w: u32) -> bool {
             || can_end_base64(w as u8))
 }
 
+/// libiconv's UTF-7 encoder (`citrus_utf7`), which iconv uses instead of
+/// `mb_wchar_to_utf7`. It differs from mbstring's in three places: `+` is the
+/// only special byte and `+-` escapes it, U+0000 is Base64 data rather than
+/// direct, and a section is only closed with `-` when the next byte would read
+/// back as Base64 data — a Base64 digit or `-`, exactly the set the section
+/// would otherwise swallow. At end of input that means the trailing `-`
+/// appears only when the run ends on a padding digit.
+///
+/// The second return value is the length of the end-of-input flush (a padding
+/// digit plus the `-`), which `iconv_mime_encode` budgets apart from the run.
+pub(crate) fn utf7_libiconv(cps: &[u32]) -> (Vec<u8>, usize) {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // `FindLen(EI, c) >= 0` in citrus: a Base64 digit (including `+` and
+    // `-`) would read back as more section data. The section enders
+    // (`space`, `?`, ...) end it by themselves and need no `-`.
+    let close = |w: u32| {
+        w < 0x80
+            && ((w as u8).is_ascii_alphanumeric()
+                || w == b'+' as u32
+                || w == b'/' as u32
+                || w == b'-' as u32)
+    };
+    let mut out = Vec::with_capacity(cps.len() + cps.len() / 3 + 4);
+    // inside a Base64 section, with 0, 2 or 4 pending bits in `cache`
+    let (mut b64, mut nbits, mut cache) = (false, 0u32, 0u64);
+    for &w in cps {
+        // direct in citrus's sense: the Base64 set plus the section enders,
+        // U+0000 excluded; `+` is special and written as the `+-` escape
+        if w < 0x80
+            && (w == b'+' as u32
+                || (w as u8).is_ascii_alphanumeric()
+                || w == b'/' as u32
+                || w == b'-' as u32
+                || can_end_base64(w as u8))
+        {
+            if b64 {
+                if nbits != 0 {
+                    out.push(T[((cache << (6 - nbits)) & 0x3F) as usize]);
+                }
+                if close(w) {
+                    out.push(b'-');
+                }
+                b64 = false;
+                nbits = 0;
+                cache = 0;
+            }
+            out.push(w as u8);
+            if w == b'+' as u32 {
+                out.push(b'-');
+            }
+            continue;
+        }
+        if !b64 {
+            out.push(b'+');
+            b64 = true;
+        }
+        let (bits, add) = if w > 0xFFFF {
+            let v = w - 0x10000;
+            let pair = ((0xD800 + (v >> 10)) << 16) | (0xDC00 + (v & 0x3FF));
+            (((cache << 32) | pair as u64), 32)
+        } else {
+            (((cache << 16) | w as u64), 16)
+        };
+        let mut n = nbits + add;
+        while n >= 6 {
+            out.push(T[((bits >> (n - 6)) & 0x3F) as usize]);
+            n -= 6;
+        }
+        nbits = n;
+        cache = bits & ((1u64 << n) - 1);
+    }
+    let mut trailer = 0;
+    if b64 && nbits != 0 {
+        out.push(T[((cache << (6 - nbits)) & 0x3F) as usize]);
+        out.push(b'-');
+        trailer = 2;
+    }
+    (out, trailer)
+}
+
 /// `decode_base64` of the fast decoder: a 6-bit value, or DASH/DIRECT/ASCII/
 /// ILLEGAL for a byte which ends the section.
 fn utf7_b64(c: u8, imap: bool) -> u8 {

@@ -101,8 +101,96 @@ fn base_name(raw: &[u8]) -> &[u8] {
     }
 }
 
-/// `iconv_open`'s lookup: mbstring's tables plus the libiconv-only aliases.
+/// Names mbstring knows but `iconv_open` rejects. libiconv's converter set is
+/// smaller than mbstring's — no pseudo-codecs (HTML-ENTITIES, BASE64,
+/// Quoted-Printable), no mobile-phone encodings, no Apple Shift_JIS — and a
+/// handful of spellings differ (`EUC_JP` vs `EUC-JP`, `UCS2` vs `UCS-2`, the
+/// `gb-18030` variant, `CP-1251` with its dash). Everything else mbstring
+/// names is also a libiconv alias.
+fn iconv_rejects(name: &[u8]) -> bool {
+    const EXACT: &[&[u8]] = &[
+        b"7bit",
+        b"8bit",
+        b"binary",
+        b"base64",
+        b"uuencode",
+        b"html",
+        b"html-entities",
+        b"quoted-printable",
+        b"qprint",
+        b"euc",
+        b"euc_jp",
+        b"euc_cn",
+        b"euc_kr",
+        b"euc_tw",
+        b"euc-jp-2004",
+        b"euc_jp-2004",
+        b"jis",
+        b"jis-ms",
+        b"utf7-imap",
+        b"mutf-7",
+        b"ucs2",
+        b"ucs4",
+        b"utf32",
+        b"gb-18030",
+        b"gb-18030-2000",
+        b"gb18030-2022",
+        b"cp50220raw",
+        b"cp50220-raw",
+        b"cp-1251",
+        b"cp-1254",
+        b"cp-850",
+        b"cp-866",
+        b"cp-936",
+        b"macjapanese",
+        b"x-mac-japanese",
+        b"armscii8",
+        b"koi8r",
+        b"koi8u",
+        b"iso2022jpms",
+        b"iso-2022-jp-ms",
+        b"sjis-2004",
+        b"ibm-367",
+        b"ibm-850",
+        b"ibm-866",
+        b"byte2be",
+        b"byte2le",
+        b"byte4be",
+        b"byte4le",
+        b"x-euc-cn",
+        b"x-euc-jp",
+        b"x-euc-kr",
+        b"x-euc-tw",
+        b"shift_jis-imode",
+        b"shift_jis-kddi",
+        b"shift_jis-softbank",
+    ];
+    let n: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
+    EXACT.contains(&n.as_slice())
+        || n.starts_with(b"sjis-docomo")
+        || n.starts_with(b"sjis-kddi")
+        || n.starts_with(b"sjis-softbank")
+        || n.starts_with(b"sjis-mac")
+        || n.starts_with(b"sjis-mobile#")
+        || n.starts_with(b"sjis2004")
+        || n.starts_with(b"utf-8-docomo")
+        || n.starts_with(b"utf-8-kddi")
+        || n.starts_with(b"utf-8-softbank")
+        || n.starts_with(b"utf-8-mobile#")
+        || n.starts_with(b"utf8-docomo")
+        || n.starts_with(b"utf8-kddi")
+        || n.starts_with(b"utf8-softbank")
+        || n.starts_with(b"x-sjis")
+        || n.starts_with(b"iso-2022-jp-kddi")
+        || n.starts_with(b"iso-2022-jp-mobile#")
+}
+
+/// `iconv_open`'s lookup: mbstring's tables, minus the names libiconv lacks,
+/// plus the libiconv-only aliases.
 fn lookup_iconv(name: &[u8]) -> Option<Enc> {
+    if iconv_rejects(name) {
+        return None;
+    }
     if let Some(e) = mbstring::lookup(name) {
         return Some(e);
     }
@@ -112,6 +200,8 @@ fn lookup_iconv(name: &[u8]) -> Option<Enc> {
         ("KS_C_5601-1987", "EUC-KR"),
         ("KSC_5601", "EUC-KR"),
         ("ISO-IR-149", "EUC-KR"),
+        ("UNICODE-1-1-UTF-7", "UTF-7"),
+        ("csUnicode11UTF7", "UTF-7"),
         // shortcut: Windows-1258 differs from Windows-1252 only in the
         // 0xC0..0xFF range; the iconv tests only use its ASCII subset, so map
         // the whole thing onto Windows-1252 until a Vietnamese test needs it
@@ -231,7 +321,7 @@ fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Vec<u8>>, IEr
                 } else {
                     vec![cp]
                 };
-                mbstring::encode_cps_counted(tenc, &text, mbstring::Mode::None).1 == 0
+                encode_iconv(tenc, &text).1 == 0
             })
             .collect()
     } else {
@@ -242,6 +332,37 @@ fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Vec<u8>>, IEr
         return (None, IErr::IllegalSeq);
     }
     (Some(bytes), IErr::Success)
+}
+
+/// Encode `cps` into `enc` the way iconv's converter does; the second value
+/// is the error count.
+///
+/// UTF-7 is the one encoding whose iconv codec is not mbstring's: libiconv's
+/// citrus module encodes U+0000, escapes `+` as `+-` and writes the closing
+/// `-` only when the next byte would read back as Base64 data, so it needs its
+/// own encoder (`utf7_word`). Everything else goes through the shared one.
+fn encode_iconv(enc: Enc, cps: &[u32]) -> (Vec<u8>, usize) {
+    match utf7_word(enc, cps) {
+        Some(Some(w)) => (w.0, 0),
+        Some(None) => (Vec::new(), 1),
+        None => mbstring::encode_cps_counted(enc, cps, mbstring::Mode::None),
+    }
+}
+
+/// `Some` when `enc` is UTF-7: the word's bytes and its flush tail, or `None`
+/// for a codepoint libiconv cannot encode (a surrogate or above U+10FFFF,
+/// reachable only through `//TRANSLIT`).
+fn utf7_word(enc: Enc, cps: &[u32]) -> Option<Option<(Vec<u8>, usize)>> {
+    if enc.kind != Kind::Utf7 {
+        return None;
+    }
+    if cps
+        .iter()
+        .any(|&c| (0xD800..0xE000).contains(&c) || c > 0x10FFFF)
+    {
+        return Some(None);
+    }
+    Some(Some(mbstring::utf7_libiconv(cps)))
 }
 
 /// Encode `cps` into `enc`, transliterating first when asked. `false` means
@@ -259,7 +380,7 @@ fn encode_cps(enc: Enc, cps: &[u32], translit: bool) -> (Vec<u8>, bool) {
         }
     }
     // one call, so a stateful target (ISO-2022) keeps its shift state
-    let (b, e) = mbstring::encode_cps_counted(enc, &text, mbstring::Mode::None);
+    let (b, e) = encode_iconv(enc, &text);
     (b, e == 0)
 }
 
@@ -1156,6 +1277,26 @@ fn flush_len(enc: Enc, bytes: &[u8]) -> usize {
     }
 }
 
+/// Encode `cps` for one encoded word, returning the bytes and how many of
+/// the trailing ones the end-of-input flush produced — ISO-2022's reset
+/// sequence, UTF-7's closing `-` (and its padding digit). `None` means a
+/// character could not be converted (EILSEQ).
+///
+/// iconv converts the whole run in one call and only then writes the flush,
+/// so the flush bytes are the *tail* of `encode_iconv`'s output rather than a
+/// separate buffer.
+fn encode_word(enc: Enc, cps: &[u32]) -> Option<(Vec<u8>, usize)> {
+    if let Some(w) = utf7_word(enc, cps) {
+        return w;
+    }
+    let (b, e) = mbstring::encode_cps_counted(enc, cps, mbstring::Mode::None);
+    if e > 0 {
+        return None;
+    }
+    let flush = flush_len(enc, &b);
+    Some((b, flush))
+}
+
 fn base64_encode(b: &[u8]) -> Vec<u8> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
@@ -1233,17 +1374,13 @@ fn mime_encode(
                 return Err(IErr::TooBig);
             }
             let remaining = cps.len() - start;
+            // `out_reserved` keeps 4 bytes for the flush, which iconv writes
+            // after the payload has filled the rest: only the converted part
+            // is limited by `out_size - out_reserved`, and the shift-out
+            // sequence then has to fit in the 4 bytes held back
             let fits = |n: usize| {
-                let (bytes, errs) = mbstring::encode_cps_counted(
-                    out_enc,
-                    &cps[start..start + n],
-                    mbstring::Mode::None,
-                );
-                // the reset sequence is produced by the flush pass, so it is
-                // budgeted separately from `out_size - out_reserved`
-                let flush = flush_len(out_enc, &bytes);
-                (errs == 0 && bytes.len() <= out_size && bytes.len() - flush <= out_size - 4)
-                    .then_some((n, bytes))
+                let (bytes, trailer) = encode_word(out_enc, &cps[start..start + n])?;
+                (bytes.len() - trailer <= out_size - 4 && trailer <= 4).then_some((n, bytes))
             };
             // gallop from 1, then bisect the gap: probing the midpoint of the
             // whole remaining input first costs O(n^2) over the value's words
@@ -1289,25 +1426,32 @@ fn mime_encode(
             out.extend_from_slice(&enc);
             char_cnt -= enc.len();
         } else {
+            // iconv converts with its shift state carried across the run and
+            // writes the flush sequence into the same word, so the whole
+            // prefix is encoded at once here too — encoding a codepoint at a
+            // time would restart an ISO-2022 or UTF-7 section on every one.
             let out_size = char_cnt - 2;
+            let qp_len =
+                |b: &[u8]| -> usize { b.iter().map(|&x| QP_TABLE[x as usize] as usize).sum() };
             let mut n = 0usize;
             let mut bytes = Vec::new();
-            while start + n < cps.len() {
-                let (b, errs) = mbstring::encode_cps_counted(
-                    out_enc,
-                    &cps[start + n..start + n + 1],
-                    mbstring::Mode::None,
-                );
-                if errs > 0 {
+            for k in 1..=cps.len() - start {
+                let Some((b, trailer)) = encode_word(out_enc, &cps[start..start + k]) else {
                     return Err(IErr::IllegalSeq);
-                }
-                let need: usize = b.iter().map(|&x| QP_TABLE[x as usize] as usize).sum();
-                let used: usize = bytes.iter().map(|&x| QP_TABLE[x as usize] as usize).sum();
-                if used + need > out_size {
+                };
+                let converted = &b[..b.len() - trailer];
+                if qp_len(converted) > out_size {
+                    // the encoded prefix only grows, so stop at the first miss
                     break;
                 }
-                bytes.extend_from_slice(&b);
-                n += 1;
+                n = k;
+                // the flush shares the output buffer here: when it does not
+                // fit, iconv has already filled the word and drops it
+                bytes = if qp_len(&b) <= out_size {
+                    b
+                } else {
+                    converted.to_vec()
+                };
             }
             if n == 0 {
                 return Err(IErr::Unknown);
