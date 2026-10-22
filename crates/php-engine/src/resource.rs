@@ -35,6 +35,8 @@ pub enum StreamData {
         file: std::fs::File,
         fp: PopenFp,
     },
+    /// A tokio-owned socket (`net.rs`): tcp/udp/unix/udg, or TLS over TCP.
+    Net(crate::net::NetSocket),
 }
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
@@ -166,6 +168,9 @@ pub struct Stream {
     pub writepos: usize,
     /// the bytes the last `ops_read` produced; moved into `rbuf` on success
     pub pending_read: Option<Vec<u8>>,
+    /// `stream->has_buffered_data` (streams.c): a socket only waits for data
+    /// when this is set and the read buffer is empty.
+    pub buffered: bool,
 }
 
 /// The chunk size streams.c uses for its read buffer (`FG(def_chunk_size)`),
@@ -213,6 +218,17 @@ impl Stream {
             StreamData::PipeRead(p) => p.read(&mut buf),
             StreamData::Duplex(f) => f.read(&mut buf),
             StreamData::Popen { file, .. } => file.read(&mut buf),
+            StreamData::Net(sock) => match sock.read(n) {
+                Ok(b) => {
+                    let k = b.len();
+                    buf[..k].copy_from_slice(&b);
+                    Ok(k)
+                }
+                // -1: the error is not an errno here (a timeout is reported
+                // through stream_get_meta_data, not a notice), so report a
+                // code the notice path suppresses
+                Err(_) => Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+            },
             StreamData::Memory {
                 buf: m, pos, spill, ..
             } => {
@@ -297,7 +313,36 @@ impl Stream {
 
     /// `_php_stream_fill_read_buffer` for an unfiltered stream (streams.c:690):
     /// move the live bytes down and read one chunk into the tail.
+    ///
+    /// A socket has no `plain_wrapper` error reporting: `php_sockop_read`
+    /// reports a timeout through `timed_out` and a hard error through `eof`,
+    /// never through a notice.  Ticking `buffered` also keeps the
+    /// "has buffered data" branch of `php_sockop_read` fed.
     fn fill_read_buffer(&mut self, vm: &mut Vm) -> std::io::Result<usize> {
+        if let StreamData::Net(s) = &mut self.data {
+            if self.writepos > self.readpos {
+                self.rbuf.drain(..self.readpos);
+                self.writepos -= self.readpos;
+                self.readpos = 0;
+            } else {
+                self.rbuf.clear();
+                self.readpos = 0;
+                self.writepos = 0;
+            }
+            let got = match s.read(CHUNK_SIZE) {
+                Ok(b) => {
+                    let k = b.len();
+                    self.rbuf.extend_from_slice(&b);
+                    k
+                }
+                Err(_) => {
+                    self.eof = true;
+                    return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+                }
+            };
+            self.writepos += got;
+            return Ok(got);
+        }
         if self.writepos > self.readpos {
             self.rbuf.drain(..self.readpos);
             self.writepos -= self.readpos;
@@ -460,6 +505,22 @@ impl Stream {
             StreamData::PipeWrite(p) => os_write(p.write_all(data), vm),
             StreamData::Duplex(f) => os_write(f.write_all(data), vm),
             StreamData::Popen { file, .. } => os_write(file.write_all(data), vm),
+            StreamData::Net(s) => match s.write(data) {
+                Ok(k) => Some(k),
+                Err(code) => {
+                    // php_sockop_write's E_NOTICE; EAGAIN/EINTR on a
+                    // non-blocking stream is a 0-byte write, not a failure
+                    if code != libc::EAGAIN && code != libc::EINTR {
+                        let fname = vm.current_function_name();
+                        vm.notice(format!(
+                            "{fname}(): Send of {} bytes failed with errno={code} {}",
+                            data.len(),
+                            super::builtins::streams::os_error_text(code)
+                        ));
+                    }
+                    Some(0)
+                }
+            },
             StreamData::Memory {
                 buf,
                 pos,
