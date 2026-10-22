@@ -1143,6 +1143,31 @@ pub fn register_stdio(vm: &mut Vm) {
     }
 }
 
+/// The global wrapper hash in registration order (`url_stream_wrappers_hash`).
+pub const BUILTIN_WRAPPERS: &[&str] = &[
+    "https",
+    "ftps",
+    "compress.zlib",
+    "compress.bzip2",
+    "php",
+    "file",
+    "glob",
+    "data",
+    "http",
+    "ftp",
+    "phar",
+    "zip",
+];
+
+/// `stream_get_wrappers`: the volatile wrapper hash in registration order.
+fn stream_get_wrappers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let mut arr = ZArray::new();
+    for w in &vm.ext.wrappers {
+        arr.push(Zval::Str(w.clone()));
+    }
+    Zval::arr(arr)
+}
+
 use std::os::unix::ffi::OsStrExt;
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
@@ -1162,5 +1187,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ftruncate", ftruncate),
     ("stream_get_contents", stream_get_contents),
     ("stream_get_meta_data", stream_get_meta_data),
+    // basic_functions_arginfo.h: a raw fentry alias of stream_get_meta_data
+    ("socket_get_status", stream_get_meta_data),
     ("stream_is_local", stream_is_local),
+    ("stream_get_wrappers", stream_get_wrappers),
 ];

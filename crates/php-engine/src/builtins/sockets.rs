@@ -305,7 +305,7 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         Some(ctx)
     };
-    let shown = String::from_utf8_lossy(&addr).into_owned();
+    let shown = shown_name(&addr);
     let (fam, tls, rest) = match split_tls(&addr) {
         Ok(x) => x,
         Err(e) => {
@@ -407,7 +407,7 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         Some(ctx)
     };
-    let shown = String::from_utf8_lossy(&addr).into_owned();
+    let shown = shown_name(&addr);
     let fail = |vm: &mut Vm, args: &mut [Zval], code: i32, msg: &str| -> Zval {
         vm.warn(format!(
             "stream_socket_server(): Unable to connect to {shown} ({})",
@@ -640,6 +640,12 @@ fn stream_socket_pair(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
+/// The address as a warning prints it: `%s` over a C string stops at a NUL.
+fn shown_name(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
 /// `fsockopen` / `pfsockopen` (ext/standard/fsock.c).
 fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
     let host = vm.zval_to_bytes_silent(&arg(args, 0));
@@ -669,7 +675,7 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
     } else {
         host.clone()
     };
-    let shown = String::from_utf8_lossy(&host).into_owned();
+    let shown = shown_name(&host);
     // a live persistent id is handed back before the address is even parsed
     let pid = persistent.then(|| format!("pfsockopen__{shown}:{port}"));
     if let Some(id) = &pid

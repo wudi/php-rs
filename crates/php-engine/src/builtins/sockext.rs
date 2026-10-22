@@ -14,7 +14,7 @@ use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
-use crate::resource::{ResourceKind, StreamData, make_resource, stream_of};
+use crate::resource::{ResourceKind, StreamData, make_resource};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -530,8 +530,11 @@ fn socket_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     with_sock(&o, |st| {
-        // an imported/exported stream owns the fd through its own resource
-        if st.zstream.is_none() && st.fd >= 0 {
+        // an imported/exported stream owns the fd through its own resource;
+        // sockets.c:883 frees it (KEEP_RSRC), closing the fd
+        if let Some(Zval::Resource(r)) = &st.zstream {
+            *r.kind.borrow_mut() = ResourceKind::Closed;
+        } else if st.fd >= 0 {
             unsafe { libc::close(st.fd) };
         }
         st.zstream = None;
@@ -2441,39 +2444,1123 @@ fn socket_addrinfo_explain(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
+// ---------------------------------------------------------------------------
+// sendmsg/recvmsg (ext/sockets/sendrecvmsg.c, conversions.c)
+// ---------------------------------------------------------------------------
+
+/// The ancillary registry (sendrecvmsg.c:init_ancillary_registry): what this
+/// platform registers, and how big one message of each is.
+#[derive(Clone, Copy)]
+enum AncData {
+    /// `struct in6_pktinfo`
+    In6Pktinfo,
+    /// a bare native int (IPV6_HOPLIMIT, IPV6_TCLASS)
+    Int,
+    /// SCM_RIGHTS: `var` is the size of one fd
+    FdArray,
+}
+
+#[derive(Clone, Copy)]
+struct AncEntry {
+    size: usize,
+    var: usize,
+    data: AncData,
+}
+
+fn anc_entry(level: libc::c_int, ty: libc::c_int) -> Option<AncEntry> {
+    let e = match (level, ty) {
+        (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => AncEntry {
+            size: std::mem::size_of::<libc::in6_pktinfo>(),
+            var: 0,
+            data: AncData::In6Pktinfo,
+        },
+        (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) => AncEntry {
+            size: 4,
+            var: 0,
+            data: AncData::Int,
+        },
+        (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => AncEntry {
+            size: 4,
+            var: 0,
+            data: AncData::Int,
+        },
+        (libc::SOL_SOCKET, libc::SCM_RIGHTS) => AncEntry {
+            size: 0,
+            var: std::mem::size_of::<libc::c_int>(),
+            data: AncData::FdArray,
+        },
+        _ => return None,
+    };
+    Some(e)
+}
+
+/// `CMSG_SPACE` as a size_t (the C macro does not truncate to `c_uint`).
+fn cmsg_space(len: usize) -> usize {
+    let hdr = (std::mem::size_of::<libc::cmsghdr>() + 3) & !3;
+    hdr + ((len + 3) & !3)
+}
+
+/// `CMSG_LEN`.
+fn cmsg_len(len: usize) -> usize {
+    ((std::mem::size_of::<libc::cmsghdr>() + 3) & !3) + len
+}
+
 /// `socket_cmsg_space`: `CMSG_SPACE`, 0 for an unknown level/type.
 fn socket_cmsg_space(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let level = to_i64(&arg(args, 0)) as libc::c_int;
-    let ty = to_i64(&arg(args, 1)) as libc::c_int;
-    let num = if has_arg(args, 2) {
-        to_i64(&arg(args, 2))
-    } else {
-        0
-    };
+    let mut lv = [0i64; 3];
+    for (i, l) in lv.iter_mut().enumerate() {
+        if i == 2 && !has_arg(args, 2) {
+            continue;
+        }
+        let v = vm.to_long_cast(&arg(args, i));
+        if v < i32::MIN as i64 || v > i32::MAX as i64 {
+            vm.arg_value_error(i + 1, "must be between -2147483648 and 2147483647");
+            return Zval::Null;
+        }
+        *l = v;
+    }
+    let (level, ty, num) = (lv[0] as libc::c_int, lv[1] as libc::c_int, lv[2]);
     if num < 0 {
         vm.arg_value_error(3, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    let data = match (level, ty) {
-        (libc::SOL_SOCKET, libc::SCM_RIGHTS) => (num as usize) * std::mem::size_of::<libc::c_int>(),
-        (libc::SOL_SOCKET, libc::SCM_CREDS) => 0,
-        (libc::IPPROTO_IP, libc::IP_PKTINFO) => std::mem::size_of::<libc::in_pktinfo>(),
-        (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => std::mem::size_of::<libc::in6_pktinfo>(),
-        (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) => std::mem::size_of::<libc::c_int>(),
-        (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => std::mem::size_of::<libc::c_int>(),
-        _ => return Zval::Null,
+    let Some(e) = anc_entry(level, ty) else {
+        vm.value_error(format!(
+            "Pair level {level} and/or type {ty} is not supported"
+        ));
+        return Zval::Null;
     };
-    // CMSG_SPACE: cmsghdr + data, aligned
-    let hdr = std::mem::size_of::<libc::cmsghdr>();
-    let align = std::mem::size_of::<usize>();
-    let space = ((hdr + data) + align - 1) & !(align - 1);
-    Zval::Long(space as i64)
+    let mut size = e.size as u64;
+    if e.var > 0 {
+        let rem = i64::MAX as u64 - e.size as u64;
+        let n_max = rem / e.var as u64;
+        let total = e.size as u64 + num as u64 * e.var as u64;
+        if num as u64 > n_max
+            || cmsg_space(total as usize) as u64 > i64::MAX as u64
+            || (cmsg_space(total as usize) as u64) < total
+        {
+            vm.arg_value_error(3, "is too large");
+            return Zval::Null;
+        }
+        size = total;
+    }
+    Zval::Long(cmsg_space(size as usize) as i64)
 }
 
-fn not_implemented(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let name = vm.current_function_name();
-    vm.plain_error(format!("{name}() is not implemented in php-rs"));
-    Zval::Null
+/// One conversion failure (`struct err_s`): the key path and the message.
+struct Conv {
+    keys: Vec<String>,
+    /// the failing path and error text, None while no error has been raised
+    err: Option<(String, String)>,
+}
+
+impl Conv {
+    fn new() -> Conv {
+        Conv {
+            keys: vec!["msghdr".to_string()],
+            err: None,
+        }
+    }
+    fn fail(&mut self, msg: impl Into<String>) {
+        if self.err.is_none() {
+            // the C formats err->msg with the path it has at failure time
+            self.err = Some((self.path(), msg.into()));
+        }
+    }
+    fn path(&self) -> String {
+        self.keys.join(" > ")
+    }
+    /// `err_msg_dispose`: the warning the C prints for a failed conversion.
+    fn dispose(&self, vm: &mut Vm) {
+        if let Some((path, m)) = &self.err {
+            conv_warn(vm, path, m);
+        }
+    }
+}
+
+/// Push `key` onto the path while `f` runs (`from_array_iterate` / the
+/// aggregation walkers).
+fn in_key<T>(c: &mut Conv, key: &str, f: impl FnOnce(&mut Conv) -> T) -> T {
+    c.keys.push(key.to_string());
+    let r = f(c);
+    c.keys.pop();
+    r
+}
+
+/// `from_zval_integer_common` (conversions.c:308).
+fn conv_int(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<i64> {
+    let v = v.deref();
+    match v {
+        Zval::Long(l) => Some(l),
+        Zval::Double(d) => Some(vm.dval_to_lval(d)),
+        Zval::Str(s) => conv_numeric_str(c, vm, &s),
+        Zval::Obj(o) => {
+            let s = vm.object_to_string(&o)?;
+            conv_numeric_str(c, vm, &s)
+        }
+        _ => {
+            c.fail("expected an integer, either of a PHP integer type or of a convertible type");
+            None
+        }
+    }
+}
+
+fn conv_numeric_str(c: &mut Conv, vm: &mut Vm, s: &[u8]) -> Option<i64> {
+    match crate::vm::ops::is_numeric_str(s, false) {
+        None => {
+            c.fail(format!(
+                "expected an integer, but got a non numeric string (possibly from a \
+                 converted object): '{}'",
+                String::from_utf8_lossy(s)
+            ));
+            None
+        }
+        Some(info) => Some(match info.num {
+            crate::vm::ops::Num::Long(l) => l,
+            crate::vm::ops::Num::Double(d) => vm.dval_to_lval(d),
+        }),
+    }
+}
+
+fn conv_int_field(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<libc::c_int> {
+    let l = conv_int(c, vm, v)?;
+    if l > i32::MAX as i64 || l < i32::MIN as i64 {
+        c.fail("given PHP integer is out of bounds for a native int");
+        return None;
+    }
+    Some(l as libc::c_int)
+}
+
+fn conv_uint32(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<u32> {
+    let l = conv_int(c, vm, v)?;
+    if l < 0 || l > 0xFFFF_FFFF {
+        c.fail("given PHP integer is out of bounds for an unsigned 32-bit integer");
+        return None;
+    }
+    Some(l as u32)
+}
+
+fn conv_net_uint16(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<u16> {
+    let l = conv_int(c, vm, v)?;
+    if !(0..=0xFFFF).contains(&l) {
+        c.fail("given PHP integer is out of bounds for an unsigned 16-bit integer");
+        return None;
+    }
+    Some((l as u16).to_be())
+}
+
+fn conv_sa_family(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<libc::sa_family_t> {
+    let l = conv_int(c, vm, v)?;
+    if !(0..=libc::sa_family_t::MAX as i64).contains(&l) {
+        c.fail("given PHP integer is out of bounds for a sa_family_t value");
+        return None;
+    }
+    Some(l as libc::sa_family_t)
+}
+
+/// `from_zval_write_ifindex` (conversions.c:1240).
+fn conv_ifindex(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<u32> {
+    let v = v.deref();
+    if let Zval::Long(l) = v {
+        if l < 0 || l > u32::MAX as i64 {
+            c.fail(format!(
+                "the interface index cannot be negative or larger than 4294967295; given {l}"
+            ));
+            return None;
+        }
+        return Some(l as u32);
+    }
+    let s = vm.to_zstr(&v)?;
+    let Ok(cs) = std::ffi::CString::new(s.as_bytes()) else {
+        return Some(0);
+    };
+    let i = unsafe { libc::if_nametoindex(cs.as_ptr()) };
+    if i == 0 {
+        c.fail(format!(
+            "no interface with name \"{}\" could be found",
+            s.to_string_lossy()
+        ));
+        return None;
+    }
+    Some(i)
+}
+
+/// `from_zval_write_aggregation`: visit the descriptor keys present in `arr`.
+fn agg_walk(
+    c: &mut Conv,
+    arr: &ZArray,
+    keys: &[(&'static str, bool)],
+    mut f: impl FnMut(&mut Conv, &'static str, &Zval),
+) {
+    for &(key, required) in keys {
+        if c.err.is_some() {
+            return;
+        }
+        match arr.get_str(key.as_bytes()) {
+            Some(v) => {
+                let v = v.clone();
+                in_key(c, key, |c| f(c, key, &v));
+            }
+            None if required => {
+                c.fail(format!("The key '{key}' is required"));
+                return;
+            }
+            None => {}
+        }
+    }
+}
+
+/// `from_zval_write_sin_addr`: resolve the string, record a lookup failure on
+/// the socket (`php_set_inet_addr`).
+fn conv_sin_addr(c: &mut Conv, vm: &mut Vm, sock: &ZObj, v: &Zval) -> Option<[u8; 4]> {
+    let s = vm.to_zstr(&v.deref())?;
+    let r = with_sock(sock, |st| set_inet_addr(vm, st, s.as_bytes()))?;
+    if r.is_none() {
+        c.fail(format!(
+            "could not resolve address '{}' to get an AF_INET address",
+            s.to_string_lossy()
+        ));
+    }
+    r
+}
+
+fn conv_sin6_addr(c: &mut Conv, vm: &mut Vm, sock: &ZObj, v: &Zval) -> Option<[u8; 16]> {
+    let s = vm.to_zstr(&v.deref())?;
+    let r = with_sock(sock, |st| set_inet6_addr(vm, st, s.as_bytes()))?;
+    if r.is_none() {
+        c.fail(format!(
+            "could not resolve address '{}' to get an AF_INET6 address",
+            s.to_string_lossy()
+        ));
+    }
+    r.map(|(a, _)| a)
+}
+
+/// `from_zval_write_sun_path`.
+fn conv_sun_path(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
+    let s = vm.to_zstr(&v.deref())?;
+    let b = s.as_bytes();
+    if b.is_empty() {
+        c.fail("the path is must not be empty");
+        return None;
+    }
+    if b.len() >= 104 {
+        c.fail("the path is too long, the maximum permitted length is 103");
+        return None;
+    }
+    Some(b.to_vec())
+}
+
+/// A `sockaddr` built by `from_zval_write_sockaddr_aux`: the bytes plus the
+/// length to pass to the kernel.
+fn conv_sockaddr(
+    c: &mut Conv,
+    vm: &mut Vm,
+    sock: &ZObj,
+    domain: i32,
+    container: &Zval,
+    fill: bool,
+) -> Option<(Vec<u8>, libc::socklen_t)> {
+    let Zval::Arr(a) = &container.deref() else {
+        c.fail("expected an array here");
+        return None;
+    };
+    let family = match a.get_str(b"family").map(|v| v.deref()) {
+        Some(v) if !v.is_null() => in_key(c, "family", |c| conv_int_field(c, vm, &v))?,
+        _ => domain,
+    };
+    match family {
+        libc::AF_INET => {
+            if domain != libc::AF_INET && domain != libc::AF_INET6 {
+                c.fail(format!(
+                    "the specified family (number {family}) is not supported on this socket"
+                ));
+                return None;
+            }
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            if fill {
+                let mut e = None;
+                agg_walk(
+                    c,
+                    a,
+                    &[("family", false), ("addr", false), ("port", false)],
+                    |c, key, v| match key {
+                        "addr" => match conv_sin_addr(c, vm, sock, v) {
+                            Some(b) => sin.sin_addr.s_addr = u32::from_ne_bytes(b),
+                            None => e = Some(()),
+                        },
+                        "port" => match conv_net_uint16(c, vm, v) {
+                            Some(p) => sin.sin_port = p,
+                            None => e = Some(()),
+                        },
+                        _ => {
+                            let _ = conv_sa_family(c, vm, v);
+                        }
+                    },
+                );
+                if e.is_some() || c.err.is_some() {
+                    return None;
+                }
+                sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &sin as *const _ as *const u8,
+                    std::mem::size_of_val(&sin),
+                )
+            };
+            Some((
+                bytes.to_vec(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ))
+        }
+        libc::AF_INET6 => {
+            if domain != libc::AF_INET6 {
+                c.fail("the specified family (AF_INET6) is not supported on this socket");
+                return None;
+            }
+            let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            if fill {
+                let mut e = None;
+                agg_walk(
+                    c,
+                    a,
+                    &[
+                        ("family", false),
+                        ("addr", false),
+                        ("port", false),
+                        ("flowinfo", false),
+                        ("scope_id", false),
+                    ],
+                    |c, key, v| match key {
+                        "addr" => match conv_sin6_addr(c, vm, sock, v) {
+                            Some(b) => sin6.sin6_addr.s6_addr = b,
+                            None => e = Some(()),
+                        },
+                        "port" => match conv_net_uint16(c, vm, v) {
+                            Some(p) => sin6.sin6_port = p,
+                            None => e = Some(()),
+                        },
+                        "flowinfo" => match conv_uint32(c, vm, v) {
+                            Some(x) => sin6.sin6_flowinfo = x,
+                            None => e = Some(()),
+                        },
+                        "scope_id" => match conv_uint32(c, vm, v) {
+                            Some(x) => sin6.sin6_scope_id = x,
+                            None => e = Some(()),
+                        },
+                        _ => {
+                            let _ = conv_sa_family(c, vm, v);
+                        }
+                    },
+                );
+                if e.is_some() || c.err.is_some() {
+                    return None;
+                }
+                sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &sin6 as *const _ as *const u8,
+                    std::mem::size_of_val(&sin6),
+                )
+            };
+            Some((
+                bytes.to_vec(),
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            ))
+        }
+        libc::AF_UNIX => {
+            if domain != libc::AF_UNIX {
+                c.fail("the specified family (AF_UNIX) is not supported on this socket");
+                return None;
+            }
+            let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            let base = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+            let len = if fill {
+                let mut e = None;
+                let mut path = Vec::new();
+                agg_walk(
+                    c,
+                    a,
+                    &[("family", false), ("path", false)],
+                    |c, key, v| match key {
+                        "path" => match conv_sun_path(c, vm, v) {
+                            Some(p) => path = p,
+                            None => e = Some(()),
+                        },
+                        _ => {
+                            let _ = conv_sa_family(c, vm, v);
+                        }
+                    },
+                );
+                if e.is_some() || c.err.is_some() {
+                    return None;
+                }
+                sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
+                // BSD kernels read sun_len
+                sun.sun_len = (base + path.len()) as u8;
+                for (i, &b) in path.iter().enumerate() {
+                    sun.sun_path[i] = b as libc::c_char;
+                }
+                // abstract paths keep their leading NUL and its length
+                base + if path[0] == 0 {
+                    1 + path[1..].len()
+                } else {
+                    path.len()
+                }
+            } else {
+                std::mem::size_of::<libc::sockaddr_un>()
+            };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &sun as *const _ as *const u8,
+                    std::mem::size_of_val(&sun),
+                )
+            };
+            Some((bytes.to_vec(), len as libc::socklen_t))
+        }
+        _ => {
+            c.fail("the only families currently supported are AF_INET, AF_INET6 and AF_UNIX");
+            None
+        }
+    }
+}
+
+/// `from_zval_write_control`: append one cmsghdr to `buf` at `off`.
+fn conv_control(
+    c: &mut Conv,
+    vm: &mut Vm,
+    sock: &ZObj,
+    elem: &Zval,
+    buf: &mut Vec<u8>,
+    off: &mut usize,
+) -> Option<()> {
+    let Zval::Arr(a) = &elem.deref() else {
+        c.fail("expected an array here");
+        return None;
+    };
+    let mut level = 0;
+    let mut ty = 0;
+    let mut e = None;
+    agg_walk(c, a, &[("level", false), ("type", false)], |c, key, v| {
+        let r = conv_int_field(c, vm, v);
+        match (key, r) {
+            ("level", Some(l)) => level = l,
+            ("type", Some(t)) => ty = t,
+            _ => e = Some(()),
+        }
+    });
+    if e.is_some() || c.err.is_some() {
+        return None;
+    }
+    let entry = match anc_entry(level, ty) {
+        Some(e) => e,
+        None => {
+            c.fail(format!(
+                "cmsghdr with level {level} and type {ty} not supported"
+            ));
+            return None;
+        }
+    };
+    let data = a.get_str(b"data").map(|v| v.deref());
+    // the per-type payload, written at CMSG_DATA
+    let payload: Vec<u8> = match entry.data {
+        AncData::In6Pktinfo => {
+            let Some(data) = data else {
+                c.fail("cmsghdr should have a 'data' element here");
+                return None;
+            };
+            let Zval::Arr(da) = &data else {
+                // the aggregation below reports it with the "data" path
+                return in_key(c, "data", |c| {
+                    c.fail("expected an array here");
+                    None
+                });
+            };
+            let mut pi: libc::in6_pktinfo = unsafe { std::mem::zeroed() };
+            let mut e = None;
+            // descriptor_data names the field "data" before the reader runs
+            c.keys.push("data".to_string());
+            agg_walk(
+                c,
+                da,
+                &[("addr", true), ("ifindex", false)],
+                |c, key, v| match key {
+                    "addr" => match conv_sin6_addr(c, vm, sock, v) {
+                        Some(b) => pi.ipi6_addr.s6_addr = b,
+                        None => e = Some(()),
+                    },
+                    _ => match conv_ifindex(c, vm, v) {
+                        Some(i) => pi.ipi6_ifindex = i,
+                        None => e = Some(()),
+                    },
+                },
+            );
+            c.keys.pop();
+            if e.is_some() || c.err.is_some() {
+                return None;
+            }
+            unsafe {
+                std::slice::from_raw_parts(&pi as *const _ as *const u8, std::mem::size_of_val(&pi))
+            }
+            .to_vec()
+        }
+        AncData::Int => {
+            let Some(data) = data else {
+                c.fail("cmsghdr should have a 'data' element here");
+                return None;
+            };
+            let v = in_key(c, "data", |c| conv_int_field(c, vm, &data))?;
+            v.to_ne_bytes().to_vec()
+        }
+        AncData::FdArray => {
+            let Some(data) = data else {
+                c.fail("cmsghdr should have a 'data' element here");
+                return None;
+            };
+            let Zval::Arr(da) = &data else {
+                c.fail("expected an array here");
+                return None;
+            };
+            if da.is_empty() {
+                c.fail("expected at least one element in this array");
+                return None;
+            }
+            let mut out = Vec::new();
+            let mut e = None;
+            for (i, v) in da.values().enumerate() {
+                if e.is_some() || c.err.is_some() {
+                    break;
+                }
+                c.keys.push("data".to_string());
+                c.keys.push(format!("element #{}", i + 1));
+                let v = v.deref();
+                match fd_of(c, vm, &v) {
+                    Some(fd) => out.extend_from_slice(&fd.to_ne_bytes()),
+                    None => e = Some(()),
+                }
+                c.keys.pop();
+                c.keys.pop();
+            }
+            if e.is_some() || c.err.is_some() {
+                return None;
+            }
+            out
+        }
+    };
+    // note: the "data" key must be visible to errors raised above
+    let req = cmsg_space(payload.len());
+    if buf.len() < *off + req {
+        buf.resize(*off + req, 0);
+    }
+    let hdr = libc::cmsghdr {
+        cmsg_len: cmsg_len(payload.len()) as libc::socklen_t,
+        cmsg_level: level,
+        cmsg_type: ty,
+    };
+    let data_off = cmsg_len(0);
+    let raw = unsafe {
+        std::slice::from_raw_parts(&hdr as *const _ as *const u8, std::mem::size_of_val(&hdr))
+    };
+    buf[*off..*off + raw.len()].copy_from_slice(raw);
+    buf[*off + data_off..*off + data_off + payload.len()].copy_from_slice(&payload);
+    *off += req;
+    Some(())
+}
+
+/// `from_zval_write_fd_array_aux`: a Socket's fd or a stream's fd.
+fn fd_of(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<libc::c_int> {
+    if let Zval::Obj(o) = v {
+        if is_socket(o) {
+            return match with_sock(o, |st| st.fd) {
+                Some(fd) if fd >= 0 => Some(fd),
+                _ => {
+                    c.fail("socket is already closed");
+                    None
+                }
+            };
+        }
+    }
+    if let Zval::Resource(r) = v {
+        if let ResourceKind::Stream(s) = &*r.kind.borrow() {
+            if let Some(fd) = stream_raw_fd(s) {
+                return Some(fd);
+            }
+        }
+        c.fail("resource is not a stream");
+        return None;
+    }
+    let _ = vm;
+    c.fail("expected a Socket object or a stream resource");
+    None
+}
+
+/// The OS fd behind a stream, for SCM_RIGHTS.
+fn stream_raw_fd(s: &crate::resource::Stream) -> Option<libc::c_int> {
+    use std::os::unix::io::AsRawFd;
+    match &s.data {
+        StreamData::File(f) => Some(f.as_raw_fd()),
+        StreamData::Duplex(f) => Some(f.as_raw_fd()),
+        StreamData::Stdin => Some(0),
+        StreamData::Stdout => Some(1),
+        StreamData::Stderr => Some(2),
+        StreamData::Net(n) => Some(n.raw_fd()),
+        StreamData::Popen { file, .. } => Some(file.as_raw_fd()),
+        _ => None,
+    }
+}
+
+/// `from_zval_write_msghdr_send`: build the `msghdr` the C would.
+fn build_send(c: &mut Conv, vm: &mut Vm, sock: &ZObj, domain: i32, msg: &ZArray) -> Option<Msg> {
+    let mut out = Msg::default();
+    let mut e = None;
+    agg_walk(
+        c,
+        msg,
+        &[("name", false), ("iov", false), ("control", false)],
+        |c, key, v| {
+            if e.is_some() {
+                return;
+            }
+            match key {
+                "name" => match conv_sockaddr(c, vm, sock, domain, v, true) {
+                    Some((b, l)) => {
+                        out.name = Some(b);
+                        out.namelen = l;
+                    }
+                    None => e = Some(()),
+                },
+                "iov" => match &v.deref() {
+                    Zval::Arr(a) => {
+                        for v in a.values() {
+                            let Some(s) = vm.to_zstr(&v.deref()) else {
+                                e = Some(());
+                                return;
+                            };
+                            out.iov.push(s.as_bytes().to_vec());
+                        }
+                    }
+                    _ => {
+                        c.fail("expected an array here");
+                        e = Some(());
+                    }
+                },
+                _ => match &v.deref() {
+                    Zval::Arr(a) => {
+                        let mut buf = Vec::new();
+                        let mut off = 0usize;
+                        for (i, el) in a.values().enumerate() {
+                            if e.is_some() || c.err.is_some() {
+                                break;
+                            }
+                            // from_zval_write_control_array numbers from 0
+                            c.keys.push(format!("element #{i}"));
+                            let el = el.clone();
+                            if conv_control(c, vm, sock, &el, &mut buf, &mut off).is_none() {
+                                e = Some(());
+                            }
+                            c.keys.pop();
+                        }
+                        out.control = Some((buf, off));
+                    }
+                    _ => {
+                        c.fail("expected an array here");
+                        e = Some(());
+                    }
+                },
+            }
+        },
+    );
+    if e.is_some() || c.err.is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// The native parts of a `struct msghdr` (both directions).
+#[derive(Default)]
+struct Msg {
+    name: Option<Vec<u8>>,
+    namelen: libc::socklen_t,
+    iov: Vec<Vec<u8>>,
+    /// the control buffer and the used length
+    control: Option<(Vec<u8>, usize)>,
+}
+
+fn socket_sendmsg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = sock_arg(vm, args, 0) else {
+        return Zval::Null;
+    };
+    let flags = match conv_flags(vm, args, 2) {
+        Some(f) => f,
+        None => return Zval::Null,
+    };
+    let Zval::Arr(msg) = arg(args, 1).deref() else {
+        vm.arg_type_error(2, "must be of type array");
+        return Zval::Null;
+    };
+    let domain = with_sock(&o, |st| st.domain).unwrap_or(0);
+    let mut c = Conv::new();
+    let Some(m) = build_send(&mut c, vm, &o, domain, &msg) else {
+        c.dispose(vm);
+        return Zval::Bool(false);
+    };
+    let fd = with_sock(&o, |st| st.fd).unwrap_or(-1);
+    // keep the buffers alive for the duration of the call
+    let mut iov: Vec<libc::iovec> = m
+        .iov
+        .iter()
+        .map(|b| libc::iovec {
+            iov_base: b.as_ptr() as *mut libc::c_void,
+            iov_len: b.len(),
+        })
+        .collect();
+    let mut name = m.name.unwrap_or_default();
+    let (mut ctrl, ctrllen) = m.control.unwrap_or_default();
+    let hdr = libc::msghdr {
+        msg_name: if name.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            name.as_mut_ptr() as *mut libc::c_void
+        },
+        msg_namelen: m.namelen,
+        msg_iov: iov.as_mut_ptr(),
+        msg_iovlen: iov.len() as libc::c_int,
+        msg_control: if ctrl.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            ctrl.as_mut_ptr() as *mut libc::c_void
+        },
+        msg_controllen: ctrllen as libc::socklen_t,
+        msg_flags: 0,
+    };
+    let r = unsafe { libc::sendmsg(fd, &hdr, flags) };
+    if r != -1 {
+        return Zval::Long(r as i64);
+    }
+    let e = errno();
+    with_sock(&o, |st| socket_error(vm, st, "Error in sendmsg", e));
+    Zval::Bool(false)
+}
+
+fn conv_flags(vm: &mut Vm, args: &[Zval], i: usize) -> Option<libc::c_int> {
+    if !has_arg(args, i) {
+        return Some(0);
+    }
+    let v = vm.to_long_cast(&arg(args, i));
+    if v < i32::MIN as i64 || v > i32::MAX as i64 {
+        vm.arg_value_error(i + 1, "must be between -2147483648 and 2147483647");
+        return None;
+    }
+    Some(v as libc::c_int)
+}
+
+fn socket_recvmsg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = sock_arg(vm, args, 0) else {
+        return Zval::Null;
+    };
+    let flags = match conv_flags(vm, args, 2) {
+        Some(f) => f,
+        None => return Zval::Null,
+    };
+    let Zval::Arr(msg) = arg(args, 1).deref() else {
+        vm.arg_type_error(2, "must be of type array");
+        return Zval::Null;
+    };
+    let domain = with_sock(&o, |st| st.domain).unwrap_or(0);
+    let mut c = Conv::new();
+    // from_zval_write_msghdr_recv: name, buffer_size, then the required
+    // controllen; the iov defaults to one DEFAULT_BUFF_SIZE buffer
+    let mut name = None;
+    let mut namelen = 0;
+    let mut buffer_size = 0usize;
+    let mut controllen = 0usize;
+    let mut e = None;
+    agg_walk(
+        &mut c,
+        &msg,
+        &[
+            ("name", false),
+            ("buffer_size", false),
+            ("controllen", true),
+        ],
+        |c, key, v| {
+            if e.is_some() {
+                return;
+            }
+            match key {
+                // recvmsg clears fill_sockaddr: only the family is read
+                "name" => match conv_sockaddr(c, vm, &o, domain, v, false) {
+                    Some((b, l)) => {
+                        name = Some(b);
+                        namelen = l;
+                    }
+                    None => e = Some(()),
+                },
+                "buffer_size" => match conv_int(c, vm, v) {
+                    Some(l) if !(0..=104857600).contains(&l) => {
+                        c.fail(format!(
+                            "the buffer size must be between 1 and 104857600; given {l}"
+                        ));
+                        e = Some(());
+                    }
+                    Some(l) => buffer_size = l as usize,
+                    None => e = Some(()),
+                },
+                _ => match conv_uint32(c, vm, v) {
+                    Some(0) => {
+                        c.fail("controllen cannot be 0");
+                        e = Some(());
+                    }
+                    Some(l) => controllen = l as usize,
+                    None => e = Some(()),
+                },
+            }
+        },
+    );
+    if e.is_some() || c.err.is_some() {
+        c.dispose(vm);
+        return Zval::Bool(false);
+    }
+    if buffer_size == 0 {
+        buffer_size = 8192; // DEFAULT_BUFF_SIZE
+    }
+    let mut buf = vec![0u8; buffer_size];
+    let mut iov = [libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buffer_size,
+    }];
+    let mut name = name.unwrap_or_default();
+    let mut ctrl = vec![0u8; controllen];
+    let mut hdr = libc::msghdr {
+        msg_name: if name.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            name.as_mut_ptr() as *mut libc::c_void
+        },
+        msg_namelen: namelen,
+        msg_iov: iov.as_mut_ptr(),
+        msg_iovlen: 1,
+        msg_control: ctrl.as_mut_ptr() as *mut libc::c_void,
+        msg_controllen: controllen as libc::socklen_t,
+        msg_flags: 0,
+    };
+    let fd = with_sock(&o, |st| st.fd).unwrap_or(-1);
+    let r = unsafe { libc::recvmsg(fd, &mut hdr, flags) };
+    if r == -1 {
+        let e = errno();
+        let fname = vm.current_function_name();
+        vm.ext.sockets_last_error = e;
+        vm.warn(format!(
+            "{fname}(): Error in recvmsg [{e}]: {}",
+            strerror(e)
+        ));
+        return Zval::Bool(false);
+    }
+    let n = r as usize;
+    let mut out = ZArray::new();
+    out.set(Key::from("name"), read_name(vm, &hdr));
+    out.set(Key::from("control"), read_control(vm, &hdr));
+    let mut iovs = ZArray::new();
+    let mut left = n;
+    for (i, _) in buf.iter().enumerate().take(1) {
+        let _ = i;
+        if left == 0 {
+            break;
+        }
+        let take = buffer_size.min(left);
+        iovs.push(Zval::Str(ZStr::new(buf[..take].to_vec())));
+        left -= take;
+    }
+    out.set(Key::from("iov"), Zval::arr(iovs));
+    out.set(Key::from("flags"), Zval::Long(hdr.msg_flags as i64));
+    if let Some(Zval::Ref(r)) = args.get(1) {
+        r.set(Zval::arr(out));
+    }
+    Zval::Long(n as i64)
+}
+
+/// Read a `sockaddr` header out of a raw buffer.
+fn sa_as_sockaddr_bytes(p: *const u8) -> *const libc::sockaddr {
+    p as *const libc::sockaddr
+}
+
+/// `to_zval_read_name`.
+fn read_name(vm: &mut Vm, hdr: &libc::msghdr) -> Zval {
+    let _ = vm;
+    if hdr.msg_name.is_null() || hdr.msg_namelen == 0 {
+        return Zval::Null;
+    }
+    let base = hdr.msg_name as *const u8;
+    // a BSD sockaddr starts with sa_len, so read the family through the struct
+    let fam = unsafe { (*sa_as_sockaddr_bytes(base)).sa_family } as i32;
+    match fam {
+        libc::AF_INET => {
+            let sin = unsafe { &*(base as *const libc::sockaddr_in) };
+            let mut a = ZArray::new();
+            a.set(Key::from("family"), Zval::Long(fam as i64));
+            a.set(
+                Key::from("addr"),
+                Zval::Str(ZStr::from(
+                    ntop(libc::AF_INET, &sin.sin_addr.s_addr.to_ne_bytes()).as_str(),
+                )),
+            );
+            a.set(
+                Key::from("port"),
+                Zval::Long(u16::from_be(sin.sin_port) as i64),
+            );
+            Zval::arr(a)
+        }
+        libc::AF_INET6 => {
+            let sin6 = unsafe { &*(base as *const libc::sockaddr_in6) };
+            let mut a = ZArray::new();
+            a.set(Key::from("family"), Zval::Long(fam as i64));
+            a.set(
+                Key::from("addr"),
+                Zval::Str(ZStr::from(
+                    ntop(libc::AF_INET6, &sin6.sin6_addr.s6_addr).as_str(),
+                )),
+            );
+            a.set(
+                Key::from("port"),
+                Zval::Long(u16::from_be(sin6.sin6_port) as i64),
+            );
+            a.set(Key::from("flowinfo"), Zval::Long(sin6.sin6_flowinfo as i64));
+            a.set(Key::from("scope_id"), Zval::Long(sin6.sin6_scope_id as i64));
+            Zval::arr(a)
+        }
+        libc::AF_UNIX => {
+            let sun = unsafe { &*(base as *const libc::sockaddr_un) };
+            let mut a = ZArray::new();
+            a.set(Key::from("family"), Zval::Long(fam as i64));
+            a.set(Key::from("path"), Zval::Str(ZStr::new(un_path(sun))));
+            Zval::arr(a)
+        }
+        _ => Zval::Null,
+    }
+}
+
+/// `to_zval_read_control_array`.
+fn read_control(vm: &mut Vm, hdr: &libc::msghdr) -> Zval {
+    let mut out = ZArray::new();
+    if hdr.msg_control.is_null() || hdr.msg_controllen == 0 {
+        return Zval::arr(out);
+    }
+    let base = hdr.msg_control as *const u8;
+    let end = hdr.msg_controllen as usize;
+    let mut off = 0usize;
+    loop {
+        if off + std::mem::size_of::<libc::cmsghdr>() > end {
+            break;
+        }
+        let cm = unsafe { &*(base.add(off) as *const libc::cmsghdr) };
+        let clen = cm.cmsg_len as usize;
+        if clen < std::mem::size_of::<libc::cmsghdr>() {
+            break;
+        }
+        let mut e = ZArray::new();
+        e.set(Key::from("level"), Zval::Long(cm.cmsg_level as i64));
+        e.set(Key::from("type"), Zval::Long(cm.cmsg_type as i64));
+        let data = unsafe { base.add(off + cmsg_len(0)) };
+        let data_len = clen - cmsg_len(0);
+        e.set(
+            Key::from("data"),
+            match anc_entry(cm.cmsg_level, cm.cmsg_type) {
+                Some(AncEntry {
+                    data: AncData::In6Pktinfo,
+                    ..
+                }) if data_len >= std::mem::size_of::<libc::in6_pktinfo>() => {
+                    let pi = unsafe { &*(data as *const libc::in6_pktinfo) };
+                    let mut a = ZArray::new();
+                    a.set(
+                        Key::from("addr"),
+                        Zval::Str(ZStr::from(
+                            ntop(libc::AF_INET6, &pi.ipi6_addr.s6_addr).as_str(),
+                        )),
+                    );
+                    a.set(Key::from("ifindex"), Zval::Long(pi.ipi6_ifindex as i64));
+                    Zval::arr(a)
+                }
+                Some(AncEntry {
+                    data: AncData::Int, ..
+                }) if data_len >= 4 => {
+                    let v = unsafe { *(data as *const libc::c_int) };
+                    Zval::Long(v as i64)
+                }
+                Some(AncEntry {
+                    data: AncData::FdArray,
+                    ..
+                }) => Zval::arr(read_fds(vm, data, data_len)),
+                _ => Zval::Null,
+            },
+        );
+        out.push(Zval::arr(e));
+        let step = cmsg_space(data_len);
+        if step == 0 {
+            break;
+        }
+        off += step;
+    }
+    Zval::arr(out)
+}
+
+/// `to_zval_read_fd_array`: sockets become `Socket`s, everything else a
+/// stream resource.
+fn read_fds(vm: &mut Vm, data: *const u8, len: usize) -> ZArray {
+    let mut out = ZArray::new();
+    let n = len / std::mem::size_of::<libc::c_int>();
+    for i in 0..n {
+        let fd = unsafe { *(data as *const libc::c_int).add(i) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } == -1 {
+            break;
+        }
+        if st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
+            let mut domain = libc::PF_UNSPEC as i32;
+            unsafe {
+                let mut sa: libc::sockaddr_storage = std::mem::zeroed();
+                let mut salen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                if libc::getsockname(fd, &mut sa as *mut _ as *mut libc::sockaddr, &mut salen) == 0
+                {
+                    domain = (*sa_as_sockaddr(&sa)).sa_family as i32;
+                }
+            }
+            let blocking = unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK == 0;
+            let s = new_socket(vm, fd, domain);
+            if let Zval::Obj(o) = &s {
+                with_sock(o, |st| st.blocking = blocking);
+            }
+            out.push(s);
+        } else {
+            use std::os::unix::io::FromRawFd;
+            let f = unsafe { std::fs::File::from_raw_fd(fd) };
+            let r = make_resource(
+                vm,
+                ResourceKind::Stream(crate::resource::Stream {
+                    data: StreamData::File(f),
+                    path: ZStr::new(Vec::new()),
+                    mode: ZStr::from("rw"),
+                    readable: true,
+                    writable: true,
+                    eof: false,
+                    position: 0,
+                    stream_type: "STDIO",
+                    wrapper_type: None,
+                    wrapper_data: None,
+                    rbuf: Vec::new(),
+                    readpos: 0,
+                    writepos: 0,
+                    pending_read: None,
+                    buffered: false,
+                    context: None,
+                    persistent: false,
+                }),
+            );
+            out.push(r);
+        }
+    }
+    out
 }
 
 /// The object's properties as an array (`Z_OBJPROP`).
@@ -2555,8 +3642,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("socket_clear_error", socket_clear_error),
     ("socket_import_stream", socket_import_stream),
     ("socket_export_stream", socket_export_stream),
-    ("socket_sendmsg", not_implemented),
-    ("socket_recvmsg", not_implemented),
+    ("socket_sendmsg", socket_sendmsg),
+    ("socket_recvmsg", socket_recvmsg),
     ("socket_cmsg_space", socket_cmsg_space),
     ("socket_addrinfo_lookup", socket_addrinfo_lookup),
     ("socket_addrinfo_connect", socket_addrinfo_connect),

@@ -72,7 +72,7 @@ pub fn tz_valid(name: &[u8]) -> bool {
 pub struct TimeBox(*mut tl::timelib_time);
 
 impl TimeBox {
-    fn new() -> TimeBox {
+    pub(crate) fn new() -> TimeBox {
         TimeBox(unsafe { tl::timelib_time_ctor() })
     }
     fn from_raw(p: *mut tl::timelib_time) -> TimeBox {
@@ -579,7 +579,7 @@ fn format_offset(t: &tl::timelib_time) -> Offset {
 }
 
 /// `date_format()` from php_date.c.
-fn date_format(fmt: &[u8], t: &tl::timelib_time, localtime: bool) -> Vec<u8> {
+pub(crate) fn date_format(fmt: &[u8], t: &tl::timelib_time, localtime: bool) -> Vec<u8> {
     if fmt.is_empty() {
         return Vec::new();
     }
@@ -3631,6 +3631,13 @@ fn date_impl(vm: &mut Vm, args: &mut [Zval], gmt: bool) -> Zval {
         unsafe { tl::timelib_unixtime2local(t.0, ts) };
     }
     Zval::Str(ZStr::new(date_format(&fmt, t.t(), !gmt)))
+}
+
+/// `php_format_date(fmt, ts, 0)`: format a Unix timestamp as UTC.
+pub(crate) fn format_gmt(fmt: &[u8], ts: i64) -> Vec<u8> {
+    let mut t = TimeBox::new();
+    unsafe { tl::timelib_unixtime2gmt(t.0, ts) };
+    date_format(fmt, t.t(), false)
 }
 
 /// `php_strftime`: format through libc, like the reference does.

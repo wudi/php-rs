@@ -82,6 +82,10 @@ fn build_timelib() {
 
 fn main() {
     build_timelib();
+    // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
+    if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
+        println!("cargo:rustc-link-lib=resolv");
+    }
     let dir = Path::new("stubs");
     println!("cargo:rerun-if-changed=stubs");
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();

@@ -248,6 +248,12 @@ pub struct Vm {
     pub out: std::io::BufWriter<output::Out>,
     /// bytes written to the real stdout so far
     pub headers_sent: bool,
+    /// `SG(sapi_headers).headers`: pending header lines (CLI drops them)
+    pub headers: Vec<Vec<u8>>,
+    /// `SG(sapi_headers).http_response_code` (0 = none set)
+    pub response_code: i64,
+    /// `OG(output_start_filename)`/`lineno`: where output first reached the SAPI
+    pub output_start: Option<(ZStr, u32)>,
     /// `SG(sapi_headers).mimetype`: the Content-Type set by header()
     pub mimetype: Option<ZStr>,
     /// `SG(sapi_headers).send_default_content_type`
@@ -355,6 +361,9 @@ impl Vm {
             ob_produced_output: false,
             out: std::io::BufWriter::with_capacity(1 << 16, output::Out::Stdout(std::io::stdout())),
             headers_sent: false,
+            headers: Vec::new(),
+            response_code: 0,
+            output_start: None,
             mimetype: None,
             send_default_content_type: true,
             error_reporting: E::ALL,
