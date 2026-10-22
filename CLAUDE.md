@@ -33,7 +33,13 @@ REF_PHP=/opt/homebrew/bin/php tests/run_phpt.sh /Users/eagle/Sourcecode/php-src/
 scripts/diff_phpt.py -v /Users/eagle/Sourcecode/php-src/tests/lang/example.phpt
 python3 -I scripts/diff_lexer.py  [php-src dir] [ref php]   # lexer vs PhpToken::tokenize
 scripts/diff_parser.py [php-src dir] [ref php]   # parser accept/reject vs php -l
+scripts/check_expect.sh f.phpt                   # does the reference agree with its own --EXPECT--?
 ```
+
+`scripts/check_expect.sh` separates *our* bugs from stale tests: a differential failure whose
+reference run also mismatches `--EXPECT--` is not ours to fix. See `AGENTS.md` for the workflow
+notes, the shared-temp-file hazard when running agents in parallel, and the list of known
+flaky/stale tests.
 
 `tests/run.sh` discovers `tests/cases/**/*.php`, builds no binary itself, and compares merged
 stdout/stderr against `REF_PHP -n`; build release first. A `// requires: extension` line skips
