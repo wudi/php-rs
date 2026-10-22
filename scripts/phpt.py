@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Shared .phpt handling: section parsing, EXPECTF translation, INI forwarding,
-SKIPIF/EXTENSIONS skipping, and the pass/fail/skip/stale verdict.
+"""Shared .phpt handling: section parsing, EXPECTF translation, INI/ENV
+forwarding, SKIPIF/EXTENSIONS skipping, and the pass/fail/skip/stale verdict.
 
 This is the single home for PHPT plumbing in this repo. Import it instead of
 writing another section parser: agents have rewritten this four times, and the
@@ -17,6 +17,13 @@ the comparison at ~line 2584, and TestFile::readFile for sections):
     but the `%x` replacement table is still applied to the whole result, so a
     placeholder inside `%r` is translated too;
   * an unbalanced `%r` is literal text, not a tag.
+
+Verdicts: `pass` (byte-identical output), `fail` (they differ and the reference
+agrees with the test, so it is a php-rs bug -- or either side timed out), `skip`
+(unsupported section, reference lacks a required extension, reference SKIPIF
+says skip), `stale` (they differ and the reference *also* disagrees with the
+test's own expectation, so the test is wrong). `--XFAIL--` needs no special
+case: an expected failure lands in `stale`.
 
 CLI:
   phpt.py [-j N] [-t SECONDS] [-v] [-o failures.txt] PATH_OR_DIR...
@@ -62,7 +69,7 @@ DEFAULT_TIMEOUT = float(os.environ.get("PHPT_TIMEOUT", 60))
 # EXTENSIONS is deliberately absent: it only means "skip when the reference
 # lacks this extension". Treating it as unsupported silently skipped every
 # mbstring and iconv test.
-UNSUPPORTED = {"POST", "POST_RAW", "GET", "COOKIE", "CGI", "STDIN", "ENV", "ARGS",
+UNSUPPORTED = {"POST", "POST_RAW", "GET", "COOKIE", "CGI", "STDIN", "ARGS",
                "PUT", "GZIP_POST", "DEFLATE_POST", "FILE_EXTERNAL",
                "EXPECT_EXTERNAL", "EXPECTF_EXTERNAL", "EXPECTREGEX_EXTERNAL",
                "PHPDBG", "CAPTURE_STDIO", "REDIRECTTEST", "EXPECTHEADERS"}
@@ -256,11 +263,28 @@ def ini_args(secs, cwd):
     return args, None
 
 
-def run(cmd, cwd, timeout):
-    """Run one command, merged stdout+stderr; None on timeout."""
+def env_for(secs, cwd):
+    """Child environment: ours, plus the --ENV-- section with {PWD} substituted.
+
+    run-tests.php also pins the CGI variables and TZ; we deliberately do not,
+    because the differential compares the two interpreters against each other
+    and both would then see the same values either way.
+    """
+    env = dict(os.environ)
+    txt = secs.get(b"ENV", b"").decode("utf-8", "surrogateescape")
+    for line in txt.replace("{PWD}", cwd).replace("\r\n", "\n").split("\n"):
+        name, sep, value = line.partition("=")
+        if sep and name.strip():
+            env[name.strip()] = value.strip()
+    return env
+
+
+def run(cmd, cwd, timeout, env=None):
+    """Run one command, merged stdout+stderr, no stdin; None on timeout."""
     try:
-        p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, timeout=timeout)
+        p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout, env=env)
         return p.stdout
     except subprocess.TimeoutExpired:
         return None
@@ -302,31 +326,37 @@ def _check_locked(secs, path, d, timeout, verbose):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         _write(test_file, secs[b"FILE"])
+        env = env_for(secs, d)
         if b"SKIPIF" in secs:
             _write(skip_file, secs[b"SKIPIF"])
-            out = run([REF, "-n", skip_file], d, timeout)
+            out = run([REF, "-n", skip_file], d, timeout, env)
             os.unlink(skip_file)
             if out is None:
-                return ("skip", path, "SKIPIF timeout")
+                return ("fail", path, "reference SKIPIF timed out")
             if php_trim(out)[:4].lower() == b"skip":
-                return ("skip", path, "")
+                reason = php_trim(out)[4:].strip().decode("utf-8", "replace")
+                return ("skip", path, reason)
         ini, why = ini_args(secs, d)
         if why:
             return ("skip", path, why)
-        ref = run([REF, "-n", "-d", "display_errors=1"] + ini + [test_file], d, timeout)
-        got = run([BIN] + ini + ["--run", test_file], d, timeout)
+        ref = run([REF, "-n", "-d", "display_errors=1"] + ini + [test_file], d, timeout, env)
+        got = run([BIN] + ini + ["--run", test_file], d, timeout, env)
         if b"CLEAN" in secs:
+            # run-tests.php runs CLEAN with the harness defaults, not the test's
+            # --INI--; CLEAN's own output is ignored.
             _write(clean_file, php_trim(secs[b"CLEAN"]))
-            run([REF, "-n"] + ini + [clean_file], d, timeout)
+            run([REF, "-n", clean_file], d, timeout, env)
     finally:
         for f in (test_file, skip_file, clean_file):
             if os.path.exists(f):
                 os.unlink(f)
         lock.close()  # releases the flock
-    if ref is None:
-        return ("skip", path, "reference timeout")
+    # Timeouts are verdicts, not equality: both sides were checked for one, so
+    # a hung php-rs is never reported as a pass or a skip.
     if got is None:
         return ("fail", path, "php-rs timed out")
+    if ref is None:
+        return ("fail", path, "reference timed out (raise -t)")
     if ref == got:
         return ("pass", path, "")
     detail = _first_diff(ref, got) if verbose else ""
@@ -339,20 +369,26 @@ def check(path, timeout=DEFAULT_TIMEOUT, verbose=False):
     """Verdict for one test.
 
     pass  our output == reference output
-    fail  they differ and the reference agrees with the test (a php-rs bug)
-    skip  unsupported section, reference lacks a required extension, reference
-          SKIPIF says skip, or the reference itself timed out
+    fail  they differ and the reference agrees with the test (a php-rs bug);
+          also a timeout on either side
+    skip  unsupported section, reference lacks a required extension, or the
+          reference SKIPIF says skip
     stale the outputs differ but the reference also disagrees with the test's
-          own EXPECT/EXPECTF/EXPECTREGEX -- a php-src problem, not ours
+          own EXPECT/EXPECTF/EXPECTREGEX -- a php-src problem, not ours.
+          XFAIL tests land here rather than needing special handling.
     """
     try:
         secs = sections(path)
-    except OSError:
-        return ("skip", path, "")
-    if b"FILE" not in secs or UNSUPPORTED & {k.decode() for k in secs}:
-        return ("skip", path, "")
-    if missing_extension(secs):
-        return ("skip", path, "")
+    except OSError as e:
+        return ("skip", path, "unreadable: %s" % e)
+    if b"FILE" not in secs:
+        return ("skip", path, "no --FILE--")
+    bad = UNSUPPORTED & {k.decode() for k in secs}
+    if bad:
+        return ("skip", path, "unsupported section --%s--" % sorted(bad)[0])
+    ext = missing_extension(secs)
+    if ext:
+        return ("skip", path, "reference lacks extension %s" % ext)
     return _check_locked(secs, path, os.path.dirname(os.path.abspath(path)), timeout, verbose)
 
 
@@ -441,6 +477,23 @@ def self_test():
     m({b"EXPECTREGEX": b"a"}, b"ab", False, "EXPECTREGEX is anchored at both ends")
     m({}, b"", False, "no expectation matches nothing")
 
+    eq(ini_args({}, "/x")[0], [], "no --INI-- means no -d args")
+    eq(ini_args({b"INI": b"a=1\nb = 2\nno equals\n\n"}, "/x")[0],
+       ["-d", "a=1", "-d", "b=2"], "--INI-- becomes -d args, '=' lines only")
+    eq(ini_args({b"INI": b"p={PWD}/f"}, "/x")[0], ["-d", "p=/x/f"], "{PWD} substituted")
+    eq(ini_args({b"INI": b"m={MAIL:/x/y}"}, "/x")[0],
+       ["-d", "m=tee /x/y >/dev/null"], "{MAIL:} becomes a tee command")
+    os.environ["PHPT_SELFTEST_VAR"] = "v"
+    eq(ini_args({b"INI": b"e={ENV:PHPT_SELFTEST_VAR}"}, "/x")[0], ["-d", "e=v"],
+       "{ENV:} substituted")
+    eq(ini_args({b"INI": b"e={ENV:PHPT_SELFTEST_UNSET}"}, "/x")[1],
+       "environment variable PHPT_SELFTEST_UNSET is not set", "missing {ENV:} skips")
+
+    os.environ["PHPT_SELFTEST_VAR"] = "keep"
+    env = env_for({b"ENV": b"A=1\nB={PWD}/d\n"}, "/x")
+    eq((env["A"], env["B"], env["PHPT_SELFTEST_VAR"]), ("1", "/x/d", "keep"),
+       "--ENV-- adds to the inherited environment")
+
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, "t.phpt")
         with open(p, "wb") as f:
@@ -456,6 +509,42 @@ def self_test():
         with open(p, "wb") as f:
             f.write(b"--FILE--\n<?php ?>\n--EXPECT--\n1\n")
         eq(sections(p), {}, "missing --TEST-- is not a test")
+
+        # End-to-end verdicts against stub interpreters: catches the timeout
+        # ordering (a hung php-rs must not read as pass/skip) and the stale rule.
+        global REF, BIN
+        real = REF, BIN
+        stub = os.path.join(td, "stub.sh")
+        with open(stub, "w") as f:
+            f.write('#!/bin/sh\nfor a in "$@"; do [ "$a" = --run ] && exec cat got.out; done\n'
+                    "exec cat ref.out\n")
+        os.chmod(stub, 0o755)
+        slow = os.path.join(td, "slow.sh")
+        with open(slow, "w") as f:
+            f.write("#!/bin/sh\nsleep 5\n")
+        os.chmod(slow, 0o755)
+        t = os.path.join(td, "case.phpt")
+        with open(t, "wb") as f:
+            f.write(b"--TEST--\nx\n--FILE--\n<?php ?>\n--EXPECT--\nok\n")
+
+        def verdict(ref_body, got_body, want, what, ref_stub=stub, bin_stub=stub):
+            global REF, BIN
+            for name, body in (("ref.out", ref_body), ("got.out", got_body)):
+                with open(os.path.join(td, name), "w") as f:
+                    f.write(body)
+            REF, BIN = ref_stub, bin_stub
+            eq(check(t, 1)[0], want, what)
+
+        try:
+            verdict("ok\n", "ok\n", "pass", "identical output passes")
+            verdict("ok\n", "bad\n", "fail", "mismatch that matches EXPECT fails")
+            verdict("bad\n", "worse\n", "stale", "mismatch the reference also fails is stale")
+            verdict("ok\n", "ok\n", "fail", "hung php-rs is a failure, not a pass",
+                    bin_stub=slow)
+            verdict("ok\n", "ok\n", "fail", "hung reference is a failure, not a skip",
+                    ref_stub=slow)
+        finally:
+            REF, BIN = real
 
     print("self-test OK: %d checks" % n)
 
@@ -488,17 +577,15 @@ def main(argv):
     with ThreadPoolExecutor(a.j) as ex:
         res = list(ex.map(lambda p: check(p, a.t, a.v), files))
     n = {"pass": 0, "fail": 0, "skip": 0, "stale": 0}
-    fails, stales = [], []
+    fails = []
     for st, p, detail in res:
         n[st] += 1
         if st == "fail":
             fails.append(p)
             if a.v:
                 print("FAIL", p, "\n      " + detail)
-        elif st == "stale":
-            stales.append(p)
-            if a.v:
-                print("STALE", p, "\n      " + detail)
+        elif st in ("stale", "skip") and a.v:
+            print(st.upper(), p, ("  " + detail) if detail else "")
     if a.o:
         with open(a.o, "w") as f:
             f.write("\n".join(fails) + ("\n" if fails else ""))

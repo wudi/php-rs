@@ -134,25 +134,24 @@ One focused case per behaviour, no expected-output files:
 `tests/cases/<ext>/<behaviour>.php`, with `// requires: <ext>` as the first line after
 `<?php` (space-separated if several) so `tests/run.sh` skips it when `php -m` lacks it.
 
-php-src's own suite is the real target, but `scripts/diff_phpt.py` **skips every test
-with an `--EXTENSIONS--` section** (nearly all), so run a shadow copy:
+php-src's own suite is the real target, and `scripts/phpt.py` runs it in place —
+no shadow copy, no stripping sections. It honors `--EXTENSIONS--` (skipping only
+when the reference lacks the extension), `--SKIPIF--`, `--ENV--`, `--INI--` and
+`--CLEAN--`, and reports `stale` separately from `failed`:
 
 ```bash
-rm -rf /tmp/<ext>_phpt && cp -R /path/to/php-src/ext/<ext>/tests /tmp/<ext>_phpt
-find /tmp/<ext>_phpt -name '*.phpt' -exec perl -0777 -i -pe \
-  's/^--EXTENSIONS--\n(?:[^\n]*\n)*?(?=^--[A-Z_]+--$)//mg' {} +
-REF_PHP=/opt/homebrew/bin/php python3 -I scripts/diff_phpt.py -j 8 /tmp/<ext>_phpt
-REF_PHP=/opt/homebrew/bin/php python3 -I scripts/diff_phpt.py -v -o /tmp/fails.txt /tmp/<ext>_phpt
+REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 16 \
+  /Users/eagle/Sourcecode/php-src/ext/<ext>/tests
+REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 16 -v -o /tmp/fails.txt \
+  /Users/eagle/Sourcecode/php-src/ext/<ext>/tests
 ```
 
-`cp -R` brings the `data/`, `constants/`, `*.inc` fixtures the tests include. Baselines
-on this tree: iconv **62 pass / 11 fail / 3 skip**, mbstring **399 / 14 / 9**; compare
-before/after with the same harness only. Stale-test check:
-`bash scripts/check_expect.sh /tmp/<ext>_phpt/foo.phpt` (MISMATCH = stale test, not our
-bug). Per-test timeout is 10 s (`diff_phpt.py:37`). `iso8859_encodings.phpt` is the known
-slow one (~2.5 s here; `AGENTS.md` records ~25 s on other trees) — run its `--FILE--`
-body under `timeout 60` before believing a failure. `gh23106.phpt` returns uninitialized
-memory and is always skipped.
+Baselines on this tree: iconv **61 pass / 5 fail / 3 skip / 7 stale**, mbstring
+**406 / 7 / 8 / 1**; compare before/after with the same harness only. A `stale`
+test is a php-src problem (the reference disagrees with its own expectation), not
+ours — `-v` prints the first diff line either way. Per-test timeout is 60 s
+(`-t` to change); `gh23106.phpt` returns uninitialized memory and comes out
+`stale`.
 
 ## 8. Verification bar before reporting
 
