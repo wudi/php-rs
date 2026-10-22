@@ -585,16 +585,6 @@ foreach ($mblen_tables as $rust => [$src, $cname, $file]) {
         fwrite(STDERR, "error: $cname has " . count($vals) . " entries, expected 256\n");
         exit(1);
     }
-    if ($rust === 'MBLEN_UTF8') {
-        // Known-bad value, preserved on purpose: the committed table says
-        // 0xC0 and 0xC1 start a 2-byte sequence, but php-src has said 1 since
-        // 71a94c2225b (2011, "removed invalid two byte sequenct for utf-8"),
-        // and reference PHP 8.5 splits "\xC0\x80A" as C0 / 80 / A. Regenerate
-        // must not change behavior, so the stale value is kept here. Fix the
-        // UTF-8 codec first, then delete this override.
-        $vals[0xC0] = 2;
-        $vals[0xC1] = 2;
-    }
     $out .= emit_array($rust, $vals, 'u8', null, 0, true, 'const') . "\n";
 }
 
