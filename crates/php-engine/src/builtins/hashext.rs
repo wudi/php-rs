@@ -699,7 +699,7 @@ fn hash_update_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         } else {
             1024
         };
-        match st.read_exact_up_to(n) {
+        match st.read_exact_up_to(n, vm) {
             Some(b) if b.is_empty() => break,
             Some(b) => {
                 length -= b.len() as i64;

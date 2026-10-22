@@ -12,6 +12,9 @@ pub enum StreamData {
     Stdin,
     Stdout,
     Stderr,
+    /// php://output (php_fopen_wrapper.c:52): write to the output buffer,
+    /// reading it just sets eof and fails
+    Output,
     /// pipe end taken out of a `std::process::Child` at proc_open time
     PipeRead(Box<dyn Read + Send>),
     PipeWrite(Box<dyn Write + Send>),
@@ -133,6 +136,9 @@ impl StreamData {
     }
 }
 
+/// The `wrapper_data` array a `data://` stream carries (memory.c:658).
+pub type WrapperData = std::rc::Rc<Vec<(ZStr, Zval)>>;
+
 pub struct Stream {
     pub data: StreamData,
     pub path: ZStr,
@@ -141,31 +147,64 @@ pub struct Stream {
     pub writable: bool,
     /// set once a read returned 0 bytes (PHP feof semantics)
     pub eof: bool,
+    /// stream->ops->label for stream_get_meta_data (memory.c:602, plain_wrapper.c:1053)
+    pub stream_type: &'static str,
+    /// stream->wrapper->wops->label; None when the stream has no wrapper
+    pub wrapper_type: Option<&'static str>,
+    /// stream->wrapperdata, only the data:// wrapper sets it
+    pub wrapper_data: Option<WrapperData>,
     /// streams.c's `stream->position`: the VM-level offset, which can drift
     /// from the memory stream's fpos (e.g. a failing seek resets fpos to 0 in
     /// memory.c while this keeps the computed target; ftruncate only clamps
     /// fpos). ftell reports this, reads/writes go through fpos.
     pub position: i64,
-    /// bytes read ahead by `read_line` on a stream that cannot seek back
-    pub pushback: Vec<u8>,
+    /// streams.c `stream->readbuf`: bytes read from the OS but not yet handed
+    /// to the caller. `readpos`/`writepos` index it; the difference is what
+    /// stream_get_meta_data reports as `unread_bytes`.
+    pub rbuf: Vec<u8>,
+    pub readpos: usize,
+    pub writepos: usize,
+    /// the bytes the last `ops_read` produced; moved into `rbuf` on success
+    pub pending_read: Option<Vec<u8>>,
 }
 
+/// The chunk size streams.c uses for its read buffer (`FG(def_chunk_size)`),
+/// which is also the size an OS-level read failure reports.
+pub const CHUNK_SIZE: usize = 8192;
+
 impl Stream {
-    /// Read up to `n` bytes. Returns None on a hard error.
-    pub fn read_some(&mut self, n: usize) -> Option<Vec<u8>> {
-        let n = n.max(1);
-        if !self.pushback.is_empty() {
-            let k = n.min(self.pushback.len());
-            let r: Vec<u8> = self.pushback.drain(..k).collect();
-            self.position = self.position.saturating_add(r.len() as i64);
-            return Some(r);
-        }
-        let r = self.read_1(n)?;
-        self.position = self.position.saturating_add(r.len() as i64);
-        Some(r)
+    pub fn unread_bytes(&self) -> i64 {
+        self.writepos as i64 - self.readpos as i64
     }
 
-    fn read_1(&mut self, n: usize) -> Option<Vec<u8>> {
+    /// Take up to `n` bytes out of the read buffer (streams.c:743).
+    fn buffered_take(&mut self, n: usize) -> Vec<u8> {
+        let k = n.min(self.writepos - self.readpos);
+        let out = self.rbuf[self.readpos..self.readpos + k].to_vec();
+        self.readpos += k;
+        self.position = self.position.saturating_add(k as i64);
+        out
+    }
+
+    /// True for the streams `_php_stream_read` keeps reading after a short
+    /// read (streams.c:802): the plain-files wrapper and the memory/temp ops.
+    fn greedy(&self) -> bool {
+        self.wrapper_type == Some("plainfile") || matches!(self.stream_type, "MEMORY" | "TEMP")
+    }
+
+    /// the ops sets that flag themselves PHP_STREAM_FLAG_NO_BUFFER
+    fn direct_read(&self) -> bool {
+        matches!(self.stream_type, "MEMORY" | "TEMP" | "RFC2397")
+    }
+
+    fn take_pending(&mut self) -> Vec<u8> {
+        self.pending_read.take().unwrap_or_default()
+    }
+
+    /// One `stream->ops->read` call: the raw read plus PHP's error reporting
+    /// (plain_wrapper.c:457). Returns None on a hard error; the caller raises
+    /// the notice with the byte count the C layer would have printed.
+    fn ops_read(&mut self, n: usize) -> std::io::Result<usize> {
         let n = n.max(1);
         let mut buf = vec![0u8; n];
         let got = match &mut self.data {
@@ -190,26 +229,122 @@ impl Stream {
                     Ok(k)
                 }
             }
-            _ => return None,
-        };
-        match got {
-            Ok(0) => {
+            // php://output has no read: it sets eof and returns -1 without a
+            // notice (php_fopen_wrapper.c:39)
+            StreamData::Output => {
                 self.eof = true;
-                Some(Vec::new())
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
             }
-            Ok(k) => {
-                buf.truncate(k);
-                Some(buf)
-            }
-            Err(_) => None,
+            // the stdio ops read through a real read(2): a plain file opened
+            // "w" gives EBADF
+            _ => Err(std::io::Error::from_raw_os_error(libc::EBADF)),
+        }?;
+        match got {
+            0 => self.eof = true,
+            k => self.pending_read = Some(buf[..k].to_vec()),
         }
+        Ok(got)
+    }
+
+    /// `_php_stream_read` (streams.c:733): drain the buffer, refill it, and
+    /// keep going for the greedy streams. On failure returns Err(0) with the
+    /// notice already raised (the C layer logs inside the read op).
+    fn read_impl(&mut self, n: usize, vm: &mut Vm) -> std::io::Result<Vec<u8>> {
+        if self.direct_read() {
+            // PHP_STREAM_FLAG_NO_BUFFER streams read straight into the
+            // caller's buffer, so unread_bytes stays 0 (streams.c:763).
+            // Only memory/temp keep reading after a short read (streams.c:802);
+            // RFC2397 and Input stop after one.
+            let mut out = Vec::new();
+            loop {
+                let got = self.ops_read(n - out.len())?;
+                self.position = self.position.saturating_add(got as i64);
+                out.extend_from_slice(&self.take_pending());
+                if got == 0 || out.len() >= n || !matches!(self.stream_type, "MEMORY" | "TEMP") {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        let mut out = Vec::new();
+        while out.len() < n {
+            if self.writepos > self.readpos {
+                let take = (n - out.len()).min(self.writepos - self.readpos);
+                let chunk = self.buffered_take(take);
+                out.extend_from_slice(&chunk);
+                if out.len() >= n {
+                    break;
+                }
+            }
+            // fill the buffer with one chunk-sized OS read
+            match self.fill_read_buffer(vm) {
+                Ok(0) => break, // EOF or temporary end of data
+                Ok(_) => {}
+                Err(_) if out.is_empty() => return Err(std::io::Error::last_os_error()),
+                Err(_) => break,
+            }
+            if !self.greedy() {
+                // just break anyway, to avoid greedy reads on pipes/sockets
+                if out.is_empty() {
+                    let take = n.min(self.writepos - self.readpos);
+                    out.extend_from_slice(&self.buffered_take(take));
+                }
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// `_php_stream_fill_read_buffer` for an unfiltered stream (streams.c:690):
+    /// move the live bytes down and read one chunk into the tail.
+    fn fill_read_buffer(&mut self, vm: &mut Vm) -> std::io::Result<usize> {
+        if self.writepos > self.readpos {
+            self.rbuf.drain(..self.readpos);
+            self.writepos -= self.readpos;
+            self.readpos = 0;
+        } else {
+            self.rbuf.clear();
+            self.readpos = 0;
+            self.writepos = 0;
+        }
+        let want = CHUNK_SIZE;
+        let got = match self.ops_read(want) {
+            Ok(k) => k,
+            Err(e) => {
+                // plain_wrapper.c:466: EINTR is retried once, transient errors
+                // are not errors, anything else notices unless suppressed
+                let code = e.raw_os_error().unwrap_or(0);
+                if code != libc::EINTR && !suppress_read_notice(&self.data) {
+                    let fname = vm.current_function_name();
+                    vm.notice(format!(
+                        "{fname}(): Read of {want} bytes failed with errno={code} {}",
+                        super::builtins::streams::os_error_text(code)
+                    ));
+                }
+                // plain_wrapper.c:480: every errno but EBADF sets eof
+                if code != libc::EBADF {
+                    self.eof = true;
+                }
+                return Err(e);
+            }
+        };
+        if let Some(b) = self.pending_read.take() {
+            self.rbuf.extend_from_slice(&b);
+        }
+        self.writepos += got;
+        Ok(got)
+    }
+
+    /// Read up to `n` bytes. Returns None on a hard error.
+    pub fn read_some(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
+        self.read_impl(n.max(1), vm).ok()
     }
 
     /// Read exactly up to `n` bytes, looping like `fread`.
-    pub fn read_exact_up_to(&mut self, n: usize) -> Option<Vec<u8>> {
+    pub fn read_exact_up_to(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         while out.len() < n {
-            match self.read_some(n - out.len()) {
+            match self.read_some(n - out.len(), vm) {
                 Some(b) if b.is_empty() => break,
                 Some(b) => out.extend_from_slice(&b),
                 None => return None,
@@ -221,101 +356,97 @@ impl Stream {
     /// `fgets`-style line read: up to `len - 1` bytes, stopping after an
     /// inclusive `\n`. Returns None only on a hard error; an empty Vec means
     /// EOF (no bytes read).
-    pub fn read_line(&mut self, len: usize) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        // Fill a buffer once and serve the following lines from it: a
-        // per-byte read went through the whole stream machinery, and table
-        // readers call this tens of thousands of times.
-        while out.len() + 1 < len {
-            let want = (len - 1 - out.len()).min(8192);
-            if !self.pushback.is_empty() {
-                let k = want.min(self.pushback.len());
-                let chunk: Vec<u8> = self.pushback.drain(..k).collect();
-                self.position = self.position.saturating_add(chunk.len() as i64);
-                match chunk.iter().position(|&c| c == b'\n') {
-                    Some(i) => {
-                        out.extend_from_slice(&chunk[..=i]);
-                        self.pushback.splice(..0, chunk[i + 1..].iter().copied());
-                        self.position = self.position.saturating_sub((chunk.len() - i - 1) as i64);
-                        break;
-                    }
-                    None => out.extend_from_slice(&chunk),
-                }
-                continue;
-            }
-            match self.read_some(want) {
-                Some(b) if b.is_empty() => break,
-                Some(b) => match b.iter().position(|&c| c == b'\n') {
-                    Some(i) => {
-                        out.extend_from_slice(&b[..=i]);
-                        // the rest of the chunk stays buffered for the next call
-                        self.unread(&b[i + 1..]);
-                        break;
-                    }
-                    None => out.extend_from_slice(&b),
-                },
-                None => return None,
-            }
-        }
-        Some(out)
+    pub fn read_line(&mut self, len: usize, vm: &mut Vm) -> Option<Vec<u8>> {
+        self.get_line(len, vm)
     }
 
-    /// Keep read-ahead bytes for the next read. The file position is not
-    /// rewound (a seek per line is a syscall); `position` is decremented so
-    /// ftell still reports the logical offset.
-    fn unread(&mut self, b: &[u8]) {
-        if b.is_empty() {
-            return;
-        }
-        self.position = self.position.saturating_sub(b.len() as i64);
-        self.pushback.extend_from_slice(b);
-    }
-
-    /// `_php_stream_get_line` (streams.c:948) for the non-grow case: at most
-    /// `maxlen - 1` bytes, stopping after an inclusive `\n`.
-    pub fn get_line(&mut self, maxlen: usize) -> Option<Vec<u8>> {
+    /// `_php_stream_get_line` (streams.c:948): at most `maxlen - 1` bytes,
+    /// stopping after an inclusive `\n`. The read-ahead stays in `rbuf`, which
+    /// is what `unread_bytes` reports.
+    pub fn get_line(&mut self, maxlen: usize, vm: &mut Vm) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         loop {
-            let want = (maxlen - 1).min(8192);
-            let Some(chunk) = self.read_some(want) else {
-                if out.is_empty() {
-                    return None;
+            let avail = self.writepos - self.readpos;
+            if avail > 0 {
+                let eol = self.rbuf[self.readpos..self.writepos]
+                    .iter()
+                    .position(|&b| b == b'\n');
+                let (mut cpysz, mut done) = match eol {
+                    Some(i) => (i + 1, true),
+                    None => (avail, false),
+                };
+                if cpysz >= maxlen - 1 - out.len() {
+                    cpysz = maxlen - 1 - out.len();
+                    done = true;
                 }
-                break;
-            };
-            if chunk.is_empty() {
-                if out.is_empty() {
-                    return None;
-                }
-                break;
-            }
-            if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
-                let taken = out.len() + nl + 1;
+                let chunk = self.buffered_take(cpysz);
                 out.extend_from_slice(&chunk);
-                // rewind the stream back to just after the newline
-                let over = out.len() - taken;
-                let _ = self.seek(-(over as i64), 1);
-                out.truncate(taken);
+                if done {
+                    break;
+                }
+            } else if self.eof {
                 break;
+            } else {
+                let toread = (maxlen - 1 - out.len()).min(CHUNK_SIZE);
+                if toread == 0 {
+                    break;
+                }
+                if self.fill_read_buffer(vm).is_err() {
+                    // the error is fatal for the stream (streams.c:664), so a
+                    // line read reports it instead of an empty result
+                    return None;
+                }
+                if self.writepos == self.readpos {
+                    break;
+                }
             }
-            out.extend_from_slice(&chunk);
-            if out.len() + 1 >= maxlen {
-                break;
-            }
+        }
+        if out.is_empty() && maxlen != 0 {
+            return None;
         }
         Some(out)
     }
 
     pub fn write(&mut self, data: &[u8], vm: &mut Vm) -> Option<usize> {
+        // streams.c:1194: a seekable stream writes at stream->position, so
+        // the fd is rewound over any unread read-ahead bytes first
+        if self.readpos != self.writepos
+            && self
+                .data
+                .seek(SeekFrom::Start(self.position as u64))
+                .is_ok()
+        {
+            self.rbuf.clear();
+            self.readpos = 0;
+            self.writepos = 0;
+        }
         let n = self.write_1(data, vm)?;
         self.position = self.position.saturating_add(n as i64);
         Some(n)
     }
 
     fn write_1(&mut self, data: &[u8], vm: &mut Vm) -> Option<usize> {
+        // the OS-backed ops report their own failures (plain_wrapper.c:387);
+        // memory/temp streams stay silent and just return -1
+        let data_len = data.len();
+        let silent = suppress_write_notice(&self.data);
+        let os_write = |r: std::io::Result<()>, vm: &mut Vm| match r {
+            Ok(()) => Some(data_len),
+            Err(e) => {
+                let code = e.raw_os_error().unwrap_or(0);
+                if code != libc::EINTR && !silent {
+                    let fname = vm.current_function_name();
+                    vm.notice(format!(
+                        "{fname}(): Write of {data_len} bytes failed with errno={code} {}",
+                        super::builtins::streams::os_error_text(code)
+                    ));
+                }
+                None
+            }
+        };
         match &mut self.data {
-            StreamData::File(f) => f.write_all(data).ok().map(|_| data.len()),
-            StreamData::Stdout => {
+            StreamData::File(f) => os_write(f.write_all(data), vm),
+            StreamData::Stdout | StreamData::Output => {
                 vm.output_write(data);
                 Some(data.len())
             }
@@ -326,9 +457,9 @@ impl Stream {
                 let _ = err.flush();
                 Some(data.len())
             }
-            StreamData::PipeWrite(p) => p.write_all(data).ok().map(|_| data.len()),
-            StreamData::Duplex(f) => f.write_all(data).ok().map(|_| data.len()),
-            StreamData::Popen { file, .. } => file.write_all(data).ok().map(|_| data.len()),
+            StreamData::PipeWrite(p) => os_write(p.write_all(data), vm),
+            StreamData::Duplex(f) => os_write(f.write_all(data), vm),
+            StreamData::Popen { file, .. } => os_write(file.write_all(data), vm),
             StreamData::Memory {
                 buf,
                 pos,
@@ -414,8 +545,10 @@ impl Stream {
             2 => (offset, 2),
             _ => return false,
         };
-        // read-ahead bytes belong to the old position
-        self.pushback.clear();
+        // read-ahead bytes belong to the old position (streams.c:1451)
+        self.rbuf.clear();
+        self.readpos = 0;
+        self.writepos = 0;
         let ok = match whence {
             0 => self.data.seek(SeekFrom::Start(abs as u64)).is_ok(),
             _ => self.data.seek(SeekFrom::End(abs)).is_ok(),
@@ -450,11 +583,11 @@ impl Stream {
             return Some(self.position as u64);
         }
         // read-ahead bytes are logically still unread
-        let pushback = self.pushback.len() as u64;
+        let unread = self.unread_bytes() as u64;
         self.data
             .stream_position()
             .ok()
-            .map(|p| p.saturating_sub(pushback))
+            .map(|p| p.saturating_sub(unread))
     }
 
     pub fn flush(&mut self) -> bool {
@@ -505,6 +638,19 @@ impl Stream {
             _ => false,
         }
     }
+}
+
+/// `PHP_STREAM_FLAG_SUPPRESS_ERRORS` is set on the memory and temp ops
+/// (memory.c:305, 566), so their EBADF failures stay silent.
+fn suppress_read_notice(d: &StreamData) -> bool {
+    matches!(
+        d,
+        StreamData::Memory { .. } | StreamData::Stdout | StreamData::Stderr | StreamData::Output
+    )
+}
+
+fn suppress_write_notice(d: &StreamData) -> bool {
+    matches!(d, StreamData::Memory { .. })
 }
 
 /// Create an anonymous temp file (like php_stream_fopen_tmporary_file):

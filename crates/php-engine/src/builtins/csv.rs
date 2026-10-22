@@ -90,12 +90,12 @@ fn fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let len = if len == 0 { -1 } else { len };
     let buf = if len < 0 {
         // grow mode: read to EOL with no length cap
-        match s.get_line(usize::MAX) {
+        match s.get_line(usize::MAX, vm) {
             Some(b) => b,
             None => return Zval::Bool(false),
         }
     } else {
-        match s.get_line(len as usize + 1) {
+        match s.get_line(len as usize + 1, vm) {
             Some(b) => b,
             None => return Zval::Bool(false),
         }
@@ -205,7 +205,7 @@ fn php_fgetcsv(
                         field.extend_from_slice(&buf[limit..limit + eol_len]);
                         let line = match stream {
                             None => None,
-                            Some(s) => s.get_line(usize::MAX),
+                            Some(s) => s.get_line(usize::MAX, vm),
                         };
                         match line {
                             None => {

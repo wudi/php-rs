@@ -298,6 +298,10 @@ fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None
     };
     let shown = String::from_utf8_lossy(&path);
+    // the CLI has no request body, so php://input is an empty temp stream
+    if path.as_slice().eq_ignore_ascii_case(b"php://input") {
+        return Zval::Str(crate::zval::ZStr::empty());
+    }
     let f = match std::fs::File::open(os_path(&abs_path(vm, &path))) {
         Ok(f) => f,
         Err(e) => {
@@ -506,7 +510,7 @@ fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let mut total = 0i64;
     loop {
-        match s.read_exact_up_to(8192) {
+        match s.read_exact_up_to(8192, vm) {
             Some(b) if b.is_empty() => break,
             Some(b) => {
                 total += b.len() as i64;
@@ -1146,7 +1150,13 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                         writable: true,
                         eof: false,
                         position: 0,
-                        pushback: Vec::new(),
+                        stream_type: "STDIO",
+                        wrapper_type: None,
+                        wrapper_data: None,
+                        rbuf: Vec::new(),
+                        readpos: 0,
+                        writepos: 0,
+                        pending_read: None,
                     }),
                 );
             }
@@ -1190,7 +1200,13 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             writable: false,
             eof: false,
             position: 0,
-            pushback: Vec::new(),
+            stream_type: "STDIO",
+            wrapper_type: None,
+            wrapper_data: None,
+            rbuf: Vec::new(),
+            readpos: 0,
+            writepos: 0,
+            pending_read: None,
         }),
     );
     let Zval::Resource(r) = &z else {
@@ -1514,7 +1530,7 @@ fn fscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let fmt = path_bytes(vm, &arg(args, 1));
-    let Some(line) = s.read_line(1024 * 1024) else {
+    let Some(line) = s.read_line(1024 * 1024, vm) else {
         return Zval::Bool(false);
     };
     drop(s);
