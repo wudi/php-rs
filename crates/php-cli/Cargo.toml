@@ -9,6 +9,10 @@ license.workspace = true
 name = "php-rs"
 path = "src/main.rs"
 
+[lib]
+name = "php_cli"
+path = "src/lib.rs"
+
 [dependencies]
 php-lexer = { path = "../php-lexer" }
 php-parser = { path = "../php-parser" }

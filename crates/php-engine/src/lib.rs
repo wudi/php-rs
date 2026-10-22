@@ -20,3 +20,21 @@ pub mod vm;
 pub mod zval;
 
 pub use vm::Vm;
+
+/// Request teardown for a thread that reuses its thread-local engine state
+/// for the next request (the worker pool). Call *after* dropping the previous
+/// `Vm`, before building the next one: object handles, the class id table,
+/// the cycle collector and pointer-keyed caches all restart per request, as
+/// they do in a fresh php process.
+///
+/// What is deliberately *not* reset: `mem::LIMIT` (a `-d memory_limit`),
+/// the process-global allocator counters (they are shared by every thread and
+/// only feed `memory_get_usage`), the tokio runtime, and `fs`'s directory
+/// table (keyed by resource id, which restarts with each `Vm`).
+pub fn reset_thread_state() {
+    object::reset_store();
+    class::reset_classes();
+    vm::gc::reset();
+    builtins::pcre::reset();
+    compile::reset_rtd_key();
+}

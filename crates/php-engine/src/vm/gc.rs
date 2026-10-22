@@ -92,6 +92,21 @@ pub fn take_pending() -> bool {
     PENDING.with(|p| p.replace(false))
 }
 
+/// `gc_reset`: request startup restores the collector's globals. A worker
+/// thread runs many requests, so the previous request's roots and stats must
+/// not carry over. Dropping the roots does not free anything the old Vm did
+/// not already free (they are weak references).
+pub fn reset() {
+    ROOTS.with(|r| r.borrow_mut().clear());
+    IMMUTABLE.with(|s| s.borrow_mut().clear());
+    THRESHOLD.with(|t| t.set(THRESHOLD_DEFAULT));
+    ENABLED.with(|e| e.set(true));
+    ACTIVE.with(|a| a.set(false));
+    COLLECTING.with(|a| a.set(false));
+    PENDING.with(|p| p.set(false));
+    STATS.with(|s| *s.borrow_mut() = GcStats::default());
+}
+
 pub fn set_enabled(on: bool) {
     ENABLED.with(|e| e.set(on));
 }

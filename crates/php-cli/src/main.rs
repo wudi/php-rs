@@ -2,6 +2,8 @@ use std::process::ExitCode;
 
 use php_lexer::tokenize_with;
 
+mod worker;
+
 /// Escape control characters so one token is exactly one line of output.
 fn escape(text: &[u8]) -> String {
     let mut out = String::new();
@@ -20,12 +22,17 @@ fn escape(text: &[u8]) -> String {
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // php-style leading options: -n (ignored), -d name=value
+    // php-style leading options: -n (ignored), -d name=value, --workers N
     let mut ini: Vec<(String, String)> = Vec::new();
+    let mut workers = 0usize;
     loop {
         match args.first().map(|s| s.as_str()) {
             Some("-n") => {
                 args.remove(0);
+            }
+            Some("--workers") if args.len() > 1 => {
+                workers = args[1].parse().expect("--workers takes a thread count");
+                args.drain(..2);
             }
             Some("-d") if args.len() > 1 => {
                 let kv = args.remove(1);
@@ -77,6 +84,29 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        // each path is one request on the pool; output is printed in order
+        [flag, paths @ ..] if flag == "--run" && workers > 0 => {
+            use std::io::Write;
+            let jobs: Vec<worker::Job> = paths
+                .iter()
+                .map(|p| worker::Job {
+                    path: p.clone(),
+                    argv: vec![p.clone()],
+                    ini: ini.clone(),
+                })
+                .collect();
+            let outcomes = worker::Pool::new(workers.min(jobs.len().max(1))).run_all(&jobs);
+            let mut status = 0;
+            let mut stdout = std::io::stdout();
+            for o in outcomes {
+                let _ = stdout.write_all(&o.output);
+                if status == 0 {
+                    status = o.status;
+                }
+            }
+            let _ = stdout.flush();
+            ExitCode::from(status as u8)
+        }
         [flag, path, ..] if flag == "--run" => {
             let mut vm = new_vm();
             vm.argv = args[1..]
@@ -158,7 +188,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: php-rs --tokens <file> | php-rs --check <file> | php-rs --ast <file> | php-rs --parse-all <files...>"
+                "Usage: php-rs --tokens <file> | php-rs --check <file> | php-rs --ast <file> | php-rs --parse-all <files...> | php-rs --workers N --run <files...>"
             );
             ExitCode::from(1)
         }

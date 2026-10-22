@@ -96,7 +96,7 @@ impl Drop for ZObj {
                 .set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
             let rc = self.0.clone();
             DTOR_QUEUE.with(|q| q.borrow_mut().push(rc));
-            DTOR_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+            request_safepoint();
         } else if Rc::strong_count(&self.0) > 1 {
             crate::vm::gc::possible_root(&self.0);
         }
@@ -218,28 +218,45 @@ impl std::ops::Deref for ZObj {
     }
 }
 
-/// Set whenever a destructor is queued; read on every VM op, so it is a plain
-/// atomic load rather than a thread-local (the engine is single-threaded).
-static DTOR_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Set whenever a destructor is queued; read on every VM op. Thread-local
+// because the object store is: a worker thread must never drain another
+// worker's queue (one `Vm` per thread).
+thread_local! {
+    static DTOR_PENDING: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Ask the VM to stop at the next safepoint (destructors / GC).
 #[inline]
 pub fn request_safepoint() {
-    DTOR_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+    DTOR_PENDING.with(|p| p.set(true));
 }
 
 #[inline]
 pub fn dtors_pending() -> bool {
-    DTOR_PENDING.load(std::sync::atomic::Ordering::Relaxed)
+    DTOR_PENDING.with(|p| p.get())
 }
 
 pub fn take_dtor_queue() -> Vec<Rc<ZObject>> {
-    DTOR_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
+    DTOR_PENDING.with(|p| p.set(false));
     DTOR_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
 pub fn set_no_dtors(v: bool) {
     NO_DTORS.with(|n| n.set(v));
+}
+
+/// Request teardown: a fresh `Vm` on a reused thread must number its first
+/// object 1 (`spl_object_id`, `var_dump` handles), so both the handle table
+/// and any queued destructors are dropped. Call once the old `Vm` is gone.
+pub fn reset_store() {
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.objects.clear();
+        s.free.clear();
+    });
+    DTOR_QUEUE.with(|q| q.borrow_mut().clear());
+    NO_DTORS.with(|n| n.set(false));
+    DTOR_PENDING.with(|p| p.set(false));
 }
 
 /// All live objects in handle order (for shutdown destructors and GC).

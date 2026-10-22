@@ -302,6 +302,11 @@ pub(crate) fn next_rtd_key() -> u32 {
     })
 }
 
+/// `CG(rtd_key_counter)` is compile globals: it restarts with each request.
+pub(crate) fn reset_rtd_key() {
+    RTD_KEY.with(|k| k.set(0));
+}
+
 pub(crate) struct Memo {
     pub compile: bool,
     pub map: Vec<(*const php_ast::Expr, Operand)>,
