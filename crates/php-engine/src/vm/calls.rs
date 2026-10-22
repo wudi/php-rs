@@ -102,6 +102,16 @@ impl Vm {
 
     pub(crate) fn op_init_fcall(&mut self, fi: usize, op: &Op) {
         let Operand::Const(i) = op.op2 else { return };
+        // a hit never goes stale: declared functions are never removed
+        let opi = self.frames[fi].ip as usize - 1;
+        if let Some(f) = self.frames[fi]
+            .oa
+            .as_ref()
+            .and_then(|oa| oa.cached_function(opi))
+        {
+            self.frames[fi].calls.push(Call::new(f));
+            return;
+        }
         let Zval::Str(name) = self.lit(fi, i) else {
             return;
         };
@@ -114,7 +124,12 @@ impl Vm {
             }
         }
         match f {
-            Some(f) => self.frames[fi].calls.push(Call::new(f)),
+            Some(f) => {
+                if let Some(oa) = self.frames[fi].oa.as_ref() {
+                    *oa.fn_cache[opi].borrow_mut() = Some(f.clone());
+                }
+                self.frames[fi].calls.push(Call::new(f))
+            }
             None => {
                 let mut m = b"Call to undefined function ".to_vec();
                 m.extend_from_slice(&name);

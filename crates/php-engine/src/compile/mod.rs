@@ -552,6 +552,7 @@ impl<'e> Compiler<'e> {
             .collect();
         Ok(OpArray {
             auto_globals,
+            fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
             ops: f.ops,
             literals: f.literals,
             vars: f.vars,

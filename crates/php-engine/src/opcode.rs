@@ -367,9 +367,18 @@ pub struct OpArray {
     /// CV slots naming superglobals ($_GET, $_SERVER, ...): bound to the
     /// global symbol table on function entry
     pub auto_globals: Vec<u32>,
+    /// `ZEND_INIT_FCALL` runtime cache, per op index
+    pub fn_cache: Vec<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
 }
 
 impl OpArray {
+    /// The cached function of `INIT_FCALL` op `i` (`ZEND_INIT_FCALL`'s
+    /// `RUN_TIME_CACHE`).
+    #[inline]
+    pub fn cached_function(&self, i: usize) -> Option<Rc<crate::func::Func>> {
+        self.fn_cache[i].borrow().clone()
+    }
+
     pub fn var_index(&self, name: &[u8]) -> Option<u32> {
         self.vars
             .iter()
