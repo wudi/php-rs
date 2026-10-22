@@ -15,8 +15,8 @@ pub(crate) struct TypeCtx {
     pub scope: Option<Rc<ClassEntry>>,
     pub called: Option<Rc<ClassEntry>>,
     pub strict: bool,
-    /// internal function arg: (arg number, param name, function display name)
-    pub internal: Option<(usize, String, String)>,
+    /// internal function arg: (arg number, param name, function)
+    pub internal: Option<(usize, ZStr, std::rc::Rc<crate::func::Func>)>,
     /// the declared arginfo type, when a ZPP override replaced it: the null
     /// deprecation still names the declaration ("array|string")
     pub declared: Option<String>,
@@ -123,7 +123,7 @@ impl Vm {
             return None;
         }
         if let Zval::Undef | Zval::Null = v {
-            let Some((argno, pname, fname)) = &ctx.internal else {
+            let Some((argno, pname, func)) = &ctx.internal else {
                 return None;
             };
             // null to a scalar parameter of an internal function; the message
@@ -132,7 +132,8 @@ impl Vm {
                 .declared
                 .clone()
                 .unwrap_or_else(|| TypeDecl::simple(m).to_string_plain());
-            let _ = fname;
+            let fname = crate::vm::errors::func_display_name(func);
+            let pname = pname.to_string_lossy();
             self.deprecated(format!(
                 "{fname}(): Passing null to parameter #{argno} (${pname}) of type {tname} is deprecated"
             ));
@@ -314,15 +315,16 @@ impl Vm {
         let pname = func
             .params
             .get(argno - 1)
-            .map(|p| p.name.to_string_lossy())
-            .unwrap_or_default();
-        let fname = super::errors::func_display_name(func);
+            .map(|p| p.name.clone())
+            .unwrap_or_else(ZStr::empty);
         let ctx = TypeCtx {
             scope: None,
             called: None,
             strict,
             internal: if internal {
-                Some((argno, pname.clone(), fname.clone()))
+                // the display name is formatted only on the paths that need
+                // it; formatting it here was most of the builtin call cost
+                Some((argno, pname.clone(), func.clone()))
             } else {
                 None
             },
@@ -342,10 +344,11 @@ impl Vm {
                         );
                         return None;
                     }
+                    let fname = super::errors::func_display_name(func);
                     let pn = if pname.is_empty() {
                         String::new()
                     } else {
-                        format!(" (${pname})")
+                        format!(" (${})", pname.to_string_lossy())
                     };
                     self.type_error(format!(
                         "{fname}(): Argument #{argno}{pn} must be of type {}, {} given",

@@ -867,6 +867,8 @@ impl Vm {
                 self.frames.push(f);
                 let idx = self.frames.len() - 1;
                 // ZPP runs inside the internal frame, so argument errors show it in traces
+                // (the frame keeps its args: a trace built while ZPP reports an
+                // error reads them)
                 let mut args = self.frames[idx].args.clone();
                 let named = self.frames[idx].named_extra.clone();
                 let ok = self.prepare_builtin_args(&func, &mut args, named.as_deref(), strict);
@@ -1000,14 +1002,16 @@ impl Vm {
         let variadic = func.is_variadic();
         let required = func.required as usize;
         let n = args.len();
-        let fname = super::errors::func_display_name(func);
+        // formatted lazily: only the error paths below need it
+        let fname = || super::errors::func_display_name(func);
         if func.flags & acc::USER_ARG_INFO == 0 {
             if n < required {
                 let exact = !variadic && required == nparams;
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
-                        "{fname}() expects {} {required} argument{}, {n} given",
+                        "{}() expects {} {required} argument{}, {n} given",
+                        fname(),
                         if exact { "exactly" } else { "at least" },
                         if required == 1 { "" } else { "s" }
                     ),
@@ -1019,7 +1023,8 @@ impl Vm {
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
-                        "{fname}() expects {} {nparams} argument{}, {n} given",
+                        "{}() expects {} {nparams} argument{}, {n} given",
+                        fname(),
                         if exact { "exactly" } else { "at most" },
                         if nparams == 1 { "" } else { "s" }
                     ),
@@ -1043,7 +1048,8 @@ impl Vm {
                         self.throw_error(
                             "ArgumentCountError",
                             format!(
-                                "{fname}(): Argument #{} (${}) not passed",
+                                "{}(): Argument #{} (${}) not passed",
+                                fname(),
                                 i + 1,
                                 p.name.to_string_lossy()
                             ),
@@ -1071,9 +1077,12 @@ impl Vm {
             let over = crate::builtins::zpp_arg_override(func, i + 1, n);
             let t = over.clone().or(p.ty.clone());
             if let Some(t) = t {
-                let declared = over
-                    .as_ref()
-                    .and(p.ty.as_ref().map(|d| d.to_string_plain()));
+                // `Option::and` would format the declared type on every call;
+                // only an override ever reads it
+                let declared = match (&over, &p.ty) {
+                    (Some(_), Some(d)) => Some(d.to_string_plain()),
+                    _ => None,
+                };
                 let v = std::mem::take(&mut args[i]);
                 match self.coerce_arg(&v, &t, strict, true, func, i + 1, declared) {
                     Some(nv) => args[i] = nv,

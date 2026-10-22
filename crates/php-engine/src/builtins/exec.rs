@@ -689,6 +689,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     writable: child_reads,
                     eof: false,
                     position: 0,
+                    pushback: Vec::new(),
                 }),
             ),
         ));
@@ -707,6 +708,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     writable: true,
                     eof: false,
                     position: 0,
+                    pushback: Vec::new(),
                 }),
             ),
         ));

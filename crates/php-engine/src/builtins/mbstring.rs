@@ -64,20 +64,39 @@ fn bad_subst(m: Mode) -> Option<u32> {
 /// `mbfl_name2encoding_ex`: canonical name, then MIME name, then aliases.
 pub fn lookup(name: &[u8]) -> Option<Enc> {
     let s = std::str::from_utf8(name).ok()?;
-    mb_tables::ENCODINGS
-        .iter()
-        .find(|e| e.name.eq_ignore_ascii_case(s))
-        .or_else(|| {
-            mb_tables::ENCODINGS
-                .iter()
-                .find(|e| !e.mime.is_empty() && e.mime.eq_ignore_ascii_case(s))
-        })
-        .or_else(|| {
-            mb_tables::ENCODINGS
-                .iter()
-                .find(|e| e.aliases.iter().any(|a| a.eq_ignore_ascii_case(s)))
-        })
+    if let Some(e) = ENCODING_MAP.get(s) {
+        return Some(*e);
+    }
+    // a mixed-case name needs the lowercase key (the common names are
+    // already lowercase, so the allocation is avoided there)
+    if s.is_ascii() {
+        ENCODING_MAP.get(s.to_ascii_lowercase().as_str()).copied()
+    } else {
+        None
+    }
 }
+
+/// Lowercased canonical names, MIME names and aliases. Scanning the 80-entry
+/// table three times per call showed up in conversion-heavy profiles.
+static ENCODING_MAP: std::sync::LazyLock<std::collections::HashMap<String, Enc>> =
+    std::sync::LazyLock::new(|| {
+        let mut m = std::collections::HashMap::new();
+        // canonical names win over MIME names, which win over aliases
+        for e in mb_tables::ENCODINGS {
+            m.entry(e.name.to_ascii_lowercase()).or_insert(e);
+        }
+        for e in mb_tables::ENCODINGS {
+            if !e.mime.is_empty() {
+                m.entry(e.mime.to_ascii_lowercase()).or_insert(e);
+            }
+        }
+        for e in mb_tables::ENCODINGS {
+            for a in e.aliases {
+                m.entry(a.to_ascii_lowercase()).or_insert(e);
+            }
+        }
+        m
+    });
 
 /// `mbfl_name2encoding`'s `strlen(name)`: the name stops at a NUL byte.
 fn cstr(b: &[u8]) -> &[u8] {
@@ -7148,7 +7167,6 @@ fn detect_order(vm: &Vm) -> Vec<Enc> {
 }
 
 fn parse_encoding_list(vm: &mut Vm, v: &Zval, argno: usize, pname: &str) -> Option<Vec<Enc>> {
-    let f = vm.current_function_name();
     // an array entry is read with `zval_try_get_tmp_string` (warning on an
     // array, __toString on an object) and as a C string, so it stops at a NUL
     // byte; the comma-separated form is split first. Names are checked one at
@@ -7162,6 +7180,7 @@ fn parse_encoding_list(vm: &mut Vm, v: &Zval, argno: usize, pname: &str) -> Opti
             out.push(e);
             true
         } else {
+            let f = vm.current_function_name();
             vm.value_error(format!(
                 "{f}(): Argument #{argno} (${pname}) contains invalid encoding \"{}\"",
                 String::from_utf8_lossy(cstr(n))

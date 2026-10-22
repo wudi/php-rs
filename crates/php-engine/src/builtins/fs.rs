@@ -1146,6 +1146,7 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                         writable: true,
                         eof: false,
                         position: 0,
+                        pushback: Vec::new(),
                     }),
                 );
             }
@@ -1189,6 +1190,7 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             writable: false,
             eof: false,
             position: 0,
+            pushback: Vec::new(),
         }),
     );
     let Zval::Resource(r) = &z else {

@@ -398,13 +398,20 @@ impl Vm {
     /// Find a function by name (case-insensitive), materializing builtins.
     pub fn find_function(&mut self, name: &[u8]) -> Option<Rc<Func>> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
-        let lc = name.to_ascii_lowercase();
-        if let Some(f) = self.functions.get(lc.as_slice()) {
+        // most names are already lowercase: look them up without allocating
+        let lc;
+        let key = if name.iter().any(u8::is_ascii_uppercase) {
+            lc = name.to_ascii_lowercase();
+            lc.as_slice()
+        } else {
+            name
+        };
+        if let Some(f) = self.functions.get(key) {
             return Some(f.clone());
         }
-        let handler = *self.builtin_fns.get(lc.as_slice())?;
-        let f = crate::builtins::stubs::make_builtin_func(self, &lc, handler);
-        self.functions.insert(ZStr::new(lc), f.clone());
+        let handler = *self.builtin_fns.get(key)?;
+        let f = crate::builtins::stubs::make_builtin_func(self, key, handler);
+        self.functions.insert(ZStr::new(key.to_vec()), f.clone());
         Some(f)
     }
 
