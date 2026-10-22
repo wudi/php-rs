@@ -134,7 +134,9 @@ fn get_mangled_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
-    Zval::arr(vm.object_to_array(&o, false))
+    // `zend_get_properties_no_lazy_init` uses the std properties table, not
+    // `get_properties_for` (which is what an array cast goes through).
+    Zval::arr(vm.object_std_props(&o, false))
 }
 
 fn get_class_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
