@@ -1046,13 +1046,117 @@ fn umask(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(old as i64)
 }
 
+/// `expand_filepath_ex` (main/fopen_wrappers.c:788): resolve a path against
+/// `relative_to` (the VM cwd when None). `CWD_FILEPATH` only follows the
+/// components that exist, so a nonexistent tail is kept verbatim; an empty
+/// path is an error.
+fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) -> Option<Vec<u8>> {
+    if path.is_empty() {
+        return None;
+    }
+    let full = match relative_to {
+        Some(dir) => {
+            let mut out = dir.to_vec();
+            if !out.ends_with(b"/") {
+                out.push(b'/');
+            }
+            out.extend_from_slice(path);
+            out
+        }
+        None => abs_path(vm, path),
+    };
+    expand_kept_tail(&full, 0)
+}
+
+/// The `CWD_FILEPATH` walk of `tsrm_realpath_r` (zend_virtual_cwd.c:489):
+/// existing components are canonicalized, the first one that is missing is
+/// kept as written along with everything after it, so `nope/../f.txt` survives
+/// while a trailing slash still requires the last component to be a directory.
+fn expand_kept_tail(path: &[u8], depth: u32) -> Option<Vec<u8>> {
+    if depth > 40 {
+        return None; // LINK_MAX
+    }
+    let comps: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    let trailing = path.ends_with(b"/");
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i < comps.len() {
+        let comp = comps[i];
+        if comp.is_empty() || comp == b"." {
+            i += 1;
+            continue;
+        }
+        if comp == b".." {
+            out.pop();
+            i += 1;
+            continue;
+        }
+        let mut cur = b"/".to_vec();
+        for c in &out {
+            cur.extend_from_slice(c);
+            cur.push(b'/');
+        }
+        cur.extend_from_slice(comp);
+        let md = std::fs::symlink_metadata(os_path(&cur)).ok();
+        match md {
+            Some(md) if md.file_type().is_symlink() => {
+                let target = std::fs::read_link(os_path(&cur)).ok()?;
+                let tb = target.as_os_str().as_bytes();
+                let mut rest = if tb.starts_with(b"/") {
+                    tb.to_vec()
+                } else {
+                    let mut j = cur[..cur.len() - comp.len()].to_vec();
+                    j.extend_from_slice(tb);
+                    j
+                };
+                for c in &comps[i + 1..] {
+                    rest.push(b'/');
+                    rest.extend_from_slice(c);
+                }
+                return expand_kept_tail(&rest, depth + 1);
+            }
+            Some(md) => {
+                // a non-final component has to be a directory
+                if i + 1 != comps.len() && !md.is_dir() {
+                    return None;
+                }
+                if trailing && i + 1 == comps.len() && !md.is_dir() {
+                    return None;
+                }
+                out.push(comp.to_vec());
+                i += 1;
+            }
+            None => {
+                // the first missing component is kept as written; the walk goes
+                // on so a later `..` can still pop it
+                out.push(comp.to_vec());
+                i += 1;
+            }
+        }
+    }
+    let mut res = b"/".to_vec();
+    for (n, c) in out.iter().enumerate() {
+        if n > 0 {
+            res.push(b'/');
+        }
+        res.extend_from_slice(c);
+    }
+    // virtual_file_ex's add_slash puts the trailing slash back
+    if trailing && res.last() != Some(&b'/') {
+        res.push(b'/');
+    }
+    Some(res)
+}
+
 fn link_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let target = path_bytes(vm, &arg(args, 0));
     let link = path_bytes(vm, &arg(args, 1));
-    match std::fs::hard_link(
-        os_path(&abs_path(vm, &target)),
-        os_path(&abs_path(vm, &link)),
-    ) {
+    // link.c:187: both paths must expand, then link(2) gets the original ones
+    if expand_filepath(vm, &target, None).is_none() || expand_filepath(vm, &link, None).is_none() {
+        vm.warn("link(): No such file or directory");
+        return Zval::Bool(false);
+    }
+    match std::fs::hard_link(os_path(&target), os_path(&link)) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
             let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
@@ -1065,8 +1169,21 @@ fn link_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn symlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let target = path_bytes(vm, &arg(args, 0));
     let link = path_bytes(vm, &arg(args, 1));
-    // symlink stores the target verbatim; only the link path is resolved
-    match std::os::unix::fs::symlink(os_path(&target), os_path(&abs_path(vm, &link))) {
+    // link.c:130: the link expands against the cwd, then the target expands
+    // relative to the link's directory; both must succeed
+    let Some(source) = expand_filepath(vm, &link, None) else {
+        vm.warn("symlink(): No such file or directory");
+        return Zval::Bool(false);
+    };
+    let mut dirname = source.clone();
+    let n = zend_dirname(&mut dirname);
+    dirname.truncate(n);
+    if expand_filepath(vm, &target, Some(&dirname)).is_none() {
+        vm.warn("symlink(): No such file or directory");
+        return Zval::Bool(false);
+    }
+    // symlink stores the target verbatim; the link path is the expanded one
+    match std::os::unix::fs::symlink(os_path(&target), os_path(&source)) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
             let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
