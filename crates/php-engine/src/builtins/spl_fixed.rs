@@ -102,10 +102,9 @@ fn to_index(vm: &mut Vm, v: &Zval) -> Option<u64> {
             if let Some(i) = crate::array::numeric_key(s.as_bytes()) {
                 Some(i as u64)
             } else {
-                vm.arg_error(
+                vm.throw_error(
                     "TypeError",
-                    usize::MAX,
-                    &format!("Cannot access offset of type string on SplFixedArray"),
+                    "Cannot access offset of type string on SplFixedArray",
                 );
                 None
             }

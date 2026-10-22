@@ -15,6 +15,8 @@ pub struct SplArrayData {
     iterator_class: Rc<str>,
     /// iterator cursor (position index)
     pub(crate) pos: usize,
+    /// `nApplyCount`: writes are prohibited while a sort is running
+    sorting: u32,
 }
 
 impl SplArrayData {
@@ -29,6 +31,7 @@ impl SplArrayData {
             flags,
             iterator_class: Rc::from(iterator_class),
             pos: 0,
+            sorting: 0,
         }
     }
 }
@@ -62,6 +65,15 @@ pub(crate) fn std_prop_list(o: &ZObj) -> bool {
     with_data(o, |d| d.flags & 1 != 0).unwrap_or(false)
 }
 
+/// `nApplyCount > 0`: a sort is in progress, so writes are prohibited.
+pub(crate) fn sorting(o: &ZObj) -> bool {
+    with_data(o, |d| d.sorting > 0).unwrap_or(false)
+}
+
+fn sorting_error(vm: &mut Vm) {
+    vm.plain_error("Modification of ArrayObject during sorting is prohibited");
+}
+
 pub(crate) fn storage_of(o: &ZObj) -> Rc<ZArray> {
     with_data(o, |d| d.storage.clone()).unwrap_or_else(|| Rc::new(ZArray::new()))
 }
@@ -76,6 +88,7 @@ pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
         flags: d.flags,
         iterator_class: d.iterator_class.clone(),
         pos: 0,
+        sorting: 0,
     })?;
     Some(Extra::Native(Box::new(d)))
 }
@@ -85,6 +98,33 @@ fn zval_to_key(v: &Zval) -> Key {
         Zval::Long(i) => Key::Int(*i),
         Zval::Str(s) => Key::from_zstr(s),
         _ => Key::Int(0),
+    }
+}
+
+/// `get_hash_key` + `zend_illegal_container_offset`: None means the offset type
+/// is illegal and the TypeError has been thrown.
+fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, unset: bool) -> Option<Key> {
+    let v = v.deref();
+    match &v {
+        Zval::Null => {
+            vm.error(crate::vm::E::DEPRECATED,
+                "Using null as an array offset is deprecated, use an empty string instead".to_string());
+            Some(Key::Str(ZStr::new(Vec::new())))
+        }
+        Zval::Bool(b) => Some(Key::Int(*b as i64)),
+        Zval::Double(d) => Some(Key::Int(crate::vm::ops::to_long(&Zval::Double(*d)))),
+        Zval::Long(_) | Zval::Str(_) => Some(zval_to_key(&v)),
+        _ => {
+            let ty = v.type_name();
+            let class = o.class_name().to_string_lossy();
+            let msg = if unset {
+                format!("Cannot unset offset of type {ty} on {class}")
+            } else {
+                format!("Cannot access offset of type {ty} on {class}")
+            };
+            vm.throw_error("TypeError", msg);
+            None
+        }
     }
 }
 
@@ -139,25 +179,47 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
+    let Some((o, arr)) = this_data(vm) else {
         return Zval::Null;
     };
-    let key = arg(args, 0);
-    Zval::Bool(arr.contains_key(&zval_to_key(&key)))
+    let raw = arg(args, 0);
+    let Some(key) = hash_key(vm, &o, &raw, false) else {
+        return Zval::Bool(false);
+    };
+    Zval::Bool(arr.contains_key(&key))
 }
 
 fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
+    let Some((o, arr)) = this_data(vm) else {
         return Zval::Null;
     };
-    let key = arg(args, 0);
-    arr.get(&zval_to_key(&key)).cloned().unwrap_or(Zval::Null)
+    let raw = arg(args, 0);
+    let Some(key) = hash_key(vm, &o, &raw, false) else {
+        return Zval::Null;
+    };
+    match arr.get(&key) {
+        Some(v) => v.clone(),
+        None => {
+            vm.error(
+                crate::vm::E::WARNING,
+                match &key {
+                    Key::Int(i) => format!("Undefined array key {i}"),
+                    Key::Str(s) => format!("Undefined array key \"{}\"", s.to_string_lossy()),
+                },
+            );
+            Zval::Null
+        }
+    }
 }
 
 fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((o, _)) = this_data(vm) else {
         return Zval::Null;
     };
+    if sorting(&o) {
+        sorting_error(vm);
+        return Zval::Null;
+    }
     let k = arg(args, 0);
     let v = arg(args, 1);
     with_data(&o, |d| {
@@ -176,6 +238,10 @@ fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((o, _)) = this_data(vm) else {
         return Zval::Null;
     };
+    if sorting(&o) {
+        sorting_error(vm);
+        return Zval::Null;
+    }
     let key = arg(args, 0);
     with_data(&o, |d| {
         let mut arr = (*d.storage).clone();
@@ -189,6 +255,10 @@ fn append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((o, _)) = this_data(vm) else {
         return Zval::Null;
     };
+    if sorting(&o) {
+        sorting_error(vm);
+        return Zval::Null;
+    }
     let v = arg(args, 0);
     with_data(&o, |d| {
         let mut arr = (*d.storage).clone();
@@ -278,26 +348,12 @@ fn uasort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(c) => c,
         None => return Zval::Null,
     };
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            match vm.invoke_call(
-                crate::builtins::array::clone_call(&call),
-                vec![a.1.deref(), b.1.deref()],
-            ) {
-                Some(r) => {
-                    let v = crate::vm::ops::to_long(&r);
-                    v.cmp(&0)
-                }
-                None => std::cmp::Ordering::Equal,
-            }
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
-    });
-    if vm.exception.is_some() {
-        return Zval::Null;
-    }
-    Zval::Bool(true)
+    sort_with(vm, &o, |vm, a, b| {
+        vm.invoke_call(
+            crate::builtins::array::clone_call(&call),
+            vec![a.1.deref(), b.1.deref()],
+        )
+    })
 }
 
 fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -309,20 +365,29 @@ fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(c) => c,
         None => return Zval::Null,
     };
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            match vm.invoke_call(
-                crate::builtins::array::clone_call(&call),
-                vec![a.0.to_zval(), b.0.to_zval()],
-            ) {
-                Some(r) => {
-                    let v = crate::vm::ops::to_long(&r);
-                    v.cmp(&0)
-                }
-                None => std::cmp::Ordering::Equal,
-            }
-        });
+    sort_with(vm, &o, |vm, a, b| {
+        vm.invoke_call(
+            crate::builtins::array::clone_call(&call),
+            vec![a.0.to_zval(), b.0.to_zval()],
+        )
+    })
+}
+
+/// `spl_array_method`: `nApplyCount` guards writes made from the comparator.
+fn sort_with(
+    vm: &mut Vm,
+    o: &ZObj,
+    cmp: impl Fn(&mut Vm, &(Key, Zval), &(Key, Zval)) -> Option<Zval>,
+) -> Zval {
+    with_data(o, |d| d.sorting += 1);
+    let mut entries = with_data(o, |d| d.storage.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>())
+        .unwrap_or_default();
+    entries.sort_by(|a, b| match cmp(vm, a, b) {
+        Some(r) => crate::vm::ops::to_long(&r).cmp(&0),
+        None => std::cmp::Ordering::Equal,
+    });
+    with_data(o, |d| {
+        d.sorting -= 1;
         d.storage = Rc::new(ZArray::from_entries(entries));
     });
     if vm.exception.is_some() {
@@ -419,6 +484,10 @@ fn exchange_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((o, old)) = this_data(vm) else {
         return Zval::Null;
     };
+    if sorting(&o) {
+        sorting_error(vm);
+        return Zval::Null;
+    }
     let new_arr = match arg(args, 0) {
         Zval::Arr(a) => a,
         Zval::Obj(_) => Rc::new(ZArray::new()),
