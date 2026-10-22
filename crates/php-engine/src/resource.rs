@@ -26,6 +26,39 @@ pub enum StreamData {
         smax: usize,
         spill: Option<std::fs::File>,
     },
+    /// popen(): our dup of the pipe fd plus the libc FILE*. Closing drops the
+    /// dup first (so the child sees EOF) and then pcloses the child.
+    Popen {
+        file: std::fs::File,
+        fp: PopenFp,
+    },
+}
+
+/// popen()'s libc FILE*, whose close has to go through pclose() so the child
+/// is reaped (plain_wrapper.c:535 is_process_pipe).
+pub struct PopenFp(pub *mut libc::FILE);
+
+impl PopenFp {
+    /// pclose(): WEXITSTATUS for a clean exit, else the raw wait status
+    /// (plain_wrapper.c:535), -1 if it was closed already or the wait failed.
+    pub fn close(&mut self) -> i64 {
+        let fp = std::mem::replace(&mut self.0, std::ptr::null_mut());
+        if fp.is_null() {
+            return -1;
+        }
+        let st = unsafe { libc::pclose(fp) };
+        if libc::WIFEXITED(st) {
+            libc::WEXITSTATUS(st) as i64
+        } else {
+            st as i64
+        }
+    }
+}
+
+impl Drop for PopenFp {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 /// A failed seek (memory.c SEEK past the buffer end); the message is unused
@@ -140,6 +173,7 @@ impl Stream {
             StreamData::Stdin => std::io::stdin().read(&mut buf),
             StreamData::PipeRead(p) => p.read(&mut buf),
             StreamData::Duplex(f) => f.read(&mut buf),
+            StreamData::Popen { file, .. } => file.read(&mut buf),
             StreamData::Memory {
                 buf: m, pos, spill, ..
             } => {
@@ -294,6 +328,7 @@ impl Stream {
             }
             StreamData::PipeWrite(p) => p.write_all(data).ok().map(|_| data.len()),
             StreamData::Duplex(f) => f.write_all(data).ok().map(|_| data.len()),
+            StreamData::Popen { file, .. } => file.write_all(data).ok().map(|_| data.len()),
             StreamData::Memory {
                 buf,
                 pos,
@@ -427,6 +462,7 @@ impl Stream {
             StreamData::File(f) => f.flush().is_ok(),
             StreamData::PipeWrite(p) => p.flush().is_ok(),
             StreamData::Duplex(f) => f.flush().is_ok(),
+            StreamData::Popen { file, .. } => file.flush().is_ok(),
             StreamData::Stdout | StreamData::Stderr => true,
             StreamData::Memory { spill, .. } => match spill {
                 Some(f) => f.flush().is_ok(),

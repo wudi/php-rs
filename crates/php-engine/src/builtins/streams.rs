@@ -7,7 +7,7 @@ use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
 /// `strerror` text, which is what PHP prints (Rust's adds "(os error N)").
-fn os_error_text(code: i32) -> String {
+pub(crate) fn os_error_text(code: i32) -> String {
     let p = unsafe { libc::strerror(code) };
     if p.is_null() {
         return format!("Unknown error {code}");

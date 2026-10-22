@@ -340,7 +340,9 @@ fn php_proc_nice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // ---- proc_open ------------------------------------------------------------------------------
 
 use crate::array::Key;
-use crate::resource::{ProcessData, Resource, ResourceKind, Stream, StreamData, make_resource};
+use crate::resource::{
+    PopenFp, ProcessData, Resource, ResourceKind, Stream, StreamData, make_resource, stream_of,
+};
 
 /// The process resource of a proc_open call, or the TypeError was raised.
 fn process_arg(vm: &mut Vm, v: &Zval) -> Option<std::rc::Rc<Resource>> {
@@ -957,6 +959,102 @@ fn proc_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
+// ---- popen / pclose (file.c:774) ------------------------------------------------------------
+
+fn popen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let command = vm.zval_to_bytes_silent(&arg(args, 0));
+    let mode = vm.zval_to_bytes_silent(&arg(args, 1));
+    if command.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Bool(false);
+    }
+    // file.c:786: the C library gets the mode with its first 'b' removed
+    let mut posix = mode.clone();
+    if let Some(i) = posix.iter().position(|&b| b == b'b') {
+        posix.remove(i);
+    }
+    // file.c:800: anything else is rejected before popen() is reached
+    let p = posix.as_slice();
+    if p.len() > 2
+        || (p.len() == 1 && p[0] != b'r' && p[0] != b'w')
+        || (p.len() == 2 && p != b"rb" && p != b"wb")
+    {
+        vm.arg_value_error(2, "must be one of \"r\", \"rb\", \"w\", or \"wb\"");
+        return Zval::Bool(false);
+    }
+    let cmd = std::ffi::CString::new(command.clone()).unwrap();
+    let cmode = std::ffi::CString::new(posix.clone()).unwrap();
+    // libc popen() rejects modes it does not know ("rb" on macOS, ""), and
+    // that EINVAL is the warning php prints.
+    let fp = unsafe { libc::popen(cmd.as_ptr(), cmode.as_ptr()) };
+    if fp.is_null() {
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        vm.warn(format!(
+            "popen({},{}): {}",
+            String::from_utf8_lossy(&command),
+            String::from_utf8_lossy(&posix),
+            super::streams::os_error_text(e)
+        ));
+        return Zval::Bool(false);
+    }
+    // the stream reads/writes the fd directly (plain_wrapper.c:457), so a dup
+    // keeps the FILE* for pclose() to close and reap at stream close.
+    let dup = unsafe { libc::dup(libc::fileno(fp)) };
+    if dup < 0 {
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        vm.warn(format!(
+            "popen({},{}): {}",
+            String::from_utf8_lossy(&command),
+            String::from_utf8_lossy(&posix),
+            super::streams::os_error_text(e)
+        ));
+        unsafe { libc::pclose(fp) };
+        return Zval::Bool(false);
+    }
+    make_resource(
+        vm,
+        ResourceKind::Stream(Stream {
+            data: StreamData::Popen {
+                file: unsafe { std::fs::File::from_raw_fd(dup) },
+                fp: PopenFp(fp),
+            },
+            path: ZStr::empty(),
+            // php_stream_fopen_from_pipe(fp, mode) keeps the caller's mode
+            mode: ZStr::new(mode.clone()),
+            readable: mode.contains(&b'r'),
+            writable: mode.contains(&b'w'),
+            eof: false,
+            position: 0,
+            pushback: Vec::new(),
+        }),
+    )
+}
+
+fn pclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    // PHP_Z_PARAM_STREAM: non-resources, closed resources and process
+    // resources all fail with the same TypeError.
+    if stream_of(vm, &v).is_none() {
+        return Zval::Long(-1);
+    }
+    let Zval::Resource(r) = &v else {
+        unreachable!()
+    };
+    let prev = std::mem::replace(&mut *r.kind.borrow_mut(), ResourceKind::Closed);
+    let ResourceKind::Stream(s) = prev else {
+        unreachable!()
+    };
+    // close our pipe end first so the child sees EOF, then reap it
+    match s.data {
+        StreamData::Popen { file, mut fp } => {
+            drop(file);
+            Zval::Long(fp.close())
+        }
+        // a plain stream's fclose() result is 0 (FG(pclose_ret))
+        _ => Zval::Long(0),
+    }
+}
+
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("exec", php_exec),
     ("system", php_system),
@@ -969,4 +1067,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("proc_get_status", proc_get_status),
     ("proc_terminate", proc_terminate),
     ("proc_close", proc_close),
+    ("popen", popen),
+    ("pclose", pclose),
 ];
