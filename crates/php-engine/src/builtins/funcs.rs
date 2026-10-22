@@ -135,6 +135,11 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                         ce.name.to_string_lossy(),
                         f.name.to_string_lossy()
                     )),
+                    Some(f) if f.flags & acc::STATIC == 0 => Some(format!(
+                        "non-static method {}::{}() cannot be called statically",
+                        ce.name.to_string_lossy(),
+                        f.name.to_string_lossy()
+                    )),
                     Some(_) => None,
                 };
             }
@@ -186,6 +191,16 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                     ce.name.to_string_lossy(),
                     f.name.to_string_lossy()
                 )),
+                // an object first member makes the call an instance call
+                Some(f)
+                    if f.flags & acc::STATIC == 0 && !matches!(t.deref(), Zval::Obj(_)) =>
+                {
+                    Some(format!(
+                        "non-static method {}::{}() cannot be called statically",
+                        ce.name.to_string_lossy(),
+                        f.name.to_string_lossy()
+                    ))
+                }
                 Some(_) => None,
             }
         }

@@ -271,6 +271,8 @@ pub struct Vm {
     pub main_file: ZStr,
     pub shutdown_functions: Vec<(Zval, Vec<Zval>)>,
     pub autoloaders: Vec<Zval>,
+    /// `spl_autoload_extensions`
+    pub autoload_extensions: Option<ZStr>,
     /// classes currently being autoloaded (recursion guard)
     pub autoloading: HashSet<ZStr>,
     /// return value handed back by a nested execute
@@ -381,6 +383,7 @@ impl Vm {
             main_file: ZStr::empty(),
             shutdown_functions: Vec::new(),
             autoloaders: Vec::new(),
+            autoload_extensions: None,
             autoloading: HashSet::new(),
             nested_ret: Zval::Null,
             last_error: None,
