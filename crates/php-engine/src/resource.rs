@@ -188,6 +188,12 @@ impl Stream {
         self.writepos as i64 - self.readpos as i64
     }
 
+    /// `_php_stream_eof` (streams.c:837): buffered bytes mean "not EOF" no
+    /// matter what the read op flagged.
+    pub fn at_eof(&self) -> bool {
+        self.unread_bytes() <= 0 && self.eof
+    }
+
     /// Take up to `n` bytes out of the read buffer (streams.c:743).
     fn buffered_take(&mut self, n: usize) -> Vec<u8> {
         let k = n.min(self.writepos - self.readpos);
@@ -263,7 +269,18 @@ impl Stream {
         }?;
         match got {
             0 => self.eof = true,
-            k => self.pending_read = Some(buf[..k].to_vec()),
+            k => {
+                // php_stream_temp_read propagates the inner memory stream's
+                // eof, and that inner read is greedy (memory.c:392): a short
+                // read probes once more and hits the end. shortcut: only the
+                // in-memory backing; a spilled temp file keeps plain-file eof.
+                if k < n && self.stream_type == "TEMP" {
+                    if let StreamData::Memory { spill: None, .. } = self.data {
+                        self.eof = true;
+                    }
+                }
+                self.pending_read = Some(buf[..k].to_vec());
+            }
         }
         Ok(got)
     }

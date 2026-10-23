@@ -928,7 +928,7 @@ fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(s.eof)
+    Zval::Bool(s.at_eof())
 }
 
 fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {

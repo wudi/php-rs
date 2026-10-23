@@ -1429,7 +1429,7 @@ fn read_ex(vm: &mut Vm, d: &mut FsData, silent: bool, line_add: i64, csv: bool) 
         let Some(s) = stream_mut(vm, d) else {
             return false;
         };
-        s.eof
+        s.at_eof()
     };
     if eof {
         if !silent {
@@ -1498,7 +1498,7 @@ fn read_line_ex(vm: &mut Vm, o: &ZObj, silent: bool) -> bool {
             free_line(d);
             d.stream.is_some() && {
                 let mut s = stream_mut(vm, d);
-                s.as_ref().map(|s| s.eof).unwrap_or(true)
+                s.as_ref().map(|s| s.at_eof()).unwrap_or(true)
             }
         })
         .unwrap_or(true);
@@ -1790,7 +1790,7 @@ fn file_eof(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         let Some(s) = stream_mut(vm, d) else {
             return Zval::Null;
         };
-        Zval::Bool(s.eof)
+        Zval::Bool(s.at_eof())
     })
     .unwrap_or(Zval::Null)
 }
@@ -1812,7 +1812,7 @@ fn file_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         let Some(s) = stream_mut(vm, d) else {
             return Zval::Null;
         };
-        Zval::Bool(!s.eof)
+        Zval::Bool(!s.at_eof())
     })
     .unwrap_or(Zval::Null)
 }
