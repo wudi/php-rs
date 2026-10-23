@@ -134,8 +134,11 @@ impl FsData {
         self.path.clone()
     }
 
-    /// `spl_filesystem_object_get_file_name`: the full path of the current entry.
-    fn file_name(&self) -> Option<ZStr> {
+    /// `spl_filesystem_object_get_file_name`: the full path of the current
+    /// entry. Like the C function it caches the computed name in
+    /// `intern->file_name`, which is what makes `fileName` appear in the
+    /// object dump after any method computed it.
+    fn file_name(&mut self) -> Option<ZStr> {
         if let Some(n) = &self.file_name {
             return Some(n.clone());
         }
@@ -157,7 +160,8 @@ impl FsData {
                     None => Vec::new(),
                 };
                 full.extend_from_slice(name);
-                Some(ZStr::new(full))
+                self.file_name = Some(ZStr::new(full));
+                self.file_name.clone()
             }
             _ => None,
         }
@@ -589,7 +593,7 @@ fn info_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// The basename of the current file name, after stripping `path`.
-fn entry_basename(d: &FsData) -> Vec<u8> {
+fn entry_basename(d: &mut FsData) -> Vec<u8> {
     let Some(full) = &d.file_name else {
         return Vec::new();
     };
