@@ -98,6 +98,27 @@ impl Vm {
         })
     }
 
+    /// `zend_create_fake_closure`: a closure bound to `scope`/`called`.
+    pub fn make_fake_closure(
+        &mut self,
+        f: Rc<Func>,
+        scope: Option<Rc<ClassEntry>>,
+        called: Option<Rc<ClassEntry>>,
+        this: Option<ZObj>,
+    ) -> Zval {
+        let statics = self.initial_statics(&f);
+        let o = self.new_closure(ClosureData {
+            func: f,
+            this,
+            scope,
+            called_scope: called,
+            statics: RefCell::new(statics),
+            fake: true,
+            magic_name: None,
+        });
+        Zval::Obj(o)
+    }
+
     /// Closure object for a prepared call (first-class callable syntax).
     pub(crate) fn closure_from_call(&mut self, call: Call) -> Option<ZObj> {
         if let Some(c) = &call.closure {

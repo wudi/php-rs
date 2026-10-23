@@ -45,6 +45,13 @@ impl TypeDecl {
             classes: Vec::new(),
         }
     }
+    /// A single class-name type (`zend_type` holding one `ZEND_TYPE_NAME`).
+    pub fn with_class(name: ZStr) -> TypeDecl {
+        TypeDecl {
+            mask: 0,
+            classes: vec![TypeClass::Name(name)],
+        }
+    }
     pub fn allows_null(&self) -> bool {
         self.mask & (mask::NULL | mask::MIXED) != 0
     }

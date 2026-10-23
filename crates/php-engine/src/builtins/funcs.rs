@@ -555,7 +555,9 @@ fn closure_from_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn closure_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+/// `Closure::__invoke`, also the handler of `zend_get_closure_invoke_method`'s
+/// trampoline (reflection): the running `$this` is the closure.
+pub(crate) fn closure_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(c) = vm.this() else {
         return Zval::Null;
     };

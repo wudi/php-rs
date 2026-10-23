@@ -52,6 +52,8 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::reflection::REFLECTION_PROPERTY,
     &super::reflection::REFLECTION_TYPE,
     &super::reflection::REFLECTION_NAMED_TYPE,
+    &super::reflection::REFLECTION_UNION_TYPE,
+    &super::reflection::REFLECTION_INTERSECTION_TYPE,
     &super::reflection::REFLECTION_ATTRIBUTE,
     &super::reflection::REFLECTION_CLASS_CONSTANT,
     &super::reflection::REFLECTION_EXCEPTION,
