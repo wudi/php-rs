@@ -245,7 +245,12 @@ fn dit_fetch(vm: &mut Vm, d: &mut DitData, check_more: bool) -> bool {
         Some(k) => d.current_key = k.deref(),
         None => d.current_key = Zval::Long(d.pos),
     }
-    vm.exception.is_none()
+    // an exception raised by either call leaves the key unset
+    if vm.exception.is_some() {
+        d.current_key = Zval::Undef;
+        return false;
+    }
+    true
 }
 
 /// `spl_dual_it_next`.
@@ -539,14 +544,19 @@ fn ii_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
-    with_dit(&o, |d| d.current_key.clone()).unwrap_or(Zval::Null)
+    // an unfetched key is NULL, not UNDEF (RETURN_NULL in the C method)
+    with_dit(&o, |d| d.current_key.clone())
+        .filter(|v| !v.is_undef())
+        .unwrap_or(Zval::Null)
 }
 
 fn ii_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
-    with_dit(&o, |d| d.current_data.clone()).unwrap_or(Zval::Null)
+    with_dit(&o, |d| d.current_data.clone())
+        .filter(|v| !v.is_undef())
+        .unwrap_or(Zval::Null)
 }
 
 fn ii_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -1107,7 +1117,10 @@ fn recursive_caching_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
-    with_dit(&o, |d| d.zchildren.clone()).unwrap_or(Zval::Null)
+    // zchildren is UNDEF until a child is fetched; RETURN_NULL in C
+    with_dit(&o, |d| d.zchildren.clone())
+        .filter(|v| !v.is_undef())
+        .unwrap_or(Zval::Null)
 }
 
 // ---- NoRewindIterator / InfiniteIterator ----------------------------------------------------

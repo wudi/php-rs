@@ -1063,25 +1063,41 @@ fn serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 /// `object_properties_load`: match the mangled name, else a public property by
 /// plain name, else a dynamic property.
-fn load_members(o: &ZObj, members: &Rc<ZArray>) {
+fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
     let ce = o.ce().clone();
     for (k, v) in members.iter() {
-        let Key::Str(s) = k else { continue };
-        let (_, plain) = crate::vm::objects::unmangle(s.as_bytes());
-        match ce.slots.iter().find(|p| {
-            crate::vm::objects::mangle_prop_name(p).as_bytes() == s.as_bytes()
-                || (p.flags & crate::func::acc::PUBLIC != 0 && p.name.as_bytes() == plain)
-        }) {
-            Some(info) => {
-                o.props.borrow_mut()[info.slot as usize] = v.clone();
-                o.slot_flags.borrow_mut()[info.slot as usize] &= !crate::object::SLOT_UNSET;
+        let (key, name) = match k {
+            Key::Str(s) => {
+                let (_, plain) = crate::vm::objects::unmangle(s.as_bytes());
+                let found = ce.slots.iter().find(|p| {
+                    crate::vm::objects::mangle_prop_name(p).as_bytes() == s.as_bytes()
+                        || (p.flags & crate::func::acc::PUBLIC != 0 && p.name.as_bytes() == plain)
+                });
+                match found {
+                    Some(info) => {
+                        o.props.borrow_mut()[info.slot as usize] = v.clone();
+                        o.slot_flags.borrow_mut()[info.slot as usize] &= !crate::object::SLOT_UNSET;
+                        continue;
+                    }
+                    None => (
+                        Key::Str(s.clone()),
+                        String::from_utf8_lossy(plain).into_owned(),
+                    ),
+                }
             }
-            None => {
-                let mut d = o.dyn_props.borrow_mut();
-                d.get_or_insert_with(|| Box::new(ZArray::new()))
-                    .set(Key::Str(s.clone()), v.clone());
-            }
+            k => (k.clone(), match k {
+                Key::Int(i) => i.to_string(),
+                _ => continue,
+            }),
+        };
+        // object_properties_load: a non-declared key is a dynamic property,
+        // with the usual deprecation for classes that forbid them.
+        if vm.check_dynamic_creation_unser(o, name.as_bytes()) != Some(true) {
+            return;
         }
+        let mut d = o.dyn_props.borrow_mut();
+        d.get_or_insert_with(|| Box::new(ZArray::new()))
+            .set(key, v.clone());
     }
 }
 
@@ -1154,7 +1170,7 @@ fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let Some(Zval::Arr(members)) = u.value(vm) else {
             break 'parse;
         };
-        load_members(&o, &members);
+        load_members(vm, &o, &members);
         err = false;
     }
     let at = u.pos();
@@ -1243,7 +1259,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         set_array(vm, &o, &storage, 0, true);
     }
-    load_members(&o, &members);
+    load_members(vm, &o, &members);
     if vm.exception.is_some() {
         return Zval::Null;
     }
