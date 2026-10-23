@@ -142,6 +142,8 @@ pub struct FuncDecl {
     pub params: Vec<Param>,
     pub return_type: Option<Type>,
     pub body: Vec<Stmt>,
+    /// last line of the declaration (its closing `}`)
+    pub end_line: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -167,6 +169,8 @@ pub struct ClassDecl {
     pub backing_type: Option<Type>,
     pub members: Vec<Member>,
     pub line: u32,
+    /// last line of the declaration (its closing `}`)
+    pub end_line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]

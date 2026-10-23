@@ -798,6 +798,18 @@ fn ro_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `instantiate_reflection_method`.
 fn rm_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let target = match vm.this() {
+        Some(t) => t,
+        None => {
+            let Some(ce) = vm.find_class_noload(b"reflectionmethod") else {
+                return Zval::Null;
+            };
+            let Some(o) = vm.instantiate(&ce) else {
+                return Zval::Null;
+            };
+            o
+        }
+    };
     if args.len() == 1 {
         vm.deprecated(
             "Calling ReflectionMethod::__construct() with 1 argument is deprecated, use ReflectionMethod::createFromMethodName() instead",
@@ -837,10 +849,13 @@ fn rm_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
-    rm_construct_with(vm, &mut cname, &method_name, orig_obj)
+    // a constructor's value is ignored; only the object state matters
+    rm_construct_with(vm, &target, &cname, &method_name, orig_obj);
+    Zval::Null
 }
 fn rm_construct_with(
     vm: &mut Vm,
+    target: &ZObj,
     cname: &ZStr,
     method_name: &ZStr,
     orig_obj: Option<ZObj>,
@@ -864,7 +879,7 @@ fn rm_construct_with(
         );
         return Zval::Null;
     };
-    let o = this(vm);
+    let o = target.clone();
     let class = f
         .scope
         .map(|s| crate::class::class_by_id(s).name.clone())
@@ -876,7 +891,7 @@ fn rm_construct_with(
         d.func = Some(f);
         d.obj = orig_obj;
     });
-    Zval::Null
+    Zval::Obj(o)
 }
 fn rm_create_from_method_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(s) = str_arg(arg(args, 0)) else {
@@ -889,7 +904,13 @@ fn rm_create_from_method_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let cname = ZStr::from_slice(&s[..p]);
     let mname = ZStr::from_slice(&s[p + 2..]);
-    rm_construct_with(vm, &cname, &mname, None)
+    let Some(ce) = vm.find_class_noload(b"reflectionmethod") else {
+        return Zval::Null;
+    };
+    let Some(target) = vm.instantiate(&ce) else {
+        return Zval::Null;
+    };
+    rm_construct_with(vm, &target, &cname, &mname, None)
 }
 fn rm_get_declaring_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     match get_func(&this(vm)).and_then(|f| f.scope) {
@@ -2646,8 +2667,19 @@ fn rc_is_anonymous(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.flags & cflags::ANON != 0))
 }
 fn rc_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    // ZEND_ACC_FINAL 32, ZEND_ACC_EXPLICIT_ABSTRACT_CLASS 64, ZEND_ACC_READONLY_CLASS 65536
     Zval::Long(get_class(&this(vm)).map_or(0, |c| {
-        (c.flags & (cflags::FINAL | cflags::ABSTRACT | cflags::READONLY)) as i64
+        let mut m = 0;
+        if c.is_final() {
+            m |= 32;
+        }
+        if c.flags & cflags::ABSTRACT != 0 {
+            m |= 64;
+        }
+        if c.flags & cflags::READONLY != 0 {
+            m |= 65536;
+        }
+        m
     }))
 }
 fn rc_is_iterable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -3084,90 +3116,120 @@ fn rp_is_callable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     )
 }
 fn rp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    // $function: Closure|string function name|[$class, $method]|object + method
-    let (f, obj) = match arg(args, 0) {
-        Zval::Obj(o) => {
-            if o.ce().lcname.as_bytes() == b"closure" {
-                let f = Vm::closure_data(&o, |d| d.func.clone());
-                match f {
-                    Some(f) => (f, Some(o)),
-                    None => {
-                        let me = this(vm);
-                        data(&me, |_| {});
-                        vm.arg_error(
-                            "TypeError",
-                            1,
-                            "must be a valid callback, cannot access private method",
-                        );
-                        return Zval::Null;
-                    }
-                }
-            } else {
-                let Some(m) = str_arg(arg(args, 1)) else {
-                    vm.arg_error("TypeError", 2, "must be of type string");
-                    return Zval::Null;
-                };
-                match method(&o.ce(), &m) {
-                    Some(f) => (f, Some(o)),
-                    None => {
-                        vm.throw_error("ReflectionException", "The parameter class is not valid");
-                        return Zval::Null;
-                    }
-                }
+    // $function: function name | [class|object, method] | closure/invokable object
+    let (f, obj, ce) = match arg(args, 0) {
+        Zval::Str(s) => match vm.find_function(s.strip_prefix(b"\\").unwrap_or(&s)) {
+            Some(f) => {
+                let ce = f.scope.map(crate::class::class_by_id);
+                (f, None, ce)
             }
-        }
+            None => {
+                vm.throw_error(
+                    "ReflectionException",
+                    format!("Function {}() does not exist", s.to_string_lossy()),
+                );
+                return Zval::Null;
+            }
+        },
         Zval::Arr(a) => {
             let (Some(t), Some(m)) = (a.get_int(0), a.get_int(1)) else {
-                vm.arg_error("TypeError", 1, "must be a valid callback");
-                return Zval::Null;
-            };
-            let m = m.deref();
-            let Some(mname) = str_arg(m) else {
-                vm.arg_error("TypeError", 1, "must be a valid callback");
+                vm.throw_error(
+                    "ReflectionException",
+                    "Expected array($object, $method) or array($classname, $method)",
+                );
                 return Zval::Null;
             };
             let target = t.deref();
+            let Some(mname) = str_arg(m.deref()) else {
+                return Zval::Null;
+            };
             let (ce, obj) = match &target {
                 Zval::Obj(o) => (o.ce().clone(), Some(o.clone())),
                 Zval::Str(s) => match vm.find_class(s) {
                     Some(c) => (c, None),
                     None => {
-                        vm.throw_error("ReflectionException", "The parameter class is not valid");
+                        vm.throw_error(
+                            "ReflectionException",
+                            format!("Class \"{}\" does not exist", s.to_string_lossy()),
+                        );
                         return Zval::Null;
                     }
                 },
-                _ => {
-                    vm.arg_error("TypeError", 1, "must be a valid callback");
-                    return Zval::Null;
-                }
+                _ => return Zval::Null,
             };
-            match method(&ce, &mname) {
-                Some(f) => (f, obj),
+            let found = if obj.is_some()
+                && ce.lcname.as_bytes() == b"closure"
+                && mname.eq_ignore_ascii_case(b"__invoke")
+            {
+                obj.as_ref().and_then(closure_invoke_func)
+            } else {
+                method(&ce, &mname)
+            };
+            match found {
+                Some(f) => (f, obj, Some(ce)),
                 None => {
-                    vm.throw_error("ReflectionException", "The parameter class is not valid");
+                    vm.throw_error(
+                        "ReflectionException",
+                        format!(
+                            "Method {}::{}() does not exist",
+                            ce.name.to_string_lossy(),
+                            mname.to_string_lossy()
+                        ),
+                    );
                     return Zval::Null;
                 }
             }
         }
-        Zval::Str(s) => match vm.find_function(&s) {
-            Some(f) => (f, None),
-            None => {
-                vm.throw_error("ReflectionException", "The parameter class is not valid");
-                return Zval::Null;
+        Zval::Obj(o) => {
+            let ce = o.ce().clone();
+            if ce.lcname.as_bytes() == b"closure" {
+                let f = Vm::closure_data(&o, |d| d.func.clone());
+                match f {
+                    Some(f) => {
+                        let ce = f.scope.map(crate::class::class_by_id);
+                        (f, Some(o.clone()), ce)
+                    }
+                    None => return Zval::Null,
+                }
+            } else {
+                match method(&ce, b"__invoke") {
+                    Some(f) => (f, Some(o.clone()), Some(ce)),
+                    None => {
+                        vm.throw_error(
+                            "ReflectionException",
+                            format!(
+                                "Method {}::__invoke() does not exist",
+                                ce.name.to_string_lossy()
+                            ),
+                        );
+                        return Zval::Null;
+                    }
+                }
             }
-        },
-        _ => {
-            vm.arg_error("TypeError", 1, "must be a valid callback");
+        }
+        other => {
+            vm.arg_error(
+                "ReflectionException",
+                1,
+                &format!(
+                    "must be a string, an array(class, method), or a callable object, {} given",
+                    other.value_name()
+                ),
+            );
             return Zval::Null;
         }
     };
     let nparams = f.params.len();
     let pos = match arg(args, 1) {
         Zval::Long(l) => {
-            if l < 0 || l as usize >= nparams {
+            if l < 0 {
+                vm.arg_value_error(2, "must be greater than or equal to 0");
+                return Zval::Null;
+            }
+            if l as usize >= nparams {
                 vm.throw_error(
                     "ReflectionException",
-                    format!("The parameter specified by its offset could not be found"),
+                    "The parameter specified by its offset could not be found",
                 );
                 return Zval::Null;
             }
@@ -3184,7 +3246,7 @@ fn rp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         },
         _ => {
-            vm.arg_error("TypeError", 2, "must be of type int|string");
+            vm.arg_error("TypeError", 2, "must be of type string|int");
             return Zval::Null;
         }
     };
@@ -3193,7 +3255,7 @@ fn rp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         set_slot(&me, 0, Zval::Str(p.name.clone()));
     }
     data(&me, |d| {
-        d.class = f.scope.map(crate::class::class_by_id);
+        d.class = ce;
         d.func = Some(f);
         d.param = Some(pos);
         d.obj = obj;
@@ -3772,7 +3834,10 @@ pub static REFLECTION_ENUM_UNIT_CASE: BuiltinClass = BuiltinClass {
 };
 pub static REFLECTION_ENUM_BACKED_CASE: BuiltinClass = BuiltinClass {
     name: "reflectionenumbackedcase",
-    methods: &[("getbackingvalue", ren_get_backing_value)],
+    methods: &[
+        ("__construct", rcc_construct),
+        ("getbackingvalue", ren_get_backing_value),
+    ],
     create: Some(create),
     no_new: false,
     no_clone: false,

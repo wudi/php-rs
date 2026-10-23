@@ -932,6 +932,7 @@ impl<'e> Compiler<'e> {
                 None,
                 d.doc.as_deref(),
             )?;
+            f.line_end = d.end_line;
             f.flags |= attrs_flags(&attrs);
             f.attrs = attrs;
             Ok(Rc::new(f))
@@ -1511,6 +1512,7 @@ impl<'e> Compiler<'e> {
         toplevel: bool,
     ) -> CResult<Option<Operand>> {
         let line = c.line;
+        let decl_end = c.end_line.max(line);
         self.line = line;
         let is_anon = c.name.is_none();
         let name: ZStr = match &c.name {
@@ -1702,7 +1704,7 @@ impl<'e> Compiler<'e> {
             doc: c.doc.as_ref().map(|d| ZStr::from_slice(d)),
             filename: self.filename.clone(),
             line_start: line,
-            line_end: self.line,
+            line_end: decl_end,
         });
 
         if is_anon {

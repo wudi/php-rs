@@ -41,6 +41,17 @@ fn stmt(kind: StmtKind, line: u32) -> Stmt {
 // ---------------------------------------------------------------------------
 
 /// Terminal text of the first token in the subtree.
+fn last_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
+    let mut stack = vec![n];
+    while let Some(x) = stack.pop() {
+        match x {
+            Node::Term { lexeme } => return Some(lexeme),
+            Node::Nonterm { nodes, .. } => stack.extend(nodes.iter()),
+        }
+    }
+    None
+}
+
 fn first_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
     let mut stack = vec![n];
     while let Some(x) = stack.pop() {
@@ -132,6 +143,11 @@ impl<'a> Ctx<'a> {
     /// Line of the first terminal in the subtree.
     fn line_of(&self, n: &PNode) -> u32 {
         first_tok(n).map_or(0, |l| self.line_of_byte(crate::lexeme_span(l).start()))
+    }
+
+    /// Line of the last terminal in the subtree (the closing `}`).
+    fn end_line_of(&self, n: &PNode) -> u32 {
+        last_tok(n).map_or(0, |l| self.line_of_byte(crate::lexeme_span(l).start()))
     }
 
     /// Byte offset of the first terminal in the subtree.
@@ -1184,6 +1200,7 @@ fn function_decl(ctx: &Ctx, n: &PNode) -> FuncDecl {
         params,
         return_type,
         body,
+        end_line: ctx.end_line_of(n),
     }
 }
 
@@ -1438,6 +1455,7 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
         backing_type,
         members,
         line,
+        end_line: ctx.end_line_of(n),
     }
 }
 
@@ -2461,6 +2479,7 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
         backing_type: None,
         members,
         line: ctx.line_of(n),
+        end_line: ctx.end_line_of(n),
     }
 }
 
