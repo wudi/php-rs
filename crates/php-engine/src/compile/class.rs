@@ -135,8 +135,12 @@ impl<'e> Compiler<'e> {
             }
             Type::Union(parts) => {
                 let mut td = TypeDecl::default();
+                // Zend's `has_only_iterable_class`: the Traversable|array alias
+                // does not count against `object|...`
+                let mut only_iterable = true;
                 for p in parts {
                     if let Type::Intersection(_) = p {
+                        only_iterable = false;
                         let it = self.compile_type_inner(p, line)?;
                         td.classes.extend(it.classes);
                         continue;
@@ -144,6 +148,16 @@ impl<'e> Compiler<'e> {
                     let st = self.compile_single_type(p, line)?;
                     if st.is_mixed() {
                         return err("Type mixed can only be used as a standalone type", line);
+                    }
+                    // `iterable` inside a union is the Traversable|array alias:
+                    // Zend drops the BC bit and stores the Traversable name
+                    let mut st = st;
+                    if st.mask & mask::ITERABLE != 0 {
+                        st.mask &= !mask::ITERABLE;
+                        st.classes
+                            .insert(0, TypeClass::Name(ZStr::from_slice(b"Traversable")));
+                    } else if !st.classes.is_empty() {
+                        only_iterable = false;
                     }
                     let overlap = td.mask & st.mask & !mask::ITERABLE;
                     if overlap != 0 || (td.mask & st.mask & mask::ITERABLE != 0) {
@@ -181,7 +195,7 @@ impl<'e> Compiler<'e> {
                     td.classes.extend(st.classes);
                 }
                 if td.mask & mask::OBJECT != 0
-                    && (!td.classes.is_empty() || td.mask & mask::STATIC != 0)
+                    && ((!only_iterable && !td.classes.is_empty()) || td.mask & mask::STATIC != 0)
                 {
                     return err(
                         format!(

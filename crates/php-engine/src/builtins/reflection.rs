@@ -188,26 +188,30 @@ fn type_object(vm: &mut Vm, ty: &TypeDecl, legacy: bool) -> Zval {
 }
 /// `get_type_kind()`: a single name/mask is a named type, several are a union.
 fn type_kind(ty: &TypeDecl) -> &'static [u8] {
-    let mut n = 0;
-    for c in &ty.classes {
-        n += match c {
-            TypeClass::Name(_) => 1,
-            TypeClass::Inter(_) => 1,
-        };
+    // the `iterable` BC alias is reported as a named type
+    if ty.classes.is_empty() && ty.mask & mask::ITERABLE != 0 {
+        return b"reflectionnamedtype";
     }
     let m = ty.mask;
-    let complex = n > 1
-        || (n == 1 && (m & !(mask::NULL | mask::MIXED)) != 0)
-        || (m & mask::MIXED == 0 && scalar_parts(m) > 1);
-    if ty.classes.iter().any(|c| matches!(c, TypeClass::Inter(_))) && n == 1 && m & !mask::NULL == 0
-    {
-        return b"reflectionintersectiontype";
+    let pure = m & !mask::NULL; // ZEND_TYPE_PURE_MASK_WITHOUT_NULL
+    if ty.classes.iter().any(|c| matches!(c, TypeClass::Inter(_))) {
+        // `A&B|null` is a union list, a bare `A&B` is not
+        return if pure != 0 || m & mask::NULL != 0 || ty.classes.len() > 1 {
+            b"reflectionuniontype"
+        } else {
+            b"reflectionintersectiontype"
+        };
     }
-    if complex {
-        b"reflectionuniontype"
-    } else {
-        b"reflectionnamedtype"
+    if ty.classes.len() > 1 || (ty.classes.len() == 1 && pure != 0) {
+        return b"reflectionuniontype";
     }
+    if ty.classes.len() == 1 || pure == mask::BOOL || m & mask::MIXED != 0 {
+        return b"reflectionnamedtype";
+    }
+    if pure & (pure.wrapping_sub(1)) != 0 {
+        return b"reflectionuniontype";
+    }
+    b"reflectionnamedtype"
 }
 /// Number of distinct builtin type parts in a mask (`MAY_BE_ANY` counts once).
 fn scalar_parts(m: u32) -> u32 {
@@ -257,8 +261,9 @@ fn scalar_parts(m: u32) -> u32 {
     }
     n
 }
+/// `reflection_type_factory(type, rv, 1)` — parameter/property/return types.
 fn named_type(vm: &mut Vm, ty: &TypeDecl) -> Zval {
-    type_object(vm, ty, false)
+    type_object(vm, ty, true)
 }
 fn attrs(vm: &mut Vm, xs: &[AttrDecl]) -> Zval {
     let mut out = ZArray::new();
@@ -1546,7 +1551,12 @@ fn rt_allows_null(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn rnt_get_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     match data(&this(vm), |d| (d.ty.clone(), d.legacy)) {
         (Some(t), legacy) => {
-            let s = t.to_string_resolved(None, None, None, !legacy);
+            let mut t = t;
+            if legacy {
+                // `zend_type_to_string_without_null`
+                t.mask &= !mask::NULL;
+            }
+            let s = t.to_string_resolved(None, None, None, true);
             Zval::Str(ZStr::new(s.into_bytes()))
         }
         (None, _) => Zval::Null,

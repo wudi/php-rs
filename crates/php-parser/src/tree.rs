@@ -1787,9 +1787,10 @@ fn type_like(ctx: &Ctx, n: &PNode, allow_static: bool) -> Type {
 }
 
 fn flatten_type(ctx: &Ctx, n: &PNode, allow_static: bool, out: &mut Vec<Type>) {
-    // union: union '|' element | element; intersection likewise with '&'
+    // union: union '|' element | element; intersection likewise with '&'.
+    // A parenthesized element `'(' intersection ')'` also has three children.
     let c = children(n);
-    if c.len() == 3 {
+    if c.len() == 3 && (ctx.is_tok(&c[1], b'|') || ctx.is_tok(&c[1], b'&')) {
         flatten_type(ctx, &c[0], allow_static, out);
         out.push(union_element(ctx, &c[2], allow_static));
     } else {
