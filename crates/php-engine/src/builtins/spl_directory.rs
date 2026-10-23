@@ -368,7 +368,8 @@ fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
 /// `php_glob_stream_path_split`: the directory part of one match.
 fn glob_path_split(m: &[u8]) -> Vec<u8> {
     match m.iter().rposition(|&c| c == b'/') {
-        Some(i) => m[..if i > 1 { i } else { i + 1 }].to_vec(),
+        // the offset after the slash, minus one unless that is the root's
+        Some(i) => m[..if i > 0 { i } else { 1 }].to_vec(),
         None => Vec::new(),
     }
 }
@@ -2486,6 +2487,19 @@ fn open_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         b"r".to_vec()
     };
+    // create_type's "|Sbr!": the context is a resource or null
+    if has_arg(args, 2) {
+        match &arg(args, 2) {
+            Zval::Resource(_) | Zval::Null => {}
+            v => {
+                vm.arg_type_error(
+                    3,
+                    &format!("must be of type resource or null, {} given", v.value_name()),
+                );
+                return Zval::Null;
+            }
+        }
+    }
     let name = with_fs(&o, |d| d.file_name());
     let class = with_fs(&o, |d| d.file_class.to_string()).unwrap_or_default();
     let Some(Some(name)) = name else {
