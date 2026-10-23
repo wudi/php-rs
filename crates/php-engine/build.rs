@@ -255,6 +255,12 @@ fn main() {
         out.push_str(&format!("    ({k:?}, r####\"{v}\"####),\n"));
     }
     out.push_str("];\n");
+    let mut module_names: Vec<&String> = modules.values().collect();
+    module_names.sort();
+    module_names.dedup();
+    out.push_str(&format!(
+        "pub static MODULE_NAMES: &[&str] = &{module_names:?};\n"
+    ));
     out.push_str("pub static MODULES: &[(&str, &str)] = &[\n");
     for (k, v) in &modules {
         out.push_str(&format!("    ({k:?}, {v:?}),\n"));

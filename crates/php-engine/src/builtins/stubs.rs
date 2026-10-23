@@ -32,6 +32,11 @@ pub fn module_name(lcname: &[u8]) -> Option<&'static str> {
     Some(MODULES[i].1)
 }
 
+/// Every extension module name present in the stub set (`ReflectionExtension`).
+pub fn module_names() -> &'static [&'static str] {
+    MODULE_NAMES
+}
+
 /// Classes whose stub docblock says `@not-serializable`.
 pub fn is_not_serializable(lcname: &[u8]) -> bool {
     std::str::from_utf8(lcname).is_ok_and(|k| NOT_SERIALIZABLE.binary_search(&k).is_ok())
