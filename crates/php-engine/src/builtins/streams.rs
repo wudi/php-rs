@@ -831,6 +831,33 @@ fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
+/// `stream_get_line` (streamsfuncs.c:1324): up to `$length` bytes, stopping
+/// before `$ending` (which is consumed but not returned).
+fn stream_get_line(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let mut maxlen = crate::vm::ops::to_long(&arg(args, 1));
+    if maxlen < 0 {
+        vm.arg_value_error(2, "must be greater than or equal to 0");
+        return Zval::Bool(false);
+    }
+    // 0 means PHP_SOCK_CHUNK_SIZE
+    if maxlen == 0 {
+        maxlen = 8192;
+    }
+    let delim = if has_arg(args, 2) {
+        vm.zval_to_bytes_silent(&arg(args, 2))
+    } else {
+        Vec::new()
+    };
+    match s.get_record(maxlen as usize, &delim, vm) {
+        Some(b) => Zval::Str(ZStr::new(b)),
+        None => Zval::Bool(false),
+    }
+}
+
 /// Shared body of `fwrite()`/`fprintf()`.
 pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: &str) -> Zval {
     let Some(mut s) = stream_of(vm, v) else {
@@ -1542,6 +1569,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("stream_get_contents", stream_get_contents),
     ("stream_get_meta_data", stream_get_meta_data),
     ("stream_select", stream_select),
+    ("stream_get_line", stream_get_line),
     // basic_functions_arginfo.h: a raw fentry alias of stream_get_meta_data
     ("socket_get_status", stream_get_meta_data),
     ("stream_is_local", stream_is_local),

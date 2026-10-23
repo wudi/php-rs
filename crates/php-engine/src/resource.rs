@@ -324,6 +324,26 @@ impl Stream {
         Ok(out)
     }
 
+    /// `_php_stream_fill_read_buffer(stream, size)` (streams.c:561): read until
+    /// at least `size` bytes are buffered.  The unfiltered case only ever needs
+    /// one chunk, so this is `fill_read_buffer` plus a top-up.
+    fn fill_read_buffer_to(&mut self, size: usize, vm: &mut Vm) -> std::io::Result<usize> {
+        let mut total = 0;
+        while self.writepos - self.readpos < size {
+            match self.fill_read_buffer(vm) {
+                Ok(0) => break,
+                Ok(k) => total += k,
+                Err(e) => {
+                    if self.writepos == self.readpos {
+                        return Err(e);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(total)
+    }
+
     /// `_php_stream_fill_read_buffer` for an unfiltered stream (streams.c:690):
     /// move the live bytes down and read one chunk into the tail.
     ///
@@ -479,6 +499,65 @@ impl Stream {
         }
         if out.is_empty() && maxlen != 0 {
             return None;
+        }
+        Some(out)
+    }
+
+    /// `php_stream_get_record` (streams.c:1095): up to `maxlen` bytes, stopping
+    /// before `delim`.  None means "no complete record yet" (a non-blocking
+    /// stream without enough data, or EOF with nothing buffered).
+    pub fn get_record(&mut self, maxlen: usize, delim: &[u8], vm: &mut Vm) -> Option<Vec<u8>> {
+        if maxlen == 0 {
+            return None;
+        }
+        let search = |s: &Stream| -> Option<usize> {
+            let avail = (s.writepos - s.readpos).min(maxlen);
+            let hay = &s.rbuf[s.readpos..s.readpos + avail];
+            if delim.len() == 1 {
+                hay.iter().position(|&b| b == delim[0])
+            } else {
+                hay.windows(delim.len()).position(|w| w == delim)
+            }
+        };
+        let has_delim = !delim.is_empty();
+        let mut found = if has_delim { search(self) } else { None };
+        let mut buffered = self.writepos - self.readpos;
+        while found.is_none() && buffered < maxlen {
+            let to_read = (maxlen - buffered).min(CHUNK_SIZE);
+            if self.fill_read_buffer_to(buffered + to_read, vm).is_err() && self.eof {
+                return None;
+            }
+            let now = self.writepos - self.readpos;
+            if now == buffered {
+                break;
+            }
+            if has_delim {
+                found = search(self);
+                if found.is_some() {
+                    break;
+                }
+            }
+            buffered = now;
+        }
+        let take = match found {
+            Some(i) => i,
+            None if !has_delim && self.writepos - self.readpos >= maxlen => maxlen,
+            None => {
+                let avail = self.writepos - self.readpos;
+                if avail < maxlen && !self.eof {
+                    return None;
+                }
+                if avail == 0 && self.eof {
+                    return None;
+                }
+                avail.min(maxlen)
+            }
+        };
+        // the bytes are guaranteed buffered, so no ops->read runs here
+        let out = self.buffered_take(take);
+        if found.is_some() {
+            self.readpos += delim.len();
+            self.position = self.position.saturating_add(delim.len() as i64);
         }
         Some(out)
     }
