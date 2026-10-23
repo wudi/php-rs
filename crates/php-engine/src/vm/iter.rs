@@ -5,7 +5,7 @@ use std::rc::Rc;
 use super::Vm;
 use super::generator::GenState;
 use crate::array::{Key, ZArray};
-use crate::object::ZObj;
+use crate::object::{IterHandle, ZObj};
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -35,19 +35,36 @@ pub enum FeIter {
         pos: i64,
         flags: i64,
         first: bool,
+        /// the C-level wrapper's handle (`zend_iterator_init`); dropped last
+        /// so the wrapped object's handle is freed first, as in Zend
+        h: IterHandle,
     },
     /// SPL array iterator: the object's own `ht_iter` position
     SplArr {
         obj: ZObj,
         by_ref: bool,
         first: bool,
+        h: IterHandle,
     },
     /// SplFixedArray's own iterator: a private cursor over the live elements
-    Fixed { obj: ZObj, pos: i64, first: bool },
+    Fixed {
+        obj: ZObj,
+        pos: i64,
+        first: bool,
+        h: IterHandle,
+    },
     /// Iterator object
-    Iter { obj: ZObj, first: bool },
+    Iter {
+        obj: ZObj,
+        first: bool,
+        h: IterHandle,
+    },
     /// Generator
-    Gen { obj: ZObj, first: bool },
+    Gen {
+        obj: ZObj,
+        first: bool,
+        h: IterHandle,
+    },
 }
 
 impl Vm {
@@ -139,6 +156,7 @@ impl Vm {
                         FeIter::Gen {
                             obj: o,
                             first: true,
+                            h: IterHandle::take(),
                         },
                     );
                     return;
@@ -162,6 +180,7 @@ impl Vm {
                             obj: o,
                             pos: 0,
                             first: true,
+                            h: IterHandle::take(),
                         },
                     );
                     return;
@@ -212,6 +231,7 @@ impl Vm {
                             FeIter::Gen {
                                 obj: it,
                                 first: true,
+                                h: IterHandle::take(),
                             },
                         );
                         return;
@@ -231,6 +251,7 @@ impl Vm {
                                 obj: it,
                                 by_ref,
                                 first: true,
+                                h: IterHandle::take(),
                             },
                         );
                         return;
@@ -255,6 +276,7 @@ impl Vm {
                                 pos,
                                 flags,
                                 first: true,
+                                h: IterHandle::take(),
                             },
                         );
                         return;
@@ -270,6 +292,7 @@ impl Vm {
                         FeIter::Iter {
                             obj: it,
                             first: true,
+                            h: IterHandle::take(),
                         },
                     );
                     return;
@@ -501,6 +524,7 @@ impl Vm {
                 pos,
                 flags,
                 first,
+                h: _,
             } => {
                 // the iterator was rewound by FE_RESET; step after yielding
                 if !*first {
@@ -511,7 +535,12 @@ impl Vm {
                 let v = crate::builtins::spl_dllist::value_of(obj, id)?;
                 Some((Zval::Long(*pos), v))
             }
-            FeIter::SplArr { obj, by_ref, first } => {
+            FeIter::SplArr {
+                obj,
+                by_ref,
+                first,
+                h: _,
+            } => {
                 // the cursor was rewound by FE_RESET; `move_forward` runs at
                 // the start of every later fetch, so the body still sees the
                 // element it was handed through current()/key()
@@ -526,7 +555,12 @@ impl Vm {
                 }?;
                 Some((k.to_zval(), v))
             }
-            FeIter::Fixed { obj, pos, first } => {
+            FeIter::Fixed {
+                obj,
+                pos,
+                first,
+                h: _,
+            } => {
                 // spl_fixedarray_it: the cursor is the iterator's own, and
                 // `valid` re-checks the live size every time
                 if !*first {
@@ -535,7 +569,7 @@ impl Vm {
                 *first = false;
                 crate::builtins::spl_fixed::iter_at(obj, *pos)
             }
-            FeIter::Iter { obj, first } => {
+            FeIter::Iter { obj, first, h: _ } => {
                 let itv = Zval::Obj(obj.clone());
                 if !*first {
                     self.call_method_by_name(&itv, b"next", vec![]);
@@ -556,7 +590,7 @@ impl Vm {
                 };
                 Some((k, v))
             }
-            FeIter::Gen { obj, first } => {
+            FeIter::Gen { obj, first, h: _ } => {
                 let o = obj.clone();
                 if !*first {
                     self.gen_next(&o);

@@ -231,6 +231,8 @@ fn store_set(o: &ZObj, key: &Key, v: Zval) {
     match store(o) {
         Store::Arr(owner, a) => {
             let mut arr = (*a).clone();
+            // spl_array_write_dimension: Z_TRY_ADDREF_P, so the reference
+            // itself is stored (`$ao[0] = &$var` keeps the alias)
             arr.set(key.clone(), v);
             with_data(&owner, |d| d.storage = Rc::new(arr));
         }
@@ -511,6 +513,72 @@ pub(crate) enum OffsetCtx {
     Read,
     Unset,
     Isset,
+    /// BP_VAR_W / BP_VAR_RW: a missing key is created, with a warning
+    Write,
+}
+
+/// `spl_array_read_dimension_ex` for a write context (`$ao['k']['k2'] = ...`).
+/// The store returns a reference to the slot (created as NULL when missing),
+/// so the nested write lands in the backing array.
+pub(crate) fn read_dim_w(
+    vm: &mut Vm,
+    o: &ZObj,
+    d: Option<&Zval>,
+    mode: crate::vm::paths::FetchMode,
+) -> Option<Zval> {
+    let rw = mode == crate::vm::paths::FetchMode::Rw;
+    if overrides(o, b"offsetget") {
+        return None;
+    }
+    let Some(d) = d else {
+        return Some(Zval::Undef);
+    };
+    if sorting(o) {
+        sorting_error(vm);
+        return Some(Zval::Undef);
+    }
+    let key = hash_key(vm, o, d, OffsetCtx::Write)?;
+    match store(o) {
+        Store::Arr(owner, a) => {
+            let mut arr = (*a).clone();
+            let v = match arr.get(&key) {
+                Some(v) => v.clone(),
+                None => {
+                    // only BP_VAR_RW warns; BP_VAR_W creates the slot quietly
+                    if rw {
+                        undefined_key(vm, &key);
+                    }
+                    arr.set(key.clone(), Zval::Null);
+                    Zval::Null
+                }
+            };
+            let mut arr = Rc::new(arr);
+            let r = {
+                let p = Rc::make_mut(&mut arr)
+                    .find_pos(&key)
+                    .expect("just inserted");
+                crate::vm::make_ref(Rc::make_mut(&mut arr).entry_at_pos_mut(p))
+            };
+            with_data(&owner, |d| d.storage = arr);
+            Some(Zval::Ref(r))
+        }
+        Store::Obj(obj) => {
+            if obj_get(&obj, &key).is_none() {
+                if rw {
+                    undefined_key(vm, &key);
+                }
+                obj_set(&obj, &key, Zval::Null);
+            }
+            let r = if let Some(i) = obj_slot(&obj, &key) {
+                crate::vm::make_ref(&mut obj.props.borrow_mut()[i])
+            } else {
+                let mut d = obj.dyn_props.borrow_mut();
+                let slot = d.as_mut()?.get_mut(&key)?;
+                crate::vm::make_ref(slot)
+            };
+            Some(Zval::Ref(r))
+        }
+    }
 }
 
 /// `get_hash_key` + `zend_illegal_container_offset`: None means the offset type
@@ -527,7 +595,16 @@ fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
             Key::Str(ZStr::new(Vec::new()))
         }
         Zval::Bool(b) => Key::Int(*b as i64),
-        Zval::Double(d) => Key::Int(crate::vm::ops::to_long(&Zval::Double(*d))),
+        // get_hash_key: IS_RESOURCE warns, IS_DOUBLE loses precision with a
+        // deprecation (zend_dval_to_lval_safe)
+        Zval::Double(d) => Key::Int(vm.dval_to_lval_safe(*d)),
+        Zval::Resource(r) => {
+            vm.warn(format!(
+                "Resource ID#{} used as offset, casting to integer ({})",
+                r.id, r.id
+            ));
+            Key::Int(r.id)
+        }
         Zval::Long(_) | Zval::Str(_) => zval_to_key(&v),
         _ => {
             let ty = v.type_name();
@@ -535,7 +612,9 @@ fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
             let msg = match ctx {
                 OffsetCtx::Isset => format!("Cannot access offset of type {ty} in isset or empty"),
                 OffsetCtx::Unset => format!("Cannot unset offset of type {ty} on {class}"),
-                OffsetCtx::Read => format!("Cannot access offset of type {ty} on {class}"),
+                OffsetCtx::Read | OffsetCtx::Write => {
+                    format!("Cannot access offset of type {ty} on {class}")
+                }
             };
             vm.throw_error("TypeError", msg);
             return None;

@@ -391,7 +391,15 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     None
 }
 
-pub fn dim_write_fetch_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<Zval> {
+pub fn dim_write_fetch_hook(
+    vm: &mut Vm,
+    o: &ZObj,
+    d: Option<&Zval>,
+    mode: crate::vm::paths::FetchMode,
+) -> Option<Zval> {
+    if super::spl_array::is_spl_array(o) {
+        return super::spl_array::read_dim_w(vm, o, d, mode);
+    }
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetget") {
         let Some(d) = d else {
             vm.plain_error("[] operator not supported for SplFixedArray");

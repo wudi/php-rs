@@ -1664,7 +1664,7 @@ impl Vm {
         d: Option<&Zval>,
         mode: FetchMode,
     ) -> Zval {
-        if let Some(r) = crate::builtins::classes::dim_write_fetch_hook(self, o, d) {
+        if let Some(r) = crate::builtins::classes::dim_write_fetch_hook(self, o, d, mode) {
             return r;
         }
         if !o.ce().is_subclass_of_name(b"arrayaccess") {

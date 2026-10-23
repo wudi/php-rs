@@ -259,6 +259,40 @@ pub fn reset_store() {
     DTOR_PENDING.with(|p| p.set(false));
 }
 
+/// `zend_iterator_init` takes a handle from the store for the C-level iterator
+/// wrapper even though no PHP object is created. Handles taken this way are
+/// released (LIFO, like any other) when the returned token is dropped.
+pub struct IterHandle(u32);
+
+impl IterHandle {
+    pub fn take() -> IterHandle {
+        IterHandle(STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            match s.free.pop() {
+                Some(h) => h,
+                None => {
+                    if s.objects.is_empty() {
+                        s.objects.push(None);
+                    }
+                    s.objects.push(None);
+                    (s.objects.len() - 1) as u32
+                }
+            }
+        }))
+    }
+}
+
+impl Drop for IterHandle {
+    fn drop(&mut self) {
+        let h = self.0;
+        let _ = STORE.try_with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut() {
+                s.free.push(h);
+            }
+        });
+    }
+}
+
 /// All live objects in handle order (for shutdown destructors and GC).
 pub fn live_objects() -> Vec<ZObj> {
     STORE.with(|s| {

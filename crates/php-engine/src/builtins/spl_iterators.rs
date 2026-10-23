@@ -1757,10 +1757,11 @@ fn sub_at(r: &RiiData, level: i32) -> Option<ZObj> {
     it.zobject.as_obj().cloned()
 }
 
-/// Call a method on the current sub iterator.
-fn call_sub(vm: &mut Vm, r: &RiiData, name: &[u8]) -> Option<Zval> {
-    let o = sub_at(r, r.level)?;
-    call_own(vm, &o, name)
+/// Call a method on the current sub iterator. The `RiiData` borrow is released
+/// first: user code may re-enter this iterator from `valid()`/`next()`.
+fn call_sub(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
+    let it = with_rii(o, |r| sub_at(r, r.level))??;
+    call_own(vm, &it, name)
 }
 
 fn call_hook(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
@@ -1804,12 +1805,10 @@ fn rii_valid(vm: &mut Vm, o: &ZObj) -> bool {
     }
     let mut level = cur_level(o);
     while level >= 0 {
-        let v = with_rii(o, |r| {
-            sub_at(r, level)
-                .and_then(|i| call_own(vm, &i, b"valid"))
-                .is_some_and(|v| truthy(&v))
-        })
-        .unwrap_or(false);
+        let v = with_rii(o, |r| sub_at(r, level))
+            .flatten()
+            .and_then(|i| call_own(vm, &i, b"valid"))
+            .is_some_and(|v| truthy(&v));
         if v {
             return true;
         }
@@ -1833,7 +1832,7 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
         match state {
             RS_NEXT | RS_START | RS_TEST => {
                 if state == RS_NEXT {
-                    if let Some(io) = with_rii(o, |r| sub_at(r, r.level)).unwrap() {
+                    if let Some(io) = with_rii(o, |r| sub_at(r, r.level)).flatten() {
                         call_own(vm, &io, b"next");
                     }
                     if vm.exception.is_some() {
@@ -1844,12 +1843,24 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                     }
                 }
                 if state != RS_TEST {
-                    let v = with_rii(o, |r| {
-                        sub_at(r, r.level)
-                            .and_then(|i| call_own(vm, &i, b"valid"))
-                            .is_some_and(|v| truthy(&v))
-                    })
-                    .unwrap_or(false);
+                    let before = with_rii(o, |r| (r.level, sub_at(r, r.level))).unwrap();
+                    let v = before
+                        .1
+                        .as_ref()
+                        .and_then(|i| call_own(vm, i, b"valid"))
+                        .is_some_and(|v| truthy(&v));
+                    // spl_recursive_it_move_forward_ex: valid() re-entered this
+                    // iterator and moved it, so its state is no longer ours
+                    let after = with_rii(o, |r| (r.level, sub_at(r, r.level))).unwrap();
+                    let reentered = before.0 != after.0
+                        || match (&before.1, &after.1) {
+                            (Some(a), Some(b)) => !ZObj::ptr_eq(a, b),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                    if reentered {
+                        return;
+                    }
                     if v {
                         set_state(o, RS_TEST);
                     } else {
@@ -1884,7 +1895,7 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                 let has = if with_rii(o, |r| r.hook(b"callhaschildren")).unwrap() {
                     call_hook(vm, o, b"callhaschildren")
                 } else {
-                    with_rii(o, |r| call_sub(vm, r, b"haschildren")).flatten()
+                    call_sub(vm, o, b"haschildren")
                 };
                 if vm.exception.is_some() {
                     if !catch_child(o) {
@@ -1944,7 +1955,7 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                 let child = if with_rii(o, |r| r.hook(b"callgetchildren")).unwrap() {
                     call_hook(vm, o, b"callgetchildren")
                 } else {
-                    with_rii(o, |r| call_sub(vm, r, b"getchildren")).flatten()
+                    call_sub(vm, o, b"getchildren")
                 };
                 if vm.exception.is_some() {
                     if !catch_child(o) {
@@ -2137,8 +2148,7 @@ fn rii_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if !sub_ready(vm, &o) {
         return Zval::Null;
     }
-    with_rii(&o, |r| call_sub(vm, r, b"key"))
-        .flatten()
+    call_sub(vm, &o, b"key")
         .map(|v| v.deref())
         .unwrap_or(Zval::Null)
 }
@@ -2150,8 +2160,7 @@ fn rii_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if !sub_ready(vm, &o) {
         return Zval::Null;
     }
-    with_rii(&o, |r| call_sub(vm, r, b"current"))
-        .flatten()
+    call_sub(vm, &o, b"current")
         .map(|v| v.deref())
         .unwrap_or(Zval::Null)
 }
@@ -2257,9 +2266,7 @@ fn rii_call_has_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if with_rii(&o, |r| sub_at(r, r.level).is_none()).unwrap_or(true) {
         return Zval::Bool(false);
     }
-    with_rii(&o, |r| call_sub(vm, r, b"haschildren"))
-        .flatten()
-        .unwrap_or(Zval::Bool(false))
+    call_sub(vm, &o, b"haschildren").unwrap_or(Zval::Bool(false))
 }
 
 fn rii_call_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -2272,9 +2279,7 @@ fn rii_call_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if with_rii(&o, |r| sub_at(r, r.level).is_none()).unwrap_or(true) {
         return Zval::Null;
     }
-    with_rii(&o, |r| call_sub(vm, r, b"getchildren"))
-        .flatten()
-        .unwrap_or(Zval::Null)
+    call_sub(vm, &o, b"getchildren").unwrap_or(Zval::Null)
 }
 
 // ---- RecursiveTreeIterator ------------------------------------------------------------------
@@ -2303,7 +2308,7 @@ fn tree_prefix(vm: &mut Vm, o: &ZObj) -> ZStr {
 
 /// `spl_recursive_tree_iterator_get_entry`.
 fn tree_entry(vm: &mut Vm, o: &ZObj) -> Option<ZStr> {
-    let data = with_rii(o, |r| call_sub(vm, r, b"current")).flatten()?;
+    let data = call_sub(vm, o, b"current")?;
     let data = data.deref();
     if matches!(data, Zval::Arr(_)) {
         return Some(ZStr::from("Array"));
@@ -2324,8 +2329,7 @@ fn tree_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         if !sub_ready(vm, &o) {
             return Zval::Null;
         }
-        return with_rii(&o, |r| call_sub(vm, r, b"current"))
-            .flatten()
+        return call_sub(vm, &o, b"current")
             .map(|v| v.deref())
             .unwrap_or(Zval::Null);
     }
@@ -2349,9 +2353,7 @@ fn tree_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if !sub_ready(vm, &o) {
         return Zval::Null;
     }
-    let key = with_rii(&o, |r| call_sub(vm, r, b"key"))
-        .flatten()
-        .unwrap_or(Zval::Null);
+    let key = call_sub(vm, &o, b"key").unwrap_or(Zval::Null);
     let flags = with_rii(&o, |r| r.flags).unwrap_or(0);
     if flags & RTIT_BYPASS_KEY != 0 {
         return key.deref();
