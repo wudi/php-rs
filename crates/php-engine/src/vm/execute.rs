@@ -240,6 +240,7 @@ impl Vm {
             }
             // abandon calls being set up in this frame
             self.frames[fi].calls.clear();
+            self.free_live_new(fi, throw_op as u32);
             if self.dispatch_try_catch_finally(fi, &oa, current, throw_op) {
                 return true;
             }
@@ -265,6 +266,24 @@ impl Vm {
                 return false;
             }
         }
+    }
+
+    /// `zend_cleanup_live_vars` for the ZEND_LIVE_NEW ranges that cover the
+    /// throwing op: the object never finished construction, so its destructor
+    /// is skipped but the handle is released right away.
+    fn free_live_new(&mut self, fi: usize, op_num: u32) {
+        let frame = &mut self.frames[fi];
+        let mut keep = Vec::new();
+        for &(t, end) in &frame.live_new {
+            if op_num >= end {
+                keep.push((t, end));
+                continue;
+            }
+            if let Zval::Obj(o) = std::mem::take(&mut frame.slots[t as usize]) {
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+            }
+        }
+        frame.live_new = keep;
     }
 
     /// `zend_dispatch_try_catch_finally_helper`. Returns true if control
