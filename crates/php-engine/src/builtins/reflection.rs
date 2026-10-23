@@ -1344,9 +1344,13 @@ fn rp_default_constant_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 
 fn rprop_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let mut obj = None;
     let cname = match arg(args, 0) {
         Zval::Str(s) => s,
-        Zval::Obj(o) => o.class_name().clone(),
+        Zval::Obj(o) => {
+            obj = Some(o.clone());
+            o.class_name().clone()
+        }
         _ => {
             vm.arg_error("TypeError", 1, "must be of type object|string");
             return Zval::Null;
@@ -1363,7 +1367,16 @@ fn rprop_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     };
-    match ce.props.get(name.as_bytes()).cloned() {
+    let found = ce.props.get(name.as_bytes()).cloned();
+    // dynamic properties exist only on the instance the reflection was built from
+    let dynamic = found.is_none()
+        && obj.as_ref().is_some_and(|o| {
+            o.dyn_props
+                .borrow()
+                .as_ref()
+                .is_some_and(|d| d.get_str(&name).is_some())
+        });
+    match found {
         Some(p) => {
             let o = this(vm);
             let decl = crate::class::class_by_id(p.ce).name.clone();
@@ -1371,6 +1384,14 @@ fn rprop_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             data(&o, |d| {
                 d.class = Some(ce);
                 d.prop = Some(p);
+            });
+        }
+        None if dynamic => {
+            let o = this(vm);
+            set_ident(&o, name, Some(ce.name.clone()));
+            data(&o, |d| {
+                d.class = Some(ce);
+                d.prop = None;
             });
         }
         None => vm.throw_error(
@@ -3744,7 +3765,10 @@ fn rconst_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     };
     print_string(
         vm,
-        format!("Constant [ {ty} {} ] {{ {text} }}", name.to_string_lossy()),
+        format!(
+            "Constant [ {ty} {} ] {{ {text} }}\n",
+            name.to_string_lossy()
+        ),
     )
 }
 fn rconst_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {

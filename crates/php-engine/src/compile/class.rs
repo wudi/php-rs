@@ -1609,7 +1609,8 @@ impl<'e> Compiler<'e> {
             return err("Cannot use the final modifier on an abstract class", line);
         }
         if is_anon {
-            flags |= cflags::ANON | cflags::FINAL;
+            // Zend marks anonymous classes with ZEND_ACC_ANON_CLASS only
+            flags |= cflags::ANON;
         }
         let parent = match (c.kind, c.extends.first()) {
             (ClassKind::Class, Some(p)) => {
