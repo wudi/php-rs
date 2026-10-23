@@ -706,6 +706,9 @@ fn rc_is_cloneable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
+    if ce.is_interface() || ce.is_trait() || ce.is_abstract() || ce.is_enum() {
+        return Zval::Bool(false);
+    }
     match &ce.magic.clone {
         Some(c) => Zval::Bool(c.flags & acc::PUBLIC != 0),
         None => Zval::Bool(!ce.builtin.is_some_and(|b| b.no_clone)),
@@ -717,7 +720,11 @@ fn rc_implements_interface(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let name = match arg(args, 0) {
         Zval::Str(s) => s,
-        Zval::Obj(o) => o.class_name().clone(),
+        // a ReflectionClass argument names the class it reflects
+        Zval::Obj(o) => match get_class(&o) {
+            Some(c) => c.name.clone(),
+            None => o.class_name().clone(),
+        },
         _ => {
             vm.arg_error("TypeError", 1, "must be of type ReflectionClass|string");
             return Zval::Bool(false);
@@ -747,14 +754,18 @@ fn rc_is_subclass_of(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let name = match arg(args, 0) {
         Zval::Str(s) => s,
-        Zval::Obj(o) => o.class_name().clone(),
+        Zval::Obj(o) => match get_class(&o) {
+            Some(c) => c.name.clone(),
+            None => o.class_name().clone(),
+        },
         _ => {
             vm.arg_error("TypeError", 1, "must be of type ReflectionClass|string");
             return Zval::Bool(false);
         }
     };
     match vm.find_class(&name) {
-        Some(p) => Zval::Bool(ce.instance_of(&p)),
+        // `isSubclassOf` excludes the class itself
+        Some(p) => Zval::Bool(ce.id != p.id && ce.instance_of(&p)),
         None => {
             vm.throw_error(
                 "ReflectionException",

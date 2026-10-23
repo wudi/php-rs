@@ -215,6 +215,8 @@ pub struct Method {
     /// `None` for abstract/interface methods.
     pub body: Option<Vec<Stmt>>,
     pub line: u32,
+    /// last line of the declaration (its closing `}`)
+    pub end_line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]

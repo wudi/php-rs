@@ -1246,6 +1246,8 @@ impl<'e> Compiler<'e> {
             None,
             m.doc.as_deref(),
         )?;
+        // the declaration's closing `}` ends the function's line range
+        f.line_end = f.line_end.max(m.end_line);
         self.cur_method_abstract = false;
         if lc == b"__tostring" && f.ret_type.is_none() {
             f.ret_type = Some(TypeDecl::simple(mask::STRING));

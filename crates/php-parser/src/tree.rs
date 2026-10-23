@@ -1608,6 +1608,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                 return_type,
                 body,
                 line: mline,
+                end_line: ctx.end_line_of(n),
             })
         }
         _ => {
