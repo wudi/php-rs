@@ -1147,7 +1147,7 @@ fn stream_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if sets == 0 {
         // zend_value_error does not check EG(exception), so a TypeError from a
         // bad entry survives as this ValueError's previous
-        vm.value_error("stream_select(): No stream arrays were passed");
+        vm.value_error("No stream arrays were passed");
         return Zval::Bool(false);
     }
     let max_fd = r.iter().chain(&w).chain(&e).copied().max().unwrap_or(0);
