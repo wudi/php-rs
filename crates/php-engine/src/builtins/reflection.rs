@@ -641,11 +641,42 @@ fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
     };
+    if let Some(p) = visible_prop(&ce, name.as_bytes()) {
+        return property_object(vm, ce, name, Some(p));
+    }
+    // a dynamic property of the instance the class was reflected from
+    if data(&this(vm), |d| d.obj.is_some()) {
+        let obj = data(&this(vm), |d| d.obj.clone()).unwrap();
+        let is_dyn = obj
+            .dyn_props
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.get_str(&name).is_some());
+        if is_dyn {
+            return property_object(vm, ce, name, None);
+        }
+    }
     // `Class::$prop` names the class too (zend_lookup_class → autoload)
+    let mut short = name.clone();
     if let Some(p) = crate::vm::calls::find_double_colon(&name) {
         let cname = &name[..p];
         match vm.find_class(cname) {
-            Some(c) => ce = c,
+            Some(c) => {
+                if !ce.instance_of(&c) {
+                    vm.throw_error(
+                        "ReflectionException",
+                        format!(
+                            "Fully qualified property name {}::${} does not specify a base class of {}",
+                            c.name.to_string_lossy(),
+                            String::from_utf8_lossy(&name[p + 2..]),
+                            ce.name.to_string_lossy()
+                        ),
+                    );
+                    return Zval::Null;
+                }
+                ce = c;
+                short = ZStr::from_slice(&name[p + 2..]);
+            }
             None => {
                 vm.throw_error(
                     "ReflectionException",
@@ -657,21 +688,19 @@ fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return Zval::Null;
             }
         }
-    }
-    match visible_prop(&ce, name.as_bytes()) {
-        Some(p) => property_object(vm, ce, name, Some(p)),
-        None => {
-            vm.throw_error(
-                "ReflectionException",
-                format!(
-                    "Property {}::${} does not exist",
-                    ce.name.to_string_lossy(),
-                    name.to_string_lossy()
-                ),
-            );
-            Zval::Null
+        if let Some(p) = visible_prop(&ce, short.as_bytes()) {
+            return property_object(vm, ce, short, Some(p));
         }
     }
+    vm.throw_error(
+        "ReflectionException",
+        format!(
+            "Property {}::${} does not exist",
+            ce.name.to_string_lossy(),
+            short.to_string_lossy()
+        ),
+    );
+    Zval::Null
 }
 fn rc_get_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
@@ -2850,7 +2879,7 @@ fn rc_get_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
     };
-    let has_default = !matches!(arg(args, 1), Zval::Undef);
+    let has_default = has_arg(args, 1);
     match ce
         .props
         .get(name.as_bytes())
@@ -2862,11 +2891,14 @@ fn rc_get_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             if has_default {
                 return arg(args, 1);
             }
-            vm.plain_error(format!(
-                "Class {} does not have a property named ${}",
-                ce.name.to_string_lossy(),
-                name.to_string_lossy()
-            ));
+            vm.throw_error(
+                "ReflectionException",
+                format!(
+                    "Property {}::${} does not exist",
+                    ce.name.to_string_lossy(),
+                    name.to_string_lossy()
+                ),
+            );
             Zval::Null
         }
     }
@@ -2893,13 +2925,14 @@ fn rc_set_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 *c.borrow_mut() = value;
             }
         }
-        None => {
-            vm.plain_error(format!(
-                "Class {} does not have a property named ${}",
+        None => vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Class {} does not have a property named {}",
                 ce.name.to_string_lossy(),
                 name.to_string_lossy()
-            ));
-        }
+            ),
+        ),
     }
     Zval::Null
 }
