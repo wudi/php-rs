@@ -175,11 +175,8 @@ fn data_url_decode(path: &[u8]) -> Result<Vec<u8>, String> {
 fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let mode = vm.zval_to_bytes_silent(&arg(args, 1));
-    let ctx = if has_arg(args, 3) {
-        Some(arg(args, 3))
-    } else {
-        None
-    };
+    // php_stream_context_from_zval(..., 0): no context creates the default one
+    let ctx = Some(super::context::resolve(vm, args, 3, false));
     let shown = String::from_utf8_lossy(&path);
     // URL wrappers (php://, data://) interpret the mode themselves and never
     // reject it (php_fopen_wrapper.c); plain files use fopen mode parsing.
@@ -1021,6 +1018,287 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(s.truncate(size as u64))
 }
 
+/// `php_stream_cast(PHP_STREAM_AS_FD_FOR_SELECT)`: the fd, or None when the
+/// ops set has no cast.  php://temp and data:// convert their memory backing
+/// to a tmpfile (memory.c:460); php://memory's own cast always fails.
+fn select_fd(s: &mut Stream) -> Option<i32> {
+    match &s.data {
+        // php://memory's cast always fails; php://temp and data:// convert
+        // their memory backing to a tmpfile (memory.c:460)
+        StreamData::Memory { .. } => match s.stream_type {
+            "MEMORY" => None,
+            _ => s.spill_for_select().map(|fd| fd as i32),
+        },
+        StreamData::Net(n) => Some(n.raw_fd() as i32),
+        _ => s.as_raw_fd().map(|fd| fd as i32),
+    }
+}
+
+/// `stream_array_to_fd_set` (streamsfuncs.c:601): the fds of one array plus
+/// whether it contributed any.  A non-stream entry throws a TypeError and is
+/// skipped, like `php_stream_from_zval_no_verify`.
+fn select_fds(vm: &mut Vm, v: &Zval) -> (Vec<i32>, bool) {
+    let Zval::Arr(a) = v.deref() else {
+        return (Vec::new(), false);
+    };
+    let mut fds = Vec::new();
+    for e in a.values() {
+        let e = e.deref();
+        let Zval::Resource(r) = &e else {
+            vm.throw_error(
+                "TypeError",
+                "stream_select(): supplied argument is not a valid stream resource",
+            );
+            continue;
+        };
+        let mut k = r.kind.borrow_mut();
+        let ResourceKind::Stream(s) = &mut *k else {
+            vm.throw_error(
+                "TypeError",
+                "stream_select(): supplied resource is not a valid stream resource",
+            );
+            continue;
+        };
+        match select_fd(s) {
+            None => vm.warn(format!(
+                "stream_select(): Cannot represent a stream of type {} as a select()able descriptor",
+                s.stream_type
+            )),
+            // a successful cast with no descriptor (Sock::None) is skipped
+            // without a word
+            Some(fd) if fd >= 0 => fds.push(fd),
+            Some(_) => {}
+        }
+    }
+    let any = !fds.is_empty();
+    (fds, any)
+}
+
+/// Rebuild a by-ref array from the fds that selected, keeping each entry's
+/// key and value (`stream_array_from_fd_set`, streamsfuncs.c:636).
+fn select_ready(v: &Zval, ready: &[i32]) {
+    let Zval::Ref(r) = v else { return };
+    let mut out = ZArray::new();
+    {
+        let cur = r.borrow();
+        let Zval::Arr(a) = cur.deref() else {
+            return;
+        };
+        for (k, e) in a.iter() {
+            let val = e.deref();
+            let Zval::Resource(res) = &val else { continue };
+            let fd = match &mut *res.kind.borrow_mut() {
+                ResourceKind::Stream(s) => select_fd(s),
+                _ => None,
+            };
+            if fd.is_some_and(|fd| ready.contains(&fd)) {
+                out.set(k.clone(), val);
+            }
+        }
+    }
+    r.set(Zval::arr(out));
+}
+
+/// `stream_array_emulate_read_fd_set` (streamsfuncs.c:682): a stream with
+/// data already in its read buffer counts as ready without a syscall.
+fn select_emulated(v: &Zval) -> Vec<(Key, Zval)> {
+    let Zval::Arr(a) = v.deref() else {
+        return Vec::new();
+    };
+    a.iter()
+        .filter(|(_, e)| match e.deref() {
+            Zval::Resource(r) => match &*r.kind.borrow() {
+                ResourceKind::Stream(s) => s.unread_bytes() > 0,
+                _ => false,
+            },
+            _ => false,
+        })
+        .map(|(k, e)| (k.clone(), e.deref()))
+        .collect()
+}
+
+/// `stream_select` (streamsfuncs.c:730).
+fn stream_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // the three arrays are by-ref: keep the Zval::Ref itself so the rewrite
+    // lands in the caller's variable
+    let raw = |i: usize| args.get(i).cloned().unwrap_or(Zval::Null);
+    let rv = raw(0);
+    let wv = raw(1);
+    let ev = raw(2);
+    let secs = arg(args, 3);
+    let usecs = arg(args, 4);
+    let sec_null = !matches!(secs, Zval::Long(_));
+    let usec_null = !has_arg(args, 4) || !matches!(usecs, Zval::Long(_));
+
+    let mut sets = 0;
+    let mut r = Vec::new();
+    let mut w = Vec::new();
+    let mut e = Vec::new();
+    for (v, out) in [(&rv, &mut r), (&wv, &mut w), (&ev, &mut e)] {
+        if matches!(v, Zval::Null) {
+            continue;
+        }
+        let (fds, any) = select_fds(vm, v);
+        if any {
+            sets += 1;
+        }
+        *out = fds;
+    }
+    if sets == 0 {
+        // zend_value_error does not check EG(exception), so a TypeError from a
+        // bad entry survives as this ValueError's previous
+        vm.value_error("stream_select(): No stream arrays were passed");
+        return Zval::Bool(false);
+    }
+    let max_fd = r.iter().chain(&w).chain(&e).copied().max().unwrap_or(0);
+    if max_fd >= libc::FD_SETSIZE as i32 {
+        vm.warn(format!(
+            "stream_select(): You MUST recompile PHP with a larger value of FD_SETSIZE.\n\
+             It is set to {}, but you have descriptors numbered at least as high as {max_fd}.\n \
+             --enable-fd-setsize={} is recommended, but you may want to set it\n\
+             to equal the maximum number of open files supported by your system,\n\
+             in order to avoid seeing this error again at a later date.",
+            libc::FD_SETSIZE,
+            (max_fd + 1024) & !1023
+        ));
+        return Zval::Bool(false);
+    }
+    // zend_argument_value_error returns early while a TypeError from a bad
+    // entry is pending; the select still runs and rewrites the arrays, only
+    // its return value is dropped
+    let pending = vm.exception.is_some();
+    if sec_null && !usec_null && crate::vm::ops::to_long(&usecs) != 0 {
+        if !pending {
+            vm.arg_value_error(5, "must be null when argument #4 ($seconds) is null");
+        }
+        return Zval::Bool(false);
+    }
+    let mut tv: Option<libc::timeval> = None;
+    if !sec_null {
+        let sec = crate::vm::ops::to_long(&secs);
+        let usec = if usec_null {
+            0
+        } else {
+            crate::vm::ops::to_long(&usecs)
+        };
+        if sec < 0 {
+            if !pending {
+                vm.arg_value_error(4, "must be greater than or equal to 0");
+            }
+            return Zval::Bool(false);
+        }
+        if usec < 0 {
+            if !pending {
+                vm.arg_value_error(5, "must be greater than or equal to 0");
+            }
+            return Zval::Bool(false);
+        }
+        tv = Some(libc::timeval {
+            tv_sec: (sec + usec / 1_000_000) as libc::time_t,
+            tv_usec: (usec % 1_000_000) as libc::suseconds_t,
+        });
+    }
+
+    // buffered data short-circuits the syscall: only the readable set is
+    // rewritten and the write/except arrays become empty (streamsfuncs.c:808)
+    if !matches!(rv, Zval::Null) {
+        let ready = select_emulated(&rv);
+        if !ready.is_empty() {
+            if let Zval::Ref(r) = &rv {
+                let mut a = ZArray::new();
+                for (k, v) in &ready {
+                    a.set(k.clone(), v.clone());
+                }
+                r.set(Zval::arr(a));
+            }
+            for v in [&wv, &ev] {
+                if let Zval::Ref(r) = v {
+                    r.set(Zval::new_arr());
+                }
+            }
+            return Zval::Long(ready.len() as i64);
+        }
+    }
+
+    let (n, rfds, wfds, efds) = match select_syscall(&r, &w, &e, tv) {
+        Ok(x) => x,
+        Err(code) => {
+            vm.warn(format!(
+                "stream_select(): Unable to select [{code}]: {} (max_fd={max_fd})",
+                os_error_text(code)
+            ));
+            return Zval::Bool(false);
+        }
+    };
+    select_ready(&rv, &rfds);
+    select_ready(&wv, &wfds);
+    select_ready(&ev, &efds);
+    Zval::Long(n)
+}
+
+/// `select(2)` over the three fd lists: the ready count and the fds that came
+/// back set.  A `None` timeout waits forever (PHP's `$seconds = null`).
+fn select_syscall(
+    r: &[i32],
+    w: &[i32],
+    e: &[i32],
+    tv: Option<libc::timeval>,
+) -> Result<(i64, Vec<i32>, Vec<i32>, Vec<i32>), i32> {
+    let max = r.iter().chain(w).chain(e).copied().max().unwrap_or(0);
+    let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
+    let mut wfds: libc::fd_set = unsafe { std::mem::zeroed() };
+    let mut efds: libc::fd_set = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::FD_ZERO(&mut rfds);
+        libc::FD_ZERO(&mut wfds);
+        libc::FD_ZERO(&mut efds);
+        for fd in r {
+            libc::FD_SET(*fd, &mut rfds);
+        }
+        for fd in w {
+            libc::FD_SET(*fd, &mut wfds);
+        }
+        for fd in e {
+            libc::FD_SET(*fd, &mut efds);
+        }
+    }
+    let mut timeout = tv;
+    let n = unsafe {
+        libc::select(
+            max + 1,
+            if r.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                &mut rfds
+            },
+            if w.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                &mut wfds
+            },
+            if e.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                &mut efds
+            },
+            match &mut timeout {
+                Some(t) => t,
+                None => std::ptr::null_mut(),
+            },
+        )
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+    }
+    let set = |fds: &libc::fd_set, list: &[i32]| -> Vec<i32> {
+        list.iter()
+            .copied()
+            .filter(|fd| unsafe { libc::FD_ISSET(*fd, fds) })
+            .collect()
+    };
+    Ok((n as i64, set(&rfds, r), set(&wfds, w), set(&efds, e)))
+}
+
 /// `stream_get_meta_data` (streamsfuncs.c:514): the ops' meta array (only
 /// TEMP streams have one), then wrapper_data, wrapper/stream type, mode,
 /// unread_bytes, seekable and the original path.
@@ -1263,6 +1541,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ftruncate", ftruncate),
     ("stream_get_contents", stream_get_contents),
     ("stream_get_meta_data", stream_get_meta_data),
+    ("stream_select", stream_select),
     // basic_functions_arginfo.h: a raw fentry alias of stream_get_meta_data
     ("socket_get_status", stream_get_meta_data),
     ("stream_is_local", stream_is_local),

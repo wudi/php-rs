@@ -16,8 +16,8 @@ pub enum StreamData {
     /// reading it just sets eof and fails
     Output,
     /// pipe end taken out of a `std::process::Child` at proc_open time
-    PipeRead(Box<dyn Read + Send>),
-    PipeWrite(Box<dyn Write + Send>),
+    PipeRead(std::fs::File),
+    PipeWrite(std::fs::File),
     /// bidirectional fd: proc_open socketpair parent end or pty master
     /// (proc_open.c DESCRIPTOR_TYPE_SOCKET / pty O_RDWR parentend)
     Duplex(std::fs::File),
@@ -744,12 +744,33 @@ impl Stream {
         use std::os::unix::io::AsRawFd;
         match &self.data {
             StreamData::File(f) | StreamData::Duplex(f) => Some(f.as_raw_fd()),
+            StreamData::PipeRead(f) | StreamData::PipeWrite(f) => Some(f.as_raw_fd()),
             StreamData::Popen { file, .. } => Some(file.as_raw_fd()),
             StreamData::Stdin => Some(0),
             StreamData::Stdout => Some(1),
             StreamData::Stderr => Some(2),
             _ => None,
         }
+    }
+
+    /// `php_stream_temp_cast(PHP_STREAM_AS_FD_FOR_SELECT)`: a temp stream
+    /// turns its memory backing into a tmpfile so it has a descriptor
+    /// (memory.c:460).  php://memory's own cast always fails.
+    pub fn spill_for_select(&mut self) -> Option<std::os::fd::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        let StreamData::Memory {
+            buf, pos, spill, ..
+        } = &mut self.data
+        else {
+            return self.as_raw_fd();
+        };
+        if spill.is_none() {
+            let mut f = tempfile_in()?;
+            f.write_all(buf).ok()?;
+            f.seek(SeekFrom::Start(*pos as u64)).ok()?;
+            *spill = Some(f);
+        }
+        spill.as_ref().map(|f| f.as_raw_fd())
     }
 
     pub fn flush(&mut self) -> bool {

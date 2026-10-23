@@ -686,9 +686,9 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             .iter()
             .any(|(f, d)| *f == fd && matches!(d, ProcDesc::Pipe(_, true)));
         let data = if child_reads {
-            StreamData::PipeWrite(Box::new(std::fs::File::from(end)))
+            StreamData::PipeWrite(std::fs::File::from(end))
         } else {
-            StreamData::PipeRead(Box::new(std::fs::File::from(end)))
+            StreamData::PipeRead(std::fs::File::from(end))
         };
         pipe_ends.push((
             fd,
