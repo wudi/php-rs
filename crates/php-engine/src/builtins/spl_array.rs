@@ -331,7 +331,10 @@ pub(crate) fn it_current_ref(o: &ZObj) -> Option<(Key, Zval)> {
 
 /// `spl_array_it_move_forward`.
 pub(crate) fn it_next(o: &ZObj) {
-    with_data(o, |d| d.pos += 1);
+    // zend_hash_move_forward_ex stops at nNumUsed, so a later append can put
+    // the cursor back in range (bug77903)
+    let n = iter_len(o);
+    with_data(o, |d| d.pos = (d.pos + 1).min(n));
 }
 
 fn entry_at(o: &ZObj, pos: usize) -> Option<(Key, Zval)> {
@@ -1408,7 +1411,7 @@ fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    with_data(&o, |d| d.pos += 1);
+    it_next(&o);
     Zval::Null
 }
 
