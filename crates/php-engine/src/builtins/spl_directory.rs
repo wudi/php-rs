@@ -128,7 +128,8 @@ impl FsData {
     /// frees) on every read.
     fn get_path(&self) -> Option<ZStr> {
         if self.glob {
-            return self.glob_path.clone();
+            // glob_wrapper.c:112: a match with no directory part leaves path NULL
+            return self.glob_path.clone().filter(|p| !p.is_empty());
         }
         self.path.clone()
     }
@@ -140,7 +141,8 @@ impl FsData {
         }
         match self.ty {
             FsType::Dir => {
-                let name = self.entry_name()?;
+                // an exhausted iterator still has d_name == "" (spl_directory.c:240)
+                let name = self.entry_name().unwrap_or(b"");
                 let slash = if self.flags & SPL_FILE_DIR_UNIXPATHS != 0 {
                     b'/'
                 } else {
@@ -752,11 +754,16 @@ fn get_real_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
+    // spl_directory.c:1275-1285: an exhausted directory iterator still has a
+    // (empty) file_name, and only a file stream ever sets orig_path
     let name = with_fs(&o, |d| {
-        if d.ty == FsType::Dir && d.file_name.is_none() && d.entry_name().is_some() {
+        if d.ty == FsType::Dir
+            && d.file_name.is_none()
+            && d.entry_name().is_some_and(|n| !n.is_empty())
+        {
             d.file_name()
         } else {
-            d.orig_path.clone().or_else(|| d.file_name.clone())
+            d.orig_path.clone().or_else(|| d.file_name())
         }
     });
     let Some(Some(name)) = name else {
@@ -783,9 +790,12 @@ fn parse_class_arg(vm: &mut Vm, args: &[Zval], base: &str, default: &str) -> Opt
         return Some(Rc::from(default));
     }
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let lc = name.to_ascii_lowercase();
+    let base_lc = base.to_ascii_lowercase();
     let ce = vm.find_class(&name);
-    if !ce.as_ref().is_some_and(|ce| ce.is_subclass_of_name(&lc)) {
+    if !ce
+        .as_ref()
+        .is_some_and(|ce| ce.is_subclass_of_name(base_lc.as_bytes()))
+    {
         vm.arg_type_error(
             1,
             &format!(
@@ -859,9 +869,11 @@ fn info_class_arg(vm: &mut Vm, args: &mut [Zval], o: &ZObj) -> Option<String> {
         return with_fs(o, |d| d.info_class.to_string());
     }
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let lc = name.to_ascii_lowercase();
     let ce = vm.find_class(&name);
-    if !ce.as_ref().is_some_and(|ce| ce.is_subclass_of_name(&lc)) {
+    if !ce
+        .as_ref()
+        .is_some_and(|ce| ce.is_subclass_of_name(b"splfileinfo"))
+    {
         vm.arg_type_error(
             1,
             &format!(
@@ -900,7 +912,9 @@ fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let mut a = ZArray::new();
     let (path_name, file_name, is_dir, sub_path, glob, is_file, open_mode, delim, encl) =
         with_fs(&o, |d| {
-            let pn = if d.ty == FsType::Dir && d.entry_name().is_none() {
+            // spl_directory.c:582: get_pathname() is NULL (and leaves
+            // file_name alone) once d_name is empty
+            let pn = if d.ty == FsType::Dir && d.entry_name().is_none_or(|n| n.is_empty()) {
                 None
             } else {
                 // get_pathname() fills intern->file_name as a side effect,
@@ -1574,7 +1588,7 @@ fn file_rewind(vm: &mut Vm, o: &ZObj) -> bool {
         let Some(mut s) = stream_mut(vm, d) else {
             return None;
         };
-        Some(s.seek(0, 0))
+        Some(s.seek(0, 0, vm))
     })
     .flatten();
     let Some(ok) = ok else {
@@ -1658,8 +1672,22 @@ fn open_stream(vm: &mut Vm, path: &[u8], mode: &[u8], _use_include_path: bool) -
         vm.value_error("Path must not be empty");
         return None;
     }
-    let (r, w) = super::streams::stream_mode_of(path, mode)?;
-    let o = super::streams::open_wrapper_as(vm, path, mode, r, w, "SplFileObject")?;
+    // the caption is zend_error_docref1(NULL), i.e. the running method
+    let fname = vm.current_function_name();
+    let (r, w) = match super::streams::stream_mode_of(path, mode) {
+        Some(m) => m,
+        None => {
+            // plain_wrapper.c:1161 logs this into the wrapper error list
+            vm.warn(format!(
+                "{fname}({}): Failed to open stream: `{}' is not a valid mode for fopen",
+                String::from_utf8_lossy(path),
+                String::from_utf8_lossy(mode)
+            ));
+            return None;
+        }
+    };
+    let ctx = Some(super::context::default_context(vm));
+    let o = super::streams::open_wrapper_as(vm, path, mode, r, w, &fname, &ctx)?;
     Some(make_resource(
         vm,
         ResourceKind::Stream(Stream {
@@ -1677,6 +1705,7 @@ fn open_stream(vm: &mut Vm, path: &[u8], mode: &[u8], _use_include_path: bool) -
             readpos: 0,
             writepos: 0,
             pending_read: None,
+            dechunk: None,
             buffered: false,
             context: None,
             persistent: false,
@@ -2182,7 +2211,7 @@ fn file_fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let Some(mut s) = stream_mut(vm, d) else {
             return Zval::Null;
         };
-        Zval::Long(if s.seek(pos, whence) { 0 } else { -1 })
+        Zval::Long(if s.seek(pos, whence, vm) { 0 } else { -1 })
     })
     .unwrap_or(Zval::Null)
 }
