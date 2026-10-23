@@ -1960,6 +1960,41 @@ fn csv_escape(vm: &mut Vm, v: Option<Zval>, argno: usize, d: &FsData) -> Option<
     }
 }
 
+/// `SplFileObject::fscanf`: read the next line, then `php_sscanf_internal`
+/// over it (spl_directory.c:2574).
+fn file_fscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fs(vm) else {
+        return Zval::Null;
+    };
+    if with_fs(&o, |d| d.stream.is_none()).unwrap_or(true) {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    }
+    if !with_fs(&o, |d| read_ex(vm, d, false, 0, false)).unwrap_or(false) {
+        return Zval::Null;
+    }
+    let Some(line) = with_fs(&o, |d| d.current_line.clone()).flatten() else {
+        return Zval::Null;
+    };
+    let fmt = vm.zval_to_bytes_silent(&arg(args, 0));
+    let parsed = super::fs::scan_format(&line, &fmt);
+    if args.len() > 1 {
+        let mut assigned = 0i64;
+        for (i, val) in parsed.iter().enumerate() {
+            if let Some(Zval::Ref(r)) = args.get_mut(i + 1) {
+                *r.0.val.borrow_mut() = val.clone();
+                assigned += 1;
+            }
+        }
+        return Zval::Long(assigned);
+    }
+    let mut a = crate::array::ZArray::new();
+    for v in parsed {
+        a.push(v);
+    }
+    Zval::Arr(std::rc::Rc::new(a))
+}
+
 fn file_fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
@@ -2529,6 +2564,7 @@ const FILE_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("fgets", file_fgets),
     ("fread", file_fread),
     ("fgetcsv", file_fgetcsv),
+    ("fscanf", file_fscanf),
     ("fputcsv", file_fputcsv),
     ("setcsvcontrol", file_set_csv_control),
     ("getcsvcontrol", file_get_csv_control),

@@ -1681,8 +1681,11 @@ fn fscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     arr(a)
 }
 
-fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
-    let mut out = Vec::new();
+pub(crate) fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
+    // php_sscanf_internal pre-fills one NULL per conversion (scanf.c:629), so
+    // a scan that stops early leaves the remaining slots NULL
+    let mut out = vec![Zval::Null; count_conversions(fmt)];
+    let mut n = 0usize;
     let mut i = 0;
     let mut p = 0;
     while p < fmt.len() {
@@ -1707,11 +1710,17 @@ fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
                 while i < input.len() && input[i].is_ascii_whitespace() {
                     i += 1;
                 }
+                // scanf.c:799: underflow (no characters left) stops the scan
+                // before any conversion, leaving the result NULL
+                if i >= input.len() {
+                    return out;
+                }
                 let start = i;
                 while i < input.len() && !input[i].is_ascii_whitespace() {
                     i += 1;
                 }
-                out.push(Zval::Str(ZStr::from_slice(&input[start..i])));
+                out[n] = Zval::Str(ZStr::from_slice(&input[start..i]));
+                n += 1;
             }
             b'd' => {
                 while i < input.len() && input[i].is_ascii_whitespace() {
@@ -1724,11 +1733,12 @@ fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
                 while i < input.len() && input[i].is_ascii_digit() {
                     i += 1;
                 }
-                let n = std::str::from_utf8(&input[start..i])
+                let v = std::str::from_utf8(&input[start..i])
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0);
-                out.push(Zval::Long(n));
+                out[n] = Zval::Long(v);
+                n += 1;
             }
             b'f' => {
                 while i < input.len() && input[i].is_ascii_whitespace() {
@@ -1738,15 +1748,17 @@ fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
                 while i < input.len() && (input[i].is_ascii_digit() || b"+-.".contains(&input[i])) {
                     i += 1;
                 }
-                let n = std::str::from_utf8(&input[start..i])
+                let v = std::str::from_utf8(&input[start..i])
                     .ok()
                     .and_then(|s| s.parse::<f64>().ok())
                     .unwrap_or(0.0);
-                out.push(Zval::Double(n));
+                out[n] = Zval::Double(v);
+                n += 1;
             }
             b'c' => {
                 if i < input.len() {
-                    out.push(Zval::Str(ZStr::from_slice(&input[i..i + 1])));
+                    out[n] = Zval::Str(ZStr::from_slice(&input[i..i + 1]));
+                    n += 1;
                     i += 1;
                 }
             }
@@ -1755,6 +1767,28 @@ fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
         p += 1;
     }
     out
+}
+
+/// `ValidateFormat`'s totalVars: every `%` specifier except `%%` and `%*`.
+fn count_conversions(fmt: &[u8]) -> usize {
+    let mut n = 0;
+    let mut p = 0;
+    while p < fmt.len() {
+        if fmt[p] != b'%' {
+            p += 1;
+            continue;
+        }
+        p += 1;
+        match fmt.get(p) {
+            None | Some(b'%') => p += 1,
+            Some(b'*') => p += 1,
+            Some(_) => {
+                n += 1;
+                p += 1;
+            }
+        }
+    }
+    n
 }
 
 /// parse_ini_string (basic_functions.c). shortcut: no quoted-string escapes
