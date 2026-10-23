@@ -1555,7 +1555,13 @@ fn read_line(vm: &mut Vm, o: &ZObj, silent: bool) -> bool {
 /// `spl_filesystem_file_read_csv`.
 fn read_csv(vm: &mut Vm, o: &ZObj, delim: u8, encl: u8, esc: i32, silent: bool) -> bool {
     loop {
-        let ok = with_fs(o, |d| read_ex(vm, d, silent, 1, true)).unwrap_or(false);
+        // spl_filesystem_file_read: the line counter only advances once a line
+        // was already read, so rewind + READ_AHEAD keeps key() at 0
+        let ok = with_fs(o, |d| {
+            let add = if d.current_line.is_some() { 1 } else { 0 };
+            read_ex(vm, d, silent, add, true)
+        })
+        .unwrap_or(false);
         if !ok {
             return false;
         }
