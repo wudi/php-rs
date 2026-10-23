@@ -252,7 +252,9 @@ impl Vm {
             return None;
         }
         // SPL delegating iterators replace the standard handler entirely
-        if crate::builtins::spl_iterators::precheck(self, o) {
+        if crate::builtins::spl_iterators::precheck(self, o)
+            || crate::builtins::spl_directory::get_method_check(self, o)
+        {
             return None;
         }
         let scope = self.scope_of(fi);

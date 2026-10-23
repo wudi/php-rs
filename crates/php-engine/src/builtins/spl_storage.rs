@@ -504,7 +504,6 @@ fn serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             .flatten() else {
                 break;
             };
-            buf.push(b':');
             super::serialize::ser_value(vm, buf, &Zval::Obj(obj));
             buf.push(b',');
             super::serialize::ser_value(vm, buf, &info);
@@ -540,7 +539,11 @@ fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut u = super::serialize::SeqUnser::new(vm, &data);
     let mut bad = !(data.len() >= 2 && data[0] == b'x' && data[1] == b':');
     if bad {
-        u.skip();
+        // `*p != 'x' || *++p != ':'`: the offset only moves on when the 'x'
+        // matched, which is what the reported error offset names
+        if data.first() == Some(&b'x') {
+            u.skip();
+        }
     } else {
         u.skip();
         u.skip();

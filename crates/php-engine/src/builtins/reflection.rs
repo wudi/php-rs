@@ -417,6 +417,50 @@ fn rc_is_instantiable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
                 .is_some_and(|f| f.flags & acc::PRIVATE != 0),
     )
 }
+/// `object_init_ex` without the constructor call.
+fn rc_new_instance_without_ctor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Null;
+    };
+    if ce.flags & crate::class::cflags::INTERNAL != 0 && ce.is_final() && ce.builtin.is_some() {
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Class {} is an internal class marked as final that cannot be instantiated without invoking its constructor",
+                ce.name.to_string_lossy()
+            ),
+        );
+        return Zval::Null;
+    }
+    if ce.is_abstract() || ce.is_interface() || ce.is_trait() || ce.is_enum() {
+        vm.plain_error(format!("Cannot instantiate {}", ce.name.to_string_lossy()));
+        return Zval::Null;
+    }
+    if !vm.ensure_class_constants(&ce) {
+        return Zval::Null;
+    }
+    let o = vm.instantiate_raw(&ce);
+    if ce.is_subclass_of_name(b"throwable") {
+        vm.init_exception_object(&o);
+    }
+    Zval::Obj(o)
+}
+
+fn rc_is_cloneable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Bool(false);
+    };
+    if ce.is_interface() || ce.is_trait() || ce.is_enum() || ce.is_abstract() {
+        return Zval::Bool(false);
+    }
+    if let Some(c) = ce.magic.clone.clone() {
+        return Zval::Bool(c.flags & acc::PUBLIC != 0);
+    }
+    // no __clone: the class's own object handlers decide. SplFileObject and
+    // GlobIterator install the "check" handler set, whose clone_obj is NULL.
+    Zval::Bool(!(ce.builtin.is_some_and(|b| b.no_clone) || super::spl_directory::uncloneable(&ce)))
+}
+
 fn rc_implements_interface(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
@@ -741,6 +785,11 @@ pub static REFLECTION_CLASS: BuiltinClass = BuiltinClass {
         ("getreflectionconstants", rc_get_reflection_constants),
         ("getreflectionconstant", rc_get_reflection_constant),
         ("isinstantiable", rc_is_instantiable),
+        ("iscloneable", rc_is_cloneable),
+        (
+            "newinstancewithoutconstructor",
+            rc_new_instance_without_ctor,
+        ),
         ("getattributes", rc_get_attributes),
         ("getdoccomment", doc_comment),
         ("implementsinterface", rc_implements_interface),

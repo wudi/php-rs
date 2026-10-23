@@ -242,6 +242,27 @@ pub(crate) fn is_fs(o: &ZObj) -> bool {
     o.native::<FsData, ()>(|_| ()).is_some()
 }
 
+/// `spl_filesystem_object_check_handlers.clone_obj = NULL`.
+pub(crate) fn uncloneable(ce: &ClassEntry) -> bool {
+    ce.is_subclass_of_name(b"splfileobject") || ce.is_subclass_of_name(b"globiterator")
+}
+
+/// `spl_filesystem_object_get_method_check`: SplFileObject and GlobIterator
+/// install a handler set that rejects every method call before the standard
+/// lookup while the object has neither a directory handle nor an orig_path.
+pub(crate) fn get_method_check(vm: &mut Vm, o: &ZObj) -> bool {
+    let check =
+        o.ce().is_subclass_of_name(b"splfileobject") || o.ce().is_subclass_of_name(b"globiterator");
+    if !check {
+        return false;
+    }
+    let unset = with_fs(o, |d| d.orig_path.is_none() && !d.initialized()).unwrap_or(false);
+    if unset {
+        vm.plain_error("The parent constructor was not called: the object is in an invalid state");
+    }
+    unset
+}
+
 pub(crate) fn with_fs<R>(o: &ZObj, f: impl FnOnce(&mut FsData) -> R) -> Option<R> {
     o.native::<FsData, R>(f)
 }
@@ -2050,6 +2071,12 @@ fn file_fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
+    // CHECK_SPL_FILE_OBJECT_IS_INITIALIZED runs before the escape parameter is
+    // even looked at (spl_directory.c:2367)
+    if with_fs(&o, |d| d.stream.is_none()).unwrap_or(true) {
+        vm.plain_error("Object not initialized");
+        return Zval::Null;
+    }
     let Some(fields) = arg(args, 0).as_arr().cloned() else {
         vm.arg_type_error(1, "must be of type array");
         return Zval::Null;

@@ -1504,7 +1504,10 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
     ) -> Option<ZObj> {
         let ce = o.ce().clone();
-        if ce.is_enum() || ce.builtin.is_some_and(|b| b.no_clone) {
+        if ce.is_enum()
+            || ce.builtin.is_some_and(|b| b.no_clone)
+            || crate::builtins::spl_directory::uncloneable(&ce)
+        {
             self.plain_error(format!(
                 "Trying to clone an uncloneable object of class {}",
                 ce.name.to_string_lossy()
