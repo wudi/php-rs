@@ -359,7 +359,12 @@ pub(crate) fn build_csv_line(
     let count = fields.len();
     let mut line: Vec<u8> = Vec::new();
     for (i, (_, fv)) in fields.iter().enumerate() {
-        let f = vm.zval_to_bytes_silent(&fv.deref());
+        // php_fputcsv converts each field with zval_try_get_string, so an
+        // array field raises "Array to string conversion"
+        let f = match vm.to_zstr(&fv.deref()) {
+            Some(s) => s.to_vec(),
+            None => return line,
+        };
         let needs = f.contains(&delimiter)
             || f.contains(&enclosure)
             || (escape != NO_ESCAPE && f.contains(&(escape as u8)))
