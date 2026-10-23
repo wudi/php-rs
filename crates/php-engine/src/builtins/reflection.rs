@@ -446,6 +446,33 @@ fn rc_new_instance_without_ctor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
+/// `ReflectionClass::getConstructor`: the class's own ctor, or NULL.
+fn rc_get_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Null;
+    };
+    match ce.magic.ctor.clone() {
+        Some(f) => method_object(vm, ce, f),
+        None => Zval::Null,
+    }
+}
+
+pub fn is_reflection(o: &ZObj) -> bool {
+    o.native::<Data, ()>(|_| ()).is_some()
+}
+
+/// `reflection_object_get_debug_info`: the Reflected* dump is a single
+/// "name" member (plus "class" for class constants).
+pub fn debug_info(o: &ZObj) -> Option<ZArray> {
+    Some(data(o, |d| {
+        let mut a = ZArray::new();
+        if let (Some(f), Some(i)) = (&d.func, d.param) {
+            a.set(Key::from("name"), Zval::Str(f.params[i].name.clone()));
+        }
+        a
+    }))
+}
+
 fn rc_is_cloneable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
@@ -685,6 +712,22 @@ fn rp_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let ty = with_param(vm, |p| p.ty.clone()).flatten();
     ty.as_ref().map(|t| named_type(vm, t)).unwrap_or(Zval::Null)
 }
+fn rp_optional(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    // zend_reflection_parameter_is_optional: a default, any later optional
+    // parameter, or a variadic one makes the parameter optional
+    let o = this(vm);
+    let Some(f) = get_func(&o) else {
+        return Zval::Bool(false);
+    };
+    let Some(i) = get_param(&o) else {
+        return Zval::Bool(false);
+    };
+    Zval::Bool(
+        f.params[i..]
+            .iter()
+            .any(|p| p.default.is_some() || p.variadic),
+    )
+}
 fn rp_default_available(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(with_param(vm, |p| p.default.is_some()).unwrap_or(false))
 }
@@ -786,6 +829,7 @@ pub static REFLECTION_CLASS: BuiltinClass = BuiltinClass {
         ("getreflectionconstant", rc_get_reflection_constant),
         ("isinstantiable", rc_is_instantiable),
         ("iscloneable", rc_is_cloneable),
+        ("getconstructor", rc_get_constructor),
         (
             "newinstancewithoutconstructor",
             rc_new_instance_without_ctor,
@@ -882,6 +926,7 @@ pub static REFLECTION_PARAMETER: BuiltinClass = BuiltinClass {
         ("getname", rp_name),
         ("gettype", rp_type),
         ("isdefaultvalueavailable", rp_default_available),
+        ("isoptional", rp_optional),
         ("getdefaultvalue", rp_default),
     ],
     create: Some(create),

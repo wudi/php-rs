@@ -356,6 +356,9 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
     if o.ce().lcname.as_bytes() == b"closure" && for_debug {
         return Some(super::funcs::closure_debug_info(vm, o));
     }
+    if super::reflection::is_reflection(o) && for_debug {
+        return super::reflection::debug_info(o);
+    }
     if super::spl_fixed::is_fixed(o) {
         // spl_fixedarray_object_get_properties_for: the elements lead, then
         // the real properties.
