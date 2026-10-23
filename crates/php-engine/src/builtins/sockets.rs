@@ -107,6 +107,7 @@ fn make_stream(
             buffered: false,
             context,
             persistent,
+            chunk_size: crate::resource::CHUNK_SIZE,
         }),
     )
 }

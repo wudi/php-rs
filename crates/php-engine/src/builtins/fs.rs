@@ -1269,6 +1269,7 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                         buffered: false,
                         context: None,
                         persistent: false,
+                        chunk_size: crate::resource::CHUNK_SIZE,
                     }),
                 );
             }
@@ -1323,6 +1324,7 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             buffered: false,
             context: None,
             persistent: false,
+            chunk_size: crate::resource::CHUNK_SIZE,
         }),
     );
     let Zval::Resource(r) = &z else {

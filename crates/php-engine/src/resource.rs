@@ -177,6 +177,9 @@ pub struct Stream {
     pub context: Option<Zval>,
     /// `stream->is_persistent`: `STREAM_CLIENT_PERSISTENT` / `pfsockopen`
     pub persistent: bool,
+    /// `stream->chunk_size`: how much one `ops->read` asks for, and the write
+    /// chunk for a user-space stream (stream_set_chunk_size).
+    pub chunk_size: usize,
 }
 
 /// The chunk size streams.c uses for its read buffer (`FG(def_chunk_size)`),
@@ -205,7 +208,9 @@ impl Stream {
 
     /// the ops sets that flag themselves PHP_STREAM_FLAG_NO_BUFFER
     fn direct_read(&self) -> bool {
-        matches!(self.stream_type, "MEMORY" | "TEMP" | "RFC2397")
+        // streams.c:763: NO_BUFFER streams (memory/temp/rfc2397) and any
+        // stream whose chunk size is 1 skip the read buffer
+        self.chunk_size == 1 || matches!(self.stream_type, "MEMORY" | "TEMP" | "RFC2397")
     }
 
     fn take_pending(&mut self) -> Vec<u8> {
@@ -370,7 +375,7 @@ impl Stream {
             let mut got = 0;
             loop {
                 s.buffered = self.buffered;
-                let raw = match s.read(CHUNK_SIZE) {
+                let raw = match s.read(self.chunk_size) {
                     Ok(b) => {
                         // php_sockop_read sets stream->eof on a zero-length recv
                         self.eof |= s.eof;
@@ -403,7 +408,7 @@ impl Stream {
             self.readpos = 0;
             self.writepos = 0;
         }
-        let want = CHUNK_SIZE;
+        let want = self.chunk_size;
         let got = match self.ops_read(want) {
             Ok(k) => k,
             Err(e) => {
@@ -483,7 +488,7 @@ impl Stream {
             } else if self.eof {
                 break;
             } else {
-                let toread = (maxlen - 1 - out.len()).min(CHUNK_SIZE);
+                let toread = (maxlen - 1 - out.len()).min(self.chunk_size);
                 if toread == 0 {
                     break;
                 }
@@ -523,7 +528,7 @@ impl Stream {
         let mut found = if has_delim { search(self) } else { None };
         let mut buffered = self.writepos - self.readpos;
         while found.is_none() && buffered < maxlen {
-            let to_read = (maxlen - buffered).min(CHUNK_SIZE);
+            let to_read = (maxlen - buffered).min(self.chunk_size);
             if self.fill_read_buffer_to(buffered + to_read, vm).is_err() && self.eof {
                 return None;
             }

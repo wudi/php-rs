@@ -287,6 +287,7 @@ impl Opened {
             dechunk: self.dechunk,
             context: self.context,
             persistent: false,
+            chunk_size: crate::resource::CHUNK_SIZE,
         }
     }
 }
@@ -870,6 +871,7 @@ pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: 
         // RFC2397 has no write op at all, which streams.c:1340 notices. The
         // Input op returns -1 silently (php_fopen_wrapper.c:70).
         if s.stream_type == "RFC2397" {
+            // _php_stream_write: the rfc2397 op set has no write op at all
             vm.notice(format!("{fname}(): Stream is not writable"));
         } else if !matches!(s.stream_type, "Input" | "MEMORY" | "TEMP") {
             vm.notice(format!(
@@ -1458,11 +1460,15 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let max = if has_arg(args, 1) {
+    let max = if has_arg(args, 1) && !arg(args, 1).is_null() {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {
         -1
     };
+    if max < 0 && max != -1 {
+        vm.arg_value_error(2, "must be greater than or equal to -1");
+        return Zval::Bool(false);
+    }
     if has_arg(args, 2) {
         let off = crate::vm::ops::to_long(&arg(args, 2));
         if off >= 0 && !s.seek_sync(off, 0, vm) {
@@ -1518,6 +1524,7 @@ pub fn register_stdio(vm: &mut Vm) {
                 buffered: false,
                 context: None,
                 persistent: false,
+                chunk_size: crate::resource::CHUNK_SIZE,
             }),
         );
         vm.define_constant(ZStr::from(name), r, true);
@@ -1549,6 +1556,58 @@ fn stream_get_wrappers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(arr)
 }
 
+/// `stream_set_chunk_size` (streamsfuncs.c:1424): the previous chunk size.
+fn stream_set_chunk_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let size = crate::vm::ops::to_long(&arg(args, 1));
+    if size <= 0 {
+        vm.arg_value_error(2, "must be greater than 0");
+        return Zval::Bool(false);
+    }
+    if size > i32::MAX as i64 {
+        vm.arg_value_error(2, "is too large");
+        return Zval::Bool(false);
+    }
+    let old = s.chunk_size;
+    s.chunk_size = size as usize;
+    Zval::Long(old as i64)
+}
+
+/// `stream_supports_lock`: `_php_stream_set_option(LOCKING, SUPPORTED) == 0`.
+/// Only the plain-files ops and the user-space ops answer the query.
+fn stream_supports_lock(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let user = s.stream_type == "user-space";
+    let dir = s.stream_type == "dir";
+    Zval::Bool(!user && (dir || matches!(s.data, StreamData::File(_)) || s.stream_type == "STDIO"))
+}
+
+/// `stream_isatty`: `isatty(fd)` on the stream's castable descriptor; a
+/// stream that cannot cast to a fd (memory, temp, user-space) is not a tty.
+fn stream_isatty(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let fd = match &s.data {
+        StreamData::File(f) => {
+            use std::os::unix::io::AsRawFd;
+            f.as_raw_fd()
+        }
+        StreamData::Stdin => 0,
+        StreamData::Stdout => 1,
+        StreamData::Stderr => 2,
+        _ => return Zval::Bool(false),
+    };
+    Zval::Bool(unsafe { libc::isatty(fd) } == 1)
+}
+
 use std::os::unix::ffi::OsStrExt;
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
@@ -1574,4 +1633,9 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("socket_get_status", stream_get_meta_data),
     ("stream_is_local", stream_is_local),
     ("stream_get_wrappers", stream_get_wrappers),
+    ("stream_set_chunk_size", stream_set_chunk_size),
+    ("stream_supports_lock", stream_supports_lock),
+    ("stream_isatty", stream_isatty),
+    // basic_functions_arginfo.h: fputs is a raw fentry alias of fwrite
+    ("fputs", fwrite),
 ];

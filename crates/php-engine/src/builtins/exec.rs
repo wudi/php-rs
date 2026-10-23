@@ -713,6 +713,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     buffered: false,
                     context: None,
                     persistent: false,
+                    chunk_size: crate::resource::CHUNK_SIZE,
                 }),
             ),
         ));
@@ -742,6 +743,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     buffered: false,
                     context: None,
                     persistent: false,
+                    chunk_size: crate::resource::CHUNK_SIZE,
                 }),
             ),
         ));
@@ -1067,6 +1069,7 @@ fn popen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             buffered: false,
             context: None,
             persistent: false,
+            chunk_size: crate::resource::CHUNK_SIZE,
         }),
     )
 }
