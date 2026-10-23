@@ -2266,13 +2266,16 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>) -> Str
             oa.line_end
         ));
     }
-    s.push_str(&format!("  - Parameters [{}] {{\n", f.params.len()));
-    for i in 0..f.params.len() {
-        s.push_str("    ");
-        s.push_str(&param_string(f, i));
-        s.push('\n');
+    // `_function_parameter_string`: only emitted when the function has arg_info
+    if !f.params.is_empty() {
+        s.push_str(&format!("\n  - Parameters [{}] {{\n", f.params.len()));
+        for i in 0..f.params.len() {
+            s.push_str("    ");
+            s.push_str(&param_string(f, i));
+            s.push('\n');
+        }
+        s.push_str("  }\n");
     }
-    s.push_str("  }\n");
     if let Some(t) = &f.ret_type {
         s.push_str(if f.is_tentative_return() {
             "  - Tentative return [ "
@@ -2677,16 +2680,21 @@ fn rf_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     print_string(vm, s)
 }
 fn rprop_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    let p = match get_prop(&this(vm)) {
-        Some(p) => p,
-        None => return Zval::Null,
-    };
     let o = this(vm);
-    let name = match o.props.borrow().first() {
-        Some(Zval::Str(s)) => s.clone(),
-        _ => p.name.clone(),
+    let Some(name) = o.props.borrow().first().and_then(|v| match v {
+        Zval::Str(s) => Some(s.clone()),
+        _ => None,
+    }) else {
+        return Zval::Null;
     };
-    let s = property_string(vm, &p, Some(&name), "");
+    let s = match get_prop(&this(vm)) {
+        // a dynamic property has no property_info
+        None => format!(
+            "Property [ <dynamic> public ${} ]\n",
+            name.to_string_lossy()
+        ),
+        Some(p) => property_string(vm, &p, Some(&name), ""),
+    };
     print_string(vm, s)
 }
 fn rcc_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
