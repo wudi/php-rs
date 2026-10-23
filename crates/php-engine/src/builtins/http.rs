@@ -53,6 +53,10 @@ pub struct Dechunk {
 }
 
 impl Dechunk {
+    pub fn for_filter() -> Dechunk {
+        Self::new()
+    }
+
     fn new() -> Dechunk {
         Dechunk {
             state: DState::SizeStart,

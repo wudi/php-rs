@@ -177,6 +177,11 @@ pub struct Stream {
     pub context: Option<Zval>,
     /// `stream->is_persistent`: `STREAM_CLIENT_PERSISTENT` / `pfsockopen`
     pub persistent: bool,
+    /// `stream->readfilters` (main/streams/filter.c): run over the data
+    /// `ops->read` produced, in order.
+    pub read_filters: Vec<Rc<RefCell<crate::builtins::filters::Filter>>>,
+    /// `stream->writefilters`: run over the data before `ops->write`.
+    pub write_filters: Vec<Rc<RefCell<crate::builtins::filters::Filter>>>,
     /// `stream->chunk_size`: how much one `ops->read` asks for, and the write
     /// chunk for a user-space stream (stream_set_chunk_size).
     pub chunk_size: usize,
@@ -277,11 +282,13 @@ impl Stream {
     /// keep going for the greedy streams. On failure returns Err(0) with the
     /// notice already raised (the C layer logs inside the read op).
     fn read_impl(&mut self, n: usize, vm: &mut Vm) -> std::io::Result<Vec<u8>> {
-        if self.direct_read() {
+        if self.direct_read() && self.read_filters.is_empty() {
             // PHP_STREAM_FLAG_NO_BUFFER streams read straight into the
             // caller's buffer, so unread_bytes stays 0 (streams.c:763).
             // Only memory/temp keep reading after a short read (streams.c:802);
-            // RFC2397 and Input stop after one.
+            // RFC2397 and Input stop after one. A read filter chain turns the
+            // NO_BUFFER fast path off (streams.c:763 checks readfilters), so
+            // the data goes through the buffered branch instead.
             let mut out = Vec::new();
             loop {
                 let got = self.ops_read(n - out.len())?;
@@ -307,7 +314,9 @@ impl Stream {
             // the next socket read must not wait for more (php_sockop_read
             // polls with a zero timeout when has_buffered_data is set)
             self.buffered = !out.is_empty();
-            // fill the buffer with one chunk-sized OS read
+            // fill the buffer with one chunk-sized OS read. With a filter
+            // chain the return value counts filtered bytes, so an empty buffer
+            // is what means end of data (streams.c:790 `toread > 0`).
             match self.fill_read_buffer(vm) {
                 Ok(0) => {
                     self.buffered = false;
@@ -316,6 +325,10 @@ impl Stream {
                 Ok(_) => {}
                 Err(_) if out.is_empty() => return Err(std::io::Error::last_os_error()),
                 Err(_) => break,
+            }
+            if self.writepos == self.readpos {
+                self.buffered = false;
+                break; // a filter held the bytes: no data yet this round
             }
             if self.writepos > self.readpos {
                 let take = (n - out.len()).min(self.writepos - self.readpos);
@@ -433,6 +446,17 @@ impl Stream {
             self.rbuf.extend_from_slice(&b);
         }
         self.writepos += got;
+        // streams.c:585: the raw chunk then runs through the read filter
+        // chain, which replaces it in the read buffer
+        if got > 0 && !self.read_filters.is_empty() {
+            let filters = self.read_filters.clone();
+            let raw = self.rbuf[self.readpos..self.writepos].to_vec();
+            let out = crate::builtins::filters::run_chain(vm, &filters, raw, self.eof);
+            self.rbuf.truncate(self.readpos);
+            self.rbuf.extend_from_slice(&out);
+            self.writepos = self.rbuf.len();
+            return Ok(self.writepos - self.readpos);
+        }
         Ok(got)
     }
 
@@ -568,6 +592,23 @@ impl Stream {
     }
 
     pub fn write(&mut self, data: &[u8], vm: &mut Vm) -> Option<usize> {
+        // streams.c:1344: with a write filter chain the data lands in the
+        // chain, whose output the underlying ops then writes
+        if !self.write_filters.is_empty() {
+            let filters = self.write_filters.clone();
+            let out = crate::builtins::filters::run_chain(vm, &filters, data.to_vec(), false);
+            for chunk in out.chunks(self.chunk_size.max(1)) {
+                let n = self.write_raw(chunk, vm)?;
+                if n < chunk.len() {
+                    break;
+                }
+            }
+            return Some(data.len());
+        }
+        self.write_raw(data, vm)
+    }
+
+    fn write_raw(&mut self, data: &[u8], vm: &mut Vm) -> Option<usize> {
         // streams.c:1194: a seekable stream writes at stream->position, so
         // the fd is rewound over any unread read-ahead bytes first
         if self.readpos != self.writepos
@@ -963,6 +1004,12 @@ pub enum ResourceKind {
     /// `stream_context_create` (main/streams/streams.c): a nested
     /// `options[wrapper][name] = value` array plus a params array.
     Context(ContextData),
+    /// a `le_bucket` resource (`StreamBucket::$bucket`, user_filters.c:363)
+    Bucket(Rc<RefCell<crate::builtins::filters::Bucket>>),
+    /// a `le_bucket_brigade` resource handed to a filter callback
+    Brigade(Rc<RefCell<crate::builtins::filters::Brigade>>),
+    /// a `le_stream_filter` resource `stream_filter_append()` returned
+    Filter(Rc<RefCell<crate::builtins::filters::Filter>>),
     Closed,
 }
 
@@ -986,6 +1033,9 @@ impl Resource {
             }
             ResourceKind::Process(_) => "process",
             ResourceKind::Context(_) => "stream-context",
+            ResourceKind::Bucket(_) => "userfilter.bucket",
+            ResourceKind::Brigade(_) => "userfilter.bucket brigade",
+            ResourceKind::Filter(_) => "stream filter",
             ResourceKind::Closed => "Unknown",
         }
     }

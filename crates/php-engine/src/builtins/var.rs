@@ -703,6 +703,11 @@ fn get_debug_type(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     }
                     crate::resource::ResourceKind::Process(_) => "resource (process)",
                     crate::resource::ResourceKind::Context(_) => "resource (stream-context)",
+                    crate::resource::ResourceKind::Bucket(_) => "resource (userfilter.bucket)",
+                    crate::resource::ResourceKind::Brigade(_) => {
+                        "resource (userfilter.bucket brigade)"
+                    }
+                    crate::resource::ResourceKind::Filter(_) => "resource (stream filter)",
                     crate::resource::ResourceKind::Closed => "resource (closed)",
                 });
             }

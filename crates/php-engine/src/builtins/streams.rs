@@ -1,5 +1,8 @@
 //! ext/standard/file.c: the minimal stream layer (plain files and stdio).
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
@@ -287,6 +290,8 @@ impl Opened {
             dechunk: self.dechunk,
             context: self.context,
             persistent: false,
+            read_filters: Vec::new(),
+            write_filters: Vec::new(),
             chunk_size: crate::resource::CHUNK_SIZE,
         }
     }
@@ -1494,6 +1499,251 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
+// ---------------------------------------------------------------------------
+// stream filters (ext/standard/streamsfuncs.c:1205, user_filters.c)
+// ---------------------------------------------------------------------------
+
+/// `apply_filter_to_stream` (streamsfuncs.c:1205): attach one filter to the
+/// read and/or write chain the mode selects.
+fn apply_filter(vm: &mut Vm, args: &mut [Zval], append: bool, fname: &str) -> Zval {
+    let v = arg(args, 0);
+    let name = match arg(args, 1) {
+        Zval::Str(s) => s,
+        _ => ZStr::empty(),
+    };
+    let mut rw = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        0
+    };
+    let params = if has_arg(args, 3) {
+        arg(args, 3)
+    } else {
+        Zval::Null
+    };
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    if rw & 3 == 0 {
+        // no chain named: the mode decides
+        let mode = s.mode.as_bytes().to_vec();
+        if mode.contains(&b'r') || mode.contains(&b'+') {
+            rw |= 1;
+        }
+        if mode.contains(&b'w') || mode.contains(&b'a') || mode.contains(&b'+') {
+            rw |= 2;
+        }
+    }
+    let shown = String::from_utf8_lossy(name.as_bytes()).into_owned();
+    // php_stream_filter_create: no factory at all is "Unable to locate"
+    let Some(factory) = super::filters::match_factory(&shown, &vm.ext.registered_filters) else {
+        drop(s);
+        vm.warn(format!("{fname}(): Unable to locate filter \"{shown}\""));
+        return Zval::Bool(false);
+    };
+    let mut last: Option<Rc<RefCell<super::filters::Filter>>> = None;
+    for (bit, chain) in [
+        (1i64, super::filters::Chain::Read),
+        (2, super::filters::Chain::Write),
+    ] {
+        if rw & bit == 0 {
+            continue;
+        }
+        let Some(filter) = super::filters::create(vm, &shown, &factory, &params, chain) else {
+            drop(s);
+            vm.warn(format!(
+                "{fname}(): Unable to create or locate filter \"{shown}\""
+            ));
+            return Zval::Bool(false);
+        };
+        let filter = Rc::new(RefCell::new(filter));
+        // streams.c: append_ex winds buffered data through a new read filter
+        let buf = if append && chain == super::filters::Chain::Read {
+            let (rp, wp) = (s.readpos, s.writepos);
+            let raw = s.rbuf[rp..wp].to_vec();
+            s.rbuf.truncate(rp);
+            s.writepos = rp;
+            raw
+        } else {
+            Vec::new()
+        };
+        match chain {
+            super::filters::Chain::Read => s.read_filters.push(filter.clone()),
+            super::filters::Chain::Write => s.write_filters.push(filter.clone()),
+        }
+        drop(s);
+        if !buf.is_empty() {
+            let out = super::filters::run_chain(vm, std::slice::from_ref(&filter), buf, false);
+            let mut s2 = stream_of(vm, &v).unwrap();
+            s2.rbuf.extend_from_slice(&out);
+            s2.writepos = s2.rbuf.len();
+        }
+        let res = make_resource(vm, ResourceKind::Filter(filter.clone()));
+        last = Some(filter);
+        let _ = res;
+        s = stream_of(vm, &v).unwrap();
+    }
+    match last {
+        Some(f) => make_resource(vm, ResourceKind::Filter(f)),
+        None => Zval::Bool(false),
+    }
+}
+
+fn stream_filter_append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    apply_filter(vm, args, true, "stream_filter_append")
+}
+
+fn stream_filter_prepend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    apply_filter(vm, args, false, "stream_filter_prepend")
+}
+
+/// `stream_filter_remove` (streamsfuncs.c:1298): flush the filter, then
+/// unlink it from its chain.
+fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Zval::Resource(r) = &v else {
+        vm.arg_type_error(
+            1,
+            &format!("must be of type resource, {} given", v.value_name()),
+        );
+        return Zval::Bool(false);
+    };
+    let filter = {
+        let k = r.kind.borrow();
+        match &*k {
+            ResourceKind::Filter(f) => f.clone(),
+            _ => {
+                drop(k);
+                vm.throw_error(
+                    "TypeError",
+                    "stream_filter_remove(): supplied resource is not a valid stream filter resource",
+                );
+                return Zval::Bool(false);
+            }
+        }
+    };
+    *r.kind.borrow_mut() = ResourceKind::Closed;
+    Zval::Bool(true)
+}
+
+/// `stream_filter_register` (user_filters.c:526).
+fn stream_filter_register(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let name = match arg(args, 0) {
+        Zval::Str(s) => s,
+        _ => ZStr::empty(),
+    };
+    let class = match arg(args, 1) {
+        Zval::Str(s) => s,
+        _ => ZStr::empty(),
+    };
+    if name.is_empty() {
+        vm.arg_value_error(1, "must be a non-empty string");
+        return Zval::Bool(false);
+    }
+    if class.is_empty() {
+        vm.arg_value_error(2, "must be a non-empty string");
+        return Zval::Bool(false);
+    }
+    Zval::Bool(super::filters::register_filter(vm, &name, &class))
+}
+
+/// `stream_get_filters` (user_filters.c:487).
+fn stream_get_filters(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::arr(super::filters::filter_list(vm))
+}
+
+/// `stream_bucket_make_writeable` (user_filters.c:363).
+fn stream_bucket_make_writeable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Zval::Resource(r) = &v else {
+        return Zval::Null;
+    };
+    let b = {
+        let k = r.kind.borrow();
+        match &*k {
+            ResourceKind::Brigade(b) => b.clone(),
+            _ => return Zval::Null,
+        }
+    };
+    let first = b.borrow_mut().buckets.first().cloned();
+    let Some(first) = first else {
+        return Zval::Null;
+    };
+    b.borrow_mut().buckets.remove(0);
+    let buf = first.borrow().buf.clone();
+    bucket_object(vm, buf)
+}
+
+/// `stream_bucket_new` (user_filters.c:487).
+fn stream_bucket_new(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    if stream_of(vm, &v).is_none() {
+        return Zval::Null;
+    }
+    let data = vm.zval_to_bytes_silent(&arg(args, 1));
+    bucket_object(vm, data)
+}
+
+/// `php_stream_bucket_attach` (user_filters.c:400): push a StreamBucket onto a
+/// brigade, prepended or appended.
+fn stream_bucket_attach(vm: &mut Vm, args: &mut [Zval], append: bool) -> Zval {
+    let v = arg(args, 0);
+    let Zval::Resource(r) = &v else {
+        return Zval::Null;
+    };
+    let brigade = {
+        let k = r.kind.borrow();
+        match &*k {
+            ResourceKind::Brigade(b) => b.clone(),
+            _ => return Zval::Null,
+        }
+    };
+    let Zval::Obj(o) = arg(args, 1) else {
+        return Zval::Null;
+    };
+    let bucket = super::filters::bucket_of(vm, &o);
+    let Some(bucket) = bucket else {
+        return Zval::Null;
+    };
+    super::filters::sync_bucket_data(vm, &o);
+    let mut br = brigade.borrow_mut();
+    if append {
+        br.append(bucket);
+    } else {
+        br.prepend(bucket);
+    }
+    Zval::Null
+}
+
+fn stream_bucket_append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stream_bucket_attach(vm, args, true)
+}
+
+fn stream_bucket_prepend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stream_bucket_attach(vm, args, false)
+}
+
+/// A `StreamBucket` object wrapping `buf` (user_filters.c:383).
+fn bucket_object(vm: &mut Vm, buf: Vec<u8>) -> Zval {
+    let bucket = Rc::new(RefCell::new(super::filters::Bucket { buf: buf.clone() }));
+    let res = make_resource(vm, ResourceKind::Bucket(bucket));
+    let ce = vm
+        .find_class(b"streambucket")
+        .expect("StreamBucket is a core class");
+    let o = vm.instantiate_raw(&ce);
+    let n = buf.len() as i64;
+    let scope = Some(ce.clone());
+    for (k, v) in [
+        ("bucket", res),
+        ("data", Zval::Str(ZStr::new(buf))),
+        ("datalen", Zval::Long(n)),
+        ("dataLength", Zval::Long(n)),
+    ] {
+        vm.write_property_scoped(&o, &ZStr::from(k), v, scope.as_ref(), false);
+    }
+    Zval::Obj(o)
+}
+
 /// The three stdio constants, allocated as stream resources 1, 2, 3.
 pub fn register_stdio(vm: &mut Vm) {
     let stdio = [
@@ -1524,6 +1774,8 @@ pub fn register_stdio(vm: &mut Vm) {
                 buffered: false,
                 context: None,
                 persistent: false,
+                read_filters: Vec::new(),
+                write_filters: Vec::new(),
                 chunk_size: crate::resource::CHUNK_SIZE,
             }),
         );
@@ -1632,6 +1884,15 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     // basic_functions_arginfo.h: a raw fentry alias of stream_get_meta_data
     ("socket_get_status", stream_get_meta_data),
     ("stream_is_local", stream_is_local),
+    ("stream_filter_append", stream_filter_append),
+    ("stream_filter_prepend", stream_filter_prepend),
+    ("stream_filter_remove", stream_filter_remove),
+    ("stream_filter_register", stream_filter_register),
+    ("stream_get_filters", stream_get_filters),
+    ("stream_bucket_make_writeable", stream_bucket_make_writeable),
+    ("stream_bucket_new", stream_bucket_new),
+    ("stream_bucket_append", stream_bucket_append),
+    ("stream_bucket_prepend", stream_bucket_prepend),
     ("stream_get_wrappers", stream_get_wrappers),
     ("stream_set_chunk_size", stream_set_chunk_size),
     ("stream_supports_lock", stream_supports_lock),

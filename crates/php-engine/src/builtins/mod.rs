@@ -6,6 +6,7 @@ pub mod classes;
 pub mod classobj;
 pub mod constants;
 pub mod context;
+pub mod conv;
 pub mod crypt;
 pub mod csv;
 pub mod curl;
@@ -15,6 +16,7 @@ pub mod errfuncs;
 pub mod exceptions;
 pub mod exec;
 pub mod fiber;
+pub mod filters;
 pub mod fs;
 pub mod funcs;
 pub mod hash;
@@ -172,6 +174,11 @@ pub struct ExtState {
     pub have_called_openlog: bool,
     /// `BG(last_http_headers)`: the array the last http wrapper call filled
     pub last_http_headers: Option<Zval>,
+    /// `BG(user_filter_map)`: the filter names stream_filter_register() added,
+    /// in registration order (`stream_get_filters()` lists them last)
+    pub registered_filters: Vec<ZStr>,
+    /// the same entries with the class each name instantiates
+    pub filter_classes: Vec<(ZStr, ZStr)>,
 }
 
 impl Default for ExtState {
@@ -220,6 +227,8 @@ impl Default for ExtState {
             user_wrappers: Vec::new(),
             have_called_openlog: false,
             last_http_headers: None,
+            registered_filters: Vec::new(),
+            filter_classes: Vec::new(),
         }
     }
 }

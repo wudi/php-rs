@@ -107,6 +107,8 @@ fn make_stream(
             buffered: false,
             context,
             persistent,
+            read_filters: Vec::new(),
+            write_filters: Vec::new(),
             chunk_size: crate::resource::CHUNK_SIZE,
         }),
     )

@@ -1269,6 +1269,8 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                         buffered: false,
                         context: None,
                         persistent: false,
+                        read_filters: Vec::new(),
+                        write_filters: Vec::new(),
                         chunk_size: crate::resource::CHUNK_SIZE,
                     }),
                 );
@@ -1324,6 +1326,8 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             buffered: false,
             context: None,
             persistent: false,
+            read_filters: Vec::new(),
+            write_filters: Vec::new(),
             chunk_size: crate::resource::CHUNK_SIZE,
         }),
     );
