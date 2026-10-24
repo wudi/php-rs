@@ -1702,7 +1702,7 @@ fn file_open(vm: &mut Vm, d: &mut FsData, use_include_path: bool) -> bool {
     let saved = vm.error_throw.replace(b"RuntimeException");
     let z = open_stream(vm, &name, mode.as_bytes(), use_include_path);
     vm.error_throw = saved;
-    let Some(z) = z else {
+    let Some((z, orig)) = z else {
         if vm.exception.is_none() {
             vm.throw_error(
                 "RuntimeException",
@@ -1714,11 +1714,11 @@ fn file_open(vm: &mut Vm, d: &mut FsData, use_include_path: bool) -> bool {
         return false;
     };
     d.stream = Some(z);
-    d.orig_path = Some(name.clone());
+    d.orig_path = Some(orig.clone());
     if name.len() > 1 && name.ends_with(b"/") {
         d.file_name = Some(ZStr::from_slice(&name[..name.len() - 1]));
     }
-    let mut p = name.to_vec();
+    let mut p = orig.to_vec();
     // the path is the directory part of the stream's orig_path
     if p.len() > 1 && p.ends_with(b"/") {
         p.pop();
@@ -1736,7 +1736,12 @@ fn file_open(vm: &mut Vm, d: &mut FsData, use_include_path: bool) -> bool {
 /// `php_stream_open_wrapper_ex` for `SplFileObject::__construct`: the wrapper
 /// machinery builds the stream, this wraps it in a resource of our own so the
 /// object does not leak a user-visible handle.
-fn open_stream(vm: &mut Vm, path: &[u8], mode: &[u8], _use_include_path: bool) -> Option<Zval> {
+fn open_stream(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    use_include_path: bool,
+) -> Option<(Zval, ZStr)> {
     if path.is_empty() {
         vm.value_error("Path must not be empty");
         return None;
@@ -1756,12 +1761,22 @@ fn open_stream(vm: &mut Vm, path: &[u8], mode: &[u8], _use_include_path: bool) -
         }
     };
     let ctx = Some(super::context::default_context(vm));
-    let o = super::streams::open_wrapper_as(vm, path, mode, r, w, &fname, &ctx)?;
+    // USE_PATH: `php_resolve_path` picks the include_path entry and the stream
+    // opens that path, which is also what `orig_path` reports
+    let mut resolved = None;
+    if use_include_path {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(p) = vm.resolve_include_path(vm.caller_frame_idx(), path) {
+            resolved = Some(p.as_os_str().as_bytes().to_vec());
+        }
+    }
+    let opened = resolved.as_deref().unwrap_or(path);
+    let o = super::streams::open_wrapper_as(vm, opened, mode, r, w, &fname, &ctx)?;
     let z = make_resource(
         vm,
         ResourceKind::Stream(Stream {
             data: o.data,
-            path: ZStr::from_slice(path),
+            path: ZStr::from_slice(opened),
             mode: o.mode,
             readable: r,
             writable: w,
@@ -1784,7 +1799,7 @@ fn open_stream(vm: &mut Vm, path: &[u8], mode: &[u8], _use_include_path: bool) -
     if let Zval::Resource(r) = &z {
         r.no_fclose.set(true);
     }
-    Some(z)
+    Some((z, ZStr::from_slice(opened)))
 }
 
 fn file_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1810,7 +1825,8 @@ fn file_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         d.open_mode = ZStr::from_slice(&mode);
         d.file_name = Some(ZStr::from_slice(&name));
     });
-    let ok = with_fs(&o, |d| file_open(vm, d, false)).unwrap_or(false);
+    let use_include_path = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
+    let ok = with_fs(&o, |d| file_open(vm, d, use_include_path)).unwrap_or(false);
     let _ = ok;
     Zval::Null
 }

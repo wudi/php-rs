@@ -564,7 +564,11 @@ impl Vm {
         }
     }
 
-    fn resolve_include_path(&self, fi: usize, path: &[u8]) -> Option<std::path::PathBuf> {
+    pub(crate) fn resolve_include_path(
+        &self,
+        fi: usize,
+        path: &[u8],
+    ) -> Option<std::path::PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         let p = std::ffi::OsStr::from_bytes(path);
         let pb = std::path::Path::new(p);
