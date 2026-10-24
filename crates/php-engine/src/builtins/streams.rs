@@ -587,14 +587,11 @@ fn open_wrapper_as(
         }
     }
     if lower.windows(3).any(|w| w == b"://") {
-        // streams.c:1290: warns, then falls through to the plain files wrapper,
-        // which tries to open the whole URL as a path (and fails with ENOENT).
-        let scheme_end = lower.windows(3).position(|w| w == b"://").unwrap();
-        vm.warn(format!(
-            "{fname}(): Unable to find the wrapper \"{}\" - did you forget to enable it when you configured PHP?",
-            String::from_utf8_lossy(&lower[..scheme_end])
-        ));
+        // streams.c:2043: warns, then falls through to the plain files
+        // wrapper, which expands the whole URL against the cwd (bug76857)
+        super::fs::warn_unknown_wrapper(vm, fname, path);
     }
+    let plain = super::fs::unknown_wrapper_path(vm, path);
     let mut opts = std::fs::OpenOptions::new();
     opts.read(readable).write(writable);
     if mode.starts_with(b"x") {
@@ -603,7 +600,7 @@ fn open_wrapper_as(
         opts.truncate(mode.starts_with(b"w"))
             .create(mode.starts_with(b"w") || mode.starts_with(b"a") || mode.starts_with(b"c"));
     }
-    match opts.open(std::ffi::OsStr::from_bytes(&abs_path(vm, path))) {
+    match opts.open(std::ffi::OsStr::from_bytes(&plain)) {
         Ok(f) => Some(Opened::new(
             StreamData::File(f),
             Some("plainfile"),

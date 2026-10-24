@@ -765,6 +765,14 @@ fn fileinode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn file_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // filestat.c:764: the existence checks resolve an unclaimed scheme://
+    // through the plain wrapper's cwd expansion
+    if is_stream_path(&path) && !wrapper_known(vm, &path) {
+        warn_unknown_wrapper(vm, "file_exists", &path);
+        let full = unknown_wrapper_path(vm, &path);
+        let c = cstring(&full);
+        return Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::F_OK) } == 0);
+    }
     Zval::Bool(do_stat(vm, &path, STAT_CHECK).is_some())
 }
 
@@ -1062,20 +1070,55 @@ fn copy_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `php_stream_locate_url_wrapper`'s warning for a scheme no wrapper claims
 /// (streams.c:2043); the caller then falls back to the plain-files wrapper.
-fn warn_unknown_wrapper(vm: &mut Vm, fname: &str, path: &[u8]) {
+pub(crate) fn warn_unknown_wrapper(vm: &mut Vm, fname: &str, path: &[u8]) {
+    if wrapper_known(vm, path) {
+        return;
+    }
     let lower = path.to_ascii_lowercase();
     let Some(i) = lower.windows(3).position(|w| w == b"://") else {
         return;
     };
+    vm.warn(format!(
+        "{fname}(): Unable to find the wrapper \"{}\" - did you forget to enable it when you configured PHP?",
+        String::from_utf8_lossy(&lower[..i])
+    ));
+}
+
+/// Whether a scheme names a built-in or registered wrapper.
+pub(crate) fn wrapper_known(vm: &Vm, path: &[u8]) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let Some(i) = lower.windows(3).position(|w| w == b"://") else {
+        return true;
+    };
     let scheme = &lower[..i];
-    let known = scheme.len() > 1
-        && (vm.ext.wrappers.iter().any(|w| w.as_bytes() == scheme) || scheme == b"data");
-    if !known {
-        vm.warn(format!(
-            "{fname}(): Unable to find the wrapper \"{}\" - did you forget to enable it when you configured PHP?",
-            String::from_utf8_lossy(scheme)
-        ));
+    scheme.len() > 1
+        && (vm.ext.wrappers.iter().any(|w| w.as_bytes() == scheme)
+            || vm
+                .ext
+                .user_wrappers
+                .iter()
+                .any(|(p, _)| p.as_bytes() == scheme))
+}
+
+/// `php_is_stream_path` (php_streams.h:672): `scheme://`, which the plain
+/// wrapper then expands against the cwd like any other path (bug76857).
+pub(crate) fn is_stream_path(path: &[u8]) -> bool {
+    let n = path
+        .iter()
+        .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+        .unwrap_or(path.len());
+    n > 0 && path[n..].starts_with(b"://")
+}
+
+/// The path the plain-files wrapper acts on for a URL no wrapper claimed:
+/// `path_for_open` keeps the whole URL (streams.c:2046), and both `php_stat`
+/// (filestat.c:768) and `_php_stream_fopen` (plain_wrapper.c:1168) then expand
+/// it against the cwd, so `..` can climb out of it (bug76857).
+pub(crate) fn unknown_wrapper_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
+    if !is_stream_path(path) {
+        return abs_path(vm, path);
     }
+    expand_filepath(vm, path, None).unwrap_or_else(|| abs_path(vm, path))
 }
 
 /// `php_stream_stat_path_ex(path, STREAM_URL_STAT_QUIET, ...)`: the plain
