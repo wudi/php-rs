@@ -1459,10 +1459,18 @@ impl Vm {
                 return None;
             }
             if b.no_new {
-                self.plain_error(format!(
-                    "Instantiation of class {} is not allowed",
-                    ce.name.to_string_lossy()
-                ));
+                // `zend_closures.c` vs `zend_generators.c`/`zend_fibers.c`
+                if ce.name.as_bytes().eq_ignore_ascii_case(b"closure") {
+                    self.plain_error(format!(
+                        "Instantiation of class {} is not allowed",
+                        ce.name.to_string_lossy()
+                    ));
+                } else {
+                    self.plain_error(format!(
+                        "The \"{}\" class is reserved for internal use and cannot be manually instantiated",
+                        ce.name.to_string_lossy()
+                    ));
+                }
                 return None;
             }
         }

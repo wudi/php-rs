@@ -356,7 +356,13 @@ fn attrs(vm: &mut Vm, xs: &[AttrDecl]) -> Zval {
 fn rc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let name = match arg(args, 0) {
         Zval::Str(s) => s,
-        Zval::Obj(o) => o.class_name().clone(),
+        Zval::Obj(o) => {
+            // `reflection_class_object_ctor` keeps the instance: a Closure's
+            // `__invoke` comes from it
+            let me = this(vm);
+            data(&me, |d| d.obj = Some(o.clone()));
+            o.class_name().clone()
+        }
         _ => {
             vm.arg_error("TypeError", 1, "must be of type object|string");
             return Zval::Null;
