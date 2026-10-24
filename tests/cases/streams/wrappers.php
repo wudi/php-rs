@@ -111,3 +111,19 @@ unlink("$d/file");
 unlink("$d/nested/file");
 rmdir("$d/nested");
 rmdir($d);
+
+// glob:// lists the basenames its pattern matched (glob_wrapper.c:122)
+$g = sys_get_temp_dir() . '/php-rs-glob';
+@mkdir($g);
+touch("$g/a.txt");
+touch("$g/b.php");
+$cwd = getcwd();
+chdir($g);
+var_dump(scandir('glob://*'));
+var_dump(scandir('glob://*.php'));
+var_dump(scandir('glob://nomatch*'));
+chdir($cwd);
+var_dump(scandir('glob://' . $g . '/*.txt'));
+unlink("$g/a.txt");
+unlink("$g/b.php");
+rmdir($g);

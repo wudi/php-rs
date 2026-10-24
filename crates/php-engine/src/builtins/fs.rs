@@ -1287,6 +1287,19 @@ fn user_dir_of<'a>(vm: &mut Vm, v: &'a Zval) -> Option<std::cell::RefMut<'a, Str
 }
 
 fn dir_entries(vm: &mut Vm, path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    // glob:// expands a pattern and lists the basenames it matched
+    // (glob_wrapper.c:200)
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"glob://") {
+        return Some(
+            glob_expand(vm, &path[7..], 0)
+                .into_iter()
+                .map(|p| match p.iter().rposition(|&c| c == b'/') {
+                    Some(i) => p[i + 1..].to_vec(),
+                    None => p,
+                })
+                .collect(),
+        );
+    }
     let full = abs_path(vm, path);
     match std::fs::read_dir(os_path(&full)) {
         Ok(rd) => {
@@ -1556,7 +1569,17 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let full = abs_path(vm, &pattern);
+    let mut a = ZArray::new();
+    for n in glob_expand(vm, &pattern, flags) {
+        a.push(Zval::Str(ZStr::new(n)));
+    }
+    arr(a)
+}
+
+/// `php_glob` over a pattern, reporting paths the way `glob()` does: relative
+/// to the cwd when the pattern was relative.
+fn glob_expand(vm: &mut Vm, pattern: &[u8], flags: i64) -> Vec<Vec<u8>> {
+    let full = abs_path(vm, pattern);
     let c = cstring(&full);
     let mut gl = unsafe { std::mem::zeroed::<libc::glob_t>() };
     // PHP_GLOB_* are the system's GLOB_* (main/php_glob.h), so pass the flags
@@ -1565,7 +1588,7 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let rc = unsafe { libc::glob(c.as_ptr(), (flags & !ONLYDIR) as i32, None, &mut gl) };
     if rc != 0 {
         unsafe { libc::globfree(&mut gl) };
-        return arr(ZArray::new());
+        return Vec::new();
     }
     let mut names = Vec::new();
     for i in 0..gl.gl_pathc {
@@ -1589,11 +1612,7 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         names.push(shown);
     }
     unsafe { libc::globfree(&mut gl) };
-    let mut a = ZArray::new();
-    for n in names {
-        a.push(Zval::Str(ZStr::new(n)));
-    }
-    arr(a)
+    names
 }
 
 fn fnmatch_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
