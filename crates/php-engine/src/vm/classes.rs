@@ -909,6 +909,35 @@ impl Vm {
                 .iter()
                 .find_map(|i| i.builtin.filter(|b| b.inherit_to_implementors))
         });
+        // `as` aliases, as `getTraitAliases` reports them: alias => Trait::method
+        let mut trait_aliases: Vec<(ZStr, ZStr)> = Vec::new();
+        for r in &decl.trait_rules {
+            if let TraitRule::Alias {
+                trait_name,
+                method,
+                alias: Some(alias),
+                ..
+            } = r
+            {
+                let owner = match trait_name {
+                    Some(tn) => Some(tn.clone()),
+                    // no trait named: the first used trait declaring the method
+                    None => traits
+                        .iter()
+                        .find(|t| {
+                            t.methods
+                                .contains_key(method.to_ascii_lowercase().as_bytes())
+                        })
+                        .map(|t| t.name.clone()),
+                };
+                if let Some(owner) = owner {
+                    trait_aliases.push((
+                        alias.clone(),
+                        [owner.as_bytes(), b"::", method.as_bytes()].concat().into(),
+                    ));
+                }
+            }
+        }
         let ce = Rc::new(ClassEntry {
             id,
             name: name.clone(),
@@ -918,6 +947,7 @@ impl Vm {
             interfaces: b.interfaces,
             direct_interfaces: decl.interfaces.clone(),
             traits,
+            trait_aliases,
             consts: b.consts,
             props: b.props,
             slots: b.slots,

@@ -1868,7 +1868,7 @@ pub static REFLECTION_CLASS: BuiltinClass = BuiltinClass {
         ("getinterfacenames", rc_get_interface_names),
         ("gettraits", rc_get_traits),
         ("gettraitnames", rc_get_trait_names),
-        ("gettraitnames", rc_get_trait_names),
+        ("gettraitaliases", rc_get_trait_aliases),
         ("getstaticproperties", rc_get_static_properties),
         ("getdefaultproperties", rc_get_default_properties),
         ("getstaticpropertyvalue", rc_get_static_property_value),
@@ -3007,6 +3007,16 @@ fn rc_get_trait_names(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             .map(|t| Zval::Str(t.name.clone()))
             .collect(),
     )
+}
+fn rc_get_trait_aliases(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return empty();
+    };
+    let mut out = ZArray::new();
+    for (alias, target) in &ce.trait_aliases {
+        out.set(Key::Str(alias.clone()), Zval::Str(target.clone()));
+    }
+    Zval::arr(out)
 }
 fn rc_get_static_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {

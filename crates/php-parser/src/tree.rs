@@ -1708,6 +1708,7 @@ fn absolute_trait_method_reference(ctx: &Ctx, n: &PNode) -> (Name, Bytes) {
 
 fn trait_method_reference(ctx: &Ctx, n: &PNode) -> (Option<Name>, Bytes) {
     // trait_method_reference: identifier | absolute_trait_method_reference
+    let n = children(n).first().unwrap_or(n);
     if ridx(n) == zend_y::R_ABSOLUTE_TRAIT_METHOD_REFERENCE {
         let (t, m) = absolute_trait_method_reference(ctx, n);
         (Some(t), m)
