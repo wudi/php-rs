@@ -110,6 +110,15 @@ pub(crate) struct DitData {
     callback: Option<Zval>,
 }
 
+impl Drop for DitData {
+    fn drop(&mut self) {
+        // `spl_dual_it_free_storage` releases the wrapper before the inner
+        // object, so the store's free list is in that order
+        self.inner_h = None;
+        self.append_h = None;
+    }
+}
+
 impl DitData {
     fn new() -> DitData {
         DitData {
@@ -2242,28 +2251,36 @@ fn rii_valid_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(rii_valid(vm, &o))
 }
 
+fn rii_key_at(vm: &mut Vm, o: &ZObj) -> Zval {
+    if !sub_ready(vm, o) {
+        return Zval::Null;
+    }
+    call_sub(vm, o, b"key")
+        .map(|v| v.deref())
+        .unwrap_or(Zval::Null)
+}
+
+fn rii_current_at(vm: &mut Vm, o: &ZObj) -> Zval {
+    if !sub_ready(vm, o) {
+        return Zval::Null;
+    }
+    call_sub(vm, o, b"current")
+        .map(|v| v.deref())
+        .unwrap_or(Zval::Null)
+}
+
 fn rii_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
-    if !sub_ready(vm, &o) {
-        return Zval::Null;
-    }
-    call_sub(vm, &o, b"key")
-        .map(|v| v.deref())
-        .unwrap_or(Zval::Null)
+    rii_key_at(vm, &o)
 }
 
 fn rii_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
-    if !sub_ready(vm, &o) {
-        return Zval::Null;
-    }
-    call_sub(vm, &o, b"current")
-        .map(|v| v.deref())
-        .unwrap_or(Zval::Null)
+    rii_current_at(vm, &o)
 }
 
 fn rii_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -2272,6 +2289,44 @@ fn rii_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     };
     rii_move_forward(vm, &o);
     Zval::Null
+}
+
+/// `zend_implement_iterator`: a RecursiveIteratorIterator subclass that
+/// declares none of the Iterator methods keeps the C-level iterator, whose
+/// calls from foreach are frameless. Any declaration switches the class to
+/// `zend_user_it_get_iterator`, which calls the methods through the table
+/// (adding an `[internal function]` frame for the inherited internal ones).
+fn rii_native(o: &ZObj) -> bool {
+    let ce = o.ce();
+    ce.lcname.as_bytes() == b"recursiveiteratoriterator"
+        || !["rewind", "valid", "key", "current", "next"]
+            .iter()
+            .any(|m| {
+                ce.methods
+                    .get(m.as_bytes())
+                    .is_some_and(|f| f.scope == Some(ce.id))
+            })
+}
+
+/// `Iterator` method call issued by foreach. The C-level RecursiveIteratorIterator
+/// iterator runs its own implementation without a call frame.
+pub(crate) fn fe_call(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
+    if is_rii(o) && rii_native(o) {
+        return match name {
+            b"rewind" => {
+                rii_rewind_ex(vm, o);
+                Some(Zval::Null)
+            }
+            b"valid" => Some(Zval::Bool(rii_valid(vm, o))),
+            b"current" => Some(rii_current_at(vm, o)),
+            b"key" => Some(rii_key_at(vm, o)),
+            _ => {
+                rii_move_forward(vm, o);
+                Some(Zval::Null)
+            }
+        };
+    }
+    vm.call_method_by_name(&Zval::Obj(o.clone()), name, Vec::new())
 }
 
 fn rii_get_depth(vm: &mut Vm, _args: &mut [Zval]) -> Zval {

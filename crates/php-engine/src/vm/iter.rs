@@ -281,8 +281,7 @@ impl Vm {
                         );
                         return;
                     }
-                    let itv = Zval::Obj(it.clone());
-                    self.call_method_by_name(&itv, b"rewind", vec![]);
+                    crate::builtins::spl_iterators::fe_call(self, &it, b"rewind");
                     if self.exception.is_some() {
                         return;
                     }
@@ -570,23 +569,28 @@ impl Vm {
                 crate::builtins::spl_fixed::iter_at(obj, *pos)
             }
             FeIter::Iter { obj, first, h: _ } => {
-                let itv = Zval::Obj(obj.clone());
+                // a RecursiveIteratorIterator subclass with a C-level iterator
+                // runs these without a call frame (zend_user_it_* vs
+                // spl_recursive_it_*)
+                let call = |vm: &mut Vm, name: &[u8]| {
+                    crate::builtins::spl_iterators::fe_call(vm, obj, name)
+                };
                 if !*first {
-                    self.call_method_by_name(&itv, b"next", vec![]);
+                    call(self, b"next");
                     if self.exception.is_some() {
                         return None;
                     }
                 }
                 *first = false;
-                let valid = self.call_method_by_name(&itv, b"valid", vec![]);
+                let valid = call(self, b"valid");
                 if self.exception.is_some() || !valid.is_some_and(|v| super::ops::truthy(&v)) {
                     return None;
                 }
-                let v = self.call_method_by_name(&itv, b"current", vec![])?;
+                let v = call(self, b"current")?;
                 let k = if _no_key {
                     Zval::Null
                 } else {
-                    self.call_method_by_name(&itv, b"key", vec![])?
+                    call(self, b"key")?
                 };
                 Some((k, v))
             }
