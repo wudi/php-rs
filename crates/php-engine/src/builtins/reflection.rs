@@ -1677,6 +1677,10 @@ fn rprop_get_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 .map(Zval::deref)
                 .unwrap_or(Zval::Null)
         }
+        Zval::Null if !has_arg(args, 0) => {
+            vm.arg_type_error(1, "must be provided for instance properties");
+            Zval::Null
+        }
         _ => Zval::Null,
     }
 }
