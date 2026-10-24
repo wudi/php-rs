@@ -1269,6 +1269,43 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     )
 }
 
+/// `get_resources()` (zend_builtin_functions.c): dump `EG(regular_list)` by
+/// handle, optionally filtered by the registered resource type name.
+fn get_resources(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let filter = if has_arg(a, 0) && !arg(a, 0).is_null() {
+        Some(vm.zval_to_bytes_silent(&arg(a, 0)))
+    } else {
+        None
+    };
+    let wanted = match filter.as_deref() {
+        None => None,
+        Some(b"Unknown") => Some("Unknown"),
+        Some(t) => {
+            let name = match t {
+                b"stream" => "stream",
+                b"persistent stream" => "persistent stream",
+                b"stream-context" => "stream-context",
+                b"process" => "process",
+                _ => {
+                    vm.arg_value_error(1, "must be a valid resource type");
+                    return Zval::Null;
+                }
+            };
+            Some(name)
+        }
+    };
+    let mut out = ZArray::new();
+    for w in &vm.live_resources {
+        let Some(r) = w.upgrade() else { continue };
+        let kind = r.type_name();
+        if wanted.is_some_and(|t| t != kind) {
+            continue;
+        }
+        out.set(Key::from(r.id), Zval::Resource(r));
+    }
+    Zval::arr(out)
+}
+
 fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(std::process::id() as i64)
 }
@@ -1455,6 +1492,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("set_time_limit", set_time_limit),
     ("extension_loaded", extension_loaded),
     ("get_loaded_extensions", get_loaded_extensions),
+    ("get_resources", get_resources),
     ("getmypid", getmypid),
     ("getcwd", getcwd),
     ("chdir", chdir),

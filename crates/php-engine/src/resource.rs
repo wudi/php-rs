@@ -892,6 +892,9 @@ pub enum ResourceKind {
 pub struct Resource {
     pub id: i64,
     pub kind: RefCell<ResourceKind>,
+    /// `PHP_STREAM_FLAG_NO_FCLOSE`: SPL objects own the stream, so `fclose()`
+    /// refuses it.
+    pub no_fclose: std::cell::Cell<bool>,
 }
 
 impl Resource {
@@ -918,10 +921,13 @@ impl Resource {
 pub fn make_resource(vm: &mut Vm, kind: ResourceKind) -> Zval {
     let id = vm.next_resource_id;
     vm.next_resource_id += 1;
-    Zval::Resource(Rc::new(Resource {
+    let r = Rc::new(Resource {
         id,
         kind: RefCell::new(kind),
-    }))
+        no_fclose: std::cell::Cell::new(false),
+    });
+    vm.live_resources.push(Rc::downgrade(&r));
+    Zval::Resource(r)
 }
 
 /// Borrow the stream inside a resource zval, or raise the PHP error.

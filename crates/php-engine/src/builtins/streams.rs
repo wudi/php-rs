@@ -941,6 +941,11 @@ fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_type_error(1, "must be an open stream resource");
         return Zval::Bool(false);
     }
+    // SPL objects own their stream (PHP_STREAM_FLAG_NO_FCLOSE)
+    if r.no_fclose.get() {
+        vm.warn("fclose(): cannot close the provided stream, as it must not be manually closed");
+        return Zval::Bool(false);
+    }
     // dropping the File closes the fd
     *r.kind.borrow_mut() = ResourceKind::Closed;
     Zval::Bool(true)

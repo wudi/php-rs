@@ -94,8 +94,8 @@ pub(crate) fn callback_type_error(vm: &mut Vm, cb: &Zval, argno: usize, nullable
     } else {
         "must be a valid callback"
     };
-    let reason = validate_reason(vm, cb, argno)
-        .unwrap_or_else(|| "no array or string given".to_string());
+    let reason =
+        validate_reason(vm, cb, argno).unwrap_or_else(|| "no array or string given".to_string());
     vm.arg_type_error(argno, &format!("{what}, {reason}"));
 }
 

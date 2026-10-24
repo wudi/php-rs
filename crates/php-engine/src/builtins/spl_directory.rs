@@ -76,6 +76,9 @@ pub(crate) struct FsData {
     glob_path: Option<ZStr>,
     // file state: the open stream resource
     stream: Option<Zval>,
+    /// the directory handle's stream resource (spl_filesystem_dir_open's
+    /// `dirp`): visible to get_resources(), closed only by the destructor
+    dir_stream: Option<Zval>,
     open_mode: ZStr,
     current_line: Option<ZStr>,
     current_zval: Option<Zval>,
@@ -110,6 +113,7 @@ impl FsData {
             glob: false,
             glob_path: None,
             stream: None,
+            dir_stream: None,
             open_mode: ZStr::from("r"),
             current_line: None,
             current_zval: None,
@@ -293,6 +297,7 @@ pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
         glob: d.glob,
         glob_path: d.glob_path.clone(),
         stream: d.stream.clone(),
+        dir_stream: d.dir_stream.clone(),
         open_mode: d.open_mode.clone(),
         current_line: d.current_line.clone(),
         current_zval: d.current_zval.clone(),
@@ -381,6 +386,38 @@ fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
         }
     };
     d.dir_names = names;
+    let z = make_resource(
+        vm,
+        ResourceKind::Stream(Stream {
+            data: StreamData::Memory {
+                buf: Vec::new(),
+                pos: 0,
+                smax: usize::MAX,
+                spill: None,
+            },
+            path: ZStr::from_slice(path),
+            mode: ZStr::from("r"),
+            readable: true,
+            writable: false,
+            eof: false,
+            position: 0,
+            stream_type: "STDIO",
+            wrapper_type: None,
+            wrapper_data: None,
+            rbuf: Vec::new(),
+            readpos: 0,
+            writepos: 0,
+            pending_read: None,
+            dechunk: None,
+            buffered: false,
+            context: None,
+            persistent: false,
+        }),
+    );
+    if let Zval::Resource(r) = &z {
+        r.no_fclose.set(true);
+    }
+    d.dir_stream = Some(z);
     let skip = d.skip_dots();
     loop {
         d.dir_read();
@@ -1720,7 +1757,7 @@ fn open_stream(vm: &mut Vm, path: &[u8], mode: &[u8], _use_include_path: bool) -
     };
     let ctx = Some(super::context::default_context(vm));
     let o = super::streams::open_wrapper_as(vm, path, mode, r, w, &fname, &ctx)?;
-    Some(make_resource(
+    let z = make_resource(
         vm,
         ResourceKind::Stream(Stream {
             data: o.data,
@@ -1742,7 +1779,12 @@ fn open_stream(vm: &mut Vm, path: &[u8], mode: &[u8], _use_include_path: bool) -
             context: None,
             persistent: false,
         }),
-    ))
+    );
+    // spl_filesystem_file_open: the object owns the stream
+    if let Zval::Resource(r) = &z {
+        r.no_fclose.set(true);
+    }
+    Some(z)
 }
 
 fn file_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
