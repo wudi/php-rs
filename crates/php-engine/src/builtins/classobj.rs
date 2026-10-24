@@ -248,7 +248,12 @@ fn property_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
-    if ce.props.contains_key(p.as_slice()) {
+    // an ancestor's private property is not visible (`properties_info` lookup)
+    if ce
+        .props
+        .get(p.as_slice())
+        .is_some_and(|i| i.flags & crate::func::acc::PRIVATE == 0 || i.ce == ce.id)
+    {
         return Zval::Bool(true);
     }
     if let Some(o) = obj {
