@@ -2187,12 +2187,14 @@ fn param_string(f: &Func, i: usize) -> String {
     s
 }
 /// `_function_string`.
-fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>) -> String {
+fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent: &str) -> String {
     let mut s = String::new();
     if let Some(d) = &f.doc {
+        s.push_str(indent);
         s.push_str(&d.to_string_lossy());
         s.push('\n');
     }
+    s.push_str(indent);
     s.push_str(if f.is_closure() {
         "Closure [ "
     } else if f.scope.is_some() {
@@ -2260,7 +2262,7 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>) -> Str
         && let Some(oa) = f.op_array()
     {
         s.push_str(&format!(
-            "  @@ {} {} - {}\n",
+            "{indent}  @@ {} {} - {}\n",
             oa.filename.to_string_lossy(),
             oa.line_start,
             oa.line_end
@@ -2268,15 +2270,21 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>) -> Str
     }
     // `_function_parameter_string`: only emitted when the function has arg_info
     if !f.params.is_empty() {
-        s.push_str(&format!("\n  - Parameters [{}] {{\n", f.params.len()));
+        s.push_str(&format!(
+            "\n{indent}  - Parameters [{}] {{\n",
+            f.params.len()
+        ));
         for i in 0..f.params.len() {
+            s.push_str(indent);
             s.push_str("    ");
             s.push_str(&param_string(f, i));
             s.push('\n');
         }
+        s.push_str(indent);
         s.push_str("  }\n");
     }
     if let Some(t) = &f.ret_type {
+        s.push_str(indent);
         s.push_str(if f.is_tentative_return() {
             "  - Tentative return [ "
         } else {
@@ -2285,6 +2293,7 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>) -> Str
         s.push_str(&t.to_string_resolved(None, None, None, true));
         s.push_str(" ]\n");
     }
+    s.push_str(indent);
     s.push_str("}\n");
     s
 }
@@ -2576,7 +2585,7 @@ fn class_string(vm: &mut Vm, ce: &Rc<ClassEntry>, obj: Option<&ZObj>, indent: &s
     } else {
         for f in &static_methods {
             s.push('\n');
-            s.push_str(&function_string(vm, f, Some(ce)));
+            s.push_str(&function_string(vm, f, Some(ce), &sub));
         }
     }
     s.push_str(&format!("{indent}  }}\n"));
@@ -2632,7 +2641,7 @@ fn class_string(vm: &mut Vm, ce: &Rc<ClassEntry>, obj: Option<&ZObj>, indent: &s
     let mut count = 0;
     for f in &methods {
         body.push('\n');
-        body.push_str(&function_string(vm, f, Some(ce)));
+        body.push_str(&function_string(vm, f, Some(ce), &sub));
         count += 1;
     }
     s.push_str(&format!("\n{indent}  - Methods [{}] {{", count));
@@ -2645,11 +2654,19 @@ fn class_string(vm: &mut Vm, ce: &Rc<ClassEntry>, obj: Option<&ZObj>, indent: &s
     s.push_str(&format!("{indent}}}\n"));
     s
 }
-/// `ce->get_iterator != NULL`: Iterator/IteratorAggregate implementors.
+/// `ce->get_iterator != NULL`: Iterator/IteratorAggregate implementors, plus
+/// any class with a hooked property.
 fn is_iterateable(ce: &Rc<ClassEntry>) -> bool {
-    ["iterator", "iteratoraggregate"]
-        .iter()
-        .any(|n| ce.is_subclass_of_name(n.as_bytes()))
+    is_iterator_like(ce) || ce.props.values().any(|p| p.has_hooks())
+}
+/// The `zend_user_it_get_*` half of `get_iterator`: only classes get one, and
+/// the hooked-object iterator is not counted.
+fn is_iterator_like(ce: &Rc<ClassEntry>) -> bool {
+    !ce.is_interface()
+        && !ce.is_trait()
+        && ["iterator", "iteratoraggregate"]
+            .iter()
+            .any(|n| ce.is_subclass_of_name(n.as_bytes()))
 }
 
 fn print_string(vm: &mut Vm, text: String) -> Zval {
@@ -2669,14 +2686,14 @@ fn rm_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let ce = get_class(&this(vm));
-    let s = function_string(vm, &f, ce.as_ref());
+    let s = function_string(vm, &f, ce.as_ref(), "");
     print_string(vm, s)
 }
 fn rf_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
-    let s = function_string(vm, &f, None);
+    let s = function_string(vm, &f, None, "");
     print_string(vm, s)
 }
 fn rprop_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -2762,7 +2779,13 @@ fn rc_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }))
 }
 fn rc_is_iterable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    Zval::Bool(get_class(&this(vm)).is_some_and(|c| is_iterateable(&c)))
+    // interfaces, traits and abstract classes are never "iterable"
+    Zval::Bool(get_class(&this(vm)).is_some_and(|c| {
+        !c.is_interface()
+            && !c.is_trait()
+            && !c.is_abstract()
+            && (is_iterator_like(&c) || c.is_subclass_of_name(b"traversable"))
+    }))
 }
 fn rc_get_file_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     match get_class(&this(vm)) {

@@ -164,9 +164,22 @@ impl Vm {
                     }
                 };
                 if pc.is_interface() {
+                    // an interface may extend another interface
+                    if decl.kind != php_ast::ClassKind::Interface {
+                        self.link_error(
+                            format!(
+                                "Class {} cannot extend interface {}",
+                                name.to_string_lossy(),
+                                pc.name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                } else if decl.kind == php_ast::ClassKind::Interface {
                     self.link_error(
                         format!(
-                            "Class {} cannot extend interface {}",
+                            "Interface {} cannot extend class {}",
                             name.to_string_lossy(),
                             pc.name.to_string_lossy()
                         ),
