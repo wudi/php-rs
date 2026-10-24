@@ -1700,12 +1700,23 @@ fn fdatasync(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn stream_set_write_buffer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    let Some(s) = stream_of(vm, &v) else {
+    let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Long(-1);
     };
-    // streamsfuncs.c:1414: the ops answer 0 or EOF; only the plain-files ops
-    // implement WRITE_BUFFER, and memory/temp inherit streams.c's NOTIMPL,
-    // which is also EOF.  A regular file therefore reports success.
+    // streamsfuncs.c:1414: the ops answer 0 or EOF. A user-space stream
+    // forwards WRITE_BUFFER to the wrapper's stream_set_option (userspace.c:996).
+    if let crate::resource::StreamData::User(us) = &mut s.data {
+        let size = crate::vm::ops::to_long(&arg(args, 1));
+        let (value, arg2) = if size == 0 {
+            (0, 1024) // PHP_STREAM_BUFFER_NONE, BUFSIZ
+        } else {
+            (2, size) // PHP_STREAM_BUFFER_FULL
+        };
+        let ok = us.set_option(vm, 3, value, arg2);
+        return Zval::Long(if ok { 0 } else { -1 });
+    }
+    // only the plain-files ops implement WRITE_BUFFER, and memory/temp inherit
+    // streams.c's NOTIMPL, which is also EOF.  A regular file reports success.
     Zval::Long(match &s.data {
         crate::resource::StreamData::File(_)
         | crate::resource::StreamData::Stdout

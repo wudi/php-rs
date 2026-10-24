@@ -690,6 +690,20 @@ impl Stream {
             }
             return Some(data.len());
         }
+        // streams.c:1204: a user-space stream writes one chunk_size piece at
+        // a time (each one a separate stream_write call)
+        if matches!(self.data, StreamData::User(_)) {
+            let mut done = 0;
+            while done < data.len() {
+                let end = (done + self.chunk_size.max(1)).min(data.len());
+                match self.write_raw(&data[done..end], vm) {
+                    Some(n) => done += n,
+                    None if done == 0 => return None,
+                    None => break,
+                }
+            }
+            return Some(done);
+        }
         self.write_raw(data, vm)
     }
 
