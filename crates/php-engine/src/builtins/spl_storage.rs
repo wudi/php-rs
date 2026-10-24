@@ -269,14 +269,16 @@ fn add_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(other) = want_storage(vm, 1, &arg(args, 0)) else {
         return Zval::Null;
     };
-    let pairs = with_storage(&other, |d| {
-        d.items
-            .iter()
-            .map(|(k, v, _)| (k.clone(), v.deref()))
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    for (obj, info) in pairs {
+    // SPL_SAFE_HASH_FOREACH_PTR: getHash() on `self` may append to `other`
+    let mut i = 0;
+    loop {
+        let Some((obj, info)) = with_storage(&other, |d| {
+            d.items.get(i).map(|(k, v, _)| (k.clone(), v.deref()))
+        })
+        .flatten() else {
+            break;
+        };
+        i += 1;
         if let Some(key) = hash_of(vm, &o, &obj) {
             attach_keyed(&o, &key, &obj, info);
         }
@@ -311,6 +313,43 @@ fn remove_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(with_storage(&o, |d| d.items.len() as i64).unwrap_or(0))
 }
 
+/// `SPL_SAFE_HASH_FOREACH_PTR`: walk the storage by index while a `getHash()`
+/// callback may append to it, so entries added during the loop are visited too
+/// (their index is beyond the ones already seen). `keep` returning false marks
+/// the element for removal; removals are deferred so the indices stay stable.
+///
+/// shortcut: Zend's table also compacts holes when an insert resizes it, which
+/// shifts the indices under the loop; this walk keeps them fixed, so a
+/// re-entrant run that grows the table diverges (SplObjectStorage
+/// concurrent_deletion). Upgrade if a test needs that count.
+fn walk_with_appends(
+    vm: &mut Vm,
+    o: &ZObj,
+    mut keep: impl FnMut(&mut Vm, &ZObj) -> bool,
+) -> Vec<Key> {
+    let mut order: Vec<ZObj> =
+        with_storage(o, |d| d.items.iter().map(|(k, _, _)| k.clone()).collect())
+            .unwrap_or_default();
+    let mut drop_keys = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let obj = order[i].clone();
+        i += 1;
+        if !keep(vm, &obj)
+            && let Some(key) = hash_of(vm, o, &obj)
+        {
+            drop_keys.push(key);
+        }
+        // the callbacks may have appended entries at the tail
+        with_storage(o, |d| {
+            for (k, _, _) in d.items.iter().skip(order.len()) {
+                order.push(k.clone());
+            }
+        });
+    }
+    drop_keys
+}
+
 fn remove_all_except(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Long(0);
@@ -318,22 +357,22 @@ fn remove_all_except(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(other) = want_storage(vm, 1, &arg(args, 0)) else {
         return Zval::Null;
     };
-    let keep: Vec<ObjHandleKey> = with_storage(&other, |d| {
-        d.items
-            .iter()
-            .map(|(k, _, s)| (k.handle(), s.clone()))
-            .collect()
-    })
-    .unwrap_or_default();
+    // spl_object_storage_contains(other, ...): a throwing getHash() counts as
+    // contained (spl_observer.c:420)
+    let drop_keys = walk_with_appends(vm, &o, |vm, obj| match hash_of(vm, &other, obj) {
+        Some(key) => find_keyed(&other, &key).is_some(),
+        None => true,
+    });
     with_storage(&o, |d| {
-        d.items
-            .retain(|(k, _, ks)| keep.iter().any(|(h, s)| *h == k.handle() && *s == *ks));
+        for key in &drop_keys {
+            if let Some(i) = d.find(key) {
+                d.items.remove(i);
+            }
+        }
         d.index = 0;
     });
     Zval::Long(with_storage(&o, |d| d.items.len() as i64).unwrap_or(0))
 }
-
-type ObjHandleKey = (u32, ZStr);
 
 fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if let Some(o) = this_storage(vm) {
