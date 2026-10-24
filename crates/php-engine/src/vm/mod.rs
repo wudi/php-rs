@@ -928,6 +928,9 @@ impl Vm {
         let fatal = self.bailout;
         self.bailout = false;
         self.exiting = false;
+        // main.c:1967 clears EG(current_execute_data) before shutdown, so the
+        // script is no longer a caller in a shutdown-time backtrace
+        self.main_finished = true;
         self.run_shutdown_functions();
         if !fatal && !self.bailout {
             self.call_global_destructors();

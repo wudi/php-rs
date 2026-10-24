@@ -182,7 +182,7 @@ fn debug_print_backtrace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let s = crate::vm::errors::trace_to_bytes(vm, &bt);
     // drop the trailing "{main}" line like debug_print_backtrace does
     let mut s = s;
-    if let Some(p) = s.windows(7).rposition(|w| w == b"{main}") {
+    if let Some(p) = s.windows(6).rposition(|w| w == b"{main}") {
         // "#N {main}" is not printed
         let start = s[..p].iter().rposition(|&c| c == b'#').unwrap_or(p);
         s.truncate(start);

@@ -1333,13 +1333,24 @@ impl Vm {
             self.nested_ret = v;
             return;
         }
+        let flags = self.frames[fi].flags;
+        let ret = self.frames[fi].ret_op;
+        if ret.is_unused() && flags & (fflags::NESTED | fflags::CTOR | fflags::GENERATOR) == 0 {
+            // ZEND_RETURN drops an unused return value before leaving the
+            // frame (zend_vm_def.h:4524), so a destructor it triggers still
+            // sees this call on the backtrace.
+            drop(v);
+            if crate::object::dtors_pending() {
+                self.run_dtors_safe();
+            }
+            self.frames.pop();
+            return;
+        }
         let f = self.frames.pop().unwrap();
         if f.flags & fflags::GENERATOR != 0 {
             self.generator_returned(f, v);
             return;
         }
-        let flags = f.flags;
-        let ret = f.ret_op;
         drop(f);
         if flags & fflags::NESTED != 0 {
             self.nested_ret = v;

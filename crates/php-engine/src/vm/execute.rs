@@ -301,6 +301,10 @@ impl Vm {
                 self.unwind_silence(fi, tc.try_op);
             }
             if op_num < tc.catch_op && self.exception.is_some() {
+                self.cleanup_live_loops(fi, oa, tc.try_op, op_num);
+                // cleanup_live_vars frees the abandoned live vars before the
+                // jump, so a destructor it triggers throws before ZEND_CATCH
+                self.run_dtors_keep_exception();
                 self.frames[fi].ip = tc.catch_op;
                 return true;
             } else if op_num < tc.finally_op {
@@ -338,6 +342,39 @@ impl Vm {
             cur = i.checked_sub(1);
         }
         false
+    }
+
+    /// `cleanup_live_vars(op_num, catch_op_num)` for ZEND_LIVE_LOOP: jumping
+    /// out of a try block abandons the loops started inside it, so their
+    /// iterators are released (running destructors) before the catch body
+    /// starts.
+    fn cleanup_live_loops(&mut self, fi: usize, oa: &Rc<OpArray>, try_op: u32, throw_op: u32) {
+        // a loop started inside the try whose FE_FREE lies past the throwing
+        // op is the one being jumped out of
+        let live: Vec<u32> = self.frames[fi]
+            .iters
+            .iter()
+            .filter(|(t, _)| {
+                let reset = oa.ops.iter().position(|op| {
+                    matches!(op.result, Operand::Tmp(r) if r == *t)
+                        && matches!(op.code, Opcode::FeResetR | Opcode::FeResetRw)
+                });
+                let end = oa.ops.iter().position(|op| {
+                    op.code == Opcode::FeFree && matches!(op.op1, Operand::Tmp(r) if r == *t)
+                });
+                matches!((reset, end), (Some(r), Some(e))
+                    if r as u32 >= try_op && r as u32 <= throw_op && e as u32 > throw_op)
+            })
+            .map(|(t, _)| *t)
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        for t in live {
+            self.frames[fi].iters.retain(|(s, _)| *s != t);
+            self.frames[fi].slots[t as usize] = Zval::Undef;
+        }
+        self.run_dtors_keep_exception();
     }
 
     /// Restore error_reporting for `@` operators of frame `fi` that began
