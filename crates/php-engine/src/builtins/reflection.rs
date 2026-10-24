@@ -2872,7 +2872,8 @@ fn zval_text(v: &Zval) -> String {
         Zval::Bool(false) => String::new(),
         Zval::Null | Zval::Undef => String::new(),
         Zval::Long(l) => l.to_string(),
-        Zval::Double(d) => crate::vm::fmt::format_double_zero_frac(*d, 14),
+        // `_const_string` / `_class_const_string` pass `zero_frac=false`
+        Zval::Double(d) => crate::vm::fmt::gcvt(*d, 14, 'E'),
         Zval::Arr(_) => "Array".into(),
         Zval::Obj(o) => format!("Object"), // resolved by the caller
         _ => "Object".into(),
@@ -5176,6 +5177,7 @@ fn rconst_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(name) = data(&this(vm), |d| d.gconst.clone()) else {
         return Zval::Null;
     };
+    let c = rconst_entry(vm);
     let v = vm.lookup_constant(&name, true).unwrap_or(Zval::Null);
     let ty = zval_type_name(&v);
     let text = if let Zval::Arr(a) = &v {
@@ -5184,10 +5186,15 @@ fn rconst_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     } else {
         zval_text(&v)
     };
+    // engine constants carry `CONST_PERSISTENT`
+    let p = match &c {
+        Some(c) if c.internal => "<persistent> ",
+        _ => "",
+    };
     print_string(
         vm,
         format!(
-            "Constant [ {ty} {} ] {{ {text} }}\n",
+            "Constant [ {p}{ty} {} ] {{ {text} }}\n",
             name.to_string_lossy()
         ),
     )
