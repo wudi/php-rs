@@ -177,6 +177,19 @@ impl Vm {
             if self.frames.len() != fi + 1 {
                 return;
             }
+            // zval_ptr_dtor runs a destructor synchronously at the op that
+            // frees the zval, even with an exception pending (it is chained);
+            // ours is queued, so drain it before the pending check
+            if crate::object::dtors_pending() {
+                self.run_dtors();
+                if self.exception.is_some()
+                    || self.exiting
+                    || self.bailout
+                    || self.frames.len() != fi + 1
+                {
+                    return;
+                }
+            }
             if self.exception.is_some() {
                 if op.code == Opcode::Catch && op.ext & 1 == 0 {
                     continue;
@@ -190,16 +203,6 @@ impl Vm {
             if crate::mem::overflow_pending() {
                 self.memory_overflow();
                 return;
-            }
-            if crate::object::dtors_pending() {
-                self.run_dtors();
-                if self.exception.is_some()
-                    || self.exiting
-                    || self.bailout
-                    || self.frames.len() != fi + 1
-                {
-                    return;
-                }
             }
         }
     }
