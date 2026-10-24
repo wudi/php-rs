@@ -389,6 +389,16 @@ fn undefined_key(vm: &mut Vm, key: &Key) {
 /// `spl_array_read_property` with `ARRAY_AS_PROPS`.
 pub(crate) fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, is: bool) -> Option<Zval> {
     props_fallback(vm, o, name)?;
+    if overrides(o, b"offsetget") {
+        // spl_array_read_dimension_ex: an inherited offsetExists() gates the
+        // BP_VAR_IS check, then the overridden offsetGet() answers
+        let member = Zval::Str(name.clone());
+        if is && !has_dimension_in(vm, o, &member, false, true) {
+            return Some(Zval::Undef);
+        }
+        let v = vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![member]);
+        return Some(v.unwrap_or(Zval::Undef));
+    }
     let key = hash_key(vm, o, &Zval::Str(name.clone()), OffsetCtx::Read)?;
     match store_get(o, &key) {
         Some(v) => Some(v),
@@ -404,6 +414,15 @@ pub(crate) fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, is: bool) -> Opt
 /// `spl_array_write_property` with `ARRAY_AS_PROPS`.
 pub(crate) fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<()> {
     props_fallback(vm, o, name)?;
+    if overrides(o, b"offsetset") {
+        // spl_array_write_dimension_ex dispatches to the overridden offsetSet
+        let _ = vm.call_method_by_name(
+            &Zval::Obj(o.clone()),
+            b"offsetset",
+            vec![Zval::Str(name.clone()), v.clone()],
+        );
+        return Some(());
+    }
     let key = hash_key(vm, o, &Zval::Str(name.clone()), OffsetCtx::Read)?;
     store_set(o, &key, v.clone());
     Some(())
@@ -412,6 +431,14 @@ pub(crate) fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Op
 /// `spl_array_unset_property` with `ARRAY_AS_PROPS`.
 pub(crate) fn unset_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
     props_fallback(vm, o, name)?;
+    if overrides(o, b"offsetunset") {
+        let _ = vm.call_method_by_name(
+            &Zval::Obj(o.clone()),
+            b"offsetunset",
+            vec![Zval::Str(name.clone())],
+        );
+        return Some(());
+    }
     let key = hash_key(vm, o, &Zval::Str(name.clone()), OffsetCtx::Unset)?;
     store_unset(o, &key);
     Some(())
@@ -428,13 +455,29 @@ pub(crate) fn has_property(
     exists: bool,
 ) -> Option<bool> {
     props_fallback(vm, o, name)?;
-    Some(has_dimension_in(
-        vm,
-        o,
-        &Zval::Str(name.clone()),
-        empty,
-        exists,
-    ))
+    let member = Zval::Str(name.clone());
+    if overrides(o, b"offsetexists") {
+        // spl_array_has_dimension_ex: the overridden offsetExists() decides;
+        // empty() and property_exists() (check_empty == 2) then test the
+        // value's truthiness via the overridden offsetGet()
+        let r = vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![member.clone()]);
+        if !r.is_some_and(|v| crate::vm::ops::truthy(&v)) {
+            return Some(empty);
+        }
+        if !empty && !exists {
+            return Some(true);
+        }
+        let t = if overrides(o, b"offsetget") {
+            vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![member])
+                .is_some_and(|v| crate::vm::ops::truthy(&v))
+        } else {
+            hash_key(vm, o, &member, OffsetCtx::Isset)
+                .and_then(|k| store_get(o, &k))
+                .is_some_and(|v| crate::vm::ops::truthy(&v))
+        };
+        return Some(if empty { !t } else { t });
+    }
+    Some(has_dimension_in(vm, o, &member, empty, exists))
 }
 
 /// `spl_array_has_dimension_ex` for a class without its own offsetExists()
