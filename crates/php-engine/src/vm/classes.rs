@@ -244,9 +244,10 @@ impl Vm {
         let mut ifaces: Vec<Rc<ClassEntry>> = Vec::new();
         let mut iface_names = decl.interfaces.clone();
         if decl.kind == php_ast::ClassKind::Enum {
-            iface_names.insert(0, ZStr::from("UnitEnum"));
+            // `zend_enum_add_interfaces`: UnitEnum/BackedEnum go last
+            iface_names.push(ZStr::from("UnitEnum"));
             if decl.enum_backing != 0 {
-                iface_names.insert(1, ZStr::from("BackedEnum"));
+                iface_names.push(ZStr::from("BackedEnum"));
             }
         }
         for iname in &iface_names {
@@ -283,15 +284,6 @@ impl Vm {
                 };
                 self.link_error(msg, decl);
                 return None;
-            }
-            if decl.kind == php_ast::ClassKind::Enum
-                && !iface_names[..2.min(iface_names.len())]
-                    .iter()
-                    .any(|n| n == iname)
-            {
-                if ic.lcname.as_bytes() == b"unitenum" || ic.lcname.as_bytes() == b"backedenum" {
-                    // implicit
-                }
             }
             if ifaces.iter().any(|x| x.id == ic.id) {
                 self.link_error(
@@ -747,9 +739,15 @@ impl Vm {
             b.methods.insert(lc, f);
         }
 
-        // interfaces: constants and methods
+        // `zend_do_implement_interfaces`: declared interfaces first (parent
+        // interfaces were copied above), then each one's ancestors in reverse
         for ic in &ifaces {
-            for x in std::iter::once(ic.clone()).chain(ic.interfaces.iter().cloned()) {
+            if !b.interfaces.iter().any(|y| y.id == ic.id) {
+                b.interfaces.push(ic.clone());
+            }
+        }
+        for ic in &ifaces {
+            for x in ic.interfaces.iter().rev() {
                 if !b.interfaces.iter().any(|y| y.id == x.id) {
                     b.interfaces.push(x.clone());
                 }
