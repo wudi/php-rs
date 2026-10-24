@@ -405,6 +405,18 @@ pub fn set_context(vm: &mut Vm, obj: &ZObj, ctx: &Option<Zval>) -> bool {
 /// interfaces, traits and abstract classes never produce a stream.
 pub fn new_wrapper(vm: &mut Vm, class: &ZStr, ctx: &Option<Zval>) -> Option<UserStream> {
     let ce = vm.find_class(class.as_bytes())?;
+    // user_stream_create_object (userspace.c:255): an interface, trait or
+    // abstract class leaves the object undefined without raising an error,
+    // and the caller then warns "operation failed"
+    if ce.flags
+        & (crate::class::cflags::INTERFACE
+            | crate::class::cflags::TRAIT
+            | crate::class::cflags::IMPLICIT_ABSTRACT
+            | crate::class::cflags::ABSTRACT)
+        != 0
+    {
+        return None;
+    }
     let o = vm.instantiate(&ce)?;
     if let Some(f) = ce.magic.ctor.clone() {
         let _ = vm.call_method_func(o.clone(), f, Vec::new());

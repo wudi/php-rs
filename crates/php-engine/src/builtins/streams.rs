@@ -188,6 +188,10 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         || lower.starts_with(b"data:")
         || lower.starts_with(b"http://")
         || lower.starts_with(b"https://");
+    // A mode only the plain-files wrapper rejects: every URL wrapper
+    // (userspace, php://, data://, http) takes any mode string, so the bad
+    // mode is reported by the wrapper that ends up opening the path
+    // (plain_wrapper.c:1160), after the unknown-scheme warning.
     let (readable, writable) = if url_wrap {
         // data:// stays read-only for "r" (php_fopen_wrapper.c:731); php://
         // memory/temp use php_stream_mode_from_str (memory.c:271).
@@ -201,14 +205,31 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             temp_mode(&mode)
         }
     } else {
-        let Some((r, w, _)) = parse_mode(&mode) else {
-            vm.warn(format!(
-                "fopen({shown}): Failed to open stream: `{mode}' is not a valid mode for fopen",
-                mode = String::from_utf8_lossy(&mode)
-            ));
-            return Zval::Bool(false);
-        };
-        (r, w)
+        // user wrappers get the mode verbatim; their registration name is
+        // always longer than one character
+        let scheme_len = lower
+            .windows(3)
+            .position(|w| w == b"://")
+            .filter(|&n| n > 1);
+        let user = scheme_len.and_then(|n| {
+            vm.ext
+                .user_wrappers
+                .iter()
+                .find(|(p, _)| p.as_bytes() == &lower[..n])
+                .map(|(_, c)| c.clone())
+        });
+        if user.is_some() {
+            (true, true)
+        } else {
+            let Some((r, w, _)) = parse_mode(&mode) else {
+                vm.warn(format!(
+                    "fopen({shown}): Failed to open stream: `{mode}' is not a valid mode for fopen",
+                    mode = String::from_utf8_lossy(&mode)
+                ));
+                return Zval::Bool(false);
+            };
+            (r, w)
+        }
     };
     match open_wrapper(vm, &path, &mode, readable, writable, &ctx) {
         Some(o) => {
