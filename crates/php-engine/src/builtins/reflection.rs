@@ -2929,7 +2929,13 @@ fn rc_get_default_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     };
     vm.init_class_defaults(&ce);
     let mut out = ZArray::new();
-    for (name, p) in &ce.props {
+    // `add_class_vars(ce, 1)` then `(ce, 0)`: statics first
+    for (name, p) in ce
+        .props
+        .iter()
+        .filter(|(_, p)| p.is_static())
+        .chain(ce.props.iter().filter(|(_, p)| !p.is_static()))
+    {
         if p.flags & acc::PRIVATE != 0 && p.ce != ce.id {
             continue;
         }
