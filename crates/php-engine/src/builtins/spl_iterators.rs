@@ -440,6 +440,9 @@ fn dit_construct(vm: &mut Vm, args: &mut [Zval], dit_type: i32) {
     }
     let Zval::Obj(inner) = &arg0 else { return };
     let inner = inner.clone();
+    if !generator_open(vm, &inner) {
+        return;
+    }
     let mut target = inner.clone();
     if !inner.ce().is_subclass_of_name(b"iterator") {
         let agg_ce = inner.ce().clone();
@@ -456,6 +459,17 @@ fn dit_construct(vm: &mut Vm, args: &mut [Zval], dit_type: i32) {
         d.inner = Zval::Obj(target);
         d.inner_ce = inner_ce;
     });
+}
+
+/// `ce->get_iterator()` runs at construct time; for a generator that has
+/// already finished (`execute_data` freed) it throws instead.
+fn generator_open(vm: &mut Vm, inner: &ZObj) -> bool {
+    use crate::vm::generator::GenState;
+    if Vm::is_generator(inner) && Vm::gen_state(inner) == GenState::Finished {
+        vm.throw_error("Exception", "Cannot traverse an already closed generator");
+        return false;
+    }
+    true
 }
 
 // ---- IteratorIterator -----------------------------------------------------------------------
@@ -1213,6 +1227,12 @@ fn append_next_iterator(vm: &mut Vm, d: &mut DitData) -> bool {
     let arr = append_storage(d);
     match arr.iter().nth(d.append_pos).map(|(_, v)| v.clone()) {
         Some(it) => {
+            // `inner.ce->get_iterator()` runs here
+            if let Zval::Obj(o) = &it
+                && !generator_open(vm, o)
+            {
+                return false;
+            }
             d.inner = it;
             dit_rewind(vm, d);
             true
