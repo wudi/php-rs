@@ -224,6 +224,12 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     ce
 }
 
+/// `instanceof_function(ce, reflection_ptr)`: a Reflection* class that is not
+/// a ReflectionExtension.
+fn is_reflection_class(ce: &crate::class::ClassEntry) -> bool {
+    ce.name.as_bytes().starts_with(b"Reflection") && ce.builtin.is_some()
+}
+
 // ---- hook dispatch (all default to "not handled") -------------------------------------------
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
@@ -246,6 +252,18 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
     if let Some(r) = super::datetime::write_property(vm, o, _name, _v) {
         return Some(r);
+    }
+    // `_reflection_write_property`: the `name`/`class` properties are read-only
+    if is_reflection_class(o.ce()) && (_name.as_bytes() == b"name" || _name.as_bytes() == b"class") {
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Cannot set read-only property {}::${}",
+                o.ce().name.to_string_lossy(),
+                _name.to_string_lossy()
+            ),
+        );
+        return Some(None);
     }
     if super::serialize::is_incomplete_obj(o) {
         super::serialize::incomplete_throw(vm, o, "modify a property");

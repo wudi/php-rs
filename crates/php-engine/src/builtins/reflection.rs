@@ -4400,12 +4400,12 @@ fn rex_get_ini_entries(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         }
         // a directive declared with a NULL default has no value at all
         // (`ini_entry->value == NULL`); `ini_get` still reports ""
-        let unset = NULL_INI_DEFAULTS.contains(name);
         let v = match vm.ini.get(name.as_bytes()) {
-            Some(v) if !unset => Zval::Str(v.clone()),
-            _ => match super::errfuncs::ini_default(name.as_bytes()) {
-                Some(d) if !unset => Zval::from(d),
-                _ => Zval::Null,
+            Some(v) => Zval::Str(v.clone()),
+            None if NULL_INI_DEFAULTS.contains(name) => Zval::Null,
+            None => match super::errfuncs::ini_default(name.as_bytes()) {
+                Some(d) => Zval::from(d),
+                None => Zval::Null,
             },
         };
         out.set(Key::Str(ZStr::from(*name)), v);
