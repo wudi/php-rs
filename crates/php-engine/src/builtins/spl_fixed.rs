@@ -436,7 +436,9 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Arr(data) = arg(args, 0) else {
         return Zval::Null;
     };
-    if with_fixed(&o, |d| d.inited || d.resize.is_some()).unwrap_or(true) {
+    // the guard is `array.size == 0`, not "initialised": `new SplFixedArray(0)`
+    // still accepts the data
+    if with_fixed(&o, |d| !d.elems.is_empty() || d.resize.is_some()).unwrap_or(true) {
         return Zval::Null;
     }
     let mut elems: Vec<Zval> = Vec::new();
