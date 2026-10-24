@@ -227,9 +227,14 @@ fn array_combine(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let mut out = ZArray::new();
     for (kk, vv) in k.values().zip(v.values()) {
-        let key = match vm.dim_to_key(&kk.deref(), crate::vm::execute::DimCtx::ArrayLiteral) {
-            Some(k) => k,
-            None => return Zval::Null,
+        // only IS_LONG keys skip the string conversion (array.c:7197); every
+        // other zval is stringified without a deprecation, then re-keyed
+        let key = match kk.deref() {
+            Zval::Long(i) => Key::Int(i),
+            v => match vm.to_zstr(&v) {
+                Some(s) => Key::from_zstr(&s),
+                None => return Zval::Null,
+            },
         };
         out.set(key, vv.clone());
     }
