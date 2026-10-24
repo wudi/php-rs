@@ -575,6 +575,60 @@ fn open_user(
     Some(o)
 }
 
+/// `user_wrapper_opendir` (userspace.c:383): the wrapper's `dir_opendir`, with
+/// the stream that opendir() then lists through.
+pub fn open_user_dir(vm: &mut Vm, path: &[u8], class: &ZStr, fname: &str) -> Zval {
+    let shown = String::from_utf8_lossy(path);
+    // php_stream_context_get_default: no context argument still hands the
+    // wrapper the default one (php_stream_context.h:32)
+    let ctx = Some(super::context::default_context(vm));
+    let Some(mut us) = super::userstream::new_wrapper(vm, class, &ctx) else {
+        if vm.exception.is_none() {
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open directory: operation failed"
+            ));
+        }
+        return Zval::Bool(false);
+    };
+    match super::userstream::dir_opendir(&mut us, vm, path, 0) {
+        Ok(()) => {}
+        Err(why) => {
+            if vm.exception.is_none() {
+                let msg = if why.is_empty() {
+                    "operation failed".to_string()
+                } else {
+                    format!(
+                        "\"{class}::dir_opendir\" {why}",
+                        class = class.to_string_lossy()
+                    )
+                };
+                vm.warn(format!("{fname}({shown}): Failed to open directory: {msg}"));
+            }
+            return Zval::Bool(false);
+        }
+    }
+    let o = Opened::new(
+        StreamData::UserDir(Box::new(us)),
+        Some("user-space"),
+        "user-space-dir",
+        b"r",
+    );
+    let stream = o.into_stream(path, true, false);
+    make_resource(vm, ResourceKind::Stream(stream))
+}
+
+/// The class a registered wrapper scheme names, if any.
+pub fn user_wrapper_class(vm: &Vm, path: &[u8]) -> Option<ZStr> {
+    let lower = path.to_ascii_lowercase();
+    let end = lower.windows(3).position(|w| w == b"://")?;
+    let scheme = &lower[..end];
+    vm.ext
+        .user_wrappers
+        .iter()
+        .find(|(p, _)| p.as_bytes() == scheme)
+        .map(|(_, c)| c.clone())
+}
+
 /// `php_stream_url_wrap_rfc2397` (memory.c:612): decode the payload and keep
 /// the parsed metadata for stream_get_meta_data's `wrapper_data`.
 fn open_data(vm: &mut Vm, path: &[u8], mode: &[u8]) -> Result<Opened, String> {

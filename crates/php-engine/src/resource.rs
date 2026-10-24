@@ -528,6 +528,21 @@ impl Stream {
         self.eof
     }
 
+    /// `php_userstreamop_readdir`: one entry name, None at the end.
+    pub fn user_dir_read(&mut self, vm: &mut Vm) -> Option<Vec<u8>> {
+        match &mut self.data {
+            StreamData::UserDir(us) => us.readdir(vm),
+            _ => None,
+        }
+    }
+
+    /// `php_userstreamop_rewinddir`.
+    pub fn user_dir_rewind(&mut self, vm: &mut Vm) {
+        if let StreamData::UserDir(us) = &mut self.data {
+            us.rewinddir(vm);
+        }
+    }
+
     /// Read up to `n` bytes. Returns None on a hard error.
     pub fn read_some(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
         self.read_impl(n.max(1), vm).ok()

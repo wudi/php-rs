@@ -37,7 +37,7 @@ impl UserStream {
 
 /// The result of one userland callback: the return value, or None when the
 /// method does not exist (the C `zend_call_method_if_exists` FAILURE).
-enum Called {
+pub enum Called {
     Missing,
     Value(Zval),
     /// the callback threw; the C code returns -1 and the VM unwinds
@@ -292,9 +292,36 @@ impl UserStream {
         matches!(self.call(vm, "stream_set_option", args), Called::Value(v) if Self::truthy(&v))
     }
 
-    /// One directory callback (dir_opendir / dir_readdir / ...).
-    pub fn dir_call(&mut self, vm: &mut Vm, method: &str, args: Vec<Zval>) -> Called {
-        self.call(vm, method, args)
+    /// `php_userstreamop_readdir` (userspace.c:1323): false ends the listing,
+    /// anything else is the entry name.
+    pub fn readdir(&mut self, vm: &mut Vm) -> Option<Vec<u8>> {
+        let class = self.class.clone();
+        match self.call(vm, "dir_readdir", Vec::new()) {
+            Called::Threw => None,
+            Called::Missing => {
+                vm.warn(format!(
+                    "{}::dir_readdir is not implemented!",
+                    class.to_string_lossy()
+                ));
+                None
+            }
+            Called::Value(Zval::Bool(false)) | Called::Value(Zval::Bool(true)) => None,
+            Called::Value(v) => Some(match v {
+                Zval::Obj(o) => vm.object_to_string(&o).map(|s| s.to_vec())?,
+                other => vm.zval_to_bytes_silent(&other),
+            }),
+        }
+    }
+
+    /// `php_userstreamop_rewinddir` (userspace.c:1383).
+    pub fn rewinddir(&mut self, vm: &mut Vm) {
+        let _ = self.call(vm, "dir_rewinddir", Vec::new());
+    }
+
+    /// `php_userstreamop_closedir` (userspace.c:1364).
+    pub fn closedir(&mut self, vm: &mut Vm) {
+        let _ = self.call(vm, "dir_closedir", Vec::new());
+        self.obj.replace(None);
     }
 }
 

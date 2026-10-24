@@ -1268,6 +1268,24 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- Group E: directory iteration (dir.c) ----
 
+/// The `user-space-dir` stream behind a directory handle, if that is what it
+/// is: a wrapper class's dir_* callbacks run on it.
+fn user_dir_of<'a>(vm: &mut Vm, v: &'a Zval) -> Option<std::cell::RefMut<'a, Stream>> {
+    let Zval::Resource(r) = v else { return None };
+    let is_user = match &*r.kind.try_borrow().ok()? {
+        ResourceKind::Stream(s) => matches!(s.data, StreamData::UserDir(_)),
+        _ => false,
+    };
+    let _ = vm;
+    if !is_user {
+        return None;
+    }
+    Some(std::cell::RefMut::map(r.kind.borrow_mut(), |k| match k {
+        ResourceKind::Stream(s) => s,
+        _ => unreachable!(),
+    }))
+}
+
 fn dir_entries(vm: &mut Vm, path: &[u8]) -> Option<Vec<Vec<u8>>> {
     let full = abs_path(vm, path);
     match std::fs::read_dir(os_path(&full)) {
@@ -1280,6 +1298,79 @@ fn dir_entries(vm: &mut Vm, path: &[u8]) -> Option<Vec<Vec<u8>>> {
         }
         Err(_) => None,
     }
+}
+
+/// The directory stream inside a Directory object's `$handle`
+/// (`php_dir_get_directory_stream_from_this`, dir.c:181).
+fn dir_handle(vm: &mut Vm) -> Option<Zval> {
+    let o = vm.this()?;
+    let h = vm.read_property(&o, &ZStr::from("handle"), None, false);
+    if matches!(h.deref(), Zval::Resource(_)) {
+        Some(h.deref().clone())
+    } else {
+        vm.plain_error("Internal directory stream has been altered");
+        None
+    }
+}
+
+fn dir_close(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    if let Some(h) = dir_handle(vm) {
+        closedir(vm, &mut [h]);
+    }
+    Zval::Null
+}
+
+fn dir_read(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    match dir_handle(vm) {
+        Some(h) => readdir(vm, &mut [h]),
+        None => Zval::Bool(false),
+    }
+}
+
+fn dir_rewind(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    if let Some(h) = dir_handle(vm) {
+        rewinddir(vm, &mut [h]);
+    }
+    Zval::Null
+}
+
+pub static DIRECTORY: super::BuiltinClass = super::BuiltinClass {
+    name: "directory",
+    methods: &[
+        ("close", dir_close),
+        ("read", dir_read),
+        ("rewind", dir_rewind),
+    ],
+    create: None,
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: Some("Cannot directly construct Directory, use dir() instead"),
+};
+
+/// `dir()` (dir.c:153): the Directory object around an opendir() handle.
+fn dir_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let handle = opendir(vm, args);
+    let Zval::Resource(r) = &handle else {
+        return handle;
+    };
+    let Some(ce) = vm.find_class(b"Directory") else {
+        return handle;
+    };
+    // object_init_ex: no constructor runs, so the ctor refusal does not apply
+    let o = vm.instantiate_raw(&ce);
+    let scope = Some(ce.clone());
+    let path = path_bytes(vm, &arg(args, 0));
+    vm.write_property_scoped(
+        &o,
+        &ZStr::from("path"),
+        Zval::Str(ZStr::new(path)),
+        scope.as_ref(),
+        false,
+    );
+    vm.write_property_scoped(&o, &ZStr::from("handle"), handle, scope.as_ref(), false);
+    Zval::Obj(o)
 }
 
 /// A directory handle is a stream resource (resource.rs has no dir variant on
@@ -1300,8 +1391,10 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             writable: false,
             eof: false,
             position: 0,
-            stream_type: "STDIO",
-            wrapper_type: None,
+            // dir.c: php_stream_opendir's stream is the plain-file wrapper's
+            // "dir" ops (plain_wrapper.c:1340)
+            stream_type: "dir",
+            wrapper_type: Some("plainfile"),
             wrapper_data: None,
             rbuf: Vec::new(),
             dechunk: None,
@@ -1325,6 +1418,10 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
 
 fn opendir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // a registered wrapper class lists through its own dir_* methods
+    if let Some(class) = super::streams::user_wrapper_class(vm, &path) {
+        return super::streams::open_user_dir(vm, &path, &class, "opendir");
+    }
     match dir_entries(vm, &path) {
         Some(names) => dir_resource(vm, names),
         None => {
@@ -1361,6 +1458,12 @@ fn dir_id(vm: &mut Vm, v: &Zval) -> Option<i64> {
 
 fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    if let Some(mut s) = user_dir_of(vm, &v) {
+        return match s.user_dir_read(vm) {
+            Some(name) => Zval::Str(ZStr::new(name)),
+            None => Zval::Bool(false),
+        };
+    }
     let Some(id) = dir_id(vm, &v) else {
         return Zval::Bool(false);
     };
@@ -1377,6 +1480,10 @@ fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    if let Some(mut s) = user_dir_of(vm, &v) {
+        s.user_dir_rewind(vm);
+        return Zval::Null;
+    }
     let Some(id) = dir_id(vm, &v) else {
         return Zval::Bool(false);
     };
@@ -1386,6 +1493,22 @@ fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn closedir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    if let Zval::Resource(r) = &v {
+        let is_user = match &*r.kind.borrow() {
+            ResourceKind::Stream(s) => matches!(s.data, StreamData::UserDir(_)),
+            _ => false,
+        };
+        if is_user {
+            let mut k = r.kind.borrow_mut();
+            if let ResourceKind::Stream(s) = &mut *k {
+                if let StreamData::UserDir(us) = &mut s.data {
+                    us.closedir(vm);
+                }
+            }
+            *k = ResourceKind::Closed;
+            return Zval::Null;
+        }
+    }
     let Some(id) = dir_id(vm, &v) else {
         return Zval::Null;
     };
@@ -1905,6 +2028,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("tempnam", tempnam),
     ("tmpfile", tmpfile),
     ("opendir", opendir),
+    ("dir", dir_fn),
     ("readdir", readdir),
     ("rewinddir", rewinddir),
     ("closedir", closedir),
