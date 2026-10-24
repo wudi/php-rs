@@ -439,6 +439,15 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return Zval::Bool(false);
             }
             let raw = crate::resource::stream_of(vm, &v).and_then(|s| s.as_raw_fd());
+            // cast.c:333: the buffered bytes are lost to the child
+            if let Some(unread) = crate::resource::stream_of(vm, &v)
+                .map(|s| s.unread_bytes())
+                .filter(|n| *n > 0)
+            {
+                vm.warn(format!(
+                    "proc_open(): {unread} bytes of buffered data lost during stream conversion!"
+                ));
+            }
             match raw.and_then(|raw| dup_fd(vm, raw, fd)) {
                 Some(f) => {
                     entries.push((fd, ProcDesc::Raw(f)));
