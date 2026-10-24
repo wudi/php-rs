@@ -541,8 +541,18 @@ pub fn sync_bucket_data(vm: &mut crate::vm::Vm, o: &crate::object::ZObj) {
 }
 
 /// `php_user_filter::filter` (user_filters.c:40): the base class body reports
-/// PSFS_ERR_FATAL, a subclass overrides it.
-fn uf_filter(_vm: &mut crate::vm::Vm, _args: &mut [Zval]) -> Zval {
+/// PSFS_ERR_FATAL, a subclass overrides it. Its "rrzb" ZPP still validates.
+fn uf_filter(vm: &mut crate::vm::Vm, args: &mut [Zval]) -> Zval {
+    for i in [1, 2] {
+        let v = args.get(i - 1).cloned().unwrap_or(Zval::Null);
+        if !matches!(v, Zval::Resource(_)) {
+            vm.arg_type_error(
+                i,
+                &format!("must be of type resource, {} given", v.value_name()),
+            );
+            return Zval::Null;
+        }
+    }
     Zval::Long(PSFS_ERR_FATAL)
 }
 
