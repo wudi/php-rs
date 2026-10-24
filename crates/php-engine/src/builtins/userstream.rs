@@ -94,8 +94,9 @@ impl UserStream {
 
     fn not_implemented(vm: &mut Vm, class: &ZStr, method: &str, assume_eof: bool) {
         let tail = if assume_eof { "! Assuming EOF" } else { "!" };
+        let f = vm.current_function_name();
         vm.warn(format!(
-            "{}::{method} is not implemented{tail}",
+            "{f}(): {}::{method} is not implemented{tail}",
             class.to_string_lossy()
         ));
     }
@@ -119,8 +120,9 @@ impl UserStream {
         };
         let mut out = data;
         if out.len() > count {
+            let f = vm.current_function_name();
             vm.warn(format!(
-                "{class}::stream_read - read {} bytes more data than requested ({} read, {count} max) - excess data will be lost",
+                "{f}(): {class}::stream_read - read {} bytes more data than requested ({} read, {count} max) - excess data will be lost",
                 out.len() - count,
                 out.len(),
                 class = class.to_string_lossy()
@@ -174,8 +176,9 @@ impl UserStream {
             Called::Value(v) => {
                 let n = crate::vm::ops::to_long(&v);
                 if n > 0 && n as usize > data.len() {
+                    let f = vm.current_function_name();
                     vm.warn(format!(
-                        "{class}::stream_write wrote {} bytes more data than requested ({} written, {} max)",
+                        "{f}(): {class}::stream_write wrote {} bytes more data than requested ({} written, {} max)",
                         n as usize - data.len(),
                         n,
                         data.len(),
@@ -234,8 +237,9 @@ impl UserStream {
         match self.call_guarded(vm, "stream_cast", vec![Zval::Long(castas)]) {
             Called::Threw => None,
             Called::Missing => {
+                let f = vm.current_function_name();
                 vm.warn(format!(
-                    "{}::stream_cast is not implemented!",
+                    "{f}(): {}::stream_cast is not implemented!",
                     class.to_string_lossy()
                 ));
                 None
@@ -246,8 +250,9 @@ impl UserStream {
                 _ => None,
             },
             Called::Value(_) => {
+                let f = vm.current_function_name();
                 vm.warn(format!(
-                    "{class}::stream_cast must return a stream resource",
+                    "{f}(): {class}::stream_cast must return a stream resource",
                     class = class.to_string_lossy()
                 ));
                 None
@@ -323,8 +328,9 @@ impl UserStream {
             }
             Called::Value(Zval::Bool(b)) => b,
             Called::Value(v) => {
+                let f = vm.current_function_name();
                 vm.warn(format!(
-                    "{class}::stream_eof value must be of type bool, {} given",
+                    "{f}(): {class}::stream_eof value must be of type bool, {} given",
                     v.type_name(),
                     class = class.to_string_lossy()
                 ));
@@ -346,8 +352,9 @@ impl UserStream {
         match self.call(vm, "dir_readdir", Vec::new()) {
             Called::Threw => None,
             Called::Missing => {
+                let f = vm.current_function_name();
                 vm.warn(format!(
-                    "{}::dir_readdir is not implemented!",
+                    "{f}(): {}::dir_readdir is not implemented!",
                     class.to_string_lossy()
                 ));
                 None
