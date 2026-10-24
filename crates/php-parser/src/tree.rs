@@ -5,6 +5,8 @@
 //! this module is the single place mapping productions to AST nodes, following
 //! the semantic actions of the original grammar and `zend_compile.c`.
 
+use std::borrow::Cow;
+
 use lrlex::DefaultLexeme;
 use lrpar::parser::_deprecated_moved_::Node;
 
@@ -196,7 +198,18 @@ impl<'a> Ctx<'a> {
     }
 
     fn is_kw(&self, n: &PNode, kw: &str) -> bool {
-        self.text(n) == kw.as_bytes()
+        self.text(n).eq_ignore_ascii_case(kw.as_bytes())
+    }
+
+    /// Lowercased first-terminal text for keyword dispatch: PHP keywords are
+    /// case-insensitive (`IF`, `Interface`), names are not.
+    fn kw(&self, n: &PNode) -> Cow<'_, [u8]> {
+        let t = self.text(n);
+        if t.iter().any(u8::is_ascii_uppercase) {
+            Cow::Owned(t.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(t)
+        }
     }
 }
 
@@ -311,8 +324,8 @@ fn attributed_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
 fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
     let line = ctx.line_of(n);
     let c = children(n);
-    let kw = ctx.tok_text(&c[0]);
-    match kw {
+    let kw = ctx.kw(&c[0]);
+    match kw.as_ref() {
         b"const" => {
             // T_CONST const_list ';'
             stmt(StmtKind::Const(const_list(ctx, &c[1])), line)
@@ -428,7 +441,7 @@ fn inline_use(ctx: &Ctx, n: &PNode) -> RawUse {
 }
 
 fn use_type_kind(ctx: &Ctx, n: &PNode) -> UseKind {
-    match ctx.text(n) {
+    match ctx.kw(n).as_ref() {
         b"function" => UseKind::Function,
         b"const" => UseKind::Const,
         _ => UseKind::Class,
@@ -646,7 +659,7 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
     if c.is_empty() {
         return stmt(StmtKind::Nop, line);
     }
-    let kind = match ctx.text(&c[0]) {
+    let kind = match ctx.kw(&c[0]).as_ref() {
         b"{" => {
             // '{' inner_statement_list '}'
             let mut body = Vec::new();
@@ -851,7 +864,7 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
 }
 
 fn is_void_cast_stmt(ctx: &Ctx, c: &[PNode]) -> bool {
-    ctx.text(c.first().unwrap()) == b"(void)"
+    ctx.text(c.first().unwrap()).eq_ignore_ascii_case(b"(void)")
 }
 
 /// Helper used to mark rule constants not generated (placeholder removed below).
@@ -919,7 +932,7 @@ fn tail_for_children(ctx: &Ctx, c: &[PNode]) -> Expr {
     if c.len() == 2 {
         let line = ctx.line_of(&c[0]);
         let t = ctx.tok_text(&c[0]);
-        if t == b"(void)" {
+        if t.eq_ignore_ascii_case(b"(void)") {
             return expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[1]))), line);
         }
         // expr T_INC / T_DEC (post-increment/decrement)
@@ -1345,8 +1358,8 @@ fn apply_member_modifiers(ctx: &Ctx, n: &PNode, m: &mut Modifiers) {
     if c.len() == 2 {
         apply_member_modifiers(ctx, &c[0], m);
     }
-    let kw = ctx.text(c.last().unwrap());
-    let slot = match kw {
+    let kw = ctx.kw(c.last().unwrap());
+    let slot = match kw.as_ref() {
         b"public" => &mut m.public,
         b"protected" => &mut m.protected,
         b"private" => &mut m.private,
@@ -1365,7 +1378,7 @@ fn apply_member_modifiers(ctx: &Ctx, n: &PNode, m: &mut Modifiers) {
 fn class_decl(ctx: &Ctx, n: &PNode) -> ClassDecl {
     let c = children(n);
     let line = ctx.line_of(n);
-    match ctx.text(&c[0]) {
+    match ctx.kw(&c[0]).as_ref() {
         b"trait" => class_like(ctx, n, ClassKind::Trait, line),
         b"interface" => class_like(ctx, n, ClassKind::Interface, line),
         b"enum" => class_like(ctx, n, ClassKind::Enum, line),
@@ -1389,7 +1402,7 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
     // Optional leading class_modifiers (named classes only).
     if !c.is_empty() && ridx(&c[0]) == zend_y::R_CLASS_MODIFIERS {
         for m in children(&c[0]) {
-            match ctx.text(m) {
+            match ctx.kw(m).as_ref() {
                 b"abstract" => is_abstract = true,
                 b"final" => is_final = true,
                 b"readonly" => readonly = true,
@@ -1835,8 +1848,8 @@ fn type_atom(ctx: &Ctx, n: &PNode, allow_static: bool) -> Type {
     } else {
         n
     };
-    let t = ctx.text(target);
-    let name = match t {
+    let t = ctx.kw(target);
+    let name = match t.as_ref() {
         b"array" => "array",
         b"callable" => "callable",
         b"static" if allow_static => "static",
@@ -2047,7 +2060,7 @@ fn is_yield_from(t: &[u8]) -> bool {
 fn is_inline_function(ctx: &Ctx, n: &PNode) -> bool {
     // inline_function: function ... | fn ...
     let c = children(n);
-    matches!(ctx.text(&c[0]), b"fn" | b"function")
+    matches!(ctx.kw(&c[0]).as_ref(), b"fn" | b"function")
 }
 
 /// internal_functions_in_yacc:
@@ -2055,8 +2068,8 @@ fn is_inline_function(ctx: &Ctx, n: &PNode) -> bool {
 ///   T_INCLUDE/T_INCLUDE_ONCE/T_REQUIRE/T_REQUIRE_ONCE expr | T_EVAL '(' expr ')'
 fn internal_functions(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     let c = children(n);
-    let kw = ctx.text(&c[0]);
-    match kw {
+    let kw = ctx.kw(&c[0]);
+    match kw.as_ref() {
         b"isset" => expr(ExprKind::Isset(isset_variables(ctx, &c[2])), line),
         b"empty" => expr(ExprKind::Empty(boxed(expr_node(ctx, &c[2]))), line),
         b"eval" => expr(
@@ -2692,7 +2705,7 @@ fn dereferenceable_scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     let first = &c[0];
     if let Node::Term { .. } = first {
         let t = ctx.tok_text(first);
-        if t == b"array" {
+        if t.eq_ignore_ascii_case(b"array") {
             let items = array_pair_list(ctx, &c[2]);
             return expr(ExprKind::Array(ArraySyntax::Long, items), line);
         }
