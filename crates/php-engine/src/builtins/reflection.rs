@@ -2515,6 +2515,7 @@ pub static REFLECTION_CLASS: BuiltinClass = BuiltinClass {
         ("getstaticpropertyvalue", rc_get_static_property_value),
         ("setstaticpropertyvalue", rc_set_static_property_value),
         ("getextensionname", rc_get_extension_name),
+        ("getextension", rc_get_extension),
         ("innamespace", rc_in_namespace),
         ("getnamespacename", rc_get_namespace_name),
         ("getshortname", rc_get_short_name),
@@ -2563,6 +2564,7 @@ pub static REFLECTION_FUNCTION_ABSTRACT: BuiltinClass = BuiltinClass {
         ("getstartline", fa_get_start_line),
         ("getendline", fa_get_end_line),
         ("getextensionname", fa_get_extension_name),
+        ("getextension", fa_get_extension),
         ("innamespace", fa_in_namespace),
         ("getnamespacename", fa_get_namespace_name),
         ("getshortname", fa_get_short_name),
@@ -3906,6 +3908,15 @@ fn rc_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         _ => Zval::Bool(false),
     }
 }
+fn rc_get_extension(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    match get_class(&this(vm)) {
+        Some(c) if c.is_internal() => match super::stubs::module_name(c.lcname.as_bytes()) {
+            Some(m) => extension_object(vm, m),
+            None => Zval::Null,
+        },
+        _ => Zval::Null,
+    }
+}
 fn rc_in_namespace(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.name.contains(&b'\\')))
 }
@@ -3958,6 +3969,15 @@ fn fa_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             .map(|m| Zval::Str(ZStr::from_slice(m.as_bytes())))
             .unwrap_or(Zval::Bool(false)),
         _ => Zval::Bool(false),
+    }
+}
+fn fa_get_extension(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    match get_func(&this(vm)) {
+        Some(f) if !f.is_user() => match func_module(vm, &f) {
+            Some(m) => extension_object(vm, m),
+            None => Zval::Null,
+        },
+        _ => Zval::Null,
     }
 }
 fn fa_in_namespace(vm: &mut Vm, _: &mut [Zval]) -> Zval {
