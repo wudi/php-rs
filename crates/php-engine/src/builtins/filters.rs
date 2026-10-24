@@ -56,6 +56,12 @@ pub struct Filter {
     /// the stream the filter is attached to (filter->chain->stream); weak so
     /// the stream owning the filter does not keep itself alive
     pub stream: Option<std::rc::Weak<crate::resource::Resource>>,
+    /// the filter resource a `stream_filter_append` returned (filter->res):
+    /// the stream's destructor closes it (streams.c:571)
+    pub res: Option<std::rc::Weak<crate::resource::Resource>>,
+    /// set while the enclosing stream is freed: `$this->stream` is null then
+    /// (user_filters.c:159)
+    pub stream_gone: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -221,6 +227,8 @@ pub fn create(
         name: name.to_string(),
         chain,
         stream: None,
+        res: None,
+        stream_gone: std::cell::Cell::new(false),
     })
 }
 
@@ -249,7 +257,11 @@ pub fn run_chain_status(
     flags: i64,
 ) -> Option<Vec<u8>> {
     let mut brig = Brigade::default();
-    brig.push(Rc::new(RefCell::new(Bucket { buf: data })));
+    // streams.c:591: no bucket is made for an empty read, so a flushing
+    // round hands the chain an empty brigade
+    if !data.is_empty() {
+        brig.push(Rc::new(RefCell::new(Bucket { buf: data })));
+    }
     for f in chain {
         let (status, out) = run_one(vm, f, brig, flags);
         match status {
@@ -268,20 +280,34 @@ pub fn run_chain_status(
 }
 
 /// `_php_stream_filter_flush` (filter.c:402): each stateful filter emits what
-/// it holds. FEED_ME means the data was flushed far enough.
-pub fn flush_chain(vm: &mut crate::vm::Vm, chain: &[Rc<RefCell<Filter>>], flags: i64) -> bool {
+/// it holds. FEED_ME means the data was flushed far enough. The bytes the last
+/// filter passes on are returned: the read chain appends them to the read
+/// buffer, the write chain writes them to the stream (filter.c:452).
+pub fn flush_chain(
+    vm: &mut crate::vm::Vm,
+    chain: &[Rc<RefCell<Filter>>],
+    flags: i64,
+) -> Option<Vec<u8>> {
     let mut brig = Brigade::default();
+    let mut flags = flags;
     for f in chain {
         let (status, out) = run_one(vm, f, brig, flags);
         if status == PSFS_FEED_ME {
-            return true;
+            return Some(Vec::new());
         }
         if status != PSFS_PASS_ON {
-            return false;
+            return None;
         }
         brig = out;
+        // filter.c:433: only the first filter of the chain sees the flush flag
+        flags = PSFS_FLAG_NORMAL;
     }
-    true
+    Some(
+        brig.buckets
+            .into_iter()
+            .flat_map(|b| std::mem::take(&mut b.borrow_mut().buf))
+            .collect(),
+    )
 }
 
 /// `_php_stream_filter_flush` walks from the filter to the end of its chain.
@@ -418,12 +444,22 @@ fn run_user(
     };
     // user_filters.c:155: the class's `$stream` hook gets the live stream
     let name = ZStr::from("stream");
-    if obj.ce().props.contains_key(&name) {
-        let res = f.borrow().stream.as_ref().and_then(|w| w.upgrade());
-        // feof() on that stream must not re-enter the read running this filter
-        if let Some(r) = &res {
-            r.nested_eof.set(flags & PSFS_FLAG_FLUSH_CLOSE != 0);
-        }
+    // user_filters.c:148: the stream must not be closed from inside the
+    // callback, only a warning is raised
+    let held = f.borrow().stream.as_ref().and_then(|w| w.upgrade());
+    let saved_nofclose = held.as_ref().map(|r| r.no_fclose.replace(true));
+    // has_property(ZEND_PROPERTY_EXISTS) counts a dynamic property too
+    let has_stream = obj.ce().props.contains_key(&name)
+        || obj
+            .dyn_props
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.get_str(&name).is_some());
+    if has_stream {
+        let res = match f.borrow().stream_gone.get() {
+            true => None,
+            false => held.clone(),
+        };
         let v = match res {
             Some(r) => Zval::Resource(r),
             None => Zval::Null,
@@ -432,7 +468,13 @@ fn run_user(
         vm.write_property_scoped(&obj, &name, v, Some(&scope), false);
         if vm.exception.is_some() {
             if !input.buckets.is_empty() {
-                vm.warn("Unprocessed filter buckets remaining on input brigade");
+                vm.warn(format!(
+                    "{}(): Unprocessed filter buckets remaining on input brigade",
+                    docref_name(vm)
+                ));
+            }
+            if let (Some(r), Some(s)) = (&held, saved_nofclose) {
+                r.no_fclose.set(s);
             }
             return (PSFS_ERR_FATAL, Brigade::default());
         }
@@ -449,24 +491,56 @@ fn run_user(
         Zval::Ref(consumed.clone()),
         Zval::Bool(flags & PSFS_FLAG_FLUSH_CLOSE != 0),
     ];
-    let ret = vm.call_method_func(obj, method, args);
+    let ret = vm.call_method_func(obj.clone(), method, args);
+    // user_filters.c:230: the hook is nulled again once the callback returns
+    if let (Some(r), Some(s)) = (&held, saved_nofclose) {
+        r.no_fclose.set(s);
+    }
     if vm.exception.is_some() {
         return (PSFS_ERR_FATAL, Brigade::default());
     }
     // "Unprocessed filter buckets remaining on input brigade" (user_filters.c:246)
     if !brig_in.borrow().buckets.is_empty() {
-        vm.warn("Unprocessed filter buckets remaining on input brigade");
+        vm.warn(format!(
+            "{}(): Unprocessed filter buckets remaining on input brigade",
+            docref_name(vm)
+        ));
     }
     let status = match ret {
         Some(v) => crate::vm::ops::to_long(&v),
         None => {
-            vm.warn("Failed to call filter function");
+            vm.warn(format!(
+                "{}(): Failed to call filter function",
+                docref_name(vm)
+            ));
             PSFS_ERR_FATAL
         }
     };
+    // user_filters.c:224: the hook is nulled again, so onClose() sees null
+    if has_stream {
+        let scope = obj.ce().clone();
+        vm.write_property_scoped(&obj, &name, Zval::Null, Some(&scope), false);
+    }
     let _ = class;
     let out = std::mem::take(&mut brig_out.borrow_mut().buckets);
     (status, Brigade { buckets: out })
+}
+
+/// `php_error_docref`'s "function():" prefix: the running function, or "main"
+/// at file scope (`get_active_function_name` is NULL there).
+fn docref_name(vm: &crate::vm::Vm) -> String {
+    match vm.frames.last() {
+        Some(f)
+            if f.flags
+                & (crate::vm::fflags::MAIN
+                    | crate::vm::fflags::INCLUDE
+                    | crate::vm::fflags::EVAL)
+                == 0 =>
+        {
+            crate::vm::errors::func_display_name(&f.func)
+        }
+        _ => "main".into(),
+    }
 }
 
 /// `userfilter_dtor` (user_filters.c:107): `onClose()` before the object dies.

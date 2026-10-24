@@ -693,7 +693,12 @@ fn get_debug_type(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Zval::Str(_) => "string",
             Zval::Arr(_) => "array",
             Zval::Resource(r) => {
-                return Zval::from(match &*r.kind.borrow() {
+                // a filter callback can name the stream whose read holds the
+                // borrow: it is a plain stream (resource.rs:1218)
+                let Ok(k) = r.kind.try_borrow() else {
+                    return Zval::from("resource (stream)");
+                };
+                return Zval::from(match &*k {
                     crate::resource::ResourceKind::Stream(s) => {
                         if s.persistent {
                             "resource (persistent stream)"

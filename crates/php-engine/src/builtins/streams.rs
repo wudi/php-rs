@@ -1311,12 +1311,46 @@ fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         r.pending_close.set(true);
         return Zval::Bool(true);
     }
-    close_stream(vm, r);
+    close_stream(vm, r, false);
     Zval::Bool(true)
 }
 
-/// The free half of `fclose`.
-fn close_stream(vm: &mut Vm, r: &std::rc::Rc<crate::resource::Resource>) {
+/// The free half of `fclose`. `from_list` is the resource-list destructor,
+/// where `zend_resource_dtor` already set `res->type = -1` (zend_list.c:66),
+/// so a filter callback of the closing flush sees `$this->stream === null`.
+pub(crate) fn close_stream(
+    vm: &mut Vm,
+    r: &std::rc::Rc<crate::resource::Resource>,
+    from_list: bool,
+) {
+    // streams.c:469: a stream with a write chain is flushed with FLUSH_CLOSE
+    // first, so a filter's tail (and a callback's closing flush) reaches it
+    let need_flush = match &*r.kind.borrow() {
+        ResourceKind::Stream(s) => !s.write_filters.is_empty(),
+        _ => return,
+    };
+    // the resource-list destructor frees an already detached resource, so its
+    // callbacks see `$this->stream === null` (zend_list.c:66)
+    if need_flush && from_list {
+        set_stream_gone(r);
+    }
+    if need_flush {
+        let filters = match &*r.kind.borrow() {
+            ResourceKind::Stream(s) => s.write_filters.clone(),
+            _ => return,
+        };
+        let out = super::filters::flush_chain(vm, &filters, super::filters::PSFS_FLAG_FLUSH_CLOSE);
+        if let Some(out) = out {
+            if let Some(mut s) = crate::resource::stream_of_resource(vm, r) {
+                s.absorb_flush(super::filters::Chain::Write, &out, vm);
+            }
+        }
+        if let Some(mut s) = crate::resource::stream_of_resource(vm, r) {
+            if let StreamData::User(us) = &mut s.data {
+                us.flush(vm);
+            }
+        }
+    }
     // a user-space stream runs the wrapper's stream_close first
     // (userspace.c:694); dropping the File closes the fd
     let mut kind = r.kind.borrow_mut();
@@ -1324,13 +1358,25 @@ fn close_stream(vm: &mut Vm, r: &std::rc::Rc<crate::resource::Resource>) {
         // the chains' user filters die with the stream (filter.c:369)
         let read = std::mem::take(&mut s.read_filters);
         let write = std::mem::take(&mut s.write_filters);
-        super::filters::close_chain(vm, &read);
+        for f in read.iter().chain(write.iter()) {
+            f.borrow_mut().stream_gone.set(true);
+        }
         super::filters::close_chain(vm, &write);
+        super::filters::close_chain(vm, &read);
         if let StreamData::User(us) = &mut s.data {
             us.close(vm);
         }
     }
     *kind = ResourceKind::Closed;
+}
+
+/// Mark a stream's filters as detached from their resource.
+fn set_stream_gone(r: &std::rc::Rc<crate::resource::Resource>) {
+    if let ResourceKind::Stream(s) = &*r.kind.borrow() {
+        for f in s.read_filters.iter().chain(s.write_filters.iter()) {
+            f.borrow_mut().stream_gone.set(true);
+        }
+    }
 }
 
 fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1389,7 +1435,7 @@ fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     drop(s);
     if let Zval::Resource(r) = &v {
         if r.pending_close.replace(false) {
-            close_stream(vm, r);
+            close_stream(vm, r, false);
         }
     }
     Zval::Bool(ok)
@@ -2083,15 +2129,23 @@ fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     };
-    // streamsfuncs.c:1316: flush the rest of the chain, else keep the filter
-    // streamsfuncs.c:1316 flushes with finish=1 (PSFS_FLAG_FLUSH_CLOSE)
-    if !super::filters::flush_chain(
-        vm,
-        &super::filters::downstream(&filter),
-        super::filters::PSFS_FLAG_FLUSH_CLOSE,
-    ) {
+    // streamsfuncs.c:1316 flushes with finish=1 (PSFS_FLAG_FLUSH_CLOSE); the
+    // bytes it emits go to the read buffer or the stream
+    let rest = super::filters::downstream(&filter);
+    let Some(out) = super::filters::flush_chain(vm, &rest, super::filters::PSFS_FLAG_FLUSH_CLOSE)
+    else {
         vm.warn("stream_filter_remove(): Unable to flush filter, not removing");
         return Zval::Bool(false);
+    };
+    if !out.is_empty() {
+        let chain = filter.borrow().chain;
+        let res = filter.borrow().stream.as_ref().and_then(|w| w.upgrade());
+        if let Some(mut s) = res
+            .as_ref()
+            .and_then(|r| crate::resource::stream_of_resource(vm, r))
+        {
+            s.absorb_flush(chain, &out, vm);
+        }
     }
     super::filters::unlink(&filter);
     *r.kind.borrow_mut() = ResourceKind::Closed;

@@ -335,7 +335,7 @@ impl Stream {
             // fill the buffer with one chunk-sized OS read. With a filter
             // chain the return value counts filtered bytes, so an empty buffer
             // is what means end of data (streams.c:790 `toread > 0`).
-            match self.fill_read_buffer(vm) {
+            match self.fill_read_buffer(n - out.len(), vm) {
                 Ok(0) => {
                     self.buffered = false;
                     break; // EOF or temporary end of data
@@ -367,7 +367,7 @@ impl Stream {
     /// reports a timeout through `timed_out` and a hard error through `eof`,
     /// never through a notice.  Ticking `buffered` also keeps the
     /// "has buffered data" branch of `php_sockop_read` fed.
-    fn fill_read_buffer(&mut self, vm: &mut Vm) -> std::io::Result<usize> {
+    fn fill_read_buffer(&mut self, size: usize, vm: &mut Vm) -> std::io::Result<usize> {
         if let StreamData::Net(s) = &mut self.data {
             if self.writepos > self.readpos {
                 self.rbuf.drain(..self.readpos);
@@ -419,55 +419,64 @@ impl Stream {
             self.readpos = 0;
             self.writepos = 0;
         }
-        // streams.c:565: a filtered stream reads its chunks inside the loop,
-        // so the round that sees eof runs the chain with FLUSH_CLOSE
+        // streams.c:553: a filtered stream reads one chunk per round and feeds
+        // it through the chain. The round whose read returned nothing still
+        // runs the chain (with eof set that is FLUSH_CLOSE), which is what
+        // flushes a stateful filter's tail and runs a user filter one last
+        // time with $closing = true.
         if !self.read_filters.is_empty() {
             let filters = self.read_filters.clone();
-            loop {
-                if self.eof || self.writepos > self.readpos {
-                    break;
-                }
-                // one ops->read per round; memory/temp keep reading until the
-                // chunk is full, which is what sets eof on the last chunk
-                let greedy = self.direct_read();
+            let to_read_now = size.min(self.chunk_size);
+            while !self.eof && self.writepos - self.readpos < to_read_now {
+                // only the freshly read bytes are fed to the chain; what the
+                // chain emitted stays in the read buffer (streams.c:568)
+                // php://temp reads through its inner stream (memory.c:392), and
+                // php_stream_read loops until the count is filled, so a short
+                // chunk leaves eof set (streams.c:770)
+                let greedy = matches!(self.stream_type, "TEMP" | "RFC2397");
+                let mut chunk = Vec::new();
                 let mut want = self.chunk_size;
-                let mut justread = 0;
                 loop {
                     match self.ops_read(want, vm) {
-                        Ok(0) => {
-                            self.eof = true;
-                            break;
-                        }
+                        Ok(0) => break,
                         Ok(k) => {
-                            if let Some(b) = self.pending_read.take() {
-                                self.rbuf.extend_from_slice(&b);
-                            }
-                            justread += k;
+                            chunk.extend_from_slice(&self.take_pending());
                             want -= k;
                             if want == 0 || !greedy {
                                 break;
                             }
                         }
                         Err(e) => {
-                            self.eof = true;
-                            if self.writepos == self.readpos {
+                            // a failed read with nothing buffered is fatal;
+                            // with data pending the chain still runs once
+                            // (streams.c:575)
+                            if chunk.is_empty() && self.writepos == self.readpos {
                                 return Err(e);
                             }
                             break;
                         }
                     }
                 }
-                self.writepos = self.rbuf.len();
+                let justread = chunk.len();
                 let flags = if self.eof {
                     crate::builtins::filters::PSFS_FLAG_FLUSH_CLOSE
-                } else {
+                } else if justread > 0 {
                     crate::builtins::filters::PSFS_FLAG_NORMAL
+                } else {
+                    crate::builtins::filters::PSFS_FLAG_FLUSH_INC
                 };
-                let raw = self.rbuf[self.readpos..self.writepos].to_vec();
-                self.rbuf.truncate(self.readpos);
-                self.writepos = self.readpos;
-                match crate::builtins::filters::run_chain_status(vm, &filters, raw, flags) {
+                // feof() in the callback cannot borrow this stream, so it reads
+                // this cell: `_php_stream_eof` for buffered data is false even
+                // when the raw read already set eof (streams.c:833)
+                let at_eof = self.eof && self.writepos == self.readpos;
+                for f in &filters {
+                    if let Some(r) = f.borrow().stream.as_ref().and_then(|w| w.upgrade()) {
+                        r.nested_eof.set(at_eof);
+                    }
+                }
+                match crate::builtins::filters::run_chain_status(vm, &filters, chunk, flags) {
                     Some(out) => {
+                        self.writepos = self.rbuf.len();
                         self.rbuf.extend_from_slice(&out);
                         self.writepos = self.rbuf.len();
                     }
@@ -604,7 +613,7 @@ impl Stream {
                 if toread == 0 {
                     break;
                 }
-                if self.fill_read_buffer(vm).is_err() {
+                if self.fill_read_buffer(toread, vm).is_err() {
                     // the error is fatal for the stream (streams.c:664), so a
                     // line read reports it instead of an empty result
                     return None;
@@ -643,7 +652,7 @@ impl Stream {
             let to_read = (maxlen - buffered).min(self.chunk_size);
             // streams.c:1129: one ops->read per round, not a top-up loop
             let _ = to_read;
-            if self.fill_read_buffer(vm).is_err() && self.eof {
+            if self.fill_read_buffer(to_read, vm).is_err() && self.eof {
                 return None;
             }
             let now = self.writepos - self.readpos;
@@ -679,6 +688,35 @@ impl Stream {
             self.position = self.position.saturating_add(delim.len() as i64);
         }
         Some(out)
+    }
+
+    /// filter.c:452: bytes a flushed filter chain emitted go to the read
+    /// buffer (read chain) or straight to the stream's write ops (write chain).
+    pub fn absorb_flush(
+        &mut self,
+        chain: crate::builtins::filters::Chain,
+        out: &[u8],
+        vm: &mut Vm,
+    ) {
+        match chain {
+            crate::builtins::filters::Chain::Read => {
+                if self.readpos > 0 {
+                    self.rbuf.drain(..self.readpos);
+                    self.writepos -= self.readpos;
+                    self.readpos = 0;
+                }
+                self.rbuf.extend_from_slice(out);
+                self.writepos = self.rbuf.len();
+            }
+            crate::builtins::filters::Chain::Write => {
+                let n = self.chunk_size.max(1);
+                for chunk in out.chunks(n) {
+                    if self.write_raw(chunk, vm).is_none() {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     pub fn write(&mut self, data: &[u8], vm: &mut Vm) -> Option<usize> {
@@ -876,6 +914,18 @@ impl Stream {
             }
             _ => {}
         }
+        // streams.c:1424: a write filter chain is flushed before the seek, so
+        // data the filters hold lands at the old position
+        if !self.write_filters.is_empty() {
+            let f = self.write_filters.clone();
+            if let Some(out) = crate::builtins::filters::flush_chain(
+                vm,
+                &f,
+                crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
+            ) {
+                self.absorb_flush(crate::builtins::filters::Chain::Write, &out, vm);
+            }
+        }
         // a socket has no seek op, so the emulation sees the original whence
         let orig_whence = whence;
         let (abs, whence) = match whence {
@@ -1032,18 +1082,25 @@ impl Stream {
     }
 
     pub fn flush(&mut self, vm: &mut Vm) -> bool {
-        match &mut self.data {
-            StreamData::User(us) => {
-                // userspace.c:714 runs the write filter chain first
-                let f = std::mem::take(&mut self.write_filters);
-                let ok = crate::builtins::filters::flush_chain(
-                    vm,
-                    &f,
-                    crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
-                );
-                self.write_filters = f;
-                ok && us.flush(vm)
+        // streams.c:1313: a write filter chain first pushes the flush through
+        // the chain; the bytes the last filter emits go to the stream
+        if !self.write_filters.is_empty() {
+            let f = self.write_filters.clone();
+            let Some(out) = crate::builtins::filters::flush_chain(
+                vm,
+                &f,
+                crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
+            ) else {
+                return false;
+            };
+            self.absorb_flush(crate::builtins::filters::Chain::Write, &out, vm);
+            if let StreamData::User(us) = &mut self.data {
+                return us.flush(vm);
             }
+            return true;
+        }
+        match &mut self.data {
+            StreamData::User(us) => us.flush(vm),
             StreamData::File(f) => f.flush().is_ok(),
             StreamData::PipeWrite(p) => p.flush().is_ok(),
             StreamData::Duplex(f) => f.flush().is_ok(),
@@ -1217,6 +1274,19 @@ pub fn make_resource(vm: &mut Vm, kind: ResourceKind) -> Zval {
     });
     vm.resources.push(Rc::downgrade(&r));
     Zval::Resource(r)
+}
+
+/// Borrow the stream a filter is attached to, without error reporting: the
+/// filter chain runs under a stream callback, not a builtin argument check.
+pub fn stream_of_resource<'a>(
+    _vm: &mut Vm,
+    r: &'a Resource,
+) -> Option<std::cell::RefMut<'a, Stream>> {
+    std::cell::RefMut::filter_map(r.kind.try_borrow_mut().ok()?, |k| match k {
+        ResourceKind::Stream(s) => Some(s),
+        _ => None,
+    })
+    .ok()
 }
 
 /// Borrow the stream inside a resource zval, or raise the PHP error.

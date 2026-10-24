@@ -917,8 +917,42 @@ impl Vm {
             self.call_global_destructors();
         }
         self.ob_end_all();
+        // zend_shutdown_executor_values closes every resource in reverse
+        // insertion order (zend_execute_API.c:277): a stream's write chain is
+        // flushed and its user filters run their closing flush + onClose()
+        self.close_resources();
         use std::io::Write;
         let _ = self.out.flush();
+    }
+
+    /// `zend_close_rsrc_list`: the resource list, newest first.
+    fn close_resources(&mut self) {
+        let list: Vec<_> = std::mem::take(&mut self.resources);
+        for w in list.into_iter().rev() {
+            let Some(r) = w.upgrade() else { continue };
+            if r.is_closed() {
+                continue;
+            }
+            // the borrow must not outlive this block: close_stream borrows again
+            let filter = {
+                let k = r.kind.borrow();
+                match &*k {
+                    crate::resource::ResourceKind::Stream(_) => None,
+                    crate::resource::ResourceKind::Filter(f) => Some(f.clone()),
+                    _ => continue,
+                }
+            };
+            match filter {
+                Some(f) => {
+                    *r.kind.borrow_mut() = crate::resource::ResourceKind::Closed;
+                    crate::builtins::filters::close_user(self, &f);
+                }
+                None => crate::builtins::streams::close_stream(self, &r, true),
+            }
+            if self.bailout {
+                break;
+            }
+        }
     }
 
     pub fn run_shutdown_functions(&mut self) {
