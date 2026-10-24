@@ -868,21 +868,112 @@ fn rename_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
+/// `copy()` (file.c:1407): `php_copy_file_ctx` stats both ends, then copies
+/// stream to stream, so a data:// or user-wrapper source works.
 fn copy_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
-    match std::fs::copy(os_path(&abs_path(vm, &from)), os_path(&abs_path(vm, &to))) {
-        Ok(_) => Zval::Bool(true),
-        Err(e) => {
-            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+    let ctx = super::context::resolve(vm, args, 2, false);
+    // file.c:1424 locate_url_wrapper runs before anything else and warns for
+    // an unknown scheme
+    warn_unknown_wrapper(vm, "copy", &from);
+    let mut stats = Vec::new();
+    for (path, which) in [(&from, "first"), (&to, "second")] {
+        let Some(b) = stat_path_quiet(vm, path, &Some(ctx.clone())) else {
+            continue;
+        };
+        if b.mode & libc::S_IFMT as i64 == libc::S_IFDIR as i64 {
             vm.warn(format!(
-                "copy({}): {}",
-                String::from_utf8_lossy(&from),
-                text
+                "copy(): The {which} argument to copy() function cannot be a directory"
             ));
-            Zval::Bool(false)
+            return Zval::Bool(false);
+        }
+        stats.push(b);
+    }
+    // the same file is not copied onto itself (file.c:1480)
+    if let [a, b] = stats[..]
+        && a.ino != 0
+        && b.ino != 0
+        && a.ino == b.ino
+        && a.dev == b.dev
+    {
+        return Zval::Bool(false);
+    }
+    let Some(mut src) = crate::builtins::streams::open_read(vm, &from, "copy", &Some(ctx.clone()))
+    else {
+        return Zval::Bool(false);
+    };
+    let Some(mut dst) = crate::builtins::streams::open_write(vm, &to, b"wb", "copy", &Some(ctx))
+    else {
+        return Zval::Bool(false);
+    };
+    loop {
+        match src.read_exact_up_to(8192, vm) {
+            Some(b) if b.is_empty() => return Zval::Bool(true),
+            Some(b) => {
+                if dst.write(&b, vm).is_none() {
+                    return Zval::Bool(false);
+                }
+            }
+            None => return Zval::Bool(false),
         }
     }
+}
+
+/// `php_stream_locate_url_wrapper`'s warning for a scheme no wrapper claims
+/// (streams.c:2043); the caller then falls back to the plain-files wrapper.
+fn warn_unknown_wrapper(vm: &mut Vm, fname: &str, path: &[u8]) {
+    let lower = path.to_ascii_lowercase();
+    let Some(i) = lower.windows(3).position(|w| w == b"://") else {
+        return;
+    };
+    let scheme = &lower[..i];
+    let known = scheme.len() > 1
+        && (vm.ext.wrappers.iter().any(|w| w.as_bytes() == scheme) || scheme == b"data");
+    if !known {
+        vm.warn(format!(
+            "{fname}(): Unable to find the wrapper \"{}\" - did you forget to enable it when you configured PHP?",
+            String::from_utf8_lossy(scheme)
+        ));
+    }
+}
+
+/// `php_stream_stat_path_ex(path, STREAM_URL_STAT_QUIET, ...)`: the plain
+/// files stat, or a user wrapper's `url_stat`. It must not fill the `stat()`
+/// cache, which only `php_stat` does.
+fn stat_path_quiet(vm: &mut Vm, path: &[u8], ctx: &Option<Zval>) -> Option<StatBuf> {
+    if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
+        let mut us = super::userstream::new_wrapper(vm, &class, ctx)?;
+        let fields = us.url_stat(vm, path, 2)?;
+        let get = |n: &str| {
+            fields
+                .iter()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| *v)
+                .unwrap_or(0)
+        };
+        return Some(StatBuf {
+            dev: get("dev"),
+            ino: get("ino"),
+            mode: get("mode"),
+            nlink: get("nlink"),
+            uid: get("uid"),
+            gid: get("gid"),
+            rdev: get("rdev"),
+            size: get("size"),
+            atime: get("atime"),
+            mtime: get("mtime"),
+            ctime: get("ctime"),
+            blksize: get("blksize"),
+            blocks: get("blocks"),
+        });
+    }
+    // streams.c:2031: an unknown scheme warns, then the plain-files wrapper
+    // stats the whole URL as a path (and fails)
+    warn_unknown_wrapper(vm, "copy", path);
+    std::fs::metadata(os_path(&abs_path(vm, path)))
+        .ok()
+        .map(|md| stat_of(&md))
 }
 
 fn chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
