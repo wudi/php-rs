@@ -71,7 +71,7 @@ fn count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             if o.ce().is_subclass_of_name(b"countable") {
                 let r = vm.call_method_by_name(&v, b"count", vec![]);
                 return match r {
-                    Some(r) => Zval::Long(to_long(&r)),
+                    Some(r) => Zval::Long(vm.to_long_cast(&r)),
                     None => Zval::Null,
                 };
             }
@@ -1219,7 +1219,7 @@ fn do_sort(
                         if let Zval::Bool(false) = r {
                             // usort deprecation for bool returns is emitted once per call site in Zend
                         }
-                        let v = to_long(&r);
+                        let v = vm.to_long_cast(&r);
                         v.signum() as i32
                     }
                     None => 0,
@@ -1392,7 +1392,7 @@ fn set_op(
         match &val_call {
             Some(c) => vm
                 .invoke_call(clone_call(c), vec![x.clone(), y.clone()])
-                .map(|r| to_long(&r) == 0)
+                .map(|r| vm.to_long_cast(&r) == 0)
                 .unwrap_or(false),
             None => vm.zval_to_bytes_silent(x) == vm.zval_to_bytes_silent(y),
         }
@@ -1401,7 +1401,7 @@ fn set_op(
         match &key_call {
             Some(c) => vm
                 .invoke_call(clone_call(c), vec![x.to_zval(), y.to_zval()])
-                .map(|r| to_long(&r) == 0)
+                .map(|r| vm.to_long_cast(&r) == 0)
                 .unwrap_or(false),
             None => x == y,
         }
