@@ -240,6 +240,7 @@ pub enum Member {
     },
     EnumCase {
         attrs: Vec<Attribute>,
+        doc: Option<Bytes>,
         name: Bytes,
         value: Option<Expr>,
     },

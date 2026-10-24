@@ -2194,7 +2194,12 @@ impl<'e> Compiler<'e> {
                         }
                     }
                 }
-                Member::EnumCase { attrs, name, value } => {
+                Member::EnumCase {
+                    attrs,
+                    doc,
+                    name,
+                    value,
+                } => {
                     if c.kind != ClassKind::Enum {
                         return err("Case can only be used in enums", self.line);
                     }
@@ -2262,6 +2267,7 @@ impl<'e> Compiler<'e> {
                         name: ZStr::from_slice(name),
                         value: v,
                         attrs,
+                        doc: doc.as_ref().map(|d| ZStr::from_slice(d)),
                         line: self.line,
                     });
                 }

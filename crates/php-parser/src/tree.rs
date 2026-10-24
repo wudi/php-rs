@@ -1633,6 +1633,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                 });
             Member::EnumCase {
                 attrs,
+                doc: ctx.doc_before(ctx.line_byte(case), true),
                 name: ctx.text(&ec[name_idx]).to_vec(),
                 value,
             }

@@ -113,6 +113,7 @@ pub struct CaseDecl {
     pub name: ZStr,
     pub value: Option<CExpr>,
     pub attrs: Vec<AttrDecl>,
+    pub doc: Option<ZStr>,
     pub line: u32,
 }
 

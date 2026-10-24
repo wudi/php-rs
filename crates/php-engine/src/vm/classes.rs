@@ -670,7 +670,7 @@ impl Vm {
                     ce: id,
                     ty: None,
                     attrs: case.attrs.clone(),
-                    doc: None,
+                    doc: case.doc.clone(),
                 }),
             );
         }

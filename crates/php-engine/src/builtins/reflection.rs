@@ -715,6 +715,48 @@ fn rcc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
+/// ReflectionEnumUnitCase::__construct: the class-constant constructor, then
+/// the "is a case" check.
+fn ren_unit_case_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    rcc_construct(vm, args);
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    let Some((ce, k)) = k_with(vm, |ce, k| (ce.clone(), k.clone())) else {
+        return Zval::Null;
+    };
+    if k.flags & acc::CASE == 0 {
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Constant {}::{} is not a case",
+                ce.name.to_string_lossy(),
+                k.name.to_string_lossy()
+            ),
+        );
+    }
+    Zval::Null
+}
+fn ren_backed_case_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    ren_unit_case_construct(vm, args);
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    let Some((ce, k)) = k_with(vm, |ce, k| (ce.clone(), k.clone())) else {
+        return Zval::Null;
+    };
+    if ce.enum_backing == 0 {
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Enum case {}::{} is not a backed case",
+                ce.name.to_string_lossy(),
+                k.name.to_string_lossy()
+            ),
+        );
+    }
+    Zval::Null
+}
 fn rcc_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     k_with(vm, |_, k| Zval::Str(k.name.clone())).unwrap_or(Zval::Null)
 }
@@ -4192,7 +4234,12 @@ pub static REFLECTION_ENUM: BuiltinClass = BuiltinClass {
 };
 pub static REFLECTION_ENUM_UNIT_CASE: BuiltinClass = BuiltinClass {
     name: "reflectionenumunitcase",
-    methods: &[("__construct", rcc_construct), ("getenum", ren_get_enum)],
+    methods: &[
+        ("__construct", ren_unit_case_construct),
+        ("getenum", ren_get_enum),
+        // `@implementation-alias ReflectionClassConstant::getValue`
+        ("getvalue", rcc_get_value),
+    ],
     create: Some(create),
     no_new: false,
     no_clone: true,
@@ -4203,7 +4250,7 @@ pub static REFLECTION_ENUM_UNIT_CASE: BuiltinClass = BuiltinClass {
 pub static REFLECTION_ENUM_BACKED_CASE: BuiltinClass = BuiltinClass {
     name: "reflectionenumbackedcase",
     methods: &[
-        ("__construct", rcc_construct),
+        ("__construct", ren_backed_case_construct),
         ("getbackingvalue", ren_get_backing_value),
     ],
     create: Some(create),
