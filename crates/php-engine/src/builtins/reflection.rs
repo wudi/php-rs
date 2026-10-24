@@ -2423,16 +2423,24 @@ fn rty_get_types(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return empty();
     };
     let mut out = ZArray::new();
+    // an intersection object lists its plain names; a union keeps each `(A&B)`
+    // part whole, so that part is itself an intersection object
+    let is_inter = type_kind(&t) == b"reflectionintersectiontype";
     for c in &t.classes {
-        let part = match c {
-            TypeClass::Name(n) => TypeDecl::with_class(n.clone()),
-            TypeClass::Inter(ns) => ns.iter().fold(TypeDecl::default(), |acc, n| {
-                let mut a = acc;
-                a.classes.push(TypeClass::Inter(vec![n.clone()]));
-                a
+        let mut parts: Vec<TypeDecl> = Vec::new();
+        match c {
+            TypeClass::Name(n) => parts.push(TypeDecl::with_class(n.clone())),
+            TypeClass::Inter(ns) if is_inter => {
+                parts.extend(ns.iter().map(|n| TypeDecl::with_class(n.clone())));
+            }
+            TypeClass::Inter(ns) => parts.push(TypeDecl {
+                mask: 0,
+                classes: vec![TypeClass::Inter(ns.clone())],
             }),
-        };
-        out.push(type_object(vm, &part, false));
+        }
+        for part in &parts {
+            out.push(type_object(vm, part, false));
+        }
     }
     let mut rest = t.clone();
     rest.classes.clear();
