@@ -1990,9 +1990,7 @@ fn apply_filter(vm: &mut Vm, args: &mut [Zval], append: bool, fname: &str) -> Zv
             s2.rbuf.extend_from_slice(&out);
             s2.writepos = s2.rbuf.len();
         }
-        let res = make_resource(vm, ResourceKind::Filter(filter.clone()));
         last = Some(filter);
-        let _ = res;
         s = stream_of(vm, &v).unwrap();
     }
     match last {

@@ -1200,13 +1200,15 @@ impl Resource {
 pub fn make_resource(vm: &mut Vm, kind: ResourceKind) -> Zval {
     let id = vm.next_resource_id;
     vm.next_resource_id += 1;
-    Zval::Resource(Rc::new(Resource {
+    let r = Rc::new(Resource {
         id,
         kind: RefCell::new(kind),
         nested_eof: std::cell::Cell::new(false),
         pending_close: std::cell::Cell::new(false),
         no_fclose: std::cell::Cell::new(false),
-    }))
+    });
+    vm.resources.push(Rc::downgrade(&r));
+    Zval::Resource(r)
 }
 
 /// Borrow the stream inside a resource zval, or raise the PHP error.

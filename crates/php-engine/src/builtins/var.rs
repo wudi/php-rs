@@ -773,6 +773,49 @@ fn get_resource_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+/// `get_resources()` (zend_builtin_functions.c:1578): every live resource, by
+/// id; the optional type filters on the resource type name.
+fn get_resources(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let want = if has_arg(a, 0) {
+        let v = arg(a, 0);
+        if !matches!(v, Zval::Null) {
+            let name = vm.zval_to_bytes_silent(&v);
+            let known: &[&str] = &[
+                "stream",
+                "persistent stream",
+                "stream-context",
+                "process",
+                "userfilter.bucket",
+                "userfilter.bucket brigade",
+                "stream filter",
+                "Unknown",
+            ];
+            if !known.iter().any(|k| k.as_bytes() == name) {
+                vm.arg_value_error(1, "must be a valid resource type");
+                return Zval::Null;
+            }
+            Some(name)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut out = crate::array::ZArray::new();
+    for w in &vm.resources {
+        let Some(r) = w.upgrade() else { continue };
+        if r.is_closed() {
+            continue;
+        }
+        let ty = r.type_name();
+        if want.as_ref().is_some_and(|n| n != ty.as_bytes()) {
+            continue;
+        }
+        out.set(crate::array::Key::Int(r.id), Zval::Resource(r));
+    }
+    Zval::from(out)
+}
+
 fn get_resource_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     match resource_arg(vm, a) {
         Some(r) => Zval::Long(r.id),
@@ -883,6 +926,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("is_resource", is_resource),
     ("get_resource_type", get_resource_type),
     ("get_resource_id", get_resource_id),
+    ("get_resources", get_resources),
     ("is_numeric", is_numeric),
     ("is_iterable", is_iterable),
     ("is_countable", is_countable),

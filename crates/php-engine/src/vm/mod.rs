@@ -303,6 +303,9 @@ pub struct Vm {
     pub pending_builtin: Option<&'static crate::builtins::BuiltinClass>,
     /// next id handed out by `resource::make_resource` (ids start at 1)
     pub next_resource_id: i64,
+    /// every resource ever made, for `get_resources()`: closed ones stay here
+    /// as a weak ref that no longer upgrades
+    pub resources: Vec<std::rc::Weak<crate::resource::Resource>>,
     /// `FG(default_context)`, created on first use
     pub default_context: Option<Zval>,
 }
@@ -397,6 +400,7 @@ impl Vm {
             main_finished: false,
             pending_builtin: None,
             next_resource_id: 1,
+            resources: Vec::new(),
             default_context: None,
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
