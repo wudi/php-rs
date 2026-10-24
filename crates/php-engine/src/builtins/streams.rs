@@ -1491,6 +1491,91 @@ fn is_seekable(s: &Stream) -> bool {
     }
 }
 
+/// `stream_resolve_include_path` (streamsfuncs.c:1290): `php_resolve_path`
+/// with the current include_path. A path with a protocol resolves only when
+/// that wrapper can stat it; a plain one is tried under each include_path
+/// entry, then next to the running script.
+fn stream_resolve_include_path(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let file = vm.zval_to_bytes_silent(&arg(args, 0));
+    // an empty filename realpaths to the cwd (php_resolve_path -> realpath)
+    let has_proto = |p: &[u8]| {
+        let mut i = 0;
+        while i < p.len() && (p[i].is_ascii_alphanumeric() || matches!(p[i], b'+' | b'-' | b'.')) {
+            i += 1;
+        }
+        i > 1
+            && p.get(i) == Some(&b':')
+            && p.get(i + 1) == Some(&b'/')
+            && p.get(i + 2) == Some(&b'/')
+    };
+    let resolve = |vm: &mut Vm, p: &[u8]| -> Option<Vec<u8>> {
+        let full = if p.starts_with(b"/") {
+            p.to_vec()
+        } else {
+            let mut f = vm.cwd.as_bytes().to_vec();
+            if !f.ends_with(b"/") {
+                f.push(b'/');
+            }
+            f.extend_from_slice(p);
+            f
+        };
+        super::fs::tsrm_realpath(&full)
+    };
+    if has_proto(&file) {
+        // only a plain file:// wrapper resolves through realpath; another
+        // wrapper answers with the URL when its url_stat succeeds
+        let Some(rest) = file.iter().position(|&c| c == b':') else {
+            return Zval::Bool(false);
+        };
+        let scheme = file[..rest].to_ascii_lowercase();
+        if scheme == b"file" {
+            return match resolve(vm, &file[rest + 3..]) {
+                Some(p) => Zval::Str(ZStr::new(p)),
+                None => Zval::Bool(false),
+            };
+        }
+        // a wrapper that can stat the URL wins; a non-file wrapper never
+        // resolves through realpath
+        return Zval::Bool(false);
+    }
+    // an absolute path, or one that already starts with . or .., is only
+    // realpath'd (fopen_wrappers.c:php_resolve_path)
+    if file.starts_with(b"/") || file.starts_with(b"./") || file.starts_with(b"../") {
+        return match resolve(vm, &file) {
+            Some(p) => Zval::Str(ZStr::new(p)),
+            None => Zval::Bool(false),
+        };
+    }
+    let path = vm.include_path.clone();
+    if path.is_empty() {
+        return match resolve(vm, &file) {
+            Some(p) => Zval::Str(ZStr::new(p)),
+            None => Zval::Bool(false),
+        };
+    }
+    for dir in path.as_bytes().split(|&c| c == b':') {
+        let mut tryp = dir.to_vec();
+        tryp.push(b'/');
+        tryp.extend_from_slice(&file);
+        if let Some(p) = resolve(vm, &tryp) {
+            return Zval::Str(ZStr::new(p));
+        }
+    }
+    // the running script's directory is the fallback
+    if let Some(oa) = vm.frames.last().and_then(|f| f.oa.as_ref()) {
+        let name = oa.filename.as_bytes();
+        if let Some(slash) = name.iter().rposition(|&c| c == b'/') {
+            let mut tryp = name[..=slash].to_vec();
+            tryp.extend_from_slice(&file);
+            return match resolve(vm, &tryp) {
+                Some(p) => Zval::Str(ZStr::new(p)),
+                None => Zval::Bool(false),
+            };
+        }
+    }
+    Zval::Bool(false)
+}
+
 /// `stream_is_local` (streamsfuncs.c:1563): a resource answers from its
 /// wrapper; anything else goes through wrapper lookup on the string.
 fn stream_is_local(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -2000,6 +2085,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     // basic_functions_arginfo.h: a raw fentry alias of stream_get_meta_data
     ("socket_get_status", stream_get_meta_data),
     ("stream_is_local", stream_is_local),
+    ("stream_resolve_include_path", stream_resolve_include_path),
     ("stream_filter_append", stream_filter_append),
     ("stream_filter_prepend", stream_filter_prepend),
     ("stream_filter_remove", stream_filter_remove),

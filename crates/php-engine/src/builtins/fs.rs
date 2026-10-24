@@ -219,7 +219,7 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `tsrm_realpath_r` (zend_virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
-fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
+pub fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
     fn resolve(comps: &[&[u8]], depth: u32) -> Option<Vec<u8>> {
         if depth > 40 {
             return None; // LINK_MAX
