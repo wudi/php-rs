@@ -234,7 +234,13 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     match open_wrapper(vm, &path, &mode, readable, writable, &ctx) {
         Some(o) => {
             let s = o.into_stream(vm, &path, readable, writable, "fopen");
+            let temp = matches!(s.stream_type, "TEMP" | "RFC2397");
             let z = make_resource(vm, ResourceKind::Stream(s));
+            // php_stream_temp_create_ex encloses a memory stream, which
+            // registers a resource id of its own (memory.c:567)
+            if temp {
+                vm.next_resource_id += 1;
+            }
             attach_user_res(&z);
             // filter->chain->stream: the resource a filter's $this->stream sees
             if let Zval::Resource(r) = &z {
