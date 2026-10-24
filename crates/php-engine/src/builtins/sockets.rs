@@ -318,7 +318,7 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         Some(ctx)
     };
-    let shown = shown_name(&addr);
+    let shown = quoted_name(&addr);
     let (fam, tls, rest) = match split_tls(&addr) {
         Ok(x) => x,
         Err(e) => {
@@ -661,6 +661,23 @@ fn stream_socket_pair(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn shown_name(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+/// `php_addslashes(host)` (streamsfuncs.c:166): the whole address, NULs
+/// escaped as `\0`.
+fn quoted_name(b: &[u8]) -> String {
+    let mut out = Vec::with_capacity(b.len());
+    for &c in b {
+        match c {
+            0 => out.extend_from_slice(b"\\0"),
+            b'\'' | b'"' | b'\\' => {
+                out.push(b'\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `fsockopen` / `pfsockopen` (ext/standard/fsock.c).
