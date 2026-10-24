@@ -1587,56 +1587,77 @@ fn static_value(vm: &mut Vm, id: crate::class::ClassId, p: &PropInfo) -> Zval {
     if !vm.init_statics(&ce) {
         return Zval::Null;
     }
-    ce.statics
+    let v = ce
+        .statics
         .get(p.slot as usize)
         .map(|c| c.borrow().deref())
-        .unwrap_or(Zval::Null)
+        .unwrap_or(Zval::Null);
+    if v.is_undef() && p.ty.is_some() {
+        // `zend_read_static_property_ex` reports the uninitialized type
+        vm.plain_error(format!(
+            "Typed static property {}::${} must not be accessed before initialization",
+            ce.name.to_string_lossy(),
+            p.name.to_string_lossy()
+        ));
+    }
+    v
 }
 fn rprop_set_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(p) = get_prop(&this(vm)) else {
         return Zval::Null;
     };
-    let (target, value) = match (arg(args, 0), arg(args, 1)) {
-        (_, Zval::Undef) if !p.is_static() => {
+    if p.is_static() {
+        // `z`, else `zz` with a deprecation for the single-argument form
+        let value = if has_arg(args, 1) {
+            if !matches!(arg(args, 0), Zval::Null | Zval::Obj(_)) {
+                vm.deprecated(
+                    "Calling ReflectionProperty::setValue() with a 1st argument which is not null or an object is deprecated",
+                );
+            }
+            arg(args, 1)
+        } else {
+            vm.deprecated(
+                "Calling ReflectionProperty::setValue() with a single argument is deprecated",
+            );
+            arg(args, 0)
+        };
+        let value = match &p.ty {
+            Some(t) => match vm.coerce_prop_value_strict(&p, t, value, false) {
+                Some(v) => v,
+                None => return Zval::Null,
+            },
+            None => value,
+        };
+        let ce = crate::class::class_by_id(p.ce);
+        vm.init_statics(&ce);
+        if let Some(c) = ce.statics.get(p.slot as usize) {
+            // `zend_update_static_property_ex` writes through a bound reference
+            let target = c.borrow().clone();
+            match target {
+                Zval::Ref(r) => {
+                    vm.assign_to_typed_ref(&r, value);
+                }
+                _ => *c.borrow_mut() = value,
+            }
+        }
+        return Zval::Null;
+    }
+    let (target, value) = match (arg(args, 0), args.get(1).map(|v| v.deref())) {
+        (_, None) => {
             vm.arg_value_error(1, "cannot be null when argument #2 ($value) is not passed");
             return Zval::Null;
         }
-        (_, Zval::Undef) => (None, arg(args, 0)),
-        (Zval::Obj(o), v) => (Some(o), v),
-        (Zval::Null, v) if p.is_static() => (None, v),
-        (v, _) => {
+        (Zval::Obj(o), Some(v)) => (o, v),
+        (_, Some(_)) => {
             vm.arg_error("TypeError", 1, "must be of type ?object");
-            let _ = v;
             return Zval::Null;
         }
     };
-    match target {
-        Some(o) => {
-            let decl = crate::class::class_by_id(p.ce);
-            if !o.ce().instance_of(&decl) {
-                vm.throw_error(
-                    "ReflectionException",
-                    "Given object is not an instance of the class this property was declared in",
-                );
-                return Zval::Null;
-            }
-            let i = p.slot as usize;
-            let mut props = o.props.borrow_mut();
-            if i < props.len() {
-                props[i] = value;
-            }
-        }
-        None if p.is_static() => {
-            let ce = crate::class::class_by_id(p.ce);
-            vm.init_statics(&ce);
-            if let Some(c) = ce.statics.get(p.slot as usize) {
-                *c.borrow_mut() = value;
-            }
-        }
-        None => {
-            vm.arg_error("TypeError", 1, "must be of type object");
-        }
-    }
+    let decl = crate::class::class_by_id(p.ce);
+    // `EG(fake_scope) = intern->ce` + `write_property`: an unrelated object
+    // gets a dynamic property rather than an error
+    let name = prop_ref_name(&this(vm)).unwrap_or_default();
+    vm.write_property_scoped(&target, &name, value, Some(&decl), false);
     Zval::Null
 }
 fn rprop_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -3792,7 +3813,7 @@ fn ren_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(c) => {
             vm.throw_error(
                 "ReflectionException",
-                format!("{} is not an enum", c.name.to_string_lossy()),
+                format!("Class \"{}\" is not an enum", c.name.to_string_lossy()),
             );
             Zval::Null
         }
@@ -3814,12 +3835,7 @@ fn ren_get_case(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
     };
-    let Some(k) = ce
-        .consts
-        .get(name.as_bytes())
-        .cloned()
-        .filter(|k| k.flags & acc::CASE != 0)
-    else {
+    let Some(k) = ce.consts.get(name.as_bytes()).cloned() else {
         vm.throw_error(
             "ReflectionException",
             format!(
@@ -3830,6 +3846,17 @@ fn ren_get_case(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     };
+    if k.flags & acc::CASE == 0 {
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "{}::{} is not a case",
+                ce.name.to_string_lossy(),
+                name.to_string_lossy()
+            ),
+        );
+        return Zval::Null;
+    }
     enum_case_object(vm, ce, name, k, true)
 }
 /// `reflection_enum_unit_case_factory` (`backed` selects the subclass).
@@ -3859,10 +3886,8 @@ fn ren_get_cases(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let mut out = ZArray::new();
     for (name, k) in constants_of(&ce) {
         if k.flags & acc::CASE != 0 {
-            out.set(
-                Key::Str(name.clone()),
-                enum_case_object(vm, ce.clone(), name, k, true),
-            );
+            // appended, not keyed by name
+            out.push(enum_case_object(vm, ce.clone(), name, k, true));
         }
     }
     Zval::arr(out)
