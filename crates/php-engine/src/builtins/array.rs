@@ -236,6 +236,29 @@ fn array_combine(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
+fn array_change_key_case(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let a = arr(args, 0);
+    let upper = l(args, 1, 0) != 0;
+    let mut out = ZArray::new();
+    for (k, v) in a.iter() {
+        match k {
+            Key::Int(_) => {
+                out.set(k.clone(), v.clone());
+            }
+            Key::Str(s) => {
+                let mut b = s.as_bytes().to_vec();
+                if upper {
+                    b.make_ascii_uppercase();
+                } else {
+                    b.make_ascii_lowercase();
+                }
+                out.set(Key::from_zstr(&ZStr::new(b)), v.clone());
+            }
+        }
+    }
+    Zval::arr(out)
+}
+
 fn array_flip(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 0);
     let mut out = ZArray::new();
@@ -1966,6 +1989,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("sizeof", count),
     ("array_keys", array_keys),
     ("array_values", array_values),
+    ("array_change_key_case", array_change_key_case),
     ("array_merge", array_merge),
     ("array_merge_recursive", array_merge_recursive),
     ("array_replace", array_replace),
