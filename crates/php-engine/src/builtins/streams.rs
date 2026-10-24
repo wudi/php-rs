@@ -748,10 +748,13 @@ fn open_data(vm: &mut Vm, path: &[u8], mode: &[u8]) -> Result<Opened, String> {
             match eq {
                 Some(e) if semi.is_none() || semi.unwrap() > e => {
                     let vlen = semi.map(|s| s - e - 1).unwrap_or(p.len() - e - 1);
-                    meta.push((
-                        ZStr::from_slice(&p[..e]),
-                        Zval::Str(ZStr::from_slice(&p[e + 1..e + 1 + vlen])),
-                    ));
+                    // memory.c:693: a second "mediatype" parameter is dropped
+                    if &p[..e] != b"mediatype" {
+                        meta.push((
+                            ZStr::from_slice(&p[..e]),
+                            Zval::Str(ZStr::from_slice(&p[e + 1..e + 1 + vlen])),
+                        ));
+                    }
                     pos += e + 1 + vlen + 1;
                 }
                 _ => {
