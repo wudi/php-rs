@@ -234,6 +234,10 @@ pub struct Vm {
     pub constant_order: Vec<ZStr>,
     /// evaluating a builtin class's constant AST: constant fetches are silent
     pub const_eval_silent: bool,
+    /// `EG(filename_override)`/`EG(lineno_override)` while a class constant or
+    /// property default is evaluated (zend_ast.c:569): exceptions raised there
+    /// report the declaring file and the AST's own line
+    pub const_expr_loc: Option<(ZStr, u32)>,
     pub exception: Option<ZObj>,
     /// exit() was called: unwinding
     pub exiting: bool,
@@ -355,6 +359,7 @@ impl Vm {
             constants: HashMap::new(),
             constant_order: Vec::new(),
             const_eval_silent: false,
+            const_expr_loc: None,
             exception: None,
             exiting: false,
             exit_status: 0,
@@ -601,14 +606,23 @@ impl Vm {
         !matches!(v, b"" | b"0" | b"off" | b"Off" | b"false" | b"no" | b"none")
     }
 
-    /// Current file and line (of the innermost user frame).
-    pub fn current_location(&self) -> (ZStr, u32) {
+    /// The innermost user frame's file and line (`zend_get_executed_filename`).
+    pub fn executed_location(&self) -> (ZStr, u32) {
         match self.user_frame_idx() {
             Some(i) => {
                 let f = &self.frames[i];
                 (f.oa.as_ref().unwrap().filename.clone(), f.line())
             }
             None => (self.main_file.clone(), 0),
+        }
+    }
+
+    /// Current file and line, honoring `EG(filename_override)` /
+    /// `EG(lineno_override)` while a constant expression is evaluated.
+    pub fn current_location(&self) -> (ZStr, u32) {
+        match &self.const_expr_loc {
+            Some((f, l)) => (f.clone(), *l),
+            None => self.executed_location(),
         }
     }
 

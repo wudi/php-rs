@@ -359,6 +359,18 @@ impl Vm {
         ignore_args: bool,
     ) -> ZArray {
         let mut out = ZArray::new();
+        // zend_builtin_functions.c:1930: the const-expression override adds a
+        // fake frame for the point the evaluation was triggered from
+        if let Some((ofile, oline)) = self.const_expr_loc.clone() {
+            let (file, line) = self.executed_location();
+            if file != ofile || line != oline {
+                let mut frame = ZArray::new();
+                frame.set(Key::from("file"), Zval::Str(file));
+                frame.set(Key::from("line"), Zval::Long(line as i64));
+                frame.set(Key::from("function"), Zval::from("[constant expression]"));
+                out.push(Zval::arr(frame));
+            }
+        }
         let n = self.frames.len();
         if n == 0 {
             return out;

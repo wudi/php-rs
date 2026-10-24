@@ -1510,9 +1510,22 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         silent: bool,
     ) -> Option<Zval> {
+        self.class_constant_named(ce, name, scope, silent, &ce.name)
+    }
+
+    /// The same, with the text an "Undefined constant" error names: a
+    /// const-expression fetch reports the class as written, not resolved.
+    pub(crate) fn class_constant_named(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+        silent: bool,
+        shown: &[u8],
+    ) -> Option<Zval> {
         let Some(c) = ce.consts.get(name).cloned() else {
             let mut m = b"Undefined constant ".to_vec();
-            m.extend_from_slice(&ce.name);
+            m.extend_from_slice(shown);
             m.extend_from_slice(b"::");
             m.extend_from_slice(name);
             self.throw_error_bytes("Error", &m);
@@ -1525,7 +1538,7 @@ impl Vm {
                 self.plain_error(format!(
                     "Cannot access {} constant {}::{}",
                     super::objects::visibility_str(c.flags),
-                    ce.name.to_string_lossy(),
+                    String::from_utf8_lossy(shown),
                     String::from_utf8_lossy(name)
                 ));
                 return None;
