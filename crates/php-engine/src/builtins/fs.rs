@@ -1699,33 +1699,45 @@ fn fdatasync(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn stream_set_write_buffer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    set_buffer(vm, args, 3)
+}
+
+fn stream_set_read_buffer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    set_buffer(vm, args, 2)
+}
+
+/// `stream_set_write_buffer` / `stream_set_read_buffer` (streamsfuncs.c:1414,
+/// :1471): 0 on success, EOF otherwise. `option` is WRITE_BUFFER (3) or
+/// READ_BUFFER (2).
+fn set_buffer(vm: &mut Vm, args: &mut [Zval], option: i64) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Long(-1);
     };
-    // streamsfuncs.c:1414: the ops answer 0 or EOF. A user-space stream
-    // forwards WRITE_BUFFER to the wrapper's stream_set_option (userspace.c:996).
+    // a user-space stream forwards it to the wrapper's stream_set_option
+    // (userspace.c:996): value is BUFFER_NONE/FULL, arg2 the size (BUFSIZ
+    // when there is none)
     if let crate::resource::StreamData::User(us) = &mut s.data {
         let size = crate::vm::ops::to_long(&arg(args, 1));
-        let (value, arg2) = if size == 0 {
-            (0, 1024) // PHP_STREAM_BUFFER_NONE, BUFSIZ
-        } else {
-            (2, size) // PHP_STREAM_BUFFER_FULL
-        };
-        let ok = us.set_option(vm, 3, value, arg2);
+        let (value, arg2) = if size == 0 { (0, 1024) } else { (2, size) };
+        let ok = us.set_option(vm, option, value, arg2);
         return Zval::Long(if ok { 0 } else { -1 });
     }
-    // only the plain-files ops implement WRITE_BUFFER, and memory/temp inherit
-    // streams.c's NOTIMPL, which is also EOF.  A regular file reports success.
-    Zval::Long(match &s.data {
-        crate::resource::StreamData::File(_)
-        | crate::resource::StreamData::Stdout
-        | crate::resource::StreamData::Stderr
-        | crate::resource::StreamData::PipeWrite(_)
-        | crate::resource::StreamData::Duplex(_)
-        | crate::resource::StreamData::Popen { .. } => 0,
-        _ => -1,
-    })
+    // READ_BUFFER is streams.c's fallback for every op that does not
+    // implement it, so it always succeeds. WRITE_BUFFER needs a stdio FILE*
+    // (plain_wrapper.c:748): the stdio constants and popen have one, an
+    // fd-based file and a proc_open pipe do not.
+    let ok = if option == 2 {
+        true
+    } else {
+        matches!(
+            s.data,
+            crate::resource::StreamData::Stdout
+                | crate::resource::StreamData::Stderr
+                | crate::resource::StreamData::Popen { .. }
+        )
+    };
+    Zval::Long(if ok { 0 } else { -1 })
 }
 
 fn disk_space(vm: &mut Vm, args: &mut [Zval], free: bool) -> Zval {
@@ -2070,6 +2082,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("fdatasync", fdatasync),
     ("stream_set_write_buffer", stream_set_write_buffer),
     ("set_file_buffer", stream_set_write_buffer),
+    ("stream_set_read_buffer", stream_set_read_buffer),
     ("disk_free_space", disk_free_space),
     ("diskfreespace", disk_free_space),
     ("disk_total_space", disk_total_space),
