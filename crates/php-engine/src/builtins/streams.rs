@@ -1711,8 +1711,13 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         a.set(Key::from("blocked"), Zval::Bool(n.blocked));
         a.set(Key::from("eof"), Zval::Bool(s.eof));
     } else if !matches!(s.stream_type, "TEMP" | "RFC2397") {
+        // plain_wrapper.c:1034 reads O_NONBLOCK off the descriptor
+        let blocked = match s.as_raw_fd() {
+            Some(fd) if unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK != 0 => false,
+            _ => true,
+        };
         a.set(Key::from("timed_out"), Zval::Bool(false));
-        a.set(Key::from("blocked"), Zval::Bool(true));
+        a.set(Key::from("blocked"), Zval::Bool(blocked));
         a.set(Key::from("eof"), Zval::Bool(s.eof));
     }
     if let Some(wd) = &s.wrapper_data {

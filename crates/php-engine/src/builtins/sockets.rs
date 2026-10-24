@@ -825,6 +825,17 @@ fn stream_set_blocking(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     if let StreamData::Net(n) = &mut s.data {
         n.blocked = block;
+    } else if let Some(fd) = s.as_raw_fd() {
+        // plain_wrapper.c:730 flips O_NONBLOCK on the descriptor
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            let flags = if block {
+                flags & !libc::O_NONBLOCK
+            } else {
+                flags | libc::O_NONBLOCK
+            };
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+        }
     }
     // plain_wrapper.c implements BLOCKING too (a no-op for a regular file),
     // while memory/temp answer NOTIMPL and stream_set_blocking returns false
