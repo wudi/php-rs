@@ -10,7 +10,7 @@ use super::pcre::Pce;
 use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, class_by_id};
-use crate::object::{Extra, ZObj};
+use crate::object::{Extra, IterHandle, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
 use crate::zval::{ZStr, Zval};
@@ -98,6 +98,10 @@ pub(crate) struct DitData {
     zarrayit: Option<ZObj>,
     /// AppendIterator's cursor into `zarrayit`
     append_pos: usize,
+    /// `inner.iterator` / `u.append.iterator`: the C-level wrapper each
+    /// `get_iterator()` call takes a handle for (`zend_iterator_init`)
+    inner_h: Option<IterHandle>,
+    append_h: Option<IterHandle>,
     regex: Option<ZStr>,
     regex_mode: i64,
     regex_flags: i64,
@@ -124,6 +128,8 @@ impl DitData {
             zcache: Rc::new(ZArray::new()),
             zarrayit: None,
             append_pos: 0,
+            inner_h: None,
+            append_h: None,
             regex: None,
             regex_mode: 0,
             regex_flags: 0,
@@ -488,10 +494,12 @@ fn dit_construct(vm: &mut Vm, args: &mut [Zval], dit_type: i32) {
             inner_ce = None;
         }
     }
+    let h = IterHandle::take();
     with_dit(&this, |d| {
         d.dit_type = dit_type;
         d.inner = Zval::Obj(target);
         d.inner_ce = inner_ce;
+        d.inner_h = Some(h);
     });
 }
 
@@ -1245,8 +1253,10 @@ fn append_push(d: &DitData, v: Zval) {
 /// `spl_append_it_next_iterator`.
 fn append_next_iterator(vm: &mut Vm, d: &mut DitData) -> bool {
     dit_free(d);
+    // `zend_iterator_dtor(inner.iterator)` before the next `get_iterator()`
     d.inner = Zval::Undef;
     d.inner_ce = None;
+    d.inner_h = None;
     let arr = append_storage(d);
     match arr.iter().nth(d.append_pos).map(|(_, v)| v.clone()) {
         Some(it) => {
@@ -1257,6 +1267,7 @@ fn append_next_iterator(vm: &mut Vm, d: &mut DitData) -> bool {
                 return false;
             }
             d.inner = it;
+            d.inner_h = Some(IterHandle::take());
             dit_rewind(vm, d);
             true
         }
@@ -1295,9 +1306,11 @@ fn construct_append(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     vm.call_method_by_name(&Zval::Obj(it.clone()), b"__construct", vec![]);
+    let h = IterHandle::take();
     with_dit(&this, |d| {
         d.dit_type = DIT_APPEND;
         d.zarrayit = Some(it);
+        d.append_h = Some(h);
     });
     Zval::Null
 }
@@ -1636,6 +1649,8 @@ fn empty_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 struct SubIterator {
     /// the sub iterator's object; Undef once popped
     zobject: Zval,
+    /// `iterators[level].iterator`: the wrapper's handle, dropped on the pop
+    h: Option<IterHandle>,
     state: u8,
 }
 
@@ -1899,21 +1914,27 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                     }
                 }
                 if state != RS_TEST {
-                    let before = with_rii(o, |r| (r.level, sub_at(r, r.level))).unwrap();
-                    let v = before
-                        .1
-                        .as_ref()
-                        .and_then(|i| call_own(vm, i, b"valid"))
-                        .is_some_and(|v| truthy(&v));
-                    // spl_recursive_it_move_forward_ex: valid() re-entered this
-                    // iterator and moved it, so its state is no longer ours
-                    let after = with_rii(o, |r| (r.level, sub_at(r, r.level))).unwrap();
-                    let reentered = before.0 != after.0
-                        || match (&before.1, &after.1) {
-                            (Some(a), Some(b)) => !ZObj::ptr_eq(a, b),
-                            (None, None) => false,
-                            _ => true,
-                        };
+                    let (v, reentered) = {
+                        let before = with_rii(o, |r| (r.level, sub_at(r, r.level))).unwrap();
+                        let v = before
+                            .1
+                            .as_ref()
+                            .and_then(|i| call_own(vm, i, b"valid"))
+                            .is_some_and(|v| truthy(&v));
+                        // spl_recursive_it_move_forward_ex: valid() re-entered
+                        // this iterator and moved it, so its state is no
+                        // longer ours
+                        let after = with_rii(o, |r| (r.level, sub_at(r, r.level))).unwrap();
+                        let reentered = before.0 != after.0
+                            || match (&before.1, &after.1) {
+                                (Some(a), Some(b)) => !ZObj::ptr_eq(a, b),
+                                (None, None) => false,
+                                _ => true,
+                            };
+                        // C holds no reference of its own: the pop below must
+                        // be able to free the sub object
+                        (v, reentered)
+                    };
                     if reentered {
                         return;
                     }
@@ -1938,26 +1959,35 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                         // `endchildren` may have re-entered rewind(), which
                         // pops the levels itself: C only pops when the current
                         // sub iterator is still the one that ran out
-                        let now = with_rii(o, |r| (r.level, sub_at(r, r.level))).unwrap();
-                        let same = now.0 == ending.0
-                            && match (&now.1, &ending.1) {
-                                (Some(a), Some(b)) => ZObj::ptr_eq(a, b),
-                                _ => false,
-                            };
-                        with_rii(o, |r| {
+                        let same = {
+                            let now = with_rii(o, |r| (r.level, sub_at(r, r.level))).unwrap();
+                            let same = now.0 == ending.0
+                                && match (&now.1, &ending.1) {
+                                    (Some(a), Some(b)) => ZObj::ptr_eq(a, b),
+                                    _ => false,
+                                };
+                            // release both borrowed objects before the pop: C
+                            // frees the sub object, then its wrapper
+                            drop(now);
+                            drop(ending);
+                            same
+                        };
+                        let popped = with_rii(o, |r| {
                             if !same || r.level <= 0 {
-                                return;
+                                return None;
                             }
-                            if let Some(its) = r.iterators.as_mut() {
-                                if let Some(it) = its.get_mut(r.level as usize) {
-                                    it.zobject = Zval::Undef;
-                                }
-                                // C reuses this slot: erealloc keeps level+1
-                                // entries after the decrement, then writes over it
-                                its.truncate(r.level as usize);
-                            }
+                            let it = r.iterators.as_mut()?.pop()?;
                             r.level -= 1;
-                        });
+                            Some(it)
+                        })
+                        .flatten();
+                        // C releases the sub object (running its destructor, so
+                        // its handle is freed) before the wrapper's handle
+                        if let Some(it) = popped {
+                            drop(it.zobject);
+                            vm.run_dtors();
+                            drop(it.h);
+                        }
                         continue 'outer;
                     }
                 }
@@ -2058,6 +2088,7 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                     if let Some(its) = r.iterators.as_mut() {
                         its.push(SubIterator {
                             zobject: Zval::Obj(child.clone()),
+                            h: Some(IterHandle::take()),
                             state: RS_START,
                         });
                         r.level += 1;
@@ -2183,6 +2214,7 @@ fn rii_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     with_rii(&this, |r| {
         r.iterators = Some(vec![SubIterator {
             zobject: target.clone(),
+            h: Some(IterHandle::take()),
             state: RS_START,
         }]);
         r.level = 0;
