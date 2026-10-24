@@ -1089,6 +1089,8 @@ impl NetSocket {
                     Ok(0) // non-blocking: 0 bytes, no notice
                 }
             }
+            // a non-blocking stream never polls: EWOULDBLOCK is a 0-byte write
+            Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) && !self.blocked => Ok(0),
             Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => {
                 self.timed_out = true;
                 Err(libc::EAGAIN) // the C reports the poll's EAGAIN
