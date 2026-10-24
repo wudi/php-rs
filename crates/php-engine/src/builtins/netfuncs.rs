@@ -1592,21 +1592,25 @@ fn stream_copy_to_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         // borrow the two streams separately: from and to may be the same stream
         let Some(chunk) = stream_of(vm, &from).and_then(|mut s| s.read_some(want, vm)) else {
-            break;
+            // streams.c:1822: a read error (a borked filter) is FAILURE
+            return Zval::Bool(false);
         };
         if chunk.is_empty() {
             break;
         }
-        let n = chunk.len();
         let Some(mut dst) = stream_of(vm, &to) else {
             return Zval::Bool(false);
         };
-        match dst.write(&chunk, vm) {
-            Some(k) => copied += k as i64,
-            None => return Zval::Bool(false),
+        let mut off = 0;
+        while off < chunk.len() {
+            match dst.write(&chunk[off..], vm) {
+                Some(k) if k > 0 => off += k,
+                _ => return Zval::Bool(false),
+            }
         }
+        copied += chunk.len() as i64;
         drop(dst);
-        if n < want {
+        if chunk.len() < want {
             break;
         }
     }
