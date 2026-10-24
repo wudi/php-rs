@@ -1252,7 +1252,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
     let call_args: Vec<Zval> = if variadic {
         args[1..].to_vec()
     } else {
-        match &obj {
+        match arg(args, 1) {
             Zval::Arr(a) => a.values().cloned().map(|v| v.deref()).collect(),
             _ => {
                 vm.arg_error("TypeError", 2, "must be of type array");
