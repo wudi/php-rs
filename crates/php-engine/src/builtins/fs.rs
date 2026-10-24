@@ -575,8 +575,26 @@ fn stat_of(md: &std::fs::Metadata) -> StatBuf {
     }
 }
 
-/// filestat.c:php_stat — `follow` is false for lstat.
-fn do_stat(vm: &mut Vm, path: &[u8], follow: bool) -> Option<StatBuf> {
+/// `PHP_STREAM_URL_STAT_*` (php_streams.h:452).
+const URL_STAT_LINK: i64 = 1;
+const URL_STAT_QUIET: i64 = 2;
+const URL_STAT_IGNORE_OPEN_BASEDIR: i64 = 4;
+
+/// filestat.c:php_stat — `flags` are the URL_STAT_* bits the operation passes
+/// to the wrapper (LINK is lstat).
+fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
+    let follow = flags & URL_STAT_LINK == 0;
+    // php_stat locates a wrapper first: a user wrapper's url_stat answers,
+    // and only the plain-files wrapper reaches the filesystem
+    if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
+        let mut us = super::userstream::new_wrapper(vm, &class, &None)?;
+        let fields = us.url_stat(vm, path, flags)?;
+        let b = fields_to_stat(&fields);
+        if follow {
+            vm.ext.stat_cache.insert(path.to_vec(), b);
+        }
+        return Some(b);
+    }
     let key = path.to_vec();
     if let Some(hit) = vm.ext.stat_cache.get(&key) {
         return Some(*hit);
@@ -594,6 +612,39 @@ fn do_stat(vm: &mut Vm, path: &[u8], follow: bool) -> Option<StatBuf> {
             Some(buf)
         }
         Err(_) => None,
+    }
+}
+
+/// The flag set php_stat uses: `stat()`/`lstat()` pass IGNORE_OPEN_BASEDIR,
+/// the existence and ability checks add QUIET.
+const STAT_PLAIN: i64 = URL_STAT_IGNORE_OPEN_BASEDIR;
+const STAT_CHECK: i64 = URL_STAT_QUIET | URL_STAT_IGNORE_OPEN_BASEDIR;
+const STAT_CHECK_LINK: i64 = STAT_CHECK | URL_STAT_LINK;
+
+/// The named fields of a wrapper's url_stat/stream_stat array, zero for the
+/// ones it left out (userspace.c fills a zeroed statbuf).
+fn fields_to_stat(fields: &[(String, i64)]) -> StatBuf {
+    let get = |n: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| *v)
+            .unwrap_or(0)
+    };
+    StatBuf {
+        dev: get("dev"),
+        ino: get("ino"),
+        mode: get("mode"),
+        nlink: get("nlink"),
+        uid: get("uid"),
+        gid: get("gid"),
+        rdev: get("rdev"),
+        size: get("size"),
+        atime: get("atime"),
+        mtime: get("mtime"),
+        ctime: get("ctime"),
+        blksize: get("blksize"),
+        blocks: get("blocks"),
     }
 }
 
@@ -629,10 +680,10 @@ impl StatBuf {
     }
 }
 
-fn stat_fn(name: &str, follow: bool) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
+fn stat_fn(name: &str, flags: i64) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
     move |vm, args| {
         let path = path_bytes(vm, &arg(args, 0));
-        match do_stat(vm, &path, follow) {
+        match do_stat(vm, &path, flags) {
             Some(b) => arr(b.to_array()),
             None => {
                 vm.warn(format!(
@@ -646,10 +697,10 @@ fn stat_fn(name: &str, follow: bool) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
 }
 
 fn stat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    stat_fn("stat", true)(vm, args)
+    stat_fn("stat", STAT_PLAIN)(vm, args)
 }
 fn lstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    stat_fn("lstat", false)(vm, args)
+    stat_fn("lstat", STAT_PLAIN | URL_STAT_LINK)(vm, args)
 }
 
 fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -663,29 +714,7 @@ fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let Some(fields) = us.stat(vm) else {
             return Zval::Bool(false);
         };
-        let get = |n: &str| {
-            fields
-                .iter()
-                .find(|(k, _)| k == n)
-                .map(|(_, v)| *v)
-                .unwrap_or(0)
-        };
-        let b = StatBuf {
-            dev: get("dev"),
-            ino: get("ino"),
-            mode: get("mode"),
-            nlink: get("nlink"),
-            uid: get("uid"),
-            gid: get("gid"),
-            rdev: get("rdev"),
-            size: get("size"),
-            atime: get("atime"),
-            mtime: get("mtime"),
-            ctime: get("ctime"),
-            blksize: get("blksize"),
-            blocks: get("blocks"),
-        };
-        return arr(b.to_array());
+        return arr(fields_to_stat(&fields).to_array());
     }
     let StreamData::File(f) = &s.data else {
         vm.warn("fstat(): stat failed");
@@ -702,7 +731,7 @@ fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn stat_field(vm: &mut Vm, args: &mut [Zval], name: &str, pick: fn(&StatBuf) -> i64) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    match do_stat(vm, &path, true) {
+    match do_stat(vm, &path, STAT_PLAIN) {
         Some(b) => Zval::Long(pick(&b)),
         None => {
             vm.warn(format!(
@@ -741,12 +770,12 @@ fn fileinode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn file_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    Zval::Bool(do_stat(vm, &path, true).is_some())
+    Zval::Bool(do_stat(vm, &path, STAT_CHECK).is_some())
 }
 
 fn type_check(vm: &mut Vm, args: &mut [Zval], want: fn(&StatBuf) -> bool) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    Zval::Bool(do_stat(vm, &path, true).is_some_and(|b| want(&b)))
+    Zval::Bool(do_stat(vm, &path, STAT_CHECK).is_some_and(|b| want(&b)))
 }
 
 const S_IFMT: i64 = 0o170000;
@@ -763,25 +792,52 @@ fn is_dir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn is_link(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // is_link uses lstat (filestat.c)
-    Zval::Bool(do_stat(vm, &path, false).is_some_and(|b| b.mode & S_IFMT == S_IFLNK))
+    Zval::Bool(do_stat(vm, &path, STAT_CHECK_LINK).is_some_and(|b| b.mode & S_IFMT == S_IFLNK))
 }
+/// The FS_IS_R/W/X checks (filestat.c:751): a plain file goes to access(2),
+/// any other wrapper is stat'ed and the mode bits decide.
+fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
+    if crate::builtins::streams::user_wrapper_class(vm, path).is_none() {
+        let full = abs_path(vm, path);
+        let c = cstring(&full);
+        return unsafe { libc::access(c.as_ptr(), which) } == 0;
+    }
+    let Some(b) = do_stat(vm, path, STAT_CHECK) else {
+        return false;
+    };
+    let mask = if b.uid as u32 == unsafe { libc::getuid() } {
+        match which {
+            libc::R_OK => 0o400,
+            libc::W_OK => 0o200,
+            _ => 0o100,
+        }
+    } else if b.gid as u32 == unsafe { libc::getgid() } {
+        match which {
+            libc::R_OK => 0o040,
+            libc::W_OK => 0o020,
+            _ => 0o010,
+        }
+    } else {
+        match which {
+            libc::R_OK => 0o004,
+            libc::W_OK => 0o002,
+            _ => 0o001,
+        }
+    };
+    b.mode & mask != 0
+}
+
 fn is_readable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    let full = abs_path(vm, &path);
-    let c = cstring(&full);
-    Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::R_OK) } == 0)
+    Zval::Bool(able_check(vm, &path, libc::R_OK))
 }
 fn is_writable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    let full = abs_path(vm, &path);
-    let c = cstring(&full);
-    Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+    Zval::Bool(able_check(vm, &path, libc::W_OK))
 }
 fn is_executable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    let full = abs_path(vm, &path);
-    let c = cstring(&full);
-    Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0)
+    Zval::Bool(able_check(vm, &path, libc::X_OK))
 }
 
 fn cstring(b: &[u8]) -> std::ffi::CString {
@@ -790,7 +846,7 @@ fn cstring(b: &[u8]) -> std::ffi::CString {
 
 fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    match do_stat(vm, &path, true) {
+    match do_stat(vm, &path, STAT_PLAIN | URL_STAT_LINK) {
         Some(b) => {
             let t = match b.mode & S_IFMT {
                 S_IFREG => "file",
@@ -984,28 +1040,7 @@ fn stat_path_quiet(vm: &mut Vm, path: &[u8], ctx: &Option<Zval>) -> Option<StatB
     if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
         let mut us = super::userstream::new_wrapper(vm, &class, ctx)?;
         let fields = us.url_stat(vm, path, 2)?;
-        let get = |n: &str| {
-            fields
-                .iter()
-                .find(|(k, _)| k == n)
-                .map(|(_, v)| *v)
-                .unwrap_or(0)
-        };
-        return Some(StatBuf {
-            dev: get("dev"),
-            ino: get("ino"),
-            mode: get("mode"),
-            nlink: get("nlink"),
-            uid: get("uid"),
-            gid: get("gid"),
-            rdev: get("rdev"),
-            size: get("size"),
-            atime: get("atime"),
-            mtime: get("mtime"),
-            ctime: get("ctime"),
-            blksize: get("blksize"),
-            blocks: get("blocks"),
-        });
+        return Some(fields_to_stat(&fields));
     }
     // streams.c:2031: an unknown scheme warns, then the plain-files wrapper
     // stats the whole URL as a path (and fails)
@@ -1175,7 +1210,7 @@ fn umask(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `relative_to` (the VM cwd when None). `CWD_FILEPATH` only follows the
 /// components that exist, so a nonexistent tail is kept verbatim; an empty
 /// path is an error.
-fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) -> Option<Vec<u8>> {
+pub(crate) fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) -> Option<Vec<u8>> {
     if path.is_empty() {
         return None;
     }
@@ -1332,9 +1367,10 @@ fn readlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn linkinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    match do_stat(vm, &path, false) {
-        Some(b) => Zval::Long(b.dev),
-        None => {
+    // link.c:100 is a bare VCWD_LSTAT: no wrapper is consulted
+    match std::fs::symlink_metadata(os_path(&abs_path(vm, &path))) {
+        Ok(md) => Zval::Long(stat_of(&md).dev),
+        Err(_) => {
             vm.warn(format!("linkinfo(): {}", os_error_text(libc::ENOENT)));
             Zval::Long(-1)
         }
