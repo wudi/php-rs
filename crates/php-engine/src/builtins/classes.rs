@@ -122,7 +122,9 @@ fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
 
 /// `ExposedDocComment::extractExposedComment`.
 fn exposed_doc(d: &ZStr) -> bool {
-    d.as_bytes().windows(31).any(|w| w == b"@genstubs-expose-comment-block")
+    d.as_bytes()
+        .windows(31)
+        .any(|w| w == b"@genstubs-expose-comment-block")
 }
 
 /// Compile and declare a builtin class from its stub.
@@ -254,7 +256,8 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
         return Some(r);
     }
     // `_reflection_write_property`: the `name`/`class` properties are read-only
-    if is_reflection_class(o.ce()) && (_name.as_bytes() == b"name" || _name.as_bytes() == b"class") {
+    if is_reflection_class(o.ce()) && (_name.as_bytes() == b"name" || _name.as_bytes() == b"class")
+    {
         vm.throw_error(
             "ReflectionException",
             format!(

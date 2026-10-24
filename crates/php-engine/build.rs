@@ -295,10 +295,8 @@ fn main() {
     out.push_str(&format!(
         "pub static STRICT_PROPERTIES: &[&str] = &{strict_properties:?};\n"
     ));
-    let mut consts_by_module: Vec<(&String, &String, &usize)> = const_modules
-        .iter()
-        .map(|(n, (m, i))| (n, m, i))
-        .collect();
+    let mut consts_by_module: Vec<(&String, &String, &usize)> =
+        const_modules.iter().map(|(n, (m, i))| (n, m, i)).collect();
     consts_by_module.sort_by_key(|(_, _, i)| **i);
     out.push_str("pub static CONST_MODULES: &[(&str, &str)] = &[\n");
     for (n, m, _) in &consts_by_module {

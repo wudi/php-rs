@@ -33,6 +33,7 @@ $o->PUBLIC = 3;
 ECHO $o->PUBLIC, "\n";
 ECHO (INT) '4', (STRING) 5, (ARRAY) 'x' === ['x'] ? 'y' : 'n', "\n";
 ECHO __CLASS__ === __class__ ? "magic\n" : "no\n";
+VAR_DUMP(__LINE__ === __line__);
 class C { CONST X = 1; PUBLIC STATIC $S = 2; }
 ECHO C::X, C::$S, "\n";
 VAR_DUMP((new ReflectionClass('ExtendsIterator'))->isInterface());

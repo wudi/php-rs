@@ -4305,7 +4305,11 @@ static CLASS_MOVE: &[(&str, &str, &str)] = &[
     ("Reflection", "ReflectionType", "ReflectionMethod"),
     ("Reflection", "ReflectionNamedType", "ReflectionMethod"),
     ("Reflection", "ReflectionUnionType", "ReflectionMethod"),
-    ("Reflection", "ReflectionIntersectionType", "ReflectionMethod"),
+    (
+        "Reflection",
+        "ReflectionIntersectionType",
+        "ReflectionMethod",
+    ),
     ("Reflection", "PropertyHookType", ""),
     ("standard", "Directory", ""),
 ];
@@ -4504,7 +4508,10 @@ fn rex_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 /// `_extension_string`.
 fn extension_string(vm: &mut Vm, m: &'static str, indent: &str) -> String {
-    let mut s = format!("{indent}Extension [ <persistent> extension #{} {m} ", module_number(m));
+    let mut s = format!(
+        "{indent}Extension [ <persistent> extension #{} {m} ",
+        module_number(m)
+    );
     match module_version(m) {
         Some(v) => s.push_str(&format!("version {v} ] {{\n")),
         None => s.push_str("version <no_version> ] {\n"),

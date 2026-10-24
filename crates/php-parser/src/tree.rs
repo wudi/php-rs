@@ -1893,10 +1893,10 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
 
     // Cases by leading symbol:
     if let Node::Term { lexeme } = first {
-        let t = ctx.tok_text(first);
+        let t = ctx.kw(first);
         let n_terms = c.len();
         let _ = lexeme;
-        return match (t, n_terms) {
+        return match (t.as_ref(), n_terms) {
             (b"list", _) => {
                 // T_LIST '(' array_pair_list ')' '=' expr
                 let items = array_pair_list(ctx, &c[2]);
@@ -2734,15 +2734,16 @@ fn constant(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 }
 
 fn magic_const(t: &[u8]) -> MagicConst {
-    match t {
-        b"__LINE__" => MagicConst::Line,
-        b"__FILE__" => MagicConst::File,
-        b"__DIR__" => MagicConst::Dir,
-        b"__TRAIT__" => MagicConst::Trait,
-        b"__METHOD__" => MagicConst::Method,
-        b"__FUNCTION__" => MagicConst::Function,
-        b"__PROPERTY__" => MagicConst::Property,
-        b"__NAMESPACE__" => MagicConst::Namespace,
+    // magic constants are case-insensitive (`__LINE__` / `__line__`)
+    match &t.to_ascii_lowercase()[..] {
+        b"__line__" => MagicConst::Line,
+        b"__file__" => MagicConst::File,
+        b"__dir__" => MagicConst::Dir,
+        b"__trait__" => MagicConst::Trait,
+        b"__method__" => MagicConst::Method,
+        b"__function__" => MagicConst::Function,
+        b"__property__" => MagicConst::Property,
+        b"__namespace__" => MagicConst::Namespace,
         _ => MagicConst::Class, // __CLASS__
     }
 }
