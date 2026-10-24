@@ -109,6 +109,8 @@ fn main() {
     let mut classes: BTreeMap<String, String> = BTreeMap::new();
     // declaration order, as `zend_register_internal_class` records it
     let mut class_order: Vec<String> = Vec::new();
+    // lowercase function name -> declaration order
+    let mut func_order: Vec<String> = Vec::new();
     // lowercase class/function name -> extension name
     let mut modules: BTreeMap<String, String> = BTreeMap::new();
     let mut not_serializable: Vec<String> = Vec::new();
@@ -198,6 +200,7 @@ fn main() {
                     .entry(full.to_ascii_lowercase())
                     .or_insert_with(|| module.clone());
                 funcs.entry(full.to_ascii_lowercase()).or_insert(snippet);
+                func_order.push(full.to_ascii_lowercase());
                 i = j + 1;
                 continue;
             }
@@ -265,6 +268,11 @@ fn main() {
     out.push_str("];\n");
     out.push_str("pub static CLASS_ORDER: &[&str] = &[\n");
     for n in &class_order {
+        out.push_str(&format!("    {n:?},\n"));
+    }
+    out.push_str("];\n");
+    out.push_str("pub static FUNC_ORDER: &[&str] = &[\n");
+    for n in &func_order {
         out.push_str(&format!("    {n:?},\n"));
     }
     out.push_str("];\n");

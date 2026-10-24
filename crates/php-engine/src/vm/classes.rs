@@ -245,9 +245,14 @@ impl Vm {
         let mut iface_names = decl.interfaces.clone();
         if decl.kind == php_ast::ClassKind::Enum {
             // `zend_enum_add_interfaces`: UnitEnum/BackedEnum go last
-            iface_names.push(ZStr::from("UnitEnum"));
-            if decl.enum_backing != 0 {
+            if decl.flags & cflags::INTERNAL != 0 && decl.enum_backing != 0 {
+                // `zend_register_internal_enum` implements BackedEnum only
                 iface_names.push(ZStr::from("BackedEnum"));
+            } else {
+                iface_names.push(ZStr::from("UnitEnum"));
+                if decl.enum_backing != 0 {
+                    iface_names.push(ZStr::from("BackedEnum"));
+                }
             }
         }
         for iname in &iface_names {
@@ -377,13 +382,18 @@ impl Vm {
             b.methods = p.methods.clone();
             b.interfaces = p.interfaces.clone();
         }
+        // `zend_do_inherit_interfaces`: an internal class appends the parent's
+        // interface list in reverse
+        if decl.flags & cflags::INTERNAL != 0 {
+            b.interfaces.reverse();
+        }
 
         // own properties (enums get readonly `name` / `value`)
         let mut own_props: Vec<(crate::compile::PropDecl, Option<ZStr>)> = Vec::new();
         if decl.kind == php_ast::ClassKind::Enum {
             let mk = |n: &str, ty: crate::types::TypeDecl| crate::compile::PropDecl {
                 name: ZStr::from(n),
-                flags: acc::PUBLIC | acc::READONLY,
+                flags: acc::PUBLIC | acc::PROTECTED_SET | acc::READONLY,
                 ty: Some(ty),
                 default: None,
                 hooks: [None, None],
@@ -612,8 +622,11 @@ impl Vm {
             }
             b.props.insert(pd.name.clone(), info);
         }
-        // `properties_info` is child-first (own props, then inherited ones)
-        b.props = own_first(b.props, |p: &Rc<PropInfo>| p.ce == id);
+        // `properties_info` is child-first (own props, then inherited ones);
+        // an internal class declares its own props after inheriting
+        if decl.flags & cflags::INTERNAL == 0 {
+            b.props = own_first(b.props, |p: &Rc<PropInfo>| p.ce == id);
+        }
 
         // own constants (+ interface constants)
         for c in &decl.consts {
@@ -748,11 +761,35 @@ impl Vm {
                 if pf.flags & acc::PRIVATE != 0 && pf.scope.is_some_and(|s| s != id) {
                     let mut f2 = (*f).clone();
                     f2.flags |= acc::CHANGED;
+                    // an override takes its declaration slot, not the inherited one
+                    b.methods.shift_remove(&lc);
                     b.methods.insert(lc, Rc::new(f2));
                     continue;
                 }
             }
+            b.methods.shift_remove(&lc);
             b.methods.insert(lc, f);
+        }
+
+        // a class with its own `__toString` implements Stringable: appended at
+        // compile time for user classes (`add_stringable_interface`), inserted
+        // first for internal ones (`do_register_internal_class`)
+        let own_tostring = decl
+            .methods
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(b"__tostring"));
+        if own_tostring
+            && decl.kind != php_ast::ClassKind::Trait
+            && !name.eq_ignore_ascii_case(b"Stringable")
+            && let Some(si) = self.find_class(b"Stringable")
+        {
+            if decl.flags & cflags::INTERNAL != 0 {
+                if !b.interfaces.iter().any(|y| y.id == si.id) {
+                    b.interfaces.insert(0, si);
+                }
+            } else if !ifaces.iter().any(|y| y.id == si.id) {
+                ifaces.push(si);
+            }
         }
 
         // `zend_do_implement_interfaces`: declared interfaces first (parent
@@ -804,7 +841,8 @@ impl Vm {
             }
         }
 
-        // enum builtin methods
+        // enum builtin methods; `zend_register_internal_enum` registers them
+        // before the interfaces are implemented, so they come first
         if decl.kind == php_ast::ClassKind::Enum {
             crate::builtins::enums::add_enum_methods(
                 self,
@@ -812,6 +850,14 @@ impl Vm {
                 id,
                 decl.enum_backing != 0,
             );
+            if decl.flags & cflags::INTERNAL != 0 {
+                for n in ["cases", "from", "tryfrom"] {
+                    let k = ZStr::from(n);
+                    if let Some(f) = b.methods.shift_remove(&k) {
+                        b.methods.insert(k, f);
+                    }
+                }
+            }
         }
 
         // abstract checks

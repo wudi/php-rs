@@ -100,7 +100,15 @@ impl<'a> Ctx<'a> {
             .iter()
             .rfind(|t| t.kind == php_lexer::TokenKind::DocComment)?;
         let start = self.tokens[..i].iter().rposition(|t| t.start == d.start)?;
+        // commas and brackets inside an attribute group are not separators
+        let mut attr = 0usize;
         for t in &self.tokens[start + 1..] {
+            match t.kind {
+                php_lexer::TokenKind::Attribute => attr += 1,
+                php_lexer::TokenKind::Char(b'[') if attr > 0 => attr += 1,
+                php_lexer::TokenKind::Char(b']') if attr > 0 => attr -= 1,
+                _ => {}
+            }
             if matches!(
                 t.kind,
                 php_lexer::TokenKind::Char(b'}') | php_lexer::TokenKind::Namespace
@@ -109,7 +117,7 @@ impl<'a> Ctx<'a> {
             }
             // a `,` in a declaration list (`public $a, $b;`) means an earlier
             // element already took the comment
-            if t.kind == php_lexer::TokenKind::Char(b',') {
+            if attr == 0 && t.kind == php_lexer::TokenKind::Char(b',') {
                 return None;
             }
             let consumer = matches!(

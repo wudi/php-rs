@@ -120,6 +120,11 @@ fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
     }
 }
 
+/// `ExposedDocComment::extractExposedComment`.
+fn exposed_doc(d: &ZStr) -> bool {
+    d.as_bytes().windows(31).any(|w| w == b"@genstubs-expose-comment-block")
+}
+
 /// Compile and declare a builtin class from its stub.
 pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     let src = stubs::class_stub(lc)?;
@@ -197,6 +202,21 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         })
         .collect();
     d.methods = methods;
+    // gen_stub stores only `@genstubs-expose-comment-block` docblocks
+    d.doc = d.doc.take().filter(|d| exposed_doc(d));
+    for m in &mut d.methods {
+        let m = Rc::make_mut(m);
+        m.doc = m.doc.take().filter(|d| exposed_doc(d));
+    }
+    for p in &mut d.props {
+        p.doc = p.doc.take().filter(|d| exposed_doc(d));
+    }
+    for c in &mut d.consts {
+        c.doc = c.doc.take().filter(|d| exposed_doc(d));
+    }
+    for c in &mut d.cases {
+        c.doc = c.doc.take().filter(|d| exposed_doc(d));
+    }
     let d = Rc::new(d);
     vm.pending_builtin = builtin;
     let ce = vm.declare_class(&d, true);

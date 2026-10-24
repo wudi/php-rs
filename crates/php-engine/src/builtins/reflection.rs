@@ -475,12 +475,19 @@ fn rc_get_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     };
     let mut out = ZArray::new();
-    for f in ce.methods.values() {
+    // `_addmethod`: internal functions come from the hash in insertion order,
+    // user functions are listed own-first, then each ancestor's
+    let internal = ce.flags & cflags::INTERNAL != 0;
+    let mut methods: Vec<Rc<Func>> = ce.methods.values().cloned().collect();
+    if !internal {
+        methods.sort_by_key(|f| f.scope != Some(ce.id));
+    }
+    for f in methods {
         if f.flags & acc::PRIVATE != 0 && f.scope != Some(ce.id) {
             continue;
         }
-        if method_matches(f, filter) {
-            out.push(method_object(vm, ce.clone(), f.clone()));
+        if method_matches(&f, filter) {
+            out.push(method_object(vm, ce.clone(), f));
         }
     }
     let obj = data(&this(vm), |d| d.obj.clone());
@@ -2848,6 +2855,24 @@ fn escape_str(s: &[u8]) -> String {
     }
     String::from_utf8_lossy(&o).into_owned()
 }
+/// Escaping gen_stub's pretty printer produces for a double-quoted literal.
+fn arginfo_escape(v: &[u8]) -> String {
+    let mut o = String::new();
+    for &c in v {
+        match c {
+            b'\n' => o.push_str("\\n"),
+            b'\r' => o.push_str("\\r"),
+            b'\t' => o.push_str("\\t"),
+            0x0c => o.push_str("\\f"),
+            0x0b => o.push_str("\\v"),
+            b'\\' => o.push_str("\\\\"),
+            b'"' => o.push_str("\\\""),
+            c if c < 0x20 || c > 0x7e => o.push_str(&format!("\\x{c:02X}")),
+            c => o.push(c as char),
+        }
+    }
+    o
+}
 fn visibility(f: u32) -> &'static str {
     match f & acc::PPP_MASK {
         acc::PUBLIC => "public",
@@ -2887,10 +2912,20 @@ fn param_string(f: &Func, i: usize) -> String {
                 (Some(e), text) => s.push_str(&default_text(e, None, text.as_deref())),
                 _ => s.push_str("NULL"),
             }
+        } else if let Some(Zval::Str(v)) = p.default.as_ref().and_then(|e| match e {
+            crate::constexpr::CExpr::Lit(v) => Some(v),
+            _ => None,
+        }) {
+            // arginfo `default_value` is a double-quoted PHP literal
+            s.push('"');
+            s.push_str(&arginfo_escape(v));
+            s.push('"');
         } else {
-            match &p.default_text {
-                Some(t) => s.push_str(t),
-                None => s.push_str("<default>"),
+            // `UNKNOWN` has no arginfo `default_value` (gen_stub's
+            // `hasProperDefaultValue`)
+            match p.default_text.as_deref() {
+                Some(t) if t != "UNKNOWN" => s.push_str(t),
+                _ => s.push_str("<default>"),
             }
         }
     }
@@ -2981,7 +3016,9 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
         ));
     }
     // `_function_parameter_string`: only emitted when the function has arg_info
-    if !f.params.is_empty() {
+    // `_function_parameter_string`: an internal function always has arg_info,
+    // a user one only when it declares parameters or a return type
+    if !f.params.is_empty() || !f.is_user() || f.ret_type.is_some() {
         s.push_str(&format!(
             "\n{indent}  - Parameters [{}] {{\n",
             f.params.len()
@@ -3009,17 +3046,52 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
     s.push_str("}\n");
     s
 }
-/// The nearest ancestor declaring the same method (`fptr->common.prototype`).
+/// `fptr->common.prototype` (`do_inheritance_check_on_method`): the parent
+/// entry's own prototype, else the parent itself; each interface that declares
+/// the method overrides it (`zend_duplicate_function`).
 fn prototype_of(f: &Func) -> Option<Rc<ClassEntry>> {
-    let id = f.scope?;
-    let mut cur = crate::class::class_by_id(id).parent.clone();
-    while let Some(c) = cur {
-        if let Some(m) = method(&c, &f.name.to_ascii_lowercase()) {
-            return m.scope.map(crate::class::class_by_id);
-        }
-        cur = c.parent.clone();
+    let ce = crate::class::class_by_id(f.scope?);
+    let p = prototype_in(&ce, &f.name.to_ascii_lowercase(), 0);
+    // constructors only have a prototype when it is abstract
+    if f.flags & acc::CTOR != 0 && p.as_ref().is_some_and(|c| !c.is_abstract()) {
+        return None;
     }
-    None
+    p
+}
+fn prototype_in(ce: &Rc<ClassEntry>, lc: &ZStr, depth: u32) -> Option<Rc<ClassEntry>> {
+    if depth > 32 {
+        return None;
+    }
+    let m = method(ce, lc.as_bytes())?;
+    let mut proto = if m.scope == Some(ce.id) {
+        // declared here: the nearest ancestor entry decides
+        let mut cur = ce.parent.clone();
+        let mut found = None;
+        while let Some(c) = cur {
+            if let Some(pm) = method(&c, lc.as_bytes()) {
+                if pm.flags & acc::PRIVATE == 0 || pm.is_abstract() {
+                    found = prototype_in(&c, lc, depth + 1)
+                        .or_else(|| pm.scope.map(crate::class::class_by_id));
+                }
+                break;
+            }
+            cur = c.parent.clone();
+        }
+        found
+    } else {
+        // inherited: the copy keeps the declaring entry's prototype
+        ce.parent
+            .as_ref()
+            .and_then(|p| prototype_in(p, lc, depth + 1))
+            .or_else(|| m.scope.map(crate::class::class_by_id))
+    };
+    for ic in &ce.interfaces {
+        if ic.methods.contains_key(lc) {
+            proto = prototype_in(ic, lc, depth + 1)
+                .or_else(|| ic.methods[lc].scope.map(crate::class::class_by_id));
+        }
+    }
+    proto
 }
 fn func_module(vm: &mut Vm, f: &Func) -> Option<&'static str> {
     let _ = vm;
@@ -4210,21 +4282,62 @@ fn rex_get_version(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return Zval::Null;
     };
-    // the running build reports versions only for the extensions it knows
-    if m == "Core" || m == "standard" {
-        return Zval::Null;
+    // every module of the running build carries PHP's version
+    match module_version(m) {
+        Some(v) => Zval::from(v),
+        None => Zval::Null,
     }
-    Zval::Null
+}
+/// `module->version` (`NO_VERSION_YET` renders as NULL).
+fn module_version(m: &str) -> Option<&'static str> {
+    match m {
+        "Core" | "standard" | "Reflection" | "SPL" | "date" | "pcre" | "json" | "mbstring"
+        | "iconv" | "hash" | "random" | "curl" | "sockets" | "filter" | "ctype" | "tokenizer"
+        | "uri" | "session" => Some(super::constants::PHP_VERSION),
+        _ => None,
+    }
+}
+/// Classes php-src's MINIT registers in a different order than its stub file
+/// (`EG(class_table)` order is what `getClassNames` reports): `(module, name,
+/// before)` — an empty `before` appends.
+static CLASS_MOVE: &[(&str, &str, &str)] = &[
+    ("Reflection", "ReflectionParameter", "ReflectionMethod"),
+    ("Reflection", "ReflectionType", "ReflectionMethod"),
+    ("Reflection", "ReflectionNamedType", "ReflectionMethod"),
+    ("Reflection", "ReflectionUnionType", "ReflectionMethod"),
+    ("Reflection", "ReflectionIntersectionType", "ReflectionMethod"),
+    ("Reflection", "PropertyHookType", ""),
+    ("standard", "Directory", ""),
+];
+/// Builtin classes of `m` in registration order.
+fn module_classes(vm: &mut Vm, m: &str) -> Vec<Rc<ClassEntry>> {
+    let mut names: Vec<&str> = super::stubs::class_order()
+        .iter()
+        .copied()
+        .filter(|n| super::stubs::module_name(&n.to_ascii_lowercase().into_bytes()) == Some(m))
+        .collect();
+    for (_, name, before) in CLASS_MOVE.iter().filter(|(module, _, _)| *module == m) {
+        let Some(pos) = names.iter().position(|n| n == name) else {
+            continue;
+        };
+        let n = names.remove(pos);
+        match names.iter().position(|x| x == before) {
+            Some(p) => names.insert(p, n),
+            None => names.push(n),
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|n| vm.find_class_noload(n.to_ascii_lowercase().as_bytes()))
+        .collect()
 }
 fn rex_get_class_names(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return empty();
     };
     let mut out = ZArray::new();
-    for c in vm.classes.values() {
-        if c.is_internal() && super::stubs::module_name(c.lcname.as_bytes()) == Some(m) {
-            out.push(Zval::Str(c.name.clone()));
-        }
+    for c in module_classes(vm, m) {
+        out.push(Zval::Str(c.name.clone()));
     }
     Zval::arr(out)
 }
@@ -4232,14 +4345,8 @@ fn rex_get_classes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return empty();
     };
-    let names: Vec<Rc<ClassEntry>> = vm
-        .classes
-        .values()
-        .filter(|c| c.is_internal() && super::stubs::module_name(c.lcname.as_bytes()) == Some(m))
-        .cloned()
-        .collect();
     let mut out = ZArray::new();
-    for c in names {
+    for c in module_classes(vm, m) {
         let obj = class_object(vm, c.clone());
         out.set(Key::Str(c.name.clone()), obj);
     }
@@ -4249,16 +4356,14 @@ fn rex_get_functions(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return empty();
     };
-    let names: Vec<Rc<Func>> = vm
-        .functions
-        .values()
-        .filter(|f| {
-            !f.is_user() && super::stubs::module_name(&f.name.to_ascii_lowercase()) == Some(m)
-        })
-        .cloned()
-        .collect();
     let mut out = ZArray::new();
-    for f in names {
+    for n in super::stubs::func_order() {
+        if super::stubs::module_name(n.as_bytes()) != Some(m) {
+            continue;
+        }
+        let Some(f) = vm.find_function(n.as_bytes()) else {
+            continue;
+        };
         let name = f.name.clone();
         let Some(o) = reflection_object(vm, b"reflectionfunction") else {
             continue;
@@ -4273,9 +4378,325 @@ fn rex_get_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return empty();
     };
-    let _ = m;
-    Zval::arr(ZArray::new())
+    let mut out = ZArray::new();
+    for (name, module) in super::stubs::const_order() {
+        if *module != m {
+            continue;
+        }
+        if let Some(v) = vm.lookup_constant(name.as_bytes(), true) {
+            out.set(Key::Str(ZStr::from(*name)), v);
+        }
+    }
+    Zval::arr(out)
 }
+fn rex_get_ini_entries(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(m) = data(&this(vm), |d| d.ext) else {
+        return empty();
+    };
+    let mut out = ZArray::new();
+    for (name, module) in INI_MODULES {
+        if *module != m {
+            continue;
+        }
+        // a directive declared with a NULL default has no value at all
+        // (`ini_entry->value == NULL`); `ini_get` still reports ""
+        let unset = NULL_INI_DEFAULTS.contains(name);
+        let v = match vm.ini.get(name.as_bytes()) {
+            Some(v) if !unset => Zval::Str(v.clone()),
+            _ => match super::errfuncs::ini_default(name.as_bytes()) {
+                Some(d) if !unset => Zval::from(d),
+                _ => Zval::Null,
+            },
+        };
+        out.set(Key::Str(ZStr::from(*name)), v);
+    }
+    Zval::arr(out)
+}
+/// INI directives whose `STD_PHP_INI_ENTRY` default is NULL.
+static NULL_INI_DEFAULTS: &[&str] = &[
+    "error_reporting",
+    "unserialize_callback_func",
+    "sys_temp_dir",
+    "error_log",
+    "user_agent",
+    "from",
+    "open_basedir",
+    "error_prepend_string",
+    "error_append_string",
+    "auto_prepend_file",
+    "auto_append_file",
+    "mbstring.detect_order",
+    "mbstring.http_input",
+    "mbstring.http_output",
+    "mbstring.internal_encoding",
+    "internal_encoding",
+    "input_encoding",
+    "output_encoding",
+    "assert.callback",
+    "output_handler",
+    "doc_root",
+    "upload_tmp_dir",
+    "user_dir",
+    "request_order",
+    "browscap",
+    "sendmail_from",
+    "mail.force_extra_parameters",
+    "mail.log",
+    "zend.script_encoding",
+    "fiber.stack_size",
+    "mbstring.substitute_character",
+    "filter.default_flags",
+];
+fn rex_get_dependencies(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(m) = data(&this(vm), |d| d.ext) else {
+        return empty();
+    };
+    let mut out = ZArray::new();
+    for (module, dep, rel) in DEP_RELS {
+        if *module == m {
+            out.set(Key::Str(ZStr::from(*dep)), Zval::from(*rel));
+        }
+    }
+    Zval::arr(out)
+}
+fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(m) = data(&this(vm), |d| d.ext) else {
+        return Zval::Null;
+    };
+    // `php_info_print_module`: the module name, then its MINFO table
+    let text = match m {
+        "Reflection" => format!("\n{m}\n\nReflection => enabled\n"),
+        "date" => {
+            let tz = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
+            let mut t = format!(
+                "\n{m}\n\ndate/time support => enabled\ntimelib version => 2022.17\n\
+                 \"Olson\" Timezone Database Version => 2026.3\nTimezone Database => internal\n\
+                 Default timezone => {tz}\n\nDirective => Local Value => Master Value\n"
+            );
+            for d in [
+                "date.timezone",
+                "date.default_latitude",
+                "date.default_longitude",
+                "date.sunset_zenith",
+                "date.sunrise_zenith",
+            ] {
+                let v = vm
+                    .ini
+                    .get(d.as_bytes())
+                    .map(|v| v.to_string_lossy().to_string())
+                    .or_else(|| super::errfuncs::ini_default(d.as_bytes()).map(String::from))
+                    .unwrap_or_default();
+                t.push_str(&format!("{d} => {v} => {v}\n"));
+            }
+            t
+        }
+        _ => return Zval::Null,
+    };
+    vm.output_write(text.as_bytes());
+    Zval::Null
+}
+fn rex_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(m) = data(&this(vm), |d| d.ext) else {
+        return Zval::Null;
+    };
+    let s = extension_string(vm, m, "");
+    print_string(vm, s)
+}
+/// `_extension_string`.
+fn extension_string(vm: &mut Vm, m: &'static str, indent: &str) -> String {
+    let mut s = format!("{indent}Extension [ <persistent> extension #{} {m} ", module_number(m));
+    match module_version(m) {
+        Some(v) => s.push_str(&format!("version {v} ] {{\n")),
+        None => s.push_str("version <no_version> ] {\n"),
+    }
+    let deps: Vec<&(&str, &str, &str)> = DEP_RELS.iter().filter(|d| d.0 == m).collect();
+    if !deps.is_empty() {
+        s.push_str("\n  - Dependencies {\n");
+        for (_, dep, rel) in deps {
+            s.push_str(&format!("{indent}    Dependency [ {dep} ({rel}) ]\n"));
+        }
+        s.push_str(&format!("{indent}  }}\n"));
+    }
+    let mut ini = String::new();
+    for (name, module) in INI_MODULES {
+        if *module != m {
+            continue;
+        }
+        let set = vm.ini.get(name.as_bytes()).cloned();
+        let cur = match &set {
+            Some(v) => Some(v.clone()),
+            None => super::errfuncs::ini_default(name.as_bytes()).map(ZStr::from),
+        };
+        ini.push_str(&format!("    {indent}Entry [ {name} <ALL> ]\n"));
+        match &cur {
+            Some(v) => {
+                ini.push_str(&format!("    {indent}  Current = '"));
+                ini.push_str(&v.to_string_lossy());
+                ini.push_str("'\n");
+            }
+            None => ini.push_str(&format!("    {indent}  Current = ''\n")),
+        }
+        // a directive set at runtime also reports its registered default
+        if set.is_some()
+            && let Some(d) = super::errfuncs::ini_default(name.as_bytes())
+        {
+            ini.push_str(&format!("    {indent}  Default = '{d}'\n"));
+        }
+        ini.push_str(&format!("    {indent}}}\n"));
+    }
+    if !ini.is_empty() {
+        s.push_str("\n  - INI {\n");
+        s.push_str(&ini);
+        s.push_str(&format!("{indent}  }}\n"));
+    }
+    let consts: Vec<(&str, &str)> = super::stubs::const_order()
+        .iter()
+        .filter(|(_, module)| *module == m)
+        .copied()
+        .collect();
+    let mut cs = String::new();
+    let mut n = 0;
+    for (name, _) in &consts {
+        let Some(v) = vm.lookup_constant(name.as_bytes(), true) else {
+            continue;
+        };
+        cs.push_str(&const_string(name, &v, "    "));
+        n += 1;
+    }
+    if n > 0 {
+        s.push_str(&format!("\n  - Constants [{n}] {{\n"));
+        s.push_str(&cs);
+        s.push_str(&format!("{indent}  }}\n"));
+    }
+    let mut funcs = String::new();
+    for name in super::stubs::func_order() {
+        if super::stubs::module_name(name.as_bytes()) != Some(m) {
+            continue;
+        }
+        let Some(f) = vm.find_function(name.as_bytes()) else {
+            continue;
+        };
+        if funcs.is_empty() {
+            funcs.push_str("\n  - Functions {\n");
+        }
+        funcs.push_str(&function_string(vm, &f, None, "    "));
+    }
+    if !funcs.is_empty() {
+        s.push_str(&funcs);
+        s.push_str(&format!("{indent}  }}\n"));
+    }
+    let classes = module_classes(vm, m);
+    if !classes.is_empty() {
+        let mut cs = String::new();
+        for c in &classes {
+            cs.push('\n');
+            cs.push_str(&class_string(vm, c, None, "    "));
+        }
+        s.push_str(&format!("\n  - Classes [{}] {{", classes.len()));
+        s.push_str(&cs);
+        s.push_str(&format!("{indent}  }}\n"));
+    }
+    s.push_str(&format!("{indent}}}\n"));
+    s
+}
+/// `module->module_number` (the MINIT registration index of the reference build).
+fn module_number(m: &str) -> i64 {
+    match m {
+        "Core" => 0,
+        "date" => 1,
+        "pcre" => 4,
+        "standard" => 29,
+        "SPL" => 30,
+        "Reflection" => 47,
+        _ => 0,
+    }
+}
+/// `_const_string`.
+fn const_string(name: &str, v: &Zval, indent: &str) -> String {
+    let ty = zval_type_name(v);
+    let text = match v {
+        Zval::Arr(_) => "Array".to_string(),
+        _ => zval_text(v),
+    };
+    format!("{indent}Constant [ <persistent> {ty} {name} ] {{ {text} }}\n")
+}
+/// `module->deps` (`zend_module_dep`) of the extensions we provide.
+static DEP_RELS: &[(&str, &str, &str)] = &[
+    ("standard", "uri", "Required"),
+    ("standard", "session", "Optional"),
+    ("SPL", "json", "Required"),
+    ("mbstring", "pcre", "Required"),
+    ("session", "spl", "Optional"),
+];
+/// `(ini directive, module)` in `EG(ini_directives)` order.
+static INI_MODULES: &[(&str, &str)] = &[
+    ("highlight.comment", "Core"),
+    ("highlight.default", "Core"),
+    ("highlight.html", "Core"),
+    ("highlight.keyword", "Core"),
+    ("highlight.string", "Core"),
+    ("display_errors", "Core"),
+    ("log_errors", "Core"),
+    ("html_errors", "Core"),
+    ("implicit_flush", "Core"),
+    ("arg_separator.output", "Core"),
+    ("output_buffering", "Core"),
+    ("default_charset", "Core"),
+    ("internal_encoding", "Core"),
+    ("input_encoding", "Core"),
+    ("output_encoding", "Core"),
+    ("error_log", "Core"),
+    ("sys_temp_dir", "Core"),
+    ("include_path", "Core"),
+    ("max_execution_time", "Core"),
+    ("open_basedir", "Core"),
+    ("variables_order", "Core"),
+    ("error_append_string", "Core"),
+    ("error_prepend_string", "Core"),
+    ("max_memory_limit", "Core"),
+    ("memory_limit", "Core"),
+    ("precision", "Core"),
+    ("disable_functions", "Core"),
+    ("allow_url_fopen", "Core"),
+    ("syslog.facility", "Core"),
+    ("syslog.ident", "Core"),
+    ("syslog.filter", "Core"),
+    ("error_reporting", "Core"),
+    ("fatal_error_backtraces", "Core"),
+    ("zend.assertions", "Core"),
+    ("zend.enable_gc", "Core"),
+    ("zend.exception_ignore_args", "Core"),
+    ("zend.exception_string_param_max_len", "Core"),
+    ("zend.max_allowed_stack_size", "Core"),
+    ("zend.reserved_stack_size", "Core"),
+    ("unserialize_max_depth", "standard"),
+    ("user_agent", "standard"),
+    ("from", "standard"),
+    ("default_socket_timeout", "standard"),
+    ("auto_detect_line_endings", "standard"),
+    ("assert.active", "standard"),
+    ("assert.exception", "standard"),
+    ("date.timezone", "date"),
+    ("pcre.backtrack_limit", "pcre"),
+    ("pcre.recursion_limit", "pcre"),
+    ("pcre.jit", "pcre"),
+    ("mbstring.language", "mbstring"),
+    ("mbstring.detect_order", "mbstring"),
+    ("mbstring.http_input", "mbstring"),
+    ("mbstring.http_output", "mbstring"),
+    ("mbstring.internal_encoding", "mbstring"),
+    ("mbstring.substitute_character", "mbstring"),
+    ("mbstring.encoding_translation", "mbstring"),
+    ("mbstring.http_output_conv_mimetypes", "mbstring"),
+    ("mbstring.strict_detection", "mbstring"),
+    ("mbstring.regex_stack_limit", "mbstring"),
+    ("mbstring.regex_retry_limit", "mbstring"),
+    ("session.save_handler", "session"),
+    ("curl.cainfo", "curl"),
+    ("iconv.input_encoding", "iconv"),
+    ("iconv.output_encoding", "iconv"),
+    ("iconv.internal_encoding", "iconv"),
+];
 
 // ---- ReflectionGenerator / ReflectionFiber / ReflectionConstant -------------------------------
 
@@ -4613,6 +5034,10 @@ pub static REFLECTION_EXTENSION: BuiltinClass = BuiltinClass {
         ("getclasses", rex_get_classes),
         ("getfunctions", rex_get_functions),
         ("getconstants", rex_get_constants),
+        ("getinientries", rex_get_ini_entries),
+        ("getdependencies", rex_get_dependencies),
+        ("info", rex_info),
+        ("__tostring", rex_to_string),
     ],
     create: Some(create),
     no_new: false,
