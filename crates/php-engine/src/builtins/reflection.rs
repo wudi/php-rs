@@ -414,6 +414,29 @@ fn rc_get_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 /// `_addmethod` filter test.
+/// Inverse of [`zend_flags`]: a user-supplied `ZEND_ACC_*` filter.
+fn from_zend_flags(m: u32) -> u32 {
+    let mut f = 0;
+    for (zend, ours) in [
+        (zf::PUBLIC, acc::PUBLIC),
+        (zf::PROTECTED, acc::PROTECTED),
+        (zf::PRIVATE, acc::PRIVATE),
+        (zf::STATIC, acc::STATIC),
+        (zf::FINAL, acc::FINAL),
+        (zf::ABSTRACT, acc::ABSTRACT),
+        (zf::READONLY, acc::READONLY),
+        (zf::VIRTUAL, acc::VIRTUAL),
+        (zf::PUBLIC_SET, acc::PUBLIC_SET),
+        (zf::PROTECTED_SET, acc::PROTECTED_SET),
+        (zf::PRIVATE_SET, acc::PRIVATE_SET),
+    ] {
+        if m & zend != 0 {
+            f |= ours;
+        }
+    }
+    f
+}
+
 fn method_matches(f: &Func, filter: u32) -> bool {
     f.flags & filter != 0
 }
@@ -423,7 +446,7 @@ fn rc_get_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let filter = match arg(args, 0) {
         Zval::Null => acc::PPP_MASK | acc::ABSTRACT | acc::FINAL | acc::STATIC,
-        Zval::Long(l) => l as u32,
+        Zval::Long(l) => from_zend_flags(l as u32),
         _ => {
             vm.arg_error("TypeError", 1, "must be of type ?int");
             return Zval::Null;
@@ -775,13 +798,24 @@ fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     );
     Zval::Null
 }
-fn rc_get_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_properties(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
+    };
+    let filter = match arg(args, 0) {
+        Zval::Null => acc::PPP_MASK | acc::STATIC,
+        Zval::Long(l) => from_zend_flags(l as u32),
+        _ => {
+            vm.arg_error("TypeError", 1, "must be of type ?int");
+            return Zval::Null;
+        }
     };
     let mut out = ZArray::new();
     for (name, p) in &ce.props {
         if p.flags & acc::PRIVATE != 0 && p.ce != ce.id {
+            continue;
+        }
+        if p.flags & filter == 0 {
             continue;
         }
         out.push(property_object(
@@ -790,6 +824,18 @@ fn rc_get_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             name.clone(),
             Some(p.clone()),
         ));
+    }
+    // `_adddynproperty`: dynamic properties of the reflected instance
+    if filter & acc::PUBLIC != 0
+        && let Some(o) = data(&this(vm), |d| d.obj.clone())
+        && let Some(dyns) = o.dyn_props.borrow().as_ref()
+    {
+        for k in dyns.iter().filter_map(|(k, _)| match k {
+            Key::Str(s) => Some(s.clone()),
+            Key::Int(_) => None,
+        }) {
+            out.push(property_object(vm, ce.clone(), k, None));
+        }
     }
     Zval::arr(out)
 }
@@ -3484,30 +3530,31 @@ fn reflection_get_modifier_names(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let push = |out: &mut ZArray, s: &str| {
         out.push(Zval::Str(ZStr::from_slice(s.as_bytes())));
     };
-    if m & (acc::ABSTRACT | acc::IMPLICIT_ABSTRACT) != 0 {
+    // the argument is a ZEND_ACC_* bitfield (see `zend_flags`)
+    if m & zf::ABSTRACT != 0 {
         push(&mut out, "abstract");
     }
-    if m & acc::FINAL != 0 {
+    if m & zf::FINAL != 0 {
         push(&mut out, "final");
     }
-    if m & acc::VIRTUAL != 0 {
+    if m & zf::VIRTUAL != 0 {
         push(&mut out, "virtual");
     }
-    match m & acc::PPP_MASK {
-        acc::PUBLIC => push(&mut out, "public"),
-        acc::PRIVATE => push(&mut out, "private"),
-        acc::PROTECTED => push(&mut out, "protected"),
+    match m & zf::PPP_MASK {
+        zf::PUBLIC => push(&mut out, "public"),
+        zf::PRIVATE => push(&mut out, "private"),
+        zf::PROTECTED => push(&mut out, "protected"),
         _ => {}
     }
-    match m & PPP_SET_MASK {
-        acc::PROTECTED_SET => push(&mut out, "protected(set)"),
-        acc::PRIVATE_SET => push(&mut out, "private(set)"),
+    match m & zf::PPP_SET_MASK {
+        zf::PROTECTED_SET => push(&mut out, "protected(set)"),
+        zf::PRIVATE_SET => push(&mut out, "private(set)"),
         _ => {}
     }
-    if m & acc::STATIC != 0 {
+    if m & zf::STATIC != 0 {
         push(&mut out, "static");
     }
-    if m & (acc::READONLY | cflags::READONLY) != 0 {
+    if m & (zf::READONLY | 65536) != 0 {
         push(&mut out, "readonly");
     }
     Zval::arr(out)

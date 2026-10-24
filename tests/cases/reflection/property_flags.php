@@ -46,3 +46,8 @@ try {
 } catch (Error $e) {
     echo $e->getMessage(), "\n";
 }
+$rc = new ReflectionClass('C');
+echo count($rc->getProperties(0)), " ", count($rc->getProperties(ReflectionProperty::IS_PUBLIC)), " ",
+    count($rc->getProperties(ReflectionProperty::IS_VIRTUAL)), "\n";
+echo implode(",", Reflection::getModifierNames(ReflectionMethod::IS_STATIC | ReflectionMethod::IS_PUBLIC)), "\n";
+echo implode(",", Reflection::getModifierNames(ReflectionProperty::IS_VIRTUAL)), "\n";
