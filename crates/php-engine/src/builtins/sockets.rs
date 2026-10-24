@@ -813,6 +813,7 @@ fn stream_get_transports(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("stream_set_blocking", stream_set_blocking),
+    ("socket_set_blocking", stream_set_blocking),
     ("stream_set_timeout", stream_set_timeout),
     ("stream_get_transports", stream_get_transports),
     ("stream_socket_client", stream_socket_client),
