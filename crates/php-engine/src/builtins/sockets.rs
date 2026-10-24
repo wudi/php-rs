@@ -346,7 +346,7 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     // unix paths are the whole remainder (xp_socket.c's AF_UNIX branch)
     let (host, port) = if matches!(fam, Family::Unix | Family::UnixDgram) {
-        (rest.to_vec(), 0)
+        (unix_name(vm, rest), 0)
     } else {
         match net::parse_host_port(rest, true) {
             Ok(hp) => hp,
@@ -405,6 +405,27 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `stream_socket_server` (streamsfuncs.c).  transports.c calls BIND and then
 /// LISTEN; each failure text becomes the `(Unknown error)`-style suffix.
+/// `parse_unix_address` (xp_socket.c:588): a path-based unix name is cut to
+/// sun_path minus its NUL (103 on macOS) with an E_NOTICE; an abstract name
+/// (leading NUL) may use the whole array.
+fn unix_name(vm: &mut Vm, name: &[u8]) -> Vec<u8> {
+    let sun = std::mem::size_of::<libc::sockaddr_un>()
+        - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let max = if name.first() == Some(&0) {
+        sun
+    } else {
+        sun - 1
+    };
+    if name.len() > max {
+        let f = vm.current_function_name();
+        vm.notice(format!(
+            "{f}(): socket path exceeded the maximum allowed length of {max} bytes and was truncated"
+        ));
+        return name[..max].to_vec();
+    }
+    name.to_vec()
+}
+
 fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let addr = vm.zval_to_bytes_silent(&arg(args, 0));
     let flags = if has_arg(args, 3) {
@@ -440,7 +461,7 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return make_stream(vm, Sock::None, &addr, fam.label(), ctx, false);
     }
     let (host, port) = if matches!(fam, Family::Unix | Family::UnixDgram) {
-        (rest.to_vec(), 0)
+        (unix_name(vm, rest), 0)
     } else {
         match net::parse_host_port(rest, true) {
             Ok(hp) => hp,
@@ -737,7 +758,7 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
         }
     };
     let (h, p) = if matches!(fam, Family::Unix | Family::UnixDgram) {
-        (rest.to_vec(), 0)
+        (unix_name(vm, rest), 0)
     } else {
         match net::parse_host_port(rest, true) {
             Ok(hp) => hp,
