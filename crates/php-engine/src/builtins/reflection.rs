@@ -2814,22 +2814,31 @@ fn zval_type_name(v: &Zval) -> &'static str {
 fn default_text(e: &crate::constexpr::CExpr, value: Option<&Zval>, text: Option<&str>) -> String {
     use crate::constexpr::CExpr;
     if let Some(v) = value {
-        match v {
-            Zval::Arr(a) => return array_text(a),
-            Zval::Obj(o) => {
-                if o.ce().is_enum() {
-                    return o.class_name().to_string_lossy();
-                }
-                return format!("object({})", o.class_name().to_string_lossy());
-            }
-            _ => return scalar_text(v),
-        }
+        return format_value(v);
     }
     match e {
         // `format_default_value` renders a literal zval itself (`null` → `NULL`)
-        CExpr::Lit(v) => scalar_text(v),
+        CExpr::Lit(v) => format_value(v),
         CExpr::Array(_) => text.map(|t| t.replace("\n", "")).unwrap_or_default(),
         _ => text.unwrap_or_default().to_string(),
+    }
+}
+/// `format_default_value`: scalars, enum cases, arrays (recursive), objects.
+fn format_value(v: &Zval) -> String {
+    match v {
+        Zval::Arr(a) => array_text(a),
+        // `smart_str_append_zval`: an enum case renders `Class::Case` (slot 0
+        // holds the case name)
+        Zval::Obj(o) if o.ce().is_enum() => match o.props.borrow().first() {
+            Some(Zval::Str(n)) => format!(
+                "{}::{}",
+                o.class_name().to_string_lossy(),
+                n.to_string_lossy()
+            ),
+            _ => o.class_name().to_string_lossy().to_string(),
+        },
+        Zval::Obj(o) => format!("object({})", o.class_name().to_string_lossy()),
+        _ => scalar_text(v),
     }
 }
 fn array_text(a: &ZArray) -> String {
@@ -2839,16 +2848,13 @@ fn array_text(a: &ZArray) -> String {
         .all(|(i, (k, _))| matches!(k, Key::Int(n) if *n == i as i64));
     let mut parts = Vec::new();
     for (k, v) in a.iter() {
-        let vs = match v.deref() {
-            Zval::Arr(sub) => array_text(&sub),
-            other => scalar_text(&other),
-        };
+        let vs = format_value(&v.deref());
         if list {
             parts.push(vs);
         } else {
             let ks = match k {
                 Key::Int(n) => n.to_string(),
-                Key::Str(s) => format!("'{}'", s.to_string_lossy()),
+                Key::Str(s) => format!("'{}'", escape_str(s)),
             };
             parts.push(format!("{ks} => {vs}"));
         }
@@ -2867,15 +2873,23 @@ fn scalar_text(v: &Zval) -> String {
         _ => zval_text(v),
     }
 }
+/// `smart_str_append_escaped`: control chars, `\\` and >126 escape; `'` does not.
 fn escape_str(s: &[u8]) -> String {
-    let mut o = Vec::new();
+    let mut o = String::new();
     for &c in s {
-        if c == b'\'' || c == b'\\' {
-            o.push(b'\\');
+        match c {
+            b'\n' => o.push_str("\\n"),
+            b'\r' => o.push_str("\\r"),
+            b'\t' => o.push_str("\\t"),
+            0x0c => o.push_str("\\f"),
+            0x0b => o.push_str("\\v"),
+            b'\\' => o.push_str("\\\\"),
+            0x1b => o.push_str("\\e"),
+            c if c < 0x20 || c > 0x7e => o.push_str(&format!("\\x{c:02X}")),
+            c => o.push(c as char),
         }
-        o.push(c);
     }
-    String::from_utf8_lossy(&o).into_owned()
+    o
 }
 /// Escaping gen_stub's pretty printer produces for a double-quoted literal.
 fn arginfo_escape(v: &[u8]) -> String {
