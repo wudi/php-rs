@@ -713,20 +713,22 @@ fn iterator_to_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             vm.iterate_object(&o, &mut |vm, k, v| {
                 if preserve {
                     match k {
-                        Zval::Long(i) => {
-                            out.set(Key::Int(i), v);
-                        }
-                        Zval::Str(s) => {
-                            out.set(Key::from_zstr(&s), v);
-                        }
-                        Zval::Null => {
-                            out.set(Key::Str(ZStr::empty()), v);
-                        }
-                        Zval::Bool(b) => {
-                            out.set(Key::Int(b as i64), v);
-                        }
-                        Zval::Double(d) => {
-                            out.set(Key::Int(d as i64), v);
+                        Zval::Long(_)
+                        | Zval::Str(_)
+                        | Zval::Null
+                        | Zval::Bool(_)
+                        | Zval::Double(_) => {
+                            // zend_symtable_update: the key goes through
+                            // zval_get_long / the null-offset deprecation
+                            match vm.dim_to_key(&k, crate::vm::execute::DimCtx::Write) {
+                                Some(key) => {
+                                    out.set(key, v);
+                                }
+                                None => {
+                                    bad = true;
+                                    return false;
+                                }
+                            }
                         }
                         other => {
                             vm.type_error(format!(
