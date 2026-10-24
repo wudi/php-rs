@@ -2261,11 +2261,12 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
     if f.is_user()
         && let Some(oa) = f.op_array()
     {
+        // the declaration's end line, not the last statement's
         s.push_str(&format!(
             "{indent}  @@ {} {} - {}\n",
             oa.filename.to_string_lossy(),
             oa.line_start,
-            oa.line_end
+            f.line_end
         ));
     }
     // `_function_parameter_string`: only emitted when the function has arg_info
