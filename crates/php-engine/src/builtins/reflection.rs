@@ -1730,14 +1730,21 @@ fn rprop_has_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.has_default))
 }
 fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    const MSG: &str = "ReflectionProperty::getDefaultValue() for a property without a default value is deprecated, use ReflectionProperty::hasDefaultValue() to check if the default value exists";
     let Some(p) = get_prop(&this(vm)) else {
+        // dynamic property: no property_info at all
+        vm.deprecated(MSG);
         return Zval::Null;
     };
     match &p.default {
         Some(e) => vm
             .eval_const_expr(e, Some(&crate::class::class_by_id(p.ce)), None)
             .unwrap_or(Zval::Null),
-        None => Zval::Null,
+        None if p.has_default => Zval::Null,
+        None => {
+            vm.deprecated(MSG);
+            Zval::Null
+        }
     }
 }
 fn rprop_attrs(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -1996,6 +2003,7 @@ pub static REFLECTION_METHOD: BuiltinClass = BuiltinClass {
         ("hasprototype", rm_has_prototype),
         ("getprototype", rm_get_prototype),
         ("isdestructor", rm_is_destructor),
+        ("setaccessible", set_accessible),
     ],
     create: Some(create),
     no_new: false,
@@ -2091,6 +2099,7 @@ pub static REFLECTION_PROPERTY: BuiltinClass = BuiltinClass {
         ("getattributes", rprop_attrs),
         ("getdoccomment", doc_comment),
         ("__tostring", rprop_to_string),
+        ("setaccessible", set_accessible),
     ],
     create: Some(create),
     no_new: false,
@@ -3350,6 +3359,14 @@ fn rm_get_prototype(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             f.name.to_string_lossy()
         ),
     );
+    Zval::Null
+}
+/// `setAccessible()` has had no effect since PHP 8.1; the `#[\Deprecated]`
+/// attribute on the stub produces the notice.
+fn set_accessible(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    if !matches!(arg(args, 0), Zval::Bool(_)) {
+        vm.arg_error("TypeError", 1, "must be of type bool");
+    }
     Zval::Null
 }
 fn rm_is_destructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
