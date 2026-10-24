@@ -689,10 +689,12 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
         set_ref(args, 3, Zval::Str(ZStr::from("")));
         return v;
     }
-    // fsockopen is the xport client without a context argument, so the wrapper
-    // starts from the default context and honours its socket/ssl options
-    let ctx = crate::builtins::context::default_context(vm);
-    let ctx = (!matches!(ctx, Zval::Null)).then_some(ctx);
+    // fsockopen passes context=NULL (fsock.c:111): the stream only sees a
+    // context when the script set a default one (no resource is allocated)
+    let ctx = vm
+        .default_context
+        .clone()
+        .filter(|c| !matches!(c, Zval::Null));
     let (fam, tls, rest) = match split_tls(&name) {
         Ok(x) => x,
         Err(e) => {
