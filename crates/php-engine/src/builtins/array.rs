@@ -299,8 +299,16 @@ fn array_slice(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let end = match len {
         None => n,
-        Some(l) if l < 0 => (n + l).max(off),
-        Some(l) => (off + l).min(n),
+        Some(l) if l < 0 => (n.saturating_add(l)).max(off),
+        // array.c:3990 compares offset+length as unsigned, so a huge length
+        // clamps to the end instead of overflowing
+        Some(l) => {
+            if (off as u64).wrapping_add(l as u64) > n as u64 {
+                n
+            } else {
+                off + l
+            }
+        }
     };
     let mut out = ZArray::new();
     for (i, (k, v)) in a.iter().enumerate() {
