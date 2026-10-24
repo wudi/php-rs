@@ -490,6 +490,11 @@ impl Stream {
                 // plain_wrapper.c:466: EINTR is retried once, transient errors
                 // are not errors, anything else notices unless suppressed
                 let code = e.raw_os_error().unwrap_or(0);
+                // plain_wrapper.c:463: a transient error (EAGAIN/EWOULDBLOCK on
+                // a non-blocking pipe) is not an error at all
+                if code == libc::EAGAIN || code == libc::EWOULDBLOCK {
+                    return Ok(0);
+                }
                 if code != libc::EINTR && !suppress_read_notice(&self.data) {
                     let fname = vm.current_function_name();
                     vm.notice(format!(
