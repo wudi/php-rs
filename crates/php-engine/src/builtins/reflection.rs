@@ -3078,9 +3078,9 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
             f.line_end
         ));
     }
-    // `_function_parameter_string`: only emitted when the function has arg_info;
-    // the synthesized closure `__invoke` (USER_ARG_INFO, no args) has none
-    let has_arg_info = !f.params.is_empty() || f.ret_type.is_some() || (f.flags & acc::USER_ARG_INFO == 0);
+    // `_function_parameter_string`: `arg_info` is NULL when there are no
+    // parameters and no return type
+    let has_arg_info = !f.params.is_empty() || f.ret_type.is_some();
     if has_arg_info {
         s.push_str(&format!(
             "\n{indent}  - Parameters [{}] {{\n",
@@ -3281,14 +3281,7 @@ fn property_string(vm: &mut Vm, p: &Rc<PropInfo>, name: Option<&ZStr>, indent: &
             }
         };
         s.push_str(" = ");
-        s.push_str(
-            &v.as_ref()
-                .map(|v| match &v {
-                    Zval::Arr(a) => array_text(a),
-                    other => scalar_text(other),
-                })
-                .unwrap_or_else(|| "NULL".into()),
-        );
+        s.push_str(&v.as_ref().map(format_value).unwrap_or_else(|| "NULL".into()));
     }
     if p.has_hooks() {
         s.push_str(" {");
