@@ -455,25 +455,40 @@ fn rc_new_instance_without_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::Obj(vm.instantiate_raw(&ce))
 }
-fn rc_get_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_constants(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
+    let filter = match arg(args, 0) {
+        Zval::Null => acc::PPP_MASK,
+        Zval::Long(l) => l as u32,
+        _ => {
+            vm.arg_error("TypeError", 1, "must be of type ?int");
+            return Zval::Null;
+        }
+    };
     let mut out = ZArray::new();
-    for (name, _) in constants_of(&ce) {
-        if let Some(value) = vm.class_constant_scoped(&ce, &name, None, true) {
+    for (name, k) in constants_of(&ce) {
+        if k.flags & filter == 0 {
+            continue;
+        }
+        if let Some(value) = vm.const_value(&ce, &k) {
             out.set(Key::Str(name), value);
         }
     }
     Zval::arr(out)
 }
-/// Class constants in child-first declaration order (`getReflectionConstants`).
+/// Class constants in child-first declaration order (`CE_CONSTANTS_TABLE`:
+/// private constants of ancestors are not inherited).
 fn constants_of(ce: &Rc<ClassEntry>) -> Vec<(ZStr, Rc<ClassConst>)> {
     let mut out = Vec::new();
     let mut current = Some(ce.clone());
     while let Some(c) = current {
         for (name, k) in &c.consts {
-            if k.ce == c.id && !out.iter().any(|(n, _)| n == name) {
+            if k.ce == c.id
+                && (c.id == ce.id || k.flags & acc::PRIVATE == 0)
+                && !out.iter().any(|(n, _)| n == name)
+            {
                 out.push((name.clone(), k.clone()));
             }
         }
@@ -489,12 +504,23 @@ fn constant_object(vm: &mut Vm, ce: Rc<ClassEntry>, name: ZStr, k: Rc<ClassConst
     data(&o, |d| d.k = Some((ce, k)));
     Zval::Obj(o)
 }
-fn rc_get_reflection_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_reflection_constants(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
+    let filter = match arg(args, 0) {
+        Zval::Null => acc::PPP_MASK,
+        Zval::Long(l) => l as u32,
+        _ => {
+            vm.arg_error("TypeError", 1, "must be of type ?int");
+            return Zval::Null;
+        }
+    };
     let mut out = ZArray::new();
     for (name, k) in constants_of(&ce) {
+        if k.flags & filter == 0 {
+            continue;
+        }
         out.push(constant_object(vm, ce.clone(), name, k));
     }
     Zval::arr(out)
