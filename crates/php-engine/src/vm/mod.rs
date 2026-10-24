@@ -207,6 +207,13 @@ pub struct Constant {
     pub value: Zval,
     /// defined by the engine (persistent) vs user
     pub internal: bool,
+    /// declared name with the namespace part canonicalized (the hashtable key
+    /// lowercases it; `ReflectionConstant::getName` needs the real spelling)
+    pub name: ZStr,
+    /// `zend_constant.filename`: the file a user constant was defined in
+    pub filename: Option<ZStr>,
+    /// `zend_constant.attributes`
+    pub attrs: Vec<crate::func::AttrDecl>,
 }
 
 /// Output buffer level (`ob_start`).
@@ -491,8 +498,31 @@ impl Vm {
 
     /// `zend_deprecated_constant` at the current location.
     pub fn deprecated_constant(&mut self, name: &[u8]) {
-        let Some((since, message)) = crate::builtins::stubs::deprecated_const(name) else {
-            return;
+        let entry = self
+            .constants
+            .get(name)
+            .or_else(|| {
+                name.iter().rposition(|&c| c == b'\\').and_then(|p| {
+                    let mut k = name[..p].to_ascii_lowercase();
+                    k.extend_from_slice(&name[p..]);
+                    self.constants.get(k.as_slice())
+                })
+            })
+            .cloned();
+        let (since, message, user) = match &entry {
+            Some(c) => {
+                let Some((since, message)) = crate::vm::classes::deprecation_suffix(&c.attrs)
+                else {
+                    return;
+                };
+                (since, message, !c.internal)
+            }
+            None => {
+                let Some((since, message)) = crate::builtins::stubs::deprecated_const(name) else {
+                    return;
+                };
+                (since.to_string(), message.to_string(), false)
+            }
         };
         let mut msg = b"Constant ".to_vec();
         msg.extend_from_slice(name);
@@ -506,7 +536,12 @@ impl Vm {
             msg.extend_from_slice(message.as_bytes());
         }
         let (file, line) = self.current_location();
-        self.error_at_bytes(crate::vm::errors::E::DEPRECATED, &msg, file, line);
+        let level = if user {
+            crate::vm::errors::E::USER_DEPRECATED
+        } else {
+            crate::vm::errors::E::DEPRECATED
+        };
+        self.error_at_bytes(level, &msg, file, line);
     }
 
     pub fn lookup_constant(&mut self, name: &[u8], silent: bool) -> Option<Zval> {
@@ -534,19 +569,41 @@ impl Vm {
     }
 
     pub fn define_constant(&mut self, name: ZStr, value: Zval, internal: bool) -> bool {
+        self.define_constant_ex(name, value, internal, Vec::new())
+    }
+
+    /// `zend_register_constant`: the namespace part of the key is lowercased,
+    /// the constant's own name keeps its case.
+    pub fn define_constant_ex(
+        &mut self,
+        name: ZStr,
+        value: Zval,
+        internal: bool,
+        attrs: Vec<crate::func::AttrDecl>,
+    ) -> bool {
         let key = match name.iter().rposition(|&c| c == b'\\') {
             Some(p) => {
                 let mut k = name[..p].to_ascii_lowercase();
                 k.extend_from_slice(&name[p..]);
                 ZStr::new(k)
             }
-            None => name,
+            None => name.clone(),
         };
         if self.constants.contains_key(&key) {
             return false;
         }
+        let filename = (!internal).then(|| self.current_location().0);
         self.constant_order.push(key.clone());
-        self.constants.insert(key, Constant { value, internal });
+        self.constants.insert(
+            key,
+            Constant {
+                value,
+                internal,
+                name,
+                filename,
+                attrs,
+            },
+        );
         true
     }
 

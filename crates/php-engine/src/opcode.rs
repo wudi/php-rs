@@ -357,6 +357,8 @@ pub struct OpArray {
     pub statics: Vec<StaticVarDecl>,
     /// constant expressions referenced by ops (RECV_INIT defaults, ...)
     pub cexprs: Vec<CExpr>,
+    /// `#[...]` of a top-level `const` declaration, indexed like `cexprs`
+    pub const_attrs: Vec<Vec<crate::func::AttrDecl>>,
     /// nested declarations referenced by Declare* ops
     pub funcs: Vec<Rc<crate::func::Func>>,
     pub classes: Vec<Rc<crate::compile::ClassDecl>>,

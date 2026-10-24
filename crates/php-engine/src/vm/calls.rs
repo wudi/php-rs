@@ -270,6 +270,15 @@ impl Vm {
                 Some(c)
             }
             MethodLookup::NotFound => {
+                // object handlers may still answer (`zend_closure_get_method`)
+                if let Some(f) =
+                    crate::builtins::classes::get_method_hook(self, o, &ZStr::from_slice(name))
+                {
+                    let mut c = Call::new(f);
+                    c.this = Some(o.clone());
+                    c.called_scope = Some(ce);
+                    return Some(c);
+                }
                 let mut m = b"Call to undefined method ".to_vec();
                 m.extend_from_slice(&ce.name);
                 m.extend_from_slice(b"::");

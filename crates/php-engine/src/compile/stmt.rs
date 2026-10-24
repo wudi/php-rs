@@ -303,13 +303,18 @@ impl<'e> Compiler<'e> {
                     let ce = self.compile_const_expr(&it.value)?;
                     let n = self.lit(Zval::Str(full));
                     let idx = self.add_cexpr(ce);
-                    self.emit_ext(
+                    let attrs = self.compile_attrs(&it.attrs)?;
+                    self.cur().const_attrs.push(attrs);
+                    let ai = (self.cur().const_attrs.len() - 1) as u32;
+                    let at = self.emit_ext(
                         Opcode::DeclareConst,
                         n,
                         Operand::Unused,
                         Operand::Unused,
                         idx,
                     );
+                    // `const_attrs` index (DeclareConst has no jump target)
+                    self.cur().ops[at].jmp = ai;
                 }
                 Ok(())
             }

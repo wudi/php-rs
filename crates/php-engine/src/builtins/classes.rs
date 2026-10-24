@@ -234,6 +234,16 @@ fn is_reflection_class(ce: &crate::class::ClassEntry) -> bool {
 
 // ---- hook dispatch (all default to "not handled") -------------------------------------------
 
+/// `zend_closure_get_method`: a closure object answers `__invoke` from its
+/// own function, which the class table does not contain.
+pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::func::Func>> {
+    let _ = vm;
+    if o.ce().lcname.as_bytes() == b"closure" && name.as_bytes().eq_ignore_ascii_case(b"__invoke") {
+        return super::reflection::closure_invoke_func(o);
+    }
+    None
+}
+
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
     if let Some(v) = super::datetime::read_property(vm, o, _name) {
         return Some(v);

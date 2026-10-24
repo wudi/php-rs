@@ -979,7 +979,12 @@ impl Vm {
                     return;
                 };
                 let Zval::Str(name) = name else { return };
-                if !self.define_constant(name.clone(), v, false) {
+                let attrs = oa
+                    .const_attrs
+                    .get(op.jmp as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                if !self.define_constant_ex(name.clone(), v, false, attrs) {
                     self.warn(format!(
                         "Constant {} already defined",
                         name.to_string_lossy()

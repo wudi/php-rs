@@ -39,9 +39,10 @@ pub fn module_names() -> &'static [&'static str] {
 
 /// Extension a top-level stub constant belongs to.
 pub fn const_module(name: &[u8]) -> Option<&'static str> {
+    // CONST_MODULES keeps declaration order (ReflectionExtension listing), so
+    // it is not sorted by name: scan it
     let k = std::str::from_utf8(name).ok()?;
-    let i = CONST_MODULES.binary_search_by(|(n, _)| (*n).cmp(k)).ok()?;
-    Some(CONST_MODULES[i].1)
+    CONST_MODULES.iter().find(|(n, _)| *n == k).map(|(_, m)| *m)
 }
 
 /// Builtin classes in stub declaration order (the order `ReflectionExtension`

@@ -104,6 +104,9 @@ pub struct UseItem {
 pub struct ConstItem {
     pub name: Bytes,
     pub value: Expr,
+    /// `#[...]` on a top-level `const` statement (Zend attaches one list to
+    /// the whole declaration)
+    pub attrs: Vec<Attribute>,
 }
 
 #[derive(Clone, PartialEq, Debug)]

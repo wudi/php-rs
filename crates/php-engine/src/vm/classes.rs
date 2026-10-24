@@ -1569,25 +1569,9 @@ impl Vm {
 
     /// `zend_deprecated_class_constant` for a `#[\Deprecated]` constant.
     fn deprecated_class_constant(&mut self, c: &ClassConst, name: &[u8]) {
-        let Some(a) = c
-            .attrs
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
-        else {
+        let Some((since, message)) = deprecation_suffix(&c.attrs) else {
             return;
         };
-        let mut since = String::new();
-        let mut message = String::new();
-        for (i, (k, v)) in a.args.iter().enumerate() {
-            let CExpr::Lit(Zval::Str(s)) = v else {
-                continue;
-            };
-            match (k.as_ref().map(|k| k.to_string_lossy()).as_deref(), i) {
-                (Some("since"), _) | (None, 1) => since = s.to_string_lossy(),
-                (Some("message"), _) | (None, 0) => message = s.to_string_lossy(),
-                _ => {}
-            }
-        }
         let mut msg = format!(
             "Constant {}::{} is deprecated",
             class_by_id(c.ce).name.to_string_lossy(),
@@ -1778,4 +1762,25 @@ pub(crate) fn build_magic(methods: &IndexMap<ZStr, Rc<Func>>) -> Magic {
 #[allow(dead_code)]
 fn _unused(c: &ClassEntry) -> &'static str {
     kind_name_cap(c)
+}
+
+/// `get_deprecation_suffix_from_attribute`: `(since, message)` of a
+/// `#[\Deprecated]` attribute; `None` when the attribute is absent.
+pub(crate) fn deprecation_suffix(attrs: &[crate::func::AttrDecl]) -> Option<(String, String)> {
+    let a = attrs
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))?;
+    let mut since = String::new();
+    let mut message = String::new();
+    for (i, (k, v)) in a.args.iter().enumerate() {
+        let CExpr::Lit(Zval::Str(s)) = v else {
+            continue;
+        };
+        match (k.as_ref().map(|k| k.to_string_lossy()).as_deref(), i) {
+            (Some("since"), _) | (None, 1) => since = s.to_string_lossy(),
+            (Some("message"), _) | (None, 0) => message = s.to_string_lossy(),
+            _ => {}
+        }
+    }
+    Some((since, message))
 }

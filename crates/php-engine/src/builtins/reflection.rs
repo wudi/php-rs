@@ -149,7 +149,7 @@ fn method(ce: &ClassEntry, name: &[u8]) -> Option<Rc<Func>> {
 }
 /// `zend_get_closure_invoke_method`: an internal `__invoke` carrying the
 /// closure's own signatures. Not an entry in `Closure`'s method table.
-fn closure_invoke_func(o: &ZObj) -> Option<Rc<Func>> {
+pub(crate) fn closure_invoke_func(o: &ZObj) -> Option<Rc<Func>> {
     let f = Vm::closure_data(o, |d| d.func.clone())?;
     let ce = o.ce().clone();
     let mut inv = (*f).clone();
@@ -157,6 +157,10 @@ fn closure_invoke_func(o: &ZObj) -> Option<Rc<Func>> {
     inv.scope = Some(ce.id);
     inv.flags =
         acc::PUBLIC | (f.flags & (acc::RETURN_REFERENCE | acc::VARIADIC | acc::HAS_RETURN_TYPE));
+    // `zend_get_closure_invoke_method` sets it for every user closure body
+    if f.is_user() {
+        inv.flags |= acc::USER_ARG_INFO;
+    }
     inv.body = FuncBody::Builtin(super::funcs::closure_invoke);
     Some(Rc::new(inv))
 }
@@ -372,6 +376,8 @@ fn attrs(vm: &mut Vm, xs: &[AttrDecl]) -> Zval {
                 value,
             );
         }
+        // `reflection_attribute_factory` sets the `name` property
+        set_slot(&o, 0, Zval::Str(a.name.clone()));
         data(&o, |d| d.attr = Some((a.name.clone(), Rc::new(args))));
         out.push(Zval::Obj(o));
     }
@@ -1226,7 +1232,12 @@ fn rm_construct_with(
         );
         return Zval::Null;
     };
-    let found = lookup_method(&ce, method_name, orig_obj.as_ref());
+    // `instantiate_reflection_method` uses `zend_get_closure_invoke_method`
+    // only for an object argument; otherwise the function table decides
+    let found = match orig_obj {
+        Some(_) => lookup_method(&ce, method_name, orig_obj.as_ref()),
+        None => method(&ce, &method_name.to_ascii_lowercase()),
+    };
     let Some(f) = found else {
         vm.throw_error(
             "ReflectionException",
@@ -3078,9 +3089,13 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
             f.line_end
         ));
     }
-    // `_function_parameter_string`: `arg_info` is NULL when there are no
-    // parameters and no return type
-    let has_arg_info = !f.params.is_empty() || f.ret_type.is_some();
+    // `_function_parameter_string`: internal arginfo is always allocated
+    // (gen_stub emits an empty block); user functions have `arg_info == NULL`
+    // when they declare neither parameters nor a return type, and the
+    // synthesized closure `__invoke` is USER_ARG_INFO
+    let has_arg_info = !f.params.is_empty()
+        || f.ret_type.is_some()
+        || (!f.is_user() && f.flags & acc::USER_ARG_INFO == 0);
     if has_arg_info {
         s.push_str(&format!(
             "\n{indent}  - Parameters [{}] {{\n",
@@ -3164,7 +3179,8 @@ fn func_module(vm: &mut Vm, f: &Func) -> Option<&'static str> {
         Some(id) => {
             let ce = crate::class::class_by_id(id);
             // the synthesized closure `__invoke` has `module = 0`
-            if ce.lcname.as_bytes() == b"closure" && f.name.as_bytes().eq_ignore_ascii_case(b"__invoke")
+            if ce.lcname.as_bytes() == b"closure"
+                && f.name.as_bytes().eq_ignore_ascii_case(b"__invoke")
             {
                 return None;
             }
@@ -3281,7 +3297,11 @@ fn property_string(vm: &mut Vm, p: &Rc<PropInfo>, name: Option<&ZStr>, indent: &
             }
         };
         s.push_str(" = ");
-        s.push_str(&v.as_ref().map(format_value).unwrap_or_else(|| "NULL".into()));
+        s.push_str(
+            &v.as_ref()
+                .map(format_value)
+                .unwrap_or_else(|| "NULL".into()),
+        );
     }
     if p.has_hooks() {
         s.push_str(" {");
@@ -4833,31 +4853,50 @@ fn rconst_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
     };
-    let key = match name.iter().rposition(|&c| c == b'\\') {
+    // `zend_register_constant`'s key: a leading `\` is dropped and the
+    // namespace part is lowercased
+    let src = name.strip_prefix(b"\\").unwrap_or(&name);
+    let key = match src.iter().rposition(|&c| c == b'\\') {
+        Some(p) => {
+            let mut k = src[..p].to_ascii_lowercase();
+            k.extend_from_slice(&src[p..]);
+            ZStr::new(k)
+        }
+        None => ZStr::from_slice(src),
+    };
+    let Some(c) = vm.constants.get(&key).cloned() else {
+        if super::constants::lazy_constant(vm, &name).is_none() {
+            vm.throw_error(
+                "ReflectionException",
+                format!("Constant \"{}\" does not exist", name.to_string_lossy()),
+            );
+        }
+        return Zval::Null;
+    };
+    let o = this(vm);
+    // the `name` property keeps the argument; `getName` reports the
+    // registered spelling (`const_->name`)
+    set_slot(&o, 0, Zval::Str(name.clone()));
+    data(&o, |d| d.gconst = Some(c.name.clone()));
+    Zval::Null
+}
+/// The registered constant behind this reflection object.
+fn rconst_entry(vm: &Vm) -> Option<crate::vm::Constant> {
+    let name = data(&this(vm), |d| d.gconst.clone())?;
+    match name.iter().rposition(|&c| c == b'\\') {
         Some(p) => {
             let mut k = name[..p].to_ascii_lowercase();
             k.extend_from_slice(&name[p..]);
-            ZStr::new(k)
+            vm.constants.get(k.as_slice()).cloned()
         }
-        None => name.clone(),
-    };
-    if !vm.constants.contains_key(&key) && super::constants::lazy_constant(vm, &name).is_none() {
-        vm.throw_error(
-            "ReflectionException",
-            format!("Constant \"{}\" does not exist", name.to_string_lossy()),
-        );
-        return Zval::Null;
+        None => vm.constants.get(&name).cloned(),
     }
-    let o = this(vm);
-    set_slot(&o, 0, Zval::Str(name.clone()));
-    data(&o, |d| d.gconst = Some(name));
-    Zval::Null
 }
 fn rconst_get_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    let Some(name) = data(&this(vm), |d| d.gconst.clone()) else {
+    let Some(c) = rconst_entry(vm) else {
         return Zval::Null;
     };
-    vm.lookup_constant(&name, false).unwrap_or(Zval::Null)
+    c.value
 }
 fn rconst_get_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     data(&this(vm), |d| d.gconst.clone())
@@ -4865,8 +4904,14 @@ fn rconst_get_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         .unwrap_or(Zval::Null)
 }
 fn rconst_is_deprecated(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    let _ = vm;
-    Zval::Bool(false)
+    let Some(c) = rconst_entry(vm) else {
+        return Zval::Bool(false);
+    };
+    let name = c.name.as_bytes().to_vec();
+    Zval::Bool(
+        crate::vm::classes::deprecation_suffix(&c.attrs).is_some()
+            || super::stubs::deprecated_const(&name).is_some(),
+    )
 }
 
 // ---- ReflectionEnum / ReflectionEnumUnitCase / ReflectionFiber ---------------------------------
@@ -5024,12 +5069,43 @@ fn rconst_get_namespace_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
 }
 fn rconst_get_file_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    let _ = vm;
-    Zval::Bool(false)
+    match rconst_entry(vm).and_then(|c| c.filename) {
+        Some(f) => Zval::Str(f),
+        None => Zval::Bool(false),
+    }
+}
+/// `reflection_constant_find_ext`: user constants have no module.
+fn rconst_module(vm: &Vm) -> Option<Option<&'static str>> {
+    let c = rconst_entry(vm)?;
+    if !c.internal {
+        return Some(None);
+    }
+    // STDIN/STDOUT/STDERR are registered by the CLI SAPI (module 0)
+    if matches!(c.name.as_bytes(), b"STDIN" | b"STDOUT" | b"STDERR") {
+        return Some(Some("Core"));
+    }
+    Some(super::stubs::const_module(c.name.as_bytes()))
 }
 fn rconst_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    let _ = vm;
-    Zval::Bool(false)
+    match rconst_module(vm) {
+        Some(Some(m)) => Zval::Str(ZStr::from_slice(m.as_bytes())),
+        _ => Zval::Bool(false),
+    }
+}
+/// `reflection_extension_factory` for a module name.
+fn extension_object(vm: &mut Vm, m: &'static str) -> Zval {
+    let Some(o) = reflection_object(vm, b"reflectionextension") else {
+        return Zval::Null;
+    };
+    set_slot(&o, 0, Zval::Str(ZStr::from_slice(m.as_bytes())));
+    data(&o, |d| d.ext = Some(m));
+    Zval::Obj(o)
+}
+fn rconst_get_extension(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    match rconst_module(vm) {
+        Some(Some(m)) => extension_object(vm, m),
+        _ => Zval::Null,
+    }
 }
 fn rconst_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(name) = data(&this(vm), |d| d.gconst.clone()) else {
@@ -5052,8 +5128,20 @@ fn rconst_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     )
 }
 fn rconst_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    let _ = vm;
-    empty()
+    let Some(c) = rconst_entry(vm) else {
+        return empty();
+    };
+    let mut list = c.attrs.clone();
+    // stub constants carry their `#[\Deprecated]` only in the generated table
+    if list.is_empty() && c.internal && super::stubs::deprecated_const(c.name.as_bytes()).is_some()
+    {
+        list.push(AttrDecl {
+            name: ZStr::from("Deprecated"),
+            args: Vec::new(),
+            line: 0,
+        });
+    }
+    attrs(vm, &list)
 }
 
 fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -5157,6 +5245,7 @@ pub static REFLECTION_CONSTANT: BuiltinClass = BuiltinClass {
         ("isdeprecated", rconst_is_deprecated),
         ("getfilename", rconst_get_file_name),
         ("getextensionname", rconst_get_extension_name),
+        ("getextension", rconst_get_extension),
         ("__tostring", rconst_to_string),
         ("getattributes", rconst_get_attributes),
     ],

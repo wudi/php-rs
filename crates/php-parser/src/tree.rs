@@ -499,6 +499,12 @@ fn attach_attrs(attrs: Vec<Attribute>, s: &mut Stmt) {
     match &mut s.kind {
         StmtKind::Function(f) => f.attrs = attrs,
         StmtKind::Class(c) => c.attrs = attrs,
+        // `zend_compile_const_decl`: one attribute list for the declaration
+        StmtKind::Const(items) => {
+            for it in items {
+                it.attrs = attrs.clone();
+            }
+        }
         _ => {}
     }
 }
@@ -640,6 +646,7 @@ fn const_list(ctx: &Ctx, n: &PNode) -> Vec<ConstItem> {
         ConstItem {
             name: ctx.text(&cc[0]).to_vec(),
             value: expr_node(ctx, &cc[2]),
+            attrs: Vec::new(),
         }
     })
 }
