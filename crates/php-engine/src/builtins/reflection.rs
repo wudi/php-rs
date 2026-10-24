@@ -160,13 +160,38 @@ fn closure_invoke_func(o: &ZObj) -> Option<Rc<Func>> {
     inv.body = FuncBody::Builtin(super::funcs::closure_invoke);
     Some(Rc::new(inv))
 }
+/// `zend_get_closure_invoke_method` on an uninitialized closure: an internal
+/// `__invoke` with no parameters and no module.
+fn empty_closure_invoke(ce: &Rc<ClassEntry>) -> Rc<Func> {
+    Rc::new(Func {
+        name: ZStr::from_slice(b"__invoke"),
+        scope: Some(ce.id),
+        flags: acc::PUBLIC | acc::USER_ARG_INFO,
+        params: Vec::new(),
+        required: 0,
+        ret_type: None,
+        body: FuncBody::Builtin(super::funcs::closure_invoke),
+        attrs: Vec::new(),
+        doc: None,
+        line_start: 0,
+        line_end: 0,
+        trait_scope: None,
+        hook: None,
+        statics: Default::default(),
+    })
+}
 /// `ce->get_method()`, including the closure `__invoke` trampoline.
 fn lookup_method(ce: &Rc<ClassEntry>, name: &[u8], obj: Option<&ZObj>) -> Option<Rc<Func>> {
     if let Some(f) = method(ce, name) {
         return Some(f);
     }
     if ce.lcname.as_bytes() == b"closure" && name.eq_ignore_ascii_case(b"__invoke") {
-        return obj.and_then(closure_invoke_func);
+        // `getMethod` on the bare class reflects a fresh (empty) closure's
+        // invoke handler
+        return Some(match obj {
+            Some(o) => closure_invoke_func(o)?,
+            None => empty_closure_invoke(ce),
+        });
     }
     None
 }
@@ -356,13 +381,9 @@ fn attrs(vm: &mut Vm, xs: &[AttrDecl]) -> Zval {
 fn rc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let name = match arg(args, 0) {
         Zval::Str(s) => s,
-        Zval::Obj(o) => {
-            // `reflection_class_object_ctor` keeps the instance: a Closure's
-            // `__invoke` comes from it
-            let me = this(vm);
-            data(&me, |d| d.obj = Some(o.clone()));
-            o.class_name().clone()
-        }
+        // `reflection_class_object_ctor` keeps the instance only for
+        // ReflectionObject (is_object); ReflectionClass does not
+        Zval::Obj(o) => o.class_name().clone(),
         _ => {
             vm.arg_error("TypeError", 1, "must be of type object|string");
             return Zval::Null;
@@ -3057,10 +3078,10 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
             f.line_end
         ));
     }
-    // `_function_parameter_string`: only emitted when the function has arg_info
-    // `_function_parameter_string`: an internal function always has arg_info,
-    // a user one only when it declares parameters or a return type
-    if !f.params.is_empty() || !f.is_user() || f.ret_type.is_some() {
+    // `_function_parameter_string`: only emitted when the function has arg_info;
+    // the synthesized closure `__invoke` (USER_ARG_INFO, no args) has none
+    let has_arg_info = !f.params.is_empty() || f.ret_type.is_some() || (f.flags & acc::USER_ARG_INFO == 0);
+    if has_arg_info {
         s.push_str(&format!(
             "\n{indent}  - Parameters [{}] {{\n",
             f.params.len()
@@ -3142,6 +3163,11 @@ fn func_module(vm: &mut Vm, f: &Func) -> Option<&'static str> {
     match f.scope {
         Some(id) => {
             let ce = crate::class::class_by_id(id);
+            // the synthesized closure `__invoke` has `module = 0`
+            if ce.lcname.as_bytes() == b"closure" && f.name.as_bytes().eq_ignore_ascii_case(b"__invoke")
+            {
+                return None;
+            }
             ce.is_internal()
                 .then(|| super::stubs::module_name(ce.lcname.as_bytes()))
                 .flatten()
