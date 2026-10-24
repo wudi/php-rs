@@ -784,47 +784,55 @@ fn sum_product(vm: &mut Vm, args: &[Zval], product: bool) -> Zval {
     } else {
         "array_sum"
     };
+    let op = if product {
+        crate::opcode::Opcode::Mul
+    } else {
+        crate::opcode::Opcode::Add
+    };
+    let op_name = if product { "Multiplication" } else { "Addition" };
     for v in a.values() {
         let v = v.deref();
+        // objects are cast to a number; anything the operator rejects backs
+        // out to 0 (strings, resources) with a warning, for BC (array.c:6510)
         let v = match &v {
-            Zval::Arr(_) | Zval::Obj(_) => {
-                let what = if let Zval::Arr(_) = v {
-                    "array".to_string()
-                } else {
-                    v.value_name()
-                };
-                vm.warn(
-                    format!("{fname}(): Addition is not supported on type {what}").replace(
-                        "Addition",
-                        if product {
-                            "Multiplication"
-                        } else {
-                            "Addition"
-                        },
-                    ),
-                );
-                continue;
+            Zval::Obj(o) => {
+                match crate::builtins::classes::object_do_operation_number(vm, o) {
+                    Some(crate::vm::ops::Num::Long(n)) => Zval::Long(n),
+                    Some(crate::vm::ops::Num::Double(n)) => Zval::Double(n),
+                    None => {
+                        // the cast raised a TypeError, which array_sum drops
+                        vm.exception = None;
+                        vm.warn(format!(
+                            "{fname}(): {op_name} is not supported on type {}",
+                            v.value_name()
+                        ));
+                        continue;
+                    }
+                }
             }
-            Zval::Str(s) => match crate::vm::ops::is_numeric_str(s, true) {
-                Some(n) => match n.num {
-                    crate::vm::ops::Num::Long(l) => Zval::Long(l),
-                    crate::vm::ops::Num::Double(d) => Zval::Double(d),
-                },
-                None => Zval::Long(0),
-            },
-            Zval::Null | Zval::Bool(false) => Zval::Long(0),
-            Zval::Bool(true) => Zval::Long(1),
             v => v.clone(),
         };
-        acc = vm.binary_op(
-            if product {
-                crate::opcode::Opcode::Mul
-            } else {
-                crate::opcode::Opcode::Add
-            },
-            &acc,
-            &v,
-        );
+        let r = vm.binary_op(op, &acc, &v);
+        if vm.exception.is_some() {
+            // the operator raised: clear it, warn, and back out with 0, which
+            // is what a non-numeric string or resource used to contribute
+            vm.exception = None;
+            vm.warn(format!(
+                "{fname}(): {op_name} is not supported on type {}",
+                v.value_name()
+            ));
+            // BC: a string used to cast to 0, a resource to its id (array.c:6531)
+            let fallback = match &v {
+                Zval::Str(_) => Some(Zval::Long(0)),
+                Zval::Resource(r) => Some(Zval::Long(r.id as i64)),
+                _ => None,
+            };
+            if let Some(f) = fallback {
+                acc = vm.binary_op(op, &acc, &f);
+            }
+            continue;
+        }
+        acc = r;
     }
     acc
 }
