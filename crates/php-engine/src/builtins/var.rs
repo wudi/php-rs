@@ -49,14 +49,14 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
         }
         let v = &props[info.slot as usize];
         if v.is_undef() {
+            // `unset()` on a declared slot clears it; only a typed property
+            // still reports as uninitialized then (zend_std_unset_property)
             if let Some(t) = &info.ty {
-                if o.slot_flags.borrow()[info.slot as usize] & crate::object::SLOT_UNSET == 0 {
-                    out.push((
-                        Key::Str(mangle_prop_name(info)),
-                        Zval::Undef,
-                        Some(t.to_string_plain()),
-                    ));
-                }
+                out.push((
+                    Key::Str(mangle_prop_name(info)),
+                    Zval::Undef,
+                    Some(t.to_string_plain()),
+                ));
             }
             continue;
         }

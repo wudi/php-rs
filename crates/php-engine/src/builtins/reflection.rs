@@ -806,8 +806,26 @@ fn ren_backed_case_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
+/// `reflection_prop_name`, checked for `unset()` as Zend does in
+/// `getName`/`__toString`.
+fn rcc_prop_name(vm: &mut Vm) -> Option<ZStr> {
+    let o = this(vm);
+    let n = data(&o, |d| d.k.as_ref().map(|(_, k)| k.name.clone()))?;
+    match o.props.borrow().first() {
+        Some(Zval::Undef) | None => {
+            vm.plain_error(
+                "Typed property ReflectionClassConstant::$name must not be accessed before initialization",
+            );
+            None
+        }
+        Some(_) => Some(n),
+    }
+}
 fn rcc_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    k_with(vm, |_, k| Zval::Str(k.name.clone())).unwrap_or(Zval::Null)
+    match rcc_prop_name(vm) {
+        Some(n) => Zval::Str(n),
+        None => Zval::Null,
+    }
 }
 fn rcc_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     k_with(vm, |ce, _| Zval::Str(ce.name.clone())).unwrap_or(Zval::Null)
@@ -3615,9 +3633,11 @@ fn rcc_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some((ce, k)) = pair else {
         return Zval::Null;
     };
-    let name = k.name.clone();
-    let s = class_const_string(vm, &name, &k, "");
     let _ = ce;
+    let Some(name) = rcc_prop_name(vm) else {
+        return Zval::Null;
+    };
+    let s = class_const_string(vm, &name, &k, "");
     print_string(vm, s)
 }
 fn rp_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
