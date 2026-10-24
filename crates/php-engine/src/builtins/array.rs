@@ -1471,7 +1471,13 @@ fn set_op(
         }
         let keep = if intersect { in_all } else { !in_any };
         if keep {
-            out.set(k.clone(), first.get(k).unwrap().clone());
+            // a reference held only by this array is unwrapped, so the result
+            // holds the value itself (array.c:5207)
+            let v = match first.get(k).unwrap() {
+                Zval::Ref(r) if r.refcount() == 1 => r.get(),
+                v => v.clone(),
+            };
+            out.set(k.clone(), v);
         }
     }
     Zval::arr(out)
