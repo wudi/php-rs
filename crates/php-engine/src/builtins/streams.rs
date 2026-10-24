@@ -474,6 +474,19 @@ fn open_wrapper_as(
             mode,
         ));
     }
+    if let Some(scheme_end) = lower.windows(3).position(|w| w == b"://") {
+        let scheme = &lower[..scheme_end];
+        // stream_wrapper_register()'s class: userspace.c:user_wrapper_opener
+        if let Some(class) = vm
+            .ext
+            .user_wrappers
+            .iter()
+            .find(|(p, _)| p.as_bytes() == scheme)
+            .map(|(_, c)| c.clone())
+        {
+            return open_user(vm, path, mode, &class, readable, writable, fname, ctx);
+        }
+    }
     if lower.windows(3).any(|w| w == b"://") {
         // streams.c:1290: warns, then falls through to the plain files wrapper,
         // which tries to open the whole URL as a path (and fails with ENOENT).
@@ -509,6 +522,57 @@ fn open_wrapper_as(
             None
         }
     }
+}
+
+/// `user_wrapper_opener` (userspace.c:258): instantiate the wrapper class, run
+/// its `stream_open`, and hand back a stream whose every op calls back into it.
+fn open_user(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    class: &ZStr,
+    readable: bool,
+    writable: bool,
+    fname: &str,
+    ctx: &Option<Zval>,
+) -> Option<Opened> {
+    let shown = String::from_utf8_lossy(path);
+    let Some(mut us) = super::userstream::new_wrapper(vm, class, ctx) else {
+        // an interface/trait/abstract wrapper, or the constructor threw
+        if vm.exception.is_none() {
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open stream: operation failed"
+            ));
+        }
+        return None;
+    };
+    match super::userstream::stream_open(&mut us, vm, path, mode, 0) {
+        Ok(()) => {}
+        Err(why) => {
+            if vm.exception.is_none() {
+                let msg = if why.is_empty() {
+                    "operation failed".to_string()
+                } else {
+                    format!(
+                        "\"{class}::stream_open\" {why}",
+                        class = class.to_string_lossy()
+                    )
+                };
+                vm.warn(format!("{fname}({shown}): Failed to open stream: {msg}"));
+            }
+            return None;
+        }
+    }
+    let mut o = Opened::new(
+        StreamData::User(Box::new(us)),
+        Some("user-space"),
+        "user-space",
+        mode,
+    );
+    o.context = ctx.clone();
+    let _ = readable;
+    let _ = writable;
+    Some(o)
 }
 
 /// `php_stream_url_wrap_rfc2397` (memory.c:612): decode the payload and keep
@@ -958,10 +1022,10 @@ fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    let Some(s) = stream_of(vm, &v) else {
+    let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(s.eof)
+    Zval::Bool(s.eof(vm))
 }
 
 fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -974,8 +1038,16 @@ fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_type_error(1, "must be an open stream resource");
         return Zval::Bool(false);
     }
-    // dropping the File closes the fd
-    *r.kind.borrow_mut() = ResourceKind::Closed;
+    // a user-space stream runs the wrapper's stream_close first
+    // (userspace.c:694); dropping the File closes the fd
+    let mut kind = r.kind.borrow_mut();
+    if let ResourceKind::Stream(s) = &mut *kind {
+        if let StreamData::User(us) = &mut s.data {
+            us.close(vm);
+        }
+    }
+    *kind = ResourceKind::Closed;
+    drop(kind);
     Zval::Bool(true)
 }
 
@@ -1031,7 +1103,7 @@ fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(s.flush())
+    Zval::Bool(s.flush(vm))
 }
 
 fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1383,6 +1455,10 @@ fn is_seekable(s: &Stream) -> bool {
     match &s.data {
         // the socket ops have no seek at all (xp_socket.c: `NULL, /* seek */`)
         StreamData::Net(_) => false,
+        // userspace.c: the ops always have a seek, but a wrapper without
+        // stream_seek clears PHP_STREAM_FLAG_NO_SEEK on first use
+        StreamData::User(us) => !us.no_seek,
+        StreamData::UserDir(_) => false,
         StreamData::PipeRead(_)
         | StreamData::PipeWrite(_)
         | StreamData::Duplex(_)

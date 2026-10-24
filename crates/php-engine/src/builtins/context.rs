@@ -34,11 +34,28 @@ pub fn default_context(vm: &mut Vm) -> Zval {
 pub fn resolve(vm: &mut Vm, args: &[Zval], i: usize, no_default: bool) -> Zval {
     if has_arg(args, i) {
         let v = arg(args, i);
-        if let Zval::Resource(r) = &v
-            && matches!(*r.kind.borrow(), ResourceKind::Context(_))
-        {
+        if v.is_null() {
+            return if no_default {
+                Zval::Null
+            } else {
+                default_context(vm)
+            };
+        }
+        let Zval::Resource(r) = &v else {
+            vm.arg_type_error(
+                i + 1,
+                &format!("must be of type resource or null, {} given", v.value_name()),
+            );
+            return Zval::Null;
+        };
+        if matches!(*r.kind.borrow(), ResourceKind::Context(_)) {
             return v;
         }
+        // zend_fetch_resource_ex: a resource of the wrong type is a TypeError
+        let fname = vm.current_function_name();
+        vm.plain_error(format!(
+            "{fname}(): supplied resource is not a valid Stream-Context resource"
+        ));
         return Zval::Null;
     }
     if no_default {

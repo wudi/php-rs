@@ -220,6 +220,20 @@ pub fn run_chain(
         .collect()
 }
 
+/// `_php_stream_filter_flush(chain, PSFS_FLAG_FLUSH_INC)` (filter.c:402): each
+/// stateful filter emits what it holds.
+pub fn flush_chain(vm: &mut crate::vm::Vm, chain: &[Rc<RefCell<Filter>>]) -> bool {
+    let mut brig = Brigade::default();
+    for f in chain {
+        let (status, out) = run_one(vm, f, brig, PSFS_FLAG_FLUSH_INC);
+        if status != PSFS_PASS_ON {
+            return false;
+        }
+        brig = out;
+    }
+    true
+}
+
 fn run_one(
     vm: &mut crate::vm::Vm,
     f: &Rc<RefCell<Filter>>,

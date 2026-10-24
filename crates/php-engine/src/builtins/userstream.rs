@@ -1,0 +1,378 @@
+//! main/streams/userspace.c: the stream wrapper class a script registers with
+//! `stream_wrapper_register()`. Every op is a call back into userland, so the
+//! wrapper object is moved out of `StreamData` while a method runs: the
+//! callback can re-enter the VM (and the stream) without aliasing the borrow
+//! the caller holds through `stream_of()`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::object::ZObj;
+use crate::vm::Vm;
+use crate::zval::{ZRef, ZStr, Zval};
+
+pub struct UserStream {
+    pub obj: Rc<RefCell<Option<ZObj>>>,
+    /// the wrapper's class name, for the `Class::stream_read is not
+    /// implemented!` warnings
+    pub class: ZStr,
+    /// `stream->eof` is set by the wrapper's own stream_eof()
+    pub eof: bool,
+    /// a missing stream_seek disables seeks for the life of the stream
+    /// (userspace.c:763)
+    pub no_seek: bool,
+}
+
+impl UserStream {
+    pub fn new(obj: ZObj) -> UserStream {
+        let class = obj.class_name().clone();
+        UserStream {
+            obj: Rc::new(RefCell::new(Some(obj))),
+            class,
+            eof: false,
+            no_seek: false,
+        }
+    }
+}
+
+/// The result of one userland callback: the return value, or None when the
+/// method does not exist (the C `zend_call_method_if_exists` FAILURE).
+enum Called {
+    Missing,
+    Value(Zval),
+    /// the callback threw; the C code returns -1 and the VM unwinds
+    Threw,
+}
+
+impl UserStream {
+    fn call(&mut self, vm: &mut Vm, method: &str, args: Vec<Zval>) -> Called {
+        let obj = self.obj.borrow().clone();
+        let Some(obj) = obj else {
+            return Called::Missing;
+        };
+        let lc = method.to_ascii_lowercase();
+        let Some(f) = obj.ce().methods.get(lc.as_bytes()).cloned() else {
+            return Called::Missing;
+        };
+        let r = vm.call_method_func(obj, f, args);
+        match (r, vm.exception.is_some()) {
+            (Some(v), false) => Called::Value(v),
+            (_, true) => Called::Threw,
+            (None, false) => Called::Value(Zval::Undef),
+        }
+    }
+
+    /// `zval_is_true` on a callback return value.
+    fn truthy(v: &Zval) -> bool {
+        match v {
+            Zval::Bool(b) => *b,
+            Zval::Null | Zval::Undef => false,
+            Zval::Long(l) => *l != 0,
+            Zval::Double(d) => *d != 0.0,
+            Zval::Str(s) => !s.as_bytes().is_empty() && s.as_bytes() != b"0",
+            _ => true,
+        }
+    }
+
+    fn not_implemented(vm: &mut Vm, class: &ZStr, method: &str, assume_eof: bool) {
+        let tail = if assume_eof { "! Assuming EOF" } else { "!" };
+        vm.warn(format!(
+            "{}::{method} is not implemented{tail}",
+            class.to_string_lossy()
+        ));
+    }
+
+    /// `php_userstreamop_read` (userspace.c:573).
+    pub fn read(&mut self, vm: &mut Vm, count: usize) -> Option<Vec<u8>> {
+        let r = self.call(vm, "stream_read", vec![Zval::Long(count as i64)]);
+        let class = self.class.clone();
+        let data = match r {
+            Called::Threw => return None,
+            Called::Missing => {
+                Self::not_implemented(vm, &class, "stream_read", true);
+                self.eof = true;
+                return None;
+            }
+            Called::Value(Zval::Bool(false)) => return None,
+            Called::Value(v) => match self.to_string(vm, v) {
+                Some(s) => s,
+                None => return None,
+            },
+        };
+        let mut out = data;
+        if out.len() > count {
+            vm.warn(format!(
+                "{class}::stream_read - read {} bytes more data than requested ({} read, {count} max) - excess data will be lost",
+                out.len() - count,
+                out.len(),
+                class = class.to_string_lossy()
+            ));
+            out.truncate(count);
+        }
+        // userspace.c:664: the read op asks the wrapper for eof itself
+        match self.call(vm, "stream_eof", Vec::new()) {
+            Called::Threw => return None,
+            Called::Missing => {
+                Self::not_implemented(vm, &class, "stream_eof", true);
+                self.eof = true;
+                return None;
+            }
+            Called::Value(v) => {
+                if Self::truthy(&v) {
+                    self.eof = true;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// `try_convert_to_string` (userspace.c:617): an object without
+    /// __toString is a fatal "Object of class X could not be converted".
+    fn to_string(&mut self, vm: &mut Vm, v: Zval) -> Option<Vec<u8>> {
+        match v {
+            Zval::Obj(o) => vm.object_to_string(&o).map(|s| s.to_vec()),
+            Zval::Ref(r) => self.to_string(vm, r.get()),
+            Zval::Undef | Zval::Null | Zval::Bool(false) => Some(Vec::new()),
+            other => Some(vm.zval_to_bytes_silent(&other)),
+        }
+    }
+
+    /// `php_userstreamop_write` (userspace.c:511).
+    pub fn write(&mut self, vm: &mut Vm, data: &[u8]) -> Option<usize> {
+        let r = self.call(
+            vm,
+            "stream_write",
+            vec![Zval::Str(ZStr::new(data.to_vec()))],
+        );
+        let class = self.class.clone();
+        match r {
+            Called::Threw => None,
+            Called::Missing => {
+                Self::not_implemented(vm, &class, "stream_write", false);
+                None
+            }
+            Called::Value(Zval::Bool(false)) => None,
+            Called::Value(v) => {
+                let n = crate::vm::ops::to_long(&v);
+                if n > 0 && n as usize > data.len() {
+                    vm.warn(format!(
+                        "{class}::stream_write wrote {} bytes more data than requested ({} written, {} max)",
+                        n as usize - data.len(),
+                        n,
+                        data.len(),
+                        class = class.to_string_lossy()
+                    ));
+                    return Some(data.len());
+                }
+                Some(n.max(0) as usize)
+            }
+        }
+    }
+
+    /// `php_userstreamop_close` (userspace.c:694).
+    pub fn close(&mut self, vm: &mut Vm) {
+        let _ = self.call(vm, "stream_close", Vec::new());
+        self.obj.replace(None);
+    }
+
+    /// `php_userstreamop_flush` (userspace.c:714).
+    pub fn flush(&mut self, vm: &mut Vm) -> bool {
+        matches!(self.call(vm, "stream_flush", Vec::new()), Called::Value(v) if Self::truthy(&v))
+    }
+
+    /// `php_userstreamop_seek` (userspace.c:731): stream_seek then stream_tell
+    /// give the new offset.
+    pub fn seek(&mut self, vm: &mut Vm, offset: i64, whence: i64) -> Option<i64> {
+        let class = self.class.clone();
+        match self.call(
+            vm,
+            "stream_seek",
+            vec![Zval::Long(offset), Zval::Long(whence)],
+        ) {
+            Called::Missing => {
+                self.no_seek = true;
+                return None;
+            }
+            Called::Threw => return None,
+            Called::Value(v) if !Self::truthy(&v) => return None,
+            Called::Value(_) => {}
+        }
+        match self.call(vm, "stream_tell", Vec::new()) {
+            Called::Missing => {
+                Self::not_implemented(vm, &class, "stream_tell", false);
+                None
+            }
+            Called::Threw => None,
+            Called::Value(Zval::Long(l)) => Some(l),
+            Called::Value(_) => None,
+        }
+    }
+
+    /// `php_userstreamop_stat` (userspace.c:855): the wrapper's array fills a
+    /// statbuf. Only the fields fstat/stat report come back.
+    pub fn stat(&mut self, vm: &mut Vm) -> Option<Vec<(String, i64)>> {
+        let class = self.class.clone();
+        match self.call(vm, "stream_stat", Vec::new()) {
+            Called::Threw => None,
+            Called::Missing => {
+                Self::not_implemented(vm, &class, "stream_stat", false);
+                None
+            }
+            Called::Value(Zval::Arr(a)) => {
+                let mut out = Vec::new();
+                for name in [
+                    "dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime",
+                    "ctime", "blksize", "blocks",
+                ] {
+                    let v = a.get_str(name.as_bytes()).cloned();
+                    if let Some(v) = v {
+                        let v = v.deref();
+                        out.push((name.to_string(), crate::vm::ops::to_long(&v)));
+                    }
+                }
+                Some(out)
+            }
+            Called::Value(_) => None,
+        }
+    }
+
+    /// `user_wrapper_stat_url` (userspace.c:1100).
+    pub fn url_stat(&mut self, vm: &mut Vm, url: &[u8], flags: i64) -> Option<Vec<(String, i64)>> {
+        let class = self.class.clone();
+        let args = vec![Zval::Str(ZStr::new(url.to_vec())), Zval::Long(flags)];
+        match self.call(vm, "url_stat", args) {
+            Called::Threw => None,
+            Called::Missing => {
+                Self::not_implemented(vm, &class, "url_stat", false);
+                None
+            }
+            Called::Value(Zval::Arr(a)) => {
+                let mut out = Vec::new();
+                for name in [
+                    "dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime",
+                    "ctime", "blksize", "blocks",
+                ] {
+                    let v = a.get_str(name.as_bytes()).cloned();
+                    if let Some(v) = v {
+                        let v = v.deref();
+                        out.push((name.to_string(), crate::vm::ops::to_long(&v)));
+                    }
+                }
+                Some(out)
+            }
+            Called::Value(_) => None,
+        }
+    }
+
+    /// `user_stream_set_check_liveliness` (userspace.c:855):
+    /// `PHP_STREAM_OPTION_CHECK_LIVENESS` from `_php_stream_eof`.
+    pub fn check_eof(&mut self, vm: &mut Vm) -> bool {
+        let class = self.class.clone();
+        match self.call(vm, "stream_eof", Vec::new()) {
+            Called::Threw => true,
+            Called::Missing => {
+                Self::not_implemented(vm, &class, "stream_eof", true);
+                true
+            }
+            Called::Value(Zval::Bool(b)) => b,
+            Called::Value(v) => {
+                vm.warn(format!(
+                    "{class}::stream_eof value must be of type bool, {} given",
+                    v.type_name(),
+                    class = class.to_string_lossy()
+                ));
+                true
+            }
+        }
+    }
+
+    /// `php_userstreamop_set_option` (userspace.c:900).
+    pub fn set_option(&mut self, vm: &mut Vm, option: i64, arg1: i64, arg2: i64) -> bool {
+        let args = vec![Zval::Long(option), Zval::Long(arg1), Zval::Long(arg2)];
+        matches!(self.call(vm, "stream_set_option", args), Called::Value(v) if Self::truthy(&v))
+    }
+
+    /// One directory callback (dir_opendir / dir_readdir / ...).
+    pub fn dir_call(&mut self, vm: &mut Vm, method: &str, args: Vec<Zval>) -> Called {
+        self.call(vm, method, args)
+    }
+}
+
+/// True for a callback result that means success (userspace.c's zval_is_true).
+pub fn is_true(v: &Zval) -> bool {
+    UserStream::truthy(v)
+}
+
+/// The wrapper object's `$this->context` slot: `user_stream_create_object`
+/// (userspace.c:222) writes the context resource into it, and a typed
+/// property that rejects a resource throws from there.
+pub fn set_context(vm: &mut Vm, obj: &ZObj, ctx: &Option<Zval>) -> bool {
+    let name = ZStr::from("context");
+    if !obj.ce().props.contains_key(&name) {
+        return true;
+    }
+    let v = match ctx {
+        Some(c) => c.clone(),
+        None => Zval::Null,
+    };
+    vm.write_property_scoped(obj, &name, v, None, false)
+        .is_some()
+        && vm.exception.is_none()
+}
+
+/// Instantiate the wrapper class the way `user_stream_create_object` does:
+/// interfaces, traits and abstract classes never produce a stream.
+pub fn new_wrapper(vm: &mut Vm, class: &ZStr, ctx: &Option<Zval>) -> Option<UserStream> {
+    let ce = vm.find_class(class.as_bytes())?;
+    let o = vm.instantiate(&ce)?;
+    if let Some(f) = ce.magic.ctor.clone() {
+        let _ = vm.call_method_func(o.clone(), f, Vec::new());
+        if vm.exception.is_some() {
+            return None;
+        }
+    }
+    if !set_context(vm, &o, ctx) {
+        return None;
+    }
+    Some(UserStream::new(o))
+}
+
+/// The `stream_open` call (userspace.c:322): a `&$opened_path` out-parameter
+/// the wrapper may fill.
+pub fn stream_open(
+    us: &mut UserStream,
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    options: i64,
+) -> Result<(), &'static str> {
+    let opened = ZRef::new(Zval::Null);
+    let args = vec![
+        Zval::Str(ZStr::new(path.to_vec())),
+        Zval::Str(ZStr::new(mode.to_vec())),
+        Zval::Long(options),
+        Zval::Ref(opened.clone()),
+    ];
+    match us.call(vm, "stream_open", args) {
+        Called::Threw => Err(""),
+        Called::Missing => Err("is not implemented"),
+        Called::Value(v) if UserStream::truthy(&v) => Ok(()),
+        Called::Value(_) => Err("call failed"),
+    }
+}
+
+/// A `dir_opendir` call (userspace.c:398).
+pub fn dir_opendir(
+    us: &mut UserStream,
+    vm: &mut Vm,
+    path: &[u8],
+    options: i64,
+) -> Result<(), &'static str> {
+    let args = vec![Zval::Str(ZStr::new(path.to_vec())), Zval::Long(options)];
+    match us.call(vm, "dir_opendir", args) {
+        Called::Threw => Err(""),
+        Called::Missing => Err("is not implemented"),
+        Called::Value(v) if UserStream::truthy(&v) => Ok(()),
+        Called::Value(_) => Err("call failed"),
+    }
+}

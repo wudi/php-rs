@@ -54,6 +54,7 @@ pub mod string;
 pub mod stub_consts;
 pub mod stubs;
 pub mod timelib_ffi;
+pub mod userstream;
 pub mod uuencode;
 pub mod var;
 
@@ -168,8 +169,9 @@ pub struct ExtState {
     pub sockets_last_error: i32,
     /// the volatile wrapper hash (`FG(stream_wrappers)`), in registration order
     pub wrappers: Vec<ZStr>,
-    /// the protocols registered by stream_wrapper_register()
-    pub user_wrappers: Vec<ZStr>,
+    /// the protocols stream_wrapper_register() added, with the class each one
+    /// instantiates
+    pub user_wrappers: Vec<(ZStr, ZStr)>,
     /// `PG(have_called_openlog)`
     pub have_called_openlog: bool,
     /// `BG(last_http_headers)`: the array the last http wrapper call filled

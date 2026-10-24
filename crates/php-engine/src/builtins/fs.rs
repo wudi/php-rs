@@ -307,12 +307,9 @@ fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if path.as_slice().eq_ignore_ascii_case(b"php://input") {
         return Zval::Str(crate::zval::ZStr::empty());
     }
-    let ctx = if has_arg(args, 2) {
-        Some(arg(args, 2))
-    } else {
-        None
-    };
-    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "file_get_contents", &ctx)
+    let ctx = super::context::resolve(vm, args, 2, false);
+    let Some(mut s) =
+        crate::builtins::streams::open_read(vm, &path, "file_get_contents", &Some(ctx))
     else {
         return Zval::Bool(false);
     };
@@ -349,14 +346,10 @@ fn file_put_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let data = flatten_data(vm, &arg(args, 1));
     let append = flags & 8 != 0;
     let shown = String::from_utf8_lossy(&path);
-    let ctx = if has_arg(args, 3) {
-        Some(arg(args, 3))
-    } else {
-        None
-    };
+    let ctx = super::context::resolve(vm, args, 3, false);
     let mode: &[u8] = if append { b"ab" } else { b"wb" };
     let Some(mut s) =
-        crate::builtins::streams::open_write(vm, &path, mode, "file_put_contents", &ctx)
+        crate::builtins::streams::open_write(vm, &path, mode, "file_put_contents", &Some(ctx))
     else {
         return Zval::Bool(false);
     };
@@ -400,12 +393,8 @@ fn file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let ctx = if has_arg(args, 2) {
-        Some(arg(args, 2))
-    } else {
-        None
-    };
-    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "file", &ctx) else {
+    let ctx = super::context::resolve(vm, args, 2, false);
+    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "file", &Some(ctx)) else {
         return Zval::Bool(false);
     };
     let mut bytes = Vec::new();
@@ -466,12 +455,8 @@ fn trimmed_empty(line: &[u8]) -> bool {
 
 fn readfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    let ctx = if has_arg(args, 2) {
-        Some(arg(args, 2))
-    } else {
-        None
-    };
-    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "readfile", &ctx) else {
+    let ctx = super::context::resolve(vm, args, 2, false);
+    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "readfile", &Some(ctx)) else {
         return Zval::Bool(false);
     };
     let mut total = 0i64;

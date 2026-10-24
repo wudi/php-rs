@@ -37,6 +37,10 @@ pub enum StreamData {
     },
     /// A tokio-owned socket (`net.rs`): tcp/udp/unix/udg, or TLS over TCP.
     Net(crate::net::NetSocket),
+    /// A `stream_wrapper_register()` class instance (main/streams/userspace.c).
+    User(Box<crate::builtins::userstream::UserStream>),
+    /// `dir_opendir()`: a user-space directory handle (userspace.c:1475).
+    UserDir(Box<crate::builtins::userstream::UserStream>),
 }
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
@@ -225,7 +229,7 @@ impl Stream {
     /// One `stream->ops->read` call: the raw read plus PHP's error reporting
     /// (plain_wrapper.c:457). Returns None on a hard error; the caller raises
     /// the notice with the byte count the C layer would have printed.
-    fn ops_read(&mut self, n: usize) -> std::io::Result<usize> {
+    fn ops_read(&mut self, n: usize, vm: &mut Vm) -> std::io::Result<usize> {
         let n = n.max(1);
         let mut buf = vec![0u8; n];
         let got = match &mut self.data {
@@ -267,6 +271,18 @@ impl Stream {
                 self.eof = true;
                 return Err(std::io::Error::from_raw_os_error(libc::EBADF));
             }
+            StreamData::User(us) => match us.read(vm, n) {
+                Some(b) => {
+                    let k = b.len();
+                    buf[..k].copy_from_slice(&b);
+                    self.eof |= us.eof;
+                    Ok(k)
+                }
+                None => {
+                    self.eof |= us.eof;
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                }
+            },
             // the stdio ops read through a real read(2): a plain file opened
             // "w" gives EBADF
             _ => Err(std::io::Error::from_raw_os_error(libc::EBADF)),
@@ -291,7 +307,7 @@ impl Stream {
             // the data goes through the buffered branch instead.
             let mut out = Vec::new();
             loop {
-                let got = self.ops_read(n - out.len())?;
+                let got = self.ops_read(n - out.len(), vm)?;
                 self.position = self.position.saturating_add(got as i64);
                 out.extend_from_slice(&self.take_pending());
                 if got == 0 || out.len() >= n || !matches!(self.stream_type, "MEMORY" | "TEMP") {
@@ -340,26 +356,6 @@ impl Stream {
             }
         }
         Ok(out)
-    }
-
-    /// `_php_stream_fill_read_buffer(stream, size)` (streams.c:561): read until
-    /// at least `size` bytes are buffered.  The unfiltered case only ever needs
-    /// one chunk, so this is `fill_read_buffer` plus a top-up.
-    fn fill_read_buffer_to(&mut self, size: usize, vm: &mut Vm) -> std::io::Result<usize> {
-        let mut total = 0;
-        while self.writepos - self.readpos < size {
-            match self.fill_read_buffer(vm) {
-                Ok(0) => break,
-                Ok(k) => total += k,
-                Err(e) => {
-                    if self.writepos == self.readpos {
-                        return Err(e);
-                    }
-                    break;
-                }
-            }
-        }
-        Ok(total)
     }
 
     /// `_php_stream_fill_read_buffer` for an unfiltered stream (streams.c:690):
@@ -422,7 +418,7 @@ impl Stream {
             self.writepos = 0;
         }
         let want = self.chunk_size;
-        let got = match self.ops_read(want) {
+        let got = match self.ops_read(want, vm) {
             Ok(k) => k,
             Err(e) => {
                 // plain_wrapper.c:466: EINTR is retried once, transient errors
@@ -458,6 +454,23 @@ impl Stream {
             return Ok(self.writepos - self.readpos);
         }
         Ok(got)
+    }
+
+    /// `_php_stream_eof` (streams.c:838): buffered data means not EOF, and an
+    /// unbuffered stream asks its ops for liveness (CHECK_LIVENESS), which for
+    /// a user-space stream runs the wrapper's `stream_eof`.
+    pub fn eof(&mut self, vm: &mut Vm) -> bool {
+        if self.writepos > self.readpos {
+            return false;
+        }
+        if !self.eof {
+            if let StreamData::User(us) = &mut self.data {
+                if us.check_eof(vm) {
+                    self.eof = true;
+                }
+            }
+        }
+        self.eof
     }
 
     /// Read up to `n` bytes. Returns None on a hard error.
@@ -553,7 +566,9 @@ impl Stream {
         let mut buffered = self.writepos - self.readpos;
         while found.is_none() && buffered < maxlen {
             let to_read = (maxlen - buffered).min(self.chunk_size);
-            if self.fill_read_buffer_to(buffered + to_read, vm).is_err() && self.eof {
+            // streams.c:1129: one ops->read per round, not a top-up loop
+            let _ = to_read;
+            if self.fill_read_buffer(vm).is_err() && self.eof {
                 return None;
             }
             let now = self.writepos - self.readpos;
@@ -646,6 +661,10 @@ impl Stream {
             }
         };
         match &mut self.data {
+            StreamData::User(us) => match us.write(vm, data) {
+                Some(n) => Some(n),
+                None => None,
+            },
             StreamData::File(f) => os_write(f.write_all(data), vm),
             StreamData::Stdout | StreamData::Output => {
                 vm.output_write(data);
@@ -799,6 +818,28 @@ impl Stream {
             2 => (offset, 2),
             _ => return false,
         };
+        if let StreamData::User(us) = &mut self.data {
+            // userspace.c:731: stream_seek + stream_tell give the new offset;
+            // a missing stream_seek sets PHP_STREAM_FLAG_NO_SEEK
+            if us.no_seek {
+                return false;
+            }
+            let abs = match whence {
+                1 => self.position.wrapping_add(offset),
+                _ => offset,
+            };
+            return match us.seek(vm, abs, whence) {
+                Some(p) => {
+                    self.position = p;
+                    self.eof = false;
+                    true
+                }
+                None => {
+                    self.position = -1;
+                    false
+                }
+            };
+        }
         if let StreamData::Net(_) = self.data {
             // streams.c:1460: emulate a forward SEEK_CUR with reads
             if orig_whence == 1 && offset >= 0 {
@@ -898,8 +939,15 @@ impl Stream {
         spill.as_ref().map(|f| f.as_raw_fd())
     }
 
-    pub fn flush(&mut self) -> bool {
+    pub fn flush(&mut self, vm: &mut Vm) -> bool {
         match &mut self.data {
+            StreamData::User(us) => {
+                // userspace.c:714 runs the write filter chain first
+                let f = std::mem::take(&mut self.write_filters);
+                let ok = crate::builtins::filters::flush_chain(vm, &f);
+                self.write_filters = f;
+                ok && us.flush(vm)
+            }
             StreamData::File(f) => f.flush().is_ok(),
             StreamData::PipeWrite(p) => p.flush().is_ok(),
             StreamData::Duplex(f) => f.flush().is_ok(),
@@ -953,12 +1001,17 @@ impl Stream {
 fn suppress_read_notice(d: &StreamData) -> bool {
     matches!(
         d,
-        StreamData::Memory { .. } | StreamData::Stdout | StreamData::Stderr | StreamData::Output
+        StreamData::Memory { .. }
+            | StreamData::Stdout
+            | StreamData::Stderr
+            | StreamData::Output
+            // the user-space ops report nothing themselves (userspace.c:573)
+            | StreamData::User(_)
     )
 }
 
 fn suppress_write_notice(d: &StreamData) -> bool {
-    matches!(d, StreamData::Memory { .. })
+    matches!(d, StreamData::Memory { .. } | StreamData::User(_))
 }
 
 /// Create an anonymous temp file (like php_stream_fopen_tmporary_file):
