@@ -945,6 +945,9 @@ impl Vm {
             let _ = self.call_value(&cb, args);
             if self.exception.is_some() && !self.exiting {
                 self.uncaught_exception();
+                // E_ERROR bails out of `zend_hash_apply`, so the remaining
+                // shutdown functions are skipped (basic_functions.c:1650)
+                return;
             }
             if self.bailout {
                 return;
@@ -1126,7 +1129,12 @@ impl Vm {
             }
         }
         if self.exception.is_some() && self.frames.len() <= 1 && self.in_shutdown {
+            // zend_exception_error(E_ERROR) bails out of
+            // `zend_objects_store_call_destructors`, so no further destructor
+            // runs (zend_execute_API.c:268)
             self.uncaught_exception();
+            self.bailout = true;
+            self.exiting = true;
         }
     }
 }
