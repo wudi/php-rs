@@ -15,12 +15,11 @@ use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
 pub(crate) struct FixedData {
+    /// `array->elements`; `len()` is `array->size` outside a resize, and the
+    /// new size while one runs (its destructors see the target size)
     pub(crate) elems: Vec<Zval>,
-    /// `cached_resize >= 0` while a resize is running (and on an object whose
-    /// constructor never ran, which the zeroed struct used to model)
-    resize: Option<i64>,
-    /// true once `__construct`/`setSize` initialised the storage
-    inited: bool,
+    /// `cached_resize >= 0`: a resize is running, remember the last request
+    cached: Option<i64>,
 }
 
 impl FixedData {
@@ -35,8 +34,7 @@ impl FixedData {
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(FixedData {
         elems: Vec::new(),
-        resize: None,
-        inited: false,
+        cached: None,
     }))
 }
 
@@ -51,8 +49,7 @@ pub(crate) fn with_fixed<R>(o: &ZObj, f: impl FnOnce(&mut FixedData) -> R) -> Op
 pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
     let d = with_fixed(o, |d| FixedData {
         elems: d.elems.clone(),
-        resize: None,
-        inited: d.inited,
+        cached: None,
     })?;
     Some(Extra::Native(Box::new(d)))
 }
@@ -62,23 +59,45 @@ fn this_fixed(vm: &Vm) -> Option<ZObj> {
     is_fixed(&o).then_some(o)
 }
 
-/// `spl_fixedarray_resize`, including a resize requested from a destructor
-/// that runs while the outer resize is still in progress.
-fn resize(d: &mut FixedData, size: i64) {
-    if size as usize == d.elems.len() && d.inited {
-        return;
-    }
-    if let Some(_pending) = d.resize {
-        d.resize = Some(size);
-        return;
-    }
-    d.resize = Some(size);
-    d.inited = true;
-    d.elems.resize(size as usize, Zval::Null);
-    let cached = d.resize.unwrap_or(size);
-    d.resize = None;
-    if cached != size {
-        resize(d, cached);
+/// `spl_fixedarray_resize`. The removed elements are destroyed after the new
+/// size is in place, and a resize requested from one of their destructors is
+/// applied once they have all run.
+fn resize(vm: &mut Vm, o: &ZObj, mut size: i64) {
+    loop {
+        let tail = with_fixed(o, |d| {
+            if size as usize == d.elems.len() {
+                // nothing to do; also a re-entrant no-op
+                return None;
+            }
+            if d.cached.is_some() {
+                // already resizing: remember the last request
+                d.cached = Some(size);
+                return None;
+            }
+            if size as usize > d.elems.len() {
+                d.elems.resize(size as usize, Zval::Null);
+                return None;
+            }
+            // shrinking: `spl_fixedarray_dtor_range` sets the size first and
+            // destroys the tail ascending; a clear destroys it backwards
+            d.cached = Some(size);
+            Some(d.elems.split_off(size as usize))
+        })
+        .flatten();
+        let Some(mut tail) = tail else {
+            return;
+        };
+        // the removed elements' destructors run now: their `getSize()` sees
+        // the new size and their `setSize()` calls land in `cached`
+        if size == 0 {
+            tail.reverse();
+        }
+        drop(tail);
+        vm.run_dtors();
+        match with_fixed(o, |d| d.cached.take()).flatten() {
+            Some(cached) if cached != size => size = cached,
+            _ => return,
+        }
     }
 }
 
@@ -268,12 +287,13 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    with_fixed(&o, |d| {
-        if d.inited || d.resize.is_some() {
-            return;
-        }
-        resize(d, size);
-    });
+    // `!spl_fixedarray_empty() || spl_fixedarray_resize_in_progress()`: a
+    // clear empties the array before its destructors run, so emptiness alone
+    // would let a destructor re-initialise it mid-clear
+    let skip = with_fixed(&o, |d| !d.elems.is_empty() || d.cached.is_some()).unwrap_or(true);
+    if !skip {
+        resize(vm, &o, size);
+    }
     Zval::Null
 }
 
@@ -340,11 +360,7 @@ fn from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     else {
         return Zval::Null;
     };
-    with_fixed(&arr, |d| {
-        d.elems = elems;
-        d.inited = true;
-        d.resize = None;
-    });
+    with_fixed(&arr, |d| d.elems = elems);
     Zval::Obj(arr)
 }
 
@@ -364,7 +380,7 @@ fn set_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    with_fixed(&o, |d| resize(d, size));
+    resize(vm, &o, size);
     Zval::Bool(true)
 }
 
@@ -438,7 +454,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     // the guard is `array.size == 0`, not "initialised": `new SplFixedArray(0)`
     // still accepts the data
-    if with_fixed(&o, |d| !d.elems.is_empty() || d.resize.is_some()).unwrap_or(true) {
+    if with_fixed(&o, |d| !d.elems.is_empty() || d.cached.is_some()).unwrap_or(true) {
         return Zval::Null;
     }
     let mut elems: Vec<Zval> = Vec::new();
@@ -451,11 +467,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     }
-    with_fixed(&o, |d| {
-        d.elems = elems;
-        d.inited = true;
-        d.resize = None;
-    });
+    with_fixed(&o, |d| d.elems = elems);
     super::spl_storage::load_members(vm, &o, &Rc::new(members));
     Zval::Null
 }
