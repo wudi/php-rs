@@ -488,6 +488,10 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let timeout = timeout_or_default(args, 1);
+    if !timeout.is_finite() {
+        vm.arg_value_error(2, "must be a finite value");
+        return Zval::Bool(false);
+    }
     let mut s = match stream_of(vm, &v) {
         Some(s) => s,
         None => return Zval::Bool(false),
