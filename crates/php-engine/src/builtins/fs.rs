@@ -343,7 +343,8 @@ fn file_put_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let data = flatten_data(vm, &arg(args, 1));
+    let data_arg = arg(args, 1);
+    let data = flatten_data(vm, &data_arg);
     let append = flags & 8 != 0;
     let shown = String::from_utf8_lossy(&path);
     let ctx = super::context::resolve(vm, args, 3, false);
@@ -360,15 +361,53 @@ fn file_put_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
         }
     }
-    match s.write(&data, vm) {
-        Some(n) => Zval::Long(n as i64),
-        None => {
-            drop(s);
-            vm.warn(format!(
-                "file_put_contents({shown}): Failed to write stream"
-            ));
-            Zval::Bool(false)
+    // file.c:495 writes a string in one php_stream_write and an array one
+    // element at a time, with its own warning for each failure shape
+    let failed = match &data_arg.deref() {
+        Zval::Arr(a) if !a.is_empty() => {
+            let mut bad = None;
+            for (_, v) in a.iter() {
+                let piece = vm.zval_to_bytes_silent(&v.deref());
+                if piece.is_empty() {
+                    continue;
+                }
+                if crate::builtins::streams::write_stream(vm, &mut s, &piece, "file_put_contents")
+                    != Some(piece.len())
+                {
+                    bad = Some(piece.len());
+                    break;
+                }
+            }
+            if let Some(len) = bad {
+                vm.warn(format!(
+                    "file_put_contents(): Failed to write {len} bytes to {shown}"
+                ));
+            }
+            bad.is_some()
         }
+        _ if data.is_empty() => false,
+        _ => match crate::builtins::streams::write_stream(
+            vm,
+            &mut s,
+            &data,
+            "file_put_contents",
+        ) {
+            Some(n) if n == data.len() => false,
+            Some(n) => {
+                vm.warn(format!(
+                    "file_put_contents(): Only {n} of {} bytes written, possibly out of free disk space",
+                    data.len()
+                ));
+                true
+            }
+            None => true,
+        },
+    };
+    drop(s);
+    if failed {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(data.len() as i64)
     }
 }
 

@@ -285,6 +285,10 @@ pub struct Opened {
     pub context: Option<Zval>,
     /// the filters a `php://filter` URL names, in attach order
     pub filters: Vec<(String, super::filters::Chain)>,
+    /// memory.c:743: data:// is always TEMP_STREAM_READONLY (only "r+"
+    /// clears it), and the rfc2397 ops have no write op at all, so the
+    /// stream never writes however fopen was called
+    pub read_only: bool,
 }
 
 impl Opened {
@@ -304,6 +308,7 @@ impl Opened {
             dechunk: None,
             context: None,
             filters: Vec::new(),
+            read_only: false,
         }
     }
 
@@ -321,6 +326,8 @@ impl Opened {
         // a user-space stream's ops exist whatever the fopen mode said
         // (userspace.c:286); only the wrapper's callback decides
         let user = matches!(self.data, StreamData::User(_) | StreamData::UserDir(_));
+        // a read-only wrapper (data://) has no write op no matter the mode
+        let writable = writable && !self.read_only;
         let mut s = Stream {
             data: self.data,
             path: ZStr::from_slice(path),
@@ -473,7 +480,15 @@ fn open_wrapper_as(
     // streams.c:2026 also recognises "data:" with no slashes
     if lower.starts_with(b"data:") {
         return match open_data(vm, path, mode) {
-            Ok(o) => Some(o),
+            // the rfc2397 op set has no write op (memory.c:602) and the data
+            // is TEMP_STREAM_READONLY unless the mode is "r+": streams.c:1338
+            // reports "Stream is not writable" on the first write
+            Ok(mut o) => {
+                if !(mode.contains(&b'r') && mode.contains(&b'+')) {
+                    o.read_only = true;
+                }
+                Some(o)
+            }
             Err(msg) => {
                 // php_stream_wrapper_log_error -> wrapper error list -> caption
                 vm.warn(format!("{fname}({shown}): Failed to open stream: {msg}"));
@@ -1135,11 +1150,14 @@ fn stream_get_line(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-/// Shared body of `fwrite()`/`fprintf()`.
-pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: &str) -> Zval {
-    let Some(mut s) = stream_of(vm, v) else {
-        return Zval::Bool(false);
-    };
+/// `php_stream_write` (streams.c:1330) on an already-open stream: the
+/// not-writable notices and the op's own result.
+pub(crate) fn write_stream(
+    vm: &mut Vm,
+    s: &mut Stream,
+    data: &[u8],
+    fname: &str,
+) -> Option<usize> {
     if !s.writable {
         // a mode that never opened the fd for writing fails at the write op
         // with EBADF (plain_wrapper.c:397). The memory/temp and Input ops
@@ -1151,20 +1169,26 @@ pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: 
             vm.notice(format!("{fname}(): Stream is not writable"));
         } else if !matches!(s.stream_type, "Input" | "MEMORY" | "TEMP") {
             vm.notice(format!(
-                "{fname}(): Write of {n} bytes failed with errno=9 Bad file descriptor"
+                "{fname}(): Write of {} bytes failed with errno=9 Bad file descriptor",
+                data.len()
             ));
         }
-        return Zval::Bool(false);
+        return None;
     }
-    let is_stdout = matches!(s.data, StreamData::Stdout);
-    drop(s);
-    if is_stdout {
+    if matches!(s.data, StreamData::Stdout) {
         // STDOUT shares the VM's output buffer so echo and fwrite interleave
-        vm.output_write(&data[..n]);
-        return Zval::Long(n as i64);
+        vm.output_write(data);
+        return Some(data.len());
     }
-    let mut s = stream_of(vm, v).unwrap();
-    match s.write(&data[..n], vm) {
+    s.write(data, vm)
+}
+
+/// Shared body of `fwrite()`/`fprintf()`.
+pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: &str) -> Zval {
+    let Some(mut s) = stream_of(vm, v) else {
+        return Zval::Bool(false);
+    };
+    match write_stream(vm, &mut s, &data[..n], fname) {
         Some(k) => Zval::Long(k as i64),
         None => Zval::Bool(false),
     }
