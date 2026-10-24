@@ -73,6 +73,7 @@ fn modifiers_to_flags(m: &Modifiers) -> u32 {
     f
 }
 
+/// `promotion_flags` (zend_compile_params): also `final`.
 fn has_ppp(m: &Modifiers) -> bool {
     m.public
         || m.protected
@@ -81,6 +82,7 @@ fn has_ppp(m: &Modifiers) -> bool {
         || m.protected_set
         || m.private_set
         || m.readonly
+        || m.is_final
 }
 
 /// `zend_declare_typed_property` flag fixups: a public readonly property
