@@ -575,6 +575,22 @@ impl Vm {
             } else if !reuse {
                 slot = b.slots.len() as u32;
             }
+            let mut hooks = rebind_hooks(&pd.hooks, id);
+            // `inherit_property_hook`: a redeclared property without a hook of
+            // some kind inherits the parent's
+            if let Some(pi) = &parent_info {
+                if pi.flags & (acc::PRIVATE | acc::CHANGED) == 0 {
+                    for (i, h) in hooks.iter_mut().enumerate() {
+                        if h.is_none() {
+                            if let Some(ph) = &pi.hooks[i] {
+                                let mut nf = (**ph).clone();
+                                nf.scope = Some(id);
+                                *h = Some(Rc::new(nf));
+                            }
+                        }
+                    }
+                }
+            }
             let info = Rc::new(PropInfo {
                 name: pd.name.clone(),
                 flags,
@@ -583,7 +599,7 @@ impl Vm {
                 ce: id,
                 has_default: pd.default.is_some(),
                 default: pd.default.clone(),
-                hooks: rebind_hooks(&pd.hooks, id),
+                hooks,
                 attrs: pd.attrs.clone(),
                 doc: pd.doc.clone(),
             });
@@ -1415,7 +1431,9 @@ impl Vm {
             }
             let v = match &info.default {
                 None => {
-                    if info.ty.is_none() && !info.has_hooks() {
+                    // a backed untyped property defaults to null, even when
+                    // hooked (`zend_verify_hooked_property`)
+                    if info.ty.is_none() && !info.is_virtual() {
                         Zval::Null
                     } else {
                         Zval::Undef

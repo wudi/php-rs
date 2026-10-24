@@ -1671,11 +1671,11 @@ fn rprop_get_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 );
                 return Zval::Null;
             }
-            o.props
-                .borrow()
-                .get(p.slot as usize)
-                .map(Zval::deref)
-                .unwrap_or(Zval::Null)
+            // `read_property` from the reflected scope, so hooks and magic
+            // methods run
+            let name = prop_ref_name(&this(vm)).unwrap_or_default();
+            let scope = get_class(&this(vm));
+            vm.read_property(&o, &name, scope.as_ref(), false)
         }
         Zval::Null if !has_arg(args, 0) => {
             vm.arg_type_error(1, "must be provided for instance properties");
@@ -1829,7 +1829,32 @@ fn rprop_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     )
 }
 fn rprop_has_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.has_default))
+    let Some(p) = get_prop(&this(vm)) else {
+        return Zval::Bool(false);
+    };
+    // a virtual property has no backing slot (`property_get_default`)
+    if p.is_virtual() {
+        return Zval::Bool(false);
+    }
+    if p.is_static() {
+        let ce = crate::class::class_by_id(p.ce);
+        if !vm.init_statics(&ce) {
+            return Zval::Null;
+        }
+        return Zval::Bool(
+            ce.statics
+                .get(p.slot as usize)
+                .is_some_and(|c| !c.borrow().is_undef()),
+        );
+    }
+    let ce = crate::class::class_by_id(p.ce);
+    vm.init_class_defaults(&ce);
+    Zval::Bool(
+        ce.defaults
+            .borrow()
+            .get(p.slot as usize)
+            .is_some_and(|v| !v.is_undef()),
+    )
 }
 fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     const MSG: &str = "ReflectionProperty::getDefaultValue() for a property without a default value is deprecated, use ReflectionProperty::hasDefaultValue() to check if the default value exists";
@@ -1851,6 +1876,337 @@ fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 fn rprop_attrs(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     get_prop(&this(vm)).map_or_else(empty, |p| attrs(vm, &p.attrs))
+}
+/// `reflection_property_get_effective_prop`: an object of a subclass sees its
+/// own overriding property, unless this one is private. A dynamic property
+/// reference (`ref->prop == NULL`) resolves against the object's class.
+fn effective_prop(vm: &Vm, name: &ZStr, o: &ZObj) -> Option<Rc<PropInfo>> {
+    let scope = get_class(&this(vm))?;
+    let ce = o.ce().clone();
+    match get_prop(&this(vm)) {
+        Some(p) if Rc::ptr_eq(&scope, &ce) || p.flags & acc::PRIVATE != 0 => Some(p),
+        Some(p) => ce.props.get(p.name.as_bytes()).cloned(),
+        None => ce.props.get(name.as_bytes()).cloned(),
+    }
+}
+/// The object argument of a reflection property method, checked against
+/// `intern->ce`.
+fn prop_object(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZObj> {
+    let Zval::Obj(o) = arg(args, i) else {
+        let ce = get_class(&this(vm))?;
+        vm.arg_error(
+            "TypeError",
+            1,
+            &format!(
+                "must be of type {}, {} given",
+                ce.name.to_string_lossy(),
+                zval_type_name(&arg(args, i))
+            ),
+        );
+        return None;
+    };
+    let ce = get_class(&this(vm))?;
+    if !o.ce().instance_of(&ce) {
+        vm.arg_error(
+            "TypeError",
+            1,
+            &format!(
+                "must be of type {}, {} given",
+                ce.name.to_string_lossy(),
+                o.class_name().to_string_lossy()
+            ),
+        );
+        return None;
+    }
+    Some(o)
+}
+fn rprop_get_raw_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let name = prop_ref_name(&this(vm)).unwrap_or_default();
+    let Some(o) = prop_object(vm, args, 0) else {
+        return Zval::Null;
+    };
+    let Some(p) = effective_prop(vm, &name, &o) else {
+        // a dynamic property: `read_property` from the reflected scope
+        let scope = get_class(&this(vm));
+        return vm.read_property(&o, &name, scope.as_ref(), false);
+    };
+    if p.is_static() {
+        vm.throw_error(
+            "ReflectionException",
+            "May not use getRawValue on static properties",
+        );
+        return Zval::Null;
+    }
+    if p.is_virtual() {
+        // with a get hook the raw read goes through the hook trampoline, which
+        // cannot touch a virtual backing slot; without one it is write-only
+        if p.hooks[0].is_some() {
+            vm.plain_error(format!(
+                "Must not read from virtual property {}::${}",
+                o.class_name().to_string_lossy(),
+                p.name.to_string_lossy()
+            ));
+            return Zval::Null;
+        }
+        let scope = get_class(&this(vm));
+        return vm.read_property(&o, &name, scope.as_ref(), false);
+    }
+    // the backing slot, without invoking the get hook
+    let Some(v) = o.props.borrow().get(p.slot as usize).map(Zval::deref) else {
+        return Zval::Null;
+    };
+    if !v.is_undef() {
+        return v;
+    }
+    if p.ty.is_some() {
+        vm.plain_error(format!(
+            "Typed property {}::${} must not be accessed before initialization",
+            o.class_name().to_string_lossy(),
+            p.name.to_string_lossy()
+        ));
+    }
+    Zval::Null
+}
+fn rprop_set_raw_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let name = prop_ref_name(&this(vm)).unwrap_or_default();
+    let Some(o) = prop_object(vm, args, 0) else {
+        return Zval::Null;
+    };
+    let Some(p) = effective_prop(vm, &name, &o) else {
+        // a dynamic property: `write_property` from the reflected scope
+        let scope = get_class(&this(vm));
+        vm.write_property_scoped(&o, &name, arg(args, 1), scope.as_ref(), false);
+        return Zval::Null;
+    };
+    if p.is_static() {
+        vm.throw_error(
+            "ReflectionException",
+            "May not use setRawValue on static properties",
+        );
+        return Zval::Null;
+    }
+    if p.is_virtual() {
+        // with a set hook the raw write goes through the hook trampoline, which
+        // cannot touch a virtual backing slot; without one it is read-only
+        if p.hooks[1].is_some() {
+            vm.plain_error(format!(
+                "Must not write to virtual property {}::${}",
+                o.class_name().to_string_lossy(),
+                p.name.to_string_lossy()
+            ));
+            return Zval::Null;
+        }
+        let scope = get_class(&this(vm));
+        vm.write_property_scoped(&o, &name, arg(args, 1), scope.as_ref(), false);
+        return Zval::Null;
+    }
+    let v = arg(args, 1).unref();
+    let i = p.slot as usize;
+    let v = match &p.ty {
+        Some(t) => match vm.coerce_prop_value_strict(&p, t, v, false) {
+            Some(v) => v,
+            None => return Zval::Null,
+        },
+        None => v,
+    };
+    if i < o.props.borrow().len() {
+        o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+        let slot: *mut Zval = &mut o.props.borrow_mut()[i];
+        vm.assign_to_slot(slot, v);
+    }
+    Zval::Null
+}
+/// `reflection_property_check_lazy_compatible`.
+fn lazy_compatible(vm: &mut Vm, p: Option<Rc<PropInfo>>, name: &ZStr, method: &str) -> bool {
+    let ce = get_class(&this(vm));
+    let Some(p) = p else {
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Can not use {} on dynamic property {}::${}",
+                method,
+                ce.map(|c| c.name.to_string_lossy()).unwrap_or_default(),
+                name.to_string_lossy()
+            ),
+        );
+        return false;
+    };
+    let decl = crate::class::class_by_id(p.ce).name.to_string_lossy();
+    if p.is_static() {
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Can not use {} on static property {}::${}",
+                method,
+                decl,
+                name.to_string_lossy()
+            ),
+        );
+        return false;
+    }
+    if p.is_virtual() {
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Can not use {} on virtual property {}::${}",
+                method,
+                decl,
+                name.to_string_lossy()
+            ),
+        );
+        return false;
+    }
+    true
+}
+fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    const M: &str = "setRawValueWithoutLazyInitialization";
+    let name = prop_ref_name(&this(vm)).unwrap_or_default();
+    let p = get_prop(&this(vm));
+    let Some(o) = prop_object(vm, args, 0) else {
+        return Zval::Null;
+    };
+    let eff = effective_prop(vm, &name, &o);
+    if !lazy_compatible(vm, eff.clone(), &name, M) {
+        return Zval::Null;
+    }
+    // lazy objects are not supported: the property is never lazy, so this
+    // writes the backing slot without invoking hooks
+    rprop_set_raw_value(vm, args)
+}
+fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    const M: &str = "skipLazyInitialization";
+    let name = prop_ref_name(&this(vm)).unwrap_or_default();
+    let p = get_prop(&this(vm));
+    let Some(o) = prop_object(vm, args, 0) else {
+        return Zval::Null;
+    };
+    let eff = effective_prop(vm, &name, &o);
+    lazy_compatible(vm, eff, &name, M);
+    Zval::Null
+}
+fn rprop_is_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let p = get_prop(&this(vm));
+    let Some(o) = prop_object(vm, args, 0) else {
+        return Zval::Null;
+    };
+    let name = prop_ref_name(&this(vm)).unwrap_or_default();
+    let Some(p) = effective_prop(vm, &name, &o) else {
+        return Zval::Bool(false);
+    };
+    if p.is_static() || p.is_virtual() {
+        return Zval::Bool(false);
+    }
+    Zval::Bool(false)
+}
+fn rprop_is_initialized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(p) = get_prop(&this(vm)) else {
+        return Zval::Bool(false);
+    };
+    if p.is_static() {
+        let ce = crate::class::class_by_id(p.ce);
+        if !vm.init_statics(&ce) {
+            return Zval::Null;
+        }
+        return Zval::Bool(
+            ce.statics
+                .get(p.slot as usize)
+                .is_some_and(|c| !c.borrow().is_undef()),
+        );
+    }
+    if !has_arg(args, 0) {
+        vm.arg_type_error(1, "must be provided for instance properties");
+        return Zval::Null;
+    }
+    let Some(o) = prop_object(vm, args, 0) else {
+        return Zval::Null;
+    };
+    let name = prop_ref_name(&this(vm)).unwrap_or_default();
+    let Some(p) = effective_prop(vm, &name, &o) else {
+        return Zval::Bool(false);
+    };
+    // a virtual property has no backing slot, so it always "exists"
+    if p.is_virtual() {
+        return Zval::Bool(true);
+    }
+    Zval::Bool(
+        o.props
+            .borrow()
+            .get(p.slot as usize)
+            .is_some_and(|v| !v.is_undef()),
+    )
+}
+fn rprop_get_settable_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(p) = get_prop(&this(vm)) else {
+        return Zval::Null;
+    };
+    if p.is_virtual() && p.hooks[1].is_none() {
+        return type_object(
+            vm,
+            &crate::types::TypeDecl::simple(crate::types::mask::NEVER),
+            true,
+        );
+    }
+    if let Some(s) = &p.hooks[1] {
+        return match s.params.first().and_then(|a| a.ty.clone()) {
+            Some(t) => named_type(vm, &t),
+            None => Zval::Null,
+        };
+    }
+    match &p.ty {
+        Some(t) => named_type(vm, t),
+        None => Zval::Null,
+    }
+}
+/// `PropertyHookType::Get` / `::Set`.
+fn hook_kind(vm: &mut Vm, v: &Zval) -> Option<usize> {
+    let Zval::Obj(o) = v else {
+        vm.arg_error("TypeError", 1, "must be of type PropertyHookType");
+        return None;
+    };
+    let case = crate::builtins::enums::case_name(o);
+    if case.as_bytes().eq_ignore_ascii_case(b"get") {
+        Some(0)
+    } else {
+        Some(1)
+    }
+}
+fn hook_method(vm: &mut Vm, p: &PropInfo, kind: usize) -> Zval {
+    let Some(h) = &p.hooks[kind] else {
+        return Zval::Null;
+    };
+    let ce = crate::class::class_by_id(h.scope.unwrap_or(p.ce));
+    method_object(vm, ce, h.clone())
+}
+fn rprop_has_hooks(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.has_hooks()))
+}
+fn rprop_get_hooks(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(p) = get_prop(&this(vm)) else {
+        return empty();
+    };
+    let mut out = ZArray::new();
+    for (i, key) in [(0usize, "get"), (1, "set")] {
+        if p.hooks[i].is_some() {
+            let m = hook_method(vm, &p, i);
+            out.set(Key::from(key), m);
+        }
+    }
+    Zval::arr(out)
+}
+fn rprop_has_hook(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(kind) = hook_kind(vm, &arg(args, 0)) else {
+        return Zval::Null;
+    };
+    Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.hooks[kind].is_some()))
+}
+fn rprop_get_hook(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(kind) = hook_kind(vm, &arg(args, 0)) else {
+        return Zval::Null;
+    };
+    match get_prop(&this(vm)) {
+        Some(p) => hook_method(vm, &p, kind),
+        None => Zval::Null,
+    }
 }
 fn attr_value(vm: &Vm) -> Option<(ZStr, Rc<ZArray>)> {
     data(&this(vm), |d| d.attr.clone())
@@ -2179,6 +2535,20 @@ pub static REFLECTION_PROPERTY: BuiltinClass = BuiltinClass {
         ("getmangledname", rprop_mangled_name),
         ("getdeclaringclass", rprop_declaring_class),
         ("getvalue", rprop_get_value),
+        ("getrawvalue", rprop_get_raw_value),
+        ("setrawvalue", rprop_set_raw_value),
+        (
+            "setrawvaluewithoutlazyinitialization",
+            rprop_set_raw_value_no_lazy,
+        ),
+        ("skiplazyinitialization", rprop_skip_lazy_init),
+        ("islazy", rprop_is_lazy),
+        ("isinitialized", rprop_is_initialized),
+        ("getsettabletype", rprop_get_settable_type),
+        ("hashooks", rprop_has_hooks),
+        ("gethooks", rprop_get_hooks),
+        ("hashook", rprop_has_hook),
+        ("gethook", rprop_get_hook),
         ("setvalue", rprop_set_value),
         ("gettype", rprop_type),
         ("hastype", rprop_has_type),

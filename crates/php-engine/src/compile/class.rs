@@ -121,11 +121,8 @@ fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>)
         if h.name.eq_ignore_ascii_case(b"set") && matches!(h.body, HookBody::Short(_)) {
             return true;
         }
-        let HookBody::Block(body) = &h.body else {
-            return false;
-        };
         let mut uses = false;
-        walk::visit_stmts(body, &mut |e| {
+        let mut check = |e: &Expr| {
             if let ExprKind::Prop(obj, php_ast::MemberName::Ident(n)) = &e.kind {
                 if let ExprKind::Var(v) = &obj.kind {
                     if v.as_slice() == b"this" && n.as_slice() == name {
@@ -134,7 +131,12 @@ fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>)
                 }
             }
             !uses
-        });
+        };
+        match &h.body {
+            HookBody::Block(body) => walk::visit_stmts(body, &mut check),
+            HookBody::Short(e) => walk::visit_expr(e, &mut check),
+            HookBody::None => {}
+        }
         uses
     })
 }
