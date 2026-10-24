@@ -1591,8 +1591,13 @@ fn rp_default_available(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(with_param(vm, |p| p.default.is_some()).unwrap_or(false))
 }
 fn rp_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    // `zval_update_constant_ex(..., fptr->common.scope)`: `self::X` resolves
+    // against the declaring function's class
+    let scope = get_func(&this(vm)).and_then(|f| f.scope.map(crate::class::class_by_id));
     match with_param(vm, |p| p.default.clone()).flatten() {
-        Some(e) => vm.eval_const_expr(&e, None, None).unwrap_or(Zval::Null),
+        Some(e) => vm
+            .eval_const_expr(&e, scope.as_ref(), None)
+            .unwrap_or(Zval::Null),
         None => Zval::Null,
     }
 }
@@ -1726,7 +1731,20 @@ fn rprop_declaring_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 fn rprop_get_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(p) = get_prop(&this(vm)) else {
-        return Zval::Null;
+        // a dynamic property (`ref->prop == NULL`): read it by name
+        let (Zval::Obj(o), Some(ce)) = (arg(args, 0), get_class(&this(vm))) else {
+            vm.arg_type_error(1, "must be provided for instance properties");
+            return Zval::Null;
+        };
+        if !o.ce().instance_of(&ce) {
+            vm.throw_error(
+                "ReflectionException",
+                "Given object is not an instance of the class this property was declared in",
+            );
+            return Zval::Null;
+        }
+        let name = prop_ref_name(&this(vm)).unwrap_or_default();
+        return vm.read_property(&o, &name, Some(&ce), false);
     };
     if p.is_static() {
         return static_value(vm, p.ce, &p);
@@ -1845,7 +1863,11 @@ fn rprop_is_static(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.is_static()))
 }
 fn rprop_vis(vm: &mut Vm, bit: u32) -> Zval {
-    Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.flags & acc::PPP_MASK == bit))
+    // `prop_get_flags`: a dynamic property has no property_info, flags are PUBLIC
+    Zval::Bool(match get_prop(&this(vm)) {
+        Some(p) => p.flags & bit != 0,
+        None => bit == acc::PUBLIC,
+    })
 }
 fn rprop_public(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     rprop_vis(vm, acc::PUBLIC)

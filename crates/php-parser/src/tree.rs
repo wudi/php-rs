@@ -270,7 +270,7 @@ fn top_statement_list(ctx: &Ctx, n: &PNode, out: &mut Vec<Stmt>) {
             } else if ridx(inner) == zend_y::R_ATTRIBUTES {
                 // attributes attributed_top_statement
                 let attrs = attributes(ctx, inner);
-                let mut s = attributed_top_statement_from(&children(item)[1], ctx);
+                let mut s = attributed_top_statement(ctx, &children(item)[1]);
                 attach_attrs(attrs, &mut s);
                 out.push(s);
             } else {
@@ -278,11 +278,6 @@ fn top_statement_list(ctx: &Ctx, n: &PNode, out: &mut Vec<Stmt>) {
             }
         }
     }
-}
-
-/// Dispatch the non-attribute child of an `attributes attributed_top_statement`.
-fn attributed_top_statement_from(n: &PNode, ctx: &Ctx) -> Stmt {
-    attributed_top_statement(ctx, &children(n)[0])
 }
 
 fn attributed_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
