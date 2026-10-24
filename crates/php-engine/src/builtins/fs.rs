@@ -615,9 +615,39 @@ fn lstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    let Some(s) = stream_of(vm, &v) else {
+    let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    // a user wrapper answers through stream_stat (userspace.c:835); its array
+    // fills a zeroed statbuf, and a missing array is a failed stat
+    if let StreamData::User(us) = &mut s.data {
+        let Some(fields) = us.stat(vm) else {
+            return Zval::Bool(false);
+        };
+        let get = |n: &str| {
+            fields
+                .iter()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| *v)
+                .unwrap_or(0)
+        };
+        let b = StatBuf {
+            dev: get("dev"),
+            ino: get("ino"),
+            mode: get("mode"),
+            nlink: get("nlink"),
+            uid: get("uid"),
+            gid: get("gid"),
+            rdev: get("rdev"),
+            size: get("size"),
+            atime: get("atime"),
+            mtime: get("mtime"),
+            ctime: get("ctime"),
+            blksize: get("blksize"),
+            blocks: get("blocks"),
+        };
+        return arr(b.to_array());
+    }
     let StreamData::File(f) = &s.data else {
         vm.warn("fstat(): stat failed");
         return Zval::Bool(false);
