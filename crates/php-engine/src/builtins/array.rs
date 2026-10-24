@@ -642,12 +642,10 @@ fn array_key_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     ));
                     Key::Int(r.id)
                 }
-                other => {
-                    match vm.dim_to_key(&k, crate::vm::execute::DimCtx::Read) {
-                        Some(k) => k,
-                        None => return Zval::Null,
-                    }
-                }
+                other => match vm.dim_to_key(&k, crate::vm::execute::DimCtx::Read) {
+                    Some(k) => k,
+                    None => return Zval::Null,
+                },
             };
             Zval::Bool(a.contains_key(&key))
         }
@@ -800,7 +798,11 @@ fn sum_product(vm: &mut Vm, args: &[Zval], product: bool) -> Zval {
     } else {
         crate::opcode::Opcode::Add
     };
-    let op_name = if product { "Multiplication" } else { "Addition" };
+    let op_name = if product {
+        "Multiplication"
+    } else {
+        "Addition"
+    };
     for v in a.values() {
         let v = v.deref();
         // objects are cast to a number; anything the operator rejects backs
@@ -1558,106 +1560,323 @@ fn array_uintersect_uassoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- range -------------------------------------------------------------------------------------------
 
-fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let start = arg(args, 0);
-    let end = arg(args, 1);
-    let step_v = if has_arg(args, 2) {
-        arg(args, 2)
-    } else {
-        Zval::Long(1)
-    };
-    let step_is_float = matches!(step_v, Zval::Double(_))
-        || matches!(&step_v, Zval::Str(s) if matches!(crate::vm::ops::is_numeric_str(s, false), Some(crate::vm::ops::NumInfo { num: crate::vm::ops::Num::Double(_), .. })));
-    let mut step = crate::vm::ops::to_double(&step_v);
-    if step.is_nan() || step.is_infinite() {
-        vm.arg_value_error(3, "must be a finite number, INF provided");
-        return Zval::Null;
+// php_range_process_input's return codes, which are ordered so that
+// `>= IS_STRING` means "string-ish" (array.c:2933)
+const RANGE_LONG: u8 = 4;
+const RANGE_DOUBLE: u8 = 5;
+const RANGE_STRING: u8 = 6;
+// a single-byte numeric string: could be a character or a number
+const RANGE_AMBIGUOUS: u8 = 7;
+
+fn range_arg_name(n: usize) -> &'static str {
+    match n {
+        1 => "start",
+        2 => "end",
+        _ => "step",
     }
-    let is_char = |v: &Zval| matches!(v, Zval::Str(s) if s.len() >= 1 && crate::vm::ops::is_numeric_str(s, false).is_none());
-    // character ranges
-    if is_char(&start) && is_char(&end) && !step_is_float {
-        let (Zval::Str(a), Zval::Str(b)) = (&start, &end) else {
-            unreachable!()
-        };
-        if a.len() > 1 || b.len() > 1 {
-            // multi-byte strings use only the first byte (with a warning in 8.3)
+}
+
+/// `php_range_process_input` (array.c:2933): classify one boundary.
+fn range_input(vm: &mut Vm, v: &Zval, argno: usize, lval: &mut i64, dval: &mut f64) -> Option<u8> {
+    let finite = |vm: &mut Vm, d: f64, argno: usize| -> bool {
+        if d.is_infinite() {
+            vm.arg_value_error(argno, "must be a finite number, INF provided");
+            false
+        } else if d.is_nan() {
+            vm.arg_value_error(argno, "must be a finite number, NAN provided");
+            false
+        } else {
+            true
         }
-        let (x, y) = (a[0] as i64, b[0] as i64);
-        let st = step.abs() as i64;
-        let st = if st == 0 { 1 } else { st };
+    };
+    match v {
+        Zval::Long(l) => {
+            *lval = *l;
+            *dval = *l as f64;
+            Some(RANGE_LONG)
+        }
+        Zval::Double(d) => {
+            *dval = *d;
+            finite(vm, *d, argno).then_some(RANGE_DOUBLE)
+        }
+        Zval::Str(s) if s.len() == 0 => {
+            vm.warn(format!(
+                "range(): Argument #{argno} (${}) must not be empty, casted to 0",
+                range_arg_name(argno)
+            ));
+            *lval = 0;
+            *dval = 0.0;
+            Some(RANGE_LONG)
+        }
+        Zval::Str(s) => match crate::vm::ops::is_numeric_str(s, false).map(|n| n.num) {
+            Some(crate::vm::ops::Num::Double(d)) => {
+                *dval = d;
+                finite(vm, d, argno).then_some(RANGE_DOUBLE)
+            }
+            Some(crate::vm::ops::Num::Long(l)) => {
+                *lval = l;
+                *dval = l as f64;
+                Some(if s.len() == 1 {
+                    RANGE_AMBIGUOUS
+                } else {
+                    RANGE_LONG
+                })
+            }
+            None => {
+                if s.len() != 1 {
+                    vm.warn(format!(
+                        "range(): Argument #{argno} (${}) must be a single byte, subsequent bytes are ignored",
+                        range_arg_name(argno)
+                    ));
+                }
+                *lval = 0;
+                *dval = 0.0;
+                Some(RANGE_STRING)
+            }
+        },
+        _ => {
+            *lval = 0;
+            *dval = 0.0;
+            Some(RANGE_LONG)
+        }
+    }
+}
+
+fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // HT_MAX_SIZE on 64-bit (zend_types.h:470)
+    const HT_MAX_SIZE: u64 = 0x40000000;
+
+    let start_v = arg(args, 0);
+    let end_v = arg(args, 1);
+
+    let mut is_step_double = false;
+    let mut is_step_negative = false;
+    let mut step_double = 1.0f64;
+    let mut step = 1i64;
+    if has_arg(args, 2) {
+        match arg(args, 2) {
+            Zval::Double(d) => {
+                if d.is_infinite() {
+                    vm.arg_value_error(3, "must be a finite number, INF provided");
+                    return Zval::Null;
+                }
+                if d.is_nan() {
+                    vm.arg_value_error(3, "must be a finite number, NAN provided");
+                    return Zval::Null;
+                }
+                step_double = d;
+                if step_double < 0.0 {
+                    is_step_negative = true;
+                    step_double = -step_double;
+                }
+                step = crate::vm::ops::dval_to_lval_silent(step_double);
+                is_step_double = step as f64 != step_double;
+            }
+            v => {
+                step = to_long(&v);
+                if step < 0 {
+                    if step == i64::MIN {
+                        vm.arg_value_error(3, &format!("must be greater than {step}"));
+                        return Zval::Null;
+                    }
+                    is_step_negative = true;
+                    step = -step;
+                }
+                step_double = step as f64;
+            }
+        }
+        if step_double == 0.0 {
+            vm.arg_value_error(3, "cannot be 0");
+            return Zval::Null;
+        }
+    }
+
+    let (mut start_long, mut start_double) = (0i64, 0.0f64);
+    let (mut end_long, mut end_double) = (0i64, 0.0f64);
+    let Some(mut start_type) = range_input(vm, &start_v, 1, &mut start_long, &mut start_double)
+    else {
+        return Zval::Null;
+    };
+    let Some(mut end_type) = range_input(vm, &end_v, 2, &mut end_long, &mut end_double) else {
+        return Zval::Null;
+    };
+
+    let negative_step_error = |vm: &mut Vm| {
+        vm.arg_value_error(3, "must be greater than 0 for increasing ranges");
+    };
+    let boundary_error = |vm: &mut Vm| {
+        vm.arg_value_error(
+            3,
+            "must be less than the range spanned by argument #1 ($start) and argument #2 ($end)",
+        );
+    };
+
+    // character ranges
+    if start_type >= RANGE_STRING || end_type >= RANGE_STRING {
+        if start_type < RANGE_STRING || end_type < RANGE_STRING {
+            // one side is a character string, the other a number: the number
+            // side is dropped to 0 with a warning naming the string side
+            if start_type < RANGE_STRING {
+                if end_type != RANGE_AMBIGUOUS {
+                    vm.warn("range(): Argument #1 ($start) must be a single byte string if argument #2 ($end) is a single byte string, argument #2 ($end) converted to 0");
+                }
+                end_type = RANGE_LONG;
+            } else {
+                if start_type != RANGE_AMBIGUOUS {
+                    vm.warn("range(): Argument #2 ($end) must be a single byte string if argument #1 ($start) is a single byte string, argument #1 ($start) converted to 0");
+                }
+                start_type = RANGE_LONG;
+            }
+        } else if is_step_double {
+            if start_type == RANGE_STRING || end_type == RANGE_STRING {
+                vm.warn("range(): Argument #3 ($step) must be of type int when generating an array of characters, inputs converted to 0");
+            }
+            start_type = RANGE_LONG;
+            end_type = RANGE_LONG;
+        } else {
+            let (Zval::Str(sa), Zval::Str(sb)) = (&start_v, &end_v) else {
+                unreachable!()
+            };
+            let (low, high) = (sa[0], sb[0]);
+            let mut out = ZArray::new();
+            if low > high {
+                if (low as i64 - high as i64) < step {
+                    boundary_error(vm);
+                    return Zval::Null;
+                }
+                let mut c = low;
+                loop {
+                    out.push(Zval::Str(ZStr::new(vec![c])));
+                    if c as i64 - step < 0 {
+                        break;
+                    }
+                    // the C loop stores back into an unsigned char (array.c:3119)
+                    c = c.wrapping_sub(step as u8);
+                    if c < high {
+                        break;
+                    }
+                }
+            } else if high > low {
+                if is_step_negative {
+                    negative_step_error(vm);
+                    return Zval::Null;
+                }
+                if (high as i64 - low as i64) < step {
+                    boundary_error(vm);
+                    return Zval::Null;
+                }
+                let mut c = low;
+                loop {
+                    out.push(Zval::Str(ZStr::new(vec![c])));
+                    if c as i64 + step > 255 {
+                        break;
+                    }
+                    c = c.wrapping_add(step as u8);
+                    if c > high {
+                        break;
+                    }
+                }
+            } else {
+                out.push(Zval::Str(ZStr::new(vec![low])));
+            }
+            return Zval::arr(out);
+        }
+    }
+
+    if start_type == RANGE_DOUBLE || end_type == RANGE_DOUBLE || is_step_double {
+        let (a, b) = (start_double, end_double);
         let mut out = ZArray::new();
-        if x <= y {
-            let mut c = x;
-            while c <= y {
-                out.push(Zval::Str(ZStr::new(vec![c as u8])));
-                c += st;
+        let slower = a > b;
+        if slower {
+            if a - b < step_double {
+                boundary_error(vm);
+                return Zval::Null;
+            }
+        } else if b > a {
+            if is_step_negative {
+                negative_step_error(vm);
+                return Zval::Null;
+            }
+            if b - a < step_double {
+                boundary_error(vm);
+                return Zval::Null;
             }
         } else {
-            let mut c = x;
-            while c >= y {
-                out.push(Zval::Str(ZStr::new(vec![c as u8])));
-                c -= st;
-            }
+            out.push(Zval::Double(a));
+            return Zval::arr(out);
         }
-        return Zval::arr(out);
-    }
-    let to_num = |v: &Zval| -> (f64, bool) {
-        match v {
-            Zval::Long(l) => (*l as f64, false),
-            Zval::Double(d) => (*d, true),
-            Zval::Str(s) => match crate::vm::ops::is_numeric_str(s, false) {
-                Some(crate::vm::ops::NumInfo {
-                    num: crate::vm::ops::Num::Long(l),
-                    ..
-                }) => (l as f64, false),
-                Some(crate::vm::ops::NumInfo {
-                    num: crate::vm::ops::Num::Double(d),
-                    ..
-                }) => (d, true),
-                None => (0.0, false),
-            },
-            v => (crate::vm::ops::to_double(v), false),
-        }
-    };
-    let (a, af) = to_num(&start);
-    let (b, bf) = to_num(&end);
-    let is_float = af || bf || (step_is_float && step.fract() != 0.0);
-    if step < 0.0 {
-        step = -step;
-    }
-    if step == 0.0 {
-        vm.arg_value_error(3, "cannot be 0");
-        return Zval::Null;
-    }
-    let mut out = ZArray::new();
-    if is_float {
-        let n = ((b - a).abs() / step).floor() as i64;
-        if n > 1 << 24 {
-            vm.value_error("The supplied range exceeds the maximum array size");
+        let calc = (a - b).abs() / step_double + 1.0;
+        if calc >= HT_MAX_SIZE as f64 {
+            let exceed = calc - HT_MAX_SIZE as f64;
+            // the message prints the macro's `end` as "start" and its `start`
+            // as "end", so the sequence's target comes first (array.c:2893)
+            let (lo, hi) = if slower { (b, a) } else { (a, b) };
+            vm.value_error(format!(
+                "The supplied range exceeds the maximum array size by {exceed:.1} elements: start={lo:.1}, end={hi:.1}, step={step_double:.1}. Max size: {:.0}",
+                HT_MAX_SIZE as f64
+            ));
             return Zval::Null;
         }
-        for i in 0..=n {
-            let v = if a <= b {
-                a + i as f64 * step
+        let size = (calc + 0.5).floor() as i64;
+        for i in 0..size {
+            let element = if slower {
+                a - i as f64 * step_double
             } else {
-                a - i as f64 * step
+                a + i as f64 * step_double
             };
-            out.push(Zval::Double(v));
+            if (slower && element < b) || (!slower && element > b) {
+                break;
+            }
+            out.push(Zval::Double(element));
         }
+        Zval::arr(out)
     } else {
-        let (a, b) = (a as i64, b as i64);
-        let st = step as i64;
-        let n = (a - b).unsigned_abs() / st as u64;
-        if n > 1 << 26 {
-            vm.value_error("The supplied range exceeds the maximum array size");
+        let (a, b) = (start_long, end_long);
+        let ust = step as u64;
+        let mut out = ZArray::new();
+        let slower = a > b;
+        // the macro is always invoked with the high bound first, so the span
+        // is (zend_ulong)high - low (array.c:2904)
+        let span = if slower {
+            (a as u64).wrapping_sub(b as u64)
+        } else {
+            (b as u64).wrapping_sub(a as u64)
+        };
+        if slower {
+            if span < ust {
+                boundary_error(vm);
+                return Zval::Null;
+            }
+        } else if b > a {
+            if is_step_negative {
+                negative_step_error(vm);
+                return Zval::Null;
+            }
+            if span < ust {
+                boundary_error(vm);
+                return Zval::Null;
+            }
+        } else {
+            out.push(Zval::Long(a));
+            return Zval::arr(out);
+        }
+        // the size check compares an unsigned count against HT_MAX_SIZE-1
+        // (array.c:2904)
+        let calc = span / ust;
+        if calc >= HT_MAX_SIZE - 1 {
+            let excess = calc - (HT_MAX_SIZE - 1);
+            let (lo, hi) = if slower { (b, a) } else { (a, b) };
+            vm.value_error(format!(
+                "The supplied range exceeds the maximum array size by {excess} elements: start={lo}, end={hi}, step={step}. Calculated size: {calc}. Maximum size: {HT_MAX_SIZE}."
+            ));
             return Zval::Null;
         }
-        for i in 0..=n as i64 {
-            let v = if a <= b { a + i * st } else { a - i * st };
-            out.push(Zval::Long(v));
+        for i in 0..=calc {
+            let off = (i * ust) as i64;
+            out.push(Zval::Long(if slower { a - off } else { a + off }));
         }
+        Zval::arr(out)
     }
-    Zval::arr(out)
 }
 
 // ---- compact / extract --------------------------------------------------------------------------------
