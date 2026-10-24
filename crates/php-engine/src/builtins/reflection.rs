@@ -709,17 +709,23 @@ fn rcc_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn rcc_is_enum_case(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(k_with(vm, |_, k| k.flags & acc::CASE != 0).unwrap_or(false))
 }
+fn rcc_has_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    Zval::Bool(k_with(vm, |_, k| k.ty.is_some()).unwrap_or(false))
+}
+fn rcc_get_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    match k_with(vm, |_, k| k.ty.clone()).flatten() {
+        Some(t) => named_type(vm, &t),
+        None => Zval::Null,
+    }
+}
+fn rcc_is_deprecated(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    Zval::Bool(k_with(vm, |_, k| k.flags & acc::DEPRECATED != 0).unwrap_or(false))
+}
 fn rcc_get_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let (ce, k) = match k_with(vm, |ce, k| (ce.clone(), k.clone())) {
         Some(x) => x,
         None => return Zval::Null,
     };
-    if k.flags & acc::PRIVATE != 0 {
-        let fi = vm.caller_frame_idx();
-        if vm.scope_of(fi).map(|s| s.id) != Some(k.ce) {
-            return Zval::Null;
-        }
-    }
     vm.const_value(&ce, &k).unwrap_or(Zval::Null)
 }
 fn rcc_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -2191,6 +2197,9 @@ pub static REFLECTION_CLASS_CONSTANT: BuiltinClass = BuiltinClass {
         ("isfinal", rcc_final),
         ("getmodifiers", rcc_modifiers),
         ("isenumcase", rcc_is_enum_case),
+        ("hastype", rcc_has_type),
+        ("gettype", rcc_get_type),
+        ("isdeprecated", rcc_is_deprecated),
         ("getattributes", rcc_get_attributes),
         ("__tostring", rcc_to_string),
     ],

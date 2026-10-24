@@ -2075,6 +2075,15 @@ impl<'e> Compiler<'e> {
                                 );
                             }
                         }
+                        // `#[\Deprecated]` marks the constant deprecated
+                        let flags = if attrs
+                            .iter()
+                            .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
+                        {
+                            flags | acc::DEPRECATED
+                        } else {
+                            flags
+                        };
                         consts.push(ConstDecl {
                             name: ZStr::from_slice(&k.name),
                             expr: e,
