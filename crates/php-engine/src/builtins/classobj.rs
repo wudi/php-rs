@@ -483,11 +483,8 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.error(crate::vm::E::NOTICE,
             "spl_autoload_register(): Argument #2 ($do_throw) has been ignored, spl_autoload_register() will always throw".to_string());
     }
+    // the `?callable` parameter check (ZPP) already validated it
     let cb = arg(a, 0);
-    if !vm.is_callable(&cb, None) {
-        super::funcs::callback_type_error(vm, &cb, 1, true);
-        return Zval::Null;
-    }
     if matches!(cb.deref(), Zval::Str(s) if s.as_bytes().eq_ignore_ascii_case(b"spl_autoload_call"))
     {
         vm.arg_value_error(1, "must not be the spl_autoload_call() function");
@@ -515,6 +512,13 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+/// The class a registered loader's `[$class, $method]` names. The
+/// "self"/"parent"/"static" deprecation was already emitted by the
+/// `is_callable()` check, so this resolves silently.
+fn resolve_callable_class(vm: &mut Vm, name: &ZStr) -> Option<Rc<crate::class::ClassEntry>> {
+    vm.callable_class_ex(name, true)
+}
+
 /// `spl_autoload_functions`' rendering of a registered loader.
 fn canonical_autoloader(vm: &mut Vm, cb: &Zval) -> Zval {
     let (ce, mname) = match cb.deref() {
@@ -528,7 +532,7 @@ fn canonical_autoloader(vm: &mut Vm, cb: &Zval) -> Zval {
         Zval::Arr(a) => {
             let ce = match a.get_int(0).map(|v| v.deref()) {
                 Some(Zval::Obj(o)) => o.ce().clone(),
-                Some(Zval::Str(cn)) => match vm.find_class_noload(&cn) {
+                Some(Zval::Str(cn)) => match resolve_callable_class(vm, &cn) {
                     Some(ce) => ce,
                     None => return cb.clone(),
                 },

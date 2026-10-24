@@ -486,8 +486,11 @@ impl Vm {
             return None;
         }
         self.autoloading.insert(lc.clone());
-        let loaders = self.autoloaders.clone();
-        for l in loaders {
+        // `spl_perform_autoload` walks the live list: a loader may register or
+        // unregister another one while it runs.
+        let mut i = 0;
+        while let Some(l) = self.autoloaders.get(i).cloned() {
+            i += 1;
             let _ = self.call_value(&l, vec![Zval::Str(ZStr::from_slice(name))]);
             if self.exception.is_some() {
                 break;

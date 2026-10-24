@@ -1582,7 +1582,7 @@ impl Vm {
                         let ce = o.ce().clone();
                         self.method_callable(&ce, &m, scope.as_ref(), Some(&o))
                     }
-                    Zval::Str(c) => match self.find_class(&c) {
+                    Zval::Str(c) => match self.callable_class(&c) {
                         Some(ce) => self.method_callable(&ce, &m, scope.as_ref(), None),
                         None => false,
                     },
@@ -1595,6 +1595,40 @@ impl Vm {
                 self.is_callable(&v, None)
             }
             _ => false,
+        }
+    }
+
+    /// `zend_is_callable_check_class` for a class-name string: "self",
+    /// "parent" and "static" resolve against the calling scope (deprecated).
+    pub(crate) fn callable_class(&mut self, name: &ZStr) -> Option<Rc<ClassEntry>> {
+        self.callable_class_ex(name, false)
+    }
+
+    /// `suppress_deprecation` skips the E_DEPRECATED (ZPP's is_callable check
+    /// emits it once; a second conversion must stay quiet).
+    pub(crate) fn callable_class_ex(
+        &mut self,
+        name: &ZStr,
+        suppress: bool,
+    ) -> Option<Rc<ClassEntry>> {
+        let what = match name.as_bytes().to_ascii_lowercase().as_slice() {
+            b"self" => "self",
+            b"parent" => "parent",
+            b"static" => "static",
+            _ => return self.find_class(name),
+        };
+        let fi = self.caller_frame_idx();
+        let scope = self.scope_of(fi)?;
+        if !suppress {
+            self.error(
+                crate::vm::E::DEPRECATED,
+                format!("Use of \"{what}\" in callables is deprecated"),
+            );
+        }
+        match what {
+            "self" => Some(scope),
+            "parent" => scope.parent.clone(),
+            _ => self.frames[fi].called_scope.clone().or(Some(scope)),
         }
     }
 
