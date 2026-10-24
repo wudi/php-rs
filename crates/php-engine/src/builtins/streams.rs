@@ -1713,7 +1713,12 @@ fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     };
     // streamsfuncs.c:1316: flush the rest of the chain, else keep the filter
-    if !super::filters::flush_chain(vm, &super::filters::downstream(&filter), 1) {
+    // streamsfuncs.c:1316 flushes with finish=1 (PSFS_FLAG_FLUSH_CLOSE)
+    if !super::filters::flush_chain(
+        vm,
+        &super::filters::downstream(&filter),
+        super::filters::PSFS_FLAG_FLUSH_CLOSE,
+    ) {
         vm.warn("stream_filter_remove(): Unable to flush filter, not removing");
         return Zval::Bool(false);
     }
