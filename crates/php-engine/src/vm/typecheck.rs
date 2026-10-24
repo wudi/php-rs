@@ -312,11 +312,7 @@ impl Vm {
         declared: Option<String>,
     ) -> Option<Zval> {
         // variadic arguments have no individual arg_info, so no name
-        let pname = func
-            .params
-            .get(argno - 1)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(ZStr::empty);
+        let pname = func.arg_name(argno).cloned().unwrap_or_else(ZStr::empty);
         let ctx = TypeCtx {
             scope: None,
             called: None,
@@ -396,8 +392,8 @@ impl Vm {
                     return None;
                 }
                 let need = self.type_display(t, func, fi);
-                let pname = match func.params.get(i) {
-                    Some(p) => format!(" (${})", p.name.to_string_lossy()),
+                let pname = match func.arg_name(i + 1) {
+                    Some(p) => format!(" (${})", p.to_string_lossy()),
                     None => String::new(),
                 };
                 let mut msg = format!(

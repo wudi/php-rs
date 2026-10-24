@@ -210,4 +210,13 @@ impl Func {
             self.params.len()
         }
     }
+    /// Zend's arg name for `arg_num` (1-based): the variadic parameter has no
+    /// arg_info, so it never contributes a name (zend_execute_API.c:643).
+    pub fn arg_name(&self, arg_num: usize) -> Option<&ZStr> {
+        let i = arg_num.checked_sub(1)?;
+        if i >= self.num_params() {
+            return None;
+        }
+        self.params.get(i).map(|p| &p.name)
+    }
 }

@@ -342,8 +342,8 @@ impl Vm {
     fn current_param_name(&self, argno: usize) -> String {
         let f = self.frames.last().unwrap();
         // variadic arguments have no individual arg_info, so no name
-        match f.func.params.get(argno.wrapping_sub(1)) {
-            Some(p) => format!(" (${})", p.name.to_string_lossy()),
+        match f.func.arg_name(argno) {
+            Some(p) => format!(" (${})", p.to_string_lossy()),
             None => String::new(),
         }
     }

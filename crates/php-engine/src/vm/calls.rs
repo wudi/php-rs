@@ -17,6 +17,15 @@ use crate::zval::{ZRef, ZStr, Zval};
 /// zend.max_allowed_stack_size).
 const MAX_FRAMES: usize = 50_000;
 
+/// " ($name)" for an argument error, empty when the arg has no arg_info
+/// (never for the variadic tail, zend_execute_API.c:643).
+fn param_suffix(func: &Func, arg_num: usize) -> String {
+    match func.arg_name(arg_num) {
+        Some(p) => format!(" (${})", p.to_string_lossy()),
+        None => String::new(),
+    }
+}
+
 impl Vm {
     // ---- class operands ------------------------------------------------------------------------
 
@@ -574,14 +583,23 @@ impl Vm {
                 let v = self.rd(fi, op.op1);
                 let prefer = pidx.is_some_and(|i| func.arg_prefer_ref(i));
                 if by_ref && !prefer && op.ext & SEND_VAL_EX != 0 {
-                    let pname = match pidx.and_then(|i| func.params.get(i)).or(func.params.last()) {
-                        Some(p) => format!(" (${})", p.name.to_string_lossy()),
+                    // a named arg that missed every parameter lands in the
+                    // variadic, which is arg #num_args+1 (zend_execute.c:5543)
+                    let shown = pidx.map(|i| i + 1).unwrap_or_else(|| {
+                        if named.is_some() {
+                            func.num_params() + 1
+                        } else {
+                            argno
+                        }
+                    });
+                    let pname = match func.arg_name(shown) {
+                        Some(p) => format!(" (${})", p.to_string_lossy()),
                         None => String::new(),
                     };
                     self.plain_error(format!(
                         "{}(): Argument #{}{} could not be passed by reference",
                         super::errors::func_display_name(&func),
-                        pidx.map(|i| i + 1).unwrap_or(argno),
+                        shown,
                         pname
                     ));
                     return;
@@ -1449,9 +1467,9 @@ impl Vm {
                             v => {
                                 let fname = super::errors::func_display_name(&call.func);
                                 self.warn(format!(
-                                    "{fname}(): Argument #{} (${}) must be passed by reference, value given",
+                                    "{fname}(): Argument #{}{} must be passed by reference, value given",
                                     i + 1,
-                                    call.func.params.get(i).or(call.func.params.last()).map(|p| p.name.to_string_lossy()).unwrap_or_default()
+                                    param_suffix(&call.func, i + 1)
                                 ));
                                 Zval::Ref(ZRef::new(v.clone()))
                             }
@@ -1516,16 +1534,10 @@ impl Vm {
                         // `zend_call_function`: a by-value argument for a
                         // by-ref parameter warns and is wrapped in a reference
                         let fname = super::errors::func_display_name(&call.func);
-                        let p = call
-                            .func
-                            .params
-                            .get(i)
-                            .or(call.func.params.last())
-                            .map(|p| p.name.to_string_lossy())
-                            .unwrap_or_default();
                         self.warn(format!(
-                            "{fname}(): Argument #{} (${p}) must be passed by reference, value given",
-                            i + 1
+                            "{fname}(): Argument #{}{} must be passed by reference, value given",
+                            i + 1,
+                            param_suffix(&call.func, i + 1)
                         ));
                         Zval::Ref(ZRef::new(v))
                     }
