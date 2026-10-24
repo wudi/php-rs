@@ -1497,7 +1497,23 @@ impl Vm {
             let v = if by_ref {
                 match v {
                     Zval::Ref(r) => Zval::Ref(r),
-                    v => Zval::Ref(ZRef::new(v)),
+                    v => {
+                        // `zend_call_function`: a by-value argument for a
+                        // by-ref parameter warns and is wrapped in a reference
+                        let fname = super::errors::func_display_name(&call.func);
+                        let p = call
+                            .func
+                            .params
+                            .get(i)
+                            .or(call.func.params.last())
+                            .map(|p| p.name.to_string_lossy())
+                            .unwrap_or_default();
+                        self.warn(format!(
+                            "{fname}(): Argument #{} (${p}) must be passed by reference, value given",
+                            i + 1
+                        ));
+                        Zval::Ref(ZRef::new(v))
+                    }
                 }
             } else {
                 v.unref()

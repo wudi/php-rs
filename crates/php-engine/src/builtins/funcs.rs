@@ -216,23 +216,7 @@ fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(call) = vm.callable_to_call(fi, &cb, false) else {
         return Zval::Null;
     };
-    // by-ref params get a warning and a copy
-    for (i, _) in rest.iter().enumerate() {
-        if call.magic_name.is_none() && call.func.arg_by_ref(i) {
-            let fname = crate::vm::errors::func_display_name(&call.func);
-            let p = call
-                .func
-                .params
-                .get(i)
-                .or(call.func.params.last())
-                .map(|p| p.name.to_string_lossy())
-                .unwrap_or_default();
-            vm.warn(format!(
-                "{fname}(): Argument #{} (${p}) must be passed by reference, value given",
-                i + 1
-            ));
-        }
-    }
+    // `invoke_call` wraps by-ref parameters and warns
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
 }
 
