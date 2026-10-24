@@ -466,16 +466,118 @@ fn spl_object_hash(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+/// One entry of `spl_autoload_functions` (`autoload_func_info`): the handler
+/// is resolved when it is registered, at the scope of the registering user
+/// code, so a later autoload calls the same function even if that scope is
+/// gone (`zend_is_callable_ex` uses the first parent user frame).
+#[derive(Clone)]
+pub struct Autoloader {
+    pub func: Rc<crate::func::Func>,
+    pub this: Option<ZObj>,
+    pub called_scope: Option<Rc<ClassEntry>>,
+    pub closure: Option<ZObj>,
+    /// the `__call` trampoline's original method name
+    pub magic_name: Option<ZStr>,
+    /// what `spl_autoload_functions` reports
+    pub display: Zval,
+}
+
+impl Autoloader {
+    /// `autoload_func_info_equals`: two trampolines compare by name.
+    fn equals(&self, other: &Autoloader) -> bool {
+        let obj = match (&self.this, &other.this) {
+            (Some(a), Some(b)) => a.handle() == b.handle(),
+            (None, None) => true,
+            _ => false,
+        };
+        let closure = match (&self.closure, &other.closure) {
+            (Some(a), Some(b)) => a.handle() == b.handle(),
+            (None, None) => true,
+            _ => false,
+        };
+        if !obj
+            || !closure
+            || self.called_scope.as_ref().map(|c| c.id) != other.called_scope.as_ref().map(|c| c.id)
+        {
+            return false;
+        }
+        match (&self.magic_name, &other.magic_name) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => Rc::ptr_eq(&self.func, &other.func),
+            _ => false,
+        }
+    }
+}
+
+/// Resolve a callable into the handler to register. The `?callable` ZPP check
+/// already ran at the registering scope, so this only picks the same target.
+fn resolve_autoloader(vm: &mut Vm, cb: &Zval) -> Option<Autoloader> {
+    let fi = vm.user_frame_idx()?;
+    // "self"/"parent"/"static" resolve at the registering scope; the ZPP
+    // is_callable() check already emitted the deprecation
+    let call = match cb.deref() {
+        Zval::Arr(a) => match (
+            a.get_int(0).map(|v| v.deref()),
+            a.get_int(1).map(|v| v.deref()),
+        ) {
+            (Some(Zval::Str(c)), Some(Zval::Str(m))) => {
+                let ce = vm.callable_class_ex(&c, true)?;
+                vm.static_call_for(fi, &ce, &m, None)?
+            }
+            _ => vm.callable_to_call(fi, cb, false)?,
+        },
+        _ => vm.callable_to_call(fi, cb, false)?,
+    };
+    let display = match cb.deref() {
+        Zval::Obj(o) => Zval::Obj(o.clone()),
+        _ => {
+            let name = call
+                .magic_name
+                .clone()
+                .unwrap_or_else(|| call.func.name.clone());
+            match call.func.scope {
+                Some(_) => {
+                    let first = match (&call.this, &call.called_scope) {
+                        (Some(o), _) => Zval::Obj(o.clone()),
+                        (None, Some(c)) => Zval::Str(c.name.clone()),
+                        _ => Zval::Str(
+                            crate::class::class_by_id(call.func.scope.unwrap())
+                                .name
+                                .clone(),
+                        ),
+                    };
+                    Zval::arr(ZArray::from_list(vec![first, Zval::Str(name)]))
+                }
+                None => Zval::Str(name),
+            }
+        }
+    };
+    Some(Autoloader {
+        func: call.func,
+        this: call.this,
+        called_scope: call.called_scope,
+        closure: call.closure,
+        magic_name: call.magic_name,
+        display,
+    })
+}
+
 fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if !has_arg(a, 0) || arg(a, 0).is_null() {
         // the default `spl_autoload` loader
-        let cb = Zval::str("spl_autoload".to_string());
-        if !vm
-            .autoloaders
-            .iter()
-            .any(|x| matches!(x.deref(), Zval::Str(s) if s.as_bytes() == b"spl_autoload"))
-        {
-            vm.autoloaders.push(cb);
+        let Some(func) = vm.find_function(b"spl_autoload") else {
+            return Zval::Bool(true);
+        };
+        let l = Autoloader {
+            display: Zval::Str(func.name.clone()),
+            func,
+            this: None,
+            called_scope: None,
+            closure: None,
+            magic_name: None,
+        };
+        if !vm.autoloaders.iter().any(|x| x.equals(&l)) {
+            vm.autoloaders.push(l);
         }
         return Zval::Bool(true);
     }
@@ -491,76 +593,18 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let prepend = has_arg(a, 2) && crate::vm::ops::truthy(&arg(a, 2));
-    // `spl_autoload_functions` reports the resolved handler: a static method
-    // loses its object, so both spellings of the same static are one entry.
-    let cb = canonical_autoloader(vm, &cb);
+    let Some(l) = resolve_autoloader(vm, &cb) else {
+        return Zval::Null;
+    };
     // duplicates are ignored
-    let mut dup = false;
-    for x in vm.autoloaders.clone() {
-        if crate::vm::ops::is_identical(vm, &x, &cb) {
-            dup = true;
-            break;
-        }
-    }
-    if !dup {
+    if !vm.autoloaders.iter().any(|x| x.equals(&l)) {
         if prepend {
-            vm.autoloaders.insert(0, cb);
+            vm.autoloaders.insert(0, l);
         } else {
-            vm.autoloaders.push(cb);
+            vm.autoloaders.push(l);
         }
     }
     Zval::Bool(true)
-}
-
-/// The class a registered loader's `[$class, $method]` names. The
-/// "self"/"parent"/"static" deprecation was already emitted by the
-/// `is_callable()` check, so this resolves silently.
-fn resolve_callable_class(vm: &mut Vm, name: &ZStr) -> Option<Rc<crate::class::ClassEntry>> {
-    vm.callable_class_ex(name, true)
-}
-
-/// `spl_autoload_functions`' rendering of a registered loader.
-fn canonical_autoloader(vm: &mut Vm, cb: &Zval) -> Zval {
-    let (ce, mname) = match cb.deref() {
-        Zval::Str(s) => match crate::vm::calls::find_double_colon(&s) {
-            Some(p) => match vm.find_class_noload(&s[..p]) {
-                Some(ce) => (ce, ZStr::from_slice(&s[p + 2..])),
-                None => return cb.clone(),
-            },
-            None => return cb.clone(),
-        },
-        Zval::Arr(a) => {
-            let ce = match a.get_int(0).map(|v| v.deref()) {
-                Some(Zval::Obj(o)) => o.ce().clone(),
-                Some(Zval::Str(cn)) => match resolve_callable_class(vm, &cn) {
-                    Some(ce) => ce,
-                    None => return cb.clone(),
-                },
-                _ => return cb.clone(),
-            };
-            match a.get_int(1).map(|v| v.deref()) {
-                Some(Zval::Str(m)) => (ce, m),
-                _ => return cb.clone(),
-            }
-        }
-        _ => return cb.clone(),
-    };
-    let f = match ce.methods.get(&mname.as_bytes().to_ascii_lowercase()[..]) {
-        Some(f) => f.clone(),
-        None => return cb.clone(),
-    };
-    let first = if f.flags & crate::func::acc::STATIC != 0 {
-        Zval::Str(ce.name.clone())
-    } else {
-        match cb.deref() {
-            Zval::Arr(a) => match a.get_int(0).map(|v| v.deref()) {
-                Some(Zval::Obj(o)) => Zval::Obj(o),
-                _ => Zval::Str(ce.name.clone()),
-            },
-            _ => Zval::Str(ce.name.clone()),
-        }
-    };
-    Zval::arr(ZArray::from_list(vec![first, Zval::Str(f.name.clone())]))
 }
 
 fn spl_autoload_unregister(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -573,17 +617,17 @@ fn spl_autoload_unregister(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(true);
     }
     let before = vm.autoloaders.len();
-    let want = canonical_autoloader(vm, &cb);
-    let old = std::mem::take(&mut vm.autoloaders);
-    vm.autoloaders = old
-        .into_iter()
-        .filter(|x| !crate::vm::ops::is_identical(vm, x, &want))
-        .collect();
+    let Some(want) = resolve_autoloader(vm, &cb) else {
+        return Zval::Bool(false);
+    };
+    vm.autoloaders.retain(|x| !x.equals(&want));
     Zval::Bool(vm.autoloaders.len() != before)
 }
 
 fn spl_autoload_functions(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::arr(ZArray::from_list(vm.autoloaders.clone()))
+    Zval::arr(ZArray::from_list(
+        vm.autoloaders.iter().map(|l| l.display.clone()).collect(),
+    ))
 }
 
 fn spl_autoload_call(vm: &mut Vm, a: &mut [Zval]) -> Zval {

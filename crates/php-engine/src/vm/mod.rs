@@ -276,7 +276,9 @@ pub struct Vm {
     pub serialize_precision: i32,
     pub main_file: ZStr,
     pub shutdown_functions: Vec<(Zval, Vec<Zval>)>,
-    pub autoloaders: Vec<Zval>,
+    /// `spl_autoload_functions`: the resolved handler, its object and the
+    /// calling scope, all fixed when the loader was registered
+    pub autoloaders: Vec<crate::builtins::classobj::Autoloader>,
     /// `spl_autoload_extensions`
     pub autoload_extensions: Option<ZStr>,
     /// classes currently being autoloaded (recursion guard)
@@ -494,7 +496,7 @@ impl Vm {
         let mut i = 0;
         while let Some(l) = self.autoloaders.get(i).cloned() {
             i += 1;
-            let _ = self.call_value(&l, vec![Zval::Str(ZStr::from_slice(name))]);
+            self.call_autoloader(&l, name);
             if self.exception.is_some() {
                 break;
             }
@@ -506,6 +508,19 @@ impl Vm {
         }
         self.autoloading.remove(&lc);
         self.classes.get(&lc).cloned()
+    }
+
+    /// `spl_perform_autoload`'s `zend_call_known_function`: the registered
+    /// handler runs directly, without re-resolving the callable (so a
+    /// protected method registered from its own class is called, not
+    /// `__call`).
+    fn call_autoloader(&mut self, l: &crate::builtins::classobj::Autoloader, name: &[u8]) {
+        let mut call = Call::new(l.func.clone());
+        call.this = l.this.clone();
+        call.called_scope = l.called_scope.clone();
+        call.closure = l.closure.clone();
+        call.magic_name = l.magic_name.clone();
+        let _ = self.invoke_call(call, vec![Zval::Str(ZStr::from_slice(name))]);
     }
 
     /// `zend_deprecated_constant` at the current location.
