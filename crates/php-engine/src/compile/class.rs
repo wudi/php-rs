@@ -83,6 +83,60 @@ fn has_ppp(m: &Modifiers) -> bool {
         || m.readonly
 }
 
+/// `zend_declare_typed_property` flag fixups: a public readonly property
+/// without explicit set visibility is implicitly `protected(set)`; redundant
+/// set visibility is dropped; `private(set)` implies `final`.
+fn finalize_prop_flags(mut flags: u32) -> u32 {
+    const SET: u32 = acc::PPP_SET_MASK;
+    if flags & (acc::PUBLIC | acc::READONLY | SET) == (acc::PUBLIC | acc::READONLY) {
+        flags |= acc::PROTECTED_SET;
+    } else if flags & SET != 0 {
+        if (flags & (acc::PUBLIC | acc::PUBLIC_SET)) == (acc::PUBLIC | acc::PUBLIC_SET)
+            || (flags & (acc::PROTECTED | acc::PROTECTED_SET))
+                == (acc::PROTECTED | acc::PROTECTED_SET)
+            || (flags & (acc::PRIVATE | acc::PRIVATE_SET)) == (acc::PRIVATE | acc::PRIVATE_SET)
+        {
+            flags &= !SET;
+        }
+        if flags & acc::PRIVATE_SET != 0 {
+            flags |= acc::FINAL;
+        }
+    }
+    flags
+}
+
+/// `zend_property_is_virtual`: interface properties are always virtual; a
+/// hooked property is virtual when no hook touches `$this->name`.
+fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>) -> bool {
+    if kind == ClassKind::Interface {
+        return true;
+    }
+    let Some(hooks) = hooks else {
+        return false;
+    };
+    !hooks.iter().any(|h| {
+        // `set => expr;` assigns to the backing store
+        if h.name.eq_ignore_ascii_case(b"set") && matches!(h.body, HookBody::Short(_)) {
+            return true;
+        }
+        let HookBody::Block(body) = &h.body else {
+            return false;
+        };
+        let mut uses = false;
+        walk::visit_stmts(body, &mut |e| {
+            if let ExprKind::Prop(obj, php_ast::MemberName::Ident(n)) = &e.kind {
+                if let ExprKind::Var(v) = &obj.kind {
+                    if v.as_slice() == b"this" && n.as_slice() == name {
+                        uses = true;
+                    }
+                }
+            }
+            !uses
+        });
+        uses
+    })
+}
+
 impl<'e> Compiler<'e> {
     // ---- types ---------------------------------------------------------------------------
 
@@ -606,6 +660,7 @@ impl<'e> Compiler<'e> {
                 if self.cur_class_readonly {
                     flags |= acc::READONLY;
                 }
+                flags = finalize_prop_flags(flags);
                 let pty = match &p.ty {
                     Some(t) => Some(self.compile_type(t, false, line)?.0),
                     None => None,
@@ -639,6 +694,9 @@ impl<'e> Compiler<'e> {
                     Some(CExpr::Lit(Zval::Null))
                 };
                 let mut hooks = [None, None];
+                if prop_is_virtual(ClassKind::Class, &p.name, p.hooks.as_deref()) {
+                    flags |= acc::VIRTUAL;
+                }
                 if let Some(hs) = &p.hooks {
                     hooks = self.compile_hooks(
                         hs,
@@ -1271,9 +1329,6 @@ impl<'e> Compiler<'e> {
         if is_ctor {
             f.flags |= acc::CTOR;
         }
-        if m.body.is_none() {
-            f.body = FuncBody::None;
-        }
         f.attrs = attrs;
         Ok(Rc::new(f))
     }
@@ -1822,6 +1877,10 @@ impl<'e> Compiler<'e> {
                     if c.readonly && flags & acc::STATIC == 0 {
                         flags |= acc::READONLY;
                     }
+                    if c.kind == ClassKind::Interface {
+                        flags |= acc::ABSTRACT;
+                    }
+                    flags = finalize_prop_flags(flags);
                     let attrs = self.compile_attrs(attrs)?;
                     let td = match ty {
                         Some(t) => Some(self.compile_type(t, false, self.line)?.0),
@@ -1917,6 +1976,9 @@ impl<'e> Compiler<'e> {
                         };
                         let mut hooks = [None, None];
                         let mut pflags = flags;
+                        if prop_is_virtual(c.kind, &p.name, p.hooks.as_deref()) {
+                            pflags |= acc::VIRTUAL;
+                        }
                         if let Some(hs) = &p.hooks {
                             hooks = self.compile_hooks(
                                 hs,

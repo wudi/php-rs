@@ -817,6 +817,15 @@ impl Vm {
         }
         match &func.body {
             FuncBody::User(oa) => {
+                // abstract/interface methods keep their (empty) op_array so
+                // reflection can still report them as user-defined
+                if func.flags & acc::ABSTRACT != 0 {
+                    self.plain_error(format!(
+                        "Cannot call abstract method {}",
+                        super::errors::func_display_name(&func)
+                    ));
+                    return None;
+                }
                 let oa = oa.clone();
                 let mut f = Frame::new(func.clone(), Some(oa.clone()));
                 for &i in &oa.auto_globals {

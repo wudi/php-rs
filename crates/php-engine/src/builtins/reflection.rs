@@ -14,6 +14,48 @@ use crate::zval::{ZStr, Zval};
 /// `ZEND_ACC_PPP_SET_MASK`
 const PPP_SET_MASK: u32 = acc::PUBLIC_SET | acc::PROTECTED_SET | acc::PRIVATE_SET;
 
+/// `ZEND_ACC_*` values as reflection exposes them.
+mod zf {
+    pub const PUBLIC: u32 = 1 << 0;
+    pub const PROTECTED: u32 = 1 << 1;
+    pub const PRIVATE: u32 = 1 << 2;
+    pub const PPP_MASK: u32 = PUBLIC | PROTECTED | PRIVATE;
+    pub const STATIC: u32 = 1 << 4;
+    pub const FINAL: u32 = 1 << 5;
+    pub const ABSTRACT: u32 = 1 << 6;
+    pub const READONLY: u32 = 1 << 7;
+    pub const VIRTUAL: u32 = 1 << 9;
+    pub const PUBLIC_SET: u32 = 1 << 10;
+    pub const PROTECTED_SET: u32 = 1 << 11;
+    pub const PRIVATE_SET: u32 = 1 << 12;
+    pub const PPP_SET_MASK: u32 = PUBLIC_SET | PROTECTED_SET | PRIVATE_SET;
+}
+
+/// Translate internal `acc` bits to the `ZEND_ACC_*` values reflection exposes
+/// (they differ: e.g. `STATIC` is 1<<3 here but 1<<4 in Zend).
+fn zend_flags(f: u32) -> u32 {
+    let mut m = 0;
+    for (ours, zend) in [
+        (acc::PUBLIC, zf::PUBLIC),
+        (acc::PROTECTED, zf::PROTECTED),
+        (acc::PRIVATE, zf::PRIVATE),
+        (acc::STATIC, zf::STATIC),
+        (acc::FINAL, zf::FINAL),
+        (acc::ABSTRACT, zf::ABSTRACT),
+        (acc::IMPLICIT_ABSTRACT, zf::ABSTRACT),
+        (acc::READONLY, zf::READONLY),
+        (acc::VIRTUAL, zf::VIRTUAL),
+        (acc::PUBLIC_SET, zf::PUBLIC_SET),
+        (acc::PROTECTED_SET, zf::PROTECTED_SET),
+        (acc::PRIVATE_SET, zf::PRIVATE_SET),
+    ] {
+        if f & ours != 0 {
+            m |= zend;
+        }
+    }
+    m
+}
+
 #[derive(Default)]
 struct Data {
     class: Option<Rc<ClassEntry>>,
@@ -634,7 +676,12 @@ fn rcc_final(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(k_with(vm, |_, k| k.flags & acc::FINAL != 0).unwrap_or(false))
 }
 fn rcc_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    Zval::Long(k_with(vm, |_, k| (k.flags & acc::PPP_MASK) as i64).unwrap_or(0))
+    Zval::Long(
+        k_with(vm, |_, k| {
+            (zend_flags(k.flags) & (zf::FINAL | zf::PPP_MASK)) as i64
+        })
+        .unwrap_or(0),
+    )
 }
 fn rcc_is_enum_case(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(k_with(vm, |_, k| k.flags & acc::CASE != 0).unwrap_or(false))
@@ -1184,7 +1231,10 @@ fn rm_is_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn rm_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Long(
         get_func(&this(vm))
-            .map(|f| (f.flags & (acc::PPP_MASK | acc::STATIC | acc::ABSTRACT | acc::FINAL)) as i64)
+            .map(|f| {
+                (zend_flags(f.flags) & (zf::PPP_MASK | zf::STATIC | zf::ABSTRACT | zf::FINAL))
+                    as i64
+            })
             .unwrap_or(0),
     )
 }
@@ -1431,15 +1481,24 @@ fn rprop_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
+/// `ref->unmangled_name`: the name slot always holds the declared name.
+fn prop_ref_name(o: &ZObj) -> Option<ZStr> {
+    match o.props.borrow().first() {
+        Some(Zval::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
 fn rprop_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    get_prop(&this(vm))
-        .map(|p| Zval::Str(p.name.clone()))
+    prop_ref_name(&this(vm))
+        .map(Zval::Str)
         .unwrap_or(Zval::Null)
 }
 fn rprop_mangled_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    get_prop(&this(vm))
-        .map(|p| Zval::Str(p.name.clone()))
-        .unwrap_or(Zval::Null)
+    let o = this(vm);
+    match get_prop(&o) {
+        Some(p) => Zval::Str(crate::vm::objects::mangle_prop_name(&p)),
+        None => prop_ref_name(&o).map(Zval::Str).unwrap_or(Zval::Null),
+    }
 }
 fn rprop_declaring_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let ce = match get_prop(&this(vm)) {
@@ -1561,6 +1620,9 @@ fn rprop_protected(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn rprop_is_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some())
 }
+fn rprop_is_dynamic(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    Zval::Bool(get_prop(&this(vm)).is_none())
+}
 fn rprop_is_promoted(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.flags & acc::PROMOTED != 0))
 }
@@ -1583,12 +1645,18 @@ fn rprop_is_abstract(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.flags & acc::ABSTRACT != 0))
 }
 fn rprop_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    const KEEP: u32 = zf::PPP_MASK
+        | zf::PPP_SET_MASK
+        | zf::STATIC
+        | zf::READONLY
+        | zf::ABSTRACT
+        | zf::VIRTUAL
+        | zf::FINAL;
+    // a dynamic property has no property_info: flags are PUBLIC
     Zval::Long(
         get_prop(&this(vm))
-            .map(|p| {
-                (p.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY | PPP_SET_MASK)) as i64
-            })
-            .unwrap_or(0),
+            .map(|p| (zend_flags(p.flags) & KEEP) as i64)
+            .unwrap_or(zf::PUBLIC as i64),
     )
 }
 fn rprop_has_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -1942,6 +2010,7 @@ pub static REFLECTION_PROPERTY: BuiltinClass = BuiltinClass {
         ("isprivate", rprop_private),
         ("isprotected", rprop_protected),
         ("isdefault", rprop_is_default),
+        ("isdynamic", rprop_is_dynamic),
         ("ispromoted", rprop_is_promoted),
         ("isreadonly", rprop_is_readonly),
         ("isvirtual", rprop_is_virtual),
@@ -2725,10 +2794,7 @@ fn rf_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 fn rprop_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let o = this(vm);
-    let Some(name) = o.props.borrow().first().and_then(|v| match v {
-        Zval::Str(s) => Some(s.clone()),
-        _ => None,
-    }) else {
+    let Some(name) = prop_ref_name(&o) else {
         return Zval::Null;
     };
     let s = match get_prop(&this(vm)) {
