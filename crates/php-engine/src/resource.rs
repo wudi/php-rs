@@ -1146,6 +1146,12 @@ pub struct Resource {
     /// the eof a filter callback sees through `feof($this->stream)`: the
     /// stream is borrowed by the read that is running the callback
     pub nested_eof: std::cell::Cell<bool>,
+    /// a close() that arrived while an op held the stream (userspace.c's
+    /// flush/close ops run without PHP_STREAM_FLAG_NO_FCLOSE)
+    pub pending_close: std::cell::Cell<bool>,
+    /// PHP_STREAM_FLAG_NO_FCLOSE, set while a user wrapper's method runs
+    /// (userspace.c:569): closing the stream from inside it only warns
+    pub no_fclose: std::cell::Cell<bool>,
 }
 
 impl Resource {
@@ -1179,6 +1185,8 @@ pub fn make_resource(vm: &mut Vm, kind: ResourceKind) -> Zval {
         id,
         kind: RefCell::new(kind),
         nested_eof: std::cell::Cell::new(false),
+        pending_close: std::cell::Cell::new(false),
+        no_fclose: std::cell::Cell::new(false),
     }))
 }
 

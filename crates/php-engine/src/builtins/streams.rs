@@ -211,10 +211,14 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         (r, w)
     };
     match open_wrapper(vm, &path, &mode, readable, writable, &ctx) {
-        Some(o) => make_resource(
-            vm,
-            ResourceKind::Stream(o.into_stream(&path, readable, writable)),
-        ),
+        Some(o) => {
+            let z = make_resource(
+                vm,
+                ResourceKind::Stream(o.into_stream(&path, readable, writable)),
+            );
+            attach_user_res(&z);
+            z
+        }
         None => Zval::Bool(false),
     }
 }
@@ -271,12 +275,15 @@ impl Opened {
     /// The Stream a wrapper's Opened turns into (streams.c's stream fields).
     pub fn into_stream(self, path: &[u8], readable: bool, writable: bool) -> Stream {
         let writepos = self.rbuf.len();
+        // a user-space stream's ops exist whatever the fopen mode said
+        // (userspace.c:286); only the wrapper's callback decides
+        let user = matches!(self.data, StreamData::User(_) | StreamData::UserDir(_));
         Stream {
             data: self.data,
             path: ZStr::from_slice(path),
             mode: self.mode,
-            readable,
-            writable,
+            readable: readable || user,
+            writable: writable || user,
             eof: false,
             position: 0,
             stream_type: self.stream_type,
@@ -614,7 +621,20 @@ pub fn open_user_dir(vm: &mut Vm, path: &[u8], class: &ZStr, fname: &str) -> Zva
         b"r",
     );
     let stream = o.into_stream(path, true, false);
-    make_resource(vm, ResourceKind::Stream(stream))
+    let z = make_resource(vm, ResourceKind::Stream(stream));
+    attach_user_res(&z);
+    z
+}
+
+/// userspace.c:569: the user stream keeps its resource so a wrapper method
+/// that closes it can be refused (PHP_STREAM_FLAG_NO_FCLOSE).
+fn attach_user_res(z: &Zval) {
+    let Zval::Resource(r) = z else { return };
+    if let ResourceKind::Stream(s) = &mut *r.kind.borrow_mut() {
+        if let StreamData::User(us) = &mut s.data {
+            us.res = std::rc::Rc::downgrade(r);
+        }
+    }
 }
 
 /// The class a registered wrapper scheme names, if any.
@@ -1094,10 +1114,33 @@ fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_type_error(1, "must be an open stream resource");
         return Zval::Bool(false);
     };
-    if !matches!(*r.kind.borrow(), ResourceKind::Stream(_)) {
+    // userspace.c:569: a wrapper method that closes its own stream only warns
+    // (checked first: the stream is borrowed by the call that is running)
+    if r.no_fclose.get() {
+        vm.warn("fclose(): cannot close the provided stream, as it must not be manually closed");
+        return Zval::Bool(false);
+    }
+    let is_stream = match r.kind.try_borrow() {
+        Ok(k) => matches!(*k, ResourceKind::Stream(_)),
+        Err(_) => true,
+    };
+    if !is_stream {
         vm.arg_type_error(1, "must be an open stream resource");
         return Zval::Bool(false);
     }
+    // the stream is busy in a callback that does not set NO_FCLOSE
+    // (stream_flush, stream_close): the C code frees it under us, so close
+    // once the op returns (see fflush)
+    if r.kind.try_borrow().is_err() {
+        r.pending_close.set(true);
+        return Zval::Bool(true);
+    }
+    close_stream(vm, r);
+    Zval::Bool(true)
+}
+
+/// The free half of `fclose`.
+fn close_stream(vm: &mut Vm, r: &std::rc::Rc<crate::resource::Resource>) {
     // a user-space stream runs the wrapper's stream_close first
     // (userspace.c:694); dropping the File closes the fd
     let mut kind = r.kind.borrow_mut();
@@ -1112,8 +1155,6 @@ fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     *kind = ResourceKind::Closed;
-    drop(kind);
-    Zval::Bool(true)
 }
 
 fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1168,7 +1209,14 @@ fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(s.flush(vm))
+    let ok = s.flush(vm);
+    drop(s);
+    if let Zval::Resource(r) = &v {
+        if r.pending_close.replace(false) {
+            close_stream(vm, r);
+        }
+    }
+    Zval::Bool(ok)
 }
 
 fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1230,7 +1278,12 @@ fn select_fds(vm: &mut Vm, v: &Zval) -> (Vec<i32>, bool) {
             );
             continue;
         };
-        match select_fd(s) {
+        let fd = match &mut s.data {
+            // a user-space stream casts through its own stream_cast
+            StreamData::User(us) => us.cast(vm, 3),
+            _ => select_fd(s),
+        };
+        match fd {
             None => vm.warn(format!(
                 "stream_select(): Cannot represent a stream of type {} as a select()able descriptor",
                 s.stream_type
