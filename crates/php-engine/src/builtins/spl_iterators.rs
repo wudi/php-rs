@@ -211,6 +211,8 @@ fn call_own(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
 
 /// `spl_dual_it_free`.
 fn dit_free(d: &mut DitData) {
+    // the inner wrapper's invalidate_current() also drops the cached value
+    d.inner_current = Zval::Undef;
     d.current_data = Zval::Undef;
     d.current_key = Zval::Undef;
     d.zstr = None;

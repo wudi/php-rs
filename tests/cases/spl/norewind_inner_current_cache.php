@@ -21,3 +21,16 @@ foreach ($it as $v) {
 foreach ($it as $v) {
     var_dump($v);
 }
+
+// a seek() also invalidates the cached value (zend_user_it_invalidate_current)
+class SeekableEx extends ArrayIterator implements SeekableIterator
+{
+    function seek($i): void { echo __METHOD__, "($i)\n"; $this->i = $i; }
+    function current(): mixed { echo __METHOD__, "\n"; return parent::current(); }
+}
+
+$l = new LimitIterator(new SeekableEx([1, 2, 3, 4]));
+foreach ([1, 2, 3] as $i) {
+    $l->seek($i);
+    echo $l->current(), "\n";
+}
