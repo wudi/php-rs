@@ -147,23 +147,21 @@ fn get_class_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let scope = caller_scope(vm);
     let mut out = ZArray::new();
     let defaults = ce.defaults.borrow().clone();
-    for info in &ce.slots {
+    // `properties_info` order: the class's own properties first, then inherited
+    for info in ce.props.values() {
         if !vm.prop_visible(info, &ce, scope.as_ref()) {
             continue;
         }
-        let v = &defaults[info.slot as usize];
-        if v.is_undef() {
-            continue;
-        }
-        out.set(Key::Str(info.name.clone()), v.clone());
-    }
-    for info in ce.props.values() {
-        if info.is_static() && vm.prop_visible(info, &ce, scope.as_ref()) {
-            let v = ce.statics[info.slot as usize].borrow().deref();
-            if !v.is_undef() {
-                out.set(Key::Str(info.name.clone()), v);
-            }
-        }
+        // uninitialized typed properties come back as NULL
+        let v = if info.is_static() {
+            ce.statics[info.slot as usize].borrow().deref()
+        } else {
+            defaults[info.slot as usize].clone()
+        };
+        out.set(
+            Key::Str(info.name.clone()),
+            if v.is_undef() { Zval::Null } else { v },
+        );
     }
     Zval::arr(out)
 }
