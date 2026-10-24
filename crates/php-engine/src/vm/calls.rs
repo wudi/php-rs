@@ -1344,6 +1344,10 @@ impl Vm {
                 self.run_dtors_safe();
             }
             self.frames.pop();
+            // popping the frame frees its locals, which may queue destructors
+            if crate::object::dtors_pending() {
+                self.run_dtors_safe();
+            }
             return;
         }
         let f = self.frames.pop().unwrap();
