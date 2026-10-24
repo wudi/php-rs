@@ -8,3 +8,8 @@ $on = stream_socket_client("tcp://$name", $e, $s, 10, STREAM_CLIENT_CONNECT, $ct
 $off = stream_socket_client("tcp://$name", $e, $s, 10, STREAM_CLIENT_CONNECT);
 var_dump(socket_get_option(socket_import_stream($on), SOL_TCP, TCP_NODELAY) > 0);
 var_dump(socket_get_option(socket_import_stream($off), SOL_TCP, TCP_NODELAY) > 0);
+// the accepted socket inherits the listener's tcp_nodelay (xp_socket.c:867)
+$srv = stream_socket_server('tcp://127.0.0.1:0', $e, $s, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx);
+$c = stream_socket_client('tcp://' . stream_socket_get_name($srv, false));
+$p = stream_socket_accept($srv);
+var_dump(socket_get_option(socket_import_stream($p), SOL_TCP, TCP_NODELAY) > 0);

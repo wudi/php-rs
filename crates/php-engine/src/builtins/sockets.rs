@@ -488,6 +488,10 @@ fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 Ok(c) => c,
                 Err(()) => return Zval::Bool(false),
             };
+            // xp_socket.c:867 applies tcp_nodelay to the accepted socket too
+            if nodelay(&ctx) {
+                net::set_nodelay(&client);
+            }
             let r = make_stream(vm, client, b"", label, ctx, false);
             if let Some(p) = peer {
                 set_ref(args, 2, Zval::Str(ZStr::new(p)));
