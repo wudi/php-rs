@@ -1173,12 +1173,7 @@ fn stream_get_line(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `php_stream_write` (streams.c:1330) on an already-open stream: the
 /// not-writable notices and the op's own result.
-pub(crate) fn write_stream(
-    vm: &mut Vm,
-    s: &mut Stream,
-    data: &[u8],
-    fname: &str,
-) -> Option<usize> {
+pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str) -> Option<usize> {
     if !s.writable {
         // a mode that never opened the fd for writing fails at the write op
         // with EBADF (plain_wrapper.c:397). The memory/temp and Input ops

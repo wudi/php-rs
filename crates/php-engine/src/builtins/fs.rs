@@ -386,12 +386,7 @@ fn file_put_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             bad.is_some()
         }
         _ if data.is_empty() => false,
-        _ => match crate::builtins::streams::write_stream(
-            vm,
-            &mut s,
-            &data,
-            "file_put_contents",
-        ) {
+        _ => match crate::builtins::streams::write_stream(vm, &mut s, &data, "file_put_contents") {
             Some(n) if n == data.len() => false,
             Some(n) => {
                 vm.warn(format!(
@@ -882,6 +877,16 @@ fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- Group D: filesystem mutation ----
 
+/// A metadata op on a registered user wrapper (userspace.c:1066-1266). None
+/// means the path is not a user-wrapper URL.
+fn user_meta(vm: &mut Vm, path: &[u8], method: &str, args: Vec<Zval>) -> Option<bool> {
+    let class = crate::builtins::streams::user_wrapper_class(vm, path)?;
+    Some(match super::userstream::new_wrapper(vm, &class, &None) {
+        Some(mut us) => us.meta(vm, method, args),
+        None => false,
+    })
+}
+
 fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     let mode = if has_arg(args, 1) {
@@ -890,6 +895,19 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         0o777
     };
     let recursive = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
+    let options = (recursive as i64) * 1 | 8; // PHP_STREAM_MKDIR_RECURSIVE | REPORT_ERRORS
+    if let Some(ok) = user_meta(
+        vm,
+        &path,
+        "mkdir",
+        vec![
+            Zval::Str(ZStr::new(path.clone())),
+            Zval::Long(mode as i64),
+            Zval::Long(options),
+        ],
+    ) {
+        return Zval::Bool(ok);
+    }
     let full = abs_path(vm, &path);
     let shown = String::from_utf8_lossy(&path);
     // umask applies to the created directory (php mkdir -> mkdir(2))
@@ -915,6 +933,14 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    if let Some(ok) = user_meta(
+        vm,
+        &path,
+        "rmdir",
+        vec![Zval::Str(ZStr::new(path.clone())), Zval::Long(8)],
+    ) {
+        return Zval::Bool(ok);
+    }
     match std::fs::remove_dir(os_path(&abs_path(vm, &path))) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
@@ -931,6 +957,14 @@ fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    if let Some(ok) = user_meta(
+        vm,
+        &path,
+        "unlink",
+        vec![Zval::Str(ZStr::new(path.clone()))],
+    ) {
+        return Zval::Bool(ok);
+    }
     match std::fs::remove_file(os_path(&abs_path(vm, &path))) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
@@ -948,6 +982,17 @@ fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn rename_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
+    if let Some(ok) = user_meta(
+        vm,
+        &from,
+        "rename",
+        vec![
+            Zval::Str(ZStr::new(from.clone())),
+            Zval::Str(ZStr::new(to.clone())),
+        ],
+    ) {
+        return Zval::Bool(ok);
+    }
     match std::fs::rename(os_path(&abs_path(vm, &from)), os_path(&abs_path(vm, &to))) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
@@ -1130,6 +1175,37 @@ fn lchgrp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn touch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // filestat.c:644: any wrapper but the plain-files one goes to
+    // stream_metadata(PHP_STREAM_META_TOUCH, [modtime, actime])
+    if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, &path) {
+        let null = |i: usize| !has_arg(args, i) || matches!(arg(args, i).deref(), Zval::Null);
+        let mut times = Zval::arr(ZArray::new());
+        if !(null(1) && null(2)) {
+            let mtime = if null(1) {
+                0
+            } else {
+                crate::vm::ops::to_long(&arg(args, 1))
+            };
+            let atime = if null(2) {
+                mtime
+            } else {
+                crate::vm::ops::to_long(&arg(args, 2))
+            };
+            times = arr(ZArray::from_list(vec![
+                Zval::Long(mtime),
+                Zval::Long(atime),
+            ]));
+        }
+        let ok = match super::userstream::new_wrapper(vm, &class, &None) {
+            Some(mut us) => us.meta(
+                vm,
+                "stream_metadata",
+                vec![Zval::Str(ZStr::new(path.clone())), Zval::Long(1), times],
+            ),
+            None => false,
+        };
+        return Zval::Bool(ok);
+    }
     let full = abs_path(vm, &path);
     let shown = String::from_utf8_lossy(&path);
     if std::fs::metadata(os_path(&full)).is_err() {

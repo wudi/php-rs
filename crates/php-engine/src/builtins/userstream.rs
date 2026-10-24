@@ -316,6 +316,24 @@ impl UserStream {
         }
     }
 
+    /// One of the wrapper's metadata ops (userspace.c:1066-1266): only a bool
+    /// return counts, and a missing method warns.
+    pub fn meta(&mut self, vm: &mut Vm, method: &str, args: Vec<Zval>) -> bool {
+        let class = self.class.clone();
+        match self.call(vm, method, args) {
+            Called::Missing => {
+                let f = vm.current_function_name();
+                vm.warn(format!(
+                    "{f}(): {}::{method} is not implemented!",
+                    class.to_string_lossy()
+                ));
+                false
+            }
+            Called::Value(Zval::Bool(b)) => b,
+            _ => false,
+        }
+    }
+
     /// `user_stream_set_check_liveliness` (userspace.c:855):
     /// `PHP_STREAM_OPTION_CHECK_LIVENESS` from `_php_stream_eof`.
     pub fn check_eof(&mut self, vm: &mut Vm) -> bool {
