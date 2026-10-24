@@ -1610,14 +1610,14 @@ impl Vm {
             let _ = crate::builtins::lazy::init_lazy(self, o);
         }
         let ce = o.ce().clone();
-        let mut a = ZArray::new();
+        let mut entries = Vec::new();
         let props = o.props.borrow();
         for info in &ce.slots {
             let v = &props[info.slot as usize];
             if v.is_undef() {
                 continue;
             }
-            a.set(Key::Str(mangle_prop_name(info)), v.clone());
+            entries.push((Key::Str(mangle_prop_name(info)), v.clone()));
         }
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
@@ -1626,10 +1626,11 @@ impl Vm {
                     Key::Str(s) => Key::from_zstr(s),
                     k => k.clone(),
                 };
-                a.set(key, v.clone());
+                entries.push((key, v.clone()));
             }
         }
-        a
+        o.order_props(&mut entries);
+        ZArray::from_entries(entries)
     }
 
     // ---- ArrayAccess -------------------------------------------------------------------------------------

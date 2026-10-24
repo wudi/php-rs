@@ -334,27 +334,35 @@ impl Vm {
         scope: Option<&Rc<crate::class::ClassEntry>>,
     ) -> Vec<ZStr> {
         let ce = o.ce().clone();
-        let mut out = Vec::new();
+        // a materialized property table holds plain values, so FE_FETCH takes
+        // its is_dynamic=1 branch and every entry passes the access check
+        let all_visible = o.props_materialized();
+        let mut out: Vec<(Key, ZStr)> = Vec::new();
         let props = o.props.borrow();
         for info in &ce.slots {
             if props[info.slot as usize].is_undef() {
                 continue;
             }
-            if self.prop_visible(info, &ce, scope) {
-                out.push(info.name.clone());
+            let mangled = crate::vm::objects::mangle_prop_name(info);
+            if all_visible {
+                // the mangled key is the lookup key: a private name from
+                // another class still resolves (see the Props fetch)
+                out.push((Key::Str(mangled.clone()), mangled));
+            } else if self.prop_visible(info, &ce, scope) {
+                out.push((Key::Str(mangled), info.name.clone()));
             }
         }
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
             for (k, _) in d.iter() {
-                if let Key::Str(s) = k {
-                    out.push(s.clone());
-                } else if let Key::Int(i) = k {
-                    out.push(ZStr::from(i.to_string()));
+                match k {
+                    Key::Str(s) => out.push((k.clone(), s.clone())),
+                    Key::Int(i) => out.push((k.clone(), ZStr::from(i.to_string()))),
                 }
             }
         }
-        out
+        o.order_props(&mut out);
+        out.into_iter().map(|(_, n)| n).collect()
     }
 
     pub(crate) fn prop_visible(
@@ -479,6 +487,25 @@ impl Vm {
                     // skip properties removed since the iteration started
                     let o = obj.clone();
                     let ce = o.ce().clone();
+                    // a mangled key names the table entry directly (the
+                    // materialized-table branch of FE_FETCH reads it as-is)
+                    if name.first() == Some(&0) {
+                        let (_, plain) = crate::vm::objects::unmangle(name.as_bytes());
+                        let key = Zval::Str(ZStr::from_slice(plain));
+                        let slot = ce.slots.iter().position(|p| {
+                            crate::vm::objects::mangle_prop_name(p).as_bytes() == name.as_bytes()
+                        });
+                        let Some(i) = slot else { continue };
+                        let mut props = o.props.borrow_mut();
+                        if props[i].is_undef() {
+                            continue;
+                        }
+                        if *by_ref {
+                            let r = super::make_ref(&mut props[i]);
+                            return Some((key, Zval::Ref(r)));
+                        }
+                        return Some((key, props[i].deref()));
+                    }
                     let key = Zval::Str(name.clone());
                     match self.prop_lookup(&ce, &name, scope.as_ref()) {
                         super::objects::PropLookup::Slot(i, _) => {

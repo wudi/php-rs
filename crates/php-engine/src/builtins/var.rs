@@ -68,7 +68,10 @@ pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<
             out.push((k.clone(), v.clone(), None));
         }
     }
-    out
+    let mut keyed: Vec<(Key, (Key, Zval, Option<String>))> =
+        out.into_iter().map(|e| (e.0.clone(), e)).collect();
+    o.order_props(&mut keyed);
+    keyed.into_iter().map(|(_, e)| e).collect()
 }
 
 struct Dumper {

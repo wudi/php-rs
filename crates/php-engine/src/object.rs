@@ -10,7 +10,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use crate::array::ZArray;
+use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::zval::{ZStr, Zval};
 
@@ -60,6 +60,9 @@ pub struct ZObject {
     pub guards: RefCell<Vec<(ZStr, u8)>>,
     /// per-slot flags (`SLOT_*`)
     pub slot_flags: RefCell<Vec<u8>>,
+    /// property-table order after a sort reordered it (`zend_array_sort` moves
+    /// the HashTable entries, not the values); `None` = slot order then dynamics
+    pub prop_order: RefCell<Option<Vec<Key>>>,
 }
 
 struct Store {
@@ -152,6 +155,7 @@ impl ZObj {
                 extra: RefCell::new(extra),
                 guards: RefCell::new(Vec::new()),
                 slot_flags: RefCell::new(vec![0; n]),
+                prop_order: RefCell::new(None),
             }
         });
         ZObj(obj)
@@ -192,6 +196,20 @@ impl ZObj {
     }
     pub fn inner(&self) -> &ZObject {
         &self.0
+    }
+
+    /// `zobj->properties` exists: the property table was materialized (a sort
+    /// or an ArrayObject write did it), which foreach treats as all-dynamic.
+    pub fn props_materialized(&self) -> bool {
+        self.0.prop_order.borrow().is_some()
+    }
+
+    /// Reorder a property list into the table order a sort left behind
+    /// (`prop_order`); keys the order does not mention stay at the end.
+    pub fn order_props<T>(&self, list: &mut [(Key, T)]) {
+        let order = self.0.prop_order.borrow();
+        let Some(order) = order.as_ref() else { return };
+        list.sort_by_key(|(k, _)| order.iter().position(|o| o == k).unwrap_or(usize::MAX));
     }
     pub fn rc(&self) -> &Rc<ZObject> {
         &self.0

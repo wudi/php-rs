@@ -134,6 +134,31 @@ fn obj_table(obj: &ZObj) -> ZArray {
     a
 }
 
+/// Write a sorted store back into `obj`'s property table: the values stay in
+/// their slots, but the table order (`prop_order`) becomes `entries`' order, so
+/// var_dump/foreach/serialize see the sorted sequence (spl_array_method sorts
+/// `std.properties` itself). Keys not in the table are dropped, as the sort
+/// moved the table entries around rather than the slots.
+///
+/// shortcut: `prop_order` is a snapshot, so a later unset+re-add keeps the
+/// old position where Zend would move the key to the end; upgrade if a test
+/// needs it.
+fn write_back(obj: &ZObj, entries: &[(Key, Zval)]) {
+    let mut dyn_props = ZArray::new();
+    let mut order = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        if let Some(i) = obj_slot(obj, k) {
+            obj.props.borrow_mut()[i] = v.clone();
+            obj.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+        } else {
+            dyn_props.set(k.clone(), v.clone());
+        }
+        order.push(k.clone());
+    }
+    *obj.dyn_props.borrow_mut() = (!dyn_props.is_empty()).then(|| Box::new(dyn_props));
+    *obj.prop_order.borrow_mut() = Some(order);
+}
+
 /// `spl_array_skip_protected`: private/protected entries are not visible.
 fn visible(k: &Key) -> bool {
     match k {
@@ -271,6 +296,30 @@ pub(crate) fn store_push(o: &ZObj, v: Zval) {
                 .map_or(0, |m| m + 1);
             obj_set(&obj, &Key::Int(next), v);
         }
+    }
+}
+
+/// The entries a sort reorders: the resolved store (which is the backing
+/// object's property table when one is used), not `storage` alone.
+fn store_entries(o: &ZObj) -> Vec<(Key, Zval)> {
+    match store(o) {
+        Store::Arr(_, a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Store::Obj(obj) => obj_table(&obj)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    }
+}
+
+/// Write a sorted entry list back to wherever `store` pointed.
+fn apply_sorted(o: &ZObj, entries: Vec<(Key, Zval)>) {
+    match store(o) {
+        Store::Arr(owner, _) => {
+            with_data(&owner, |d| {
+                d.storage = Rc::new(ZArray::from_entries(entries))
+            });
+        }
+        Store::Obj(obj) => write_back(&obj, &entries),
     }
 }
 
@@ -985,14 +1034,12 @@ fn asort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Long(f) => f,
         _ => 0,
     };
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            let c = crate::builtins::array::sort_compare(vm, &a.1.deref(), &b.1.deref(), flags);
-            c.cmp(&0)
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
+    let mut entries = store_entries(&o);
+    entries.sort_by(|a, b| {
+        let c = crate::builtins::array::sort_compare(vm, &a.1.deref(), &b.1.deref(), flags);
+        c.cmp(&0)
     });
+    apply_sorted(&o, entries);
     Zval::Bool(true)
 }
 
@@ -1007,14 +1054,12 @@ fn ksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Long(f) => f,
         _ => 0,
     };
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            let c = crate::builtins::array::key_compare(vm, &a.0, &b.0, flags);
-            c.cmp(&0)
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
+    let mut entries = store_entries(&o);
+    entries.sort_by(|a, b| {
+        let c = crate::builtins::array::key_compare(vm, &a.0, &b.0, flags);
+        c.cmp(&0)
     });
+    apply_sorted(&o, entries);
     Zval::Bool(true)
 }
 
@@ -1076,21 +1121,13 @@ fn sort_with(
     cmp: impl Fn(&mut Vm, &(Key, Zval), &(Key, Zval)) -> Option<Zval>,
 ) -> Zval {
     with_data(o, |d| d.sorting += 1);
-    let mut entries = with_data(o, |d| {
-        d.storage
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
+    let mut entries = store_entries(o);
     entries.sort_by(|a, b| match cmp(vm, a, b) {
         Some(r) => crate::vm::ops::to_long(&r).cmp(&0),
         None => std::cmp::Ordering::Equal,
     });
-    with_data(o, |d| {
-        d.sorting -= 1;
-        d.storage = Rc::new(ZArray::from_entries(entries));
-    });
+    with_data(o, |d| d.sorting -= 1);
+    apply_sorted(o, entries);
     if vm.exception.is_some() {
         return Zval::Null;
     }
@@ -1104,15 +1141,13 @@ fn natsort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if sort_fn_missing(vm, "natsort") {
         return Zval::Null;
     }
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            let x = vm.zval_to_bytes_silent(&a.1.deref());
-            let y = vm.zval_to_bytes_silent(&b.1.deref());
-            crate::builtins::string::strnatcmp_ex(&x, &y, false).cmp(&0)
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
+    let mut entries = store_entries(&o);
+    entries.sort_by(|a, b| {
+        let x = vm.zval_to_bytes_silent(&a.1.deref());
+        let y = vm.zval_to_bytes_silent(&b.1.deref());
+        crate::builtins::string::strnatcmp_ex(&x, &y, false).cmp(&0)
     });
+    apply_sorted(&o, entries);
     Zval::Bool(true)
 }
 
@@ -1123,15 +1158,13 @@ fn natcasesort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if sort_fn_missing(vm, "natcasesort") {
         return Zval::Null;
     }
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            let x = vm.zval_to_bytes_silent(&a.1.deref());
-            let y = vm.zval_to_bytes_silent(&b.1.deref());
-            crate::builtins::string::strnatcmp_ex(&x, &y, true).cmp(&0)
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
+    let mut entries = store_entries(&o);
+    entries.sort_by(|a, b| {
+        let x = vm.zval_to_bytes_silent(&a.1.deref());
+        let y = vm.zval_to_bytes_silent(&b.1.deref());
+        crate::builtins::string::strnatcmp_ex(&x, &y, true).cmp(&0)
     });
+    apply_sorted(&o, entries);
     Zval::Bool(true)
 }
 

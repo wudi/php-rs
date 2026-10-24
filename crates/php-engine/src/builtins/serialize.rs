@@ -437,6 +437,7 @@ fn object_props(o: &ZObj) -> Vec<(Key, Zval)> {
             out.push((k, elem(v, is_single_ref(v))));
         }
     }
+    o.order_props(&mut out);
     out
 }
 
