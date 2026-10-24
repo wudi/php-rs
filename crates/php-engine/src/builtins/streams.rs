@@ -1022,6 +1022,12 @@ fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    // inside a filter callback the stream is borrowed by the running read
+    if let Zval::Resource(r) = &v {
+        if r.kind.try_borrow().is_err() {
+            return Zval::Bool(r.nested_eof.get());
+        }
+    }
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
@@ -1768,7 +1774,21 @@ fn stream_bucket_make_writeable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `stream_bucket_new` (user_filters.c:487).
 fn stream_bucket_new(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    if stream_of(vm, &v).is_none() {
+    // the filter callback runs while its own stream is borrowed, so only
+    // validate the resource: a borrowed one is the stream we are reading
+    let Zval::Resource(r) = &v else {
+        vm.arg_type_error(
+            1,
+            &format!("must be of type resource, {} given", v.value_name()),
+        );
+        return Zval::Null;
+    };
+    if !r
+        .kind
+        .try_borrow()
+        .map_or(true, |k| matches!(*k, ResourceKind::Stream(_)))
+    {
+        vm.arg_type_error(1, "must be an open stream resource");
         return Zval::Null;
     }
     let data = vm.zval_to_bytes_silent(&arg(args, 1));

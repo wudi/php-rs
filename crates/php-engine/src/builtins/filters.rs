@@ -238,21 +238,33 @@ pub fn run_chain(
     } else {
         PSFS_FLAG_NORMAL
     };
+    run_chain_status(vm, chain, data, flags).unwrap_or_default()
+}
+
+/// As `run_chain`, but None is PSFS_ERR_FATAL, which borks the stream.
+pub fn run_chain_status(
+    vm: &mut crate::vm::Vm,
+    chain: &[Rc<RefCell<Filter>>],
+    data: Vec<u8>,
+    flags: i64,
+) -> Option<Vec<u8>> {
     let mut brig = Brigade::default();
     brig.push(Rc::new(RefCell::new(Bucket { buf: data })));
     for f in chain {
         let (status, out) = run_one(vm, f, brig, flags);
-        if status != PSFS_PASS_ON {
-            // FEED_ME drops the output; ERR_FATAL borks the stream, which the
-            // caller sees as a read error
-            return Vec::new();
+        match status {
+            PSFS_PASS_ON => brig = out,
+            // FEED_ME discards whatever the filter appended
+            PSFS_FEED_ME => return Some(Vec::new()),
+            _ => return None,
         }
-        brig = out;
     }
-    brig.buckets
-        .into_iter()
-        .flat_map(|b| std::mem::take(&mut b.borrow_mut().buf))
-        .collect()
+    Some(
+        brig.buckets
+            .into_iter()
+            .flat_map(|b| std::mem::take(&mut b.borrow_mut().buf))
+            .collect(),
+    )
 }
 
 /// `_php_stream_filter_flush` (filter.c:402): each stateful filter emits what
@@ -404,6 +416,27 @@ fn run_user(
     let Some(method) = obj.ce().methods.get(&b"filter"[..]).cloned() else {
         return (PSFS_ERR_FATAL, Brigade::default());
     };
+    // user_filters.c:155: the class's `$stream` hook gets the live stream
+    let name = ZStr::from("stream");
+    if obj.ce().props.contains_key(&name) {
+        let res = f.borrow().stream.as_ref().and_then(|w| w.upgrade());
+        // feof() on that stream must not re-enter the read running this filter
+        if let Some(r) = &res {
+            r.nested_eof.set(flags & PSFS_FLAG_FLUSH_CLOSE != 0);
+        }
+        let v = match res {
+            Some(r) => Zval::Resource(r),
+            None => Zval::Null,
+        };
+        let scope = obj.ce().clone();
+        vm.write_property_scoped(&obj, &name, v, Some(&scope), false);
+        if vm.exception.is_some() {
+            if !input.buckets.is_empty() {
+                vm.warn("Unprocessed filter buckets remaining on input brigade");
+            }
+            return (PSFS_ERR_FATAL, Brigade::default());
+        }
+    }
     let brig_in = Rc::new(RefCell::new(input));
     let brig_out = Rc::new(RefCell::new(Brigade::default()));
     let consumed = ZRef::new(Zval::Long(0));

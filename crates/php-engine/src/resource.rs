@@ -419,6 +419,70 @@ impl Stream {
             self.readpos = 0;
             self.writepos = 0;
         }
+        // streams.c:565: a filtered stream reads its chunks inside the loop,
+        // so the round that sees eof runs the chain with FLUSH_CLOSE
+        if !self.read_filters.is_empty() {
+            let filters = self.read_filters.clone();
+            loop {
+                if self.eof || self.writepos > self.readpos {
+                    break;
+                }
+                // one ops->read per round; memory/temp keep reading until the
+                // chunk is full, which is what sets eof on the last chunk
+                let greedy = self.direct_read();
+                let mut want = self.chunk_size;
+                let mut justread = 0;
+                loop {
+                    match self.ops_read(want, vm) {
+                        Ok(0) => {
+                            self.eof = true;
+                            break;
+                        }
+                        Ok(k) => {
+                            if let Some(b) = self.pending_read.take() {
+                                self.rbuf.extend_from_slice(&b);
+                            }
+                            justread += k;
+                            want -= k;
+                            if want == 0 || !greedy {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            self.eof = true;
+                            if self.writepos == self.readpos {
+                                return Err(e);
+                            }
+                            break;
+                        }
+                    }
+                }
+                self.writepos = self.rbuf.len();
+                let flags = if self.eof {
+                    crate::builtins::filters::PSFS_FLAG_FLUSH_CLOSE
+                } else {
+                    crate::builtins::filters::PSFS_FLAG_NORMAL
+                };
+                let raw = self.rbuf[self.readpos..self.writepos].to_vec();
+                self.rbuf.truncate(self.readpos);
+                self.writepos = self.readpos;
+                match crate::builtins::filters::run_chain_status(vm, &filters, raw, flags) {
+                    Some(out) => {
+                        self.rbuf.extend_from_slice(&out);
+                        self.writepos = self.rbuf.len();
+                    }
+                    None => {
+                        // PSFS_ERR_FATAL borks the stream (streams.c:659)
+                        self.eof = true;
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
+                }
+                if justread == 0 {
+                    break;
+                }
+            }
+            return Ok(self.writepos - self.readpos);
+        }
         let want = self.chunk_size;
         let got = match self.ops_read(want, vm) {
             Ok(k) => k,
@@ -444,17 +508,6 @@ impl Stream {
             self.rbuf.extend_from_slice(&b);
         }
         self.writepos += got;
-        // streams.c:585: the raw chunk then runs through the read filter
-        // chain, which replaces it in the read buffer
-        if got > 0 && !self.read_filters.is_empty() {
-            let filters = self.read_filters.clone();
-            let raw = self.rbuf[self.readpos..self.writepos].to_vec();
-            let out = crate::builtins::filters::run_chain(vm, &filters, raw, self.eof);
-            self.rbuf.truncate(self.readpos);
-            self.rbuf.extend_from_slice(&out);
-            self.writepos = self.rbuf.len();
-            return Ok(self.writepos - self.readpos);
-        }
         Ok(got)
     }
 
@@ -1075,6 +1128,9 @@ pub enum ResourceKind {
 pub struct Resource {
     pub id: i64,
     pub kind: RefCell<ResourceKind>,
+    /// the eof a filter callback sees through `feof($this->stream)`: the
+    /// stream is borrowed by the read that is running the callback
+    pub nested_eof: std::cell::Cell<bool>,
 }
 
 impl Resource {
@@ -1107,6 +1163,7 @@ pub fn make_resource(vm: &mut Vm, kind: ResourceKind) -> Zval {
     Zval::Resource(Rc::new(Resource {
         id,
         kind: RefCell::new(kind),
+        nested_eof: std::cell::Cell::new(false),
     }))
 }
 
