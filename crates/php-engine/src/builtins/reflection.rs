@@ -9,7 +9,7 @@ use crate::func::{AttrDecl, Func, FuncBody, acc};
 use crate::object::{Extra, ZObj};
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::vm::{Call, Vm};
-use crate::zval::{ZStr, Zval};
+use crate::zval::{ZRef, ZStr, Zval};
 
 /// `ZEND_ACC_PPP_SET_MASK`
 const PPP_SET_MASK: u32 = acc::PUBLIC_SET | acc::PROTECTED_SET | acc::PRIVATE_SET;
@@ -93,6 +93,8 @@ struct Data {
     ty: Option<TypeDecl>,
     /// `legacy_behavior` of `reflection_type_factory`
     legacy: bool,
+    /// `ReflectionReference` target
+    ref_: Option<ZRef>,
     /// `ReflectionExtension` target module name
     ext: Option<&'static str>,
     /// `ReflectionConstant` target: declared name
@@ -936,6 +938,67 @@ fn rc_get_properties(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     Zval::arr(out)
+}
+/// `is_ignorable_reference`: rc=1 non-array refs are just future placements.
+fn rref_from_array_element(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Zval::Arr(a) = arg(args, 0) else {
+        vm.arg_error(
+            "TypeError",
+            1,
+            &format!(
+                "must be of type array, {} given",
+                zval_type_name(&arg(args, 0))
+            ),
+        );
+        return Zval::Null;
+    };
+    let key = match arg(args, 1) {
+        Zval::Str(s) => Key::Str(s),
+        Zval::Long(i) => Key::Int(i),
+        v => {
+            vm.arg_error(
+                "TypeError",
+                2,
+                &format!("must be of type string|int, {} given", zval_type_name(&v)),
+            );
+            return Zval::Null;
+        }
+    };
+    let Some(item) = a.get(&key) else {
+        vm.throw_error("ReflectionException", "Array key not found");
+        return Zval::Null;
+    };
+    let Zval::Ref(r) = item else {
+        return Zval::Null;
+    };
+    // a directly self-referential array keeps rc=1 after duplication
+    if r.refcount() == 1 {
+        let inner = r.get();
+        if !matches!(inner, Zval::Arr(x) if Rc::ptr_eq(&x, &a)) {
+            return Zval::Null;
+        }
+    }
+    let Some(o) = reflection_object(vm, b"reflectionreference") else {
+        return Zval::Null;
+    };
+    data(&o, |d| d.ref_ = Some(r.clone()));
+    Zval::Obj(o)
+}
+fn rref_get_id(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(r) = data(&this(vm), |d| d.ref_.clone()) else {
+        return Zval::Null;
+    };
+    // shortcut: SHA1 of the pointer is enough for uniqueness within a run; a
+    // per-process random salt is only needed when ids cross processes
+    let bytes = (Rc::as_ptr(&r.0) as usize).to_ne_bytes();
+    let digest = super::hash::sha1_digest(&bytes);
+    Zval::Str(ZStr::new(
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            .into_bytes(),
+    ))
 }
 fn rc_is_instantiable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
@@ -4613,6 +4676,19 @@ pub static REFLECTION_ENUM_UNIT_CASE: BuiltinClass = BuiltinClass {
         ("getenum", ren_get_enum),
         // `@implementation-alias ReflectionClassConstant::getValue`
         ("getvalue", rcc_get_value),
+    ],
+    create: Some(create),
+    no_new: false,
+    no_clone: true,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+pub static REFLECTION_REFERENCE: BuiltinClass = BuiltinClass {
+    name: "reflectionreference",
+    methods: &[
+        ("fromarrayelement", rref_from_array_element),
+        ("getid", rref_get_id),
     ],
     create: Some(create),
     no_new: false,

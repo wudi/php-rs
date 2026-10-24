@@ -24,7 +24,7 @@ pub(crate) fn md5_digest(data: &[u8]) -> [u8; 16] {
     md5::Md5::digest(data).into()
 }
 
-fn sha1_digest(data: &[u8]) -> [u8; 20] {
+pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
     use sha1::Digest;
     sha1::Sha1::digest(data).into()
 }
