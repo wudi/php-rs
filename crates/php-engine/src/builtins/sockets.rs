@@ -288,6 +288,15 @@ fn mark_tls(v: &Zval) {
 }
 
 /// `stream_socket_client` (streamsfuncs.c).
+/// `socket.tcp_nodelay` from the stream context (xp_socket.c:813): only the
+/// tcp transport honours it.
+fn nodelay(ctx: &Option<Zval>) -> bool {
+    ctx.as_ref().is_some_and(|c| {
+        crate::builtins::context::get_option_deref(c, "socket", "tcp_nodelay")
+            .is_some_and(|v| crate::vm::ops::truthy(&v))
+    })
+}
+
 fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let addr = vm.zval_to_bytes_silent(&arg(args, 0));
     let timeout = timeout_or_default(args, 3);
@@ -353,7 +362,7 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let connected = if flags & XPORT_CONNECT_ASYNC != 0 && fam == Family::Tcp {
         net::tcp_connect_async(&host, port).map(Sock::Tcp)
     } else {
-        net::connect(fam, &host, port, timeout_arg(timeout))
+        net::connect_opt(fam, &host, port, timeout_arg(timeout), nodelay(&ctx))
     };
     match connected {
         Ok(s) => match tls_connect(

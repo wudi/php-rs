@@ -361,6 +361,23 @@ pub fn tcp_connect(
     Err(last)
 }
 
+/// `setsockopt(IPPROTO_TCP, TCP_NODELAY, 1)` on a connected socket.
+pub fn set_nodelay(s: &Sock) {
+    use std::os::unix::io::AsRawFd;
+    if let Sock::Tcp(t) = s {
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                t.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 /// `STREAM_CLIENT_ASYNC_CONNECT`: a non-blocking `connect` that reports
 /// success for EINPROGRESS and lets the later read/write surface the error.
 pub fn tcp_connect_async(host: &[u8], port: u16) -> Result<TcpStream, (i32, String)> {
@@ -466,10 +483,28 @@ pub fn connect(
     port: u16,
     timeout: Option<std::time::Duration>,
 ) -> Result<Sock, (i32, String)> {
+    connect_opt(family, host, port, timeout, false)
+}
+
+/// `connect` with the `socket.tcp_nodelay` option (xp_socket.c:813 sets
+/// STREAM_SOCKOP_TCP_NODELAY before connecting).
+pub fn connect_opt(
+    family: Family,
+    host: &[u8],
+    port: u16,
+    timeout: Option<std::time::Duration>,
+    nodelay: bool,
+) -> Result<Sock, (i32, String)> {
     use std::os::unix::ffi::OsStrExt;
     let _enter = runtime().enter();
     match family {
-        Family::Tcp => tcp_connect(host, port, timeout).map(Sock::Tcp),
+        Family::Tcp => {
+            let s = tcp_connect(host, port, timeout).map(Sock::Tcp)?;
+            if nodelay {
+                set_nodelay(&s);
+            }
+            Ok(s)
+        }
         Family::Unix => unix_connect(host, timeout).map(Sock::Unix),
         Family::Udp => {
             let Some(addr) = resolve_typed(host, port, libc::SOCK_DGRAM)

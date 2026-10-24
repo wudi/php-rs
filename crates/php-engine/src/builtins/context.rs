@@ -66,6 +66,18 @@ pub fn resolve(vm: &mut Vm, args: &[Zval], i: usize, no_default: bool) -> Zval {
 }
 
 /// Read one `options[wrapper][name]` value (`php_stream_context_get_option`).
+pub fn get_option_deref(ctx: &Zval, wrapper: &str, name: &str) -> Option<Zval> {
+    let Zval::Resource(r) = ctx else {
+        return None;
+    };
+    let k = r.kind.borrow();
+    let ResourceKind::Context(c) = &*k else {
+        return None;
+    };
+    let w = c.options.get_str(wrapper.as_bytes())?.deref();
+    w.as_arr()?.get_str(name.as_bytes()).map(|v| v.deref())
+}
+
 pub fn get_option(vm: &Vm, ctx: &Zval, wrapper: &str, name: &str) -> Option<Zval> {
     let Zval::Resource(r) = ctx else {
         return None;
