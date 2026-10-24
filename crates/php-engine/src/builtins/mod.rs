@@ -306,17 +306,22 @@ pub fn zpp_arg_override(
         6 if eq(b"fputcsv") => mask::STRING | mask::NULL,
         // SplDoublyLinkedList's offset* params are typed by docblock only
         // (spl_dllist.stub.php), so the stub leaves them untyped
+        // CachingIterator's are `string` in ZPP only (spl_iterators.c: "S"):
+        // the stub documents them without a type
         1 if eq(b"offsetget") || eq(b"offsetexists") || eq(b"offsetunset") || eq(b"offsetset") => {
-            let dll = func.scope.is_some_and(|id| {
-                crate::class::class_by_id(id).lcname.as_bytes() == b"spldoublylinkedlist"
-            });
-            if !dll {
-                return None;
-            }
-            if eq(b"offsetset") {
-                mask::LONG | mask::NULL
-            } else {
-                mask::LONG
+            let scope = func
+                .scope
+                .map(|id| crate::class::class_by_id(id).lcname.clone());
+            match scope.as_deref() {
+                Some(b"spldoublylinkedlist") => {
+                    if eq(b"offsetset") {
+                        mask::LONG | mask::NULL
+                    } else {
+                        mask::LONG
+                    }
+                }
+                Some(b"cachingiterator") => mask::STRING,
+                _ => return None,
             }
         }
         _ => return None,
