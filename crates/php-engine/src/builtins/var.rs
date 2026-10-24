@@ -43,6 +43,10 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
     let mut out = Vec::new();
     let props = o.props.borrow();
     for info in &ce.slots {
+        // a virtual (hook-only) property has no backing store to dump
+        if info.is_virtual() {
+            continue;
+        }
         let v = &props[info.slot as usize];
         if v.is_undef() {
             if let Some(t) = &info.ty {
