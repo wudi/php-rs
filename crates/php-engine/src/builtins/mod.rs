@@ -324,6 +324,27 @@ pub fn zpp_arg_override(
                 _ => return None,
             }
         }
+        // both take a plain object ("o") and check Traversable/RecursiveIterator
+        // themselves; RecursiveTreeIterator hands it to RecursiveCachingIterator
+        1 if eq(b"__construct") => {
+            let scope = func
+                .scope
+                .map(|id| crate::class::class_by_id(id).lcname.clone());
+            match scope.as_deref() {
+                Some(b"recursiveiteratoriterator") | Some(b"recursivetreeiterator") => mask::OBJECT,
+                // spl_dual_it_construct's "O" with ce_inner = RecursiveIterator
+                // (the stub says Iterator)
+                Some(b"recursivecachingiterator") => {
+                    return Some(TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from(
+                            "RecursiveIterator",
+                        ))],
+                    });
+                }
+                _ => return None,
+            }
+        }
         _ => return None,
     };
     Some(TypeDecl::simple(m))
