@@ -1700,7 +1700,12 @@ fn rprop_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     };
-    let found = ce.props.get(name.as_bytes()).cloned();
+    // a private property of a parent class is not visible through the child
+    let found = ce
+        .props
+        .get(name.as_bytes())
+        .filter(|p| p.flags & acc::PRIVATE == 0 || p.ce == ce.id)
+        .cloned();
     // dynamic properties exist only on the instance the reflection was built from
     let dynamic = found.is_none()
         && obj.as_ref().is_some_and(|o| {
