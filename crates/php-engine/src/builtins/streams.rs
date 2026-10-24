@@ -212,14 +212,46 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     match open_wrapper(vm, &path, &mode, readable, writable, &ctx) {
         Some(o) => {
-            let z = make_resource(
-                vm,
-                ResourceKind::Stream(o.into_stream(&path, readable, writable)),
-            );
+            let s = o.into_stream(vm, &path, readable, writable, "fopen");
+            let z = make_resource(vm, ResourceKind::Stream(s));
             attach_user_res(&z);
+            // filter->chain->stream: the resource a filter's $this->stream sees
+            if let Zval::Resource(r) = &z {
+                if let ResourceKind::Stream(s) = &mut *r.kind.borrow_mut() {
+                    for f in s.read_filters.iter().chain(s.write_filters.iter()) {
+                        f.borrow_mut().stream = Some(Rc::downgrade(r));
+                    }
+                }
+            }
             z
         }
         None => Zval::Bool(false),
+    }
+}
+
+/// `php_stream_apply_filter_list` (php_fopen_wrapper.c:145): create and append
+/// each filter of a `php://filter` URL, warning when one cannot be made.
+fn attach_filters(
+    vm: &mut Vm,
+    s: &mut Stream,
+    filters: &[(String, super::filters::Chain)],
+    fname: &str,
+) {
+    for (name, chain) in filters {
+        let Some(factory) = super::filters::match_factory(name, &vm.ext.registered_filters) else {
+            vm.warn(format!("{fname}(): Unable to locate filter \"{name}\""));
+            vm.warn(format!("{fname}(): Unable to create filter ({name})"));
+            continue;
+        };
+        let Some(filter) = super::filters::create(vm, name, &factory, &Zval::Null, *chain) else {
+            vm.warn(format!("{fname}(): Unable to create filter ({name})"));
+            continue;
+        };
+        let filter = Rc::new(RefCell::new(filter));
+        match chain {
+            super::filters::Chain::Read => s.read_filters.push(filter),
+            super::filters::Chain::Write => s.write_filters.push(filter),
+        }
     }
 }
 
@@ -251,6 +283,8 @@ pub struct Opened {
     pub dechunk: Option<super::http::Dechunk>,
     /// `stream->ctx`: only transports and the http/ftp wrappers set it
     pub context: Option<Zval>,
+    /// the filters a `php://filter` URL names, in attach order
+    pub filters: Vec<(String, super::filters::Chain)>,
 }
 
 impl Opened {
@@ -269,16 +303,25 @@ impl Opened {
             rbuf: Vec::new(),
             dechunk: None,
             context: None,
+            filters: Vec::new(),
         }
     }
 
     /// The Stream a wrapper's Opened turns into (streams.c's stream fields).
-    pub fn into_stream(self, path: &[u8], readable: bool, writable: bool) -> Stream {
+    pub fn into_stream(
+        self,
+        vm: &mut Vm,
+        path: &[u8],
+        readable: bool,
+        writable: bool,
+        fname: &str,
+    ) -> Stream {
+        let filters = self.filters.clone();
         let writepos = self.rbuf.len();
         // a user-space stream's ops exist whatever the fopen mode said
         // (userspace.c:286); only the wrapper's callback decides
         let user = matches!(self.data, StreamData::User(_) | StreamData::UserDir(_));
-        Stream {
+        let mut s = Stream {
             data: self.data,
             path: ZStr::from_slice(path),
             mode: self.mode,
@@ -300,14 +343,17 @@ impl Opened {
             read_filters: Vec::new(),
             write_filters: Vec::new(),
             chunk_size: crate::resource::CHUNK_SIZE,
-        }
+        };
+        // a php://filter URL names filters to attach to the fresh stream
+        attach_filters(vm, &mut s, &filters, fname);
+        s
     }
 }
 
 /// `php_stream_open_wrapper_ex` as `file_get_contents` and friends use it.
 pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
     let o = open_wrapper_as(vm, path, b"rb", true, false, fname, &None)?;
-    let mut s = o.into_stream(path, true, false);
+    let mut s = o.into_stream(vm, path, true, false, fname);
     let mut out = Vec::new();
     loop {
         match s.read_exact_up_to(8192, vm) {
@@ -356,7 +402,7 @@ pub(crate) fn open_read(
     ctx: &Option<Zval>,
 ) -> Option<Stream> {
     let o = open_wrapper_as(vm, path, b"rb", true, false, fname, ctx)?;
-    Some(o.into_stream(path, true, false))
+    Some(o.into_stream(vm, path, true, false, fname))
 }
 
 /// The same, opened for writing.
@@ -368,7 +414,7 @@ pub(crate) fn open_write(
     ctx: &Option<Zval>,
 ) -> Option<Stream> {
     let o = open_wrapper_as(vm, path, mode, false, true, fname, ctx)?;
-    Some(o.into_stream(path, false, true))
+    Some(o.into_stream(vm, path, false, true, fname))
 }
 
 /// `php_strip_url_passwd` (fopen_wrappers.c:742): mask up to three userinfo
@@ -412,7 +458,17 @@ fn open_wrapper_as(
     let lower = path.to_ascii_lowercase();
     let shown = String::from_utf8_lossy(path);
     if lower.starts_with(b"php://") {
-        return open_php(vm, path, &lower[6..], &path[6..], mode, fname);
+        return open_php(
+            vm,
+            path,
+            &lower[6..],
+            &path[6..],
+            mode,
+            fname,
+            ctx,
+            readable,
+            writable,
+        );
     }
     // streams.c:2026 also recognises "data:" with no slashes
     if lower.starts_with(b"data:") {
@@ -620,7 +676,7 @@ pub fn open_user_dir(vm: &mut Vm, path: &[u8], class: &ZStr, fname: &str) -> Zva
         "user-space-dir",
         b"r",
     );
-    let stream = o.into_stream(path, true, false);
+    let stream = o.into_stream(vm, path, true, false, fname);
     let z = make_resource(vm, ResourceKind::Stream(stream));
     attach_user_res(&z);
     z
@@ -785,6 +841,9 @@ fn open_php(
     orig: &[u8],
     mode: &[u8],
     fname: &str,
+    ctx: &Option<Zval>,
+    readable: bool,
+    writable: bool,
 ) -> Option<Opened> {
     let shown = String::from_utf8_lossy(path);
     let fail = |vm: &mut Vm, msg: &str| {
@@ -896,9 +955,80 @@ fn open_php(
         );
         return None;
     }
-    // shortcut: php://filter (resource= chains) is not implemented
+    if lower.starts_with(b"filter/") {
+        return open_php_filter(
+            vm,
+            &orig[b"filter/".len()..],
+            mode,
+            fname,
+            ctx,
+            readable,
+            writable,
+        );
+    }
     fail(vm, "Invalid php:// URL specified");
     None
+}
+
+/// The `php://filter/.../resource=...` branch (php_fopen_wrapper.c:330): the
+/// resource is opened with the same mode and context first, then each
+/// `read=`/`write=`/bare segment names filters to append.
+fn open_php_filter(
+    vm: &mut Vm,
+    spec: &[u8],
+    mode: &[u8],
+    fname: &str,
+    ctx: &Option<Zval>,
+    readable: bool,
+    writable: bool,
+) -> Option<Opened> {
+    // the C code strdup's from the '/' of "filter/" on, so the resource marker
+    // is found as "/resource=" and the segment list is what precedes it
+    let full = [b"/".as_slice(), spec].concat();
+    let spec = &full[..];
+    let Some(at) = find(spec, b"/resource=") else {
+        vm.throw_error("Error", "No URL resource specified");
+        return None;
+    };
+    let resource = &spec[at + b"/resource=".len()..];
+    let mut o = open_wrapper_as(vm, resource, mode, readable, writable, fname, ctx)?;
+    // streams.c:2304: the outer open overwrites stream->wrapper with the php://
+    // wrapper, so stream_get_meta_data reports wrapper_type "PHP"
+    o.wrapper_type = Some("PHP");
+    // a bare segment goes to the chains the mode selects (php_fopen_wrapper.c:334)
+    let chain_r = mode.contains(&b'r') || mode.contains(&b'+');
+    let chain_w = mode.contains(&b'w') || mode.contains(&b'+') || mode.contains(&b'a');
+    // the marker's '/' is NUL'd, so the segments end there -- unless it is the
+    // very first byte, and then the tokenizer runs to the end of the string
+    let segs = if at == 0 { &spec[1..] } else { &spec[1..at] };
+    for seg in segs.split(|&b| b == b'/').filter(|s| !s.is_empty()) {
+        let (read_chain, write_chain, list) =
+            if seg.len() >= 5 && seg[..5].eq_ignore_ascii_case(b"read=") {
+                (true, false, &seg[5..])
+            } else if seg.len() >= 6 && seg[..6].eq_ignore_ascii_case(b"write=") {
+                (false, true, &seg[6..])
+            } else {
+                (chain_r, chain_w, seg)
+            };
+        for name in list.split(|&b| b == b'|') {
+            let name = String::from_utf8_lossy(&super::string::url_decode(name, true)).into_owned();
+            if read_chain {
+                o.filters.push((name.clone(), super::filters::Chain::Read));
+            }
+            if write_chain {
+                o.filters.push((name, super::filters::Chain::Write));
+            }
+        }
+    }
+    if vm.exception.is_some() {
+        return None;
+    }
+    Some(o)
+}
+
+/// Byte search, like `strstr`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// `ZEND_STRTOL`-style decimal parse (leading whitespace, optional sign);

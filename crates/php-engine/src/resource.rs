@@ -1170,10 +1170,15 @@ pub struct Resource {
 
 impl Resource {
     pub fn is_closed(&self) -> bool {
-        matches!(*self.kind.borrow(), ResourceKind::Closed)
+        matches!(self.kind.try_borrow().as_deref(), Ok(ResourceKind::Closed))
     }
     pub fn type_name(&self) -> &'static str {
-        match &*self.kind.borrow() {
+        // a filter callback can ask for the type of the stream whose read is
+        // running it, which still holds the borrow: it is a plain stream
+        let Ok(k) = self.kind.try_borrow() else {
+            return "stream";
+        };
+        match &*k {
             ResourceKind::Stream(s) => {
                 if s.persistent {
                     "persistent stream"
