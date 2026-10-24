@@ -627,15 +627,18 @@ fn array_key_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     vm.deprecated("Using null as the key parameter for array_key_exists() is deprecated, use an empty string instead");
                     Key::Str(ZStr::empty())
                 }
-                Zval::Long(_) | Zval::Str(_) | Zval::Bool(_) | Zval::Double(_) => {
+                Zval::Resource(r) => {
+                    vm.warn(format!(
+                        "Resource ID#{} used as offset, casting to integer ({})",
+                        r.id, r.id
+                    ));
+                    Key::Int(r.id)
+                }
+                other => {
                     match vm.dim_to_key(&k, crate::vm::execute::DimCtx::Read) {
                         Some(k) => k,
                         None => return Zval::Null,
                     }
-                }
-                other => {
-                    vm.type_error(format!("Illegal offset type: {}", other.value_name()));
-                    return Zval::Null;
                 }
             };
             Zval::Bool(a.contains_key(&key))
