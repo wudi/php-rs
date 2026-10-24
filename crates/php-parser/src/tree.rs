@@ -2665,7 +2665,7 @@ fn scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         let t = ctx.tok_text(first);
         if t.starts_with(b"<<<") {
             // T_START_HEREDOC ... T_END_HEREDOC
-            return heredoc(ctx, n, line);
+            return heredoc(ctx, n);
         }
         // number literal
         return crate::build_num(ctx.src, t, line);
@@ -3255,7 +3255,7 @@ fn backticks_parts(ctx: &Ctx, n: &PNode) -> Vec<EncapsPart> {
     encaps_list(ctx, &c[0])
 }
 
-fn heredoc(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+fn heredoc(ctx: &Ctx, n: &PNode) -> Expr {
     // scalar heredoc productions:
     //   T_START_HEREDOC T_ENCAPSED_AND_WHITESPACE T_END_HEREDOC
     //   T_START_HEREDOC T_END_HEREDOC
@@ -3273,5 +3273,12 @@ fn heredoc(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         Vec::new()
     };
     let parts = crate::heredoc_parts(start, end, raw, indent, nowdoc);
+    // the scanner has already counted the opening newline, so the heredoc's
+    // AST line is where its body starts (`zend_ast_create_zval_with_lineno`)
+    let line = if c.len() == 3 {
+        ctx.line_of(&c[1])
+    } else {
+        ctx.line_of(c.last().unwrap())
+    };
     crate::encaps_to_expr(parts, line)
 }
