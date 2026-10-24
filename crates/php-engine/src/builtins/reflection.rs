@@ -3157,9 +3157,7 @@ fn rm_is_destructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(get_func(&this(vm)).is_some_and(|f| f.name.eq_ignore_ascii_case(b"__destruct")))
 }
 fn rp_get_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    vm.deprecated(
-        "Method ReflectionParameter::getClass() is deprecated since 8.0, use ReflectionParameter::getType() instead",
-    );
+    // the stub's #[\Deprecated] emits the deprecation
     let ty = with_param(vm, |p| p.ty.clone()).flatten();
     let name = match &ty {
         Some(t) if t.classes.len() == 1 => match &t.classes[0] {
@@ -3176,24 +3174,28 @@ fn rp_get_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn rp_allows_null(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(with_param(vm, |p| p.ty.as_ref().is_some_and(|t| t.allows_null())).unwrap_or(false))
 }
+/// `ZEND_TYPE_PURE_MASK_WITHOUT_NULL`.
+fn pure_mask_without_null(t: &TypeDecl) -> u32 {
+    t.mask & !mask::NULL
+}
 fn rp_is_array(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    vm.deprecated(
-        "Method ReflectionParameter::isArray() is deprecated since 8.0, use ReflectionParameter::getType() instead",
-    );
+    // the stub's #[\Deprecated] emits the deprecation
     Zval::Bool(
         with_param(vm, |p| {
-            p.ty.as_ref().is_some_and(|t| t.mask & mask::ARRAY != 0)
+            p.ty.as_ref().is_some_and(|t| {
+                // BC for iterable: ZEND_TYPE_IS_ITERABLE_FALLBACK
+                t.mask & mask::ITERABLE == 0 && pure_mask_without_null(t) == mask::ARRAY
+            })
         })
         .unwrap_or(false),
     )
 }
 fn rp_is_callable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    vm.deprecated(
-        "Method ReflectionParameter::isCallable() is deprecated since 8.0, use ReflectionParameter::getType() instead",
-    );
+    // the stub's #[\Deprecated] emits the deprecation
     Zval::Bool(
         with_param(vm, |p| {
-            p.ty.as_ref().is_some_and(|t| t.mask & mask::CALLABLE != 0)
+            p.ty.as_ref()
+                .is_some_and(|t| pure_mask_without_null(t) == mask::CALLABLE)
         })
         .unwrap_or(false),
     )
