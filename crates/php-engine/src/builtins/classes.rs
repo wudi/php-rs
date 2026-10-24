@@ -372,6 +372,14 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
     None
 }
 
+/// `spl_array_read_dimension_ex(BP_VAR_W)`'s slot for a reference assignment.
+pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval> {
+    if super::spl_array::is_spl_array(o) {
+        return super::spl_array::ref_slot(vm, o, d);
+    }
+    None
+}
+
 pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetget") {
         // BP_VAR_IS on a missing index is uninitialized, not an exception

@@ -536,6 +536,14 @@ impl Vm {
                         if self.exception.is_some() {
                             return;
                         }
+                        // ZEND_ASSIGN_REF: the fetch left a NULL (not an
+                        // indirect) in a VAR operand
+                        if matches!(w.loc, Loc::Err) {
+                            self.plain_error(
+                                "Cannot assign by reference to an array dimension of an object",
+                            );
+                            return;
+                        }
                     }
                 }
             }
@@ -649,6 +657,9 @@ impl Vm {
             Zval::Obj(o) => {
                 let o = o.clone();
                 keep.push(Keep::Obj(o.clone()));
+                if let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref()) {
+                    return Loc::Ptr(p);
+                }
                 // zend_fetch_dimension_address: read_dimension sees the NULL
                 // offset of `&$a[]`, and a non-reference result only warns
                 match self.array_access_get_w(&o, k.as_ref(), FetchMode::Ref) {

@@ -299,6 +299,34 @@ pub(crate) fn it_rewind(o: &ZObj) {
     with_data(o, |d| d.pos = 0);
 }
 
+/// `spl_array_read_dimension_ex(BP_VAR_W)`: the store slot an `ASSIGN_REF`
+/// writes into (Zend returns `ZVAL_INDIRECT`). None = the generic ArrayAccess
+/// path applies (overridden offsetGet, a missing `[]` offset, sorting).
+pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval> {
+    let d = d?;
+    if overrides(o, b"offsetget") || sorting(o) {
+        return None;
+    }
+    let key = hash_key(vm, o, d, OffsetCtx::Write)?;
+    match store(o) {
+        Store::Arr(owner, _) => with_data(&owner, |d| {
+            let arr = Rc::make_mut(&mut d.storage);
+            let (p, _) = arr.lookup_or_insert(key.clone(), Zval::Null);
+            arr.entry_at_pos_mut(p) as *mut Zval
+        }),
+        Store::Obj(obj) => {
+            if obj_get(&obj, &key).is_none() {
+                obj_set(&obj, &key, Zval::Null);
+            }
+            if let Some(i) = obj_slot(&obj, &key) {
+                return Some(&mut obj.props.borrow_mut()[i] as *mut Zval);
+            }
+            let mut d = obj.dyn_props.borrow_mut();
+            d.as_mut()?.get_mut(&key).map(|s| s as *mut Zval)
+        }
+    }
+}
+
 /// `spl_array_it_valid` + `spl_array_it_get_current_data`/`_key`.
 pub(crate) fn it_current(o: &ZObj) -> Option<(Key, Zval)> {
     let pos = with_data(o, |d| d.pos)?;
@@ -460,7 +488,8 @@ pub(crate) fn has_property(
         // spl_array_has_dimension_ex: the overridden offsetExists() decides;
         // empty() and property_exists() (check_empty == 2) then test the
         // value's truthiness via the overridden offsetGet()
-        let r = vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![member.clone()]);
+        let r =
+            vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![member.clone()]);
         if !r.is_some_and(|v| crate::vm::ops::truthy(&v)) {
             return Some(empty);
         }
@@ -589,6 +618,12 @@ pub(crate) fn read_dim_w(
         return None;
     }
     let Some(d) = d else {
+        // read_dimension returns uninitialized for a NULL offset, which Zend
+        // reports like any other temporary result
+        vm.notice(format!(
+            "Indirect modification of overloaded element of {} has no effect",
+            o.class_name().to_string_lossy()
+        ));
         return Some(Zval::Undef);
     };
     if sorting(o) {
