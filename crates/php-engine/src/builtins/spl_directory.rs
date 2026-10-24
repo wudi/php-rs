@@ -250,6 +250,20 @@ pub(crate) fn is_fs(o: &ZObj) -> bool {
     o.native::<FsData, ()>(|_| ()).is_some()
 }
 
+/// `spl_filesystem_object_destroy_object`, the `dtor_obj` handler: the user
+/// `__destruct` runs first, then the stream is closed and NULLed, so a later
+/// method call on the object throws "Object not initialized" (bug79710).
+pub(crate) fn destroy_object(vm: &mut Vm, o: &ZObj) {
+    if let Some(d) = o.ce().magic.dtor.clone() {
+        vm.call_destructor(o, &d);
+    }
+    with_fs(o, |d| match d.ty {
+        FsType::File => d.stream = None,
+        FsType::Dir => d.dir_stream = None,
+        FsType::Info => {}
+    });
+}
+
 /// `spl_filesystem_object_check_handlers.clone_obj = NULL`.
 pub(crate) fn uncloneable(ce: &ClassEntry) -> bool {
     ce.is_subclass_of_name(b"splfileobject") || ce.is_subclass_of_name(b"globiterator")

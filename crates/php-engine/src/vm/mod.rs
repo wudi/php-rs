@@ -1014,12 +1014,16 @@ impl Vm {
                 continue;
             }
             if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0 {
-                if let Some(d) = o.ce().magic.dtor.clone() {
-                    o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+                // spl_filesystem_object_destroy_object: a non-default dtor_obj
+                // runs even without __destruct (it closes the stream)
+                if crate::builtins::spl_directory::is_fs(&o) {
+                    crate::builtins::spl_directory::destroy_object(self, &o);
+                } else if let Some(d) = o.ce().magic.dtor.clone() {
                     self.call_destructor(&o, &d);
-                    if self.bailout {
-                        return;
-                    }
+                }
+                if self.bailout {
+                    return;
                 }
             }
         }
