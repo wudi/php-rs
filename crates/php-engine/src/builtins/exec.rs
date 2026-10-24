@@ -651,9 +651,13 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 Key::Int(i) => i.to_string().into_bytes(),
                 Key::Str(s) => s.to_vec(),
             };
+            // proc_open.c:189 zval_get_string: an array value warns
+            let Some(val) = vm.to_zstr(&v.deref()) else {
+                return Zval::Bool(false);
+            };
             c.env(
                 std::ffi::OsStr::from_bytes(&key),
-                std::ffi::OsStr::from_bytes(&vm.zval_to_bytes_silent(&v.deref())),
+                std::ffi::OsStr::from_bytes(val.as_bytes()),
             );
         }
     }
