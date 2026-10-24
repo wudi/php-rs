@@ -37,6 +37,19 @@ pub fn module_names() -> &'static [&'static str] {
     MODULE_NAMES
 }
 
+/// Extension a top-level stub constant belongs to.
+pub fn const_module(name: &[u8]) -> Option<&'static str> {
+    let k = std::str::from_utf8(name).ok()?;
+    let i = CONST_MODULES.binary_search_by(|(n, _)| (*n).cmp(k)).ok()?;
+    Some(CONST_MODULES[i].1)
+}
+
+/// Builtin classes in stub declaration order (the order `ReflectionExtension`
+/// lists them in).
+pub fn class_order() -> &'static [&'static str] {
+    CLASS_ORDER
+}
+
 /// Classes whose stub docblock says `@not-serializable`.
 pub fn is_not_serializable(lcname: &[u8]) -> bool {
     std::str::from_utf8(lcname).is_ok_and(|k| NOT_SERIALIZABLE.binary_search(&k).is_ok())

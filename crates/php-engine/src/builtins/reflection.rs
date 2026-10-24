@@ -2797,6 +2797,8 @@ fn default_text(e: &crate::constexpr::CExpr, value: Option<&Zval>, text: Option<
         }
     }
     match e {
+        // `format_default_value` renders a literal zval itself (`null` → `NULL`)
+        CExpr::Lit(v) => scalar_text(v),
         CExpr::Array(_) => text.map(|t| t.replace("\n", "")).unwrap_or_default(),
         _ => text.unwrap_or_default().to_string(),
     }
@@ -3020,11 +3022,18 @@ fn prototype_of(f: &Func) -> Option<Rc<ClassEntry>> {
     None
 }
 fn func_module(vm: &mut Vm, f: &Func) -> Option<&'static str> {
-    if f.scope.is_none() {
-        return super::stubs::module_name(&f.name.to_ascii_lowercase());
-    }
     let _ = vm;
-    super::stubs::module_name(&f.name.to_ascii_lowercase())
+    // an internal method belongs to its declaring class's module; one added to
+    // a user class by the engine (enum `cases`) has none
+    match f.scope {
+        Some(id) => {
+            let ce = crate::class::class_by_id(id);
+            ce.is_internal()
+                .then(|| super::stubs::module_name(ce.lcname.as_bytes()))
+                .flatten()
+        }
+        None => super::stubs::module_name(&f.name.to_ascii_lowercase()),
+    }
 }
 /// `_class_const_string`.
 fn class_const_string(vm: &mut Vm, name: &ZStr, c: &Rc<ClassConst>, indent: &str) -> String {
@@ -3811,8 +3820,21 @@ fn fa_get_static_variables(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let mut out = ZArray::new();
     if let Some(oa) = f.op_array() {
         for (i, s) in oa.statics.iter().enumerate() {
-            let v = storage.get(i).cloned().unwrap_or(Zval::Null);
-            out.set(Key::Str(s.name.clone()), v.deref());
+            // not run yet: the declared initializer is the current value
+            let v = match storage.get(i) {
+                Some(v) if !v.is_undef() => v.deref(),
+                _ => match &s.init {
+                    Some(e) => {
+                        let scope = f.scope.map(crate::class::class_by_id);
+                        match vm.eval_const_expr(e, scope.as_ref(), scope.as_ref()) {
+                            Some(v) => v,
+                            None => Zval::Null,
+                        }
+                    }
+                    None => Zval::Null,
+                },
+            };
+            out.set(Key::Str(s.name.clone()), v);
         }
     }
     Zval::arr(out)
