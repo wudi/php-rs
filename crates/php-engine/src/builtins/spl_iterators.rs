@@ -1901,6 +1901,7 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                         if cur_level(o) == 0 {
                             return;
                         }
+                        let ending = with_rii(o, |r| (r.level, sub_at(r, r.level))).unwrap();
                         let end_children = with_rii(o, |r| r.hook(b"endchildren")).unwrap();
                         if end_children {
                             call_hook(vm, o, b"endchildren");
@@ -1911,7 +1912,19 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                                 vm.exception = None;
                             }
                         }
+                        // `endchildren` may have re-entered rewind(), which
+                        // pops the levels itself: C only pops when the current
+                        // sub iterator is still the one that ran out
+                        let now = with_rii(o, |r| (r.level, sub_at(r, r.level))).unwrap();
+                        let same = now.0 == ending.0
+                            && match (&now.1, &ending.1) {
+                                (Some(a), Some(b)) => ZObj::ptr_eq(a, b),
+                                _ => false,
+                            };
                         with_rii(o, |r| {
+                            if !same || r.level <= 0 {
+                                return;
+                            }
                             if let Some(its) = r.iterators.as_mut() {
                                 if let Some(it) = its.get_mut(r.level as usize) {
                                     it.zobject = Zval::Undef;
