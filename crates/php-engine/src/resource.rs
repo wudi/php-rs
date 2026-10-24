@@ -702,9 +702,12 @@ impl Stream {
             while done < data.len() {
                 let end = (done + self.chunk_size.max(1)).min(data.len());
                 match self.write_raw(&data[done..end], vm) {
-                    Some(n) => done += n,
-                    None if done == 0 => return None,
-                    None => break,
+                    // streams.c:1213: a `<= 0` write stops the loop with the
+                    // bytes written so far
+                    Some(n) if n > 0 => done += n,
+                    Some(_) if done == 0 => return Some(0),
+                    _ if done == 0 => return None,
+                    _ => break,
                 }
             }
             return Some(done);
