@@ -695,7 +695,7 @@ fn array_pop(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(r) = ref_arr(args, 0) else {
         return Zval::Null;
     };
-    with_ref_array(&r, |a| {
+    let v = with_ref_array(&r, |a| {
         let Some((k, _)) = a.last() else {
             return Zval::Null;
         };
@@ -708,16 +708,18 @@ fn array_pop(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
         a.reset_ip();
-        v.unref()
+        v
     })
-    .unwrap_or(Zval::Null)
+    .unwrap_or(Zval::Null);
+    // outside the borrow: the element may reference the array itself
+    v.unref()
 }
 
 fn array_shift(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(r) = ref_arr(args, 0) else {
         return Zval::Null;
     };
-    with_ref_array(&r, |a| {
+    let first = with_ref_array(&r, |a| {
         let mut entries = a.take_entries();
         if entries.is_empty() {
             return Zval::Null;
@@ -735,9 +737,11 @@ fn array_shift(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
         *a = a.rebuilt_with_foreach_offset(out, -1);
-        first.unref()
+        first
     })
-    .unwrap_or(Zval::Null)
+    .unwrap_or(Zval::Null);
+    // outside the borrow: the element may reference the array itself
+    first.unref()
 }
 
 fn array_unshift(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1881,11 +1885,19 @@ fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- compact / extract --------------------------------------------------------------------------------
 
-fn compact_add(vm: &mut Vm, fi: usize, out: &mut ZArray, v: &Zval) {
+fn compact_add(vm: &mut Vm, fi: usize, out: &mut ZArray, v: &Zval, pos: usize) {
     match v.deref() {
         Zval::Str(name) => match vm.var_get(fi, &name) {
             Some(val) => {
                 out.set(Key::Str(name.clone()), val.deref());
+            }
+            // "this" is not in the symbol table; it comes from the frame
+            // chain only while a user function or method frame is in scope
+            // (zend_get_this_object, zend_execute_API.c:1329)
+            None if name.as_bytes() == b"this" => {
+                if let Some(o) = vm.this_object() {
+                    out.set(Key::Str(name.clone()), Zval::Obj(o));
+                }
             }
             None => {
                 let mut m = b"compact(): Undefined variable $".to_vec();
@@ -1895,13 +1907,15 @@ fn compact_add(vm: &mut Vm, fi: usize, out: &mut ZArray, v: &Zval) {
             }
         },
         Zval::Arr(a) => {
-            for x in a.values() {
-                compact_add(vm, fi, out, x);
+            // nested arrays report the top-level argument number (array.c:2752)
+            let vals: Vec<Zval> = a.values().cloned().collect();
+            for x in &vals {
+                compact_add(vm, fi, out, x, pos);
             }
         }
         other => {
             vm.warn(format!(
-                "compact(): Argument #1 must be string or array of strings, {} given",
+                "compact(): Argument #{pos} must be string or array of strings, {} given",
                 other.value_name()
             ));
         }
@@ -1911,8 +1925,10 @@ fn compact_add(vm: &mut Vm, fi: usize, out: &mut ZArray, v: &Zval) {
 fn compact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let fi = vm.caller_frame_idx();
     let mut out = ZArray::new();
-    for a in args.iter() {
-        compact_add(vm, fi, &mut out, a);
+    // take the args out first: the handler may re-enter the caller's frame
+    let args: Vec<Zval> = args.iter().cloned().collect();
+    for (i, a) in args.iter().enumerate() {
+        compact_add(vm, fi, &mut out, a, i + 1);
     }
     Zval::arr(out)
 }

@@ -648,6 +648,20 @@ impl Vm {
         self.frames.last().and_then(|f| f.this.clone())
     }
 
+    /// `zend_get_this_object` (zend_execute_API.c:1329): skip internal
+    /// functions without a class scope; anything else ends the search.
+    pub fn this_object(&self) -> Option<ZObj> {
+        for f in self.frames.iter().rev() {
+            if let Some(o) = &f.this {
+                return Some(o.clone());
+            }
+            if f.is_user() || f.scope.is_some() {
+                return None;
+            }
+        }
+        None
+    }
+
     /// The frame of the calling user code when inside a builtin.
     pub fn caller_frame_idx(&self) -> usize {
         let n = self.frames.len();
