@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::array::ZArray;
-use crate::zval::{ZStr, Zval};
+use crate::zval::{ZRef, ZStr, Zval};
 
 pub const PSFS_ERR_FATAL: i64 = 0;
 pub const PSFS_FEED_ME: i64 = 1;
@@ -53,6 +53,9 @@ pub struct Filter {
     pub name: String,
     /// which chain this filter sits on
     pub chain: Chain,
+    /// the stream the filter is attached to (filter->chain->stream); weak so
+    /// the stream owning the filter does not keep itself alive
+    pub stream: Option<std::rc::Weak<crate::resource::Resource>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,7 +75,10 @@ pub enum Kind {
     /// consumed (filters.c:1651)
     Consumed { consumed: i64, offset: Option<i64> },
     /// a class registered with stream_filter_register() (user_filters.c:196)
-    User { class: ZStr },
+    User {
+        class: ZStr,
+        obj: Option<crate::object::ZObj>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -177,15 +183,44 @@ pub fn create(
         // when the codec is missing
         return None;
     } else {
-        let _ = vm;
+        let class = filter_class(vm, name)?;
+        // user_filter_factory_create (user_filters.c:283): instantiate, fill
+        // $filtername/$params, then run onCreate; a false return kills it
+        let ce = vm.find_class(class.as_bytes())?;
+        let obj = vm.instantiate(&ce)?;
+        let scope = Some(ce.clone());
+        vm.write_property_scoped(
+            &obj,
+            &ZStr::from("filtername"),
+            Zval::Str(ZStr::from(name)),
+            scope.as_ref(),
+            false,
+        );
+        let params = if params.is_null() {
+            Zval::Null
+        } else {
+            params.clone()
+        };
+        vm.write_property_scoped(&obj, &ZStr::from("params"), params, scope.as_ref(), false);
+        if let Some(f) = ce.methods.get(&b"oncreate"[..]).cloned() {
+            let r = vm.call_method_func(obj.clone(), f, Vec::new());
+            if vm.exception.is_some() {
+                return None;
+            }
+            if matches!(r, Some(Zval::Bool(false))) {
+                return None;
+            }
+        }
         Kind::User {
-            class: super::filters::filter_class(vm, name)?,
+            class,
+            obj: Some(obj),
         }
     };
     Some(Filter {
         kind,
         name: name.to_string(),
         chain,
+        stream: None,
     })
 }
 
@@ -220,12 +255,15 @@ pub fn run_chain(
         .collect()
 }
 
-/// `_php_stream_filter_flush(chain, PSFS_FLAG_FLUSH_INC)` (filter.c:402): each
-/// stateful filter emits what it holds.
-pub fn flush_chain(vm: &mut crate::vm::Vm, chain: &[Rc<RefCell<Filter>>]) -> bool {
+/// `_php_stream_filter_flush` (filter.c:402): each stateful filter emits what
+/// it holds. FEED_ME means the data was flushed far enough.
+pub fn flush_chain(vm: &mut crate::vm::Vm, chain: &[Rc<RefCell<Filter>>], flags: i64) -> bool {
     let mut brig = Brigade::default();
     for f in chain {
-        let (status, out) = run_one(vm, f, brig, PSFS_FLAG_FLUSH_INC);
+        let (status, out) = run_one(vm, f, brig, flags);
+        if status == PSFS_FEED_ME {
+            return true;
+        }
         if status != PSFS_PASS_ON {
             return false;
         }
@@ -234,12 +272,67 @@ pub fn flush_chain(vm: &mut crate::vm::Vm, chain: &[Rc<RefCell<Filter>>]) -> boo
     true
 }
 
+/// `_php_stream_filter_flush` walks from the filter to the end of its chain.
+pub fn downstream(f: &Rc<RefCell<Filter>>) -> Vec<Rc<RefCell<Filter>>> {
+    let one = vec![f.clone()];
+    let Some(res) = f.borrow().stream.as_ref().and_then(|w| w.upgrade()) else {
+        return one;
+    };
+    let chain = f.borrow().chain;
+    let Ok(k) = res.kind.try_borrow() else {
+        return one;
+    };
+    let crate::resource::ResourceKind::Stream(s) = &*k else {
+        return one;
+    };
+    let list = match chain {
+        Chain::Read => &s.read_filters,
+        Chain::Write => &s.write_filters,
+    };
+    match list.iter().position(|x| Rc::ptr_eq(x, f)) {
+        Some(i) => list[i..].to_vec(),
+        None => one,
+    }
+}
+
+/// `_php_stream_filter_remove` (filter.c:452): unlink the filter from its
+/// chain so later reads and writes no longer run it.
+pub fn unlink(f: &Rc<RefCell<Filter>>) {
+    let Some(res) = f.borrow().stream.as_ref().and_then(|w| w.upgrade()) else {
+        return;
+    };
+    let chain = f.borrow().chain;
+    let Ok(mut k) = res.kind.try_borrow_mut() else {
+        return;
+    };
+    let crate::resource::ResourceKind::Stream(s) = &mut *k else {
+        return;
+    };
+    let list = match chain {
+        Chain::Read => &mut s.read_filters,
+        Chain::Write => &mut s.write_filters,
+    };
+    list.retain(|x| !Rc::ptr_eq(x, f));
+}
+
+/// Close every user filter of a stream that is going away (userfilter_dtor).
+pub fn close_chain(vm: &mut crate::vm::Vm, chain: &[Rc<RefCell<Filter>>]) {
+    for f in chain {
+        close_user(vm, f);
+    }
+}
+
 fn run_one(
     vm: &mut crate::vm::Vm,
     f: &Rc<RefCell<Filter>>,
     input: Brigade,
     flags: i64,
 ) -> (i64, Brigade) {
+    // a user filter calls back into userland, so it must not run under the
+    // filter's borrow (the callback may even remove the filter)
+    if matches!(f.borrow().kind, Kind::User { .. }) {
+        return run_user(vm, f, input, flags);
+    }
     match &mut f.borrow_mut().kind {
         Kind::Str(s) => {
             let mut out = Brigade::default();
@@ -289,19 +382,69 @@ fn run_one(
             *consumed += n;
             (PSFS_PASS_ON, out)
         }
-        Kind::User { .. } => run_user(vm, f, input, flags),
+        Kind::User { .. } => unreachable!(),
     }
 }
 
-/// `userfilter_filter` (user_filters.c:196) needs the stream handle free of
-/// the caller's borrow; the builtin layer drives it (`streams::run_filters`).
+/// `userfilter_filter` (user_filters.c:196): hand the brigades to the class's
+/// `filter()` and take back what it appended to `$out`.
 fn run_user(
-    _vm: &mut crate::vm::Vm,
-    _f: &Rc<RefCell<Filter>>,
-    _input: Brigade,
-    _flags: i64,
+    vm: &mut crate::vm::Vm,
+    f: &Rc<RefCell<Filter>>,
+    input: Brigade,
+    flags: i64,
 ) -> (i64, Brigade) {
-    (PSFS_ERR_FATAL, Brigade::default())
+    let (obj, class) = match &f.borrow().kind {
+        Kind::User {
+            obj: Some(o),
+            class,
+        } => (o.clone(), class.clone()),
+        _ => return (PSFS_ERR_FATAL, Brigade::default()),
+    };
+    let Some(method) = obj.ce().methods.get(&b"filter"[..]).cloned() else {
+        return (PSFS_ERR_FATAL, Brigade::default());
+    };
+    let brig_in = Rc::new(RefCell::new(input));
+    let brig_out = Rc::new(RefCell::new(Brigade::default()));
+    let consumed = ZRef::new(Zval::Long(0));
+    let args = vec![
+        crate::resource::make_resource(vm, crate::resource::ResourceKind::Brigade(brig_in.clone())),
+        crate::resource::make_resource(
+            vm,
+            crate::resource::ResourceKind::Brigade(brig_out.clone()),
+        ),
+        Zval::Ref(consumed.clone()),
+        Zval::Bool(flags & PSFS_FLAG_FLUSH_CLOSE != 0),
+    ];
+    let ret = vm.call_method_func(obj, method, args);
+    if vm.exception.is_some() {
+        return (PSFS_ERR_FATAL, Brigade::default());
+    }
+    // "Unprocessed filter buckets remaining on input brigade" (user_filters.c:246)
+    if !brig_in.borrow().buckets.is_empty() {
+        vm.warn("Unprocessed filter buckets remaining on input brigade");
+    }
+    let status = match ret {
+        Some(v) => crate::vm::ops::to_long(&v),
+        None => {
+            vm.warn("Failed to call filter function");
+            PSFS_ERR_FATAL
+        }
+    };
+    let _ = class;
+    let out = std::mem::take(&mut brig_out.borrow_mut().buckets);
+    (status, Brigade { buckets: out })
+}
+
+/// `userfilter_dtor` (user_filters.c:107): `onClose()` before the object dies.
+pub fn close_user(vm: &mut crate::vm::Vm, f: &Rc<RefCell<Filter>>) {
+    let obj = match &f.borrow().kind {
+        Kind::User { obj: Some(o), .. } => o.clone(),
+        _ => return,
+    };
+    if let Some(m) = obj.ce().methods.get(&b"onclose"[..]).cloned() {
+        let _ = vm.call_method_func(obj, m, Vec::new());
+    }
 }
 
 /// The class a registered filter name instantiates, exact match first and then
@@ -363,3 +506,28 @@ pub fn sync_bucket_data(vm: &mut crate::vm::Vm, o: &crate::object::ZObj) {
         b.borrow_mut().buf = s.as_bytes().to_vec();
     }
 }
+
+/// `php_user_filter::filter` (user_filters.c:40): the base class body reports
+/// PSFS_ERR_FATAL, a subclass overrides it.
+fn uf_filter(_vm: &mut crate::vm::Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Long(PSFS_ERR_FATAL)
+}
+
+fn uf_on_create(_vm: &mut crate::vm::Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Bool(true)
+}
+
+fn uf_on_close(_vm: &mut crate::vm::Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Null
+}
+
+pub static PHP_USER_FILTER: super::BuiltinClass = super::BuiltinClass::new(
+    "php_user_filter",
+    &[
+        ("filter", uf_filter),
+        ("oncreate", uf_on_create),
+        ("onclose", uf_on_close),
+    ],
+);
+
+pub static STREAM_BUCKET: super::BuiltinClass = super::BuiltinClass::new("streambucket", &[]);

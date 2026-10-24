@@ -60,6 +60,8 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::sockext::ADDRESS_INFO,
     &super::curl::CURL_HANDLE,
     &super::curl::CURL_MULTI_HANDLE,
+    &super::filters::PHP_USER_FILTER,
+    &super::filters::STREAM_BUCKET,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {

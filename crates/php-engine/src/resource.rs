@@ -298,7 +298,9 @@ impl Stream {
     /// keep going for the greedy streams. On failure returns Err(0) with the
     /// notice already raised (the C layer logs inside the read op).
     fn read_impl(&mut self, n: usize, vm: &mut Vm) -> std::io::Result<Vec<u8>> {
-        if self.direct_read() && self.read_filters.is_empty() {
+        // streams.c:738 drains the read buffer first: a buffered stream can be
+        // switched to unbuffered (a removed filter chain, stream_set_chunk_size)
+        if self.direct_read() && self.read_filters.is_empty() && self.writepos == self.readpos {
             // PHP_STREAM_FLAG_NO_BUFFER streams read straight into the
             // caller's buffer, so unread_bytes stays 0 (streams.c:763).
             // Only memory/temp keep reading after a short read (streams.c:802);
@@ -944,7 +946,11 @@ impl Stream {
             StreamData::User(us) => {
                 // userspace.c:714 runs the write filter chain first
                 let f = std::mem::take(&mut self.write_filters);
-                let ok = crate::builtins::filters::flush_chain(vm, &f);
+                let ok = crate::builtins::filters::flush_chain(
+                    vm,
+                    &f,
+                    crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
+                );
                 self.write_filters = f;
                 ok && us.flush(vm)
             }

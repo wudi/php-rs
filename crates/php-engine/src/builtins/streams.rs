@@ -1042,6 +1042,11 @@ fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // (userspace.c:694); dropping the File closes the fd
     let mut kind = r.kind.borrow_mut();
     if let ResourceKind::Stream(s) = &mut *kind {
+        // the chains' user filters die with the stream (filter.c:369)
+        let read = std::mem::take(&mut s.read_filters);
+        let write = std::mem::take(&mut s.write_filters);
+        super::filters::close_chain(vm, &read);
+        super::filters::close_chain(vm, &write);
         if let StreamData::User(us) = &mut s.data {
             us.close(vm);
         }
@@ -1647,6 +1652,9 @@ fn apply_filter(vm: &mut Vm, args: &mut [Zval], append: bool, fname: &str) -> Zv
             super::filters::Chain::Read => s.read_filters.push(filter.clone()),
             super::filters::Chain::Write => s.write_filters.push(filter.clone()),
         }
+        if let Zval::Resource(res) = &v {
+            filter.borrow_mut().stream = Some(Rc::downgrade(res));
+        }
         drop(s);
         if !buf.is_empty() {
             let out = super::filters::run_chain(vm, std::slice::from_ref(&filter), buf, false);
@@ -1698,7 +1706,14 @@ fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     };
+    // streamsfuncs.c:1316: flush the rest of the chain, else keep the filter
+    if !super::filters::flush_chain(vm, &super::filters::downstream(&filter), 1) {
+        vm.warn("stream_filter_remove(): Unable to flush filter, not removing");
+        return Zval::Bool(false);
+    }
+    super::filters::unlink(&filter);
     *r.kind.borrow_mut() = ResourceKind::Closed;
+    super::filters::close_user(vm, &filter);
     Zval::Bool(true)
 }
 
