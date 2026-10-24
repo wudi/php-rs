@@ -14,6 +14,26 @@ use crate::zval::{ZStr, Zval};
 /// `ZEND_ACC_PPP_SET_MASK`
 const PPP_SET_MASK: u32 = acc::PUBLIC_SET | acc::PROTECTED_SET | acc::PRIVATE_SET;
 
+/// Internal final classes whose php-src `create_object` refuses
+/// `newInstanceWithoutConstructor` (php_reflection.c 5201).
+const NO_CTORLESS: &[&[u8]] = &[
+    b"addressinfo",
+    b"closure",
+    b"curlhandle",
+    b"curlmultihandle",
+    b"fiber",
+    b"fibererror",
+    b"generator",
+    b"hashcontext",
+    b"internaliterator",
+    b"reflectionfiber",
+    b"reflectiongenerator",
+    b"reflectionreference",
+    b"socket",
+    b"weakmap",
+    b"weakreference",
+];
+
 /// `ZEND_ACC_*` values as reflection exposes them.
 mod zf {
     pub const PUBLIC: u32 = 1 << 0;
@@ -472,14 +492,43 @@ fn rc_get_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 fn rc_new_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    rc_new_instance_impl(vm, args.to_vec())
+}
+/// Shared by `newInstance` and `newInstanceArgs`: a non-public constructor
+/// is a ReflectionException, and passing arguments to a class without a
+/// constructor too.
+fn rc_new_instance_impl(vm: &mut Vm, params: Vec<Zval>) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
     let Some(o) = vm.instantiate(&ce) else {
         return Zval::Null;
     };
-    if let Some(f) = ce.magic.ctor.clone() {
-        let _ = vm.call_method_func(o.clone(), f, args.to_vec());
+    match ce.magic.ctor.clone() {
+        Some(f) => {
+            if f.flags & acc::PUBLIC == 0 {
+                vm.throw_error(
+                    "ReflectionException",
+                    format!(
+                        "Access to non-public constructor of class {}",
+                        ce.name.to_string_lossy()
+                    ),
+                );
+                return Zval::Null;
+            }
+            let _ = vm.call_method_func(o.clone(), f, params);
+        }
+        None if !params.is_empty() => {
+            vm.throw_error(
+                "ReflectionException",
+                format!(
+                    "Class {} does not have a constructor, so you cannot pass any constructor arguments",
+                    ce.name.to_string_lossy()
+                ),
+            );
+            return Zval::Null;
+        }
+        None => {}
     }
     Zval::Obj(o)
 }
@@ -492,33 +541,28 @@ fn rc_new_instance_args(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
-    let mut a = args.to_vec();
-    a[0] = Zval::Null;
-    let _ = &mut a;
-    rc_new_instance(vm, &mut rest.into_iter().collect::<Vec<_>>())
+    rc_new_instance_impl(vm, rest)
 }
 fn rc_new_instance_without_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
-    if ce.is_abstract() || ce.is_interface() || ce.is_trait() || ce.is_enum() {
+    // object_init_ex, except for internal final classes with create_object
+    // (the classes we support that register one in php-src)
+    if ce.is_internal() && ce.is_final() && NO_CTORLESS.contains(&ce.lcname.as_bytes()) {
         vm.throw_error(
             "ReflectionException",
             format!(
-                "Cannot instantiate {} {}",
-                if ce.is_interface() {
-                    "interface"
-                } else if ce.is_trait() {
-                    "trait"
-                } else {
-                    "abstract class"
-                },
+                "Class {} is an internal class marked as final that cannot be instantiated without invoking its constructor",
                 ce.name.to_string_lossy()
             ),
         );
         return Zval::Null;
     }
-    Zval::Obj(vm.instantiate_raw(&ce))
+    match vm.instantiate(&ce) {
+        Some(o) => Zval::Obj(o),
+        None => Zval::Null,
+    }
 }
 fn rc_get_constants(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
