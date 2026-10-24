@@ -662,6 +662,12 @@ fn rc_get_constant(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
     };
+    if ce.consts.get(name.as_bytes()).is_none() {
+        vm.deprecated(
+            "ReflectionClass::getConstant() for a non-existent constant is deprecated, use ReflectionClass::hasConstant() to check if the constant exists",
+        );
+        return Zval::Bool(false);
+    }
     match vm.class_constant_scoped(&ce, &name, None, true) {
         Some(v) => v,
         None => Zval::Null,
@@ -898,11 +904,11 @@ fn rc_is_instantiable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             && !ce.is_interface()
             && !ce.is_trait()
             && !ce.is_enum()
-            && !ce
+            && ce
                 .magic
                 .ctor
                 .as_ref()
-                .is_some_and(|f| f.flags & acc::PRIVATE != 0),
+                .is_none_or(|f| f.flags & acc::PUBLIC != 0),
     )
 }
 fn rc_is_cloneable(vm: &mut Vm, _: &mut [Zval]) -> Zval {

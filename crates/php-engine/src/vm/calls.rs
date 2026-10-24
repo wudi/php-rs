@@ -1113,12 +1113,10 @@ impl Vm {
             if over.is_none() && t.accepts_scalar(self.frames[idx].args[i].ty()) {
                 continue;
             }
-            // `Option::and` would format the declared type on every call;
-            // only an override ever reads it
-            let declared = match (&over, &p.ty) {
-                (Some(_), Some(d)) => Some(d.to_string_plain()),
-                _ => None,
-            };
+            // the declared arginfo type, for the null deprecation message
+            // ("ReflectionClass|string"); only reached for args that need
+            // coercion
+            let declared = p.ty.as_ref().map(|d| d.to_string_plain());
             // the frame keeps the arg: a trace rendered by the type error
             // below reads it
             let v = self.frames[idx].args[i].clone();
