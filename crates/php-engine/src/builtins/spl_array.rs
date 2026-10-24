@@ -440,8 +440,20 @@ pub(crate) fn has_property(
 /// `spl_array_has_dimension_ex` for a class without its own offsetExists()
 /// or offsetGet(): the store answers directly.
 pub(crate) fn has_dimension(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
-    if overrides(o, b"offsetexists") || overrides(o, b"offsetget") {
+    if overrides(o, b"offsetexists") {
         return None;
+    }
+    if empty && overrides(o, b"offsetget") {
+        // spl_array_has_dimension_ex: without an own offsetExists() the store
+        // answers isset(), but empty() still asks offsetGet()
+        let Some(key) = hash_key(vm, o, d, OffsetCtx::Isset) else {
+            return Some(true);
+        };
+        if store_get(o, &key).is_none() {
+            return Some(true);
+        }
+        let v = vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()]);
+        return Some(!v.is_some_and(|v| crate::vm::ops::truthy(&v)));
     }
     Some(has_dimension_in(vm, o, d, empty, false))
 }
