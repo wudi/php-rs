@@ -83,6 +83,9 @@ pub(crate) struct DitData {
     inner_ce: Option<Rc<ClassEntry>>,
     current_data: Zval,
     current_key: Zval,
+    /// `zend_user_iterator.value`: the inner `current()` result, kept until
+    /// the inner iterator is rewound or moved forward
+    inner_current: Zval,
     pos: i64,
     dit_type: i32,
     limit_offset: i64,
@@ -110,6 +113,7 @@ impl DitData {
             inner_ce: None,
             current_data: Zval::Undef,
             current_key: Zval::Undef,
+            inner_current: Zval::Undef,
             pos: 0,
             dit_type: DIT_UNKNOWN,
             limit_offset: 0,
@@ -213,13 +217,43 @@ fn dit_free(d: &mut DitData) {
     d.zchildren = Zval::Undef;
 }
 
+/// The inner iterator uses `zend_user_it_get_iterator` once any of the five
+/// Iterator methods is a user function; that wrapper caches `current()`.
+fn user_iterator(ce: &ClassEntry) -> bool {
+    [&b"rewind"[..], b"valid", b"key", b"current", b"next"]
+        .iter()
+        .any(|m| ce.methods.get(*m).is_some_and(|f| f.is_user()))
+}
+
+/// `zend_user_it_get_current_data`: a user iterator's value is fetched once
+/// per position (`iter->value`), so repeated current() calls do not run the
+/// method again.
+fn inner_current(vm: &mut Vm, d: &mut DitData) -> Option<Zval> {
+    let (o, ce) = inner_of(d)?;
+    if !user_iterator(&ce) {
+        return call_inner(vm, &o, &ce, b"current");
+    }
+    if d.inner_current.is_undef() {
+        let v = call_inner(vm, &o, &ce, b"current")?;
+        d.inner_current = v;
+    }
+    Some(d.inner_current.clone())
+}
+
+/// `zend_user_it_move_forward` / `zend_user_it_rewind`: both drop the cached
+/// value before running the method.
+fn inner_move(vm: &mut Vm, d: &mut DitData, name: &[u8]) {
+    d.inner_current = Zval::Undef;
+    if let Some((o, ce)) = inner_of(d) {
+        call_inner(vm, &o, &ce, name);
+    }
+}
+
 /// `spl_dual_it_rewind`.
 fn dit_rewind(vm: &mut Vm, d: &mut DitData) {
     dit_free(d);
     d.pos = 0;
-    if let Some((o, ce)) = inner_of(d) {
-        call_inner(vm, &o, &ce, b"rewind");
-    }
+    inner_move(vm, d, b"rewind");
 }
 
 fn dit_valid(vm: &mut Vm, d: &DitData) -> bool {
@@ -238,7 +272,7 @@ fn dit_fetch(vm: &mut Vm, d: &mut DitData, check_more: bool) -> bool {
     let Some((o, ce)) = inner_of(d) else {
         return false;
     };
-    if let Some(v) = call_inner(vm, &o, &ce, b"current") {
+    if let Some(v) = inner_current(vm, d) {
         d.current_data = v.deref();
     }
     match call_inner(vm, &o, &ce, b"key") {
@@ -261,9 +295,7 @@ fn dit_next(vm: &mut Vm, d: &mut DitData, do_free: bool) {
         vm.plain_error("The inner constructor wasn't initialized with an iterator instance");
         return;
     }
-    if let Some((o, ce)) = inner_of(d) {
-        call_inner(vm, &o, &ce, b"next");
-    }
+    inner_move(vm, d, b"next");
     d.pos += 1;
 }
 
@@ -600,11 +632,7 @@ fn filter_fetch(vm: &mut Vm, this: &ZObj) {
         if r.is_some_and(|v| truthy(&v)) {
             return;
         }
-        with_dit(this, |d| {
-            if let Some((o, ce)) = inner_of(d) {
-                call_inner(vm, &o, &ce, b"next");
-            }
-        });
+        with_dit(this, |d| inner_move(vm, d, b"next"));
         if vm.exception.is_some() {
             return;
         }
@@ -1166,24 +1194,17 @@ fn norewind_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
-    with_dit(&o, |d| match inner_of(d) {
-        Some((i, ce)) => call_inner(vm, &i, &ce, b"current"),
-        None => None,
-    })
-    .flatten()
-    .map(|v| v.deref())
-    .unwrap_or(Zval::Null)
+    with_dit(&o, |d| inner_current(vm, d))
+        .flatten()
+        .map(|v| v.deref())
+        .unwrap_or(Zval::Null)
 }
 
 fn norewind_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
-    with_dit(&o, |d| {
-        if let Some((i, ce)) = inner_of(d) {
-            call_inner(vm, &i, &ce, b"next");
-        }
-    });
+    with_dit(&o, |d| inner_move(vm, d, b"next"));
     Zval::Null
 }
 
