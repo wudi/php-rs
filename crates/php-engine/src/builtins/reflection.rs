@@ -85,6 +85,9 @@ struct Data {
     /// class constant reflection target
     k: Option<(Rc<ClassEntry>, Rc<ClassConst>)>,
     attr: Option<(ZStr, Rc<ZArray>)>,
+    /// `attribute_reference`: line and file the attribute is declared at
+    attr_line: u32,
+    attr_file: Option<ZStr>,
     /// `intern->obj`: the closure instance being reflected
     obj: Option<ZObj>,
     /// `intern->ce`: the class a reflected method was looked up on
@@ -358,7 +361,7 @@ fn scalar_parts(m: u32) -> u32 {
 fn named_type(vm: &mut Vm, ty: &TypeDecl) -> Zval {
     type_object(vm, ty, true)
 }
-fn attrs(vm: &mut Vm, xs: &[AttrDecl]) -> Zval {
+fn attrs(vm: &mut Vm, xs: &[AttrDecl], file: Option<&ZStr>) -> Zval {
     let mut out = ZArray::new();
     for a in xs {
         let Some(o) = reflection_object(vm, b"reflectionattribute") else {
@@ -378,7 +381,11 @@ fn attrs(vm: &mut Vm, xs: &[AttrDecl]) -> Zval {
         }
         // `reflection_attribute_factory` sets the `name` property
         set_slot(&o, 0, Zval::Str(a.name.clone()));
-        data(&o, |d| d.attr = Some((a.name.clone(), Rc::new(args))));
+        data(&o, |d| {
+            d.attr = Some((a.name.clone(), Rc::new(args)));
+            d.attr_line = a.line;
+            d.attr_file = file.cloned();
+        });
         out.push(Zval::Obj(o));
     }
     Zval::arr(out)
@@ -866,7 +873,9 @@ fn rcc_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(xs) = k_with(vm, |_, k| k.attrs.clone()) else {
         return empty();
     };
-    attrs(vm, &xs)
+    // a class constant's attributes use the declaring class's file
+    let file = k_with(vm, |ce, _| ce.filename.clone()).flatten();
+    attrs(vm, &xs, file.as_ref())
 }
 
 fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1142,7 +1151,10 @@ fn rc_is_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 fn rc_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    get_class(&this(vm)).map_or_else(empty, |ce| attrs(vm, &ce.attrs))
+    get_class(&this(vm)).map_or_else(empty, |ce| {
+        let file = ce.filename.clone();
+        attrs(vm, &ce.attrs, file.as_ref())
+    })
 }
 
 fn ro_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1451,7 +1463,11 @@ fn doc_comment(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         .unwrap_or(Zval::Bool(false))
 }
 fn fa_attrs(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    get_func(&this(vm)).map_or_else(empty, |f| attrs(vm, &f.attrs))
+    get_func(&this(vm)).map_or_else(empty, |f| {
+        // internal functions have no filename: the trace keeps `[internal function]`
+        let file = f.op_array().map(|oa| oa.filename.clone());
+        attrs(vm, &f.attrs, file.as_ref())
+    })
 }
 fn rm_vis(vm: &mut Vm, bit: u32) -> Zval {
     Zval::Bool(get_func(&this(vm)).is_some_and(|f| f.flags & acc::PPP_MASK == bit))
@@ -1588,7 +1604,8 @@ fn rp_optional(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(get_param(&this(vm)).is_some_and(|i| i >= required))
 }
 fn rp_attrs(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    with_param(vm, |p| p.attrs.clone()).map_or_else(empty, |a| attrs(vm, &a))
+    let file = get_func(&this(vm)).and_then(|f| f.op_array().map(|oa| oa.filename.clone()));
+    with_param(vm, |p| p.attrs.clone()).map_or_else(empty, |a| attrs(vm, &a, file.as_ref()))
 }
 fn rp_declaring_function(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
@@ -2010,7 +2027,10 @@ fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
 }
 fn rprop_attrs(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    get_prop(&this(vm)).map_or_else(empty, |p| attrs(vm, &p.attrs))
+    get_prop(&this(vm)).map_or_else(empty, |p| {
+        let file = crate::class::class_by_id(p.ce).filename.clone();
+        attrs(vm, &p.attrs, file.as_ref())
+    })
 }
 /// `reflection_property_get_effective_prop`: an object of a subclass sees its
 /// own overriding property, unless this one is private. A dynamic property
@@ -5146,22 +5166,64 @@ fn rconst_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             line: 0,
         });
     }
-    attrs(vm, &list)
+    attrs(vm, &list, c.filename.as_ref())
 }
 
 fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some((name, args)) = attr_value(vm) else {
         return Zval::Null;
     };
+    let (line, file) = data(&this(vm), |d| (d.attr_line, d.attr_file.clone()));
     let Some(ce) = vm.find_class(&name) else {
         return Zval::Null;
     };
     let Some(o) = vm.instantiate(&ce) else {
         return Zval::Null;
     };
-    let vals: Vec<Zval> = args.iter().map(|(_, v)| v.deref()).collect();
     if let Some(f) = ce.magic.ctor.clone() {
-        let _ = vm.call_method_func(o.clone(), f, vals);
+        // named attribute arguments keep their names (`zend_get_attribute_object`
+        // passes them through as named_params)
+        let mut vals: Vec<Zval> = Vec::new();
+        let mut named = ZArray::new();
+        for (k, v) in args.iter() {
+            match k {
+                Key::Str(s) => match f.params.iter().position(|p| p.name.eq_ignore_ascii_case(s)) {
+                    Some(i) => {
+                        while vals.len() < i {
+                            vals.push(Zval::Undef);
+                        }
+                        vals.push(v.deref());
+                    }
+                    None => {
+                        named.set(Key::Str(s.clone()), v.deref());
+                    }
+                },
+                Key::Int(i) => {
+                    while vals.len() < *i as usize {
+                        vals.push(Zval::Undef);
+                    }
+                    vals.push(v.deref());
+                }
+            }
+        }
+        let mut call = Call::new(f);
+        call.called_scope = Some(ce.clone());
+        if !call.func.is_static() {
+            call.this = Some(o.clone());
+        }
+        if !named.is_empty() {
+            call.named = Some(Box::new(named));
+        }
+        // `zend_get_attribute_object` pushes a dummy user frame for the
+        // declaration site, so traces show where the attribute occurs
+        let pushed = match file {
+            Some(f) => vm.push_trampoline_frame(f, line),
+            None => false,
+        };
+        let _ = vm.invoke_call(call, vals);
+        if pushed {
+            vm.pop_frame_silent();
+        }
     }
     Zval::Obj(o)
 }

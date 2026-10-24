@@ -462,7 +462,7 @@ impl<'e> Compiler<'e> {
             out.push(AttrDecl {
                 name,
                 args,
-                line: self.line,
+                line: a.line,
             });
         }
         Ok(out)

@@ -1113,6 +1113,29 @@ impl Vm {
         }
     }
 
+    /// `zend_get_attribute_object`'s dummy frame: a user frame that is not a
+    /// function call, used only so traces report the attribute's file/line.
+    pub(crate) fn push_trampoline_frame(&mut self, file: ZStr, line: u32) -> bool {
+        let func = self.dummy_func();
+        let mut oa = crate::opcode::OpArray {
+            filename: file,
+            ..Default::default()
+        };
+        oa.ops.push(crate::opcode::Op::new(
+            crate::opcode::Opcode::Nop,
+            crate::opcode::Operand::Unused,
+            crate::opcode::Operand::Unused,
+            crate::opcode::Operand::Unused,
+            line,
+        ));
+        let mut f = crate::vm::Frame::new(func, Some(Rc::new(oa)));
+        f.flags |= fflags::TRAMPOLINE;
+        f.ip = 1;
+        f.call_line = line;
+        self.frames.push(f);
+        true
+    }
+
     pub(crate) fn dummy_func(&self) -> Rc<crate::func::Func> {
         Rc::new(crate::func::Func {
             name: ZStr::empty(),

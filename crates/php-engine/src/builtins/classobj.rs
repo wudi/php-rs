@@ -43,6 +43,83 @@ pub static SENSITIVE_PARAMETER_VALUE: BuiltinClass = BuiltinClass::new(
 
 pub static STDCLASS: BuiltinClass = BuiltinClass::new("stdclass", &[]);
 
+// ---- zend_attributes.c ---------------------------------------------------------------------
+
+fn set_prop(o: &ZObj, i: usize, v: Zval) {
+    if let Some(slot) = o.props.borrow_mut().get_mut(i) {
+        *slot = v;
+    }
+}
+
+/// `Attribute::__construct`: `$flags` defaults to `Attribute::TARGET_ALL`.
+fn attribute_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let flags = match args.first().map(|v| v.deref()) {
+        None => 127,
+        Some(Zval::Long(l)) => l,
+        Some(Zval::Undef) => 127,
+        Some(v) => {
+            vm.type_error(format!(
+                "Attribute::__construct(): Argument #1 ($flags) must be of type int, {} given",
+                v.value_name()
+            ));
+            return Zval::Null;
+        }
+    };
+    if let Some(o) = vm.this() {
+        set_prop(&o, 0, Zval::Long(flags));
+    }
+    Zval::Null
+}
+
+/// `Deprecated::__construct(?string $message = null, ?string $since = null)`.
+fn deprecated_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = vm.this() else {
+        return Zval::Null;
+    };
+    for i in 0..2 {
+        let v = match args.get(i).map(|v| v.deref()) {
+            Some(Zval::Str(s)) => Zval::Str(s),
+            _ => Zval::Null,
+        };
+        set_prop(&o, i, v);
+    }
+    Zval::Null
+}
+
+/// `NoDiscard::__construct(?string $message = null)`.
+fn nodiscard_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = vm.this() else {
+        return Zval::Null;
+    };
+    let v = match args.first().map(|v| v.deref()) {
+        Some(Zval::Str(s)) => Zval::Str(s),
+        _ => Zval::Null,
+    };
+    set_prop(&o, 0, v);
+    Zval::Null
+}
+
+/// `ReturnTypeWillChange`/`AllowDynamicProperties`/`SensitiveParameter`/`Override`
+/// take no parameters and store nothing.
+fn noop_attr_ctor(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Null
+}
+
+pub static ATTRIBUTE: BuiltinClass =
+    BuiltinClass::new("attribute", &[("__construct", attribute_ctor)]);
+pub static RETURN_TYPE_WILL_CHANGE: BuiltinClass =
+    BuiltinClass::new("returntypewillchange", &[("__construct", noop_attr_ctor)]);
+pub static ALLOW_DYNAMIC_PROPERTIES: BuiltinClass =
+    BuiltinClass::new("allowdynamicproperties", &[("__construct", noop_attr_ctor)]);
+pub static SENSITIVE_PARAMETER: BuiltinClass =
+    BuiltinClass::new("sensitiveparameter", &[("__construct", noop_attr_ctor)]);
+pub static OVERRIDE: BuiltinClass =
+    BuiltinClass::new("override", &[("__construct", noop_attr_ctor)]);
+pub static DEPRECATED: BuiltinClass =
+    BuiltinClass::new("deprecated", &[("__construct", deprecated_ctor)]);
+pub static NODISCARD: BuiltinClass =
+    BuiltinClass::new("nodiscard", &[("__construct", nodiscard_ctor)]);
+
 fn caller_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
     let fi = vm.caller_frame_idx();
     vm.frames[fi].scope.clone()

@@ -57,6 +57,9 @@ pub mod fflags {
     pub const FIBER_ENTRY: u32 = 1 << 11;
     /// ... whose resumer is not linked (fiber being destroyed)
     pub const FIBER_UNLINKED: u32 = 1 << 12;
+    /// `ZEND_ACC_CALL_VIA_TRAMPOLINE` frame (attribute newInstance): a dummy
+    /// user frame carrying the file/line an internal caller fakes for the trace
+    pub const TRAMPOLINE: u32 = 1 << 13;
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.

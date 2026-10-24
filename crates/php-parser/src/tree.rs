@@ -569,6 +569,7 @@ fn attribute_decl_into(ctx: &Ctx, n: &PNode, base: Option<Attribute>) -> Attribu
             } else {
                 Vec::new()
             },
+            line: ctx.line_of(n),
         },
     }
 }
