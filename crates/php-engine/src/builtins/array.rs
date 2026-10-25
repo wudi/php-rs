@@ -149,7 +149,18 @@ fn array_values(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a.values().cloned().collect())
 }
 
-fn array_merge(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn array_merge(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // array.c:4346: the total is checked before anything is copied
+    let count: u64 = args
+        .iter()
+        .map(|a| a.deref().as_arr().map_or(0, |a| a.len() as u64))
+        .sum();
+    if count >= HT_MAX_SIZE {
+        vm.plain_error(&format!(
+            "The total number of elements must be lower than {HT_MAX_SIZE}"
+        ));
+        return Zval::Null;
+    }
     let mut out = ZArray::new();
     for a in args.iter() {
         if let Zval::Arr(a) = a.deref() {
@@ -1178,6 +1189,9 @@ fn array_unique(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn array_fill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let start = l(args, 0, 0);
     let n = l(args, 1, 0);
+    if n == 0 {
+        return Zval::new_arr();
+    }
     if n < 0 {
         vm.arg_value_error(2, "must be greater than or equal to 0");
         return Zval::Null;
@@ -1187,8 +1201,23 @@ fn array_fill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "is too large");
         return Zval::Null;
     }
+    // `start_key > ZEND_LONG_MAX - num + 1`, without overflowing the check
     if start > i64::MAX - n + 1 {
         vm.plain_error("Cannot add element to the array as the next element is already occupied");
+        return Zval::Null;
+    }
+    // `zend_hash_init(zend_hash_check_size)`: a table over HT_MAX_SIZE aborts
+    // before a single bucket is allocated (zend_hash.c:123)
+    let size = if start >= 0 && start < n {
+        start + n
+    } else {
+        n
+    };
+    if size as u64 > HT_MAX_SIZE {
+        vm.error(
+            crate::vm::E::ERROR,
+            format!("Possible integer overflow in memory allocation ({size} * 32 + 32)"),
+        );
         return Zval::Null;
     }
     let v = arg(args, 2);
@@ -2134,6 +2163,9 @@ fn array_uintersect_uassoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // php_range_process_input's return codes, which are ordered so that
 // `>= IS_STRING` means "string-ish" (array.c:2933)
+/// `HT_MAX_SIZE` on a 64-bit build (zend_types.h:470).
+const HT_MAX_SIZE: u64 = 0x4000_0000;
+
 const RANGE_LONG: u8 = 4;
 const RANGE_DOUBLE: u8 = 5;
 const RANGE_STRING: u8 = 6;
@@ -2215,9 +2247,6 @@ fn range_input(vm: &mut Vm, v: &Zval, argno: usize, lval: &mut i64, dval: &mut f
 }
 
 fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    // HT_MAX_SIZE on 64-bit (zend_types.h:470)
-    const HT_MAX_SIZE: u64 = 0x40000000;
-
     let start_v = arg(args, 0);
     let end_v = arg(args, 1);
 
