@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::{Frame, Vm, fflags};
 use crate::array::{Key, ZArray};
 use crate::object::{Extra, ZObj};
-use crate::opcode::{Op, Operand};
+use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::Zval;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -125,6 +125,18 @@ impl Vm {
             g.send_target
         })
         .unwrap();
+        // suspended inside YIELD_FROM: the stored ip is the next op, but Zend's
+        // opline points at the YIELD_FROM itself and resumes by re-polling the
+        // delegate
+        if with_gen(o, |g| g.delegate.is_some()).unwrap() {
+            let at = frame.ip as usize;
+            if let Some(oa) = &frame.oa
+                && at > 0
+                && matches!(oa.ops[at - 1].code, Opcode::YieldFrom)
+            {
+                frame.ip = at as u32 - 1;
+            }
+        }
         if let Some(v) = send {
             if let Operand::Tmp(i) | Operand::Cv(i) = target {
                 frame.slots[i as usize] = v;
@@ -603,8 +615,9 @@ impl Vm {
             }
             Some((k, v)) => {
                 with_gen(&g, |gd| gd.delegate = d);
-                // re-execute this op on resume
-                self.frames[fi].ip = ip;
+                // `opline` stays on the YIELD_FROM op; `gen_resume` steps back
+                // onto it, so the stored ip is already the next op
+                self.frames[fi].ip = ip + 1;
                 let mut f = self.frames.pop().unwrap();
                 f.flags &= !fflags::NESTED;
                 with_gen(&g, |gd| {

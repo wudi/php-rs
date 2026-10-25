@@ -1964,6 +1964,9 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                 expr(ExprKind::Yield(Some(boxed(v)), Some(boxed(k))), line)
             }
             (t, 2) if is_yield_from(t) => {
+                // the YIELD_FROM opcode takes `CG(zend_lineno)` after the
+                // operand is compiled, i.e. the operand's last line
+                let line = ctx.end_line_of(&c[1]);
                 expr(ExprKind::YieldFrom(boxed(expr_node(ctx, &c[1]))), line)
             }
             (b"throw", 2) => expr(ExprKind::Throw(boxed(expr_node(ctx, &c[1]))), line),
