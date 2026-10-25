@@ -609,12 +609,10 @@ fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
         return realpath(vm, path);
     }
     for dir in list.as_bytes().split(|&c| c == b':') {
-        // a "." entry means the cwd (fopen_wrappers.c:583 appends the
-        // separator, so "." + "/" + name), which tsrm_realpath needs absolute
+        // fopen_wrappers.c:583 always writes the separator, so an empty entry
+        // means the filesystem root and "." means the cwd
         let mut try_path = dir.to_vec();
-        if !try_path.is_empty() {
-            try_path.push(b'/');
-        }
+        try_path.push(b'/');
         try_path.extend_from_slice(path);
         // the first include_path entry that exists wins, even when it is the
         // cwd entry the fallback would find too (fopen_wrappers.c:588)
