@@ -35,6 +35,7 @@ pub mod mbstring;
 pub mod netfuncs;
 pub mod output;
 pub mod pack;
+pub mod parent_hook;
 pub mod parse_error;
 pub mod pcre;
 pub mod phonetic;

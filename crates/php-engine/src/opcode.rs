@@ -335,6 +335,10 @@ pub mod fetch_class {
     pub const STATIC: u32 = 3;
 }
 
+/// `InitStaticMethodCall` ext bit for `parent::$prop::get()/set()`: op1 is the
+/// property name, and the low bit of `ext` is the hook kind (`ZEND_INIT_PARENT_PROPERTY_HOOK_CALL`).
+pub const PARENT_HOOK: u32 = 1 << 8;
+
 /// A static variable declared in a function body.
 #[derive(Clone, Debug)]
 pub struct StaticVarDecl {
