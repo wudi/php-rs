@@ -44,6 +44,8 @@ pub struct GeneratorData {
     pub returned: bool,
     /// the generator that `yield from`ed into this one (`node.parent`)
     pub parent: Option<std::rc::Weak<crate::object::ZObject>>,
+    /// the generator this one delegates to (`node.child`)
+    pub child: Option<std::rc::Weak<crate::object::ZObject>>,
     /// ZEND_GENERATOR_FORCED_CLOSE: running finally blocks from the dtor
     pub forced_close: bool,
 }
@@ -82,6 +84,7 @@ impl Vm {
             advanced: false,
             returned: false,
             parent: None,
+            child: None,
             forced_close: false,
         };
         let o = ZObj::new(ce, Vec::new(), Extra::Generator(Box::new(data)));
@@ -167,13 +170,14 @@ impl Vm {
     pub fn gen_innermost(o: &ZObj) -> ZObj {
         let mut cur = o.clone();
         for _ in 0..1000 {
-            let Some(next) = with_gen(&cur, |g| match &g.delegate {
-                Some(Delegate::Gen(inner)) => Some(inner.clone()),
-                _ => None,
-            })
-            .flatten() else {
+            // the child link survives while the delegate runs (the delegate
+            // itself is taken out of `delegate` during a resume)
+            let Some(next) =
+                with_gen(&cur, |g| g.child.as_ref().and_then(|w| w.upgrade())).flatten()
+            else {
                 break;
             };
+            let next = ZObj::from_rc(next);
             if Self::gen_state(&next) == GenState::Finished {
                 break;
             }
@@ -200,15 +204,20 @@ impl Vm {
     /// parent contributes the frame it suspended at
     /// (`generator->execute_data->prev_execute_data`), ending with the root.
     pub fn gen_stack(vm: &Vm, o: &ZObj) -> Vec<Frame> {
-        // innermost delegate outward through the `yield from` parents, then
-        // reversed: the VM's frame stack is outermost first
+        // `ReflectionGenerator::getTrace`: from the innermost delegate out to
+        // the reflected generator itself, outermost first (the VM's frame
+        // stack order).
         let mut chain = Vec::new();
         let mut cur = Self::gen_innermost(o);
         for _ in 0..1000 {
             let Some(frame) = Self::gen_frame_of(vm, &cur) else {
                 break;
             };
+            let stop = ZObj::ptr_eq(&cur, o);
             chain.push(frame);
+            if stop {
+                break;
+            }
             let Some(parent) =
                 with_gen(&cur, |d| d.parent.as_ref().and_then(|w| w.upgrade())).flatten()
             else {
@@ -218,6 +227,11 @@ impl Vm {
         }
         chain.reverse();
         chain
+    }
+
+    /// `generator->execute_data`: the reflected generator's own frame.
+    pub fn gen_frame(vm: &Vm, o: &ZObj) -> Option<Frame> {
+        Self::gen_frame_of(vm, o)
     }
 
     pub fn gen_this(o: &ZObj) -> Option<ZObj> {
@@ -388,6 +402,8 @@ impl Vm {
             g.value = Zval::Null;
             g.key = Zval::Null;
             g.delegate = None;
+            g.child = None;
+            g.parent = None;
             g.frame.take()
         })
         .flatten();
@@ -432,6 +448,8 @@ impl Vm {
                 gd.value = Zval::Null;
                 gd.key = Zval::Null;
                 gd.delegate = None;
+                gd.child = None;
+                gd.parent = None;
             });
         }
         drop(f);
@@ -448,6 +466,8 @@ impl Vm {
                 gd.value = Zval::Null;
                 gd.key = Zval::Null;
                 gd.delegate = None;
+                gd.child = None;
+                gd.parent = None;
             });
         }
         drop(f);
@@ -498,6 +518,7 @@ impl Vm {
             };
             if let Delegate::Gen(inner) = &d {
                 with_gen(inner, |gd| gd.parent = Some(g.downgrade()));
+                with_gen(&g, |gd| gd.child = Some(inner.downgrade()));
             }
             with_gen(&g, |gd| gd.delegate = Some(d));
         } else if let Operand::Tmp(_) = op.op1 {

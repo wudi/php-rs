@@ -4891,6 +4891,13 @@ fn rgen_get_function(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(f) = Vm::gen_func(&g) else {
         return Zval::Null;
     };
+    // a method's generator reflects as ReflectionMethod, a closure as
+    // ReflectionFunction carrying the closure object
+    if let Some(id) = f.scope {
+        if f.flags & acc::CLOSURE == 0 {
+            return method_object(vm, crate::class::class_by_id(id), f);
+        }
+    }
     let name = f.name.clone();
     let scope = f.scope;
     let Some(o) = reflection_object(vm, b"reflectionfunction") else {
@@ -4939,7 +4946,7 @@ fn rgen_get_executing_generator(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn rgen_get_executing_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     match rgen_open(vm) {
         // `generator->execute_data->opline->lineno`
-        Some(g) => match Vm::gen_stack(vm, &g).first() {
+        Some(g) => match Vm::gen_frame(vm, &g) {
             Some(f) => Zval::Long(f.line() as i64),
             None => Zval::Null,
         },
@@ -4948,7 +4955,7 @@ fn rgen_get_executing_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 fn rgen_get_executing_file(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     match rgen_open(vm) {
-        Some(g) => match Vm::gen_stack(vm, &g).first().and_then(|f| f.oa.clone()) {
+        Some(g) => match Vm::gen_frame(vm, &g).and_then(|f| f.oa.clone()) {
             Some(oa) => Zval::Str(oa.filename.clone()),
             None => Zval::Null,
         },
