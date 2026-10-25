@@ -517,7 +517,8 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
                 buf.extend_from_slice(&ce.name);
                 buf.extend_from_slice(b"::__set_state(array(\n");
             }
-            let arr = vm.object_to_array(o, false);
+            // ZEND_PROP_PURPOSE_VAR_EXPORT: the property table itself
+            let arr = vm.object_raw_props(o, false);
             for (k, val) in arr.iter() {
                 pad(buf, level + 2);
                 // php_object_element_export: only a named property is
