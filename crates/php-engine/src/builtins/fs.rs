@@ -1143,20 +1143,18 @@ pub(crate) fn warn_unknown_wrapper(vm: &mut Vm, fname: &str, path: &[u8]) {
     ));
 }
 
-/// Whether a scheme names a built-in or registered wrapper.
+/// Whether a scheme names a built-in or registered wrapper: the exact scheme,
+/// then its lowercase (streams.c:2035).
 pub(crate) fn wrapper_known(vm: &Vm, path: &[u8]) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let Some(i) = lower.windows(3).position(|w| w == b"://") else {
+    let Some(scheme) = crate::builtins::streams::path_scheme(path) else {
         return true;
     };
-    let scheme = &lower[..i];
-    scheme.len() > 1
-        && (vm.ext.wrappers.iter().any(|w| w.as_bytes() == scheme)
-            || vm
-                .ext
-                .user_wrappers
-                .iter()
-                .any(|(p, _)| p.as_bytes() == scheme))
+    let lower = scheme.to_ascii_lowercase();
+    let has = |s: &[u8]| {
+        vm.ext.wrappers.iter().any(|w| w.as_bytes() == s)
+            || vm.ext.user_wrappers.iter().any(|(p, _)| p.as_bytes() == s)
+    };
+    has(scheme) || has(&lower)
 }
 
 /// The `compress.zlib://` wrapper's wops label: it has no url_stat, unlink,

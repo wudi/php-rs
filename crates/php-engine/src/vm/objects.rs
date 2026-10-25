@@ -192,7 +192,7 @@ impl Vm {
 
     fn undefined_property(&mut self, o: &ZObj, name: &[u8]) {
         let mut m = b"Undefined property: ".to_vec();
-        m.extend_from_slice(o.class_name());
+        m.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
         m.extend_from_slice(b"::$");
         m.extend_from_slice(name);
         let (f, l) = self.current_location();
@@ -842,7 +842,7 @@ impl Vm {
                 if !quiet && !matches!(v, Zval::Obj(_)) {
                     self.notice(format!(
                         "Indirect modification of overloaded property {}::${} has no effect",
-                        o.class_name().to_string_lossy(),
+                        o.class_name().c_str(),
                         name.to_string_lossy()
                     ));
                 }
@@ -984,6 +984,29 @@ impl Vm {
     }
 
     // ---- isset / unset --------------------------------------------------------------------------
+
+    /// `has_property` with `ZEND_PROPERTY_EXISTS`: a declared property counts
+    /// even when its value is null (array.c:4700 does the EXISTS check first).
+    pub fn property_exists_scoped(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> bool {
+        if let Some(r) = crate::builtins::classes::property_exists_hook(self, o, name) {
+            return r;
+        }
+        let ce = o.ce().clone();
+        match self.prop_lookup(&ce, name, scope) {
+            PropLookup::Slot(..) | PropLookup::Hooked(_) => true,
+            PropLookup::Dynamic => o
+                .dyn_props
+                .borrow()
+                .as_ref()
+                .is_some_and(|d| d.get_str(name).is_some()),
+            PropLookup::Wrong(_) => false,
+        }
+    }
 
     /// `zend_std_has_property`.
     pub fn isset_property(&mut self, fi: usize, o: &ZObj, name: &ZStr, check_empty: bool) -> bool {
@@ -1194,7 +1217,7 @@ impl Vm {
                 if info.is_virtual() && info.hooks[0].is_none() {
                     self.plain_error(format!(
                         "Property {}::${} is write-only",
-                        o.class_name().to_string_lossy(),
+                        o.class_name().c_str(),
                         name.to_string_lossy()
                     ));
                     return Zval::Null;
@@ -1238,7 +1261,7 @@ impl Vm {
                 if info.is_virtual() && info.hooks[1].is_none() {
                     self.plain_error(format!(
                         "Property {}::${} is read-only",
-                        o.class_name().to_string_lossy(),
+                        o.class_name().c_str(),
                         name.to_string_lossy()
                     ));
                     return None;
@@ -1596,7 +1619,7 @@ impl Vm {
                         if self.exception.is_none() {
                             self.plain_error(format!(
                                 "{}::__toString(): Return value must be of type string, {} returned",
-                                o.class_name().to_string_lossy(),
+                                o.class_name().c_str(),
                                 other.value_name()
                             ));
                         }
@@ -1607,7 +1630,7 @@ impl Vm {
             None => {
                 self.plain_error(format!(
                     "Object of class {} could not be converted to string",
-                    o.class_name().to_string_lossy()
+                    o.class_name().c_str()
                 ));
                 None
             }
@@ -1617,6 +1640,23 @@ impl Vm {
     /// Properties as an array with mangled names (`(array)` cast,
     /// `get_properties`), slots first then dynamic.
     pub fn object_to_array(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
+        let a = self.object_raw_props(o, for_debug);
+        // zend_proptable_to_symtable: a numeric-string property name becomes
+        // an integer key on the way into a symtable
+        let mut out = ZArray::with_capacity(a.len());
+        for (k, v) in a.iter() {
+            let k = match k {
+                Key::Str(s) => Key::from_zstr(s),
+                k => k.clone(),
+            };
+            out.set(k, v.clone());
+        }
+        out
+    }
+
+    /// The property table itself (`ZEND_PROP_PURPOSE_VAR_EXPORT`): a dynamic
+    /// property keeps its name as a string key, even a numeric one.
+    pub fn object_raw_props(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
         if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, for_debug) {
             return a;
         }
@@ -1641,9 +1681,10 @@ impl Vm {
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
             for (k, v) in d.iter() {
+                // a dynamic property's name is always a string key
                 let key = match k {
-                    Key::Str(s) => Key::from_zstr(s),
-                    k => k.clone(),
+                    Key::Int(i) => Key::Str(ZStr::from(i.to_string())),
+                    Key::Str(s) => Key::Str(s.clone()),
                 };
                 entries.push((key, v.clone()));
             }
@@ -1661,7 +1702,7 @@ impl Vm {
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             return Zval::Undef;
         }
@@ -1693,7 +1734,7 @@ impl Vm {
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             return Zval::Undef;
         }
@@ -1706,7 +1747,7 @@ impl Vm {
                 if !matches!(v, Zval::Obj(_)) && mode != FetchMode::Unset {
                     self.notice(format!(
                         "Indirect modification of overloaded element of {} has no effect",
-                        o.class_name().to_string_lossy()
+                        o.class_name().c_str()
                     ));
                 }
                 v
@@ -1721,7 +1762,7 @@ impl Vm {
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             return;
         }
@@ -1739,7 +1780,7 @@ impl Vm {
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             return false;
         }
@@ -1762,7 +1803,7 @@ impl Vm {
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             return;
         }

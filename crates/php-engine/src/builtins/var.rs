@@ -303,7 +303,7 @@ fn print_r_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, indent
             d.arrays.pop();
         }
         Zval::Obj(o) => {
-            buf.extend_from_slice(o.class_name());
+            buf.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
             let ce = o.ce().clone();
             if !ce.is_enum() {
                 buf.extend_from_slice(b" Object\n");
@@ -517,9 +517,12 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
                 buf.extend_from_slice(&ce.name);
                 buf.extend_from_slice(b"::__set_state(array(\n");
             }
-            let arr = vm.object_to_array(o, false);
+            // ZEND_PROP_PURPOSE_VAR_EXPORT: the property table itself
+            let arr = vm.object_raw_props(o, false);
             for (k, val) in arr.iter() {
                 pad(buf, level + 2);
+                // php_object_element_export: only a named property is
+                // quoted; an integer key is a slot, printed bare
                 match k {
                     Key::Int(i) => buf.extend_from_slice(i.to_string().as_bytes()),
                     Key::Str(s) => {
@@ -674,11 +677,9 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
             .as_bytes(),
         ),
         Zval::Ref(r) => {
-            if level > 1 {
-                out.truncate(out.len() - (level - 1));
-            }
             out.extend_from_slice(b"reference refcount(");
-            out.extend_from_slice(r.refcount().to_string().as_bytes());
+            // the caller's `&val` borrow is not a PHP reference holder
+            out.extend_from_slice((r.refcount() - 1).to_string().as_bytes());
             out.extend_from_slice(b") {\n");
             let x = r.get();
             debug_zval_dump_into(vm, out, &x, level + 2, true);

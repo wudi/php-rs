@@ -667,7 +667,7 @@ impl Vm {
                     let line = crate::vm::ops::to_long(&ex_prop(&inner, EX_LINE));
                     let msg = format!(
                         "Uncaught {} in exception handling during call to {}::__toString()",
-                        inner.class_name().to_string_lossy(),
+                        inner.class_name().c_str(),
                         ce.name.to_string_lossy()
                     );
                     let mut out = b"\nFatal error: ".to_vec();
@@ -790,13 +790,13 @@ fn build_trace_arg(vm: &Vm, s: &mut Vec<u8>, v: &Zval) {
         Zval::Arr(_) => s.extend_from_slice(b"Array, "),
         Zval::Obj(o) => {
             if o.ce().is_enum() {
-                s.extend_from_slice(&o.class_name().clone());
+                s.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
                 s.extend_from_slice(b"::");
                 s.extend_from_slice(&crate::builtins::enums::case_name(o));
                 s.extend_from_slice(b", ");
             } else {
                 s.extend_from_slice(b"Object(");
-                s.extend_from_slice(o.class_name());
+                s.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
                 s.extend_from_slice(b"), ");
             }
         }

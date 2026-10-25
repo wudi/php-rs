@@ -44,13 +44,30 @@ fn key_zval(k: &Key) -> Zval {
     k.to_zval()
 }
 
-fn count_rec(a: &ZArray) -> i64 {
+/// `php_count_recursive` (array.c:609). `seen` holds the tables currently
+/// being counted, standing in for GC_PROTECT_RECURSION.
+fn count_rec(vm: &mut Vm, a: &ZArray, seen: &mut Vec<usize>) -> i64 {
+    if vm.stack_overflow() {
+        return -1;
+    }
+    let me = a as *const ZArray as usize;
+    if seen.contains(&me) {
+        vm.warn("count(): Recursion detected");
+        return if vm.exception.is_some() { -1 } else { 0 };
+    }
+    seen.push(me);
     let mut n = a.len() as i64;
     for v in a.values() {
         if let Zval::Arr(x) = v.deref() {
-            n += count_rec(&x);
+            let sub = count_rec(vm, &x, seen);
+            if sub < 0 {
+                n = -1;
+                break;
+            }
+            n += sub;
         }
     }
+    seen.pop();
     n
 }
 
@@ -62,11 +79,18 @@ fn count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     match &v {
-        Zval::Arr(a) => Zval::Long(if mode == 1 {
-            count_rec(a)
-        } else {
-            a.len() as i64
-        }),
+        Zval::Arr(a) => {
+            if mode == 1 {
+                let mut seen = Vec::new();
+                let n = count_rec(vm, a, &mut seen);
+                if n < 0 {
+                    return Zval::Null;
+                }
+                Zval::Long(n)
+            } else {
+                Zval::Long(a.len() as i64)
+            }
+        }
         Zval::Obj(o) => {
             if o.ce().is_subclass_of_name(b"countable") {
                 let r = vm.call_method_by_name(&v, b"count", vec![]);
@@ -115,23 +139,40 @@ fn array_keys(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn array_values(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 0);
-    if a.is_list() && a.is_packed() {
+    // array.c:392: an empty input yields a fresh empty array (next free 0)
+    if a.is_empty() {
+        return Zval::new_arr();
+    }
+    if a.is_list() && a.is_packed() && a.next_index() == a.len() as i64 {
         return Zval::Arr(a);
     }
     Zval::arr(a.values().cloned().collect())
 }
 
-fn array_merge(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn array_merge(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // array.c:4346: the total is checked before anything is copied
+    let count: u64 = args
+        .iter()
+        .map(|a| a.deref().as_arr().map_or(0, |a| a.len() as u64))
+        .sum();
+    if count >= HT_MAX_SIZE {
+        vm.plain_error(&format!(
+            "The total number of elements must be lower than {HT_MAX_SIZE}"
+        ));
+        return Zval::Null;
+    }
     let mut out = ZArray::new();
     for a in args.iter() {
         if let Zval::Arr(a) = a.deref() {
             for (k, v) in a.iter() {
+                // array.c:4165: a lone reference in the source is unwrapped
+                let v = crate::array::unref_copy(v);
                 match k {
                     Key::Int(_) => {
-                        out.push(v.clone());
+                        out.push(v);
                     }
                     k => {
-                        out.set(k.clone(), v.clone());
+                        out.set(k.clone(), v);
                     }
                 }
             }
@@ -140,42 +181,77 @@ fn array_merge(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray) {
+fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<usize>) -> bool {
     for (k, v) in src.iter() {
+        // zval_add_ref unwraps a reference the source table alone holds
+        let copy = crate::array::unref_copy(v);
         match k {
             Key::Int(_) => {
-                dst.push(v.clone());
+                dst.push(copy);
             }
             k => {
                 if let Some(existing) = dst.get(k).cloned() {
+                    // array.c:4096: the destination array being merged into
+                    // is recursion-protected while the nested merge runs
+                    let id = match existing.deref() {
+                        Zval::Arr(a) => Some(Rc::as_ptr(&a) as usize),
+                        _ => None,
+                    };
+                    if id.is_some_and(|i| seen.contains(&i)) {
+                        vm.plain_error("Recursion detected");
+                        return false;
+                    }
                     let mut target = match existing.deref() {
                         Zval::Arr(a) => (*a).clone(),
-                        other => {
+                        // convert_to_array: NULL seeds a leading null, an
+                        // object contributes its properties, a scalar itself
+                        Zval::Null | Zval::Undef => {
                             let mut t = ZArray::new();
-                            t.push(other);
+                            t.push(Zval::Null);
                             t
                         }
+                        Zval::Obj(o) => vm.object_to_array(&o, false),
+                        other => ZArray::from_list(vec![other.clone()]),
                     };
-                    match v.deref() {
-                        Zval::Arr(sa) => merge_recursive(vm, &mut target, &sa),
-                        other => {
-                            target.push(other);
+                    // array.c:4113: an object source is converted first
+                    let src_arr = match v.deref() {
+                        Zval::Arr(sa) => Some(sa),
+                        Zval::Obj(o) => Some(Rc::new(vm.object_to_array(&o, false))),
+                        _ => None,
+                    };
+                    match src_arr {
+                        Some(sa) => {
+                            seen.extend(id);
+                            let ok = merge_recursive(vm, &mut target, &sa, seen);
+                            if id.is_some() {
+                                seen.pop();
+                            }
+                            if !ok {
+                                return false;
+                            }
+                        }
+                        None => {
+                            target.push(v.deref());
                         }
                     }
                     dst.set(k.clone(), Zval::arr(target));
                 } else {
-                    dst.set(k.clone(), v.clone());
+                    dst.set(k.clone(), copy);
                 }
             }
         }
     }
+    true
 }
 
 fn array_merge_recursive(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut out = ZArray::new();
+    let mut seen = Vec::new();
     for a in args.iter() {
         if let Zval::Arr(a) = a.deref() {
-            merge_recursive(vm, &mut out, &a);
+            if !merge_recursive(vm, &mut out, &a, &mut seen) {
+                return Zval::Null;
+            }
         }
     }
     Zval::arr(out)
@@ -193,12 +269,33 @@ fn array_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn replace_recursive(dst: &mut ZArray, src: &ZArray) {
+/// `php_array_replace_recursive` (array.c:4192). Returns false once it threw.
+fn replace_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<usize>) -> bool {
+    if vm.stack_overflow() {
+        return false;
+    }
+    // Z_PROTECT_RECURSION on the source being merged (array.c:4234)
+    let me = src as *const ZArray as usize;
+    if seen.contains(&me) {
+        vm.plain_error("Recursion detected");
+        return false;
+    }
+    seen.push(me);
+    let mut ok = true;
     for (k, v) in src.iter() {
+        // array.c:4214: zval_add_ref on the source entry, so a lone reference
+        // is shared rather than unwrapped... unless it is not an array
+        let v = match (dst.get(k).map(|x| x.deref()), v.deref()) {
+            (_, Zval::Arr(_)) => v.clone(),
+            _ => crate::array::unref_copy(v),
+        };
         match (dst.get(k).map(|x| x.deref()), v.deref()) {
             (Some(Zval::Arr(d)), Zval::Arr(s)) => {
                 let mut d = (*d).clone();
-                replace_recursive(&mut d, &s);
+                if !replace_recursive(vm, &mut d, &s, seen) {
+                    ok = false;
+                    break;
+                }
                 dst.set(k.clone(), Zval::arr(d));
             }
             _ => {
@@ -206,13 +303,18 @@ fn replace_recursive(dst: &mut ZArray, src: &ZArray) {
             }
         }
     }
+    seen.pop();
+    ok
 }
 
-fn array_replace_recursive(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn array_replace_recursive(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut out = (*arr(args, 0)).clone();
+    let mut seen = Vec::new();
     for a in args[1..].iter() {
         if let Zval::Arr(a) = a.deref() {
-            replace_recursive(&mut out, &a);
+            if !replace_recursive(vm, &mut out, &a, &mut seen) {
+                return Zval::Null;
+            }
         }
     }
     Zval::arr(out)
@@ -331,7 +433,7 @@ fn array_slice(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn array_splice(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn array_splice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(r) = ref_arr(args, 0) else {
         return Zval::new_arr();
     };
@@ -346,57 +448,111 @@ fn array_splice(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         None
     };
-    with_ref_array(&r, |a| {
-        let entries = a.take_entries();
-        let n = entries.len() as i64;
-        let mut off = off_arg;
-        if off < 0 {
-            off = (n + off).max(0);
-        }
-        off = off.min(n);
-        let end = match len_arg {
-            None => n,
-            Some(l) if l < 0 => (n + l).max(off),
-            Some(l) => (off + l).min(n),
+    // php_splice copies the kept entries into a new table and destroys the old
+    // one in place (array.c:3378). The removed elements' destructors therefore
+    // run with the caller's variable already pointing at the spliced result,
+    // and when the caller's variable was the only holder php_splice's own
+    // reference is the last one left: the array it then writes into was
+    // replaced under it (GH-16649).
+    let arr_rc = match &*r.borrow() {
+        Zval::Arr(a) => Rc::strong_count(a),
+        _ => return Zval::Null,
+    };
+    let alone = arr_rc == 1;
+    let entries: Vec<(Key, Zval)> = {
+        let cur = r.borrow();
+        let Zval::Arr(a) = &*cur else {
+            return Zval::Null;
         };
-        let mut removed = ZArray::new();
-        let mut out = ZArray::new();
-        for (i, (k, v)) in entries.into_iter().enumerate() {
-            let i = i as i64;
-            if i == off {
-                for x in &repl {
-                    out.push(x.clone());
-                }
-            }
-            if i >= off && i < end {
-                match k {
-                    Key::Int(_) => {
-                        removed.push(v);
-                    }
-                    k => {
-                        removed.set(k, v);
-                    }
-                }
-                continue;
-            }
-            match k {
-                Key::Int(_) => {
-                    out.push(v);
-                }
-                k => {
-                    out.set(k, v);
-                }
-            }
-        }
-        if off >= n {
+        let mut tmp = (**a).clone();
+        tmp.take_entries()
+    };
+    let n = entries.len() as i64;
+    let mut off = off_arg;
+    if off < 0 {
+        off = (n + off).max(0);
+    }
+    off = off.min(n);
+    let end = match len_arg {
+        None => n,
+        Some(l) if l < 0 => (n + l).max(off),
+        Some(l) => (off + l).min(n),
+    };
+    let mut removed = ZArray::new();
+    let mut out = ZArray::new();
+    for (i, (k, v)) in entries.into_iter().enumerate() {
+        let i = i as i64;
+        if i == off {
             for x in &repl {
                 out.push(x.clone());
             }
         }
-        *a = out;
-        Zval::arr(removed)
-    })
-    .unwrap_or(Zval::Null)
+        if i >= off && i < end {
+            match k {
+                Key::Int(_) => {
+                    removed.push(v);
+                }
+                k => {
+                    removed.set(k, v);
+                }
+            }
+            continue;
+        }
+        match k {
+            Key::Int(_) => {
+                out.push(v);
+            }
+            k => {
+                out.set(k, v);
+            }
+        }
+    }
+    if off >= n {
+        for x in &repl {
+            out.push(x.clone());
+        }
+    }
+    // php_splice keeps its own reference on the table it is writing into, so
+    // the removed elements' destructors see refcount 2+: a destructor that
+    // writes to the caller's variable copies the array and leaves php_splice's
+    // table orphaned, and one that reassigns the variable drops the last other
+    // reference. Either way GC_DELREF(in_hash) reaches 0 and Zend reports it
+    // (array.c:3550, GH-16649). A destructor that leaves the variable alone
+    // keeps the table reachable and the splice stands.
+    let mut hold = match &*r.borrow() {
+        Zval::Arr(a) => a.clone(),
+        _ => return Zval::Null,
+    };
+    // install the spliced contents; a table somebody else still shares is
+    // separated first, as zend_hash_splice's caller does
+    {
+        let mut slot = r.borrow_mut();
+        match &mut *slot {
+            Zval::Arr(a) if Rc::strong_count(a) == 1 => {
+                *Rc::get_mut(a).unwrap() = out;
+                hold = a.clone();
+            }
+            _ => {
+                let fresh = Rc::new(out);
+                hold = fresh.clone();
+                *slot = Zval::Arr(fresh);
+            }
+        }
+    }
+    // USED_RET(): the removed elements go into the return value, so their
+    // destructors do not run here at all
+    if vm.frame().flags & crate::vm::fflags::RESULT_UNUSED != 0 {
+        drop(removed);
+        removed = ZArray::new();
+    }
+    vm.run_dtors();
+    let orphaned = Rc::strong_count(&hold) == 1;
+    drop(hold);
+    if orphaned {
+        vm.plain_error("Array was modified during array_splice operation");
+        return Zval::Null;
+    }
+    Zval::arr(removed)
 }
 
 fn array_map(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -427,9 +583,10 @@ fn array_map(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::arr(out);
     }
     let n = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
+    // array.c:5255: ZVAL_COPY keeps a reference, so the row does too
     let lists: Vec<Vec<Zval>> = arrays
         .iter()
-        .map(|a| a.values().map(|v| v.deref()).collect())
+        .map(|a| a.values().cloned().collect())
         .collect();
     let mut out = ZArray::new();
     let call = if cb.is_null() {
@@ -651,6 +808,10 @@ fn walk(
     recursive: bool,
     stack: &mut Vec<usize>,
 ) {
+    // array.c:1470: the recursive walk stops at the stack limit
+    if vm.stack_overflow() {
+        return;
+    }
     // array.c:1610: `pos` is a hash iterator slot, so a callback that
     // replaces or shrinks the table resumes from the same slot
     let depth = match &*r.borrow() {
@@ -997,6 +1158,25 @@ fn array_unique(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 0);
     let flags = l(args, 1, 2);
     let mut out = ZArray::new();
+    // SORT_STRING dedups on the string conversion, hashed like
+    // zend_hash_add_empty_element (array.c:5035)
+    if flags & !8 == 2 {
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for (k, v) in a.iter() {
+            let s = match v.deref() {
+                Zval::Str(s) => s.to_vec(),
+                other => match vm.to_zstr(&other) {
+                    Some(s) => s.to_vec(),
+                    None => return Zval::Null,
+                },
+            };
+            if !seen.contains(&s) {
+                seen.push(s);
+                out.set(k.clone(), v.clone());
+            }
+        }
+        return Zval::arr(out);
+    }
     let mut seen: Vec<Zval> = Vec::new();
     for (k, v) in a.iter() {
         let v = v.deref();
@@ -1012,8 +1192,35 @@ fn array_unique(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn array_fill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let start = l(args, 0, 0);
     let n = l(args, 1, 0);
+    if n == 0 {
+        return Zval::new_arr();
+    }
     if n < 0 {
         vm.arg_value_error(2, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    // array.c:2809: a count past INT_MAX is refused before anything is built
+    if n > i32::MAX as i64 {
+        vm.arg_value_error(2, "is too large");
+        return Zval::Null;
+    }
+    // `start_key > ZEND_LONG_MAX - num + 1`, without overflowing the check
+    if start > i64::MAX - n + 1 {
+        vm.plain_error("Cannot add element to the array as the next element is already occupied");
+        return Zval::Null;
+    }
+    // `zend_hash_init(zend_hash_check_size)`: a table over HT_MAX_SIZE aborts
+    // before a single bucket is allocated (zend_hash.c:123)
+    let size = if start >= 0 && start < n {
+        start + n
+    } else {
+        n
+    };
+    if size as u64 > HT_MAX_SIZE {
+        vm.error(
+            crate::vm::E::ERROR,
+            format!("Possible integer overflow in memory allocation ({size} * 32 + 32)"),
+        );
         return Zval::Null;
     }
     let v = arg(args, 2);
@@ -1043,12 +1250,13 @@ fn array_pad(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let size = l(args, 1, 0);
     let v = arg(args, 2);
     let n = a.len() as i64;
+    // array.c:4857: HT_MAX_SIZE is INT32_MAX
+    if size < -(i32::MAX as i64) || size > i32::MAX as i64 {
+        vm.arg_value_error(2, "must not exceed the maximum allowed array size");
+        return Zval::Null;
+    }
     if size.abs() <= n {
         return Zval::Arr(a);
-    }
-    if size.abs() - n > 1_048_576 * 64 {
-        vm.arg_value_error(2, "must be less than or equal to 1048576");
-        return Zval::Null;
     }
     let pad = (size.abs() - n) as usize;
     let mut out = ZArray::new();
@@ -1119,7 +1327,11 @@ fn array_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Zval::Obj(o) => {
                 let name = vm.to_zstr(key)?;
                 let fi = vm.caller_frame_idx();
-                if vm.isset_property(fi, o, &name, false) {
+                // array.c:4700: EXISTS first (a null property still counts)
+                let scope = vm.scope_of(fi);
+                if vm.property_exists_scoped(o, &name, scope.as_ref())
+                    || vm.isset_property(fi, o, &name, false)
+                {
                     Some(vm.read_property(&o.clone(), &name, None, true))
                 } else {
                     None
@@ -1141,16 +1353,9 @@ fn array_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         } else {
             match fetch(vm, &row, &idx) {
                 Some(k) => {
-                    let key = match &k {
-                        Zval::Long(i) => Key::Int(*i),
-                        Zval::Str(s) => Key::from_zstr(s),
-                        other => match crate::vm::ops::zval_to_key_silent(other) {
-                            Some(k) => k,
-                            None => {
-                                out.push(v);
-                                continue;
-                            }
-                        },
+                    // array_set_zval_key: resource/null/float keys diagnose
+                    let Some(key) = vm.dim_to_key(&k, crate::vm::execute::DimCtx::Write) else {
+                        return Zval::Null;
                     };
                     out.set(key, v);
                 }
@@ -1246,9 +1451,9 @@ pub fn sort_compare(vm: &mut Vm, a: &Zval, b: &Zval, flags: i64) -> i32 {
     let fold = flags & 8 != 0;
     match base {
         1 => {
-            // SORT_NUMERIC
-            let x = crate::vm::ops::to_double(a);
-            let y = crate::vm::ops::to_double(b);
+            // SORT_NUMERIC: zval_get_double, which warns for objects
+            let x = vm.to_double_cast(a);
+            let y = vm.to_double_cast(b);
             if x < y {
                 -1
             } else if x > y {
@@ -1257,18 +1462,28 @@ pub fn sort_compare(vm: &mut Vm, a: &Zval, b: &Zval, flags: i64) -> i32 {
                 0
             }
         }
-        2 | 5 => {
-            let mut x = vm.zval_to_bytes_silent(a);
-            let mut y = vm.zval_to_bytes_silent(b);
+        2 => {
+            // zval_get_tmp_string: arrays warn, objects run __toString
+            let (Some(mut x), Some(mut y)) = (vm.to_zstr(a), vm.to_zstr(b)) else {
+                return 0;
+            };
             if fold {
-                x.make_ascii_lowercase();
-                y.make_ascii_lowercase();
+                x = ZStr::from(x.to_ascii_lowercase());
+                y = ZStr::from(y.to_ascii_lowercase());
             }
             crate::vm::ops::strcmp_norm(&x, &y)
         }
+        5 => {
+            // SORT_LOCALE_STRING: string_locale_compare_function (strcoll)
+            let (Some(x), Some(y)) = (vm.to_zstr(a), vm.to_zstr(b)) else {
+                return 0;
+            };
+            super::locale::strcoll_bytes(&x, &y) as i32
+        }
         6 => {
-            let x = vm.zval_to_bytes_silent(a);
-            let y = vm.zval_to_bytes_silent(b);
+            let (Some(x), Some(y)) = (vm.to_zstr(a), vm.to_zstr(b)) else {
+                return 0;
+            };
             super::string::strnatcmp_ex(&x, &y, fold)
         }
         _ => vm.compare(a, b),
@@ -1282,20 +1497,18 @@ pub(crate) fn key_compare(vm: &mut Vm, a: &Key, b: &Key, flags: i64) -> i32 {
     }
 }
 
-/// Stable merge sort with a fallible comparator (user callbacks may throw).
-fn sort_entries(
-    vm: &mut Vm,
-    entries: &mut Vec<(Key, Zval)>,
-    cmp: &mut dyn FnMut(&mut Vm, &(Key, Zval), &(Key, Zval)) -> i32,
-) {
-    // insertion sort for small, merge sort otherwise (both stable)
+type Cmp<'a> = dyn FnMut(&mut Vm, &(Key, Zval), &(Key, Zval)) -> i32 + 'a;
+
+/// Sort the entries the way Zend does: `zend_sort` (Zend/zend_sort.c) with the
+/// `RETURN_STABLE_SORT` tiebreak on the original bucket index. The comparator
+/// over mixed types is not transitive, so the exact algorithm is observable.
+fn sort_entries(vm: &mut Vm, entries: &mut Vec<(Key, Zval)>, cmp: &mut Cmp) {
     let n = entries.len();
     if n < 2 {
         return;
     }
     let mut idx: Vec<usize> = (0..n).collect();
-    let mut tmp = idx.clone();
-    merge_sort(vm, entries, &mut idx, &mut tmp, 0, n, cmp);
+    zend_sort(vm, entries, &mut idx, 0, n, cmp);
     let old = std::mem::take(entries);
     let mut slots: Vec<Option<(Key, Zval)>> = old.into_iter().map(Some).collect();
     for i in idx {
@@ -1303,63 +1516,267 @@ fn sort_entries(
     }
 }
 
-fn merge_sort(
+fn zcmp(vm: &mut Vm, e: &[(Key, Zval)], a: &[usize], i: usize, j: usize, cmp: &mut Cmp) -> i32 {
+    if vm.exception.is_some() {
+        return 0;
+    }
+    let r = cmp(vm, &e[a[i]], &e[a[j]]);
+    if r != 0 { r } else { a[i].cmp(&a[j]) as i32 }
+}
+
+fn zsort3(
     vm: &mut Vm,
     e: &[(Key, Zval)],
-    idx: &mut [usize],
-    tmp: &mut [usize],
-    lo: usize,
-    hi: usize,
-    cmp: &mut dyn FnMut(&mut Vm, &(Key, Zval), &(Key, Zval)) -> i32,
+    a: &mut [usize],
+    i: usize,
+    j: usize,
+    k: usize,
+    cmp: &mut Cmp,
 ) {
-    if hi - lo <= 1 || vm.exception.is_some() {
+    if zcmp(vm, e, a, i, j, cmp) <= 0 {
+        if zcmp(vm, e, a, j, k, cmp) <= 0 {
+            return;
+        }
+        a.swap(j, k);
+        if zcmp(vm, e, a, i, j, cmp) > 0 {
+            a.swap(i, j);
+        }
         return;
     }
-    if hi - lo <= 16 {
-        for i in lo + 1..hi {
-            let mut j = i;
-            while j > lo {
-                if vm.exception.is_some() {
-                    return;
-                }
-                if cmp(vm, &e[idx[j - 1]], &e[idx[j]]) > 0 {
-                    idx.swap(j - 1, j);
-                    j -= 1;
-                } else {
-                    break;
+    if zcmp(vm, e, a, k, j, cmp) <= 0 {
+        a.swap(i, k);
+        return;
+    }
+    a.swap(i, j);
+    if zcmp(vm, e, a, j, k, cmp) > 0 {
+        a.swap(j, k);
+    }
+}
+
+fn zsort4(
+    vm: &mut Vm,
+    e: &[(Key, Zval)],
+    a: &mut [usize],
+    i: usize,
+    j: usize,
+    k: usize,
+    l: usize,
+    cmp: &mut Cmp,
+) {
+    zsort3(vm, e, a, i, j, k, cmp);
+    if zcmp(vm, e, a, k, l, cmp) > 0 {
+        a.swap(k, l);
+        if zcmp(vm, e, a, j, k, cmp) > 0 {
+            a.swap(j, k);
+            if zcmp(vm, e, a, i, j, cmp) > 0 {
+                a.swap(i, j);
+            }
+        }
+    }
+}
+
+fn zsort5(
+    vm: &mut Vm,
+    e: &[(Key, Zval)],
+    a: &mut [usize],
+    i: usize,
+    j: usize,
+    k: usize,
+    l: usize,
+    m: usize,
+    cmp: &mut Cmp,
+) {
+    zsort4(vm, e, a, i, j, k, l, cmp);
+    if zcmp(vm, e, a, l, m, cmp) > 0 {
+        a.swap(l, m);
+        if zcmp(vm, e, a, k, l, cmp) > 0 {
+            a.swap(k, l);
+            if zcmp(vm, e, a, j, k, cmp) > 0 {
+                a.swap(j, k);
+                if zcmp(vm, e, a, i, j, cmp) > 0 {
+                    a.swap(i, j);
                 }
             }
         }
+    }
+}
+
+fn zinsert_sort(
+    vm: &mut Vm,
+    e: &[(Key, Zval)],
+    a: &mut [usize],
+    start: usize,
+    n: usize,
+    cmp: &mut Cmp,
+) {
+    let start = start as isize;
+    match n {
+        0 | 1 => {}
+        2 => {
+            let (i, j) = (start as usize, start as usize + 1);
+            if zcmp(vm, e, a, i, j, cmp) > 0 {
+                a.swap(i, j);
+            }
+        }
+        3 => zsort3(
+            vm,
+            e,
+            a,
+            start as usize,
+            start as usize + 1,
+            start as usize + 2,
+            cmp,
+        ),
+        4 => zsort4(
+            vm,
+            e,
+            a,
+            start as usize,
+            start as usize + 1,
+            start as usize + 2,
+            start as usize + 3,
+            cmp,
+        ),
+        5 => zsort5(
+            vm,
+            e,
+            a,
+            start as usize,
+            start as usize + 1,
+            start as usize + 2,
+            start as usize + 3,
+            start as usize + 4,
+            cmp,
+        ),
+        _ => {
+            let end = start + n as isize;
+            let sentry = start + 6;
+            let mut i = start + 1;
+            while i < sentry {
+                let mut j = i - 1;
+                if zcmp(vm, e, a, j as usize, i as usize, cmp) <= 0 {
+                    i += 1;
+                    continue;
+                }
+                while j != start {
+                    j -= 1;
+                    if zcmp(vm, e, a, j as usize, i as usize, cmp) <= 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+                let mut k = i;
+                while k > j {
+                    a.swap(k as usize, (k - 1) as usize);
+                    k -= 1;
+                }
+                i += 1;
+            }
+            let mut i = sentry;
+            while i < end {
+                let mut j = i - 1;
+                if zcmp(vm, e, a, j as usize, i as usize, cmp) <= 0 {
+                    i += 1;
+                    continue;
+                }
+                loop {
+                    j -= 2;
+                    if zcmp(vm, e, a, j as usize, i as usize, cmp) <= 0 {
+                        j += 1;
+                        if zcmp(vm, e, a, j as usize, i as usize, cmp) <= 0 {
+                            j += 1;
+                        }
+                        break;
+                    }
+                    if j == start {
+                        break;
+                    }
+                    if j == start + 1 {
+                        j -= 1;
+                        if zcmp(vm, e, a, i as usize, j as usize, cmp) > 0 {
+                            j += 1;
+                        }
+                        break;
+                    }
+                }
+                let mut k = i;
+                while k > j {
+                    a.swap(k as usize, (k - 1) as usize);
+                    k -= 1;
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+fn zend_sort(
+    vm: &mut Vm,
+    e: &[(Key, Zval)],
+    a: &mut [usize],
+    start: usize,
+    n: usize,
+    cmp: &mut Cmp,
+) {
+    if n <= 16 {
+        zinsert_sort(vm, e, a, start, n, cmp);
         return;
     }
-    let mid = (lo + hi) / 2;
-    merge_sort(vm, e, idx, tmp, lo, mid, cmp);
-    merge_sort(vm, e, idx, tmp, mid, hi, cmp);
-    let (mut i, mut j, mut k) = (lo, mid, lo);
-    while i < mid && j < hi {
-        if vm.exception.is_some() {
-            return;
-        }
-        if cmp(vm, &e[idx[i]], &e[idx[j]]) <= 0 {
-            tmp[k] = idx[i];
+    let end = start + n;
+    let offset = n >> 1;
+    let pivot = start + offset;
+    if n >> 10 != 0 {
+        let delta = offset >> 1;
+        zsort5(
+            vm,
+            e,
+            a,
+            start,
+            start + delta,
+            pivot,
+            pivot + delta,
+            end - 1,
+            cmp,
+        );
+    } else {
+        zsort3(vm, e, a, start, pivot, end - 1, cmp);
+    }
+    a.swap(start + 1, pivot);
+    let pivot = start + 1;
+    let mut i = pivot + 1;
+    let mut j = end - 1;
+    loop {
+        while zcmp(vm, e, a, pivot, i, cmp) > 0 {
             i += 1;
-        } else {
-            tmp[k] = idx[j];
-            j += 1;
+            if i == j {
+                break;
+            }
         }
-        k += 1;
-    }
-    while i < mid {
-        tmp[k] = idx[i];
+        if i == j {
+            break;
+        }
+        j -= 1;
+        if j == i {
+            break;
+        }
+        while zcmp(vm, e, a, j, pivot, cmp) > 0 {
+            j -= 1;
+            if j == i {
+                break;
+            }
+        }
+        if j == i {
+            break;
+        }
+        a.swap(i, j);
         i += 1;
-        k += 1;
+        if i == j {
+            break;
+        }
     }
-    while j < hi {
-        tmp[k] = idx[j];
-        j += 1;
-        k += 1;
-    }
-    idx[lo..hi].copy_from_slice(&tmp[lo..hi]);
+    a.swap(pivot, i - 1);
+    zend_sort(vm, e, a, start, (i - start) - 1, cmp);
+    zend_sort(vm, e, a, i, end - i, cmp);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1388,25 +1805,56 @@ fn do_sort(
     } else {
         None
     };
-    let mut entries = match with_ref_array(&r, |a| a.take_entries()) {
+    // php_usort sorts a dup so the callback still sees the original array
+    let mut entries = match with_ref_array(&r, |a| {
+        if user {
+            a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        } else {
+            a.take_entries()
+        }
+    }) {
         Some(e) => e,
         None => return Zval::Bool(true),
     };
+    // ARRAYG(compare_deprecation_thrown): one deprecation per sort call
+    let mut deprecation_thrown = false;
     let mut cmp = |vm: &mut Vm, a: &(Key, Zval), b: &(Key, Zval)| -> i32 {
         let c = match &call {
             Some(call) => {
-                let (x, y) = match by {
-                    SortBy::Value => (a.1.deref(), b.1.deref()),
-                    SortBy::Key => (a.0.to_zval(), b.0.to_zval()),
+                let pair = |x: &(Key, Zval), y: &(Key, Zval)| match by {
+                    SortBy::Value => (x.1.deref(), y.1.deref()),
+                    SortBy::Key => (x.0.to_zval(), y.0.to_zval()),
                 };
+                let (x, y) = pair(a, b);
                 match vm.invoke_call(clone_call(call), vec![x, y]) {
-                    Some(r) => {
-                        if let Zval::Bool(false) = r {
-                            // usort deprecation for bool returns is emitted once per call site in Zend
+                    Some(Zval::Bool(false)) => {
+                        // array.c:849: retry with swapped operands, negate
+                        if !deprecation_thrown {
+                            deprecation_thrown = true;
+                            let name = vm.current_function_name();
+                            vm.deprecated(format!(
+                                "{name}(): Returning bool from comparison function is deprecated, \
+                                 return an integer less than, equal to, or greater than zero"
+                            ));
                         }
-                        let v = vm.to_long_cast(&r);
-                        v.signum() as i32
+                        let (y, x) = pair(a, b);
+                        match vm.invoke_call(clone_call(call), vec![x, y]) {
+                            Some(r) => -(vm.to_long_cast(&r).signum() as i32),
+                            None => 0,
+                        }
                     }
+                    Some(Zval::Bool(true)) => {
+                        if !deprecation_thrown {
+                            deprecation_thrown = true;
+                            let name = vm.current_function_name();
+                            vm.deprecated(format!(
+                                "{name}(): Returning bool from comparison function is deprecated, \
+                                 return an integer less than, equal to, or greater than zero"
+                            ));
+                        }
+                        1
+                    }
+                    Some(r) => vm.to_long_cast(&r).signum() as i32,
                     None => 0,
                 }
             }
@@ -1428,6 +1876,7 @@ fn do_sort(
             }
         }
         *a = out;
+        a.set_ip(0); // zend_hash_sort_internal: nInternalPointer = 0
     });
     if vm.exception.is_some() {
         return Zval::Null;
@@ -1492,7 +1941,7 @@ fn array_rand(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 0);
     let n = l(args, 1, 1);
     if a.is_empty() {
-        vm.arg_value_error(1, "cannot be empty");
+        vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
     if n < 1 || n as usize > a.len() {
@@ -1542,17 +1991,29 @@ fn set_op(
     let nargs = args.len() - ncb;
     let key_cb = ukey.map(|i| arg(args, args.len() - ncb + i));
     let val_cb = uval.map(|i| arg(args, args.len() - ncb + i));
+    // ZPP validates the callback before the arrays: the error names the
+    // argument position, not the call site
     let key_call = match &key_cb {
         Some(cb) => match prepare_cb(vm, cb) {
             Some(c) => Some(c),
-            None => return Zval::Null,
+            None => {
+                vm.exception = None;
+                let no = args.len() - ncb + ukey.unwrap_or(0) + 1;
+                super::funcs::callback_type_error(vm, cb, no, false);
+                return Zval::Null;
+            }
         },
         None => None,
     };
     let val_call = match &val_cb {
         Some(cb) => match prepare_cb(vm, cb) {
             Some(c) => Some(c),
-            None => return Zval::Null,
+            None => {
+                vm.exception = None;
+                let no = args.len() - ncb + uval.unwrap_or(0) + 1;
+                super::funcs::callback_type_error(vm, cb, no, false);
+                return Zval::Null;
+            }
         },
         None => None,
     };
@@ -1579,7 +2040,11 @@ fn set_op(
                 .invoke_call(clone_call(c), vec![x.clone(), y.clone()])
                 .map(|r| vm.to_long_cast(&r) == 0)
                 .unwrap_or(false),
-            None => vm.zval_to_bytes_silent(x) == vm.zval_to_bytes_silent(y),
+            // string_compare_function: zval_get_tmp_string warns for arrays
+            None => match (vm.to_zstr(x), vm.to_zstr(y)) {
+                (Some(a), Some(b)) => a.as_bytes() == b.as_bytes(),
+                _ => false,
+            },
         }
     };
     let mut eq_key = |vm: &mut Vm, x: &Key, y: &Key| -> bool {
@@ -1602,7 +2067,10 @@ fn set_op(
                 match other.get(k) {
                     Some(ov) => {
                         let ov = ov.deref();
-                        vm.zval_to_bytes_silent(&ov) == vm.zval_to_bytes_silent(&v)
+                        match (vm.to_zstr(&ov), vm.to_zstr(&v)) {
+                            (Some(a), Some(b)) => a.as_bytes() == b.as_bytes(),
+                            _ => false,
+                        }
                     }
                     None => false,
                 }
@@ -1698,6 +2166,9 @@ fn array_uintersect_uassoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // php_range_process_input's return codes, which are ordered so that
 // `>= IS_STRING` means "string-ish" (array.c:2933)
+/// `HT_MAX_SIZE` on a 64-bit build (zend_types.h:470).
+const HT_MAX_SIZE: u64 = 0x4000_0000;
+
 const RANGE_LONG: u8 = 4;
 const RANGE_DOUBLE: u8 = 5;
 const RANGE_STRING: u8 = 6;
@@ -1779,9 +2250,6 @@ fn range_input(vm: &mut Vm, v: &Zval, argno: usize, lval: &mut i64, dval: &mut f
 }
 
 fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    // HT_MAX_SIZE on 64-bit (zend_types.h:470)
-    const HT_MAX_SIZE: u64 = 0x40000000;
-
     let start_v = arg(args, 0);
     let end_v = arg(args, 1);
 
@@ -2017,7 +2485,14 @@ fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- compact / extract --------------------------------------------------------------------------------
 
-fn compact_add(vm: &mut Vm, fi: usize, out: &mut ZArray, v: &Zval, pos: usize) {
+fn compact_add(
+    vm: &mut Vm,
+    fi: usize,
+    out: &mut ZArray,
+    v: &Zval,
+    pos: usize,
+    seen: &mut Vec<usize>,
+) {
     match v.deref() {
         Zval::Str(name) => match vm.var_get(fi, &name) {
             Some(val) => {
@@ -2039,11 +2514,26 @@ fn compact_add(vm: &mut Vm, fi: usize, out: &mut ZArray, v: &Zval, pos: usize) {
             }
         },
         Zval::Arr(a) => {
+            // array.c:2728
+            if vm.stack_overflow() {
+                return;
+            }
+            // Z_PROTECT_RECURSION on the array being walked (array.c:2735)
+            let me = Rc::as_ptr(&a) as usize;
+            if seen.contains(&me) {
+                vm.plain_error("Recursion detected");
+                return;
+            }
+            seen.push(me);
             // nested arrays report the top-level argument number (array.c:2752)
             let vals: Vec<Zval> = a.values().cloned().collect();
             for x in &vals {
-                compact_add(vm, fi, out, x, pos);
+                compact_add(vm, fi, out, x, pos, seen);
+                if vm.exception.is_some() {
+                    break;
+                }
             }
+            seen.pop();
         }
         other => {
             vm.warn(format!(
@@ -2055,14 +2545,40 @@ fn compact_add(vm: &mut Vm, fi: usize, out: &mut ZArray, v: &Zval, pos: usize) {
 }
 
 fn compact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // array.c:2772: checked before the arguments are looked at
+    if vm.forbid_dynamic_call() {
+        return Zval::Null;
+    }
     let fi = vm.caller_frame_idx();
     let mut out = ZArray::new();
     // take the args out first: the handler may re-enter the caller's frame
     let args: Vec<Zval> = args.iter().cloned().collect();
+    let mut seen = Vec::new();
     for (i, a) in args.iter().enumerate() {
-        compact_add(vm, fi, &mut out, a, i + 1);
+        compact_add(vm, fi, &mut out, a, i + 1, &mut seen);
+        // array.c:2790: RETURN_THROWS on the first failing argument
+        if vm.exception.is_some() {
+            return Zval::Null;
+        }
     }
     Zval::arr(out)
+}
+
+/// `php_valid_var_name` (array.c:1788): `[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*`.
+fn valid_var_name(n: &[u8]) -> bool {
+    !n.is_empty()
+        && (n[0] == b'_' || n[0].is_ascii_alphabetic() || n[0] >= 0x7f)
+        && n[1..]
+            .iter()
+            .all(|c| *c == b'_' || c.is_ascii_alphanumeric() || *c >= 0x7f)
+}
+
+/// `php_prefix_varname` with the underscore extract always asks for.
+fn prefixed(prefix: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut p = prefix.to_vec();
+    p.push(b'_');
+    p.extend_from_slice(name);
+    p
 }
 
 fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -2076,83 +2592,135 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None => arr(args, 0),
     };
     let flags = l(args, 1, 0);
-    let prefix = if has_arg(args, 2) {
+    let has_prefix = has_arg(args, 2);
+    let prefix = if has_prefix {
         vm.zval_to_bytes_silent(&arg(args, 2))
     } else {
         Vec::new()
     };
-    let refs = flags & 256 != 0;
     let mode = flags & 0xff;
-    let mut n = 0;
-    for (k, v) in a.iter() {
-        let name: Vec<u8> = match k {
-            Key::Str(s) => s.to_vec(),
-            Key::Int(i) => {
-                if mode == 3 || mode == 2 {
-                    let mut p = prefix.clone();
-                    p.push(b'_');
-                    p.extend_from_slice(i.to_string().as_bytes());
-                    p
-                } else {
-                    continue;
-                }
-            }
+    if !(0..=6).contains(&mode) {
+        vm.arg_value_error(2, "must be a valid extract type");
+        return Zval::Null;
+    }
+    // PHP_EXTR_SKIP itself needs no prefix; the modes above it do
+    if (2..=5).contains(&mode) && !has_prefix {
+        vm.arg_value_error(3, "is required when using this extract type");
+        return Zval::Null;
+    }
+    if has_prefix && !prefix.is_empty() && !valid_var_name(&prefix) {
+        vm.arg_value_error(3, "must be a valid identifier");
+        return Zval::Null;
+    }
+    if vm.forbid_dynamic_call() {
+        return Zval::Null;
+    }
+    let refs = flags & 0x100 != 0;
+    // EXTR_IF_EXISTS and friends walk the hash map, so a list yields nothing
+    let map_only = matches!(mode, 0 | 1 | 5 | 6);
+    if map_only && a.is_packed() {
+        return Zval::Long(0);
+    }
+    let entries: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut n: i64 = 0;
+    for (k, v) in entries {
+        // key name, if the mode considers string keys at all
+        let name: Option<Vec<u8>> = match &k {
+            Key::Str(s) => Some(s.to_vec()),
+            Key::Int(i) => match mode {
+                3 | 4 => Some(i.to_string().into_bytes()),
+                _ => None,
+            },
         };
-        let exists = vm.var_get(fi, &name).is_some();
+        // $this is a live variable but never a symbol-table entry, so the
+        // modes that look the name up find nothing (array.c:2106, 1907)
+        let in_table = match &name {
+            Some(nm) => vm.var_get(fi, nm).is_some(),
+            None => false,
+        };
+        let exists = in_table || (name.as_deref() == Some(b"this") && vm.this_object().is_some());
         let target: Option<Vec<u8>> = match mode {
-            0 => Some(name.clone()),
-            1 => {
-                if exists {
-                    None
-                } else {
-                    Some(name.clone())
+            // EXTR_OVERWRITE: the bare name
+            0 => name.clone(),
+            // EXTR_SKIP: only names that do not exist yet ("this" is skipped
+            // outright, array.c:1998)
+            1 => match &name {
+                Some(nm) if exists || nm == b"this" => None,
+                _ => name.clone(),
+            },
+            // EXTR_PREFIX_SAME: prefixed when the bare name exists, else bare
+            2 => match &name {
+                Some(nm) if exists => Some(prefixed(&prefix, nm)),
+                _ => name.clone(),
+            },
+            // EXTR_PREFIX_ALL (a numeric key only counts with a string key's
+            // "no prefix" rules: an empty name yields an invalid `p_`)
+            3 => match &name {
+                Some(nm) if nm.is_empty() => None,
+                Some(nm) => Some(prefixed(&prefix, nm)),
+                None => None,
+            },
+            // EXTR_PREFIX_INVALID: prefixed only for names that are not valid
+            4 => match &name {
+                Some(nm) if !valid_var_name(nm) || nm == b"this" => {
+                    let p = prefixed(&prefix, nm);
+                    valid_var_name(&p).then_some(p)
                 }
-            }
-            2 => {
-                if exists {
-                    let mut p = prefix.clone();
-                    p.push(b'_');
-                    p.extend_from_slice(&name);
-                    Some(p)
-                } else {
-                    Some(name.clone())
+                _ => name.clone(),
+            },
+            // EXTR_PREFIX_IF_EXISTS
+            5 => match &name {
+                Some(nm) if in_table => {
+                    let p = prefixed(&prefix, nm);
+                    valid_var_name(&p).then_some(p)
                 }
-            }
-            3 => {
-                let mut p = prefix.clone();
-                p.push(b'_');
-                p.extend_from_slice(&name);
-                Some(p)
-            }
-            6 => {
-                if exists {
-                    Some(name.clone())
-                } else {
-                    None
-                }
-            }
-            _ => Some(name.clone()),
+                _ => None,
+            },
+            // EXTR_IF_EXISTS
+            _ => match &name {
+                Some(_) if in_table => name.clone(),
+                _ => None,
+            },
         };
         let Some(t) = target else { continue };
-        if t == b"this" {
+        // EXTR_SKIP and EXTR_IF_EXISTS re-check the target; the others checked
+        // the source key (prefix modes may still produce an invalid name)
+        if !valid_var_name(&t) {
             continue;
         }
-        let valid = !t.is_empty()
-            && (t[0] == b'_' || t[0].is_ascii_alphabetic() || t[0] >= 0x80)
-            && t.iter()
-                .all(|c| *c == b'_' || c.is_ascii_alphanumeric() || *c >= 0x80);
-        if !valid {
+        if mode == 0 && t == b"this" {
+            vm.plain_error("Cannot re-assign $this");
+            return Zval::Null;
+        }
+        if t == b"GLOBALS" {
+            // array.c:2030: an existing $GLOBALS is skipped without counting;
+            // a missing one is added like any other variable, and counts
+            if vm.var_get(fi, &t).is_none() {
+                let slot: *mut Zval = vm.var_slot(fi, &t);
+                vm.assign_to_slot(slot, v.deref());
+                n += 1;
+            }
             continue;
         }
         if refs {
-            if let Some(r) = &by_ref_arr {
+            // array.c:1961: a by-value source still becomes a reference the
+            // symbol table alone holds
+            let Some(r) = &by_ref_arr else {
+                let slot: *mut Zval = vm.var_slot(fi, &t);
+                vm.assign_to_slot(slot, Zval::Ref(ZRef::new(v.deref())));
+                n += 1;
+                continue;
+            };
+            {
                 let er = {
                     let mut inner = r.borrow_mut();
                     let Zval::Arr(arr) = &mut *inner else {
                         continue;
                     };
                     let arr = Rc::make_mut(arr);
-                    let Some(slot) = arr.get_mut(k) else { continue };
+                    let Some(slot) = arr.get_mut(&k) else {
+                        continue;
+                    };
                     crate::vm::make_ref(slot)
                 };
                 *vm.var_slot(fi, &t) = Zval::Ref(er);
@@ -2241,22 +2809,108 @@ fn ptr_op(args: &mut [Zval], op: u8) -> Zval {
     }
 }
 
-fn current(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+/// The internal-iterator builtins on an object: `get_ht_for_iap` deprecates
+/// and walks the property table (array.c:1012).
+fn obj_ptr_op(vm: &mut Vm, o: &crate::object::ZObj, op: u8) -> Zval {
+    let name = match op {
+        b'c' => "current",
+        b'k' => "key",
+        b'n' => "next",
+        b'p' => "prev",
+        b'r' => "reset",
+        _ => "end",
+    };
+    vm.deprecated(format!(
+        "{name}(): Calling {name}() on an object is deprecated"
+    ));
+    let a = vm.object_std_props(o, false);
+    let present: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), v.deref())).collect();
+    // uninitialized typed properties stay in the object's property table as
+    // holes: they hold a position but the seek steps over them
+    let ce = o.ce().clone();
+    let props = o.props.borrow();
+    let mut entries: Vec<(Key, Option<Zval>)> = Vec::with_capacity(ce.slots.len() + present.len());
+    for info in &ce.slots {
+        let k = Key::Str(crate::vm::objects::mangle_prop_name(info));
+        match present.iter().find(|(pk, _)| *pk == k) {
+            Some((_, v)) => entries.push((k, Some(v.clone()))),
+            None => entries.push((k, None)),
+        }
+    }
+    drop(props);
+    for (k, v) in present {
+        if !entries.iter().any(|(ek, _)| *ek == k) {
+            entries.push((k, Some(v)));
+        }
+    }
+    let n = entries.len();
+    let mut p = (o.pos.get() as usize).min(n);
+    match op {
+        b'r' => p = 0,
+        b'e' => p = n.saturating_sub(1),
+        b'n' => p += 1,
+        b'p' => p = p.saturating_sub(1),
+        _ => {}
+    }
+    // php_array_iter_seek_current: move past uninitialized properties,
+    // backwards for end()/prev() (forward_direction is false there)
+    if n > 0 {
+        let step: isize = if op == b'p' || op == b'e' { -1 } else { 1 };
+        while p < n && entries[p].1.is_none() {
+            let np = p as isize + step;
+            if np < 0 || np as usize >= n {
+                p = n;
+                break;
+            }
+            p = np as usize;
+        }
+    }
+    o.pos.set(p as u32);
+    let entry = entries.get(p);
+    match op {
+        b'k' => entry
+            .and_then(|(k, v)| v.as_ref().map(|_| k.to_zval()))
+            .unwrap_or(Zval::Null),
+        _ => entry
+            .and_then(|(_, v)| v.clone())
+            .unwrap_or(Zval::Bool(false)),
+    }
+}
+
+fn current(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'c');
+    }
     ptr_op(a, b'c')
 }
-fn key(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn key(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'k');
+    }
     ptr_op(a, b'k')
 }
-fn next(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn next(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'n');
+    }
     ptr_op(a, b'n')
 }
-fn prev(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn prev(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'p');
+    }
     ptr_op(a, b'p')
 }
-fn reset(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn reset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'r');
+    }
     ptr_op(a, b'r')
 }
-fn end(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn end(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'e');
+    }
     ptr_op(a, b'e')
 }
 
@@ -2283,10 +2937,10 @@ fn array_multisort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         cols.last_mut().unwrap().1 = if n == 3 { 3 } else { 4 };
                         order_ok = false;
                     } else {
-                        vm.type_error(format!(
-                            "array_multisort(): Argument #{} must be an array or a sort flag that has not already been specified",
-                            i + 1
-                        ));
+                        vm.arg_type_error(
+                            i + 1,
+                            "must be an array or a sort flag that has not already been specified",
+                        );
                         return Zval::Null;
                     }
                 }
@@ -2295,28 +2949,20 @@ fn array_multisort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         cols.last_mut().unwrap().2 = n;
                         type_ok = false;
                     } else {
-                        vm.type_error(format!(
-                            "array_multisort(): Argument #{} must be an array or a sort flag that has not already been specified",
-                            i + 1
-                        ));
+                        vm.arg_type_error(
+                            i + 1,
+                            "must be an array or a sort flag that has not already been specified",
+                        );
                         return Zval::Null;
                     }
                 }
                 _ => {
-                    vm.value_error(format!(
-                        "array_multisort(): Argument #{} must be a valid sort flag",
-                        i + 1
-                    ));
+                    vm.arg_value_error(i + 1, "must be a valid sort flag");
                     return Zval::Null;
                 }
             },
             _ => {
-                let pname = if i == 0 { " ($array)" } else { "" };
-                vm.type_error(format!(
-                    "array_multisort(): Argument #{}{} must be an array or a sort flag",
-                    i + 1,
-                    pname
-                ));
+                vm.arg_type_error(i + 1, "must be an array or a sort flag");
                 return Zval::Null;
             }
         }

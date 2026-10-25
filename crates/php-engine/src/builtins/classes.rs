@@ -498,7 +498,7 @@ pub fn dim_write_fetch_hook(
         if !matches!(v.deref(), Zval::Obj(_)) {
             vm.notice(format!(
                 "Indirect modification of overloaded element of {} has no effect",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
         }
         return Some(v);
@@ -512,7 +512,7 @@ pub fn dim_write_fetch_hook(
         if vm.exception.is_none() && !matches!(v, Zval::Undef) {
             vm.notice(format!(
                 "Indirect modification of overloaded element of {} has no effect",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
         }
         return Some(v);

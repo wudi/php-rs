@@ -133,18 +133,20 @@ fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn strcoll(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let s1 = vm.zval_to_bytes_silent(&arg(a, 0));
     let s2 = vm.zval_to_bytes_silent(&arg(a, 1));
-    let (Ok(c1), Ok(c2)) = (
-        std::ffi::CString::new(s1.clone()),
-        std::ffi::CString::new(s2.clone()),
-    ) else {
+    Zval::Long(strcoll_bytes(&s1, &s2) as i64)
+}
+
+/// `strcoll` on byte strings (also used by SORT_LOCALE_STRING).
+pub(crate) fn strcoll_bytes(s1: &[u8], s2: &[u8]) -> i32 {
+    let (Ok(c1), Ok(c2)) = (std::ffi::CString::new(s1), std::ffi::CString::new(s2)) else {
         // strcoll() stops at an embedded NUL: compare those prefixes
         let p1: Vec<u8> = s1.iter().take_while(|&&c| c != 0).copied().collect();
         let p2: Vec<u8> = s2.iter().take_while(|&&c| c != 0).copied().collect();
-        return Zval::Long(crate::vm::ops::strcmp_norm(&p1, &p2) as i64);
+        return crate::vm::ops::strcmp_norm(&p1, &p2);
     };
     // reads the same process-global collation state setlocale writes
     let _guard = locale_lock();
-    Zval::Long(unsafe { libc::strcoll(c1.as_ptr(), c2.as_ptr()) } as i64)
+    unsafe { libc::strcoll(c1.as_ptr(), c2.as_ptr()) }
 }
 
 /// setlocale() mutates process-global libc state and is not thread-safe on

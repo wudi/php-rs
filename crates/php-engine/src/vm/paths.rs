@@ -1242,7 +1242,7 @@ impl Vm {
             Loc::Temp(t) => {
                 if !matches!(t, Zval::Obj(_)) {
                     if let Zval::Obj(o) = unsafe { &*p } {
-                        let cn = o.class_name().to_string_lossy();
+                        let cn = o.class_name().c_str();
                         self.notice(format!(
                             "Indirect modification of overloaded element of {cn} has no effect"
                         ));

@@ -535,7 +535,7 @@ impl Vm {
                 }
                 self.warn(format!(
                     "Object of class {} could not be converted to int",
-                    o.class_name().to_string_lossy()
+                    o.class_name().c_str()
                 ));
                 1
             }
@@ -555,7 +555,7 @@ impl Vm {
                 }
                 self.warn(format!(
                     "Object of class {} could not be converted to float",
-                    o.class_name().to_string_lossy()
+                    o.class_name().c_str()
                 ));
                 1.0
             }
@@ -1147,7 +1147,7 @@ impl Vm {
                     } else {
                         self.notice(format!(
                             "Object of class {} could not be converted to int",
-                            object.class_name().to_string_lossy()
+                            object.class_name().c_str()
                         ));
                         Long(1)
                     }
@@ -1160,7 +1160,7 @@ impl Vm {
                     } else {
                         self.notice(format!(
                             "Object of class {} could not be converted to float",
-                            object.class_name().to_string_lossy()
+                            object.class_name().c_str()
                         ));
                         Double(1.0)
                     }
@@ -1372,10 +1372,7 @@ impl Vm {
                 {
                     return Zval::Long(l + 1);
                 }
-                self.type_error(format!(
-                    "Cannot increment {}",
-                    o.class_name().to_string_lossy()
-                ));
+                self.type_error(format!("Cannot increment {}", o.class_name().c_str()));
                 Zval::Undef
             }
             Zval::Ref(r) => {
@@ -1438,10 +1435,7 @@ impl Vm {
                 {
                     return Zval::Long(l - 1);
                 }
-                self.type_error(format!(
-                    "Cannot decrement {}",
-                    o.class_name().to_string_lossy()
-                ));
+                self.type_error(format!("Cannot decrement {}", o.class_name().c_str()));
                 Zval::Undef
             }
             Zval::Ref(r) => {
@@ -1570,7 +1564,7 @@ fn convert_scalar_to_number_silent(v: &Zval) -> Zval {
 /// Type name used in "Unsupported operand types" (`zend_zval_type_name`).
 pub fn binop_type_name(v: &Zval) -> String {
     match v {
-        Zval::Obj(o) => o.class_name().to_string_lossy(),
+        Zval::Obj(o) => o.class_name().c_str(),
         Zval::Ref(r) => binop_type_name(&r.borrow()),
         v => v.type_name().to_string(),
     }
@@ -1579,7 +1573,7 @@ pub fn binop_type_name(v: &Zval) -> String {
 impl Zval {
     fn value_name_for_bwnot(&self) -> String {
         match self {
-            Zval::Obj(o) => o.class_name().to_string_lossy(),
+            Zval::Obj(o) => o.class_name().c_str(),
             v => v.type_name().to_string(),
         }
     }

@@ -1003,7 +1003,7 @@ fn cit_cache_error(vm: &mut Vm, this: &ZObj) -> bool {
             "BadMethodCallException",
             format!(
                 "{} does not use a full cache (see CachingIterator::__construct)",
-                this.class_name().to_string_lossy()
+                this.class_name().c_str()
             ),
         );
         return true;
@@ -1021,7 +1021,7 @@ fn caching_to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             "BadMethodCallException",
             format!(
                 "{} does not fetch string value (see CachingIterator::__construct)",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ),
         );
         return Zval::Null;
@@ -1755,7 +1755,7 @@ pub(crate) fn precheck(vm: &mut Vm, o: &ZObj) -> bool {
     if is_rii(o) && rii_uninit(o) {
         vm.plain_error(format!(
             "The {} instance wasn't initialized properly",
-            o.class_name().to_string_lossy()
+            o.class_name().c_str()
         ));
         return true;
     }
@@ -1816,7 +1816,7 @@ fn checked_rii(vm: &mut Vm) -> Option<ZObj> {
     if rii_uninit(&o) {
         vm.plain_error(format!(
             "The {} instance wasn't initialized properly",
-            o.class_name().to_string_lossy()
+            o.class_name().c_str()
         ));
         return None;
     }

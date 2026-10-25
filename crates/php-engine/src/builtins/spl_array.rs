@@ -671,7 +671,7 @@ pub(crate) fn read_dim_w(
         // reports like any other temporary result
         vm.notice(format!(
             "Indirect modification of overloaded element of {} has no effect",
-            o.class_name().to_string_lossy()
+            o.class_name().c_str()
         ));
         return Some(Zval::Undef);
     };
@@ -750,7 +750,7 @@ fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
         Zval::Long(_) | Zval::Str(_) => zval_to_key(&v),
         _ => {
             let ty = v.type_name();
-            let class = o.class_name().to_string_lossy();
+            let class = o.class_name().c_str();
             let msg = match ctx {
                 OffsetCtx::Isset => format!("Cannot access offset of type {ty} in isset or empty"),
                 OffsetCtx::Unset => format!("Cannot unset offset of type {ty} on {class}"),
@@ -852,18 +852,15 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) 
                     "InvalidArgumentException",
                     format!(
                         "Overloaded object of type {} is not compatible with {}",
-                        src.class_name().to_string_lossy(),
-                        o.class_name().to_string_lossy()
+                        src.class_name().c_str(),
+                        o.class_name().c_str()
                     ),
                 );
                 return;
             } else if src.ce().is_enum() {
                 vm.throw_error(
                     "InvalidArgumentException",
-                    format!(
-                        "Enums are not compatible with {}",
-                        o.class_name().to_string_lossy()
-                    ),
+                    format!("Enums are not compatible with {}", o.class_name().c_str()),
                 );
                 return;
             } else {
@@ -975,7 +972,7 @@ fn append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if let Store::Obj(_) = store(&o) {
         vm.plain_error(format!(
             "Cannot append properties to objects, use {}::offsetSet() instead",
-            o.class_name().to_string_lossy()
+            o.class_name().c_str()
         ));
         return Zval::Null;
     }

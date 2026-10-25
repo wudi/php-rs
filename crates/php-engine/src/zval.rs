@@ -13,6 +13,11 @@ use crate::resource::Resource;
 #[derive(Clone, Default)]
 pub struct ZStr(Rc<Vec<u8>>, bool);
 
+/// The bytes a `%s` conversion prints: everything before the first NUL.
+pub fn prefix_nul(b: &[u8]) -> &[u8] {
+    &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
+}
+
 impl ZStr {
     pub fn new(v: Vec<u8>) -> ZStr {
         // the interned empty string carries IS_STR_VALID_UTF8
@@ -55,6 +60,12 @@ impl ZStr {
     /// Lossy UTF-8 view for messages.
     pub fn to_string_lossy(&self) -> String {
         String::from_utf8_lossy(&self.0).into_owned()
+    }
+    /// A `%s` argument in a diagnostic: Zend prints the bytes up to the first
+    /// NUL (anonymous class names carry their file after one).
+    pub fn c_str(&self) -> String {
+        let end = self.0.iter().position(|&c| c == 0).unwrap_or(self.0.len());
+        String::from_utf8_lossy(&self.0[..end]).into_owned()
     }
     pub fn to_ascii_lowercase(&self) -> ZStr {
         if self.0.iter().any(|c| c.is_ascii_uppercase()) {
@@ -289,7 +300,7 @@ impl Zval {
         match self {
             Zval::Bool(true) => "true".into(),
             Zval::Bool(false) => "false".into(),
-            Zval::Obj(o) => o.class_name().to_string_lossy(),
+            Zval::Obj(o) => o.class_name().c_str(),
             Zval::Ref(r) => r.borrow().value_name(),
             v => v.type_name().into(),
         }
@@ -340,12 +351,7 @@ impl fmt::Debug for Zval {
             Zval::Double(d) => write!(f, "{d:?}"),
             Zval::Str(s) => write!(f, "{s:?}"),
             Zval::Arr(a) => write!(f, "array({})", a.len()),
-            Zval::Obj(o) => write!(
-                f,
-                "object({})#{}",
-                o.class_name().to_string_lossy(),
-                o.handle()
-            ),
+            Zval::Obj(o) => write!(f, "object({})#{}", o.class_name().c_str(), o.handle()),
             Zval::Ref(r) => write!(f, "&{:?}", &*r.borrow()),
             Zval::Resource(r) => write!(f, "resource({})", r.id),
         }

@@ -19,6 +19,9 @@ fn func_get_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         vm.plain_error("func_get_args() cannot be called from the global scope");
         return Zval::Null;
     }
+    if vm.forbid_dynamic_call() {
+        return Zval::Null;
+    }
     Zval::arr(vm.frame_args(fi))
 }
 
@@ -28,6 +31,9 @@ fn func_num_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         vm.plain_error("func_num_args() must be called from a function context");
         return Zval::Null;
     }
+    if vm.forbid_dynamic_call() {
+        return Zval::Long(-1);
+    }
     Zval::Long(vm.frames[fi].num_args as i64)
 }
 
@@ -35,6 +41,9 @@ fn func_get_arg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let fi = vm.caller_frame_idx();
     if vm.frames[fi].flags & crate::vm::fflags::MAIN != 0 || vm.frames[fi].func.name.is_empty() {
         vm.plain_error("func_get_arg() cannot be called from the global scope");
+        return Zval::Null;
+    }
+    if vm.forbid_dynamic_call() {
         return Zval::Null;
     }
     let n = crate::vm::ops::to_long(&arg(args, 0));
@@ -259,6 +268,9 @@ fn get_included_files(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn get_defined_vars(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    if vm.forbid_dynamic_call() {
+        return Zval::Null;
+    }
     Zval::arr(vm.frame_symbols(vm.caller_frame_idx()))
 }
 
@@ -401,7 +413,7 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
                 vm.warn(format!(
                     "Cannot bind method {}() to object of class {}, this will be an error in PHP 9",
                     crate::vm::errors::func_display_name(&func),
-                    t.class_name().to_string_lossy()
+                    t.class_name().c_str()
                 ));
                 return Zval::Null;
             }
@@ -511,7 +523,7 @@ fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 vm.warn(format!(
                     "Cannot bind method {}() to object of class {}, this will be an error in PHP 9",
                     crate::vm::errors::func_display_name(&func),
-                    new_this.class_name().to_string_lossy()
+                    new_this.class_name().c_str()
                 ));
                 return Zval::Null;
             }

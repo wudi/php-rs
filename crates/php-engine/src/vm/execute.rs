@@ -913,7 +913,7 @@ impl Vm {
             SendVal | SendVar | SendRef | SendVarEx => self.op_send(fi, op),
             CheckFuncArg => {}
             SendUnpack => self.op_send_unpack(fi, op),
-            SendArray => {}
+            SendArray => self.op_send_array(fi, op),
             CheckUndefArgs => {}
             DoFcall => self.op_do_fcall(fi, op),
             CallableConvert => self.op_callable_convert(fi, op),

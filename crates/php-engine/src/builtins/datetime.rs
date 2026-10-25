@@ -1360,7 +1360,7 @@ fn date_create_from_other(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         let msg = format!(
             "must be of type {want_name}, {} given",
-            src.class_name().to_string_lossy()
+            src.class_name().c_str()
         );
         vm.arg_error("TypeError", 1, &msg);
         return Zval::Null;

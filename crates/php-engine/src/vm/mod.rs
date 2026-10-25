@@ -60,6 +60,8 @@ pub mod fflags {
     /// `ZEND_ACC_CALL_VIA_TRAMPOLINE` frame (attribute newInstance): a dummy
     /// user frame carrying the file/line an internal caller fakes for the trace
     pub const TRAMPOLINE: u32 = 1 << 13;
+    /// `ZEND_CALL_DYNAMIC`: the callee was a value (`$f()`), not a name
+    pub const DYNAMIC: u32 = 1 << 14;
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.
@@ -349,6 +351,9 @@ pub struct Vm {
     pub resources: Vec<std::rc::Weak<crate::resource::Resource>>,
     /// `FG(default_context)`, created on first use
     pub default_context: Option<Zval>,
+    /// `auto_globals_jit` superglobals the compiler has referenced
+    /// (`zend_is_auto_global`): created when the main frame starts
+    jit_globals: std::cell::RefCell<Vec<Vec<u8>>>,
 }
 
 pub(crate) struct Env<'a> {
@@ -361,6 +366,9 @@ impl crate::compile::CompileEnv for Env<'_> {
     }
     fn function_exists(&self, lcname: &[u8]) -> bool {
         self.vm.functions.contains_key(lcname) || self.vm.builtin_fns.contains_key(lcname)
+    }
+    fn auto_global(&self, name: &[u8]) {
+        self.vm.activate_auto_global(name);
     }
     fn multibyte(&self) -> bool {
         self.vm
@@ -446,6 +454,7 @@ impl Vm {
             next_resource_id: 1,
             resources: Vec::new(),
             default_context: None,
+            jit_globals: std::cell::RefCell::new(Vec::new()),
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
         // not once per Vm. macOS's setlocale mutates shared libc state and
@@ -805,20 +814,27 @@ impl Vm {
     pub fn frame_symbols(&self, fi: usize) -> ZArray {
         let f = &self.frames[fi];
         let mut a = ZArray::new();
+        // Zend's main symbol table is one hash: CVs and dynamic names share
+        // its insertion order, so sort the merged entries by slot position
+        // (CVs first, then `sym`) is what the frames do here.
+        let mut entries: Vec<(crate::array::Key, Zval)> = Vec::new();
         if let Some(oa) = &f.oa {
             for (i, n) in oa.vars.iter().enumerate() {
                 let v = &f.slots[i];
                 if !v.is_undef() {
-                    a.set(crate::array::Key::Str(n.clone()), v.clone());
+                    entries.push((crate::array::Key::Str(n.clone()), v.clone()));
                 }
             }
         }
         if let Some(s) = &f.sym {
             for (k, v) in s.iter() {
                 if !v.is_undef() {
-                    a.set(k.clone(), v.clone());
+                    entries.push((k.clone(), v.clone()));
                 }
             }
+        }
+        for (k, v) in entries {
+            a.set(k, v);
         }
         a
     }
@@ -874,6 +890,7 @@ impl Vm {
                 f.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(f);
                 self.init_superglobals();
+                self.create_jit_globals();
                 // the engine's own footprint (compiler, stub tables, globals)
                 // is outside the counter, as Zend's persistent allocations are
                 crate::mem::calibrate();
@@ -921,6 +938,13 @@ impl Vm {
     /// php_hash_environment / php_register_server_variables for the CLI.
     fn init_superglobals(&mut self) {
         use crate::array::Key;
+        // php_build_argv runs before zend_activate_auto_globals, so argv/argc
+        // come first in $GLOBALS
+        let argv: Vec<Zval> = self.argv.iter().map(|a| Zval::Str(a.clone())).collect();
+        let argc = argv.len() as i64;
+        let argv = Zval::arr(ZArray::from_list(argv));
+        *self.var_slot(0, b"argv") = argv.clone();
+        *self.var_slot(0, b"argc") = Zval::Long(argc);
         for n in [&b"_GET"[..], b"_POST", b"_COOKIE", b"_FILES"] {
             *self.var_slot(0, n) = Zval::new_arr();
         }
@@ -943,8 +967,9 @@ impl Vm {
                 );
             }
         }
+        let env = Zval::arr(env);
         let mut server = if has(b'S') {
-            env.clone()
+            ZArray::clone(env.as_arr().unwrap())
         } else {
             ZArray::new()
         };
@@ -972,9 +997,6 @@ impl Vm {
             Key::from_bytes(b"REQUEST_TIME"),
             Zval::Long(now.as_secs() as i64),
         );
-        let argv: Vec<Zval> = self.argv.iter().map(|a| Zval::Str(a.clone())).collect();
-        let argc = argv.len() as i64;
-        let argv = Zval::arr(ZArray::from_list(argv));
         // register_argc_argv adds argv/argc to $_SERVER
         if has(b'S')
             && self
@@ -985,21 +1007,61 @@ impl Vm {
             server.set(Key::from_bytes(b"argv"), argv.clone());
             server.set(Key::from_bytes(b"argc"), Zval::Long(argc));
         }
-        // a letter that is off still yields an (empty) superglobal, as Zend's
-        // auto-global initialisation does
-        *self.var_slot(0, b"_ENV") = if has(b'E') {
-            Zval::arr(env)
-        } else {
-            Zval::new_arr()
-        };
-        *self.var_slot(0, b"_REQUEST") = Zval::new_arr();
+        // $_ENV and $_REQUEST are auto_globals_jit: created at the first
+        // compiled reference (activate_auto_global), not here
         *self.var_slot(0, b"_SERVER") = if has(b'S') {
             Zval::arr(server)
         } else {
             Zval::new_arr()
         };
-        *self.var_slot(0, b"argv") = argv;
-        *self.var_slot(0, b"argc") = Zval::Long(argc);
+    }
+
+    /// `zend_is_auto_global`: a jit auto-global is created at the first
+    /// compiled reference to it (main/php_variables.c, zend_compile.c:1974).
+    /// The CLI creates `$_SERVER` up front and `argv`/`argc` before that, so
+    /// those keep their order; `$_ENV`/`$_REQUEST` appear when first named.
+    pub fn activate_auto_global(&self, name: &[u8]) {
+        if !matches!(name, b"_ENV" | b"_REQUEST") {
+            return;
+        }
+        let mut pending = self.jit_globals.borrow_mut();
+        if !pending.iter().any(|n| n == name) {
+            pending.push(name.to_vec());
+        }
+    }
+
+    /// Create the superglobals the compiler saw referenced, in reference order
+    /// (main/php_variables.c:929 php_auto_globals_create_*).
+    pub(crate) fn create_jit_globals(&mut self) {
+        let pending: Vec<Vec<u8>> = std::mem::take(&mut *self.jit_globals.borrow_mut());
+        for name in pending {
+            let value = match name.as_slice() {
+                b"_ENV" => {
+                    let has = self
+                        .ini
+                        .get(b"variables_order".as_slice())
+                        .map(|v| v.to_vec())
+                        .unwrap_or_else(|| b"EGPCS".to_vec())
+                        .iter()
+                        .any(|c| c.to_ascii_uppercase() == b'E');
+                    let mut env = ZArray::new();
+                    if has {
+                        let _env = crate::builtins::errfuncs::env_lock();
+                        for (k, v) in std::env::vars_os() {
+                            use std::os::unix::ffi::OsStrExt;
+                            env.set(
+                                crate::array::Key::from_bytes(k.as_bytes()),
+                                Zval::Str(ZStr::from_slice(v.as_bytes())),
+                            );
+                        }
+                    }
+                    Zval::arr(env)
+                }
+                b"_REQUEST" => Zval::new_arr(),
+                _ => continue,
+            };
+            *self.var_slot(0, &name) = value;
+        }
     }
 
     /// Compile a file and list its opcodes (debugging aid).
@@ -1228,7 +1290,7 @@ impl Vm {
         // during shutdown (no current execute data) it is skipped with a warning.
         if d.flags & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED) != 0 {
             let vis = objects::visibility_str(d.flags);
-            let name = o.class_name().to_string_lossy().to_string();
+            let name = o.class_name().c_str().to_string();
             if self.in_shutdown {
                 // no current execute data: Zend warns and skips the destructor
                 self.error_at(
@@ -1366,6 +1428,35 @@ fn stack_size() -> usize {
         }
     }
     8 * 1024 * 1024
+}
+
+impl Vm {
+    /// `zend_call_stack_overflowed(EG(stack_limit))` followed by
+    /// `zend_call_stack_size_error`: recursive builtin helpers call this at
+    /// entry and stop when it reports true.
+    /// `zend_forbid_dynamic_call`: extract()/compact()/func_get_args() and
+    /// friends reach into the caller's variables, which a `$f()` call cannot
+    /// name (zend_API.h:901).
+    pub fn forbid_dynamic_call(&mut self) -> bool {
+        let Some(f) = self.frames.last() else {
+            return false;
+        };
+        if f.flags & fflags::DYNAMIC == 0 {
+            return false;
+        }
+        let name = crate::vm::errors::func_display_name(&f.func);
+        self.throw_error("Error", &format!("Cannot call {name}() dynamically"));
+        true
+    }
+
+    pub fn stack_overflow(&mut self) -> bool {
+        if self.stack_limit != 0 && stack_position() <= self.stack_limit {
+            stack_size_error(self);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// `zend_call_stack_size_error`: throws the "Maximum call stack size" Error.

@@ -77,7 +77,7 @@ fn get_trace_as_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         _ => {
             vm.type_error(format!(
                 "{}::getTraceAsString(): Return value must be of type string, null returned",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             Zval::Null
         }
