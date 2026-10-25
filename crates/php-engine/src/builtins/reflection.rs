@@ -6459,6 +6459,36 @@ pub static REFLECTION_ENUM_UNIT_CASE: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+/// `ReflectionZendExtension::__construct`: no zend extension is loaded, so
+/// every name (NUL bytes included) is reported as missing.
+fn rzendext_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let name = match arg(args, 0) {
+        Zval::Str(s) => s,
+        v => {
+            vm.arg_error(
+                "TypeError",
+                1,
+                &format!("must be of type string, {} given", v.value_name()),
+            );
+            return Zval::Null;
+        }
+    };
+    vm.throw_error_bytes(
+        "ReflectionException",
+        &[b"Zend Extension \"", name.as_bytes(), b"\" does not exist"].concat(),
+    );
+    Zval::Null
+}
+pub static REFLECTION_ZEND_EXTENSION: BuiltinClass = BuiltinClass {
+    name: "reflectionzendextension",
+    methods: &[("__construct", rzendext_construct)],
+    create: Some(create),
+    no_new: false,
+    no_clone: true,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
 pub static REFLECTION_REFERENCE: BuiltinClass = BuiltinClass {
     name: "reflectionreference",
     methods: &[
