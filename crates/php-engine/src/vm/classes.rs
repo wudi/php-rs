@@ -164,9 +164,22 @@ impl Vm {
                     }
                 };
                 if pc.is_interface() {
+                    // an interface may extend another interface
+                    if decl.kind != php_ast::ClassKind::Interface {
+                        self.link_error(
+                            format!(
+                                "Class {} cannot extend interface {}",
+                                name.to_string_lossy(),
+                                pc.name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                } else if decl.kind == php_ast::ClassKind::Interface {
                     self.link_error(
                         format!(
-                            "Class {} cannot extend interface {}",
+                            "Interface {} cannot extend class {}",
                             name.to_string_lossy(),
                             pc.name.to_string_lossy()
                         ),
@@ -231,9 +244,15 @@ impl Vm {
         let mut ifaces: Vec<Rc<ClassEntry>> = Vec::new();
         let mut iface_names = decl.interfaces.clone();
         if decl.kind == php_ast::ClassKind::Enum {
-            iface_names.insert(0, ZStr::from("UnitEnum"));
-            if decl.enum_backing != 0 {
-                iface_names.insert(1, ZStr::from("BackedEnum"));
+            // `zend_enum_add_interfaces`: UnitEnum/BackedEnum go last
+            if decl.flags & cflags::INTERNAL != 0 && decl.enum_backing != 0 {
+                // `zend_register_internal_enum` implements BackedEnum only
+                iface_names.push(ZStr::from("BackedEnum"));
+            } else {
+                iface_names.push(ZStr::from("UnitEnum"));
+                if decl.enum_backing != 0 {
+                    iface_names.push(ZStr::from("BackedEnum"));
+                }
             }
         }
         for iname in &iface_names {
@@ -270,15 +289,6 @@ impl Vm {
                 };
                 self.link_error(msg, decl);
                 return None;
-            }
-            if decl.kind == php_ast::ClassKind::Enum
-                && !iface_names[..2.min(iface_names.len())]
-                    .iter()
-                    .any(|n| n == iname)
-            {
-                if ic.lcname.as_bytes() == b"unitenum" || ic.lcname.as_bytes() == b"backedenum" {
-                    // implicit
-                }
             }
             if ifaces.iter().any(|x| x.id == ic.id) {
                 self.link_error(
@@ -372,13 +382,18 @@ impl Vm {
             b.methods = p.methods.clone();
             b.interfaces = p.interfaces.clone();
         }
+        // `zend_do_inherit_interfaces`: an internal class appends the parent's
+        // interface list in reverse
+        if decl.flags & cflags::INTERNAL != 0 {
+            b.interfaces.reverse();
+        }
 
         // own properties (enums get readonly `name` / `value`)
         let mut own_props: Vec<(crate::compile::PropDecl, Option<ZStr>)> = Vec::new();
         if decl.kind == php_ast::ClassKind::Enum {
             let mk = |n: &str, ty: crate::types::TypeDecl| crate::compile::PropDecl {
                 name: ZStr::from(n),
-                flags: acc::PUBLIC | acc::READONLY,
+                flags: acc::PUBLIC | acc::PROTECTED_SET | acc::READONLY,
                 ty: Some(ty),
                 default: None,
                 hooks: [None, None],
@@ -570,6 +585,22 @@ impl Vm {
             } else if !reuse {
                 slot = b.slots.len() as u32;
             }
+            let mut hooks = rebind_hooks(&pd.hooks, id);
+            // `inherit_property_hook`: a redeclared property without a hook of
+            // some kind inherits the parent's
+            if let Some(pi) = &parent_info {
+                if pi.flags & (acc::PRIVATE | acc::CHANGED) == 0 {
+                    for (i, h) in hooks.iter_mut().enumerate() {
+                        if h.is_none() {
+                            if let Some(ph) = &pi.hooks[i] {
+                                let mut nf = (**ph).clone();
+                                nf.scope = Some(id);
+                                *h = Some(Rc::new(nf));
+                            }
+                        }
+                    }
+                }
+            }
             let info = Rc::new(PropInfo {
                 name: pd.name.clone(),
                 flags,
@@ -578,7 +609,7 @@ impl Vm {
                 ce: id,
                 has_default: pd.default.is_some(),
                 default: pd.default.clone(),
-                hooks: rebind_hooks(&pd.hooks, id),
+                hooks,
                 attrs: pd.attrs.clone(),
                 doc: pd.doc.clone(),
             });
@@ -590,6 +621,11 @@ impl Vm {
                 }
             }
             b.props.insert(pd.name.clone(), info);
+        }
+        // `properties_info` is child-first (own props, then inherited ones);
+        // an internal class declares its own props after inheriting
+        if decl.flags & cflags::INTERNAL == 0 {
+            b.props = own_first(b.props, |p: &Rc<PropInfo>| p.ce == id);
         }
 
         // own constants (+ interface constants)
@@ -628,6 +664,8 @@ impl Vm {
                     return None;
                 }
             }
+            // an override takes the declaration's slot, not the inherited one
+            b.consts.shift_remove(&c.name);
             b.consts.insert(
                 c.name.clone(),
                 Rc::new(ClassConst {
@@ -663,7 +701,7 @@ impl Vm {
                     ce: id,
                     ty: None,
                     attrs: case.attrs.clone(),
-                    doc: None,
+                    doc: case.doc.clone(),
                 }),
             );
         }
@@ -725,16 +763,46 @@ impl Vm {
                 if pf.flags & acc::PRIVATE != 0 && pf.scope.is_some_and(|s| s != id) {
                     let mut f2 = (*f).clone();
                     f2.flags |= acc::CHANGED;
+                    // an override takes its declaration slot, not the inherited one
+                    b.methods.shift_remove(&lc);
                     b.methods.insert(lc, Rc::new(f2));
                     continue;
                 }
             }
+            b.methods.shift_remove(&lc);
             b.methods.insert(lc, f);
         }
 
-        // interfaces: constants and methods
+        // a class with its own `__toString` implements Stringable: appended at
+        // compile time for user classes (`add_stringable_interface`), inserted
+        // first for internal ones (`do_register_internal_class`)
+        let own_tostring = decl
+            .methods
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(b"__tostring"));
+        if own_tostring
+            && decl.kind != php_ast::ClassKind::Trait
+            && !name.eq_ignore_ascii_case(b"Stringable")
+            && let Some(si) = self.find_class(b"Stringable")
+        {
+            if decl.flags & cflags::INTERNAL != 0 {
+                if !b.interfaces.iter().any(|y| y.id == si.id) {
+                    b.interfaces.insert(0, si);
+                }
+            } else if !ifaces.iter().any(|y| y.id == si.id) {
+                ifaces.push(si);
+            }
+        }
+
+        // `zend_do_implement_interfaces`: declared interfaces first (parent
+        // interfaces were copied above), then each one's ancestors in reverse
         for ic in &ifaces {
-            for x in std::iter::once(ic.clone()).chain(ic.interfaces.iter().cloned()) {
+            if !b.interfaces.iter().any(|y| y.id == ic.id) {
+                b.interfaces.push(ic.clone());
+            }
+        }
+        for ic in &ifaces {
+            for x in ic.interfaces.iter().rev() {
                 if !b.interfaces.iter().any(|y| y.id == x.id) {
                     b.interfaces.push(x.clone());
                 }
@@ -775,21 +843,8 @@ impl Vm {
             }
         }
 
-        // `add_stringable_interface`: declaring __toString() adds Stringable
-        // (traits do not; an importing class picks it up from its methods)
-        if decl.kind != php_ast::ClassKind::Trait
-            && b.methods.contains_key(&b"__tostring"[..])
-            && !b
-                .interfaces
-                .iter()
-                .any(|i| i.lcname.as_bytes() == b"stringable")
-        {
-            if let Some(sc) = self.find_class(b"Stringable") {
-                b.interfaces.push(sc);
-            }
-        }
-
-        // enum builtin methods
+        // enum builtin methods; `zend_register_internal_enum` registers them
+        // before the interfaces are implemented, so they come first
         if decl.kind == php_ast::ClassKind::Enum {
             crate::builtins::enums::add_enum_methods(
                 self,
@@ -797,6 +852,14 @@ impl Vm {
                 id,
                 decl.enum_backing != 0,
             );
+            if decl.flags & cflags::INTERNAL != 0 {
+                for n in ["cases", "from", "tryfrom"] {
+                    let k = ZStr::from(n);
+                    if let Some(f) = b.methods.shift_remove(&k) {
+                        b.methods.insert(k, f);
+                    }
+                }
+            }
         }
 
         // abstract checks
@@ -895,6 +958,14 @@ impl Vm {
         {
             flags |= cflags::NO_DYNAMIC_PROPERTIES;
         }
+        // Zend's function_table / constants_table are child-first: inherited
+        // entries are appended after the class's own. An internal class
+        // declares its constants after `zend_do_inheritance`, so its inherited
+        // entries keep the earlier slot instead.
+        b.methods = own_first(b.methods, |f: &Rc<Func>| f.scope == Some(id));
+        if decl.flags & cflags::INTERNAL == 0 {
+            b.consts = own_first(b.consts, |c: &Rc<ClassConst>| c.ce == id);
+        }
         let magic = build_magic(&b.methods);
         let n_slots = b.slots.len();
         let builtin = own_builtin.or(match &parent {
@@ -906,6 +977,35 @@ impl Vm {
                 .iter()
                 .find_map(|i| i.builtin.filter(|b| b.inherit_to_implementors))
         });
+        // `as` aliases, as `getTraitAliases` reports them: alias => Trait::method
+        let mut trait_aliases: Vec<(ZStr, ZStr)> = Vec::new();
+        for r in &decl.trait_rules {
+            if let TraitRule::Alias {
+                trait_name,
+                method,
+                alias: Some(alias),
+                ..
+            } = r
+            {
+                let owner = match trait_name {
+                    Some(tn) => Some(tn.clone()),
+                    // no trait named: the first used trait declaring the method
+                    None => traits
+                        .iter()
+                        .find(|t| {
+                            t.methods
+                                .contains_key(method.to_ascii_lowercase().as_bytes())
+                        })
+                        .map(|t| t.name.clone()),
+                };
+                if let Some(owner) = owner {
+                    trait_aliases.push((
+                        alias.clone(),
+                        [owner.as_bytes(), b"::", method.as_bytes()].concat().into(),
+                    ));
+                }
+            }
+        }
         let ce = Rc::new(ClassEntry {
             id,
             name: name.clone(),
@@ -915,6 +1015,7 @@ impl Vm {
             interfaces: b.interfaces,
             direct_interfaces: decl.interfaces.clone(),
             traits,
+            trait_aliases,
             consts: b.consts,
             props: b.props,
             slots: b.slots,
@@ -1382,7 +1483,9 @@ impl Vm {
             }
             let v = match &info.default {
                 None => {
-                    if info.ty.is_none() && !info.has_hooks() {
+                    // a backed untyped property defaults to null, even when
+                    // hooked (`zend_verify_hooked_property`)
+                    if info.ty.is_none() && !info.is_virtual() {
                         Zval::Null
                     } else {
                         Zval::Undef
@@ -1472,25 +1575,9 @@ impl Vm {
 
     /// `zend_deprecated_class_constant` for a `#[\Deprecated]` constant.
     fn deprecated_class_constant(&mut self, c: &ClassConst, name: &[u8]) {
-        let Some(a) = c
-            .attrs
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
-        else {
+        let Some((since, message)) = deprecation_suffix(&c.attrs) else {
             return;
         };
-        let mut since = String::new();
-        let mut message = String::new();
-        for (i, (k, v)) in a.args.iter().enumerate() {
-            let CExpr::Lit(Zval::Str(s)) = v else {
-                continue;
-            };
-            match (k.as_ref().map(|k| k.to_string_lossy()).as_deref(), i) {
-                (Some("since"), _) | (None, 1) => since = s.to_string_lossy(),
-                (Some("message"), _) | (None, 0) => message = s.to_string_lossy(),
-                _ => {}
-            }
-        }
         let mut msg = format!(
             "Constant {}::{} is deprecated",
             class_by_id(c.ce).name.to_string_lossy(),
@@ -1524,9 +1611,22 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         silent: bool,
     ) -> Option<Zval> {
+        self.class_constant_named(ce, name, scope, silent, &ce.name)
+    }
+
+    /// The same, with the text an "Undefined constant" error names: a
+    /// const-expression fetch reports the class as written, not resolved.
+    pub(crate) fn class_constant_named(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+        silent: bool,
+        shown: &[u8],
+    ) -> Option<Zval> {
         let Some(c) = ce.consts.get(name).cloned() else {
             let mut m = b"Undefined constant ".to_vec();
-            m.extend_from_slice(&ce.name);
+            m.extend_from_slice(shown);
             m.extend_from_slice(b"::");
             m.extend_from_slice(name);
             self.throw_error_bytes("Error", &m);
@@ -1539,7 +1639,7 @@ impl Vm {
                 self.plain_error(format!(
                     "Cannot access {} constant {}::{}",
                     super::objects::visibility_str(c.flags),
-                    ce.name.to_string_lossy(),
+                    String::from_utf8_lossy(shown),
                     String::from_utf8_lossy(name)
                 ));
                 return None;
@@ -1614,6 +1714,22 @@ impl Vm {
     }
 }
 
+/// Zend appends inherited members after the class's own, so a listing walks
+/// own entries first (in declaration order) then the inherited ones.
+fn own_first<T>(map: IndexMap<ZStr, T>, own: impl Fn(&T) -> bool) -> IndexMap<ZStr, T> {
+    let mut mine = IndexMap::with_capacity(map.len());
+    let mut rest = Vec::new();
+    for (k, v) in map {
+        if own(&v) {
+            mine.insert(k, v);
+        } else {
+            rest.push((k, v));
+        }
+    }
+    mine.extend(rest);
+    mine
+}
+
 fn vis_rank(flags: u32) -> u8 {
     if flags & acc::PRIVATE != 0 {
         2
@@ -1665,4 +1781,25 @@ pub(crate) fn build_magic(methods: &IndexMap<ZStr, Rc<Func>>) -> Magic {
 #[allow(dead_code)]
 fn _unused(c: &ClassEntry) -> &'static str {
     kind_name_cap(c)
+}
+
+/// `get_deprecation_suffix_from_attribute`: `(since, message)` of a
+/// `#[\Deprecated]` attribute; `None` when the attribute is absent.
+pub(crate) fn deprecation_suffix(attrs: &[crate::func::AttrDecl]) -> Option<(String, String)> {
+    let a = attrs
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))?;
+    let mut since = String::new();
+    let mut message = String::new();
+    for (i, (k, v)) in a.args.iter().enumerate() {
+        let CExpr::Lit(Zval::Str(s)) = v else {
+            continue;
+        };
+        match (k.as_ref().map(|k| k.to_string_lossy()).as_deref(), i) {
+            (Some("since"), _) | (None, 1) => since = s.to_string_lossy(),
+            (Some("message"), _) | (None, 0) => message = s.to_string_lossy(),
+            _ => {}
+        }
+    }
+    Some((since, message))
 }

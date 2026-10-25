@@ -24,6 +24,43 @@ pub fn class_stub(lcname: &[u8]) -> Option<&'static str> {
         .map(|i| CLASS_STUBS[i].1)
 }
 
+/// Extension name a builtin class/function belongs to (`Core`, `standard`,
+/// `Reflection`, ...), as `zend_module_entry.name` reports it.
+pub fn module_name(lcname: &[u8]) -> Option<&'static str> {
+    let k = std::str::from_utf8(lcname).ok()?;
+    let i = MODULES.binary_search_by(|(n, _)| (*n).cmp(k)).ok()?;
+    Some(MODULES[i].1)
+}
+
+/// Every extension module name present in the stub set (`ReflectionExtension`).
+pub fn module_names() -> &'static [&'static str] {
+    MODULE_NAMES
+}
+
+/// Extension a top-level stub constant belongs to.
+pub fn const_module(name: &[u8]) -> Option<&'static str> {
+    // CONST_MODULES keeps declaration order (ReflectionExtension listing), so
+    // it is not sorted by name: scan it
+    let k = std::str::from_utf8(name).ok()?;
+    CONST_MODULES.iter().find(|(n, _)| *n == k).map(|(_, m)| *m)
+}
+
+/// Builtin classes in stub declaration order (the order `ReflectionExtension`
+/// lists them in).
+pub fn class_order() -> &'static [&'static str] {
+    CLASS_ORDER
+}
+
+/// Builtin functions in stub declaration order (lowercase names).
+pub fn func_order() -> &'static [&'static str] {
+    FUNC_ORDER
+}
+
+/// Builtin constants in stub declaration order.
+pub fn const_order() -> &'static [(&'static str, &'static str)] {
+    CONST_MODULES
+}
+
 /// Classes whose stub docblock says `@not-serializable`.
 pub fn is_not_serializable(lcname: &[u8]) -> bool {
     std::str::from_utf8(lcname).is_ok_and(|k| NOT_SERIALIZABLE.binary_search(&k).is_ok())

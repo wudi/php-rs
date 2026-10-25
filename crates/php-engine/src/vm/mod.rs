@@ -57,6 +57,9 @@ pub mod fflags {
     pub const FIBER_ENTRY: u32 = 1 << 11;
     /// ... whose resumer is not linked (fiber being destroyed)
     pub const FIBER_UNLINKED: u32 = 1 << 12;
+    /// `ZEND_ACC_CALL_VIA_TRAMPOLINE` frame (attribute newInstance): a dummy
+    /// user frame carrying the file/line an internal caller fakes for the trace
+    pub const TRAMPOLINE: u32 = 1 << 13;
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.
@@ -213,6 +216,13 @@ pub struct Constant {
     pub value: Zval,
     /// defined by the engine (persistent) vs user
     pub internal: bool,
+    /// declared name with the namespace part canonicalized (the hashtable key
+    /// lowercases it; `ReflectionConstant::getName` needs the real spelling)
+    pub name: ZStr,
+    /// `zend_constant.filename`: the file a user constant was defined in
+    pub filename: Option<ZStr>,
+    /// `zend_constant.attributes`
+    pub attrs: Vec<crate::func::AttrDecl>,
 }
 
 /// Output buffer level (`ob_start`).
@@ -240,6 +250,10 @@ pub struct Vm {
     pub constant_order: Vec<ZStr>,
     /// evaluating a builtin class's constant AST: constant fetches are silent
     pub const_eval_silent: bool,
+    /// `EG(filename_override)`/`EG(lineno_override)` while a class constant or
+    /// property default is evaluated (zend_ast.c:569): exceptions raised there
+    /// report the declaring file and the AST's own line
+    pub const_expr_loc: Option<(ZStr, u32)>,
     pub exception: Option<ZObj>,
     /// exit() was called: unwinding
     pub exiting: bool,
@@ -316,8 +330,10 @@ pub struct Vm {
     pub pending_builtin: Option<&'static crate::builtins::BuiltinClass>,
     /// next id handed out by `resource::make_resource` (ids start at 1)
     pub next_resource_id: i64,
-    /// `EG(regular_list)`: every live resource, in handle order
-    pub live_resources: Vec<std::rc::Weak<crate::resource::Resource>>,
+    /// every resource ever made, in handle order, for `get_resources()` and
+    /// the shutdown close: closed ones stay here as a weak ref that no longer
+    /// upgrades
+    pub resources: Vec<std::rc::Weak<crate::resource::Resource>>,
     /// `FG(default_context)`, created on first use
     pub default_context: Option<Zval>,
 }
@@ -367,6 +383,7 @@ impl Vm {
             constants: HashMap::new(),
             constant_order: Vec::new(),
             const_eval_silent: false,
+            const_expr_loc: None,
             exception: None,
             exiting: false,
             exit_status: 0,
@@ -414,7 +431,7 @@ impl Vm {
             main_finished: false,
             pending_builtin: None,
             next_resource_id: 1,
-            live_resources: Vec::new(),
+            resources: Vec::new(),
             default_context: None,
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
@@ -525,8 +542,31 @@ impl Vm {
 
     /// `zend_deprecated_constant` at the current location.
     pub fn deprecated_constant(&mut self, name: &[u8]) {
-        let Some((since, message)) = crate::builtins::stubs::deprecated_const(name) else {
-            return;
+        let entry = self
+            .constants
+            .get(name)
+            .or_else(|| {
+                name.iter().rposition(|&c| c == b'\\').and_then(|p| {
+                    let mut k = name[..p].to_ascii_lowercase();
+                    k.extend_from_slice(&name[p..]);
+                    self.constants.get(k.as_slice())
+                })
+            })
+            .cloned();
+        let (since, message, user) = match &entry {
+            Some(c) => {
+                let Some((since, message)) = crate::vm::classes::deprecation_suffix(&c.attrs)
+                else {
+                    return;
+                };
+                (since, message, !c.internal)
+            }
+            None => {
+                let Some((since, message)) = crate::builtins::stubs::deprecated_const(name) else {
+                    return;
+                };
+                (since.to_string(), message.to_string(), false)
+            }
         };
         let mut msg = b"Constant ".to_vec();
         msg.extend_from_slice(name);
@@ -540,7 +580,12 @@ impl Vm {
             msg.extend_from_slice(message.as_bytes());
         }
         let (file, line) = self.current_location();
-        self.error_at_bytes(crate::vm::errors::E::DEPRECATED, &msg, file, line);
+        let level = if user {
+            crate::vm::errors::E::USER_DEPRECATED
+        } else {
+            crate::vm::errors::E::DEPRECATED
+        };
+        self.error_at_bytes(level, &msg, file, line);
     }
 
     pub fn lookup_constant(&mut self, name: &[u8], silent: bool) -> Option<Zval> {
@@ -568,19 +613,41 @@ impl Vm {
     }
 
     pub fn define_constant(&mut self, name: ZStr, value: Zval, internal: bool) -> bool {
+        self.define_constant_ex(name, value, internal, Vec::new())
+    }
+
+    /// `zend_register_constant`: the namespace part of the key is lowercased,
+    /// the constant's own name keeps its case.
+    pub fn define_constant_ex(
+        &mut self,
+        name: ZStr,
+        value: Zval,
+        internal: bool,
+        attrs: Vec<crate::func::AttrDecl>,
+    ) -> bool {
         let key = match name.iter().rposition(|&c| c == b'\\') {
             Some(p) => {
                 let mut k = name[..p].to_ascii_lowercase();
                 k.extend_from_slice(&name[p..]);
                 ZStr::new(k)
             }
-            None => name,
+            None => name.clone(),
         };
         if self.constants.contains_key(&key) {
             return false;
         }
+        let filename = (!internal).then(|| self.current_location().0);
         self.constant_order.push(key.clone());
-        self.constants.insert(key, Constant { value, internal });
+        self.constants.insert(
+            key,
+            Constant {
+                value,
+                internal,
+                name,
+                filename,
+                attrs,
+            },
+        );
         true
     }
 
@@ -631,14 +698,23 @@ impl Vm {
         !matches!(v, b"" | b"0" | b"off" | b"Off" | b"false" | b"no" | b"none")
     }
 
-    /// Current file and line (of the innermost user frame).
-    pub fn current_location(&self) -> (ZStr, u32) {
+    /// The innermost user frame's file and line (`zend_get_executed_filename`).
+    pub fn executed_location(&self) -> (ZStr, u32) {
         match self.user_frame_idx() {
             Some(i) => {
                 let f = &self.frames[i];
                 (f.oa.as_ref().unwrap().filename.clone(), f.line())
             }
             None => (self.main_file.clone(), 0),
+        }
+    }
+
+    /// Current file and line, honoring `EG(filename_override)` /
+    /// `EG(lineno_override)` while a constant expression is evaluated.
+    pub fn current_location(&self) -> (ZStr, u32) {
+        match &self.const_expr_loc {
+            Some((f, l)) => (f.clone(), *l),
+            None => self.executed_location(),
         }
     }
 
@@ -950,8 +1026,42 @@ impl Vm {
             self.call_global_destructors();
         }
         self.ob_end_all();
+        // zend_shutdown_executor_values closes every resource in reverse
+        // insertion order (zend_execute_API.c:277): a stream's write chain is
+        // flushed and its user filters run their closing flush + onClose()
+        self.close_resources();
         use std::io::Write;
         let _ = self.out.flush();
+    }
+
+    /// `zend_close_rsrc_list`: the resource list, newest first.
+    fn close_resources(&mut self) {
+        let list: Vec<_> = std::mem::take(&mut self.resources);
+        for w in list.into_iter().rev() {
+            let Some(r) = w.upgrade() else { continue };
+            if r.is_closed() {
+                continue;
+            }
+            // the borrow must not outlive this block: close_stream borrows again
+            let filter = {
+                let k = r.kind.borrow();
+                match &*k {
+                    crate::resource::ResourceKind::Stream(_) => None,
+                    crate::resource::ResourceKind::Filter(f) => Some(f.clone()),
+                    _ => continue,
+                }
+            };
+            match filter {
+                Some(f) => {
+                    *r.kind.borrow_mut() = crate::resource::ResourceKind::Closed;
+                    crate::builtins::filters::close_user(self, &f);
+                }
+                None => crate::builtins::streams::close_stream(self, &r, true),
+            }
+            if self.bailout {
+                break;
+            }
+        }
     }
 
     pub fn run_shutdown_functions(&mut self) {

@@ -587,8 +587,11 @@ impl Vm {
                             keep: Vec::new(),
                         }
                     }
-                    PathBase::Static(cell, _) => {
+                    PathBase::Static(cell, info) => {
                         let p = cell.as_ptr();
+                        // `zend_fetch_reference`: the ref keeps the typed
+                        // property as a source so writes are checked
+                        self.ref_prop = Some(info);
                         WLoc {
                             loc: Loc::Ptr(p),
                             keep: vec![Keep::Cell(cell)],
@@ -733,9 +736,34 @@ impl Vm {
 
     /// Make the location of the pending path a reference.
     pub(crate) fn path_make_ref(&mut self, fi: usize) -> Option<ZRef> {
+        self.ref_prop = None;
         let w = self.resolve_path_for_ref_target(fi, FetchMode::Ref);
+        let info = self.ref_prop.take();
         match w.loc {
-            Loc::Ptr(p) => Some(super::make_ref(unsafe { &mut *p })),
+            Loc::Ptr(p) => {
+                if let Some(info) = &info
+                    && let Some(t) = &info.ty
+                    && unsafe { &*p }.is_undef()
+                    && !t.allows_null()
+                {
+                    // `ZEND_FETCH_REF` refuses an uninitialized non-nullable
+                    // typed static
+                    self.plain_error(format!(
+                        "Cannot access uninitialized non-nullable property {}::${} by reference",
+                        crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                        info.name.to_string_lossy()
+                    ));
+                    return None;
+                }
+                let r = super::make_ref(unsafe { &mut *p });
+                if let Some(info) = info
+                    && info.ty.is_some()
+                    && !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, &info))
+                {
+                    r.0.sources.borrow_mut().push(info);
+                }
+                Some(r)
+            }
             Loc::Temp(v) => Some(ZRef::new(v)),
             Loc::Stop => Some(ZRef::new(Zval::Null)),
             Loc::Err => None,

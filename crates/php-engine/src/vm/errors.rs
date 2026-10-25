@@ -370,6 +370,18 @@ impl Vm {
         ignore_args: bool,
     ) -> ZArray {
         let mut out = ZArray::new();
+        // zend_builtin_functions.c:1930: the const-expression override adds a
+        // fake frame for the point the evaluation was triggered from
+        if let Some((ofile, oline)) = self.const_expr_loc.clone() {
+            let (file, line) = self.executed_location();
+            if file != ofile || line != oline {
+                let mut frame = ZArray::new();
+                frame.set(Key::from("file"), Zval::Str(file));
+                frame.set(Key::from("line"), Zval::Long(line as i64));
+                frame.set(Key::from("function"), Zval::from("[constant expression]"));
+                out.push(Zval::arr(frame));
+            }
+        }
         let n = self.frames.len();
         if n == 0 {
             return out;
@@ -416,9 +428,27 @@ impl Vm {
                     frame.set(Key::from("file"), Zval::Str(file));
                     frame.set(Key::from("line"), Zval::Long(p.line() as i64));
                 }
+                // the trampoline dummy frame reports its synthetic line
+                Some(p) if p.flags & fflags::TRAMPOLINE != 0 => {
+                    let file =
+                        p.oa.as_ref()
+                            .map(|oa| oa.filename.clone())
+                            .unwrap_or_default();
+                    filename = Some(file.clone());
+                    frame.set(Key::from("file"), Zval::Str(file));
+                    frame.set(Key::from("line"), Zval::Long(p.call_line as i64));
+                }
                 _ => {}
             }
             let func = &call.func;
+            // the trampoline dummy frame only carries the caller file/line
+            if call.flags & fflags::TRAMPOLINE != 0 {
+                if idx == 0 {
+                    break;
+                }
+                idx -= 1;
+                continue;
+            }
             let is_pseudo = call.flags & (fflags::INCLUDE | fflags::EVAL | fflags::MAIN) != 0;
             if !is_pseudo {
                 frame.set(Key::from("function"), Zval::Str(func_trace_name(func)));

@@ -116,6 +116,8 @@ pub struct ClassEntry {
     /// interfaces named in the declaration (for reflection order)
     pub direct_interfaces: Vec<ZStr>,
     pub traits: Vec<Rc<ClassEntry>>,
+    /// `as` aliases: alias => "Trait::method" (declaration order)
+    pub trait_aliases: Vec<(ZStr, ZStr)>,
     pub consts: IndexMap<ZStr, Rc<ClassConst>>,
     /// instance and static properties by name
     pub props: IndexMap<ZStr, Rc<PropInfo>>,
@@ -159,6 +161,7 @@ impl ClassEntry {
             interfaces: Vec::new(),
             direct_interfaces: Vec::new(),
             traits: Vec::new(),
+            trait_aliases: Vec::new(),
             consts: IndexMap::new(),
             props: IndexMap::new(),
             slots: Vec::new(),

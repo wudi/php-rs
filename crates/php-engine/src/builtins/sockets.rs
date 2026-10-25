@@ -107,6 +107,9 @@ fn make_stream(
             buffered: false,
             context,
             persistent,
+            read_filters: Vec::new(),
+            write_filters: Vec::new(),
+            chunk_size: crate::resource::CHUNK_SIZE,
         }),
     )
 }
@@ -285,6 +288,15 @@ fn mark_tls(v: &Zval) {
 }
 
 /// `stream_socket_client` (streamsfuncs.c).
+/// `socket.tcp_nodelay` from the stream context (xp_socket.c:813): only the
+/// tcp transport honours it.
+fn nodelay(ctx: &Option<Zval>) -> bool {
+    ctx.as_ref().is_some_and(|c| {
+        crate::builtins::context::get_option_deref(c, "socket", "tcp_nodelay")
+            .is_some_and(|v| crate::vm::ops::truthy(&v))
+    })
+}
+
 fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let addr = vm.zval_to_bytes_silent(&arg(args, 0));
     let timeout = timeout_or_default(args, 3);
@@ -306,7 +318,7 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         Some(ctx)
     };
-    let shown = shown_name(&addr);
+    let shown = quoted_name(&addr);
     let (fam, tls, rest) = match split_tls(&addr) {
         Ok(x) => x,
         Err(e) => {
@@ -334,7 +346,7 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     // unix paths are the whole remainder (xp_socket.c's AF_UNIX branch)
     let (host, port) = if matches!(fam, Family::Unix | Family::UnixDgram) {
-        (rest.to_vec(), 0)
+        (unix_name(vm, rest), 0)
     } else {
         match net::parse_host_port(rest, true) {
             Ok(hp) => hp,
@@ -350,7 +362,7 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let connected = if flags & XPORT_CONNECT_ASYNC != 0 && fam == Family::Tcp {
         net::tcp_connect_async(&host, port).map(Sock::Tcp)
     } else {
-        net::connect(fam, &host, port, timeout_arg(timeout))
+        net::connect_opt(fam, &host, port, timeout_arg(timeout), nodelay(&ctx))
     };
     match connected {
         Ok(s) => match tls_connect(
@@ -393,6 +405,27 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `stream_socket_server` (streamsfuncs.c).  transports.c calls BIND and then
 /// LISTEN; each failure text becomes the `(Unknown error)`-style suffix.
+/// `parse_unix_address` (xp_socket.c:588): a path-based unix name is cut to
+/// sun_path minus its NUL (103 on macOS) with an E_NOTICE; an abstract name
+/// (leading NUL) may use the whole array.
+fn unix_name(vm: &mut Vm, name: &[u8]) -> Vec<u8> {
+    let sun = std::mem::size_of::<libc::sockaddr_un>()
+        - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let max = if name.first() == Some(&0) {
+        sun
+    } else {
+        sun - 1
+    };
+    if name.len() > max {
+        let f = vm.current_function_name();
+        vm.notice(format!(
+            "{f}(): socket path exceeded the maximum allowed length of {max} bytes and was truncated"
+        ));
+        return name[..max].to_vec();
+    }
+    name.to_vec()
+}
+
 fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let addr = vm.zval_to_bytes_silent(&arg(args, 0));
     let flags = if has_arg(args, 3) {
@@ -428,7 +461,7 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return make_stream(vm, Sock::None, &addr, fam.label(), ctx, false);
     }
     let (host, port) = if matches!(fam, Family::Unix | Family::UnixDgram) {
-        (rest.to_vec(), 0)
+        (unix_name(vm, rest), 0)
     } else {
         match net::parse_host_port(rest, true) {
             Ok(hp) => hp,
@@ -455,6 +488,10 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let timeout = timeout_or_default(args, 1);
+    if !timeout.is_finite() {
+        vm.arg_value_error(2, "must be a finite value");
+        return Zval::Bool(false);
+    }
     let mut s = match stream_of(vm, &v) {
         Some(s) => s,
         None => return Zval::Bool(false),
@@ -476,6 +513,10 @@ fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 Ok(c) => c,
                 Err(()) => return Zval::Bool(false),
             };
+            // xp_socket.c:867 applies tcp_nodelay to the accepted socket too
+            if nodelay(&ctx) {
+                net::set_nodelay(&client);
+            }
             let r = make_stream(vm, client, b"", label, ctx, false);
             if let Some(p) = peer {
                 set_ref(args, 2, Zval::Str(ZStr::new(p)));
@@ -647,6 +688,23 @@ fn shown_name(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
+/// `php_addslashes(host)` (streamsfuncs.c:166): the whole address, NULs
+/// escaped as `\0`.
+fn quoted_name(b: &[u8]) -> String {
+    let mut out = Vec::with_capacity(b.len());
+    for &c in b {
+        match c {
+            0 => out.extend_from_slice(b"\\0"),
+            b'\'' | b'"' | b'\\' => {
+                out.push(b'\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `fsockopen` / `pfsockopen` (ext/standard/fsock.c).
 fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
     let host = vm.zval_to_bytes_silent(&arg(args, 0));
@@ -686,10 +744,12 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
         set_ref(args, 3, Zval::Str(ZStr::from("")));
         return v;
     }
-    // fsockopen is the xport client without a context argument, so the wrapper
-    // starts from the default context and honours its socket/ssl options
-    let ctx = crate::builtins::context::default_context(vm);
-    let ctx = (!matches!(ctx, Zval::Null)).then_some(ctx);
+    // fsockopen passes context=NULL (fsock.c:111): the stream only sees a
+    // context when the script set a default one (no resource is allocated)
+    let ctx = vm
+        .default_context
+        .clone()
+        .filter(|c| !matches!(c, Zval::Null));
     let (fam, tls, rest) = match split_tls(&name) {
         Ok(x) => x,
         Err(e) => {
@@ -702,7 +762,7 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
         }
     };
     let (h, p) = if matches!(fam, Family::Unix | Family::UnixDgram) {
-        (rest.to_vec(), 0)
+        (unix_name(vm, rest), 0)
     } else {
         match net::parse_host_port(rest, true) {
             Ok(hp) => hp,
@@ -767,8 +827,25 @@ fn stream_set_blocking(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    // a user-space stream forwards it to stream_set_option(BLOCKING, ...)
+    // (userspace.c:900)
+    if let StreamData::User(us) = &mut s.data {
+        let ok = us.set_option(vm, 1, block as i64, None);
+        return Zval::Bool(ok);
+    }
     if let StreamData::Net(n) = &mut s.data {
         n.blocked = block;
+    } else if let Some(fd) = s.as_raw_fd() {
+        // plain_wrapper.c:730 flips O_NONBLOCK on the descriptor
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            let flags = if block {
+                flags & !libc::O_NONBLOCK
+            } else {
+                flags | libc::O_NONBLOCK
+            };
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+        }
     }
     // plain_wrapper.c implements BLOCKING too (a no-op for a regular file),
     // while memory/temp answer NOTIMPL and stream_set_blocking returns false
@@ -787,6 +864,10 @@ fn stream_set_timeout(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    if let StreamData::User(us) = &mut s.data {
+        // userspace.c:1001: READ_TIMEOUT passes tv_sec and tv_usec
+        return Zval::Bool(us.set_option(vm, 4, secs + usecs / 1_000_000, Some(usecs % 1_000_000)));
+    }
     let StreamData::Net(n) = &mut s.data else {
         return Zval::Bool(false);
     };
@@ -808,6 +889,7 @@ fn stream_get_transports(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("stream_set_blocking", stream_set_blocking),
+    ("socket_set_blocking", stream_set_blocking),
     ("stream_set_timeout", stream_set_timeout),
     ("stream_get_transports", stream_get_transports),
     ("stream_socket_client", stream_socket_client),

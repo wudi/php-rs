@@ -285,6 +285,15 @@ impl Vm {
                 Some(c)
             }
             MethodLookup::NotFound => {
+                // object handlers may still answer (`zend_closure_get_method`)
+                if let Some(f) =
+                    crate::builtins::classes::get_method_hook(self, o, &ZStr::from_slice(name))
+                {
+                    let mut c = Call::new(f);
+                    c.this = Some(o.clone());
+                    c.called_scope = Some(ce);
+                    return Some(c);
+                }
                 if let Some((inner, f, magic)) =
                     crate::builtins::spl_iterators::forward(self, o, name)
                 {
@@ -870,6 +879,15 @@ impl Vm {
         }
         match &func.body {
             FuncBody::User(oa) => {
+                // abstract/interface methods keep their (empty) op_array so
+                // reflection can still report them as user-defined
+                if func.flags & acc::ABSTRACT != 0 {
+                    self.plain_error(format!(
+                        "Cannot call abstract method {}",
+                        super::errors::func_display_name(&func)
+                    ));
+                    return None;
+                }
                 let oa = oa.clone();
                 let mut f = Frame::new(func.clone(), Some(oa.clone()));
                 for &i in &oa.auto_globals {
@@ -1157,12 +1175,10 @@ impl Vm {
             if over.is_none() && t.accepts_scalar(self.frames[idx].args[i].ty()) {
                 continue;
             }
-            // `Option::and` would format the declared type on every call;
-            // only an override ever reads it
-            let declared = match (&over, &p.ty) {
-                (Some(_), Some(d)) => Some(d.to_string_plain()),
-                _ => None,
-            };
+            // the declared arginfo type, for the null deprecation message
+            // ("ReflectionClass|string"); only reached for args that need
+            // coercion
+            let declared = p.ty.as_ref().map(|d| d.to_string_plain());
             // the frame keeps the arg: a trace rendered by the type error
             // below reads it
             let v = self.frames[idx].args[i].clone();

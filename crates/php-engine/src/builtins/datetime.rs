@@ -1376,9 +1376,37 @@ fn date_create_from_other(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `php_date_initialize_from_ts_long` / `_double`.
-fn set_from_timestamp(_vm: &mut Vm, o: &ZObj, v: &Zval) {
+fn set_from_timestamp(vm: &mut Vm, o: &ZObj, v: &Zval) {
     let (sec, usec) = match v {
-        Zval::Double(d) => (d.trunc() as i64, ((d - d.trunc()) * 1_000_000.0) as i64),
+        Zval::Double(d) => {
+            // `php_date_initialize_from_ts_double`: round to the microsecond,
+            // carrying into the seconds, then normalise a negative remainder
+            let sec_dval = d.trunc();
+            if sec_dval.is_nan() || sec_dval >= i64::MAX as f64 || sec_dval < i64::MIN as f64 {
+                let given = crate::vm::fmt::gcvt(*d, 6, 'e');
+                let name = vm.current_function_name();
+                vm.throw_error(
+                    "DateRangeError",
+                    format!(
+                        "{name}(): Argument #1 ($timestamp) must be a finite number between {} and {}.999999, {given} given",
+                        i64::MIN,
+                        i64::MAX
+                    ),
+                );
+                return;
+            }
+            let mut sec = sec_dval as i64;
+            let mut usec = ((d - sec_dval) * 1_000_000.0).round() as i64;
+            if usec.abs() == 1_000_000 {
+                sec += if usec > 0 { 1 } else { -1 };
+                usec = 0;
+            }
+            if usec < 0 {
+                sec -= 1;
+                usec += 1_000_000;
+            }
+            (sec, usec)
+        }
         other => (crate::vm::ops::to_long(other), 0),
     };
     let mut t = TimeBox::new();
@@ -4587,9 +4615,12 @@ fn date_create_from_format_impl(vm: &mut Vm, args: &mut [Zval], immutable: bool)
         _ => None,
     };
     let mut time = None;
+    // `object_init_ex(return_value, execute_data->This.value.ce)`: a subclass
+    // calling the inherited static method gets an instance of itself
+    let ce = called_class(vm);
     match initialize_date(vm, &mut time, Some(&s), Some(&fmt), tz.as_ref(), false) {
         InitResult::Ok => {
-            let o = instantiate_date(vm, immutable);
+            let o = new_date_of(vm, ce, immutable);
             o.native(|d: &mut DateData| d.time = time);
             Zval::Obj(o)
         }

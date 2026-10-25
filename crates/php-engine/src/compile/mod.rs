@@ -113,6 +113,7 @@ pub struct CaseDecl {
     pub name: ZStr,
     pub value: Option<CExpr>,
     pub attrs: Vec<AttrDecl>,
+    pub doc: Option<ZStr>,
     pub line: u32,
 }
 
@@ -184,6 +185,9 @@ pub(crate) struct FnCtx {
     pub gotos: Vec<(usize, ZStr, u32, usize)>,
     pub statics: Vec<crate::opcode::StaticVarDecl>,
     pub cexprs: Vec<CExpr>,
+    /// `#[...]` of top-level `const` declarations, indexed by the same `ext`
+    /// as their `cexprs` entry
+    pub const_attrs: Vec<Vec<crate::func::AttrDecl>>,
     pub funcs: Vec<Rc<Func>>,
     pub classes: Vec<Rc<ClassDecl>>,
     pub is_generator: bool,
@@ -230,6 +234,7 @@ impl FnCtx {
             gotos: Vec::new(),
             statics: Vec::new(),
             cexprs: Vec::new(),
+            const_attrs: Vec::new(),
             funcs: Vec::new(),
             classes: Vec::new(),
             is_generator: false,
@@ -593,6 +598,7 @@ impl<'e> Compiler<'e> {
             try_catch: f.try_catch,
             statics: f.statics,
             cexprs: f.cexprs,
+            const_attrs: f.const_attrs,
             funcs: f.funcs,
             classes: f.classes,
             strict_types: self.strict_types,

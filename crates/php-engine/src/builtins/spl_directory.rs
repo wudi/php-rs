@@ -426,6 +426,9 @@ fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
             buffered: false,
             context: None,
             persistent: false,
+            read_filters: Vec::new(),
+            write_filters: Vec::new(),
+            chunk_size: crate::resource::CHUNK_SIZE,
         }),
     );
     if let Zval::Resource(r) = &z {
@@ -536,7 +539,7 @@ fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
         return Zval::Bool(unsafe { libc::access(c.as_ptr(), amode) } == 0);
     }
     let follow = !matches!(kind, StatKind::Lperms | StatKind::IsLink | StatKind::Type);
-    let Some(b) = fs::do_stat(vm, path, follow) else {
+    let Some(b) = fs::do_stat(vm, path, if follow { 0 } else { 1 }) else {
         // IS_EXISTS_CHECK suppresses the warning entirely
         if !kind.is_exists_check() {
             let fname = vm.current_function_name();
@@ -1343,7 +1346,7 @@ fn rdi_has_children(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let Some(full) = d.file_name() else {
             return Zval::Bool(false);
         };
-        let Some(st) = fs::do_stat(vm, full.as_bytes(), false) else {
+        let Some(st) = fs::do_stat(vm, full.as_bytes(), 1) else {
             return Zval::Bool(false);
         };
         const S_IFMT: i64 = 0o170000;
@@ -1351,7 +1354,7 @@ fn rdi_has_children(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             if !allow_links && d.flags & SPL_FILE_DIR_FOLLOW_SYMLINKS == 0 {
                 return Zval::Bool(false);
             }
-            return match fs::do_stat(vm, full.as_bytes(), true) {
+            return match fs::do_stat(vm, full.as_bytes(), 0) {
                 Some(t) => Zval::Bool(t.mode & S_IFMT == 0o040000),
                 None => Zval::Bool(false),
             };
@@ -1700,7 +1703,7 @@ fn file_open(vm: &mut Vm, d: &mut FsData, use_include_path: bool) -> bool {
     let name = d.file_name.clone().unwrap_or_default();
     // directories are refused before the open (php_stat("") is false)
     if !name.is_empty()
-        && fs::do_stat(vm, name.as_bytes(), true).is_some_and(|b| b.mode & 0o170000 == 0o040000)
+        && fs::do_stat(vm, name.as_bytes(), 0).is_some_and(|b| b.mode & 0o170000 == 0o040000)
     {
         d.open_mode = ZStr::empty();
         d.file_name = None;
@@ -1807,6 +1810,9 @@ fn open_stream(
             buffered: false,
             context: None,
             persistent: false,
+            read_filters: Vec::new(),
+            write_filters: Vec::new(),
+            chunk_size: crate::resource::CHUNK_SIZE,
         }),
     );
     // spl_filesystem_file_open: the object owns the stream
@@ -2320,7 +2326,7 @@ fn file_fflush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         let Some(mut s) = stream_mut(vm, d) else {
             return Zval::Null;
         };
-        Zval::Bool(s.flush())
+        Zval::Bool(s.flush(vm))
     })
     .unwrap_or(Zval::Null)
 }

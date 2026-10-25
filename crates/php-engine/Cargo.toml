@@ -31,6 +31,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-
 tokio-rustls = "0.26.6"
 rustls-native-certs = "0.8.5"
 rustls-pemfile = "2.2.0"
+flate2 = "1.1.10"
 
 [build-dependencies]
 cc = "1"

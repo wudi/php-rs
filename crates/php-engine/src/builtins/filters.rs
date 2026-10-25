@@ -1,0 +1,650 @@
+//! main/streams/filter.c, ext/standard/filters.c, ext/zlib/zlib_filter.c and
+//! ext/standard/user_filters.c: the stream filter chain and the built-in
+//! filters it dispatches to.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::array::ZArray;
+use crate::zval::{ZRef, ZStr, Zval};
+
+pub const PSFS_ERR_FATAL: i64 = 0;
+pub const PSFS_FEED_ME: i64 = 1;
+pub const PSFS_PASS_ON: i64 = 2;
+
+pub const PSFS_FLAG_NORMAL: i64 = 0;
+pub const PSFS_FLAG_FLUSH_INC: i64 = 1;
+pub const PSFS_FLAG_FLUSH_CLOSE: i64 = 2;
+
+/// `php_stream_bucket` (main/streams/filter.c:69).
+pub struct Bucket {
+    pub buf: Vec<u8>,
+}
+
+/// A bucket brigade (`php_stream_bucket_brigade`): the ordered list of buckets
+/// a filter callback moves data with. The C list is doubly linked; an ordered
+/// vector has the same append/prepend/unlink semantics for our uses.
+#[derive(Default)]
+pub struct Brigade {
+    pub buckets: Vec<Rc<RefCell<Bucket>>>,
+}
+
+impl Brigade {
+    pub fn push(&mut self, b: Rc<RefCell<Bucket>>) {
+        self.buckets.push(b);
+    }
+    pub fn prepend(&mut self, b: Rc<RefCell<Bucket>>) {
+        self.buckets.insert(0, b);
+    }
+    /// `php_stream_bucket_append` no-ops when the bucket is already the tail
+    /// (the bug #35916 workaround, filter.c:170).
+    pub fn append(&mut self, b: Rc<RefCell<Bucket>>) {
+        if self.buckets.last().is_some_and(|t| Rc::ptr_eq(t, &b)) {
+            return;
+        }
+        self.buckets.push(b);
+    }
+}
+
+/// `php_stream_filter` (main/streams/php_stream_filter_api.h:42).
+pub struct Filter {
+    pub kind: Kind,
+    /// the filter name as requested, for the "Stream filter (%s)" warnings
+    pub name: String,
+    /// which chain this filter sits on
+    pub chain: Chain,
+    /// the stream the filter is attached to (filter->chain->stream); weak so
+    /// the stream owning the filter does not keep itself alive
+    pub stream: Option<std::rc::Weak<crate::resource::Resource>>,
+    /// the filter resource a `stream_filter_append` returned (filter->res):
+    /// the stream's destructor closes it (streams.c:571)
+    pub res: Option<std::rc::Weak<crate::resource::Resource>>,
+    /// set while the enclosing stream is freed: `$this->stream` is null then
+    /// (user_filters.c:159)
+    pub stream_gone: std::cell::Cell<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Chain {
+    Read,
+    Write,
+}
+
+/// The filter bodies this engine implements.
+pub enum Kind {
+    /// string.rot13 / string.toupper / string.tolower (filters.c:30-145)
+    Str(StrFilter),
+    /// convert.* / zlib.* (filters.c:1560, zlib_filter.c:318)
+    Conv(Box<super::conv::Conv>),
+    /// dechunk (filters.c:1872): only ever a read filter
+    Dechunk(crate::builtins::http::Dechunk),
+    /// consumed (filters.c:1651)
+    Consumed { consumed: i64, offset: Option<i64> },
+    /// a class registered with stream_filter_register() (user_filters.c:196)
+    User {
+        class: ZStr,
+        obj: Option<crate::object::ZObj>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum StrFilter {
+    Rot13,
+    ToUpper,
+    ToLower,
+}
+
+impl StrFilter {
+    /// `php_strtr` with the fixed tables in ext/standard/filters.c.
+    fn apply(&self, buf: &mut [u8]) {
+        for b in buf.iter_mut() {
+            let c = *b;
+            *b = match self {
+                StrFilter::Rot13 => match c {
+                    b'a'..=b'z' => b'a' + (c - b'a' + 13) % 26,
+                    b'A'..=b'Z' => b'A' + (c - b'A' + 13) % 26,
+                    _ => c,
+                },
+                StrFilter::ToUpper => c.to_ascii_uppercase(),
+                StrFilter::ToLower => c.to_ascii_lowercase(),
+            };
+        }
+    }
+}
+
+/// The filter factories a stock build registers, in `stream_get_filters()`
+/// order.
+pub const BUILTIN_FILTERS: &[&str] = &[
+    "zlib.*",
+    "bzip2.*",
+    "convert.iconv.*",
+    "string.rot13",
+    "string.toupper",
+    "string.tolower",
+    "convert.*",
+    "consumed",
+    "dechunk",
+];
+
+/// `php_stream_filter_create` (filter.c:219): an exact factory, else the
+/// dotted wildcard walk from the rightmost period.
+pub fn match_factory(name: &str, registered: &[ZStr]) -> Option<String> {
+    let known = |n: &str| {
+        BUILTIN_FILTERS.contains(&n) || registered.iter().any(|r| r.as_bytes() == n.as_bytes())
+    };
+    if known(name) {
+        return Some(name.to_string());
+    }
+    let mut end = name.len();
+    while let Some(dot) = name[..end].rfind('.') {
+        let wild = format!("{}.*", &name[..dot]);
+        if known(&wild) {
+            return Some(wild);
+        }
+        end = dot;
+    }
+    None
+}
+
+/// `stream_get_filters()` (user_filters.c:487).
+pub fn filter_list(vm: &crate::vm::Vm) -> ZArray {
+    let mut a = ZArray::new();
+    for f in BUILTIN_FILTERS {
+        a.push(Zval::Str(ZStr::from(*f)));
+    }
+    for f in &vm.ext.registered_filters {
+        a.push(Zval::Str(f.clone()));
+    }
+    a
+}
+
+/// Build a filter for `name`; None means `php_stream_filter_create` returns
+/// NULL (the caller raises "Unable to create or locate filter").
+pub fn create(
+    vm: &mut crate::vm::Vm,
+    name: &str,
+    factory: &str,
+    params: &Zval,
+    chain: Chain,
+) -> Option<Filter> {
+    let kind = if factory == "string.rot13" {
+        Kind::Str(StrFilter::Rot13)
+    } else if factory == "string.toupper" {
+        Kind::Str(StrFilter::ToUpper)
+    } else if factory == "string.tolower" {
+        Kind::Str(StrFilter::ToLower)
+    } else if factory == "convert.*" {
+        Kind::Conv(Box::new(super::conv::Conv::from_params(name, params)?))
+    } else if factory == "zlib.*" {
+        Kind::Conv(Box::new(super::conv::Conv::zlib(name, params)?))
+    } else if factory == "dechunk" {
+        Kind::Dechunk(crate::builtins::http::Dechunk::for_filter())
+    } else if factory == "consumed" {
+        Kind::Consumed {
+            consumed: 0,
+            offset: None,
+        }
+    } else if factory == "bzip2.*" || factory == "convert.iconv.*" {
+        // registered but not implemented here; the C build fails creation too
+        // when the codec is missing
+        return None;
+    } else {
+        let class = filter_class(vm, name)?;
+        // user_filter_factory_create (user_filters.c:283): instantiate, fill
+        // $filtername/$params, then run onCreate; a false return kills it
+        let ce = vm.find_class(class.as_bytes())?;
+        let obj = vm.instantiate(&ce)?;
+        let scope = Some(ce.clone());
+        vm.write_property_scoped(
+            &obj,
+            &ZStr::from("filtername"),
+            Zval::Str(ZStr::from(name)),
+            scope.as_ref(),
+            false,
+        );
+        let params = if params.is_null() {
+            Zval::Null
+        } else {
+            params.clone()
+        };
+        vm.write_property_scoped(&obj, &ZStr::from("params"), params, scope.as_ref(), false);
+        if let Some(f) = ce.methods.get(&b"oncreate"[..]).cloned() {
+            let r = vm.call_method_func(obj.clone(), f, Vec::new());
+            if vm.exception.is_some() {
+                return None;
+            }
+            if matches!(r, Some(Zval::Bool(false))) {
+                return None;
+            }
+        }
+        Kind::User {
+            class,
+            obj: Some(obj),
+        }
+    };
+    Some(Filter {
+        kind,
+        name: name.to_string(),
+        chain,
+        stream: None,
+        res: None,
+        stream_gone: std::cell::Cell::new(false),
+    })
+}
+
+/// Run the whole chain over one buffer (streams.c:585): filter 1 to N, each
+/// one consuming the previous brigade. `closing` sets PSFS_FLAG_FLUSH_CLOSE so
+/// the stateful codecs emit their tail.
+pub fn run_chain(
+    vm: &mut crate::vm::Vm,
+    chain: &[Rc<RefCell<Filter>>],
+    data: Vec<u8>,
+    closing: bool,
+) -> Vec<u8> {
+    let flags = if closing {
+        PSFS_FLAG_FLUSH_CLOSE
+    } else {
+        PSFS_FLAG_NORMAL
+    };
+    run_chain_status(vm, chain, data, flags).unwrap_or_default()
+}
+
+/// As `run_chain`, but None is PSFS_ERR_FATAL, which borks the stream.
+pub fn run_chain_status(
+    vm: &mut crate::vm::Vm,
+    chain: &[Rc<RefCell<Filter>>],
+    data: Vec<u8>,
+    flags: i64,
+) -> Option<Vec<u8>> {
+    let mut brig = Brigade::default();
+    // streams.c:591: no bucket is made for an empty read, so a flushing
+    // round hands the chain an empty brigade
+    if !data.is_empty() {
+        brig.push(Rc::new(RefCell::new(Bucket { buf: data })));
+    }
+    for f in chain {
+        let (status, out) = run_one(vm, f, brig, flags);
+        match status {
+            PSFS_PASS_ON => brig = out,
+            // FEED_ME discards whatever the filter appended
+            PSFS_FEED_ME => return Some(Vec::new()),
+            _ => return None,
+        }
+    }
+    Some(
+        brig.buckets
+            .into_iter()
+            .flat_map(|b| std::mem::take(&mut b.borrow_mut().buf))
+            .collect(),
+    )
+}
+
+/// `_php_stream_filter_flush` (filter.c:402): each stateful filter emits what
+/// it holds. FEED_ME means the data was flushed far enough. The bytes the last
+/// filter passes on are returned: the read chain appends them to the read
+/// buffer, the write chain writes them to the stream (filter.c:452).
+pub fn flush_chain(
+    vm: &mut crate::vm::Vm,
+    chain: &[Rc<RefCell<Filter>>],
+    flags: i64,
+) -> Option<Vec<u8>> {
+    let mut brig = Brigade::default();
+    let mut flags = flags;
+    for f in chain {
+        let (status, out) = run_one(vm, f, brig, flags);
+        if status == PSFS_FEED_ME {
+            return Some(Vec::new());
+        }
+        if status != PSFS_PASS_ON {
+            return None;
+        }
+        brig = out;
+        // filter.c:433: only the first filter of the chain sees the flush flag
+        flags = PSFS_FLAG_NORMAL;
+    }
+    Some(
+        brig.buckets
+            .into_iter()
+            .flat_map(|b| std::mem::take(&mut b.borrow_mut().buf))
+            .collect(),
+    )
+}
+
+/// `_php_stream_filter_flush` walks from the filter to the end of its chain.
+pub fn downstream(f: &Rc<RefCell<Filter>>) -> Vec<Rc<RefCell<Filter>>> {
+    let one = vec![f.clone()];
+    let Some(res) = f.borrow().stream.as_ref().and_then(|w| w.upgrade()) else {
+        return one;
+    };
+    let chain = f.borrow().chain;
+    let Ok(k) = res.kind.try_borrow() else {
+        return one;
+    };
+    let crate::resource::ResourceKind::Stream(s) = &*k else {
+        return one;
+    };
+    let list = match chain {
+        Chain::Read => &s.read_filters,
+        Chain::Write => &s.write_filters,
+    };
+    match list.iter().position(|x| Rc::ptr_eq(x, f)) {
+        Some(i) => list[i..].to_vec(),
+        None => one,
+    }
+}
+
+/// `_php_stream_filter_remove` (filter.c:452): unlink the filter from its
+/// chain so later reads and writes no longer run it.
+pub fn unlink(f: &Rc<RefCell<Filter>>) {
+    let Some(res) = f.borrow().stream.as_ref().and_then(|w| w.upgrade()) else {
+        return;
+    };
+    let chain = f.borrow().chain;
+    let Ok(mut k) = res.kind.try_borrow_mut() else {
+        return;
+    };
+    let crate::resource::ResourceKind::Stream(s) = &mut *k else {
+        return;
+    };
+    let list = match chain {
+        Chain::Read => &mut s.read_filters,
+        Chain::Write => &mut s.write_filters,
+    };
+    list.retain(|x| !Rc::ptr_eq(x, f));
+}
+
+/// Close every user filter of a stream that is going away (userfilter_dtor).
+pub fn close_chain(vm: &mut crate::vm::Vm, chain: &[Rc<RefCell<Filter>>]) {
+    for f in chain {
+        close_user(vm, f);
+    }
+}
+
+fn run_one(
+    vm: &mut crate::vm::Vm,
+    f: &Rc<RefCell<Filter>>,
+    input: Brigade,
+    flags: i64,
+) -> (i64, Brigade) {
+    // a user filter calls back into userland, so it must not run under the
+    // filter's borrow (the callback may even remove the filter)
+    if matches!(f.borrow().kind, Kind::User { .. }) {
+        return run_user(vm, f, input, flags);
+    }
+    match &mut f.borrow_mut().kind {
+        Kind::Str(s) => {
+            let mut out = Brigade::default();
+            for b in input.buckets {
+                s.apply(&mut b.borrow_mut().buf);
+                out.push(b);
+            }
+            (PSFS_PASS_ON, out)
+        }
+        Kind::Conv(c) => {
+            let finish = flags & PSFS_FLAG_FLUSH_CLOSE != 0;
+            let mut out = Brigade::default();
+            for b in input.buckets {
+                let mut buf = Vec::new();
+                if !c.convert(&b.borrow().buf, &mut buf) {
+                    return (PSFS_ERR_FATAL, out);
+                }
+                out.push(Rc::new(RefCell::new(Bucket { buf })));
+            }
+            if finish {
+                let mut buf = Vec::new();
+                if !c.flush(&mut buf) {
+                    return (PSFS_ERR_FATAL, out);
+                }
+                if !buf.is_empty() {
+                    out.push(Rc::new(RefCell::new(Bucket { buf })));
+                }
+            }
+            (PSFS_PASS_ON, out)
+        }
+        Kind::Dechunk(d) => {
+            let mut out = Brigade::default();
+            for b in input.buckets {
+                let data = d.feed(&b.borrow().buf);
+                out.push(Rc::new(RefCell::new(Bucket { buf: data })));
+            }
+            (PSFS_PASS_ON, out)
+        }
+        Kind::Consumed { consumed, offset } => {
+            let mut n = 0;
+            let mut out = Brigade::default();
+            for b in input.buckets {
+                n += b.borrow().buf.len() as i64;
+                out.push(b);
+            }
+            let _ = offset;
+            *consumed += n;
+            (PSFS_PASS_ON, out)
+        }
+        Kind::User { .. } => unreachable!(),
+    }
+}
+
+/// `userfilter_filter` (user_filters.c:196): hand the brigades to the class's
+/// `filter()` and take back what it appended to `$out`.
+fn run_user(
+    vm: &mut crate::vm::Vm,
+    f: &Rc<RefCell<Filter>>,
+    input: Brigade,
+    flags: i64,
+) -> (i64, Brigade) {
+    let (obj, class) = match &f.borrow().kind {
+        Kind::User {
+            obj: Some(o),
+            class,
+        } => (o.clone(), class.clone()),
+        _ => return (PSFS_ERR_FATAL, Brigade::default()),
+    };
+    let Some(method) = obj.ce().methods.get(&b"filter"[..]).cloned() else {
+        return (PSFS_ERR_FATAL, Brigade::default());
+    };
+    // user_filters.c:155: the class's `$stream` hook gets the live stream
+    let name = ZStr::from("stream");
+    // user_filters.c:148: the stream must not be closed from inside the
+    // callback, only a warning is raised
+    let held = f.borrow().stream.as_ref().and_then(|w| w.upgrade());
+    let saved_nofclose = held.as_ref().map(|r| r.no_fclose.replace(true));
+    // has_property(ZEND_PROPERTY_EXISTS) counts a dynamic property too
+    let has_stream = obj.ce().props.contains_key(&name)
+        || obj
+            .dyn_props
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.get_str(&name).is_some());
+    if has_stream {
+        let res = match f.borrow().stream_gone.get() {
+            true => None,
+            false => held.clone(),
+        };
+        let v = match res {
+            Some(r) => Zval::Resource(r),
+            None => Zval::Null,
+        };
+        let scope = obj.ce().clone();
+        vm.write_property_scoped(&obj, &name, v, Some(&scope), false);
+        if vm.exception.is_some() {
+            if !input.buckets.is_empty() {
+                vm.warn(format!(
+                    "{}(): Unprocessed filter buckets remaining on input brigade",
+                    docref_name(vm)
+                ));
+            }
+            if let (Some(r), Some(s)) = (&held, saved_nofclose) {
+                r.no_fclose.set(s);
+            }
+            return (PSFS_ERR_FATAL, Brigade::default());
+        }
+    }
+    let brig_in = Rc::new(RefCell::new(input));
+    let brig_out = Rc::new(RefCell::new(Brigade::default()));
+    let consumed = ZRef::new(Zval::Long(0));
+    let args = vec![
+        crate::resource::make_resource(vm, crate::resource::ResourceKind::Brigade(brig_in.clone())),
+        crate::resource::make_resource(
+            vm,
+            crate::resource::ResourceKind::Brigade(brig_out.clone()),
+        ),
+        Zval::Ref(consumed.clone()),
+        Zval::Bool(flags & PSFS_FLAG_FLUSH_CLOSE != 0),
+    ];
+    let ret = vm.call_method_func(obj.clone(), method, args);
+    // user_filters.c:230: the hook is nulled again once the callback returns
+    if let (Some(r), Some(s)) = (&held, saved_nofclose) {
+        r.no_fclose.set(s);
+    }
+    if vm.exception.is_some() {
+        return (PSFS_ERR_FATAL, Brigade::default());
+    }
+    // "Unprocessed filter buckets remaining on input brigade" (user_filters.c:246)
+    if !brig_in.borrow().buckets.is_empty() {
+        vm.warn(format!(
+            "{}(): Unprocessed filter buckets remaining on input brigade",
+            docref_name(vm)
+        ));
+    }
+    let status = match ret {
+        Some(v) => crate::vm::ops::to_long(&v),
+        None => {
+            vm.warn(format!(
+                "{}(): Failed to call filter function",
+                docref_name(vm)
+            ));
+            PSFS_ERR_FATAL
+        }
+    };
+    // user_filters.c:224: the hook is nulled again, so onClose() sees null
+    if has_stream {
+        let scope = obj.ce().clone();
+        vm.write_property_scoped(&obj, &name, Zval::Null, Some(&scope), false);
+    }
+    let _ = class;
+    let out = std::mem::take(&mut brig_out.borrow_mut().buckets);
+    (status, Brigade { buckets: out })
+}
+
+/// `php_error_docref`'s "function():" prefix: the running function, or "main"
+/// at file scope (`get_active_function_name` is NULL there).
+fn docref_name(vm: &crate::vm::Vm) -> String {
+    match vm.frames.last() {
+        Some(f)
+            if f.flags
+                & (crate::vm::fflags::MAIN
+                    | crate::vm::fflags::INCLUDE
+                    | crate::vm::fflags::EVAL)
+                == 0 =>
+        {
+            crate::vm::errors::func_display_name(&f.func)
+        }
+        _ => "main".into(),
+    }
+}
+
+/// `userfilter_dtor` (user_filters.c:107): `onClose()` before the object dies.
+pub fn close_user(vm: &mut crate::vm::Vm, f: &Rc<RefCell<Filter>>) {
+    let obj = match &f.borrow().kind {
+        Kind::User { obj: Some(o), .. } => o.clone(),
+        _ => return,
+    };
+    if let Some(m) = obj.ce().methods.get(&b"onclose"[..]).cloned() {
+        let _ = vm.call_method_func(obj, m, Vec::new());
+    }
+}
+
+/// The class a registered filter name instantiates, exact match first and then
+/// the dotted wildcard walk (user_filters.c:283).
+pub fn filter_class(vm: &crate::vm::Vm, name: &str) -> Option<ZStr> {
+    let find = |n: &str| {
+        vm.ext
+            .filter_classes
+            .iter()
+            .find(|(k, _)| k.as_bytes() == n.as_bytes())
+            .map(|(_, c)| c.clone())
+    };
+    if let Some(c) = find(name) {
+        return Some(c);
+    }
+    let mut end = name.len();
+    while let Some(dot) = name[..end].rfind('.') {
+        if let Some(c) = find(&format!("{}.*", &name[..dot])) {
+            return Some(c);
+        }
+        end = dot;
+    }
+    None
+}
+
+/// `stream_filter_register` (user_filters.c:526).
+pub fn register_filter(vm: &mut crate::vm::Vm, name: &ZStr, class: &ZStr) -> bool {
+    let exists = |n: &[u8]| {
+        vm.ext.registered_filters.iter().any(|r| r.as_bytes() == n)
+            || BUILTIN_FILTERS.iter().any(|f| f.as_bytes() == n)
+    };
+    if exists(name.as_bytes()) {
+        return false;
+    }
+    vm.ext.registered_filters.push(name.clone());
+    vm.ext.filter_classes.push((name.clone(), class.clone()));
+    true
+}
+
+/// The bucket a `StreamBucket` object wraps, via its `$bucket` resource.
+pub fn bucket_of(vm: &mut crate::vm::Vm, o: &crate::object::ZObj) -> Option<Rc<RefCell<Bucket>>> {
+    let v = vm.read_property(o, &ZStr::from("bucket"), None, false);
+    let Zval::Resource(r) = v.deref() else {
+        return None;
+    };
+    let k = r.kind.borrow();
+    match &*k {
+        crate::resource::ResourceKind::Bucket(b) => Some(b.clone()),
+        _ => None,
+    }
+}
+
+/// Copy a userland `$bucket->data = ...` back onto the bucket buffer
+/// (user_filters.c:441).
+pub fn sync_bucket_data(vm: &mut crate::vm::Vm, o: &crate::object::ZObj) {
+    let Some(b) = bucket_of(vm, o) else { return };
+    let d = vm.read_property(o, &ZStr::from("data"), None, false);
+    if let Zval::Str(s) = d.deref() {
+        b.borrow_mut().buf = s.as_bytes().to_vec();
+    }
+}
+
+/// `php_user_filter::filter` (user_filters.c:40): the base class body reports
+/// PSFS_ERR_FATAL, a subclass overrides it. Its "rrzb" ZPP still validates.
+fn uf_filter(vm: &mut crate::vm::Vm, args: &mut [Zval]) -> Zval {
+    for i in [1, 2] {
+        let v = args.get(i - 1).cloned().unwrap_or(Zval::Null);
+        if !matches!(v, Zval::Resource(_)) {
+            vm.arg_type_error(
+                i,
+                &format!("must be of type resource, {} given", v.value_name()),
+            );
+            return Zval::Null;
+        }
+    }
+    Zval::Long(PSFS_ERR_FATAL)
+}
+
+fn uf_on_create(_vm: &mut crate::vm::Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Bool(true)
+}
+
+fn uf_on_close(_vm: &mut crate::vm::Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Null
+}
+
+pub static PHP_USER_FILTER: super::BuiltinClass = super::BuiltinClass::new(
+    "php_user_filter",
+    &[
+        ("filter", uf_filter),
+        ("oncreate", uf_on_create),
+        ("onclose", uf_on_close),
+    ],
+);
+
+pub static STREAM_BUCKET: super::BuiltinClass = super::BuiltinClass::new("streambucket", &[]);

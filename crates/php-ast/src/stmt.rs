@@ -32,6 +32,8 @@ pub enum Type {
 pub struct Attribute {
     pub name: Name,
     pub args: Vec<Arg>,
+    /// source line of the attribute's name (`zend_attribute.lineno`)
+    pub line: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -104,6 +106,9 @@ pub struct UseItem {
 pub struct ConstItem {
     pub name: Bytes,
     pub value: Expr,
+    /// `#[...]` on a top-level `const` statement (Zend attaches one list to
+    /// the whole declaration)
+    pub attrs: Vec<Attribute>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -142,6 +147,8 @@ pub struct FuncDecl {
     pub params: Vec<Param>,
     pub return_type: Option<Type>,
     pub body: Vec<Stmt>,
+    /// last line of the declaration (its closing `}`)
+    pub end_line: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -167,6 +174,8 @@ pub struct ClassDecl {
     pub backing_type: Option<Type>,
     pub members: Vec<Member>,
     pub line: u32,
+    /// last line of the declaration (its closing `}`)
+    pub end_line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -211,6 +220,8 @@ pub struct Method {
     /// `None` for abstract/interface methods.
     pub body: Option<Vec<Stmt>>,
     pub line: u32,
+    /// last line of the declaration (its closing `}`)
+    pub end_line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -234,6 +245,7 @@ pub enum Member {
     },
     EnumCase {
         attrs: Vec<Attribute>,
+        doc: Option<Bytes>,
         name: Bytes,
         value: Option<Expr>,
     },
