@@ -684,8 +684,10 @@ fn stat_fn(name: &str, flags: i64) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
         match do_stat(vm, &path, flags) {
             Some(b) => arr(b.to_array()),
             None => {
+                // filestat.c:842: link operations say "Lstat failed for"
+                let l = if flags & URL_STAT_LINK != 0 { "L" } else { "" };
                 vm.warn(format!(
-                    "{name}(): stat failed for {}",
+                    "{name}(): {l}stat failed for {}",
                     String::from_utf8_lossy(&path)
                 ));
                 Zval::Bool(false)
@@ -745,12 +747,10 @@ fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         return arr(fields_to_stat(&fields).to_array());
     }
+    // php_stream_stat: no wops->stream_stat and no ops->stat fails silently
     match stream_stat(&s) {
         Some(b) => arr(b.to_array()),
-        None => {
-            vm.warn("fstat(): stat failed");
-            Zval::Bool(false)
-        }
+        None => Zval::Bool(false),
     }
 }
 
@@ -895,7 +895,7 @@ fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         None => {
             vm.warn(format!(
-                "filetype(): stat failed for {}",
+                "filetype(): Lstat failed for {}",
                 String::from_utf8_lossy(&path)
             ));
             Zval::Bool(false)
@@ -933,6 +933,10 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0o777
     };
+    // streams.c:2142: a wrapper without stream_mkdir just returns 0
+    if is_zlib_wrapper(&path) {
+        return Zval::Bool(false);
+    }
     let recursive = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
     let options = (recursive as i64) * 1 | 8; // PHP_STREAM_MKDIR_RECURSIVE | REPORT_ERRORS
     if let Some(ok) = user_meta(
@@ -972,6 +976,10 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // streams.c:2156: same silent 0 for a missing stream_rmdir
+    if is_zlib_wrapper(&path) {
+        return Zval::Bool(false);
+    }
     if let Some(ok) = user_meta(
         vm,
         &path,
@@ -996,6 +1004,11 @@ fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // file.c:1259: no wops->unlink
+    if is_zlib_wrapper(&path) {
+        vm.warn("unlink(): ZLIB does not allow unlinking");
+        return Zval::Bool(false);
+    }
     if let Some(ok) = user_meta(
         vm,
         &path,
@@ -1021,6 +1034,11 @@ fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn rename_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
+    // file.c:1218: no wops->rename
+    if is_zlib_wrapper(&from) {
+        vm.warn("rename(): ZLIB wrapper does not support renaming");
+        return Zval::Bool(false);
+    }
     // file.c:1223: both names must resolve to the same wrapper. None is the
     // plain-files wrapper; an unknown scheme is not compared.
     let (fc, tc) = (
@@ -1139,6 +1157,12 @@ pub(crate) fn wrapper_known(vm: &Vm, path: &[u8]) -> bool {
                 .user_wrappers
                 .iter()
                 .any(|(p, _)| p.as_bytes() == scheme))
+}
+
+/// The `compress.zlib://` wrapper's wops label: it has no url_stat, unlink,
+/// rename, mkdir, rmdir or dir_opener, which is what each caller reports.
+pub(crate) fn is_zlib_wrapper(path: &[u8]) -> bool {
+    path.len() >= 16 && path[..16].eq_ignore_ascii_case(b"compress.zlib://")
 }
 
 /// `php_is_stream_path` (php_streams.h:672): `scheme://`, which the plain
@@ -1821,6 +1845,15 @@ fn opendir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if let Some(class) = super::streams::user_wrapper_class(vm, &path) {
         return super::streams::open_user_dir(vm, &path, &class, "opendir");
     }
+    // streams.c:2206: no dir_opener logs "not implemented", then
+    // "Failed to open directory: ..." joins it
+    if is_zlib_wrapper(&path) {
+        vm.warn(format!(
+            "opendir({}): Failed to open directory: not implemented",
+            String::from_utf8_lossy(&path)
+        ));
+        return Zval::Bool(false);
+    }
     match dir_entries(vm, &path) {
         Ok(names) => dir_resource(vm, names),
         Err(e) => {
@@ -2033,7 +2066,14 @@ fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be one of LOCK_SH, LOCK_EX, or LOCK_UN");
         return Zval::Bool(false);
     }
-    let StreamData::File(f) = &s.data else {
+    let f = if let StreamData::Gz(g) = &s.data {
+        // the gzio ops forward LOCKING to the inner stream
+        let StreamData::File(f) = &g.inner.data else {
+            return Zval::Bool(false);
+        };
+        f
+    } else {
+        let StreamData::File(f) = &s.data else {
         if let StreamData::User(us) = &mut s.data {
             // php_stream_lock (php_streams.h:479) is set_option(LOCKING)
             // routed to the wrapper's stream_lock (userspace.c:872)
@@ -2043,8 +2083,10 @@ fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let failed = us.set_locking(vm, act as i64) != 0;
             return Zval::Bool(!failed);
         }
-        vm.warn("flock(): supplied resource is not a valid stream resource");
-        return Zval::Bool(false);
+            vm.warn("flock(): supplied resource is not a valid stream resource");
+            return Zval::Bool(false);
+        };
+        f
     };
     use std::os::unix::io::AsRawFd;
     let fd = f.as_raw_fd();
@@ -2081,7 +2123,11 @@ fn fsync_common(vm: &mut Vm, args: &mut [Zval], data: bool) -> Zval {
     let Some(s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    // only the plain wrapper answers SYNC_API; the zlib ops return NOTIMPL
     let StreamData::File(f) = &s.data else {
+        drop(s);
+        let fname = vm.current_function_name();
+        vm.warn(format!("{fname}(): Can't fsync this stream!"));
         return Zval::Bool(false);
     };
     use std::os::unix::io::AsRawFd;

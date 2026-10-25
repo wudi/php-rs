@@ -536,7 +536,9 @@ pub(crate) fn open_gz(
         }
     }
     let handle = super::zlib::GzHandle::new(gz, s);
-    let mut o = Opened::new(StreamData::Gz(Box::new(handle)), Some("ZLIB"), "ZLIB", mode);
+    // only php_stream_gzopen through the wrapper sets stream->wrapper; gzopen()
+    // calls it with a NULL wrapper, so no wrapper_type in the meta array
+    let mut o = Opened::new(StreamData::Gz(Box::new(handle)), None, "ZLIB", mode);
     o.context = ctx;
     let _ = writable;
     Some(o)
@@ -704,7 +706,10 @@ pub(crate) fn open_wrapper_as(
             vm.warn(format!("{fname}({shown}): Failed to open stream: operation failed"));
             return None;
         };
-        return open_gz(vm, path, mode, r, w, false, fname);
+        return open_gz(vm, path, mode, r, w, false, fname).map(|mut o| {
+            o.wrapper_type = Some("ZLIB");
+            o
+        });
     }
     if lower.starts_with(b"file://") {
         // file:// requires an absolute path; the wrapper rejects the rest
@@ -1615,7 +1620,8 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         return Zval::Bool(us.set_truncation(vm, size));
     }
-    if matches!(s.data, StreamData::Net(_)) {
+    // only the plain and userspace wrappers implement TRUNCATE_API
+    if matches!(s.data, StreamData::Net(_) | StreamData::Gz(_)) {
         drop(s);
         vm.warn("ftruncate(): Can't truncate this stream!");
         return Zval::Bool(false);

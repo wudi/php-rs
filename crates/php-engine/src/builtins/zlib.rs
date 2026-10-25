@@ -899,7 +899,10 @@ pub fn gz_open(
         return None;
     };
     let o = super::streams::open_gz(vm, inner, mode, readable, writable, use_include_path, fname)?;
-    Some(o.into_stream(vm, path, readable, writable, fname))
+    let mut s = o.into_stream(vm, path, readable, writable, fname);
+    // php_stream_alloc_rel leaves orig_path NULL: no "uri" in the meta array
+    s.path = ZStr::empty();
+    Some(s)
 }
 
 fn gzopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
