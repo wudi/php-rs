@@ -1336,20 +1336,18 @@ pub(crate) fn key_compare(vm: &mut Vm, a: &Key, b: &Key, flags: i64) -> i32 {
     }
 }
 
-/// Stable merge sort with a fallible comparator (user callbacks may throw).
-fn sort_entries(
-    vm: &mut Vm,
-    entries: &mut Vec<(Key, Zval)>,
-    cmp: &mut dyn FnMut(&mut Vm, &(Key, Zval), &(Key, Zval)) -> i32,
-) {
-    // insertion sort for small, merge sort otherwise (both stable)
+type Cmp<'a> = dyn FnMut(&mut Vm, &(Key, Zval), &(Key, Zval)) -> i32 + 'a;
+
+/// Sort the entries the way Zend does: `zend_sort` (Zend/zend_sort.c) with the
+/// `RETURN_STABLE_SORT` tiebreak on the original bucket index. The comparator
+/// over mixed types is not transitive, so the exact algorithm is observable.
+fn sort_entries(vm: &mut Vm, entries: &mut Vec<(Key, Zval)>, cmp: &mut Cmp) {
     let n = entries.len();
     if n < 2 {
         return;
     }
     let mut idx: Vec<usize> = (0..n).collect();
-    let mut tmp = idx.clone();
-    merge_sort(vm, entries, &mut idx, &mut tmp, 0, n, cmp);
+    zend_sort(vm, entries, &mut idx, 0, n, cmp);
     let old = std::mem::take(entries);
     let mut slots: Vec<Option<(Key, Zval)>> = old.into_iter().map(Some).collect();
     for i in idx {
@@ -1357,63 +1355,238 @@ fn sort_entries(
     }
 }
 
-fn merge_sort(
+fn zcmp(
     vm: &mut Vm,
     e: &[(Key, Zval)],
-    idx: &mut [usize],
-    tmp: &mut [usize],
-    lo: usize,
-    hi: usize,
-    cmp: &mut dyn FnMut(&mut Vm, &(Key, Zval), &(Key, Zval)) -> i32,
-) {
-    if hi - lo <= 1 || vm.exception.is_some() {
+    a: &[usize],
+    i: usize,
+    j: usize,
+    cmp: &mut Cmp,
+) -> i32 {
+    if vm.exception.is_some() {
+        return 0;
+    }
+    let r = cmp(vm, &e[a[i]], &e[a[j]]);
+    if r != 0 {
+        r
+    } else {
+        a[i].cmp(&a[j]) as i32
+    }
+}
+
+fn zsort3(vm: &mut Vm, e: &[(Key, Zval)], a: &mut [usize], i: usize, j: usize, k: usize, cmp: &mut Cmp) {
+    if zcmp(vm, e, a, i, j, cmp) <= 0 {
+        if zcmp(vm, e, a, j, k, cmp) <= 0 {
+            return;
+        }
+        a.swap(j, k);
+        if zcmp(vm, e, a, i, j, cmp) > 0 {
+            a.swap(i, j);
+        }
         return;
     }
-    if hi - lo <= 16 {
-        for i in lo + 1..hi {
-            let mut j = i;
-            while j > lo {
-                if vm.exception.is_some() {
-                    return;
-                }
-                if cmp(vm, &e[idx[j - 1]], &e[idx[j]]) > 0 {
-                    idx.swap(j - 1, j);
-                    j -= 1;
-                } else {
-                    break;
+    if zcmp(vm, e, a, k, j, cmp) <= 0 {
+        a.swap(i, k);
+        return;
+    }
+    a.swap(i, j);
+    if zcmp(vm, e, a, j, k, cmp) > 0 {
+        a.swap(j, k);
+    }
+}
+
+fn zsort4(
+    vm: &mut Vm,
+    e: &[(Key, Zval)],
+    a: &mut [usize],
+    i: usize,
+    j: usize,
+    k: usize,
+    l: usize,
+    cmp: &mut Cmp,
+) {
+    zsort3(vm, e, a, i, j, k, cmp);
+    if zcmp(vm, e, a, k, l, cmp) > 0 {
+        a.swap(k, l);
+        if zcmp(vm, e, a, j, k, cmp) > 0 {
+            a.swap(j, k);
+            if zcmp(vm, e, a, i, j, cmp) > 0 {
+                a.swap(i, j);
+            }
+        }
+    }
+}
+
+fn zsort5(
+    vm: &mut Vm,
+    e: &[(Key, Zval)],
+    a: &mut [usize],
+    i: usize,
+    j: usize,
+    k: usize,
+    l: usize,
+    m: usize,
+    cmp: &mut Cmp,
+) {
+    zsort4(vm, e, a, i, j, k, l, cmp);
+    if zcmp(vm, e, a, l, m, cmp) > 0 {
+        a.swap(l, m);
+        if zcmp(vm, e, a, k, l, cmp) > 0 {
+            a.swap(k, l);
+            if zcmp(vm, e, a, j, k, cmp) > 0 {
+                a.swap(j, k);
+                if zcmp(vm, e, a, i, j, cmp) > 0 {
+                    a.swap(i, j);
                 }
             }
         }
+    }
+}
+
+fn zinsert_sort(vm: &mut Vm, e: &[(Key, Zval)], a: &mut [usize], start: usize, n: usize, cmp: &mut Cmp) {
+    let start = start as isize;
+    match n {
+        0 | 1 => {}
+        2 => {
+            let (i, j) = (start as usize, start as usize + 1);
+            if zcmp(vm, e, a, i, j, cmp) > 0 {
+                a.swap(i, j);
+            }
+        }
+        3 => zsort3(vm, e, a, start as usize, start as usize + 1, start as usize + 2, cmp),
+        4 => zsort4(
+            vm,
+            e,
+            a,
+            start as usize,
+            start as usize + 1,
+            start as usize + 2,
+            start as usize + 3,
+            cmp,
+        ),
+        5 => zsort5(
+            vm,
+            e,
+            a,
+            start as usize,
+            start as usize + 1,
+            start as usize + 2,
+            start as usize + 3,
+            start as usize + 4,
+            cmp,
+        ),
+        _ => {
+            let end = start + n as isize;
+            let sentry = start + 6;
+            let mut i = start + 1;
+            while i < sentry {
+                let mut j = i - 1;
+                if zcmp(vm, e, a, j as usize, i as usize, cmp) <= 0 {
+                    i += 1;
+                    continue;
+                }
+                while j != start {
+                    j -= 1;
+                    if zcmp(vm, e, a, j as usize, i as usize, cmp) <= 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+                let mut k = i;
+                while k > j {
+                    a.swap(k as usize, (k - 1) as usize);
+                    k -= 1;
+                }
+                i += 1;
+            }
+            let mut i = sentry;
+            while i < end {
+                let mut j = i - 1;
+                if zcmp(vm, e, a, j as usize, i as usize, cmp) <= 0 {
+                    i += 1;
+                    continue;
+                }
+                loop {
+                    j -= 2;
+                    if zcmp(vm, e, a, j as usize, i as usize, cmp) <= 0 {
+                        j += 1;
+                        if zcmp(vm, e, a, j as usize, i as usize, cmp) <= 0 {
+                            j += 1;
+                        }
+                        break;
+                    }
+                    if j == start {
+                        break;
+                    }
+                    if j == start + 1 {
+                        j -= 1;
+                        if zcmp(vm, e, a, i as usize, j as usize, cmp) > 0 {
+                            j += 1;
+                        }
+                        break;
+                    }
+                }
+                let mut k = i;
+                while k > j {
+                    a.swap(k as usize, (k - 1) as usize);
+                    k -= 1;
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+fn zend_sort(vm: &mut Vm, e: &[(Key, Zval)], a: &mut [usize], start: usize, n: usize, cmp: &mut Cmp) {
+    if n <= 16 {
+        zinsert_sort(vm, e, a, start, n, cmp);
         return;
     }
-    let mid = (lo + hi) / 2;
-    merge_sort(vm, e, idx, tmp, lo, mid, cmp);
-    merge_sort(vm, e, idx, tmp, mid, hi, cmp);
-    let (mut i, mut j, mut k) = (lo, mid, lo);
-    while i < mid && j < hi {
-        if vm.exception.is_some() {
-            return;
-        }
-        if cmp(vm, &e[idx[i]], &e[idx[j]]) <= 0 {
-            tmp[k] = idx[i];
+    let end = start + n;
+    let offset = n >> 1;
+    let pivot = start + offset;
+    if n >> 10 != 0 {
+        let delta = offset >> 1;
+        zsort5(vm, e, a, start, start + delta, pivot, pivot + delta, end - 1, cmp);
+    } else {
+        zsort3(vm, e, a, start, pivot, end - 1, cmp);
+    }
+    a.swap(start + 1, pivot);
+    let pivot = start + 1;
+    let mut i = pivot + 1;
+    let mut j = end - 1;
+    loop {
+        while zcmp(vm, e, a, pivot, i, cmp) > 0 {
             i += 1;
-        } else {
-            tmp[k] = idx[j];
-            j += 1;
+            if i == j {
+                break;
+            }
         }
-        k += 1;
-    }
-    while i < mid {
-        tmp[k] = idx[i];
+        if i == j {
+            break;
+        }
+        j -= 1;
+        if j == i {
+            break;
+        }
+        while zcmp(vm, e, a, j, pivot, cmp) > 0 {
+            j -= 1;
+            if j == i {
+                break;
+            }
+        }
+        if j == i {
+            break;
+        }
+        a.swap(i, j);
         i += 1;
-        k += 1;
+        if i == j {
+            break;
+        }
     }
-    while j < hi {
-        tmp[k] = idx[j];
-        j += 1;
-        k += 1;
-    }
-    idx[lo..hi].copy_from_slice(&tmp[lo..hi]);
+    a.swap(pivot, i - 1);
+    zend_sort(vm, e, a, start, (i - start) - 1, cmp);
+    zend_sort(vm, e, a, i, end - i, cmp);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1446,21 +1619,45 @@ fn do_sort(
         Some(e) => e,
         None => return Zval::Bool(true),
     };
+    // ARRAYG(compare_deprecation_thrown): one deprecation per sort call
+    let mut deprecation_thrown = false;
     let mut cmp = |vm: &mut Vm, a: &(Key, Zval), b: &(Key, Zval)| -> i32 {
         let c = match &call {
             Some(call) => {
-                let (x, y) = match by {
-                    SortBy::Value => (a.1.deref(), b.1.deref()),
-                    SortBy::Key => (a.0.to_zval(), b.0.to_zval()),
+                let pair = |x: &(Key, Zval), y: &(Key, Zval)| match by {
+                    SortBy::Value => (x.1.deref(), y.1.deref()),
+                    SortBy::Key => (x.0.to_zval(), y.0.to_zval()),
                 };
+                let (x, y) = pair(a, b);
                 match vm.invoke_call(clone_call(call), vec![x, y]) {
-                    Some(r) => {
-                        if let Zval::Bool(false) = r {
-                            // usort deprecation for bool returns is emitted once per call site in Zend
+                    Some(Zval::Bool(false)) => {
+                        // array.c:849: retry with swapped operands, negate
+                        if !deprecation_thrown {
+                            deprecation_thrown = true;
+                            let name = vm.current_function_name();
+                            vm.deprecated(format!(
+                                "{name}(): Returning bool from comparison function is deprecated, \
+                                 return an integer less than, equal to, or greater than zero"
+                            ));
                         }
-                        let v = vm.to_long_cast(&r);
-                        v.signum() as i32
+                        let (y, x) = pair(a, b);
+                        match vm.invoke_call(clone_call(call), vec![x, y]) {
+                            Some(r) => -(vm.to_long_cast(&r).signum() as i32),
+                            None => 0,
+                        }
                     }
+                    Some(Zval::Bool(true)) => {
+                        if !deprecation_thrown {
+                            deprecation_thrown = true;
+                            let name = vm.current_function_name();
+                            vm.deprecated(format!(
+                                "{name}(): Returning bool from comparison function is deprecated, \
+                                 return an integer less than, equal to, or greater than zero"
+                            ));
+                        }
+                        1
+                    }
+                    Some(r) => vm.to_long_cast(&r).signum() as i32,
                     None => 0,
                 }
             }
@@ -1546,7 +1743,7 @@ fn array_rand(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 0);
     let n = l(args, 1, 1);
     if a.is_empty() {
-        vm.arg_value_error(1, "cannot be empty");
+        vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
     if n < 1 || n as usize > a.len() {
