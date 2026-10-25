@@ -4558,6 +4558,11 @@ fn rc_get_static_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
+    // `zend_update_class_constants(ce)`: a typed constant's value is checked
+    // before any static property is read
+    if !vm.update_class_constants(&ce) {
+        return Zval::Null;
+    }
     if !vm.init_statics(&ce) {
         return Zval::Null;
     }

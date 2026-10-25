@@ -39,3 +39,15 @@ try {
 var_dump(Test::$y);
 $rc->setStaticPropertyValue("x", "42");
 var_dump(Test::$y);
+
+// getStaticProperties() evaluates typed constant ASTs first
+class Foo {
+    const int CONST1 = C;
+    public int $prop1 = Foo::CONST1;
+}
+define("C", "bar");
+try {
+    (new ReflectionClass(Foo::class))->getStaticProperties();
+} catch (TypeError $e) {
+    echo $e->getMessage(), "\n";
+}

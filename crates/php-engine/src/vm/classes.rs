@@ -1651,6 +1651,31 @@ impl Vm {
         self.const_value(ce, &c)
     }
 
+    /// `zend_update_class_constants`: evaluate every constant AST of `ce` (and
+    /// its parents) up front, e.g. before reflection reads the statics.
+    pub(crate) fn update_class_constants(&mut self, ce: &Rc<ClassEntry>) -> bool {
+        if let Some(p) = &ce.parent {
+            if !self.update_class_constants(p) {
+                return false;
+            }
+        }
+        let consts: Vec<Rc<ClassConst>> = ce.consts.values().cloned().collect();
+        for c in consts {
+            // `Z_TYPE(c->value) == IS_CONSTANT_AST`
+            let pending = c.value.borrow().is_undef();
+            if c.flags & acc::CASE != 0 || !pending {
+                continue;
+            }
+            if c.expr.is_some() {
+                let owner = class_by_id(c.ce);
+                if self.const_value(&owner, &c).is_none() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Evaluate (once) and return a class constant's value.
     pub(crate) fn const_value(&mut self, ce: &Rc<ClassEntry>, c: &Rc<ClassConst>) -> Option<Zval> {
         if c.flags & acc::CASE != 0 {
