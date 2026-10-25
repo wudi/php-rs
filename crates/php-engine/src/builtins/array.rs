@@ -1312,17 +1312,23 @@ pub fn sort_compare(vm: &mut Vm, a: &Zval, b: &Zval, flags: i64) -> i32 {
             }
         }
         2 | 5 => {
-            let mut x = vm.zval_to_bytes_silent(a);
-            let mut y = vm.zval_to_bytes_silent(b);
+            // zval_get_tmp_string: arrays warn, objects run __toString
+            let (Some(mut x), Some(mut y)) = (
+                vm.to_zstr(a),
+                vm.to_zstr(b),
+            ) else {
+                return 0;
+            };
             if fold {
-                x.make_ascii_lowercase();
-                y.make_ascii_lowercase();
+                x = ZStr::from(x.to_ascii_lowercase());
+                y = ZStr::from(y.to_ascii_lowercase());
             }
             crate::vm::ops::strcmp_norm(&x, &y)
         }
         6 => {
-            let x = vm.zval_to_bytes_silent(a);
-            let y = vm.zval_to_bytes_silent(b);
+            let (Some(x), Some(y)) = (vm.to_zstr(a), vm.to_zstr(b)) else {
+                return 0;
+            };
             super::string::strnatcmp_ex(&x, &y, fold)
         }
         _ => vm.compare(a, b),
@@ -1615,7 +1621,14 @@ fn do_sort(
     } else {
         None
     };
-    let mut entries = match with_ref_array(&r, |a| a.take_entries()) {
+    // php_usort sorts a dup so the callback still sees the original array
+    let mut entries = match with_ref_array(&r, |a| {
+        if user {
+            a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        } else {
+            a.take_entries()
+        }
+    }) {
         Some(e) => e,
         None => return Zval::Bool(true),
     };
@@ -1679,6 +1692,7 @@ fn do_sort(
             }
         }
         *a = out;
+        a.set_ip(0); // zend_hash_sort_internal: nInternalPointer = 0
     });
     if vm.exception.is_some() {
         return Zval::Null;
