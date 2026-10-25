@@ -494,6 +494,9 @@ fn rc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 d.lookup = Some(ce);
             });
         }
+        // an autoloader that threw (e.g. a ParseError in the included file)
+        // keeps its exception: `reflection_class_object_ctor` RETURN_THROWS
+        None if vm.exception.is_some() => {}
         None => vm.throw_error(
             "ReflectionException",
             format!("Class \"{}\" does not exist", name.to_string_lossy()),
@@ -1411,10 +1414,13 @@ fn rm_construct_with(
     orig_obj: Option<ZObj>,
 ) -> Zval {
     let Some(ce) = vm.find_class(cname) else {
-        vm.throw_error(
-            "ReflectionException",
-            format!("Class \"{}\" does not exist", cname.to_string_lossy()),
-        );
+        // an autoloader that threw keeps its exception (`RETURN_THROWS`)
+        if vm.exception.is_none() {
+            vm.throw_error(
+                "ReflectionException",
+                format!("Class \"{}\" does not exist", cname.to_string_lossy()),
+            );
+        }
         return Zval::Null;
     };
     // `instantiate_reflection_method` uses `zend_get_closure_invoke_method`
