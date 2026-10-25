@@ -339,12 +339,20 @@ def _check_locked(secs, path, d, timeout, verbose):
         ini, why = ini_args(secs, d)
         if why:
             return ("skip", path, why)
-        ref = run([REF, "-n", "-d", "display_errors=1"] + ini + [test_file], d, timeout, env)
-        got = run([BIN] + ini + ["--run", test_file], d, timeout, env)
+        clean = None
         if b"CLEAN" in secs:
             # run-tests.php runs CLEAN with the harness defaults, not the test's
-            # --INI--; CLEAN's own output is ignored.
-            _write(clean_file, php_trim(secs[b"CLEAN"]))
+            # --INI--; CLEAN's own output is ignored. Both interpreters here run
+            # the same FILE in the same directory, so the reference's leftovers
+            # are cleaned up before php-rs runs (the suite's second CLEAN below
+            # is then a no-op).
+            clean = php_trim(secs[b"CLEAN"])
+            _write(clean_file, clean)
+        ref = run([REF, "-n", "-d", "display_errors=1"] + ini + [test_file], d, timeout, env)
+        if clean is not None:
+            run([REF, "-n", clean_file], d, timeout, env)
+        got = run([BIN] + ini + ["--run", test_file], d, timeout, env)
+        if clean is not None:
             run([REF, "-n", clean_file], d, timeout, env)
     finally:
         for f in (test_file, skip_file, clean_file):

@@ -219,7 +219,7 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `tsrm_realpath_r` (zend_virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
-fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
+pub fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
     fn resolve(comps: &[&[u8]], depth: u32) -> Option<Vec<u8>> {
         if depth > 40 {
             return None; // LINK_MAX
@@ -307,12 +307,9 @@ fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if path.as_slice().eq_ignore_ascii_case(b"php://input") {
         return Zval::Str(crate::zval::ZStr::empty());
     }
-    let ctx = if has_arg(args, 2) {
-        Some(arg(args, 2))
-    } else {
-        None
-    };
-    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "file_get_contents", &ctx)
+    let ctx = super::context::resolve(vm, args, 2, false);
+    let Some(mut s) =
+        crate::builtins::streams::open_read(vm, &path, "file_get_contents", &Some(ctx))
     else {
         return Zval::Bool(false);
     };
@@ -346,17 +343,14 @@ fn file_put_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let data = flatten_data(vm, &arg(args, 1));
+    let data_arg = arg(args, 1);
+    let data = flatten_data(vm, &data_arg);
     let append = flags & 8 != 0;
     let shown = String::from_utf8_lossy(&path);
-    let ctx = if has_arg(args, 3) {
-        Some(arg(args, 3))
-    } else {
-        None
-    };
+    let ctx = super::context::resolve(vm, args, 3, false);
     let mode: &[u8] = if append { b"ab" } else { b"wb" };
     let Some(mut s) =
-        crate::builtins::streams::open_write(vm, &path, mode, "file_put_contents", &ctx)
+        crate::builtins::streams::open_write(vm, &path, mode, "file_put_contents", &Some(ctx))
     else {
         return Zval::Bool(false);
     };
@@ -367,15 +361,48 @@ fn file_put_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
         }
     }
-    match s.write(&data, vm) {
-        Some(n) => Zval::Long(n as i64),
-        None => {
-            drop(s);
-            vm.warn(format!(
-                "file_put_contents({shown}): Failed to write stream"
-            ));
-            Zval::Bool(false)
+    // file.c:495 writes a string in one php_stream_write and an array one
+    // element at a time, with its own warning for each failure shape
+    let failed = match &data_arg.deref() {
+        Zval::Arr(a) if !a.is_empty() => {
+            let mut bad = None;
+            for (_, v) in a.iter() {
+                let piece = vm.zval_to_bytes_silent(&v.deref());
+                if piece.is_empty() {
+                    continue;
+                }
+                if crate::builtins::streams::write_stream(vm, &mut s, &piece, "file_put_contents")
+                    != Some(piece.len())
+                {
+                    bad = Some(piece.len());
+                    break;
+                }
+            }
+            if let Some(len) = bad {
+                vm.warn(format!(
+                    "file_put_contents(): Failed to write {len} bytes to {shown}"
+                ));
+            }
+            bad.is_some()
         }
+        _ if data.is_empty() => false,
+        _ => match crate::builtins::streams::write_stream(vm, &mut s, &data, "file_put_contents") {
+            Some(n) if n == data.len() => false,
+            Some(n) => {
+                vm.warn(format!(
+                    "file_put_contents(): Only {n} of {} bytes written, possibly out of free disk space",
+                    data.len()
+                ));
+                true
+            }
+            None => true,
+        },
+    };
+    drop(s);
+    if failed {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(data.len() as i64)
     }
 }
 
@@ -400,12 +427,8 @@ fn file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let ctx = if has_arg(args, 2) {
-        Some(arg(args, 2))
-    } else {
-        None
-    };
-    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "file", &ctx) else {
+    let ctx = super::context::resolve(vm, args, 2, false);
+    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "file", &Some(ctx)) else {
         return Zval::Bool(false);
     };
     let mut bytes = Vec::new();
@@ -466,12 +489,8 @@ fn trimmed_empty(line: &[u8]) -> bool {
 
 fn readfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    let ctx = if has_arg(args, 2) {
-        Some(arg(args, 2))
-    } else {
-        None
-    };
-    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "readfile", &ctx) else {
+    let ctx = super::context::resolve(vm, args, 2, false);
+    let Some(mut s) = crate::builtins::streams::open_read(vm, &path, "readfile", &Some(ctx)) else {
         return Zval::Bool(false);
     };
     let mut total = 0i64;
@@ -551,11 +570,30 @@ fn stat_of(md: &std::fs::Metadata) -> StatBuf {
     }
 }
 
-/// filestat.c:php_stat — `follow` is false for lstat.
-fn do_stat(vm: &mut Vm, path: &[u8], follow: bool) -> Option<StatBuf> {
+/// `PHP_STREAM_URL_STAT_*` (php_streams.h:452).
+const URL_STAT_LINK: i64 = 1;
+const URL_STAT_QUIET: i64 = 2;
+const URL_STAT_IGNORE_OPEN_BASEDIR: i64 = 4;
+
+/// filestat.c:php_stat — `flags` are the URL_STAT_* bits the operation passes
+/// to the wrapper (LINK is lstat).
+fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
+    let follow = flags & URL_STAT_LINK == 0;
+    // filestat.c:1274: the cache is consulted before the wrapper runs
     let key = path.to_vec();
     if let Some(hit) = vm.ext.stat_cache.get(&key) {
         return Some(*hit);
+    }
+    // php_stat locates a wrapper first: a user wrapper's url_stat answers,
+    // and only the plain-files wrapper reaches the filesystem
+    if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
+        let mut us = super::userstream::new_wrapper(vm, &class, &None)?;
+        let fields = us.url_stat(vm, path, flags)?;
+        let b = fields_to_stat(&fields);
+        if follow {
+            vm.ext.stat_cache.insert(path.to_vec(), b);
+        }
+        return Some(b);
     }
     let full = abs_path(vm, path);
     let md = if follow {
@@ -570,6 +608,39 @@ fn do_stat(vm: &mut Vm, path: &[u8], follow: bool) -> Option<StatBuf> {
             Some(buf)
         }
         Err(_) => None,
+    }
+}
+
+/// The flag set php_stat uses: `stat()`/`lstat()` pass IGNORE_OPEN_BASEDIR,
+/// the existence and ability checks add QUIET.
+const STAT_PLAIN: i64 = URL_STAT_IGNORE_OPEN_BASEDIR;
+const STAT_CHECK: i64 = URL_STAT_QUIET | URL_STAT_IGNORE_OPEN_BASEDIR;
+const STAT_CHECK_LINK: i64 = STAT_CHECK | URL_STAT_LINK;
+
+/// The named fields of a wrapper's url_stat/stream_stat array, zero for the
+/// ones it left out (userspace.c fills a zeroed statbuf).
+fn fields_to_stat(fields: &[(String, i64)]) -> StatBuf {
+    let get = |n: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| *v)
+            .unwrap_or(0)
+    };
+    StatBuf {
+        dev: get("dev"),
+        ino: get("ino"),
+        mode: get("mode"),
+        nlink: get("nlink"),
+        uid: get("uid"),
+        gid: get("gid"),
+        rdev: get("rdev"),
+        size: get("size"),
+        atime: get("atime"),
+        mtime: get("mtime"),
+        ctime: get("ctime"),
+        blksize: get("blksize"),
+        blocks: get("blocks"),
     }
 }
 
@@ -605,10 +676,10 @@ impl StatBuf {
     }
 }
 
-fn stat_fn(name: &str, follow: bool) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
+fn stat_fn(name: &str, flags: i64) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
     move |vm, args| {
         let path = path_bytes(vm, &arg(args, 0));
-        match do_stat(vm, &path, follow) {
+        match do_stat(vm, &path, flags) {
             Some(b) => arr(b.to_array()),
             None => {
                 vm.warn(format!(
@@ -622,17 +693,25 @@ fn stat_fn(name: &str, follow: bool) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
 }
 
 fn stat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    stat_fn("stat", true)(vm, args)
+    stat_fn("stat", STAT_PLAIN)(vm, args)
 }
 fn lstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    stat_fn("lstat", false)(vm, args)
+    stat_fn("lstat", STAT_PLAIN | URL_STAT_LINK)(vm, args)
 }
 
 fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    let Some(s) = stream_of(vm, &v) else {
+    let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    // a user wrapper answers through stream_stat (userspace.c:835); its array
+    // fills a zeroed statbuf, and a missing array is a failed stat
+    if let StreamData::User(us) = &mut s.data {
+        let Some(fields) = us.stat(vm) else {
+            return Zval::Bool(false);
+        };
+        return arr(fields_to_stat(&fields).to_array());
+    }
     let StreamData::File(f) = &s.data else {
         vm.warn("fstat(): stat failed");
         return Zval::Bool(false);
@@ -648,7 +727,7 @@ fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn stat_field(vm: &mut Vm, args: &mut [Zval], name: &str, pick: fn(&StatBuf) -> i64) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    match do_stat(vm, &path, true) {
+    match do_stat(vm, &path, STAT_PLAIN) {
         Some(b) => Zval::Long(pick(&b)),
         None => {
             vm.warn(format!(
@@ -687,12 +766,20 @@ fn fileinode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn file_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    Zval::Bool(do_stat(vm, &path, true).is_some())
+    // filestat.c:764: the existence checks resolve an unclaimed scheme://
+    // through the plain wrapper's cwd expansion
+    if is_stream_path(&path) && !wrapper_known(vm, &path) {
+        warn_unknown_wrapper(vm, "file_exists", &path);
+        let full = unknown_wrapper_path(vm, &path);
+        let c = cstring(&full);
+        return Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::F_OK) } == 0);
+    }
+    Zval::Bool(do_stat(vm, &path, STAT_CHECK).is_some())
 }
 
 fn type_check(vm: &mut Vm, args: &mut [Zval], want: fn(&StatBuf) -> bool) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    Zval::Bool(do_stat(vm, &path, true).is_some_and(|b| want(&b)))
+    Zval::Bool(do_stat(vm, &path, STAT_CHECK).is_some_and(|b| want(&b)))
 }
 
 const S_IFMT: i64 = 0o170000;
@@ -709,25 +796,52 @@ fn is_dir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn is_link(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // is_link uses lstat (filestat.c)
-    Zval::Bool(do_stat(vm, &path, false).is_some_and(|b| b.mode & S_IFMT == S_IFLNK))
+    Zval::Bool(do_stat(vm, &path, STAT_CHECK_LINK).is_some_and(|b| b.mode & S_IFMT == S_IFLNK))
 }
+/// The FS_IS_R/W/X checks (filestat.c:751): a plain file goes to access(2),
+/// any other wrapper is stat'ed and the mode bits decide.
+fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
+    if crate::builtins::streams::user_wrapper_class(vm, path).is_none() {
+        let full = abs_path(vm, path);
+        let c = cstring(&full);
+        return unsafe { libc::access(c.as_ptr(), which) } == 0;
+    }
+    let Some(b) = do_stat(vm, path, STAT_CHECK) else {
+        return false;
+    };
+    let mask = if b.uid as u32 == unsafe { libc::getuid() } {
+        match which {
+            libc::R_OK => 0o400,
+            libc::W_OK => 0o200,
+            _ => 0o100,
+        }
+    } else if b.gid as u32 == unsafe { libc::getgid() } {
+        match which {
+            libc::R_OK => 0o040,
+            libc::W_OK => 0o020,
+            _ => 0o010,
+        }
+    } else {
+        match which {
+            libc::R_OK => 0o004,
+            libc::W_OK => 0o002,
+            _ => 0o001,
+        }
+    };
+    b.mode & mask != 0
+}
+
 fn is_readable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    let full = abs_path(vm, &path);
-    let c = cstring(&full);
-    Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::R_OK) } == 0)
+    Zval::Bool(able_check(vm, &path, libc::R_OK))
 }
 fn is_writable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    let full = abs_path(vm, &path);
-    let c = cstring(&full);
-    Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+    Zval::Bool(able_check(vm, &path, libc::W_OK))
 }
 fn is_executable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    let full = abs_path(vm, &path);
-    let c = cstring(&full);
-    Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0)
+    Zval::Bool(able_check(vm, &path, libc::X_OK))
 }
 
 fn cstring(b: &[u8]) -> std::ffi::CString {
@@ -736,7 +850,7 @@ fn cstring(b: &[u8]) -> std::ffi::CString {
 
 fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    match do_stat(vm, &path, true) {
+    match do_stat(vm, &path, STAT_PLAIN | URL_STAT_LINK) {
         Some(b) => {
             let t = match b.mode & S_IFMT {
                 S_IFREG => "file",
@@ -772,6 +886,16 @@ fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- Group D: filesystem mutation ----
 
+/// A metadata op on a registered user wrapper (userspace.c:1066-1266). None
+/// means the path is not a user-wrapper URL.
+fn user_meta(vm: &mut Vm, path: &[u8], method: &str, args: Vec<Zval>) -> Option<bool> {
+    let class = crate::builtins::streams::user_wrapper_class(vm, path)?;
+    Some(match super::userstream::new_wrapper(vm, &class, &None) {
+        Some(mut us) => us.meta(vm, method, args),
+        None => false,
+    })
+}
+
 fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     let mode = if has_arg(args, 1) {
@@ -780,6 +904,19 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         0o777
     };
     let recursive = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
+    let options = (recursive as i64) * 1 | 8; // PHP_STREAM_MKDIR_RECURSIVE | REPORT_ERRORS
+    if let Some(ok) = user_meta(
+        vm,
+        &path,
+        "mkdir",
+        vec![
+            Zval::Str(ZStr::new(path.clone())),
+            Zval::Long(mode as i64),
+            Zval::Long(options),
+        ],
+    ) {
+        return Zval::Bool(ok);
+    }
     let full = abs_path(vm, &path);
     let shown = String::from_utf8_lossy(&path);
     // umask applies to the created directory (php mkdir -> mkdir(2))
@@ -805,6 +942,14 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    if let Some(ok) = user_meta(
+        vm,
+        &path,
+        "rmdir",
+        vec![Zval::Str(ZStr::new(path.clone())), Zval::Long(8)],
+    ) {
+        return Zval::Bool(ok);
+    }
     match std::fs::remove_dir(os_path(&abs_path(vm, &path))) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
@@ -821,6 +966,14 @@ fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    if let Some(ok) = user_meta(
+        vm,
+        &path,
+        "unlink",
+        vec![Zval::Str(ZStr::new(path.clone()))],
+    ) {
+        return Zval::Bool(ok);
+    }
     match std::fs::remove_file(os_path(&abs_path(vm, &path))) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
@@ -838,6 +991,27 @@ fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn rename_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
+    // file.c:1223: both names must resolve to the same wrapper. None is the
+    // plain-files wrapper; an unknown scheme is not compared.
+    let (fc, tc) = (
+        crate::builtins::streams::user_wrapper_class(vm, &from),
+        crate::builtins::streams::user_wrapper_class(vm, &to),
+    );
+    if fc != tc && (fc.is_some() || tc.is_some()) {
+        vm.warn("rename(): Cannot rename a file across wrapper types");
+        return Zval::Bool(false);
+    }
+    if let Some(ok) = user_meta(
+        vm,
+        &from,
+        "rename",
+        vec![
+            Zval::Str(ZStr::new(from.clone())),
+            Zval::Str(ZStr::new(to.clone())),
+        ],
+    ) {
+        return Zval::Bool(ok);
+    }
     match std::fs::rename(os_path(&abs_path(vm, &from)), os_path(&abs_path(vm, &to))) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
@@ -853,26 +1027,149 @@ fn rename_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
+/// `copy()` (file.c:1407): `php_copy_file_ctx` stats both ends, then copies
+/// stream to stream, so a data:// or user-wrapper source works.
 fn copy_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
-    match std::fs::copy(os_path(&abs_path(vm, &from)), os_path(&abs_path(vm, &to))) {
-        Ok(_) => Zval::Bool(true),
-        Err(e) => {
-            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
+    let ctx = super::context::resolve(vm, args, 2, false);
+    // file.c:1424 locate_url_wrapper runs before anything else and warns for
+    // an unknown scheme
+    warn_unknown_wrapper(vm, "copy", &from);
+    let mut stats = Vec::new();
+    for (path, which) in [(&from, "first"), (&to, "second")] {
+        let Some(b) = stat_path_quiet(vm, path, &Some(ctx.clone())) else {
+            continue;
+        };
+        if b.mode & libc::S_IFMT as i64 == libc::S_IFDIR as i64 {
             vm.warn(format!(
-                "copy({}): {}",
-                String::from_utf8_lossy(&from),
-                text
+                "copy(): The {which} argument to copy() function cannot be a directory"
             ));
-            Zval::Bool(false)
+            return Zval::Bool(false);
+        }
+        stats.push(b);
+    }
+    // the same file is not copied onto itself (file.c:1480)
+    if let [a, b] = stats[..]
+        && a.ino != 0
+        && b.ino != 0
+        && a.ino == b.ino
+        && a.dev == b.dev
+    {
+        return Zval::Bool(false);
+    }
+    let Some(mut src) = crate::builtins::streams::open_read(vm, &from, "copy", &Some(ctx.clone()))
+    else {
+        return Zval::Bool(false);
+    };
+    let Some(mut dst) = crate::builtins::streams::open_write(vm, &to, b"wb", "copy", &Some(ctx))
+    else {
+        return Zval::Bool(false);
+    };
+    loop {
+        match src.read_exact_up_to(8192, vm) {
+            Some(b) if b.is_empty() => return Zval::Bool(true),
+            Some(b) => {
+                if dst.write(&b, vm).is_none() {
+                    return Zval::Bool(false);
+                }
+            }
+            None => return Zval::Bool(false),
         }
     }
+}
+
+/// `php_stream_locate_url_wrapper`'s warning for a scheme no wrapper claims
+/// (streams.c:2043); the caller then falls back to the plain-files wrapper.
+pub(crate) fn warn_unknown_wrapper(vm: &mut Vm, fname: &str, path: &[u8]) {
+    if wrapper_known(vm, path) {
+        return;
+    }
+    let lower = path.to_ascii_lowercase();
+    let Some(i) = lower.windows(3).position(|w| w == b"://") else {
+        return;
+    };
+    vm.warn(format!(
+        "{fname}(): Unable to find the wrapper \"{}\" - did you forget to enable it when you configured PHP?",
+        String::from_utf8_lossy(&lower[..i])
+    ));
+}
+
+/// Whether a scheme names a built-in or registered wrapper.
+pub(crate) fn wrapper_known(vm: &Vm, path: &[u8]) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let Some(i) = lower.windows(3).position(|w| w == b"://") else {
+        return true;
+    };
+    let scheme = &lower[..i];
+    scheme.len() > 1
+        && (vm.ext.wrappers.iter().any(|w| w.as_bytes() == scheme)
+            || vm
+                .ext
+                .user_wrappers
+                .iter()
+                .any(|(p, _)| p.as_bytes() == scheme))
+}
+
+/// `php_is_stream_path` (php_streams.h:672): `scheme://`, which the plain
+/// wrapper then expands against the cwd like any other path (bug76857).
+pub(crate) fn is_stream_path(path: &[u8]) -> bool {
+    let n = path
+        .iter()
+        .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+        .unwrap_or(path.len());
+    n > 0 && path[n..].starts_with(b"://")
+}
+
+/// The path the plain-files wrapper acts on for a URL no wrapper claimed:
+/// `path_for_open` keeps the whole URL (streams.c:2046), and both `php_stat`
+/// (filestat.c:768) and `_php_stream_fopen` (plain_wrapper.c:1168) then expand
+/// it against the cwd, so `..` can climb out of it (bug76857).
+pub(crate) fn unknown_wrapper_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
+    if !is_stream_path(path) {
+        return abs_path(vm, path);
+    }
+    expand_filepath(vm, path, None).unwrap_or_else(|| abs_path(vm, path))
+}
+
+/// `php_stream_stat_path_ex(path, STREAM_URL_STAT_QUIET, ...)`: the plain
+/// files stat, or a user wrapper's `url_stat`. It must not fill the `stat()`
+/// cache, which only `php_stat` does.
+fn stat_path_quiet(vm: &mut Vm, path: &[u8], ctx: &Option<Zval>) -> Option<StatBuf> {
+    if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
+        let mut us = super::userstream::new_wrapper(vm, &class, ctx)?;
+        let fields = us.url_stat(vm, path, 2)?;
+        return Some(fields_to_stat(&fields));
+    }
+    // streams.c:2031: an unknown scheme warns, then the plain-files wrapper
+    // stats the whole URL as a path (and fails)
+    warn_unknown_wrapper(vm, "copy", path);
+    std::fs::metadata(os_path(&abs_path(vm, path)))
+        .ok()
+        .map(|md| stat_of(&md))
+}
+
+/// filestat.c:575: a non-plain wrapper's `stream_metadata` call, or None when
+/// the path belongs to the plain-files wrapper. `option` is PHP_STREAM_META_*.
+fn meta_path(vm: &mut Vm, path: &[u8], option: i64, value: Zval) -> Option<bool> {
+    let class = crate::builtins::streams::user_wrapper_class(vm, path)?;
+    let args = vec![
+        Zval::Str(ZStr::new(path.to_vec())),
+        Zval::Long(option),
+        value,
+    ];
+    Some(match super::userstream::new_wrapper(vm, &class, &None) {
+        Some(mut us) => us.meta(vm, "stream_metadata", args),
+        None => false,
+    })
 }
 
 fn chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     let mode = crate::vm::ops::to_long(&arg(args, 1)) as u32;
+    if let Some(ok) = meta_path(vm, &path, 6, Zval::Long(mode as i64)) {
+        return Zval::Bool(ok);
+    }
     let full = abs_path(vm, &path);
     let c = cstring(&full);
     if unsafe { libc::chmod(c.as_ptr(), mode as libc::mode_t) } == 0 {
@@ -889,6 +1186,14 @@ fn chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn chown_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // filestat.c:482: a string argument is OWNER_NAME, a long one OWNER
+    let (option, value) = match arg(args, 1).deref() {
+        Zval::Str(s) => (2, Zval::Str(s.clone())),
+        v => (3, Zval::Long(crate::vm::ops::to_long(&v))),
+    };
+    if let Some(ok) = meta_path(vm, &path, option, value) {
+        return Zval::Bool(ok);
+    }
     let user = crate::vm::ops::to_long(&arg(args, 1));
     let full = abs_path(vm, &path);
     let c = cstring(&full);
@@ -913,6 +1218,14 @@ fn chown_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval 
 
 fn chgrp_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // filestat.c:341: a string argument is GROUP_NAME, a long one GROUP
+    let (option, value) = match arg(args, 1).deref() {
+        Zval::Str(s) => (4, Zval::Str(s.clone())),
+        v => (5, Zval::Long(crate::vm::ops::to_long(&v))),
+    };
+    if let Some(ok) = meta_path(vm, &path, option, value) {
+        return Zval::Bool(ok);
+    }
     let grp = crate::vm::ops::to_long(&arg(args, 1));
     let full = abs_path(vm, &path);
     let c = cstring(&full);
@@ -950,6 +1263,37 @@ fn lchgrp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn touch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // filestat.c:644: any wrapper but the plain-files one goes to
+    // stream_metadata(PHP_STREAM_META_TOUCH, [modtime, actime])
+    if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, &path) {
+        let null = |i: usize| !has_arg(args, i) || matches!(arg(args, i).deref(), Zval::Null);
+        let mut times = Zval::arr(ZArray::new());
+        if !(null(1) && null(2)) {
+            let mtime = if null(1) {
+                0
+            } else {
+                crate::vm::ops::to_long(&arg(args, 1))
+            };
+            let atime = if null(2) {
+                mtime
+            } else {
+                crate::vm::ops::to_long(&arg(args, 2))
+            };
+            times = arr(ZArray::from_list(vec![
+                Zval::Long(mtime),
+                Zval::Long(atime),
+            ]));
+        }
+        let ok = match super::userstream::new_wrapper(vm, &class, &None) {
+            Some(mut us) => us.meta(
+                vm,
+                "stream_metadata",
+                vec![Zval::Str(ZStr::new(path.clone())), Zval::Long(1), times],
+            ),
+            None => false,
+        };
+        return Zval::Bool(ok);
+    }
     let full = abs_path(vm, &path);
     let shown = String::from_utf8_lossy(&path);
     if std::fs::metadata(os_path(&full)).is_err() {
@@ -1030,7 +1374,7 @@ fn umask(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `relative_to` (the VM cwd when None). `CWD_FILEPATH` only follows the
 /// components that exist, so a nonexistent tail is kept verbatim; an empty
 /// path is an error.
-fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) -> Option<Vec<u8>> {
+pub(crate) fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) -> Option<Vec<u8>> {
     if path.is_empty() {
         return None;
     }
@@ -1187,9 +1531,10 @@ fn readlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn linkinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    match do_stat(vm, &path, false) {
-        Some(b) => Zval::Long(b.dev),
-        None => {
+    // link.c:100 is a bare VCWD_LSTAT: no wrapper is consulted
+    match std::fs::symlink_metadata(os_path(&abs_path(vm, &path))) {
+        Ok(md) => Zval::Long(stat_of(&md).dev),
+        Err(_) => {
             vm.warn(format!("linkinfo(): {}", os_error_text(libc::ENOENT)));
             Zval::Long(-1)
         }
@@ -1269,6 +1614,9 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                         buffered: false,
                         context: None,
                         persistent: false,
+                        read_filters: Vec::new(),
+                        write_filters: Vec::new(),
+                        chunk_size: crate::resource::CHUNK_SIZE,
                     }),
                 );
             }
@@ -1280,7 +1628,38 @@ fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- Group E: directory iteration (dir.c) ----
 
+/// The `user-space-dir` stream behind a directory handle, if that is what it
+/// is: a wrapper class's dir_* callbacks run on it.
+fn user_dir_of<'a>(vm: &mut Vm, v: &'a Zval) -> Option<std::cell::RefMut<'a, Stream>> {
+    let Zval::Resource(r) = v else { return None };
+    let is_user = match &*r.kind.try_borrow().ok()? {
+        ResourceKind::Stream(s) => matches!(s.data, StreamData::UserDir(_)),
+        _ => false,
+    };
+    let _ = vm;
+    if !is_user {
+        return None;
+    }
+    Some(std::cell::RefMut::map(r.kind.borrow_mut(), |k| match k {
+        ResourceKind::Stream(s) => s,
+        _ => unreachable!(),
+    }))
+}
+
 fn dir_entries(vm: &mut Vm, path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    // glob:// expands a pattern and lists the basenames it matched
+    // (glob_wrapper.c:200)
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"glob://") {
+        return Some(
+            glob_expand(vm, &path[7..], 0)
+                .into_iter()
+                .map(|p| match p.iter().rposition(|&c| c == b'/') {
+                    Some(i) => p[i + 1..].to_vec(),
+                    None => p,
+                })
+                .collect(),
+        );
+    }
     let full = abs_path(vm, path);
     match std::fs::read_dir(os_path(&full)) {
         Ok(rd) => {
@@ -1292,6 +1671,79 @@ fn dir_entries(vm: &mut Vm, path: &[u8]) -> Option<Vec<Vec<u8>>> {
         }
         Err(_) => None,
     }
+}
+
+/// The directory stream inside a Directory object's `$handle`
+/// (`php_dir_get_directory_stream_from_this`, dir.c:181).
+fn dir_handle(vm: &mut Vm) -> Option<Zval> {
+    let o = vm.this()?;
+    let h = vm.read_property(&o, &ZStr::from("handle"), None, false);
+    if matches!(h.deref(), Zval::Resource(_)) {
+        Some(h.deref().clone())
+    } else {
+        vm.plain_error("Internal directory stream has been altered");
+        None
+    }
+}
+
+fn dir_close(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    if let Some(h) = dir_handle(vm) {
+        closedir(vm, &mut [h]);
+    }
+    Zval::Null
+}
+
+fn dir_read(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    match dir_handle(vm) {
+        Some(h) => readdir(vm, &mut [h]),
+        None => Zval::Bool(false),
+    }
+}
+
+fn dir_rewind(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    if let Some(h) = dir_handle(vm) {
+        rewinddir(vm, &mut [h]);
+    }
+    Zval::Null
+}
+
+pub static DIRECTORY: super::BuiltinClass = super::BuiltinClass {
+    name: "directory",
+    methods: &[
+        ("close", dir_close),
+        ("read", dir_read),
+        ("rewind", dir_rewind),
+    ],
+    create: None,
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: Some("Cannot directly construct Directory, use dir() instead"),
+};
+
+/// `dir()` (dir.c:153): the Directory object around an opendir() handle.
+fn dir_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let handle = opendir(vm, args);
+    let Zval::Resource(r) = &handle else {
+        return handle;
+    };
+    let Some(ce) = vm.find_class(b"Directory") else {
+        return handle;
+    };
+    // object_init_ex: no constructor runs, so the ctor refusal does not apply
+    let o = vm.instantiate_raw(&ce);
+    let scope = Some(ce.clone());
+    let path = path_bytes(vm, &arg(args, 0));
+    vm.write_property_scoped(
+        &o,
+        &ZStr::from("path"),
+        Zval::Str(ZStr::new(path)),
+        scope.as_ref(),
+        false,
+    );
+    vm.write_property_scoped(&o, &ZStr::from("handle"), handle, scope.as_ref(), false);
+    Zval::Obj(o)
 }
 
 /// A directory handle is a stream resource (resource.rs has no dir variant on
@@ -1312,8 +1764,10 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             writable: false,
             eof: false,
             position: 0,
-            stream_type: "STDIO",
-            wrapper_type: None,
+            // dir.c: php_stream_opendir's stream is the plain-file wrapper's
+            // "dir" ops (plain_wrapper.c:1340)
+            stream_type: "dir",
+            wrapper_type: Some("plainfile"),
             wrapper_data: None,
             rbuf: Vec::new(),
             dechunk: None,
@@ -1323,6 +1777,9 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             buffered: false,
             context: None,
             persistent: false,
+            read_filters: Vec::new(),
+            write_filters: Vec::new(),
+            chunk_size: crate::resource::CHUNK_SIZE,
         }),
     );
     let Zval::Resource(r) = &z else {
@@ -1334,6 +1791,10 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
 
 fn opendir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // a registered wrapper class lists through its own dir_* methods
+    if let Some(class) = super::streams::user_wrapper_class(vm, &path) {
+        return super::streams::open_user_dir(vm, &path, &class, "opendir");
+    }
     match dir_entries(vm, &path) {
         Some(names) => dir_resource(vm, names),
         None => {
@@ -1370,6 +1831,12 @@ fn dir_id(vm: &mut Vm, v: &Zval) -> Option<i64> {
 
 fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    if let Some(mut s) = user_dir_of(vm, &v) {
+        return match s.user_dir_read(vm) {
+            Some(name) => Zval::Str(ZStr::new(name)),
+            None => Zval::Bool(false),
+        };
+    }
     let Some(id) = dir_id(vm, &v) else {
         return Zval::Bool(false);
     };
@@ -1386,6 +1853,10 @@ fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    if let Some(mut s) = user_dir_of(vm, &v) {
+        s.user_dir_rewind(vm);
+        return Zval::Null;
+    }
     let Some(id) = dir_id(vm, &v) else {
         return Zval::Bool(false);
     };
@@ -1395,6 +1866,22 @@ fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn closedir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    if let Zval::Resource(r) = &v {
+        let is_user = match &*r.kind.borrow() {
+            ResourceKind::Stream(s) => matches!(s.data, StreamData::UserDir(_)),
+            _ => false,
+        };
+        if is_user {
+            let mut k = r.kind.borrow_mut();
+            if let ResourceKind::Stream(s) = &mut *k {
+                if let StreamData::UserDir(us) = &mut s.data {
+                    us.closedir(vm);
+                }
+            }
+            *k = ResourceKind::Closed;
+            return Zval::Null;
+        }
+    }
     let Some(id) = dir_id(vm, &v) else {
         return Zval::Null;
     };
@@ -1442,7 +1929,17 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let full = abs_path(vm, &pattern);
+    let mut a = ZArray::new();
+    for n in glob_expand(vm, &pattern, flags) {
+        a.push(Zval::Str(ZStr::new(n)));
+    }
+    arr(a)
+}
+
+/// `php_glob` over a pattern, reporting paths the way `glob()` does: relative
+/// to the cwd when the pattern was relative.
+fn glob_expand(vm: &mut Vm, pattern: &[u8], flags: i64) -> Vec<Vec<u8>> {
+    let full = abs_path(vm, pattern);
     let c = cstring(&full);
     let mut gl = unsafe { std::mem::zeroed::<libc::glob_t>() };
     // PHP_GLOB_* are the system's GLOB_* (main/php_glob.h), so pass the flags
@@ -1451,7 +1948,7 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let rc = unsafe { libc::glob(c.as_ptr(), (flags & !ONLYDIR) as i32, None, &mut gl) };
     if rc != 0 {
         unsafe { libc::globfree(&mut gl) };
-        return arr(ZArray::new());
+        return Vec::new();
     }
     let mut names = Vec::new();
     for i in 0..gl.gl_pathc {
@@ -1475,11 +1972,7 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         names.push(shown);
     }
     unsafe { libc::globfree(&mut gl) };
-    let mut a = ZArray::new();
-    for n in names {
-        a.push(Zval::Str(ZStr::new(n)));
-    }
-    arr(a)
+    names
 }
 
 fn fnmatch_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1499,16 +1992,31 @@ fn fnmatch_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    let Some(s) = stream_of(vm, &v) else {
+    let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    let op = crate::vm::ops::to_long(&arg(args, 1));
+    let act_of = op & 3;
+    if !(1..=3).contains(&act_of) {
+        // php_flock_common validates before php_stream_lock (file.c:192)
+        vm.arg_value_error(2, "must be one of LOCK_SH, LOCK_EX, or LOCK_UN");
+        return Zval::Bool(false);
+    }
     let StreamData::File(f) = &s.data else {
+        if let StreamData::User(us) = &mut s.data {
+            // php_stream_lock (php_streams.h:479) is set_option(LOCKING)
+            // routed to the wrapper's stream_lock (userspace.c:872)
+            // PHP_LOCK_SH/EX/UN are 1/2/3 (flock_compat.h:46), unlike the
+            // platform LOCK_* values
+            let act = act_of | if op & 4 != 0 { 4 } else { 0 };
+            let failed = us.set_locking(vm, act as i64) != 0;
+            return Zval::Bool(!failed);
+        }
         vm.warn("flock(): supplied resource is not a valid stream resource");
         return Zval::Bool(false);
     };
     use std::os::unix::io::AsRawFd;
     let fd = f.as_raw_fd();
-    let op = crate::vm::ops::to_long(&arg(args, 1)) as i32;
     let mut lop = 0;
     if op & 1 != 0 {
         lop |= libc::LOCK_SH;
@@ -1516,7 +2024,7 @@ fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if op & 2 != 0 {
         lop |= libc::LOCK_EX;
     }
-    if op & 3 == 3 {
+    if act_of == 3 {
         lop = libc::LOCK_UN;
     }
     if op & 4 != 0 {
@@ -1566,22 +2074,50 @@ fn fdatasync(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn stream_set_write_buffer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    set_buffer(vm, args, 3)
+}
+
+fn stream_set_read_buffer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    set_buffer(vm, args, 2)
+}
+
+/// `stream_set_write_buffer` / `stream_set_read_buffer` (streamsfuncs.c:1414,
+/// :1471): 0 on success, EOF otherwise. `option` is WRITE_BUFFER (3) or
+/// READ_BUFFER (2).
+fn set_buffer(vm: &mut Vm, args: &mut [Zval], option: i64) -> Zval {
     let v = arg(args, 0);
-    let Some(s) = stream_of(vm, &v) else {
+    let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Long(-1);
     };
-    // streamsfuncs.c:1414: the ops answer 0 or EOF; only the plain-files ops
-    // implement WRITE_BUFFER, and memory/temp inherit streams.c's NOTIMPL,
-    // which is also EOF.  A regular file therefore reports success.
-    Zval::Long(match &s.data {
-        crate::resource::StreamData::File(_)
-        | crate::resource::StreamData::Stdout
-        | crate::resource::StreamData::Stderr
-        | crate::resource::StreamData::PipeWrite(_)
-        | crate::resource::StreamData::Duplex(_)
-        | crate::resource::StreamData::Popen { .. } => 0,
-        _ => -1,
-    })
+    // a user-space stream forwards it to the wrapper's stream_set_option
+    // (userspace.c:996): value is BUFFER_NONE/FULL, arg2 the size (BUFSIZ
+    // when there is none)
+    if let crate::resource::StreamData::User(us) = &mut s.data {
+        let size = crate::vm::ops::to_long(&arg(args, 1));
+        // BUFFER_NONE still passes BUFSIZ as ptrparam (userspace.c:1006)
+        let (value, arg2) = if size == 0 {
+            (0, Some(1024))
+        } else {
+            (2, Some(size))
+        };
+        let ok = us.set_option(vm, option, value, arg2);
+        return Zval::Long(if ok { 0 } else { -1 });
+    }
+    // READ_BUFFER is streams.c's fallback for every op that does not
+    // implement it, so it always succeeds. WRITE_BUFFER needs a stdio FILE*
+    // (plain_wrapper.c:748): the stdio constants and popen have one, an
+    // fd-based file and a proc_open pipe do not.
+    let ok = if option == 2 {
+        true
+    } else {
+        matches!(
+            s.data,
+            crate::resource::StreamData::Stdout
+                | crate::resource::StreamData::Stderr
+                | crate::resource::StreamData::Popen { .. }
+        )
+    };
+    Zval::Long(if ok { 0 } else { -1 })
 }
 
 fn disk_space(vm: &mut Vm, args: &mut [Zval], free: bool) -> Zval {
@@ -1914,6 +2450,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("tempnam", tempnam),
     ("tmpfile", tmpfile),
     ("opendir", opendir),
+    ("dir", dir_fn),
     ("readdir", readdir),
     ("rewinddir", rewinddir),
     ("closedir", closedir),
@@ -1925,6 +2462,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("fdatasync", fdatasync),
     ("stream_set_write_buffer", stream_set_write_buffer),
     ("set_file_buffer", stream_set_write_buffer),
+    ("stream_set_read_buffer", stream_set_read_buffer),
     ("disk_free_space", disk_free_space),
     ("diskfreespace", disk_free_space),
     ("disk_total_space", disk_total_space),

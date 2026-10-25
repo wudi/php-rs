@@ -1,5 +1,8 @@
 //! ext/standard/file.c: the minimal stream layer (plain files and stdio).
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
@@ -175,11 +178,8 @@ fn data_url_decode(path: &[u8]) -> Result<Vec<u8>, String> {
 fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let mode = vm.zval_to_bytes_silent(&arg(args, 1));
-    let ctx = if has_arg(args, 3) {
-        Some(arg(args, 3))
-    } else {
-        None
-    };
+    // php_stream_context_from_zval(..., 0): no context creates the default one
+    let ctx = Some(super::context::resolve(vm, args, 3, false));
     let shown = String::from_utf8_lossy(&path);
     // URL wrappers (php://, data://) interpret the mode themselves and never
     // reject it (php_fopen_wrapper.c); plain files use fopen mode parsing.
@@ -188,6 +188,10 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         || lower.starts_with(b"data:")
         || lower.starts_with(b"http://")
         || lower.starts_with(b"https://");
+    // A mode only the plain-files wrapper rejects: every URL wrapper
+    // (userspace, php://, data://, http) takes any mode string, so the bad
+    // mode is reported by the wrapper that ends up opening the path
+    // (plain_wrapper.c:1160), after the unknown-scheme warning.
     let (readable, writable) = if url_wrap {
         // data:// stays read-only for "r" (php_fopen_wrapper.c:731); php://
         // memory/temp use php_stream_mode_from_str (memory.c:271).
@@ -201,21 +205,80 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             temp_mode(&mode)
         }
     } else {
-        let Some((r, w, _)) = parse_mode(&mode) else {
-            vm.warn(format!(
-                "fopen({shown}): Failed to open stream: `{mode}' is not a valid mode for fopen",
-                mode = String::from_utf8_lossy(&mode)
-            ));
-            return Zval::Bool(false);
-        };
-        (r, w)
+        // user wrappers get the mode verbatim; their registration name is
+        // always longer than one character
+        let scheme_len = lower
+            .windows(3)
+            .position(|w| w == b"://")
+            .filter(|&n| n > 1);
+        let user = scheme_len.and_then(|n| {
+            vm.ext
+                .user_wrappers
+                .iter()
+                .find(|(p, _)| p.as_bytes() == &lower[..n])
+                .map(|(_, c)| c.clone())
+        });
+        if user.is_some() {
+            (true, true)
+        } else {
+            let Some((r, w, _)) = parse_mode(&mode) else {
+                vm.warn(format!(
+                    "fopen({shown}): Failed to open stream: `{mode}' is not a valid mode for fopen",
+                    mode = String::from_utf8_lossy(&mode)
+                ));
+                return Zval::Bool(false);
+            };
+            (r, w)
+        }
     };
     match open_wrapper(vm, &path, &mode, readable, writable, &ctx) {
-        Some(o) => make_resource(
-            vm,
-            ResourceKind::Stream(o.into_stream(&path, readable, writable)),
-        ),
+        Some(o) => {
+            let s = o.into_stream(vm, &path, readable, writable, "fopen");
+            let temp = matches!(s.stream_type, "TEMP" | "RFC2397");
+            let z = make_resource(vm, ResourceKind::Stream(s));
+            // php_stream_temp_create_ex encloses a memory stream, which
+            // registers a resource id of its own (memory.c:567)
+            if temp {
+                vm.next_resource_id += 1;
+            }
+            attach_user_res(&z);
+            // filter->chain->stream: the resource a filter's $this->stream sees
+            if let Zval::Resource(r) = &z {
+                if let ResourceKind::Stream(s) = &mut *r.kind.borrow_mut() {
+                    for f in s.read_filters.iter().chain(s.write_filters.iter()) {
+                        f.borrow_mut().stream = Some(Rc::downgrade(r));
+                    }
+                }
+            }
+            z
+        }
         None => Zval::Bool(false),
+    }
+}
+
+/// `php_stream_apply_filter_list` (php_fopen_wrapper.c:145): create and append
+/// each filter of a `php://filter` URL, warning when one cannot be made.
+fn attach_filters(
+    vm: &mut Vm,
+    s: &mut Stream,
+    filters: &[(String, super::filters::Chain)],
+    fname: &str,
+) {
+    for (name, chain) in filters {
+        let Some(factory) = super::filters::match_factory(name, &vm.ext.registered_filters) else {
+            vm.warn(format!("{fname}(): Unable to locate filter \"{name}\""));
+            vm.warn(format!("{fname}(): Unable to create filter ({name})"));
+            continue;
+        };
+        let Some(filter) = super::filters::create(vm, name, &factory, &Zval::Null, *chain) else {
+            vm.warn(format!("{fname}(): Unable to create filter ({name})"));
+            continue;
+        };
+        let filter = Rc::new(RefCell::new(filter));
+        match chain {
+            super::filters::Chain::Read => s.read_filters.push(filter),
+            super::filters::Chain::Write => s.write_filters.push(filter),
+        }
     }
 }
 
@@ -247,6 +310,12 @@ pub struct Opened {
     pub dechunk: Option<super::http::Dechunk>,
     /// `stream->ctx`: only transports and the http/ftp wrappers set it
     pub context: Option<Zval>,
+    /// the filters a `php://filter` URL names, in attach order
+    pub filters: Vec<(String, super::filters::Chain)>,
+    /// memory.c:743: data:// is always TEMP_STREAM_READONLY (only "r+"
+    /// clears it), and the rfc2397 ops have no write op at all, so the
+    /// stream never writes however fopen was called
+    pub read_only: bool,
 }
 
 impl Opened {
@@ -265,18 +334,33 @@ impl Opened {
             rbuf: Vec::new(),
             dechunk: None,
             context: None,
+            filters: Vec::new(),
+            read_only: false,
         }
     }
 
     /// The Stream a wrapper's Opened turns into (streams.c's stream fields).
-    pub fn into_stream(self, path: &[u8], readable: bool, writable: bool) -> Stream {
+    pub fn into_stream(
+        self,
+        vm: &mut Vm,
+        path: &[u8],
+        readable: bool,
+        writable: bool,
+        fname: &str,
+    ) -> Stream {
+        let filters = self.filters.clone();
         let writepos = self.rbuf.len();
-        Stream {
+        // a user-space stream's ops exist whatever the fopen mode said
+        // (userspace.c:286); only the wrapper's callback decides
+        let user = matches!(self.data, StreamData::User(_) | StreamData::UserDir(_));
+        // a read-only wrapper (data://) has no write op no matter the mode
+        let writable = writable && !self.read_only;
+        let mut s = Stream {
             data: self.data,
             path: ZStr::from_slice(path),
             mode: self.mode,
-            readable,
-            writable,
+            readable: readable || user,
+            writable: writable || user,
             eof: false,
             position: 0,
             stream_type: self.stream_type,
@@ -290,14 +374,20 @@ impl Opened {
             dechunk: self.dechunk,
             context: self.context,
             persistent: false,
-        }
+            read_filters: Vec::new(),
+            write_filters: Vec::new(),
+            chunk_size: crate::resource::CHUNK_SIZE,
+        };
+        // a php://filter URL names filters to attach to the fresh stream
+        attach_filters(vm, &mut s, &filters, fname);
+        s
     }
 }
 
 /// `php_stream_open_wrapper_ex` as `file_get_contents` and friends use it.
 pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
     let o = open_wrapper_as(vm, path, b"rb", true, false, fname, &None)?;
-    let mut s = o.into_stream(path, true, false);
+    let mut s = o.into_stream(vm, path, true, false, fname);
     let mut out = Vec::new();
     loop {
         match s.read_exact_up_to(8192, vm) {
@@ -346,7 +436,7 @@ pub(crate) fn open_read(
     ctx: &Option<Zval>,
 ) -> Option<Stream> {
     let o = open_wrapper_as(vm, path, b"rb", true, false, fname, ctx)?;
-    Some(o.into_stream(path, true, false))
+    Some(o.into_stream(vm, path, true, false, fname))
 }
 
 /// The same, opened for writing.
@@ -358,7 +448,7 @@ pub(crate) fn open_write(
     ctx: &Option<Zval>,
 ) -> Option<Stream> {
     let o = open_wrapper_as(vm, path, mode, false, true, fname, ctx)?;
-    Some(o.into_stream(path, false, true))
+    Some(o.into_stream(vm, path, false, true, fname))
 }
 
 /// `php_strip_url_passwd` (fopen_wrappers.c:742): mask up to three userinfo
@@ -402,12 +492,30 @@ fn open_wrapper_as(
     let lower = path.to_ascii_lowercase();
     let shown = String::from_utf8_lossy(path);
     if lower.starts_with(b"php://") {
-        return open_php(vm, path, &lower[6..], &path[6..], mode, fname);
+        return open_php(
+            vm,
+            path,
+            &lower[6..],
+            &path[6..],
+            mode,
+            fname,
+            ctx,
+            readable,
+            writable,
+        );
     }
     // streams.c:2026 also recognises "data:" with no slashes
     if lower.starts_with(b"data:") {
         return match open_data(vm, path, mode) {
-            Ok(o) => Some(o),
+            // the rfc2397 op set has no write op (memory.c:602) and the data
+            // is TEMP_STREAM_READONLY unless the mode is "r+": streams.c:1338
+            // reports "Stream is not writable" on the first write
+            Ok(mut o) => {
+                if !(mode.contains(&b'r') && mode.contains(&b'+')) {
+                    o.read_only = true;
+                }
+                Some(o)
+            }
             Err(msg) => {
                 // php_stream_wrapper_log_error -> wrapper error list -> caption
                 vm.warn(format!("{fname}({shown}): Failed to open stream: {msg}"));
@@ -471,15 +579,25 @@ fn open_wrapper_as(
             mode,
         ));
     }
-    if lower.windows(3).any(|w| w == b"://") {
-        // streams.c:1290: warns, then falls through to the plain files wrapper,
-        // which tries to open the whole URL as a path (and fails with ENOENT).
-        let scheme_end = lower.windows(3).position(|w| w == b"://").unwrap();
-        vm.warn(format!(
-            "{fname}(): Unable to find the wrapper \"{}\" - did you forget to enable it when you configured PHP?",
-            String::from_utf8_lossy(&lower[..scheme_end])
-        ));
+    if let Some(scheme_end) = lower.windows(3).position(|w| w == b"://") {
+        let scheme = &lower[..scheme_end];
+        // stream_wrapper_register()'s class: userspace.c:user_wrapper_opener
+        if let Some(class) = vm
+            .ext
+            .user_wrappers
+            .iter()
+            .find(|(p, _)| p.as_bytes() == scheme)
+            .map(|(_, c)| c.clone())
+        {
+            return open_user(vm, path, mode, &class, readable, writable, fname, ctx);
+        }
     }
+    if lower.windows(3).any(|w| w == b"://") {
+        // streams.c:2043: warns, then falls through to the plain files
+        // wrapper, which expands the whole URL against the cwd (bug76857)
+        super::fs::warn_unknown_wrapper(vm, fname, path);
+    }
+    let plain = super::fs::unknown_wrapper_path(vm, path);
     let mut opts = std::fs::OpenOptions::new();
     opts.read(readable).write(writable);
     if mode.starts_with(b"x") {
@@ -488,7 +606,7 @@ fn open_wrapper_as(
         opts.truncate(mode.starts_with(b"w"))
             .create(mode.starts_with(b"w") || mode.starts_with(b"a") || mode.starts_with(b"c"));
     }
-    match opts.open(std::ffi::OsStr::from_bytes(&abs_path(vm, path))) {
+    match opts.open(std::ffi::OsStr::from_bytes(&plain)) {
         Ok(f) => Some(Opened::new(
             StreamData::File(f),
             Some("plainfile"),
@@ -506,6 +624,124 @@ fn open_wrapper_as(
             None
         }
     }
+}
+
+/// `user_wrapper_opener` (userspace.c:258): instantiate the wrapper class, run
+/// its `stream_open`, and hand back a stream whose every op calls back into it.
+fn open_user(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    class: &ZStr,
+    readable: bool,
+    writable: bool,
+    fname: &str,
+    ctx: &Option<Zval>,
+) -> Option<Opened> {
+    let shown = String::from_utf8_lossy(path);
+    let Some(mut us) = super::userstream::new_wrapper(vm, class, ctx) else {
+        // an interface/trait/abstract wrapper, or the constructor threw
+        if vm.exception.is_none() {
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open stream: operation failed"
+            ));
+        }
+        return None;
+    };
+    match super::userstream::stream_open(&mut us, vm, path, mode, 0) {
+        Ok(()) => {}
+        Err(why) => {
+            if vm.exception.is_none() {
+                let msg = if why.is_empty() {
+                    "operation failed".to_string()
+                } else {
+                    format!(
+                        "\"{class}::stream_open\" {why}",
+                        class = class.to_string_lossy()
+                    )
+                };
+                vm.warn(format!("{fname}({shown}): Failed to open stream: {msg}"));
+            }
+            return None;
+        }
+    }
+    let mut o = Opened::new(
+        StreamData::User(Box::new(us)),
+        Some("user-space"),
+        "user-space",
+        mode,
+    );
+    o.context = ctx.clone();
+    let _ = readable;
+    let _ = writable;
+    Some(o)
+}
+
+/// `user_wrapper_opendir` (userspace.c:383): the wrapper's `dir_opendir`, with
+/// the stream that opendir() then lists through.
+pub fn open_user_dir(vm: &mut Vm, path: &[u8], class: &ZStr, fname: &str) -> Zval {
+    let shown = String::from_utf8_lossy(path);
+    // php_stream_context_get_default: no context argument still hands the
+    // wrapper the default one (php_stream_context.h:32)
+    let ctx = Some(super::context::default_context(vm));
+    let Some(mut us) = super::userstream::new_wrapper(vm, class, &ctx) else {
+        if vm.exception.is_none() {
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open directory: operation failed"
+            ));
+        }
+        return Zval::Bool(false);
+    };
+    match super::userstream::dir_opendir(&mut us, vm, path, 0) {
+        Ok(()) => {}
+        Err(why) => {
+            if vm.exception.is_none() {
+                let msg = if why.is_empty() {
+                    "operation failed".to_string()
+                } else {
+                    format!(
+                        "\"{class}::dir_opendir\" {why}",
+                        class = class.to_string_lossy()
+                    )
+                };
+                vm.warn(format!("{fname}({shown}): Failed to open directory: {msg}"));
+            }
+            return Zval::Bool(false);
+        }
+    }
+    let o = Opened::new(
+        StreamData::UserDir(Box::new(us)),
+        Some("user-space"),
+        "user-space-dir",
+        b"r",
+    );
+    let stream = o.into_stream(vm, path, true, false, fname);
+    let z = make_resource(vm, ResourceKind::Stream(stream));
+    attach_user_res(&z);
+    z
+}
+
+/// userspace.c:569: the user stream keeps its resource so a wrapper method
+/// that closes it can be refused (PHP_STREAM_FLAG_NO_FCLOSE).
+fn attach_user_res(z: &Zval) {
+    let Zval::Resource(r) = z else { return };
+    if let ResourceKind::Stream(s) = &mut *r.kind.borrow_mut() {
+        if let StreamData::User(us) = &mut s.data {
+            us.res = std::rc::Rc::downgrade(r);
+        }
+    }
+}
+
+/// The class a registered wrapper scheme names, if any.
+pub fn user_wrapper_class(vm: &Vm, path: &[u8]) -> Option<ZStr> {
+    let lower = path.to_ascii_lowercase();
+    let end = lower.windows(3).position(|w| w == b"://")?;
+    let scheme = &lower[..end];
+    vm.ext
+        .user_wrappers
+        .iter()
+        .find(|(p, _)| p.as_bytes() == scheme)
+        .map(|(_, c)| c.clone())
 }
 
 /// `php_stream_url_wrap_rfc2397` (memory.c:612): decode the payload and keep
@@ -551,10 +787,13 @@ fn open_data(vm: &mut Vm, path: &[u8], mode: &[u8]) -> Result<Opened, String> {
             match eq {
                 Some(e) if semi.is_none() || semi.unwrap() > e => {
                     let vlen = semi.map(|s| s - e - 1).unwrap_or(p.len() - e - 1);
-                    meta.push((
-                        ZStr::from_slice(&p[..e]),
-                        Zval::Str(ZStr::from_slice(&p[e + 1..e + 1 + vlen])),
-                    ));
+                    // memory.c:693: a second "mediatype" parameter is dropped
+                    if &p[..e] != b"mediatype" {
+                        meta.push((
+                            ZStr::from_slice(&p[..e]),
+                            Zval::Str(ZStr::from_slice(&p[e + 1..e + 1 + vlen])),
+                        ));
+                    }
                     pos += e + 1 + vlen + 1;
                 }
                 _ => {
@@ -644,6 +883,9 @@ fn open_php(
     orig: &[u8],
     mode: &[u8],
     fname: &str,
+    ctx: &Option<Zval>,
+    readable: bool,
+    writable: bool,
 ) -> Option<Opened> {
     let shown = String::from_utf8_lossy(path);
     let fail = |vm: &mut Vm, msg: &str| {
@@ -755,9 +997,80 @@ fn open_php(
         );
         return None;
     }
-    // shortcut: php://filter (resource= chains) is not implemented
+    if lower.starts_with(b"filter/") {
+        return open_php_filter(
+            vm,
+            &orig[b"filter/".len()..],
+            mode,
+            fname,
+            ctx,
+            readable,
+            writable,
+        );
+    }
     fail(vm, "Invalid php:// URL specified");
     None
+}
+
+/// The `php://filter/.../resource=...` branch (php_fopen_wrapper.c:330): the
+/// resource is opened with the same mode and context first, then each
+/// `read=`/`write=`/bare segment names filters to append.
+fn open_php_filter(
+    vm: &mut Vm,
+    spec: &[u8],
+    mode: &[u8],
+    fname: &str,
+    ctx: &Option<Zval>,
+    readable: bool,
+    writable: bool,
+) -> Option<Opened> {
+    // the C code strdup's from the '/' of "filter/" on, so the resource marker
+    // is found as "/resource=" and the segment list is what precedes it
+    let full = [b"/".as_slice(), spec].concat();
+    let spec = &full[..];
+    let Some(at) = find(spec, b"/resource=") else {
+        vm.throw_error("Error", "No URL resource specified");
+        return None;
+    };
+    let resource = &spec[at + b"/resource=".len()..];
+    let mut o = open_wrapper_as(vm, resource, mode, readable, writable, fname, ctx)?;
+    // streams.c:2304: the outer open overwrites stream->wrapper with the php://
+    // wrapper, so stream_get_meta_data reports wrapper_type "PHP"
+    o.wrapper_type = Some("PHP");
+    // a bare segment goes to the chains the mode selects (php_fopen_wrapper.c:334)
+    let chain_r = mode.contains(&b'r') || mode.contains(&b'+');
+    let chain_w = mode.contains(&b'w') || mode.contains(&b'+') || mode.contains(&b'a');
+    // the marker's '/' is NUL'd, so the segments end there -- unless it is the
+    // very first byte, and then the tokenizer runs to the end of the string
+    let segs = if at == 0 { &spec[1..] } else { &spec[1..at] };
+    for seg in segs.split(|&b| b == b'/').filter(|s| !s.is_empty()) {
+        let (read_chain, write_chain, list) =
+            if seg.len() >= 5 && seg[..5].eq_ignore_ascii_case(b"read=") {
+                (true, false, &seg[5..])
+            } else if seg.len() >= 6 && seg[..6].eq_ignore_ascii_case(b"write=") {
+                (false, true, &seg[6..])
+            } else {
+                (chain_r, chain_w, seg)
+            };
+        for name in list.split(|&b| b == b'|') {
+            let name = String::from_utf8_lossy(&super::string::url_decode(name, true)).into_owned();
+            if read_chain {
+                o.filters.push((name.clone(), super::filters::Chain::Read));
+            }
+            if write_chain {
+                o.filters.push((name, super::filters::Chain::Write));
+            }
+        }
+    }
+    if vm.exception.is_some() {
+        return None;
+    }
+    Some(o)
+}
+
+/// Byte search, like `strstr`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// `ZEND_STRTOL`-style decimal parse (leading whitespace, optional sign);
@@ -834,11 +1147,36 @@ fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-/// Shared body of `fwrite()`/`fprintf()`.
-pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: &str) -> Zval {
-    let Some(mut s) = stream_of(vm, v) else {
+/// `stream_get_line` (streamsfuncs.c:1324): up to `$length` bytes, stopping
+/// before `$ending` (which is consumed but not returned).
+fn stream_get_line(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    let mut maxlen = crate::vm::ops::to_long(&arg(args, 1));
+    if maxlen < 0 {
+        vm.arg_value_error(2, "must be greater than or equal to 0");
+        return Zval::Bool(false);
+    }
+    // 0 means PHP_SOCK_CHUNK_SIZE
+    if maxlen == 0 {
+        maxlen = 8192;
+    }
+    let delim = if has_arg(args, 2) {
+        vm.zval_to_bytes_silent(&arg(args, 2))
+    } else {
+        Vec::new()
+    };
+    match s.get_record(maxlen as usize, &delim, vm) {
+        Some(b) => Zval::Str(ZStr::new(b)),
+        None => Zval::Bool(false),
+    }
+}
+
+/// `php_stream_write` (streams.c:1330) on an already-open stream: the
+/// not-writable notices and the op's own result.
+pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str) -> Option<usize> {
     if !s.writable {
         // a mode that never opened the fd for writing fails at the write op
         // with EBADF (plain_wrapper.c:397). The memory/temp and Input ops
@@ -846,23 +1184,30 @@ pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: 
         // RFC2397 has no write op at all, which streams.c:1340 notices. The
         // Input op returns -1 silently (php_fopen_wrapper.c:70).
         if s.stream_type == "RFC2397" {
+            // _php_stream_write: the rfc2397 op set has no write op at all
             vm.notice(format!("{fname}(): Stream is not writable"));
         } else if !matches!(s.stream_type, "Input" | "MEMORY" | "TEMP") {
             vm.notice(format!(
-                "{fname}(): Write of {n} bytes failed with errno=9 Bad file descriptor"
+                "{fname}(): Write of {} bytes failed with errno=9 Bad file descriptor",
+                data.len()
             ));
         }
-        return Zval::Bool(false);
+        return None;
     }
-    let is_stdout = matches!(s.data, StreamData::Stdout);
-    drop(s);
-    if is_stdout {
+    if matches!(s.data, StreamData::Stdout) {
         // STDOUT shares the VM's output buffer so echo and fwrite interleave
-        vm.output_write(&data[..n]);
-        return Zval::Long(n as i64);
+        vm.output_write(data);
+        return Some(data.len());
     }
-    let mut s = stream_of(vm, v).unwrap();
-    match s.write(&data[..n], vm) {
+    s.write(data, vm)
+}
+
+/// Shared body of `fwrite()`/`fprintf()`.
+pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: &str) -> Zval {
+    let Some(mut s) = stream_of(vm, v) else {
+        return Zval::Bool(false);
+    };
+    match write_stream(vm, &mut s, &data[..n], fname) {
         Some(k) => Zval::Long(k as i64),
         None => Zval::Bool(false),
     }
@@ -927,10 +1272,16 @@ fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    let Some(s) = stream_of(vm, &v) else {
+    // inside a filter callback the stream is borrowed by the running read
+    if let Zval::Resource(r) = &v {
+        if r.kind.try_borrow().is_err() {
+            return Zval::Bool(r.nested_eof.get());
+        }
+    }
+    let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(s.eof)
+    Zval::Bool(s.eof(vm))
 }
 
 fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -939,13 +1290,93 @@ fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_type_error(1, "must be an open stream resource");
         return Zval::Bool(false);
     };
-    if !matches!(*r.kind.borrow(), ResourceKind::Stream(_)) {
+    // userspace.c:569: a wrapper method that closes its own stream only warns
+    // (checked first: the stream is borrowed by the call that is running)
+    if r.no_fclose.get() {
+        vm.warn("fclose(): cannot close the provided stream, as it must not be manually closed");
+        return Zval::Bool(false);
+    }
+    let is_stream = match r.kind.try_borrow() {
+        Ok(k) => matches!(*k, ResourceKind::Stream(_)),
+        Err(_) => true,
+    };
+    if !is_stream {
         vm.arg_type_error(1, "must be an open stream resource");
         return Zval::Bool(false);
     }
-    // dropping the File closes the fd
-    *r.kind.borrow_mut() = ResourceKind::Closed;
+    // the stream is busy in a callback that does not set NO_FCLOSE
+    // (stream_flush, stream_close): the C code frees it under us, so close
+    // once the op returns (see fflush)
+    if r.kind.try_borrow().is_err() {
+        r.pending_close.set(true);
+        return Zval::Bool(true);
+    }
+    close_stream(vm, r, false);
     Zval::Bool(true)
+}
+
+/// The free half of `fclose`. `from_list` is the resource-list destructor,
+/// where `zend_resource_dtor` already set `res->type = -1` (zend_list.c:66),
+/// so a filter callback of the closing flush sees `$this->stream === null`.
+pub(crate) fn close_stream(
+    vm: &mut Vm,
+    r: &std::rc::Rc<crate::resource::Resource>,
+    from_list: bool,
+) {
+    // streams.c:469: a stream with a write chain is flushed with FLUSH_CLOSE
+    // first, so a filter's tail (and a callback's closing flush) reaches it
+    let need_flush = match &*r.kind.borrow() {
+        ResourceKind::Stream(s) => !s.write_filters.is_empty(),
+        _ => return,
+    };
+    // the resource-list destructor frees an already detached resource, so its
+    // callbacks see `$this->stream === null` (zend_list.c:66)
+    if need_flush && from_list {
+        set_stream_gone(r);
+    }
+    if need_flush {
+        let filters = match &*r.kind.borrow() {
+            ResourceKind::Stream(s) => s.write_filters.clone(),
+            _ => return,
+        };
+        let out = super::filters::flush_chain(vm, &filters, super::filters::PSFS_FLAG_FLUSH_CLOSE);
+        if let Some(out) = out {
+            if let Some(mut s) = crate::resource::stream_of_resource(vm, r) {
+                s.absorb_flush(super::filters::Chain::Write, &out, vm);
+            }
+        }
+        if let Some(mut s) = crate::resource::stream_of_resource(vm, r) {
+            if let StreamData::User(us) = &mut s.data {
+                us.flush(vm);
+            }
+        }
+    }
+    // a user-space stream runs the wrapper's stream_close first
+    // (userspace.c:694); dropping the File closes the fd
+    let mut kind = r.kind.borrow_mut();
+    if let ResourceKind::Stream(s) = &mut *kind {
+        // the chains' user filters die with the stream (filter.c:369)
+        let read = std::mem::take(&mut s.read_filters);
+        let write = std::mem::take(&mut s.write_filters);
+        for f in read.iter().chain(write.iter()) {
+            f.borrow_mut().stream_gone.set(true);
+        }
+        super::filters::close_chain(vm, &write);
+        super::filters::close_chain(vm, &read);
+        if let StreamData::User(us) = &mut s.data {
+            us.close(vm);
+        }
+    }
+    *kind = ResourceKind::Closed;
+}
+
+/// Mark a stream's filters as detached from their resource.
+fn set_stream_gone(r: &std::rc::Rc<crate::resource::Resource>) {
+    if let ResourceKind::Stream(s) = &*r.kind.borrow() {
+        for f in s.read_filters.iter().chain(s.write_filters.iter()) {
+            f.borrow_mut().stream_gone.set(true);
+        }
+    }
 }
 
 fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1000,7 +1431,14 @@ fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(s.flush())
+    let ok = s.flush(vm);
+    drop(s);
+    if let Zval::Resource(r) = &v {
+        if r.pending_close.replace(false) {
+            close_stream(vm, r, false);
+        }
+    }
+    Zval::Bool(ok)
 }
 
 fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1013,12 +1451,308 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be greater than or equal to 0");
         return Zval::Bool(false);
     }
+    if let StreamData::User(us) = &mut s.data {
+        // userspace.c:943: the support test is just whether stream_truncate
+        // exists, so a missing method gets ftruncate's own warning
+        if !us.has_method("stream_truncate") {
+            drop(s);
+            vm.warn("ftruncate(): Can't truncate this stream!");
+            return Zval::Bool(false);
+        }
+        return Zval::Bool(us.set_truncation(vm, size));
+    }
     if matches!(s.data, StreamData::Net(_)) {
         drop(s);
         vm.warn("ftruncate(): Can't truncate this stream!");
         return Zval::Bool(false);
     }
     Zval::Bool(s.truncate(size as u64))
+}
+
+/// `php_stream_cast(PHP_STREAM_AS_FD_FOR_SELECT)`: the fd, or None when the
+/// ops set has no cast.  php://temp and data:// convert their memory backing
+/// to a tmpfile (memory.c:460); php://memory's own cast always fails.
+fn select_fd(s: &mut Stream) -> Option<i32> {
+    match &s.data {
+        // php://memory's cast always fails; php://temp and data:// convert
+        // their memory backing to a tmpfile (memory.c:460)
+        StreamData::Memory { .. } => match s.stream_type {
+            "MEMORY" => None,
+            _ => s.spill_for_select().map(|fd| fd as i32),
+        },
+        StreamData::Net(n) => Some(n.raw_fd() as i32),
+        _ => s.as_raw_fd().map(|fd| fd as i32),
+    }
+}
+
+/// `stream_array_to_fd_set` (streamsfuncs.c:601): the fds of one array plus
+/// whether it contributed any.  A non-stream entry throws a TypeError and is
+/// skipped, like `php_stream_from_zval_no_verify`.
+fn select_fds(vm: &mut Vm, v: &Zval) -> (Vec<i32>, bool) {
+    let Zval::Arr(a) = v.deref() else {
+        return (Vec::new(), false);
+    };
+    let mut fds = Vec::new();
+    for e in a.values() {
+        let e = e.deref();
+        let Zval::Resource(r) = &e else {
+            vm.throw_error(
+                "TypeError",
+                "stream_select(): supplied argument is not a valid stream resource",
+            );
+            continue;
+        };
+        let mut k = r.kind.borrow_mut();
+        let ResourceKind::Stream(s) = &mut *k else {
+            vm.throw_error(
+                "TypeError",
+                "stream_select(): supplied resource is not a valid stream resource",
+            );
+            continue;
+        };
+        let fd = match &mut s.data {
+            // a user-space stream casts through its own stream_cast
+            StreamData::User(us) => us.cast(vm, 3),
+            _ => select_fd(s),
+        };
+        match fd {
+            None => vm.warn(format!(
+                "stream_select(): Cannot represent a stream of type {} as a select()able descriptor",
+                s.stream_type
+            )),
+            // a successful cast with no descriptor (Sock::None) is skipped
+            // without a word
+            Some(fd) if fd >= 0 => fds.push(fd),
+            Some(_) => {}
+        }
+    }
+    let any = !fds.is_empty();
+    (fds, any)
+}
+
+/// Rebuild a by-ref array from the fds that selected, keeping each entry's
+/// key and value (`stream_array_from_fd_set`, streamsfuncs.c:636).
+fn select_ready(v: &Zval, ready: &[i32]) {
+    let Zval::Ref(r) = v else { return };
+    let mut out = ZArray::new();
+    {
+        let cur = r.borrow();
+        let Zval::Arr(a) = cur.deref() else {
+            return;
+        };
+        for (k, e) in a.iter() {
+            let val = e.deref();
+            let Zval::Resource(res) = &val else { continue };
+            let fd = match &mut *res.kind.borrow_mut() {
+                ResourceKind::Stream(s) => select_fd(s),
+                _ => None,
+            };
+            if fd.is_some_and(|fd| ready.contains(&fd)) {
+                out.set(k.clone(), val);
+            }
+        }
+    }
+    r.set(Zval::arr(out));
+}
+
+/// `stream_array_emulate_read_fd_set` (streamsfuncs.c:682): a stream with
+/// data already in its read buffer counts as ready without a syscall.
+fn select_emulated(v: &Zval) -> Vec<(Key, Zval)> {
+    let Zval::Arr(a) = v.deref() else {
+        return Vec::new();
+    };
+    a.iter()
+        .filter(|(_, e)| match e.deref() {
+            Zval::Resource(r) => match &*r.kind.borrow() {
+                ResourceKind::Stream(s) => s.unread_bytes() > 0,
+                _ => false,
+            },
+            _ => false,
+        })
+        .map(|(k, e)| (k.clone(), e.deref()))
+        .collect()
+}
+
+/// `stream_select` (streamsfuncs.c:730).
+fn stream_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // the three arrays are by-ref: keep the Zval::Ref itself so the rewrite
+    // lands in the caller's variable
+    let raw = |i: usize| args.get(i).cloned().unwrap_or(Zval::Null);
+    let rv = raw(0);
+    let wv = raw(1);
+    let ev = raw(2);
+    let secs = arg(args, 3);
+    let usecs = arg(args, 4);
+    let sec_null = !matches!(secs, Zval::Long(_));
+    let usec_null = !has_arg(args, 4) || !matches!(usecs, Zval::Long(_));
+
+    let mut sets = 0;
+    let mut r = Vec::new();
+    let mut w = Vec::new();
+    let mut e = Vec::new();
+    for (v, out) in [(&rv, &mut r), (&wv, &mut w), (&ev, &mut e)] {
+        if matches!(v, Zval::Null) {
+            continue;
+        }
+        let (fds, any) = select_fds(vm, v);
+        if any {
+            sets += 1;
+        }
+        *out = fds;
+    }
+    if sets == 0 {
+        // zend_value_error does not check EG(exception), so a TypeError from a
+        // bad entry survives as this ValueError's previous
+        vm.value_error("No stream arrays were passed");
+        return Zval::Bool(false);
+    }
+    let max_fd = r.iter().chain(&w).chain(&e).copied().max().unwrap_or(0);
+    if max_fd >= libc::FD_SETSIZE as i32 {
+        vm.warn(format!(
+            "stream_select(): You MUST recompile PHP with a larger value of FD_SETSIZE.\n\
+             It is set to {}, but you have descriptors numbered at least as high as {max_fd}.\n \
+             --enable-fd-setsize={} is recommended, but you may want to set it\n\
+             to equal the maximum number of open files supported by your system,\n\
+             in order to avoid seeing this error again at a later date.",
+            libc::FD_SETSIZE,
+            (max_fd + 1024) & !1023
+        ));
+        return Zval::Bool(false);
+    }
+    // zend_argument_value_error returns early while a TypeError from a bad
+    // entry is pending; the select still runs and rewrites the arrays, only
+    // its return value is dropped
+    let pending = vm.exception.is_some();
+    if sec_null && !usec_null && crate::vm::ops::to_long(&usecs) != 0 {
+        if !pending {
+            vm.arg_value_error(5, "must be null when argument #4 ($seconds) is null");
+        }
+        return Zval::Bool(false);
+    }
+    let mut tv: Option<libc::timeval> = None;
+    if !sec_null {
+        let sec = crate::vm::ops::to_long(&secs);
+        let usec = if usec_null {
+            0
+        } else {
+            crate::vm::ops::to_long(&usecs)
+        };
+        if sec < 0 {
+            if !pending {
+                vm.arg_value_error(4, "must be greater than or equal to 0");
+            }
+            return Zval::Bool(false);
+        }
+        if usec < 0 {
+            if !pending {
+                vm.arg_value_error(5, "must be greater than or equal to 0");
+            }
+            return Zval::Bool(false);
+        }
+        tv = Some(libc::timeval {
+            tv_sec: (sec + usec / 1_000_000) as libc::time_t,
+            tv_usec: (usec % 1_000_000) as libc::suseconds_t,
+        });
+    }
+
+    // buffered data short-circuits the syscall: only the readable set is
+    // rewritten and the write/except arrays become empty (streamsfuncs.c:808)
+    if !matches!(rv, Zval::Null) {
+        let ready = select_emulated(&rv);
+        if !ready.is_empty() {
+            if let Zval::Ref(r) = &rv {
+                let mut a = ZArray::new();
+                for (k, v) in &ready {
+                    a.set(k.clone(), v.clone());
+                }
+                r.set(Zval::arr(a));
+            }
+            for v in [&wv, &ev] {
+                if let Zval::Ref(r) = v {
+                    r.set(Zval::new_arr());
+                }
+            }
+            return Zval::Long(ready.len() as i64);
+        }
+    }
+
+    let (n, rfds, wfds, efds) = match select_syscall(&r, &w, &e, tv) {
+        Ok(x) => x,
+        Err(code) => {
+            vm.warn(format!(
+                "stream_select(): Unable to select [{code}]: {} (max_fd={max_fd})",
+                os_error_text(code)
+            ));
+            return Zval::Bool(false);
+        }
+    };
+    select_ready(&rv, &rfds);
+    select_ready(&wv, &wfds);
+    select_ready(&ev, &efds);
+    Zval::Long(n)
+}
+
+/// `select(2)` over the three fd lists: the ready count and the fds that came
+/// back set.  A `None` timeout waits forever (PHP's `$seconds = null`).
+fn select_syscall(
+    r: &[i32],
+    w: &[i32],
+    e: &[i32],
+    tv: Option<libc::timeval>,
+) -> Result<(i64, Vec<i32>, Vec<i32>, Vec<i32>), i32> {
+    let max = r.iter().chain(w).chain(e).copied().max().unwrap_or(0);
+    let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
+    let mut wfds: libc::fd_set = unsafe { std::mem::zeroed() };
+    let mut efds: libc::fd_set = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::FD_ZERO(&mut rfds);
+        libc::FD_ZERO(&mut wfds);
+        libc::FD_ZERO(&mut efds);
+        for fd in r {
+            libc::FD_SET(*fd, &mut rfds);
+        }
+        for fd in w {
+            libc::FD_SET(*fd, &mut wfds);
+        }
+        for fd in e {
+            libc::FD_SET(*fd, &mut efds);
+        }
+    }
+    let mut timeout = tv;
+    let n = unsafe {
+        libc::select(
+            max + 1,
+            if r.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                &mut rfds
+            },
+            if w.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                &mut wfds
+            },
+            if e.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                &mut efds
+            },
+            match &mut timeout {
+                Some(t) => t,
+                None => std::ptr::null_mut(),
+            },
+        )
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+    }
+    let set = |fds: &libc::fd_set, list: &[i32]| -> Vec<i32> {
+        list.iter()
+            .copied()
+            .filter(|fd| unsafe { libc::FD_ISSET(*fd, fds) })
+            .collect()
+    };
+    Ok((n as i64, set(&rfds, r), set(&wfds, w), set(&efds, e)))
 }
 
 /// `stream_get_meta_data` (streamsfuncs.c:514): the ops' meta array (only
@@ -1039,13 +1773,24 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         a.set(Key::from("blocked"), Zval::Bool(n.blocked));
         a.set(Key::from("eof"), Zval::Bool(s.eof));
     } else if !matches!(s.stream_type, "TEMP" | "RFC2397") {
+        // plain_wrapper.c:1034 reads O_NONBLOCK off the descriptor
+        let blocked = match s.as_raw_fd() {
+            Some(fd) if unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK != 0 => false,
+            _ => true,
+        };
         a.set(Key::from("timed_out"), Zval::Bool(false));
-        a.set(Key::from("blocked"), Zval::Bool(true));
+        a.set(Key::from("blocked"), Zval::Bool(blocked));
         a.set(Key::from("eof"), Zval::Bool(s.eof));
     }
     if let Some(wd) = &s.wrapper_data {
         for (k, val) in wd.iter() {
             a.set(Key::from_zstr(k), val.clone());
+        }
+    }
+    // userspace.c:360: a user wrapper's stream carries the wrapper object
+    if let StreamData::User(us) = &s.data {
+        if let Some(o) = us.obj.borrow().clone() {
+            a.set(Key::from("wrapper_data"), Zval::Obj(o));
         }
     }
     if let Some(w) = s.wrapper_type {
@@ -1071,6 +1816,10 @@ fn is_seekable(s: &Stream) -> bool {
     match &s.data {
         // the socket ops have no seek at all (xp_socket.c: `NULL, /* seek */`)
         StreamData::Net(_) => false,
+        // userspace.c: the ops always have a seek, but a wrapper without
+        // stream_seek clears PHP_STREAM_FLAG_NO_SEEK on first use
+        StreamData::User(us) => !us.no_seek,
+        StreamData::UserDir(_) => false,
         StreamData::PipeRead(_)
         | StreamData::PipeWrite(_)
         | StreamData::Duplex(_)
@@ -1090,6 +1839,91 @@ fn is_seekable(s: &Stream) -> bool {
         }
         _ => true,
     }
+}
+
+/// `stream_resolve_include_path` (streamsfuncs.c:1290): `php_resolve_path`
+/// with the current include_path. A path with a protocol resolves only when
+/// that wrapper can stat it; a plain one is tried under each include_path
+/// entry, then next to the running script.
+fn stream_resolve_include_path(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let file = vm.zval_to_bytes_silent(&arg(args, 0));
+    // an empty filename realpaths to the cwd (php_resolve_path -> realpath)
+    let has_proto = |p: &[u8]| {
+        let mut i = 0;
+        while i < p.len() && (p[i].is_ascii_alphanumeric() || matches!(p[i], b'+' | b'-' | b'.')) {
+            i += 1;
+        }
+        i > 1
+            && p.get(i) == Some(&b':')
+            && p.get(i + 1) == Some(&b'/')
+            && p.get(i + 2) == Some(&b'/')
+    };
+    let resolve = |vm: &mut Vm, p: &[u8]| -> Option<Vec<u8>> {
+        let full = if p.starts_with(b"/") {
+            p.to_vec()
+        } else {
+            let mut f = vm.cwd.as_bytes().to_vec();
+            if !f.ends_with(b"/") {
+                f.push(b'/');
+            }
+            f.extend_from_slice(p);
+            f
+        };
+        super::fs::tsrm_realpath(&full)
+    };
+    if has_proto(&file) {
+        // only a plain file:// wrapper resolves through realpath; another
+        // wrapper answers with the URL when its url_stat succeeds
+        let Some(rest) = file.iter().position(|&c| c == b':') else {
+            return Zval::Bool(false);
+        };
+        let scheme = file[..rest].to_ascii_lowercase();
+        if scheme == b"file" {
+            return match resolve(vm, &file[rest + 3..]) {
+                Some(p) => Zval::Str(ZStr::new(p)),
+                None => Zval::Bool(false),
+            };
+        }
+        // a wrapper that can stat the URL wins; a non-file wrapper never
+        // resolves through realpath
+        return Zval::Bool(false);
+    }
+    // an absolute path, or one that already starts with . or .., is only
+    // realpath'd (fopen_wrappers.c:php_resolve_path)
+    if file.starts_with(b"/") || file.starts_with(b"./") || file.starts_with(b"../") {
+        return match resolve(vm, &file) {
+            Some(p) => Zval::Str(ZStr::new(p)),
+            None => Zval::Bool(false),
+        };
+    }
+    let path = vm.include_path.clone();
+    if path.is_empty() {
+        return match resolve(vm, &file) {
+            Some(p) => Zval::Str(ZStr::new(p)),
+            None => Zval::Bool(false),
+        };
+    }
+    for dir in path.as_bytes().split(|&c| c == b':') {
+        let mut tryp = dir.to_vec();
+        tryp.push(b'/');
+        tryp.extend_from_slice(&file);
+        if let Some(p) = resolve(vm, &tryp) {
+            return Zval::Str(ZStr::new(p));
+        }
+    }
+    // the running script's directory is the fallback
+    if let Some(oa) = vm.frames.last().and_then(|f| f.oa.as_ref()) {
+        let name = oa.filename.as_bytes();
+        if let Some(slash) = name.iter().rposition(|&c| c == b'/') {
+            let mut tryp = name[..=slash].to_vec();
+            tryp.extend_from_slice(&file);
+            return match resolve(vm, &tryp) {
+                Some(p) => Zval::Str(ZStr::new(p)),
+                None => Zval::Bool(false),
+            };
+        }
+    }
+    Zval::Bool(false)
 }
 
 /// `stream_is_local` (streamsfuncs.c:1563): a resource answers from its
@@ -1153,11 +1987,15 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let max = if has_arg(args, 1) {
+    let max = if has_arg(args, 1) && !arg(args, 1).is_null() {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {
         -1
     };
+    if max < 0 && max != -1 {
+        vm.arg_value_error(2, "must be greater than or equal to -1");
+        return Zval::Bool(false);
+    }
     if has_arg(args, 2) {
         let off = crate::vm::ops::to_long(&arg(args, 2));
         if off >= 0 && !s.seek_sync(off, 0, vm) {
@@ -1181,6 +2019,286 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     Zval::Str(ZStr::new(out))
+}
+
+// ---------------------------------------------------------------------------
+// stream filters (ext/standard/streamsfuncs.c:1205, user_filters.c)
+// ---------------------------------------------------------------------------
+
+/// `apply_filter_to_stream` (streamsfuncs.c:1205): attach one filter to the
+/// read and/or write chain the mode selects.
+fn apply_filter(vm: &mut Vm, args: &mut [Zval], append: bool, fname: &str) -> Zval {
+    let v = arg(args, 0);
+    let name = match arg(args, 1) {
+        Zval::Str(s) => s,
+        _ => ZStr::empty(),
+    };
+    let mut rw = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        0
+    };
+    let params = if has_arg(args, 3) {
+        arg(args, 3)
+    } else {
+        Zval::Null
+    };
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    if rw & 3 == 0 {
+        // no chain named: the mode decides
+        let mode = s.mode.as_bytes().to_vec();
+        if mode.contains(&b'r') || mode.contains(&b'+') {
+            rw |= 1;
+        }
+        if mode.contains(&b'w') || mode.contains(&b'a') || mode.contains(&b'+') {
+            rw |= 2;
+        }
+    }
+    let shown = String::from_utf8_lossy(name.as_bytes()).into_owned();
+    // php_stream_filter_create: no factory at all is "Unable to locate"
+    let Some(factory) = super::filters::match_factory(&shown, &vm.ext.registered_filters) else {
+        drop(s);
+        vm.warn(format!("{fname}(): Unable to locate filter \"{shown}\""));
+        return Zval::Bool(false);
+    };
+    let mut last: Option<Rc<RefCell<super::filters::Filter>>> = None;
+    for (bit, chain) in [
+        (1i64, super::filters::Chain::Read),
+        (2, super::filters::Chain::Write),
+    ] {
+        if rw & bit == 0 {
+            continue;
+        }
+        let Some(filter) = super::filters::create(vm, &shown, &factory, &params, chain) else {
+            drop(s);
+            vm.warn(format!(
+                "{fname}(): Unable to create or locate filter \"{shown}\""
+            ));
+            return Zval::Bool(false);
+        };
+        let filter = Rc::new(RefCell::new(filter));
+        // streams.c: append_ex winds buffered data through a new read filter
+        let buf = if append && chain == super::filters::Chain::Read {
+            let (rp, wp) = (s.readpos, s.writepos);
+            let raw = s.rbuf[rp..wp].to_vec();
+            s.rbuf.truncate(rp);
+            s.writepos = rp;
+            raw
+        } else {
+            Vec::new()
+        };
+        match chain {
+            super::filters::Chain::Read => s.read_filters.push(filter.clone()),
+            super::filters::Chain::Write => s.write_filters.push(filter.clone()),
+        }
+        if let Zval::Resource(res) = &v {
+            filter.borrow_mut().stream = Some(Rc::downgrade(res));
+        }
+        drop(s);
+        if !buf.is_empty() {
+            let out = super::filters::run_chain(vm, std::slice::from_ref(&filter), buf, false);
+            let mut s2 = stream_of(vm, &v).unwrap();
+            s2.rbuf.extend_from_slice(&out);
+            s2.writepos = s2.rbuf.len();
+        }
+        last = Some(filter);
+        s = stream_of(vm, &v).unwrap();
+    }
+    match last {
+        Some(f) => make_resource(vm, ResourceKind::Filter(f)),
+        None => Zval::Bool(false),
+    }
+}
+
+fn stream_filter_append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    apply_filter(vm, args, true, "stream_filter_append")
+}
+
+fn stream_filter_prepend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    apply_filter(vm, args, false, "stream_filter_prepend")
+}
+
+/// `stream_filter_remove` (streamsfuncs.c:1298): flush the filter, then
+/// unlink it from its chain.
+fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Zval::Resource(r) = &v else {
+        vm.arg_type_error(
+            1,
+            &format!("must be of type resource, {} given", v.value_name()),
+        );
+        return Zval::Bool(false);
+    };
+    let filter = {
+        let k = r.kind.borrow();
+        match &*k {
+            ResourceKind::Filter(f) => f.clone(),
+            _ => {
+                drop(k);
+                vm.throw_error(
+                    "TypeError",
+                    "stream_filter_remove(): supplied resource is not a valid stream filter resource",
+                );
+                return Zval::Bool(false);
+            }
+        }
+    };
+    // streamsfuncs.c:1316 flushes with finish=1 (PSFS_FLAG_FLUSH_CLOSE); the
+    // bytes it emits go to the read buffer or the stream
+    let rest = super::filters::downstream(&filter);
+    let Some(out) = super::filters::flush_chain(vm, &rest, super::filters::PSFS_FLAG_FLUSH_CLOSE)
+    else {
+        vm.warn("stream_filter_remove(): Unable to flush filter, not removing");
+        return Zval::Bool(false);
+    };
+    if !out.is_empty() {
+        let chain = filter.borrow().chain;
+        let res = filter.borrow().stream.as_ref().and_then(|w| w.upgrade());
+        if let Some(mut s) = res
+            .as_ref()
+            .and_then(|r| crate::resource::stream_of_resource(vm, r))
+        {
+            s.absorb_flush(chain, &out, vm);
+        }
+    }
+    super::filters::unlink(&filter);
+    *r.kind.borrow_mut() = ResourceKind::Closed;
+    super::filters::close_user(vm, &filter);
+    Zval::Bool(true)
+}
+
+/// `stream_filter_register` (user_filters.c:526).
+fn stream_filter_register(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let name = match arg(args, 0) {
+        Zval::Str(s) => s,
+        _ => ZStr::empty(),
+    };
+    let class = match arg(args, 1) {
+        Zval::Str(s) => s,
+        _ => ZStr::empty(),
+    };
+    if name.is_empty() {
+        vm.arg_value_error(1, "must be a non-empty string");
+        return Zval::Bool(false);
+    }
+    if class.is_empty() {
+        vm.arg_value_error(2, "must be a non-empty string");
+        return Zval::Bool(false);
+    }
+    Zval::Bool(super::filters::register_filter(vm, &name, &class))
+}
+
+/// `stream_get_filters` (user_filters.c:487).
+fn stream_get_filters(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::arr(super::filters::filter_list(vm))
+}
+
+/// `stream_bucket_make_writeable` (user_filters.c:363).
+fn stream_bucket_make_writeable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Zval::Resource(r) = &v else {
+        return Zval::Null;
+    };
+    let b = {
+        let k = r.kind.borrow();
+        match &*k {
+            ResourceKind::Brigade(b) => b.clone(),
+            _ => return Zval::Null,
+        }
+    };
+    let first = b.borrow_mut().buckets.first().cloned();
+    let Some(first) = first else {
+        return Zval::Null;
+    };
+    b.borrow_mut().buckets.remove(0);
+    let buf = first.borrow().buf.clone();
+    bucket_object(vm, buf)
+}
+
+/// `stream_bucket_new` (user_filters.c:487).
+fn stream_bucket_new(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    // the filter callback runs while its own stream is borrowed, so only
+    // validate the resource: a borrowed one is the stream we are reading
+    let Zval::Resource(r) = &v else {
+        vm.arg_type_error(
+            1,
+            &format!("must be of type resource, {} given", v.value_name()),
+        );
+        return Zval::Null;
+    };
+    if !r
+        .kind
+        .try_borrow()
+        .map_or(true, |k| matches!(*k, ResourceKind::Stream(_)))
+    {
+        vm.arg_type_error(1, "must be an open stream resource");
+        return Zval::Null;
+    }
+    let data = vm.zval_to_bytes_silent(&arg(args, 1));
+    bucket_object(vm, data)
+}
+
+/// `php_stream_bucket_attach` (user_filters.c:400): push a StreamBucket onto a
+/// brigade, prepended or appended.
+fn stream_bucket_attach(vm: &mut Vm, args: &mut [Zval], append: bool) -> Zval {
+    let v = arg(args, 0);
+    let Zval::Resource(r) = &v else {
+        return Zval::Null;
+    };
+    let brigade = {
+        let k = r.kind.borrow();
+        match &*k {
+            ResourceKind::Brigade(b) => b.clone(),
+            _ => return Zval::Null,
+        }
+    };
+    let Zval::Obj(o) = arg(args, 1) else {
+        return Zval::Null;
+    };
+    let bucket = super::filters::bucket_of(vm, &o);
+    let Some(bucket) = bucket else {
+        return Zval::Null;
+    };
+    super::filters::sync_bucket_data(vm, &o);
+    let mut br = brigade.borrow_mut();
+    if append {
+        br.append(bucket);
+    } else {
+        br.prepend(bucket);
+    }
+    Zval::Null
+}
+
+fn stream_bucket_append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stream_bucket_attach(vm, args, true)
+}
+
+fn stream_bucket_prepend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    stream_bucket_attach(vm, args, false)
+}
+
+/// A `StreamBucket` object wrapping `buf` (user_filters.c:383).
+fn bucket_object(vm: &mut Vm, buf: Vec<u8>) -> Zval {
+    let bucket = Rc::new(RefCell::new(super::filters::Bucket { buf: buf.clone() }));
+    let res = make_resource(vm, ResourceKind::Bucket(bucket));
+    let ce = vm
+        .find_class(b"streambucket")
+        .expect("StreamBucket is a core class");
+    let o = vm.instantiate_raw(&ce);
+    let n = buf.len() as i64;
+    let scope = Some(ce.clone());
+    for (k, v) in [
+        ("bucket", res),
+        ("data", Zval::Str(ZStr::new(buf))),
+        ("datalen", Zval::Long(n)),
+        ("dataLength", Zval::Long(n)),
+    ] {
+        vm.write_property_scoped(&o, &ZStr::from(k), v, scope.as_ref(), false);
+    }
+    Zval::Obj(o)
 }
 
 /// The three stdio constants, allocated as stream resources 1, 2, 3.
@@ -1213,6 +2331,9 @@ pub fn register_stdio(vm: &mut Vm) {
                 buffered: false,
                 context: None,
                 persistent: false,
+                read_filters: Vec::new(),
+                write_filters: Vec::new(),
+                chunk_size: crate::resource::CHUNK_SIZE,
             }),
         );
         vm.define_constant(ZStr::from(name), r, true);
@@ -1244,6 +2365,58 @@ fn stream_get_wrappers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(arr)
 }
 
+/// `stream_set_chunk_size` (streamsfuncs.c:1424): the previous chunk size.
+fn stream_set_chunk_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let size = crate::vm::ops::to_long(&arg(args, 1));
+    if size <= 0 {
+        vm.arg_value_error(2, "must be greater than 0");
+        return Zval::Bool(false);
+    }
+    if size > i32::MAX as i64 {
+        vm.arg_value_error(2, "is too large");
+        return Zval::Bool(false);
+    }
+    let old = s.chunk_size;
+    s.chunk_size = size as usize;
+    Zval::Long(old as i64)
+}
+
+/// `stream_supports_lock`: `_php_stream_set_option(LOCKING, SUPPORTED) == 0`.
+/// Only the plain-files ops and the user-space ops answer the query.
+fn stream_supports_lock(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let user = s.stream_type == "user-space";
+    let dir = s.stream_type == "dir";
+    Zval::Bool(!user && (dir || matches!(s.data, StreamData::File(_)) || s.stream_type == "STDIO"))
+}
+
+/// `stream_isatty`: `isatty(fd)` on the stream's castable descriptor; a
+/// stream that cannot cast to a fd (memory, temp, user-space) is not a tty.
+fn stream_isatty(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let fd = match &s.data {
+        StreamData::File(f) => {
+            use std::os::unix::io::AsRawFd;
+            f.as_raw_fd()
+        }
+        StreamData::Stdin => 0,
+        StreamData::Stdout => 1,
+        StreamData::Stderr => 2,
+        _ => return Zval::Bool(false),
+    };
+    Zval::Bool(unsafe { libc::isatty(fd) } == 1)
+}
+
 use std::os::unix::ffi::OsStrExt;
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
@@ -1263,8 +2436,25 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ftruncate", ftruncate),
     ("stream_get_contents", stream_get_contents),
     ("stream_get_meta_data", stream_get_meta_data),
+    ("stream_select", stream_select),
+    ("stream_get_line", stream_get_line),
     // basic_functions_arginfo.h: a raw fentry alias of stream_get_meta_data
     ("socket_get_status", stream_get_meta_data),
     ("stream_is_local", stream_is_local),
+    ("stream_resolve_include_path", stream_resolve_include_path),
+    ("stream_filter_append", stream_filter_append),
+    ("stream_filter_prepend", stream_filter_prepend),
+    ("stream_filter_remove", stream_filter_remove),
+    ("stream_filter_register", stream_filter_register),
+    ("stream_get_filters", stream_get_filters),
+    ("stream_bucket_make_writeable", stream_bucket_make_writeable),
+    ("stream_bucket_new", stream_bucket_new),
+    ("stream_bucket_append", stream_bucket_append),
+    ("stream_bucket_prepend", stream_bucket_prepend),
     ("stream_get_wrappers", stream_get_wrappers),
+    ("stream_set_chunk_size", stream_set_chunk_size),
+    ("stream_supports_lock", stream_supports_lock),
+    ("stream_isatty", stream_isatty),
+    // basic_functions_arginfo.h: fputs is a raw fentry alias of fwrite
+    ("fputs", fwrite),
 ];

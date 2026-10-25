@@ -53,6 +53,10 @@ pub struct Dechunk {
 }
 
 impl Dechunk {
+    pub fn for_filter() -> Dechunk {
+        Self::new()
+    }
+
     fn new() -> Dechunk {
         Dechunk {
             state: DState::SizeStart,
@@ -322,7 +326,11 @@ fn wrap(
     };
 
     // php_stream_xport_create(STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT)
-    let sock = match net::connect(net::Family::Tcp, &host, port, Some(timeout)) {
+    let nodelay = ctx.as_ref().is_some_and(|c| {
+        crate::builtins::context::get_option_deref(c, "socket", "tcp_nodelay")
+            .is_some_and(|v| truthy(&v))
+    });
+    let sock = match net::connect_opt(net::Family::Tcp, &host, port, Some(timeout), nodelay) {
         Ok(s) => s,
         Err((_, msg)) => {
             // streams.c prints a resolution failure as its own warning first
