@@ -1103,7 +1103,7 @@ impl<'e> Compiler<'e> {
             &mut promoted,
             &uses,
             None,
-            None,
+            c.doc.as_deref(),
         )?;
         f.flags |= acc::CLOSURE | attrs_flags(&attrs);
         if c.is_static {
@@ -1158,7 +1158,7 @@ impl<'e> Compiler<'e> {
             &mut promoted,
             &uses,
             Some(&a.body),
-            None,
+            a.doc.as_deref(),
         )?;
         f.flags |= acc::CLOSURE | attrs_flags(&attrs);
         if a.is_static {
