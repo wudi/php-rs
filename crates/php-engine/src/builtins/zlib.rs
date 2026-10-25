@@ -25,8 +25,9 @@ pub const ENC_GZIP: i64 = 31;
 pub const ENC_DEFLATE: i64 = 15;
 const ENC_ANY: i64 = 0x2f;
 
-/// MAX_MEM_LEVEL (zutil.h)
-const MAX_MEM_LEVEL: i32 = 8;
+/// MAX_MEM_LEVEL (zconf.h): 9 unless MAXSEG_64K, which the reference build
+/// does not define
+pub const MAX_MEM_LEVEL: i32 = 9;
 
 fn s(vm: &mut Vm, args: &[Zval], i: usize) -> Vec<u8> {
     match args.get(i) {
@@ -165,7 +166,12 @@ impl ZStream {
 /// Z_FINISH round into a guessed buffer.
 fn zlib_encode(input: &[u8], encoding: i64, level: i64) -> Result<Vec<u8>, &'static str> {
     let mut st = ZStream::new(false);
-    let status = st.init_deflate(level as i32, encoding as i32, MAX_MEM_LEVEL, z::Z_DEFAULT_STRATEGY);
+    let status = st.init_deflate(
+        level as i32,
+        encoding as i32,
+        MAX_MEM_LEVEL,
+        z::Z_DEFAULT_STRATEGY,
+    );
     if status != z::Z_OK {
         return Err(z_error(status));
     }
@@ -469,7 +475,9 @@ fn inflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.warn("inflate_init(): Failed allocating zlib.inflate context");
         return Zval::Bool(false);
     }
-    if encoding == ENC_RAW && let Some(d) = dict {
+    if encoding == ENC_RAW
+        && let Some(d) = dict
+    {
         let rc = with_ctx(&ctx, |c| unsafe {
             z::inflateSetDictionary(&mut c.st.z, d.as_ptr(), d.len() as u32)
         });
@@ -532,8 +540,7 @@ fn deflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let ctx = vm.instantiate_raw(&ce);
     let ok = with_ctx(&ctx, |c| {
-        c.st
-            .init_deflate(level as i32, bits as i32, memory as i32, strategy as i32)
+        c.st.init_deflate(level as i32, bits as i32, memory as i32, strategy as i32)
     });
     if ok != Some(z::Z_OK) {
         vm.warn("deflate_init(): Failed allocating zlib.deflate context");
@@ -746,6 +753,9 @@ pub struct GzHandle {
     /// a read/write error happened: `gzerror` says Z_ERRNO and the notice
     /// carries the errno (php_gziop_report_errors)
     err: Option<(String, i32, i32)>,
+    /// `PHP_STREAM_FLAG_WAS_WRITTEN`: closing such a stream flushes it first
+    /// (streams.c:469), and php_gziop_flush is gzflush(Z_SYNC_FLUSH)
+    pub written: bool,
 }
 
 impl Drop for GzHandle {
@@ -763,6 +773,7 @@ impl GzHandle {
             gz,
             inner,
             err: None,
+            written: false,
         }
     }
 
@@ -802,6 +813,7 @@ impl GzHandle {
 
     /// php_gziop_write: `gzwrite` the whole buffer.
     pub fn write(&mut self, data: &[u8]) -> Option<usize> {
+        self.written = true;
         let mut total = 0usize;
         let mut left = data.len();
         while left > 0 {
@@ -896,7 +908,18 @@ pub fn gz_open(
     let (readable, writable) = super::streams::parse_mode(mode)
         .map(|(r, w, _)| (r, w))
         .unwrap_or((false, true));
-    let o = super::streams::open_gz(vm, inner, mode, readable, writable, use_include_path, fname)?;
+    // gzopen() passes php_stream_context_from_zval(NULL, false): the default
+    let ctx = Some(super::context::default_context(vm));
+    let o = super::streams::open_gz(
+        vm,
+        inner,
+        mode,
+        readable,
+        writable,
+        use_include_path,
+        fname,
+        &ctx,
+    )?;
     let mut s = o.into_stream(vm, path, readable, writable, fname);
     // php_stream_alloc_rel leaves orig_path NULL: no "uri" in the meta array
     s.path = ZStr::empty();
@@ -1052,4 +1075,3 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("gzrewind", super::streams::rewind),
     ("gzclose", super::streams::fclose),
 ];
-

@@ -35,7 +35,8 @@ impl ObCtx {
 
     fn init_deflate(&mut self, level: i64, encoding: i64) -> bool {
         self.init = true;
-        self.st.init_deflate(level as i32, encoding as i32, 8, z::Z_DEFAULT_STRATEGY)
+        self.st
+            .init_deflate(level as i32, encoding as i32, 8, z::Z_DEFAULT_STRATEGY)
             == z::Z_OK
     }
 
@@ -95,7 +96,13 @@ pub fn add_header(vm: &mut Vm, encoding: i64) {
 
 /// `php_zlib_output_handler_ex` (zlib.c:220) over `output_context`.
 /// Returns None on FAILURE (the caller passes the buffer through).
-pub fn handler_ex(ctx: &mut ObCtx, data: &[u8], op: i64, level: i64, encoding: i64) -> Option<Vec<u8>> {
+pub fn handler_ex(
+    ctx: &mut ObCtx,
+    data: &[u8],
+    op: i64,
+    level: i64,
+    encoding: i64,
+) -> Option<Vec<u8>> {
     if op & OB_START != 0 && !ctx.init_deflate(level, encoding) {
         return None;
     }
@@ -236,12 +243,7 @@ pub fn start_at_runtime(vm: &mut Vm) {
         return;
     }
     let size = vm.ext.output_compression.max(0) as usize;
-    vm.ob_start(
-        None,
-        size,
-        112,
-        ZStr::from("zlib output compression"),
-    );
+    vm.ob_start(None, size, 112, ZStr::from("zlib output compression"));
     start_inner_handler(vm);
 }
 

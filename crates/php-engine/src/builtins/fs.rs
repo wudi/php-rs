@@ -2074,15 +2074,15 @@ fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         f
     } else {
         let StreamData::File(f) = &s.data else {
-        if let StreamData::User(us) = &mut s.data {
-            // php_stream_lock (php_streams.h:479) is set_option(LOCKING)
-            // routed to the wrapper's stream_lock (userspace.c:872)
-            // PHP_LOCK_SH/EX/UN are 1/2/3 (flock_compat.h:46), unlike the
-            // platform LOCK_* values
-            let act = act_of | if op & 4 != 0 { 4 } else { 0 };
-            let failed = us.set_locking(vm, act as i64) != 0;
-            return Zval::Bool(!failed);
-        }
+            if let StreamData::User(us) = &mut s.data {
+                // php_stream_lock (php_streams.h:479) is set_option(LOCKING)
+                // routed to the wrapper's stream_lock (userspace.c:872)
+                // PHP_LOCK_SH/EX/UN are 1/2/3 (flock_compat.h:46), unlike the
+                // platform LOCK_* values
+                let act = act_of | if op & 4 != 0 { 4 } else { 0 };
+                let failed = us.set_locking(vm, act as i64) != 0;
+                return Zval::Bool(!failed);
+            }
             vm.warn("flock(): supplied resource is not a valid stream resource");
             return Zval::Bool(false);
         };

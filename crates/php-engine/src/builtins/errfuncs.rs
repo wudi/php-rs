@@ -810,9 +810,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 return Zval::Bool(false);
             }
             if !startup && vm.headers_sent {
-                vm.warn(
-                    "ini_set(): Cannot change zlib.output_compression - headers already sent",
-                );
+                vm.warn("ini_set(): Cannot change zlib.output_compression - headers already sent");
                 return Zval::Bool(false);
             }
             vm.ext.output_compression_default = int_value;

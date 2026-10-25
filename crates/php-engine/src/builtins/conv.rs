@@ -213,12 +213,12 @@ impl Conv {
         if name.eq_ignore_ascii_case("zlib.deflate") {
             let mut level = -1i64;
             let mut window = -15i64;
-            let mut memory = 8i64;
+            let mut memory = super::zlib::MAX_MEM_LEVEL as i64;
             match params {
                 Zval::Arr(a) => {
                     if let Some(v) = a.get_str(b"memory") {
                         let t = crate::vm::ops::to_long(&v.deref());
-                        if !(1..=8).contains(&t) {
+                        if !(1..=super::zlib::MAX_MEM_LEVEL as i64).contains(&t) {
                             vm.warn(format!("Invalid parameter given for memory level ({t})"));
                         } else {
                             memory = t;
@@ -346,7 +346,10 @@ impl Conv {
 
     /// Whether this codec handles the PSFS close/flush flags itself.
     pub fn is_zlib(&self) -> bool {
-        matches!(self.mode, Mode::ZlibDeflate { .. } | Mode::ZlibInflate { .. })
+        matches!(
+            self.mode,
+            Mode::ZlibDeflate { .. } | Mode::ZlibInflate { .. }
+        )
     }
 
     /// As `convert`, but carrying the PSFS flags the zlib filters act on.

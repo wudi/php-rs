@@ -484,6 +484,7 @@ pub(crate) fn open_gz(
     writable: bool,
     use_include_path: bool,
     fname: &str,
+    ctx: &Option<Zval>,
 ) -> Option<Opened> {
     // zlib_fopen_wrapper strips its own scheme before opening the inner stream
     let path = if path.starts_with(b"compress.zlib://") {
@@ -494,7 +495,6 @@ pub(crate) fn open_gz(
         path
     };
     let shown = String::from_utf8_lossy(path);
-    let ctx = Some(super::context::default_context(vm));
     // USE_PATH: php_resolve_path tries the include_path entries, then the
     // calling script's directory (fopen_wrappers.c:508)
     let resolved = if use_include_path {
@@ -513,7 +513,7 @@ pub(crate) fn open_gz(
         return None;
     }
     // REPORT_ERRORS: the inner wrapper reports its own failures
-    let o = open_wrapper_as(vm, &open_path, mode, readable, writable, fname, &ctx)?;
+    let o = open_wrapper_as(vm, &open_path, mode, readable, writable, fname, ctx)?;
     // php_stream_alloc registers the inner stream before the gzip one, so the
     // handle's own id is the second (streams.c:335)
     vm.next_resource_id += 1;
@@ -524,7 +524,9 @@ pub(crate) fn open_gz(
         if let StreamData::Memory { .. } = s.data {
             let _ = s.spill_for_select();
         } else {
-            vm.warn(format!("{fname}({shown}): could not make seekable - {shown}"));
+            vm.warn(format!(
+                "{fname}({shown}): could not make seekable - {shown}"
+            ));
             return None;
         }
     }
@@ -542,7 +544,10 @@ pub(crate) fn open_gz(
         return None;
     }
     // the context's ["zlib"]["level"] option (zlib_fopen_wrapper.c:204)
-    if let Some(lvl) = super::context::get_option_deref(&ctx.clone().unwrap(), "zlib", "level") {
+    if let Some(lvl) = ctx
+        .as_ref()
+        .and_then(|c| super::context::get_option_deref(c, "zlib", "level"))
+    {
         let level = crate::vm::ops::to_long(&lvl.deref()) as i32;
         if unsafe { z::gzsetparams(gz, level, z::Z_DEFAULT_STRATEGY) } != z::Z_OK {
             vm.warn("failed setting compression level");
@@ -552,7 +557,7 @@ pub(crate) fn open_gz(
     // only php_stream_gzopen through the wrapper sets stream->wrapper; gzopen()
     // calls it with a NULL wrapper, so no wrapper_type in the meta array
     let mut o = Opened::new(StreamData::Gz(Box::new(handle)), None, "ZLIB", mode);
-    o.context = ctx;
+    o.context = ctx.clone();
     let _ = writable;
     Some(o)
 }
@@ -566,8 +571,13 @@ fn is_plain_path(path: &[u8]) -> bool {
 }
 
 fn cstring(b: &[u8]) -> std::ffi::CString {
-    std::ffi::CString::new(b.iter().copied().take_while(|&c| c != 0).collect::<Vec<u8>>())
-        .unwrap_or_default()
+    std::ffi::CString::new(
+        b.iter()
+            .copied()
+            .take_while(|&c| c != 0)
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap_or_default()
 }
 
 /// `php_resolve_path` (fopen_wrappers.c:508): a plain relative name is tried
@@ -599,8 +609,7 @@ fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
     if path.starts_with(b"./")
         || path.starts_with(b"../")
         || path.starts_with(b"/")
-        || path.starts_with(b".")
-            && (path.len() == 1 || path.get(1) == Some(&b'/'))
+        || path.starts_with(b".") && (path.len() == 1 || path.get(1) == Some(&b'/'))
     {
         return realpath(vm, path);
     }
@@ -748,10 +757,12 @@ pub(crate) fn open_wrapper_as(
     if lower.starts_with(b"compress.zlib://") {
         let Some((r, w, _)) = parse_mode(mode) else {
             // the wrapper logs "operation failed" and fopen reports that
-            vm.warn(format!("{fname}({shown}): Failed to open stream: operation failed"));
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open stream: operation failed"
+            ));
             return None;
         };
-        return open_gz(vm, path, mode, r, w, false, fname).map(|mut o| {
+        return open_gz(vm, path, mode, r, w, false, fname, ctx).map(|mut o| {
             o.wrapper_type = Some("ZLIB");
             o
         });
@@ -1530,7 +1541,10 @@ pub(crate) fn close_stream(
     // streams.c:469: a stream with a write chain is flushed with FLUSH_CLOSE
     // first, so a filter's tail (and a callback's closing flush) reaches it
     let need_flush = match &*r.kind.borrow() {
-        ResourceKind::Stream(s) => !s.write_filters.is_empty(),
+        // WAS_WRITTEN: a written zlib handle is flushed with Z_SYNC_FLUSH
+        ResourceKind::Stream(s) => {
+            !s.write_filters.is_empty() || matches!(&s.data, StreamData::Gz(g) if g.written)
+        }
         _ => return,
     };
     // the resource-list destructor frees an already detached resource, so its
@@ -1550,8 +1564,15 @@ pub(crate) fn close_stream(
             }
         }
         if let Some(mut s) = crate::resource::stream_of_resource(vm, r) {
-            if let StreamData::User(us) = &mut s.data {
-                us.flush(vm);
+            match &mut s.data {
+                StreamData::User(us) => {
+                    us.flush(vm);
+                }
+                // _php_stream_flush calls ops->flush even with no chain
+                StreamData::Gz(g) if g.written => {
+                    g.flush();
+                }
+                _ => {}
             }
         }
     }

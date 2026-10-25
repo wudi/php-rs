@@ -229,8 +229,7 @@ impl Stream {
     fn direct_read(&self) -> bool {
         // streams.c:763: NO_BUFFER streams (memory/temp/rfc2397) and any
         // stream whose chunk size is 1 skip the read buffer
-        self.chunk_size == 1
-            || matches!(self.stream_type, "MEMORY" | "TEMP" | "RFC2397" | "ZLIB")
+        self.chunk_size == 1 || matches!(self.stream_type, "MEMORY" | "TEMP" | "RFC2397" | "ZLIB")
     }
 
     fn take_pending(&mut self) -> Vec<u8> {
