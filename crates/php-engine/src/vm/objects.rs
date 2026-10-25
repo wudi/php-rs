@@ -985,6 +985,29 @@ impl Vm {
 
     // ---- isset / unset --------------------------------------------------------------------------
 
+    /// `has_property` with `ZEND_PROPERTY_EXISTS`: a declared property counts
+    /// even when its value is null (array.c:4700 does the EXISTS check first).
+    pub fn property_exists_scoped(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> bool {
+        if let Some(r) = crate::builtins::classes::property_exists_hook(self, o, name) {
+            return r;
+        }
+        let ce = o.ce().clone();
+        match self.prop_lookup(&ce, name, scope) {
+            PropLookup::Slot(..) | PropLookup::Hooked(_) => true,
+            PropLookup::Dynamic => o
+                .dyn_props
+                .borrow()
+                .as_ref()
+                .is_some_and(|d| d.get_str(name).is_some()),
+            PropLookup::Wrong(_) => false,
+        }
+    }
+
     /// `zend_std_has_property`.
     pub fn isset_property(&mut self, fi: usize, o: &ZObj, name: &ZStr, check_empty: bool) -> bool {
         let scope = self.scope_of(fi);

@@ -1278,7 +1278,11 @@ fn array_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Zval::Obj(o) => {
                 let name = vm.to_zstr(key)?;
                 let fi = vm.caller_frame_idx();
-                if vm.isset_property(fi, o, &name, false) {
+                // array.c:4700: EXISTS first (a null property still counts)
+                let scope = vm.scope_of(fi);
+                if vm.property_exists_scoped(o, &name, scope.as_ref())
+                    || vm.isset_property(fi, o, &name, false)
+                {
                     Some(vm.read_property(&o.clone(), &name, None, true))
                 } else {
                     None
