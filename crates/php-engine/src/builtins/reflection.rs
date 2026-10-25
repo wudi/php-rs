@@ -518,10 +518,23 @@ fn rc_has_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(lookup_method(&ce, &name, obj.as_ref()).is_some())
 }
 fn rc_has_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let found = get_class(&this(vm)).is_some_and(|ce| {
-        str_arg(arg(args, 0)).is_some_and(|n| visible_prop(&ce, n.as_bytes()).is_some())
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Bool(false);
+    };
+    let Some(n) = str_arg(arg(args, 0)) else {
+        return Zval::Bool(false);
+    };
+    if visible_prop(&ce, n.as_bytes()).is_some() {
+        return Zval::Bool(true);
+    }
+    // a dynamic property of the instance the class was reflected from
+    let dyn_prop = data(&this(vm), |d| d.obj.clone()).is_some_and(|o| {
+        o.dyn_props
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.get_str(&n).is_some())
     });
-    Zval::Bool(found)
+    Zval::Bool(dyn_prop)
 }
 fn visible_prop(ce: &Rc<ClassEntry>, name: &[u8]) -> Option<Rc<PropInfo>> {
     ce.props
