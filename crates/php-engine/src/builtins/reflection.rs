@@ -1569,7 +1569,9 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
         args[1..].to_vec()
     } else {
         match arg(args, 1) {
-            Zval::Arr(a) => a.values().cloned().map(|v| v.deref()).collect(),
+            // `zend_call_function` receives the array as named_params and
+            // copies each element as-is, so references survive
+            Zval::Arr(a) => a.values().cloned().collect(),
             v => {
                 vm.arg_error(
                     "TypeError",
@@ -1761,7 +1763,8 @@ fn rf_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 fn rf_invoke_args(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let rest: Vec<Zval> = match arg(args, 0) {
-        Zval::Arr(a) => a.values().cloned().map(|v| v.deref()).collect(),
+        // `zend_call_function` copies each element as-is, so references survive
+        Zval::Arr(a) => a.values().cloned().collect(),
         _ => {
             vm.arg_error("TypeError", 1, "must be of type array");
             return Zval::Null;
