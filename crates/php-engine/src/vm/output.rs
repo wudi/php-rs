@@ -218,6 +218,26 @@ impl Vm {
         if self.ob[level].name.as_bytes() == b"ob_iconv_handler" {
             return crate::builtins::iconv::ob_handler(self, &data);
         }
+        // "zlib output compression" / the ob_gzhandler alias (zlib.c:294)
+        if self.ob[level].name.as_bytes() == b"zlib output compression"
+            || self.ob[level].name.as_bytes() == b"ob_gzhandler"
+        {
+            let mut flags = mode;
+            if self.ob[level].flags & 0x100 == 0 {
+                flags |= OB_START;
+                self.ob[level].flags |= 0x100;
+            }
+            let name = self.ob[level].name.clone();
+            let mut out = crate::builtins::zlib_ob::stack_handler(self, level, &data, flags);
+            // an internal handler is a compat wrapper: PHP_OUTPUT_HANDLER_FAILURE
+            // passes its buffer through, otherwise the emitted bytes replace it
+            if self.ob[level].flags & 0x2000 != 0 {
+                self.ob[level].flags &= !0x2000;
+                out = data;
+            }
+            let _ = name;
+            return out;
+        }
         let Some(cb) = self.ob[level].callback.clone() else {
             return data;
         };
@@ -326,6 +346,7 @@ impl Vm {
             flags,
             name,
             disabled: false,
+            gz_ctx: None,
         });
     }
 

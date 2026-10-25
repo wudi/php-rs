@@ -10,6 +10,8 @@ use crate::resource::{ResourceKind, Stream, StreamData, WrapperData, make_resour
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+use libz_sys as z;
+
 /// `strerror` text, which is what PHP prints (Rust's adds "(os error N)").
 /// Uses the thread-safe `strerror_r`: `strerror` returns a shared static
 /// buffer, so two worker threads formatting a warning could tear it.
@@ -28,52 +30,53 @@ pub(crate) fn os_error_text(code: i32) -> String {
 
 /// fopen mode -> (readable, writable, OpenOptions setup). None = bad mode.
 pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, std::fs::OpenOptions)> {
-    let base: Vec<u8> = mode
-        .iter()
-        .copied()
-        .filter(|c| *c != b'b' && *c != b't')
-        .collect();
+    // php_stream_parse_fopen_modes (plain_wrapper.c:75): only mode[0] picks
+    // the flags and any '+' switches to read+write; other letters are ignored
     let mut opts = std::fs::OpenOptions::new();
-    let (r, w) = match base.as_slice() {
-        b"r" => {
+    let plus = mode.contains(&b'+');
+    let (r, w) = match mode.first()? {
+        b'r' => {
             opts.read(true);
-            (true, false)
+            if plus {
+                opts.write(true);
+            }
+            (true, plus)
         }
-        b"r+" => {
-            opts.read(true).write(true);
-            (true, true)
+        b'w' => {
+            opts.create(true).truncate(true);
+            if plus {
+                opts.read(true).write(true);
+            } else {
+                opts.write(true);
+            }
+            (plus, true)
         }
-        b"w" => {
-            opts.write(true).create(true).truncate(true);
-            (false, true)
+        b'a' => {
+            opts.create(true).append(true);
+            if plus {
+                opts.read(true).write(true);
+            } else {
+                opts.write(true);
+            }
+            (plus, true)
         }
-        b"w+" => {
-            opts.read(true).write(true).create(true).truncate(true);
-            (true, true)
+        b'x' => {
+            opts.create_new(true);
+            if plus {
+                opts.read(true).write(true);
+            } else {
+                opts.write(true);
+            }
+            (plus, true)
         }
-        b"a" => {
-            opts.write(true).create(true).append(true);
-            (false, true)
-        }
-        b"a+" => {
-            opts.read(true).write(true).create(true).append(true);
-            (true, true)
-        }
-        b"x" => {
-            opts.write(true).create_new(true);
-            (false, true)
-        }
-        b"x+" => {
-            opts.read(true).write(true).create_new(true);
-            (true, true)
-        }
-        b"c" => {
-            opts.write(true).create(true);
-            (false, true)
-        }
-        b"c+" => {
-            opts.read(true).write(true).create(true);
-            (true, true)
+        b'c' => {
+            opts.create(true);
+            if plus {
+                opts.read(true).write(true);
+            } else {
+                opts.write(true);
+            }
+            (plus, true)
         }
         _ => return None,
     };
@@ -470,6 +473,211 @@ pub(crate) fn open_write(
     Some(o.into_stream(vm, path, false, true, fname))
 }
 
+/// `php_stream_gzopen`'s inner half (zlib_fopen_wrapper.c:193): open the path
+/// under the wrapper machinery with STREAM_MUST_SEEK|STREAM_WILL_CAST, cast it
+/// to a descriptor and hand that to `gzdopen`.
+pub(crate) fn open_gz(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    readable: bool,
+    writable: bool,
+    use_include_path: bool,
+    fname: &str,
+    ctx: &Option<Zval>,
+) -> Option<Opened> {
+    // zlib_fopen_wrapper strips its own scheme before opening the inner stream
+    let path = if path.starts_with(b"compress.zlib://") {
+        &path[16..]
+    } else if path.starts_with(b"zlib:") {
+        &path[5..]
+    } else {
+        path
+    };
+    let shown = String::from_utf8_lossy(path);
+    // USE_PATH: php_resolve_path tries the include_path entries, then the
+    // calling script's directory (fopen_wrappers.c:508)
+    let resolved = if use_include_path {
+        resolve_include_path(vm, path)
+    } else {
+        None
+    };
+    let open_path = resolved.clone().unwrap_or_else(|| path.to_vec());
+    // the plain-files wrapper rejects a bad mode after the include_path
+    // resolution and before opening (plain_wrapper.c:1160)
+    if is_plain_path(&open_path) && parse_mode(mode).is_none() {
+        vm.warn(format!(
+            "{fname}({shown}): Failed to open stream: `{}' is not a valid mode for fopen",
+            String::from_utf8_lossy(mode)
+        ));
+        return None;
+    }
+    // REPORT_ERRORS: the inner wrapper reports its own failures
+    let o = open_wrapper_as(vm, &open_path, mode, readable, writable, fname, ctx)?;
+    // php_stream_alloc registers the inner stream before the gzip one, so the
+    // handle's own id is the second (streams.c:335)
+    vm.next_resource_id += 1;
+    let mut s = o.into_stream(vm, &open_path, readable, writable, fname);
+    // STREAM_MUST_SEEK: a stream without a seek op is copied into a tmpfile
+    // (cast.c:373, PREFER_STDIO because of WILL_CAST). A temp stream can turn
+    // its memory backing into one.
+    if !is_seekable(&s) {
+        match &s.data {
+            StreamData::Memory { .. } => {
+                let _ = s.spill_for_select();
+            }
+            // a network stream reads to the end into an unlinked temp file
+            StreamData::Net(_) => {
+                let Some(mut tmp) = crate::resource::tempfile_in() else {
+                    return None;
+                };
+                loop {
+                    let Some(chunk) = s.read_some(8192, vm) else {
+                        return None;
+                    };
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    use std::io::Write;
+                    if tmp.write_all(&chunk).is_err() {
+                        return None;
+                    }
+                }
+                use std::io::Seek;
+                if tmp.seek(std::io::SeekFrom::Start(0)).is_err() {
+                    return None;
+                }
+                s.data = StreamData::File(tmp);
+            }
+            _ => {
+                vm.warn(format!(
+                    "{fname}({shown}): could not make seekable - {shown}"
+                ));
+                return None;
+            }
+        }
+    }
+    // php_stream_cast(PHP_STREAM_AS_FD, REPORT_ERRORS)
+    let Some(fd) = s.as_raw_fd() else {
+        vm.warn(format!(
+            "{fname}(): Cannot represent a stream of type {} as a File Descriptor",
+            s.stream_type
+        ));
+        return None;
+    };
+    let gz = unsafe { z::gzdopen(libc::dup(fd), cstring(mode).as_ptr()) };
+    if gz.is_null() {
+        vm.warn(format!("{fname}(): gzopen failed"));
+        return None;
+    }
+    // the context's ["zlib"]["level"] option (zlib_fopen_wrapper.c:204)
+    if let Some(lvl) = ctx
+        .as_ref()
+        .and_then(|c| super::context::get_option_deref(c, "zlib", "level"))
+    {
+        let level = crate::vm::ops::to_long(&lvl.deref()) as i32;
+        if unsafe { z::gzsetparams(gz, level, z::Z_DEFAULT_STRATEGY) } != z::Z_OK {
+            vm.warn("failed setting compression level");
+        }
+    }
+    let handle = super::zlib::GzHandle::new(gz, s);
+    // only php_stream_gzopen through the wrapper sets stream->wrapper; gzopen()
+    // calls it with a NULL wrapper, so no wrapper_type in the meta array
+    let mut o = Opened::new(StreamData::Gz(Box::new(handle)), None, "ZLIB", mode);
+    o.context = ctx.clone();
+    let _ = writable;
+    Some(o)
+}
+
+/// Whether a path reaches the plain-files wrapper (no scheme, or `file://`).
+fn is_plain_path(path: &[u8]) -> bool {
+    if !super::fs::is_stream_path(path) {
+        return true;
+    }
+    path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://")
+}
+
+fn cstring(b: &[u8]) -> std::ffi::CString {
+    std::ffi::CString::new(
+        b.iter()
+            .copied()
+            .take_while(|&c| c != 0)
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap_or_default()
+}
+
+/// `php_resolve_path` (fopen_wrappers.c:508): a plain relative name is tried
+/// under each include_path entry, then next to the running script.
+fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
+    // tsrm_realpath works on absolute names; relative ones hang off the cwd
+    let realpath = |vm: &Vm, p: &[u8]| -> Option<Vec<u8>> {
+        let full = if p.starts_with(b"/") {
+            p.to_vec()
+        } else {
+            let mut f = vm.cwd.as_bytes().to_vec();
+            if !f.ends_with(b"/") {
+                f.push(b'/');
+            }
+            f.extend_from_slice(p);
+            f
+        };
+        super::fs::tsrm_realpath(&full)
+    };
+    // a path with a protocol is only resolved by the plain-files wrapper
+    if super::fs::is_stream_path(path) {
+        let lower = path.to_ascii_lowercase();
+        if lower.starts_with(b"file://") {
+            return realpath(vm, &path[7..]);
+        }
+        return None;
+    }
+    // dot-relative and absolute names go straight to realpath
+    if path.starts_with(b"./")
+        || path.starts_with(b"../")
+        || path.starts_with(b"/")
+        || path.starts_with(b".") && (path.len() == 1 || path.get(1) == Some(&b'/'))
+    {
+        return realpath(vm, path);
+    }
+    let list = vm.include_path.clone();
+    if list.is_empty() {
+        return realpath(vm, path);
+    }
+    for dir in list.as_bytes().split(|&c| c == b':') {
+        // fopen_wrappers.c:583 always writes the separator, so an empty entry
+        // means the filesystem root and "." means the cwd
+        let mut try_path = dir.to_vec();
+        try_path.push(b'/');
+        try_path.extend_from_slice(path);
+        // the first include_path entry that exists wins, even when it is the
+        // cwd entry the fallback would find too (fopen_wrappers.c:588)
+        if let Some(p) = realpath(vm, &try_path) {
+            return Some(p);
+        }
+    }
+    // the calling script's directory is the last fallback
+    let (file, _) = vm.executed_location();
+    let abs = if file.as_bytes().starts_with(b"/") {
+        file.to_vec()
+    } else {
+        let mut f = vm.cwd.as_bytes().to_vec();
+        f.push(b'/');
+        f.extend_from_slice(file.as_bytes());
+        f
+    };
+    if let Some(i) = abs.iter().rposition(|&c| c == b'/')
+        && i > 0
+    {
+        let mut try_path = abs[..=i].to_vec();
+        try_path.extend_from_slice(path);
+        // a miss leaves the name unresolved, so the caller opens it relative
+        // to the cwd (fopen_wrappers.c:647)
+        return realpath(vm, &try_path);
+    }
+    None
+}
+
 /// `php_strip_url_passwd` (fopen_wrappers.c:742): mask up to three userinfo
 /// characters in the path a warning names.
 pub(crate) fn strip_url_passwd(url: &str) -> String {
@@ -572,6 +780,20 @@ pub(crate) fn open_wrapper_as(
             }
         };
     }
+    // the compress.zlib wrapper (zlib_fopen_wrapper.c:281)
+    if lower.starts_with(b"compress.zlib://") {
+        let Some((r, w, _)) = parse_mode(mode) else {
+            // the wrapper logs "operation failed" and fopen reports that
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open stream: operation failed"
+            ));
+            return None;
+        };
+        return open_gz(vm, path, mode, r, w, false, fname, ctx).map(|mut o| {
+            o.wrapper_type = Some("ZLIB");
+            o
+        });
+    }
     if lower.starts_with(b"file://") {
         // file:// requires an absolute path; the wrapper rejects the rest
         // (plain_wrapper.c:php_plain_files_url_opener).
@@ -591,6 +813,7 @@ pub(crate) fn open_wrapper_as(
             .truncate(mode.starts_with(b"w"))
             .create(mode.starts_with(b"w") || mode.starts_with(b"a"));
         let f = opts.open(std::ffi::OsStr::from_bytes(&rest)).ok()?;
+        vm.ext.stat_cache.clear();
         return Some(Opened::new(
             StreamData::File(f),
             Some("plainfile"),
@@ -626,12 +849,16 @@ pub(crate) fn open_wrapper_as(
             .create(mode.starts_with(b"w") || mode.starts_with(b"a") || mode.starts_with(b"c"));
     }
     match opts.open(std::ffi::OsStr::from_bytes(&plain)) {
-        Ok(f) => Some(Opened::new(
-            StreamData::File(f),
-            Some("plainfile"),
-            "STDIO",
-            mode,
-        )),
+        Ok(f) => {
+            // plain_wrapper.c:415: mtime/ctime may have changed
+            vm.ext.stat_cache.clear();
+            Some(Opened::new(
+                StreamData::File(f),
+                Some("plainfile"),
+                "STDIO",
+                mode,
+            ))
+        }
         Err(e) => {
             let text = if path.len() >= 1023 {
                 // expand_filepath rejects MAXPATHLEN-1 with EINVAL (zend_virtual_cwd.c:1022)
@@ -1113,7 +1340,7 @@ fn strtol(s: &[u8]) -> Option<i64> {
     Some(if neg { -n } else { n })
 }
 
-fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1132,7 +1359,7 @@ fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fgetc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fgetc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1144,7 +1371,7 @@ fn fgetc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1205,6 +1432,10 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
         if s.stream_type == "RFC2397" {
             // _php_stream_write: the rfc2397 op set has no write op at all
             vm.notice(format!("{fname}(): Stream is not writable"));
+        } else if s.stream_type == "ZLIB" {
+            // gzwrite on a read-only gzFile takes no bytes and leaves no errno
+            // (gzwrite.c returns 0), so the write op reports nothing
+            return Some(0);
         } else if !matches!(s.stream_type, "Input" | "MEMORY" | "TEMP") {
             vm.notice(format!(
                 "{fname}(): Write of {} bytes failed with errno=9 Bad file descriptor",
@@ -1213,7 +1444,7 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
         }
         return None;
     }
-    if matches!(s.data, StreamData::Stdout) {
+    if matches!(s.data, StreamData::Stdout) && s.write_filters.is_empty() {
         // STDOUT shares the VM's output buffer so echo and fwrite interleave
         vm.output_write(data);
         return Some(data.len());
@@ -1270,7 +1501,7 @@ fn vfprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let data = vm.zval_to_bytes_silent(&arg(args, 1));
     let n = if has_arg(args, 2) {
@@ -1289,7 +1520,7 @@ fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     stream_write(vm, &v, &data, n, "fwrite")
 }
 
-fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     // inside a filter callback the stream is borrowed by the running read
     if let Zval::Resource(r) = &v {
@@ -1303,7 +1534,7 @@ fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(s.eof(vm))
 }
 
-fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Zval::Resource(r) = &v else {
         vm.arg_type_error(1, "must be an open stream resource");
@@ -1346,7 +1577,10 @@ pub(crate) fn close_stream(
     // streams.c:469: a stream with a write chain is flushed with FLUSH_CLOSE
     // first, so a filter's tail (and a callback's closing flush) reaches it
     let need_flush = match &*r.kind.borrow() {
-        ResourceKind::Stream(s) => !s.write_filters.is_empty(),
+        // WAS_WRITTEN: a written zlib handle is flushed with Z_SYNC_FLUSH
+        ResourceKind::Stream(s) => {
+            !s.write_filters.is_empty() || matches!(&s.data, StreamData::Gz(g) if g.written)
+        }
         _ => return,
     };
     // the resource-list destructor frees an already detached resource, so its
@@ -1366,8 +1600,15 @@ pub(crate) fn close_stream(
             }
         }
         if let Some(mut s) = crate::resource::stream_of_resource(vm, r) {
-            if let StreamData::User(us) = &mut s.data {
-                us.flush(vm);
+            match &mut s.data {
+                StreamData::User(us) => {
+                    us.flush(vm);
+                }
+                // _php_stream_flush calls ops->flush even with no chain
+                StreamData::Gz(g) if g.written => {
+                    g.flush();
+                }
+                _ => {}
             }
         }
     }
@@ -1399,7 +1640,7 @@ fn set_stream_gone(r: &std::rc::Rc<crate::resource::Resource>) {
     }
 }
 
-fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1410,7 +1651,7 @@ fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Long(-1);
@@ -1432,7 +1673,7 @@ fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(if ok { 0 } else { -1 })
 }
 
-fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1481,7 +1722,8 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         return Zval::Bool(us.set_truncation(vm, size));
     }
-    if matches!(s.data, StreamData::Net(_)) {
+    // only the plain and userspace wrappers implement TRUNCATE_API
+    if matches!(s.data, StreamData::Net(_) | StreamData::Gz(_)) {
         drop(s);
         vm.warn("ftruncate(): Can't truncate this stream!");
         return Zval::Bool(false);
@@ -1840,10 +2082,14 @@ fn is_seekable(s: &Stream) -> bool {
         // stream_seek clears PHP_STREAM_FLAG_NO_SEEK on first use
         StreamData::User(us) => !us.no_seek,
         StreamData::UserDir(_) => false,
+        // php_stream_gzio_ops has php_gziop_seek
+        StreamData::Gz(_) => true,
         StreamData::PipeRead(_)
         | StreamData::PipeWrite(_)
         | StreamData::Duplex(_)
         | StreamData::Popen { .. } => false,
+        // php_fopen_wrapper.c's Output ops have no seek
+        StreamData::Output => false,
         StreamData::Stdin | StreamData::Stdout | StreamData::Stderr => {
             let fd = match s.data {
                 StreamData::Stdin => 0,
@@ -1931,17 +2177,23 @@ fn stream_resolve_include_path(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Str(ZStr::new(p));
         }
     }
-    // the running script's directory is the fallback
-    if let Some(oa) = vm.frames.last().and_then(|f| f.oa.as_ref()) {
-        let name = oa.filename.as_bytes();
-        if let Some(slash) = name.iter().rposition(|&c| c == b'/') {
-            let mut tryp = name[..=slash].to_vec();
-            tryp.extend_from_slice(&file);
-            return match resolve(vm, &tryp) {
-                Some(p) => Zval::Str(ZStr::new(p)),
-                None => Zval::Bool(false),
-            };
-        }
+    // the running script's directory is the fallback (fopen_wrappers.c:607)
+    let (name, _) = vm.executed_location();
+    let abs = if name.as_bytes().starts_with(b"/") {
+        name.to_vec()
+    } else {
+        let mut f = vm.cwd.as_bytes().to_vec();
+        f.push(b'/');
+        f.extend_from_slice(name.as_bytes());
+        f
+    };
+    if let Some(slash) = abs.iter().rposition(|&c| c == b'/') {
+        let mut tryp = abs[..=slash].to_vec();
+        tryp.extend_from_slice(&file);
+        return match resolve(vm, &tryp) {
+            Some(p) => Zval::Str(ZStr::new(p)),
+            None => Zval::Bool(false),
+        };
     }
     Zval::Bool(false)
 }

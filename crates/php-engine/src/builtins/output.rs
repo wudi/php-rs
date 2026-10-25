@@ -39,6 +39,39 @@ fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         );
         return Zval::Bool(true);
     }
+    // ob_gzhandler is an internal handler alias, not a user callback: the
+    // stack runs zlib's handler under that name (zlib.c:php_zlib_output_conflict_check)
+    let internal_zlib = matches!(cb.as_ref(), Some(Zval::Str(s))
+        if s.as_bytes().eq_ignore_ascii_case(b"ob_gzhandler"));
+    if internal_zlib {
+        let chunk = if has_arg(args, 1) {
+            to_long(&arg(args, 1)).max(0) as usize
+        } else {
+            0
+        };
+        let flags = if has_arg(args, 2) {
+            to_long(&arg(args, 2))
+        } else {
+            112
+        };
+        let started: Vec<&[u8]> = vm
+            .ob
+            .iter()
+            .map(|b| b.name.as_bytes())
+            .filter(|n| *n == b"zlib output compression" || *n == b"ob_gzhandler")
+            .collect();
+        for old in started {
+            if old == b"ob_gzhandler" {
+                vm.warn("ob_start(): Output handler 'ob_gzhandler' cannot be used twice");
+            } else {
+                vm.warn("ob_start(): Output handler 'ob_gzhandler' conflicts with 'zlib output compression'");
+            }
+            vm.notice("ob_start(): Failed to create buffer");
+            return Zval::Bool(false);
+        }
+        vm.ob_start(None, chunk, flags & !0xf00f, ZStr::from("ob_gzhandler"));
+        return Zval::Bool(true);
+    }
     if let Some(c) = &cb {
         if !vm.is_callable(c, None) {
             vm.warn("ob_start(): Invalid callback, no array or string given");

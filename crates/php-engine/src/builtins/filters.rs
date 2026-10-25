@@ -176,7 +176,7 @@ pub fn create(
     } else if factory == "convert.*" {
         Kind::Conv(Box::new(super::conv::Conv::from_params(name, params)?))
     } else if factory == "zlib.*" {
-        Kind::Conv(Box::new(super::conv::Conv::zlib(name, params)?))
+        Kind::Conv(Box::new(super::conv::Conv::zlib(vm, name, params)?))
     } else if factory == "dechunk" {
         Kind::Dechunk(crate::builtins::http::Dechunk::for_filter())
     } else if factory == "consumed" {
@@ -383,21 +383,34 @@ fn run_one(
         Kind::Conv(c) => {
             let finish = flags & PSFS_FLAG_FLUSH_CLOSE != 0;
             let mut out = Brigade::default();
-            for b in input.buckets {
+            // a flushing round carries no bucket, but zlib still has to run
+            // its "Spit it out!" pass (zlib_filter.c:250)
+            let buckets = if input.buckets.is_empty() && flags != PSFS_FLAG_NORMAL {
+                vec![Rc::new(RefCell::new(Bucket { buf: Vec::new() }))]
+            } else {
+                input.buckets
+            };
+            for b in buckets {
                 let mut buf = Vec::new();
-                if !c.convert(&b.borrow().buf, &mut buf) {
+                let mut ok = c.convert_flags(&b.borrow().buf, &mut buf, flags);
+                // zlib's own flush pass is part of convert_flags; the other
+                // codecs still need theirs
+                if finish && ok && !c.is_zlib() {
+                    ok = c.flush(&mut buf);
+                }
+                // zlib_filter.c:86 logs "zlib: %s" as a notice, then the
+                // stream read fails
+                if let Some(msg) = c.error.take() {
+                    drop(c);
+                    // php_error_docref names the running user function (fread)
+                    let fname = vm.current_function_name();
+                    vm.notice(format!("{fname}(): zlib: {msg}"));
+                    return (PSFS_ERR_FATAL, out);
+                }
+                if !ok {
                     return (PSFS_ERR_FATAL, out);
                 }
                 out.push(Rc::new(RefCell::new(Bucket { buf })));
-            }
-            if finish {
-                let mut buf = Vec::new();
-                if !c.flush(&mut buf) {
-                    return (PSFS_ERR_FATAL, out);
-                }
-                if !buf.is_empty() {
-                    out.push(Rc::new(RefCell::new(Bucket { buf })));
-                }
             }
             (PSFS_PASS_ON, out)
         }

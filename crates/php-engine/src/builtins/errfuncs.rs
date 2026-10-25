@@ -266,6 +266,9 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"pcre.jit" => "1",
         b"session.save_handler" => "files",
         b"allow_url_fopen" => "1",
+        b"zlib.output_compression" => "0",
+        b"zlib.output_compression_level" => "-1",
+        b"zlib.output_handler" => "",
         b"syslog.filter" => "no-ctrl",
         b"syslog.ident" => "php",
         b"syslog.facility" => "LOG_USER",
@@ -781,6 +784,56 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             vm.assertions = nv;
         }
         b"include_path" => vm.include_path = vs.clone(),
+        // OnUpdate_zlib_output_compression (zlib.c:1271): Off/On, else a
+        // quantity; it may not coexist with output_handler, and at runtime
+        // it fails once the headers are out
+        b"zlib.output_compression" => {
+            let lower = vs.to_string_lossy().to_ascii_lowercase();
+            let int_value = if lower == "off" {
+                0
+            } else if lower == "on" {
+                1
+            } else {
+                parse_quantity(vs.as_bytes()).0
+            };
+            let handler_set = vm
+                .ini
+                .get(b"output_handler".as_slice())
+                .is_some_and(|v| !v.is_empty());
+            if handler_set && int_value != 0 {
+                vm.error_at(
+                    crate::vm::E::CORE_ERROR,
+                    "Cannot use both zlib.output_compression and output_handler together!!",
+                    ZStr::from("Unknown"),
+                    0,
+                );
+                return Zval::Bool(false);
+            }
+            if !startup && vm.headers_sent {
+                vm.warn("ini_set(): Cannot change zlib.output_compression - headers already sent");
+                return Zval::Bool(false);
+            }
+            vm.ext.output_compression_default = int_value;
+            vm.ext.output_compression = int_value;
+            if !startup && int_value != 0 {
+                let started = vm
+                    .ob
+                    .iter()
+                    .any(|b| b.name.as_bytes() == b"zlib output compression");
+                if !started {
+                    crate::builtins::zlib_ob::start_at_runtime(vm);
+                }
+            }
+        }
+        // OnUpdate_zlib_output_handler: a runtime change after the headers
+        // went out is refused
+        b"zlib.output_handler" => {
+            if !startup && vm.headers_sent {
+                vm.warn("ini_set(): Cannot change zlib.output_handler - headers already sent");
+                return Zval::Bool(false);
+            }
+            vm.ext.zlib_output_handler = vs.clone();
+        }
         // OnUpdate_mbstring_internal_encoding: deprecated, and an unknown
         // name falls back to UTF-8 with a startup warning
         b"mbstring.internal_encoding" => {
@@ -1107,6 +1160,11 @@ fn php_sapi_name(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
+        // the zlib module registers PHP_VERSION as its version
+        let ext = _vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
+        if ext == b"zlib" {
+            return Zval::from(super::constants::PHP_VERSION);
+        }
         return Zval::Bool(false);
     }
     Zval::from(super::constants::PHP_VERSION)
@@ -1250,6 +1308,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"random"
             | b"hash"
             | b"curl"
+            | b"zlib"
     ))
 }
 
@@ -1266,6 +1325,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "json",
             "hash",
             "curl",
+            "zlib",
         ]
         .iter()
         .map(|s| Zval::from(*s))
