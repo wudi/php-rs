@@ -303,7 +303,7 @@ fn print_r_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, indent
             d.arrays.pop();
         }
         Zval::Obj(o) => {
-            buf.extend_from_slice(o.class_name());
+            buf.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
             let ce = o.ce().clone();
             if !ce.is_enum() {
                 buf.extend_from_slice(b" Object\n");
