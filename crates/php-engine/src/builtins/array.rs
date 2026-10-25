@@ -1132,6 +1132,25 @@ fn array_unique(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 0);
     let flags = l(args, 1, 2);
     let mut out = ZArray::new();
+    // SORT_STRING dedups on the string conversion, hashed like
+    // zend_hash_add_empty_element (array.c:5035)
+    if flags & !8 == 2 {
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for (k, v) in a.iter() {
+            let s = match v.deref() {
+                Zval::Str(s) => s.to_vec(),
+                other => match vm.to_zstr(&other) {
+                    Some(s) => s.to_vec(),
+                    None => return Zval::Null,
+                },
+            };
+            if !seen.contains(&s) {
+                seen.push(s);
+                out.set(k.clone(), v.clone());
+            }
+        }
+        return Zval::arr(out);
+    }
     let mut seen: Vec<Zval> = Vec::new();
     for (k, v) in a.iter() {
         let v = v.deref();
