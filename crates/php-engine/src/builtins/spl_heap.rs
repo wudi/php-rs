@@ -630,7 +630,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         bad(vm);
         return Zval::Null;
     }
-    super::spl_storage::load_members(&o, &props);
+    super::spl_storage::load_members(vm, &o, &props);
     if vm.exception.is_some() || !unserialize_state(vm, &o, &state, pqueue) {
         if vm.exception.is_none() {
             bad(vm);

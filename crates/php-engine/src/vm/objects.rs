@@ -1084,6 +1084,9 @@ impl Vm {
             crate::builtins::serialize::incomplete_throw(self, o, "modify a property");
             return;
         }
+        if crate::builtins::classes::unset_property_hook(self, o, name) {
+            return;
+        }
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, scope.as_ref()) {
@@ -1136,6 +1139,9 @@ impl Vm {
                 drop(old);
             }
             PropLookup::Dynamic => {
+                if crate::builtins::classes::unset_property_hook(self, o, name) {
+                    return;
+                }
                 let removed = {
                     let mut d = o.dyn_props.borrow_mut();
                     d.as_mut().and_then(|d| d.remove(&Key::Str(name.clone())))
@@ -1517,7 +1523,10 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
     ) -> Option<ZObj> {
         let ce = o.ce().clone();
-        if ce.is_enum() || ce.builtin.is_some_and(|b| b.no_clone) {
+        if ce.is_enum()
+            || ce.builtin.is_some_and(|b| b.no_clone)
+            || crate::builtins::spl_directory::uncloneable(&ce)
+        {
             self.plain_error(format!(
                 "Trying to clone an uncloneable object of class {}",
                 ce.name.to_string_lossy()
@@ -1607,22 +1616,27 @@ impl Vm {
 
     /// Properties as an array with mangled names (`(array)` cast,
     /// `get_properties`), slots first then dynamic.
-    pub fn object_to_array(&mut self, o: &ZObj, _for_debug: bool) -> ZArray {
-        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, _for_debug) {
+    pub fn object_to_array(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
+        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, for_debug) {
             return a;
         }
+        self.object_std_props(o, for_debug)
+    }
+
+    /// The declared + dynamic properties, without any `get_properties` handler.
+    pub fn object_std_props(&mut self, o: &ZObj, _for_debug: bool) -> ZArray {
         if crate::builtins::lazy::is_lazy_uninit(o) && !_for_debug {
             let _ = crate::builtins::lazy::init_lazy(self, o);
         }
         let ce = o.ce().clone();
-        let mut a = ZArray::new();
+        let mut entries = Vec::new();
         let props = o.props.borrow();
         for info in &ce.slots {
             let v = &props[info.slot as usize];
             if v.is_undef() {
                 continue;
             }
-            a.set(Key::Str(mangle_prop_name(info)), v.clone());
+            entries.push((Key::Str(mangle_prop_name(info)), v.clone()));
         }
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
@@ -1631,10 +1645,11 @@ impl Vm {
                     Key::Str(s) => Key::from_zstr(s),
                     k => k.clone(),
                 };
-                a.set(key, v.clone());
+                entries.push((key, v.clone()));
             }
         }
-        a
+        o.order_props(&mut entries);
+        ZArray::from_entries(entries)
     }
 
     // ---- ArrayAccess -------------------------------------------------------------------------------------
@@ -1664,8 +1679,15 @@ impl Vm {
     }
 
     /// offsetGet for a W/RW fetch: keeps references; notices on temporaries.
-    pub(crate) fn array_access_get_w(&mut self, o: &ZObj, d: &Zval, mode: FetchMode) -> Zval {
-        if let Some(r) = crate::builtins::classes::dim_write_fetch_hook(self, o, d) {
+    /// `d` is None for a missing offset (`$a[] = ...`), which handlers see as
+    /// a NULL `zval *offset`.
+    pub(crate) fn array_access_get_w(
+        &mut self,
+        o: &ZObj,
+        d: Option<&Zval>,
+        mode: FetchMode,
+    ) -> Zval {
+        if let Some(r) = crate::builtins::classes::dim_write_fetch_hook(self, o, d, mode) {
             return r;
         }
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
@@ -1675,7 +1697,8 @@ impl Vm {
             ));
             return Zval::Undef;
         }
-        let r = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()]);
+        let d = d.cloned().unwrap_or(Zval::Null);
+        let r = self.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d]);
         match r {
             None => Zval::Undef,
             Some(Zval::Ref(r)) => Zval::Ref(r),

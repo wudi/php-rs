@@ -94,7 +94,8 @@ pub(crate) fn callback_type_error(vm: &mut Vm, cb: &Zval, argno: usize, nullable
     } else {
         "must be a valid callback"
     };
-    let reason = validate_reason(vm, cb, argno).unwrap_or_else(|| "callable".to_string());
+    let reason =
+        validate_reason(vm, cb, argno).unwrap_or_else(|| "no array or string given".to_string());
     vm.arg_type_error(argno, &format!("{what}, {reason}"));
 }
 
@@ -132,6 +133,11 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                     }
                     Some(f) if f.flags & acc::PROTECTED != 0 => Some(format!(
                         "cannot access protected method {}::{}()",
+                        ce.name.to_string_lossy(),
+                        f.name.to_string_lossy()
+                    )),
+                    Some(f) if f.flags & acc::STATIC == 0 => Some(format!(
+                        "non-static method {}::{}() cannot be called statically",
                         ce.name.to_string_lossy(),
                         f.name.to_string_lossy()
                     )),
@@ -186,6 +192,14 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                     ce.name.to_string_lossy(),
                     f.name.to_string_lossy()
                 )),
+                // an object first member makes the call an instance call
+                Some(f) if f.flags & acc::STATIC == 0 && !matches!(t.deref(), Zval::Obj(_)) => {
+                    Some(format!(
+                        "non-static method {}::{}() cannot be called statically",
+                        ce.name.to_string_lossy(),
+                        f.name.to_string_lossy()
+                    ))
+                }
                 Some(_) => None,
             }
         }
@@ -202,23 +216,7 @@ fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(call) = vm.callable_to_call(fi, &cb, false) else {
         return Zval::Null;
     };
-    // by-ref params get a warning and a copy
-    for (i, _) in rest.iter().enumerate() {
-        if call.magic_name.is_none() && call.func.arg_by_ref(i) {
-            let fname = crate::vm::errors::func_display_name(&call.func);
-            let p = call
-                .func
-                .params
-                .get(i)
-                .or(call.func.params.last())
-                .map(|p| p.name.to_string_lossy())
-                .unwrap_or_default();
-            vm.warn(format!(
-                "{fname}(): Argument #{} (${p}) must be passed by reference, value given",
-                i + 1
-            ));
-        }
-    }
+    // `invoke_call` wraps by-ref parameters and warns
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
 }
 

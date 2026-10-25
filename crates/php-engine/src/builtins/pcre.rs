@@ -12,7 +12,7 @@ use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
-use crate::zval::{ZStr, Zval};
+use crate::zval::{ZRef, ZStr, Zval};
 
 const PREG_PATTERN_ORDER: i64 = 1;
 const PREG_SET_ORDER: i64 = 2;
@@ -1405,15 +1405,20 @@ fn preg_replace_callback_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn preg_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let regex = str_arg(vm, args, 0);
     let subject = str_arg(vm, args, 1);
-    let mut limit_val = long_arg(args, 2, -1);
+    let limit_val = long_arg(args, 2, -1);
     let flags = long_arg(args, 3, 0);
     let Some(pce) = get_compiled(vm, &regex) else {
         return Zval::Bool(false);
     };
+    split_impl(vm, &pce, &subject, limit_val, flags)
+}
+
+/// `php_pcre_split_impl`.
+fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags: i64) -> Zval {
     let no_empty = flags & PREG_SPLIT_NO_EMPTY != 0;
     let delim_capture = flags & PREG_SPLIT_DELIM_CAPTURE != 0;
     let offset_capture = flags & PREG_SPLIT_OFFSET_CAPTURE != 0;
-    let s: &[u8] = &subject;
+    let s: &[u8] = subject;
     let slen = s.len();
     let mut out = ZArray::new();
     let mut last_match_offset = 0usize;
@@ -1434,7 +1439,7 @@ fn preg_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         limit_val <= 1
     };
     if !skip {
-        let m = Matcher::new(vm, &pce, s);
+        let m = Matcher::new(vm, pce, s);
         let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
         let mut start_offset = 0usize;
         let mut count = m.first(0, options);
@@ -1667,6 +1672,50 @@ pub fn register(vm: &mut Vm) {
     );
     vm.define_constant(ZStr::from("PCRE_VERSION"), Zval::from(ver), true);
     vm.define_constant(ZStr::from("PCRE_JIT_SUPPORT"), Zval::Bool(true), true);
+}
+
+// ---- spl RegexIterator entry points ---------------------------------------------------------
+
+/// `pcre2_match` with no captures: just "does it match" (options 0).
+pub fn regex_is_match(vm: &mut Vm, pce: &Pce, subject: &ZStr) -> bool {
+    let m = Matcher::new(vm, pce, subject);
+    m.pcre_match(0, 0) >= 0
+}
+
+/// `php_pcre_match_impl` for RegexIterator: returns (count, matches array).
+pub fn regex_matches(
+    vm: &mut Vm,
+    pce: &Pce,
+    subject: &ZStr,
+    global: bool,
+    flags: i64,
+) -> (i64, Zval) {
+    // php_pcre_match_impl writes through a reference (`&intern->current.data`)
+    let out = Zval::Ref(ZRef::new(Zval::new_arr()));
+    let r = match_impl(vm, pce, subject, Some(&out), global, flags, 0);
+    let n = match r {
+        Zval::Long(n) => n,
+        _ => 0,
+    };
+    (n, out)
+}
+
+/// `php_pcre_split_impl` for RegexIterator (no limit).
+pub fn regex_split(vm: &mut Vm, pce: &Pce, subject: &ZStr, flags: i64) -> Zval {
+    split_impl(vm, pce, subject, -1, flags)
+}
+
+/// `php_pcre_replace_impl` for RegexIterator: (replaced, count).
+pub fn regex_replace(
+    vm: &mut Vm,
+    pce: &Pce,
+    subject: &ZStr,
+    replacement: &ZStr,
+) -> Option<(ZStr, usize)> {
+    let mut count = 0usize;
+    let repl = Repl::Str(replacement.as_bytes());
+    let r = replace_impl(vm, pce, subject, &repl, usize::MAX, &mut count)?;
+    Some((r, count))
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[

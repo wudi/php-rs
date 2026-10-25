@@ -51,7 +51,7 @@ fn os_path(b: &[u8]) -> &std::ffi::OsStr {
 }
 
 /// PHP resolves relative paths against the VM cwd, not the process cwd.
-fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
+pub(crate) fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
     // an empty path is the cwd, same as "." (vcwd_realpath)
     if p.starts_with(b"/") {
         p.to_vec()
@@ -68,7 +68,7 @@ fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
 // ---- Group A: path strings (string.c:php_basename, zend_compile.c:zend_dirname) ----
 
 /// php_basename (string.c:1368), ASCII-compatible locale path only.
-fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
+pub(crate) fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
     if s.is_empty() {
         return Vec::new();
     }
@@ -92,7 +92,7 @@ fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
 
 /// zend_dirname (zend_compile.c:2177): mutates `path` in place and returns the
 /// new length. One level only; the caller loops for `$levels`.
-fn zend_dirname(path: &mut Vec<u8>) -> usize {
+pub(crate) fn zend_dirname(path: &mut Vec<u8>) -> usize {
     let len = path.len();
     if len == 0 {
         return 0;
@@ -537,22 +537,22 @@ fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// Cached `stat` result. Keyed by the path string PHP was given.
 #[derive(Clone, Copy)]
 pub struct StatBuf {
-    dev: i64,
-    ino: i64,
-    mode: i64,
-    nlink: i64,
-    uid: i64,
-    gid: i64,
-    rdev: i64,
-    size: i64,
-    atime: i64,
-    mtime: i64,
-    ctime: i64,
-    blksize: i64,
-    blocks: i64,
+    pub(crate) dev: i64,
+    pub(crate) ino: i64,
+    pub(crate) mode: i64,
+    pub(crate) nlink: i64,
+    pub(crate) uid: i64,
+    pub(crate) gid: i64,
+    pub(crate) rdev: i64,
+    pub(crate) size: i64,
+    pub(crate) atime: i64,
+    pub(crate) mtime: i64,
+    pub(crate) ctime: i64,
+    pub(crate) blksize: i64,
+    pub(crate) blocks: i64,
 }
 
-fn stat_of(md: &std::fs::Metadata) -> StatBuf {
+pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
     StatBuf {
         dev: md.dev() as i64,
         ino: md.ino() as i64,
@@ -577,10 +577,12 @@ const URL_STAT_IGNORE_OPEN_BASEDIR: i64 = 4;
 
 /// filestat.c:php_stat — `flags` are the URL_STAT_* bits the operation passes
 /// to the wrapper (LINK is lstat).
-fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
+pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
     let follow = flags & URL_STAT_LINK == 0;
-    // filestat.c:1274: the cache is consulted before the wrapper runs
-    let key = path.to_vec();
+    // filestat.c:1274: the cache is consulted before the wrapper runs;
+    // php_stat keeps the stat and lstat results apart (BG(CurrentStatFile)
+    // vs BG(CurrentLStatFile)), so the key carries `follow`
+    let key = (path.to_vec(), follow);
     if let Some(hit) = vm.ext.stat_cache.get(&key) {
         return Some(*hit);
     }
@@ -591,7 +593,7 @@ fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
         let fields = us.url_stat(vm, path, flags)?;
         let b = fields_to_stat(&fields);
         if follow {
-            vm.ext.stat_cache.insert(path.to_vec(), b);
+            vm.ext.stat_cache.insert(key, b);
         }
         return Some(b);
     }
@@ -647,7 +649,7 @@ fn fields_to_stat(fields: &[(String, i64)]) -> StatBuf {
 impl StatBuf {
     /// filestat.c: the array is numeric 0..12 interleaved with the named keys,
     /// in the order PHP's `stat` macro emits them.
-    fn to_array(&self) -> ZArray {
+    pub(crate) fn to_array(&self) -> ZArray {
         let mut a = ZArray::new();
         let pairs: &[(&str, i64)] = &[
             ("dev", self.dev),
@@ -699,6 +701,37 @@ fn lstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     stat_fn("lstat", STAT_PLAIN | URL_STAT_LINK)(vm, args)
 }
 
+/// `php_stream_stat` for the ops that implement it: the plain file wrapper and
+/// memory.c's synthetic stat (TEMP forwards to its inner stream).
+pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
+    match &s.data {
+        StreamData::File(f) => f.metadata().ok().map(|m| stat_of(&m)),
+        StreamData::Memory { buf, spill, .. } => match spill {
+            Some(f) => f.metadata().ok().map(|m| stat_of(&m)),
+            None => Some(StatBuf {
+                dev: 0xC,
+                ino: 0,
+                mode: if s.mode.as_bytes() == b"rb" {
+                    0o444
+                } else {
+                    0o666
+                } | 0o100000,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: -1,
+                size: buf.len() as i64,
+                atime: 0,
+                mtime: 0,
+                ctime: 0,
+                blksize: -1,
+                blocks: -1,
+            }),
+        },
+        _ => None,
+    }
+}
+
 fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
@@ -712,13 +745,9 @@ fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         return arr(fields_to_stat(&fields).to_array());
     }
-    let StreamData::File(f) = &s.data else {
-        vm.warn("fstat(): stat failed");
-        return Zval::Bool(false);
-    };
-    match f.metadata() {
-        Ok(md) => arr(stat_of(&md).to_array()),
-        Err(_) => {
+    match stream_stat(&s) {
+        Some(b) => arr(b.to_array()),
+        None => {
             vm.warn("fstat(): stat failed");
             Zval::Bool(false)
         }
@@ -877,7 +906,8 @@ fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if has_arg(args, 1) {
         let path = path_bytes(vm, &arg(args, 1));
-        vm.ext.stat_cache.remove(&path);
+        vm.ext.stat_cache.remove(&(path.clone(), true));
+        vm.ext.stat_cache.remove(&(path, false));
     } else {
         vm.ext.stat_cache.clear();
     }
@@ -1646,31 +1676,27 @@ fn user_dir_of<'a>(vm: &mut Vm, v: &'a Zval) -> Option<std::cell::RefMut<'a, Str
     }))
 }
 
-fn dir_entries(vm: &mut Vm, path: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// The entry names of a directory, or the errno the open failed with (SPL
+/// reports it; opendir/scandir only warn).
+pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std::io::Error> {
     // glob:// expands a pattern and lists the basenames it matched
     // (glob_wrapper.c:200)
     if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"glob://") {
-        return Some(
-            glob_expand(vm, &path[7..], 0)
-                .into_iter()
-                .map(|p| match p.iter().rposition(|&c| c == b'/') {
-                    Some(i) => p[i + 1..].to_vec(),
-                    None => p,
-                })
-                .collect(),
-        );
+        return Ok(glob_expand(vm, &path[7..], 0)
+            .into_iter()
+            .map(|p| match p.iter().rposition(|&c| c == b'/') {
+                Some(i) => p[i + 1..].to_vec(),
+                None => p,
+            })
+            .collect());
     }
     let full = abs_path(vm, path);
-    match std::fs::read_dir(os_path(&full)) {
-        Ok(rd) => {
-            let mut names = vec![b".".to_vec(), b"..".to_vec()];
-            for e in rd.flatten() {
-                names.push(e.file_name().as_bytes().to_vec());
-            }
-            Some(names)
-        }
-        Err(_) => None,
+    let rd = std::fs::read_dir(os_path(&full))?;
+    let mut names = vec![b".".to_vec(), b"..".to_vec()];
+    for e in rd.flatten() {
+        names.push(e.file_name().as_bytes().to_vec());
     }
+    Ok(names)
 }
 
 /// The directory stream inside a Directory object's `$handle`
@@ -1796,12 +1822,13 @@ fn opendir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return super::streams::open_user_dir(vm, &path, &class, "opendir");
     }
     match dir_entries(vm, &path) {
-        Some(names) => dir_resource(vm, names),
-        None => {
+        Ok(names) => dir_resource(vm, names),
+        Err(e) => {
+            let code = e.raw_os_error().unwrap_or(libc::ENOENT);
             vm.warn(format!(
                 "opendir({}): {}",
                 String::from_utf8_lossy(&path),
-                os_error_text(libc::ENOENT)
+                os_error_text(code)
             ));
             Zval::Bool(false)
         }
@@ -1899,13 +1926,17 @@ fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let Some(mut names) = dir_entries(vm, &path) else {
-        vm.warn(format!(
-            "scandir({}): {}",
-            String::from_utf8_lossy(&path),
-            os_error_text(libc::ENOENT)
-        ));
-        return Zval::Bool(false);
+    let mut names = match dir_entries(vm, &path) {
+        Ok(n) => n,
+        Err(e) => {
+            let code = e.raw_os_error().unwrap_or(libc::ENOENT);
+            vm.warn(format!(
+                "scandir({}): {}",
+                String::from_utf8_lossy(&path),
+                os_error_text(code)
+            ));
+            return Zval::Bool(false);
+        }
     };
     if order == 0 {
         names.sort();
@@ -2188,8 +2219,11 @@ fn fscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     arr(a)
 }
 
-fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
-    let mut out = Vec::new();
+pub(crate) fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
+    // php_sscanf_internal pre-fills one NULL per conversion (scanf.c:629), so
+    // a scan that stops early leaves the remaining slots NULL
+    let mut out = vec![Zval::Null; count_conversions(fmt)];
+    let mut n = 0usize;
     let mut i = 0;
     let mut p = 0;
     while p < fmt.len() {
@@ -2214,11 +2248,17 @@ fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
                 while i < input.len() && input[i].is_ascii_whitespace() {
                     i += 1;
                 }
+                // scanf.c:799: underflow (no characters left) stops the scan
+                // before any conversion, leaving the result NULL
+                if i >= input.len() {
+                    return out;
+                }
                 let start = i;
                 while i < input.len() && !input[i].is_ascii_whitespace() {
                     i += 1;
                 }
-                out.push(Zval::Str(ZStr::from_slice(&input[start..i])));
+                out[n] = Zval::Str(ZStr::from_slice(&input[start..i]));
+                n += 1;
             }
             b'd' => {
                 while i < input.len() && input[i].is_ascii_whitespace() {
@@ -2231,11 +2271,12 @@ fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
                 while i < input.len() && input[i].is_ascii_digit() {
                     i += 1;
                 }
-                let n = std::str::from_utf8(&input[start..i])
+                let v = std::str::from_utf8(&input[start..i])
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0);
-                out.push(Zval::Long(n));
+                out[n] = Zval::Long(v);
+                n += 1;
             }
             b'f' => {
                 while i < input.len() && input[i].is_ascii_whitespace() {
@@ -2245,15 +2286,17 @@ fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
                 while i < input.len() && (input[i].is_ascii_digit() || b"+-.".contains(&input[i])) {
                     i += 1;
                 }
-                let n = std::str::from_utf8(&input[start..i])
+                let v = std::str::from_utf8(&input[start..i])
                     .ok()
                     .and_then(|s| s.parse::<f64>().ok())
                     .unwrap_or(0.0);
-                out.push(Zval::Double(n));
+                out[n] = Zval::Double(v);
+                n += 1;
             }
             b'c' => {
                 if i < input.len() {
-                    out.push(Zval::Str(ZStr::from_slice(&input[i..i + 1])));
+                    out[n] = Zval::Str(ZStr::from_slice(&input[i..i + 1]));
+                    n += 1;
                     i += 1;
                 }
             }
@@ -2262,6 +2305,28 @@ fn scan_format(input: &[u8], fmt: &[u8]) -> Vec<Zval> {
         p += 1;
     }
     out
+}
+
+/// `ValidateFormat`'s totalVars: every `%` specifier except `%%` and `%*`.
+fn count_conversions(fmt: &[u8]) -> usize {
+    let mut n = 0;
+    let mut p = 0;
+    while p < fmt.len() {
+        if fmt[p] != b'%' {
+            p += 1;
+            continue;
+        }
+        p += 1;
+        match fmt.get(p) {
+            None | Some(b'%') => p += 1,
+            Some(b'*') => p += 1,
+            Some(_) => {
+                n += 1;
+                p += 1;
+            }
+        }
+    }
+    n
 }
 
 /// parse_ini_string (basic_functions.c). shortcut: no quoted-string escapes

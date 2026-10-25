@@ -16,7 +16,7 @@ const ESCAPE_ERROR: i32 = -2;
 
 /// file.c:1599 php_csv_handle_escape_argument. Returns the escape byte,
 /// NO_ESCAPE for "", or ESCAPE_ERROR after raising.
-fn handle_escape(vm: &mut Vm, v: Option<Zval>, arg_num: usize, fname: &str) -> i32 {
+pub(crate) fn handle_escape(vm: &mut Vm, v: Option<Zval>, arg_num: usize) -> i32 {
     match v {
         Some(Zval::Str(s)) if s.len() > 1 => {
             vm.arg_value_error(arg_num, "must be empty or a single character");
@@ -26,8 +26,9 @@ fn handle_escape(vm: &mut Vm, v: Option<Zval>, arg_num: usize, fname: &str) -> i
         Some(Zval::Str(s)) => s.as_bytes()[0] as i32,
         _ => {
             // omitted: deprecation, then the default "\\"
+            let f = vm.current_function_name();
             vm.deprecated(format!(
-                "{fname}(): the $escape parameter must be provided as its default value will change"
+                "{f}(): the $escape parameter must be provided as its default value will change"
             ));
             if vm.exception.is_some() {
                 return ESCAPE_ERROR;
@@ -113,12 +114,12 @@ fn arg2(args: &[Zval], i: usize) -> Option<Zval> {
 }
 
 fn None_or_escape(vm: &mut Vm, args: &mut [Zval], i: usize) -> Option<i32> {
-    let e = handle_escape(vm, arg2(args, i), i + 1, "fgetcsv");
+    let e = handle_escape(vm, arg2(args, i), i + 1);
     (e != ESCAPE_ERROR).then_some(e)
 }
 
 /// file.c:1594 php_bc_fgetcsv_empty_line: a blank line gives [null].
-fn php_bc_fgetcsv_empty_line() -> Zval {
+pub(crate) fn php_bc_fgetcsv_empty_line() -> Zval {
     let mut a = ZArray::new();
     a.push(Zval::Null);
     Zval::arr(a)
@@ -142,7 +143,7 @@ fn lookup_trailing_eol(buf: &[u8]) -> usize {
 /// The C code walks a NUL-terminated buffer and treats the terminator as one
 /// more character, so a trailing escape can swallow it (gh12151). A sentinel
 /// byte after the line end reproduces those reads.
-fn php_fgetcsv(
+pub(crate) fn php_fgetcsv(
     vm: &mut Vm,
     stream: &mut Option<&mut crate::resource::Stream>,
     delimiter: u8,
@@ -328,7 +329,7 @@ fn fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let enclosure = e.unwrap_or(b'"');
-    let escape = match handle_escape(vm, arg2(args, 4), 5, "fputcsv") {
+    let escape = match handle_escape(vm, arg2(args, 4), 5) {
         ESCAPE_ERROR => return Zval::Bool(false),
         e => e,
     };
@@ -339,10 +340,31 @@ fn fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
 
     // file.c:1627 php_fputcsv
+    let line = build_csv_line(vm, &fields, delimiter, enclosure, escape, &eol);
+    match s.write(&line, vm) {
+        Some(n) => Zval::Long(n as i64),
+        None => Zval::Bool(false),
+    }
+}
+
+/// file.c:1627 `php_fputcsv`: the line a field list turns into.
+pub(crate) fn build_csv_line(
+    vm: &mut Vm,
+    fields: &ZArray,
+    delimiter: u8,
+    enclosure: u8,
+    escape: i32,
+    eol: &[u8],
+) -> Vec<u8> {
     let count = fields.len();
     let mut line: Vec<u8> = Vec::new();
     for (i, (_, fv)) in fields.iter().enumerate() {
-        let f = vm.zval_to_bytes_silent(&fv.deref());
+        // php_fputcsv converts each field with zval_try_get_string, so an
+        // array field raises "Array to string conversion"
+        let f = match vm.to_zstr(&fv.deref()) {
+            Some(s) => s.to_vec(),
+            None => return line,
+        };
         let needs = f.contains(&delimiter)
             || f.contains(&enclosure)
             || (escape != NO_ESCAPE && f.contains(&(escape as u8)))
@@ -371,11 +393,8 @@ fn fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             line.push(delimiter);
         }
     }
-    line.extend_from_slice(&eol);
-    match s.write(&line, vm) {
-        Some(n) => Zval::Long(n as i64),
-        None => Zval::Bool(false),
-    }
+    line.extend_from_slice(eol);
+    line
 }
 
 // ---- str_getcsv ----------------------------------------------------------------------------
@@ -390,7 +409,7 @@ fn str_getcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let enclosure = e.unwrap_or(b'"');
-    let escape = match handle_escape(vm, arg2(args, 3), 4, "str_getcsv") {
+    let escape = match handle_escape(vm, arg2(args, 3), 4) {
         ESCAPE_ERROR => return Zval::Bool(false),
         e => e,
     };

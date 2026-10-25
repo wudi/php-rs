@@ -312,11 +312,7 @@ impl Vm {
         declared: Option<String>,
     ) -> Option<Zval> {
         // variadic arguments have no individual arg_info, so no name
-        let pname = func
-            .params
-            .get(argno - 1)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(ZStr::empty);
+        let pname = func.arg_name(argno).cloned().unwrap_or_else(ZStr::empty);
         let ctx = TypeCtx {
             scope: None,
             called: None,
@@ -350,9 +346,15 @@ impl Vm {
                     } else {
                         format!(" (${})", pname.to_string_lossy())
                     };
+                    // ZPP 'A' accepts objects but still names the type "array"
+                    let mut need = t.to_string_plain();
+                    let ab = crate::types::mask::ARRAY | crate::types::mask::OBJECT;
+                    if internal && t.classes.is_empty() && t.mask & !crate::types::mask::NULL == ab
+                    {
+                        need = if t.allows_null() { "?array" } else { "array" }.into();
+                    }
                     self.type_error(format!(
-                        "{fname}(): Argument #{argno}{pn} must be of type {}, {} given",
-                        t.to_string_plain(),
+                        "{fname}(): Argument #{argno}{pn} must be of type {need}, {} given",
                         v.value_name()
                     ));
                 }
@@ -390,8 +392,8 @@ impl Vm {
                     return None;
                 }
                 let need = self.type_display(t, func, fi);
-                let pname = match func.params.get(i) {
-                    Some(p) => format!(" (${})", p.name.to_string_lossy()),
+                let pname = match func.arg_name(i + 1) {
+                    Some(p) => format!(" (${})", p.to_string_lossy()),
                     None => String::new(),
                 };
                 let mut msg = format!(

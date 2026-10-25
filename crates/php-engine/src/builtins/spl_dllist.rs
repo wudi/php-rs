@@ -33,6 +33,13 @@ pub(crate) struct DllData {
 }
 
 impl DllData {
+    /// `spl_dllist_object_get_gc`.
+    pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        for (_, v) in &self.items {
+            f(v);
+        }
+    }
+
     fn push(&mut self, v: Zval) {
         let id = self.next_id;
         self.next_id += 1;

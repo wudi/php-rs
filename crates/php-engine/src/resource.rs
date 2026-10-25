@@ -200,6 +200,12 @@ impl Stream {
         self.writepos as i64 - self.readpos as i64
     }
 
+    /// `_php_stream_eof` (streams.c:837): buffered bytes mean "not EOF" no
+    /// matter what the read op flagged.
+    pub fn at_eof(&self) -> bool {
+        self.unread_bytes() <= 0 && self.eof
+    }
+
     /// Take up to `n` bytes out of the read buffer (streams.c:743).
     fn buffered_take(&mut self, n: usize) -> Vec<u8> {
         let k = n.min(self.writepos - self.readpos);
@@ -289,7 +295,18 @@ impl Stream {
         }?;
         match got {
             0 => self.eof = true,
-            k => self.pending_read = Some(buf[..k].to_vec()),
+            k => {
+                // php_stream_temp_read propagates the inner memory stream's
+                // eof, and that inner read is greedy (memory.c:392): a short
+                // read probes once more and hits the end. shortcut: only the
+                // in-memory backing; a spilled temp file keeps plain-file eof.
+                if k < n && self.stream_type == "TEMP" {
+                    if let StreamData::Memory { spill: None, .. } = self.data {
+                        self.eof = true;
+                    }
+                }
+                self.pending_read = Some(buf[..k].to_vec());
+            }
         }
         Ok(got)
     }
@@ -1118,6 +1135,17 @@ impl Stream {
         }
     }
 
+    /// `php_stream_truncate_supported` (streams.c:1039): the ops answer
+    /// PHP_STREAM_TRUNCATE_SUPPORTED. plain_wrapper refuses fd == -1; memory.c
+    /// refuses a read-only buffer.
+    pub fn truncate_supported(&self) -> bool {
+        match &self.data {
+            StreamData::File(_) => true,
+            StreamData::Memory { spill, .. } => spill.is_some() || self.mode.as_bytes() != b"rb",
+            _ => false,
+        }
+    }
+
     pub fn truncate(&mut self, size: u64) -> bool {
         match &mut self.data {
             StreamData::File(f) => f.set_len(size).is_ok(),
@@ -1233,7 +1261,8 @@ pub struct Resource {
     /// flush/close ops run without PHP_STREAM_FLAG_NO_FCLOSE)
     pub pending_close: std::cell::Cell<bool>,
     /// PHP_STREAM_FLAG_NO_FCLOSE, set while a user wrapper's method runs
-    /// (userspace.c:569): closing the stream from inside it only warns
+    /// (userspace.c:569) or while an SPL object owns the stream: closing it
+    /// only warns
     pub no_fclose: std::cell::Cell<bool>,
 }
 

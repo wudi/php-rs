@@ -5,7 +5,7 @@ use std::rc::Rc;
 use super::Vm;
 use super::generator::GenState;
 use crate::array::{Key, ZArray};
-use crate::object::ZObj;
+use crate::object::{IterHandle, ZObj};
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -35,11 +35,36 @@ pub enum FeIter {
         pos: i64,
         flags: i64,
         first: bool,
+        /// the C-level wrapper's handle (`zend_iterator_init`); dropped last
+        /// so the wrapped object's handle is freed first, as in Zend
+        h: IterHandle,
+    },
+    /// SPL array iterator: the object's own `ht_iter` position
+    SplArr {
+        obj: ZObj,
+        by_ref: bool,
+        first: bool,
+        h: IterHandle,
+    },
+    /// SplFixedArray's own iterator: a private cursor over the live elements
+    Fixed {
+        obj: ZObj,
+        pos: i64,
+        first: bool,
+        h: IterHandle,
     },
     /// Iterator object
-    Iter { obj: ZObj, first: bool },
+    Iter {
+        obj: ZObj,
+        first: bool,
+        h: IterHandle,
+    },
     /// Generator
-    Gen { obj: ZObj, first: bool },
+    Gen {
+        obj: ZObj,
+        first: bool,
+        h: IterHandle,
+    },
 }
 
 impl Vm {
@@ -131,6 +156,31 @@ impl Vm {
                         FeIter::Gen {
                             obj: o,
                             first: true,
+                            h: IterHandle::take(),
+                        },
+                    );
+                    return;
+                }
+                if crate::builtins::spl_fixed::is_fixed(&o)
+                    && !crate::builtins::spl_fixed::overrides(&o, b"getiterator")
+                {
+                    // spl_fixedarray_get_iterator: its own cursor, no by-ref
+                    if by_ref {
+                        self.plain_error("An iterator cannot be used with foreach by reference");
+                        return;
+                    }
+                    if crate::builtins::spl_fixed::iter_at(&o, 0).is_none() {
+                        self.frames[fi].ip = op.jmp;
+                        return;
+                    }
+                    self.set_iter(
+                        fi,
+                        slot,
+                        FeIter::Fixed {
+                            obj: o,
+                            pos: 0,
+                            first: true,
+                            h: IterHandle::take(),
                         },
                     );
                     return;
@@ -144,6 +194,9 @@ impl Vm {
                         );
                         return;
                     }
+                    if crate::builtins::spl_iterators::fe_precheck(self, &o, by_ref) {
+                        return;
+                    }
                     let Some(it) = self.get_iterator(&o) else {
                         return;
                     };
@@ -151,7 +204,7 @@ impl Vm {
                     // before any user code runs, except SPL's array ones
                     // (zend_user_it_get_iterator, spl_dllist_get_iterator)
                     if by_ref
-                        && !crate::builtins::spl_array::is_spl_array(&it)
+                        && !crate::builtins::classes::native_iter_spl_array(&it)
                         && (crate::builtins::spl_dllist::is_dll(&it)
                             || it.ce().is_subclass_of_name(b"iterator"))
                     {
@@ -178,17 +231,29 @@ impl Vm {
                             FeIter::Gen {
                                 obj: it,
                                 first: true,
+                                h: IterHandle::take(),
                             },
                         );
                         return;
                     }
-                    if let Some(a) = crate::builtins::classes::native_iter_array(self, &it) {
-                        // builtin iterators over an array store
-                        if a.is_empty() {
+                    if crate::builtins::classes::native_iter_spl_array(&it) {
+                        // spl_array_get_iterator: the object's own cursor is
+                        // the iteration state (shared with current()/next())
+                        crate::builtins::spl_array::it_rewind(&it);
+                        if crate::builtins::spl_array::it_current(&it).is_none() {
                             self.frames[fi].ip = op.jmp;
                             return;
                         }
-                        self.set_iter(fi, slot, FeIter::Arr { arr: a, pos: 0 });
+                        self.set_iter(
+                            fi,
+                            slot,
+                            FeIter::SplArr {
+                                obj: it,
+                                by_ref,
+                                first: true,
+                                h: IterHandle::take(),
+                            },
+                        );
                         return;
                     }
                     if crate::builtins::spl_dllist::native_iter(it.ce()) {
@@ -211,12 +276,12 @@ impl Vm {
                                 pos,
                                 flags,
                                 first: true,
+                                h: IterHandle::take(),
                             },
                         );
                         return;
                     }
-                    let itv = Zval::Obj(it.clone());
-                    self.call_method_by_name(&itv, b"rewind", vec![]);
+                    crate::builtins::spl_iterators::fe_call(self, &it, b"rewind");
                     if self.exception.is_some() {
                         return;
                     }
@@ -226,6 +291,7 @@ impl Vm {
                         FeIter::Iter {
                             obj: it,
                             first: true,
+                            h: IterHandle::take(),
                         },
                     );
                     return;
@@ -268,27 +334,35 @@ impl Vm {
         scope: Option<&Rc<crate::class::ClassEntry>>,
     ) -> Vec<ZStr> {
         let ce = o.ce().clone();
-        let mut out = Vec::new();
+        // a materialized property table holds plain values, so FE_FETCH takes
+        // its is_dynamic=1 branch and every entry passes the access check
+        let all_visible = o.props_materialized();
+        let mut out: Vec<(Key, ZStr)> = Vec::new();
         let props = o.props.borrow();
         for info in &ce.slots {
             if props[info.slot as usize].is_undef() {
                 continue;
             }
-            if self.prop_visible(info, &ce, scope) {
-                out.push(info.name.clone());
+            let mangled = crate::vm::objects::mangle_prop_name(info);
+            if all_visible {
+                // the mangled key is the lookup key: a private name from
+                // another class still resolves (see the Props fetch)
+                out.push((Key::Str(mangled.clone()), mangled));
+            } else if self.prop_visible(info, &ce, scope) {
+                out.push((Key::Str(mangled), info.name.clone()));
             }
         }
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
             for (k, _) in d.iter() {
-                if let Key::Str(s) = k {
-                    out.push(s.clone());
-                } else if let Key::Int(i) = k {
-                    out.push(ZStr::from(i.to_string()));
+                match k {
+                    Key::Str(s) => out.push((k.clone(), s.clone())),
+                    Key::Int(i) => out.push((k.clone(), ZStr::from(i.to_string()))),
                 }
             }
         }
-        out
+        o.order_props(&mut out);
+        out.into_iter().map(|(_, n)| n).collect()
     }
 
     pub(crate) fn prop_visible(
@@ -413,6 +487,25 @@ impl Vm {
                     // skip properties removed since the iteration started
                     let o = obj.clone();
                     let ce = o.ce().clone();
+                    // a mangled key names the table entry directly (the
+                    // materialized-table branch of FE_FETCH reads it as-is)
+                    if name.first() == Some(&0) {
+                        let (_, plain) = crate::vm::objects::unmangle(name.as_bytes());
+                        let key = Zval::Str(ZStr::from_slice(plain));
+                        let slot = ce.slots.iter().position(|p| {
+                            crate::vm::objects::mangle_prop_name(p).as_bytes() == name.as_bytes()
+                        });
+                        let Some(i) = slot else { continue };
+                        let mut props = o.props.borrow_mut();
+                        if props[i].is_undef() {
+                            continue;
+                        }
+                        if *by_ref {
+                            let r = super::make_ref(&mut props[i]);
+                            return Some((key, Zval::Ref(r)));
+                        }
+                        return Some((key, props[i].deref()));
+                    }
                     let key = Zval::Str(name.clone());
                     match self.prop_lookup(&ce, &name, scope.as_ref()) {
                         super::objects::PropLookup::Slot(i, _) => {
@@ -457,6 +550,7 @@ impl Vm {
                 pos,
                 flags,
                 first,
+                h: _,
             } => {
                 // the iterator was rewound by FE_RESET; step after yielding
                 if !*first {
@@ -467,28 +561,67 @@ impl Vm {
                 let v = crate::builtins::spl_dllist::value_of(obj, id)?;
                 Some((Zval::Long(*pos), v))
             }
-            FeIter::Iter { obj, first } => {
-                let itv = Zval::Obj(obj.clone());
+            FeIter::SplArr {
+                obj,
+                by_ref,
+                first,
+                h: _,
+            } => {
+                // the cursor was rewound by FE_RESET; `move_forward` runs at
+                // the start of every later fetch, so the body still sees the
+                // element it was handed through current()/key()
                 if !*first {
-                    self.call_method_by_name(&itv, b"next", vec![]);
+                    crate::builtins::spl_array::it_next(obj);
+                }
+                *first = false;
+                let (k, v) = if *by_ref {
+                    crate::builtins::spl_array::it_current_ref(obj)
+                } else {
+                    crate::builtins::spl_array::it_current(obj)
+                }?;
+                Some((k.to_zval(), v))
+            }
+            FeIter::Fixed {
+                obj,
+                pos,
+                first,
+                h: _,
+            } => {
+                // spl_fixedarray_it: the cursor is the iterator's own, and
+                // `valid` re-checks the live size every time
+                if !*first {
+                    *pos += 1;
+                }
+                *first = false;
+                crate::builtins::spl_fixed::iter_at(obj, *pos)
+            }
+            FeIter::Iter { obj, first, h: _ } => {
+                // a RecursiveIteratorIterator subclass with a C-level iterator
+                // runs these without a call frame (zend_user_it_* vs
+                // spl_recursive_it_*)
+                let call = |vm: &mut Vm, name: &[u8]| {
+                    crate::builtins::spl_iterators::fe_call(vm, obj, name)
+                };
+                if !*first {
+                    call(self, b"next");
                     if self.exception.is_some() {
                         return None;
                     }
                 }
                 *first = false;
-                let valid = self.call_method_by_name(&itv, b"valid", vec![]);
+                let valid = call(self, b"valid");
                 if self.exception.is_some() || !valid.is_some_and(|v| super::ops::truthy(&v)) {
                     return None;
                 }
-                let v = self.call_method_by_name(&itv, b"current", vec![])?;
+                let v = call(self, b"current")?;
                 let k = if _no_key {
                     Zval::Null
                 } else {
-                    self.call_method_by_name(&itv, b"key", vec![])?
+                    call(self, b"key")?
                 };
                 Some((k, v))
             }
-            FeIter::Gen { obj, first } => {
+            FeIter::Gen { obj, first, h: _ } => {
                 let o = obj.clone();
                 if !*first {
                     self.gen_next(&o);

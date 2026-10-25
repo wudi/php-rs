@@ -82,6 +82,25 @@ pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, std::fs::OpenOptions)> {
 
 /// php_stream_mode_from_str (main/streams/memory.c:271): 'a' append,
 /// 'w' or '+' writable, otherwise read-only.
+/// Readability/writability of `mode` for `path`: URL wrappers interpret the
+/// mode themselves and never reject it, plain files use fopen mode parsing.
+pub(crate) fn stream_mode_of(path: &[u8], mode: &[u8]) -> Option<(bool, bool)> {
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with(b"php://") {
+        // php_stream_mode_from_str (memory.c:271)
+        return Some(temp_mode(mode));
+    }
+    if lower.starts_with(b"data:") {
+        // memory.c:602: the RFC2397 ops have no write at all
+        return Some((true, false));
+    }
+    if lower.starts_with(b"http://") || lower.starts_with(b"https://") {
+        // the http wrapper rejects "awx+" itself and opens read-only
+        return Some((true, false));
+    }
+    parse_mode(mode).map(|(r, w, _)| (r, w))
+}
+
 fn temp_mode(mode: &[u8]) -> (bool, bool) {
     let w = mode.contains(&b'a') || mode.contains(&b'w') || mode.contains(&b'+');
     let r = !mode.contains(&b'w') || mode.contains(&b'+');
@@ -480,7 +499,7 @@ fn ini_on(vm: &Vm, name: &str) -> bool {
     vm.ini_on(name.as_bytes())
 }
 
-fn open_wrapper_as(
+pub(crate) fn open_wrapper_as(
     vm: &mut Vm,
     path: &[u8],
     mode: &[u8],
@@ -1290,8 +1309,9 @@ fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_type_error(1, "must be an open stream resource");
         return Zval::Bool(false);
     };
-    // userspace.c:569: a wrapper method that closes its own stream only warns
-    // (checked first: the stream is borrowed by the call that is running)
+    // userspace.c:569: a wrapper method that closes its own stream only warns;
+    // SPL objects set the same flag to keep the stream they own. Checked
+    // first: the stream is borrowed by the call that is running.
     if r.no_fclose.get() {
         vm.warn("fclose(): cannot close the provided stream, as it must not be manually closed");
         return Zval::Bool(false);

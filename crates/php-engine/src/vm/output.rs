@@ -331,8 +331,20 @@ impl Vm {
 
     /// Flush every buffer at shutdown (`php_output_end_all`).
     pub fn ob_end_all(&mut self) {
-        while !self.ob.is_empty() {
-            self.ob_end(true);
+        while let Some(level) = self.ob.len().checked_sub(1) {
+            let data = std::mem::take(&mut self.ob[level].data);
+            let out = self.ob_apply_handler(level, data, OB_FINAL);
+            // a handler that throws here has no execute data, so Zend reports
+            // the exception as uncaught and bails out. The report is written
+            // while the throwing handler is still active, so it lands in that
+            // handler's buffer and is dropped with it (main.c:1987)
+            if self.exception.is_some() {
+                self.uncaught_exception();
+                self.ob.clear();
+                break;
+            }
+            self.ob.pop();
+            self.output_write_below(level, &out);
         }
         let _ = self.out.flush();
     }

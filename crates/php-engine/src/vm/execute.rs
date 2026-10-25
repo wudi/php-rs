@@ -177,6 +177,19 @@ impl Vm {
             if self.frames.len() != fi + 1 {
                 return;
             }
+            // zval_ptr_dtor runs a destructor synchronously at the op that
+            // frees the zval, even with an exception pending (it is chained);
+            // ours is queued, so drain it before the pending check
+            if crate::object::dtors_pending() {
+                self.run_dtors();
+                if self.exception.is_some()
+                    || self.exiting
+                    || self.bailout
+                    || self.frames.len() != fi + 1
+                {
+                    return;
+                }
+            }
             if self.exception.is_some() {
                 if op.code == Opcode::Catch && op.ext & 1 == 0 {
                     continue;
@@ -190,16 +203,6 @@ impl Vm {
             if crate::mem::overflow_pending() {
                 self.memory_overflow();
                 return;
-            }
-            if crate::object::dtors_pending() {
-                self.run_dtors();
-                if self.exception.is_some()
-                    || self.exiting
-                    || self.bailout
-                    || self.frames.len() != fi + 1
-                {
-                    return;
-                }
             }
         }
     }
@@ -240,6 +243,7 @@ impl Vm {
             }
             // abandon calls being set up in this frame
             self.frames[fi].calls.clear();
+            self.free_live_new(fi, throw_op as u32);
             if self.dispatch_try_catch_finally(fi, &oa, current, throw_op) {
                 return true;
             }
@@ -267,6 +271,24 @@ impl Vm {
         }
     }
 
+    /// `zend_cleanup_live_vars` for the ZEND_LIVE_NEW ranges that cover the
+    /// throwing op: the object never finished construction, so its destructor
+    /// is skipped but the handle is released right away.
+    fn free_live_new(&mut self, fi: usize, op_num: u32) {
+        let frame = &mut self.frames[fi];
+        let mut keep = Vec::new();
+        for &(t, end) in &frame.live_new {
+            if op_num >= end {
+                keep.push((t, end));
+                continue;
+            }
+            if let Zval::Obj(o) = std::mem::take(&mut frame.slots[t as usize]) {
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+            }
+        }
+        frame.live_new = keep;
+    }
+
     /// `zend_dispatch_try_catch_finally_helper`. Returns true if control
     /// moved to a catch/finally block.
     pub(crate) fn dispatch_try_catch_finally(
@@ -282,6 +304,10 @@ impl Vm {
                 self.unwind_silence(fi, tc.try_op);
             }
             if op_num < tc.catch_op && self.exception.is_some() {
+                self.cleanup_live_loops(fi, oa, tc.try_op, op_num);
+                // cleanup_live_vars frees the abandoned live vars before the
+                // jump, so a destructor it triggers throws before ZEND_CATCH
+                self.run_dtors_keep_exception();
                 self.frames[fi].ip = tc.catch_op;
                 return true;
             } else if op_num < tc.finally_op {
@@ -319,6 +345,39 @@ impl Vm {
             cur = i.checked_sub(1);
         }
         false
+    }
+
+    /// `cleanup_live_vars(op_num, catch_op_num)` for ZEND_LIVE_LOOP: jumping
+    /// out of a try block abandons the loops started inside it, so their
+    /// iterators are released (running destructors) before the catch body
+    /// starts.
+    fn cleanup_live_loops(&mut self, fi: usize, oa: &Rc<OpArray>, try_op: u32, throw_op: u32) {
+        // a loop started inside the try whose FE_FREE lies past the throwing
+        // op is the one being jumped out of
+        let live: Vec<u32> = self.frames[fi]
+            .iters
+            .iter()
+            .filter(|(t, _)| {
+                let reset = oa.ops.iter().position(|op| {
+                    matches!(op.result, Operand::Tmp(r) if r == *t)
+                        && matches!(op.code, Opcode::FeResetR | Opcode::FeResetRw)
+                });
+                let end = oa.ops.iter().position(|op| {
+                    op.code == Opcode::FeFree && matches!(op.op1, Operand::Tmp(r) if r == *t)
+                });
+                matches!((reset, end), (Some(r), Some(e))
+                    if r as u32 >= try_op && r as u32 <= throw_op && e as u32 > throw_op)
+            })
+            .map(|(t, _)| *t)
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        for t in live {
+            self.frames[fi].iters.retain(|(s, _)| *s != t);
+            self.frames[fi].slots[t as usize] = Zval::Undef;
+        }
+        self.run_dtors_keep_exception();
     }
 
     /// Restore error_reporting for `@` operators of frame `fi` that began

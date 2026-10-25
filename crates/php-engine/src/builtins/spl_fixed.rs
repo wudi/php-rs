@@ -15,19 +15,26 @@ use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
 pub(crate) struct FixedData {
+    /// `array->elements`; `len()` is `array->size` outside a resize, and the
+    /// new size while one runs (its destructors see the target size)
     pub(crate) elems: Vec<Zval>,
-    /// `cached_resize >= 0` while a resize is running (and on an object whose
-    /// constructor never ran, which the zeroed struct used to model)
-    resize: Option<i64>,
-    /// true once `__construct`/`setSize` initialised the storage
-    inited: bool,
+    /// `cached_resize >= 0`: a resize is running, remember the last request
+    cached: Option<i64>,
+}
+
+impl FixedData {
+    /// `spl_fixedarray_get_gc`.
+    pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        for v in &self.elems {
+            f(v);
+        }
+    }
 }
 
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(FixedData {
         elems: Vec::new(),
-        resize: None,
-        inited: false,
+        cached: None,
     }))
 }
 
@@ -42,8 +49,7 @@ pub(crate) fn with_fixed<R>(o: &ZObj, f: impl FnOnce(&mut FixedData) -> R) -> Op
 pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
     let d = with_fixed(o, |d| FixedData {
         elems: d.elems.clone(),
-        resize: None,
-        inited: d.inited,
+        cached: None,
     })?;
     Some(Extra::Native(Box::new(d)))
 }
@@ -53,23 +59,45 @@ fn this_fixed(vm: &Vm) -> Option<ZObj> {
     is_fixed(&o).then_some(o)
 }
 
-/// `spl_fixedarray_resize`, including a resize requested from a destructor
-/// that runs while the outer resize is still in progress.
-fn resize(d: &mut FixedData, size: i64) {
-    if size as usize == d.elems.len() && d.inited {
-        return;
-    }
-    if let Some(_pending) = d.resize {
-        d.resize = Some(size);
-        return;
-    }
-    d.resize = Some(size);
-    d.inited = true;
-    d.elems.resize(size as usize, Zval::Null);
-    let cached = d.resize.unwrap_or(size);
-    d.resize = None;
-    if cached != size {
-        resize(d, cached);
+/// `spl_fixedarray_resize`. The removed elements are destroyed after the new
+/// size is in place, and a resize requested from one of their destructors is
+/// applied once they have all run.
+fn resize(vm: &mut Vm, o: &ZObj, mut size: i64) {
+    loop {
+        let tail = with_fixed(o, |d| {
+            if size as usize == d.elems.len() {
+                // nothing to do; also a re-entrant no-op
+                return None;
+            }
+            if d.cached.is_some() {
+                // already resizing: remember the last request
+                d.cached = Some(size);
+                return None;
+            }
+            if size as usize > d.elems.len() {
+                d.elems.resize(size as usize, Zval::Null);
+                return None;
+            }
+            // shrinking: `spl_fixedarray_dtor_range` sets the size first and
+            // destroys the tail ascending; a clear destroys it backwards
+            d.cached = Some(size);
+            Some(d.elems.split_off(size as usize))
+        })
+        .flatten();
+        let Some(mut tail) = tail else {
+            return;
+        };
+        // the removed elements' destructors run now: their `getSize()` sees
+        // the new size and their `setSize()` calls land in `cached`
+        if size == 0 {
+            tail.reverse();
+        }
+        drop(tail);
+        vm.run_dtors();
+        match with_fixed(o, |d| d.cached.take()).flatten() {
+            Some(cached) if cached != size => size = cached,
+            _ => return,
+        }
     }
 }
 
@@ -81,31 +109,38 @@ pub(crate) fn overrides(o: &ZObj, name: &[u8]) -> bool {
     })
 }
 
-/// `spl_offset_convert_to_ulong`: non-numeric offsets raise and yield 0.
+/// `spl_offset_convert_to_ulong`: illegal offsets raise and yield 0.
 fn to_index(vm: &mut Vm, v: &Zval) -> Option<u64> {
     let v = v.deref();
     match &v {
         Zval::Long(i) => Some(*i as u64),
         Zval::Bool(b) => Some(*b as u64),
-        Zval::Double(f) => Some(*f as i64 as u64),
-        Zval::Null | Zval::Undef => Some(0),
-        Zval::Str(s) => {
-            if let Some(i) = crate::array::numeric_key(s.as_bytes()) {
-                Some(i as u64)
-            } else {
-                vm.arg_error(
+        Zval::Double(f) => Some(vm.dval_to_lval_safe(*f) as u64),
+        Zval::Str(s) => match crate::array::numeric_key(s.as_bytes()) {
+            Some(i) => Some(i as u64),
+            None => {
+                vm.throw_error(
                     "TypeError",
-                    usize::MAX,
-                    &format!("Cannot access offset of type string on SplFixedArray"),
+                    "Cannot access offset of type string on SplFixedArray",
                 );
                 None
             }
-        }
-        _ => {
-            vm.plain_error(format!(
-                "Cannot access offset of type {} on SplFixedArray",
-                v.type_name()
+        },
+        Zval::Resource(r) => {
+            vm.warn(format!(
+                "Resource ID#{} used as offset, casting to integer ({})",
+                r.id, r.id
             ));
+            Some(r.id as u64)
+        }
+        other => {
+            vm.throw_error(
+                "TypeError",
+                format!(
+                    "Cannot access offset of type {} on SplFixedArray",
+                    other.value_name()
+                ),
+            );
             None
         }
     }
@@ -186,6 +221,34 @@ pub(crate) fn has_at(vm: &mut Vm, o: &ZObj, index: &Zval, empty: bool) -> bool {
     .unwrap_or(false)
 }
 
+/// `spl_fixedarray_it_valid` / `_get_current_data` / `_get_current_key`.
+pub(crate) fn iter_at(o: &ZObj, pos: i64) -> Option<(Zval, Zval)> {
+    with_fixed(o, |d| {
+        if pos < 0 || pos as usize >= d.elems.len() {
+            return None;
+        }
+        Some((Zval::Long(pos), d.elems[pos as usize].deref()))
+    })
+    .flatten()
+}
+
+/// `spl_fixedarray_object_get_properties_for`: the elements are not real
+/// properties, so `get_object_vars` skips them and everything else sees them.
+/// `for_debug` keeps the raw string keys (var_dump); the array cast goes
+/// through `zend_proptable_to_symtable`, which folds numeric-string keys.
+pub(crate) fn object_properties(o: &ZObj, for_debug: bool) -> ZArray {
+    let elems = with_fixed(o, |d| d.elems.clone()).unwrap_or_default();
+    let mut a = ZArray::from_list(elems);
+    for (k, v) in own_props(o).iter() {
+        let k = match k {
+            Key::Str(s) if !for_debug => Key::from_zstr(s),
+            k => k.clone(),
+        };
+        a.set(k, v.clone());
+    }
+    a
+}
+
 /// The object's declared and dynamic properties (`zend_std_get_properties`).
 fn own_props(o: &ZObj) -> ZArray {
     let ce = o.ce().clone();
@@ -224,12 +287,13 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    with_fixed(&o, |d| {
-        if d.inited || d.resize.is_some() {
-            return;
-        }
-        resize(d, size);
-    });
+    // `!spl_fixedarray_empty() || spl_fixedarray_resize_in_progress()`: a
+    // clear empties the array before its destructors run, so emptiness alone
+    // would let a destructor re-initialise it mid-clear
+    let skip = with_fixed(&o, |d| !d.elems.is_empty() || d.cached.is_some()).unwrap_or(true);
+    if !skip {
+        resize(vm, &o, size);
+    }
     Zval::Null
 }
 
@@ -252,7 +316,8 @@ fn from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Arr(data) = arg(args, 0) else {
         return Zval::Null;
     };
-    let preserve = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    // `bool $preserveKeys = true`
+    let preserve = !has_arg(args, 1) || crate::vm::ops::truthy(&arg(args, 1));
     let n = data.len();
     let mut elems: Vec<Zval> = Vec::new();
     if n > 0 && preserve {
@@ -295,11 +360,7 @@ fn from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     else {
         return Zval::Null;
     };
-    with_fixed(&arr, |d| {
-        d.elems = elems;
-        d.inited = true;
-        d.resize = None;
-    });
+    with_fixed(&arr, |d| d.elems = elems);
     Zval::Obj(arr)
 }
 
@@ -319,7 +380,7 @@ fn set_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    with_fixed(&o, |d| resize(d, size));
+    resize(vm, &o, size);
     Zval::Bool(true)
 }
 
@@ -391,10 +452,11 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Arr(data) = arg(args, 0) else {
         return Zval::Null;
     };
-    if with_fixed(&o, |d| d.inited || d.resize.is_some()).unwrap_or(true) {
+    // the guard is `array.size == 0`, not "initialised": `new SplFixedArray(0)`
+    // still accepts the data
+    if with_fixed(&o, |d| !d.elems.is_empty() || d.cached.is_some()).unwrap_or(true) {
         return Zval::Null;
     }
-    let n = data.len();
     let mut elems: Vec<Zval> = Vec::new();
     let mut members = ZArray::new();
     for (k, v) in data.iter() {
@@ -405,30 +467,9 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     }
-    elems.resize(n, Zval::Null);
-    with_fixed(&o, |d| {
-        d.elems = elems;
-        d.inited = true;
-        d.resize = None;
-    });
-    super::spl_storage::load_members(&o, &Rc::new(members));
+    with_fixed(&o, |d| d.elems = elems);
+    super::spl_storage::load_members(vm, &o, &Rc::new(members));
     Zval::Null
-}
-
-fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_fixed(vm) else {
-        return Zval::Arr(Rc::new(ZArray::new()));
-    };
-    let elems = with_fixed(&o, |d| d.elems.clone()).unwrap_or_default();
-    let mut a = ZArray::from_list(elems);
-    for (k, v) in own_props(&o).iter() {
-        a.set(k.clone(), v.clone());
-    }
-    Zval::Arr(Rc::new(a))
-}
-
-fn debug_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    debug_info(vm, _args)
 }
 
 const FIXED_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
@@ -446,7 +487,6 @@ const FIXED_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("jsonserialize", to_array),
     ("__serialize", php_serialize),
     ("__unserialize", php_unserialize),
-    ("__debuginfo", debug_serialize),
 ];
 
 pub static SPL_FIXED_ARRAY: BuiltinClass = BuiltinClass {

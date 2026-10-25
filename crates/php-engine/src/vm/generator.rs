@@ -580,8 +580,17 @@ impl Vm {
             return;
         };
         if Self::is_generator(&it) {
+            // `zend_generator_get_iterator` + `zend_generator_rewind`
+            if Self::gen_state(&it) == GenState::Finished {
+                self.throw_error("Exception", "Cannot traverse an already closed generator");
+                return;
+            }
             if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced(&it) {
-                // already advanced: rewinding is an error
+                self.throw_error(
+                    "Exception",
+                    "Cannot rewind a generator that was already run",
+                );
+                return;
             }
             self.gen_ensure_initialized(&it);
             let mut first = true;

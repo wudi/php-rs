@@ -39,6 +39,10 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
             .map(|(k, v)| (k.clone(), v.clone(), None))
             .collect();
     }
+    debug_props_std(vm, o)
+}
+
+pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
     let ce = o.ce().clone();
     let mut out = Vec::new();
     let props = o.props.borrow();
@@ -68,7 +72,10 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
             out.push((k.clone(), v.clone(), None));
         }
     }
-    out
+    let mut keyed: Vec<(Key, (Key, Zval, Option<String>))> =
+        out.into_iter().map(|e| (e.0.clone(), e)).collect();
+    o.order_props(&mut keyed);
+    keyed.into_iter().map(|(_, e)| e).collect()
 }
 
 struct Dumper {
@@ -611,6 +618,12 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
             out.extend_from_slice(b"}\n");
         }
         Zval::Obj(o) => {
+            let p = o.as_ptr();
+            if vm.ext.dump_objects.contains(&p) {
+                out.extend_from_slice(b"*RECURSION*\n");
+                return;
+            }
+            vm.ext.dump_objects.push(p);
             let props = debug_props(vm, o);
             out.extend_from_slice(b"object(");
             out.extend_from_slice(o.class_name());
@@ -625,10 +638,13 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
             );
             for (k, val, _) in props {
                 pad(out, level + 1);
-                if let Key::Str(s) = &k {
-                    out.extend_from_slice(b"[\"");
-                    out.extend_from_slice(unmangle(s).1);
-                    out.extend_from_slice(b"\"]=>\n");
+                match &k {
+                    Key::Int(i) => out.extend_from_slice(format!("[{i}]=>\n").as_bytes()),
+                    Key::Str(s) => {
+                        out.extend_from_slice(b"[\"");
+                        out.extend_from_slice(unmangle(s).1);
+                        out.extend_from_slice(b"\"]=>\n");
+                    }
                 }
                 debug_zval_dump_into(vm, out, &val, level + 2, false);
             }
@@ -636,6 +652,7 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
                 pad(out, level - 1);
             }
             out.extend_from_slice(b"}\n");
+            vm.ext.dump_objects.pop();
         }
         Zval::Resource(r) => out.extend_from_slice(
             format!(
@@ -664,7 +681,7 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
 fn debug_zval_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     for a in args.iter() {
         let mut out = Vec::new();
-        debug_zval_dump_into(vm, &mut out, &a.clone(), 1, false);
+        debug_zval_dump_into(vm, &mut out, a, 1, false);
         vm.echo_bytes(&out);
     }
     Zval::Null

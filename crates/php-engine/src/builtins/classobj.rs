@@ -211,7 +211,9 @@ fn get_mangled_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
-    Zval::arr(vm.object_to_array(&o, false))
+    // `zend_get_properties_no_lazy_init` uses the std properties table, not
+    // `get_properties_for` (which is what an array cast goes through).
+    Zval::arr(vm.object_std_props(&o, false))
 }
 
 fn get_class_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -305,6 +307,10 @@ fn method_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         if o.ce().lcname.as_bytes() == b"closure" && m == b"__invoke" {
             return Zval::Bool(true);
         }
+        // SPL delegating iterators forward to the inner iterator
+        if super::spl_iterators::forward(vm, &o, &m).is_some() {
+            return Zval::Bool(true);
+        }
     }
     Zval::Bool(false)
 }
@@ -334,6 +340,10 @@ fn property_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(true);
     }
     if let Some(o) = obj {
+        let name = ZStr::from_slice(&p);
+        if let Some(r) = super::classes::property_exists_hook(vm, &o, &name) {
+            return Zval::Bool(r);
+        }
         if let Some(d) = o.dyn_props.borrow().as_ref() {
             return Zval::Bool(d.get_str(&p).is_some());
         }
@@ -477,7 +487,15 @@ fn class_rel(vm: &mut Vm, args: &[Zval], which: u8) -> Zval {
             }
         }
         other => {
-            vm.type_error(format!("class_implements(): Argument #1 ($object_or_class) must be of type object|string, {} given", other.value_name()));
+            let fname = match which {
+                0 => "class_implements",
+                1 => "class_parents",
+                _ => "class_uses",
+            };
+            vm.type_error(format!(
+                "{fname}(): Argument #1 ($object_or_class) must be of type object|string, {} given",
+                other.value_name()
+            ));
             return Zval::Null;
         }
     };
@@ -528,39 +546,142 @@ fn spl_object_hash(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+/// One entry of `spl_autoload_functions` (`autoload_func_info`): the handler
+/// is resolved when it is registered, at the scope of the registering user
+/// code, so a later autoload calls the same function even if that scope is
+/// gone (`zend_is_callable_ex` uses the first parent user frame).
+#[derive(Clone)]
+pub struct Autoloader {
+    pub func: Rc<crate::func::Func>,
+    pub this: Option<ZObj>,
+    pub called_scope: Option<Rc<ClassEntry>>,
+    pub closure: Option<ZObj>,
+    /// the `__call` trampoline's original method name
+    pub magic_name: Option<ZStr>,
+    /// what `spl_autoload_functions` reports
+    pub display: Zval,
+}
+
+impl Autoloader {
+    /// `autoload_func_info_equals`: two trampolines compare by name.
+    fn equals(&self, other: &Autoloader) -> bool {
+        let obj = match (&self.this, &other.this) {
+            (Some(a), Some(b)) => a.handle() == b.handle(),
+            (None, None) => true,
+            _ => false,
+        };
+        let closure = match (&self.closure, &other.closure) {
+            (Some(a), Some(b)) => a.handle() == b.handle(),
+            (None, None) => true,
+            _ => false,
+        };
+        if !obj
+            || !closure
+            || self.called_scope.as_ref().map(|c| c.id) != other.called_scope.as_ref().map(|c| c.id)
+        {
+            return false;
+        }
+        match (&self.magic_name, &other.magic_name) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => Rc::ptr_eq(&self.func, &other.func),
+            _ => false,
+        }
+    }
+}
+
+/// Resolve a callable into the handler to register. The `?callable` ZPP check
+/// already ran at the registering scope, so this only picks the same target.
+fn resolve_autoloader(vm: &mut Vm, cb: &Zval) -> Option<Autoloader> {
+    let fi = vm.user_frame_idx()?;
+    // "self"/"parent"/"static" resolve at the registering scope; the ZPP
+    // is_callable() check already emitted the deprecation
+    let call = match cb.deref() {
+        Zval::Arr(a) => match (
+            a.get_int(0).map(|v| v.deref()),
+            a.get_int(1).map(|v| v.deref()),
+        ) {
+            (Some(Zval::Str(c)), Some(Zval::Str(m))) => {
+                let ce = vm.callable_class_ex(&c, true)?;
+                vm.static_call_for(fi, &ce, &m, None)?
+            }
+            _ => vm.callable_to_call(fi, cb, false)?,
+        },
+        _ => vm.callable_to_call(fi, cb, false)?,
+    };
+    let display = match cb.deref() {
+        Zval::Obj(o) => Zval::Obj(o.clone()),
+        _ => {
+            let name = call
+                .magic_name
+                .clone()
+                .unwrap_or_else(|| call.func.name.clone());
+            match call.func.scope {
+                Some(_) => {
+                    let first = match (&call.this, &call.called_scope) {
+                        (Some(o), _) => Zval::Obj(o.clone()),
+                        (None, Some(c)) => Zval::Str(c.name.clone()),
+                        _ => Zval::Str(
+                            crate::class::class_by_id(call.func.scope.unwrap())
+                                .name
+                                .clone(),
+                        ),
+                    };
+                    Zval::arr(ZArray::from_list(vec![first, Zval::Str(name)]))
+                }
+                None => Zval::Str(name),
+            }
+        }
+    };
+    Some(Autoloader {
+        func: call.func,
+        this: call.this,
+        called_scope: call.called_scope,
+        closure: call.closure,
+        magic_name: call.magic_name,
+        display,
+    })
+}
+
 fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if !has_arg(a, 0) || arg(a, 0).is_null() {
-        // default spl_autoload: not supported (no include_path class loading)
+        // the default `spl_autoload` loader
+        let Some(func) = vm.find_function(b"spl_autoload") else {
+            return Zval::Bool(true);
+        };
+        let l = Autoloader {
+            display: Zval::Str(func.name.clone()),
+            func,
+            this: None,
+            called_scope: None,
+            closure: None,
+            magic_name: None,
+        };
+        if !vm.autoloaders.iter().any(|x| x.equals(&l)) {
+            vm.autoloaders.push(l);
+        }
         return Zval::Bool(true);
     }
+    if has_arg(a, 1) && !crate::vm::ops::truthy(&arg(a, 1)) {
+        vm.error(crate::vm::E::NOTICE,
+            "spl_autoload_register(): Argument #2 ($do_throw) has been ignored, spl_autoload_register() will always throw".to_string());
+    }
+    // the `?callable` parameter check (ZPP) already validated it
     let cb = arg(a, 0);
-    if !vm.is_callable(&cb, None) {
-        vm.type_error(format!(
-            "spl_autoload_register(): Argument #1 ($callback) must be a valid callback or null, {}",
-            match &cb {
-                Zval::Str(s) => format!(
-                    "function \"{}\" not found or invalid function name",
-                    s.to_string_lossy()
-                ),
-                _ => "no array or string given".to_string(),
-            }
-        ));
+    if matches!(cb.deref(), Zval::Str(s) if s.as_bytes().eq_ignore_ascii_case(b"spl_autoload_call"))
+    {
+        vm.arg_value_error(1, "must not be the spl_autoload_call() function");
         return Zval::Null;
     }
     let prepend = has_arg(a, 2) && crate::vm::ops::truthy(&arg(a, 2));
+    let Some(l) = resolve_autoloader(vm, &cb) else {
+        return Zval::Null;
+    };
     // duplicates are ignored
-    let mut dup = false;
-    for x in vm.autoloaders.clone() {
-        if crate::vm::ops::is_identical(vm, &x, &cb) {
-            dup = true;
-            break;
-        }
-    }
-    if !dup {
+    if !vm.autoloaders.iter().any(|x| x.equals(&l)) {
         if prepend {
-            vm.autoloaders.insert(0, cb);
+            vm.autoloaders.insert(0, l);
         } else {
-            vm.autoloaders.push(cb);
+            vm.autoloaders.push(l);
         }
     }
     Zval::Bool(true)
@@ -568,23 +689,140 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn spl_autoload_unregister(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let cb = arg(a, 0);
+    if matches!(cb.deref(), Zval::Str(s) if s.as_bytes().eq_ignore_ascii_case(b"spl_autoload_call"))
+    {
+        vm.error(crate::vm::E::DEPRECATED,
+            "spl_autoload_unregister(): Using spl_autoload_call() as a callback for spl_autoload_unregister() is deprecated, to remove all registered autoloaders, call spl_autoload_unregister() for all values returned from spl_autoload_functions()".to_string());
+        vm.autoloaders.clear();
+        return Zval::Bool(true);
+    }
     let before = vm.autoloaders.len();
-    let old = std::mem::take(&mut vm.autoloaders);
-    vm.autoloaders = old
-        .into_iter()
-        .filter(|x| !crate::vm::ops::is_identical(vm, x, &cb))
-        .collect();
+    let Some(want) = resolve_autoloader(vm, &cb) else {
+        return Zval::Bool(false);
+    };
+    vm.autoloaders.retain(|x| !x.equals(&want));
     Zval::Bool(vm.autoloaders.len() != before)
 }
 
 fn spl_autoload_functions(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::arr(ZArray::from_list(vm.autoloaders.clone()))
+    Zval::arr(ZArray::from_list(
+        vm.autoloaders.iter().map(|l| l.display.clone()).collect(),
+    ))
 }
 
 fn spl_autoload_call(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     vm.find_class(&n);
     Zval::Null
+}
+
+/// `spl_autoload`: try `<lc_name><ext>` for each comma-separated extension
+/// through include_path, stopping once the class exists.
+fn spl_autoload(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some(name) = vm.to_zstr(&arg(a, 0)) else {
+        return Zval::Null;
+    };
+    let exts = match arg(a, 1) {
+        Zval::Str(s) if has_arg(a, 1) => s,
+        _ => vm
+            .autoload_extensions
+            .clone()
+            .unwrap_or_else(|| ZStr::from(".inc,.php")),
+    };
+    let mut lc = name.as_bytes();
+    if lc.first() == Some(&b'\\') {
+        lc = &lc[1..];
+    }
+    let lc = lc.to_ascii_lowercase();
+    let fi = vm.frames.len().saturating_sub(1);
+    for ext in exts.as_bytes().split(|&c| c == b',') {
+        let mut file = lc.clone();
+        file.extend_from_slice(ext);
+        if vm.autoload_file(fi, &file, &lc) || vm.exception.is_some() {
+            break;
+        }
+    }
+    Zval::Null
+}
+
+fn spl_autoload_extensions(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Str(s) = arg(a, 0) {
+        if has_arg(a, 0) {
+            vm.autoload_extensions = Some(s.clone());
+        }
+    }
+    Zval::Str(
+        vm.autoload_extensions
+            .clone()
+            .unwrap_or_else(|| ZStr::from(".inc,.php")),
+    )
+}
+
+fn spl_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    const NAMES: &[&str] = &[
+        "AppendIterator",
+        "ArrayIterator",
+        "ArrayObject",
+        "BadFunctionCallException",
+        "BadMethodCallException",
+        "CachingIterator",
+        "CallbackFilterIterator",
+        "DirectoryIterator",
+        "DomainException",
+        "EmptyIterator",
+        "FilesystemIterator",
+        "FilterIterator",
+        "GlobIterator",
+        "InfiniteIterator",
+        "InvalidArgumentException",
+        "IteratorIterator",
+        "LengthException",
+        "LimitIterator",
+        "LogicException",
+        "MultipleIterator",
+        "NoRewindIterator",
+        "OuterIterator",
+        "OutOfBoundsException",
+        "OutOfRangeException",
+        "OverflowException",
+        "ParentIterator",
+        "RangeException",
+        "RecursiveArrayIterator",
+        "RecursiveCachingIterator",
+        "RecursiveCallbackFilterIterator",
+        "RecursiveDirectoryIterator",
+        "RecursiveFilterIterator",
+        "RecursiveIterator",
+        "RecursiveIteratorIterator",
+        "RecursiveRegexIterator",
+        "RecursiveTreeIterator",
+        "RegexIterator",
+        "RuntimeException",
+        "SeekableIterator",
+        "SplDoublyLinkedList",
+        "SplFileInfo",
+        "SplFileObject",
+        "SplFixedArray",
+        "SplHeap",
+        "SplMinHeap",
+        "SplMaxHeap",
+        "SplObjectStorage",
+        "SplObserver",
+        "SplPriorityQueue",
+        "SplQueue",
+        "SplStack",
+        "SplSubject",
+        "SplTempFileObject",
+        "UnderflowException",
+        "UnexpectedValueException",
+    ];
+    let mut out = ZArray::new();
+    for n in NAMES {
+        let s = ZStr::from(*n);
+        out.set(Key::Str(s.clone()), Zval::Str(s));
+    }
+    let _ = vm;
+    Zval::arr(out)
 }
 
 fn iterator_to_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -603,20 +841,22 @@ fn iterator_to_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             vm.iterate_object(&o, &mut |vm, k, v| {
                 if preserve {
                     match k {
-                        Zval::Long(i) => {
-                            out.set(Key::Int(i), v);
-                        }
-                        Zval::Str(s) => {
-                            out.set(Key::from_zstr(&s), v);
-                        }
-                        Zval::Null => {
-                            out.set(Key::Str(ZStr::empty()), v);
-                        }
-                        Zval::Bool(b) => {
-                            out.set(Key::Int(b as i64), v);
-                        }
-                        Zval::Double(d) => {
-                            out.set(Key::Int(d as i64), v);
+                        Zval::Long(_)
+                        | Zval::Str(_)
+                        | Zval::Null
+                        | Zval::Bool(_)
+                        | Zval::Double(_) => {
+                            // zend_symtable_update: the key goes through
+                            // zval_get_long / the null-offset deprecation
+                            match vm.dim_to_key(&k, crate::vm::execute::DimCtx::Write) {
+                                Some(key) => {
+                                    out.set(key, v);
+                                }
+                                None => {
+                                    bad = true;
+                                    return false;
+                                }
+                            }
                         }
                         other => {
                             vm.type_error(format!(
@@ -804,6 +1044,9 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("spl_autoload_unregister", spl_autoload_unregister),
     ("spl_autoload_functions", spl_autoload_functions),
     ("spl_autoload_call", spl_autoload_call),
+    ("spl_autoload", spl_autoload),
+    ("spl_autoload_extensions", spl_autoload_extensions),
+    ("spl_classes", spl_classes),
     ("iterator_to_array", iterator_to_array),
     ("iterator_count", iterator_count),
     ("iterator_apply", iterator_apply),

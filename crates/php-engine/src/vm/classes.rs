@@ -664,6 +664,8 @@ impl Vm {
                     return None;
                 }
             }
+            // an override takes the declaration's slot, not the inherited one
+            b.consts.shift_remove(&c.name);
             b.consts.insert(
                 c.name.clone(),
                 Rc::new(ClassConst {
@@ -957,9 +959,13 @@ impl Vm {
             flags |= cflags::NO_DYNAMIC_PROPERTIES;
         }
         // Zend's function_table / constants_table are child-first: inherited
-        // entries are appended after the class's own.
+        // entries are appended after the class's own. An internal class
+        // declares its constants after `zend_do_inheritance`, so its inherited
+        // entries keep the earlier slot instead.
         b.methods = own_first(b.methods, |f: &Rc<Func>| f.scope == Some(id));
-        b.consts = own_first(b.consts, |c: &Rc<ClassConst>| c.ce == id);
+        if decl.flags & cflags::INTERNAL == 0 {
+            b.consts = own_first(b.consts, |c: &Rc<ClassConst>| c.ce == id);
+        }
         let magic = build_magic(&b.methods);
         let n_slots = b.slots.len();
         let builtin = own_builtin.or(match &parent {

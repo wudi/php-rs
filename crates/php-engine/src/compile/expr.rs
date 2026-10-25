@@ -120,6 +120,19 @@ impl<'e> Compiler<'e> {
         )
     }
 
+    /// The expressions `zend_compile_expr` leaves in a VAR operand rather
+    /// than a TMP (zend_compile.c:3866, 4922).
+    fn is_tmp_var(e: &Expr) -> bool {
+        matches!(
+            &e.kind,
+            ExprKind::New(..)
+                | ExprKind::NewAnon(..)
+                | ExprKind::Include(..)
+                | ExprKind::ShellExec(..)
+                | ExprKind::Pipe(..)
+        )
+    }
+
     fn is_this(e: &Expr) -> bool {
         matches!(&e.kind, ExprKind::Var(n) if n == b"this")
     }
@@ -2269,13 +2282,19 @@ impl<'e> Compiler<'e> {
                 );
             } else {
                 let val = self.compile_expr(v)?;
-                self.emit_ext(
-                    Opcode::SendVal,
-                    val,
-                    name_op,
-                    Operand::Unused,
-                    argno | SEND_VAL_EX,
-                );
+                if Self::is_tmp_var(v) {
+                    // ZEND_SEND_VAR_NO_REF: the Notice is a runtime decision
+                    // (zend_compile.c:3866)
+                    self.emit_ext(Opcode::SendVarEx, val, name_op, Operand::Unused, argno);
+                } else {
+                    self.emit_ext(
+                        Opcode::SendVal,
+                        val,
+                        name_op,
+                        Operand::Unused,
+                        argno | SEND_VAL_EX,
+                    );
+                }
             }
         }
         Ok(())
