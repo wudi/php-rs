@@ -1941,17 +1941,29 @@ fn set_op(
     let nargs = args.len() - ncb;
     let key_cb = ukey.map(|i| arg(args, args.len() - ncb + i));
     let val_cb = uval.map(|i| arg(args, args.len() - ncb + i));
+    // ZPP validates the callback before the arrays: the error names the
+    // argument position, not the call site
     let key_call = match &key_cb {
         Some(cb) => match prepare_cb(vm, cb) {
             Some(c) => Some(c),
-            None => return Zval::Null,
+            None => {
+                vm.exception = None;
+                let no = args.len() - ncb + ukey.unwrap_or(0) + 1;
+                super::funcs::callback_type_error(vm, cb, no, false);
+                return Zval::Null;
+            }
         },
         None => None,
     };
     let val_call = match &val_cb {
         Some(cb) => match prepare_cb(vm, cb) {
             Some(c) => Some(c),
-            None => return Zval::Null,
+            None => {
+                vm.exception = None;
+                let no = args.len() - ncb + uval.unwrap_or(0) + 1;
+                super::funcs::callback_type_error(vm, cb, no, false);
+                return Zval::Null;
+            }
         },
         None => None,
     };
