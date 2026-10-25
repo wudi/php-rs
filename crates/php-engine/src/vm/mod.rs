@@ -1228,7 +1228,7 @@ impl Vm {
         // during shutdown (no current execute data) it is skipped with a warning.
         if d.flags & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED) != 0 {
             let vis = objects::visibility_str(d.flags);
-            let name = o.class_name().to_string_lossy().to_string();
+            let name = o.class_name().c_str().to_string();
             if self.in_shutdown {
                 // no current execute data: Zend warns and skips the destructor
                 self.error_at(
@@ -1366,6 +1366,20 @@ fn stack_size() -> usize {
         }
     }
     8 * 1024 * 1024
+}
+
+impl Vm {
+    /// `zend_call_stack_overflowed(EG(stack_limit))` followed by
+    /// `zend_call_stack_size_error`: recursive builtin helpers call this at
+    /// entry and stop when it reports true.
+    pub fn stack_overflow(&mut self) -> bool {
+        if self.stack_limit != 0 && stack_position() <= self.stack_limit {
+            stack_size_error(self);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// `zend_call_stack_size_error`: throws the "Maximum call stack size" Error.

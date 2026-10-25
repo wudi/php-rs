@@ -234,7 +234,7 @@ impl Vm {
                     None => {
                         self.plain_error(format!(
                             "Object of type {} is not callable",
-                            o.class_name().to_string_lossy()
+                            o.class_name().c_str()
                         ));
                         None
                     }
@@ -1643,7 +1643,7 @@ impl Vm {
                     return self.invoke_call(call, args);
                 }
                 let mut m = b"Call to undefined method ".to_vec();
-                m.extend_from_slice(o.class_name());
+                m.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
                 m.extend_from_slice(b"::");
                 m.extend_from_slice(lcname);
                 m.extend_from_slice(b"()");

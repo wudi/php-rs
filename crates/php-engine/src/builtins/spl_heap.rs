@@ -607,7 +607,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             "Exception",
             format!(
                 "Invalid serialization data for {} object",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ),
         );
     };

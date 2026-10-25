@@ -44,13 +44,30 @@ fn key_zval(k: &Key) -> Zval {
     k.to_zval()
 }
 
-fn count_rec(a: &ZArray) -> i64 {
+/// `php_count_recursive` (array.c:609). `seen` holds the tables currently
+/// being counted, standing in for GC_PROTECT_RECURSION.
+fn count_rec(vm: &mut Vm, a: &ZArray, seen: &mut Vec<usize>) -> i64 {
+    if vm.stack_overflow() {
+        return -1;
+    }
+    let me = a as *const ZArray as usize;
+    if seen.contains(&me) {
+        vm.warn("count(): Recursion detected");
+        return if vm.exception.is_some() { -1 } else { 0 };
+    }
+    seen.push(me);
     let mut n = a.len() as i64;
     for v in a.values() {
         if let Zval::Arr(x) = v.deref() {
-            n += count_rec(&x);
+            let sub = count_rec(vm, &x, seen);
+            if sub < 0 {
+                n = -1;
+                break;
+            }
+            n += sub;
         }
     }
+    seen.pop();
     n
 }
 
@@ -62,11 +79,18 @@ fn count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     match &v {
-        Zval::Arr(a) => Zval::Long(if mode == 1 {
-            count_rec(a)
-        } else {
-            a.len() as i64
-        }),
+        Zval::Arr(a) => {
+            if mode == 1 {
+                let mut seen = Vec::new();
+                let n = count_rec(vm, a, &mut seen);
+                if n < 0 {
+                    return Zval::Null;
+                }
+                Zval::Long(n)
+            } else {
+                Zval::Long(a.len() as i64)
+            }
+        }
         Zval::Obj(o) => {
             if o.ce().is_subclass_of_name(b"countable") {
                 let r = vm.call_method_by_name(&v, b"count", vec![]);
@@ -193,12 +217,27 @@ fn array_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn replace_recursive(dst: &mut ZArray, src: &ZArray) {
+/// `php_array_replace_recursive` (array.c:4192). Returns false once it threw.
+fn replace_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<usize>) -> bool {
+    if vm.stack_overflow() {
+        return false;
+    }
+    // Z_PROTECT_RECURSION on the source being merged (array.c:4234)
+    let me = src as *const ZArray as usize;
+    if seen.contains(&me) {
+        vm.plain_error("Recursion detected");
+        return false;
+    }
+    seen.push(me);
+    let mut ok = true;
     for (k, v) in src.iter() {
         match (dst.get(k).map(|x| x.deref()), v.deref()) {
             (Some(Zval::Arr(d)), Zval::Arr(s)) => {
                 let mut d = (*d).clone();
-                replace_recursive(&mut d, &s);
+                if !replace_recursive(vm, &mut d, &s, seen) {
+                    ok = false;
+                    break;
+                }
                 dst.set(k.clone(), Zval::arr(d));
             }
             _ => {
@@ -206,13 +245,18 @@ fn replace_recursive(dst: &mut ZArray, src: &ZArray) {
             }
         }
     }
+    seen.pop();
+    ok
 }
 
-fn array_replace_recursive(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn array_replace_recursive(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut out = (*arr(args, 0)).clone();
+    let mut seen = Vec::new();
     for a in args[1..].iter() {
         if let Zval::Arr(a) = a.deref() {
-            replace_recursive(&mut out, &a);
+            if !replace_recursive(vm, &mut out, &a, &mut seen) {
+                return Zval::Null;
+            }
         }
     }
     Zval::arr(out)
@@ -705,6 +749,10 @@ fn walk(
     recursive: bool,
     stack: &mut Vec<usize>,
 ) {
+    // array.c:1470: the recursive walk stops at the stack limit
+    if vm.stack_overflow() {
+        return;
+    }
     // array.c:1610: `pos` is a hash iterator slot, so a callback that
     // replaces or shrinks the table resumes from the same slot
     let depth = match &*r.borrow() {
@@ -2315,7 +2363,14 @@ fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- compact / extract --------------------------------------------------------------------------------
 
-fn compact_add(vm: &mut Vm, fi: usize, out: &mut ZArray, v: &Zval, pos: usize) {
+fn compact_add(
+    vm: &mut Vm,
+    fi: usize,
+    out: &mut ZArray,
+    v: &Zval,
+    pos: usize,
+    seen: &mut Vec<usize>,
+) {
     match v.deref() {
         Zval::Str(name) => match vm.var_get(fi, &name) {
             Some(val) => {
@@ -2337,11 +2392,26 @@ fn compact_add(vm: &mut Vm, fi: usize, out: &mut ZArray, v: &Zval, pos: usize) {
             }
         },
         Zval::Arr(a) => {
+            // array.c:2728
+            if vm.stack_overflow() {
+                return;
+            }
+            // Z_PROTECT_RECURSION on the array being walked (array.c:2735)
+            let me = Rc::as_ptr(&a) as usize;
+            if seen.contains(&me) {
+                vm.plain_error("Recursion detected");
+                return;
+            }
+            seen.push(me);
             // nested arrays report the top-level argument number (array.c:2752)
             let vals: Vec<Zval> = a.values().cloned().collect();
             for x in &vals {
-                compact_add(vm, fi, out, x, pos);
+                compact_add(vm, fi, out, x, pos, seen);
+                if vm.exception.is_some() {
+                    break;
+                }
             }
+            seen.pop();
         }
         other => {
             vm.warn(format!(
@@ -2357,8 +2427,13 @@ fn compact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut out = ZArray::new();
     // take the args out first: the handler may re-enter the caller's frame
     let args: Vec<Zval> = args.iter().cloned().collect();
+    let mut seen = Vec::new();
     for (i, a) in args.iter().enumerate() {
-        compact_add(vm, fi, &mut out, a, i + 1);
+        compact_add(vm, fi, &mut out, a, i + 1, &mut seen);
+        // array.c:2790: RETURN_THROWS on the first failing argument
+        if vm.exception.is_some() {
+            return Zval::Null;
+        }
     }
     Zval::arr(out)
 }

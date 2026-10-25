@@ -655,7 +655,7 @@ impl Vm {
                                 "Exception",
                                 format!(
                                     "Objects returned by {}::getIterator() must be traversable or implement interface Iterator",
-                                    cur.class_name().to_string_lossy()
+                                    cur.class_name().c_str()
                                 ),
                             );
                         }

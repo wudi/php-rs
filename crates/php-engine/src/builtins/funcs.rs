@@ -401,7 +401,7 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
                 vm.warn(format!(
                     "Cannot bind method {}() to object of class {}, this will be an error in PHP 9",
                     crate::vm::errors::func_display_name(&func),
-                    t.class_name().to_string_lossy()
+                    t.class_name().c_str()
                 ));
                 return Zval::Null;
             }
@@ -511,7 +511,7 @@ fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 vm.warn(format!(
                     "Cannot bind method {}() to object of class {}, this will be an error in PHP 9",
                     crate::vm::errors::func_display_name(&func),
-                    new_this.class_name().to_string_lossy()
+                    new_this.class_name().c_str()
                 ));
                 return Zval::Null;
             }

@@ -2319,7 +2319,7 @@ fn prop_object(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZObj> {
             &format!(
                 "must be of type {}, {} given",
                 ce.name.to_string_lossy(),
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ),
         );
         return None;
@@ -2349,7 +2349,7 @@ fn rprop_get_raw_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         if p.hooks[0].is_some() {
             vm.plain_error(format!(
                 "Must not read from virtual property {}::${}",
-                o.class_name().to_string_lossy(),
+                o.class_name().c_str(),
                 p.name.to_string_lossy()
             ));
             return Zval::Null;
@@ -2367,7 +2367,7 @@ fn rprop_get_raw_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if p.ty.is_some() {
         vm.plain_error(format!(
             "Typed property {}::${} must not be accessed before initialization",
-            o.class_name().to_string_lossy(),
+            o.class_name().c_str(),
             p.name.to_string_lossy()
         ));
     }
@@ -2397,7 +2397,7 @@ fn rprop_set_raw_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         if p.hooks[1].is_some() {
             vm.plain_error(format!(
                 "Must not write to virtual property {}::${}",
-                o.class_name().to_string_lossy(),
+                o.class_name().c_str(),
                 p.name.to_string_lossy()
             ));
             return Zval::Null;
@@ -3670,14 +3670,10 @@ fn format_value(v: &Zval) -> String {
         // `smart_str_append_zval`: an enum case renders `Class::Case` (slot 0
         // holds the case name)
         Zval::Obj(o) if o.ce().is_enum() => match o.props.borrow().first() {
-            Some(Zval::Str(n)) => format!(
-                "{}::{}",
-                o.class_name().to_string_lossy(),
-                n.to_string_lossy()
-            ),
-            _ => o.class_name().to_string_lossy().to_string(),
+            Some(Zval::Str(n)) => format!("{}::{}", o.class_name().c_str(), n.to_string_lossy()),
+            _ => o.class_name().c_str().to_string(),
         },
-        Zval::Obj(o) => format!("object({})", o.class_name().to_string_lossy()),
+        Zval::Obj(o) => format!("object({})", o.class_name().c_str()),
         _ => scalar_text(v),
     }
 }

@@ -1596,7 +1596,7 @@ fn read_line_ex(vm: &mut Vm, o: &ZObj, silent: bool) -> bool {
             other => {
                 vm.type_error(format!(
                     "{}::getCurrentLine(): Return value must be of type string, {} returned",
-                    o.class_name().to_string_lossy(),
+                    o.class_name().c_str(),
                     other.value_name()
                 ));
                 return false;

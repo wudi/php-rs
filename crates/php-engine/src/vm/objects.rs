@@ -192,7 +192,7 @@ impl Vm {
 
     fn undefined_property(&mut self, o: &ZObj, name: &[u8]) {
         let mut m = b"Undefined property: ".to_vec();
-        m.extend_from_slice(o.class_name());
+        m.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
         m.extend_from_slice(b"::$");
         m.extend_from_slice(name);
         let (f, l) = self.current_location();
@@ -842,7 +842,7 @@ impl Vm {
                 if !quiet && !matches!(v, Zval::Obj(_)) {
                     self.notice(format!(
                         "Indirect modification of overloaded property {}::${} has no effect",
-                        o.class_name().to_string_lossy(),
+                        o.class_name().c_str(),
                         name.to_string_lossy()
                     ));
                 }
@@ -1194,7 +1194,7 @@ impl Vm {
                 if info.is_virtual() && info.hooks[0].is_none() {
                     self.plain_error(format!(
                         "Property {}::${} is write-only",
-                        o.class_name().to_string_lossy(),
+                        o.class_name().c_str(),
                         name.to_string_lossy()
                     ));
                     return Zval::Null;
@@ -1238,7 +1238,7 @@ impl Vm {
                 if info.is_virtual() && info.hooks[1].is_none() {
                     self.plain_error(format!(
                         "Property {}::${} is read-only",
-                        o.class_name().to_string_lossy(),
+                        o.class_name().c_str(),
                         name.to_string_lossy()
                     ));
                     return None;
@@ -1596,7 +1596,7 @@ impl Vm {
                         if self.exception.is_none() {
                             self.plain_error(format!(
                                 "{}::__toString(): Return value must be of type string, {} returned",
-                                o.class_name().to_string_lossy(),
+                                o.class_name().c_str(),
                                 other.value_name()
                             ));
                         }
@@ -1607,7 +1607,7 @@ impl Vm {
             None => {
                 self.plain_error(format!(
                     "Object of class {} could not be converted to string",
-                    o.class_name().to_string_lossy()
+                    o.class_name().c_str()
                 ));
                 None
             }
@@ -1661,7 +1661,7 @@ impl Vm {
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             return Zval::Undef;
         }
@@ -1693,7 +1693,7 @@ impl Vm {
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             return Zval::Undef;
         }
@@ -1706,7 +1706,7 @@ impl Vm {
                 if !matches!(v, Zval::Obj(_)) && mode != FetchMode::Unset {
                     self.notice(format!(
                         "Indirect modification of overloaded element of {} has no effect",
-                        o.class_name().to_string_lossy()
+                        o.class_name().c_str()
                     ));
                 }
                 v
@@ -1721,7 +1721,7 @@ impl Vm {
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             return;
         }
@@ -1739,7 +1739,7 @@ impl Vm {
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             return false;
         }
@@ -1762,7 +1762,7 @@ impl Vm {
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
-                o.class_name().to_string_lossy()
+                o.class_name().c_str()
             ));
             return;
         }

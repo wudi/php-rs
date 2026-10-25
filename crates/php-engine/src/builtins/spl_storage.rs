@@ -117,7 +117,7 @@ fn hash_of(vm: &mut Vm, o: &ZObj, obj: &ZObj) -> Option<Key> {
             if vm.exception.is_none() {
                 vm.type_error(format!(
                     "{}::getHash(): Return value must be of type string, {} returned",
-                    o.class_name().to_string_lossy(),
+                    o.class_name().c_str(),
                     v.value_name()
                 ));
             }
