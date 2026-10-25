@@ -640,12 +640,24 @@ fn rc_get_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     let obj = data(&this(vm), |d| d.obj.clone());
-    if ce.lcname.as_bytes() == b"closure"
-        && let Some(c) = obj.as_ref()
-        && let Some(inv) = closure_invoke_func(c)
-        && method_matches(&inv, filter)
-    {
-        out.push(method_object(vm, ce, inv));
+    // the bare class reflects a fresh empty closure's `__invoke`
+    if ce.lcname.as_bytes() == b"closure" {
+        // `object_init_ex(&obj_tmp, ce)` before the ReflectionMethod is built;
+        // obj_tmp lives until after `_addmethod`, keeping the handle
+        let mut tmp: Option<ZObj> = None;
+        let inv = match obj.as_ref() {
+            Some(c) => closure_invoke_func(c),
+            None => {
+                tmp = Some(vm.instantiate_raw(&ce));
+                Some(empty_closure_invoke(&ce))
+            }
+        };
+        if let Some(inv) = inv
+            && method_matches(&inv, filter)
+        {
+            out.push(method_object(vm, ce, inv));
+        }
+        drop(tmp);
     }
     Zval::arr(out)
 }
