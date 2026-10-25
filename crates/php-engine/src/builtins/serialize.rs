@@ -415,7 +415,7 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
 
 /// The serializable property table: initialized declared slots (mangled
 /// names) then dynamic properties, keys as stored (strings).
-fn object_props(o: &ZObj) -> Vec<(Key, Zval)> {
+pub(crate) fn object_props(o: &ZObj) -> Vec<(Key, Zval)> {
     let ce = o.ce().clone();
     let mut out = Vec::new();
     {

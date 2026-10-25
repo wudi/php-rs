@@ -41,7 +41,7 @@ fn zs(v: Vec<u8>) -> Zval {
 }
 
 /// `zError()` (zutil.c): libz-sys does not bind it.
-fn z_error(status: i32) -> &'static str {
+pub(crate) fn z_error(status: i32) -> &'static str {
     match status {
         2 => "need dictionary",
         1 => "stream end",
@@ -126,7 +126,7 @@ impl ZStream {
         }
     }
 
-    fn init_inflate(&mut self, bits: i32) -> i32 {
+    pub(crate) fn init_inflate(&mut self, bits: i32) -> i32 {
         unsafe {
             z::inflateInit2_(
                 &mut self.z,

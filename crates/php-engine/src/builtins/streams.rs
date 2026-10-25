@@ -1352,7 +1352,7 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
         }
         return None;
     }
-    if matches!(s.data, StreamData::Stdout) {
+    if matches!(s.data, StreamData::Stdout) && s.write_filters.is_empty() {
         // STDOUT shares the VM's output buffer so echo and fwrite interleave
         vm.output_write(data);
         return Some(data.len());
