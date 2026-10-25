@@ -84,7 +84,10 @@ struct Data {
     prop: Option<Rc<PropInfo>>,
     /// class constant reflection target
     k: Option<(Rc<ClassEntry>, Rc<ClassConst>)>,
-    attr: Option<(ZStr, Rc<ZArray>)>,
+    /// `zend_attribute.args`: the unevaluated argument expressions. They are
+    /// evaluated on demand (`getArguments`, `newInstance`), so a `new` in an
+    /// attribute does not allocate an object until it is asked for.
+    attr: Option<(ZStr, Rc<Vec<(Option<ZStr>, crate::constexpr::CExpr)>>)>,
     /// `attribute_reference`: line and file the attribute is declared at
     attr_line: u32,
     attr_file: Option<ZStr>,
@@ -459,22 +462,10 @@ fn attrs(vm: &mut Vm, args: &[Zval], xs: &[AttrDecl], file: Option<&ZStr>, tgt: 
         let Some(o) = reflection_object(vm, b"reflectionattribute") else {
             continue;
         };
-        let mut args = ZArray::new();
-        for (i, (name, expr)) in a.args.iter().enumerate() {
-            let Some(value) = vm.eval_const_expr(expr, None, None) else {
-                return Zval::Null;
-            };
-            args.set(
-                name.as_ref()
-                    .map(|n| Key::Str(n.clone()))
-                    .unwrap_or(Key::Int(i as i64)),
-                value,
-            );
-        }
         // `reflection_attribute_factory` sets the `name` property
         set_slot(&o, 0, Zval::Str(a.name.clone()));
         data(&o, |d| {
-            d.attr = Some((a.name.clone(), Rc::new(args)));
+            d.attr = Some((a.name.clone(), Rc::new(a.args.clone())));
             d.attr_line = a.line;
             d.attr_file = file.cloned();
             d.attr_target = tgt;
@@ -1822,9 +1813,28 @@ fn rp_declaring_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
 }
 fn rp_default_available(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    Zval::Bool(with_param(vm, |p| p.default.is_some()).unwrap_or(false))
+    Zval::Bool(!no_parameter_default(vm))
+}
+/// `get_parameter_default` returning FAILURE: no default at all, or an
+/// internal function whose arginfo has no `default_value`.
+fn no_parameter_default(vm: &mut Vm) -> bool {
+    let f = get_func(&this(vm));
+    let Some(f) = f else { return true };
+    let has = with_param(vm, |p| p.default.is_some()).unwrap_or(false);
+    if f.is_user() {
+        return !has;
+    }
+    // userland arginfo on an internal function has no fetchable default
+    !has || f.flags & acc::USER_ARG_INFO != 0
 }
 fn rp_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    if no_parameter_default(vm) {
+        vm.throw_error(
+            "ReflectionException",
+            "Internal error: Failed to retrieve the default value",
+        );
+        return Zval::Null;
+    }
     // `zval_update_constant_ex(..., fptr->common.scope)`: `self::X` resolves
     // against the declaring function's class
     let scope = get_func(&this(vm)).and_then(|f| f.scope.map(crate::class::class_by_id));
@@ -1838,6 +1848,13 @@ fn rp_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 /// `isDefaultValueConstant`: the default is a `const`/`Class::CONST` fetch.
 fn rp_default_is_constant(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     use crate::constexpr::CExpr;
+    if no_parameter_default(vm) {
+        vm.throw_error(
+            "ReflectionException",
+            "Internal error: Failed to retrieve the default value",
+        );
+        return Zval::Null;
+    }
     let is_const = with_param(vm, |p| {
         matches!(
             p.default,
@@ -1849,6 +1866,13 @@ fn rp_default_is_constant(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 fn rp_default_constant_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     use crate::constexpr::CExpr;
+    if no_parameter_default(vm) {
+        vm.throw_error(
+            "ReflectionException",
+            "Internal error: Failed to retrieve the default value",
+        );
+        return Zval::Null;
+    }
     let name = with_param(vm, |p| match &p.default {
         Some(CExpr::Const { name, .. }) => Some(name.clone()),
         Some(CExpr::ClassConst { class, name }) => {
@@ -1856,7 +1880,7 @@ fn rp_default_constant_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
                 crate::constexpr::CClass::SelfRef => b"self".to_vec(),
                 crate::constexpr::CClass::Parent => b"parent".to_vec(),
                 crate::constexpr::CClass::Static => b"static".to_vec(),
-                crate::constexpr::CClass::Named(n) => n.to_vec(),
+                crate::constexpr::CClass::Named { name, .. } => name.to_vec(),
             };
             let mut v = cname;
             v.extend_from_slice(b"::");
@@ -2571,7 +2595,7 @@ fn rprop_get_hook(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn attr_value(vm: &Vm) -> Option<(ZStr, Rc<ZArray>)> {
+fn attr_value(vm: &Vm) -> Option<(ZStr, Rc<Vec<(Option<ZStr>, crate::constexpr::CExpr)>>)> {
     data(&this(vm), |d| d.attr.clone())
 }
 fn rnt_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -2661,11 +2685,35 @@ fn rty_get_types(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
+fn ra_construct(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    // the stub declares `private function __construct()` with no body, but the
+    // C handler runs first and throws before any argument check
+    vm.throw_error(
+        "ReflectionException",
+        "Cannot directly instantiate ReflectionAttribute",
+    );
+    Zval::Null
+}
 fn ra_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     attr_value(vm).map(|x| Zval::Str(x.0)).unwrap_or(Zval::Null)
 }
 fn ra_args(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    attr_value(vm).map(|x| Zval::Arr(x.1)).unwrap_or_else(empty)
+    let Some((_, exprs)) = attr_value(vm) else {
+        return empty();
+    };
+    let mut out = ZArray::new();
+    for (i, (name, e)) in exprs.iter().enumerate() {
+        let Some(v) = vm.eval_const_expr(e, None, None) else {
+            return Zval::Null;
+        };
+        out.set(
+            name.as_ref()
+                .map(|n| Key::Str(n.clone()))
+                .unwrap_or(Key::Int(i as i64)),
+            v,
+        );
+    }
+    Zval::arr(out)
 }
 fn rex_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if has_arg(args, 0) {
@@ -3019,6 +3067,7 @@ pub static REFLECTION_INTERSECTION_TYPE: BuiltinClass = BuiltinClass {
 pub static REFLECTION_ATTRIBUTE: BuiltinClass = BuiltinClass {
     name: "reflectionattribute",
     methods: &[
+        ("__construct", ra_construct),
         ("getname", ra_name),
         ("getarguments", ra_args),
         ("newinstance", ra_new_instance),
@@ -3103,17 +3152,467 @@ fn zval_type_name(v: &Zval) -> &'static str {
 }
 /// `format_default_value`: `smart_str_append_zval` first, then the
 /// array/object/AST fallbacks.
-fn default_text(e: &crate::constexpr::CExpr, value: Option<&Zval>, text: Option<&str>) -> String {
+fn default_text(vm: &mut Vm, e: &crate::constexpr::CExpr) -> String {
     use crate::constexpr::CExpr;
-    if let Some(v) = value {
-        return format_value(v);
-    }
     match e {
         // `format_default_value` renders a literal zval itself (`null` → `NULL`)
         CExpr::Lit(v) => format_value(v),
-        CExpr::Array(_) => text.map(|t| t.replace("\n", "")).unwrap_or_default(),
-        _ => text.unwrap_or_default().to_string(),
+        // parameter defaults keep constants unsubstituted (for
+        // `getDefaultValueConstantName`) but still fold arithmetic
+        _ => cexpr_text_consts(e, 0, Some(vm), false),
     }
+}
+/// `zend_ast_export` over a constant expression: `\`-prefixed class names,
+/// `new X()`, parenthesised by the same priorities.
+///
+/// `zend_eval_const_expr` folds the AST before it is stored, so a foldable
+/// subtree prints its value (`1 + 2` → `3`, `PHP_INT_MAX` → its number).
+/// `vm: None` skips folding (the fallback for a bare `CExpr`).
+fn cexpr_text(e: &crate::constexpr::CExpr, prio: i32, vm: Option<&mut Vm>) -> String {
+    cexpr_text_consts(e, prio, vm, true)
+}
+/// `consts`: substitute constants (attribute arguments do, parameter
+/// defaults keep them so `getDefaultValueConstantName` still works).
+fn cexpr_text_consts(
+    e: &crate::constexpr::CExpr,
+    prio: i32,
+    vm: Option<&mut Vm>,
+    consts: bool,
+) -> String {
+    use crate::constexpr::CExpr;
+    let mut vm = vm;
+    if let Some(v) = vm.as_deref_mut().and_then(|vm| fold_cexpr(vm, e, consts)) {
+        // `format_default_value` on the folded zval: lists drop their keys
+        return format_value(&v);
+    }
+    let bin = |op: &str, p: i32, pl: i32, pr: i32, a: &CExpr, b: &CExpr, vm: Option<&mut Vm>| {
+        let s = match vm {
+            Some(vm) => format!(
+                "{}{}{}",
+                cexpr_text(a, pl, Some(vm)),
+                op,
+                cexpr_text(b, pr, Some(vm))
+            ),
+            None => format!(
+                "{}{}{}",
+                cexpr_text(a, pl, None),
+                op,
+                cexpr_text(b, pr, None)
+            ),
+        };
+        if prio > p { format!("({s})") } else { s }
+    };
+    let pre = |op: &str, p: i32, pl: i32, a: &CExpr, vm: Option<&mut Vm>| {
+        let s = format!("{op}{}", cexpr_text(a, pl, vm));
+        if prio > p { format!("({s})") } else { s }
+    };
+    match e {
+        CExpr::Lit(v) => ast_zval_text(v),
+        CExpr::Const { name, .. } => name.to_string_lossy(),
+        CExpr::ClassConst { class, name } => {
+            format!("{}::{}", cexpr_class(class, false), cexpr_name(name, vm))
+        }
+        CExpr::ClassName(c) => format!("{}::class", cexpr_class(c, false)),
+        CExpr::Binary(op, a, b) => {
+            let (o, p, pl, pr) = super::super::compile::export::binop_info(*op);
+            bin(o, p, pl, pr, a, b, vm)
+        }
+        CExpr::And(a, b) => bin(" && ", 130, 130, 131, a, b, vm),
+        CExpr::Or(a, b) => bin(" || ", 120, 120, 121, a, b, vm),
+        CExpr::Not(a) => pre("!", 220, 221, a, vm),
+        CExpr::BitNot(a) => pre("~", 240, 241, a, vm),
+        CExpr::Neg(a) => pre("-", 240, 241, a, vm),
+        CExpr::Plus(a) => pre("+", 240, 241, a, vm),
+        CExpr::Ternary(c, t, f) => {
+            let s = match vm {
+                Some(vm) => match t {
+                    Some(t) => format!(
+                        "{} ? {} : {}",
+                        cexpr_text(c, 100, Some(vm)),
+                        cexpr_text(t, 101, Some(vm)),
+                        cexpr_text(f, 101, Some(vm))
+                    ),
+                    None => format!(
+                        "{} ?: {}",
+                        cexpr_text(c, 100, Some(vm)),
+                        cexpr_text(f, 101, Some(vm))
+                    ),
+                },
+                None => match t {
+                    Some(t) => format!(
+                        "{} ? {} : {}",
+                        cexpr_text(c, 100, None),
+                        cexpr_text(t, 101, None),
+                        cexpr_text(f, 101, None)
+                    ),
+                    None => format!(
+                        "{} ?: {}",
+                        cexpr_text(c, 100, None),
+                        cexpr_text(f, 101, None)
+                    ),
+                },
+            };
+            if prio > 100 { format!("({s})") } else { s }
+        }
+        CExpr::Coalesce(a, b) => bin(" ?? ", 110, 111, 110, a, b, vm),
+        CExpr::Array(items) => {
+            let mut parts = Vec::new();
+            for it in items {
+                if it.unpack {
+                    parts.push(format!("...{}", cexpr_text(&it.val, 20, vm.as_deref_mut())));
+                    continue;
+                }
+                match &it.key {
+                    Some(k) => {
+                        let ks = match vm.as_deref_mut() {
+                            Some(vm) => cexpr_text(k, 20, Some(vm)),
+                            None => cexpr_text(k, 20, None),
+                        };
+                        let vs = cexpr_text(&it.val, 20, vm.as_deref_mut());
+                        parts.push(format!("{ks} => {vs}"));
+                    }
+                    None => parts.push(cexpr_text(&it.val, 20, vm.as_deref_mut())),
+                }
+            }
+            format!("[{}]", parts.join(", "))
+        }
+        CExpr::Dim(a, i) => match vm {
+            Some(vm) => {
+                let a = cexpr_text(a, 260, Some(vm));
+                format!("{a}[{}]", cexpr_text(i, 0, Some(vm)))
+            }
+            None => format!("{}[{}]", cexpr_text(a, 260, None), cexpr_text(i, 0, None)),
+        },
+        CExpr::New { class, args } => {
+            let mut parts = Vec::new();
+            for (n, a) in args {
+                let v = cexpr_text(a, 0, vm.as_deref_mut());
+                parts.push(match n {
+                    Some(n) => format!("{}: {v}", n.to_string_lossy()),
+                    None => v,
+                });
+            }
+            format!("new {}({})", cexpr_class(class, true), parts.join(", "))
+        }
+        CExpr::Prop {
+            obj,
+            name,
+            nullsafe,
+        } => match vm {
+            Some(vm) => {
+                let o = cexpr_text(obj, 0, Some(vm));
+                format!(
+                    "{o}{}{}",
+                    if *nullsafe { "?->" } else { "->" },
+                    cexpr_name(name, Some(vm))
+                )
+            }
+            None => format!(
+                "{}{}{}",
+                cexpr_text(obj, 0, None),
+                if *nullsafe { "?->" } else { "->" },
+                cexpr_name(name, None)
+            ),
+        },
+        CExpr::Cast(k, a) => {
+            let op = match k {
+                php_ast::CastKind::Int => "(int)",
+                php_ast::CastKind::Float => "(float)",
+                php_ast::CastKind::String => "(string)",
+                php_ast::CastKind::Array => "(array)",
+                php_ast::CastKind::Object => "(object)",
+                php_ast::CastKind::Bool => "(bool)",
+                php_ast::CastKind::Null => "(unset)",
+            };
+            pre(op, 240, 241, a, vm)
+        }
+        CExpr::Closure(f) => format!("Closure({})", f.name.to_string_lossy()),
+        CExpr::FuncRef { name, .. } => name.to_string_lossy(),
+        CExpr::StaticMethodRef { class, method } => {
+            format!(
+                "{}::{}",
+                cexpr_class(class, false),
+                method.to_string_lossy()
+            )
+        }
+        CExpr::TraitClass => String::new(),
+        CExpr::Error(_) => String::new(),
+    }
+}
+/// The `zend_eval_const_expr` / `zend_try_ct_eval_*` subset that produces a
+/// plain zval without side effects. Anything dynamic (class constants,
+/// `new`, dims on non-literals) keeps its AST spelling.
+fn fold_cexpr(vm: &mut Vm, e: &crate::constexpr::CExpr, consts: bool) -> Option<Zval> {
+    fold_cexpr_scoped(vm, e, consts, None)
+}
+/// `scope`: resolves `self::X` while folding a static initializer.
+fn fold_cexpr_scoped(
+    vm: &mut Vm,
+    e: &crate::constexpr::CExpr,
+    consts: bool,
+    scope: Option<&Rc<ClassEntry>>,
+) -> Option<Zval> {
+    use crate::constexpr::CExpr;
+    let num = |v: &Zval| matches!(v, Zval::Long(_) | Zval::Double(_));
+    match e {
+        CExpr::Lit(v) => Some(v.clone()),
+        CExpr::Binary(op, a, b) => {
+            let x = fold_cexpr_scoped(vm, a, consts, scope)?;
+            let y = fold_cexpr_scoped(vm, b, consts, scope)?;
+            let code = crate::compile::expr::binop_code(*op);
+            // `zend_binary_op_produces_error`: only the numeric operators
+            // throw at compile time; anything else may still fold
+            let numeric = matches!(
+                op,
+                php_ast::BinOp::Add
+                    | php_ast::BinOp::Sub
+                    | php_ast::BinOp::Mul
+                    | php_ast::BinOp::Div
+                    | php_ast::BinOp::Pow
+                    | php_ast::BinOp::Mod
+                    | php_ast::BinOp::Sl
+                    | php_ast::BinOp::Sr
+                    | php_ast::BinOp::BitOr
+                    | php_ast::BinOp::BitAnd
+                    | php_ast::BinOp::BitXor
+            );
+            if numeric && (matches!(x, Zval::Arr(_)) || matches!(y, Zval::Arr(_))) {
+                return None;
+            }
+            if matches!(op, php_ast::BinOp::Concat) {
+                if matches!(x, Zval::Arr(_)) || matches!(y, Zval::Arr(_)) {
+                    return None;
+                }
+                return Some(vm.concat(&x, &y));
+            }
+            if numeric && !(num(&x) || num(&y)) {
+                return None;
+            }
+            if matches!(op, php_ast::BinOp::Div) && crate::vm::ops::to_double(&y) == 0.0 {
+                return None;
+            }
+            let saved = vm.exception.take();
+            let r = match op {
+                php_ast::BinOp::Greater | php_ast::BinOp::GreaterOrEqual => {
+                    vm.binary_op(code, &y, &x)
+                }
+                _ => vm.binary_op(code, &x, &y),
+            };
+            let threw = vm.exception.is_some();
+            vm.exception = saved;
+            if threw { None } else { Some(r) }
+        }
+        CExpr::Not(a) => {
+            let x = fold_cexpr_scoped(vm, a, consts, scope)?;
+            Some(Zval::Bool(!vm.is_true(&x)))
+        }
+        CExpr::BitNot(a) => {
+            let x = fold_cexpr_scoped(vm, a, consts, scope)?;
+            if matches!(x, Zval::Str(_)) {
+                return None;
+            }
+            let saved = vm.exception.take();
+            let r = vm.bw_not(&x);
+            let threw = vm.exception.is_some();
+            vm.exception = saved;
+            if threw { None } else { Some(r) }
+        }
+        CExpr::Neg(a) | CExpr::Plus(a) => {
+            let x = fold_cexpr_scoped(vm, a, consts, scope)?;
+            let m = Zval::Long(if matches!(e, CExpr::Neg(_)) { -1 } else { 1 });
+            let saved = vm.exception.take();
+            let r = vm.binary_op(crate::opcode::Opcode::Mul, &x, &m);
+            let threw = vm.exception.is_some();
+            vm.exception = saved;
+            if threw { None } else { Some(r) }
+        }
+        CExpr::Ternary(c, t, f) => {
+            let cv = fold_cexpr_scoped(vm, c, consts, scope)?;
+            if vm.is_true(&cv) {
+                match t {
+                    Some(t) => fold_cexpr_scoped(vm, t, consts, scope),
+                    None => Some(cv),
+                }
+            } else {
+                fold_cexpr_scoped(vm, f, consts, scope)
+            }
+        }
+        CExpr::Coalesce(a, b) => {
+            let x = fold_cexpr_scoped(vm, a, consts, scope)?;
+            if x.is_null() {
+                fold_cexpr_scoped(vm, b, consts, scope)
+            } else {
+                Some(x)
+            }
+        }
+        CExpr::Array(items) => {
+            let mut arr = ZArray::new();
+            for it in items {
+                if it.unpack {
+                    return None;
+                }
+                let v = fold_cexpr_scoped(vm, &it.val, consts, scope)?;
+                match &it.key {
+                    Some(k) => {
+                        let kv = fold_cexpr_scoped(vm, k, consts, scope)?;
+                        arr.set(
+                            vm.dim_to_key(&kv, crate::vm::execute::DimCtx::ArrayLiteral)?,
+                            v,
+                        );
+                    }
+                    None => {
+                        arr.push(v)?;
+                    }
+                }
+            }
+            Some(Zval::arr(arr))
+        }
+        // `ZEND_COMPILE_NO_CONSTANT_SUBSTITUTION` is set for parameter
+        // defaults (so `getDefaultValueConstantName` still works); attribute
+        // arguments do substitute constants
+        // `zend_try_ct_eval_const` looks up the resolved name only: an
+        // unqualified name inside a namespace stays unfolded
+        CExpr::Const { name, .. } if consts => {
+            let saved = vm.exception.take();
+            let v = vm.lookup_constant(name.as_bytes(), true);
+            let threw = vm.exception.is_some();
+            vm.exception = saved;
+            // only a scalar or constant array substitutes; an array holding
+            // objects keeps its AST spelling
+            match v {
+                Some(Zval::Arr(a)) if a.iter().all(|(_, v)| !matches!(v, Zval::Obj(_))) => {
+                    Some(Zval::Arr(a))
+                }
+                Some(v) if !matches!(v, Zval::Arr(_)) => Some(v),
+                _ => None,
+            }
+        }
+        CExpr::ClassConst { .. } if consts => {
+            let saved = vm.exception.take();
+            let v = vm.eval_const_expr(e, scope, scope);
+            let threw = vm.exception.is_some();
+            vm.exception = saved;
+            // `zend_try_ct_eval_class_const` only substitutes a scalar or a
+            // constant array; an array of enum cases keeps its AST
+            match v {
+                Some(v) if !matches!(v, Zval::Arr(_)) => Some(v),
+                _ => None,
+            }
+        }
+        CExpr::Const { .. } | CExpr::ClassConst { .. } => None,
+        // no constant substitution, but a literal subtree still folds
+        CExpr::Ternary(..) | CExpr::Coalesce(..) if !consts => None,
+        CExpr::Dim(a, i) => {
+            let c = fold_cexpr_scoped(vm, a, consts, scope)?;
+            let k = fold_cexpr_scoped(vm, i, consts, scope)?;
+            let Zval::Arr(arr) = &c else { return None };
+            let key = vm.dim_to_key(&k, crate::vm::execute::DimCtx::ArrayLiteral)?;
+            arr.get(&key).map(|v| v.deref())
+        }
+        CExpr::Cast(k, a) => {
+            let x = fold_cexpr_scoped(vm, a, consts, scope)?;
+            if matches!(x, Zval::Arr(_)) {
+                return None;
+            }
+            // `zend_try_ct_eval_cast`: a double→string cast depends on the
+            // run-time `precision` setting
+            if matches!(k, php_ast::CastKind::String) && matches!(x, Zval::Double(_)) {
+                return None;
+            }
+            let ext = match k {
+                php_ast::CastKind::Int => crate::compile::expr::CAST_LONG,
+                php_ast::CastKind::Float => crate::compile::expr::CAST_DOUBLE,
+                php_ast::CastKind::String => crate::compile::expr::CAST_STRING,
+                php_ast::CastKind::Array => crate::compile::expr::CAST_ARRAY,
+                php_ast::CastKind::Object => return None,
+                php_ast::CastKind::Bool => crate::compile::expr::CAST_BOOL,
+                php_ast::CastKind::Null => return None,
+            };
+            Some(vm.cast(ext, &x))
+        }
+        _ => None,
+    }
+}
+/// `zend_ast_export_name`: a string node prints without quotes.
+fn cexpr_name(e: &crate::constexpr::CExpr, vm: Option<&mut Vm>) -> String {
+    match e {
+        crate::constexpr::CExpr::Lit(Zval::Str(s)) => s.to_string_lossy(),
+        _ => cexpr_text(e, 0, vm),
+    }
+}
+/// `zend_ast_export_ns_name` on a class reference: the const-expr form stores
+/// the resolved name with `ZEND_NAME_FQ`, so every resolved name prints `\`.
+/// `new` always takes the resolved form, `Foo::BAR` keeps the bare spelling of
+/// an unqualified name at global scope.
+fn cexpr_class(c: &crate::constexpr::CClass, is_new: bool) -> String {
+    use crate::constexpr::{CClass, NameAttr};
+    match c {
+        CClass::Named { name, attr } => match (is_new, attr) {
+            (true, NameAttr::NotFq) | (_, NameAttr::Fq) => {
+                format!("\\{}", name.to_string_lossy())
+            }
+            (_, NameAttr::Relative) => format!("namespace\\{}", name.to_string_lossy()),
+            (false, NameAttr::NotFq) => name.to_string_lossy(),
+        },
+        CClass::SelfRef => "self".into(),
+        CClass::Parent => "parent".into(),
+        CClass::Static => "static".into(),
+    }
+}
+/// `zend_ast_export_zval`: nested literals print every array key.
+fn ast_zval_text(v: &Zval) -> String {
+    match v {
+        Zval::Arr(a) => {
+            let parts: Vec<String> = a
+                .iter()
+                .map(|(k, v)| {
+                    let ks = match k {
+                        Key::Int(n) => n.to_string(),
+                        Key::Str(s) => ast_str_text(s),
+                    };
+                    format!("{ks} => {}", ast_zval_text(&v.deref()))
+                })
+                .collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Zval::Str(s) => ast_str_text(s),
+        Zval::Double(d) => crate::vm::fmt::format_double_zero_frac(*d, 14),
+        _ => scalar_text(v),
+    }
+}
+/// `zend_ast_export_quoted_str`.
+fn ast_str_text(s: &ZStr) -> String {
+    if s.as_bytes().iter().any(|&c| c < b' ') {
+        format!("\"{}\"", ast_qstr(s.as_bytes(), b'"'))
+    } else {
+        format!("'{}'", ast_qstr(s.as_bytes(), b'\''))
+    }
+}
+fn ast_qstr(b: &[u8], quote: u8) -> String {
+    let mut o = String::new();
+    for &c in b {
+        if c < b' ' {
+            match c {
+                b'\n' => o.push_str("\\n"),
+                b'\r' => o.push_str("\\r"),
+                b'\t' => o.push_str("\\t"),
+                0x0c => o.push_str("\\f"),
+                0x0b => o.push_str("\\v"),
+                0x1b => o.push_str("\\e"),
+                _ => o.push_str(&format!(
+                    "\\0{}{}",
+                    (b'0' + c / 8) as char,
+                    (b'0' + c % 8) as char
+                )),
+            }
+        } else {
+            if c == quote || c == b'$' || c == b'\\' {
+                o.push('\\');
+            }
+            o.push(c as char);
+        }
+    }
+    o
 }
 /// `format_default_value`: scalars, enum cases, arrays (recursive), objects.
 fn format_value(v: &Zval) -> String {
@@ -3210,7 +3709,7 @@ fn visibility(f: u32) -> &'static str {
     }
 }
 /// `_parameter_string`.
-fn param_string(f: &Func, i: usize) -> String {
+fn param_string(vm: &mut Vm, f: &Func, i: usize) -> String {
     let Some(p) = f.params.get(i) else {
         return String::new();
     };
@@ -3236,8 +3735,8 @@ fn param_string(f: &Func, i: usize) -> String {
     if !required && !p.variadic {
         s.push_str(" = ");
         if f.is_user() {
-            match (&p.default, &p.default_text) {
-                (Some(e), text) => s.push_str(&default_text(e, None, text.as_deref())),
+            match &p.default {
+                Some(e) => s.push_str(&default_text(vm, e)),
                 _ => s.push_str("NULL"),
             }
         } else if let Some(Zval::Str(v)) = p.default.as_ref().and_then(|e| match e {
@@ -3248,6 +3747,9 @@ fn param_string(f: &Func, i: usize) -> String {
             s.push('"');
             s.push_str(&arginfo_escape(v));
             s.push('"');
+        } else if f.flags & acc::USER_ARG_INFO != 0 {
+            // `has_internal_arg_info` is false: there is no fetchable default
+            s.push_str("<default>");
         } else {
             // `UNKNOWN` has no arginfo `default_value` (gen_stub's
             // `hasProperDefaultValue`)
@@ -3358,7 +3860,7 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
         for i in 0..f.params.len() {
             s.push_str(indent);
             s.push_str("    ");
-            s.push_str(&param_string(f, i));
+            s.push_str(&param_string(vm, f, i));
             s.push('\n');
         }
         s.push_str(indent);
@@ -3854,7 +4356,7 @@ fn rp_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let i = get_param(&this(vm)).unwrap_or(0);
-    let s = param_string(&f, i);
+    let s = param_string(vm, &f, i);
     print_string(vm, s)
 }
 
@@ -4249,15 +4751,15 @@ fn fa_get_static_variables(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         for (i, s) in oa.statics.iter().enumerate() {
             // not run yet: the declared initializer is the current value;
             // `zend_hash_copy` addrefs, so a reference stays shared
+            // Not run yet: Zend's static table holds the folded value, or an
+            // unevaluated constant AST (which dumps as NULL) when the
+            // initializer needs run time (`new`, an undefined constant).
             let v = match storage.get(i) {
                 Some(v) if !v.is_undef() => v.clone(),
                 _ => match &s.init {
                     Some(e) => {
                         let scope = f.scope.map(crate::class::class_by_id);
-                        match vm.eval_const_expr(e, scope.as_ref(), scope.as_ref()) {
-                            Some(v) => v,
-                            None => Zval::Null,
-                        }
+                        fold_cexpr_scoped(vm, e, true, scope.as_ref()).unwrap_or(Zval::Null)
                     }
                     None => Zval::Null,
                 },
@@ -4377,13 +4879,58 @@ fn rp_get_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         },
         _ => None,
     };
-    match name.and_then(|n| vm.find_class(&n)) {
-        Some(c) => class_object(vm, c),
-        None => Zval::Null,
-    }
+    let Some(name) = name else {
+        return Zval::Null;
+    };
+    // `self`/`parent` resolve against the function's scope
+    let scope = get_func(&this(vm)).and_then(|f| f.scope.map(crate::class::class_by_id));
+    let lc = name.to_ascii_lowercase();
+    let ce = if lc.as_bytes() == b"self" {
+        match scope {
+            Some(s) => s,
+            None => {
+                vm.throw_error(
+                    "ReflectionException",
+                    "Parameter uses \"self\" as type but function is not a class member",
+                );
+                return Zval::Null;
+            }
+        }
+    } else if lc.as_bytes() == b"parent" {
+        let Some(s) = scope else {
+            vm.throw_error(
+                "ReflectionException",
+                "Parameter uses \"parent\" as type but function is not a class member",
+            );
+            return Zval::Null;
+        };
+        match s.parent.clone() {
+            Some(p) => p,
+            None => {
+                vm.throw_error(
+                    "ReflectionException",
+                    "Parameter uses \"parent\" as type although class does not have a parent",
+                );
+                return Zval::Null;
+            }
+        }
+    } else {
+        match vm.find_class(&name) {
+            Some(c) => c,
+            None => {
+                vm.throw_error(
+                    "ReflectionException",
+                    format!("Class \"{}\" does not exist", name.to_string_lossy()),
+                );
+                return Zval::Null;
+            }
+        }
+    };
+    class_object(vm, ce)
 }
 fn rp_allows_null(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    Zval::Bool(with_param(vm, |p| p.ty.as_ref().is_some_and(|t| t.allows_null())).unwrap_or(false))
+    // `!ZEND_TYPE_IS_SET(type) || ZEND_TYPE_ALLOW_NULL(type)`
+    Zval::Bool(with_param(vm, |p| p.ty.as_ref().is_none_or(|t| t.allows_null())).unwrap_or(false))
 }
 /// `ZEND_TYPE_PURE_MASK_WITHOUT_NULL`.
 fn pure_mask_without_null(t: &TypeDecl) -> u32 {
@@ -5545,7 +6092,11 @@ fn rconst_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    let Some((name, args)) = attr_value(vm) else {
+    let Some((name, _)) = attr_value(vm) else {
+        return Zval::Null;
+    };
+    // `zend_get_attribute_object` evaluates the arguments fresh each time
+    let Zval::Arr(args) = ra_args(vm, &mut []) else {
         return Zval::Null;
     };
     let (line, file) = data(&this(vm), |d| (d.attr_line, d.attr_file.clone()));
@@ -5610,12 +6161,14 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         let mut named = ZArray::new();
         for (k, v) in args.iter() {
             match k {
+                // a named argument binds its parameter slot (`named_params`
+                // entries are resolved the same way by the call machinery)
                 Key::Str(s) => match f.params.iter().position(|p| p.name.eq_ignore_ascii_case(s)) {
                     Some(i) => {
-                        while vals.len() < i {
+                        while vals.len() <= i {
                             vals.push(Zval::Undef);
                         }
-                        vals.push(v.deref());
+                        vals[i] = v.deref();
                     }
                     None => {
                         named.set(Key::Str(s.clone()), v.deref());
@@ -5650,11 +6203,38 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::Obj(o)
 }
+/// `format_default_value` over the unevaluated argument expression: an
+/// object literal prints `object(Class)`, everything else `zend_ast_export`.
+fn attr_arg_text(vm: &mut Vm, e: &crate::constexpr::CExpr) -> String {
+    use crate::constexpr::CExpr;
+    match e {
+        CExpr::Lit(Zval::Obj(o)) => format!("object({})", o.class_name().to_string_lossy()),
+        _ => cexpr_text(e, 0, Some(vm)),
+    }
+}
 fn ra_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some((name, _)) = attr_value(vm) else {
         return Zval::Null;
     };
-    print_string(vm, format!("Attribute [ {} ]", name.to_string_lossy()))
+    let exprs = data(&this(vm), |d| d.attr.clone()).map(|x| x.1);
+    let mut s = format!("Attribute [ {} ]", name.to_string_lossy());
+    match &exprs {
+        Some(e) if !e.is_empty() => {
+            s.push_str(&format!(" {{\n  - Arguments [{}] {{\n", e.len()));
+            for (i, (n, a)) in e.iter().enumerate() {
+                s.push_str(&format!("    Argument #{i} [ "));
+                if let Some(n) = n {
+                    s.push_str(&n.to_string_lossy());
+                    s.push_str(" = ");
+                }
+                s.push_str(&attr_arg_text(vm, a));
+                s.push_str(" ]\n");
+            }
+            s.push_str("  }\n}\n");
+        }
+        _ => s.push('\n'),
+    }
+    print_string(vm, s)
 }
 
 pub static REFLECTION: BuiltinClass = BuiltinClass {

@@ -167,7 +167,7 @@ fn items(s: &mut Vec<u8>, its: &[Option<ArrayItem>], ind: usize) {
     }
 }
 
-fn binop_info(op: BinOp) -> (&'static str, i32, i32, i32) {
+pub(crate) fn binop_info(op: BinOp) -> (&'static str, i32, i32, i32) {
     match op {
         BinOp::Add => (" + ", 200, 200, 201),
         BinOp::Sub => (" - ", 200, 200, 201),

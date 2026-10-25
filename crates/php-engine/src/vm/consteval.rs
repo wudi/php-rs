@@ -19,7 +19,7 @@ impl Vm {
         called: Option<&Rc<ClassEntry>>,
     ) -> Option<Rc<ClassEntry>> {
         match c {
-            CClass::Named(n) => self.lookup_class_or_error(n),
+            CClass::Named { name, .. } => self.lookup_class_or_error(name),
             CClass::SelfRef => match scope {
                 Some(s) => Some(s.clone()),
                 None => {
@@ -85,7 +85,7 @@ impl Vm {
                 };
                 // the written class name appears in the error message
                 let written = match class {
-                    CClass::Named(w) => w.clone(),
+                    CClass::Named { name, .. } => name.clone(),
                     CClass::SelfRef => ZStr::from("self"),
                     CClass::Parent => ZStr::from("parent"),
                     CClass::Static => ZStr::from("static"),
