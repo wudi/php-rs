@@ -1605,9 +1605,23 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         silent: bool,
     ) -> Option<Zval> {
+        let class = ce.name.clone();
+        self.class_constant_named(ce, &class, name, scope, silent)
+    }
+
+    /// `zend_get_class_constant_ex`: the "Undefined constant" message prints
+    /// the *written* class name, so `self::X` says `self`, not the class.
+    pub(crate) fn class_constant_named(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        class: &ZStr,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+        silent: bool,
+    ) -> Option<Zval> {
         let Some(c) = ce.consts.get(name).cloned() else {
             let mut m = b"Undefined constant ".to_vec();
-            m.extend_from_slice(&ce.name);
+            m.extend_from_slice(class.as_bytes());
             m.extend_from_slice(b"::");
             m.extend_from_slice(name);
             self.throw_error_bytes("Error", &m);

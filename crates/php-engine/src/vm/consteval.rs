@@ -83,7 +83,14 @@ impl Vm {
                     ));
                     return None;
                 };
-                self.class_constant_scoped(&ce, &n, scope, false)?
+                // the written class name appears in the error message
+                let written = match class {
+                    CClass::Named(w) => w.clone(),
+                    CClass::SelfRef => ZStr::from("self"),
+                    CClass::Parent => ZStr::from("parent"),
+                    CClass::Static => ZStr::from("static"),
+                };
+                self.class_constant_named(&ce, &written, &n, scope, false)?
             }
             CExpr::ClassName(c) => {
                 let ce = self.cclass(c, scope, called)?;
