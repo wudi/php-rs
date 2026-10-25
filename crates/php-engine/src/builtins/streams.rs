@@ -227,19 +227,8 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             temp_mode(&mode)
         }
     } else {
-        // user wrappers get the mode verbatim; their registration name is
-        // always longer than one character
-        let scheme_len = lower
-            .windows(3)
-            .position(|w| w == b"://")
-            .filter(|&n| n > 1);
-        let user = scheme_len.and_then(|n| {
-            vm.ext
-                .user_wrappers
-                .iter()
-                .find(|(p, _)| p.as_bytes() == &lower[..n])
-                .map(|(_, c)| c.clone())
-        });
+        // user wrappers get the mode verbatim
+        let user = path_scheme(&path).and_then(|s| user_wrapper_for(vm, s));
         if user.is_some() {
             (true, true)
         } else {
@@ -821,16 +810,9 @@ pub(crate) fn open_wrapper_as(
             mode,
         ));
     }
-    if let Some(scheme_end) = lower.windows(3).position(|w| w == b"://") {
-        let scheme = &lower[..scheme_end];
+    if let Some(scheme) = path_scheme(path) {
         // stream_wrapper_register()'s class: userspace.c:user_wrapper_opener
-        if let Some(class) = vm
-            .ext
-            .user_wrappers
-            .iter()
-            .find(|(p, _)| p.as_bytes() == scheme)
-            .map(|(_, c)| c.clone())
-        {
+        if let Some(class) = user_wrapper_for(vm, scheme) {
             return open_user(vm, path, mode, &class, readable, writable, fname, ctx);
         }
     }
@@ -978,15 +960,35 @@ fn attach_user_res(z: &Zval) {
     }
 }
 
-/// The class a registered wrapper scheme names, if any.
+/// The scheme a path names, with its length, or None when the path is not a
+/// URL. Mirrors the scan at streams.c:2022: alnum/`+`/`-`/`.` then `://`.
+pub(crate) fn path_scheme(path: &[u8]) -> Option<&[u8]> {
+    let n = path
+        .iter()
+        .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))?;
+    (n > 1 && path[n..].starts_with(b"://")).then(|| &path[..n])
+}
+
+/// A registered user wrapper's class for `path`. `php_stream_locate_url_wrapper`
+/// looks the scheme up verbatim, then lowercased (streams.c:2035), so a
+/// `stream_wrapper_register("SPLtest", ...)` is found only by that exact case.
 pub fn user_wrapper_class(vm: &Vm, path: &[u8]) -> Option<ZStr> {
-    let lower = path.to_ascii_lowercase();
-    let end = lower.windows(3).position(|w| w == b"://")?;
-    let scheme = &lower[..end];
+    user_wrapper_for(vm, path_scheme(path)?)
+}
+
+/// The class registered for `scheme`, exact match first, then lowercased.
+pub(crate) fn user_wrapper_for(vm: &Vm, scheme: &[u8]) -> Option<ZStr> {
+    let lower = scheme.to_ascii_lowercase();
     vm.ext
         .user_wrappers
         .iter()
         .find(|(p, _)| p.as_bytes() == scheme)
+        .or_else(|| {
+            vm.ext
+                .user_wrappers
+                .iter()
+                .find(|(p, _)| p.as_bytes() == lower.as_slice())
+        })
         .map(|(_, c)| c.clone())
 }
 
