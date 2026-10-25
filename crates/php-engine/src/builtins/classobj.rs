@@ -212,8 +212,18 @@ fn get_mangled_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     // `zend_get_properties_no_lazy_init` uses the std properties table, not
-    // `get_properties_for` (which is what an array cast goes through).
-    Zval::arr(vm.object_std_props(&o, false))
+    // `get_properties_for` (which is what an array cast goes through), and
+    // `zend_proptable_to_symtable` turns a numeric name into an int key.
+    let props = vm.object_std_props(&o, false);
+    let mut out = ZArray::with_capacity(props.len());
+    for (k, v) in props.iter() {
+        let k = match k {
+            Key::Str(s) => Key::from_zstr(s),
+            k => k.clone(),
+        };
+        out.set(k, v.clone());
+    }
+    Zval::arr(out)
 }
 
 fn get_class_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
