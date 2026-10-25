@@ -786,6 +786,7 @@ pub(crate) fn open_wrapper_as(
             .truncate(mode.starts_with(b"w"))
             .create(mode.starts_with(b"w") || mode.starts_with(b"a"));
         let f = opts.open(std::ffi::OsStr::from_bytes(&rest)).ok()?;
+        vm.ext.stat_cache.clear();
         return Some(Opened::new(
             StreamData::File(f),
             Some("plainfile"),
@@ -821,12 +822,16 @@ pub(crate) fn open_wrapper_as(
             .create(mode.starts_with(b"w") || mode.starts_with(b"a") || mode.starts_with(b"c"));
     }
     match opts.open(std::ffi::OsStr::from_bytes(&plain)) {
-        Ok(f) => Some(Opened::new(
-            StreamData::File(f),
-            Some("plainfile"),
-            "STDIO",
-            mode,
-        )),
+        Ok(f) => {
+            // plain_wrapper.c:415: mtime/ctime may have changed
+            vm.ext.stat_cache.clear();
+            Some(Opened::new(
+                StreamData::File(f),
+                Some("plainfile"),
+                "STDIO",
+                mode,
+            ))
+        }
         Err(e) => {
             let text = if path.len() >= 1023 {
                 // expand_filepath rejects MAXPATHLEN-1 with EINVAL (zend_virtual_cwd.c:1022)

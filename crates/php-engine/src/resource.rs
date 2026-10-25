@@ -828,7 +828,12 @@ impl Stream {
                 Some(n) => Some(n),
                 None => None,
             },
-            StreamData::File(f) => os_write(f.write_all(data), vm),
+            StreamData::File(f) => {
+                // plain_wrapper.c:1209: mtime and ctime got changed
+                let r = os_write(f.write_all(data), vm);
+                vm.ext.stat_cache.clear();
+                r
+            }
             StreamData::Stdout | StreamData::Output => {
                 vm.output_write(data);
                 Some(data.len())
