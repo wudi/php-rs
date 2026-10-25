@@ -544,33 +544,147 @@ fn array_walk_impl(vm: &mut Vm, args: &mut [Zval], recursive: bool) -> Zval {
     let Some(call) = prepare_cb(vm, &arg(args, 1)) else {
         return Zval::Null;
     };
-    walk(vm, &r, &call, &extra, recursive);
+    walk(vm, &r, &call, &extra, recursive, &mut Vec::new());
     Zval::Bool(true)
 }
 
-fn walk(vm: &mut Vm, r: &ZRef, call: &crate::vm::Call, extra: &Option<Zval>, recursive: bool) {
-    let keys: Vec<Key> = match &*r.borrow() {
-        Zval::Arr(a) => a.keys().cloned().collect(),
-        Zval::Obj(o) => {
-            let a = vm.object_to_array(o, false);
-            a.keys().cloned().collect()
+/// The element's own slot as a reference (`ZVAL_MAKE_REF`, array.c:1546).
+/// Object keys are the mangled property names, like the property hash.
+fn elem_ref(r: &ZRef, k: &Key) -> Option<ZRef> {
+    let obj = match &*r.borrow() {
+        Zval::Obj(o) => Some(o.clone()),
+        _ => None,
+    };
+    if let Some(o) = obj {
+        let ce = o.ce().clone();
+        if let Key::Str(kn) = k {
+            let slot = ce
+                .slots
+                .iter()
+                .position(|p| crate::vm::objects::mangle_prop_name(p).as_bytes() == kn.as_bytes());
+            if let Some(i) = slot {
+                let mut props = o.props.borrow_mut();
+                if props[i].is_undef() {
+                    return None;
+                }
+                let r = crate::vm::make_ref(&mut props[i]);
+                // a typed property reference carries its type source
+                // (array.c:1533)
+                if ce.slots[i].ty.is_some() {
+                    r.0.sources.borrow_mut().push(ce.slots[i].clone());
+                }
+                return Some(r);
+            }
         }
+        let mut d = o.dyn_props.borrow_mut();
+        let d = d.as_mut()?;
+        let slot = d.get_mut(k)?;
+        return Some(crate::vm::make_ref(slot));
+    }
+    let mut v = r.borrow_mut();
+    let Zval::Arr(a) = &mut *v else { return None };
+    let a = Rc::make_mut(a);
+    Some(crate::vm::make_ref(a.get_mut(k)?))
+}
+
+/// Position of `k` in the table currently behind `r`, or None when it is gone.
+fn key_pos(r: &ZRef, k: &Key) -> Option<usize> {
+    match &*r.borrow() {
+        Zval::Arr(a) => a.find_pos(k),
+        Zval::Obj(o) => {
+            let ce = o.ce().clone();
+            if let Key::Str(kn) = k {
+                if let Some(i) = ce.slots.iter().position(|p| {
+                    crate::vm::objects::mangle_prop_name(p).as_bytes() == kn.as_bytes()
+                }) {
+                    return Some(i);
+                }
+            }
+            let d = o.dyn_props.borrow();
+            let d = d.as_ref()?;
+            d.find_pos(k)
+        }
+        _ => None,
+    }
+}
+
+/// Live slot at or after `p` in the table behind `r` (a hash iterator's
+/// `pos`), plus the key and the table identity.
+fn slot_at(r: &ZRef, p: usize) -> Option<(Key, usize)> {
+    match &*r.borrow() {
+        Zval::Arr(a) => {
+            let p = a.valid_pos(p);
+            a.entry_at(p).map(|(k, _)| (k.clone(), p))
+        }
+        Zval::Obj(o) => {
+            let a = {
+                let ce = o.ce().clone();
+                let mut out = ZArray::with_capacity(ce.slots.len());
+                for info in &ce.slots {
+                    if o.props.borrow()[info.slot as usize].is_undef() {
+                        continue;
+                    }
+                    out.set(
+                        Key::Str(crate::vm::objects::mangle_prop_name(info)),
+                        Zval::Null,
+                    );
+                }
+                if let Some(d) = o.dyn_props.borrow().as_ref() {
+                    for (k, _) in d.iter() {
+                        out.set(k.clone(), Zval::Null);
+                    }
+                }
+                out
+            };
+            let p = a.valid_pos(p);
+            a.entry_at(p).map(|(k, _)| (k.clone(), p))
+        }
+        _ => None,
+    }
+}
+
+fn walk(
+    vm: &mut Vm,
+    r: &ZRef,
+    call: &crate::vm::Call,
+    extra: &Option<Zval>,
+    recursive: bool,
+    stack: &mut Vec<usize>,
+) {
+    // array.c:1610: `pos` is a hash iterator slot, so a callback that
+    // replaces or shrinks the table resumes from the same slot
+    let depth = match &*r.borrow() {
+        Zval::Arr(a) => Some(Rc::as_ptr(a) as usize),
+        Zval::Obj(_) => None,
         _ => return,
     };
-    for k in keys {
-        // reference to the element
-        let er = {
-            let mut v = r.borrow_mut();
-            let Zval::Arr(a) = &mut *v else { return };
-            let a = Rc::make_mut(a);
-            let Some(slot) = a.get_mut(&k) else { continue };
-            crate::vm::make_ref(slot)
-        };
+    stack.extend(depth);
+    let mut pos = 0usize;
+    // the table the iterator position belongs to; a replaced table gets a
+    // fresh iterator positioned at its internal pointer
+    let mut table = match &*r.borrow() {
+        Zval::Arr(a) => Rc::as_ptr(a) as usize,
+        _ => 0,
+    };
+    loop {
+        let Some((k, p)) = slot_at(r, pos) else { break };
+        pos = p + 1;
+        let Some(er) = elem_ref(r, &k) else { continue };
+        // elem_ref may have split the table (copy-on-write), so take the
+        // identity we are iterating after it
+        if let Zval::Arr(a) = &*r.borrow() {
+            table = Rc::as_ptr(a) as usize;
+        }
         if recursive {
-            if let Zval::Arr(_) = er.get() {
-                walk(vm, &er, call, extra, true);
+            if let Zval::Arr(a) = er.get() {
+                // the nested table may be one of our ancestors (array.c:1567)
+                if stack.contains(&(Rc::as_ptr(&a) as usize)) {
+                    vm.throw_error("Error", "Recursion detected");
+                    break;
+                }
+                walk(vm, &er, call, extra, true, stack);
                 if vm.exception.is_some() {
-                    return;
+                    break;
                 }
                 continue;
             }
@@ -580,7 +694,25 @@ fn walk(vm: &mut Vm, r: &ZRef, call: &crate::vm::Call, extra: &Option<Zval>, rec
             cargs.push(e.clone());
         }
         if vm.invoke_call(clone_call(call), cargs).is_none() && vm.exception.is_some() {
-            return;
+            break;
+        }
+        // a non-array/object is an error (array.c:1621)
+        match &*r.borrow() {
+            Zval::Arr(a) => {
+                let p = Rc::as_ptr(a) as usize;
+                if p != table {
+                    table = p;
+                    stack.push(p);
+                    // a fresh table hands the iterator its internal pointer
+                    // (zend_hash_iterator_pos_ex, zend_hash.c:626)
+                    pos = a.ip();
+                }
+            }
+            Zval::Obj(_) => {}
+            _ => {
+                vm.type_error("Iterated value is no longer an array or object");
+                break;
+            }
         }
     }
 }

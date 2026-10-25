@@ -578,6 +578,13 @@ impl Vm {
                         && func.params.last().is_some_and(|p| p.by_ref)
                 }
             };
+        // ZEND_SEND_VAR_NO_REF / _EX: a temporary reaching a by-ref parameter
+        // is wrapped in a reference with a Notice instead of an Error
+        // (zend_vm_def.h:4988, 5019)
+        let no_ref = op.code == Opcode::SendVarEx
+            && op.ext & SEND_FROM_CALL == 0
+            && by_ref
+            && !pidx.is_some_and(|i| func.arg_prefer_ref(i));
         let v = match op.code {
             Opcode::SendVal => {
                 let v = self.rd(fi, op.op1);
@@ -632,7 +639,12 @@ impl Vm {
                         },
                         o => match self.rd_raw(fi, o) {
                             Zval::Ref(r) => Zval::Ref(r),
-                            v => Zval::Ref(ZRef::new(v)),
+                            v => {
+                                if no_ref {
+                                    self.notice("Only variables should be passed by reference");
+                                }
+                                Zval::Ref(ZRef::new(v))
+                            }
                         },
                     }
                 } else {
@@ -1130,9 +1142,9 @@ impl Vm {
             } else {
                 continue;
             };
-            if p.by_ref {
-                continue;
-            }
+            // by-ref args are still type-checked (ZPP derefs them), but the
+            // coerced value must not replace the referenced slot
+            let by_ref = p.by_ref;
             // per-arg ZPP overrides (strtr's frameless forms, the raw-"zz"
             // hash_equals): the native side declares them, vm only applies
             let over = crate::builtins::zpp_arg_override(func, i + 1, n);
@@ -1155,7 +1167,8 @@ impl Vm {
             // below reads it
             let v = self.frames[idx].args[i].clone();
             match self.coerce_arg(&v, t, strict, true, func, i + 1, declared) {
-                Some(nv) => self.frames[idx].args[i] = nv,
+                Some(nv) if !by_ref => self.frames[idx].args[i] = nv,
+                Some(_) => {}
                 None => return false,
             }
         }
