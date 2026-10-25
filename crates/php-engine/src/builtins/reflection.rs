@@ -88,6 +88,8 @@ struct Data {
     /// `attribute_reference`: line and file the attribute is declared at
     attr_line: u32,
     attr_file: Option<ZStr>,
+    /// `attribute_reference.target`: `ZEND_ATTRIBUTE_TARGET_*`
+    attr_target: u32,
     /// `intern->obj`: the closure instance being reflected
     obj: Option<ZObj>,
     /// `intern->ce`: the class a reflected method was looked up on
@@ -361,9 +363,99 @@ fn scalar_parts(m: u32) -> u32 {
 fn named_type(vm: &mut Vm, ty: &TypeDecl) -> Zval {
     type_object(vm, ty, true)
 }
-fn attrs(vm: &mut Vm, xs: &[AttrDecl], file: Option<&ZStr>) -> Zval {
+/// `ZEND_ATTRIBUTE_TARGET_*`
+pub(crate) mod target {
+    pub const CLASS: u32 = 1 << 0;
+    pub const FUNCTION: u32 = 1 << 1;
+    pub const METHOD: u32 = 1 << 2;
+    pub const PROPERTY: u32 = 1 << 3;
+    pub const CLASS_CONST: u32 = 1 << 4;
+    pub const PARAMETER: u32 = 1 << 5;
+    pub const CONST: u32 = 1 << 6;
+}
+
+/// `zend_get_attribute_target_names`.
+pub(crate) fn target_names(flags: u32) -> String {
+    [
+        "class",
+        "function",
+        "method",
+        "property",
+        "class constant",
+        "parameter",
+        "constant",
+    ]
+    .iter()
+    .enumerate()
+    .filter(|(i, _)| flags & (1 << i) != 0)
+    .map(|(_, n)| *n)
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// `reflect_attributes`: the `?string $name` / `int $flags` filter of every
+/// `getAttributes()` method, then `reflection_attribute_factory`.
+fn attrs(vm: &mut Vm, args: &[Zval], xs: &[AttrDecl], file: Option<&ZStr>, tgt: u32) -> Zval {
+    let mut name = match arg(args, 0) {
+        Zval::Str(s) => Some(s.to_ascii_lowercase()),
+        Zval::Null => None,
+        v => {
+            vm.arg_error(
+                "TypeError",
+                1,
+                &format!("must be of type ?string, {} given", v.value_name()),
+            );
+            return Zval::Null;
+        }
+    };
+    let flags = match arg(args, 1) {
+        Zval::Long(l) => l,
+        Zval::Null => 0,
+        v => {
+            vm.arg_error(
+                "TypeError",
+                2,
+                &format!("must be of type int, {} given", v.value_name()),
+            );
+            return Zval::Null;
+        }
+    };
+    const IS_INSTANCEOF: i64 = 1 << 1;
+    if flags & !IS_INSTANCEOF != 0 {
+        vm.arg_value_error(2, "must be a valid attribute filter flag");
+        return Zval::Null;
+    }
+    let mut base = None;
+    if let Some(n) = &name
+        && flags & IS_INSTANCEOF != 0
+    {
+        let Some(ce) = vm.find_class(n.as_bytes()) else {
+            if vm.exception.is_none() {
+                vm.plain_error(format!("Class \"{}\" not found", n.to_string_lossy()));
+            }
+            return Zval::Null;
+        };
+        base = Some(ce);
+        name = None;
+    }
     let mut out = ZArray::new();
     for a in xs {
+        if let Some(n) = &name
+            && a.name.to_ascii_lowercase().as_bytes() != n.as_bytes()
+        {
+            continue;
+        }
+        if let Some(base) = &base {
+            let Some(ce) = vm.find_class(a.name.as_bytes()) else {
+                if vm.exception.is_some() {
+                    return Zval::Null;
+                }
+                continue;
+            };
+            if !ce.instance_of(base) {
+                continue;
+            }
+        }
         let Some(o) = reflection_object(vm, b"reflectionattribute") else {
             continue;
         };
@@ -385,6 +477,7 @@ fn attrs(vm: &mut Vm, xs: &[AttrDecl], file: Option<&ZStr>) -> Zval {
             d.attr = Some((a.name.clone(), Rc::new(args)));
             d.attr_line = a.line;
             d.attr_file = file.cloned();
+            d.attr_target = tgt;
         });
         out.push(Zval::Obj(o));
     }
@@ -899,13 +992,13 @@ fn rcc_get_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     };
     vm.const_value(&ce, &k).unwrap_or(Zval::Null)
 }
-fn rcc_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(xs) = k_with(vm, |_, k| k.attrs.clone()) else {
         return empty();
     };
     // a class constant's attributes use the declaring class's file
     let file = k_with(vm, |ce, _| ce.filename.clone()).flatten();
-    attrs(vm, &xs, file.as_ref())
+    attrs(vm, args, &xs, file.as_ref(), target::CLASS_CONST)
 }
 
 fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1180,10 +1273,10 @@ fn rc_is_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 }
-fn rc_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     get_class(&this(vm)).map_or_else(empty, |ce| {
         let file = ce.filename.clone();
-        attrs(vm, &ce.attrs, file.as_ref())
+        attrs(vm, args, &ce.attrs, file.as_ref(), target::CLASS)
     })
 }
 
@@ -1492,11 +1585,18 @@ fn doc_comment(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         .map(Zval::Str)
         .unwrap_or(Zval::Bool(false))
 }
-fn fa_attrs(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     get_func(&this(vm)).map_or_else(empty, |f| {
         // internal functions have no filename: the trace keeps `[internal function]`
         let file = f.op_array().map(|oa| oa.filename.clone());
-        attrs(vm, &f.attrs, file.as_ref())
+        // a scoped non-closure is a method, everything else a function
+        let tgt = match f.scope {
+            Some(_) if f.flags & (acc::CLOSURE | acc::FAKE_CLOSURE) != acc::CLOSURE => {
+                target::METHOD
+            }
+            _ => target::FUNCTION,
+        };
+        attrs(vm, args, &f.attrs, file.as_ref(), tgt)
     })
 }
 fn rm_vis(vm: &mut Vm, bit: u32) -> Zval {
@@ -1633,9 +1733,11 @@ fn rp_optional(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let required = get_func(&this(vm)).map_or(0, |f| f.required as usize);
     Zval::Bool(get_param(&this(vm)).is_some_and(|i| i >= required))
 }
-fn rp_attrs(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let file = get_func(&this(vm)).and_then(|f| f.op_array().map(|oa| oa.filename.clone()));
-    with_param(vm, |p| p.attrs.clone()).map_or_else(empty, |a| attrs(vm, &a, file.as_ref()))
+    with_param(vm, |p| p.attrs.clone()).map_or_else(empty, |a| {
+        attrs(vm, args, &a, file.as_ref(), target::PARAMETER)
+    })
 }
 fn rp_declaring_function(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
@@ -2056,10 +2158,10 @@ fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         }
     }
 }
-fn rprop_attrs(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     get_prop(&this(vm)).map_or_else(empty, |p| {
         let file = crate::class::class_by_id(p.ce).filename.clone();
-        attrs(vm, &p.attrs, file.as_ref())
+        attrs(vm, args, &p.attrs, file.as_ref(), target::PROPERTY)
     })
 }
 /// `reflection_property_get_effective_prop`: an object of a subclass sees its
@@ -5368,7 +5470,7 @@ fn rconst_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         ),
     )
 }
-fn rconst_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rconst_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(c) = rconst_entry(vm) else {
         return empty();
     };
@@ -5382,7 +5484,7 @@ fn rconst_get_attributes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             line: 0,
         });
     }
-    attrs(vm, &list, c.filename.as_ref())
+    attrs(vm, args, &list, c.filename.as_ref(), target::CONST)
 }
 
 fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -5391,8 +5493,56 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     };
     let (line, file) = data(&this(vm), |d| (d.attr_line, d.attr_file.clone()));
     let Some(ce) = vm.find_class(&name) else {
+        if vm.exception.is_none() {
+            vm.plain_error(format!(
+                "Attribute class \"{}\" not found",
+                name.to_string_lossy()
+            ));
+        }
         return Zval::Null;
     };
+    // `zend_attribute_attribute_get_flags`: `#[Attribute]`'s own `$flags`
+    let Some(marker) = ce
+        .attrs
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(b"Attribute"))
+    else {
+        vm.plain_error(format!(
+            "Attempting to use non-attribute class \"{}\" as attribute",
+            name.to_string_lossy()
+        ));
+        return Zval::Null;
+    };
+    let flags = match marker.args.first().map(|(_, e)| e) {
+        None => 127,
+        Some(e) => match vm.eval_const_expr(e, Some(&ce), None) {
+            Some(Zval::Long(l)) => {
+                if l & !127 != 0 {
+                    vm.plain_error("Invalid attribute flags specified");
+                    return Zval::Null;
+                }
+                l as u32
+            }
+            Some(v) => {
+                vm.plain_error(format!(
+                    "Attribute::__construct(): Argument #1 ($flags) must be of type int, {} given",
+                    v.value_name()
+                ));
+                return Zval::Null;
+            }
+            None => return Zval::Null,
+        },
+    };
+    let tgt = data(&this(vm), |d| d.attr_target);
+    if tgt & flags == 0 {
+        vm.plain_error(format!(
+            "Attribute \"{}\" cannot target {} (allowed targets: {})",
+            name.to_string_lossy(),
+            target_names(tgt),
+            target_names(flags)
+        ));
+        return Zval::Null;
+    }
     let Some(o) = vm.instantiate(&ce) else {
         return Zval::Null;
     };
