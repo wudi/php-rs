@@ -171,6 +171,13 @@ fn unshare_ref(v: &Zval) -> Zval {
     v.clone()
 }
 
+/// A value copied out of a bucket for a *new* table: a reference the source
+/// table alone holds is unwrapped, as `zend_array_dup_value` does
+/// (zend_hash.c:2314). The source keeps its reference.
+pub fn unref_copy(v: &Zval) -> Zval {
+    unshare_ref(v)
+}
+
 impl Default for ZArray {
     fn default() -> Self {
         ZArray::new()

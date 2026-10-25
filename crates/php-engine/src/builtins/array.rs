@@ -154,12 +154,14 @@ fn array_merge(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     for a in args.iter() {
         if let Zval::Arr(a) = a.deref() {
             for (k, v) in a.iter() {
+                // array.c:4165: a lone reference in the source is unwrapped
+                let v = crate::array::unref_copy(v);
                 match k {
                     Key::Int(_) => {
-                        out.push(v.clone());
+                        out.push(v);
                     }
                     k => {
-                        out.set(k.clone(), v.clone());
+                        out.set(k.clone(), v);
                     }
                 }
             }
@@ -268,6 +270,12 @@ fn replace_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec
     seen.push(me);
     let mut ok = true;
     for (k, v) in src.iter() {
+        // array.c:4214: zval_add_ref on the source entry, so a lone reference
+        // is shared rather than unwrapped... unless it is not an array
+        let v = match (dst.get(k).map(|x| x.deref()), v.deref()) {
+            (_, Zval::Arr(_)) => v.clone(),
+            _ => crate::array::unref_copy(v),
+        };
         match (dst.get(k).map(|x| x.deref()), v.deref()) {
             (Some(Zval::Arr(d)), Zval::Arr(s)) => {
                 let mut d = (*d).clone();
