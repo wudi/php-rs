@@ -190,14 +190,17 @@ fn zlib_decode(input: &[u8], encoding: i64, max_len: usize) -> Result<Vec<u8>, &
     if input.is_empty() {
         return Err(z_error(z::Z_DATA_ERROR));
     }
+    let mut inbuf = input.to_vec();
+    inbuf.push(0);
     loop {
         let mut st = ZStream::new(true);
         let status = st.init_inflate(encoding as i32);
         if status != z::Z_OK {
             return Err(z_error(status));
         }
-        st.z.next_in = input.as_ptr() as *mut u8;
-        st.z.avail_in = input.len() as u32;
+        // zlib.c:461: the input must be zero terminated and counts one extra byte
+        st.z.next_in = inbuf.as_ptr() as *mut u8;
+        st.z.avail_in = inbuf.len() as u32;
         let mut size = if max_len != 0 && max_len < input.len() {
             max_len
         } else {
@@ -587,11 +590,13 @@ fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     const CHUNK: usize = 8192;
     let mut out = vec![0u8; input.len().max(CHUNK)];
     let mut used = 0usize;
+    with_ctx(&o, |c| {
+        c.st.z.next_in = input.as_ptr() as *mut u8;
+        c.st.z.avail_in = input.len() as u32;
+    });
     loop {
         let avail_out = out.len() - used;
         let r = with_ctx(&o, |c| {
-            c.st.z.next_in = input.as_ptr() as *mut u8;
-            c.st.z.avail_in = input.len() as u32;
             c.st.z.next_out = unsafe { out.as_mut_ptr().add(used) };
             c.st.z.avail_out = avail_out as u32;
             let status = unsafe { z::inflate(&mut c.st.z, flush) };
@@ -670,14 +675,16 @@ fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let mut out = vec![0u8; buffer_size_guess(input.len()).max(64)];
     let mut used = 0usize;
+    with_ctx(&o, |c| {
+        c.st.z.next_in = input.as_ptr() as *mut u8;
+        c.st.z.avail_in = input.len() as u32;
+    });
     loop {
         if used == out.len() {
             out.resize(out.len() + 64, 0);
         }
         let avail_out = out.len() - used;
         let r = with_ctx(&o, |c| {
-            c.st.z.next_in = input.as_ptr() as *mut u8;
-            c.st.z.avail_in = input.len() as u32;
             c.st.z.next_out = unsafe { out.as_mut_ptr().add(used) };
             c.st.z.avail_out = avail_out as u32;
             let status = unsafe { z::deflate(&mut c.st.z, flush) };
