@@ -1451,6 +1451,16 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be greater than or equal to 0");
         return Zval::Bool(false);
     }
+    if let StreamData::User(us) = &mut s.data {
+        // userspace.c:943: the support test is just whether stream_truncate
+        // exists, so a missing method gets ftruncate's own warning
+        if !us.has_method("stream_truncate") {
+            drop(s);
+            vm.warn("ftruncate(): Can't truncate this stream!");
+            return Zval::Bool(false);
+        }
+        return Zval::Bool(us.set_truncation(vm, size));
+    }
     if matches!(s.data, StreamData::Net(_)) {
         drop(s);
         vm.warn("ftruncate(): Can't truncate this stream!");
@@ -1775,6 +1785,12 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if let Some(wd) = &s.wrapper_data {
         for (k, val) in wd.iter() {
             a.set(Key::from_zstr(k), val.clone());
+        }
+    }
+    // userspace.c:360: a user wrapper's stream carries the wrapper object
+    if let StreamData::User(us) = &s.data {
+        if let Some(o) = us.obj.borrow().clone() {
+            a.set(Key::from("wrapper_data"), Zval::Obj(o));
         }
     }
     if let Some(w) = s.wrapper_type {

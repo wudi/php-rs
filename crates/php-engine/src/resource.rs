@@ -966,14 +966,18 @@ impl Stream {
             if us.no_seek {
                 return false;
             }
-            let abs = match whence {
-                1 => self.position.wrapping_add(offset),
-                _ => offset,
-            };
+            // streams.c:1428: a relative seek became absolute before the op
             return match us.seek(vm, abs, whence) {
                 Some(p) => {
                     self.position = p;
                     self.eof = false;
+                    // streams.c:1451: the successful seek clears eof, ours
+                    // caches the wrapper's answer on the data too
+                    us.eof = false;
+                    // streams.c:1451: a successful seek drops the read buffer
+                    self.rbuf.clear();
+                    self.readpos = 0;
+                    self.writepos = 0;
                     true
                 }
                 None => {
@@ -1027,8 +1031,8 @@ impl Stream {
         if self.position < 0 {
             return None; // the last seek failed: php reports -1/false
         }
-        if let StreamData::Net(_) = self.data {
-            // a socket has no seek op, but streams.c tracks its position
+        if matches!(self.data, StreamData::Net(_) | StreamData::User(_)) {
+            // no seek op to ask: streams.c tracks stream->position itself
             return Some(self.position as u64);
         }
         if let StreamData::Memory {

@@ -827,6 +827,12 @@ fn stream_set_blocking(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    // a user-space stream forwards it to stream_set_option(BLOCKING, ...)
+    // (userspace.c:900)
+    if let StreamData::User(us) = &mut s.data {
+        let ok = us.set_option(vm, 1, block as i64, None);
+        return Zval::Bool(ok);
+    }
     if let StreamData::Net(n) = &mut s.data {
         n.blocked = block;
     } else if let Some(fd) = s.as_raw_fd() {
@@ -858,6 +864,10 @@ fn stream_set_timeout(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    if let StreamData::User(us) = &mut s.data {
+        // userspace.c:1001: READ_TIMEOUT passes tv_sec and tv_usec
+        return Zval::Bool(us.set_option(vm, 4, secs + usecs / 1_000_000, Some(usecs % 1_000_000)));
+    }
     let StreamData::Net(n) = &mut s.data else {
         return Zval::Bool(false);
     };

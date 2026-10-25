@@ -245,9 +245,39 @@ impl UserStream {
                 None
             }
             Called::Value(v) if !Self::truthy(&v) => None,
-            Called::Value(Zval::Resource(r)) => match &*r.kind.borrow() {
-                crate::resource::ResourceKind::Stream(s) => s.as_raw_fd().map(|fd| fd as i32),
-                _ => None,
+            // userspace.c:1443: returning the wrapper's own stream is refused
+            Called::Value(Zval::Resource(r)) if self.res.ptr_eq(&Rc::downgrade(&r)) => {
+                let f = vm.current_function_name();
+                vm.warn(format!(
+                    "{f}(): {class}::stream_cast must not return itself",
+                    class = class.to_string_lossy()
+                ));
+                None
+            }
+            // the returned stream may be the one whose kind is borrowed
+            Called::Value(Zval::Resource(r)) => match r.kind.try_borrow_mut() {
+                Ok(mut k) => match &mut *k {
+                    crate::resource::ResourceKind::Stream(s) => match &mut s.data {
+                        // userspace.c:1453: casting a returned user stream
+                        // recurses into its own stream_cast
+                        crate::resource::StreamData::User(us2) => {
+                            let fd = us2.cast(vm, castas);
+                            if fd.is_none() {
+                                // cast.c:316: the recursive cast runs with
+                                // show_err, so its failure is reported too
+                                let label = s.stream_type.clone();
+                                let f = vm.current_function_name();
+                                vm.warn(format!(
+                                    "{f}(): Cannot represent a stream of type {label} as a select()able descriptor"
+                                ));
+                            }
+                            fd
+                        }
+                        _ => s.as_raw_fd().map(|fd| fd as i32),
+                    },
+                    _ => None,
+                },
+                Err(_) => None,
             },
             Called::Value(_) => {
                 let f = vm.current_function_name();
@@ -357,10 +387,93 @@ impl UserStream {
         }
     }
 
-    /// `php_userstreamop_set_option` (userspace.c:900).
-    pub fn set_option(&mut self, vm: &mut Vm, option: i64, arg1: i64, arg2: i64) -> bool {
-        let args = vec![Zval::Long(option), Zval::Long(arg1), Zval::Long(arg2)];
-        matches!(self.call(vm, "stream_set_option", args), Called::Value(v) if Self::truthy(&v))
+    /// `zend_is_callable` on a wrapper method (userspace.c:946).
+    pub fn has_method(&self, method: &str) -> bool {
+        match self.obj.borrow().clone() {
+            Some(o) => o.ce().methods.contains_key(method.as_bytes()),
+            None => false,
+        }
+    }
+
+    /// `user_stream_set_locking` (userspace.c:872): 0 = ok, -1 = error,
+    /// -2 = not implemented. `value == 0` is the support test, which never
+    /// warns.
+    pub fn set_locking(&mut self, vm: &mut Vm, value: i64) -> i32 {
+        let class = self.class.clone();
+        // the PHP_LOCK_* values match LOCK_SH/EX/UN/NB on this platform
+        let mut lock = if value & 4 != 0 { 4 } else { 0 };
+        match value & !4 {
+            1 => lock |= 1,
+            2 => lock |= 2,
+            3 => lock |= 3,
+            _ => {}
+        }
+        match self.call(vm, "stream_lock", vec![Zval::Long(lock)]) {
+            Called::Missing => {
+                if value == 0 {
+                    return 0;
+                }
+                let f = vm.current_function_name();
+                vm.warn(format!(
+                    "{f}(): {}::stream_lock is not implemented!",
+                    class.to_string_lossy()
+                ));
+                -1
+            }
+            Called::Threw => -1,
+            Called::Value(Zval::Bool(b)) => {
+                if b {
+                    0
+                } else {
+                    1
+                }
+            }
+            Called::Value(Zval::Undef) => -1,
+            // a non-bool return is NOTIMPL: the caller decides what to do
+            Called::Value(_) => -2,
+        }
+    }
+
+    /// `user_stream_set_truncation` (userspace.c:943): a `stream_truncate`
+    /// with the new size; only a bool return counts.
+    pub fn set_truncation(&mut self, vm: &mut Vm, size: i64) -> bool {
+        let class = self.class.clone();
+        match self.call(vm, "stream_truncate", vec![Zval::Long(size)]) {
+            Called::Missing | Called::Threw => false,
+            Called::Value(Zval::Bool(b)) => b,
+            Called::Value(v) => {
+                let f = vm.current_function_name();
+                vm.warn(format!(
+                    "{f}(): {class}::stream_truncate value must be of type bool, {} given",
+                    v.type_name(),
+                    class = class.to_string_lossy()
+                ));
+                false
+            }
+        }
+    }
+
+    /// `user_stream_set_option` (userspace.c:996). `arg2` is the ptrparam:
+    /// None is a null third argument.
+    pub fn set_option(&mut self, vm: &mut Vm, option: i64, arg1: i64, arg2: Option<i64>) -> bool {
+        let class = self.class.clone();
+        let arg2 = match arg2 {
+            Some(v) => Zval::Long(v),
+            None => Zval::Null,
+        };
+        let args = vec![Zval::Long(option), Zval::Long(arg1), arg2];
+        match self.call(vm, "stream_set_option", args) {
+            Called::Missing => {
+                let f = vm.current_function_name();
+                vm.warn(format!(
+                    "{f}(): {}::stream_set_option is not implemented!",
+                    class.to_string_lossy()
+                ));
+                false
+            }
+            Called::Value(v) => Self::truthy(&v),
+            _ => false,
+        }
     }
 
     /// `php_userstreamop_readdir` (userspace.c:1323): false ends the listing,

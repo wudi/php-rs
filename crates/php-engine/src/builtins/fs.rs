@@ -1947,16 +1947,31 @@ fn fnmatch_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    let Some(s) = stream_of(vm, &v) else {
+    let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
+    let op = crate::vm::ops::to_long(&arg(args, 1));
+    let act_of = op & 3;
+    if !(1..=3).contains(&act_of) {
+        // php_flock_common validates before php_stream_lock (file.c:192)
+        vm.arg_value_error(2, "must be one of LOCK_SH, LOCK_EX, or LOCK_UN");
+        return Zval::Bool(false);
+    }
     let StreamData::File(f) = &s.data else {
+        if let StreamData::User(us) = &mut s.data {
+            // php_stream_lock (php_streams.h:479) is set_option(LOCKING)
+            // routed to the wrapper's stream_lock (userspace.c:872)
+            // PHP_LOCK_SH/EX/UN are 1/2/3 (flock_compat.h:46), unlike the
+            // platform LOCK_* values
+            let act = act_of | if op & 4 != 0 { 4 } else { 0 };
+            let failed = us.set_locking(vm, act as i64) != 0;
+            return Zval::Bool(!failed);
+        }
         vm.warn("flock(): supplied resource is not a valid stream resource");
         return Zval::Bool(false);
     };
     use std::os::unix::io::AsRawFd;
     let fd = f.as_raw_fd();
-    let op = crate::vm::ops::to_long(&arg(args, 1)) as i32;
     let mut lop = 0;
     if op & 1 != 0 {
         lop |= libc::LOCK_SH;
@@ -1964,7 +1979,7 @@ fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if op & 2 != 0 {
         lop |= libc::LOCK_EX;
     }
-    if op & 3 == 3 {
+    if act_of == 3 {
         lop = libc::LOCK_UN;
     }
     if op & 4 != 0 {
@@ -2034,7 +2049,8 @@ fn set_buffer(vm: &mut Vm, args: &mut [Zval], option: i64) -> Zval {
     // when there is none)
     if let crate::resource::StreamData::User(us) = &mut s.data {
         let size = crate::vm::ops::to_long(&arg(args, 1));
-        let (value, arg2) = if size == 0 { (0, 1024) } else { (2, size) };
+        // BUFFER_NONE still passes BUFSIZ as ptrparam (userspace.c:1006)
+        let (value, arg2) = if size == 0 { (0, Some(1024)) } else { (2, Some(size)) };
         let ok = us.set_option(vm, option, value, arg2);
         return Zval::Long(if ok { 0 } else { -1 });
     }
