@@ -4435,7 +4435,9 @@ fn rp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return Zval::Null;
             };
             let target = t.deref();
-            let Some(mname) = str_arg(m.deref()) else {
+            // `Z_PARAM_STR` casts, so an object with `__toString` names the method
+            let mv = m.deref();
+            let Some(mname) = vm.to_zstr(&mv) else {
                 return Zval::Null;
             };
             let (ce, obj) = match &target {
