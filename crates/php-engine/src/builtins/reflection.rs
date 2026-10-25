@@ -2107,12 +2107,19 @@ fn rprop_set_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 vm.deprecated(
                     "Calling ReflectionProperty::setValue() with a 1st argument which is not null or an object is deprecated",
                 );
+                // `if (UNEXPECTED(EG(exception))) RETURN_THROWS();`
+                if vm.exception.is_some() {
+                    return Zval::Null;
+                }
             }
             arg(args, 1)
         } else {
             vm.deprecated(
                 "Calling ReflectionProperty::setValue() with a single argument is deprecated",
             );
+            if vm.exception.is_some() {
+                return Zval::Null;
+            }
             arg(args, 0)
         };
         let value = match &p.ty {
