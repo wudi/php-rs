@@ -1300,9 +1300,9 @@ pub fn sort_compare(vm: &mut Vm, a: &Zval, b: &Zval, flags: i64) -> i32 {
     let fold = flags & 8 != 0;
     match base {
         1 => {
-            // SORT_NUMERIC
-            let x = crate::vm::ops::to_double(a);
-            let y = crate::vm::ops::to_double(b);
+            // SORT_NUMERIC: zval_get_double, which warns for objects
+            let x = vm.to_double_cast(a);
+            let y = vm.to_double_cast(b);
             if x < y {
                 -1
             } else if x > y {
@@ -1311,12 +1311,9 @@ pub fn sort_compare(vm: &mut Vm, a: &Zval, b: &Zval, flags: i64) -> i32 {
                 0
             }
         }
-        2 | 5 => {
+        2 => {
             // zval_get_tmp_string: arrays warn, objects run __toString
-            let (Some(mut x), Some(mut y)) = (
-                vm.to_zstr(a),
-                vm.to_zstr(b),
-            ) else {
+            let (Some(mut x), Some(mut y)) = (vm.to_zstr(a), vm.to_zstr(b)) else {
                 return 0;
             };
             if fold {
@@ -1324,6 +1321,13 @@ pub fn sort_compare(vm: &mut Vm, a: &Zval, b: &Zval, flags: i64) -> i32 {
                 y = ZStr::from(y.to_ascii_lowercase());
             }
             crate::vm::ops::strcmp_norm(&x, &y)
+        }
+        5 => {
+            // SORT_LOCALE_STRING: string_locale_compare_function (strcoll)
+            let (Some(x), Some(y)) = (vm.to_zstr(a), vm.to_zstr(b)) else {
+                return 0;
+            };
+            super::locale::strcoll_bytes(&x, &y) as i32
         }
         6 => {
             let (Some(x), Some(y)) = (vm.to_zstr(a), vm.to_zstr(b)) else {
@@ -1361,26 +1365,23 @@ fn sort_entries(vm: &mut Vm, entries: &mut Vec<(Key, Zval)>, cmp: &mut Cmp) {
     }
 }
 
-fn zcmp(
-    vm: &mut Vm,
-    e: &[(Key, Zval)],
-    a: &[usize],
-    i: usize,
-    j: usize,
-    cmp: &mut Cmp,
-) -> i32 {
+fn zcmp(vm: &mut Vm, e: &[(Key, Zval)], a: &[usize], i: usize, j: usize, cmp: &mut Cmp) -> i32 {
     if vm.exception.is_some() {
         return 0;
     }
     let r = cmp(vm, &e[a[i]], &e[a[j]]);
-    if r != 0 {
-        r
-    } else {
-        a[i].cmp(&a[j]) as i32
-    }
+    if r != 0 { r } else { a[i].cmp(&a[j]) as i32 }
 }
 
-fn zsort3(vm: &mut Vm, e: &[(Key, Zval)], a: &mut [usize], i: usize, j: usize, k: usize, cmp: &mut Cmp) {
+fn zsort3(
+    vm: &mut Vm,
+    e: &[(Key, Zval)],
+    a: &mut [usize],
+    i: usize,
+    j: usize,
+    k: usize,
+    cmp: &mut Cmp,
+) {
     if zcmp(vm, e, a, i, j, cmp) <= 0 {
         if zcmp(vm, e, a, j, k, cmp) <= 0 {
             return;
@@ -1449,7 +1450,14 @@ fn zsort5(
     }
 }
 
-fn zinsert_sort(vm: &mut Vm, e: &[(Key, Zval)], a: &mut [usize], start: usize, n: usize, cmp: &mut Cmp) {
+fn zinsert_sort(
+    vm: &mut Vm,
+    e: &[(Key, Zval)],
+    a: &mut [usize],
+    start: usize,
+    n: usize,
+    cmp: &mut Cmp,
+) {
     let start = start as isize;
     match n {
         0 | 1 => {}
@@ -1459,7 +1467,15 @@ fn zinsert_sort(vm: &mut Vm, e: &[(Key, Zval)], a: &mut [usize], start: usize, n
                 a.swap(i, j);
             }
         }
-        3 => zsort3(vm, e, a, start as usize, start as usize + 1, start as usize + 2, cmp),
+        3 => zsort3(
+            vm,
+            e,
+            a,
+            start as usize,
+            start as usize + 1,
+            start as usize + 2,
+            cmp,
+        ),
         4 => zsort4(
             vm,
             e,
@@ -1543,7 +1559,14 @@ fn zinsert_sort(vm: &mut Vm, e: &[(Key, Zval)], a: &mut [usize], start: usize, n
     }
 }
 
-fn zend_sort(vm: &mut Vm, e: &[(Key, Zval)], a: &mut [usize], start: usize, n: usize, cmp: &mut Cmp) {
+fn zend_sort(
+    vm: &mut Vm,
+    e: &[(Key, Zval)],
+    a: &mut [usize],
+    start: usize,
+    n: usize,
+    cmp: &mut Cmp,
+) {
     if n <= 16 {
         zinsert_sort(vm, e, a, start, n, cmp);
         return;
@@ -1553,7 +1576,17 @@ fn zend_sort(vm: &mut Vm, e: &[(Key, Zval)], a: &mut [usize], start: usize, n: u
     let pivot = start + offset;
     if n >> 10 != 0 {
         let delta = offset >> 1;
-        zsort5(vm, e, a, start, start + delta, pivot, pivot + delta, end - 1, cmp);
+        zsort5(
+            vm,
+            e,
+            a,
+            start,
+            start + delta,
+            pivot,
+            pivot + delta,
+            end - 1,
+            cmp,
+        );
     } else {
         zsort3(vm, e, a, start, pivot, end - 1, cmp);
     }
@@ -2398,7 +2431,9 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         // "this" is never in the symbol table but always a live variable in a
         // method, so Zend's indirect check sees it as set
         let exists = match &name {
-            Some(nm) => vm.var_get(fi, nm).is_some() || (nm == b"this" && vm.this_object().is_some()),
+            Some(nm) => {
+                vm.var_get(fi, nm).is_some() || (nm == b"this" && vm.this_object().is_some())
+            }
             None => false,
         };
         let target: Option<Vec<u8>> = match mode {
@@ -2464,7 +2499,9 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         continue;
                     };
                     let arr = Rc::make_mut(arr);
-                    let Some(slot) = arr.get_mut(&k) else { continue };
+                    let Some(slot) = arr.get_mut(&k) else {
+                        continue;
+                    };
                     crate::vm::make_ref(slot)
                 };
                 *vm.var_slot(fi, &t) = Zval::Ref(er);
@@ -2595,10 +2632,10 @@ fn array_multisort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         cols.last_mut().unwrap().1 = if n == 3 { 3 } else { 4 };
                         order_ok = false;
                     } else {
-                        vm.type_error(format!(
-                            "array_multisort(): Argument #{} must be an array or a sort flag that has not already been specified",
-                            i + 1
-                        ));
+                        vm.arg_type_error(
+                            i + 1,
+                            "must be an array or a sort flag that has not already been specified",
+                        );
                         return Zval::Null;
                     }
                 }
@@ -2607,28 +2644,20 @@ fn array_multisort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         cols.last_mut().unwrap().2 = n;
                         type_ok = false;
                     } else {
-                        vm.type_error(format!(
-                            "array_multisort(): Argument #{} must be an array or a sort flag that has not already been specified",
-                            i + 1
-                        ));
+                        vm.arg_type_error(
+                            i + 1,
+                            "must be an array or a sort flag that has not already been specified",
+                        );
                         return Zval::Null;
                     }
                 }
                 _ => {
-                    vm.value_error(format!(
-                        "array_multisort(): Argument #{} must be a valid sort flag",
-                        i + 1
-                    ));
+                    vm.arg_value_error(i + 1, "must be a valid sort flag");
                     return Zval::Null;
                 }
             },
             _ => {
-                let pname = if i == 0 { " ($array)" } else { "" };
-                vm.type_error(format!(
-                    "array_multisort(): Argument #{}{} must be an array or a sort flag",
-                    i + 1,
-                    pname
-                ));
+                vm.arg_type_error(i + 1, "must be an array or a sort flag");
                 return Zval::Null;
             }
         }
