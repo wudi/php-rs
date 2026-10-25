@@ -579,6 +579,11 @@ const URL_STAT_IGNORE_OPEN_BASEDIR: i64 = 4;
 /// to the wrapper (LINK is lstat).
 fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
     let follow = flags & URL_STAT_LINK == 0;
+    // filestat.c:1274: the cache is consulted before the wrapper runs
+    let key = path.to_vec();
+    if let Some(hit) = vm.ext.stat_cache.get(&key) {
+        return Some(*hit);
+    }
     // php_stat locates a wrapper first: a user wrapper's url_stat answers,
     // and only the plain-files wrapper reaches the filesystem
     if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
@@ -589,10 +594,6 @@ fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
             vm.ext.stat_cache.insert(path.to_vec(), b);
         }
         return Some(b);
-    }
-    let key = path.to_vec();
-    if let Some(hit) = vm.ext.stat_cache.get(&key) {
-        return Some(*hit);
     }
     let full = abs_path(vm, path);
     let md = if follow {
@@ -990,6 +991,16 @@ fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn rename_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
+    // file.c:1223: both names must resolve to the same wrapper. None is the
+    // plain-files wrapper; an unknown scheme is not compared.
+    let (fc, tc) = (
+        crate::builtins::streams::user_wrapper_class(vm, &from),
+        crate::builtins::streams::user_wrapper_class(vm, &to),
+    );
+    if fc != tc && (fc.is_some() || tc.is_some()) {
+        vm.warn("rename(): Cannot rename a file across wrapper types");
+        return Zval::Bool(false);
+    }
     if let Some(ok) = user_meta(
         vm,
         &from,
