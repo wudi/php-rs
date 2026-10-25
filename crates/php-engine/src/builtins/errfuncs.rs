@@ -314,63 +314,164 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
     })
 }
 
-/// Zend's INI value scanner evaluates `|`, `&`, `^`, `~` and `!` over integer
-/// operands, with constants such as `E_ALL` substituted first (the operator
-/// precedences are all equal, so it is a left fold).
-fn ini_eval(v: &[u8]) -> Vec<u8> {
-    #[derive(PartialEq)]
-    enum T {
-        Num(i64),
-        Op(u8),
-        Open,
-        Close,
+/// C `atoi`: what `get_int_val` applies to a string operand.
+fn ini_atoi(s: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
     }
-    let mut toks = Vec::new();
+    let neg = match s.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let mut v: i64 = 0;
+    while i < s.len() && s[i].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add((s[i] - b'0') as i64);
+        i += 1;
+    }
+    if neg { -v } else { v }
+}
+
+/// `zend_ini_get_constant`: a known constant is replaced by its string value,
+/// anything else (`FOO`, `E_ALL.foo`, a name with ':') stays literal.
+fn ini_constant(vm: &mut Vm, w: &[u8]) -> Vec<u8> {
+    // shortcut: every constant is visible here; Zend has only Zend's and
+    // main's at this point (ext/standard's SORT_ASC is not yet defined)
+    if !w.contains(&b':') {
+        if let Some(c) = vm.lookup_constant(w, true) {
+            return vm.zval_to_bytes_silent(&c);
+        }
+    }
+    w.to_vec()
+}
+
+/// Zend's startup INI value scanner (`zend_ini_scanner.l` ST_VALUE) followed
+/// by the value grammar: string pieces concatenate, `|`, `&`, `^` (left fold)
+/// and `~`, `!` combine them as C `int`s.
+fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
+    // BOOL_TRUE/BOOL_FALSE/NULL_NULL are only valid as the whole value
+    let whole = v.trim_ascii().to_ascii_lowercase();
+    match whole.as_slice() {
+        b"true" | b"on" | b"yes" => return b"1".to_vec(),
+        b"false" | b"off" | b"no" | b"none" | b"null" => return Vec::new(),
+        _ => {}
+    }
+    enum T {
+        Op(u8),
+        Text(Vec<u8>),
+    }
+    fn push(toks: &mut Vec<T>, b: &[u8]) {
+        match toks.last_mut() {
+            Some(T::Text(t)) => t.extend_from_slice(b),
+            _ => toks.push(T::Text(b.to_vec())),
+        }
+    }
+    // VALUE_CHARS: everything but these is one raw piece
+    let value_char = |c: u8| {
+        !matches!(
+            c,
+            b'$' | b'='
+                | b' '
+                | b'\t'
+                | b'\n'
+                | b'\r'
+                | b';'
+                | b'&'
+                | b'|'
+                | b'^'
+                | b'~'
+                | b'('
+                | b')'
+                | b'!'
+                | b'"'
+                | b'\''
+                | 0
+        )
+    };
+    let mut toks: Vec<T> = Vec::new();
     let mut i = 0;
     while i < v.len() {
         let c = v[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if matches!(c, b'|' | b'&' | b'^' | b'~' | b'!') {
+        if matches!(c, b'|' | b'&' | b'^' | b'~' | b'!' | b'(' | b')') {
             toks.push(T::Op(c));
             i += 1;
             continue;
         }
-        if c == b'(' || c == b')' {
-            toks.push(if c == b'(' { T::Open } else { T::Close });
-            i += 1;
+        if matches!(c, b' ' | b'\t') {
+            let s = i;
+            while i < v.len() && matches!(v[i], b' ' | b'\t') {
+                i += 1;
+            }
+            push(&mut toks, &v[s..i]);
             continue;
         }
-        let start = i;
-        while i < v.len() && !v[i].is_ascii_whitespace() && !b"|&^~!()".contains(&v[i]) {
+        if c == b'"' {
+            // TC_QUOTED_STRING: only \" \\ \$ lose the backslash
+            let mut s = Vec::new();
+            i += 1;
+            while i < v.len() && v[i] != b'"' {
+                if v[i] == b'\\' && i + 1 < v.len() && matches!(v[i + 1], b'"' | b'\\' | b'$') {
+                    i += 1;
+                }
+                s.push(v[i]);
+                i += 1;
+            }
+            i += 1;
+            push(&mut toks, &s);
+            continue;
+        }
+        if c == b'\'' {
+            let s = i + 1;
+            let mut e = s;
+            while e < v.len() && v[e] != b'\'' {
+                e += 1;
+            }
+            push(&mut toks, &v[s..e]);
+            i = if e < v.len() { e + 1 } else { e };
+            continue;
+        }
+        // longest match of CONSTANT / NUMBER / VALUE_CHARS+
+        let mut run = i;
+        while run < v.len() && value_char(v[run]) {
+            run += 1;
+        }
+        let mut con = i;
+        if v[con].is_ascii_alphabetic() || v[con] == b'_' {
+            con += 1;
+            while con < v.len() && (v[con].is_ascii_alphanumeric() || v[con] == b'_') {
+                con += 1;
+            }
+        }
+        if con > i && con == run {
+            let w = ini_constant(vm, &v[i..con]);
+            push(&mut toks, &w);
+            i = con;
+        } else if run > i {
+            push(&mut toks, &v[i..run]);
+            i = run;
+        } else {
+            push(&mut toks, &v[i..i + 1]);
             i += 1;
         }
-        let word = &v[start..i];
-        let n = match word {
-            b"E_ALL" => 30719,
-            b"E_ERROR" => 1,
-            b"E_WARNING" => 2,
-            b"E_PARSE" => 4,
-            b"E_NOTICE" => 8,
-            b"E_DEPRECATED" => 8192,
-            b"E_STRICT" => 2048,
-            _ => match std::str::from_utf8(word)
-                .ok()
-                .and_then(|w| w.trim().parse::<i64>().ok())
-            {
-                Some(n) => n,
-                None => return v.to_vec(),
-            },
-        };
-        toks.push(T::Num(n));
     }
     if !toks.iter().any(|t| matches!(t, T::Op(_))) {
-        return v.to_vec();
+        let mut out = Vec::new();
+        for t in &toks {
+            if let T::Text(s) = t {
+                out.extend_from_slice(s);
+            }
+        }
+        return out;
     }
-    // recursive descent: a binary chain folds left, unary ops bind tighter
-    fn unary(t: &[T], i: &mut usize) -> i64 {
+    // unary binds tighter, binary operators share one level and fold left
+    fn unary(t: &[T], i: &mut usize) -> i32 {
         match t.get(*i) {
             Some(T::Op(b'~')) => {
                 *i += 1;
@@ -378,24 +479,24 @@ fn ini_eval(v: &[u8]) -> Vec<u8> {
             }
             Some(T::Op(b'!')) => {
                 *i += 1;
-                (unary(t, i) == 0) as i64
+                (unary(t, i) == 0) as i32
             }
-            Some(T::Open) => {
+            Some(T::Op(b'(')) => {
                 *i += 1;
                 let v = binary(t, i);
-                if t.get(*i) == Some(&T::Close) {
+                if matches!(t.get(*i), Some(T::Op(b')'))) {
                     *i += 1;
                 }
                 v
             }
-            Some(T::Num(n)) => {
+            Some(T::Text(s)) => {
                 *i += 1;
-                *n
+                ini_atoi(s) as i32
             }
             _ => 0,
         }
     }
-    fn binary(t: &[T], i: &mut usize) -> i64 {
+    fn binary(t: &[T], i: &mut usize) -> i32 {
         let mut acc = unary(t, i);
         while let Some(T::Op(op @ (b'|' | b'&' | b'^'))) = t.get(*i) {
             let op = *op;
@@ -614,11 +715,12 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
             vm.ini.insert(ZStr::from(name), ZStr::from(value));
         }
         _ => {
-            // only the startup ini scanner evaluates `|`, `&`, `^`, `~`, `!`
+            // a value the builder would quote is never scanned: only the
+            // unquoted form reaches ST_VALUE and its operators/constants
             let value = if literal {
                 value.to_string()
             } else {
-                String::from_utf8_lossy(&ini_eval(value.as_bytes())).into_owned()
+                String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
             };
             let mut a = [Zval::from(name), Zval::from(value.as_str())];
             let _ = ini_set_impl(vm, &mut a, true);
@@ -1533,3 +1635,26 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ob_implicit_flush_dummy", noop_true),
     ("assert", assert_fn),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `-d error_log=...`: the startup ini scanner substitutes constants and
+    /// folds the bit operators (`zend_ini_scanner.l` ST_VALUE)
+    #[test]
+    fn ini_value_scanner() {
+        let mut vm = Vm::new();
+        let eval = |vm: &mut Vm, v: &str| String::from_utf8(ini_eval(vm, v.as_bytes())).unwrap();
+        assert_eq!(eval(&mut vm, "E_ALL"), "30719");
+        assert_eq!(eval(&mut vm, "E_ALL&~E_DEPRECATED"), "22527");
+        assert_eq!(eval(&mut vm, "1|2&4"), "0"); // one level, folds left
+        assert_eq!(eval(&mut vm, "E_ALL E_ERROR"), "30719 1");
+        assert_eq!(eval(&mut vm, "E_ALL.foo"), "E_ALL.foo"); // not a name
+        assert_eq!(eval(&mut vm, "FOO_BAR"), "FOO_BAR"); // undefined
+        assert_eq!(eval(&mut vm, "090"), "090"); // TC_NUMBER stays text
+        assert_eq!(eval(&mut vm, "true"), "1");
+        assert_eq!(eval(&mut vm, "off"), "");
+        assert_eq!(eval(&mut vm, "\"E_ALL\""), "E_ALL"); // quoted: no lookup
+    }
+}
