@@ -60,6 +60,8 @@ pub mod timelib_ffi;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
+pub mod zlib;
+pub mod zlib_ob;
 
 use std::rc::Rc;
 
@@ -185,6 +187,19 @@ pub struct ExtState {
     pub registered_filters: Vec<ZStr>,
     /// the same entries with the class each name instantiates
     pub filter_classes: Vec<(ZStr, ZStr)>,
+    /// ZLIBG(compression_coding): the encoding ob_gzhandler picked, 0 = none
+    pub compression_coding: i64,
+    /// ZLIBG(output_compression) / ZLIBG(output_compression_default)
+    pub output_compression: i64,
+    pub output_compression_default: i64,
+    /// ZLIBG(output_compression_level)
+    pub output_compression_level: i64,
+    /// ZLIBG(output_handler)
+    pub zlib_output_handler: ZStr,
+    /// ZLIBG(handler_registered)
+    pub zlib_handler_registered: bool,
+    /// ZLIBG(ob_gzhandler): the shared deflate context of ob_gzhandler
+    pub ob_gzhandler_ctx: Option<zlib_ob::ObCtx>,
 }
 
 impl Default for ExtState {
@@ -235,6 +250,13 @@ impl Default for ExtState {
             last_http_headers: None,
             registered_filters: Vec::new(),
             filter_classes: Vec::new(),
+            compression_coding: 0,
+            output_compression: 0,
+            output_compression_default: 0,
+            output_compression_level: -1,
+            zlib_output_handler: ZStr::empty(),
+            zlib_handler_registered: false,
+            ob_gzhandler_ctx: None,
         }
     }
 }
@@ -278,6 +300,7 @@ pub fn register(vm: &mut Vm) {
         fs::FUNCS,
         http::FUNCS,
         curl::FUNCS,
+        zlib::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -290,6 +313,7 @@ pub fn register(vm: &mut Vm) {
     streams::register_stdio(vm);
     pcre::register(vm);
     mbregex::register(vm);
+    zlib::register(vm);
 }
 
 /// Builtin arguments whose runtime ZPP type differs from the generated stub

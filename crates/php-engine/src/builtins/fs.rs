@@ -508,7 +508,7 @@ fn readfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(total)
 }
 
-fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);

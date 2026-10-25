@@ -10,6 +10,8 @@ use crate::resource::{ResourceKind, Stream, StreamData, WrapperData, make_resour
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+use libz_sys as z;
+
 /// `strerror` text, which is what PHP prints (Rust's adds "(os error N)").
 /// Uses the thread-safe `strerror_r`: `strerror` returns a shared static
 /// buffer, so two worker threads formatting a warning could tear it.
@@ -470,6 +472,129 @@ pub(crate) fn open_write(
     Some(o.into_stream(vm, path, false, true, fname))
 }
 
+/// `php_stream_gzopen`'s inner half (zlib_fopen_wrapper.c:193): open the path
+/// under the wrapper machinery with STREAM_MUST_SEEK|STREAM_WILL_CAST, cast it
+/// to a descriptor and hand that to `gzdopen`.
+pub(crate) fn open_gz(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    readable: bool,
+    writable: bool,
+    use_include_path: bool,
+    fname: &str,
+) -> Option<Opened> {
+    // zlib_fopen_wrapper strips its own scheme before opening the inner stream
+    let path = if path.starts_with(b"compress.zlib://") {
+        &path[16..]
+    } else if path.starts_with(b"zlib:") {
+        &path[5..]
+    } else {
+        path
+    };
+    let shown = String::from_utf8_lossy(path);
+    let ctx = Some(super::context::default_context(vm));
+    // USE_PATH: php_resolve_path tries the include_path entries, then the
+    // calling script's directory (fopen_wrappers.c:508)
+    let resolved = if use_include_path {
+        resolve_include_path(vm, path)
+    } else {
+        None
+    };
+    let open_path = resolved.clone().unwrap_or_else(|| path.to_vec());
+    // REPORT_ERRORS: the inner wrapper reports its own failures
+    let o = open_wrapper_as(vm, &open_path, mode, readable, writable, fname, &ctx)?;
+    let mut s = o.into_stream(vm, &open_path, readable, writable, fname);
+    // STREAM_MUST_SEEK: a stream without a seek op is copied into a tmpfile
+    // (cast.c:373). A temp stream can turn its memory backing into one.
+    if !is_seekable(&s) {
+        if let StreamData::Memory { .. } = s.data {
+            let _ = s.spill_for_select();
+        } else {
+            vm.warn(format!("{fname}({shown}): could not make seekable - {shown}"));
+            return None;
+        }
+    }
+    // php_stream_cast(PHP_STREAM_AS_FD, REPORT_ERRORS)
+    let Some(fd) = s.as_raw_fd() else {
+        vm.warn(format!(
+            "{fname}(): Cannot represent a stream of type {} as a File Descriptor",
+            s.stream_type
+        ));
+        return None;
+    };
+    let gz = unsafe { z::gzdopen(libc::dup(fd), cstring(mode).as_ptr()) };
+    if gz.is_null() {
+        vm.warn(format!("{fname}(): gzopen failed"));
+        return None;
+    }
+    // the context's ["zlib"]["level"] option (zlib_fopen_wrapper.c:204)
+    if let Some(lvl) = super::context::get_option_deref(&ctx.clone().unwrap(), "zlib", "level") {
+        let level = crate::vm::ops::to_long(&lvl.deref()) as i32;
+        if unsafe { z::gzsetparams(gz, level, z::Z_DEFAULT_STRATEGY) } != z::Z_OK {
+            vm.warn("failed setting compression level");
+        }
+    }
+    let handle = super::zlib::GzHandle::new(gz, s);
+    let mut o = Opened::new(StreamData::Gz(Box::new(handle)), Some("ZLIB"), "ZLIB", mode);
+    o.context = ctx;
+    let _ = writable;
+    Some(o)
+}
+
+fn cstring(b: &[u8]) -> std::ffi::CString {
+    std::ffi::CString::new(b.iter().copied().take_while(|&c| c != 0).collect::<Vec<u8>>())
+        .unwrap_or_default()
+}
+
+/// `php_resolve_path` (fopen_wrappers.c:508): a plain relative name is tried
+/// under each include_path entry, then next to the running script.
+fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
+    // a path with a protocol is only resolved by the plain-files wrapper
+    if super::fs::is_stream_path(path) {
+        let lower = path.to_ascii_lowercase();
+        if lower.starts_with(b"file://") {
+            return super::fs::tsrm_realpath(&path[7..]);
+        }
+        return None;
+    }
+    // dot-relative and absolute names go straight to realpath
+    if path.starts_with(b"./")
+        || path.starts_with(b"../")
+        || path.starts_with(b"/")
+        || path.starts_with(b".")
+            && (path.len() == 1 || path.get(1) == Some(&b'/'))
+    {
+        return super::fs::tsrm_realpath(path);
+    }
+    let list = vm.include_path.clone();
+    if list.is_empty() {
+        return super::fs::tsrm_realpath(path);
+    }
+    for dir in list.as_bytes().split(|&c| c == b':') {
+        let mut try_path = dir.to_vec();
+        if !try_path.is_empty() {
+            try_path.push(b'/');
+        }
+        try_path.extend_from_slice(path);
+        if let Some(p) = super::fs::tsrm_realpath(&try_path) {
+            return Some(p);
+        }
+    }
+    // the calling script's directory is the last fallback
+    let (file, _) = vm.executed_location();
+    let f = file.as_bytes();
+    if let Some(i) = f.iter().rposition(|&c| c == b'/')
+        && i > 0
+    {
+        let mut try_path = f[..i].to_vec();
+        try_path.push(b'/');
+        try_path.extend_from_slice(path);
+        return super::fs::tsrm_realpath(&try_path);
+    }
+    None
+}
+
 /// `php_strip_url_passwd` (fopen_wrappers.c:742): mask up to three userinfo
 /// characters in the path a warning names.
 pub(crate) fn strip_url_passwd(url: &str) -> String {
@@ -571,6 +696,15 @@ pub(crate) fn open_wrapper_as(
                 None
             }
         };
+    }
+    // the compress.zlib wrapper (zlib_fopen_wrapper.c:281)
+    if lower.starts_with(b"compress.zlib://") {
+        let Some((r, w, _)) = parse_mode(mode) else {
+            // the wrapper logs "operation failed" and fopen reports that
+            vm.warn(format!("{fname}({shown}): Failed to open stream: operation failed"));
+            return None;
+        };
+        return open_gz(vm, path, mode, r, w, false, fname);
     }
     if lower.starts_with(b"file://") {
         // file:// requires an absolute path; the wrapper rejects the rest
@@ -1113,7 +1247,7 @@ fn strtol(s: &[u8]) -> Option<i64> {
     Some(if neg { -n } else { n })
 }
 
-fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1132,7 +1266,7 @@ fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fgetc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fgetc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1144,7 +1278,7 @@ fn fgetc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1270,7 +1404,7 @@ fn vfprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let data = vm.zval_to_bytes_silent(&arg(args, 1));
     let n = if has_arg(args, 2) {
@@ -1289,7 +1423,7 @@ fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     stream_write(vm, &v, &data, n, "fwrite")
 }
 
-fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     // inside a filter callback the stream is borrowed by the running read
     if let Zval::Resource(r) = &v {
@@ -1303,7 +1437,7 @@ fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(s.eof(vm))
 }
 
-fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Zval::Resource(r) = &v else {
         vm.arg_type_error(1, "must be an open stream resource");
@@ -1399,7 +1533,7 @@ fn set_stream_gone(r: &std::rc::Rc<crate::resource::Resource>) {
     }
 }
 
-fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1410,7 +1544,7 @@ fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Long(-1);
@@ -1432,7 +1566,7 @@ fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(if ok { 0 } else { -1 })
 }
 
-fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1840,6 +1974,8 @@ fn is_seekable(s: &Stream) -> bool {
         // stream_seek clears PHP_STREAM_FLAG_NO_SEEK on first use
         StreamData::User(us) => !us.no_seek,
         StreamData::UserDir(_) => false,
+        // php_stream_gzio_ops has php_gziop_seek
+        StreamData::Gz(_) => true,
         StreamData::PipeRead(_)
         | StreamData::PipeWrite(_)
         | StreamData::Duplex(_)

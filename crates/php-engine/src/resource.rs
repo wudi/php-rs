@@ -41,6 +41,10 @@ pub enum StreamData {
     User(Box<crate::builtins::userstream::UserStream>),
     /// `dir_opendir()`: a user-space directory handle (userspace.c:1475).
     UserDir(Box<crate::builtins::userstream::UserStream>),
+    /// `php_stream_gzio_ops` (zlib_fopen_wrapper.c): a libz gzFile over a dup
+    /// of the inner stream's descriptor. `direct` is gzdirect()'s answer:
+    /// non-gzip input is copied through unchanged.
+    Gz(Box<crate::builtins::zlib::GzHandle>),
 }
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
@@ -225,7 +229,8 @@ impl Stream {
     fn direct_read(&self) -> bool {
         // streams.c:763: NO_BUFFER streams (memory/temp/rfc2397) and any
         // stream whose chunk size is 1 skip the read buffer
-        self.chunk_size == 1 || matches!(self.stream_type, "MEMORY" | "TEMP" | "RFC2397")
+        self.chunk_size == 1
+            || matches!(self.stream_type, "MEMORY" | "TEMP" | "RFC2397" | "ZLIB")
     }
 
     fn take_pending(&mut self) -> Vec<u8> {
@@ -277,6 +282,17 @@ impl Stream {
                 self.eof = true;
                 return Err(std::io::Error::from_raw_os_error(libc::EBADF));
             }
+            StreamData::Gz(g) => match g.read(n, vm) {
+                Some(b) => {
+                    let k = b.len();
+                    buf[..k].copy_from_slice(&b);
+                    // php_gziop_read sets stream->eof from gzeof() even when
+                    // it also returned data
+                    self.eof |= g.eof();
+                    Ok(k)
+                }
+                None => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            },
             StreamData::User(us) => match us.read(vm, n) {
                 Some(b) => {
                     let k = b.len();
@@ -808,6 +824,7 @@ impl Stream {
             }
         };
         match &mut self.data {
+            StreamData::Gz(g) => g.write(data),
             StreamData::User(us) => match us.write(vm, data) {
                 Some(n) => Some(n),
                 None => None,
@@ -977,6 +994,21 @@ impl Stream {
             2 => (offset, 2),
             _ => return false,
         };
+        if let StreamData::Gz(g) = &mut self.data {
+            // php_gziop_seek: SEEK_END warns and fails; the gzFile's own
+            // offset is the new stream position
+            return match g.seek(abs, whence, vm) {
+                Some(p) => {
+                    self.position = p;
+                    self.eof = false;
+                    self.rbuf.clear();
+                    self.readpos = 0;
+                    self.writepos = 0;
+                    true
+                }
+                None => false,
+            };
+        }
         if let StreamData::User(us) = &mut self.data {
             // userspace.c:731: stream_seek + stream_tell give the new offset;
             // a missing stream_seek sets PHP_STREAM_FLAG_NO_SEEK
@@ -1048,7 +1080,10 @@ impl Stream {
         if self.position < 0 {
             return None; // the last seek failed: php reports -1/false
         }
-        if matches!(self.data, StreamData::Net(_) | StreamData::User(_)) {
+        if matches!(
+            self.data,
+            StreamData::Net(_) | StreamData::User(_) | StreamData::Gz(_)
+        ) {
             // no seek op to ask: streams.c tracks stream->position itself
             return Some(self.position as u64);
         }
@@ -1075,6 +1110,7 @@ impl Stream {
             StreamData::File(f) | StreamData::Duplex(f) => Some(f.as_raw_fd()),
             StreamData::PipeRead(f) | StreamData::PipeWrite(f) => Some(f.as_raw_fd()),
             StreamData::Popen { file, .. } => Some(file.as_raw_fd()),
+            StreamData::Gz(g) => g.inner.as_raw_fd(),
             StreamData::Stdin => Some(0),
             StreamData::Stdout => Some(1),
             StreamData::Stderr => Some(2),
@@ -1131,6 +1167,8 @@ impl Stream {
                 Some(f) => f.flush().is_ok(),
                 None => true, // memory.c: flush is a no-op
             },
+            // php_gziop_flush: gzflush(Z_SYNC_FLUSH)
+            StreamData::Gz(g) => g.flush(),
             _ => false,
         }
     }
@@ -1186,7 +1224,8 @@ impl Stream {
 fn suppress_read_notice(d: &StreamData) -> bool {
     matches!(
         d,
-        StreamData::Memory { .. }
+        StreamData::Gz(_)
+            | StreamData::Memory { .. }
             | StreamData::Stdout
             | StreamData::Stderr
             | StreamData::Output
@@ -1196,12 +1235,15 @@ fn suppress_read_notice(d: &StreamData) -> bool {
 }
 
 fn suppress_write_notice(d: &StreamData) -> bool {
-    matches!(d, StreamData::Memory { .. } | StreamData::User(_))
+    matches!(
+        d,
+        StreamData::Memory { .. } | StreamData::User(_) | StreamData::Gz(_)
+    )
 }
 
 /// Create an anonymous temp file (like php_stream_fopen_tmporary_file):
 /// unlinked immediately so it only lives as an open fd.
-fn tempfile_in() -> Option<std::fs::File> {
+pub(crate) fn tempfile_in() -> Option<std::fs::File> {
     let mut n = 0u32;
     loop {
         let name = std::env::temp_dir().join(format!("php{}", std::process::id() ^ n));

@@ -13,7 +13,7 @@ use super::{BuiltinClass, arg, has_arg};
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
-use crate::resource::{ResourceKind, StreamData, make_resource};
+use crate::resource::{ResourceKind, StreamData, make_resource, stream_of};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -24,6 +24,9 @@ pub const ENC_RAW: i64 = -15;
 pub const ENC_GZIP: i64 = 31;
 pub const ENC_DEFLATE: i64 = 15;
 const ENC_ANY: i64 = 0x2f;
+
+/// MAX_MEM_LEVEL (zutil.h)
+const MAX_MEM_LEVEL: i32 = 8;
 
 fn s(vm: &mut Vm, args: &[Zval], i: usize) -> Vec<u8> {
     match args.get(i) {
@@ -40,6 +43,7 @@ fn zs(v: Vec<u8>) -> Zval {
 /// `zError()` (zutil.c): libz-sys does not bind it.
 fn z_error(status: i32) -> &'static str {
     match status {
+        2 => "need dictionary",
         1 => "stream end",
         0 => "",
         -1 => "file error",
@@ -53,7 +57,7 @@ fn z_error(status: i32) -> &'static str {
 }
 
 /// PHP_ZLIB_BUFFER_SIZE_GUESS(in_len) = (in_len * 1.015) + 10 + 8 + 4 + 1
-fn buffer_size_guess(in_len: usize) -> usize {
+pub fn buffer_size_guess(in_len: usize) -> usize {
     (in_len as f64 * 1.015) as usize + 23
 }
 
@@ -62,7 +66,7 @@ fn buffer_size_guess(in_len: usize) -> usize {
 /// One `z_stream` plus its preset dictionary. `deflateEnd`/`inflateEnd` run
 /// on drop, like the context destructors.
 pub struct ZStream {
-    z: z::z_stream,
+    pub z: z::z_stream,
     inflate: bool,
     /// `ctx->inflateDict`: `inflateSetDictionary` needs it back on Z_NEED_DICT
     dict: Option<Vec<u8>>,
@@ -83,10 +87,40 @@ impl Drop for ZStream {
     }
 }
 
+/// libz-sys types `zalloc`/`zfree` as non-nullable fn pointers, so the struct
+/// cannot be zero-initialized: hand zlib its default allocator explicitly
+/// (zcalloc/zcfree in zutil.c).
+unsafe extern "C" fn z_alloc(_opaque: z::voidpf, items: z::uInt, size: z::uInt) -> z::voidpf {
+    libc::calloc(items as usize, size as usize)
+}
+
+unsafe extern "C" fn z_free(_opaque: z::voidpf, addr: z::voidpf) {
+    libc::free(addr)
+}
+
+fn empty_stream() -> z::z_stream {
+    z::z_stream {
+        next_in: std::ptr::null_mut(),
+        avail_in: 0,
+        total_in: 0,
+        next_out: std::ptr::null_mut(),
+        avail_out: 0,
+        total_out: 0,
+        msg: std::ptr::null_mut(),
+        state: std::ptr::null_mut(),
+        zalloc: z_alloc,
+        zfree: z_free,
+        opaque: std::ptr::null_mut(),
+        data_type: 0,
+        adler: 0,
+        reserved: 0,
+    }
+}
+
 impl ZStream {
-    fn new(inflate: bool) -> ZStream {
+    pub fn new(inflate: bool) -> ZStream {
         ZStream {
-            z: unsafe { std::mem::zeroed() },
+            z: empty_stream(),
             inflate,
             dict: None,
         }
@@ -103,7 +137,15 @@ impl ZStream {
         }
     }
 
-    fn init_deflate(&mut self, level: i32, bits: i32, mem: i32, strategy: i32) -> i32 {
+    /// `deflateEnd` before a re-init, leaving the struct reusable
+    pub fn end_deflate(&mut self) {
+        if !self.z.state.is_null() {
+            unsafe { z::deflateEnd(&mut self.z) };
+            self.z.state = std::ptr::null_mut();
+        }
+    }
+
+    pub fn init_deflate(&mut self, level: i32, bits: i32, mem: i32, strategy: i32) -> i32 {
         unsafe {
             z::deflateInit2_(
                 &mut self.z,
@@ -123,7 +165,7 @@ impl ZStream {
 /// Z_FINISH round into a guessed buffer.
 fn zlib_encode(input: &[u8], encoding: i64, level: i64) -> Result<Vec<u8>, &'static str> {
     let mut st = ZStream::new(false);
-    let status = st.init_deflate(level as i32, encoding as i32, 8, z::Z_DEFAULT_STRATEGY);
+    let status = st.init_deflate(level as i32, encoding as i32, MAX_MEM_LEVEL, z::Z_DEFAULT_STRATEGY);
     if status != z::Z_OK {
         return Err(z_error(status));
     }
@@ -154,8 +196,6 @@ fn zlib_decode(input: &[u8], encoding: i64, max_len: usize) -> Result<Vec<u8>, &
         if status != z::Z_OK {
             return Err(z_error(status));
         }
-        // the C passes in_len + 1 because its input is NUL terminated; zlib
-        // only reads avail_in bytes, so the extra byte changes nothing
         st.z.next_in = input.as_ptr() as *mut u8;
         st.z.avail_in = input.len() as u32;
         let mut size = if max_len != 0 && max_len < input.len() {
@@ -306,7 +346,7 @@ fn gzuncompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 pub struct Ctx {
     pub st: ZStream,
-    status: i32,
+    pub status: i32,
     /// `ctx->inflateDict`, consumed by the first Z_NEED_DICT
     pending_dict: Option<Vec<u8>>,
 }
@@ -546,13 +586,7 @@ fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     const CHUNK: usize = 8192;
     let mut out = vec![0u8; input.len().max(CHUNK)];
-    let mut used;
-    loop {
-        let avail_out = out.len() - used_start(&out);
-        let _ = avail_out;
-        break;
-    }
-    used = 0;
+    let mut used = 0usize;
     loop {
         let avail_out = out.len() - used;
         let r = with_ctx(&o, |c| {
@@ -614,10 +648,6 @@ fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     out.truncate(used);
     zs(out)
-}
-
-fn used_start(_out: &[u8]) -> usize {
-    0
 }
 
 fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -699,6 +729,137 @@ fn inflate_get_read_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 // ------------------------------------------------------------------ gz files
+
+/// `php_gz_stream_data_t`: the gzFile plus the inner stream it reads/writes
+/// through (`gzdopen` owns its own dup of the descriptor).
+pub struct GzHandle {
+    gz: z::gzFile,
+    /// the php_stream the gzFile was opened over (zlib_fopen_wrapper.c:196)
+    pub inner: crate::resource::Stream,
+    /// a read/write error happened: `gzerror` says Z_ERRNO and the notice
+    /// carries the errno (php_gziop_report_errors)
+    err: Option<(String, i32, i32)>,
+}
+
+impl Drop for GzHandle {
+    fn drop(&mut self) {
+        if !self.gz.is_null() {
+            unsafe { z::gzclose(self.gz) };
+            self.gz = std::ptr::null_mut();
+        }
+    }
+}
+
+impl GzHandle {
+    pub fn new(gz: z::gzFile, inner: crate::resource::Stream) -> GzHandle {
+        GzHandle {
+            gz,
+            inner,
+            err: None,
+        }
+    }
+
+    /// php_gziop_read: loop over INT_MAX-sized `gzread` calls until the
+    /// requested count is filled or the file ends.
+    pub fn read(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; n.max(1)];
+        let mut total = 0usize;
+        let mut left = n;
+        let mut eof = false;
+        while left > 0 {
+            let chunk = left.min(i32::MAX as usize);
+            let got = unsafe {
+                z::gzread(
+                    self.gz,
+                    buf[total..].as_mut_ptr() as *mut std::ffi::c_void,
+                    chunk as u32,
+                )
+            };
+            if unsafe { z::gzeof(self.gz) } != 0 {
+                eof = true;
+            }
+            if got < 0 {
+                self.report(vm, "Read", chunk);
+                return None;
+            }
+            total += got as usize;
+            left -= chunk;
+            if eof {
+                break;
+            }
+        }
+        let _ = eof;
+        buf.truncate(total);
+        Some(buf)
+    }
+
+    /// php_gziop_write: `gzwrite` the whole buffer.
+    pub fn write(&mut self, data: &[u8]) -> Option<usize> {
+        let mut total = 0usize;
+        let mut left = data.len();
+        while left > 0 {
+            let chunk = left.min(i32::MAX as usize);
+            let n = unsafe {
+                z::gzwrite(
+                    self.gz,
+                    data[total..].as_ptr() as *const std::ffi::c_void,
+                    chunk as u32,
+                )
+            };
+            if n < 0 {
+                return None;
+            }
+            total += n as usize;
+            left -= chunk;
+            if n == 0 {
+                break;
+            }
+        }
+        Some(total)
+    }
+
+    pub fn flush(&mut self) -> bool {
+        unsafe { z::gzflush(self.gz, z::Z_SYNC_FLUSH) == z::Z_OK }
+    }
+
+    /// `php_gziop_seek`: SEEK_END warns and fails, otherwise `gzseek`.
+    pub fn seek(&mut self, offset: i64, whence: i64, vm: &mut Vm) -> Option<i64> {
+        if whence == 2 {
+            vm.warn("gzseek(): SEEK_END is not supported");
+            return None;
+        }
+        let r = unsafe { z::gzseek(self.gz, offset as z::z_off_t, whence as i32) };
+        if r < 0 { None } else { Some(r as i64) }
+    }
+
+    pub fn tell(&self) -> i64 {
+        unsafe { z::gztell(self.gz) as i64 }
+    }
+
+    pub fn eof(&self) -> bool {
+        unsafe { z::gzeof(self.gz) != 0 }
+    }
+
+    pub fn rewind(&mut self) -> bool {
+        unsafe { z::gzrewind(self.gz) == 0 }
+    }
+
+    /// `gzerror` + the errno the libz call left behind.
+    fn report(&mut self, vm: &mut Vm, verb: &str, count: usize) {
+        let mut errnum = 0;
+        unsafe { z::gzerror(self.gz, &mut errnum) };
+        if errnum == z::Z_ERRNO {
+            let e = std::io::Error::last_os_error();
+            let code = e.raw_os_error().unwrap_or(0);
+            let fname = vm.current_function_name();
+            vm.notice(format!(
+                "{fname}(): {verb} of {count} bytes failed with errno={code} {}",
+                super::streams::os_error_text(code)
+            ));
+            self.err = Some((verb.to_string(), count as i32, code));
+        }
+    }
+}
 
 /// `php_stream_gzopen` (zlib_fopen_wrapper.c:168) for the named functions:
 /// `gzopen()`, and the read-only open `gzfile()`/`readgzfile()` share.
@@ -869,7 +1030,7 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("readgzfile", readgzfile),
     ("zlib_get_coding_type", zlib_get_coding_type),
     ("ob_gzhandler", ob_gzhandler),
-    // the gz* handle functions are the f* ones under another name
+    // every gz* handle function is the f* one under another name
     ("gzread", super::streams::fread),
     ("gzwrite", super::streams::fwrite),
     ("gzputs", super::streams::fwrite),
@@ -882,3 +1043,4 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("gzrewind", super::streams::rewind),
     ("gzclose", super::streams::fclose),
 ];
+

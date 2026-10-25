@@ -971,6 +971,7 @@ dependencies = [
  "hashbrown",
  "indexmap",
  "libc",
+ "libz-sys",
  "md-5 0.11.0",
  "md2 0.11.0",
  "murmur3",

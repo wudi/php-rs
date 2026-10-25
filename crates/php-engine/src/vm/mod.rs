@@ -244,6 +244,8 @@ pub struct ObBuffer {
     pub name: ZStr,
     /// PHP_OUTPUT_HANDLER_DISABLED: a handler that threw is no longer called
     pub disabled: bool,
+    /// the `zlib output compression` handler's `php_zlib_context`
+    pub gz_ctx: Option<crate::builtins::zlib_ob::ObCtx>,
 }
 
 pub struct Vm {
