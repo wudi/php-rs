@@ -867,6 +867,7 @@ impl<'e> Compiler<'e> {
                 self.cur().statics.push(crate::opcode::StaticVarDecl {
                     name: u.clone(),
                     init: None,
+                    bound: true,
                 });
                 let flags = if kind == FnKind::Arrow {
                     super::stmt::STATIC_BIND_IMPLICIT

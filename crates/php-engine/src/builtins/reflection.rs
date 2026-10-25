@@ -4310,9 +4310,16 @@ fn fa_get_closure_used_variables(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let statics = Vm::closure_data(&c, |d| d.statics.borrow().clone()).unwrap_or_default();
     let mut out = ZArray::new();
     if let Some(oa) = f.op_array() {
+        // only the `use()`/arrow-fn captures, not `static $x` declarations
         for (i, s) in oa.statics.iter().enumerate() {
+            if !s.bound {
+                continue;
+            }
             let v = statics.get(i).cloned().unwrap_or(Zval::Null);
-            out.set(Key::Str(s.name.clone()), v.deref());
+            if v.is_undef() {
+                continue;
+            }
+            out.set(Key::Str(s.name.clone()), v);
         }
     }
     Zval::arr(out)
