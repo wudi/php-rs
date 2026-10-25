@@ -186,6 +186,11 @@ impl Conv {
 
     /// `php_zlib_filter_create` (zlib_filter.c:318).
     pub fn zlib(vm: &mut crate::vm::Vm, name: &str, params: &Zval) -> Option<Conv> {
+        // php_error_docref(NULL, ...) prefixes the running function's name
+        fn docref(vm: &mut crate::vm::Vm, msg: String) {
+            let fname = vm.current_function_name();
+            vm.warn(format!("{fname}(): {msg}"));
+        }
         // zlib_filter.c:352 looks the options up in HASH_OF(params), so an
         // object's properties count too
         let params = &match params {
@@ -203,7 +208,7 @@ impl Conv {
             if let Some(v) = opt_window(params) {
                 let t = crate::vm::ops::to_long(&v.deref());
                 if !(-15..=47).contains(&t) {
-                    vm.warn(format!("Invalid parameter given for window size ({t})"));
+                    docref(vm, format!("Invalid parameter given for window size ({t})"));
                 } else {
                     window = t;
                 }
@@ -219,7 +224,10 @@ impl Conv {
                     if let Some(v) = a.get_str(b"memory") {
                         let t = crate::vm::ops::to_long(&v.deref());
                         if !(1..=super::zlib::MAX_MEM_LEVEL as i64).contains(&t) {
-                            vm.warn(format!("Invalid parameter given for memory level ({t})"));
+                            docref(
+                                vm,
+                                format!("Invalid parameter given for memory level ({t})"),
+                            );
                         } else {
                             memory = t;
                         }
@@ -227,7 +235,7 @@ impl Conv {
                     if let Some(v) = a.get_str(b"window") {
                         let t = crate::vm::ops::to_long(&v.deref());
                         if !(-15..=31).contains(&t) {
-                            vm.warn(format!("Invalid parameter given for window size ({t})"));
+                            docref(vm, format!("Invalid parameter given for window size ({t})"));
                         } else {
                             window = t;
                         }
@@ -235,7 +243,7 @@ impl Conv {
                     if let Some(v) = a.get_str(b"level") {
                         let t = crate::vm::ops::to_long(&v.deref());
                         if !(-1..=9).contains(&t) {
-                            vm.warn(format!("Invalid compression level specified. ({t})"));
+                            docref(vm, format!("Invalid compression level specified. ({t})"));
                         } else {
                             level = t;
                         }
@@ -244,13 +252,13 @@ impl Conv {
                 Zval::Str(_) | Zval::Double(_) | Zval::Long(_) => {
                     let t = crate::vm::ops::to_long(&params.deref());
                     if !(-1..=9).contains(&t) {
-                        vm.warn(format!("Invalid compression level specified. ({t})"));
+                        docref(vm, format!("Invalid compression level specified. ({t})"));
                     } else {
                         level = t;
                     }
                 }
                 Zval::Null | Zval::Undef => {}
-                _ => vm.warn("Invalid filter parameter, ignored"),
+                _ => docref(vm, "Invalid filter parameter, ignored".to_string()),
             }
             return Some(Conv::new(Mode::ZlibDeflate {
                 level,
