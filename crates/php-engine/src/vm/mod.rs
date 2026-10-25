@@ -127,6 +127,8 @@ pub struct Path {
     pub segs: Vec<Seg>,
 }
 
+/// A cloned frame is a backtrace snapshot (fiber/reflection), never resumed:
+/// its foreach iterators keep the objects but drop their store handles.
 #[derive(Clone)]
 pub struct Frame {
     pub func: Rc<Func>,
@@ -161,6 +163,11 @@ pub struct Frame {
     /// backtrace continues with (ReflectionGenerator splices a saved stack in
     /// after the current generator's frame).
     pub prev: Option<Box<Frame>>,
+    /// ZEND_LIVE_NEW ranges this frame keeps: the slot holding an object
+    /// whose constructor has not returned yet, and the ip the range ends at.
+    /// An exception inside that range releases the object with
+    /// `zend_object_store_ctor_failed` (zend_execute.c:4919).
+    pub live_new: Vec<(u32, u32)>,
     /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
     /// like Zend's ZEND_LIVE_SILENCE live ranges
     pub silence: Vec<(u32, i64)>,
@@ -193,6 +200,7 @@ impl Frame {
             named_extra: None,
             call_line: 0,
             ctor_this: None,
+            live_new: Vec::new(),
         }
     }
 
@@ -252,6 +260,10 @@ pub struct Vm {
     pub constant_order: Vec<ZStr>,
     /// evaluating a builtin class's constant AST: constant fetches are silent
     pub const_eval_silent: bool,
+    /// `EG(filename_override)`/`EG(lineno_override)` while a class constant or
+    /// property default is evaluated (zend_ast.c:569): exceptions raised there
+    /// report the declaring file and the AST's own line
+    pub const_expr_loc: Option<(ZStr, u32)>,
     pub exception: Option<ZObj>,
     /// exit() was called: unwinding
     pub exiting: bool,
@@ -288,12 +300,19 @@ pub struct Vm {
     pub serialize_precision: i32,
     pub main_file: ZStr,
     pub shutdown_functions: Vec<(Zval, Vec<Zval>)>,
-    pub autoloaders: Vec<Zval>,
+    /// `spl_autoload_functions`: the resolved handler, its object and the
+    /// calling scope, all fixed when the loader was registered
+    pub autoloaders: Vec<crate::builtins::classobj::Autoloader>,
+    /// `spl_autoload_extensions`
+    pub autoload_extensions: Option<ZStr>,
     /// classes currently being autoloaded (recursion guard)
     pub autoloading: HashSet<ZStr>,
     /// return value handed back by a nested execute
     pub nested_ret: Zval,
     pub last_error: Option<(i64, String, ZStr, u32)>,
+    /// `EG(error_handling)`: EH_THROW turns warnings into an exception of
+    /// this class instead of reporting them (main.c:1368).
+    pub error_throw: Option<&'static [u8]>,
     /// the typed property an `ASSIGN_REF` target resolved to
     /// (`zend_assign_to_property_reference`'s prop_info)
     pub ref_prop: Option<Rc<crate::class::PropInfo>>,
@@ -321,6 +340,10 @@ pub struct Vm {
     pub pending_builtin: Option<&'static crate::builtins::BuiltinClass>,
     /// next id handed out by `resource::make_resource` (ids start at 1)
     pub next_resource_id: i64,
+    /// every resource ever made, in handle order, for `get_resources()` and
+    /// the shutdown close: closed ones stay here as a weak ref that no longer
+    /// upgrades
+    pub resources: Vec<std::rc::Weak<crate::resource::Resource>>,
     /// `FG(default_context)`, created on first use
     pub default_context: Option<Zval>,
 }
@@ -370,6 +393,7 @@ impl Vm {
             constants: HashMap::new(),
             constant_order: Vec::new(),
             const_eval_silent: false,
+            const_expr_loc: None,
             exception: None,
             exiting: false,
             exit_status: 0,
@@ -396,9 +420,11 @@ impl Vm {
             main_file: ZStr::empty(),
             shutdown_functions: Vec::new(),
             autoloaders: Vec::new(),
+            autoload_extensions: None,
             autoloading: HashSet::new(),
             nested_ret: Zval::Null,
             last_error: None,
+            error_throw: None,
             ref_prop: None,
             builtin_fns: HashMap::new(),
             cwd: ZStr::empty(),
@@ -415,6 +441,7 @@ impl Vm {
             main_finished: false,
             pending_builtin: None,
             next_resource_id: 1,
+            resources: Vec::new(),
             default_context: None,
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
@@ -491,9 +518,12 @@ impl Vm {
             return None;
         }
         self.autoloading.insert(lc.clone());
-        let loaders = self.autoloaders.clone();
-        for l in loaders {
-            let _ = self.call_value(&l, vec![Zval::Str(ZStr::from_slice(name))]);
+        // `spl_perform_autoload` walks the live list: a loader may register or
+        // unregister another one while it runs.
+        let mut i = 0;
+        while let Some(l) = self.autoloaders.get(i).cloned() {
+            i += 1;
+            self.call_autoloader(&l, name);
             if self.exception.is_some() {
                 break;
             }
@@ -505,6 +535,19 @@ impl Vm {
         }
         self.autoloading.remove(&lc);
         self.classes.get(&lc).cloned()
+    }
+
+    /// `spl_perform_autoload`'s `zend_call_known_function`: the registered
+    /// handler runs directly, without re-resolving the callable (so a
+    /// protected method registered from its own class is called, not
+    /// `__call`).
+    fn call_autoloader(&mut self, l: &crate::builtins::classobj::Autoloader, name: &[u8]) {
+        let mut call = Call::new(l.func.clone());
+        call.this = l.this.clone();
+        call.called_scope = l.called_scope.clone();
+        call.closure = l.closure.clone();
+        call.magic_name = l.magic_name.clone();
+        let _ = self.invoke_call(call, vec![Zval::Str(ZStr::from_slice(name))]);
     }
 
     /// `zend_deprecated_constant` at the current location.
@@ -665,8 +708,8 @@ impl Vm {
         !matches!(v, b"" | b"0" | b"off" | b"Off" | b"false" | b"no" | b"none")
     }
 
-    /// Current file and line (of the innermost user frame).
-    pub fn current_location(&self) -> (ZStr, u32) {
+    /// The innermost user frame's file and line (`zend_get_executed_filename`).
+    pub fn executed_location(&self) -> (ZStr, u32) {
         match self.user_frame_idx() {
             Some(i) => {
                 let f = &self.frames[i];
@@ -676,10 +719,33 @@ impl Vm {
         }
     }
 
+    /// Current file and line, honoring `EG(filename_override)` /
+    /// `EG(lineno_override)` while a constant expression is evaluated.
+    pub fn current_location(&self) -> (ZStr, u32) {
+        match &self.const_expr_loc {
+            Some((f, l)) => (f.clone(), *l),
+            None => self.executed_location(),
+        }
+    }
+
     /// `$this` of the calling user code (for builtins that are methods, the
     /// internal frame's this).
     pub fn this(&self) -> Option<ZObj> {
         self.frames.last().and_then(|f| f.this.clone())
+    }
+
+    /// `zend_get_this_object` (zend_execute_API.c:1329): skip internal
+    /// functions without a class scope; anything else ends the search.
+    pub fn this_object(&self) -> Option<ZObj> {
+        for f in self.frames.iter().rev() {
+            if let Some(o) = &f.this {
+                return Some(o.clone());
+            }
+            if f.is_user() || f.scope.is_some() {
+                return None;
+            }
+        }
+        None
     }
 
     /// The frame of the calling user code when inside a builtin.
@@ -962,13 +1028,50 @@ impl Vm {
         let fatal = self.bailout;
         self.bailout = false;
         self.exiting = false;
+        // main.c:1967 clears EG(current_execute_data) before shutdown, so the
+        // script is no longer a caller in a shutdown-time backtrace
+        self.main_finished = true;
         self.run_shutdown_functions();
         if !fatal && !self.bailout {
             self.call_global_destructors();
         }
         self.ob_end_all();
+        // zend_shutdown_executor_values closes every resource in reverse
+        // insertion order (zend_execute_API.c:277): a stream's write chain is
+        // flushed and its user filters run their closing flush + onClose()
+        self.close_resources();
         use std::io::Write;
         let _ = self.out.flush();
+    }
+
+    /// `zend_close_rsrc_list`: the resource list, newest first.
+    fn close_resources(&mut self) {
+        let list: Vec<_> = std::mem::take(&mut self.resources);
+        for w in list.into_iter().rev() {
+            let Some(r) = w.upgrade() else { continue };
+            if r.is_closed() {
+                continue;
+            }
+            // the borrow must not outlive this block: close_stream borrows again
+            let filter = {
+                let k = r.kind.borrow();
+                match &*k {
+                    crate::resource::ResourceKind::Stream(_) => None,
+                    crate::resource::ResourceKind::Filter(f) => Some(f.clone()),
+                    _ => continue,
+                }
+            };
+            match filter {
+                Some(f) => {
+                    *r.kind.borrow_mut() = crate::resource::ResourceKind::Closed;
+                    crate::builtins::filters::close_user(self, &f);
+                }
+                None => crate::builtins::streams::close_stream(self, &r, true),
+            }
+            if self.bailout {
+                break;
+            }
+        }
     }
 
     pub fn run_shutdown_functions(&mut self) {
@@ -979,6 +1082,9 @@ impl Vm {
             let _ = self.call_value(&cb, args);
             if self.exception.is_some() && !self.exiting {
                 self.uncaught_exception();
+                // E_ERROR bails out of `zend_hash_apply`, so the remaining
+                // shutdown functions are skipped (basic_functions.c:1650)
+                return;
             }
             if self.bailout {
                 return;
@@ -1048,12 +1154,16 @@ impl Vm {
                 continue;
             }
             if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0 {
-                if let Some(d) = o.ce().magic.dtor.clone() {
-                    o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+                // spl_filesystem_object_destroy_object: a non-default dtor_obj
+                // runs even without __destruct (it closes the stream)
+                if crate::builtins::spl_directory::is_fs(&o) {
+                    crate::builtins::spl_directory::destroy_object(self, &o);
+                } else if let Some(d) = o.ce().magic.dtor.clone() {
                     self.call_destructor(&o, &d);
-                    if self.bailout {
-                        return;
-                    }
+                }
+                if self.bailout {
+                    return;
                 }
             }
         }
@@ -1156,7 +1266,12 @@ impl Vm {
             }
         }
         if self.exception.is_some() && self.frames.len() <= 1 && self.in_shutdown {
+            // zend_exception_error(E_ERROR) bails out of
+            // `zend_objects_store_call_destructors`, so no further destructor
+            // runs (zend_execute_API.c:268)
             self.uncaught_exception();
+            self.bailout = true;
+            self.exiting = true;
         }
     }
 }

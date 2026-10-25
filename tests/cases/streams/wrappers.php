@@ -90,3 +90,40 @@ fwrite($m, "abc");
 rewind($m);
 var_dump(stream_get_contents($m));
 fclose($m);
+
+// stream_resolve_include_path: include_path entries, then the script's own
+// directory; a protocol never resolves through realpath (fopen_wrappers.c).
+$d = sys_get_temp_dir() . '/php-rs-rip';
+@mkdir($d);
+@mkdir("$d/nested");
+file_put_contents("$d/file", 'x');
+file_put_contents("$d/nested/file", 'y');
+set_include_path("$d:$d/nested");
+var_dump(str_replace($d, 'D', (string) stream_resolve_include_path('file')));
+var_dump(str_replace($d, 'D', (string) stream_resolve_include_path('nested/file')));
+var_dump(stream_resolve_include_path('missing'));
+set_include_path("$d/nested:$d");
+var_dump(str_replace($d, 'D', (string) stream_resolve_include_path('file')));
+var_dump(str_replace($d, 'D', (string) stream_resolve_include_path("file://$d/file")));
+var_dump(stream_resolve_include_path('php://stdin'));
+var_dump(stream_resolve_include_path(''));
+unlink("$d/file");
+unlink("$d/nested/file");
+rmdir("$d/nested");
+rmdir($d);
+
+// glob:// lists the basenames its pattern matched (glob_wrapper.c:122)
+$g = sys_get_temp_dir() . '/php-rs-glob';
+@mkdir($g);
+touch("$g/a.txt");
+touch("$g/b.php");
+$cwd = getcwd();
+chdir($g);
+var_dump(scandir('glob://*'));
+var_dump(scandir('glob://*.php'));
+var_dump(scandir('glob://nomatch*'));
+chdir($cwd);
+var_dump(scandir('glob://' . $g . '/*.txt'));
+unlink("$g/a.txt");
+unlink("$g/b.php");
+rmdir($g);

@@ -11,6 +11,11 @@ use crate::compile::expr::binop_code;
 use crate::constexpr::{CClass, CExpr};
 use crate::zval::{ZStr, Zval};
 
+/// `scope->info.user.filename`, the file a const-expression error reports.
+fn class_file(ce: &Rc<ClassEntry>) -> ZStr {
+    ce.filename.clone().unwrap_or_default()
+}
+
 impl Vm {
     fn cclass(
         &mut self,
@@ -53,6 +58,29 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         called: Option<&Rc<ClassEntry>>,
     ) -> Option<Zval> {
+        // zend_ast.c:569: an enclosing class puts every node under the
+        // declaring file and its own line, which an exception reports
+        let saved = match scope {
+            Some(ce) if !matches!(e, CExpr::Lit(_)) => {
+                let prev = self.const_expr_loc.clone();
+                self.const_expr_loc = Some((class_file(ce), e.line()));
+                prev
+            }
+            _ => None,
+        };
+        let r = self.eval_const_expr_inner(e, scope, called);
+        if scope.is_some() && !matches!(e, CExpr::Lit(_)) {
+            self.const_expr_loc = saved;
+        }
+        r
+    }
+
+    fn eval_const_expr_inner(
+        &mut self,
+        e: &CExpr,
+        scope: Option<&Rc<ClassEntry>>,
+        called: Option<&Rc<ClassEntry>>,
+    ) -> Option<Zval> {
         Some(match e {
             CExpr::Lit(v) => v.clone(),
             CExpr::Const { name, fallback } => {
@@ -73,7 +101,9 @@ impl Vm {
                     return None;
                 }
             }
-            CExpr::ClassConst { class, name } => {
+            CExpr::ClassConst {
+                class, src, name, ..
+            } => {
                 let ce = self.cclass(class, scope, called)?;
                 let n = self.eval_const_expr(name, scope, called)?;
                 let Zval::Str(n) = n else {
@@ -83,20 +113,15 @@ impl Vm {
                     ));
                     return None;
                 };
-                // the written class name appears in the error message
-                let written = match class {
-                    CClass::Named { name, .. } => name.clone(),
-                    CClass::SelfRef => ZStr::from("self"),
-                    CClass::Parent => ZStr::from("parent"),
-                    CClass::Static => ZStr::from("static"),
-                };
-                self.class_constant_named(&ce, &written, &n, scope, false)?
+                // an "Undefined constant" here names the class as written
+                // (zend_constants.c:344)
+                self.class_constant_named(&ce, &n, scope, false, src)?
             }
             CExpr::ClassName(c) => {
                 let ce = self.cclass(c, scope, called)?;
                 Zval::Str(ce.name.clone())
             }
-            CExpr::Binary(op, a, b) => {
+            CExpr::Binary(op, a, b, _) => {
                 let x = self.eval_const_expr(a, scope, called)?;
                 let y = self.eval_const_expr(b, scope, called)?;
                 let code = binop_code(*op);

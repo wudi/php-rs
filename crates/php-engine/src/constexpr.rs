@@ -43,10 +43,15 @@ pub enum CExpr {
     },
     ClassConst {
         class: CClass,
+        /// the class name as written: a const-expr exception reports this text
+        /// (`self::NOPE`), not the resolved class (zend_constants.c:344)
+        src: ZStr,
+        /// the AST's line, which is what a const-expr exception reports
+        line: u32,
         name: Box<CExpr>,
     },
     ClassName(CClass),
-    Binary(BinOp, Box<CExpr>, Box<CExpr>),
+    Binary(BinOp, Box<CExpr>, Box<CExpr>, u32),
     And(Box<CExpr>, Box<CExpr>),
     Or(Box<CExpr>, Box<CExpr>),
     Not(Box<CExpr>),
@@ -87,5 +92,13 @@ pub enum CExpr {
 impl CExpr {
     pub fn is_lit(&self) -> bool {
         matches!(self, CExpr::Lit(_))
+    }
+
+    /// The AST line the node reports through `EG(lineno_override)`.
+    pub fn line(&self) -> u32 {
+        match self {
+            CExpr::ClassConst { line, .. } | CExpr::Binary(_, _, _, line) => *line,
+            _ => 0,
+        }
     }
 }

@@ -10,7 +10,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use crate::array::ZArray;
+use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::zval::{ZStr, Zval};
 
@@ -60,6 +60,9 @@ pub struct ZObject {
     pub guards: RefCell<Vec<(ZStr, u8)>>,
     /// per-slot flags (`SLOT_*`)
     pub slot_flags: RefCell<Vec<u8>>,
+    /// property-table order after a sort reordered it (`zend_array_sort` moves
+    /// the HashTable entries, not the values); `None` = slot order then dynamics
+    pub prop_order: RefCell<Option<Vec<Key>>>,
 }
 
 struct Store {
@@ -152,6 +155,7 @@ impl ZObj {
                 extra: RefCell::new(extra),
                 guards: RefCell::new(Vec::new()),
                 slot_flags: RefCell::new(vec![0; n]),
+                prop_order: RefCell::new(None),
             }
         });
         ZObj(obj)
@@ -192,6 +196,20 @@ impl ZObj {
     }
     pub fn inner(&self) -> &ZObject {
         &self.0
+    }
+
+    /// `zobj->properties` exists: the property table was materialized (a sort
+    /// or an ArrayObject write did it), which foreach treats as all-dynamic.
+    pub fn props_materialized(&self) -> bool {
+        self.0.prop_order.borrow().is_some()
+    }
+
+    /// Reorder a property list into the table order a sort left behind
+    /// (`prop_order`); keys the order does not mention stay at the end.
+    pub fn order_props<T>(&self, list: &mut [(Key, T)]) {
+        let order = self.0.prop_order.borrow();
+        let Some(order) = order.as_ref() else { return };
+        list.sort_by_key(|(k, _)| order.iter().position(|o| o == k).unwrap_or(usize::MAX));
     }
     pub fn rc(&self) -> &Rc<ZObject> {
         &self.0
@@ -257,6 +275,53 @@ pub fn reset_store() {
     DTOR_QUEUE.with(|q| q.borrow_mut().clear());
     NO_DTORS.with(|n| n.set(false));
     DTOR_PENDING.with(|p| p.set(false));
+}
+
+/// `zend_iterator_init` takes a handle from the store for the C-level iterator
+/// wrapper even though no PHP object is created. Handles taken this way are
+/// released (LIFO, like any other) when the returned token is dropped.
+pub struct IterHandle(u32);
+
+impl IterHandle {
+    pub fn take() -> IterHandle {
+        IterHandle(STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            match s.free.pop() {
+                Some(h) => h,
+                None => {
+                    if s.objects.is_empty() {
+                        s.objects.push(None);
+                    }
+                    s.objects.push(None);
+                    (s.objects.len() - 1) as u32
+                }
+            }
+        }))
+    }
+}
+
+/// A handle-free token: a cloned `Frame` (reflection traces) never advances
+/// the iterator, so it must not release a store slot it does not own.
+const DETACHED: u32 = u32::MAX;
+
+impl Clone for IterHandle {
+    fn clone(&self) -> IterHandle {
+        IterHandle(DETACHED)
+    }
+}
+
+impl Drop for IterHandle {
+    fn drop(&mut self) {
+        let h = self.0;
+        if h == DETACHED {
+            return;
+        }
+        let _ = STORE.try_with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut() {
+                s.free.push(h);
+            }
+        });
+    }
 }
 
 /// All live objects in handle order (for shutdown destructors and GC).

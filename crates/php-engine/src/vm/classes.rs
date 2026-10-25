@@ -664,6 +664,8 @@ impl Vm {
                     return None;
                 }
             }
+            // an override takes the declaration's slot, not the inherited one
+            b.consts.shift_remove(&c.name);
             b.consts.insert(
                 c.name.clone(),
                 Rc::new(ClassConst {
@@ -957,9 +959,13 @@ impl Vm {
             flags |= cflags::NO_DYNAMIC_PROPERTIES;
         }
         // Zend's function_table / constants_table are child-first: inherited
-        // entries are appended after the class's own.
+        // entries are appended after the class's own. An internal class
+        // declares its constants after `zend_do_inheritance`, so its inherited
+        // entries keep the earlier slot instead.
         b.methods = own_first(b.methods, |f: &Rc<Func>| f.scope == Some(id));
-        b.consts = own_first(b.consts, |c: &Rc<ClassConst>| c.ce == id);
+        if decl.flags & cflags::INTERNAL == 0 {
+            b.consts = own_first(b.consts, |c: &Rc<ClassConst>| c.ce == id);
+        }
         let magic = build_magic(&b.methods);
         let n_slots = b.slots.len();
         let builtin = own_builtin.or(match &parent {
@@ -1605,23 +1611,22 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         silent: bool,
     ) -> Option<Zval> {
-        let class = ce.name.clone();
-        self.class_constant_named(ce, &class, name, scope, silent)
+        self.class_constant_named(ce, name, scope, silent, &ce.name)
     }
 
-    /// `zend_get_class_constant_ex`: the "Undefined constant" message prints
-    /// the *written* class name, so `self::X` says `self`, not the class.
+    /// The same, with the text an "Undefined constant" error names: a
+    /// const-expression fetch reports the class as written, not resolved.
     pub(crate) fn class_constant_named(
         &mut self,
         ce: &Rc<ClassEntry>,
-        class: &ZStr,
         name: &[u8],
         scope: Option<&Rc<ClassEntry>>,
         silent: bool,
+        shown: &[u8],
     ) -> Option<Zval> {
         let Some(c) = ce.consts.get(name).cloned() else {
             let mut m = b"Undefined constant ".to_vec();
-            m.extend_from_slice(class.as_bytes());
+            m.extend_from_slice(shown);
             m.extend_from_slice(b"::");
             m.extend_from_slice(name);
             self.throw_error_bytes("Error", &m);
@@ -1634,7 +1639,7 @@ impl Vm {
                 self.plain_error(format!(
                     "Cannot access {} constant {}::{}",
                     super::objects::visibility_str(c.flags),
-                    ce.name.to_string_lossy(),
+                    String::from_utf8_lossy(shown),
                     String::from_utf8_lossy(name)
                 ));
                 return None;

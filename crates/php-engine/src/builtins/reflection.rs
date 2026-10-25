@@ -732,23 +732,13 @@ fn rc_get_constants(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-/// Class constants in child-first declaration order (`CE_CONSTANTS_TABLE`:
-/// private constants of ancestors are not inherited).
+/// Class constants in table order (`CE_CONSTANTS_TABLE` already holds them in
+/// that order and has dropped ancestor-private entries).
 fn constants_of(ce: &Rc<ClassEntry>) -> Vec<(ZStr, Rc<ClassConst>)> {
-    let mut out = Vec::new();
-    let mut current = Some(ce.clone());
-    while let Some(c) = current {
-        for (name, k) in &c.consts {
-            if k.ce == c.id
-                && (c.id == ce.id || k.flags & acc::PRIVATE == 0)
-                && !out.iter().any(|(n, _)| n == name)
-            {
-                out.push((name.clone(), k.clone()));
-            }
-        }
-        current = c.parent.clone();
-    }
-    out
+    ce.consts
+        .iter()
+        .map(|(n, k)| (n.clone(), k.clone()))
+        .collect()
 }
 fn constant_object(vm: &mut Vm, ce: Rc<ClassEntry>, name: ZStr, k: Rc<ClassConst>) -> Zval {
     let Some(o) = reflection_object(vm, b"reflectionclassconstant") else {
@@ -1179,6 +1169,35 @@ fn rc_is_instantiable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
                 .is_none_or(|f| f.flags & acc::PUBLIC != 0),
     )
 }
+pub fn is_reflection(o: &ZObj) -> bool {
+    o.native::<Data, ()>(|_| ()).is_some()
+}
+
+/// `reflection_object_get_debug_info`: the Reflected* dump is a single
+/// "name" member (plus "class" for class constants).
+pub fn debug_info(o: &ZObj) -> Option<ZArray> {
+    // `name`/`class` are real declared slots on every Reflected* object
+    // (reflection.stub.php); only a parameter reflection fills `name` from
+    // the func
+    if let Some((f, i)) = data(o, |d| match (&d.func, d.param) {
+        (Some(f), Some(i)) => Some((f.clone(), i)),
+        _ => None,
+    }) {
+        set_slot(o, 0, Zval::Str(f.params[i].name.clone()));
+    }
+    let ce = o.ce().clone();
+    let props = o.props.borrow();
+    let mut a = ZArray::new();
+    for info in &ce.slots {
+        let v = &props[info.slot as usize];
+        if v.is_undef() {
+            continue;
+        }
+        a.set(Key::Str(info.name.clone()), v.clone());
+    }
+    Some(a)
+}
+
 fn rc_is_cloneable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
@@ -1188,7 +1207,11 @@ fn rc_is_cloneable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     match &ce.magic.clone {
         Some(c) => Zval::Bool(c.flags & acc::PUBLIC != 0),
-        None => Zval::Bool(!ce.builtin.is_some_and(|b| b.no_clone)),
+        // SplFileObject/GlobIterator install a handler set whose clone_obj is
+        // NULL (spl_directory.c)
+        None => Zval::Bool(
+            !ce.builtin.is_some_and(|b| b.no_clone) && !super::spl_directory::uncloneable(&ce),
+        ),
     }
 }
 fn rc_implements_interface(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1875,7 +1898,7 @@ fn rp_default_constant_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     let name = with_param(vm, |p| match &p.default {
         Some(CExpr::Const { name, .. }) => Some(name.clone()),
-        Some(CExpr::ClassConst { class, name }) => {
+        Some(CExpr::ClassConst { class, name, .. }) => {
             let cname = match class {
                 crate::constexpr::CClass::SelfRef => b"self".to_vec(),
                 crate::constexpr::CClass::Parent => b"parent".to_vec(),
@@ -2941,6 +2964,7 @@ pub static REFLECTION_PARAMETER: BuiltinClass = BuiltinClass {
         ("getdeclaringfunction", rp_declaring_function),
         ("getdeclaringclass", rp_declaring_class),
         ("isdefaultvalueavailable", rp_default_available),
+        ("isoptional", rp_optional),
         ("getdefaultvalue", rp_default),
         ("isdefaultvalueconstant", rp_default_is_constant),
         ("getdefaultvalueconstantname", rp_default_constant_name),
@@ -3209,11 +3233,11 @@ fn cexpr_text_consts(
     match e {
         CExpr::Lit(v) => ast_zval_text(v),
         CExpr::Const { name, .. } => name.to_string_lossy(),
-        CExpr::ClassConst { class, name } => {
+        CExpr::ClassConst { class, name, .. } => {
             format!("{}::{}", cexpr_class(class, false), cexpr_name(name, vm))
         }
         CExpr::ClassName(c) => format!("{}::class", cexpr_class(c, false)),
-        CExpr::Binary(op, a, b) => {
+        CExpr::Binary(op, a, b, _) => {
             let (o, p, pl, pr) = super::super::compile::export::binop_info(*op);
             bin(o, p, pl, pr, a, b, vm)
         }
@@ -3356,7 +3380,7 @@ fn fold_cexpr_scoped(
     let num = |v: &Zval| matches!(v, Zval::Long(_) | Zval::Double(_));
     match e {
         CExpr::Lit(v) => Some(v.clone()),
-        CExpr::Binary(op, a, b) => {
+        CExpr::Binary(op, a, b, _) => {
             let x = fold_cexpr_scoped(vm, a, consts, scope)?;
             let y = fold_cexpr_scoped(vm, b, consts, scope)?;
             let code = crate::compile::expr::binop_code(*op);

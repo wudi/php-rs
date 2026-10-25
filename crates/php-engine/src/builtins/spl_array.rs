@@ -9,21 +9,45 @@ use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+pub const SPL_ARRAY_STD_PROP_LIST: i64 = 0x0000_0001;
+pub const SPL_ARRAY_ARRAY_AS_PROPS: i64 = 0x0000_0002;
+pub const SPL_ARRAY_CHILD_ARRAYS_ONLY: i64 = 0x0000_0004;
+const SPL_ARRAY_IS_SELF: i64 = 0x0100_0000;
+const SPL_ARRAY_USE_OTHER: i64 = 0x0200_0000;
+const SPL_ARRAY_INT_MASK: i64 = 0xFFFF_0000;
+const SPL_ARRAY_CLONE_MASK: i64 = 0x0100_FFFF;
+
 pub struct SplArrayData {
     pub(crate) storage: Rc<ZArray>,
+    /// `intern->array` when it holds an object: with `SPL_ARRAY_USE_OTHER` the
+    /// store is that ArrayObject's, otherwise the object's property table is
+    /// the store (`SPL_ARRAY_IS_SELF` means this object itself).
+    back: Option<ZObj>,
     flags: i64,
     iterator_class: Rc<str>,
     /// iterator cursor (position index)
     pub(crate) pos: usize,
+    /// `nApplyCount`: writes are prohibited while a sort is running
+    sorting: u32,
 }
 
 impl SplArrayData {
+    /// `spl_array_get_gc`: the backing store is the only collectable value.
+    pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        match &self.back {
+            Some(o) => f(&Zval::Obj(o.clone())),
+            None => f(&Zval::Arr(self.storage.clone())),
+        }
+    }
+
     fn new(storage: Rc<ZArray>, flags: i64, iterator_class: &str) -> Self {
         Self {
             storage,
+            back: None,
             flags,
             iterator_class: Rc::from(iterator_class),
             pos: 0,
+            sorting: 0,
         }
     }
 }
@@ -47,9 +71,568 @@ pub fn is_spl_array(o: &ZObj) -> bool {
     }
 }
 
-fn this_data(vm: &Vm) -> Option<(ZObj, Rc<ZArray>)> {
-    let o = this_obj(vm)?;
-    with_data(&o, |d| (o.clone(), d.storage.clone()))
+/// `SPL_ARRAY_STD_PROP_LIST`: dump the object's own properties, not the store.
+pub(crate) fn std_prop_list(o: &ZObj) -> bool {
+    with_data(o, |d| d.flags & SPL_ARRAY_STD_PROP_LIST != 0).unwrap_or(false)
+}
+
+/// `nApplyCount > 0`: a sort is in progress, so writes are prohibited.
+pub(crate) fn sorting(o: &ZObj) -> bool {
+    with_data(o, |d| d.sorting > 0).unwrap_or(false)
+}
+
+fn sorting_error(vm: &mut Vm) {
+    vm.plain_error("Modification of ArrayObject during sorting is prohibited");
+}
+
+// ---- the backing store ----------------------------------------------------------------------
+
+/// Where `spl_array_get_hash_table` points.
+enum Store {
+    /// an array owned by that object's `storage` field
+    Arr(ZObj, Rc<ZArray>),
+    /// the object's property table
+    Obj(ZObj),
+}
+
+fn store(o: &ZObj) -> Store {
+    let Some((storage, back, flags)) =
+        with_data(o, |d| (d.storage.clone(), d.back.clone(), d.flags))
+    else {
+        return Store::Arr(o.clone(), Rc::new(ZArray::new()));
+    };
+    if flags & SPL_ARRAY_IS_SELF != 0 {
+        return Store::Obj(o.clone());
+    }
+    match back {
+        None => Store::Arr(o.clone(), storage),
+        Some(b) if flags & SPL_ARRAY_USE_OTHER != 0 => store(&b),
+        Some(b) => Store::Obj(b),
+    }
+}
+
+/// An object's property table: mangled declared names first, then dynamics.
+fn obj_table(obj: &ZObj) -> ZArray {
+    let mut a = ZArray::new();
+    let props = obj.props.borrow();
+    for info in &obj.ce().slots {
+        let v = &props[info.slot as usize];
+        if v.is_undef() {
+            continue;
+        }
+        a.set(
+            Key::Str(crate::vm::objects::mangle_prop_name(info)),
+            v.clone(),
+        );
+    }
+    drop(props);
+    if let Some(d) = obj.dyn_props.borrow().as_ref() {
+        for (k, v) in d.iter() {
+            a.set(k.clone(), v.clone());
+        }
+    }
+    a
+}
+
+/// Write a sorted store back into `obj`'s property table: the values stay in
+/// their slots, but the table order (`prop_order`) becomes `entries`' order, so
+/// var_dump/foreach/serialize see the sorted sequence (spl_array_method sorts
+/// `std.properties` itself). Keys not in the table are dropped, as the sort
+/// moved the table entries around rather than the slots.
+///
+/// shortcut: `prop_order` is a snapshot, so a later unset+re-add keeps the
+/// old position where Zend would move the key to the end; upgrade if a test
+/// needs it.
+fn write_back(obj: &ZObj, entries: &[(Key, Zval)]) {
+    let mut dyn_props = ZArray::new();
+    let mut order = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        if let Some(i) = obj_slot(obj, k) {
+            obj.props.borrow_mut()[i] = v.clone();
+            obj.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+        } else {
+            dyn_props.set(k.clone(), v.clone());
+        }
+        order.push(k.clone());
+    }
+    *obj.dyn_props.borrow_mut() = (!dyn_props.is_empty()).then(|| Box::new(dyn_props));
+    *obj.prop_order.borrow_mut() = Some(order);
+}
+
+/// `spl_array_skip_protected`: private/protected entries are not visible.
+fn visible(k: &Key) -> bool {
+    match k {
+        Key::Str(s) => s.as_bytes().first() != Some(&0),
+        Key::Int(_) => true,
+    }
+}
+
+/// `spl_array_get_hash_table` as an array (a copy when the store is an object).
+pub(crate) fn store_array(o: &ZObj) -> Rc<ZArray> {
+    match store(o) {
+        Store::Arr(_, a) => a,
+        Store::Obj(obj) => Rc::new(obj_table(&obj)),
+    }
+}
+
+/// `zend_proptable_to_symtable`: numeric-string keys become int keys.
+pub(crate) fn store_symtable(o: &ZObj) -> ZArray {
+    match store(o) {
+        Store::Arr(_, a) => (*a).clone(),
+        Store::Obj(obj) => {
+            let mut a = ZArray::new();
+            for (k, v) in obj_table(&obj).iter() {
+                let k = match k {
+                    Key::Str(s) => Key::from_zstr(s),
+                    k => k.clone(),
+                };
+                a.set(k, v.clone());
+            }
+            a
+        }
+    }
+}
+
+/// `intern->array` as a zval, unresolved (used by `__debugInfo`/`__serialize`).
+fn back_zval(o: &ZObj) -> Zval {
+    with_data(o, |d| match &d.back {
+        Some(b) => Zval::Obj(b.clone()),
+        None => Zval::Arr(d.storage.clone()),
+    })
+    .unwrap_or(Zval::Null)
+}
+
+fn obj_slot(obj: &ZObj, key: &Key) -> Option<usize> {
+    let Key::Str(s) = key else { return None };
+    let ce = obj.ce();
+    ce.slots
+        .iter()
+        .find(|p| crate::vm::objects::mangle_prop_name(p).as_bytes() == s.as_bytes())
+        .map(|p| p.slot as usize)
+}
+
+fn obj_get(obj: &ZObj, key: &Key) -> Option<Zval> {
+    if let Some(i) = obj_slot(obj, key) {
+        let v = &obj.props.borrow()[i];
+        return (!v.is_undef()).then(|| v.clone());
+    }
+    obj.dyn_props
+        .borrow()
+        .as_ref()
+        .and_then(|d| d.get(key))
+        .cloned()
+}
+
+fn obj_set(obj: &ZObj, key: &Key, v: Zval) {
+    if let Some(i) = obj_slot(obj, key) {
+        obj.props.borrow_mut()[i] = v;
+        obj.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+        return;
+    }
+    let mut d = obj.dyn_props.borrow_mut();
+    d.get_or_insert_with(|| Box::new(ZArray::new()))
+        .set(key.clone(), v);
+}
+
+fn obj_unset(obj: &ZObj, key: &Key) {
+    if let Some(i) = obj_slot(obj, key) {
+        obj.props.borrow_mut()[i] = Zval::Undef;
+        obj.slot_flags.borrow_mut()[i] |= crate::object::SLOT_UNSET;
+        return;
+    }
+    if let Some(d) = obj.dyn_props.borrow_mut().as_mut() {
+        d.remove(key);
+    }
+}
+
+fn store_get(o: &ZObj, key: &Key) -> Option<Zval> {
+    match store(o) {
+        Store::Arr(_, a) => a.get(key).cloned(),
+        Store::Obj(obj) => obj_get(&obj, key),
+    }
+}
+
+fn store_set(o: &ZObj, key: &Key, v: Zval) {
+    match store(o) {
+        Store::Arr(owner, a) => {
+            let mut arr = (*a).clone();
+            // spl_array_write_dimension: Z_TRY_ADDREF_P, so the reference
+            // itself is stored (`$ao[0] = &$var` keeps the alias)
+            arr.set(key.clone(), v);
+            with_data(&owner, |d| d.storage = Rc::new(arr));
+        }
+        Store::Obj(obj) => obj_set(&obj, key, v),
+    }
+}
+
+fn store_unset(o: &ZObj, key: &Key) {
+    match store(o) {
+        Store::Arr(owner, a) => {
+            let mut arr = (*a).clone();
+            arr.remove(key);
+            with_data(&owner, |d| d.storage = Rc::new(arr));
+        }
+        Store::Obj(obj) => obj_unset(&obj, key),
+    }
+}
+
+pub(crate) fn store_push(o: &ZObj, v: Zval) {
+    match store(o) {
+        Store::Arr(owner, a) => {
+            let mut arr = (*a).clone();
+            arr.push(v);
+            with_data(&owner, |d| d.storage = Rc::new(arr));
+        }
+        Store::Obj(obj) => {
+            // shortcut: next index recomputed from the int keys (Zend keeps a
+            // counter that survives deletions); upgrade if a test needs it.
+            let next = obj_table(&obj)
+                .iter()
+                .filter_map(|(k, _)| match k {
+                    Key::Int(i) => Some(*i),
+                    _ => None,
+                })
+                .max()
+                .map_or(0, |m| m + 1);
+            obj_set(&obj, &Key::Int(next), v);
+        }
+    }
+}
+
+/// The entries a sort reorders: the resolved store (which is the backing
+/// object's property table when one is used), not `storage` alone.
+fn store_entries(o: &ZObj) -> Vec<(Key, Zval)> {
+    match store(o) {
+        Store::Arr(_, a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Store::Obj(obj) => obj_table(&obj)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    }
+}
+
+/// Write a sorted entry list back to wherever `store` pointed.
+fn apply_sorted(o: &ZObj, entries: Vec<(Key, Zval)>) {
+    match store(o) {
+        Store::Arr(owner, _) => {
+            with_data(&owner, |d| {
+                d.storage = Rc::new(ZArray::from_entries(entries))
+            });
+        }
+        Store::Obj(obj) => write_back(&obj, &entries),
+    }
+}
+
+fn store_count(o: &ZObj) -> i64 {
+    match store(o) {
+        Store::Arr(_, a) => a.len() as i64,
+        Store::Obj(obj) => obj_table(&obj).iter().filter(|(k, _)| visible(k)).count() as i64,
+    }
+}
+
+/// The iteration order: the store, minus the protected entries.
+pub(crate) fn iter_entries(o: &ZObj) -> Vec<(Key, Zval)> {
+    match store(o) {
+        Store::Arr(_, a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Store::Obj(obj) => obj_table(&obj)
+            .iter()
+            .filter(|(k, _)| visible(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    }
+}
+
+/// `spl_array_it_rewind`: the object's own cursor goes back to the first
+/// visible entry (the cursor lives in `pos`, shared with `current`/`next`).
+pub(crate) fn it_rewind(o: &ZObj) {
+    with_data(o, |d| d.pos = 0);
+}
+
+/// `spl_array_read_dimension_ex(BP_VAR_W)`: the store slot an `ASSIGN_REF`
+/// writes into (Zend returns `ZVAL_INDIRECT`). None = the generic ArrayAccess
+/// path applies (overridden offsetGet, a missing `[]` offset, sorting).
+pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval> {
+    let d = d?;
+    if overrides(o, b"offsetget") || sorting(o) {
+        return None;
+    }
+    let key = hash_key(vm, o, d, OffsetCtx::Write)?;
+    match store(o) {
+        Store::Arr(owner, _) => with_data(&owner, |d| {
+            let arr = Rc::make_mut(&mut d.storage);
+            let (p, _) = arr.lookup_or_insert(key.clone(), Zval::Null);
+            arr.entry_at_pos_mut(p) as *mut Zval
+        }),
+        Store::Obj(obj) => {
+            if obj_get(&obj, &key).is_none() {
+                obj_set(&obj, &key, Zval::Null);
+            }
+            if let Some(i) = obj_slot(&obj, &key) {
+                return Some(&mut obj.props.borrow_mut()[i] as *mut Zval);
+            }
+            let mut d = obj.dyn_props.borrow_mut();
+            d.as_mut()?.get_mut(&key).map(|s| s as *mut Zval)
+        }
+    }
+}
+
+/// `spl_array_it_valid` + `spl_array_it_get_current_data`/`_key`.
+pub(crate) fn it_current(o: &ZObj) -> Option<(Key, Zval)> {
+    let pos = with_data(o, |d| d.pos)?;
+    entry_at(o, pos)
+}
+
+/// `spl_array_it_get_current_data` for `foreach ... as &$v`: the entry
+/// becomes a reference into the store.
+pub(crate) fn it_current_ref(o: &ZObj) -> Option<(Key, Zval)> {
+    let pos = with_data(o, |d| d.pos)?;
+    let (k, _) = entry_at(o, pos)?;
+    let r = match store(o) {
+        Store::Arr(owner, _) => with_data(&owner, |d| {
+            let arr = Rc::make_mut(&mut d.storage);
+            let p = arr.valid_pos(pos);
+            crate::vm::make_ref(arr.entry_at_pos_mut(p))
+        })?,
+        Store::Obj(obj) => {
+            if let Some(i) = obj_slot(&obj, &k) {
+                crate::vm::make_ref(&mut obj.props.borrow_mut()[i])
+            } else {
+                let mut d = obj.dyn_props.borrow_mut();
+                let slot = d.as_mut()?.get_mut(&k)?;
+                crate::vm::make_ref(slot)
+            }
+        }
+    };
+    Some((k, Zval::Ref(r)))
+}
+
+/// `spl_array_it_move_forward`.
+pub(crate) fn it_next(o: &ZObj) {
+    // zend_hash_move_forward_ex stops at nNumUsed, so a later append can put
+    // the cursor back in range (bug77903)
+    let n = iter_len(o);
+    with_data(o, |d| d.pos = (d.pos + 1).min(n));
+}
+
+fn entry_at(o: &ZObj, pos: usize) -> Option<(Key, Zval)> {
+    iter_entries(o).into_iter().nth(pos)
+}
+
+fn iter_len(o: &ZObj) -> usize {
+    match store(o) {
+        Store::Arr(_, a) => a.len(),
+        Store::Obj(obj) => obj_table(&obj).iter().filter(|(k, _)| visible(k)).count(),
+    }
+}
+
+/// `SPL_ARRAY_ARRAY_AS_PROPS`: property access falls back to the store.
+fn array_as_props(o: &ZObj) -> bool {
+    with_data(o, |d| d.flags & SPL_ARRAY_ARRAY_AS_PROPS != 0).unwrap_or(false)
+}
+
+/// `ARRAY_AS_PROPS` set and `zend_std_has_property(..., ZEND_PROPERTY_EXISTS)`
+/// false. A property the current scope cannot see counts as absent (the
+/// handler then falls back to the dimension instead of raising a visibility
+/// error).
+fn props_fallback(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+    if !array_as_props(o) {
+        return None;
+    }
+    let scope = vm.frames.last().and_then(|f| f.scope.clone());
+    let ce = o.ce().clone();
+    let has = match vm.prop_lookup(&ce, name.as_bytes(), scope.as_ref()) {
+        crate::vm::objects::PropLookup::Slot(i, _) => !o.props.borrow()[i].is_undef(),
+        crate::vm::objects::PropLookup::Hooked(_) => true,
+        crate::vm::objects::PropLookup::Dynamic => o
+            .dyn_props
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.get_str(name.as_bytes()).is_some()),
+        crate::vm::objects::PropLookup::Wrong(_) => false,
+    };
+    (!has).then_some(())
+}
+
+fn undefined_key(vm: &mut Vm, key: &Key) {
+    vm.error(
+        crate::vm::E::WARNING,
+        match key {
+            Key::Int(i) => format!("Undefined array key {i}"),
+            Key::Str(s) => format!("Undefined array key \"{}\"", s.to_string_lossy()),
+        },
+    );
+}
+
+/// `spl_array_read_property` with `ARRAY_AS_PROPS`.
+pub(crate) fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, is: bool) -> Option<Zval> {
+    props_fallback(vm, o, name)?;
+    if overrides(o, b"offsetget") {
+        // spl_array_read_dimension_ex: an inherited offsetExists() gates the
+        // BP_VAR_IS check, then the overridden offsetGet() answers
+        let member = Zval::Str(name.clone());
+        if is && !has_dimension_in(vm, o, &member, false, true) {
+            return Some(Zval::Undef);
+        }
+        let v = vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![member]);
+        return Some(v.unwrap_or(Zval::Undef));
+    }
+    let key = hash_key(vm, o, &Zval::Str(name.clone()), OffsetCtx::Read)?;
+    match store_get(o, &key) {
+        Some(v) => Some(v),
+        // BP_VAR_IS on a missing key is uninitialized, without a warning
+        None if is => Some(Zval::Undef),
+        None => {
+            undefined_key(vm, &key);
+            Some(Zval::Null)
+        }
+    }
+}
+
+/// `spl_array_write_property` with `ARRAY_AS_PROPS`.
+pub(crate) fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<()> {
+    props_fallback(vm, o, name)?;
+    if overrides(o, b"offsetset") {
+        // spl_array_write_dimension_ex dispatches to the overridden offsetSet
+        let _ = vm.call_method_by_name(
+            &Zval::Obj(o.clone()),
+            b"offsetset",
+            vec![Zval::Str(name.clone()), v.clone()],
+        );
+        return Some(());
+    }
+    let key = hash_key(vm, o, &Zval::Str(name.clone()), OffsetCtx::Read)?;
+    store_set(o, &key, v.clone());
+    Some(())
+}
+
+/// `spl_array_unset_property` with `ARRAY_AS_PROPS`.
+pub(crate) fn unset_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+    props_fallback(vm, o, name)?;
+    if overrides(o, b"offsetunset") {
+        let _ = vm.call_method_by_name(
+            &Zval::Obj(o.clone()),
+            b"offsetunset",
+            vec![Zval::Str(name.clone())],
+        );
+        return Some(());
+    }
+    let key = hash_key(vm, o, &Zval::Str(name.clone()), OffsetCtx::Unset)?;
+    store_unset(o, &key);
+    Some(())
+}
+
+/// `spl_array_has_property` with `ARRAY_AS_PROPS`. `exists` is
+/// `ZEND_PROPERTY_EXISTS` (true for `property_exists`, which reports a key
+/// holding NULL as present).
+pub(crate) fn has_property(
+    vm: &mut Vm,
+    o: &ZObj,
+    name: &ZStr,
+    empty: bool,
+    exists: bool,
+) -> Option<bool> {
+    props_fallback(vm, o, name)?;
+    let member = Zval::Str(name.clone());
+    if overrides(o, b"offsetexists") {
+        // spl_array_has_dimension_ex: the overridden offsetExists() decides;
+        // empty() and property_exists() (check_empty == 2) then test the
+        // value's truthiness via the overridden offsetGet()
+        let r =
+            vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![member.clone()]);
+        if !r.is_some_and(|v| crate::vm::ops::truthy(&v)) {
+            return Some(empty);
+        }
+        if !empty && !exists {
+            return Some(true);
+        }
+        let t = if overrides(o, b"offsetget") {
+            vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![member])
+                .is_some_and(|v| crate::vm::ops::truthy(&v))
+        } else {
+            hash_key(vm, o, &member, OffsetCtx::Isset)
+                .and_then(|k| store_get(o, &k))
+                .is_some_and(|v| crate::vm::ops::truthy(&v))
+        };
+        return Some(if empty { !t } else { t });
+    }
+    Some(has_dimension_in(vm, o, &member, empty, exists))
+}
+
+/// `spl_array_has_dimension_ex` for a class without its own offsetExists()
+/// or offsetGet(): the store answers directly.
+pub(crate) fn has_dimension(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
+    if overrides(o, b"offsetexists") {
+        return None;
+    }
+    if empty && overrides(o, b"offsetget") {
+        // spl_array_has_dimension_ex: without an own offsetExists() the store
+        // answers isset(), but empty() still asks offsetGet()
+        let Some(key) = hash_key(vm, o, d, OffsetCtx::Isset) else {
+            return Some(true);
+        };
+        if store_get(o, &key).is_none() {
+            return Some(true);
+        }
+        let v = vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()]);
+        return Some(!v.is_some_and(|v| crate::vm::ops::truthy(&v)));
+    }
+    Some(has_dimension_in(vm, o, d, empty, false))
+}
+
+fn has_dimension_in(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool, exists: bool) -> bool {
+    let Some(key) = hash_key(vm, o, d, OffsetCtx::Isset) else {
+        return false;
+    };
+    match store_get(o, &key) {
+        Some(v) if exists => true,
+        Some(v) if empty => !crate::vm::ops::truthy(&v.deref()),
+        Some(v) => !v.deref().is_null(),
+        None => empty,
+    }
+}
+
+/// `HAS_SPL_ARRAY_OVERRIDE`: a subclass declared the method.
+pub(crate) fn overrides(o: &ZObj, name: &[u8]) -> bool {
+    o.ce().methods.get(name).is_some_and(|f| {
+        f.scope.is_some_and(|id| {
+            let lc = &crate::class::class_by_id(id).lcname;
+            !matches!(lc.as_bytes(), b"arrayobject" | b"arrayiterator")
+        })
+    })
+}
+
+/// `spl_array_object_clone`: flags and the iterator class carry over. An
+/// ArrayObject duplicates its store; an ArrayIterator shares the original's.
+pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
+    let (storage, back, flags, iter) = with_data(o, |d| {
+        (
+            d.storage.clone(),
+            d.back.clone(),
+            d.flags,
+            d.iterator_class.clone(),
+        )
+    })?;
+    let flags = flags & SPL_ARRAY_CLONE_MASK;
+    let (storage, back) = if flags & SPL_ARRAY_IS_SELF != 0 {
+        (Rc::new(ZArray::new()), None)
+    } else if o.ce().is_subclass_of_name(b"arrayobject") {
+        (Rc::new((*store_array(o)).clone()), None)
+    } else {
+        (storage, Some(back.unwrap_or_else(|| o.clone())))
+    };
+    let use_other = back.is_some();
+    Some(Extra::Native(Box::new(SplArrayData {
+        storage,
+        back,
+        flags: if use_other {
+            flags | SPL_ARRAY_USE_OTHER
+        } else {
+            flags
+        },
+        iterator_class: iter,
+        pos: 0,
+        sorting: 0,
+    })))
 }
 
 fn zval_to_key(v: &Zval) -> Key {
@@ -60,130 +643,370 @@ fn zval_to_key(v: &Zval) -> Key {
     }
 }
 
+/// `zend_illegal_container_offset`'s `type` argument.
+#[derive(Clone, Copy)]
+pub(crate) enum OffsetCtx {
+    Read,
+    Unset,
+    Isset,
+    /// BP_VAR_W / BP_VAR_RW: a missing key is created, with a warning
+    Write,
+}
+
+/// `spl_array_read_dimension_ex` for a write context (`$ao['k']['k2'] = ...`).
+/// The store returns a reference to the slot (created as NULL when missing),
+/// so the nested write lands in the backing array.
+pub(crate) fn read_dim_w(
+    vm: &mut Vm,
+    o: &ZObj,
+    d: Option<&Zval>,
+    mode: crate::vm::paths::FetchMode,
+) -> Option<Zval> {
+    let rw = mode == crate::vm::paths::FetchMode::Rw;
+    if overrides(o, b"offsetget") {
+        return None;
+    }
+    let Some(d) = d else {
+        // read_dimension returns uninitialized for a NULL offset, which Zend
+        // reports like any other temporary result
+        vm.notice(format!(
+            "Indirect modification of overloaded element of {} has no effect",
+            o.class_name().to_string_lossy()
+        ));
+        return Some(Zval::Undef);
+    };
+    if sorting(o) {
+        sorting_error(vm);
+        return Some(Zval::Undef);
+    }
+    let key = hash_key(vm, o, d, OffsetCtx::Write)?;
+    match store(o) {
+        Store::Arr(owner, a) => {
+            let mut arr = (*a).clone();
+            let v = match arr.get(&key) {
+                Some(v) => v.clone(),
+                None => {
+                    // only BP_VAR_RW warns; BP_VAR_W creates the slot quietly
+                    if rw {
+                        undefined_key(vm, &key);
+                    }
+                    arr.set(key.clone(), Zval::Null);
+                    Zval::Null
+                }
+            };
+            let mut arr = Rc::new(arr);
+            let r = {
+                let p = Rc::make_mut(&mut arr)
+                    .find_pos(&key)
+                    .expect("just inserted");
+                crate::vm::make_ref(Rc::make_mut(&mut arr).entry_at_pos_mut(p))
+            };
+            with_data(&owner, |d| d.storage = arr);
+            Some(Zval::Ref(r))
+        }
+        Store::Obj(obj) => {
+            if obj_get(&obj, &key).is_none() {
+                if rw {
+                    undefined_key(vm, &key);
+                }
+                obj_set(&obj, &key, Zval::Null);
+            }
+            let r = if let Some(i) = obj_slot(&obj, &key) {
+                crate::vm::make_ref(&mut obj.props.borrow_mut()[i])
+            } else {
+                let mut d = obj.dyn_props.borrow_mut();
+                let slot = d.as_mut()?.get_mut(&key)?;
+                crate::vm::make_ref(slot)
+            };
+            Some(Zval::Ref(r))
+        }
+    }
+}
+
+/// `get_hash_key` + `zend_illegal_container_offset`: None means the offset type
+/// is illegal and the TypeError has been thrown.
+fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
+    let v = v.deref();
+    let key = match &v {
+        Zval::Null => {
+            vm.error(
+                crate::vm::E::DEPRECATED,
+                "Using null as an array offset is deprecated, use an empty string instead"
+                    .to_string(),
+            );
+            Key::Str(ZStr::new(Vec::new()))
+        }
+        Zval::Bool(b) => Key::Int(*b as i64),
+        // get_hash_key: IS_RESOURCE warns, IS_DOUBLE loses precision with a
+        // deprecation (zend_dval_to_lval_safe)
+        Zval::Double(d) => Key::Int(vm.dval_to_lval_safe(*d)),
+        Zval::Resource(r) => {
+            vm.warn(format!(
+                "Resource ID#{} used as offset, casting to integer ({})",
+                r.id, r.id
+            ));
+            Key::Int(r.id)
+        }
+        Zval::Long(_) | Zval::Str(_) => zval_to_key(&v),
+        _ => {
+            let ty = v.type_name();
+            let class = o.class_name().to_string_lossy();
+            let msg = match ctx {
+                OffsetCtx::Isset => format!("Cannot access offset of type {ty} in isset or empty"),
+                OffsetCtx::Unset => format!("Cannot unset offset of type {ty} on {class}"),
+                OffsetCtx::Read | OffsetCtx::Write => {
+                    format!("Cannot access offset of type {ty} on {class}")
+                }
+            };
+            vm.throw_error("TypeError", msg);
+            return None;
+        }
+    };
+    // object stores key their property table by string
+    Some(match key {
+        Key::Int(i) if matches!(store(o), Store::Obj(_)) => {
+            Key::Str(ZStr::new(i.to_string().into_bytes()))
+        }
+        k => k,
+    })
+}
+
 // ---- ArrayObject / ArrayIterator ------------------------------------------------------------
+
+/// `Z_PARAM_CLASS` with `ArrayIterator` as the base class.
+fn parse_class_arg(vm: &mut Vm, args: &mut [Zval], argno: usize, base: &str) -> Option<String> {
+    let name = vm.zval_to_bytes_silent(&arg(args, argno - 1));
+    let ce = vm.find_class(&name);
+    let lc = base.to_ascii_lowercase();
+    if !ce
+        .as_ref()
+        .is_some_and(|ce| ce.is_subclass_of_name(lc.as_bytes()))
+    {
+        vm.arg_type_error(
+            argno,
+            &format!(
+                "must be a class name derived from {}, {} given",
+                base,
+                String::from_utf8_lossy(&name)
+            ),
+        );
+        return None;
+    }
+    Some(String::from_utf8_lossy(ce.unwrap().name.as_bytes()).into_owned())
+}
+
+/// Objects whose `get_properties` handler is not the std one.
+fn overloaded_props(o: &ZObj) -> bool {
+    if super::spl_fixed::is_fixed(o) {
+        return true;
+    }
+    matches!(
+        o.ce().lcname.as_bytes(),
+        b"closure"
+            | b"generator"
+            | b"datetime"
+            | b"datetimeimmutable"
+            | b"datetimezone"
+            | b"dateinterval"
+            | b"dateperiod"
+    )
+}
+
+/// `spl_array_set_array`: install a new backing store.
+fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) {
+    if sorting(o) {
+        sorting_error(vm);
+        return;
+    }
+    let mut ar_flags = flags & !SPL_ARRAY_INT_MASK;
+    let empty = Rc::new(ZArray::new());
+    let (storage, back) = match array.deref() {
+        Zval::Arr(a) => (a, None),
+        Zval::Obj(src) => {
+            let (file, line) = vm.current_location();
+            let fname = vm.current_function_name();
+            let name = if o.ce().is_subclass_of_name(b"arrayiterator") {
+                "ArrayIterator"
+            } else {
+                "ArrayObject"
+            };
+            vm.error_at(
+                crate::vm::E::DEPRECATED,
+                &format!("{fname}(): Using an object as a backing array for {name} is deprecated, as it allows violating class constraints and invariants"),
+                file,
+                line,
+            );
+            if is_spl_array(&src) {
+                if just_array {
+                    ar_flags = with_data(&src, |d| d.flags).unwrap_or(0) & !SPL_ARRAY_INT_MASK;
+                }
+                if ZObj::ptr_eq(o, &src) {
+                    ar_flags |= SPL_ARRAY_IS_SELF;
+                    (empty, None)
+                } else {
+                    ar_flags |= SPL_ARRAY_USE_OTHER;
+                    (empty, Some(src))
+                }
+            } else if overloaded_props(&src) {
+                vm.throw_error(
+                    "InvalidArgumentException",
+                    format!(
+                        "Overloaded object of type {} is not compatible with {}",
+                        src.class_name().to_string_lossy(),
+                        o.class_name().to_string_lossy()
+                    ),
+                );
+                return;
+            } else if src.ce().is_enum() {
+                vm.throw_error(
+                    "InvalidArgumentException",
+                    format!(
+                        "Enums are not compatible with {}",
+                        o.class_name().to_string_lossy()
+                    ),
+                );
+                return;
+            } else {
+                (empty, Some(src))
+            }
+        }
+        _ => return,
+    };
+    with_data(o, |d| {
+        d.storage = storage;
+        d.back = back;
+        d.flags = (d.flags & !(SPL_ARRAY_IS_SELF | SPL_ARRAY_USE_OTHER)) | ar_flags;
+    });
+}
 
 fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let arr = match arg(args, 0) {
-        Zval::Arr(a) => a,
-        Zval::Obj(src) => {
-            // spl_array_set_array: an object backing array is its property table
-            let (file, line) = vm.current_location();
-            vm.error_at(
-                crate::vm::E::DEPRECATED,
-                "ArrayIterator::__construct(): Using an object as a backing array for ArrayIterator is deprecated, as it allows violating class constraints and invariants",
-                file,
-                line,
-            );
-            if src.ce().is_subclass_of_name(b"arrayobject") {
-                with_data(&src, |d| d.storage.clone()).unwrap_or_else(|| Rc::new(ZArray::new()))
-            } else {
-                Rc::new(vm.object_to_array(&src, false))
-            }
-        }
-        _ => Rc::new(ZArray::new()),
-    };
+    if !has_arg(args, 0) {
+        return Zval::Null; /* nothing to do */
+    }
+    // zend_parse_parameters("|AlC") validates every argument before the body
     let flags = match arg(args, 1) {
         Zval::Long(i) => i,
         _ => 0,
     };
-    let iter_class = if has_arg(args, 2) {
-        match vm.to_zstr(&arg(args, 2)) {
-            Some(s) => s.to_string_lossy().to_string(),
-            None => "ArrayIterator".to_string(),
-        }
-    } else {
-        "ArrayIterator".to_string()
-    };
-    with_data(&o, |d| {
-        d.storage = arr;
-        d.flags = flags;
-        d.iterator_class = Rc::from(iter_class.as_str());
-    });
+    if has_arg(args, 2) {
+        let Some(iter_class) = parse_class_arg(vm, args, 3, "ArrayIterator") else {
+            return Zval::Null;
+        };
+        with_data(&o, |d| d.iterator_class = Rc::from(iter_class.as_str()));
+    }
+    let array = arg(args, 0);
+    set_array(vm, &o, &array, flags, !has_arg(args, 1));
     Zval::Null
 }
 
 fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let key = arg(args, 0);
-    Zval::Bool(arr.contains_key(&zval_to_key(&key)))
+    let raw = arg(args, 0);
+    let Some(key) = hash_key(vm, &o, &raw, OffsetCtx::Isset) else {
+        return Zval::Bool(false);
+    };
+    // offsetExists reports an offset holding NULL as present
+    Zval::Bool(store_get(&o, &key).is_some())
 }
 
 fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let key = arg(args, 0);
-    arr.get(&zval_to_key(&key)).cloned().unwrap_or(Zval::Null)
+    let raw = arg(args, 0);
+    let Some(key) = hash_key(vm, &o, &raw, OffsetCtx::Read) else {
+        return Zval::Null;
+    };
+    match store_get(&o, &key) {
+        Some(v) => v,
+        None => {
+            undefined_key(vm, &key);
+            Zval::Null
+        }
+    }
 }
 
 fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    if sorting(&o) {
+        sorting_error(vm);
+        return Zval::Null;
+    }
     let k = arg(args, 0);
     let v = arg(args, 1);
-    with_data(&o, |d| {
-        let mut arr = (*d.storage).clone();
-        if k.is_null() {
-            arr.push(v);
-        } else {
-            arr.set(zval_to_key(&k), v);
-        }
-        d.storage = Rc::new(arr);
-    });
+    if k.is_null() {
+        store_push(&o, v);
+        return Zval::Null;
+    }
+    let Some(key) = hash_key(vm, &o, &k, OffsetCtx::Read) else {
+        return Zval::Null;
+    };
+    store_set(&o, &key, v);
     Zval::Null
 }
 
 fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let key = arg(args, 0);
-    with_data(&o, |d| {
-        let mut arr = (*d.storage).clone();
-        arr.remove(&zval_to_key(&key));
-        d.storage = Rc::new(arr);
-    });
+    if sorting(&o) {
+        sorting_error(vm);
+        return Zval::Null;
+    }
+    let raw = arg(args, 0);
+    let Some(key) = hash_key(vm, &o, &raw, OffsetCtx::Unset) else {
+        return Zval::Null;
+    };
+    store_unset(&o, &key);
     Zval::Null
 }
 
 fn append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    if let Store::Obj(_) = store(&o) {
+        vm.plain_error(format!(
+            "Cannot append properties to objects, use {}::offsetSet() instead",
+            o.class_name().to_string_lossy()
+        ));
+        return Zval::Null;
+    }
+    if sorting(&o) {
+        sorting_error(vm);
+        return Zval::Null;
+    }
     let v = arg(args, 0);
-    with_data(&o, |d| {
-        let mut arr = (*d.storage).clone();
-        arr.push(v);
-        d.storage = Rc::new(arr);
-    });
+    store_push(&o, v);
     Zval::Null
 }
 
 fn get_array_copy(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    Zval::Arr(arr)
+    Zval::Arr(store_array(&o))
 }
 
 fn count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    Zval::Long(arr.len() as i64)
+    Zval::Long(store_count(&o))
 }
 
 fn get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    with_data(&o, |d| Zval::Long(d.flags)).unwrap_or(Zval::Null)
+    with_data(&o, |d| Zval::Long(d.flags & !SPL_ARRAY_INT_MASK)).unwrap_or(Zval::Null)
 }
 
 fn set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -194,104 +1017,117 @@ fn set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Long(i) => i,
         _ => 0,
     };
-    with_data(&o, |d| d.flags = f);
+    with_data(&o, |d| {
+        d.flags = (d.flags & SPL_ARRAY_INT_MASK) | (f & !SPL_ARRAY_INT_MASK)
+    });
     Zval::Null
 }
 
 fn asort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    if sort_fn_missing(vm, "asort") {
+        return Zval::Null;
+    }
     let flags = match arg(args, 0) {
         Zval::Long(f) => f,
         _ => 0,
     };
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            let c = crate::builtins::array::sort_compare(vm, &a.1.deref(), &b.1.deref(), flags);
-            c.cmp(&0)
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
+    let mut entries = store_entries(&o);
+    entries.sort_by(|a, b| {
+        let c = crate::builtins::array::sort_compare(vm, &a.1.deref(), &b.1.deref(), flags);
+        c.cmp(&0)
     });
+    apply_sorted(&o, entries);
     Zval::Bool(true)
 }
 
 fn ksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    if sort_fn_missing(vm, "ksort") {
+        return Zval::Null;
+    }
     let flags = match arg(args, 0) {
         Zval::Long(f) => f,
         _ => 0,
     };
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            let c = crate::builtins::array::key_compare(vm, &a.0, &b.0, flags);
-            c.cmp(&0)
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
+    let mut entries = store_entries(&o);
+    entries.sort_by(|a, b| {
+        let c = crate::builtins::array::key_compare(vm, &a.0, &b.0, flags);
+        c.cmp(&0)
     });
+    apply_sorted(&o, entries);
     Zval::Bool(true)
 }
 
 fn uasort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    if sort_fn_missing(vm, "uasort") {
+        return Zval::Null;
+    }
     let cb = arg(args, 0);
     let call = match crate::builtins::array::prepare_cb(vm, &cb) {
         Some(c) => c,
         None => return Zval::Null,
     };
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            match vm.invoke_call(
-                crate::builtins::array::clone_call(&call),
-                vec![a.1.deref(), b.1.deref()],
-            ) {
-                Some(r) => {
-                    let v = crate::vm::ops::to_long(&r);
-                    v.cmp(&0)
-                }
-                None => std::cmp::Ordering::Equal,
-            }
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
-    });
-    if vm.exception.is_some() {
-        return Zval::Null;
-    }
-    Zval::Bool(true)
+    sort_with(vm, &o, |vm, a, b| {
+        vm.invoke_call(
+            crate::builtins::array::clone_call(&call),
+            vec![a.1.deref(), b.1.deref()],
+        )
+    })
 }
 
 fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    if sort_fn_missing(vm, "uksort") {
+        return Zval::Null;
+    }
     let cb = arg(args, 0);
     let call = match crate::builtins::array::prepare_cb(vm, &cb) {
         Some(c) => c,
         None => return Zval::Null,
     };
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            match vm.invoke_call(
-                crate::builtins::array::clone_call(&call),
-                vec![a.0.to_zval(), b.0.to_zval()],
-            ) {
-                Some(r) => {
-                    let v = crate::vm::ops::to_long(&r);
-                    v.cmp(&0)
-                }
-                None => std::cmp::Ordering::Equal,
-            }
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
+    sort_with(vm, &o, |vm, a, b| {
+        vm.invoke_call(
+            crate::builtins::array::clone_call(&call),
+            vec![a.0.to_zval(), b.0.to_zval()],
+        )
+    })
+}
+
+/// `spl_array_method`: the global sort function must still exist (it can be
+/// removed with `disable_functions`); then `nApplyCount` guards writes.
+fn sort_fn_missing(vm: &mut Vm, name: &str) -> bool {
+    if vm.find_function(name.as_bytes()).is_some() {
+        return false;
+    }
+    vm.plain_error(format!(
+        "Cannot call method {name} when function {name} is disabled"
+    ));
+    true
+}
+
+fn sort_with(
+    vm: &mut Vm,
+    o: &ZObj,
+    cmp: impl Fn(&mut Vm, &(Key, Zval), &(Key, Zval)) -> Option<Zval>,
+) -> Zval {
+    with_data(o, |d| d.sorting += 1);
+    let mut entries = store_entries(o);
+    entries.sort_by(|a, b| match cmp(vm, a, b) {
+        Some(r) => crate::vm::ops::to_long(&r).cmp(&0),
+        None => std::cmp::Ordering::Equal,
     });
+    with_data(o, |d| d.sorting -= 1);
+    apply_sorted(o, entries);
     if vm.exception.is_some() {
         return Zval::Null;
     }
@@ -299,77 +1135,292 @@ fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn natsort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            let x = vm.zval_to_bytes_silent(&a.1.deref());
-            let y = vm.zval_to_bytes_silent(&b.1.deref());
-            crate::builtins::string::strnatcmp_ex(&x, &y, false).cmp(&0)
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
+    if sort_fn_missing(vm, "natsort") {
+        return Zval::Null;
+    }
+    let mut entries = store_entries(&o);
+    entries.sort_by(|a, b| {
+        let x = vm.zval_to_bytes_silent(&a.1.deref());
+        let y = vm.zval_to_bytes_silent(&b.1.deref());
+        crate::builtins::string::strnatcmp_ex(&x, &y, false).cmp(&0)
     });
+    apply_sorted(&o, entries);
     Zval::Bool(true)
 }
 
 fn natcasesort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((o, _)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    with_data(&o, |d| {
-        let mut entries = Rc::make_mut(&mut d.storage).take_entries();
-        entries.sort_by(|a, b| {
-            let x = vm.zval_to_bytes_silent(&a.1.deref());
-            let y = vm.zval_to_bytes_silent(&b.1.deref());
-            crate::builtins::string::strnatcmp_ex(&x, &y, true).cmp(&0)
-        });
-        d.storage = Rc::new(ZArray::from_entries(entries));
+    if sort_fn_missing(vm, "natcasesort") {
+        return Zval::Null;
+    }
+    let mut entries = store_entries(&o);
+    entries.sort_by(|a, b| {
+        let x = vm.zval_to_bytes_silent(&a.1.deref());
+        let y = vm.zval_to_bytes_silent(&b.1.deref());
+        crate::builtins::string::strnatcmp_ex(&x, &y, true).cmp(&0)
     });
+    apply_sorted(&o, entries);
     Zval::Bool(true)
+}
+
+fn serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
+    let flags = with_data(&o, |d| d.flags & SPL_ARRAY_CLONE_MASK).unwrap_or(0);
+    let members = vm.object_std_props(&o, false);
+    let s = super::serialize::serialize_seq(vm, |vm, buf| {
+        buf.extend_from_slice(b"x:");
+        super::serialize::ser_value(vm, buf, &Zval::Long(flags));
+        if flags & SPL_ARRAY_IS_SELF == 0 {
+            super::serialize::ser_value(vm, buf, &back_zval(&o));
+            buf.push(b';');
+        }
+        buf.extend_from_slice(b"m:");
+        super::serialize::ser_value(vm, buf, &Zval::Arr(Rc::new(members)));
+    });
+    Zval::Str(s)
+}
+
+/// `object_properties_load`: match the mangled name, else a public property by
+/// plain name, else a dynamic property.
+fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
+    let ce = o.ce().clone();
+    for (k, v) in members.iter() {
+        let (key, name) = match k {
+            Key::Str(s) => {
+                let (_, plain) = crate::vm::objects::unmangle(s.as_bytes());
+                let found = ce.slots.iter().find(|p| {
+                    crate::vm::objects::mangle_prop_name(p).as_bytes() == s.as_bytes()
+                        || (p.flags & crate::func::acc::PUBLIC != 0 && p.name.as_bytes() == plain)
+                });
+                match found {
+                    Some(info) => {
+                        o.props.borrow_mut()[info.slot as usize] = v.clone();
+                        o.slot_flags.borrow_mut()[info.slot as usize] &= !crate::object::SLOT_UNSET;
+                        continue;
+                    }
+                    None => (
+                        Key::Str(s.clone()),
+                        String::from_utf8_lossy(plain).into_owned(),
+                    ),
+                }
+            }
+            k => (
+                k.clone(),
+                match k {
+                    Key::Int(i) => i.to_string(),
+                    _ => continue,
+                },
+            ),
+        };
+        // object_properties_load: a non-declared key is a dynamic property,
+        // with the usual deprecation for classes that forbid them.
+        if vm.check_dynamic_creation_unser(o, name.as_bytes()) != Some(true) {
+            return;
+        }
+        let mut d = o.dyn_props.borrow_mut();
+        d.get_or_insert_with(|| Box::new(ZArray::new()))
+            .set(key, v.clone());
+    }
 }
 
 fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let _ = arg(args, 0);
-    // shortcut: minimal unserialize stub
-    with_data(&o, |d| d.storage = Rc::new(ZArray::new()));
+    let data = match arg(args, 0) {
+        Zval::Str(s) => s,
+        _ => return Zval::Null,
+    };
+    if data.is_empty() {
+        return Zval::Null;
+    }
+    if sorting(&o) {
+        sorting_error(vm);
+        return Zval::Null;
+    }
+    let mut u = super::serialize::SeqUnser::new(vm, &data);
+    let mut err = true;
+    'parse: {
+        if u.peek() != b'x' {
+            break 'parse;
+        }
+        u.skip();
+        if u.peek() != b':' {
+            break 'parse;
+        }
+        u.skip();
+        let Some(Zval::Long(flags)) = u.value(vm) else {
+            break 'parse;
+        };
+        // the flags value already consumed its ';' (`--p` in the C code)
+        if u.pos() == 0 || u.byte_at(u.pos() - 1) != b';' {
+            break 'parse;
+        }
+        if flags & SPL_ARRAY_IS_SELF != 0 {
+            with_data(&o, |d| {
+                d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);
+                d.storage = Rc::new(ZArray::new());
+                d.back = None;
+            });
+        } else {
+            if !matches!(u.peek(), b'a' | b'O' | b'C' | b'r') {
+                break 'parse;
+            }
+            let Some(arr) = u.value(vm) else {
+                break 'parse;
+            };
+            if !matches!(arr.deref(), Zval::Arr(_) | Zval::Obj(_)) {
+                break 'parse;
+            }
+            with_data(&o, |d| {
+                d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);
+            });
+            set_array(vm, &o, &arr, 0, true);
+            if u.peek() != b';' {
+                break 'parse;
+            }
+            u.skip();
+        }
+        if u.peek() != b'm' {
+            break 'parse;
+        }
+        u.skip();
+        if u.peek() != b':' {
+            break 'parse;
+        }
+        u.skip();
+        let Some(Zval::Arr(members)) = u.value(vm) else {
+            break 'parse;
+        };
+        load_members(vm, &o, &members);
+        err = false;
+    }
+    let at = u.pos();
+    u.finish(vm);
+    if err {
+        vm.throw_error(
+            "UnexpectedValueException",
+            format!("Error at offset {at} of {} bytes", data.len()),
+        );
+    }
     Zval::Null
 }
 
-fn serialize(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    // shortcut: minimal stub
-    Zval::Str(ZStr::new(b"x:i:0;".to_vec()))
-}
-
 fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    Zval::Arr(arr)
+    let flags = with_data(&o, |d| d.flags & SPL_ARRAY_CLONE_MASK).unwrap_or(0);
+    let mut a = ZArray::new();
+    a.push(Zval::Long(flags));
+    a.push(if flags & SPL_ARRAY_IS_SELF != 0 {
+        Zval::Null
+    } else {
+        back_zval(&o)
+    });
+    a.push(Zval::Arr(Rc::new(vm.object_std_props(&o, false))));
+    a.push(
+        match with_data(&o, |d| d.iterator_class.clone())
+            .unwrap_or_else(|| Rc::from("ArrayIterator"))
+        {
+            c if c.as_ref() == "ArrayIterator" => Zval::Null,
+            c => Zval::Str(ZStr::new(c.as_bytes().to_vec())),
+        },
+    );
+    Zval::Arr(Rc::new(a))
 }
 
 fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let data = arg(args, 0);
-    match data {
-        Zval::Arr(a) => {
-            with_data(&o, |d| d.storage = a);
+    let Zval::Arr(data) = arg(args, 0) else {
+        return Zval::Null;
+    };
+    let (flags, storage, members, iter) = (
+        data.get_int(0).map(|v| v.deref()),
+        data.get_int(1).map(|v| v.deref()),
+        data.get_int(2).map(|v| v.deref()),
+        data.get_int(3).map(|v| v.deref()),
+    );
+    let flags_ok = matches!(flags, Some(Zval::Long(_)));
+    let members_ok = matches!(members, Some(Zval::Arr(_)));
+    let iter_ok = match iter {
+        None | Some(Zval::Null) | Some(Zval::Str(_)) => true,
+        _ => false,
+    };
+    if !flags_ok || !members_ok || storage.is_none() || !iter_ok {
+        vm.throw_error(
+            "UnexpectedValueException",
+            "Incomplete or ill-typed serialization data",
+        );
+        return Zval::Null;
+    }
+    let Some(Zval::Long(flags)) = flags else {
+        return Zval::Null;
+    };
+    let Some(Zval::Arr(members)) = members else {
+        return Zval::Null;
+    };
+    with_data(&o, |d| {
+        d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);
+    });
+    if flags & SPL_ARRAY_IS_SELF != 0 {
+        with_data(&o, |d| {
+            d.storage = Rc::new(ZArray::new());
+            d.back = None;
+        });
+    } else {
+        let storage = storage.unwrap();
+        if !matches!(storage, Zval::Arr(_) | Zval::Obj(_)) {
+            vm.throw_error(
+                "InvalidArgumentException",
+                "Passed variable is not an array or object",
+            );
+            return Zval::Null;
         }
-        _ => {
-            with_data(&o, |d| d.storage = Rc::new(ZArray::new()));
+        set_array(vm, &o, &storage, 0, true);
+    }
+    load_members(vm, &o, &members);
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    if let Some(Zval::Str(name)) = iter {
+        let Some(ce) = vm.find_class(name.as_bytes()) else {
+            vm.throw_error(
+                "UnexpectedValueException",
+                format!(
+                    "Cannot deserialize ArrayObject with iterator class '{}'; no such class exists",
+                    name.to_string_lossy()
+                ),
+            );
+            return Zval::Null;
+        };
+        if !ce.is_subclass_of_name(b"iterator") {
+            vm.throw_error(
+                "UnexpectedValueException",
+                format!(
+                    "Cannot deserialize ArrayObject with iterator class '{}'; this class does not implement the Iterator interface",
+                    name.to_string_lossy()
+                ),
+            );
+            return Zval::Null;
         }
+        let name = String::from_utf8_lossy(ce.name.as_bytes()).into_owned();
+        with_data(&o, |d| d.iterator_class = Rc::from(name.as_str()));
     }
     Zval::Null
 }
 
 fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((o, arr)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
     let cname =
@@ -377,21 +1428,35 @@ fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(ce) = vm.find_class(cname.as_bytes()) else {
         return Zval::Null;
     };
+    let flags = with_data(&o, |d| d.flags).unwrap_or(0);
     let iter = vm.instantiate_raw(&ce);
-    with_data(&iter, |d| d.storage = arr);
+    // spl_array_object_new_ex(ce, this, 0): the iterator shares this store
+    // and keeps the clone-mask flags
+    with_data(&iter, |d| {
+        d.back = Some(o.clone());
+        d.flags |= SPL_ARRAY_USE_OTHER | flags & SPL_ARRAY_CLONE_MASK;
+    });
     Zval::Obj(iter)
 }
 
 fn exchange_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((o, old)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let new_arr = match arg(args, 0) {
-        Zval::Arr(a) => a,
-        Zval::Obj(_) => Rc::new(ZArray::new()),
-        _ => Rc::new(ZArray::new()),
-    };
-    with_data(&o, |d| d.storage = new_arr);
+    if sorting(&o) {
+        sorting_error(vm);
+        return Zval::Null;
+    }
+    let new = arg(args, 0);
+    if !matches!(new.deref(), Zval::Arr(_) | Zval::Obj(_)) {
+        vm.arg_type_error(
+            1,
+            &format!("must be of type array, {} given", new.deref().type_name()),
+        );
+        return Zval::Null;
+    }
+    let old = store_array(&o);
+    set_array(vm, &o, &new, 0, true);
     Zval::Arr(old)
 }
 
@@ -399,10 +1464,10 @@ fn set_iterator_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let class = vm
-        .to_zstr(&arg(args, 0))
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "ArrayIterator".to_string());
+    let class = match parse_class_arg(vm, args, 1, "ArrayIterator") {
+        Some(c) => c,
+        None => return Zval::Null,
+    };
     with_data(&o, |d| d.iterator_class = Rc::from(class.as_str()));
     Zval::Null
 }
@@ -418,10 +1483,25 @@ fn get_iterator_class(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    Zval::Arr(arr)
+    // spl_array_get_debug_info: std props plus a private `storage` member
+    let mut arr = ZArray::new();
+    for (k, v, _) in super::var::debug_props_std(vm, &o) {
+        arr.set(k, v);
+    }
+    let is_self = with_data(&o, |d| d.flags & SPL_ARRAY_IS_SELF != 0).unwrap_or(false);
+    if !is_self {
+        let name = if o.ce().is_subclass_of_name(b"arrayiterator") {
+            "ArrayIterator"
+        } else {
+            "ArrayObject"
+        };
+        let key = ZStr::new([&[0u8][..], name.as_bytes(), &[0u8][..], b"storage"].concat());
+        arr.set(Key::Str(key), back_zval(&o));
+    }
+    Zval::Arr(Rc::new(arr))
 }
 
 // ---- ArrayIterator methods ------------------------------------------------------------------
@@ -435,91 +1515,69 @@ fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
-        return Zval::Null;
-    };
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    with_data(&o, |d| {
-        arr.iter()
-            .nth(d.pos)
-            .map(|(_, v)| v.clone())
-            .unwrap_or(Zval::Null)
-    })
-    .unwrap_or(Zval::Null)
+    let pos = with_data(&o, |d| d.pos).unwrap_or(0);
+    entry_at(&o, pos).map_or(Zval::Null, |(_, v)| v.deref())
 }
 
 fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
-        return Zval::Null;
-    };
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    with_data(&o, |d| {
-        arr.iter()
-            .nth(d.pos)
-            .map(|(k, _)| match k {
-                Key::Int(i) => Zval::Long(*i),
-                Key::Str(s) => Zval::Str(s.clone()),
-            })
-            .unwrap_or(Zval::Null)
-    })
-    .unwrap_or(Zval::Null)
+    let pos = with_data(&o, |d| d.pos).unwrap_or(0);
+    entry_at(&o, pos).map_or(Zval::Null, |(k, _)| k.to_zval())
 }
 
 fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    with_data(&o, |d| d.pos += 1);
+    it_next(&o);
     Zval::Null
 }
 
 fn valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((_, arr)) = this_data(vm) else {
-        return Zval::Null;
-    };
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    with_data(&o, |d| Zval::Bool(d.pos < arr.len())).unwrap_or(Zval::Bool(false))
+    let pos = with_data(&o, |d| d.pos).unwrap_or(0);
+    Zval::Bool(pos < iter_len(&o))
 }
 
 fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let offset = match arg(args, 0) {
-        Zval::Long(i) => i.max(0) as usize,
+    let opos = match arg(args, 0) {
+        Zval::Long(i) => i,
         _ => 0,
     };
-    with_data(&o, |d| {
-        if offset >= d.storage.len() {
-            vm.throw_error(
-                "OutOfBoundsException",
-                format!("Seek position {} is out of range", offset),
-            );
-            return;
-        }
-        d.pos = offset;
-    });
+    // negative positions are not supported
+    if opos < 0 || opos as usize >= iter_len(&o) {
+        vm.throw_error(
+            "OutOfBoundsException",
+            format!("Seek position {opos} is out of range"),
+        );
+        return Zval::Null;
+    }
+    with_data(&o, |d| d.pos = opos as usize);
     Zval::Null
 }
 
 // ---- RecursiveArrayIterator -------------------------------------------------------------------
 
 /// The current element, dereferenced (`spl_array_get_current_data`).
-fn current_entry(vm: &mut Vm) -> Option<(ZObj, Rc<ZArray>, Zval)> {
-    let (o, arr) = this_data(vm)?;
+fn current_entry(vm: &mut Vm) -> Option<(ZObj, Zval)> {
+    let o = this_obj(vm)?;
     let pos = with_data(&o, |d| d.pos)?;
-    let v = arr.iter().nth(pos).map(|(_, v)| v.deref())?;
-    Some((o, arr, v))
+    let v = entry_at(&o, pos)?.1;
+    Some((o, v.deref()))
 }
 
 fn has_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((o, _, v)) = current_entry(vm) else {
+    let Some((o, v)) = current_entry(vm) else {
         return Zval::Bool(false);
     };
     let arrays_only =
@@ -528,7 +1586,7 @@ fn has_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some((o, _, v)) = current_entry(vm) else {
+    let Some((o, v)) = current_entry(vm) else {
         return Zval::Null;
     };
     let flags = with_data(&o, |d| d.flags).unwrap_or(0);
@@ -554,8 +1612,6 @@ fn get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
     Zval::Obj(iter)
 }
-
-const SPL_ARRAY_CHILD_ARRAYS_ONLY: i64 = 0x0000_0004;
 
 const RECURSIVE_ARRAY_ITERATOR_METHODS: &[(&str, crate::func::BuiltinFn)] =
     &[("haschildren", has_children), ("getchildren", get_children)];

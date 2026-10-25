@@ -210,12 +210,21 @@ impl<'e> Compiler<'e> {
                     }
                 }
                 let class = self.cclass(c, line, "constant")?;
+                // the name a const-expr error prints: `self`/`parent` verbatim,
+                // otherwise the resolved class name (zend_compile.c:11344)
+                let src = match (&class, &c.kind) {
+                    (CClass::Named { name, .. }, _) => name.clone(),
+                    (_, ExprKind::Name(nm)) => ZStr::from_slice(&nm.text),
+                    _ => ZStr::empty(),
+                };
                 let name = match n {
                     MemberName::Ident(i) => CExpr::Lit(Zval::Str(ZStr::from_slice(i))),
                     MemberName::Expr(x) => self.cexpr(x, allow_new)?,
                 };
                 CExpr::ClassConst {
                     class,
+                    src,
+                    line,
                     name: b(name),
                 }
             }
@@ -223,6 +232,7 @@ impl<'e> Compiler<'e> {
                 *op,
                 b(self.cexpr(l, allow_new)?),
                 b(self.cexpr(r, allow_new)?),
+                line,
             ),
             ExprKind::And(l, r) => {
                 CExpr::And(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?))

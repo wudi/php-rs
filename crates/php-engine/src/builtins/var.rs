@@ -49,6 +49,10 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
             .map(|(k, v)| (k.clone(), v.clone(), None))
             .collect();
     }
+    debug_props_std(vm, o)
+}
+
+pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
     let ce = o.ce().clone();
     let mut out = Vec::new();
     let props = o.props.borrow();
@@ -78,7 +82,10 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
             out.push((k.clone(), v.clone(), None));
         }
     }
-    out
+    let mut keyed: Vec<(Key, (Key, Zval, Option<String>))> =
+        out.into_iter().map(|e| (e.0.clone(), e)).collect();
+    o.order_props(&mut keyed);
+    keyed.into_iter().map(|(_, e)| e).collect()
 }
 
 struct Dumper {
@@ -621,6 +628,12 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
             out.extend_from_slice(b"}\n");
         }
         Zval::Obj(o) => {
+            let p = o.as_ptr();
+            if vm.ext.dump_objects.contains(&p) {
+                out.extend_from_slice(b"*RECURSION*\n");
+                return;
+            }
+            vm.ext.dump_objects.push(p);
             let props = debug_props(vm, o);
             out.extend_from_slice(b"object(");
             out.extend_from_slice(display_class_name(o));
@@ -635,10 +648,13 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
             );
             for (k, val, _) in props {
                 pad(out, level + 1);
-                if let Key::Str(s) = &k {
-                    out.extend_from_slice(b"[\"");
-                    out.extend_from_slice(unmangle(s).1);
-                    out.extend_from_slice(b"\"]=>\n");
+                match &k {
+                    Key::Int(i) => out.extend_from_slice(format!("[{i}]=>\n").as_bytes()),
+                    Key::Str(s) => {
+                        out.extend_from_slice(b"[\"");
+                        out.extend_from_slice(unmangle(s).1);
+                        out.extend_from_slice(b"\"]=>\n");
+                    }
                 }
                 debug_zval_dump_into(vm, out, &val, level + 2, false);
             }
@@ -646,6 +662,7 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
                 pad(out, level - 1);
             }
             out.extend_from_slice(b"}\n");
+            vm.ext.dump_objects.pop();
         }
         Zval::Resource(r) => out.extend_from_slice(
             format!(
@@ -674,7 +691,7 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
 fn debug_zval_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     for a in args.iter() {
         let mut out = Vec::new();
-        debug_zval_dump_into(vm, &mut out, &a.clone(), 1, false);
+        debug_zval_dump_into(vm, &mut out, a, 1, false);
         vm.echo_bytes(&out);
     }
     Zval::Null
@@ -707,7 +724,12 @@ fn get_debug_type(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Zval::Str(_) => "string",
             Zval::Arr(_) => "array",
             Zval::Resource(r) => {
-                return Zval::from(match &*r.kind.borrow() {
+                // a filter callback can name the stream whose read holds the
+                // borrow: it is a plain stream (resource.rs:1218)
+                let Ok(k) = r.kind.try_borrow() else {
+                    return Zval::from("resource (stream)");
+                };
+                return Zval::from(match &*k {
                     crate::resource::ResourceKind::Stream(s) => {
                         if s.persistent {
                             "resource (persistent stream)"
@@ -717,6 +739,11 @@ fn get_debug_type(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     }
                     crate::resource::ResourceKind::Process(_) => "resource (process)",
                     crate::resource::ResourceKind::Context(_) => "resource (stream-context)",
+                    crate::resource::ResourceKind::Bucket(_) => "resource (userfilter.bucket)",
+                    crate::resource::ResourceKind::Brigade(_) => {
+                        "resource (userfilter.bucket brigade)"
+                    }
+                    crate::resource::ResourceKind::Filter(_) => "resource (stream filter)",
                     crate::resource::ResourceKind::Closed => "resource (closed)",
                 });
             }
@@ -780,6 +807,49 @@ fn get_resource_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Some(r) => Zval::from(r.type_name()),
         None => Zval::Null,
     }
+}
+
+/// `get_resources()` (zend_builtin_functions.c:1578): every live resource, by
+/// id; the optional type filters on the resource type name.
+fn get_resources(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let want = if has_arg(a, 0) {
+        let v = arg(a, 0);
+        if !matches!(v, Zval::Null) {
+            let name = vm.zval_to_bytes_silent(&v);
+            let known: &[&str] = &[
+                "stream",
+                "persistent stream",
+                "stream-context",
+                "process",
+                "userfilter.bucket",
+                "userfilter.bucket brigade",
+                "stream filter",
+                "Unknown",
+            ];
+            if !known.iter().any(|k| k.as_bytes() == name) {
+                vm.arg_value_error(1, "must be a valid resource type");
+                return Zval::Null;
+            }
+            Some(name)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut out = crate::array::ZArray::new();
+    for w in &vm.resources {
+        let Some(r) = w.upgrade() else { continue };
+        if r.is_closed() {
+            continue;
+        }
+        let ty = r.type_name();
+        if want.as_ref().is_some_and(|n| n != ty.as_bytes()) {
+            continue;
+        }
+        out.set(crate::array::Key::Int(r.id), Zval::Resource(r));
+    }
+    Zval::from(out)
 }
 
 fn get_resource_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -892,6 +962,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("is_resource", is_resource),
     ("get_resource_type", get_resource_type),
     ("get_resource_id", get_resource_id),
+    ("get_resources", get_resources),
     ("is_numeric", is_numeric),
     ("is_iterable", is_iterable),
     ("is_countable", is_countable),

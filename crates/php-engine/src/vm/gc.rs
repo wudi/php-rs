@@ -247,15 +247,36 @@ fn children(k: Key) -> Vec<Key> {
                         if let Some(d) =
                             b.downcast_ref::<crate::builtins::spl_storage::StorageData>()
                         {
-                            for (o, v, _) in &d.items {
-                                out.push(Key::Obj(o.as_ptr()));
-                                zval_key(v, &mut out);
-                            }
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
+                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_multiple::MiData>() {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
                         }
                         if let Some(d) = b.downcast_ref::<crate::builtins::spl_heap::HeapData>() {
                             for e in &d.elems {
                                 e.for_each_zval(&mut |v| zval_key(v, &mut out));
                             }
+                        }
+                        if let Some(d) = b.downcast_ref::<std::cell::RefCell<
+                            crate::builtins::spl_dllist::DllData,
+                        >>() {
+                            d.borrow().for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
+                        if let Some(d) =
+                            b.downcast_ref::<crate::builtins::spl_array::SplArrayData>()
+                        {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
+                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_fixed::FixedData>() {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
+                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_iterators::DitData>()
+                        {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
+                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_iterators::RiiData>()
+                        {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
                         }
                     }
                     _ => {}

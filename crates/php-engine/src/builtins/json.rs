@@ -339,6 +339,7 @@ fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<Vec<(Key, Zval)>> {
             out.push((k.clone(), v.clone()));
         }
     }
+    o.order_props(&mut out);
     Some(out)
 }
 

@@ -44,12 +44,37 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::spl_dllist::SPL_QUEUE,
     &super::spl_dllist::SPL_STACK,
     &super::spl_storage::SPL_OBJECT_STORAGE,
+    &super::spl_multiple::MULTIPLE_ITERATOR,
     &super::spl_fixed::SPL_FIXED_ARRAY,
     &super::spl_heap::SPL_HEAP,
     &super::spl_heap::SPL_MIN_HEAP,
     &super::spl_heap::SPL_MAX_HEAP,
     &super::spl_heap::SPL_PRIORITY_QUEUE,
     &super::spl_array::RECURSIVE_ARRAY_ITERATOR,
+    &super::spl_directory::SPL_FILE_INFO,
+    &super::spl_directory::DIRECTORY_ITERATOR,
+    &super::spl_directory::FILESYSTEM_ITERATOR,
+    &super::spl_directory::RECURSIVE_DIRECTORY_ITERATOR,
+    &super::spl_directory::GLOB_ITERATOR,
+    &super::spl_directory::SPL_FILE_OBJECT,
+    &super::spl_directory::SPL_TEMP_FILE_OBJECT,
+    &super::spl_iterators::ITERATOR_ITERATOR,
+    &super::spl_iterators::FILTER_ITERATOR,
+    &super::spl_iterators::RECURSIVE_FILTER_ITERATOR,
+    &super::spl_iterators::CALLBACK_FILTER_ITERATOR,
+    &super::spl_iterators::RECURSIVE_CALLBACK_FILTER_ITERATOR,
+    &super::spl_iterators::PARENT_ITERATOR,
+    &super::spl_iterators::LIMIT_ITERATOR,
+    &super::spl_iterators::CACHING_ITERATOR,
+    &super::spl_iterators::RECURSIVE_CACHING_ITERATOR,
+    &super::spl_iterators::NOREWIND_ITERATOR,
+    &super::spl_iterators::INFINITE_ITERATOR,
+    &super::spl_iterators::APPEND_ITERATOR,
+    &super::spl_iterators::REGEX_ITERATOR,
+    &super::spl_iterators::RECURSIVE_REGEX_ITERATOR,
+    &super::spl_iterators::EMPTY_ITERATOR,
+    &super::spl_iterators::RECURSIVE_ITERATOR_ITERATOR,
+    &super::spl_iterators::RECURSIVE_TREE_ITERATOR,
     &super::reflection::REFLECTION_CLASS,
     &super::reflection::REFLECTION_OBJECT,
     &super::reflection::REFLECTION_FUNCTION_ABSTRACT,
@@ -78,6 +103,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::sockext::ADDRESS_INFO,
     &super::curl::CURL_HANDLE,
     &super::curl::CURL_MULTI_HANDLE,
+    &super::fs::DIRECTORY,
+    &super::filters::PHP_USER_FILTER,
+    &super::filters::STREAM_BUCKET,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -255,6 +283,9 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     if let Some(v) = super::datetime::read_property(vm, o, _name) {
         return Some(v);
     }
+    if let Some(v) = super::spl_array::read_property(vm, o, _name, _is) {
+        return Some(v);
+    }
     if super::serialize::is_incomplete_obj(o) {
         super::serialize::incomplete_access_warning(vm, o);
         return Some(Zval::Null);
@@ -271,6 +302,9 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
     if let Some(r) = super::datetime::write_property(vm, o, _name, _v) {
         return Some(r);
+    }
+    if super::spl_array::write_property(vm, o, _name, _v).is_some() {
+        return Some(Some(_v.clone()));
     }
     // `_reflection_write_property`: the `name`/`class` properties are read-only
     if is_reflection_class(o.ce()) && (_name.as_bytes() == b"name" || _name.as_bytes() == b"class")
@@ -292,7 +326,32 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
     None
 }
 
+/// `spl_array_unset_property`: true when the store handled the unset.
+pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    super::spl_array::unset_property(vm, o, name).is_some()
+}
+
+/// `has_property` with `ZEND_PROPERTY_EXISTS` (property_exists): true even for
+/// a null value.
+pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    if super::datetime::read_property(vm, o, name).is_some() {
+        return Some(true);
+    }
+    super::spl_array::has_property(vm, o, name, false, true)
+}
+
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    // date_interval_has_property / date_period_has_property read the property
+    // first and fall back to the std handler
+    if let Some(v) = super::datetime::read_property(vm, o, _name) {
+        if !_empty {
+            return Some(!v.deref().is_null());
+        }
+        return Some(crate::vm::ops::truthy(&v));
+    }
+    if let Some(r) = super::spl_array::has_property(vm, o, _name, _empty, false) {
+        return Some(r);
+    }
     if super::serialize::is_incomplete_obj(o) {
         super::serialize::incomplete_access_warning(vm, o);
         return Some(false);
@@ -333,6 +392,14 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
             {
                 return Some(super::spl_storage::compare_storages(vm, x, y));
             }
+            // spl_array_compare_objects: compare the stores, then the
+            // std properties (unless that is the same table).
+            if super::spl_array::is_spl_array(x) && super::spl_array::is_spl_array(y) {
+                let a = super::spl_array::store_array(x);
+                let b = super::spl_array::store_array(y);
+                let r = vm.compare_arrays(&a, &b);
+                return Some(if r != 0 { r } else { vm.compare_objects(x, y) });
+            }
             None
         }
         (Zval::Obj(x), _) | (_, Zval::Obj(x)) if x.ce().is_enum() => {
@@ -361,6 +428,27 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
     if o.ce().lcname.as_bytes() == b"closure" && for_debug {
         return Some(super::funcs::closure_debug_info(vm, o));
     }
+    if super::reflection::is_reflection(o) && for_debug {
+        return super::reflection::debug_info(o);
+    }
+    if super::spl_fixed::is_fixed(o) {
+        // spl_fixedarray_object_get_properties_for: the elements lead, then
+        // the real properties.
+        return Some(super::spl_fixed::object_properties(o, for_debug));
+    }
+    if super::spl_array::is_spl_array(o) && !super::spl_array::std_prop_list(o) && !for_debug {
+        // spl_array_get_properties_for: array cast, var_export and json all see
+        // the backing store. var_dump uses get_debug_info instead (var.rs).
+        return Some(super::spl_array::store_symtable(o));
+    }
+    None
+}
+
+/// `spl_array_read_dimension_ex(BP_VAR_W)`'s slot for a reference assignment.
+pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval> {
+    if super::spl_array::is_spl_array(o) {
+        return super::spl_array::ref_slot(vm, o, d);
+    }
     None
 }
 
@@ -386,12 +474,35 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     None
 }
 
-pub fn dim_write_fetch_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
+pub fn dim_write_fetch_hook(
+    vm: &mut Vm,
+    o: &ZObj,
+    d: Option<&Zval>,
+    mode: crate::vm::paths::FetchMode,
+) -> Option<Zval> {
+    if super::spl_array::is_spl_array(o) {
+        return super::spl_array::read_dim_w(vm, o, d, mode);
+    }
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetget") {
-        return Some(super::spl_fixed::read_at(vm, o, d).unwrap_or(Zval::Null));
+        let Some(d) = d else {
+            vm.plain_error("[] operator not supported for SplFixedArray");
+            return Some(Zval::Undef);
+        };
+        // read_dimension returns NULL on error, which the VM turns into an
+        // undefined result without the indirect-modification notice
+        let Some(v) = super::spl_fixed::read_at(vm, o, d) else {
+            return Some(Zval::Undef);
+        };
+        if !matches!(v.deref(), Zval::Obj(_)) {
+            vm.notice(format!(
+                "Indirect modification of overloaded element of {} has no effect",
+                o.class_name().to_string_lossy()
+            ));
+        }
+        return Some(v);
     }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
-        let Zval::Obj(key) = d.deref() else {
+        let Zval::Obj(key) = d?.deref() else {
             return None;
         };
         // BP_VAR_W/RW return a non-reference copy (spl_object_storage_read_dimension)
@@ -408,6 +519,11 @@ pub fn dim_write_fetch_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
 }
 
 pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool {
+    if super::spl_multiple::is_mi(o) {
+        if let Some(k) = d {
+            return super::spl_multiple::write_dim(vm, o, k, v.clone());
+        }
+    }
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetset") {
         super::spl_fixed::write_at(vm, o, d, v.clone());
         return true;
@@ -425,14 +541,26 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
 }
 
 pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
-    if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetexists") {
-        return Some(super::spl_fixed::has_at(vm, o, d, empty));
+    if super::spl_fixed::is_fixed(o) {
+        // the helper returns "truthy"; the VM negates it for empty()
+        let r = if super::spl_fixed::overrides(o, b"offsetexists") {
+            // spl_fixedarray_object_has_dimension ignores check_empty when
+            // offsetExists is overridden: no offsetGet call happens
+            vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetexists", vec![d.clone()])
+                .is_some_and(|v| crate::vm::ops::truthy(&v))
+        } else {
+            super::spl_fixed::has_at(vm, o, d, empty)
+        };
+        return Some(if empty { !r } else { r });
     }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
         let Zval::Obj(key) = d.deref() else {
             return None;
         };
         return Some(super::spl_storage::has_dim(vm, o, &key, empty));
+    }
+    if let Some(r) = super::spl_array::has_dimension(vm, o, d, empty) {
+        return Some(r);
     }
     None
 }
@@ -464,10 +592,19 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::spl_storage::clone_data(o) {
         return Some(e);
     }
+    if let Some(e) = super::spl_multiple::clone_data(o) {
+        return Some(e);
+    }
     if let Some(e) = super::spl_fixed::clone_data(o) {
         return Some(e);
     }
     if let Some(e) = super::spl_heap::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::spl_array::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::spl_directory::clone_data(o) {
         return Some(e);
     }
     Some(match &*o.extra.borrow() {
@@ -498,10 +635,9 @@ pub fn in_clone_scope(vm: &Vm, o: &ZObj) -> bool {
 }
 
 pub fn has_native_iterator(o: &ZObj) -> bool {
-    super::spl_array::is_spl_array(o)
-        || super::spl_dllist::is_dll(o)
-        || super::spl_storage::is_storage(o)
-        || super::spl_heap::is_heap(o)
+    // ArrayObject is an IteratorAggregate: its getIterator() hands out a real
+    // ArrayIterator, which the `iterator` check below picks up
+    super::spl_dllist::is_dll(o) || super::spl_storage::is_storage(o) || super::spl_heap::is_heap(o)
 }
 
 pub fn native_iterate(
@@ -509,17 +645,6 @@ pub fn native_iterate(
     it: &ZObj,
     f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool,
 ) -> Option<()> {
-    if super::spl_array::is_spl_array(it) {
-        super::spl_array::with_data(it, |d| {
-            d.pos = 0;
-            for (k, v) in d.storage.iter() {
-                if !f(vm, k.to_zval(), v.clone()) {
-                    break;
-                }
-            }
-        });
-        return Some(());
-    }
     if super::spl_dllist::is_dll(it) {
         let (mut cur, mut pos, flags) = super::spl_dllist::iter_start(it)?;
         while let Some(id) = cur {
@@ -556,6 +681,41 @@ pub fn native_iterate(
         }
         return Some(());
     }
+    if super::spl_multiple::is_mi(it) && !iterator_overridden(it) {
+        // MultipleIterator has its own get_iterator: the five methods drive it
+        if vm
+            .call_method_by_name(&Zval::Obj(it.clone()), b"rewind", vec![])
+            .is_none()
+            && vm.exception.is_some()
+        {
+            return Some(());
+        }
+        loop {
+            if vm.exception.is_some() {
+                break;
+            }
+            let ok = vm
+                .call_method_by_name(&Zval::Obj(it.clone()), b"valid", vec![])
+                .is_some_and(|v| crate::vm::ops::truthy(&v));
+            if !ok {
+                break;
+            }
+            let k = vm
+                .call_method_by_name(&Zval::Obj(it.clone()), b"key", vec![])
+                .unwrap_or(Zval::Null);
+            let v = vm
+                .call_method_by_name(&Zval::Obj(it.clone()), b"current", vec![])
+                .unwrap_or(Zval::Null);
+            if !f(vm, k, v) {
+                break;
+            }
+            if vm.exception.is_some() {
+                break;
+            }
+            vm.call_method_by_name(&Zval::Obj(it.clone()), b"next", vec![]);
+        }
+        return Some(());
+    }
     if super::spl_storage::is_storage(it) {
         // rewind() first: the C iterator uses the object's own index
         super::spl_storage::with_storage(it, |d| d.index = 0);
@@ -577,10 +737,23 @@ pub fn native_iterate(
     None
 }
 
-pub fn native_iter_array(vm: &mut Vm, it: &ZObj) -> Option<Rc<ZArray>> {
-    if super::spl_array::is_spl_array(it) {
-        return super::spl_array::with_data(it, |d| d.storage.clone());
-    }
-    let _ = vm;
-    None
+/// `zend_implement_iterator` keeps an internal `get_iterator` only while no
+/// Iterator method is overridden; otherwise the VM has to call them.
+fn iterator_overridden(it: &ZObj) -> bool {
+    let ce = it.ce();
+    // only a method *this* class declares counts: inherited internal ones
+    // (RecursiveArrayIterator) keep the native get_iterator
+    ["rewind", "valid", "key", "current", "next"]
+        .iter()
+        .any(|m| {
+            ce.methods
+                .get(m.as_bytes())
+                .is_some_and(|f| f.is_user() && f.scope == Some(ce.id))
+        })
+}
+
+/// `spl_array_get_iterator` (an SPL array iterator whose Iterator methods
+/// are not overridden) — the object itself is its own cursor.
+pub fn native_iter_spl_array(it: &ZObj) -> bool {
+    super::spl_array::is_spl_array(it) && !iterator_overridden(it)
 }

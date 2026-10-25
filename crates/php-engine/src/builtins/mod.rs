@@ -6,6 +6,7 @@ pub mod classes;
 pub mod classobj;
 pub mod constants;
 pub mod context;
+pub mod conv;
 pub mod crypt;
 pub mod csv;
 pub mod curl;
@@ -15,6 +16,7 @@ pub mod errfuncs;
 pub mod exceptions;
 pub mod exec;
 pub mod fiber;
+pub mod filters;
 pub mod fs;
 pub mod funcs;
 pub mod hash;
@@ -43,15 +45,19 @@ pub mod signature;
 pub mod sockets;
 pub mod sockext;
 pub mod spl_array;
+pub mod spl_directory;
 pub mod spl_dllist;
 pub mod spl_fixed;
 pub mod spl_heap;
+pub mod spl_iterators;
+pub mod spl_multiple;
 pub mod spl_storage;
 pub mod streams;
 pub mod string;
 pub mod stub_consts;
 pub mod stubs;
 pub mod timelib_ffi;
+pub mod userstream;
 pub mod uuencode;
 pub mod var;
 
@@ -142,8 +148,9 @@ pub struct ExtState {
     pub ini_error_reporting: Option<i64>,
     /// `BG(umask)`: applied to files and directories this VM creates
     pub umask: u32,
-    /// filestat.c stat cache, keyed by the path string passed in
-    pub stat_cache: std::collections::HashMap<Vec<u8>, fs::StatBuf>,
+    /// filestat.c stat cache: php_stat keeps the stat and lstat results apart
+    /// (BG(CurrentStatFile) vs BG(CurrentLStatFile)), so the key carries `follow`
+    pub stat_cache: std::collections::HashMap<(Vec<u8>, bool), fs::StatBuf>,
     /// `MBSTRG(current_http_output_encoding)`, None = `pass`
     pub mb_http_output: Option<ZStr>,
     /// `MBSTRG(http_output_set)`: mbstring.http_output was set explicitly
@@ -166,12 +173,18 @@ pub struct ExtState {
     pub sockets_last_error: i32,
     /// the volatile wrapper hash (`FG(stream_wrappers)`), in registration order
     pub wrappers: Vec<ZStr>,
-    /// the protocols registered by stream_wrapper_register()
-    pub user_wrappers: Vec<ZStr>,
+    /// the protocols stream_wrapper_register() added, with the class each one
+    /// instantiates
+    pub user_wrappers: Vec<(ZStr, ZStr)>,
     /// `PG(have_called_openlog)`
     pub have_called_openlog: bool,
     /// `BG(last_http_headers)`: the array the last http wrapper call filled
     pub last_http_headers: Option<Zval>,
+    /// `BG(user_filter_map)`: the filter names stream_filter_register() added,
+    /// in registration order (`stream_get_filters()` lists them last)
+    pub registered_filters: Vec<ZStr>,
+    /// the same entries with the class each name instantiates
+    pub filter_classes: Vec<(ZStr, ZStr)>,
 }
 
 impl Default for ExtState {
@@ -220,6 +233,8 @@ impl Default for ExtState {
             user_wrappers: Vec::new(),
             have_called_openlog: false,
             last_http_headers: None,
+            registered_filters: Vec::new(),
+            filter_classes: Vec::new(),
         }
     }
 }
@@ -302,17 +317,43 @@ pub fn zpp_arg_override(
         6 if eq(b"fputcsv") => mask::STRING | mask::NULL,
         // SplDoublyLinkedList's offset* params are typed by docblock only
         // (spl_dllist.stub.php), so the stub leaves them untyped
+        // CachingIterator's are `string` in ZPP only (spl_iterators.c: "S"):
+        // the stub documents them without a type
         1 if eq(b"offsetget") || eq(b"offsetexists") || eq(b"offsetunset") || eq(b"offsetset") => {
-            let dll = func.scope.is_some_and(|id| {
-                crate::class::class_by_id(id).lcname.as_bytes() == b"spldoublylinkedlist"
-            });
-            if !dll {
-                return None;
+            let scope = func
+                .scope
+                .map(|id| crate::class::class_by_id(id).lcname.clone());
+            match scope.as_deref() {
+                Some(b"spldoublylinkedlist") => {
+                    if eq(b"offsetset") {
+                        mask::LONG | mask::NULL
+                    } else {
+                        mask::LONG
+                    }
+                }
+                Some(b"cachingiterator") => mask::STRING,
+                _ => return None,
             }
-            if eq(b"offsetset") {
-                mask::LONG | mask::NULL
-            } else {
-                mask::LONG
+        }
+        // both take a plain object ("o") and check Traversable/RecursiveIterator
+        // themselves; RecursiveTreeIterator hands it to RecursiveCachingIterator
+        1 if eq(b"__construct") => {
+            let scope = func
+                .scope
+                .map(|id| crate::class::class_by_id(id).lcname.clone());
+            match scope.as_deref() {
+                Some(b"recursiveiteratoriterator") | Some(b"recursivetreeiterator") => mask::OBJECT,
+                // spl_dual_it_construct's "O" with ce_inner = RecursiveIterator
+                // (the stub says Iterator)
+                Some(b"recursivecachingiterator") => {
+                    return Some(TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from(
+                            "RecursiveIterator",
+                        ))],
+                    });
+                }
+                _ => return None,
             }
         }
         _ => return None,

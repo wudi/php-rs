@@ -2045,6 +2045,9 @@ fn socket_export_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             buffered: false,
             context: None,
             persistent: false,
+            read_filters: Vec::new(),
+            write_filters: Vec::new(),
+            chunk_size: crate::resource::CHUNK_SIZE,
         }),
     );
     with_sock(&o, |st| st.zstream = Some(stream.clone()));
@@ -3557,6 +3560,9 @@ fn read_fds(vm: &mut Vm, data: *const u8, len: usize) -> ZArray {
                     buffered: false,
                     context: None,
                     persistent: false,
+                    read_filters: Vec::new(),
+                    write_filters: Vec::new(),
+                    chunk_size: crate::resource::CHUNK_SIZE,
                 }),
             );
             out.push(r);

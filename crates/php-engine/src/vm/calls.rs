@@ -17,6 +17,15 @@ use crate::zval::{ZRef, ZStr, Zval};
 /// zend.max_allowed_stack_size).
 const MAX_FRAMES: usize = 50_000;
 
+/// " ($name)" for an argument error, empty when the arg has no arg_info
+/// (never for the variadic tail, zend_execute_API.c:643).
+fn param_suffix(func: &Func, arg_num: usize) -> String {
+    match func.arg_name(arg_num) {
+        Some(p) => format!(" (${})", p.to_string_lossy()),
+        None => String::new(),
+    }
+}
+
 impl Vm {
     // ---- class operands ------------------------------------------------------------------------
 
@@ -251,6 +260,12 @@ impl Vm {
             crate::builtins::serialize::incomplete_throw(self, o, "call a method");
             return None;
         }
+        // SPL delegating iterators replace the standard handler entirely
+        if crate::builtins::spl_iterators::precheck(self, o)
+            || crate::builtins::spl_directory::get_method_check(self, o)
+        {
+            return None;
+        }
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
         match self.find_method(&ce, name, scope.as_ref()) {
@@ -277,6 +292,19 @@ impl Vm {
                     let mut c = Call::new(f);
                     c.this = Some(o.clone());
                     c.called_scope = Some(ce);
+                    return Some(c);
+                }
+                if let Some((inner, f, magic)) =
+                    crate::builtins::spl_iterators::forward(self, o, name)
+                {
+                    let mut c = Call::new(f);
+                    if magic {
+                        c.magic_name = Some(ZStr::from_slice(name));
+                    }
+                    if !c.func.is_static() {
+                        c.this = Some(inner.clone());
+                    }
+                    c.called_scope = Some(inner.ce().clone());
                     return Some(c);
                 }
                 let mut m = b"Call to undefined method ".to_vec();
@@ -474,6 +502,10 @@ impl Vm {
             return;
         };
         self.set(fi, op.result, Zval::Obj(o.clone()));
+        let jmp = op.jmp;
+        if let Operand::Tmp(t) = op.result {
+            self.frames[fi].live_new.push((t, jmp));
+        }
         match ce.magic.ctor.clone() {
             None => {
                 self.frames[fi].ip = op.jmp;
@@ -555,19 +587,35 @@ impl Vm {
                         && func.params.last().is_some_and(|p| p.by_ref)
                 }
             };
+        // ZEND_SEND_VAR_NO_REF / _EX: a temporary reaching a by-ref parameter
+        // is wrapped in a reference with a Notice instead of an Error
+        // (zend_vm_def.h:4988, 5019)
+        let no_ref = op.code == Opcode::SendVarEx
+            && op.ext & SEND_FROM_CALL == 0
+            && by_ref
+            && !pidx.is_some_and(|i| func.arg_prefer_ref(i));
         let v = match op.code {
             Opcode::SendVal => {
                 let v = self.rd(fi, op.op1);
                 let prefer = pidx.is_some_and(|i| func.arg_prefer_ref(i));
                 if by_ref && !prefer && op.ext & SEND_VAL_EX != 0 {
-                    let pname = match pidx.and_then(|i| func.params.get(i)).or(func.params.last()) {
-                        Some(p) => format!(" (${})", p.name.to_string_lossy()),
+                    // a named arg that missed every parameter lands in the
+                    // variadic, which is arg #num_args+1 (zend_execute.c:5543)
+                    let shown = pidx.map(|i| i + 1).unwrap_or_else(|| {
+                        if named.is_some() {
+                            func.num_params() + 1
+                        } else {
+                            argno
+                        }
+                    });
+                    let pname = match func.arg_name(shown) {
+                        Some(p) => format!(" (${})", p.to_string_lossy()),
                         None => String::new(),
                     };
                     self.plain_error(format!(
                         "{}(): Argument #{}{} could not be passed by reference",
                         super::errors::func_display_name(&func),
-                        pidx.map(|i| i + 1).unwrap_or(argno),
+                        shown,
                         pname
                     ));
                     return;
@@ -600,7 +648,12 @@ impl Vm {
                         },
                         o => match self.rd_raw(fi, o) {
                             Zval::Ref(r) => Zval::Ref(r),
-                            v => Zval::Ref(ZRef::new(v)),
+                            v => {
+                                if no_ref {
+                                    self.notice("Only variables should be passed by reference");
+                                }
+                                Zval::Ref(ZRef::new(v))
+                            }
                         },
                     }
                 } else {
@@ -1133,9 +1186,9 @@ impl Vm {
             } else {
                 continue;
             };
-            if p.by_ref {
-                continue;
-            }
+            // by-ref args are still type-checked (ZPP derefs them), but the
+            // coerced value must not replace the referenced slot
+            let by_ref = p.by_ref;
             if own_zpp {
                 continue;
             }
@@ -1159,7 +1212,8 @@ impl Vm {
             // below reads it
             let v = self.frames[idx].args[i].clone();
             match self.coerce_arg(&v, t, strict, true, func, i + 1, declared) {
-                Some(nv) => self.frames[idx].args[i] = nv,
+                Some(nv) if !by_ref => self.frames[idx].args[i] = nv,
+                Some(_) => {}
                 None => return false,
             }
         }
@@ -1355,13 +1409,28 @@ impl Vm {
             self.nested_ret = v;
             return;
         }
+        let flags = self.frames[fi].flags;
+        let ret = self.frames[fi].ret_op;
+        if ret.is_unused() && flags & (fflags::NESTED | fflags::CTOR | fflags::GENERATOR) == 0 {
+            // ZEND_RETURN drops an unused return value before leaving the
+            // frame (zend_vm_def.h:4524), so a destructor it triggers still
+            // sees this call on the backtrace.
+            drop(v);
+            if crate::object::dtors_pending() {
+                self.run_dtors_safe();
+            }
+            self.frames.pop();
+            // popping the frame frees its locals, which may queue destructors
+            if crate::object::dtors_pending() {
+                self.run_dtors_safe();
+            }
+            return;
+        }
         let f = self.frames.pop().unwrap();
         if f.flags & fflags::GENERATOR != 0 {
             self.generator_returned(f, v);
             return;
         }
-        let flags = f.flags;
-        let ret = f.ret_op;
         drop(f);
         if flags & fflags::NESTED != 0 {
             self.nested_ret = v;
@@ -1456,9 +1525,9 @@ impl Vm {
                             v => {
                                 let fname = super::errors::func_display_name(&call.func);
                                 self.warn(format!(
-                                    "{fname}(): Argument #{} (${}) must be passed by reference, value given",
+                                    "{fname}(): Argument #{}{} must be passed by reference, value given",
                                     i + 1,
-                                    call.func.params.get(i).or(call.func.params.last()).map(|p| p.name.to_string_lossy()).unwrap_or_default()
+                                    param_suffix(&call.func, i + 1)
                                 ));
                                 Zval::Ref(ZRef::new(v.clone()))
                             }
@@ -1519,7 +1588,17 @@ impl Vm {
             let v = if by_ref {
                 match v {
                     Zval::Ref(r) => Zval::Ref(r),
-                    v => Zval::Ref(ZRef::new(v)),
+                    v => {
+                        // `zend_call_function`: a by-value argument for a
+                        // by-ref parameter warns and is wrapped in a reference
+                        let fname = super::errors::func_display_name(&call.func);
+                        self.warn(format!(
+                            "{fname}(): Argument #{}{} must be passed by reference, value given",
+                            i + 1,
+                            param_suffix(&call.func, i + 1)
+                        ));
+                        Zval::Ref(ZRef::new(v))
+                    }
                 }
             } else {
                 v.unref()
@@ -1604,7 +1683,7 @@ impl Vm {
                         let ce = o.ce().clone();
                         self.method_callable(&ce, &m, scope.as_ref(), Some(&o))
                     }
-                    Zval::Str(c) => match self.find_class(&c) {
+                    Zval::Str(c) => match self.callable_class(&c) {
                         Some(ce) => self.method_callable(&ce, &m, scope.as_ref(), None),
                         None => false,
                     },
@@ -1617,6 +1696,40 @@ impl Vm {
                 self.is_callable(&v, None)
             }
             _ => false,
+        }
+    }
+
+    /// `zend_is_callable_check_class` for a class-name string: "self",
+    /// "parent" and "static" resolve against the calling scope (deprecated).
+    pub(crate) fn callable_class(&mut self, name: &ZStr) -> Option<Rc<ClassEntry>> {
+        self.callable_class_ex(name, false)
+    }
+
+    /// `suppress_deprecation` skips the E_DEPRECATED (ZPP's is_callable check
+    /// emits it once; a second conversion must stay quiet).
+    pub(crate) fn callable_class_ex(
+        &mut self,
+        name: &ZStr,
+        suppress: bool,
+    ) -> Option<Rc<ClassEntry>> {
+        let what = match name.as_bytes().to_ascii_lowercase().as_slice() {
+            b"self" => "self",
+            b"parent" => "parent",
+            b"static" => "static",
+            _ => return self.find_class(name),
+        };
+        let fi = self.caller_frame_idx();
+        let scope = self.scope_of(fi)?;
+        if !suppress {
+            self.error(
+                crate::vm::E::DEPRECATED,
+                format!("Use of \"{what}\" in callables is deprecated"),
+            );
+        }
+        match what {
+            "self" => Some(scope),
+            "parent" => scope.parent.clone(),
+            _ => self.frames[fi].called_scope.clone().or(Some(scope)),
         }
     }
 
@@ -1652,13 +1765,13 @@ impl Vm {
                     _ => false,
                 }
             }
-            None => {
-                if obj.is_some() {
-                    ce.magic.call.is_some()
-                } else {
-                    ce.magic.callstatic.is_some()
+            None => match obj {
+                Some(o) => {
+                    crate::builtins::spl_iterators::forward(self, o, m).is_some()
+                        || ce.magic.call.is_some()
                 }
-            }
+                None => ce.magic.callstatic.is_some(),
+            },
         }
     }
 

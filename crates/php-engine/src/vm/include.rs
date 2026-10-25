@@ -564,7 +564,11 @@ impl Vm {
         }
     }
 
-    fn resolve_include_path(&self, fi: usize, path: &[u8]) -> Option<std::path::PathBuf> {
+    pub(crate) fn resolve_include_path(
+        &self,
+        fi: usize,
+        path: &[u8],
+    ) -> Option<std::path::PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         let p = std::ffi::OsStr::from_bytes(path);
         let pb = std::path::Path::new(p);
@@ -593,7 +597,8 @@ impl Vm {
             };
             let c = base.join(pb);
             if c.is_file() {
-                return Some(c);
+                // the reported path is the resolved one, without `./`
+                return Some(std::fs::canonicalize(&c).unwrap_or(c));
             }
         }
         if let Some(oa) = self.frames.get(fi).and_then(|f| f.oa.as_ref()) {
@@ -685,12 +690,38 @@ impl Vm {
             // expand_filepath: the reported name is the realpath of the found file
             (src, canon_z.clone(), false)
         };
-        let Some(oa) = self.compile_source(&src, &fname, is_eval) else {
+        let Some(r) = self.exec_include(fi, &src, &fname, is_eval) else {
             if self.exception.is_none() && !self.bailout {
                 self.set(fi, op.result, Zval::Bool(false));
             }
             return;
         };
+        self.set(fi, op.result, r);
+    }
+
+    /// `spl_autoload`: open `path` through include_path and run it in the
+    /// caller's variable scope. True once `lc` names a declared class.
+    pub(crate) fn autoload_file(&mut self, fi: usize, path: &[u8], lc: &[u8]) -> bool {
+        let Some(p) = self.resolve_include_path(fi, path) else {
+            return false;
+        };
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        use std::os::unix::ffi::OsStrExt;
+        let canon_z = ZStr::from_slice(canon.as_os_str().as_bytes());
+        if self.included.contains(&canon_z) {
+            return self.find_class_noload(lc).is_some();
+        }
+        let Ok(src) = std::fs::read(&canon) else {
+            return false;
+        };
+        self.included.insert(canon_z.clone());
+        self.included_order.push(canon_z.clone());
+        let _ = self.exec_include(fi, &src, &canon_z, false);
+        self.exception.is_none() && self.find_class_noload(lc).is_some()
+    }
+
+    fn exec_include(&mut self, fi: usize, src: &[u8], fname: &ZStr, is_eval: bool) -> Option<Zval> {
+        let oa = self.compile_source(src, fname, is_eval)?;
         // run the included code sharing the includer's variables
         let main = Rc::new(Func {
             name: ZStr::empty(),
@@ -729,12 +760,12 @@ impl Vm {
         self.frames.push(f);
         self.execute(base);
         if self.exception.is_some() || self.exiting || self.bailout {
-            return;
+            return None;
         }
         let r = std::mem::take(&mut self.nested_ret);
         // unwrap references whose only holder is the includer again
         self.unref_frame_vars(fi);
-        self.set(fi, op.result, r);
+        Some(r)
     }
 
     /// Turn variables that became references only because of an include

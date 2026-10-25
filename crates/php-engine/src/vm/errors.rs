@@ -119,6 +119,17 @@ impl Vm {
         if self.bailout {
             return;
         }
+        // EH_THROW (main.c:1368): only warnings become exceptions, and only
+        // when nothing is pending. Fatal errors are still reported.
+        if let Some(class) = self.error_throw {
+            if level & (E::WARNING | E::CORE_WARNING | E::COMPILE_WARNING | E::USER_WARNING) != 0 {
+                if self.exception.is_none() {
+                    let o = self.new_exception(class, msg, 0);
+                    self.throw(o);
+                }
+                return;
+            }
+        }
         let is_fatal = level & E::FATAL != 0;
         // a pending exception is reported first on fatal errors
         if is_fatal && self.exception.is_some() {
@@ -331,8 +342,8 @@ impl Vm {
     fn current_param_name(&self, argno: usize) -> String {
         let f = self.frames.last().unwrap();
         // variadic arguments have no individual arg_info, so no name
-        match f.func.params.get(argno.wrapping_sub(1)) {
-            Some(p) => format!(" (${})", p.name.to_string_lossy()),
+        match f.func.arg_name(argno) {
+            Some(p) => format!(" (${})", p.to_string_lossy()),
             None => String::new(),
         }
     }
@@ -374,6 +385,18 @@ impl Vm {
         ignore_args: bool,
     ) -> ZArray {
         let mut out = ZArray::new();
+        // zend_builtin_functions.c:1930: the const-expression override adds a
+        // fake frame for the point the evaluation was triggered from
+        if let Some((ofile, oline)) = self.const_expr_loc.clone() {
+            let (file, line) = self.executed_location();
+            if file != ofile || line != oline {
+                let mut frame = ZArray::new();
+                frame.set(Key::from("file"), Zval::Str(file));
+                frame.set(Key::from("line"), Zval::Long(line as i64));
+                frame.set(Key::from("function"), Zval::from("[constant expression]"));
+                out.push(Zval::arr(frame));
+            }
+        }
         let n = self.frames.len();
         if n == 0 {
             return out;

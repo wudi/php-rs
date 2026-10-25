@@ -439,6 +439,15 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return Zval::Bool(false);
             }
             let raw = crate::resource::stream_of(vm, &v).and_then(|s| s.as_raw_fd());
+            // cast.c:333: the buffered bytes are lost to the child
+            if let Some(unread) = crate::resource::stream_of(vm, &v)
+                .map(|s| s.unread_bytes())
+                .filter(|n| *n > 0)
+            {
+                vm.warn(format!(
+                    "proc_open(): {unread} bytes of buffered data lost during stream conversion!"
+                ));
+            }
             match raw.and_then(|raw| dup_fd(vm, raw, fd)) {
                 Some(f) => {
                     entries.push((fd, ProcDesc::Raw(f)));
@@ -651,9 +660,13 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 Key::Int(i) => i.to_string().into_bytes(),
                 Key::Str(s) => s.to_vec(),
             };
+            // proc_open.c:189 zval_get_string: an array value warns
+            let Some(val) = vm.to_zstr(&v.deref()) else {
+                return Zval::Bool(false);
+            };
             c.env(
                 std::ffi::OsStr::from_bytes(&key),
-                std::ffi::OsStr::from_bytes(&vm.zval_to_bytes_silent(&v.deref())),
+                std::ffi::OsStr::from_bytes(val.as_bytes()),
             );
         }
     }
@@ -686,9 +699,9 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             .iter()
             .any(|(f, d)| *f == fd && matches!(d, ProcDesc::Pipe(_, true)));
         let data = if child_reads {
-            StreamData::PipeWrite(Box::new(std::fs::File::from(end)))
+            StreamData::PipeWrite(std::fs::File::from(end))
         } else {
-            StreamData::PipeRead(Box::new(std::fs::File::from(end)))
+            StreamData::PipeRead(std::fs::File::from(end))
         };
         pipe_ends.push((
             fd,
@@ -713,6 +726,9 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     buffered: false,
                     context: None,
                     persistent: false,
+                    read_filters: Vec::new(),
+                    write_filters: Vec::new(),
+                    chunk_size: crate::resource::CHUNK_SIZE,
                 }),
             ),
         ));
@@ -742,6 +758,9 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     buffered: false,
                     context: None,
                     persistent: false,
+                    read_filters: Vec::new(),
+                    write_filters: Vec::new(),
+                    chunk_size: crate::resource::CHUNK_SIZE,
                 }),
             ),
         ));
@@ -1067,6 +1086,9 @@ fn popen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             buffered: false,
             context: None,
             persistent: false,
+            read_filters: Vec::new(),
+            write_filters: Vec::new(),
+            chunk_size: crate::resource::CHUNK_SIZE,
         }),
     )
 }

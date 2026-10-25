@@ -182,7 +182,7 @@ fn debug_print_backtrace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let s = crate::vm::errors::trace_to_bytes(vm, &bt);
     // drop the trailing "{main}" line like debug_print_backtrace does
     let mut s = s;
-    if let Some(p) = s.windows(7).rposition(|w| w == b"{main}") {
+    if let Some(p) = s.windows(6).rposition(|w| w == b"{main}") {
         // "#N {main}" is not printed
         let start = s[..p].iter().rposition(|&c| c == b'#').unwrap_or(p);
         s.truncate(start);
@@ -591,6 +591,23 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
         }
         "zend.enable_gc" => {
             crate::vm::gc::set_enabled(!matches!(value.trim(), "0" | "" | "off" | "Off" | "false"));
+            vm.ini.insert(ZStr::from(name), ZStr::from(value));
+        }
+        // zend_disable_functions: PHP_INI_SYSTEM, so only -d reaches it
+        "disable_functions" => {
+            for f in value.split([',', ' ']).filter(|f| !f.is_empty()) {
+                let lc = f.to_ascii_lowercase();
+                if matches!(lc.as_str(), "exit" | "die" | "clone") {
+                    vm.error_at(
+                        crate::vm::E::WARNING,
+                        &format!("Cannot disable function {f}()"),
+                        ZStr::from("Unknown"),
+                        0,
+                    );
+                    continue;
+                }
+                vm.builtin_fns.remove(lc.as_bytes());
+            }
             vm.ini.insert(ZStr::from(name), ZStr::from(value));
         }
         _ => {
