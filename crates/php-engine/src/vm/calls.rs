@@ -941,6 +941,10 @@ impl Vm {
                 if strict {
                     f.flags |= fflags::STRICT_CALLER;
                 }
+                // USED_RET() as the builtin sees it (array_splice's GH-16649 path)
+                if unused {
+                    f.flags |= fflags::RESULT_UNUSED;
+                }
                 f.this = call.this.take();
                 f.called_scope = call.called_scope.take().or_else(|| f.scope.clone());
                 if let Some(c) = call.closure.take() {

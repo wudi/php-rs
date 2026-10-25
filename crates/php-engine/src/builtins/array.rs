@@ -331,7 +331,7 @@ fn array_slice(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn array_splice(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn array_splice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(r) = ref_arr(args, 0) else {
         return Zval::new_arr();
     };
@@ -346,57 +346,111 @@ fn array_splice(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         None
     };
-    with_ref_array(&r, |a| {
-        let entries = a.take_entries();
-        let n = entries.len() as i64;
-        let mut off = off_arg;
-        if off < 0 {
-            off = (n + off).max(0);
-        }
-        off = off.min(n);
-        let end = match len_arg {
-            None => n,
-            Some(l) if l < 0 => (n + l).max(off),
-            Some(l) => (off + l).min(n),
+    // php_splice copies the kept entries into a new table and destroys the old
+    // one in place (array.c:3378). The removed elements' destructors therefore
+    // run with the caller's variable already pointing at the spliced result,
+    // and when the caller's variable was the only holder php_splice's own
+    // reference is the last one left: the array it then writes into was
+    // replaced under it (GH-16649).
+    let arr_rc = match &*r.borrow() {
+        Zval::Arr(a) => Rc::strong_count(a),
+        _ => return Zval::Null,
+    };
+    let alone = arr_rc == 1;
+    let entries: Vec<(Key, Zval)> = {
+        let cur = r.borrow();
+        let Zval::Arr(a) = &*cur else {
+            return Zval::Null;
         };
-        let mut removed = ZArray::new();
-        let mut out = ZArray::new();
-        for (i, (k, v)) in entries.into_iter().enumerate() {
-            let i = i as i64;
-            if i == off {
-                for x in &repl {
-                    out.push(x.clone());
-                }
-            }
-            if i >= off && i < end {
-                match k {
-                    Key::Int(_) => {
-                        removed.push(v);
-                    }
-                    k => {
-                        removed.set(k, v);
-                    }
-                }
-                continue;
-            }
-            match k {
-                Key::Int(_) => {
-                    out.push(v);
-                }
-                k => {
-                    out.set(k, v);
-                }
-            }
-        }
-        if off >= n {
+        let mut tmp = (**a).clone();
+        tmp.take_entries()
+    };
+    let n = entries.len() as i64;
+    let mut off = off_arg;
+    if off < 0 {
+        off = (n + off).max(0);
+    }
+    off = off.min(n);
+    let end = match len_arg {
+        None => n,
+        Some(l) if l < 0 => (n + l).max(off),
+        Some(l) => (off + l).min(n),
+    };
+    let mut removed = ZArray::new();
+    let mut out = ZArray::new();
+    for (i, (k, v)) in entries.into_iter().enumerate() {
+        let i = i as i64;
+        if i == off {
             for x in &repl {
                 out.push(x.clone());
             }
         }
-        *a = out;
-        Zval::arr(removed)
-    })
-    .unwrap_or(Zval::Null)
+        if i >= off && i < end {
+            match k {
+                Key::Int(_) => {
+                    removed.push(v);
+                }
+                k => {
+                    removed.set(k, v);
+                }
+            }
+            continue;
+        }
+        match k {
+            Key::Int(_) => {
+                out.push(v);
+            }
+            k => {
+                out.set(k, v);
+            }
+        }
+    }
+    if off >= n {
+        for x in &repl {
+            out.push(x.clone());
+        }
+    }
+    // php_splice keeps its own reference on the table it is writing into, so
+    // the removed elements' destructors see refcount 2+: a destructor that
+    // writes to the caller's variable copies the array and leaves php_splice's
+    // table orphaned, and one that reassigns the variable drops the last other
+    // reference. Either way GC_DELREF(in_hash) reaches 0 and Zend reports it
+    // (array.c:3550, GH-16649). A destructor that leaves the variable alone
+    // keeps the table reachable and the splice stands.
+    let mut hold = match &*r.borrow() {
+        Zval::Arr(a) => a.clone(),
+        _ => return Zval::Null,
+    };
+    // install the spliced contents; a table somebody else still shares is
+    // separated first, as zend_hash_splice's caller does
+    {
+        let mut slot = r.borrow_mut();
+        match &mut *slot {
+            Zval::Arr(a) if Rc::strong_count(a) == 1 => {
+                *Rc::get_mut(a).unwrap() = out;
+                hold = a.clone();
+            }
+            _ => {
+                let fresh = Rc::new(out);
+                hold = fresh.clone();
+                *slot = Zval::Arr(fresh);
+            }
+        }
+    }
+    // USED_RET(): the removed elements go into the return value, so their
+    // destructors do not run here at all
+    if vm.frame().flags & crate::vm::fflags::RESULT_UNUSED != 0 {
+        drop(removed);
+        removed = ZArray::new();
+    }
+    vm.run_dtors();
+    let orphaned = Rc::strong_count(&hold) == 1;
+    drop(hold);
+    if orphaned {
+        vm.plain_error("Array was modified during array_splice operation");
+        return Zval::Null;
+    }
+    Zval::arr(removed)
 }
 
 fn array_map(vm: &mut Vm, args: &mut [Zval]) -> Zval {
