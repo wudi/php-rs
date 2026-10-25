@@ -2119,6 +2119,23 @@ fn compact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
+/// `php_valid_var_name` (array.c:1788): `[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*`.
+fn valid_var_name(n: &[u8]) -> bool {
+    !n.is_empty()
+        && (n[0] == b'_' || n[0].is_ascii_alphabetic() || n[0] >= 0x7f)
+        && n[1..]
+            .iter()
+            .all(|c| *c == b'_' || c.is_ascii_alphanumeric() || *c >= 0x7f)
+}
+
+/// `php_prefix_varname` with the underscore extract always asks for.
+fn prefixed(prefix: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut p = prefix.to_vec();
+    p.push(b'_');
+    p.extend_from_slice(name);
+    p
+}
+
 fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let fi = vm.caller_frame_idx();
     let by_ref_arr = ref_arr(args, 0);
@@ -2130,72 +2147,102 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None => arr(args, 0),
     };
     let flags = l(args, 1, 0);
-    let prefix = if has_arg(args, 2) {
+    let has_prefix = has_arg(args, 2);
+    let prefix = if has_prefix {
         vm.zval_to_bytes_silent(&arg(args, 2))
     } else {
         Vec::new()
     };
-    let refs = flags & 256 != 0;
     let mode = flags & 0xff;
-    let mut n = 0;
-    for (k, v) in a.iter() {
-        let name: Vec<u8> = match k {
-            Key::Str(s) => s.to_vec(),
-            Key::Int(i) => {
-                if mode == 3 || mode == 2 {
-                    let mut p = prefix.clone();
-                    p.push(b'_');
-                    p.extend_from_slice(i.to_string().as_bytes());
-                    p
-                } else {
-                    continue;
-                }
-            }
+    if !(0..=6).contains(&mode) {
+        vm.arg_value_error(2, "must be a valid extract type");
+        return Zval::Null;
+    }
+    // PHP_EXTR_SKIP itself needs no prefix; the modes above it do
+    if (2..=5).contains(&mode) && !has_prefix {
+        vm.arg_value_error(3, "is required when using this extract type");
+        return Zval::Null;
+    }
+    if has_prefix && !prefix.is_empty() && !valid_var_name(&prefix) {
+        vm.arg_value_error(3, "must be a valid identifier");
+        return Zval::Null;
+    }
+    let refs = flags & 0x100 != 0;
+    // EXTR_IF_EXISTS and friends walk the hash map, so a list yields nothing
+    let map_only = matches!(mode, 0 | 1 | 5 | 6);
+    if map_only && a.is_packed() {
+        return Zval::Long(0);
+    }
+    let entries: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut n: i64 = 0;
+    for (k, v) in entries {
+        // key name, if the mode considers string keys at all
+        let name: Option<Vec<u8>> = match &k {
+            Key::Str(s) => Some(s.to_vec()),
+            Key::Int(i) => match mode {
+                3 | 4 => Some(i.to_string().into_bytes()),
+                _ => None,
+            },
         };
-        let exists = vm.var_get(fi, &name).is_some();
+        // "this" is never in the symbol table but always a live variable in a
+        // method, so Zend's indirect check sees it as set
+        let exists = match &name {
+            Some(nm) => vm.var_get(fi, nm).is_some() || (nm == b"this" && vm.this_object().is_some()),
+            None => false,
+        };
         let target: Option<Vec<u8>> = match mode {
-            0 => Some(name.clone()),
-            1 => {
-                if exists {
-                    None
-                } else {
-                    Some(name.clone())
+            // EXTR_OVERWRITE: the bare name
+            0 => name.clone(),
+            // EXTR_SKIP: only names that do not exist yet
+            1 => match &name {
+                Some(_) if exists => None,
+                _ => name.clone(),
+            },
+            // EXTR_PREFIX_SAME: prefixed when the bare name exists, else bare
+            2 => match &name {
+                Some(nm) if exists => Some(prefixed(&prefix, nm)),
+                _ => name.clone(),
+            },
+            // EXTR_PREFIX_ALL (a numeric key only counts with a string key's
+            // "no prefix" rules: an empty name yields an invalid `p_`)
+            3 => match &name {
+                Some(nm) if nm.is_empty() => None,
+                Some(nm) => Some(prefixed(&prefix, nm)),
+                None => None,
+            },
+            // EXTR_PREFIX_INVALID: prefixed only for names that are not valid
+            4 => match &name {
+                Some(nm) if !valid_var_name(nm) || nm == b"this" => {
+                    let p = prefixed(&prefix, nm);
+                    valid_var_name(&p).then_some(p)
                 }
-            }
-            2 => {
-                if exists {
-                    let mut p = prefix.clone();
-                    p.push(b'_');
-                    p.extend_from_slice(&name);
-                    Some(p)
-                } else {
-                    Some(name.clone())
+                _ => name.clone(),
+            },
+            // EXTR_PREFIX_IF_EXISTS
+            5 => match &name {
+                Some(nm) if exists => {
+                    let p = prefixed(&prefix, nm);
+                    valid_var_name(&p).then_some(p)
                 }
-            }
-            3 => {
-                let mut p = prefix.clone();
-                p.push(b'_');
-                p.extend_from_slice(&name);
-                Some(p)
-            }
-            6 => {
-                if exists {
-                    Some(name.clone())
-                } else {
-                    None
-                }
-            }
-            _ => Some(name.clone()),
+                _ => None,
+            },
+            // EXTR_IF_EXISTS
+            _ => match &name {
+                Some(_) if exists => name.clone(),
+                _ => None,
+            },
         };
         let Some(t) = target else { continue };
-        if t == b"this" {
+        // EXTR_SKIP and EXTR_IF_EXISTS re-check the target; the others checked
+        // the source key (prefix modes may still produce an invalid name)
+        if !valid_var_name(&t) {
             continue;
         }
-        let valid = !t.is_empty()
-            && (t[0] == b'_' || t[0].is_ascii_alphabetic() || t[0] >= 0x80)
-            && t.iter()
-                .all(|c| *c == b'_' || c.is_ascii_alphanumeric() || *c >= 0x80);
-        if !valid {
+        if mode == 0 && t == b"this" {
+            vm.plain_error("Cannot re-assign $this");
+            return Zval::Null;
+        }
+        if t == b"GLOBALS" {
             continue;
         }
         if refs {
@@ -2206,7 +2253,7 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         continue;
                     };
                     let arr = Rc::make_mut(arr);
-                    let Some(slot) = arr.get_mut(k) else { continue };
+                    let Some(slot) = arr.get_mut(&k) else { continue };
                     crate::vm::make_ref(slot)
                 };
                 *vm.var_slot(fi, &t) = Zval::Ref(er);
