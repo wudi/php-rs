@@ -174,11 +174,14 @@ fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray) {
                 if let Some(existing) = dst.get(k).cloned() {
                     let mut target = match existing.deref() {
                         Zval::Arr(a) => (*a).clone(),
-                        other => {
+                        // array.c:4104: only NULL seeds a leading null; any
+                        // other non-array is dropped by convert_to_array
+                        Zval::Null | Zval::Undef => {
                             let mut t = ZArray::new();
-                            t.push(other);
+                            t.push(Zval::Null);
                             t
                         }
+                        _ => ZArray::new(),
                     };
                     match v.deref() {
                         Zval::Arr(sa) => merge_recursive(vm, &mut target, &sa),
@@ -2672,22 +2675,108 @@ fn ptr_op(args: &mut [Zval], op: u8) -> Zval {
     }
 }
 
-fn current(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+/// The internal-iterator builtins on an object: `get_ht_for_iap` deprecates
+/// and walks the property table (array.c:1012).
+fn obj_ptr_op(vm: &mut Vm, o: &crate::object::ZObj, op: u8) -> Zval {
+    let name = match op {
+        b'c' => "current",
+        b'k' => "key",
+        b'n' => "next",
+        b'p' => "prev",
+        b'r' => "reset",
+        _ => "end",
+    };
+    vm.deprecated(format!(
+        "{name}(): Calling {name}() on an object is deprecated"
+    ));
+    let a = vm.object_std_props(o, false);
+    let present: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), v.deref())).collect();
+    // uninitialized typed properties stay in the object's property table as
+    // holes: they hold a position but the seek steps over them
+    let ce = o.ce().clone();
+    let props = o.props.borrow();
+    let mut entries: Vec<(Key, Option<Zval>)> = Vec::with_capacity(ce.slots.len() + present.len());
+    for info in &ce.slots {
+        let k = Key::Str(crate::vm::objects::mangle_prop_name(info));
+        match present.iter().find(|(pk, _)| *pk == k) {
+            Some((_, v)) => entries.push((k, Some(v.clone()))),
+            None => entries.push((k, None)),
+        }
+    }
+    drop(props);
+    for (k, v) in present {
+        if !entries.iter().any(|(ek, _)| *ek == k) {
+            entries.push((k, Some(v)));
+        }
+    }
+    let n = entries.len();
+    let mut p = (o.pos.get() as usize).min(n);
+    match op {
+        b'r' => p = 0,
+        b'e' => p = n.saturating_sub(1),
+        b'n' => p += 1,
+        b'p' => p = p.saturating_sub(1),
+        _ => {}
+    }
+    // php_array_iter_seek_current: move past uninitialized properties,
+    // backwards for end()/prev() (forward_direction is false there)
+    if n > 0 {
+        let step: isize = if op == b'p' || op == b'e' { -1 } else { 1 };
+        while p < n && entries[p].1.is_none() {
+            let np = p as isize + step;
+            if np < 0 || np as usize >= n {
+                p = n;
+                break;
+            }
+            p = np as usize;
+        }
+    }
+    o.pos.set(p as u32);
+    let entry = entries.get(p);
+    match op {
+        b'k' => entry
+            .and_then(|(k, v)| v.as_ref().map(|_| k.to_zval()))
+            .unwrap_or(Zval::Null),
+        _ => entry
+            .and_then(|(_, v)| v.clone())
+            .unwrap_or(Zval::Bool(false)),
+    }
+}
+
+fn current(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'c');
+    }
     ptr_op(a, b'c')
 }
-fn key(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn key(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'k');
+    }
     ptr_op(a, b'k')
 }
-fn next(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn next(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'n');
+    }
     ptr_op(a, b'n')
 }
-fn prev(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn prev(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'p');
+    }
     ptr_op(a, b'p')
 }
-fn reset(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn reset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'r');
+    }
     ptr_op(a, b'r')
 }
-fn end(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn end(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if let Zval::Obj(o) = arg(a, 0).deref() {
+        return obj_ptr_op(vm, &o, b'e');
+    }
     ptr_op(a, b'e')
 }
 

@@ -63,6 +63,8 @@ pub struct ZObject {
     /// property-table order after a sort reordered it (`zend_array_sort` moves
     /// the HashTable entries, not the values); `None` = slot order then dynamics
     pub prop_order: RefCell<Option<Vec<Key>>>,
+    /// the object's property table's `nInternalPointer` (reset/next/prev)
+    pub pos: Cell<u32>,
 }
 
 struct Store {
@@ -156,6 +158,7 @@ impl ZObj {
                 guards: RefCell::new(Vec::new()),
                 slot_flags: RefCell::new(vec![0; n]),
                 prop_order: RefCell::new(None),
+                pos: Cell::new(0),
             }
         });
         ZObj(obj)
