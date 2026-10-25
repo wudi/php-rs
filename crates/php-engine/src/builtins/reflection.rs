@@ -1213,6 +1213,12 @@ pub fn debug_info(o: &ZObj) -> Option<ZArray> {
         }
         a.set(Key::Str(info.name.clone()), v.clone());
     }
+    // `get_properties` also returns the dynamic ones (`zend_std_get_properties`)
+    if let Some(d) = o.dyn_props.borrow().as_ref() {
+        for (k, v) in d.iter() {
+            a.set(k.clone(), v.clone());
+        }
+    }
     Some(a)
 }
 
