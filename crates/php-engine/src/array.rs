@@ -121,7 +121,6 @@ pub struct Bucket {
     pub val: Zval,
 }
 
-#[derive(Clone)]
 pub struct ZArray {
     data: Vec<Bucket>,
     /// `None` = packed.
@@ -137,6 +136,39 @@ pub struct ZArray {
     foreach_offset: i64,
     /// Bumped when `foreach_offset` gains a new adjustment.
     foreach_epoch: u32,
+}
+
+impl Clone for ZArray {
+    /// `zend_array_dup`: a reference held only by the table being copied is
+    /// dropped (array.c/zend_hash.c:2317), so the copy holds the value itself.
+    fn clone(&self) -> ZArray {
+        ZArray {
+            data: self
+                .data
+                .iter()
+                .map(|b| Bucket {
+                    key: b.key.clone(),
+                    val: unshare_ref(&b.val),
+                })
+                .collect(),
+            index: self.index.clone(),
+            n_live: self.n_live,
+            next_free: self.next_free,
+            ip: self.ip,
+            generation: self.generation,
+            foreach_offset: self.foreach_offset,
+            foreach_epoch: self.foreach_epoch,
+        }
+    }
+}
+
+fn unshare_ref(v: &Zval) -> Zval {
+    if let Zval::Ref(r) = v {
+        if r.refcount() == 1 {
+            return r.get();
+        }
+    }
+    v.clone()
 }
 
 impl Default for ZArray {
