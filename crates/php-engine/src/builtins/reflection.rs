@@ -744,7 +744,8 @@ fn constant_object(vm: &mut Vm, ce: Rc<ClassEntry>, name: ZStr, k: Rc<ClassConst
     let Some(o) = reflection_object(vm, b"reflectionclassconstant") else {
         return Zval::Null;
     };
-    set_ident(&o, name, Some(ce.name.clone()));
+    // `intern->ce = constant->ce`: the declaring class, not the reflected one
+    set_ident(&o, name, Some(crate::class::class_by_id(k.ce).name.clone()));
     data(&o, |d| d.k = Some((ce, k)));
     Zval::Obj(o)
 }
@@ -836,7 +837,7 @@ fn rcc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     match ce.consts.get(name.as_bytes()).cloned() {
         Some(k) => {
             let o = this(vm);
-            set_ident(&o, name, Some(ce.name.clone()));
+            set_ident(&o, name, Some(crate::class::class_by_id(k.ce).name.clone()));
             data(&o, |d| d.k = Some((ce, k)));
         }
         None => vm.throw_error(
