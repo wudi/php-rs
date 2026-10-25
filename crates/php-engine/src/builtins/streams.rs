@@ -573,11 +573,25 @@ fn cstring(b: &[u8]) -> std::ffi::CString {
 /// `php_resolve_path` (fopen_wrappers.c:508): a plain relative name is tried
 /// under each include_path entry, then next to the running script.
 fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
+    // tsrm_realpath works on absolute names; relative ones hang off the cwd
+    let realpath = |vm: &Vm, p: &[u8]| -> Option<Vec<u8>> {
+        let full = if p.starts_with(b"/") {
+            p.to_vec()
+        } else {
+            let mut f = vm.cwd.as_bytes().to_vec();
+            if !f.ends_with(b"/") {
+                f.push(b'/');
+            }
+            f.extend_from_slice(p);
+            f
+        };
+        super::fs::tsrm_realpath(&full)
+    };
     // a path with a protocol is only resolved by the plain-files wrapper
     if super::fs::is_stream_path(path) {
         let lower = path.to_ascii_lowercase();
         if lower.starts_with(b"file://") {
-            return super::fs::tsrm_realpath(&path[7..]);
+            return realpath(vm, &path[7..]);
         }
         return None;
     }
@@ -588,32 +602,44 @@ fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
         || path.starts_with(b".")
             && (path.len() == 1 || path.get(1) == Some(&b'/'))
     {
-        return super::fs::tsrm_realpath(path);
+        return realpath(vm, path);
     }
     let list = vm.include_path.clone();
     if list.is_empty() {
-        return super::fs::tsrm_realpath(path);
+        return realpath(vm, path);
     }
     for dir in list.as_bytes().split(|&c| c == b':') {
+        // a "." entry means the cwd (fopen_wrappers.c:583 appends the
+        // separator, so "." + "/" + name), which tsrm_realpath needs absolute
         let mut try_path = dir.to_vec();
         if !try_path.is_empty() {
             try_path.push(b'/');
         }
         try_path.extend_from_slice(path);
-        if let Some(p) = super::fs::tsrm_realpath(&try_path) {
+        // the first include_path entry that exists wins, even when it is the
+        // cwd entry the fallback would find too (fopen_wrappers.c:588)
+        if let Some(p) = realpath(vm, &try_path) {
             return Some(p);
         }
     }
     // the calling script's directory is the last fallback
     let (file, _) = vm.executed_location();
-    let f = file.as_bytes();
-    if let Some(i) = f.iter().rposition(|&c| c == b'/')
+    let abs = if file.as_bytes().starts_with(b"/") {
+        file.to_vec()
+    } else {
+        let mut f = vm.cwd.as_bytes().to_vec();
+        f.push(b'/');
+        f.extend_from_slice(file.as_bytes());
+        f
+    };
+    if let Some(i) = abs.iter().rposition(|&c| c == b'/')
         && i > 0
     {
-        let mut try_path = f[..i].to_vec();
-        try_path.push(b'/');
+        let mut try_path = abs[..=i].to_vec();
         try_path.extend_from_slice(path);
-        return super::fs::tsrm_realpath(&try_path);
+        // a miss leaves the name unresolved, so the caller opens it relative
+        // to the cwd (fopen_wrappers.c:647)
+        return realpath(vm, &try_path);
     }
     None
 }
@@ -2096,17 +2122,23 @@ fn stream_resolve_include_path(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Str(ZStr::new(p));
         }
     }
-    // the running script's directory is the fallback
-    if let Some(oa) = vm.frames.last().and_then(|f| f.oa.as_ref()) {
-        let name = oa.filename.as_bytes();
-        if let Some(slash) = name.iter().rposition(|&c| c == b'/') {
-            let mut tryp = name[..=slash].to_vec();
-            tryp.extend_from_slice(&file);
-            return match resolve(vm, &tryp) {
-                Some(p) => Zval::Str(ZStr::new(p)),
-                None => Zval::Bool(false),
-            };
-        }
+    // the running script's directory is the fallback (fopen_wrappers.c:607)
+    let (name, _) = vm.executed_location();
+    let abs = if name.as_bytes().starts_with(b"/") {
+        name.to_vec()
+    } else {
+        let mut f = vm.cwd.as_bytes().to_vec();
+        f.push(b'/');
+        f.extend_from_slice(name.as_bytes());
+        f
+    };
+    if let Some(slash) = abs.iter().rposition(|&c| c == b'/') {
+        let mut tryp = abs[..=slash].to_vec();
+        tryp.extend_from_slice(&file);
+        return match resolve(vm, &tryp) {
+            Some(p) => Zval::Str(ZStr::new(p)),
+            None => Zval::Bool(false),
+        };
     }
     Zval::Bool(false)
 }
