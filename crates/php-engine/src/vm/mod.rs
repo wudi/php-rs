@@ -60,6 +60,8 @@ pub mod fflags {
     /// `ZEND_ACC_CALL_VIA_TRAMPOLINE` frame (attribute newInstance): a dummy
     /// user frame carrying the file/line an internal caller fakes for the trace
     pub const TRAMPOLINE: u32 = 1 << 13;
+    /// `ZEND_CALL_DYNAMIC`: the callee was a value (`$f()`), not a name
+    pub const DYNAMIC: u32 = 1 << 14;
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.
@@ -1372,6 +1374,21 @@ impl Vm {
     /// `zend_call_stack_overflowed(EG(stack_limit))` followed by
     /// `zend_call_stack_size_error`: recursive builtin helpers call this at
     /// entry and stop when it reports true.
+    /// `zend_forbid_dynamic_call`: extract()/compact()/func_get_args() and
+    /// friends reach into the caller's variables, which a `$f()` call cannot
+    /// name (zend_API.h:901).
+    pub fn forbid_dynamic_call(&mut self) -> bool {
+        let Some(f) = self.frames.last() else {
+            return false;
+        };
+        if f.flags & fflags::DYNAMIC == 0 {
+            return false;
+        }
+        let name = crate::vm::errors::func_display_name(&f.func);
+        self.throw_error("Error", &format!("Cannot call {name}() dynamically"));
+        true
+    }
+
     pub fn stack_overflow(&mut self) -> bool {
         if self.stack_limit != 0 && stack_position() <= self.stack_limit {
             stack_size_error(self);

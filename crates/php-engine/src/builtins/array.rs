@@ -2496,6 +2496,10 @@ fn compact_add(
 }
 
 fn compact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // array.c:2772: checked before the arguments are looked at
+    if vm.forbid_dynamic_call() {
+        return Zval::Null;
+    }
     let fi = vm.caller_frame_idx();
     let mut out = ZArray::new();
     // take the args out first: the handler may re-enter the caller's frame
@@ -2557,6 +2561,9 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     if has_prefix && !prefix.is_empty() && !valid_var_name(&prefix) {
         vm.arg_value_error(3, "must be a valid identifier");
+        return Zval::Null;
+    }
+    if vm.forbid_dynamic_call() {
         return Zval::Null;
     }
     let refs = flags & 0x100 != 0;

@@ -2148,6 +2148,41 @@ impl<'e> Compiler<'e> {
                     Operand::Unused,
                 )))
             }
+            b"call_user_func" | b"call_user_func_array" if !args.is_empty() => {
+                let spread = lc == b"call_user_func_array";
+                // zend_compile_func_cuf: a literal callee name becomes
+                // INIT_FCALL, so it is not a dynamic call (zend_compile.c:4343)
+                let ExprKind::Str(name) = &args[0].value.kind else {
+                    return Ok(None);
+                };
+                let target = name.to_ascii_lowercase();
+                if !self.env.function_exists(&target) {
+                    return Ok(None);
+                }
+                if spread && (args.len() != 2 || args[1].unpack || args[1].name.is_some()) {
+                    return Ok(None);
+                }
+                let fname = self.lit_str(&target);
+                self.emit(
+                    Opcode::InitFcallByName,
+                    Operand::Unused,
+                    fname,
+                    Operand::Unused,
+                );
+                // cufa's args array is spread into the call (SEND_ARRAY)
+                if spread {
+                    let arr = self.compile_expr(&args[1].value)?;
+                    self.emit(Opcode::SendArray, arr, Operand::Unused, Operand::Unused);
+                } else {
+                    self.compile_args(&args[1..])?;
+                }
+                self.line = line;
+                Ok(Some(self.emit_tmp(
+                    Opcode::DoFcall,
+                    Operand::Unused,
+                    Operand::Unused,
+                )))
+            }
             b"compact" | b"extract" | b"get_defined_vars" => {
                 let _ = line;
                 Ok(None)

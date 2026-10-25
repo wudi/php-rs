@@ -150,7 +150,9 @@ impl Vm {
 
     pub(crate) fn op_init_dynamic_call(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op2);
-        if let Some(call) = self.callable_to_call(fi, &v, true) {
+        if let Some(mut call) = self.callable_to_call(fi, &v, true) {
+            // ZEND_INIT_DYNAMIC_CALL: every kind, not only a plain name
+            call.dynamic = true;
             self.frames[fi].calls.push(call);
         }
     }
@@ -762,6 +764,63 @@ impl Vm {
         cur
     }
 
+    /// `ZEND_SEND_ARRAY`: spread a call_user_func_array() argument array.
+    pub(crate) fn op_send_array(&mut self, fi: usize, op: &Op) {
+        let v = self.rd(fi, op.op1).deref();
+        let Zval::Arr(a) = v else {
+            self.type_error(format!(
+                "call_user_func_array(): Argument #2 ($args) must be of type array, {} given",
+                v.value_name()
+            ));
+            return;
+        };
+        let items: Vec<(Option<ZStr>, Zval)> = a
+            .iter()
+            .map(|(k, v)| match k {
+                Key::Int(_) => (None, v.deref()),
+                Key::Str(s) => (Some(s.clone()), v.deref()),
+            })
+            .collect();
+        for (name, v) in items {
+            let Some(call) = self.frames[fi].calls.last() else {
+                return;
+            };
+            let func = call.func.clone();
+            if name.is_none() && call.has_named {
+                self.plain_error("Cannot use positional argument after named argument");
+                return;
+            }
+            let pidx = match &name {
+                Some(n) => Self::param_index(&func, n),
+                None => Some(call.args.len()),
+            };
+            let by_ref = call.magic_name.is_none() && pidx.is_some_and(|i| func.arg_by_ref(i));
+            let prefer = by_ref && pidx.is_some_and(|i| func.arg_prefer_ref(i));
+            let v = if by_ref && !prefer && !v.is_ref() {
+                // a by-value element for a by-ref parameter warns and is
+                // wrapped (zend_vm_def.h:5540)
+                self.warn(format!(
+                    "{}(): Argument #{}{} must be passed by reference, value given",
+                    super::errors::func_display_name(&func),
+                    pidx.map_or(0, |i| i + 1),
+                    param_suffix(&func, pidx.map_or(0, |i| i + 1))
+                ));
+                Zval::Ref(ZRef::new(v))
+            } else if by_ref {
+                match v {
+                    Zval::Ref(r) => Zval::Ref(r),
+                    v => v,
+                }
+            } else {
+                v
+            };
+            self.push_arg(fi, name, pidx, v);
+            if self.exception.is_some() {
+                return;
+            }
+        }
+    }
+
     pub(crate) fn op_send_unpack(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op1);
         let mut items: Vec<(Option<ZStr>, Zval)> = Vec::new();
@@ -938,6 +997,9 @@ impl Vm {
                 let args = std::mem::take(&mut call.args);
                 let mut f = Frame::new(func.clone(), None);
                 f.flags |= fflags::INTERNAL;
+                if call.dynamic {
+                    f.flags |= fflags::DYNAMIC;
+                }
                 if strict {
                     f.flags |= fflags::STRICT_CALLER;
                 }
@@ -1514,7 +1576,12 @@ impl Vm {
     /// Call with named arguments (array with string keys = named).
     pub fn call_value_named(&mut self, cb: &Zval, args: &ZArray) -> Option<Zval> {
         let fi = self.caller_frame_idx();
-        let mut call = self.callable_to_call(fi, cb, false)?;
+        let call = self.callable_to_call(fi, cb, false)?;
+        self.invoke_call_named(call, args)
+    }
+
+    /// Run a prepared call with positional/named arguments.
+    pub fn invoke_call_named(&mut self, mut call: Call, args: &ZArray) -> Option<Zval> {
         for (k, v) in args.iter() {
             match k {
                 Key::Int(_) => {
@@ -1589,9 +1656,12 @@ impl Vm {
     pub fn invoke_call(&mut self, mut call: Call, args: Vec<Zval>) -> Option<Zval> {
         for (i, v) in args.into_iter().enumerate() {
             let by_ref = call.magic_name.is_none() && call.func.arg_by_ref(i);
+            // a @prefer-ref parameter takes a plain value without a warning
+            let prefer = by_ref && call.func.arg_prefer_ref(i);
             let v = if by_ref {
                 match v {
                     Zval::Ref(r) => Zval::Ref(r),
+                    v if prefer => v,
                     v => {
                         // `zend_call_function`: a by-value argument for a
                         // by-ref parameter warns and is wrapped in a reference
