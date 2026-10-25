@@ -1405,6 +1405,10 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
         if s.stream_type == "RFC2397" {
             // _php_stream_write: the rfc2397 op set has no write op at all
             vm.notice(format!("{fname}(): Stream is not writable"));
+        } else if s.stream_type == "ZLIB" {
+            // gzwrite on a read-only gzFile takes no bytes and leaves no errno
+            // (gzwrite.c returns 0), so the write op reports nothing
+            return Some(0);
         } else if !matches!(s.stream_type, "Input" | "MEMORY" | "TEMP") {
             vm.notice(format!(
                 "{fname}(): Write of {} bytes failed with errno=9 Bad file descriptor",
