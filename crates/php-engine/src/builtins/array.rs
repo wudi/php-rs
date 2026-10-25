@@ -174,14 +174,15 @@ fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray) {
                 if let Some(existing) = dst.get(k).cloned() {
                     let mut target = match existing.deref() {
                         Zval::Arr(a) => (*a).clone(),
-                        // array.c:4104: only NULL seeds a leading null; any
-                        // other non-array is dropped by convert_to_array
+                        // convert_to_array: NULL seeds a leading null, an
+                        // object contributes its properties, a scalar itself
                         Zval::Null | Zval::Undef => {
                             let mut t = ZArray::new();
                             t.push(Zval::Null);
                             t
                         }
-                        _ => ZArray::new(),
+                        Zval::Obj(o) => vm.object_to_array(&o, false),
+                        other => ZArray::from_list(vec![other.clone()]),
                     };
                     match v.deref() {
                         Zval::Arr(sa) => merge_recursive(vm, &mut target, &sa),
