@@ -254,6 +254,16 @@ impl Vm {
             if let Some(o) = &f.ctor_this {
                 // zend_object_store_ctor_failed: skip the destructor
                 o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+                // the NEW result temp is released with the unwound frame, so
+                // the handle is free again (object store reuse order)
+                // the NEW result temp lives in the ctor's caller frame
+                if let Some(caller) = self.frames.get_mut(fi.saturating_sub(1)) {
+                    for v in caller.slots.iter_mut().chain(caller.args.iter_mut()) {
+                        if matches!(v, Zval::Obj(x) if crate::object::ZObj::ptr_eq(x, o)) {
+                            *v = Zval::Undef;
+                        }
+                    }
+                }
             }
             if f.flags & fflags::GENERATOR != 0 {
                 self.generator_frame_unwound(f);
