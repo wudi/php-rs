@@ -33,6 +33,23 @@ fn indent_of(l: &str) -> usize {
     l.len() - l.trim_start().len()
 }
 
+/// Extension a stub file belongs to (`ext_reflection_php_reflection.stub.php`
+/// → `Reflection`), the module name Zend records on every declaration.
+fn module_of(path: &Path) -> String {
+    let base = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("")
+        .strip_suffix(".stub.php")
+        .unwrap_or("");
+    match base.strip_prefix("ext_").and_then(|r| r.split('_').next()) {
+        Some("reflection") => "Reflection".into(),
+        Some("spl") => "SPL".into(),
+        Some(m) => m.to_string(),
+        None => "Core".into(),
+    }
+}
+
 /// One `key: 'value'` argument of a `#[\Deprecated(...)]` attribute.
 fn attr_arg(attr: &str, key: &str) -> Option<String> {
     let p = attr.find(&format!("{key}:"))? + key.len() + 1;
@@ -90,9 +107,17 @@ fn main() {
     println!("cargo:rerun-if-changed=stubs");
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();
     let mut classes: BTreeMap<String, String> = BTreeMap::new();
+    // declaration order, as `zend_register_internal_class` records it
+    let mut class_order: Vec<String> = Vec::new();
+    // lowercase function name -> declaration order
+    let mut func_order: Vec<String> = Vec::new();
+    // lowercase class/function name -> extension name
+    let mut modules: BTreeMap<String, String> = BTreeMap::new();
     let mut not_serializable: Vec<String> = Vec::new();
     let mut strict_properties: Vec<String> = Vec::new();
     let mut deprecated_consts: BTreeMap<String, (String, String)> = BTreeMap::new();
+    // top-level constants: name -> (extension, index within the stub file)
+    let mut const_modules: BTreeMap<String, (String, usize)> = BTreeMap::new();
     let mut files: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -101,6 +126,7 @@ fn main() {
     for path in files {
         println!("cargo:rerun-if-changed={}", path.display());
         let src = fs::read_to_string(&path).unwrap();
+        let module = module_of(&path);
         let lines: Vec<&str> = src.lines().collect();
         let mut ns = String::new();
         let mut i = 0;
@@ -132,22 +158,25 @@ fn main() {
             // `#[\Deprecated]` on a top-level constant (only `since`/`message` are used)
             if ns.is_empty() && t.starts_with("const ") {
                 let attr = &lines[attr_start..i];
+                let name = t["const ".len()..]
+                    .split(['=', ';'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 if attr.iter().any(|l| l.contains("Deprecated")) {
                     let attr = attr.join(" ");
-                    let name = t["const ".len()..]
-                        .split(['=', ';'])
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
                     deprecated_consts.insert(
-                        name,
+                        name.clone(),
                         (
                             attr_arg(&attr, "since").unwrap_or_default(),
                             attr_arg(&attr, "message").unwrap_or_default(),
                         ),
                     );
                 }
+                // `ReflectionExtension::getConstants` groups by declaring module
+                let next = const_modules.len();
+                const_modules.entry(name).or_insert((module.clone(), next));
                 i += 1;
                 continue;
             }
@@ -167,7 +196,11 @@ fn main() {
                 } else {
                     format!("namespace {ns};\n{body}")
                 };
+                modules
+                    .entry(full.to_ascii_lowercase())
+                    .or_insert_with(|| module.clone());
                 funcs.entry(full.to_ascii_lowercase()).or_insert(snippet);
+                func_order.push(full.to_ascii_lowercase());
                 i = j + 1;
                 continue;
             }
@@ -211,7 +244,11 @@ fn main() {
                 } else {
                     format!("namespace {ns};\n{body}")
                 };
+                modules
+                    .entry(full.to_ascii_lowercase())
+                    .or_insert_with(|| module.clone());
                 classes.entry(full.to_ascii_lowercase()).or_insert(snippet);
+                class_order.push(full);
                 i = j + 1;
                 continue;
             }
@@ -229,6 +266,27 @@ fn main() {
         out.push_str(&format!("    ({k:?}, r####\"{v}\"####),\n"));
     }
     out.push_str("];\n");
+    out.push_str("pub static CLASS_ORDER: &[&str] = &[\n");
+    for n in &class_order {
+        out.push_str(&format!("    {n:?},\n"));
+    }
+    out.push_str("];\n");
+    out.push_str("pub static FUNC_ORDER: &[&str] = &[\n");
+    for n in &func_order {
+        out.push_str(&format!("    {n:?},\n"));
+    }
+    out.push_str("];\n");
+    let mut module_names: Vec<&String> = modules.values().collect();
+    module_names.sort();
+    module_names.dedup();
+    out.push_str(&format!(
+        "pub static MODULE_NAMES: &[&str] = &{module_names:?};\n"
+    ));
+    out.push_str("pub static MODULES: &[(&str, &str)] = &[\n");
+    for (k, v) in &modules {
+        out.push_str(&format!("    ({k:?}, {v:?}),\n"));
+    }
+    out.push_str("];\n");
     not_serializable.sort();
     out.push_str(&format!(
         "pub static NOT_SERIALIZABLE: &[&str] = &{not_serializable:?};\n"
@@ -237,6 +295,14 @@ fn main() {
     out.push_str(&format!(
         "pub static STRICT_PROPERTIES: &[&str] = &{strict_properties:?};\n"
     ));
+    let mut consts_by_module: Vec<(&String, &String, &usize)> =
+        const_modules.iter().map(|(n, (m, i))| (n, m, i)).collect();
+    consts_by_module.sort_by_key(|(_, _, i)| **i);
+    out.push_str("pub static CONST_MODULES: &[(&str, &str)] = &[\n");
+    for (n, m, _) in &consts_by_module {
+        out.push_str(&format!("    ({n:?}, {m:?}),\n"));
+    }
+    out.push_str("];\n");
     out.push_str("pub static DEPRECATED_CONSTS: &[(&str, &str, &str)] = &[\n");
     for (k, (since, message)) in &deprecated_consts {
         out.push_str(&format!("    ({k:?}, {since:?}, {message:?}),\n"));

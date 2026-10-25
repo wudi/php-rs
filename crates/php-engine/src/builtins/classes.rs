@@ -29,6 +29,13 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::enums::BACKED_ENUM,
     &super::classobj::STDCLASS,
     &super::classobj::SENSITIVE_PARAMETER_VALUE,
+    &super::classobj::ATTRIBUTE,
+    &super::classobj::RETURN_TYPE_WILL_CHANGE,
+    &super::classobj::ALLOW_DYNAMIC_PROPERTIES,
+    &super::classobj::SENSITIVE_PARAMETER,
+    &super::classobj::OVERRIDE,
+    &super::classobj::DEPRECATED,
+    &super::classobj::NODISCARD,
     &super::fiber::FIBER,
     &super::fiber::FIBER_ERROR,
     &super::spl_array::ARRAY_OBJECT,
@@ -52,9 +59,20 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::reflection::REFLECTION_PROPERTY,
     &super::reflection::REFLECTION_TYPE,
     &super::reflection::REFLECTION_NAMED_TYPE,
+    &super::reflection::REFLECTION_UNION_TYPE,
+    &super::reflection::REFLECTION_INTERSECTION_TYPE,
     &super::reflection::REFLECTION_ATTRIBUTE,
     &super::reflection::REFLECTION_CLASS_CONSTANT,
     &super::reflection::REFLECTION_EXCEPTION,
+    &super::reflection::REFLECTION,
+    &super::reflection::REFLECTION_EXTENSION,
+    &super::reflection::REFLECTION_GENERATOR,
+    &super::reflection::REFLECTION_FIBER,
+    &super::reflection::REFLECTION_CONSTANT,
+    &super::reflection::REFLECTION_ENUM,
+    &super::reflection::REFLECTION_ENUM_UNIT_CASE,
+    &super::reflection::REFLECTION_ENUM_BACKED_CASE,
+    &super::reflection::REFLECTION_REFERENCE,
     &super::hashext::HASH_CONTEXT,
     &super::sockext::SOCKET,
     &super::sockext::ADDRESS_INFO,
@@ -107,6 +125,13 @@ fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
             ConstVal::Null => Zval::Null,
         });
     }
+}
+
+/// `ExposedDocComment::extractExposedComment`.
+fn exposed_doc(d: &ZStr) -> bool {
+    d.as_bytes()
+        .windows(31)
+        .any(|w| w == b"@genstubs-expose-comment-block")
 }
 
 /// Compile and declare a builtin class from its stub.
@@ -186,6 +211,21 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         })
         .collect();
     d.methods = methods;
+    // gen_stub stores only `@genstubs-expose-comment-block` docblocks
+    d.doc = d.doc.take().filter(|d| exposed_doc(d));
+    for m in &mut d.methods {
+        let m = Rc::make_mut(m);
+        m.doc = m.doc.take().filter(|d| exposed_doc(d));
+    }
+    for p in &mut d.props {
+        p.doc = p.doc.take().filter(|d| exposed_doc(d));
+    }
+    for c in &mut d.consts {
+        c.doc = c.doc.take().filter(|d| exposed_doc(d));
+    }
+    for c in &mut d.cases {
+        c.doc = c.doc.take().filter(|d| exposed_doc(d));
+    }
     let d = Rc::new(d);
     vm.pending_builtin = builtin;
     let ce = vm.declare_class(&d, true);
@@ -193,7 +233,23 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     ce
 }
 
+/// `instanceof_function(ce, reflection_ptr)`: a Reflection* class that is not
+/// a ReflectionExtension.
+fn is_reflection_class(ce: &crate::class::ClassEntry) -> bool {
+    ce.name.as_bytes().starts_with(b"Reflection") && ce.builtin.is_some()
+}
+
 // ---- hook dispatch (all default to "not handled") -------------------------------------------
+
+/// `zend_closure_get_method`: a closure object answers `__invoke` from its
+/// own function, which the class table does not contain.
+pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::func::Func>> {
+    let _ = vm;
+    if o.ce().lcname.as_bytes() == b"closure" && name.as_bytes().eq_ignore_ascii_case(b"__invoke") {
+        return super::reflection::closure_invoke_func(o);
+    }
+    None
+}
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
     if let Some(v) = super::datetime::read_property(vm, o, _name) {
@@ -215,6 +271,19 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
     if let Some(r) = super::datetime::write_property(vm, o, _name, _v) {
         return Some(r);
+    }
+    // `_reflection_write_property`: the `name`/`class` properties are read-only
+    if is_reflection_class(o.ce()) && (_name.as_bytes() == b"name" || _name.as_bytes() == b"class")
+    {
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Cannot set read-only property {}::${}",
+                o.ce().name.to_string_lossy(),
+                _name.to_string_lossy()
+            ),
+        );
+        return Some(None);
     }
     if super::serialize::is_incomplete_obj(o) {
         super::serialize::incomplete_throw(vm, o, "modify a property");

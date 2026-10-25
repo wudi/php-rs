@@ -66,6 +66,10 @@ impl Vm {
         };
         let mut nf = (*f).clone();
         nf.scope = scope.as_ref().map(|s| s.id);
+        if scope.is_some() {
+            // zend_create_closure_ex: a scoped closure is public
+            nf.flags |= acc::PUBLIC;
+        }
         let statics = self.initial_statics(&nf);
         self.new_closure(ClosureData {
             func: Rc::new(nf),
@@ -86,6 +90,9 @@ impl Vm {
     ) -> ZObj {
         let mut nf = (*f).clone();
         nf.scope = scope.as_ref().map(|s| s.id);
+        if scope.is_some() {
+            nf.flags |= acc::PUBLIC;
+        }
         let statics = self.initial_statics(&nf);
         self.new_closure(ClosureData {
             func: Rc::new(nf),
@@ -96,6 +103,27 @@ impl Vm {
             fake: false,
             magic_name: None,
         })
+    }
+
+    /// `zend_create_fake_closure`: a closure bound to `scope`/`called`.
+    pub fn make_fake_closure(
+        &mut self,
+        f: Rc<Func>,
+        scope: Option<Rc<ClassEntry>>,
+        called: Option<Rc<ClassEntry>>,
+        this: Option<ZObj>,
+    ) -> Zval {
+        let statics = self.initial_statics(&f);
+        let o = self.new_closure(ClosureData {
+            func: f,
+            this,
+            scope,
+            called_scope: called,
+            statics: RefCell::new(statics),
+            fake: true,
+            magic_name: None,
+        });
+        Zval::Obj(o)
     }
 
     /// Closure object for a prepared call (first-class callable syntax).

@@ -274,7 +274,7 @@ impl Vm {
                     }
                     return Zval::Null;
                 }
-                self.read_property_magic(o, name, is, true)
+                self.read_property_magic(o, name, is, info.ty.is_some())
             }
             PropLookup::Dynamic => {
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
@@ -301,7 +301,10 @@ impl Vm {
         }
     }
 
-    fn read_property_magic(&mut self, o: &ZObj, name: &ZStr, is: bool, _declared: bool) -> Zval {
+    /// `declared`: the property is a declared (typed) slot that `unset()`
+    /// cleared; without magic accessors it is an uninitialized access, not an
+    /// undefined property (`zend_std_read_property` keeps `prop_info`).
+    fn read_property_magic(&mut self, o: &ZObj, name: &ZStr, is: bool, declared: bool) -> Zval {
         let ce = o.ce().clone();
         if is {
             if let Some(isset) = ce.magic.isset.clone() {
@@ -336,7 +339,15 @@ impl Vm {
             return self.read_property(o, name, None, is);
         }
         if !is {
-            self.undefined_property(o, name);
+            if declared {
+                self.plain_error(format!(
+                    "Typed property {}::${} must not be accessed before initialization",
+                    ce.name.to_string_lossy(),
+                    name.to_string_lossy()
+                ));
+            } else {
+                self.undefined_property(o, name);
+            }
         }
         Zval::Null
     }
@@ -1459,10 +1470,18 @@ impl Vm {
                 return None;
             }
             if b.no_new {
-                self.plain_error(format!(
-                    "Instantiation of class {} is not allowed",
-                    ce.name.to_string_lossy()
-                ));
+                // `zend_closures.c` vs `zend_generators.c`/`zend_fibers.c`
+                if ce.name.as_bytes().eq_ignore_ascii_case(b"closure") {
+                    self.plain_error(format!(
+                        "Instantiation of class {} is not allowed",
+                        ce.name.to_string_lossy()
+                    ));
+                } else {
+                    self.plain_error(format!(
+                        "The \"{}\" class is reserved for internal use and cannot be manually instantiated",
+                        ce.name.to_string_lossy()
+                    ));
+                }
                 return None;
             }
         }

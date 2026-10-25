@@ -5,6 +5,8 @@
 //! this module is the single place mapping productions to AST nodes, following
 //! the semantic actions of the original grammar and `zend_compile.c`.
 
+use std::borrow::Cow;
+
 use lrlex::DefaultLexeme;
 use lrpar::parser::_deprecated_moved_::Node;
 
@@ -41,6 +43,17 @@ fn stmt(kind: StmtKind, line: u32) -> Stmt {
 // ---------------------------------------------------------------------------
 
 /// Terminal text of the first token in the subtree.
+fn last_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
+    let mut stack = vec![n];
+    while let Some(x) = stack.pop() {
+        match x {
+            Node::Term { lexeme } => return Some(lexeme),
+            Node::Nonterm { nodes, .. } => stack.extend(nodes.iter()),
+        }
+    }
+    None
+}
+
 fn first_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
     let mut stack = vec![n];
     while let Some(x) = stack.pop() {
@@ -89,7 +102,15 @@ impl<'a> Ctx<'a> {
             .iter()
             .rfind(|t| t.kind == php_lexer::TokenKind::DocComment)?;
         let start = self.tokens[..i].iter().rposition(|t| t.start == d.start)?;
+        // commas and brackets inside an attribute group are not separators
+        let mut attr = 0usize;
         for t in &self.tokens[start + 1..] {
+            match t.kind {
+                php_lexer::TokenKind::Attribute => attr += 1,
+                php_lexer::TokenKind::Char(b'[') if attr > 0 => attr += 1,
+                php_lexer::TokenKind::Char(b']') if attr > 0 => attr -= 1,
+                _ => {}
+            }
             if matches!(
                 t.kind,
                 php_lexer::TokenKind::Char(b'}') | php_lexer::TokenKind::Namespace
@@ -98,7 +119,7 @@ impl<'a> Ctx<'a> {
             }
             // a `,` in a declaration list (`public $a, $b;`) means an earlier
             // element already took the comment
-            if t.kind == php_lexer::TokenKind::Char(b',') {
+            if attr == 0 && t.kind == php_lexer::TokenKind::Char(b',') {
                 return None;
             }
             let consumer = matches!(
@@ -132,6 +153,11 @@ impl<'a> Ctx<'a> {
     /// Line of the first terminal in the subtree.
     fn line_of(&self, n: &PNode) -> u32 {
         first_tok(n).map_or(0, |l| self.line_of_byte(crate::lexeme_span(l).start()))
+    }
+
+    /// Line of the last terminal in the subtree (the closing `}`).
+    fn end_line_of(&self, n: &PNode) -> u32 {
+        last_tok(n).map_or(0, |l| self.line_of_byte(crate::lexeme_span(l).start()))
     }
 
     /// Byte offset of the first terminal in the subtree.
@@ -172,7 +198,18 @@ impl<'a> Ctx<'a> {
     }
 
     fn is_kw(&self, n: &PNode, kw: &str) -> bool {
-        self.text(n) == kw.as_bytes()
+        self.text(n).eq_ignore_ascii_case(kw.as_bytes())
+    }
+
+    /// Lowercased first-terminal text for keyword dispatch: PHP keywords are
+    /// case-insensitive (`IF`, `Interface`), names are not.
+    fn kw(&self, n: &PNode) -> Cow<'_, [u8]> {
+        let t = self.text(n);
+        if t.iter().any(u8::is_ascii_uppercase) {
+            Cow::Owned(t.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(t)
+        }
     }
 }
 
@@ -233,7 +270,7 @@ fn top_statement_list(ctx: &Ctx, n: &PNode, out: &mut Vec<Stmt>) {
             } else if ridx(inner) == zend_y::R_ATTRIBUTES {
                 // attributes attributed_top_statement
                 let attrs = attributes(ctx, inner);
-                let mut s = attributed_top_statement_from(&children(item)[1], ctx);
+                let mut s = attributed_top_statement(ctx, &children(item)[1]);
                 attach_attrs(attrs, &mut s);
                 out.push(s);
             } else {
@@ -241,11 +278,6 @@ fn top_statement_list(ctx: &Ctx, n: &PNode, out: &mut Vec<Stmt>) {
             }
         }
     }
-}
-
-/// Dispatch the non-attribute child of an `attributes attributed_top_statement`.
-fn attributed_top_statement_from(n: &PNode, ctx: &Ctx) -> Stmt {
-    attributed_top_statement(ctx, &children(n)[0])
 }
 
 fn attributed_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
@@ -287,8 +319,8 @@ fn attributed_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
 fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
     let line = ctx.line_of(n);
     let c = children(n);
-    let kw = ctx.tok_text(&c[0]);
-    match kw {
+    let kw = ctx.kw(&c[0]);
+    match kw.as_ref() {
         b"const" => {
             // T_CONST const_list ';'
             stmt(StmtKind::Const(const_list(ctx, &c[1])), line)
@@ -404,7 +436,7 @@ fn inline_use(ctx: &Ctx, n: &PNode) -> RawUse {
 }
 
 fn use_type_kind(ctx: &Ctx, n: &PNode) -> UseKind {
-    match ctx.text(n) {
+    match ctx.kw(n).as_ref() {
         b"function" => UseKind::Function,
         b"const" => UseKind::Const,
         _ => UseKind::Class,
@@ -467,6 +499,12 @@ fn attach_attrs(attrs: Vec<Attribute>, s: &mut Stmt) {
     match &mut s.kind {
         StmtKind::Function(f) => f.attrs = attrs,
         StmtKind::Class(c) => c.attrs = attrs,
+        // `zend_compile_const_decl`: one attribute list for the declaration
+        StmtKind::Const(items) => {
+            for it in items {
+                it.attrs = attrs.clone();
+            }
+        }
         _ => {}
     }
 }
@@ -531,6 +569,7 @@ fn attribute_decl_into(ctx: &Ctx, n: &PNode, base: Option<Attribute>) -> Attribu
             } else {
                 Vec::new()
             },
+            line: ctx.line_of(n),
         },
     }
 }
@@ -608,6 +647,7 @@ fn const_list(ctx: &Ctx, n: &PNode) -> Vec<ConstItem> {
         ConstItem {
             name: ctx.text(&cc[0]).to_vec(),
             value: expr_node(ctx, &cc[2]),
+            attrs: Vec::new(),
         }
     })
 }
@@ -622,7 +662,7 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
     if c.is_empty() {
         return stmt(StmtKind::Nop, line);
     }
-    let kind = match ctx.text(&c[0]) {
+    let kind = match ctx.kw(&c[0]).as_ref() {
         b"{" => {
             // '{' inner_statement_list '}'
             let mut body = Vec::new();
@@ -827,7 +867,7 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
 }
 
 fn is_void_cast_stmt(ctx: &Ctx, c: &[PNode]) -> bool {
-    ctx.text(c.first().unwrap()) == b"(void)"
+    ctx.text(c.first().unwrap()).eq_ignore_ascii_case(b"(void)")
 }
 
 /// Helper used to mark rule constants not generated (placeholder removed below).
@@ -895,7 +935,7 @@ fn tail_for_children(ctx: &Ctx, c: &[PNode]) -> Expr {
     if c.len() == 2 {
         let line = ctx.line_of(&c[0]);
         let t = ctx.tok_text(&c[0]);
-        if t == b"(void)" {
+        if t.eq_ignore_ascii_case(b"(void)") {
             return expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[1]))), line);
         }
         // expr T_INC / T_DEC (post-increment/decrement)
@@ -1184,6 +1224,7 @@ fn function_decl(ctx: &Ctx, n: &PNode) -> FuncDecl {
         params,
         return_type,
         body,
+        end_line: ctx.end_line_of(n),
     }
 }
 
@@ -1320,8 +1361,8 @@ fn apply_member_modifiers(ctx: &Ctx, n: &PNode, m: &mut Modifiers) {
     if c.len() == 2 {
         apply_member_modifiers(ctx, &c[0], m);
     }
-    let kw = ctx.text(c.last().unwrap());
-    let slot = match kw {
+    let kw = ctx.kw(c.last().unwrap());
+    let slot = match kw.as_ref() {
         b"public" => &mut m.public,
         b"protected" => &mut m.protected,
         b"private" => &mut m.private,
@@ -1340,7 +1381,7 @@ fn apply_member_modifiers(ctx: &Ctx, n: &PNode, m: &mut Modifiers) {
 fn class_decl(ctx: &Ctx, n: &PNode) -> ClassDecl {
     let c = children(n);
     let line = ctx.line_of(n);
-    match ctx.text(&c[0]) {
+    match ctx.kw(&c[0]).as_ref() {
         b"trait" => class_like(ctx, n, ClassKind::Trait, line),
         b"interface" => class_like(ctx, n, ClassKind::Interface, line),
         b"enum" => class_like(ctx, n, ClassKind::Enum, line),
@@ -1364,7 +1405,7 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
     // Optional leading class_modifiers (named classes only).
     if !c.is_empty() && ridx(&c[0]) == zend_y::R_CLASS_MODIFIERS {
         for m in children(&c[0]) {
-            match ctx.text(m) {
+            match ctx.kw(m).as_ref() {
                 b"abstract" => is_abstract = true,
                 b"final" => is_final = true,
                 b"readonly" => readonly = true,
@@ -1438,6 +1479,7 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
         backing_type,
         members,
         line,
+        end_line: ctx.end_line_of(n),
     }
 }
 
@@ -1590,6 +1632,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                 return_type,
                 body,
                 line: mline,
+                end_line: ctx.end_line_of(n),
             })
         }
         _ => {
@@ -1614,6 +1657,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                 });
             Member::EnumCase {
                 attrs,
+                doc: ctx.doc_before(ctx.line_byte(case), true),
                 name: ctx.text(&ec[name_idx]).to_vec(),
                 value,
             }
@@ -1689,6 +1733,7 @@ fn absolute_trait_method_reference(ctx: &Ctx, n: &PNode) -> (Name, Bytes) {
 
 fn trait_method_reference(ctx: &Ctx, n: &PNode) -> (Option<Name>, Bytes) {
     // trait_method_reference: identifier | absolute_trait_method_reference
+    let n = children(n).first().unwrap_or(n);
     if ridx(n) == zend_y::R_ABSOLUTE_TRAIT_METHOD_REFERENCE {
         let (t, m) = absolute_trait_method_reference(ctx, n);
         (Some(t), m)
@@ -1768,9 +1813,10 @@ fn type_like(ctx: &Ctx, n: &PNode, allow_static: bool) -> Type {
 }
 
 fn flatten_type(ctx: &Ctx, n: &PNode, allow_static: bool, out: &mut Vec<Type>) {
-    // union: union '|' element | element; intersection likewise with '&'
+    // union: union '|' element | element; intersection likewise with '&'.
+    // A parenthesized element `'(' intersection ')'` also has three children.
     let c = children(n);
-    if c.len() == 3 {
+    if c.len() == 3 && (ctx.is_tok(&c[1], b'|') || ctx.is_tok(&c[1], b'&')) {
         flatten_type(ctx, &c[0], allow_static, out);
         out.push(union_element(ctx, &c[2], allow_static));
     } else {
@@ -1805,8 +1851,8 @@ fn type_atom(ctx: &Ctx, n: &PNode, allow_static: bool) -> Type {
     } else {
         n
     };
-    let t = ctx.text(target);
-    let name = match t {
+    let t = ctx.kw(target);
+    let name = match t.as_ref() {
         b"array" => "array",
         b"callable" => "callable",
         b"static" if allow_static => "static",
@@ -1850,10 +1896,10 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
 
     // Cases by leading symbol:
     if let Node::Term { lexeme } = first {
-        let t = ctx.tok_text(first);
+        let t = ctx.kw(first);
         let n_terms = c.len();
         let _ = lexeme;
-        return match (t, n_terms) {
+        return match (t.as_ref(), n_terms) {
             (b"list", _) => {
                 // T_LIST '(' array_pair_list ')' '=' expr
                 let items = array_pair_list(ctx, &c[2]);
@@ -2017,7 +2063,7 @@ fn is_yield_from(t: &[u8]) -> bool {
 fn is_inline_function(ctx: &Ctx, n: &PNode) -> bool {
     // inline_function: function ... | fn ...
     let c = children(n);
-    matches!(ctx.text(&c[0]), b"fn" | b"function")
+    matches!(ctx.kw(&c[0]).as_ref(), b"fn" | b"function")
 }
 
 /// internal_functions_in_yacc:
@@ -2025,8 +2071,8 @@ fn is_inline_function(ctx: &Ctx, n: &PNode) -> bool {
 ///   T_INCLUDE/T_INCLUDE_ONCE/T_REQUIRE/T_REQUIRE_ONCE expr | T_EVAL '(' expr ')'
 fn internal_functions(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     let c = children(n);
-    let kw = ctx.text(&c[0]);
-    match kw {
+    let kw = ctx.kw(&c[0]);
+    match kw.as_ref() {
         b"isset" => expr(ExprKind::Isset(isset_variables(ctx, &c[2])), line),
         b"empty" => expr(ExprKind::Empty(boxed(expr_node(ctx, &c[2]))), line),
         b"eval" => expr(
@@ -2461,6 +2507,7 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
         backing_type: None,
         members,
         line: ctx.line_of(n),
+        end_line: ctx.end_line_of(n),
     }
 }
 
@@ -2642,7 +2689,7 @@ fn scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         let t = ctx.tok_text(first);
         if t.starts_with(b"<<<") {
             // T_START_HEREDOC ... T_END_HEREDOC
-            return heredoc(ctx, n, line);
+            return heredoc(ctx, n);
         }
         // number literal
         return crate::build_num(ctx.src, t, line);
@@ -2661,7 +2708,7 @@ fn dereferenceable_scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     let first = &c[0];
     if let Node::Term { .. } = first {
         let t = ctx.tok_text(first);
-        if t == b"array" {
+        if t.eq_ignore_ascii_case(b"array") {
             let items = array_pair_list(ctx, &c[2]);
             return expr(ExprKind::Array(ArraySyntax::Long, items), line);
         }
@@ -2690,15 +2737,16 @@ fn constant(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 }
 
 fn magic_const(t: &[u8]) -> MagicConst {
-    match t {
-        b"__LINE__" => MagicConst::Line,
-        b"__FILE__" => MagicConst::File,
-        b"__DIR__" => MagicConst::Dir,
-        b"__TRAIT__" => MagicConst::Trait,
-        b"__METHOD__" => MagicConst::Method,
-        b"__FUNCTION__" => MagicConst::Function,
-        b"__PROPERTY__" => MagicConst::Property,
-        b"__NAMESPACE__" => MagicConst::Namespace,
+    // magic constants are case-insensitive (`__LINE__` / `__line__`)
+    match &t.to_ascii_lowercase()[..] {
+        b"__line__" => MagicConst::Line,
+        b"__file__" => MagicConst::File,
+        b"__dir__" => MagicConst::Dir,
+        b"__trait__" => MagicConst::Trait,
+        b"__method__" => MagicConst::Method,
+        b"__function__" => MagicConst::Function,
+        b"__property__" => MagicConst::Property,
+        b"__namespace__" => MagicConst::Namespace,
         _ => MagicConst::Class, // __CLASS__
     }
 }
@@ -3232,7 +3280,7 @@ fn backticks_parts(ctx: &Ctx, n: &PNode) -> Vec<EncapsPart> {
     encaps_list(ctx, &c[0])
 }
 
-fn heredoc(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+fn heredoc(ctx: &Ctx, n: &PNode) -> Expr {
     // scalar heredoc productions:
     //   T_START_HEREDOC T_ENCAPSED_AND_WHITESPACE T_END_HEREDOC
     //   T_START_HEREDOC T_END_HEREDOC
@@ -3250,5 +3298,12 @@ fn heredoc(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         Vec::new()
     };
     let parts = crate::heredoc_parts(start, end, raw, indent, nowdoc);
+    // the scanner has already counted the opening newline, so the heredoc's
+    // AST line is where its body starts (`zend_ast_create_zval_with_lineno`)
+    let line = if c.len() == 3 {
+        ctx.line_of(&c[1])
+    } else {
+        ctx.line_of(c.last().unwrap())
+    };
     crate::encaps_to_expr(parts, line)
 }

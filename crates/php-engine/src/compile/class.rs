@@ -73,6 +73,7 @@ fn modifiers_to_flags(m: &Modifiers) -> u32 {
     f
 }
 
+/// `promotion_flags` (zend_compile_params): also `final`.
 fn has_ppp(m: &Modifiers) -> bool {
     m.public
         || m.protected
@@ -81,6 +82,63 @@ fn has_ppp(m: &Modifiers) -> bool {
         || m.protected_set
         || m.private_set
         || m.readonly
+        || m.is_final
+}
+
+/// `zend_declare_typed_property` flag fixups: a public readonly property
+/// without explicit set visibility is implicitly `protected(set)`; redundant
+/// set visibility is dropped; `private(set)` implies `final`.
+fn finalize_prop_flags(mut flags: u32) -> u32 {
+    const SET: u32 = acc::PPP_SET_MASK;
+    if flags & (acc::PUBLIC | acc::READONLY | SET) == (acc::PUBLIC | acc::READONLY) {
+        flags |= acc::PROTECTED_SET;
+    } else if flags & SET != 0 {
+        if (flags & (acc::PUBLIC | acc::PUBLIC_SET)) == (acc::PUBLIC | acc::PUBLIC_SET)
+            || (flags & (acc::PROTECTED | acc::PROTECTED_SET))
+                == (acc::PROTECTED | acc::PROTECTED_SET)
+            || (flags & (acc::PRIVATE | acc::PRIVATE_SET)) == (acc::PRIVATE | acc::PRIVATE_SET)
+        {
+            flags &= !SET;
+        }
+        if flags & acc::PRIVATE_SET != 0 {
+            flags |= acc::FINAL;
+        }
+    }
+    flags
+}
+
+/// `zend_property_is_virtual`: interface properties are always virtual; a
+/// hooked property is virtual when no hook touches `$this->name`.
+fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>) -> bool {
+    if kind == ClassKind::Interface {
+        return true;
+    }
+    let Some(hooks) = hooks else {
+        return false;
+    };
+    !hooks.iter().any(|h| {
+        // `set => expr;` assigns to the backing store
+        if h.name.eq_ignore_ascii_case(b"set") && matches!(h.body, HookBody::Short(_)) {
+            return true;
+        }
+        let mut uses = false;
+        let mut check = |e: &Expr| {
+            if let ExprKind::Prop(obj, php_ast::MemberName::Ident(n)) = &e.kind {
+                if let ExprKind::Var(v) = &obj.kind {
+                    if v.as_slice() == b"this" && n.as_slice() == name {
+                        uses = true;
+                    }
+                }
+            }
+            !uses
+        };
+        match &h.body {
+            HookBody::Block(body) => walk::visit_stmts(body, &mut check),
+            HookBody::Short(e) => walk::visit_expr(e, &mut check),
+            HookBody::None => {}
+        }
+        uses
+    })
 }
 
 impl<'e> Compiler<'e> {
@@ -135,8 +193,12 @@ impl<'e> Compiler<'e> {
             }
             Type::Union(parts) => {
                 let mut td = TypeDecl::default();
+                // Zend's `has_only_iterable_class`: the Traversable|array alias
+                // does not count against `object|...`
+                let mut only_iterable = true;
                 for p in parts {
                     if let Type::Intersection(_) = p {
+                        only_iterable = false;
                         let it = self.compile_type_inner(p, line)?;
                         td.classes.extend(it.classes);
                         continue;
@@ -144,6 +206,16 @@ impl<'e> Compiler<'e> {
                     let st = self.compile_single_type(p, line)?;
                     if st.is_mixed() {
                         return err("Type mixed can only be used as a standalone type", line);
+                    }
+                    // `iterable` inside a union is the Traversable|array alias:
+                    // Zend drops the BC bit and stores the Traversable name
+                    let mut st = st;
+                    if st.mask & mask::ITERABLE != 0 {
+                        st.mask &= !mask::ITERABLE;
+                        st.classes
+                            .insert(0, TypeClass::Name(ZStr::from_slice(b"Traversable")));
+                    } else if !st.classes.is_empty() {
+                        only_iterable = false;
                     }
                     let overlap = td.mask & st.mask & !mask::ITERABLE;
                     if overlap != 0 || (td.mask & st.mask & mask::ITERABLE != 0) {
@@ -181,7 +253,7 @@ impl<'e> Compiler<'e> {
                     td.classes.extend(st.classes);
                 }
                 if td.mask & mask::OBJECT != 0
-                    && (!td.classes.is_empty() || td.mask & mask::STATIC != 0)
+                    && ((!only_iterable && !td.classes.is_empty()) || td.mask & mask::STATIC != 0)
                 {
                     return err(
                         format!(
@@ -390,7 +462,7 @@ impl<'e> Compiler<'e> {
             out.push(AttrDecl {
                 name,
                 args,
-                line: self.line,
+                line: a.line,
             });
         }
         Ok(out)
@@ -592,6 +664,7 @@ impl<'e> Compiler<'e> {
                 if self.cur_class_readonly {
                     flags |= acc::READONLY;
                 }
+                flags = finalize_prop_flags(flags);
                 let pty = match &p.ty {
                     Some(t) => Some(self.compile_type(t, false, line)?.0),
                     None => None,
@@ -625,6 +698,9 @@ impl<'e> Compiler<'e> {
                     Some(CExpr::Lit(Zval::Null))
                 };
                 let mut hooks = [None, None];
+                if prop_is_virtual(ClassKind::Class, &p.name, p.hooks.as_deref()) {
+                    flags |= acc::VIRTUAL;
+                }
                 if let Some(hs) = &p.hooks {
                     hooks = self.compile_hooks(
                         hs,
@@ -932,6 +1008,7 @@ impl<'e> Compiler<'e> {
                 None,
                 d.doc.as_deref(),
             )?;
+            f.line_end = d.end_line;
             f.flags |= attrs_flags(&attrs);
             f.attrs = attrs;
             Ok(Rc::new(f))
@@ -1245,6 +1322,8 @@ impl<'e> Compiler<'e> {
             None,
             m.doc.as_deref(),
         )?;
+        // the declaration's closing `}` ends the function's line range
+        f.line_end = f.line_end.max(m.end_line);
         self.cur_method_abstract = false;
         if lc == b"__tostring" && f.ret_type.is_none() {
             f.ret_type = Some(TypeDecl::simple(mask::STRING));
@@ -1253,9 +1332,6 @@ impl<'e> Compiler<'e> {
         f.flags |= flags | attrs_flags(&attrs);
         if is_ctor {
             f.flags |= acc::CTOR;
-        }
-        if m.body.is_none() {
-            f.body = FuncBody::None;
         }
         f.attrs = attrs;
         Ok(Rc::new(f))
@@ -1511,6 +1587,7 @@ impl<'e> Compiler<'e> {
         toplevel: bool,
     ) -> CResult<Option<Operand>> {
         let line = c.line;
+        let decl_end = c.end_line.max(line);
         self.line = line;
         let is_anon = c.name.is_none();
         let name: ZStr = match &c.name {
@@ -1591,7 +1668,8 @@ impl<'e> Compiler<'e> {
             return err("Cannot use the final modifier on an abstract class", line);
         }
         if is_anon {
-            flags |= cflags::ANON | cflags::FINAL;
+            // Zend marks anonymous classes with ZEND_ACC_ANON_CLASS only
+            flags |= cflags::ANON;
         }
         let parent = match (c.kind, c.extends.first()) {
             (ClassKind::Class, Some(p)) => {
@@ -1702,7 +1780,7 @@ impl<'e> Compiler<'e> {
             doc: c.doc.as_ref().map(|d| ZStr::from_slice(d)),
             filename: self.filename.clone(),
             line_start: line,
-            line_end: self.line,
+            line_end: decl_end,
         });
 
         if is_anon {
@@ -1803,6 +1881,10 @@ impl<'e> Compiler<'e> {
                     if c.readonly && flags & acc::STATIC == 0 {
                         flags |= acc::READONLY;
                     }
+                    if c.kind == ClassKind::Interface {
+                        flags |= acc::ABSTRACT;
+                    }
+                    flags = finalize_prop_flags(flags);
                     let attrs = self.compile_attrs(attrs)?;
                     let td = match ty {
                         Some(t) => Some(self.compile_type(t, false, self.line)?.0),
@@ -1898,6 +1980,9 @@ impl<'e> Compiler<'e> {
                         };
                         let mut hooks = [None, None];
                         let mut pflags = flags;
+                        if prop_is_virtual(c.kind, &p.name, p.hooks.as_deref()) {
+                            pflags |= acc::VIRTUAL;
+                        }
                         if let Some(hs) = &p.hooks {
                             hooks = self.compile_hooks(
                                 hs,
@@ -1992,6 +2077,15 @@ impl<'e> Compiler<'e> {
                                 );
                             }
                         }
+                        // `#[\Deprecated]` marks the constant deprecated
+                        let flags = if attrs
+                            .iter()
+                            .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
+                        {
+                            flags | acc::DEPRECATED
+                        } else {
+                            flags
+                        };
                         consts.push(ConstDecl {
                             name: ZStr::from_slice(&k.name),
                             expr: e,
@@ -2102,7 +2196,12 @@ impl<'e> Compiler<'e> {
                         }
                     }
                 }
-                Member::EnumCase { attrs, name, value } => {
+                Member::EnumCase {
+                    attrs,
+                    doc,
+                    name,
+                    value,
+                } => {
                     if c.kind != ClassKind::Enum {
                         return err("Case can only be used in enums", self.line);
                     }
@@ -2170,6 +2269,7 @@ impl<'e> Compiler<'e> {
                         name: ZStr::from_slice(name),
                         value: v,
                         attrs,
+                        doc: doc.as_ref().map(|d| ZStr::from_slice(d)),
                         line: self.line,
                     });
                 }

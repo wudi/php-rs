@@ -979,7 +979,12 @@ impl Vm {
                     return;
                 };
                 let Zval::Str(name) = name else { return };
-                if !self.define_constant(name.clone(), v, false) {
+                let attrs = oa
+                    .const_attrs
+                    .get(op.jmp as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                if !self.define_constant_ex(name.clone(), v, false, attrs) {
                     self.warn(format!(
                         "Constant {} already defined",
                         name.to_string_lossy()
@@ -1106,6 +1111,29 @@ impl Vm {
             let slot: *mut Zval = &mut self.frames[fi].slots[i as usize];
             self.assign_to_slot(slot, Zval::Obj(ex));
         }
+    }
+
+    /// `zend_get_attribute_object`'s dummy frame: a user frame that is not a
+    /// function call, used only so traces report the attribute's file/line.
+    pub(crate) fn push_trampoline_frame(&mut self, file: ZStr, line: u32) -> bool {
+        let func = self.dummy_func();
+        let mut oa = crate::opcode::OpArray {
+            filename: file,
+            ..Default::default()
+        };
+        oa.ops.push(crate::opcode::Op::new(
+            crate::opcode::Opcode::Nop,
+            crate::opcode::Operand::Unused,
+            crate::opcode::Operand::Unused,
+            crate::opcode::Operand::Unused,
+            line,
+        ));
+        let mut f = crate::vm::Frame::new(func, Some(Rc::new(oa)));
+        f.flags |= fflags::TRAMPOLINE;
+        f.ip = 1;
+        f.call_line = line;
+        self.frames.push(f);
+        true
     }
 
     pub(crate) fn dummy_func(&self) -> Rc<crate::func::Func> {
