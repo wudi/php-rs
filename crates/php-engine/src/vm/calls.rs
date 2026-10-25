@@ -897,6 +897,11 @@ impl Vm {
                 f.args = args;
                 f.named_extra = call.named.take();
                 f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
+                if call.is_ctor {
+                    // an internal constructor (`ReflectionClass::__construct`)
+                    // that throws leaves the object only in the caller's temp
+                    f.ctor_this = f.this.clone();
+                }
                 self.frames.push(f);
                 let idx = self.frames.len() - 1;
                 // ZPP runs inside the internal frame, so argument errors show it in traces.
@@ -916,6 +921,13 @@ impl Vm {
                 if crate::mem::overflow_pending() {
                     self.memory_overflow();
                     return None;
+                }
+                // an internal constructor that threw releases the object held
+                // only by the caller's NEW temp
+                if self.exception.is_some() {
+                    if let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this.clone()) {
+                        self.release_failed_ctor(&o, fi);
+                    }
                 }
                 // drop the internal frame in place (the handler left it on
                 // top): popping it copies the whole frame out first
@@ -941,6 +953,18 @@ impl Vm {
                     super::errors::func_display_name(&func)
                 ));
                 None
+            }
+        }
+    }
+
+    /// `zend_object_store_ctor_failed` cleanup for the NEW result temp.
+    pub(crate) fn release_failed_ctor(&mut self, o: &ZObj, fi: usize) {
+        o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+        if let Some(caller) = self.frames.get_mut(fi) {
+            for v in caller.slots.iter_mut().chain(caller.args.iter_mut()) {
+                if matches!(v, Zval::Obj(x) if crate::object::ZObj::ptr_eq(x, o)) {
+                    *v = Zval::Undef;
+                }
             }
         }
     }
