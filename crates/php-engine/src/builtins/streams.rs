@@ -519,15 +519,42 @@ pub(crate) fn open_gz(
     vm.next_resource_id += 1;
     let mut s = o.into_stream(vm, &open_path, readable, writable, fname);
     // STREAM_MUST_SEEK: a stream without a seek op is copied into a tmpfile
-    // (cast.c:373). A temp stream can turn its memory backing into one.
+    // (cast.c:373, PREFER_STDIO because of WILL_CAST). A temp stream can turn
+    // its memory backing into one.
     if !is_seekable(&s) {
-        if let StreamData::Memory { .. } = s.data {
-            let _ = s.spill_for_select();
-        } else {
-            vm.warn(format!(
-                "{fname}({shown}): could not make seekable - {shown}"
-            ));
-            return None;
+        match &s.data {
+            StreamData::Memory { .. } => {
+                let _ = s.spill_for_select();
+            }
+            // a network stream reads to the end into an unlinked temp file
+            StreamData::Net(_) => {
+                let Some(mut tmp) = crate::resource::tempfile_in() else {
+                    return None;
+                };
+                loop {
+                    let Some(chunk) = s.read_some(8192, vm) else {
+                        return None;
+                    };
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    use std::io::Write;
+                    if tmp.write_all(&chunk).is_err() {
+                        return None;
+                    }
+                }
+                use std::io::Seek;
+                if tmp.seek(std::io::SeekFrom::Start(0)).is_err() {
+                    return None;
+                }
+                s.data = StreamData::File(tmp);
+            }
+            _ => {
+                vm.warn(format!(
+                    "{fname}({shown}): could not make seekable - {shown}"
+                ));
+                return None;
+            }
         }
     }
     // php_stream_cast(PHP_STREAM_AS_FD, REPORT_ERRORS)
