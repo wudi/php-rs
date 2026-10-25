@@ -583,9 +583,10 @@ fn array_map(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::arr(out);
     }
     let n = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
+    // array.c:5255: ZVAL_COPY keeps a reference, so the row does too
     let lists: Vec<Vec<Zval>> = arrays
         .iter()
-        .map(|a| a.values().map(|v| v.deref()).collect())
+        .map(|a| a.values().cloned().collect())
         .collect();
     let mut out = ZArray::new();
     let call = if cb.is_null() {
