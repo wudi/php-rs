@@ -2575,20 +2575,20 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 _ => None,
             },
         };
-        // "this" is never in the symbol table but always a live variable in a
-        // method, so Zend's indirect check sees it as set
-        let exists = match &name {
-            Some(nm) => {
-                vm.var_get(fi, nm).is_some() || (nm == b"this" && vm.this_object().is_some())
-            }
+        // $this is a live variable but never a symbol-table entry, so the
+        // modes that look the name up find nothing (array.c:2106, 1907)
+        let in_table = match &name {
+            Some(nm) => vm.var_get(fi, nm).is_some(),
             None => false,
         };
+        let exists = in_table || (name.as_deref() == Some(b"this") && vm.this_object().is_some());
         let target: Option<Vec<u8>> = match mode {
             // EXTR_OVERWRITE: the bare name
             0 => name.clone(),
-            // EXTR_SKIP: only names that do not exist yet
+            // EXTR_SKIP: only names that do not exist yet ("this" is skipped
+            // outright, array.c:1998)
             1 => match &name {
-                Some(_) if exists => None,
+                Some(nm) if exists || nm == b"this" => None,
                 _ => name.clone(),
             },
             // EXTR_PREFIX_SAME: prefixed when the bare name exists, else bare
@@ -2613,7 +2613,7 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             },
             // EXTR_PREFIX_IF_EXISTS
             5 => match &name {
-                Some(nm) if exists => {
+                Some(nm) if in_table => {
                     let p = prefixed(&prefix, nm);
                     valid_var_name(&p).then_some(p)
                 }
@@ -2621,7 +2621,7 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             },
             // EXTR_IF_EXISTS
             _ => match &name {
-                Some(_) if exists => name.clone(),
+                Some(_) if in_table => name.clone(),
                 _ => None,
             },
         };
