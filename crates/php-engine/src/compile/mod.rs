@@ -44,6 +44,10 @@ pub trait CompileEnv {
     fn multibyte(&self) -> bool {
         false
     }
+    /// `zend_is_auto_global` at compile time: `$_SERVER`/`$_ENV`/`$_REQUEST`
+    /// exist from request start, `auto_globals_jit` creates the rest on the
+    /// first compiled reference (zend_compile.c:1974).
+    fn auto_global(&self, _name: &[u8]) {}
 }
 
 /// Compiled class declaration (bound to a `ClassEntry` by DECLARE_CLASS).

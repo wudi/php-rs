@@ -524,6 +524,10 @@ impl Vm {
         };
         let env = super::Env { vm: self };
         let r = crate::compile::compile(&env, &prog, filename, src, is_eval);
+        // an auto_globals_jit superglobal first named here is created now
+        if !self.frames.is_empty() {
+            self.create_jit_globals();
+        }
         match r {
             Err(e) => {
                 if e.parse {

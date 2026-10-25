@@ -220,6 +220,7 @@ impl<'e> Compiler<'e> {
                     self.emit_ext(Opcode::FetchR, n, Operand::Unused, t, FETCH_GLOBAL);
                     return Ok(t);
                 }
+                self.env.auto_global(name);
                 Ok(Operand::Cv(self.var_read(name, line)))
             }
             ExprKind::VarVar(inner) => {
