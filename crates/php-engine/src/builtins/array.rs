@@ -139,7 +139,11 @@ fn array_keys(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn array_values(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 0);
-    if a.is_list() && a.is_packed() {
+    // array.c:392: an empty input yields a fresh empty array (next free 0)
+    if a.is_empty() {
+        return Zval::new_arr();
+    }
+    if a.is_list() && a.is_packed() && a.next_index() == a.len() as i64 {
         return Zval::Arr(a);
     }
     Zval::arr(a.values().cloned().collect())
@@ -1296,16 +1300,9 @@ fn array_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         } else {
             match fetch(vm, &row, &idx) {
                 Some(k) => {
-                    let key = match &k {
-                        Zval::Long(i) => Key::Int(*i),
-                        Zval::Str(s) => Key::from_zstr(s),
-                        other => match crate::vm::ops::zval_to_key_silent(other) {
-                            Some(k) => k,
-                            None => {
-                                out.push(v);
-                                continue;
-                            }
-                        },
+                    // array_set_zval_key: resource/null/float keys diagnose
+                    let Some(key) = vm.dim_to_key(&k, crate::vm::execute::DimCtx::Write) else {
+                        return Zval::Null;
                     };
                     out.set(key, v);
                 }
