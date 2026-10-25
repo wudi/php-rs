@@ -1690,7 +1690,7 @@ fn rp_default_constant_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     use crate::constexpr::CExpr;
     let name = with_param(vm, |p| match &p.default {
         Some(CExpr::Const { name, .. }) => Some(name.clone()),
-        Some(CExpr::ClassConst { class, name }) => {
+        Some(CExpr::ClassConst { class, name, .. }) => {
             let cname = match class {
                 crate::constexpr::CClass::SelfRef => b"self".to_vec(),
                 crate::constexpr::CClass::Parent => b"parent".to_vec(),
