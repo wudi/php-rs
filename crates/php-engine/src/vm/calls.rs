@@ -1066,7 +1066,9 @@ impl Vm {
         let n = self.frames[idx].args.len();
         // formatted lazily: only the error paths below need it
         let fname = || super::errors::func_display_name(func);
-        if func.flags & acc::USER_ARG_INFO == 0 {
+        // a builtin that runs its own ZPP (ReflectionMethod::invoke*)
+        let own_zpp = crate::builtins::zpp_skipped(func);
+        if func.flags & acc::USER_ARG_INFO == 0 && !own_zpp {
             if n < required {
                 let exact = !variadic && required == nparams;
                 self.throw_error(
@@ -1132,6 +1134,9 @@ impl Vm {
                 continue;
             };
             if p.by_ref {
+                continue;
+            }
+            if own_zpp {
                 continue;
             }
             // per-arg ZPP overrides (strtr's frameless forms, the raw-"zz"

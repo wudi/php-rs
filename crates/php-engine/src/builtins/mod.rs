@@ -320,6 +320,13 @@ pub fn zpp_arg_override(
     Some(TypeDecl::simple(m))
 }
 
+/// `reflection_method_invoke` checks the abstract flag *before* its own ZPP,
+/// so the stub arginfo must not run ahead of it at all.
+pub fn zpp_skipped(func: &crate::func::Func) -> bool {
+    func.name.as_bytes().eq_ignore_ascii_case(b"invoke")
+        || func.name.as_bytes().eq_ignore_ascii_case(b"invokeArgs")
+}
+
 /// Helper: argument `i` or Null if absent.
 #[inline]
 pub fn arg(args: &[Zval], i: usize) -> Zval {

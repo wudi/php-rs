@@ -1409,7 +1409,13 @@ fn rm_create_from_method_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let cname = ZStr::from_slice(&s[..p]);
     let mname = ZStr::from_slice(&s[p + 2..]);
-    let Some(ce) = vm.find_class_noload(b"reflectionmethod") else {
+    // the instance is of the called class, so a subclass's own behaviour is kept
+    let ce = vm
+        .frames
+        .last()
+        .and_then(|f| f.called_scope.clone())
+        .or_else(|| vm.find_class_noload(b"reflectionmethod"));
+    let Some(ce) = ce else {
         return Zval::Null;
     };
     let Some(target) = vm.instantiate(&ce) else {
@@ -1492,13 +1498,52 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
         return Zval::Null;
     }
     let obj = arg(args, 0);
+    // ZPP: `(1, -1) Z_PARAM_OBJECT_OR_NULL` for invoke, `"o!h"` for invokeArgs
+    let n = args.len();
+    if variadic {
+        if n == 0 {
+            vm.throw_error(
+                "ArgumentCountError",
+                format!(
+                    "{}() expects at least 1 argument, 0 given",
+                    vm.current_function_name()
+                ),
+            );
+            return Zval::Null;
+        }
+    } else if n != 2 {
+        vm.throw_error(
+            "ArgumentCountError",
+            format!(
+                "{}() expects exactly 2 arguments, {n} given",
+                vm.current_function_name()
+            ),
+        );
+        return Zval::Null;
+    }
+    let obj = match obj {
+        Zval::Obj(o) => Some(o),
+        Zval::Null => None,
+        v => {
+            vm.arg_error(
+                "TypeError",
+                1,
+                &format!("must be of type ?object, {} given", v.value_name()),
+            );
+            return Zval::Null;
+        }
+    };
     let call_args: Vec<Zval> = if variadic {
         args[1..].to_vec()
     } else {
         match arg(args, 1) {
             Zval::Arr(a) => a.values().cloned().map(|v| v.deref()).collect(),
-            _ => {
-                vm.arg_error("TypeError", 2, "must be of type array");
+            v => {
+                vm.arg_error(
+                    "TypeError",
+                    2,
+                    &format!("must be of type array, {} given", v.value_name()),
+                );
                 return Zval::Null;
             }
         }
@@ -1508,7 +1553,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
         call.called_scope = data(&this(vm), |d| d.lookup.clone());
         return vm.invoke_call(call, call_args).unwrap_or(Zval::Null);
     }
-    let Zval::Obj(o) = obj else {
+    let Some(o) = obj else {
         vm.throw_error(
             "ReflectionException",
             format!(
