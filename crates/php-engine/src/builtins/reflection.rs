@@ -460,7 +460,17 @@ fn rc_get_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let obj = data(&this(vm), |d| d.obj.clone());
-    match lookup_method(&ce, &name, obj.as_ref()) {
+    // `object_init_ex` on the bare Closure class: the temporary takes an object
+    // handle that is released only once the ReflectionMethod exists
+    let tmp = if obj.is_none()
+        && ce.lcname.as_bytes() == b"closure"
+        && name.eq_ignore_ascii_case(b"__invoke")
+    {
+        Some(vm.instantiate_raw(&ce))
+    } else {
+        None
+    };
+    let out = match lookup_method(&ce, &name, obj.as_ref()) {
         Some(f) => method_object(vm, ce, f),
         None => {
             vm.throw_error(
@@ -473,7 +483,9 @@ fn rc_get_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             );
             Zval::Null
         }
-    }
+    };
+    drop(tmp);
+    out
 }
 /// `_addmethod` filter test.
 /// Inverse of [`zend_flags`]: a user-supplied `ZEND_ACC_*` filter.
