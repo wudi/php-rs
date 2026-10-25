@@ -662,6 +662,10 @@ fn rc_new_instance_impl(vm: &mut Vm, params: Vec<Zval>) -> Zval {
                 return Zval::Null;
             }
             let _ = vm.call_method_func(o.clone(), f, params);
+            if vm.exception.is_some() {
+                // `zend_object_store_ctor_failed`: the destructor is skipped
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+            }
         }
         None if !params.is_empty() => {
             vm.throw_error(
