@@ -425,18 +425,16 @@ impl Vm {
         match self.compile_source_ex(src, filename, is_eval) {
             Ok(oa) => Some(oa),
             Err(CompileFail::Parse(msg, line)) => {
-                if is_eval {
-                    let o = self.new_exception(b"ParseError", msg.as_bytes(), 0);
-                    super::errors::set_ex_prop(
-                        &o,
-                        super::errors::EX_FILE,
-                        Zval::Str(ZStr::from_slice(filename)),
-                    );
-                    super::errors::set_ex_prop(&o, super::errors::EX_LINE, Zval::Long(line as i64));
-                    self.throw(o);
-                } else {
-                    self.error_at(E::PARSE, &msg, ZStr::from_slice(filename), line);
-                }
+                // `zenderror` throws a ParseError, so a parse failure in
+                // include/require is catchable (Zend/zend.c:1247)
+                let o = self.new_exception(b"ParseError", msg.as_bytes(), 0);
+                super::errors::set_ex_prop(
+                    &o,
+                    super::errors::EX_FILE,
+                    Zval::Str(ZStr::from_slice(filename)),
+                );
+                super::errors::set_ex_prop(&o, super::errors::EX_LINE, Zval::Long(line as i64));
+                self.throw(o);
                 None
             }
             Err(CompileFail::Fatal) => None,

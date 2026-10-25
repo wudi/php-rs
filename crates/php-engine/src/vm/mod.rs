@@ -907,6 +907,11 @@ impl Vm {
                     self.uncaught_exception();
                 }
             }
+            // the main script failed to compile: `php_execute_script_ex`
+            // reports the ParseError without running a user exception handler
+            None if self.exception.is_some() && !self.bailout => {
+                self.uncaught_exception_with(E::PARSE);
+            }
             None => {}
         }
         self.shutdown();

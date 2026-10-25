@@ -145,10 +145,10 @@ impl Vm {
                     b"" | b"0" | b"off" | b"Off" | b"false" | b"no"
                 )
             });
+        // `zend_exception_error` reports a ParseError/CompileError through
+        // `zend_error_cb` directly, so it never carries a backtrace
         let backtrace = if is_fatal && level != E::PARSE && traces {
             Some(self.backtrace_string())
-        } else if is_fatal && traces {
-            Some("#0 {main}".to_string())
         } else {
             None
         };
