@@ -245,7 +245,8 @@ pub struct ObBuffer {
     /// PHP_OUTPUT_HANDLER_DISABLED: a handler that threw is no longer called
     pub disabled: bool,
     /// the `zlib output compression` handler's `php_zlib_context`
-    pub gz_ctx: Option<crate::builtins::zlib_ob::ObCtx>,
+    // boxed: zlib keeps a back-pointer into the z_stream, so it may not move
+    pub gz_ctx: Option<Box<crate::builtins::zlib_ob::ObCtx>>,
 }
 
 pub struct Vm {
@@ -876,6 +877,8 @@ impl Vm {
                 // the engine's own footprint (compiler, stub tables, globals)
                 // is outside the counter, as Zend's persistent allocations are
                 crate::mem::calibrate();
+                // zlib RINIT runs before main.c starts `output_handler`
+                self.start_zlib_output();
                 self.start_output_handler();
                 self.execute(0);
                 if self.exception.is_some() && !self.exiting {
@@ -886,6 +889,17 @@ impl Vm {
         }
         self.shutdown();
         self.exit_status
+    }
+
+    /// zlib RINIT: `zlib.output_compression` starts the internal handler,
+    /// then `zlib.output_handler` (if any) goes on top of it (zlib.c:1389).
+    fn start_zlib_output(&mut self) {
+        if crate::builtins::zlib_ob::compression_wanted(self) {
+            let size = self.ext.output_compression.max(0) as usize;
+            let flags = 112; // PHP_OUTPUT_HANDLER_STDFLAGS
+            self.ob_start(None, size, flags, ZStr::from("zlib output compression"));
+            crate::builtins::zlib_ob::start_inner_handler(self);
+        }
     }
 
     /// `output_handler` INI: start a buffer with that handler at request startup.

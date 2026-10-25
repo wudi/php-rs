@@ -10,7 +10,7 @@ use libz_sys as z;
 
 use crate::vm::Vm;
 use crate::vm::output::{OB_CLEAN, OB_FINAL, OB_FLUSH, OB_START};
-use crate::zval::Zval;
+use crate::zval::{ZStr, Zval};
 
 use super::zlib::{ENC_DEFLATE, ENC_GZIP, ZStream, buffer_size_guess};
 
@@ -180,20 +180,28 @@ pub fn stack_handler(vm: &mut Vm, level: usize, data: &[u8], op: i64) -> Vec<u8>
     let mut ctx = vm.ob[level]
         .gz_ctx
         .take()
-        .unwrap_or_else(ObCtx::new);
+        .unwrap_or_else(|| Box::new(ObCtx::new()));
     let out = handler_ex(&mut ctx, data, op, comp_level, encoding);
     vm.ob[level].gz_ctx = Some(ctx);
     let Some(out) = out else {
-        // PHP_OUTPUT_HANDLER_FAILURE: the caller passes the buffer through
-        vm.ob[level].flags |= 0x2000;
-        return data.to_vec();
+        if !data.is_empty() {
+            // PHP_OUTPUT_HANDLER_FAILURE: the caller passes the buffer through
+            vm.ob[level].flags |= 0x2000;
+            return data.to_vec();
+        }
+        // a CLEAN|FINAL pass has nothing to hand on and must not clobber the
+        // bytes the earlier passes already produced
+        return Vec::new();
     };
     // the header goes out once, on the first successful pass
     let clean_only = op & OB_CLEAN != 0;
     let start_not_final = op & OB_START != 0 && op & OB_FINAL == 0;
     if !clean_only || start_not_final {
         if !(vm.ob[level].flags & 0x1000 != 0) {
-            if vm.headers_sent || vm.ext.output_compression == 0 {
+            // ob_start("ob_gzhandler") leaves ZLIBG(output_compression) at 0;
+            // only the INI-started buffer carries it
+            let in_ini = vm.ob[level].name.as_bytes() == b"zlib output compression";
+            if vm.headers_sent || (in_ini && vm.ext.output_compression == 0) {
                 if let Some(c) = vm.ob[level].gz_ctx.as_mut() {
                     c.end();
                 }
@@ -213,9 +221,28 @@ pub fn compression_wanted(vm: &mut Vm) -> bool {
         return false;
     }
     if vm.ext.output_compression == 1 {
-        vm.ext.output_compression = 0x4000;
+        vm.ext.output_compression = 0x4000; // PHP_OUTPUT_HANDLER_DEFAULT_SIZE
+    }
+    if vm.ext.output_compression != 0 {
+        vm.ext.zlib_handler_registered = true;
     }
     encoding(vm).is_some()
+}
+
+/// `php_zlib_output_compression_start` from the INI handler: the same steps
+/// as request startup, minus the RINIT default bookkeeping.
+pub fn start_at_runtime(vm: &mut Vm) {
+    if !compression_wanted(vm) {
+        return;
+    }
+    let size = vm.ext.output_compression.max(0) as usize;
+    vm.ob_start(
+        None,
+        size,
+        112,
+        ZStr::from("zlib output compression"),
+    );
+    start_inner_handler(vm);
 }
 
 /// The inner `output_handler` started on top of zlib output compression.

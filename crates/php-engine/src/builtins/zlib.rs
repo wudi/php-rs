@@ -965,7 +965,8 @@ fn gzfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `zlib_get_coding_type()`: the encoding `zlib.output_compression` picked.
 fn zlib_get_coding_type(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    super::zlib_ob::coding(vm);
+    // zlib.c:592 reads ZLIBG(compression_coding) only: the getter never probes
+    // HTTP_ACCEPT_ENCODING itself
     match vm.ext.compression_coding {
         ENC_GZIP => Zval::Str(ZStr::from("gzip")),
         ENC_DEFLATE => Zval::Str(ZStr::from("deflate")),
