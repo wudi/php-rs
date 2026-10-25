@@ -978,6 +978,10 @@ impl Vm {
                 if unused {
                     f.flags |= fflags::RESULT_UNUSED;
                 }
+                if self.exc_handler_call {
+                    f.flags |= fflags::EXC_HANDLER;
+                    self.exc_handler_call = false;
+                }
                 if nested {
                     f.flags |= fflags::NESTED;
                     let base = self.frames.len();
@@ -999,6 +1003,10 @@ impl Vm {
                 f.flags |= fflags::INTERNAL;
                 if call.dynamic {
                     f.flags |= fflags::DYNAMIC;
+                }
+                if self.exc_handler_call {
+                    f.flags |= fflags::EXC_HANDLER;
+                    self.exc_handler_call = false;
                 }
                 if strict {
                     f.flags |= fflags::STRICT_CALLER;

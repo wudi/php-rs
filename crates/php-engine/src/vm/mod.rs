@@ -62,6 +62,8 @@ pub mod fflags {
     pub const TRAMPOLINE: u32 = 1 << 13;
     /// `ZEND_CALL_DYNAMIC`: the callee was a value (`$f()`), not a name
     pub const DYNAMIC: u32 = 1 << 14;
+    /// `set_exception_handler` call: a top-level frame with no caller location
+    pub const EXC_HANDLER: u32 = 1 << 15;
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.
@@ -298,6 +300,8 @@ pub struct Vm {
     pub error_handlers: Vec<(Zval, i64)>,
     pub exception_handlers: Vec<Zval>,
     pub in_error_handler: u32,
+    /// the next user call is `set_exception_handler`'s (a top-level frame)
+    pub exc_handler_call: bool,
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
     pub ini: HashMap<ZStr, ZStr>,
@@ -423,6 +427,7 @@ impl Vm {
             error_handlers: Vec::new(),
             exception_handlers: Vec::new(),
             in_error_handler: 0,
+            exc_handler_call: false,
             included: HashSet::new(),
             included_order: Vec::new(),
             ini: HashMap::new(),
