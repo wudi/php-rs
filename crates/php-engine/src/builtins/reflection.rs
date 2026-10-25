@@ -2664,6 +2664,16 @@ pub static REFLECTION_FUNCTION: BuiltinClass = BuiltinClass {
         ("invoke", rf_invoke),
         ("invokeargs", rf_invoke_args),
         ("getclosure", rf_get_closure),
+        // `(fn_flags & (CLOSURE|FAKE_CLOSURE)) == CLOSURE`: a first-class
+        // callable of a named function is a fake closure
+        ("isanonymous", |vm, _| {
+            Zval::Bool(
+                get_func(&this(vm))
+                    .is_some_and(|f| f.flags & (acc::CLOSURE | acc::FAKE_CLOSURE) == acc::CLOSURE),
+            )
+        }),
+        // a disabled function cannot be reflected at all
+        ("isdisabled", |_, _| Zval::Bool(false)),
         ("getdoccomment", doc_comment),
         ("getattributes", fa_attrs),
         ("getreturntype", fa_return_type),

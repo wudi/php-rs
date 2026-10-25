@@ -27,6 +27,9 @@ pub enum Delegate {
 
 pub struct GeneratorData {
     pub frame: Option<Box<Frame>>,
+    /// `zend_generator->func`: survives the frame so
+    /// `ReflectionGenerator::getFunction` works after termination
+    pub func: Option<Rc<crate::func::Func>>,
     pub state: GenState,
     pub value: Zval,
     pub key: Zval,
@@ -66,6 +69,7 @@ impl Vm {
         let ce = self.find_class_noload(b"generator").unwrap();
         let data = GeneratorData {
             frame: None,
+            func: Some(f.func.clone()),
             state: GenState::Created,
             value: Zval::Null,
             key: Zval::Null,
@@ -152,7 +156,7 @@ impl Vm {
 
     /// The generator function and its bound `$this` (ReflectionGenerator).
     pub fn gen_func(o: &ZObj) -> Option<Rc<crate::func::Func>> {
-        with_gen(o, |g| g.frame.as_ref().map(|f| f.func.clone())).flatten()
+        with_gen(o, |g| g.func.clone()).flatten()
     }
 
     pub fn gen_this(o: &ZObj) -> Option<ZObj> {
