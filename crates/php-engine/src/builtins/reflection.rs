@@ -4623,13 +4623,38 @@ fn rc_get_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let has_default = has_arg(args, 1);
+    // `zend_std_get_static_property(..., BP_VAR_IS)` never throws for the
+    // uninitialized case; the method reports it itself (without "static")
     match ce
         .props
         .get(name.as_bytes())
         .filter(|p| p.is_static())
         .cloned()
     {
-        Some(p) => static_value(vm, p.ce, &p),
+        Some(p) => {
+            let decl = crate::class::class_by_id(p.ce);
+            vm.init_statics(&decl);
+            let v = decl
+                .statics
+                .get(p.slot as usize)
+                .map(|c| c.borrow().deref())
+                .unwrap_or(Zval::Null);
+            if v.is_undef() {
+                if has_default {
+                    return arg(args, 1);
+                }
+                vm.throw_error(
+                    "Error",
+                    format!(
+                        "Typed property {}::${} must not be accessed before initialization",
+                        ce.name.to_string_lossy(),
+                        name.to_string_lossy()
+                    ),
+                );
+                return Zval::Null;
+            }
+            v
+        }
         None => {
             if has_default {
                 return arg(args, 1);
@@ -4664,8 +4689,27 @@ fn rc_set_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(p) => {
             let owner = crate::class::class_by_id(p.ce);
             vm.init_statics(&owner);
-            if let Some(c) = owner.statics.get(p.slot as usize) {
-                *c.borrow_mut() = value;
+            let Some(c) = owner.statics.get(p.slot as usize) else {
+                return Zval::Null;
+            };
+            // `zend_std_get_static_property_with_info(BP_VAR_W)` returns the
+            // cell (a reference when one is bound), which is then written
+            // through with the property's type checked first
+            let target = c.borrow().clone();
+            match target {
+                Zval::Ref(r) => {
+                    vm.assign_to_typed_ref(&r, value);
+                }
+                _ => {
+                    let value = match &p.ty {
+                        Some(t) => match vm.coerce_prop_value_strict(&p, t, value, false) {
+                            Some(v) => v,
+                            None => return Zval::Null,
+                        },
+                        None => value,
+                    };
+                    *c.borrow_mut() = value;
+                }
             }
         }
         None => vm.throw_error(
