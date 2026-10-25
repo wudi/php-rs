@@ -1138,9 +1138,27 @@ fn stat_path_quiet(vm: &mut Vm, path: &[u8], ctx: &Option<Zval>) -> Option<StatB
         .map(|md| stat_of(&md))
 }
 
+/// filestat.c:575: a non-plain wrapper's `stream_metadata` call, or None when
+/// the path belongs to the plain-files wrapper. `option` is PHP_STREAM_META_*.
+fn meta_path(vm: &mut Vm, path: &[u8], option: i64, value: Zval) -> Option<bool> {
+    let class = crate::builtins::streams::user_wrapper_class(vm, path)?;
+    let args = vec![
+        Zval::Str(ZStr::new(path.to_vec())),
+        Zval::Long(option),
+        value,
+    ];
+    Some(match super::userstream::new_wrapper(vm, &class, &None) {
+        Some(mut us) => us.meta(vm, "stream_metadata", args),
+        None => false,
+    })
+}
+
 fn chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     let mode = crate::vm::ops::to_long(&arg(args, 1)) as u32;
+    if let Some(ok) = meta_path(vm, &path, 6, Zval::Long(mode as i64)) {
+        return Zval::Bool(ok);
+    }
     let full = abs_path(vm, &path);
     let c = cstring(&full);
     if unsafe { libc::chmod(c.as_ptr(), mode as libc::mode_t) } == 0 {
@@ -1157,6 +1175,14 @@ fn chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn chown_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // filestat.c:482: a string argument is OWNER_NAME, a long one OWNER
+    let (option, value) = match arg(args, 1).deref() {
+        Zval::Str(s) => (2, Zval::Str(s.clone())),
+        v => (3, Zval::Long(crate::vm::ops::to_long(&v))),
+    };
+    if let Some(ok) = meta_path(vm, &path, option, value) {
+        return Zval::Bool(ok);
+    }
     let user = crate::vm::ops::to_long(&arg(args, 1));
     let full = abs_path(vm, &path);
     let c = cstring(&full);
@@ -1181,6 +1207,14 @@ fn chown_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval 
 
 fn chgrp_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // filestat.c:341: a string argument is GROUP_NAME, a long one GROUP
+    let (option, value) = match arg(args, 1).deref() {
+        Zval::Str(s) => (4, Zval::Str(s.clone())),
+        v => (5, Zval::Long(crate::vm::ops::to_long(&v))),
+    };
+    if let Some(ok) = meta_path(vm, &path, option, value) {
+        return Zval::Bool(ok);
+    }
     let grp = crate::vm::ops::to_long(&arg(args, 1));
     let full = abs_path(vm, &path);
     let c = cstring(&full);
@@ -2050,7 +2084,11 @@ fn set_buffer(vm: &mut Vm, args: &mut [Zval], option: i64) -> Zval {
     if let crate::resource::StreamData::User(us) = &mut s.data {
         let size = crate::vm::ops::to_long(&arg(args, 1));
         // BUFFER_NONE still passes BUFSIZ as ptrparam (userspace.c:1006)
-        let (value, arg2) = if size == 0 { (0, Some(1024)) } else { (2, Some(size)) };
+        let (value, arg2) = if size == 0 {
+            (0, Some(1024))
+        } else {
+            (2, Some(size))
+        };
         let ok = us.set_option(vm, option, value, arg2);
         return Zval::Long(if ok { 0 } else { -1 });
     }
