@@ -1,0 +1,884 @@
+//! ext/zlib: one-shot codecs, `InflateContext`/`DeflateContext`, the gz*
+//! handle functions, `ob_gzhandler` and the `compress.zlib://` stream wrapper.
+//!
+//! The z_stream code comes from `libz-sys` (the same system libz the reference
+//! build links) so compressed bytes match ext/zlib byte for byte. A gz* handle
+//! is a real `gzFile` from `gzdopen()` on a dup of the inner stream's
+//! descriptor, mirroring `php_stream_gzopen` (zlib_fopen_wrapper.c).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::{BuiltinClass, arg, has_arg};
+use crate::class::ClassEntry;
+use crate::func::BuiltinFn;
+use crate::object::{Extra, ZObj};
+use crate::resource::{ResourceKind, StreamData, make_resource};
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+use libz_sys as z;
+
+// PHP_ZLIB_ENCODING_* / the windowBits values zlib takes
+pub const ENC_RAW: i64 = -15;
+pub const ENC_GZIP: i64 = 31;
+pub const ENC_DEFLATE: i64 = 15;
+const ENC_ANY: i64 = 0x2f;
+
+fn s(vm: &mut Vm, args: &[Zval], i: usize) -> Vec<u8> {
+    match args.get(i) {
+        Some(Zval::Str(s)) => s.to_vec(),
+        Some(v) => vm.zval_to_bytes_silent(v),
+        None => Vec::new(),
+    }
+}
+
+fn zs(v: Vec<u8>) -> Zval {
+    Zval::Str(ZStr::new(v))
+}
+
+/// `zError()` (zutil.c): libz-sys does not bind it.
+fn z_error(status: i32) -> &'static str {
+    match status {
+        1 => "stream end",
+        0 => "",
+        -1 => "file error",
+        -2 => "stream error",
+        -3 => "data error",
+        -4 => "insufficient memory",
+        -5 => "buffer error",
+        -6 => "incompatible version",
+        _ => "",
+    }
+}
+
+/// PHP_ZLIB_BUFFER_SIZE_GUESS(in_len) = (in_len * 1.015) + 10 + 8 + 4 + 1
+fn buffer_size_guess(in_len: usize) -> usize {
+    (in_len as f64 * 1.015) as usize + 23
+}
+
+// ---------------------------------------------------------------- z_stream
+
+/// One `z_stream` plus its preset dictionary. `deflateEnd`/`inflateEnd` run
+/// on drop, like the context destructors.
+pub struct ZStream {
+    z: z::z_stream,
+    inflate: bool,
+    /// `ctx->inflateDict`: `inflateSetDictionary` needs it back on Z_NEED_DICT
+    dict: Option<Vec<u8>>,
+}
+
+impl Drop for ZStream {
+    fn drop(&mut self) {
+        if !self.z.state.is_null() {
+            unsafe {
+                if self.inflate {
+                    z::inflateEnd(&mut self.z);
+                } else {
+                    z::deflateEnd(&mut self.z);
+                }
+            }
+            self.z.state = std::ptr::null_mut();
+        }
+    }
+}
+
+impl ZStream {
+    fn new(inflate: bool) -> ZStream {
+        ZStream {
+            z: unsafe { std::mem::zeroed() },
+            inflate,
+            dict: None,
+        }
+    }
+
+    fn init_inflate(&mut self, bits: i32) -> i32 {
+        unsafe {
+            z::inflateInit2_(
+                &mut self.z,
+                bits,
+                z::zlibVersion(),
+                std::mem::size_of::<z::z_stream>() as i32,
+            )
+        }
+    }
+
+    fn init_deflate(&mut self, level: i32, bits: i32, mem: i32, strategy: i32) -> i32 {
+        unsafe {
+            z::deflateInit2_(
+                &mut self.z,
+                level,
+                z::Z_DEFLATED,
+                bits,
+                mem,
+                strategy,
+                z::zlibVersion(),
+                std::mem::size_of::<z::z_stream>() as i32,
+            )
+        }
+    }
+}
+
+/// `php_zlib_encode` (zlib.c:384): deflateInit2 with MAX_MEM_LEVEL, one
+/// Z_FINISH round into a guessed buffer.
+fn zlib_encode(input: &[u8], encoding: i64, level: i64) -> Result<Vec<u8>, &'static str> {
+    let mut st = ZStream::new(false);
+    let status = st.init_deflate(level as i32, encoding as i32, 8, z::Z_DEFAULT_STRATEGY);
+    if status != z::Z_OK {
+        return Err(z_error(status));
+    }
+    let mut out = vec![0u8; buffer_size_guess(input.len())];
+    st.z.next_in = input.as_ptr() as *mut u8;
+    st.z.avail_in = input.len() as u32;
+    st.z.next_out = out.as_mut_ptr();
+    st.z.avail_out = out.len() as u32;
+    let status = unsafe { z::deflate(&mut st.z, z::Z_FINISH) };
+    if status == z::Z_STREAM_END {
+        out.truncate(st.z.total_out as usize);
+        Ok(out)
+    } else {
+        Err(z_error(status))
+    }
+}
+
+/// `php_zlib_inflate_rounds` + `php_zlib_decode` (zlib.c:421): one round
+/// series per `inflateInit2`, with the ANY-encoding raw retry.
+fn zlib_decode(input: &[u8], encoding: i64, max_len: usize) -> Result<Vec<u8>, &'static str> {
+    let mut encoding = encoding;
+    if input.is_empty() {
+        return Err(z_error(z::Z_DATA_ERROR));
+    }
+    loop {
+        let mut st = ZStream::new(true);
+        let status = st.init_inflate(encoding as i32);
+        if status != z::Z_OK {
+            return Err(z_error(status));
+        }
+        // the C passes in_len + 1 because its input is NUL terminated; zlib
+        // only reads avail_in bytes, so the extra byte changes nothing
+        st.z.next_in = input.as_ptr() as *mut u8;
+        st.z.avail_in = input.len() as u32;
+        let mut size = if max_len != 0 && max_len < input.len() {
+            max_len
+        } else {
+            input.len()
+        };
+        let mut data: Vec<u8> = Vec::new();
+        let mut used = 0usize;
+        let mut round = 0;
+        let mut status;
+        loop {
+            if (max_len != 0 && max_len <= used) || size == 0 {
+                status = z::Z_MEM_ERROR;
+            } else {
+                data.resize(size, 0);
+                st.z.avail_out = (size - used) as u32;
+                st.z.next_out = unsafe { data.as_mut_ptr().add(used) };
+                status = unsafe { z::inflate(&mut st.z, z::Z_NO_FLUSH) };
+                used += (size - used) - st.z.avail_out as usize;
+                size += (size >> 3) + 1;
+            }
+            round += 1;
+            if !((status == z::Z_BUF_ERROR || (status == z::Z_OK && st.z.avail_in > 0))
+                && round < 100)
+            {
+                break;
+            }
+        }
+        if status == z::Z_STREAM_END {
+            data.truncate(used);
+            return Ok(data);
+        }
+        // the "very short invalid data" hack from zlib.c:461
+        if status == z::Z_OK {
+            status = z::Z_DATA_ERROR;
+        }
+        if status == z::Z_DATA_ERROR && encoding == ENC_ANY {
+            encoding = ENC_RAW;
+            continue;
+        }
+        return Err(z_error(status));
+    }
+}
+
+// ------------------------------------------------------------ one-shot API
+
+/// PHP_ZLIB_ENCODE_FUNC (zlib.c:703): `$data`, then either `($level,
+/// $encoding)` (default-encoding functions) or `($encoding, $level)`.
+fn encode_func(vm: &mut Vm, args: &mut [Zval], default_encoding: i64) -> Zval {
+    let data = s(vm, args, 0);
+    let (level, encoding) = if default_encoding != 0 {
+        let level = if has_arg(args, 1) {
+            crate::vm::ops::to_long(&arg(args, 1))
+        } else {
+            -1
+        };
+        let encoding = if has_arg(args, 2) {
+            crate::vm::ops::to_long(&arg(args, 2))
+        } else {
+            default_encoding
+        };
+        (level, encoding)
+    } else {
+        let encoding = if has_arg(args, 1) {
+            crate::vm::ops::to_long(&arg(args, 1))
+        } else {
+            0
+        };
+        let level = if has_arg(args, 2) {
+            crate::vm::ops::to_long(&arg(args, 2))
+        } else {
+            -1
+        };
+        (level, encoding)
+    };
+    if !(-1..=9).contains(&level) {
+        vm.arg_value_error(
+            if default_encoding != 0 { 2 } else { 3 },
+            "must be between -1 and 9",
+        );
+        return Zval::Null;
+    }
+    if !matches!(encoding, ENC_RAW | ENC_GZIP | ENC_DEFLATE) {
+        vm.arg_value_error(
+            if default_encoding != 0 { 3 } else { 2 },
+            "must be one of ZLIB_ENCODING_RAW, ZLIB_ENCODING_GZIP, or ZLIB_ENCODING_DEFLATE",
+        );
+        return Zval::Null;
+    }
+    match zlib_encode(&data, encoding, level) {
+        Ok(v) => zs(v),
+        Err(e) => {
+            let fname = vm.current_function_name();
+            vm.warn(format!("{fname}(): {e}"));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn decode_func(vm: &mut Vm, args: &mut [Zval], encoding: i64) -> Zval {
+    let data = s(vm, args, 0);
+    let max_len = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        0
+    };
+    if max_len < 0 {
+        vm.arg_value_error(2, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    match zlib_decode(&data, encoding, max_len as usize) {
+        Ok(v) => zs(v),
+        Err(e) => {
+            let fname = vm.current_function_name();
+            vm.warn(format!("{fname}(): {e}"));
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn zlib_encode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    encode_func(vm, args, 0)
+}
+fn gzdeflate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    encode_func(vm, args, ENC_RAW)
+}
+fn gzencode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    encode_func(vm, args, ENC_GZIP)
+}
+fn gzcompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    encode_func(vm, args, ENC_DEFLATE)
+}
+fn zlib_decode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    decode_func(vm, args, ENC_ANY)
+}
+fn gzinflate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    decode_func(vm, args, ENC_RAW)
+}
+fn gzdecode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    decode_func(vm, args, ENC_GZIP)
+}
+fn gzuncompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    decode_func(vm, args, ENC_DEFLATE)
+}
+
+// --------------------------------------------------------- Inflate/DeflateContext
+
+pub struct Ctx {
+    pub st: ZStream,
+    status: i32,
+    /// `ctx->inflateDict`, consumed by the first Z_NEED_DICT
+    pending_dict: Option<Vec<u8>>,
+}
+
+fn ctx_create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+    Extra::Native(Box::new(RefCell::new(Ctx {
+        st: ZStream::new(true),
+        status: z::Z_OK,
+        pending_dict: None,
+    })))
+}
+
+fn dctx_create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+    Extra::Native(Box::new(RefCell::new(Ctx {
+        st: ZStream::new(false),
+        status: z::Z_OK,
+        pending_dict: None,
+    })))
+}
+
+fn with_ctx<R>(o: &ZObj, f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
+    o.native::<RefCell<Ctx>, R>(|c| f(&mut c.borrow_mut()))
+}
+
+/// `zlib_create_dictionary_string` (zlib.c:793): a string, or the array's
+/// entries joined with NULs. None means an error was raised.
+fn dictionary(vm: &mut Vm, options: &Option<Zval>) -> Option<Option<Vec<u8>>> {
+    let Some(Zval::Arr(a)) = options else {
+        return Some(None);
+    };
+    let Some(v) = a.get_str(b"dictionary") else {
+        return Some(None);
+    };
+    match v.deref() {
+        Zval::Str(s) => Some(Some(s.to_vec())),
+        Zval::Arr(arr) => {
+            let mut out = Vec::new();
+            for cur in arr.values() {
+                let Some(string) = vm.to_zstr(cur) else {
+                    return None;
+                };
+                if string.is_empty() {
+                    vm.arg_value_error(2, "must not contain empty strings");
+                    return None;
+                }
+                if string.as_bytes().contains(&0) {
+                    vm.arg_value_error(2, "must not contain strings with null bytes");
+                    return None;
+                }
+                out.extend_from_slice(string.as_bytes());
+                out.push(0);
+            }
+            Some(if out.is_empty() { None } else { Some(out) })
+        }
+        other => {
+            vm.arg_type_error(
+                2,
+                &format!(
+                    "must be of type zero-terminated string or array, {} given",
+                    other.value_name()
+                ),
+            );
+            None
+        }
+    }
+}
+
+fn opt_long(options: &Option<Zval>, key: &[u8], default: i64) -> i64 {
+    match options {
+        Some(Zval::Arr(a)) => match a.get_str(key) {
+            Some(v) => crate::vm::ops::to_long(&v.deref()),
+            None => default,
+        },
+        _ => default,
+    }
+}
+
+fn inflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let encoding = crate::vm::ops::to_long(&arg(args, 0));
+    let options = if has_arg(args, 1) {
+        Some(arg(args, 1).clone())
+    } else {
+        None
+    };
+    let window = opt_long(&options, b"window", 15);
+    if !(8..=15).contains(&window) {
+        vm.value_error(format!(
+            "zlib window size (logarithm) ({window}) must be within 8..15"
+        ));
+        return Zval::Null;
+    }
+    if !matches!(encoding, ENC_RAW | ENC_GZIP | ENC_DEFLATE) {
+        vm.value_error(
+            "Encoding mode must be ZLIB_ENCODING_RAW, ZLIB_ENCODING_GZIP or ZLIB_ENCODING_DEFLATE",
+        );
+        return Zval::Null;
+    }
+    let Some(dict) = dictionary(vm, &options) else {
+        return Zval::Null;
+    };
+    let Some(ce) = vm.find_class(b"InflateContext") else {
+        return Zval::Null;
+    };
+    let bits = if encoding < 0 {
+        encoding + 15 - window
+    } else {
+        encoding - (15 - window)
+    };
+    let ctx = vm.instantiate_raw(&ce);
+    let ok = with_ctx(&ctx, |c| {
+        let status = c.st.init_inflate(bits as i32);
+        c.status = z::Z_OK;
+        c.pending_dict = dict.clone();
+        status
+    });
+    if ok != Some(z::Z_OK) {
+        vm.warn("inflate_init(): Failed allocating zlib.inflate context");
+        return Zval::Bool(false);
+    }
+    if encoding == ENC_RAW && let Some(d) = dict {
+        let rc = with_ctx(&ctx, |c| unsafe {
+            z::inflateSetDictionary(&mut c.st.z, d.as_ptr(), d.len() as u32)
+        });
+        if rc == Some(z::Z_DATA_ERROR) {
+            vm.warn(
+                "inflate_init(): Dictionary does not match expected dictionary (incorrect adler32 hash)",
+            );
+        }
+        with_ctx(&ctx, |c| c.pending_dict = None);
+    }
+    Zval::Obj(ctx)
+}
+
+fn deflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let encoding = crate::vm::ops::to_long(&arg(args, 0));
+    let options = if has_arg(args, 1) {
+        Some(arg(args, 1).clone())
+    } else {
+        None
+    };
+    let level = opt_long(&options, b"level", -1);
+    if !(-1..=9).contains(&level) {
+        vm.value_error("deflate_init(): \"level\" option must be between -1 and 9");
+        return Zval::Null;
+    }
+    let memory = opt_long(&options, b"memory", 8);
+    if !(1..=9).contains(&memory) {
+        vm.value_error("deflate_init(): \"memory\" option must be between 1 and 9");
+        return Zval::Null;
+    }
+    let window = opt_long(&options, b"window", 15);
+    if !(8..=15).contains(&window) {
+        vm.value_error("deflate_init(): \"window\" option must be between 8 and 15");
+        return Zval::Null;
+    }
+    let strategy = opt_long(&options, b"strategy", 0);
+    if !matches!(strategy, 0..=4) {
+        vm.value_error(
+            "deflate_init(): \"strategy\" option must be one of ZLIB_FILTERED, ZLIB_HUFFMAN_ONLY, ZLIB_RLE, ZLIB_FIXED, or ZLIB_DEFAULT_STRATEGY",
+        );
+        return Zval::Null;
+    }
+    if !matches!(encoding, ENC_RAW | ENC_GZIP | ENC_DEFLATE) {
+        vm.arg_value_error(
+            1,
+            "must be one of ZLIB_ENCODING_RAW, ZLIB_ENCODING_GZIP, or ZLIB_ENCODING_DEFLATE",
+        );
+        return Zval::Null;
+    }
+    let Some(dict) = dictionary(vm, &options) else {
+        return Zval::Null;
+    };
+    let Some(ce) = vm.find_class(b"DeflateContext") else {
+        return Zval::Null;
+    };
+    let bits = if encoding < 0 {
+        encoding + 15 - window
+    } else {
+        encoding - (15 - window)
+    };
+    let ctx = vm.instantiate_raw(&ce);
+    let ok = with_ctx(&ctx, |c| {
+        c.st
+            .init_deflate(level as i32, bits as i32, memory as i32, strategy as i32)
+    });
+    if ok != Some(z::Z_OK) {
+        vm.warn("deflate_init(): Failed allocating zlib.deflate context");
+        return Zval::Bool(false);
+    }
+    if let Some(d) = dict {
+        with_ctx(&ctx, |c| unsafe {
+            z::deflateSetDictionary(&mut c.st.z, d.as_ptr(), d.len() as u32)
+        });
+    }
+    Zval::Obj(ctx)
+}
+
+const FLUSH_NAMES: &str = "must be one of ZLIB_NO_FLUSH, ZLIB_PARTIAL_FLUSH, ZLIB_SYNC_FLUSH, ZLIB_FULL_FLUSH, ZLIB_BLOCK, or ZLIB_FINISH";
+
+fn ctx_arg(vm: &mut Vm, args: &[Zval], class: &str) -> Option<ZObj> {
+    match arg(args, 0).deref() {
+        Zval::Obj(o) if with_ctx(&o, |_| ()).is_some() => Some(o),
+        v => {
+            vm.arg_type_error(
+                1,
+                &format!("must be of type {class}, {} given", v.value_name()),
+            );
+            None
+        }
+    }
+}
+
+fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = ctx_arg(vm, args, "InflateContext") else {
+        return Zval::Null;
+    };
+    let input = s(vm, args, 1);
+    let flush = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        z::Z_SYNC_FLUSH as i64
+    };
+    if !matches!(flush, 0..=5) {
+        vm.arg_value_error(3, FLUSH_NAMES);
+        return Zval::Null;
+    }
+    let flush = flush as i32;
+    // lazy reset so ctx->total_in survives until the next call
+    with_ctx(&o, |c| {
+        if c.status == z::Z_STREAM_END {
+            c.status = z::Z_OK;
+            unsafe { z::inflateReset(&mut c.st.z) };
+        }
+    });
+    if input.is_empty() && flush != z::Z_FINISH {
+        return zs(Vec::new());
+    }
+    const CHUNK: usize = 8192;
+    let mut out = vec![0u8; input.len().max(CHUNK)];
+    let mut used;
+    loop {
+        let avail_out = out.len() - used_start(&out);
+        let _ = avail_out;
+        break;
+    }
+    used = 0;
+    loop {
+        let avail_out = out.len() - used;
+        let r = with_ctx(&o, |c| {
+            c.st.z.next_in = input.as_ptr() as *mut u8;
+            c.st.z.avail_in = input.len() as u32;
+            c.st.z.next_out = unsafe { out.as_mut_ptr().add(used) };
+            c.st.z.avail_out = avail_out as u32;
+            let status = unsafe { z::inflate(&mut c.st.z, flush) };
+            c.status = status;
+            (status, c.st.z.avail_out as usize)
+        });
+        let Some((status, avail_out)) = r else {
+            return Zval::Null;
+        };
+        used = out.len() - avail_out;
+        match status {
+            z::Z_OK => {
+                if avail_out == 0 {
+                    out.resize(out.len() + CHUNK, 0);
+                } else {
+                    break;
+                }
+            }
+            z::Z_STREAM_END => break,
+            z::Z_BUF_ERROR => {
+                if flush == z::Z_FINISH && avail_out == 0 {
+                    out.resize(out.len() + CHUNK, 0);
+                } else {
+                    break;
+                }
+            }
+            z::Z_NEED_DICT => {
+                let dict = with_ctx(&o, |c| c.pending_dict.take()).flatten();
+                match dict {
+                    Some(d) => {
+                        let rc = with_ctx(&o, |c| unsafe {
+                            z::inflateSetDictionary(&mut c.st.z, d.as_ptr(), d.len() as u32)
+                        });
+                        if rc == Some(z::Z_DATA_ERROR) {
+                            vm.warn(
+                                "inflate_add(): Dictionary does not match expected dictionary (incorrect adler32 hash)",
+                            );
+                            return Zval::Bool(false);
+                        }
+                    }
+                    None => {
+                        vm.warn(
+                            "inflate_add(): Inflating this data requires a preset dictionary, please specify it in the options array of inflate_init()",
+                        );
+                        return Zval::Bool(false);
+                    }
+                }
+            }
+            _ => {
+                vm.warn(format!("inflate_add(): {}", z_error(status)));
+                return Zval::Bool(false);
+            }
+        }
+    }
+    out.truncate(used);
+    zs(out)
+}
+
+fn used_start(_out: &[u8]) -> usize {
+    0
+}
+
+fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = ctx_arg(vm, args, "DeflateContext") else {
+        return Zval::Null;
+    };
+    let input = s(vm, args, 1);
+    let flush = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        z::Z_SYNC_FLUSH as i64
+    };
+    if !matches!(flush, 0..=5) {
+        vm.arg_value_error(3, FLUSH_NAMES);
+        return Zval::Null;
+    }
+    let flush = flush as i32;
+    if input.is_empty() && flush != z::Z_FINISH {
+        return zs(Vec::new());
+    }
+    let mut out = vec![0u8; buffer_size_guess(input.len()).max(64)];
+    let mut used = 0usize;
+    loop {
+        if used == out.len() {
+            out.resize(out.len() + 64, 0);
+        }
+        let avail_out = out.len() - used;
+        let r = with_ctx(&o, |c| {
+            c.st.z.next_in = input.as_ptr() as *mut u8;
+            c.st.z.avail_in = input.len() as u32;
+            c.st.z.next_out = unsafe { out.as_mut_ptr().add(used) };
+            c.st.z.avail_out = avail_out as u32;
+            let status = unsafe { z::deflate(&mut c.st.z, flush) };
+            (status, c.st.z.avail_out as usize)
+        });
+        let Some((status, avail_out)) = r else {
+            return Zval::Null;
+        };
+        used = out.len() - avail_out;
+        match status {
+            z::Z_OK => {
+                if avail_out == 0 {
+                    continue;
+                }
+                out.truncate(used);
+                return zs(out);
+            }
+            z::Z_STREAM_END => {
+                with_ctx(&o, |c| unsafe { z::deflateReset(&mut c.st.z) });
+                out.truncate(used);
+                return zs(out);
+            }
+            _ => {
+                vm.warn(format!("deflate_add(): zlib error ({})", z_error(status)));
+                return Zval::Bool(false);
+            }
+        }
+    }
+}
+
+fn inflate_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = ctx_arg(vm, args, "InflateContext") else {
+        return Zval::Null;
+    };
+    match with_ctx(&o, |c| c.status) {
+        Some(s) => Zval::Long(s as i64),
+        None => Zval::Null,
+    }
+}
+
+fn inflate_get_read_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(o) = ctx_arg(vm, args, "InflateContext") else {
+        return Zval::Null;
+    };
+    match with_ctx(&o, |c| c.st.z.total_in) {
+        Some(n) => Zval::Long(n as i64),
+        None => Zval::Null,
+    }
+}
+
+// ------------------------------------------------------------------ gz files
+
+/// `php_stream_gzopen` (zlib_fopen_wrapper.c:168) for the named functions:
+/// `gzopen()`, and the read-only open `gzfile()`/`readgzfile()` share.
+pub fn gz_open(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    use_include_path: bool,
+    fname: &str,
+) -> Option<crate::resource::Stream> {
+    if mode.contains(&b'+') {
+        vm.warn("gzopen(): Cannot open a zlib stream for reading and writing at the same time!");
+        return None;
+    }
+    let shown = String::from_utf8_lossy(path);
+    // the wrapper strips its own prefix before handing the path on
+    let lower = path.to_ascii_lowercase();
+    let inner: &[u8] = if lower.starts_with(b"compress.zlib://") {
+        &path[16..]
+    } else if lower.starts_with(b"zlib:") {
+        &path[5..]
+    } else {
+        path
+    };
+    let Some((readable, writable, _)) = super::streams::parse_mode(mode) else {
+        vm.warn(format!(
+            "{fname}({shown}): Failed to open stream: `{}' is not a valid mode for fopen",
+            String::from_utf8_lossy(mode)
+        ));
+        return None;
+    };
+    let o = super::streams::open_gz(vm, inner, mode, readable, writable, use_include_path, fname)?;
+    Some(o.into_stream(vm, path, readable, writable, fname))
+}
+
+fn gzopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    let mode = if has_arg(args, 1) {
+        vm.zval_to_bytes_silent(&arg(args, 1))
+    } else {
+        b"rb".to_vec()
+    };
+    let use_include_path = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
+    match gz_open(vm, &path, &mode, use_include_path, "gzopen") {
+        Some(s) => make_resource(vm, ResourceKind::Stream(s)),
+        None => Zval::Bool(false),
+    }
+}
+
+/// The read half of `readgzfile`/`gzfile`: open and drain the stream.
+fn gz_read_all(vm: &mut Vm, path: &[u8], use_include_path: bool, fname: &str) -> Option<Vec<u8>> {
+    let mut s = gz_open(vm, path, b"rb", use_include_path, fname)?;
+    let mut out = Vec::new();
+    loop {
+        match s.read_some(8192, vm) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => out.extend_from_slice(&b),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+fn readgzfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    let use_include_path = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    match gz_read_all(vm, &path, use_include_path, "readgzfile") {
+        Some(b) => {
+            let n = b.len() as i64;
+            vm.output_write(&b);
+            Zval::Long(n)
+        }
+        None => Zval::Bool(false),
+    }
+}
+
+fn gzfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    let use_include_path = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    let Some(data) = gz_read_all(vm, &path, use_include_path, "gzfile") else {
+        return Zval::Bool(false);
+    };
+    let mut a = crate::array::ZArray::new();
+    let mut start = 0usize;
+    for i in 0..data.len() {
+        if data[i] == b'\n' {
+            a.push(zs(data[start..=i].to_vec()));
+            start = i + 1;
+        }
+    }
+    if start < data.len() {
+        a.push(zs(data[start..].to_vec()));
+    }
+    Zval::arr(a)
+}
+
+/// `zlib_get_coding_type()`: the encoding `zlib.output_compression` picked.
+fn zlib_get_coding_type(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    super::zlib_ob::coding(vm);
+    match vm.ext.compression_coding {
+        ENC_GZIP => Zval::Str(ZStr::from("gzip")),
+        ENC_DEFLATE => Zval::Str(ZStr::from("deflate")),
+        _ => Zval::Bool(false),
+    }
+}
+
+/// `ob_gzhandler()` called directly (zlib.c:523): the legacy inline form of
+/// the output handler, sharing its context with the buffer handler.
+fn ob_gzhandler(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let data = s(vm, args, 0);
+    let flags = crate::vm::ops::to_long(&arg(args, 1));
+    let Some(encoding) = super::zlib_ob::encoding(vm) else {
+        return Zval::Bool(false);
+    };
+    if flags & crate::vm::output::OB_START != 0 {
+        super::zlib_ob::add_header(vm, encoding);
+    }
+    match super::zlib_ob::legacy_run(vm, encoding, &data, flags) {
+        Some(v) => zs(v),
+        None => Zval::Bool(false),
+    }
+}
+
+pub static INFLATE_CONTEXT: BuiltinClass = BuiltinClass {
+    name: "inflatecontext",
+    methods: &[],
+    create: Some(ctx_create),
+    no_new: false,
+    no_clone: true,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: Some("Cannot directly construct InflateContext, use inflate_init() instead"),
+};
+
+pub static DEFLATE_CONTEXT: BuiltinClass = BuiltinClass {
+    name: "deflatecontext",
+    methods: &[],
+    create: Some(dctx_create),
+    no_new: false,
+    no_clone: true,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: Some("Cannot directly construct DeflateContext, use deflate_init() instead"),
+};
+
+pub fn register(vm: &mut Vm) {
+    vm.ext.compression_coding = 0;
+    vm.ext.output_compression = vm.ext.output_compression_default;
+}
+
+pub const FUNCS: &[(&str, BuiltinFn)] = &[
+    ("zlib_encode", zlib_encode_fn),
+    ("zlib_decode", zlib_decode_fn),
+    ("gzdeflate", gzdeflate),
+    ("gzencode", gzencode),
+    ("gzcompress", gzcompress),
+    ("gzinflate", gzinflate),
+    ("gzdecode", gzdecode),
+    ("gzuncompress", gzuncompress),
+    ("inflate_init", inflate_init),
+    ("inflate_add", inflate_add),
+    ("inflate_get_status", inflate_get_status),
+    ("inflate_get_read_len", inflate_get_read_len),
+    ("deflate_init", deflate_init),
+    ("deflate_add", deflate_add),
+    ("gzopen", gzopen),
+    ("gzfile", gzfile),
+    ("readgzfile", readgzfile),
+    ("zlib_get_coding_type", zlib_get_coding_type),
+    ("ob_gzhandler", ob_gzhandler),
+    // the gz* handle functions are the f* ones under another name
+    ("gzread", super::streams::fread),
+    ("gzwrite", super::streams::fwrite),
+    ("gzputs", super::streams::fwrite),
+    ("gzgets", super::streams::fgets),
+    ("gzgetc", super::streams::fgetc),
+    ("gzpassthru", super::fs::fpassthru),
+    ("gzeof", super::streams::feof),
+    ("gzseek", super::streams::fseek),
+    ("gztell", super::streams::ftell),
+    ("gzrewind", super::streams::rewind),
+    ("gzclose", super::streams::fclose),
+];
