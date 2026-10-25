@@ -4247,9 +4247,10 @@ fn fa_get_static_variables(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let mut out = ZArray::new();
     if let Some(oa) = f.op_array() {
         for (i, s) in oa.statics.iter().enumerate() {
-            // not run yet: the declared initializer is the current value
+            // not run yet: the declared initializer is the current value;
+            // `zend_hash_copy` addrefs, so a reference stays shared
             let v = match storage.get(i) {
-                Some(v) if !v.is_undef() => v.deref(),
+                Some(v) if !v.is_undef() => v.clone(),
                 _ => match &s.init {
                     Some(e) => {
                         let scope = f.scope.map(crate::class::class_by_id);
