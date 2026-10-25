@@ -676,11 +676,9 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
             .as_bytes(),
         ),
         Zval::Ref(r) => {
-            if level > 1 {
-                out.truncate(out.len() - (level - 1));
-            }
             out.extend_from_slice(b"reference refcount(");
-            out.extend_from_slice(r.refcount().to_string().as_bytes());
+            // the caller's `&val` borrow is not a PHP reference holder
+            out.extend_from_slice((r.refcount() - 1).to_string().as_bytes());
             out.extend_from_slice(b") {\n");
             let x = r.get();
             debug_zval_dump_into(vm, out, &x, level + 2, true);
