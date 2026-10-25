@@ -520,8 +520,10 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
             let arr = vm.object_to_array(o, false);
             for (k, val) in arr.iter() {
                 pad(buf, level + 2);
+                // php_object_element_export: an object property is always
+                // written as a quoted name, even a numeric one
                 match k {
-                    Key::Int(i) => buf.extend_from_slice(i.to_string().as_bytes()),
+                    Key::Int(i) => export_str(buf, i.to_string().as_bytes()),
                     Key::Str(s) => {
                         let (_, name) = unmangle(s);
                         export_str(buf, name);

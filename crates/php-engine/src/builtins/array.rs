@@ -1178,12 +1178,13 @@ fn array_pad(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let size = l(args, 1, 0);
     let v = arg(args, 2);
     let n = a.len() as i64;
+    // array.c:4857: HT_MAX_SIZE is INT32_MAX
+    if size < -(i32::MAX as i64) || size > i32::MAX as i64 {
+        vm.arg_value_error(2, "must not exceed the maximum allowed array size");
+        return Zval::Null;
+    }
     if size.abs() <= n {
         return Zval::Arr(a);
-    }
-    if size.abs() - n > 1_048_576 * 64 {
-        vm.arg_value_error(2, "must be less than or equal to 1048576");
-        return Zval::Null;
     }
     let pad = (size.abs() - n) as usize;
     let mut out = ZArray::new();
