@@ -164,7 +164,7 @@ fn array_merge(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray) {
+fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<usize>) -> bool {
     for (k, v) in src.iter() {
         match k {
             Key::Int(_) => {
@@ -172,6 +172,16 @@ fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray) {
             }
             k => {
                 if let Some(existing) = dst.get(k).cloned() {
+                    // array.c:4096: the destination array being merged into
+                    // is recursion-protected while the nested merge runs
+                    let id = match existing.deref() {
+                        Zval::Arr(a) => Some(Rc::as_ptr(&a) as usize),
+                        _ => None,
+                    };
+                    if id.is_some_and(|i| seen.contains(&i)) {
+                        vm.plain_error("Recursion detected");
+                        return false;
+                    }
                     let mut target = match existing.deref() {
                         Zval::Arr(a) => (*a).clone(),
                         // convert_to_array: NULL seeds a leading null, an
@@ -184,10 +194,25 @@ fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray) {
                         Zval::Obj(o) => vm.object_to_array(&o, false),
                         other => ZArray::from_list(vec![other.clone()]),
                     };
-                    match v.deref() {
-                        Zval::Arr(sa) => merge_recursive(vm, &mut target, &sa),
-                        other => {
-                            target.push(other);
+                    // array.c:4113: an object source is converted first
+                    let src_arr = match v.deref() {
+                        Zval::Arr(sa) => Some(sa),
+                        Zval::Obj(o) => Some(Rc::new(vm.object_to_array(&o, false))),
+                        _ => None,
+                    };
+                    match src_arr {
+                        Some(sa) => {
+                            seen.extend(id);
+                            let ok = merge_recursive(vm, &mut target, &sa, seen);
+                            if id.is_some() {
+                                seen.pop();
+                            }
+                            if !ok {
+                                return false;
+                            }
+                        }
+                        None => {
+                            target.push(v.deref());
                         }
                     }
                     dst.set(k.clone(), Zval::arr(target));
@@ -197,13 +222,17 @@ fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray) {
             }
         }
     }
+    true
 }
 
 fn array_merge_recursive(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut out = ZArray::new();
+    let mut seen = Vec::new();
     for a in args.iter() {
         if let Zval::Arr(a) = a.deref() {
-            merge_recursive(vm, &mut out, &a);
+            if !merge_recursive(vm, &mut out, &a, &mut seen) {
+                return Zval::Null;
+            }
         }
     }
     Zval::arr(out)
