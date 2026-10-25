@@ -1990,7 +1990,11 @@ fn set_op(
                 .invoke_call(clone_call(c), vec![x.clone(), y.clone()])
                 .map(|r| vm.to_long_cast(&r) == 0)
                 .unwrap_or(false),
-            None => vm.zval_to_bytes_silent(x) == vm.zval_to_bytes_silent(y),
+            // string_compare_function: zval_get_tmp_string warns for arrays
+            None => match (vm.to_zstr(x), vm.to_zstr(y)) {
+                (Some(a), Some(b)) => a.as_bytes() == b.as_bytes(),
+                _ => false,
+            },
         }
     };
     let mut eq_key = |vm: &mut Vm, x: &Key, y: &Key| -> bool {
@@ -2013,7 +2017,10 @@ fn set_op(
                 match other.get(k) {
                     Some(ov) => {
                         let ov = ov.deref();
-                        vm.zval_to_bytes_silent(&ov) == vm.zval_to_bytes_silent(&v)
+                        match (vm.to_zstr(&ov), vm.to_zstr(&v)) {
+                            (Some(a), Some(b)) => a.as_bytes() == b.as_bytes(),
+                            _ => false,
+                        }
                     }
                     None => false,
                 }
