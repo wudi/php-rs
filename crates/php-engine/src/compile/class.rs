@@ -543,7 +543,7 @@ impl<'e> Compiler<'e> {
                             func_name,
                             String::from_utf8_lossy(&p.name)
                         ),
-                        line,
+                        p.line,
                     );
                 }
                 if td.is_void() {
@@ -1484,6 +1484,7 @@ impl<'e> Compiler<'e> {
                         name: b"value".to_vec(),
                         default: None,
                         hooks: None,
+                        line: 0,
                     }],
                 }
             } else {

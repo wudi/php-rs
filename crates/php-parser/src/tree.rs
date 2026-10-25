@@ -1294,6 +1294,7 @@ fn parameter(ctx: &Ctx, n: &PNode) -> Param {
         name,
         default,
         hooks,
+        line: ctx.line_of(&c[4]),
     }
 }
 

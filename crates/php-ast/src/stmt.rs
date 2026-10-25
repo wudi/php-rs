@@ -61,6 +61,8 @@ pub struct Param {
     pub name: Bytes,
     pub default: Option<Expr>,
     pub hooks: Option<Vec<PropertyHook>>,
+    /// line the parameter is declared on (compile-time diagnostics)
+    pub line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
