@@ -297,7 +297,11 @@ impl ZArray {
         // them, but positions of live elements keep their relative order)
         let had_holes = self.n_live as usize != self.data.len();
         if had_holes {
-            let ip_key = self.data.get(self.ip as usize).map(|b| b.key.clone());
+            // the pointer denotes a live element, not the hole it may sit on
+            let ip_key = self
+                .data
+                .get(self.valid_pos(self.ip as usize))
+                .map(|b| b.key.clone());
             self.data.retain(|b| !b.val.is_undef());
             self.generation = self.generation.wrapping_add(1);
             self.ip = match ip_key {

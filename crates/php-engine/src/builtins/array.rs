@@ -2564,6 +2564,13 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
         if t == b"GLOBALS" {
+            // array.c:2030: an existing $GLOBALS is skipped without counting;
+            // a missing one is added like any other variable, and counts
+            if vm.var_get(fi, &t).is_none() {
+                let slot: *mut Zval = vm.var_slot(fi, &t);
+                vm.assign_to_slot(slot, v.deref());
+                n += 1;
+            }
             continue;
         }
         if refs {
