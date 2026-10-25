@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::class::{ClassConst, ClassEntry, ClassId, PropInfo, cflags};
+use crate::class::{ClassConst, ClassEntry, PropInfo, cflags};
 use crate::func::{AttrDecl, Func, FuncBody, acc};
 use crate::object::{Extra, ZObj};
 use crate::types::{TypeClass, TypeDecl, mask};
