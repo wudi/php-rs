@@ -11,6 +11,16 @@ use crate::vm::fmt;
 use crate::vm::objects::{mangle_prop_name, unmangle};
 use crate::zval::{ZStr, Zval};
 
+/// `zobj->ce->name` as `%s` prints it: an anonymous class name carries the
+/// declaration site after a NUL byte, which ends the string.
+pub(crate) fn display_class_name(o: &ZObj) -> &[u8] {
+    let n = o.class_name();
+    match n.iter().position(|&c| c == 0) {
+        Some(p) => &n[..p],
+        None => n,
+    }
+}
+
 /// Debug view of an object's properties: (key, value, typed-uninit type string).
 pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
     if let Some(f) = o.ce().magic.debug_info.clone() {
@@ -181,7 +191,7 @@ fn var_dump_into(
             let prefix = super::lazy::var_dump_prefix(o);
             out.extend_from_slice(prefix.as_bytes());
             out.extend_from_slice(b"object(");
-            out.extend_from_slice(o.class_name());
+            out.extend_from_slice(display_class_name(o));
             out.extend_from_slice(format!(")#{} ({}) {{\n", o.handle(), count).as_bytes());
             for (k, val, uninit) in props {
                 pad(out, level + 1);
@@ -613,7 +623,7 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
         Zval::Obj(o) => {
             let props = debug_props(vm, o);
             out.extend_from_slice(b"object(");
-            out.extend_from_slice(o.class_name());
+            out.extend_from_slice(display_class_name(o));
             out.extend_from_slice(
                 format!(
                     ")#{} ({}) refcount({}){{\n",

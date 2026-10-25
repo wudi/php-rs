@@ -603,6 +603,28 @@ fn gen_this(vm: &Vm) -> ZObj {
     vm.this().unwrap()
 }
 
+/// `Generator::__debugInfo`: the function name, `Class::method` when scoped.
+fn gen_debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let g = gen_this(vm);
+    let Some(f) = Vm::gen_func(&g) else {
+        return Zval::arr(ZArray::new());
+    };
+    let name = match f.scope {
+        Some(id) => format!(
+            "{}::{}",
+            crate::class::class_by_id(id).name.to_string_lossy(),
+            f.name.to_string_lossy()
+        ),
+        None => f.name.to_string_lossy(),
+    };
+    let mut a = ZArray::new();
+    a.set(
+        Key::from("function"),
+        Zval::Str(ZStr::new(name.into_bytes())),
+    );
+    Zval::arr(a)
+}
+
 fn gen_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let g = gen_this(vm);
     vm.gen_ensure_initialized(&g);
@@ -707,6 +729,7 @@ pub static GENERATOR: BuiltinClass = BuiltinClass {
         ("send", gen_send),
         ("throw", gen_throw),
         ("getreturn", gen_get_return),
+        ("__debuginfo", gen_debug_info),
     ],
     create: None,
     no_new: true,

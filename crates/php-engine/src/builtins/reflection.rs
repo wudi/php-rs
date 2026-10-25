@@ -4918,18 +4918,55 @@ fn rgen_get_this(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
+/// `REFLECTION_CHECK_VALID_GENERATOR`: a closed generator has no execute_data.
+fn rgen_open(vm: &mut Vm) -> Option<ZObj> {
+    let g = data(&this(vm), |d| d.obj.clone())?;
+    if Vm::gen_state(&g) == crate::vm::generator::GenState::Finished {
+        vm.throw_error(
+            "ReflectionException",
+            "Cannot fetch information from a closed Generator",
+        );
+        return None;
+    }
+    Some(g)
+}
 fn rgen_get_executing_generator(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    let _ = vm;
-    Zval::Null
+    match rgen_open(vm) {
+        Some(g) => Zval::Obj(Vm::gen_innermost(&g)),
+        None => Zval::Null,
+    }
 }
 fn rgen_get_executing_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    Zval::Long(0)
+    match rgen_open(vm) {
+        // `generator->execute_data->opline->lineno`
+        Some(g) => match Vm::gen_stack(vm, &g).first() {
+            Some(f) => Zval::Long(f.line() as i64),
+            None => Zval::Null,
+        },
+        None => Zval::Null,
+    }
 }
 fn rgen_get_executing_file(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    Zval::Str(ZStr::new(Vec::new()))
+    match rgen_open(vm) {
+        Some(g) => match Vm::gen_stack(vm, &g).first().and_then(|f| f.oa.clone()) {
+            Some(oa) => Zval::Str(oa.filename.clone()),
+            None => Zval::Null,
+        },
+        None => Zval::Null,
+    }
 }
-fn rgen_get_trace(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    Zval::arr(ZArray::new())
+fn rgen_get_trace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let opts = if has_arg(args, 0) {
+        crate::vm::ops::to_long(&arg(args, 0))
+    } else {
+        1
+    };
+    let Some(g) = rgen_open(vm) else {
+        return Zval::Null;
+    };
+    // the current generator's frame, then each `yield from` parent's caller
+    let stack = Vm::gen_stack(vm, &g);
+    Zval::arr(vm.debug_backtrace_from(&stack, opts & 1 != 0, opts & 2 != 0))
 }
 
 fn rconst_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -5130,6 +5167,72 @@ fn rfib_get_fiber(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     data(&this(vm), |d| d.obj.clone())
         .map(Zval::Obj)
         .unwrap_or(Zval::Null)
+}
+/// `REFLECTION_CHECK_VALID_FIBER`.
+fn rfib_open(vm: &mut Vm) -> Option<ZObj> {
+    use crate::builtins::fiber::Status;
+    let f = data(&this(vm), |d| d.obj.clone())?;
+    if matches!(
+        crate::builtins::fiber::fiber_status(&f),
+        Status::Init | Status::Dead
+    ) {
+        vm.throw_error(
+            "Error",
+            "Cannot fetch information from a fiber that has not been started or is terminated",
+        );
+        return None;
+    }
+    Some(f)
+}
+fn rfib_get_trace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let opts = if has_arg(args, 0) {
+        crate::vm::ops::to_long(&arg(args, 0))
+    } else {
+        1
+    };
+    let Some(f) = rfib_open(vm) else {
+        return Zval::Null;
+    };
+    let stack = crate::builtins::fiber::fiber_frames(vm, &f);
+    Zval::arr(vm.debug_backtrace_from(&stack, opts & 1 != 0, opts & 2 != 0))
+}
+/// `fiber->execute_data->prev_execute_data`, skipping non-user frames: the
+/// frame below the innermost one that runs user code.
+fn rfib_prev_user(vm: &Vm, f: &ZObj) -> Option<crate::vm::Frame> {
+    let stack = crate::builtins::fiber::fiber_frames(vm, f);
+    stack.iter().rev().skip(1).find(|fr| fr.is_user()).cloned()
+}
+fn rfib_get_executing_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(f) = rfib_open(vm) else {
+        return Zval::Null;
+    };
+    match rfib_prev_user(vm, &f) {
+        Some(fr) => Zval::Long(fr.line() as i64),
+        None => Zval::Null,
+    }
+}
+fn rfib_get_executing_file(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    let Some(f) = rfib_open(vm) else {
+        return Zval::Null;
+    };
+    match rfib_prev_user(vm, &f).and_then(|fr| fr.oa.clone()) {
+        Some(oa) => Zval::Str(oa.filename.clone()),
+        None => Zval::Null,
+    }
+}
+fn rfib_get_callable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    use crate::builtins::fiber::Status;
+    let Some(f) = data(&this(vm), |d| d.obj.clone()) else {
+        return Zval::Null;
+    };
+    if crate::builtins::fiber::fiber_status(&f) == Status::Dead {
+        vm.throw_error(
+            "Error",
+            "Cannot fetch the callable from a fiber that has terminated",
+        );
+        return Zval::Null;
+    }
+    crate::builtins::fiber::fiber_callable(&f)
 }
 
 fn rconst_get_short_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -5358,6 +5461,10 @@ pub static REFLECTION_FIBER: BuiltinClass = BuiltinClass {
     methods: &[
         ("__construct", rfib_construct),
         ("getfiber", rfib_get_fiber),
+        ("gettrace", rfib_get_trace),
+        ("getexecutingline", rfib_get_executing_line),
+        ("getexecutingfile", rfib_get_executing_file),
+        ("getcallable", rfib_get_callable),
     ],
     create: Some(create),
     no_new: false,

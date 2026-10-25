@@ -352,6 +352,21 @@ impl Vm {
         out
     }
 
+    /// `zend_fetch_debug_backtrace` over an explicit stack: `stack` replaces
+    /// the live frames (ReflectionFiber / ReflectionGenerator).
+    pub fn debug_backtrace_from(
+        &mut self,
+        stack: &[crate::vm::Frame],
+        provide_object: bool,
+        ignore_args: bool,
+    ) -> ZArray {
+        let saved = std::mem::take(&mut self.frames);
+        self.frames = stack.to_vec();
+        let out = self.debug_backtrace_inner(0, provide_object, ignore_args);
+        self.frames = saved;
+        out
+    }
+
     fn debug_backtrace_inner(
         &mut self,
         skip: usize,

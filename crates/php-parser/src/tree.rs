@@ -2880,6 +2880,8 @@ fn callable_variable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
                 let nullsafe = ctx.is_kw(&c[1], "?->");
                 let name = property_name(ctx, &c[2]);
                 let args = argument_list_node(ctx, &c[3]);
+                // `->` binds to its own line, not the object's
+                let line = ctx.line_of(&c[1]);
                 match (nullsafe, args) {
                     (false, None) => expr(ExprKind::MethodCall(boxed(base), name, None), line),
                     (true, None) => {

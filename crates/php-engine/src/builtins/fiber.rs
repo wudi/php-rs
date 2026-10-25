@@ -41,6 +41,8 @@ type Co = Coroutine<Transfer, Transfer, Transfer, DefaultStack>;
 pub struct FiberData {
     status: Status,
     call: Option<Call>,
+    /// `fci.function_name`: what `ReflectionFiber::getCallable` returns
+    callable: Zval,
     constructed: bool,
     co: Option<Co>,
     yielder: *const Yielder<Transfer, Transfer>,
@@ -71,6 +73,7 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(FiberData {
         status: Status::Init,
         call: None,
+        callable: Zval::Null,
         constructed: false,
         co: None,
         yielder: std::ptr::null(),
@@ -126,6 +129,7 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     with_fiber(&o, |f| {
         f.call = Some(call);
+        f.callable = cb.deref();
         f.constructed = true;
     });
     Zval::Null
@@ -222,6 +226,8 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let vm_ptr: *mut Vm = vm;
     let weak = o.downgrade();
+    // `Fiber::start()`'s call site: the fiber's bottom frame links to it
+    let start_line = vm.frames.last().map(|f| f.line()).unwrap_or(0);
     let co = Co::with_stack(
         stack,
         move |yielder: &Yielder<Transfer, Transfer>, _input: Transfer| {
@@ -235,6 +241,7 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
             let mut entry = Frame::new(vm.dummy_func(), None);
             entry.flags |= fflags::INTERNAL | fflags::FIBER_ENTRY;
+            entry.call_line = start_line;
             vm.frames.push(entry);
             let r = vm.invoke_call(call, args);
             if vm
@@ -453,6 +460,49 @@ pub static FIBER: BuiltinClass = BuiltinClass {
 
 pub static FIBER_ERROR: BuiltinClass =
     BuiltinClass::new("fibererror", &[("__construct", fiber_error_construct)]);
+
+/// `ReflectionFiber` accessors: status, the callable and the suspended
+/// frames (`fiber->stack_bottom`, i.e. everything above the resumer).
+pub fn fiber_status(o: &ZObj) -> Status {
+    status(o)
+}
+
+pub fn fiber_callable(o: &ZObj) -> Zval {
+    with_fiber(o, |f| f.callable.clone()).unwrap_or(Zval::Null)
+}
+
+/// The fiber's frames (`fiber->stack_bottom` upward), outermost first. A
+/// running fiber keeps them on the shared VM stack: they start after its own
+/// entry frame, and an ancestor fiber also owns the frames of the fibers
+/// running inside it.
+pub fn fiber_frames(vm: &Vm, o: &ZObj) -> Vec<Frame> {
+    if let Some(i) = vm.ext.fiber_chain.iter().position(|a| ZObj::ptr_eq(a, o)) {
+        let last = i + 1 == vm.ext.fiber_chain.len();
+        // a fiber running inside this one parked this fiber's frames as its
+        // resumer frames, entry frame first
+        let mut frames = if last {
+            vm.frames.iter().skip(1).cloned().collect::<Vec<_>>()
+        } else {
+            let inner = vm.ext.fiber_chain[i + 1].clone();
+            with_fiber(&inner, |f| f.caller_frames.clone()).unwrap_or_default()
+        };
+        if !last {
+            // the entry frame is `Fiber::start`'s caller; a backtrace reports
+            // its line from the calling op (`zend_fiber->fci` has no opline)
+            if frames
+                .first()
+                .is_some_and(|f| f.flags & fflags::FIBER_ENTRY != 0)
+            {
+                let entry = frames.remove(0);
+                if let Some(f) = frames.first_mut() {
+                    f.call_line = entry.call_line;
+                }
+            }
+        }
+        return frames;
+    }
+    with_fiber(o, |f| f.saved_frames.clone()).unwrap_or_default()
+}
 
 /// Temporarily rebuild the logical call stack (resumer frames below each
 /// running fiber's frames) for backtraces. Returns what `unsplice` needs.
