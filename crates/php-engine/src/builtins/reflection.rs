@@ -2272,28 +2272,57 @@ fn rprop_is_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 fn rprop_is_initialized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(p) = get_prop(&this(vm)) else {
-        return Zval::Bool(false);
-    };
-    if p.is_static() {
-        let ce = crate::class::class_by_id(p.ce);
-        if !vm.init_statics(&ce) {
-            return Zval::Null;
+    let p = get_prop(&this(vm));
+    if let Some(p) = &p {
+        if p.is_static() {
+            let ce = crate::class::class_by_id(p.ce);
+            if !vm.init_statics(&ce) {
+                return Zval::Null;
+            }
+            return Zval::Bool(
+                ce.statics
+                    .get(p.slot as usize)
+                    .is_some_and(|c| !c.borrow().is_undef()),
+            );
         }
-        return Zval::Bool(
-            ce.statics
-                .get(p.slot as usize)
-                .is_some_and(|c| !c.borrow().is_undef()),
-        );
     }
     if !has_arg(args, 0) {
         vm.arg_type_error(1, "must be provided for instance properties");
         return Zval::Null;
     }
-    let Some(o) = prop_object(vm, args, 0) else {
+    let Zval::Obj(o) = arg(args, 0) else {
+        vm.arg_error(
+            "TypeError",
+            1,
+            &format!(
+                "must be of type object, {} given",
+                zval_type_name(&arg(args, 0))
+            ),
+        );
         return Zval::Null;
     };
     let name = prop_ref_name(&this(vm)).unwrap_or_default();
+    // `instanceof_function(Z_OBJCE_P(object), ref->prop ? ref->prop->ce : intern->ce)`
+    let decl = p
+        .as_ref()
+        .map(|p| p.ce)
+        .or_else(|| get_class(&this(vm)).map(|c| c.id));
+    if decl.is_some_and(|id| !o.ce().instance_of(&crate::class::class_by_id(id))) {
+        vm.throw_error(
+            "ReflectionException",
+            "Given object is not an instance of the class this property was declared in",
+        );
+        return Zval::Null;
+    }
+    if p.is_none() {
+        // a dynamic property has no slot: `has_property`
+        return Zval::Bool(
+            o.dyn_props
+                .borrow()
+                .as_ref()
+                .is_some_and(|d| d.get_str(&name).is_some()),
+        );
+    }
     let Some(p) = effective_prop(vm, &name, &o) else {
         return Zval::Bool(false);
     };
