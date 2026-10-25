@@ -341,6 +341,8 @@ pub struct StaticVarDecl {
     pub name: ZStr,
     /// Constant initializer (None = null or a runtime initializer).
     pub init: Option<CExpr>,
+    /// bound by `use()`/arrow-fn capture rather than `static $x`
+    pub bound: bool,
 }
 
 /// Compiled code for a function, method, closure or file.

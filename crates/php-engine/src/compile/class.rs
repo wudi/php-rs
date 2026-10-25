@@ -543,7 +543,7 @@ impl<'e> Compiler<'e> {
                             func_name,
                             String::from_utf8_lossy(&p.name)
                         ),
-                        line,
+                        p.line,
                     );
                 }
                 if td.is_void() {
@@ -719,7 +719,7 @@ impl<'e> Compiler<'e> {
                     default,
                     hooks,
                     attrs: attrs.clone(),
-                    doc: None,
+                    doc: p.doc.as_ref().map(|d| ZStr::from_slice(d)),
                     line,
                 });
             }
@@ -867,6 +867,7 @@ impl<'e> Compiler<'e> {
                 self.cur().statics.push(crate::opcode::StaticVarDecl {
                     name: u.clone(),
                     init: None,
+                    bound: true,
                 });
                 let flags = if kind == FnKind::Arrow {
                     super::stmt::STATIC_BIND_IMPLICIT
@@ -1102,7 +1103,7 @@ impl<'e> Compiler<'e> {
             &mut promoted,
             &uses,
             None,
-            None,
+            c.doc.as_deref(),
         )?;
         f.flags |= acc::CLOSURE | attrs_flags(&attrs);
         if c.is_static {
@@ -1157,7 +1158,7 @@ impl<'e> Compiler<'e> {
             &mut promoted,
             &uses,
             Some(&a.body),
-            None,
+            a.doc.as_deref(),
         )?;
         f.flags |= acc::CLOSURE | attrs_flags(&attrs);
         if a.is_static {
@@ -1483,6 +1484,8 @@ impl<'e> Compiler<'e> {
                         name: b"value".to_vec(),
                         default: None,
                         hooks: None,
+                        doc: None,
+                        line: 0,
                     }],
                 }
             } else {

@@ -41,6 +41,17 @@ impl Vm {
 
     pub fn new_closure(&mut self, data: ClosureData) -> ZObj {
         let ce = self.closure_ce();
+        // `zend_create_closure_ex` copies the function and sets CLOSURE on the
+        // copy, so every Closure object's body carries it
+        let mut f = (*data.func).clone();
+        f.flags |= acc::CLOSURE;
+        if data.fake {
+            f.flags |= acc::FAKE_CLOSURE;
+        }
+        let data = ClosureData {
+            func: Rc::new(f),
+            ..data
+        };
         ZObj::new(ce, Vec::new(), Extra::Closure(Box::new(data)))
     }
 

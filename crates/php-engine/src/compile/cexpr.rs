@@ -3,7 +3,7 @@
 use php_ast::{ArraySyntax, Expr, ExprKind, MagicConst, MemberName, NameKind, UnaryOp};
 
 use super::{CResult, Compiler, FnKind, err};
-use crate::constexpr::{CArrayItem, CClass, CExpr};
+use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
 use crate::zval::{ZStr, Zval};
 
 const INVALID: &str = "Constant expression contains invalid operations";
@@ -79,6 +79,19 @@ impl<'e> Compiler<'e> {
         }
     }
 
+    /// `zend_compile_const_expr_class_const` rewrites the name node and marks
+    /// it `ZEND_NAME_FQ` whenever resolution changed the spelling, so the
+    /// export prints a leading `\`.
+    fn name_attr(n: &php_ast::Name, resolved: &ZStr) -> NameAttr {
+        if n.kind == NameKind::FullyQualified || resolved.as_bytes() != n.text {
+            NameAttr::Fq
+        } else if n.kind == NameKind::Relative {
+            NameAttr::Relative
+        } else {
+            NameAttr::NotFq
+        }
+    }
+
     fn cclass(&mut self, c: &Expr, line: u32, what: &str) -> CResult<CClass> {
         match &c.kind {
             ExprKind::Name(n) => {
@@ -101,7 +114,11 @@ impl<'e> Compiler<'e> {
                         _ => {}
                     }
                 }
-                Ok(CClass::Named(self.resolve_class_name(n, line)?))
+                let name = self.resolve_class_name(n, line)?;
+                Ok(CClass::Named {
+                    attr: Self::name_attr(n, &name),
+                    name,
+                })
             }
             _ => {
                 let _ = what;
@@ -175,7 +192,7 @@ impl<'e> Compiler<'e> {
                             _ => self.cclass(c, line, "class")?,
                         };
                         return Ok(match cc {
-                            CClass::Named(n) => CExpr::Lit(Zval::Str(n)),
+                            CClass::Named { name, .. } => CExpr::Lit(Zval::Str(name)),
                             CClass::SelfRef => match self.class_ctx.last() {
                                 Some(ctx)
                                     if !ctx.is_trait
@@ -196,7 +213,7 @@ impl<'e> Compiler<'e> {
                 // the name a const-expr error prints: `self`/`parent` verbatim,
                 // otherwise the resolved class name (zend_compile.c:11344)
                 let src = match (&class, &c.kind) {
-                    (CClass::Named(n), _) => n.clone(),
+                    (CClass::Named { name, .. }, _) => name.clone(),
                     (_, ExprKind::Name(nm)) => ZStr::from_slice(&nm.text),
                     _ => ZStr::empty(),
                 };
@@ -286,10 +303,19 @@ impl<'e> Compiler<'e> {
                                 }
                                 b"self" => CClass::SelfRef,
                                 b"parent" => CClass::Parent,
-                                _ => CClass::Named(self.resolve_class_name(n, line)?),
+                                _ => CClass::Named {
+                                    attr: NameAttr::NotFq,
+                                    name: self.resolve_class_name(n, line)?,
+                                },
                             }
                         } else {
-                            CClass::Named(self.resolve_class_name(n, line)?)
+                            {
+                                let name = self.resolve_class_name(n, line)?;
+                                CClass::Named {
+                                    attr: Self::name_attr(n, &name),
+                                    name,
+                                }
+                            }
                         }
                     }
                     _ => return err("Cannot use dynamic class name in constant expression", line),

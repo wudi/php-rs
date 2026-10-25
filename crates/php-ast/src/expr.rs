@@ -135,6 +135,8 @@ pub struct Closure {
     pub return_type: Option<Type>,
     pub body: Vec<Stmt>,
     pub attrs: Vec<Attribute>,
+    /// `decl->doc_comment` (`backup_doc_comment` after the `function` keyword)
+    pub doc: Option<Bytes>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -145,6 +147,8 @@ pub struct ArrowFn {
     pub return_type: Option<Type>,
     pub body: Box<Expr>,
     pub attrs: Vec<Attribute>,
+    /// `decl->doc_comment` (`backup_doc_comment` after the `fn` keyword)
+    pub doc: Option<Bytes>,
 }
 
 #[derive(Clone, PartialEq, Debug)]

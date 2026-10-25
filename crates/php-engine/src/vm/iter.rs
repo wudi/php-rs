@@ -9,6 +9,7 @@ use crate::object::{IterHandle, ZObj};
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::{ZRef, ZStr, Zval};
 
+#[derive(Clone)]
 pub enum FeIter {
     /// by-value over an array snapshot
     Arr { arr: Rc<ZArray>, pos: usize },

@@ -300,9 +300,22 @@ impl IterHandle {
     }
 }
 
+/// A handle-free token: a cloned `Frame` (reflection traces) never advances
+/// the iterator, so it must not release a store slot it does not own.
+const DETACHED: u32 = u32::MAX;
+
+impl Clone for IterHandle {
+    fn clone(&self) -> IterHandle {
+        IterHandle(DETACHED)
+    }
+}
+
 impl Drop for IterHandle {
     fn drop(&mut self) {
         let h = self.0;
+        if h == DETACHED {
+            return;
+        }
         let _ = STORE.try_with(|s| {
             if let Ok(mut s) = s.try_borrow_mut() {
                 s.free.push(h);

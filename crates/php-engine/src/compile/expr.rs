@@ -448,6 +448,7 @@ impl<'e> Compiler<'e> {
             ExprKind::YieldFrom(a) => {
                 self.check_yield_allowed(line)?;
                 let v = self.compile_expr(a)?;
+                self.line = line;
                 Ok(self.emit_tmp(Opcode::YieldFrom, v, Operand::Unused))
             }
             ExprKind::Match(subject, arms) => self.compile_match(subject, arms, line),

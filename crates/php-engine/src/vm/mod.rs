@@ -63,6 +63,7 @@ pub mod fflags {
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.
+#[derive(Clone)]
 pub struct Call {
     pub func: Rc<Func>,
     pub this: Option<ZObj>,
@@ -98,13 +99,14 @@ impl Call {
 }
 
 /// A write-path segment (FETCH_DIM_W / FETCH_OBJ_W chain).
+#[derive(Clone)]
 pub enum Seg {
     /// `[key]`, `None` = append
     Dim(Option<Zval>),
     Obj(Zval),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub enum PathBase {
     #[default]
     None,
@@ -119,12 +121,15 @@ pub enum PathBase {
     Global(ZStr),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Path {
     pub base: PathBase,
     pub segs: Vec<Seg>,
 }
 
+/// A cloned frame is a backtrace snapshot (fiber/reflection), never resumed:
+/// its foreach iterators keep the objects but drop their store handles.
+#[derive(Clone)]
 pub struct Frame {
     pub func: Rc<Func>,
     pub oa: Option<Rc<OpArray>>,
@@ -154,6 +159,10 @@ pub struct Frame {
     /// `$this` of a constructor frame: if the ctor throws, Zend calls
     /// `zend_object_store_ctor_failed` so the destructor is skipped.
     pub ctor_this: Option<ZObj>,
+    /// `execute_data->prev_execute_data` of a synthetic frame: the caller the
+    /// backtrace continues with (ReflectionGenerator splices a saved stack in
+    /// after the current generator's frame).
+    pub prev: Option<Box<Frame>>,
     /// ZEND_LIVE_NEW ranges this frame keeps: the slot holding an object
     /// whose constructor has not returned yet, and the ip the range ends at.
     /// An exception inside that range releases the object with
@@ -186,6 +195,7 @@ impl Frame {
             sym: None,
             closure: None,
             generator: None,
+            prev: None,
             iters: Vec::new(),
             named_extra: None,
             call_line: 0,

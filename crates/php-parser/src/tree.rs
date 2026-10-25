@@ -97,18 +97,55 @@ impl<'a> Ctx<'a> {
     /// `/** d */ $x = 1; function f() {}` still gives `f` the comment, while
     /// `/** d */ const A = 1; function f() {}` gives it to `A`.
     fn doc_before(&self, at: usize, in_class: bool) -> Option<Bytes> {
-        let i = self.tokens.partition_point(|t| t.start < at);
-        let d = self.tokens[..i]
-            .iter()
-            .rfind(|t| t.kind == php_lexer::TokenKind::DocComment)?;
-        let start = self.tokens[..i].iter().rposition(|t| t.start == d.start)?;
-        // commas and brackets inside an attribute group are not separators
-        let mut attr = 0usize;
-        for t in &self.tokens[start + 1..] {
+        // `attribute: T_ATTRIBUTE backup_doc_comment attribute_group ... ']'
+        // { CG(doc_comment) = $2; }`: `#[` saves the pending comment and clears
+        // it, so a declaration after the group sees the comment before `#[`
+        // while a closure inside the group sees only the group's own. A group
+        // is opaque: its braces and commas do not separate a declaration.
+        let mut groups = Vec::new();
+        let mut depth = 0usize;
+        let mut gstart = 0usize;
+        for t in &self.tokens {
             match t.kind {
-                php_lexer::TokenKind::Attribute => attr += 1,
-                php_lexer::TokenKind::Char(b'[') if attr > 0 => attr += 1,
-                php_lexer::TokenKind::Char(b']') if attr > 0 => attr -= 1,
+                php_lexer::TokenKind::Attribute if depth == 0 => {
+                    depth = 1;
+                    gstart = t.start;
+                }
+                php_lexer::TokenKind::Char(b'[') if depth > 0 => depth += 1,
+                php_lexer::TokenKind::Char(b']') if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        groups.push((gstart, t.end));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let enclosing = groups.iter().rev().find(|&&(s, e)| s < at && at < e);
+        let vis: Vec<&php_lexer::Token> = self
+            .tokens
+            .iter()
+            .filter(|t| match enclosing {
+                Some(&(s, e)) => t.start >= s && t.end <= e,
+                None => !groups.iter().any(|&(s, e)| t.start >= s && t.end <= e),
+            })
+            .collect();
+        let seen = vis.partition_point(|t| t.start < at);
+        let pos = vis[..seen]
+            .iter()
+            .rposition(|t| t.kind == php_lexer::TokenKind::DocComment)?;
+        let start = vis[pos];
+        let sep = |t: &&php_lexer::Token| {
+            matches!(
+                t.kind,
+                php_lexer::TokenKind::Char(b';' | b'{' | b'}' | b',')
+            )
+        };
+        let mut nest = 0usize;
+        for t in &vis[pos + 1..] {
+            match t.kind {
+                php_lexer::TokenKind::Char(b'(' | b'[') => nest += 1,
+                php_lexer::TokenKind::Char(b')' | b']') => nest = nest.saturating_sub(1),
                 _ => {}
             }
             if matches!(
@@ -119,7 +156,7 @@ impl<'a> Ctx<'a> {
             }
             // a `,` in a declaration list (`public $a, $b;`) means an earlier
             // element already took the comment
-            if attr == 0 && t.kind == php_lexer::TokenKind::Char(b',') {
+            if nest == 0 && t.kind == php_lexer::TokenKind::Char(b',') {
                 return None;
             }
             let consumer = matches!(
@@ -138,14 +175,8 @@ impl<'a> Ctx<'a> {
             }
             // a consumer before `at` is this declaration's own keyword
             // (`const A = 1`) only if nothing separated it from `at`
-            let same = t.start >= at
-                || !self.tokens[start + 1..i].iter().any(|x| {
-                    matches!(
-                        x.kind,
-                        php_lexer::TokenKind::Char(b';' | b'{' | b'}' | b',')
-                    )
-                });
-            return same.then(|| self.src[d.start..d.end].to_vec());
+            let same = t.start >= at || !vis[pos + 1..seen].iter().any(sep);
+            return same.then(|| self.src[start.start..start.end].to_vec());
         }
         None
     }
@@ -1285,6 +1316,9 @@ fn parameter(ctx: &Ctx, n: &PNode) -> Param {
             }
         }
     }
+    // `T_VARIABLE backup_doc_comment`: the comment before `=` is the
+    // promoted property's
+    let doc = ctx.doc_before(var_end(ctx, &c[4]), true);
     Param {
         attrs: Vec::new(),
         modifiers,
@@ -1294,7 +1328,14 @@ fn parameter(ctx: &Ctx, n: &PNode) -> Param {
         name,
         default,
         hooks,
+        doc,
+        line: ctx.line_of(&c[4]),
     }
+}
+
+/// Byte offset just past a node's last terminal.
+fn var_end(ctx: &Ctx, n: &PNode) -> usize {
+    last_tok(n).map_or(0, |l| crate::lexeme_span(l).end())
 }
 
 fn property_hook_list(ctx: &Ctx, n: &PNode) -> Vec<PropertyHook> {
@@ -1964,6 +2005,9 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                 expr(ExprKind::Yield(Some(boxed(v)), Some(boxed(k))), line)
             }
             (t, 2) if is_yield_from(t) => {
+                // the YIELD_FROM opcode takes `CG(zend_lineno)` after the
+                // operand is compiled, i.e. the operand's last line
+                let line = ctx.end_line_of(&c[1]);
                 expr(ExprKind::YieldFrom(boxed(expr_node(ctx, &c[1]))), line)
             }
             (b"throw", 2) => expr(ExprKind::Throw(boxed(expr_node(ctx, &c[1]))), line),
@@ -2597,6 +2641,7 @@ fn inline_function(
     //   fn returns_ref backup_doc_comment '(' parameter_list ')' return_type T_DOUBLE_ARROW backup_fn_flags backup_lex_pos expr backup_fn_flags
     let c = children(n);
     let by_ref = returns_ref(ctx, &c[1]);
+    let doc = ctx.doc_before(ctx.line_byte(&c[3]), false);
     let params = parameter_list(ctx, &c[4]);
     if ctx.is_kw(&c[0], "fn") {
         // arrow function: find return_type, then the body expr
@@ -2615,6 +2660,7 @@ fn inline_function(
                 return_type,
                 body: boxed(body),
                 attrs,
+                doc,
             })),
             line,
         )
@@ -2634,6 +2680,7 @@ fn inline_function(
                 return_type,
                 body,
                 attrs,
+                doc,
             })),
             line,
         )
@@ -2880,6 +2927,8 @@ fn callable_variable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
                 let nullsafe = ctx.is_kw(&c[1], "?->");
                 let name = property_name(ctx, &c[2]);
                 let args = argument_list_node(ctx, &c[3]);
+                // `->` binds to its own line, not the object's
+                let line = ctx.line_of(&c[1]);
                 match (nullsafe, args) {
                     (false, None) => expr(ExprKind::MethodCall(boxed(base), name, None), line),
                     (true, None) => {

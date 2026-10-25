@@ -11,10 +11,18 @@ use crate::zval::{ZStr, Zval};
 
 #[derive(Clone, Debug)]
 pub enum CClass {
-    Named(ZStr),
+    Named { name: ZStr, attr: NameAttr },
     SelfRef,
     Parent,
     Static,
+}
+
+/// `zend_ast` name attribute (`ZEND_NAME_*`) kept for `zend_ast_export`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NameAttr {
+    NotFq,
+    Fq,
+    Relative,
 }
 
 #[derive(Clone, Debug)]

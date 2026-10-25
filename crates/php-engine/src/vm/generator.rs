@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::{Frame, Vm, fflags};
 use crate::array::{Key, ZArray};
 use crate::object::{Extra, ZObj};
-use crate::opcode::{Op, Operand};
+use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::Zval;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -42,6 +42,10 @@ pub struct GeneratorData {
     pub advanced: bool,
     /// returned normally (getReturn allowed)
     pub returned: bool,
+    /// the generator that `yield from`ed into this one (`node.parent`)
+    pub parent: Option<std::rc::Weak<crate::object::ZObject>>,
+    /// the generator this one delegates to (`node.child`)
+    pub child: Option<std::rc::Weak<crate::object::ZObject>>,
     /// ZEND_GENERATOR_FORCED_CLOSE: running finally blocks from the dtor
     pub forced_close: bool,
 }
@@ -79,6 +83,8 @@ impl Vm {
             delegate: None,
             advanced: false,
             returned: false,
+            parent: None,
+            child: None,
             forced_close: false,
         };
         let o = ZObj::new(ce, Vec::new(), Extra::Generator(Box::new(data)));
@@ -119,6 +125,18 @@ impl Vm {
             g.send_target
         })
         .unwrap();
+        // suspended inside YIELD_FROM: the stored ip is the next op, but Zend's
+        // opline points at the YIELD_FROM itself and resumes by re-polling the
+        // delegate
+        if with_gen(o, |g| g.delegate.is_some()).unwrap() {
+            let at = frame.ip as usize;
+            if let Some(oa) = &frame.oa
+                && at > 0
+                && matches!(oa.ops[at - 1].code, Opcode::YieldFrom)
+            {
+                frame.ip = at as u32 - 1;
+            }
+        }
         if let Some(v) = send {
             if let Operand::Tmp(i) | Operand::Cv(i) = target {
                 frame.slots[i as usize] = v;
@@ -157,6 +175,75 @@ impl Vm {
     /// The generator function and its bound `$this` (ReflectionGenerator).
     pub fn gen_func(o: &ZObj) -> Option<Rc<crate::func::Func>> {
         with_gen(o, |g| g.func.clone()).flatten()
+    }
+
+    /// `zend_generator_get_current`: follow `yield from` down to the innermost
+    /// generator that is currently suspended.
+    pub fn gen_innermost(o: &ZObj) -> ZObj {
+        let mut cur = o.clone();
+        for _ in 0..1000 {
+            // the child link survives while the delegate runs (the delegate
+            // itself is taken out of `delegate` during a resume)
+            let Some(next) =
+                with_gen(&cur, |g| g.child.as_ref().and_then(|w| w.upgrade())).flatten()
+            else {
+                break;
+            };
+            let next = ZObj::from_rc(next);
+            if Self::gen_state(&next) == GenState::Finished {
+                break;
+            }
+            cur = next;
+        }
+        cur
+    }
+
+    /// A generator's own frame: live on the stack while it runs, parked in the
+    /// generator while it is suspended (`generator->execute_data`).
+    fn gen_frame_of(vm: &Vm, g: &ZObj) -> Option<Frame> {
+        if let Some(f) = vm.frames.iter().find(|f| {
+            f.generator
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .is_some_and(|r| ZObj::ptr_eq(&ZObj::from_rc(r), g))
+        }) {
+            return Some(f.clone());
+        }
+        with_gen(g, |d| d.frame.as_ref().map(|f| (**f).clone())).flatten()
+    }
+
+    /// The generator's call stack, innermost frame first: each `yield from`
+    /// parent contributes the frame it suspended at
+    /// (`generator->execute_data->prev_execute_data`), ending with the root.
+    pub fn gen_stack(vm: &Vm, o: &ZObj) -> Vec<Frame> {
+        // `ReflectionGenerator::getTrace`: from the innermost delegate out to
+        // the reflected generator itself, outermost first (the VM's frame
+        // stack order).
+        let mut chain = Vec::new();
+        let mut cur = Self::gen_innermost(o);
+        for _ in 0..1000 {
+            let Some(frame) = Self::gen_frame_of(vm, &cur) else {
+                break;
+            };
+            let stop = ZObj::ptr_eq(&cur, o);
+            chain.push(frame);
+            if stop {
+                break;
+            }
+            let Some(parent) =
+                with_gen(&cur, |d| d.parent.as_ref().and_then(|w| w.upgrade())).flatten()
+            else {
+                break;
+            };
+            cur = ZObj::from_rc(parent);
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// `generator->execute_data`: the reflected generator's own frame.
+    pub fn gen_frame(vm: &Vm, o: &ZObj) -> Option<Frame> {
+        Self::gen_frame_of(vm, o)
     }
 
     pub fn gen_this(o: &ZObj) -> Option<ZObj> {
@@ -327,6 +414,8 @@ impl Vm {
             g.value = Zval::Null;
             g.key = Zval::Null;
             g.delegate = None;
+            g.child = None;
+            g.parent = None;
             g.frame.take()
         })
         .flatten();
@@ -371,6 +460,8 @@ impl Vm {
                 gd.value = Zval::Null;
                 gd.key = Zval::Null;
                 gd.delegate = None;
+                gd.child = None;
+                gd.parent = None;
             });
         }
         drop(f);
@@ -387,6 +478,8 @@ impl Vm {
                 gd.value = Zval::Null;
                 gd.key = Zval::Null;
                 gd.delegate = None;
+                gd.child = None;
+                gd.parent = None;
             });
         }
         drop(f);
@@ -435,6 +528,10 @@ impl Vm {
                     return;
                 }
             };
+            if let Delegate::Gen(inner) = &d {
+                with_gen(inner, |gd| gd.parent = Some(g.downgrade()));
+                with_gen(&g, |gd| gd.child = Some(inner.downgrade()));
+            }
             with_gen(&g, |gd| gd.delegate = Some(d));
         } else if let Operand::Tmp(_) = op.op1 {
             // operand was consumed on first execution
@@ -518,8 +615,9 @@ impl Vm {
             }
             Some((k, v)) => {
                 with_gen(&g, |gd| gd.delegate = d);
-                // re-execute this op on resume
-                self.frames[fi].ip = ip;
+                // `opline` stays on the YIELD_FROM op; `gen_resume` steps back
+                // onto it, so the stored ip is already the next op
+                self.frames[fi].ip = ip + 1;
                 let mut f = self.frames.pop().unwrap();
                 f.flags &= !fflags::NESTED;
                 with_gen(&g, |gd| {

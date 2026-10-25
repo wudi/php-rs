@@ -1161,9 +1161,11 @@ impl<'e> Compiler<'e> {
                 },
             };
             let idx = self.cur().statics.len() as u32;
-            self.cur()
-                .statics
-                .push(crate::opcode::StaticVarDecl { name, init });
+            self.cur().statics.push(crate::opcode::StaticVarDecl {
+                name,
+                init,
+                bound: false,
+            });
             match runtime {
                 None => {
                     self.emit_ext(

@@ -24,7 +24,7 @@ impl Vm {
         called: Option<&Rc<ClassEntry>>,
     ) -> Option<Rc<ClassEntry>> {
         match c {
-            CClass::Named(n) => self.lookup_class_or_error(n),
+            CClass::Named { name, .. } => self.lookup_class_or_error(name),
             CClass::SelfRef => match scope {
                 Some(s) => Some(s.clone()),
                 None => {
