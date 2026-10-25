@@ -1182,6 +1182,15 @@ fn array_fill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be greater than or equal to 0");
         return Zval::Null;
     }
+    // array.c:2809: a count past INT_MAX is refused before anything is built
+    if n > i32::MAX as i64 {
+        vm.arg_value_error(2, "is too large");
+        return Zval::Null;
+    }
+    if start > i64::MAX - n + 1 {
+        vm.plain_error("Cannot add element to the array as the next element is already occupied");
+        return Zval::Null;
+    }
     let v = arg(args, 2);
     let mut out = ZArray::new();
     for i in 0..n {
@@ -2662,7 +2671,15 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             continue;
         }
         if refs {
-            if let Some(r) = &by_ref_arr {
+            // array.c:1961: a by-value source still becomes a reference the
+            // symbol table alone holds
+            let Some(r) = &by_ref_arr else {
+                let slot: *mut Zval = vm.var_slot(fi, &t);
+                vm.assign_to_slot(slot, Zval::Ref(ZRef::new(v.deref())));
+                n += 1;
+                continue;
+            };
+            {
                 let er = {
                     let mut inner = r.borrow_mut();
                     let Zval::Arr(arr) = &mut *inner else {
