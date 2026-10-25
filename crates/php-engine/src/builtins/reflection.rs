@@ -1717,9 +1717,11 @@ fn rf_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let obj = data(&this(vm), |d| d.obj.clone());
     match obj {
-        Some(c) => vm
-            .call_method_func(c, f, args.to_vec())
-            .unwrap_or(Zval::Null),
+        // `get_closure` supplies the bound `$this`/scope, not the Closure object
+        Some(c) => match vm.closure_call(&c) {
+            Some(call) => vm.invoke_call(call, args.to_vec()).unwrap_or(Zval::Null),
+            None => Zval::Null,
+        },
         None => vm
             .invoke_call(Call::new(f), args.to_vec())
             .unwrap_or(Zval::Null),
