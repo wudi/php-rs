@@ -5,8 +5,8 @@ use std::rc::Rc;
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
+use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
-use crate::vm::{Call, Vm};
 use crate::zval::{ZRef, ZStr, Zval};
 
 fn arr(args: &[Zval], i: usize) -> Rc<ZArray> {
@@ -1977,164 +1977,6 @@ fn array_rand(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- set operations ----------------------------------------------------------------------------------
 
-/// `php_array_diff_key` (array.c:5455) and `php_array_intersect_key`
-/// (array.c:5511): walk the first array's keys, looking each up in the others.
-/// `data` adds the value check `zval_compare`; `cb` names the trailing user
-/// data callback instead (its argument index); neither is keys-only.
-fn key_scan(
-    vm: &mut Vm,
-    args: &mut [Zval],
-    intersect: bool,
-    data: bool,
-    cb: Option<usize>,
-) -> Zval {
-    let (nargs, cb) = match cb {
-        Some(_) => (args.len() - 1, Some(arg(args, args.len() - 1))),
-        None => (args.len(), None),
-    };
-    let mut arrays = Vec::new();
-    for (i, a) in args[..nargs].iter().enumerate() {
-        match a.deref() {
-            Zval::Arr(x) => arrays.push(x),
-            other => {
-                vm.type_error(format!(
-                    "{}(): Argument #{} must be of type array, {} given",
-                    vm.current_function_name(),
-                    i + 1,
-                    other.value_name()
-                ));
-                return Zval::Null;
-            }
-        }
-    }
-    // a user data callback is validated before the walk (Z_PARAM_FUNC)
-    let call = match &cb {
-        Some(c) => match prepare_cb(vm, c) {
-            Some(c) => Some(c),
-            None => {
-                vm.exception = None;
-                super::funcs::callback_type_error(vm, c, nargs + 1, false);
-                return Zval::Null;
-            }
-        },
-        None => None,
-    };
-    let first = arrays[0].clone();
-    let mut out = ZArray::new();
-    for (k, v) in first.iter() {
-        // a reference held only by this array is unwrapped
-        let v = match v {
-            Zval::Ref(r) if r.refcount() == 1 => r.get(),
-            v => v.clone(),
-        };
-        let mut ok = true;
-        for other in &arrays[1..] {
-            let Some(ov) = other.get(k) else {
-                ok = false;
-                break;
-            };
-            // zval_compare is string_compare_function, zval_user_compare the
-            // user callback (both warn on an array operand)
-            let equal = match &call {
-                Some(c) => match vm.invoke_call(clone_call(c), vec![v.clone(), ov.deref()]) {
-                    Some(r) => vm.to_long_cast(&r) == 0,
-                    None => return Zval::Null,
-                },
-                None => {
-                    let (Some(a), Some(b)) = (vm.to_zstr(&v), vm.to_zstr(&ov.deref())) else {
-                        return Zval::Null;
-                    };
-                    a.as_bytes() == b.as_bytes()
-                }
-            };
-            if intersect {
-                if (data || cb.is_some()) && !equal {
-                    ok = false;
-                    break;
-                }
-            } else if !data || equal {
-                // without a data comparison only the key matters, so any
-                // value under the same key excludes the entry
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            out.set(k.clone(), v);
-        }
-    }
-    Zval::arr(out)
-}
-
-/// `PHP_FUNCTION(array_diff)` (array.c:5909): every value of the other arrays
-/// becomes a string key of an exclude set.
-fn diff_exclude(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let mut arrays = Vec::new();
-    for (i, a) in args.iter().enumerate() {
-        match a.deref() {
-            Zval::Arr(x) => arrays.push(x),
-            other => {
-                vm.type_error(format!(
-                    "array_diff(): Argument #{} must be of type array, {} given",
-                    i + 1,
-                    other.value_name()
-                ));
-                return Zval::Null;
-            }
-        }
-    }
-    let first = arrays[0].clone();
-    if first.is_empty() {
-        return Zval::new_arr();
-    }
-    if first.len() == 1 {
-        let v = first.values().next().unwrap();
-        let search = match vm.to_zstr(v) {
-            Some(s) => s,
-            None => return Zval::Null,
-        };
-        let mut found = false;
-        for other in &arrays[1..] {
-            for ov in other.values() {
-                if vm
-                    .to_zstr(ov)
-                    .is_some_and(|s| s.as_bytes() == search.as_bytes())
-                {
-                    found = true;
-                    break;
-                }
-            }
-        }
-        return if found {
-            Zval::new_arr()
-        } else {
-            Zval::Arr(first)
-        };
-    }
-    let mut exclude = std::collections::HashSet::new();
-    for other in &arrays[1..] {
-        for ov in other.values() {
-            match vm.to_zstr(ov) {
-                Some(s) => {
-                    exclude.insert(s.as_bytes().to_vec());
-                }
-                None => return Zval::Null,
-            }
-        }
-    }
-    let mut out = ZArray::new();
-    for (k, v) in first.iter() {
-        match vm.to_zstr(v) {
-            Some(s) if !exclude.contains(s.as_bytes()) => {
-                out.set(k.clone(), v.clone());
-            }
-            Some(_) => {}
-            None => return Zval::Null,
-        }
-    }
-    Zval::arr(out)
-}
-
 fn set_op(
     vm: &mut Vm,
     args: &mut [Zval],
@@ -2191,193 +2033,94 @@ fn set_op(
         }
     }
     let first = arrays[0].clone();
-    // The result is the first array minus what the walk below deletes;
-    // `zend_array_dup` unwraps references the first table alone holds.
-    let mut out = (*first).clone();
-    // array.c sorts each argument with zend_sort over the bucket list:
-    // php_array_key_compare_string_unstable / data_compare_string_unstable
-    let mut lists: Vec<Vec<(Key, Zval)>> = Vec::new();
-    for a in &arrays {
-        let mut entries: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        if entries.len() > 1 {
-            let mut cmp = |vm: &mut Vm, x: &(Key, Zval), y: &(Key, Zval)| -> i32 {
-                if by_key {
-                    key_str_cmp(&x.0, &y.0)
-                } else {
-                    cmp_data(vm, &val_call, &x.1, &y.1)
+    let mut out = ZArray::new();
+    let mut eq_val = |vm: &mut Vm, x: &Zval, y: &Zval| -> bool {
+        match &val_call {
+            Some(c) => vm
+                .invoke_call(clone_call(c), vec![x.clone(), y.clone()])
+                .map(|r| vm.to_long_cast(&r) == 0)
+                .unwrap_or(false),
+            // string_compare_function: zval_get_tmp_string warns for arrays
+            None => match (vm.to_zstr(x), vm.to_zstr(y)) {
+                (Some(a), Some(b)) => a.as_bytes() == b.as_bytes(),
+                _ => false,
+            },
+        }
+    };
+    let mut eq_key = |vm: &mut Vm, x: &Key, y: &Key| -> bool {
+        match &key_call {
+            Some(c) => vm
+                .invoke_call(clone_call(c), vec![x.to_zval(), y.to_zval()])
+                .map(|r| vm.to_long_cast(&r) == 0)
+                .unwrap_or(false),
+            None => x == y,
+        }
+    };
+    for (k, v) in first.iter() {
+        let v = v.deref();
+        let mut in_all = true;
+        let mut in_any = false;
+        for other in &arrays[1..] {
+            let found = if by_key && !by_value && key_call.is_none() {
+                other.contains_key(k)
+            } else if by_key && by_value && key_call.is_none() && val_call.is_none() {
+                match other.get(k) {
+                    Some(ov) => {
+                        let ov = ov.deref();
+                        match (vm.to_zstr(&ov), vm.to_zstr(&v)) {
+                            (Some(a), Some(b)) => a.as_bytes() == b.as_bytes(),
+                            _ => false,
+                        }
+                    }
+                    None => false,
                 }
+            } else {
+                let mut f = false;
+                for (ok, ov) in other.iter() {
+                    let ov = ov.deref();
+                    let kk = if by_key { eq_key(vm, k, ok) } else { true };
+                    if !kk {
+                        continue;
+                    }
+                    let vv = if by_value { eq_val(vm, &v, &ov) } else { true };
+                    if vv {
+                        f = true;
+                        break;
+                    }
+                }
+                f
             };
-            sort_entries(vm, &mut entries, &mut cmp);
             if vm.exception.is_some() {
                 return Zval::Null;
             }
-        }
-        lists.push(entries);
-    }
-    let n = lists[0].len();
-    let mut ptrs = vec![0usize; lists.len()];
-    // the running comparison result, as in array.c's `int c`
-    let mut c = 0;
-    while ptrs[0] < n {
-        for i in 1..lists.len() {
-            // while (ptrs[i] is live && (c = cmp(ptrs[0], ptrs[i])) > 0) ptrs[i]++
-            loop {
-                if ptrs[i] >= lists[i].len() {
-                    break;
-                }
-                c = if by_key {
-                    cmp_key(vm, &key_call, &lists[0][ptrs[0]].0, &lists[i][ptrs[i]].0)
-                } else {
-                    cmp_data(vm, &val_call, &lists[0][ptrs[0]].1, &lists[i][ptrs[i]].1)
-                };
-                if vm.exception.is_some() {
-                    return Zval::Null;
-                }
-                if c <= 0 {
-                    break;
-                }
-                ptrs[i] += 1;
-            }
-            if !intersect && c == 0 {
-                if ptrs[i] < lists[i].len() {
-                    ptrs[i] += 1;
-                }
-                break;
-            }
-            if ptrs[i] >= lists[i].len() {
-                // not present in one of the other arrays: the rest goes too
-                loop {
-                    out.remove(&lists[0][ptrs[0]].0);
-                    ptrs[0] += 1;
-                    if ptrs[0] >= n {
-                        return Zval::arr(out);
-                    }
-                    if !by_key
-                        && eq_data(
-                            vm,
-                            &val_call,
-                            &lists[0][ptrs[0] - 1].1,
-                            &lists[0][ptrs[0]].1,
-                        ) != 0
-                    {
-                        break;
-                    }
-                    if by_key {
-                        break;
-                    }
-                }
-                break;
-            }
-            if c != 0 {
-                break;
+            if found {
+                in_any = true;
+            } else {
+                in_all = false;
             }
         }
-        if vm.exception.is_some() {
-            return Zval::Null;
-        }
-        if c != 0 {
-            // not in all the others: drop everything ranked below them
-            loop {
-                out.remove(&lists[0][ptrs[0]].0);
-                ptrs[0] += 1;
-                if ptrs[0] >= n {
-                    return Zval::arr(out);
-                }
-                if by_key {
-                    break;
-                }
-                if eq_data(
-                    vm,
-                    &val_call,
-                    &lists[0][ptrs[0]].1,
-                    &lists[0][ptrs[0] - 1].1,
-                ) >= 0
-                {
-                    break;
-                }
-            }
-        } else {
-            // present everywhere: skip entries equal to ptrs[0]
-            loop {
-                ptrs[0] += 1;
-                if ptrs[0] >= n {
-                    return Zval::arr(out);
-                }
-                if by_key {
-                    break;
-                }
-                if eq_data(
-                    vm,
-                    &val_call,
-                    &lists[0][ptrs[0] - 1].1,
-                    &lists[0][ptrs[0]].1,
-                ) != 0
-                {
-                    break;
-                }
-            }
+        let keep = if intersect { in_all } else { !in_any };
+        if keep {
+            // a reference held only by this array is unwrapped, so the result
+            // holds the value itself (array.c:5207)
+            let v = match first.get(k).unwrap() {
+                Zval::Ref(r) if r.refcount() == 1 => r.get(),
+                v => v.clone(),
+            };
+            out.set(k.clone(), v);
         }
     }
     Zval::arr(out)
 }
 
-/// `php_array_key_compare_string_unstable`: both keys as strings.
-fn key_str_cmp(x: &Key, y: &Key) -> i32 {
-    match (x, y) {
-        (Key::Int(a), Key::Int(b)) => (a > b) as i32 - (a < b) as i32,
-        _ => {
-            let sa = match x {
-                Key::Int(i) => i.to_string(),
-                Key::Str(s) => s.to_string_lossy(),
-            };
-            let sb = match y {
-                Key::Int(i) => i.to_string(),
-                Key::Str(s) => s.to_string_lossy(),
-            };
-            crate::vm::ops::strcmp_norm(sa.as_bytes(), sb.as_bytes())
-        }
-    }
-}
-
-fn cmp_key(vm: &mut Vm, call: &Option<Call>, x: &Key, y: &Key) -> i32 {
-    match call {
-        Some(c) => vm
-            .invoke_call(clone_call(c), vec![x.to_zval(), y.to_zval()])
-            .map(|r| vm.to_long_cast(&r) as i32)
-            .unwrap_or(0),
-        None => key_str_cmp(x, y),
-    }
-}
-
-/// `php_array_data_compare_string_unstable` (`string_compare_function`).
-fn cmp_data(vm: &mut Vm, call: &Option<Call>, x: &Zval, y: &Zval) -> i32 {
-    match call {
-        Some(c) => vm
-            .invoke_call(clone_call(c), vec![x.clone(), y.clone()])
-            .map(|r| vm.to_long_cast(&r) as i32)
-            .unwrap_or(0),
-        None => match (vm.to_zstr(x), vm.to_zstr(y)) {
-            (Some(a), Some(b)) => crate::vm::ops::strcmp_norm(a.as_bytes(), b.as_bytes()),
-            _ => 0,
-        },
-    }
-}
-
-/// The same comparison without the user callback, for the walk after a match.
-fn eq_data(vm: &mut Vm, call: &Option<Call>, x: &Zval, y: &Zval) -> i32 {
-    cmp_data(vm, call, x, y)
-}
-
 fn array_diff(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    // array.c:5909: an exclude set of stringified values, no sorting
-    diff_exclude(vm, a)
+    set_op(vm, a, false, false, true, None, None)
 }
 fn array_diff_key(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    key_scan(vm, a, false, false, None)
+    set_op(vm, a, false, true, false, None, None)
 }
 fn array_diff_assoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    // array.c:6041: zval_compare on the values found under the same key
-    key_scan(vm, a, false, true, None)
+    set_op(vm, a, false, true, true, None, None)
 }
 fn array_udiff(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     set_op(vm, a, false, false, true, None, Some(0))
@@ -2389,7 +2132,7 @@ fn array_diff_uassoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     set_op(vm, a, false, true, true, Some(0), None)
 }
 fn array_udiff_assoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    key_scan(vm, a, false, false, Some(0))
+    set_op(vm, a, false, true, true, None, Some(0))
 }
 fn array_udiff_uassoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     set_op(vm, a, false, true, true, Some(1), Some(0))
@@ -2398,11 +2141,10 @@ fn array_intersect(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     set_op(vm, a, true, false, true, None, None)
 }
 fn array_intersect_key(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    // array.c:5511: key presence only
-    key_scan(vm, a, true, false, None)
+    set_op(vm, a, true, true, false, None, None)
 }
 fn array_intersect_assoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    key_scan(vm, a, true, true, None)
+    set_op(vm, a, true, true, true, None, None)
 }
 fn array_uintersect(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     set_op(vm, a, true, false, true, None, Some(0))
@@ -2414,7 +2156,7 @@ fn array_intersect_uassoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     set_op(vm, a, true, true, true, Some(0), None)
 }
 fn array_uintersect_assoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    key_scan(vm, a, true, false, Some(0))
+    set_op(vm, a, true, true, true, None, Some(0))
 }
 fn array_uintersect_uassoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     set_op(vm, a, true, true, true, Some(1), Some(0))
