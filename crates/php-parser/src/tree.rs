@@ -1316,6 +1316,9 @@ fn parameter(ctx: &Ctx, n: &PNode) -> Param {
             }
         }
     }
+    // `T_VARIABLE backup_doc_comment`: the comment before `=` is the
+    // promoted property's
+    let doc = ctx.doc_before(var_end(ctx, &c[4]), true);
     Param {
         attrs: Vec::new(),
         modifiers,
@@ -1325,8 +1328,14 @@ fn parameter(ctx: &Ctx, n: &PNode) -> Param {
         name,
         default,
         hooks,
+        doc,
         line: ctx.line_of(&c[4]),
     }
+}
+
+/// Byte offset just past a node's last terminal.
+fn var_end(ctx: &Ctx, n: &PNode) -> usize {
+    last_tok(n).map_or(0, |l| crate::lexeme_span(l).end())
 }
 
 fn property_hook_list(ctx: &Ctx, n: &PNode) -> Vec<PropertyHook> {

@@ -719,7 +719,7 @@ impl<'e> Compiler<'e> {
                     default,
                     hooks,
                     attrs: attrs.clone(),
-                    doc: None,
+                    doc: p.doc.as_ref().map(|d| ZStr::from_slice(d)),
                     line,
                 });
             }
@@ -1484,6 +1484,7 @@ impl<'e> Compiler<'e> {
                         name: b"value".to_vec(),
                         default: None,
                         hooks: None,
+                        doc: None,
                         line: 0,
                     }],
                 }

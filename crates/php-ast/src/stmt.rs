@@ -61,6 +61,8 @@ pub struct Param {
     pub name: Bytes,
     pub default: Option<Expr>,
     pub hooks: Option<Vec<PropertyHook>>,
+    /// `backup_doc_comment` after `T_VARIABLE`: the promoted property's doc
+    pub doc: Option<Bytes>,
     /// line the parameter is declared on (compile-time diagnostics)
     pub line: u32,
 }
