@@ -891,13 +891,11 @@ pub fn gz_open(
     } else {
         path
     };
-    let Some((readable, writable, _)) = super::streams::parse_mode(mode) else {
-        vm.warn(format!(
-            "{fname}({shown}): Failed to open stream: `{}' is not a valid mode for fopen",
-            String::from_utf8_lossy(mode)
-        ));
-        return None;
-    };
+    // the mode is only rejected by the inner plain-files wrapper, after the
+    // MUST_SEEK checks, so gzopen() never parses it here
+    let (readable, writable) = super::streams::parse_mode(mode)
+        .map(|(r, w, _)| (r, w))
+        .unwrap_or((false, true));
     let o = super::streams::open_gz(vm, inner, mode, readable, writable, use_include_path, fname)?;
     let mut s = o.into_stream(vm, path, readable, writable, fname);
     // php_stream_alloc_rel leaves orig_path NULL: no "uri" in the meta array

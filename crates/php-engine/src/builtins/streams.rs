@@ -30,52 +30,53 @@ pub(crate) fn os_error_text(code: i32) -> String {
 
 /// fopen mode -> (readable, writable, OpenOptions setup). None = bad mode.
 pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, std::fs::OpenOptions)> {
-    let base: Vec<u8> = mode
-        .iter()
-        .copied()
-        .filter(|c| *c != b'b' && *c != b't')
-        .collect();
+    // php_stream_parse_fopen_modes (plain_wrapper.c:75): only mode[0] picks
+    // the flags and any '+' switches to read+write; other letters are ignored
     let mut opts = std::fs::OpenOptions::new();
-    let (r, w) = match base.as_slice() {
-        b"r" => {
+    let plus = mode.contains(&b'+');
+    let (r, w) = match mode.first()? {
+        b'r' => {
             opts.read(true);
-            (true, false)
+            if plus {
+                opts.write(true);
+            }
+            (true, plus)
         }
-        b"r+" => {
-            opts.read(true).write(true);
-            (true, true)
+        b'w' => {
+            opts.create(true).truncate(true);
+            if plus {
+                opts.read(true).write(true);
+            } else {
+                opts.write(true);
+            }
+            (plus, true)
         }
-        b"w" => {
-            opts.write(true).create(true).truncate(true);
-            (false, true)
+        b'a' => {
+            opts.create(true).append(true);
+            if plus {
+                opts.read(true).write(true);
+            } else {
+                opts.write(true);
+            }
+            (plus, true)
         }
-        b"w+" => {
-            opts.read(true).write(true).create(true).truncate(true);
-            (true, true)
+        b'x' => {
+            opts.create_new(true);
+            if plus {
+                opts.read(true).write(true);
+            } else {
+                opts.write(true);
+            }
+            (plus, true)
         }
-        b"a" => {
-            opts.write(true).create(true).append(true);
-            (false, true)
-        }
-        b"a+" => {
-            opts.read(true).write(true).create(true).append(true);
-            (true, true)
-        }
-        b"x" => {
-            opts.write(true).create_new(true);
-            (false, true)
-        }
-        b"x+" => {
-            opts.read(true).write(true).create_new(true);
-            (true, true)
-        }
-        b"c" => {
-            opts.write(true).create(true);
-            (false, true)
-        }
-        b"c+" => {
-            opts.read(true).write(true).create(true);
-            (true, true)
+        b'c' => {
+            opts.create(true);
+            if plus {
+                opts.read(true).write(true);
+            } else {
+                opts.write(true);
+            }
+            (plus, true)
         }
         _ => return None,
     };
@@ -502,8 +503,20 @@ pub(crate) fn open_gz(
         None
     };
     let open_path = resolved.clone().unwrap_or_else(|| path.to_vec());
+    // the plain-files wrapper rejects a bad mode after the include_path
+    // resolution and before opening (plain_wrapper.c:1160)
+    if is_plain_path(&open_path) && parse_mode(mode).is_none() {
+        vm.warn(format!(
+            "{fname}({shown}): Failed to open stream: `{}' is not a valid mode for fopen",
+            String::from_utf8_lossy(mode)
+        ));
+        return None;
+    }
     // REPORT_ERRORS: the inner wrapper reports its own failures
     let o = open_wrapper_as(vm, &open_path, mode, readable, writable, fname, &ctx)?;
+    // php_stream_alloc registers the inner stream before the gzip one, so the
+    // handle's own id is the second (streams.c:335)
+    vm.next_resource_id += 1;
     let mut s = o.into_stream(vm, &open_path, readable, writable, fname);
     // STREAM_MUST_SEEK: a stream without a seek op is copied into a tmpfile
     // (cast.c:373). A temp stream can turn its memory backing into one.
@@ -542,6 +555,14 @@ pub(crate) fn open_gz(
     o.context = ctx;
     let _ = writable;
     Some(o)
+}
+
+/// Whether a path reaches the plain-files wrapper (no scheme, or `file://`).
+fn is_plain_path(path: &[u8]) -> bool {
+    if !super::fs::is_stream_path(path) {
+        return true;
+    }
+    path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://")
 }
 
 fn cstring(b: &[u8]) -> std::ffi::CString {
@@ -1986,6 +2007,8 @@ fn is_seekable(s: &Stream) -> bool {
         | StreamData::PipeWrite(_)
         | StreamData::Duplex(_)
         | StreamData::Popen { .. } => false,
+        // php_fopen_wrapper.c's Output ops have no seek
+        StreamData::Output => false,
         StreamData::Stdin | StreamData::Stdout | StreamData::Stderr => {
             let fd = match s.data {
                 StreamData::Stdin => 0,
