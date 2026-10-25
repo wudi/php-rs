@@ -183,9 +183,11 @@ fn array_merge(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<usize>) -> bool {
     for (k, v) in src.iter() {
+        // zval_add_ref unwraps a reference the source table alone holds
+        let copy = crate::array::unref_copy(v);
         match k {
             Key::Int(_) => {
-                dst.push(v.clone());
+                dst.push(copy);
             }
             k => {
                 if let Some(existing) = dst.get(k).cloned() {
@@ -234,7 +236,7 @@ fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<u
                     }
                     dst.set(k.clone(), Zval::arr(target));
                 } else {
-                    dst.set(k.clone(), v.clone());
+                    dst.set(k.clone(), copy);
                 }
             }
         }
