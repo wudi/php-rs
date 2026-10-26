@@ -3648,10 +3648,6 @@ fn str_word_count_unused(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn nl_langinfo(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    Zval::Bool(false)
-}
-
 fn count_chars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
     let mode = l(args, 1, 0);
@@ -3776,7 +3772,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("strip_tags", strip_tags),
     ("lcg_value", lcg_value),
     ("uniqid", uniqid),
-    ("nl_langinfo", nl_langinfo),
     ("count_chars", count_chars),
     ("str_shuffle", str_shuffle),
     ("str_rot13", str_rot13),
