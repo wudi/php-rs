@@ -452,11 +452,13 @@ fn log2(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn log1p(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     f1(a, f64::ln_1p)
 }
+// math.c:736 rounds differently from f64::to_radians: (deg / 180) * PI
 fn deg2rad(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    f1(a, f64::to_radians)
+    Zval::Double((to_double(&arg(a, 0)) / 180.0) * std::f64::consts::PI)
 }
+// math.c:749 is (rad / PI) * 180, not f64::to_degrees
 fn rad2deg(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    f1(a, f64::to_degrees)
+    Zval::Double((to_double(&arg(a, 0)) / std::f64::consts::PI) * 180.0)
 }
 
 fn atan2(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -500,6 +502,13 @@ fn pi(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 fn pow(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     vm.binary_op(crate::opcode::Opcode::Pow, &arg(a, 0), &arg(a, 1))
+}
+
+/// `fpow()` (math.c:1432): the C library's pow(), no integer result.
+fn fpow(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let b = vm.to_double_cast(&arg(a, 0));
+    let e = vm.to_double_cast(&arg(a, 1));
+    Zval::Double(b.powf(e))
 }
 
 fn intdiv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -574,6 +583,15 @@ fn base_to_dec(vm: &mut Vm, s: &[u8], base: u32, fname: &str) -> Zval {
     let mut use_float = false;
     let mut invalid = false;
     let mut i = 0;
+    // basetozval trims both ends before looking for the prefix (math.c:814)
+    let (mut lo, mut hi) = (0, s.len());
+    while lo < hi && s[lo].is_ascii_whitespace() {
+        lo += 1;
+    }
+    while lo < hi && s[hi - 1].is_ascii_whitespace() {
+        hi -= 1;
+    }
+    let s = &s[lo..hi];
     // optional prefix
     let pfx: &[u8] = match base {
         16 => b"0x",
@@ -822,6 +840,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("fdiv", fdiv),
     ("pi", pi),
     ("pow", pow),
+    ("fpow", fpow),
     ("intdiv", intdiv),
     ("is_nan", is_nan),
     ("is_finite", is_finite),
