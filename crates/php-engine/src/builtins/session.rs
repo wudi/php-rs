@@ -3496,7 +3496,8 @@ fn sh_create_sid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 pub static SESSION_HANDLER: BuiltinClass = BuiltinClass::new(
-    "SessionHandler",
+    // the registry is keyed by lowercase class name
+    "sessionhandler",
     &[
         ("open", sh_open),
         ("close", sh_close),
