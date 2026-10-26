@@ -1154,9 +1154,13 @@ impl NetSocket {
             if !self.blocked || !matches!(code, libc::EAGAIN | libc::EWOULDBLOCK | libc::EINTR) {
                 return Err(code);
             }
-            if !matches!(poll_ready(fd, true, timeout), Ok(true)) {
-                self.timed_out = true;
-                return Err(libc::EAGAIN);
+            match poll_ready(fd, true, timeout) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.timed_out = true;
+                    return Err(libc::EAGAIN);
+                }
+                Err(e) => return Err(io_code(e)),
             }
         }
     }
