@@ -494,6 +494,9 @@ fn rc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 d.lookup = Some(ce);
             });
         }
+        // an autoloader that threw (e.g. a ParseError in the included file)
+        // keeps its exception: `reflection_class_object_ctor` RETURN_THROWS
+        None if vm.exception.is_some() => {}
         None => vm.throw_error(
             "ReflectionException",
             format!("Class \"{}\" does not exist", name.to_string_lossy()),
@@ -640,12 +643,24 @@ fn rc_get_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     let obj = data(&this(vm), |d| d.obj.clone());
-    if ce.lcname.as_bytes() == b"closure"
-        && let Some(c) = obj.as_ref()
-        && let Some(inv) = closure_invoke_func(c)
-        && method_matches(&inv, filter)
-    {
-        out.push(method_object(vm, ce, inv));
+    // the bare class reflects a fresh empty closure's `__invoke`
+    if ce.lcname.as_bytes() == b"closure" {
+        // `object_init_ex(&obj_tmp, ce)` before the ReflectionMethod is built;
+        // obj_tmp lives until after `_addmethod`, keeping the handle
+        let mut tmp: Option<ZObj> = None;
+        let inv = match obj.as_ref() {
+            Some(c) => closure_invoke_func(c),
+            None => {
+                tmp = Some(vm.instantiate_raw(&ce));
+                Some(empty_closure_invoke(&ce))
+            }
+        };
+        if let Some(inv) = inv
+            && method_matches(&inv, filter)
+        {
+            out.push(method_object(vm, ce, inv));
+        }
+        drop(tmp);
     }
     Zval::arr(out)
 }
@@ -1213,6 +1228,12 @@ pub fn debug_info(o: &ZObj) -> Option<ZArray> {
         }
         a.set(Key::Str(info.name.clone()), v.clone());
     }
+    // `get_properties` also returns the dynamic ones (`zend_std_get_properties`)
+    if let Some(d) = o.dyn_props.borrow().as_ref() {
+        for (k, v) in d.iter() {
+            a.set(k.clone(), v.clone());
+        }
+    }
     Some(a)
 }
 
@@ -1393,10 +1414,13 @@ fn rm_construct_with(
     orig_obj: Option<ZObj>,
 ) -> Zval {
     let Some(ce) = vm.find_class(cname) else {
-        vm.throw_error(
-            "ReflectionException",
-            format!("Class \"{}\" does not exist", cname.to_string_lossy()),
-        );
+        // an autoloader that threw keeps its exception (`RETURN_THROWS`)
+        if vm.exception.is_none() {
+            vm.throw_error(
+                "ReflectionException",
+                format!("Class \"{}\" does not exist", cname.to_string_lossy()),
+            );
+        }
         return Zval::Null;
     };
     // `instantiate_reflection_method` uses `zend_get_closure_invoke_method`
@@ -1569,7 +1593,9 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
         args[1..].to_vec()
     } else {
         match arg(args, 1) {
-            Zval::Arr(a) => a.values().cloned().map(|v| v.deref()).collect(),
+            // `zend_call_function` receives the array as named_params and
+            // copies each element as-is, so references survive
+            Zval::Arr(a) => a.values().cloned().collect(),
             v => {
                 vm.arg_error(
                     "TypeError",
@@ -1761,7 +1787,8 @@ fn rf_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 fn rf_invoke_args(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let rest: Vec<Zval> = match arg(args, 0) {
-        Zval::Arr(a) => a.values().cloned().map(|v| v.deref()).collect(),
+        // `zend_call_function` copies each element as-is, so references survive
+        Zval::Arr(a) => a.values().cloned().collect(),
         _ => {
             vm.arg_error("TypeError", 1, "must be of type array");
             return Zval::Null;
@@ -4555,6 +4582,11 @@ fn rc_get_static_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
+    // `zend_update_class_constants(ce)`: a typed constant's value is checked
+    // before any static property is read
+    if !vm.update_class_constants(&ce) {
+        return Zval::Null;
+    }
     if !vm.init_statics(&ce) {
         return Zval::Null;
     }
@@ -4620,13 +4652,38 @@ fn rc_get_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let has_default = has_arg(args, 1);
+    // `zend_std_get_static_property(..., BP_VAR_IS)` never throws for the
+    // uninitialized case; the method reports it itself (without "static")
     match ce
         .props
         .get(name.as_bytes())
         .filter(|p| p.is_static())
         .cloned()
     {
-        Some(p) => static_value(vm, p.ce, &p),
+        Some(p) => {
+            let decl = crate::class::class_by_id(p.ce);
+            vm.init_statics(&decl);
+            let v = decl
+                .statics
+                .get(p.slot as usize)
+                .map(|c| c.borrow().deref())
+                .unwrap_or(Zval::Null);
+            if v.is_undef() {
+                if has_default {
+                    return arg(args, 1);
+                }
+                vm.throw_error(
+                    "Error",
+                    format!(
+                        "Typed property {}::${} must not be accessed before initialization",
+                        ce.name.to_string_lossy(),
+                        name.to_string_lossy()
+                    ),
+                );
+                return Zval::Null;
+            }
+            v
+        }
         None => {
             if has_default {
                 return arg(args, 1);
@@ -4661,8 +4718,27 @@ fn rc_set_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(p) => {
             let owner = crate::class::class_by_id(p.ce);
             vm.init_statics(&owner);
-            if let Some(c) = owner.statics.get(p.slot as usize) {
-                *c.borrow_mut() = value;
+            let Some(c) = owner.statics.get(p.slot as usize) else {
+                return Zval::Null;
+            };
+            // `zend_std_get_static_property_with_info(BP_VAR_W)` returns the
+            // cell (a reference when one is bound), which is then written
+            // through with the property's type checked first
+            let target = c.borrow().clone();
+            match target {
+                Zval::Ref(r) => {
+                    vm.assign_to_typed_ref(&r, value);
+                }
+                _ => {
+                    let value = match &p.ty {
+                        Some(t) => match vm.coerce_prop_value_strict(&p, t, value, false) {
+                            Some(v) => v,
+                            None => return Zval::Null,
+                        },
+                        None => value,
+                    };
+                    *c.borrow_mut() = value;
+                }
             }
         }
         None => vm.throw_error(
@@ -6400,6 +6476,36 @@ pub static REFLECTION_ENUM_UNIT_CASE: BuiltinClass = BuiltinClass {
         // `@implementation-alias ReflectionClassConstant::getValue`
         ("getvalue", rcc_get_value),
     ],
+    create: Some(create),
+    no_new: false,
+    no_clone: true,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+/// `ReflectionZendExtension::__construct`: no zend extension is loaded, so
+/// every name (NUL bytes included) is reported as missing.
+fn rzendext_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let name = match arg(args, 0) {
+        Zval::Str(s) => s,
+        v => {
+            vm.arg_error(
+                "TypeError",
+                1,
+                &format!("must be of type string, {} given", v.value_name()),
+            );
+            return Zval::Null;
+        }
+    };
+    vm.throw_error_bytes(
+        "ReflectionException",
+        &[b"Zend Extension \"", name.as_bytes(), b"\" does not exist"].concat(),
+    );
+    Zval::Null
+}
+pub static REFLECTION_ZEND_EXTENSION: BuiltinClass = BuiltinClass {
+    name: "reflectionzendextension",
+    methods: &[("__construct", rzendext_construct)],
     create: Some(create),
     no_new: false,
     no_clone: true,

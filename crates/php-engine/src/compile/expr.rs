@@ -7,7 +7,7 @@ use php_ast::{
 
 use super::{CResult, Compiler, FnKind, err};
 use crate::array::{Key, ZArray};
-use crate::opcode::{Op, Opcode, Operand, fetch_class, path_base};
+use crate::opcode::{Op, Opcode, Operand, PARENT_HOOK, fetch_class, path_base};
 use crate::zval::{ZStr, Zval};
 
 /// FetchR/IsSet ext flag: the variable-variable is looked up in globals
@@ -2357,6 +2357,31 @@ impl<'e> Compiler<'e> {
         }
     }
 
+    /// `parent::$prop::get()` / `parent::$prop::set()` inside a property hook
+    /// (`zend_compile_parent_property_hook_call`): (property name, hook kind).
+    fn parent_hook_call(class: &Expr, name: &MemberName) -> Option<(ZStr, u32)> {
+        let ExprKind::StaticProp(parent, prop) = &class.kind else {
+            return None;
+        };
+        let ExprKind::Name(p) = &parent.kind else {
+            return None;
+        };
+        if p.kind != NameKind::Unqualified || !p.text.eq_ignore_ascii_case(b"parent") {
+            return None;
+        }
+        let ExprKind::Var(prop) = &prop.kind else {
+            return None;
+        };
+        let MemberName::Ident(hook) = name else {
+            return None;
+        };
+        match hook.to_ascii_lowercase().as_slice() {
+            b"get" => Some((ZStr::from(prop.clone()), 0)),
+            b"set" => Some((ZStr::from(prop.clone()), 1)),
+            _ => None,
+        }
+    }
+
     fn compile_static_call(
         &mut self,
         class: &Expr,
@@ -2364,7 +2389,11 @@ impl<'e> Compiler<'e> {
         args: Option<&[Arg]>,
         line: u32,
     ) -> CResult<Operand> {
-        let (c, ext) = self.compile_class_ref(class)?;
+        let (c, ext) = match Self::parent_hook_call(class, name) {
+            // `zend_compile_parent_property_hook_call`: INIT_PARENT_PROPERTY_HOOK_CALL
+            Some((prop, kind)) => (self.lit_str(&prop), kind | PARENT_HOOK),
+            None => self.compile_class_ref(class)?,
+        };
         let n = self.compile_member_name(name)?;
         self.line = line;
         self.emit_ext(Opcode::InitStaticMethodCall, c, n, Operand::Unused, ext);

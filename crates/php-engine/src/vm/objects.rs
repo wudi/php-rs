@@ -1278,6 +1278,72 @@ impl Vm {
         }
     }
 
+    /// The parent-hook trampoline's `read_property`: it runs inside the hook
+    /// of the overriding property, so the parent property's own hook would be
+    /// re-entered; `zend_should_call_hook` sees `$this` and skips it.
+    pub(crate) fn read_backing_property(&mut self, o: &ZObj, name: &ZStr) -> Zval {
+        let ce = o.ce().clone();
+        match self.prop_lookup(&ce, name, Some(&ce)) {
+            PropLookup::Hooked(info) => {
+                if info.is_virtual() && info.hooks[0].is_none() {
+                    self.plain_error(format!(
+                        "Property {}::${} is write-only",
+                        o.class_name().to_string_lossy(),
+                        name.to_string_lossy()
+                    ));
+                    return Zval::Null;
+                }
+                let v = o
+                    .props
+                    .borrow()
+                    .get(info.slot as usize)
+                    .cloned()
+                    .unwrap_or(Zval::Undef);
+                if v.is_undef() {
+                    if info.ty.is_some() {
+                        self.plain_error(format!(
+                            "Typed property {}::${} must not be accessed before initialization",
+                            crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                            name.to_string_lossy()
+                        ));
+                    }
+                    return Zval::Null;
+                }
+                v.deref()
+            }
+            _ => self.read_property(o, name, Some(&ce), false),
+        }
+    }
+
+    /// The parent-hook trampoline's `write_property` (`zend_should_call_hook`).
+    pub(crate) fn write_backing_property(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        v: Zval,
+    ) -> Option<Zval> {
+        let ce = o.ce().clone();
+        match self.prop_lookup(&ce, name, Some(&ce)) {
+            PropLookup::Hooked(info) => {
+                if info.is_virtual() && info.hooks[1].is_none() {
+                    self.plain_error(format!(
+                        "Property {}::${} is read-only",
+                        o.class_name().to_string_lossy(),
+                        name.to_string_lossy()
+                    ));
+                    return None;
+                }
+                let v = match &info.ty {
+                    Some(t) => self.coerce_prop_value(&info, t, v)?,
+                    None => v,
+                };
+                let slot: *mut Zval = &mut o.props.borrow_mut()[info.slot as usize];
+                Some(self.assign_to_slot(slot, v))
+            }
+            _ => self.write_property_scoped(o, name, v, Some(&ce), false),
+        }
+    }
+
     /// Is the current frame the given property's hook on this object?
     fn in_property_hook(&self, o: &ZObj, name: &[u8], _set: bool) -> bool {
         self.frames.iter().rev().take(4).any(|f| {

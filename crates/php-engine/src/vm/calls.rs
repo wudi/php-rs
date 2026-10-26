@@ -467,6 +467,9 @@ impl Vm {
     }
 
     pub(crate) fn op_init_static_method_call(&mut self, fi: usize, op: &Op) {
+        if op.ext & crate::opcode::PARENT_HOOK != 0 {
+            return self.init_parent_hook_call(fi, op);
+        }
         let kind = op.ext & 0xff;
         let Some(ce) = self.resolve_class_operand(fi, op.op1, kind) else {
             return;
@@ -492,6 +495,48 @@ impl Vm {
         {
             c.called_scope = Some(ce.clone());
         }
+        self.frames[fi].calls.push(c);
+    }
+
+    /// `ZEND_INIT_PARENT_PROPERTY_HOOK_CALL`: `parent::$prop::get()/set()` in a
+    /// property hook. The parent's hook runs, or - when the parent has none -
+    /// its backing slot is read/written directly.
+    fn init_parent_hook_call(&mut self, fi: usize, op: &Op) {
+        let is_set = op.ext & 1 != 0;
+        let scope = self.frames[fi].func.scope;
+        let Some(parent) = scope.and_then(|s| crate::class::class_by_id(s).parent.clone()) else {
+            self.plain_error("Cannot use \"parent\" when current class scope has no parent");
+            return;
+        };
+        let n = self.rd(fi, op.op1);
+        let Some(name) = self.to_zstr(&n) else {
+            return;
+        };
+        let Some(info) = parent.props.get(&name).cloned() else {
+            self.plain_error(format!(
+                "Undefined property {}::${}",
+                parent.name.to_string_lossy(),
+                name.to_string_lossy()
+            ));
+            return;
+        };
+        if info.flags & acc::PRIVATE != 0 {
+            self.plain_error(format!(
+                "Cannot access private property {}::${}",
+                parent.name.to_string_lossy(),
+                name.to_string_lossy()
+            ));
+            return;
+        }
+        let mut c = match info.hooks[is_set as usize].clone() {
+            Some(h) => Call::new(h),
+            None => {
+                let f = crate::builtins::parent_hook::trampoline_func(info.ce, &info.name, is_set);
+                Call::new(f)
+            }
+        };
+        c.this = self.frames[fi].this.clone();
+        c.called_scope = Some(parent);
         self.frames[fi].calls.push(c);
     }
 
@@ -978,6 +1023,10 @@ impl Vm {
                 if unused {
                     f.flags |= fflags::RESULT_UNUSED;
                 }
+                if self.exc_handler_call {
+                    f.flags |= fflags::EXC_HANDLER;
+                    self.exc_handler_call = false;
+                }
                 if nested {
                     f.flags |= fflags::NESTED;
                     let base = self.frames.len();
@@ -999,6 +1048,10 @@ impl Vm {
                 f.flags |= fflags::INTERNAL;
                 if call.dynamic {
                     f.flags |= fflags::DYNAMIC;
+                }
+                if self.exc_handler_call {
+                    f.flags |= fflags::EXC_HANDLER;
+                    self.exc_handler_call = false;
                 }
                 if strict {
                     f.flags |= fflags::STRICT_CALLER;

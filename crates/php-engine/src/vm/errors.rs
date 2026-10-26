@@ -145,10 +145,10 @@ impl Vm {
                     b"" | b"0" | b"off" | b"Off" | b"false" | b"no"
                 )
             });
+        // `zend_exception_error` reports a ParseError/CompileError through
+        // `zend_error_cb` directly, so it never carries a backtrace
         let backtrace = if is_fatal && level != E::PARSE && traces {
             Some(self.backtrace_string())
-        } else if is_fatal && traces {
-            Some("#0 {main}".to_string())
         } else {
             None
         };
@@ -437,6 +437,9 @@ impl Vm {
             // after the main script returned (shutdown), it is no longer a caller
             let main_done = self.main_finished;
             match prev {
+                // `zend_user_exception_handler` runs the handler from a fresh
+                // top-level call frame, so the caller has no file/line
+                _ if call.flags & fflags::EXC_HANDLER != 0 => {}
                 Some(p) if p.is_user() && !(main_done && p.flags & fflags::MAIN != 0) => {
                     let file = p.oa.as_ref().unwrap().filename.clone();
                     filename = Some(file.clone());
@@ -628,7 +631,12 @@ impl Vm {
             if let Some(h) = self.exception_handlers.last().cloned() {
                 if !h.is_null() {
                     self.exception_handlers.pop();
+                    // `zend_user_exception_handler` calls the handler from a
+                    // fresh top-level frame, which the trace shows without a
+                    // caller location
+                    self.exc_handler_call = true;
                     let _ = self.call_value(&h, vec![Zval::Obj(ex.clone())]);
+                    self.exc_handler_call = false;
                     self.exception_handlers.push(h);
                     if self.exception.is_some() {
                         // exception thrown in the handler: report it instead

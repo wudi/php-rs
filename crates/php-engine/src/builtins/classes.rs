@@ -98,6 +98,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::reflection::REFLECTION_ENUM_UNIT_CASE,
     &super::reflection::REFLECTION_ENUM_BACKED_CASE,
     &super::reflection::REFLECTION_REFERENCE,
+    &super::reflection::REFLECTION_ZEND_EXTENSION,
     &super::hashext::HASH_CONTEXT,
     &super::sockext::SOCKET,
     &super::sockext::ADDRESS_INFO,
