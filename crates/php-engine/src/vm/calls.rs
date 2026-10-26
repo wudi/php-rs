@@ -7,7 +7,7 @@ use super::objects::MethodLookup;
 use super::{Call, Frame, Vm, fflags};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::compile::expr::{SEND_FROM_CALL, SEND_VAL_EX};
+use crate::compile::expr::{SEND_FROM_CALL, SEND_USER, SEND_VAL_EX};
 use crate::func::{Func, FuncBody, acc};
 use crate::object::ZObj;
 use crate::opcode::{Op, Opcode, Operand, fetch_class};
@@ -167,9 +167,12 @@ impl Vm {
         match v {
             Zval::Str(s) => {
                 if let Some(p) = find_double_colon(s) {
-                    let cname = &s[..p];
+                    let cname = ZStr::from_slice(&s[..p]);
                     let mname = &s[p + 2..];
-                    let ce = self.lookup_class_or_error(cname)?;
+                    let Some(ce) = self.callable_class(&cname) else {
+                        self.lookup_class_or_error(&cname);
+                        return None;
+                    };
                     return self.static_call_for(fi, &ce, mname, None);
                 }
                 match self.find_function(s) {
@@ -681,6 +684,17 @@ impl Vm {
             Opcode::SendVal => {
                 let v = self.rd(fi, op.op1);
                 let prefer = pidx.is_some_and(|i| func.arg_prefer_ref(i));
+                if by_ref && op.ext & SEND_USER != 0 {
+                    // ZEND_SEND_USER: warn and wrap the value
+                    self.warn(format!(
+                        "{}(): Argument #{}{} must be passed by reference, value given",
+                        super::errors::func_display_name(&func),
+                        argno,
+                        param_suffix(&func, argno)
+                    ));
+                    self.push_arg(fi, named, pidx, Zval::Ref(ZRef::new(v)));
+                    return;
+                }
                 if by_ref && !prefer && op.ext & SEND_VAL_EX != 0 {
                     // a named arg that missed every parameter lands in the
                     // variadic, which is arg #num_args+1 (zend_execute.c:5543)
@@ -1892,9 +1906,12 @@ impl Vm {
                                 // the member names its own class, relative to
                                 // the first member (`ce_org` in Zend)
                                 match self.callable_class_in(&cname, true, Some(ce.clone()), fi) {
-                                    Some(parent) => {
-                                        self.method_callable(&parent, &m[p + 2..], scope.as_ref(), None)
-                                    }
+                                    Some(parent) => self.method_callable(
+                                        &parent,
+                                        &m[p + 2..],
+                                        scope.as_ref(),
+                                        None,
+                                    ),
                                     None => false,
                                 }
                             }

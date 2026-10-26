@@ -16,6 +16,8 @@ pub const FETCH_GLOBAL: u32 = 1;
 pub const SEND_FROM_CALL: u32 = 1 << 8;
 /// SendVal flag: runtime by-ref check (SEND_VAL_EX)
 pub const SEND_VAL_EX: u32 = 1 << 9;
+/// SendVal flag: ZEND_SEND_USER, a by-ref parameter warns and wraps
+pub const SEND_USER: u32 = 1 << 10;
 /// BindLexical flags
 pub const BIND_REF: u32 = 1;
 pub const BIND_IMPLICIT: u32 = 2;
@@ -2187,7 +2189,23 @@ impl<'e> Compiler<'e> {
                     let arr = self.compile_expr(&args[1].value)?;
                     self.emit(Opcode::SendArray, arr, Operand::Unused, Operand::Unused);
                 } else {
-                    self.compile_args(&args[1..])?;
+                    // ZEND_SEND_USER (zend_compile_func_cuf): every argument is
+                    // a plain expression, and a by-ref parameter warns and is
+                    // wrapped instead of raising SEND_VAL_EX's Error
+                    for (i, a) in args[1..].iter().enumerate() {
+                        if a.unpack || a.name.is_some() {
+                            return Ok(None);
+                        }
+                        self.line = a.value.line;
+                        let v = self.compile_expr(&a.value)?;
+                        self.emit_ext(
+                            Opcode::SendVal,
+                            v,
+                            Operand::Unused,
+                            Operand::Unused,
+                            (i as u32 + 1) | SEND_USER,
+                        );
+                    }
                 }
                 self.line = line;
                 Ok(Some(self.emit_tmp(
