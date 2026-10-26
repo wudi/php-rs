@@ -815,10 +815,7 @@ fn ini_on_value(v: &str) -> bool {
 fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     // Z_PARAM_ZVAL + `Z_TYPE_P(new_value) > IS_STRING` (basic_functions.c:1996):
     // its own check, so the message has no ", X given" suffix
-    if matches!(
-        arg(a, 1),
-        Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)
-    ) {
+    if matches!(arg(a, 1), Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)) {
         vm.arg_type_error(2, "must be of type string|int|float|bool|null");
         return Zval::Null;
     }

@@ -25,6 +25,7 @@ pub mod highlight;
 pub mod html;
 pub mod http;
 pub mod iconv;
+pub mod ini;
 pub mod json;
 pub mod lazy;
 pub mod locale;
@@ -288,6 +289,7 @@ pub fn register(vm: &mut Vm) {
         funcs::FUNCS,
         classobj::FUNCS,
         errfuncs::FUNCS,
+        ini::FUNCS,
         constants::FUNCS,
         json::FUNCS,
         pcre::FUNCS,
