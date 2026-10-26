@@ -325,7 +325,10 @@ pub fn log_time() -> String {
 }
 
 fn logf(msg: &str) {
-    eprintln!("[{}] {}", log_time(), msg);
+    // php_cli_server_logf writes through fwrite and ignores the result: a
+    // parent that closed stderr must not take the server down
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "[{}] {}", log_time(), msg);
 }
 
 /// Everything the server needs to keep between requests.
@@ -404,6 +407,9 @@ impl Server {
             libc::sigemptyset(&mut sa.sa_mask);
             libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
             libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            // php_cli_server.c:2919: a log write to a closed stderr must not
+            // kill the server
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
         let _ = self.listener.set_nonblocking(true);
         let listen_fd = self.listener.as_raw_fd();

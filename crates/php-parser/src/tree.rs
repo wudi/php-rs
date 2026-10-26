@@ -1446,32 +1446,40 @@ fn apply_member_modifiers(ctx: &Ctx, n: &PNode, target: ModTarget, m: &mut Modif
     }
     let kw = ctx.kw(c.last().unwrap());
     let set = |b: &mut bool| std::mem::replace(b, true);
+    // zend_add_member_modifier compares the flags set so far against this
+    // token's flag, so the access conflicts look at the state before it
+    let read_before = m.public || m.protected || m.private;
+    let set_before = m.public_set || m.protected_set || m.private_set;
     // zend_modifier_token_to_flag: a modifier the target does not accept
     // throws before zend_add_member_modifier runs
-    let (dup, access, dup_msg) = match kw.as_ref() {
-        b"public" if target != ModTarget::PropertyHook => (set(&mut m.public), true, "public"),
-        b"protected" if target != ModTarget::PropertyHook => {
-            (set(&mut m.protected), true, "protected")
+    let (dup, read_access, set_access, dup_msg) = match kw.as_ref() {
+        b"public" if target != ModTarget::PropertyHook => {
+            (set(&mut m.public), true, false, "public")
         }
-        b"private" if target != ModTarget::PropertyHook => (set(&mut m.private), true, "private"),
+        b"protected" if target != ModTarget::PropertyHook => {
+            (set(&mut m.protected), true, false, "protected")
+        }
+        b"private" if target != ModTarget::PropertyHook => {
+            (set(&mut m.private), true, false, "private")
+        }
         b"readonly" if matches!(target, ModTarget::Property | ModTarget::Cpp) => {
-            (set(&mut m.readonly), false, "readonly")
+            (set(&mut m.readonly), false, false, "readonly")
         }
         b"abstract" if matches!(target, ModTarget::Property | ModTarget::Method) => {
-            (set(&mut m.is_abstract), false, "abstract")
+            (set(&mut m.is_abstract), false, false, "abstract")
         }
-        b"final" => (set(&mut m.is_final), false, "final"),
+        b"final" => (set(&mut m.is_final), false, false, "final"),
         b"static" if matches!(target, ModTarget::Property | ModTarget::Method) => {
-            (set(&mut m.is_static), false, "static")
+            (set(&mut m.is_static), false, false, "static")
         }
         b"public(set)" if matches!(target, ModTarget::Property | ModTarget::Cpp) => {
-            (set(&mut m.public_set), true, "public(set)")
+            (set(&mut m.public_set), false, true, "public(set)")
         }
         b"protected(set)" if matches!(target, ModTarget::Property | ModTarget::Cpp) => {
-            (set(&mut m.protected_set), true, "protected(set)")
+            (set(&mut m.protected_set), false, true, "protected(set)")
         }
         b"private(set)" if matches!(target, ModTarget::Property | ModTarget::Cpp) => {
-            (set(&mut m.private_set), true, "private(set)")
+            (set(&mut m.private_set), false, true, "private(set)")
         }
         _ => {
             let name: &'static str = match kw.as_ref() {
@@ -1497,10 +1505,9 @@ fn apply_member_modifiers(ctx: &Ctx, n: &PNode, target: ModTarget, m: &mut Modif
         return;
     }
     // a second access-type modifier is a conflict, whether it repeats or not
-    let conflict = (m.public as u8 + m.protected as u8 + m.private as u8 > 1)
-        || (m.public_set as u8 + m.protected_set as u8 + m.private_set as u8 > 1);
+    let conflict = (read_access && read_before) || (set_access && set_before);
     // zend_add_member_modifier: abstract+final is checked before duplicates
-    if access && conflict {
+    if conflict {
         m.err = Some(ModifierError::Access);
     } else if m.is_abstract && m.is_final {
         m.err = Some(ModifierError::FinalAbstract(match target {
