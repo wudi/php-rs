@@ -202,13 +202,30 @@ impl Vm {
             file.clone(),
             line,
         ));
+        // EG(last_fatal_error_backtrace): error_get_last() reports it
+        self.last_fatal_trace = if is_fatal && traces {
+            Some(self.debug_backtrace(0, false, false))
+        } else {
+            None
+        };
+        let unknown = file.is_empty();
+        let file = if unknown { &b"Unknown"[..] } else { &file };
+        // php_error_cb logs before it displays
+        if self.ini_on(b"log_errors")
+            && (self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0)
+        {
+            let mut m = format!("PHP {}:  ", error_type_str(level)).into_bytes();
+            m.extend_from_slice(msg);
+            m.extend_from_slice(b" in ");
+            m.extend_from_slice(file);
+            m.extend_from_slice(format!(" on line {line}").as_bytes());
+            self.log_err(&m);
+        }
         if (self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0)
             && self.ini_on(b"display_errors")
         {
             let mut s = Vec::new();
             // PHP 8.4 output handlers (default: the CLI's) also format warnings
-            let unknown = file.is_empty();
-            let file = if unknown { &b"Unknown"[..] } else { &file };
             if self.ini_on(b"html_errors") {
                 // main.c:1482: only E_ERROR and E_PARSE messages are escaped
                 s.extend_from_slice(b"<br />\n<b>");
@@ -247,6 +264,40 @@ impl Vm {
                 self.status_line = Some(b"HTTP/1.0 500 Internal Server Error".to_vec());
             }
             self.fatal_bailout();
+        }
+    }
+
+    /// `php_log_err_with_severity` (main.c:922): the `error_log` file gets a
+    /// `[d-M-Y H:i:s e] ` prefix, else the CLI writes to stderr.
+    pub fn log_err(&mut self, msg: &[u8]) {
+        let path = self.ini.get(b"error_log".as_slice()).cloned();
+        match path {
+            Some(p) if !p.is_empty() => {
+                let stamp = crate::builtins::datetime::format_local(
+                    b"d-M-Y H:i:s e",
+                    crate::builtins::datetime::now_secs(),
+                    &self.ext.date_timezone,
+                );
+                let mut line = Vec::new();
+                line.push(b'[');
+                line.extend_from_slice(&stamp);
+                line.extend_from_slice(b"] ");
+                line.extend_from_slice(msg);
+                line.push(b'\n');
+                let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(
+                    std::path::Path::new(&String::from_utf8_lossy(&p).into_owned()),
+                ) {
+                    Ok(f) => f,
+                    Err(_) => return,
+                };
+                use std::io::Write;
+                let _ = f.write_all(&line);
+            }
+            _ => {
+                let mut line = msg.to_vec();
+                line.push(b'\n');
+                super::output::stderr_write(&line);
+            }
         }
     }
 

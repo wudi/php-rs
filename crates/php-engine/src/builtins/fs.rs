@@ -2759,6 +2759,4 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("move_uploaded_file", deprecated_false),
     ("delete", delete_fn),
     ("fscanf", fscanf),
-    ("parse_ini_string", parse_ini_string),
-    ("parse_ini_file", parse_ini_file),
 ];

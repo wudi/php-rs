@@ -335,10 +335,18 @@ pub struct Vm {
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
     pub ini: HashMap<ZStr, ZStr>,
+    /// the startup configuration hash (`PG(configuration_hash)`): what
+    /// `-d` and the ini file defined, which `get_cfg_var` reads. Runtime
+    /// `ini_set` does not touch it.
+    pub cfg: HashMap<ZStr, Zval>,
     pub precision: i32,
     pub serialize_precision: i32,
     pub main_file: ZStr,
     pub shutdown_functions: Vec<(Zval, Vec<Zval>)>,
+    /// `BG(user_tick_functions)`: (callback, bound args, `calling`)
+    pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
+    /// `EG(ticks_count)`
+    pub ticks_count: u32,
     /// `spl_autoload_functions`: the resolved handler, its object and the
     /// calling scope, all fixed when the loader was registered
     pub autoloaders: Vec<crate::builtins::classobj::Autoloader>,
@@ -349,6 +357,8 @@ pub struct Vm {
     /// return value handed back by a nested execute
     pub nested_ret: Zval,
     pub last_error: Option<(i64, String, ZStr, u32)>,
+    /// `EG(last_fatal_error_backtrace)`: the trace `error_get_last()` reports
+    pub last_fatal_trace: Option<ZArray>,
     /// `EG(error_handling)`: EH_THROW turns warnings into an exception of
     /// this class instead of reporting them (main.c:1368).
     pub error_throw: Option<&'static [u8]>,
@@ -474,15 +484,19 @@ impl Vm {
             included: HashSet::new(),
             included_order: Vec::new(),
             ini: HashMap::new(),
+            cfg: HashMap::new(),
             precision: 14,
             serialize_precision: -1,
             main_file: ZStr::empty(),
             shutdown_functions: Vec::new(),
+            tick_functions: Vec::new(),
+            ticks_count: 0,
             autoloaders: Vec::new(),
             autoload_extensions: None,
             autoloading: HashSet::new(),
             nested_ret: Zval::Null,
             last_error: None,
+            last_fatal_trace: None,
             error_throw: None,
             ref_prop: None,
             builtin_fns: HashMap::new(),
@@ -524,6 +538,15 @@ impl Vm {
             &mut [Zval::from("memory_limit"), Zval::from("128M")],
             true,
         );
+        // REGISTER_INI_ENTRIES also runs the stack handlers on their defaults,
+        // so `zend_call_stack_init` computes the limit even without `-d`
+        for k in ["zend.max_allowed_stack_size", "zend.reserved_stack_size"] {
+            let _ = crate::builtins::errfuncs::ini_set_impl(
+                &mut vm,
+                &mut [Zval::from(k), Zval::from("0")],
+                true,
+            );
+        }
         vm
     }
 
@@ -774,12 +797,20 @@ impl Vm {
     }
 
     /// The innermost user frame's file and line (`zend_get_executed_filename`).
+    /// After the main script returned its frame is still on the stack but Zend
+    /// cleared `EG(current_execute_data)`, so the walk finds nothing and
+    /// reports "[no active file]" (zend_execute_API.c:660).
     pub fn executed_location(&self) -> (ZStr, u32) {
-        match self.user_frame_idx() {
+        let idx = self
+            .frames
+            .iter()
+            .rposition(|f| f.is_user() && !(self.main_finished && f.flags & fflags::MAIN != 0));
+        match idx {
             Some(i) => {
                 let f = &self.frames[i];
                 (f.oa.as_ref().unwrap().filename.clone(), f.line())
             }
+            None if self.main_finished => (ZStr::from("[no active file]"), 0),
             None => (self.main_file.clone(), 0),
         }
     }
@@ -821,6 +852,17 @@ impl Vm {
         } else {
             n - 1
         }
+    }
+
+    /// `EX(prev_execute_data) && (ZEND_CALL_INFO(ex) & ZEND_CALL_CODE)`:
+    /// whether the caller runs top-level code. Once the main script returned,
+    /// `EG(current_execute_data)` is cleared, so the test sees no frame at all.
+    pub fn caller_is_code_frame(&self, fi: usize) -> bool {
+        let f = &self.frames[fi];
+        if self.main_finished && f.flags & fflags::MAIN != 0 {
+            return false;
+        }
+        f.flags & fflags::MAIN != 0 || f.func.name.is_empty()
     }
 
     /// Look up a variable of frame `fi` by name (no creation).
@@ -1461,6 +1503,33 @@ impl Vm {
         }
     }
 
+    /// The ZEND_TICKS handler (zend_vm_def.h:8028).
+    pub fn run_ticks(&mut self, ticks: u32) {
+        self.ticks_count += 1;
+        if self.ticks_count < ticks {
+            return;
+        }
+        self.ticks_count = 0;
+        let mut i = 0;
+        while i < self.tick_functions.len() {
+            if !self.tick_functions[i].2 {
+                self.tick_functions[i].2 = true;
+                let (cb, args) = (
+                    self.tick_functions[i].0.clone(),
+                    self.tick_functions[i].1.clone(),
+                );
+                self.call_value(&cb, args);
+                if let Some(t) = self.tick_functions.get_mut(i) {
+                    t.2 = false;
+                }
+                if self.exception.is_some() || self.exiting || self.bailout {
+                    return;
+                }
+            }
+            i += 1;
+        }
+    }
+
     /// `shutdown_destructors` + `zend_objects_store_call_destructors`.
     pub fn call_global_destructors(&mut self) {
         self.in_shutdown = true;
@@ -1686,9 +1755,11 @@ pub fn stack_limit(size: i64) -> usize {
     if size == -1 {
         return 0;
     }
+    // `zend_call_stack_get`: the real stack top, so the reserved size is a
+    // full reserve and not partly spent by the init frame
     let base = STACK_BASE.with(|b| {
         if b.get() == 0 {
-            b.set(stack_position());
+            b.set(stack_top());
         }
         b.get()
     });
@@ -1707,6 +1778,17 @@ pub fn stack_limit(size: i64) -> usize {
     below + reserved
 }
 
+/// `zend_fiber_stack_limit`: a fiber stack's own limit, `reserved` bytes
+/// above its bottom (`zend_fibers.c:338`).
+pub fn fiber_stack_limit(size: usize) -> usize {
+    let reserved = RESERVED.with(|r| match r.get() {
+        0 => 32 * 1024,
+        n => n,
+    });
+    // the caller sits at the top of the fiber stack
+    stack_position().saturating_sub(size) + reserved
+}
+
 /// `zend_call_stack_get`: the main thread's stack bounds.
 fn stack_size() -> usize {
     unsafe {
@@ -1717,6 +1799,18 @@ fn stack_size() -> usize {
         }
     }
     8 * 1024 * 1024
+}
+
+/// The stack top (`EG(call_stack).base`): the address the stack grows down
+/// from, so a `size` below it is the whole usable stack.
+fn stack_top() -> usize {
+    unsafe {
+        let top = libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize;
+        if top != 0 {
+            return top;
+        }
+    }
+    stack_position() + stack_size()
 }
 
 impl Vm {
@@ -1738,8 +1832,20 @@ impl Vm {
         true
     }
 
+    /// `zend_call_stack_overflowed(EG(stack_limit))`: the bare predicate, for
+    /// call sites that report exhaustion their own way (json sets
+    /// JSON_ERROR_DEPTH, var.c prints "nesting level too deep").
+    ///
+    /// The reserved size alone (32K by default) is too little for a Rust
+    /// frame's error path, so the check fires this much earlier; the message
+    /// still reports Zend's `stack_base - stack_limit`.
+    pub fn stack_overflowed(&self) -> bool {
+        const RUST_HEADROOM: usize = 128 * 1024;
+        self.stack_limit != 0 && stack_position() <= self.stack_limit.saturating_add(RUST_HEADROOM)
+    }
+
     pub fn stack_overflow(&mut self) -> bool {
-        if self.stack_limit != 0 && stack_position() <= self.stack_limit {
+        if self.stack_overflowed() {
             stack_size_error(self);
             true
         } else {

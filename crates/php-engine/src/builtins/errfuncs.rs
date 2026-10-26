@@ -114,14 +114,40 @@ fn trigger_error(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn error_log(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn error_log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let m = match arg(a, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
     };
-    let mut line = m.to_vec();
-    line.push(b'\n');
-    crate::vm::output::stderr_write(&line);
+    match to_long(&arg(a, 1)) {
+        // _php_error_log_ex case 4: straight to the SAPI, no prefix
+        4 => {
+            let mut line = m.to_vec();
+            line.push(b'\n');
+            crate::vm::output::stderr_write(&line);
+        }
+        // case 3: append to the named file, no prefix
+        3 => {
+            let path = vm.zval_to_bytes_silent(&arg(a, 2));
+            let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(
+                std::path::Path::new(&String::from_utf8_lossy(&path).into_owned()),
+            ) {
+                Ok(f) => f,
+                Err(_) => return Zval::Bool(false),
+            };
+            use std::io::Write;
+            if f.write_all(&m).is_err() {
+                return Zval::Bool(false);
+            }
+        }
+        // case 2: no TCP logging in this build
+        2 => {
+            vm.value_error("TCP/IP option is not available for error logging");
+            return Zval::Bool(false);
+        }
+        // case 1 (mail) has no implementation; the default goes to the log
+        _ => vm.log_err(&m),
+    }
     Zval::Bool(true)
 }
 
@@ -133,6 +159,9 @@ fn error_get_last(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             a.set(Key::from("message"), Zval::from(m.as_str()));
             a.set(Key::from("file"), Zval::Str(f.clone()));
             a.set(Key::from("line"), Zval::Long(*l as i64));
+            if let Some(t) = &vm.last_fatal_trace {
+                a.set(Key::from("trace"), Zval::arr(t.clone()));
+            }
             Zval::arr(a)
         }
         None => Zval::Null,
@@ -211,6 +240,46 @@ fn register_shutdown_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+/// `get_cfg_var()` (ext/standard/basic_functions.c:1307): reads the startup
+/// configuration hash, not the live ini directives, so `ini_set` is invisible.
+fn register_tick_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let cb = arg(a, 0);
+    let rest: Vec<Zval> = a[1..].to_vec();
+    vm.tick_functions.push((cb, rest, false));
+    Zval::Bool(true)
+}
+
+fn unregister_tick_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let cb = arg(a, 0);
+    // zend_fcc_equals: same function (or same object + method)
+    let key = crate::vm::calls::callable_name(&cb);
+    if let Some(i) = vm
+        .tick_functions
+        .iter()
+        .position(|(c, _, _)| crate::vm::calls::callable_name(c) == key)
+    {
+        if vm.tick_functions[i].2 {
+            vm.throw_error(
+                "Error",
+                "Registered tick function cannot be unregistered while it is being executed",
+            );
+            return Zval::Null;
+        }
+        vm.tick_functions.remove(i);
+    }
+    Zval::Null
+}
+
+/// `get_cfg_var()` (ext/standard/basic_functions.c:1307): reads the startup
+/// configuration hash, not the live ini directives, so `ini_set` is invisible.
+fn get_cfg_var(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let n = vm.zval_to_bytes_silent(&arg(a, 0));
+    match vm.cfg.get(n.as_slice()) {
+        Some(v) => v.clone(),
+        None => Zval::Bool(false),
+    }
+}
+
 fn ini_get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     if let Some(v) = vm.ini.get(n.as_slice()) {
@@ -246,6 +315,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"max_execution_time" => "0",
         b"default_charset" => "UTF-8",
         b"include_path" => ".:/usr/share/php",
+        b"enable_dl" => "1",
         b"date.timezone" => "UTC",
         b"date.default_latitude" => "31.7667",
         b"date.default_longitude" => "35.2333",
@@ -675,6 +745,14 @@ fn ini_parse_quantity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `-d name=value` on the command line (INI_SYSTEM changes allowed).
+/// `name[offset]` as `-d` splits it (the ini scanner's `TC_OFFSET`).
+fn split_offset(name: &str) -> Option<(&str, &str)> {
+    let open = name.find('[')?;
+    let rest = &name[open + 1..];
+    let close = rest.find(']')?;
+    Some((&name[..open], &rest[..close]))
+}
+
 pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     // php_ini_builder_define: a value that does not start with an alnum or a
     // quote is written quoted, so the ini scanner never evaluates operators
@@ -690,6 +768,35 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
         .strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
         .unwrap_or(value);
+    // a value the builder would quote is never scanned: only the unquoted
+    // form reaches ST_VALUE and its operators/constants
+    let scanned = if literal {
+        value.to_string()
+    } else {
+        String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
+    };
+    // `php_ini_parser_cb` stores every directive in the configuration hash;
+    // `name[offset]=value` (ZEND_INI_PARSER_POP_ENTRY) builds an array under
+    // the bare name instead, and `ini_get` never sees it
+    if let Some((bare, off)) = split_offset(name) {
+        let key = Key::from_bytes(bare.as_bytes());
+        let mut a = match vm.cfg.get(bare.as_bytes()) {
+            Some(Zval::Arr(rc)) => (**rc).clone(),
+            _ => ZArray::new(),
+        };
+        if off.is_empty() {
+            a.push(Zval::from(scanned.as_str()));
+        } else {
+            a.set(
+                Key::from_bytes(off.as_bytes()),
+                Zval::from(scanned.as_str()),
+            );
+        }
+        vm.cfg.insert(ZStr::from(bare), Zval::arr(a));
+        return;
+    }
+    vm.cfg
+        .insert(ZStr::from(name), Zval::from(scanned.as_str()));
     match name {
         "zend.assertions" => {
             vm.assertions = value.trim().parse().unwrap_or(1);
@@ -717,13 +824,7 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
             vm.ini.insert(ZStr::from(name), ZStr::from(value));
         }
         _ => {
-            // a value the builder would quote is never scanned: only the
-            // unquoted form reaches ST_VALUE and its operators/constants
-            let value = if literal {
-                value.to_string()
-            } else {
-                String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
-            };
+            let value = scanned;
             let mut a = [Zval::from(name), Zval::from(value.as_str())];
             let _ = ini_set_impl(vm, &mut a, true);
             if vm.ini.get(name.as_bytes()).is_none() {
@@ -798,6 +899,12 @@ fn ini_on_value(v: &str) -> bool {
 }
 
 fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    // Z_PARAM_ZVAL + `Z_TYPE_P(new_value) > IS_STRING` (basic_functions.c:1996):
+    // its own check, so the message has no ", X given" suffix
+    if matches!(arg(a, 1), Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)) {
+        vm.arg_type_error(2, "must be of type string|int|float|bool|null");
+        return Zval::Null;
+    }
     ini_set_impl(vm, a, false)
 }
 
@@ -1169,6 +1276,16 @@ fn mb_encoding_changed_hook(vm: &mut Vm, n: &[u8]) {
 fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     vm.ini.remove(n.as_slice());
+    // zend_restore_ini_entry puts the startup value back, and a directive
+    // only `-d` defined reverts to its built-in default
+    if n == b"include_path" {
+        let d = vm.cfg.get(n.as_slice()).and_then(|v| match v {
+            Zval::Str(s) => Some(s.clone()),
+            _ => None,
+        });
+        let dflt = ini_default(&n).unwrap_or("");
+        vm.include_path = d.unwrap_or_else(|| ZStr::from(dflt));
+    }
     if n == b"precision" {
         vm.precision = 14;
     }
@@ -1180,12 +1297,45 @@ fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn set_include_path(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let old = vm.include_path.clone();
-    vm.include_path = vm.to_zstr(&arg(a, 0)).unwrap_or_default();
+    let new = vm.to_zstr(&arg(a, 0)).unwrap_or_default();
+    // zend_alter_ini_entry_ex with PHP_INI_USER: an empty value is refused
+    // and the old one stays
+    if new.is_empty() {
+        return Zval::Bool(false);
+    }
+    vm.ini.insert(ZStr::from("include_path"), new.clone());
+    vm.include_path = new;
     Zval::Str(old)
 }
 
 fn get_include_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Str(vm.include_path.clone())
+}
+
+/// `dl()` (ext/standard/dl.c:42). This build has no libdl support, so a load
+/// always fails, but the INI gate and the filename checks still report first.
+fn dl(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let f = vm.zval_to_bytes_silent(&arg(a, 0));
+    if !vm.ini_on(b"enable_dl") {
+        vm.warn("dl(): Dynamically loaded extensions aren't enabled");
+        return Zval::Bool(false);
+    }
+    // MAXPATHLEN
+    if f.len() >= 1024 {
+        vm.warn("dl(): Filename exceeds the maximum allowed length of 1024 characters");
+        return Zval::Bool(false);
+    }
+    if f.contains(&b'/') {
+        vm.warn("dl(): Temporary module name should contain only filename");
+        return Zval::Bool(false);
+    }
+    // shortcut: built without libdl (php-src dl.c's #else branch); a real load
+    // always fails here, upgrade when dynamic modules must work
+    vm.warn(format!(
+        "dl(): Cannot dynamically load {} - dynamic modules are not supported",
+        String::from_utf8_lossy(&f)
+    ));
+    Zval::Bool(false)
 }
 
 fn getcwd(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -1354,6 +1504,16 @@ fn php_uname(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     } else {
         b"a".to_vec()
     };
+    // php_uname (ext/standard/basic_functions.c): Z_PARAM_STRING + the
+    // single-character and mode checks
+    if mode.len() != 1 {
+        _vm.arg_value_error(1, "must be a single character");
+        return Zval::Null;
+    }
+    if !matches!(mode[0], b'a' | b'm' | b'n' | b'r' | b's' | b'v') {
+        _vm.arg_value_error(1, r#"must be one of "a", "m", "n", "r", "s", or "v""#);
+        return Zval::Null;
+    }
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
     unsafe { libc::uname(&mut u) };
     let f = |x: &[libc::c_char]| {
@@ -1407,6 +1567,10 @@ fn getenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn putenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
+    if s.is_empty() || s[0] == b'=' {
+        vm.arg_value_error(1, "must have a valid syntax");
+        return Zval::Null;
+    }
     let s = String::from_utf8_lossy(&s).into_owned();
     let _guard = env_lock();
     match s.split_once('=') {
@@ -1450,17 +1614,23 @@ fn hrtime(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ]))
 }
 
-fn usleep(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    std::thread::sleep(std::time::Duration::from_micros(
-        to_long(&arg(a, 0)).max(0) as u64
-    ));
+fn usleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let us = to_long(&arg(a, 0));
+    if us < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    std::thread::sleep(std::time::Duration::from_micros(us as u64));
     Zval::Null
 }
 
-fn sleep(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    std::thread::sleep(std::time::Duration::from_secs(
-        to_long(&arg(a, 0)).max(0) as u64
-    ));
+fn sleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let s = to_long(&arg(a, 0));
+    if s < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    std::thread::sleep(std::time::Duration::from_secs(s as u64));
     Zval::Long(0)
 }
 
@@ -1511,6 +1681,40 @@ fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(std::process::id() as i64)
 }
 
+/// `get_extension_funcs()` (Zend/zend_builtin_functions.c:2263).
+/// shortcut: no per-module attribution, so every builtin is reported under
+/// every extension we ship; upgrade if a test lists one module's functions.
+fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
+    let known = n == b"zend"
+        || [
+            "core",
+            "date",
+            "pcre",
+            "random",
+            "reflection",
+            "spl",
+            "standard",
+            "json",
+            "hash",
+            "curl",
+            "zlib",
+        ]
+        .iter()
+        .any(|e| e.as_bytes() == n);
+    if !known {
+        return Zval::Bool(false);
+    }
+    let mut names: Vec<&[u8]> = vm.builtin_fns.keys().copied().collect();
+    names.sort();
+    Zval::arr(
+        names
+            .into_iter()
+            .map(|n| Zval::Str(ZStr::from_slice(n)))
+            .collect::<ZArray>(),
+    )
+}
+
 fn sys_get_temp_dir(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     if let Some(d) = vm.ini.get(b"sys_temp_dir".as_slice()) {
         if !d.is_empty() {
@@ -1523,6 +1727,93 @@ fn sys_get_temp_dir(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             .trim_end_matches('/')
             .to_string(),
     )
+}
+
+/// `getrusage()` (ext/standard/basic_functions.c): RUSAGE_SELF unless mode is
+/// 1 (children); the fields come straight from libc.
+fn getrusage(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let mode = to_long(&arg(a, 0));
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    let who = if mode == 1 {
+        libc::RUSAGE_CHILDREN
+    } else {
+        libc::RUSAGE_SELF
+    };
+    if unsafe { libc::getrusage(who, &mut u) } != 0 {
+        return Zval::Bool(false);
+    }
+    let mut r = ZArray::new();
+    // ext/standard/basic_functions.c lists the fields in this order
+    let fields: [(&str, i64); 17] = [
+        ("ru_oublock", u.ru_oublock as i64),
+        ("ru_inblock", u.ru_inblock as i64),
+        ("ru_msgsnd", u.ru_msgsnd as i64),
+        ("ru_msgrcv", u.ru_msgrcv as i64),
+        ("ru_maxrss", u.ru_maxrss as i64),
+        ("ru_ixrss", u.ru_ixrss as i64),
+        ("ru_idrss", u.ru_idrss as i64),
+        ("ru_minflt", u.ru_minflt as i64),
+        ("ru_majflt", u.ru_majflt as i64),
+        ("ru_nsignals", u.ru_nsignals as i64),
+        ("ru_nvcsw", u.ru_nvcsw as i64),
+        ("ru_nivcsw", u.ru_nivcsw as i64),
+        ("ru_nswap", u.ru_nswap as i64),
+        ("ru_utime.tv_usec", u.ru_utime.tv_usec as i64),
+        ("ru_utime.tv_sec", u.ru_utime.tv_sec as i64),
+        ("ru_stime.tv_usec", u.ru_stime.tv_usec as i64),
+        ("ru_stime.tv_sec", u.ru_stime.tv_sec as i64),
+    ];
+    for (k, v) in fields {
+        r.set(Key::from(k), Zval::Long(v));
+    }
+    let _ = vm;
+    Zval::arr(r)
+}
+
+/// `sys_getloadavg()`: getloadavg(3), three doubles.
+fn sys_getloadavg(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let mut load = [0f64; 3];
+    if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == -1 {
+        return Zval::Bool(false);
+    }
+    Zval::arr(load.iter().map(|d| Zval::Double(*d)).collect::<ZArray>())
+}
+
+/// `connection_status`/`connection_aborted`: the CLI never records an abort
+/// (`PG(connection_status)` stays 0).
+fn connection_status(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::Long(0)
+}
+fn connection_aborted(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    connection_status(vm, a)
+}
+
+/// `ignore_user_abort`: the old value, after optionally rewriting the
+/// directive (basic_functions.c:2133).
+fn ignore_user_abort(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let v = arg(a, 0);
+    let old = match vm.ini.get(b"ignore_user_abort".as_slice()) {
+        Some(s) => ini_parse_bool(s.as_bytes()),
+        None => false,
+    };
+    if !v.is_null() {
+        let on = crate::vm::ops::truthy(&v);
+        vm.ini.insert(
+            ZStr::from("ignore_user_abort"),
+            ZStr::from(if on { "1" } else { "0" }),
+        );
+    }
+    Zval::Long(old as i64)
+}
+
+/// `zend_ini_parse_bool` (zend_ini.c:563).
+fn ini_parse_bool(s: &[u8]) -> bool {
+    let ci = |w: &[u8]| s.len() == w.len() && s.eq_ignore_ascii_case(w);
+    if ci(b"true") || ci(b"yes") || ci(b"on") {
+        return true;
+    }
+    let t = String::from_utf8_lossy(s);
+    crate::builtins::math::strtol_base(t.as_bytes(), 10) != 0
 }
 
 fn noop_true(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -1678,6 +1969,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("debug_backtrace", debug_backtrace),
     ("debug_print_backtrace", debug_print_backtrace),
     ("register_shutdown_function", register_shutdown_function),
+    ("register_tick_function", register_tick_function),
+    ("unregister_tick_function", unregister_tick_function),
     ("ini_get", ini_get),
     ("ini_set", ini_set),
     ("ini_parse_quantity", ini_parse_quantity),
@@ -1685,6 +1978,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ini_restore", ini_restore),
     ("set_include_path", set_include_path),
     ("get_include_path", get_include_path),
+    ("dl", dl),
     ("gc_collect_cycles", gc_collect_cycles),
     ("gc_enabled", gc_enabled),
     ("gc_enable", gc_enable),
@@ -1709,6 +2003,11 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("extension_loaded", extension_loaded),
     ("get_loaded_extensions", get_loaded_extensions),
     ("getmypid", getmypid),
+    ("getrusage", getrusage),
+    ("sys_getloadavg", sys_getloadavg),
+    ("connection_aborted", connection_aborted),
+    ("get_extension_funcs", get_extension_funcs),
+    ("get_cfg_var", get_cfg_var),
     ("getcwd", getcwd),
     ("chdir", chdir),
     ("sys_get_temp_dir", sys_get_temp_dir),
@@ -1717,8 +2016,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("header", header),
     ("header_remove", header_remove),
     ("http_response_code", http_response_code),
-    ("ignore_user_abort", noop_false),
-    ("connection_status", noop_false),
+    ("ignore_user_abort", ignore_user_abort),
+    ("connection_status", connection_status),
     ("ob_implicit_flush_dummy", noop_true),
     ("assert", assert_fn),
 ];

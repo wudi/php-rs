@@ -304,6 +304,8 @@ pub struct Compiler<'e> {
     /// the next statement is a direct child of the file's statement list and
     /// every earlier one is a declare (`zend_is_first_statement`)
     pub(crate) encoding_first: bool,
+    /// `FC(declarables).ticks`: emit a Ticks op after each statement
+    pub(crate) ticks: i64,
 }
 
 thread_local! {
@@ -387,6 +389,7 @@ impl<'e> Compiler<'e> {
             cur_class_props: Vec::new(),
             cur_method_abstract: false,
             encoding_first: false,
+            ticks: 0,
         }
     }
 
@@ -497,6 +500,12 @@ impl<'e> Compiler<'e> {
             if let Some(&i) = f.lit_map.get(&k) {
                 return Operand::Const(i);
             }
+            // a literal string is interned: it has no refcount even when
+            // several op arrays share it (Z_REFCOUNTED_P is false)
+            let v = match v {
+                Zval::Str(s) => Zval::Str(ZStr::interned(s.rc())),
+                v => v,
+            };
             let i = f.literals.len() as u32;
             f.literals.push(v);
             f.lit_map.insert(k, i);

@@ -26,6 +26,7 @@ pub mod highlight;
 pub mod html;
 pub mod http;
 pub mod iconv;
+pub mod ini;
 pub mod json;
 pub mod lazy;
 pub mod locale;
@@ -300,6 +301,7 @@ pub fn register(vm: &mut Vm) {
         funcs::FUNCS,
         classobj::FUNCS,
         errfuncs::FUNCS,
+        ini::FUNCS,
         constants::FUNCS,
         json::FUNCS,
         pcre::FUNCS,
@@ -351,6 +353,8 @@ pub fn zpp_arg_override(
         2 | 3 if eq(b"strtr") => mask::STRING,
         // only its own strict check may report the type
         1 | 2 if eq(b"hash_equals") => mask::MIXED,
+        // Z_PARAM_ZVAL then its own `> IS_STRING` check (basic_functions.c:1996)
+        2 if eq(b"ini_set") || eq(b"ini_alter") => mask::MIXED,
         // Z_PARAM_STR_OR_NULL (file.c:1647): null is taken silently
         6 if eq(b"fputcsv") => mask::STRING | mask::NULL,
         // SplDoublyLinkedList's offset* params are typed by docblock only

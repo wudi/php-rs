@@ -351,6 +351,14 @@ fn encode_array(
     options: i64,
     enc: &mut Encoder,
 ) -> bool {
+    // json_encoder.c:116: a C stack overflow is reported as JSON_ERROR_DEPTH
+    if vm.stack_overflowed() {
+        enc.error_code = ERROR_DEPTH;
+        if options & PARTIAL_OUTPUT_ON_ERROR != 0 {
+            buf.extend_from_slice(b"null");
+        }
+        return false;
+    }
     let mut encode_as_object = options & FORCE_OBJECT != 0;
     let (entries, rc): (Vec<(Key, Zval)>, usize) = match val {
         Zval::Arr(a) => {

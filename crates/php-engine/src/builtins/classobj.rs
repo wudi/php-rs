@@ -604,14 +604,14 @@ impl Autoloader {
 fn resolve_autoloader(vm: &mut Vm, cb: &Zval) -> Option<Autoloader> {
     let fi = vm.user_frame_idx()?;
     // "self"/"parent"/"static" resolve at the registering scope; the ZPP
-    // is_callable() check already emitted the deprecation
+    // check suppresses the deprecation, so this conversion reports it
     let call = match cb.deref() {
         Zval::Arr(a) => match (
             a.get_int(0).map(|v| v.deref()),
             a.get_int(1).map(|v| v.deref()),
         ) {
             (Some(Zval::Str(c)), Some(Zval::Str(m))) => {
-                let ce = vm.callable_class_ex(&c, true)?;
+                let ce = vm.callable_class_ex(&c, false)?;
                 vm.static_call_for(fi, &ce, &m, None)?
             }
             _ => vm.callable_to_call(fi, cb, false)?,
