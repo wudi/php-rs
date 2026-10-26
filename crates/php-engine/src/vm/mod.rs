@@ -357,6 +357,8 @@ pub struct Vm {
     /// return value handed back by a nested execute
     pub nested_ret: Zval,
     pub last_error: Option<(i64, String, ZStr, u32)>,
+    /// `EG(last_fatal_error_backtrace)`: the trace `error_get_last()` reports
+    pub last_fatal_trace: Option<ZArray>,
     /// `EG(error_handling)`: EH_THROW turns warnings into an exception of
     /// this class instead of reporting them (main.c:1368).
     pub error_throw: Option<&'static [u8]>,
@@ -494,6 +496,7 @@ impl Vm {
             autoloading: HashSet::new(),
             nested_ret: Zval::Null,
             last_error: None,
+            last_fatal_trace: None,
             error_throw: None,
             ref_prop: None,
             builtin_fns: HashMap::new(),
@@ -1747,9 +1750,11 @@ pub fn stack_limit(size: i64) -> usize {
     if size == -1 {
         return 0;
     }
+    // `zend_call_stack_get`: the real stack top, so the reserved size is a
+    // full reserve and not partly spent by the init frame
     let base = STACK_BASE.with(|b| {
         if b.get() == 0 {
-            b.set(stack_position());
+            b.set(stack_top());
         }
         b.get()
     });
@@ -1768,6 +1773,17 @@ pub fn stack_limit(size: i64) -> usize {
     below + reserved
 }
 
+/// `zend_fiber_stack_limit`: a fiber stack's own limit, `reserved` bytes
+/// above its bottom (`zend_fibers.c:338`).
+pub fn fiber_stack_limit(size: usize) -> usize {
+    let reserved = RESERVED.with(|r| match r.get() {
+        0 => 32 * 1024,
+        n => n,
+    });
+    // the caller sits at the top of the fiber stack
+    stack_position().saturating_sub(size) + reserved
+}
+
 /// `zend_call_stack_get`: the main thread's stack bounds.
 fn stack_size() -> usize {
     unsafe {
@@ -1778,6 +1794,18 @@ fn stack_size() -> usize {
         }
     }
     8 * 1024 * 1024
+}
+
+/// The stack top (`EG(call_stack).base`): the address the stack grows down
+/// from, so a `size` below it is the whole usable stack.
+fn stack_top() -> usize {
+    unsafe {
+        let top = libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize;
+        if top != 0 {
+            return top;
+        }
+    }
+    stack_position() + stack_size()
 }
 
 impl Vm {

@@ -1961,7 +1961,7 @@ impl Vm {
     /// `zend_is_callable_check_class` with an explicit scope: an array
     /// callable's member ("parent::m") resolves against the first member's
     /// class, not the caller's.
-    fn callable_class_in(
+    pub(crate) fn callable_class_in(
         &mut self,
         name: &ZStr,
         suppress: bool,

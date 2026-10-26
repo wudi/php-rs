@@ -159,6 +159,9 @@ fn error_get_last(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             a.set(Key::from("message"), Zval::from(m.as_str()));
             a.set(Key::from("file"), Zval::Str(f.clone()));
             a.set(Key::from("line"), Zval::Long(*l as i64));
+            if let Some(t) = &vm.last_fatal_trace {
+                a.set(Key::from("trace"), Zval::arr(t.clone()));
+            }
             Zval::arr(a)
         }
         None => Zval::Null,

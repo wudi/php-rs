@@ -202,6 +202,12 @@ impl Vm {
             file.clone(),
             line,
         ));
+        // EG(last_fatal_error_backtrace): error_get_last() reports it
+        self.last_fatal_trace = if is_fatal && traces {
+            Some(self.debug_backtrace(0, false, false))
+        } else {
+            None
+        };
         let unknown = file.is_empty();
         let file = if unknown { &b"Unknown"[..] } else { &file };
         // php_error_cb logs before it displays

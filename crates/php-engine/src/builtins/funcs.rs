@@ -198,18 +198,20 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                 return Some("second array member is not a valid method".into());
             };
             // `["Class", "Parent::method"]`: the member names its own class,
-            // and the first member must be that class or a subclass of it
+            // relative to the first member, which must be a subclass of it
+            // (`zend_is_callable_check_func`, zend_API.c:3919)
             let (ce, mname) = match crate::vm::calls::find_double_colon(&mname) {
                 Some(p) => {
                     let cname = ZStr::from_slice(&mname[..p]);
-                    let Some(c) = vm.callable_class_ex(&cname, true) else {
+                    let Some(c) =
+                        vm.callable_class_in(&cname, true, Some(ce.clone()), vm.caller_frame_idx())
+                    else {
                         return Some(format!("class \"{}\" not found", cname.to_string_lossy()));
                     };
-                    let first = obj_ce.clone().unwrap_or_else(|| ce.clone());
-                    if !first.instance_of(&c) {
+                    if !ce.instance_of(&c) {
                         return Some(format!(
                             "class {} is not a subclass of {}",
-                            first.name.to_string_lossy(),
+                            ce.name.to_string_lossy(),
                             c.name.to_string_lossy()
                         ));
                     }
