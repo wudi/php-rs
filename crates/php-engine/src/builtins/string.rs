@@ -2035,7 +2035,10 @@ fn parse_str(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn addslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let st = s(args, 0);
+    zs(addslashes_str(s(args, 0).as_bytes()))
+}
+
+pub(crate) fn addslashes_str(st: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
     for &c in st.iter() {
         match c {
@@ -2047,7 +2050,7 @@ fn addslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
             c => out.push(c),
         }
     }
-    zs(out)
+    out
 }
 
 fn stripslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -3353,7 +3356,7 @@ fn tag_allowed(tag: &[u8], set: &[u8]) -> bool {
 }
 
 /// `php_strip_tags_ex` (ext/standard/string.c).
-fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
+pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
     let allow = allow.map(|a| a.to_ascii_lowercase());
     let allow = allow.as_deref();
     let buf = st;

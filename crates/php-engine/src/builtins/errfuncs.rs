@@ -315,7 +315,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
-fn ini_atoi(s: &[u8]) -> i64 {
+pub(crate) fn ini_atoi(s: &[u8]) -> i64 {
     let mut i = 0;
     while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
         i += 1;
