@@ -204,6 +204,25 @@ fn from_uni(cs: Charset, cp: u32) -> Option<u8> {
     }
 }
 
+/// `php_escape_html_entities_ex` with `ENT_QUOTES | ENT_SUBSTITUTE` in the
+/// default charset, as `escape_html()` in main.c calls it.
+pub fn escape_html(vm: &Vm, st: &[u8]) -> Vec<u8> {
+    let cs = match default_charset(vm).as_slice() {
+        b"UTF-8" | b"utf-8" | b"" => Charset::Utf8,
+        name => CHARSETS
+            .iter()
+            .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
+            .map_or(Charset::Utf8, |(_, c)| *c),
+    };
+    escape(
+        st,
+        QUOTE_SINGLE | QUOTE_DOUBLE | SUBSTITUTE_ERRORS,
+        true,
+        false,
+        cs,
+    )
+}
+
 /// `php_escape_html_entities_ex`.
 fn escape(st: &[u8], flags: i64, double_encode: bool, all: bool, cs: Charset) -> Vec<u8> {
     let enc = encode_table(flags);

@@ -8,7 +8,7 @@
 //! AST construction walks the generic parse tree in `src/tree.rs`.
 
 use cfgrammar::yacc::{YaccKind, YaccOriginalActionKind};
-use lrpar::CTParserBuilder;
+use lrpar::{CTParserBuilder, RecoveryKind};
 
 fn rust_string_literal(k: &str) -> String {
     let mut out = String::from("\"");
@@ -30,6 +30,10 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let ctp = CTParserBuilder::<lrlex::DefaultLexerTypes<u32>>::new()
         .yacckind(YaccKind::Original(YaccOriginalActionKind::GenericParseTree))
+        // Only the first error is reported (Zend stops at the first syntax
+        // error too) and CPCT+ can allocate hundreds of MB on a short
+        // "a b c"-style error, so recovery is pointless work.
+        .recoverer(RecoveryKind::None)
         .grammar_in_src_dir("zend.y")
         .unwrap()
         .build()

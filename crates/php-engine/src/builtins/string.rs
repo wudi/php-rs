@@ -68,7 +68,7 @@ pub(crate) fn url_encode(st: &[u8], raw: bool) -> Vec<u8> {
 }
 
 /// `php_url_decode_ex`; `plus` maps `+` to space.
-pub(crate) fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
+pub fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
     let mut i = 0;
     while i < st.len() {
@@ -1730,11 +1730,26 @@ pub(crate) fn register_variable(root: &mut ZArray, name: &[u8], val: &Zval, dept
 
 /// `php_default_treat_data` for `PARSE_STRING`.
 fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
-    let sep = vm
-        .ini
-        .get(b"arg_separator.input".as_slice())
-        .map(|v| v.to_vec())
-        .unwrap_or_else(|| b"&".to_vec());
+    treat_data(vm, input, target, DataKind::String);
+}
+
+/// `PARSE_GET`/`PARSE_COOKIE`/`PARSE_STRING` of `php_default_treat_data`.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum DataKind {
+    Get,
+    Cookie,
+    String,
+}
+
+pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: DataKind) {
+    let seps = match kind {
+        DataKind::Cookie => b";".to_vec(),
+        _ => vm
+            .ini
+            .get(b"arg_separator.input".as_slice())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| b"&".to_vec()),
+    };
     let max_vars = vm
         .ini
         .get(b"max_input_vars".as_slice())
@@ -1745,7 +1760,8 @@ fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
         })
         .unwrap_or(1000);
     let mut count = 0i64;
-    for pair in input.split(|&c| sep.contains(&c)) {
+    let cookie = kind == DataKind::Cookie;
+    for pair in input.split(|&c| seps.contains(&c)) {
         if pair.is_empty() {
             continue;
         }
@@ -1759,12 +1775,249 @@ fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
             vm.warn(format!("{f}(): {m}"));
             break;
         }
-        let (name, value) = match pair.iter().position(|&c| c == b'=') {
-            Some(e) => (&pair[..e], url_decode(&pair[e + 1..], true)),
-            None => (pair, Vec::new()),
+        let eq = pair.iter().position(|&c| c == b'=');
+        let mut name = match eq {
+            Some(e) => &pair[..e],
+            None => pair,
         };
-        let name = url_decode(name, true);
+        if cookie {
+            // "needed for multi-cookie header where ; can be followed by a space"
+            name = name.trim_ascii_start();
+            if eq.is_some() && name.is_empty() {
+                continue;
+            }
+        }
+        let value = match eq {
+            Some(e) => url_decode(&pair[e + 1..], !cookie),
+            None => Vec::new(),
+        };
+        // the name of a cookie is not decoded
+        let name = if cookie {
+            name.to_vec()
+        } else {
+            url_decode(name, true)
+        };
         register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
+    }
+}
+
+/// `sapi_handle_post` for `application/x-www-form-urlencoded`.
+pub(crate) fn handle_post_urlencoded(vm: &mut Vm, body: &[u8], target: &mut ZArray) {
+    treat_data(vm, body, target, DataKind::String);
+}
+
+/// `rfc1867_post_handler`: fill `$_POST` (plain parts) and `$_FILES` (parts
+/// with a `filename`). Uploaded bytes land in a real temp file so that
+/// `is_uploaded_file()`/`move_uploaded_file()` work.
+/// shortcut: no max_file_uploads/max_input_vars/post_max_size limits, no
+/// MAX_FILE_SIZE handling, no multibyte filename conversion.
+pub(crate) fn handle_post_multipart(
+    vm: &mut Vm,
+    content_type: &[u8],
+    body: &[u8],
+    post: &mut ZArray,
+    files: &mut ZArray,
+) {
+    let Some(boundary) = boundary_of(content_type) else {
+        vm.warn("Missing boundary in multipart/form-data POST data");
+        return;
+    };
+    // multipart_buffer_new: the first boundary is prefixed with "--"
+    let mut delim = b"--".to_vec();
+    delim.extend_from_slice(&boundary);
+    let mut rest = body;
+    // skip the preamble: the first boundary line
+    match find_sub(rest, &delim) {
+        Some(i) => rest = &rest[i + delim.len()..],
+        None => return,
+    }
+    loop {
+        // after a boundary: "--" ends the body, otherwise CRLF then headers
+        if rest.starts_with(b"--") {
+            return;
+        }
+        rest = match rest.strip_prefix(b"\r\n") {
+            Some(r) => r,
+            None => rest.strip_prefix(b"\n").unwrap_or(rest),
+        };
+        let Some((head_end, body_start)) = find_blank_line(rest) else {
+            return;
+        };
+        let headers = &rest[..head_end];
+        rest = &rest[body_start..];
+        let next = find_sub(rest, &delim).unwrap_or(rest.len());
+        let mut value = &rest[..next];
+        // the CRLF before the boundary belongs to the delimiter
+        if let Some(v) = value.strip_suffix(b"\r\n") {
+            value = v;
+        } else if let Some(v) = value.strip_suffix(b"\n") {
+            value = v;
+        }
+        rest = &rest[next..];
+
+        let mut name: Option<Vec<u8>> = None;
+        let mut filename: Option<Vec<u8>> = None;
+        let mut ctype: Option<Vec<u8>> = None;
+        for line in headers.split(|&c| c == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let Some(colon) = line.iter().position(|&c| c == b':') else {
+                continue;
+            };
+            let key = &line[..colon];
+            let val = &line[colon + 1..];
+            let val = &val[val.iter().take_while(|&&c| c == b' ' || c == b'\t').count()..];
+            if key.eq_ignore_ascii_case(b"content-disposition") {
+                for pair in split_quoted(val, b';') {
+                    let Some(eq) = pair.iter().position(|&c| c == b'=') else {
+                        continue;
+                    };
+                    let k = &pair[..eq];
+                    let v = unquote(&pair[eq + 1..]);
+                    if k.trim_ascii().eq_ignore_ascii_case(b"name") {
+                        name = Some(v.to_vec());
+                    } else if k.trim_ascii().eq_ignore_ascii_case(b"filename") {
+                        filename = Some(v.to_vec());
+                    }
+                }
+            } else if key.eq_ignore_ascii_case(b"content-type") {
+                ctype = Some(val.to_vec());
+            }
+        }
+        let Some(name) = name else { continue };
+        let Some(filename) = filename else {
+            // a plain form field: safe_php_register_variable
+            register_variable(post, &name, &Zval::Str(ZStr::new(value.to_vec())), 0);
+            continue;
+        };
+        // a file part: write the bytes out, then build the $_FILES entry
+        let (tmp_name, error) = match write_upload(&filename, value) {
+            Some(p) => (p, 0),
+            None => (Vec::new(), 6),
+        };
+        let full_path = filename.clone();
+        // php_ap_basename: everything after the last slash
+        let base = filename
+            .iter()
+            .rposition(|&c| c == b'/' || c == b'\\')
+            .map_or(filename.clone(), |i| filename[i + 1..].to_vec());
+        let mut entry = ZArray::new();
+        for (k, v) in [
+            (&b"name"[..], base),
+            (b"full_path", full_path),
+            (b"type", ctype.unwrap_or_default()),
+            (b"tmp_name", tmp_name),
+        ] {
+            entry.set(Key::from_bytes(k), Zval::Str(ZStr::new(v)));
+        }
+        entry.set(Key::from_bytes(b"error"), Zval::Long(error));
+        entry.set(Key::from_bytes(b"size"), Zval::Long(value.len() as i64));
+        register_variable(files, &name, &Zval::arr(entry), 0);
+    }
+}
+
+/// `multipart_buffer_new`'s boundary extraction from the Content-Type.
+fn boundary_of(ct: &[u8]) -> Option<Vec<u8>> {
+    let lower = ct.to_ascii_lowercase();
+    let at = find_sub(&lower, b"boundary")?;
+    let eq = at + ct[at..].iter().position(|&c| c == b'=')?;
+    let val = &ct[eq + 1..];
+    if val.first() == Some(&b'"') {
+        let end = val[1..].iter().position(|&c| c == b'"')?;
+        return Some(val[1..1 + end].to_vec());
+    }
+    let end = val.iter().position(|&c| c == b',' || c == b';');
+    Some(val[..end.unwrap_or(val.len())].to_vec())
+}
+
+/// `php_ap_memstr`: byte offset of `needle` in `hay`.
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Split on `sep`, ignoring separators inside double quotes.
+fn split_quoted(s: &[u8], sep: u8) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    for (i, &c) in s.iter().enumerate() {
+        match c {
+            b'"' => quoted = !quoted,
+            c if c == sep && !quoted => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// `getword_conf`: strip surrounding quotes and backslash escapes.
+fn unquote(v: &[u8]) -> Vec<u8> {
+    let v = v.trim_ascii();
+    let v = match (v.first(), v.last()) {
+        (Some(b'"'), Some(b'"')) if v.len() >= 2 => &v[1..v.len() - 1],
+        (Some(b'\''), Some(b'\'')) if v.len() >= 2 => &v[1..v.len() - 1],
+        _ => v,
+    };
+    let mut out = Vec::with_capacity(v.len());
+    let mut i = 0;
+    while i < v.len() {
+        if v[i] == b'\\' && i + 1 < v.len() {
+            i += 1;
+        }
+        out.push(v[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Position of the blank line ending a part's headers, plus the body offset.
+fn find_blank_line(b: &[u8]) -> Option<(usize, usize)> {
+    let mut start = 0;
+    for (i, &c) in b.iter().enumerate() {
+        if c != b'\n' {
+            continue;
+        }
+        let line = &b[start..i];
+        if line.is_empty() || line == b"\r" {
+            return Some((start, i + 1));
+        }
+        start = i + 1;
+    }
+    None
+}
+
+/// `php_open_temporary_file`: a `phpXXXXXX` file under upload_tmp_dir.
+fn write_upload(_filename: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::env::temp_dir();
+    let mut n = 0u32;
+    loop {
+        let name = dir.join(format!(
+            "php{:06X}",
+            std::process::id().wrapping_mul(31) ^ n
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&name)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                if f.write_all(data).is_err() {
+                    let _ = std::fs::remove_file(&name);
+                    return None;
+                }
+                return Some(name.as_os_str().as_bytes().to_vec());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+            Err(_) => return None,
+        }
     }
 }
 

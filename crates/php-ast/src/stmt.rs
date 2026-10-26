@@ -36,6 +36,25 @@ pub struct Attribute {
     pub line: u32,
 }
 
+/// A `zend_modifier_list_to_flags` / `zend_add_class_modifier` error. Zend
+/// throws these as `CompileError` while the member is parsed; the parser has
+/// no way to report that, so it is recorded for the compiler to raise.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModifierError {
+    /// `Cannot use the <modifier> modifier on a <member>`
+    WrongTarget(&'static str, &'static str),
+    /// `Multiple <modifier> modifiers are not allowed`
+    Duplicate(&'static str),
+    /// `Multiple access type modifiers are not allowed`
+    Access,
+    /// `Cannot use the final modifier on an abstract <member>`
+    FinalAbstract(&'static str),
+    /// `Cannot use the final modifier on an abstract class`
+    FinalAbstractClass,
+    /// `Cannot use the <modifier> modifier on an anonymous class`
+    AnonClass(&'static str),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Modifiers {
     pub public: bool,
@@ -48,6 +67,9 @@ pub struct Modifiers {
     pub is_abstract: bool,
     pub is_final: bool,
     pub readonly: bool,
+    pub err: Option<ModifierError>,
+    /// line the error is reported on (see `ModifierError`)
+    pub err_line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -180,6 +202,10 @@ pub struct ClassDecl {
     pub line: u32,
     /// last line of the declaration (its closing `}`)
     pub end_line: u32,
+    /// `zend_add_class_modifier` / `zend_add_anonymous_class_modifier` error
+    pub mod_err: Option<ModifierError>,
+    /// line `mod_err` is reported on
+    pub mod_err_line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
