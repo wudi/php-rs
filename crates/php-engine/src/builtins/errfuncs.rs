@@ -1,5 +1,7 @@
 //! Error handling, backtraces, ini, shutdown, runtime info.
 
+use std::rc::Rc;
+
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
@@ -1612,6 +1614,281 @@ fn set_time_limit(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+/// One `opt_struct` entry: a short option char or a long name, and whether
+/// the value is required (1) or optional (2).
+struct OptSpec {
+    chr: u8,
+    need_param: u8,
+    name: Option<Vec<u8>>,
+}
+
+/// `parse_opts` (basic_functions.c:894): "ab:c::" -> three entries.
+fn parse_opts(o: &[u8]) -> Vec<OptSpec> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < o.len() && o[i].is_ascii_alphanumeric() {
+        let chr = o[i];
+        i += 1;
+        let mut need_param = 0;
+        if o.get(i) == Some(&b':') {
+            need_param = 1;
+            i += 1;
+            if o.get(i) == Some(&b':') {
+                need_param = 2;
+                i += 1;
+            }
+        }
+        out.push(OptSpec {
+            chr,
+            need_param,
+            name: None,
+        });
+    }
+    out
+}
+
+/// One `php_getopt` result; `invalid` is PHP_GETOPT_INVALID_ARG.
+struct GetoptOut {
+    /// `php_optidx`: the entry that matched
+    idx: usize,
+    arg: Option<Vec<u8>>,
+    invalid: bool,
+}
+
+/// `php_getopt` (main/getopt.c:55). `None` is EOF. `optchr`/`dash` are the C
+/// statics, carried by the caller across one getopt() call.
+fn php_getopt(
+    argv: &[Vec<u8>],
+    opts: &[OptSpec],
+    optchr: &mut usize,
+    dash: &mut bool,
+    optind: &mut usize,
+    mut arg_start: usize,
+) -> Option<GetoptOut> {
+    let mut idx: isize = -1;
+    if *optind >= argv.len() {
+        return None;
+    }
+    let cur = argv[*optind].as_slice();
+    if !*dash {
+        // a lone "-" is stdin, not an option list
+        if cur.first() != Some(&b'-') || cur.len() < 2 {
+            return None;
+        }
+    }
+    if cur.len() > 1 && cur[1] == b'-' {
+        if cur.len() == 2 {
+            *optind += 1;
+            return None;
+        }
+        arg_start = 2;
+        // <arg>=<val>
+        let mut arg_end = cur.len() - 1;
+        if let Some(p) = cur[2..arg_end].iter().position(|&c| c == b'=') {
+            arg_end = p;
+            arg_start += 1;
+        } else {
+            arg_end -= 1;
+        }
+        loop {
+            idx += 1;
+            let Some(o) = opts.get(idx as usize) else {
+                *optind += 1;
+                return Some(GetoptOut {
+                    idx: 0,
+                    arg: None,
+                    invalid: true,
+                });
+            };
+            if o.chr == b'-' && o.name.is_none() {
+                // the sentinel: option not found
+                *optind += 1;
+                return Some(GetoptOut {
+                    idx: 0,
+                    arg: None,
+                    invalid: true,
+                });
+            }
+            if let Some(n) = &o.name {
+                if cur[2..].starts_with(n) && arg_end == n.len() {
+                    break;
+                }
+            }
+        }
+        *optchr = 0;
+        *dash = false;
+        arg_start += opts[idx as usize].name.as_deref().map_or(0, <[u8]>::len);
+    } else {
+        if !*dash {
+            *dash = true;
+            *optchr = 1;
+        }
+        if cur.get(*optchr) == Some(&b':') {
+            *dash = false;
+            *optind += 1;
+            return Some(GetoptOut {
+                idx: 0,
+                arg: None,
+                invalid: true,
+            });
+        }
+        arg_start = 1 + *optchr;
+    }
+    if idx < 0 {
+        loop {
+            idx += 1;
+            let Some(o) = opts.get(idx as usize) else {
+                return Some(GetoptOut {
+                    idx: 0,
+                    arg: None,
+                    invalid: true,
+                });
+            };
+            if o.chr == b'-' && o.name.is_none() {
+                if cur.get(*optchr + 1).is_none() {
+                    *dash = false;
+                    *optind += 1;
+                } else {
+                    *optchr += 1;
+                }
+                return Some(GetoptOut {
+                    idx: 0,
+                    arg: None,
+                    invalid: true,
+                });
+            }
+            if cur.get(*optchr) == Some(&o.chr) {
+                break;
+            }
+        }
+    }
+    let spec = &opts[idx as usize];
+    let mut arg = None;
+    if spec.need_param > 0 {
+        // -<arg> <val>, -<arg>=<val> or -<arg><val>
+        *dash = false;
+        if cur.get(arg_start).is_none() {
+            *optind += 1;
+            if *optind == argv.len() {
+                if spec.need_param == 1 {
+                    return Some(GetoptOut {
+                        idx: idx as usize,
+                        arg: None,
+                        invalid: true,
+                    });
+                }
+            } else if spec.need_param == 1 {
+                arg = Some(argv[*optind].clone());
+                *optind += 1;
+            }
+        } else if cur[arg_start] == b'=' {
+            arg_start += 1;
+            arg = Some(cur[arg_start..].to_vec());
+            *optind += 1;
+        } else {
+            arg = Some(cur[arg_start..].to_vec());
+            *optind += 1;
+        }
+    } else if arg_start >= 2 && cur[1] != b'-' {
+        // several short options in one argument
+        if cur.get(*optchr + 1).is_none() {
+            *dash = false;
+            *optind += 1;
+        } else {
+            *optchr += 1;
+        }
+    } else {
+        *optind += 1;
+    }
+    Some(GetoptOut {
+        idx: idx as usize,
+        arg,
+        invalid: false,
+    })
+}
+
+/// `getopt()` (basic_functions.c:933): parses the process argv.
+fn getopt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let options = vm.zval_to_bytes_silent(&arg(a, 0));
+    let mut opts = parse_opts(&options);
+    if let Some(arr) = a.get(1).and_then(|v| v.deref().as_arr().cloned()) {
+        for (_, v) in arr.iter() {
+            let mut name = vm.zval_to_bytes_silent(&v.deref());
+            let mut need_param = 0;
+            if name.last() == Some(&b':') {
+                name.pop();
+                need_param = 1;
+                if name.last() == Some(&b':') {
+                    name.pop();
+                    need_param = 2;
+                }
+            }
+            opts.push(OptSpec {
+                chr: 0,
+                need_param,
+                name: Some(name),
+            });
+        }
+    }
+    // the '-' sentinel ends the table (basic_functions.c:1040)
+    opts.push(OptSpec {
+        chr: b'-',
+        need_param: 0,
+        name: None,
+    });
+    if let Some(Zval::Ref(r)) = a.get(2) {
+        r.set(Zval::Long(1));
+    }
+    let argv: Vec<Vec<u8>> = vm.argv.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let mut out = ZArray::new();
+    let (mut optchr, mut dash, mut optind) = (0, false, 1usize);
+    while let Some(r) = php_getopt(&argv, &opts, &mut optchr, &mut dash, &mut optind, 0) {
+        if r.invalid {
+            continue;
+        }
+        let optname: Vec<u8> = match &opts[r.idx].name {
+            Some(n) => n.clone(),
+            None => vec![opts[r.idx].chr],
+        };
+        let val = match &r.arg {
+            Some(s) => Zval::Str(ZStr::from_slice(s)),
+            None => Zval::Bool(false),
+        };
+        // a numeric name is an index key unless it has a leading zero
+        let key = match crate::vm::ops::is_numeric_str(&optname, false) {
+            Some(crate::vm::ops::NumInfo {
+                num: crate::vm::ops::Num::Long(i),
+                ..
+            }) if !(optname.len() > 1 && optname[0] == b'0') => Some(Key::Int(i)),
+            _ => None,
+        };
+        let slot = match key {
+            Some(k) => out.lookup_or_insert(k, Zval::Undef),
+            None => out.lookup_or_insert(Key::from_bytes(&optname), Zval::Undef),
+        };
+        let slot = out.entry_at_pos_mut(slot.0);
+        if matches!(slot.deref(), Zval::Undef) {
+            *slot = val;
+        } else {
+            // a repeated option collects its values in a list; the first
+            // value becomes element 0 (convert_to_array)
+            if !matches!(slot.deref(), Zval::Arr(_)) {
+                let first = std::mem::replace(slot, Zval::arr(ZArray::new()));
+                if let Zval::Arr(arr) = slot {
+                    Rc::make_mut(arr).push(first);
+                }
+            }
+            if let Zval::Arr(arr) = slot {
+                Rc::make_mut(arr).push(val);
+            }
+        }
+    }
+    if let Some(Zval::Ref(r)) = a.get(2) {
+        r.set(Zval::Long(optind as i64));
+    }
+    Zval::arr(out)
+}
+
 fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     Zval::Bool(matches!(
@@ -1973,6 +2250,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("hrtime", hrtime),
     ("usleep", usleep),
     ("sleep", sleep),
+    ("getopt", getopt),
     ("set_time_limit", set_time_limit),
     ("extension_loaded", extension_loaded),
     ("get_loaded_extensions", get_loaded_extensions),
