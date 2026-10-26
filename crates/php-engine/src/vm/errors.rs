@@ -98,6 +98,13 @@ impl Vm {
     /// `zend_error`: raise a non-exception diagnostic at the current location.
     pub fn error(&mut self, level: i64, msg: impl AsRef<str>) {
         let (file, line) = self.current_location();
+        // get_filename_lineno: zend_get_executed_filename_ex() returning NULL
+        // reports "Unknown", not the "[no active file]" of the public API
+        let file = if file.as_bytes() == b"[no active file]" {
+            ZStr::from("Unknown")
+        } else {
+            file
+        };
         self.error_at(level, msg.as_ref(), file, line);
     }
 
