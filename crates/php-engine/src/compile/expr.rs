@@ -2433,6 +2433,7 @@ impl<'e> Compiler<'e> {
                                 ),
                                 line,
                                 parse: false,
+                                throw: false,
                             })?;
                     }
                 }

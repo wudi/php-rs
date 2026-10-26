@@ -30,6 +30,10 @@ pub struct CompileError {
     pub line: u32,
     /// "Parse error" vs "Fatal error"
     pub parse: bool,
+    /// Zend reports some compile errors as a thrown `CompileError` instead of
+    /// `E_COMPILE_ERROR`, so `try { eval(...) } catch (CompileError)` catches
+    /// them (zend_compile.c's zend_throw_exception calls).
+    pub throw: bool,
 }
 
 pub type CResult<T> = Result<T, CompileError>;
@@ -332,6 +336,17 @@ pub(crate) fn err<T>(msg: impl Into<String>, line: u32) -> CResult<T> {
         msg: msg.into(),
         line,
         parse: false,
+        throw: false,
+    })
+}
+
+/// A compile error Zend throws as `CompileError` (`zend_throw_exception`).
+pub(crate) fn throw_err<T>(msg: impl Into<String>, line: u32) -> CResult<T> {
+    Err(CompileError {
+        msg: msg.into(),
+        line,
+        parse: false,
+        throw: true,
     })
 }
 

@@ -4,14 +4,15 @@ use std::rc::Rc;
 
 use php_ast::{
     ArrowFn, Attribute, ClassDecl as AstClass, ClassKind, Closure, Expr, ExprKind, FuncDecl,
-    HookBody, Member, Method, Modifiers, NameKind, Param, PropertyHook, Stmt, StmtKind, Type,
+    HookBody, Member, Method, ModifierError, Modifiers, NameKind, Param, PropertyHook, Stmt,
+    StmtKind, Type,
 };
 
 use super::expr::{BIND_IMPLICIT, BIND_REF};
 use super::walk;
 use super::{
     CResult, CaseDecl, ClassCtx, ClassDecl, Compiler, ConstDecl, FnCtx, FnKind, LoopVar, PropDecl,
-    TraitRule, err,
+    TraitRule, err, throw_err,
 };
 use crate::class::cflags;
 use crate::constexpr::CExpr;
@@ -37,6 +38,28 @@ const BUILTIN_TYPES: &[(&str, u32)] = &[
     ("void", mask::VOID),
     ("never", mask::NEVER),
 ];
+
+/// Raise the `CompileError` Zend throws from `zend_modifier_list_to_flags`
+/// while the member is parsed. It comes before every other check in the
+/// member's own compile function.
+fn check_modifiers(m: &Modifiers) -> CResult<()> {
+    let Some(e) = m.err else { return Ok(()) };
+    let msg = match e {
+        ModifierError::WrongTarget(m, t) => format!("Cannot use the {m} modifier on a {t}"),
+        ModifierError::Duplicate(m) => format!("Multiple {m} modifiers are not allowed"),
+        ModifierError::Access => "Multiple access type modifiers are not allowed".to_string(),
+        ModifierError::FinalAbstract(t) => {
+            format!("Cannot use the final modifier on an abstract {t}")
+        }
+        ModifierError::FinalAbstractClass => {
+            "Cannot use the final modifier on an abstract class".to_string()
+        }
+        ModifierError::AnonClass(m) => {
+            format!("Cannot use the {m} modifier on an anonymous class")
+        }
+    };
+    throw_err(msg, m.err_line)
+}
 
 fn modifiers_to_flags(m: &Modifiers) -> u32 {
     let mut f = 0;
@@ -515,6 +538,7 @@ impl<'e> Compiler<'e> {
             if variadic {
                 return err("Only the last parameter can be variadic", line);
             }
+            check_modifiers(&p.modifiers)?;
             let promoted = has_ppp(&p.modifiers) || p.hooks.is_some();
             let mut default_node: Option<CExpr> = None;
             if p.variadic {
@@ -1202,6 +1226,7 @@ impl<'e> Compiler<'e> {
     ) -> CResult<Rc<Func>> {
         let line = m.line;
         self.line = line;
+        check_modifiers(&m.modifiers)?;
         let mut flags = modifiers_to_flags(&m.modifiers);
         let name = ZStr::from_slice(&m.name);
         let lc = m.name.to_ascii_lowercase();
@@ -1439,6 +1464,10 @@ impl<'e> Compiler<'e> {
         let mut out: [Option<Rc<Func>>; 2] = [None, None];
         let saved_prop = self.cur_hook_prop.replace(prop.clone());
         for h in hooks {
+            if let Err(e) = check_modifiers(&h.modifiers) {
+                self.cur_hook_prop = saved_prop;
+                return Err(e);
+            }
             let lc = h.name.to_ascii_lowercase();
             let is_set = match lc.as_slice() {
                 b"get" => false,
@@ -1667,8 +1696,20 @@ impl<'e> Compiler<'e> {
         if c.readonly {
             flags |= cflags::READONLY;
         }
-        if c.is_abstract && c.is_final {
-            return err("Cannot use the final modifier on an abstract class", line);
+        if let Some(e) = c.mod_err {
+            let msg = match e {
+                ModifierError::FinalAbstractClass => {
+                    "Cannot use the final modifier on an abstract class".to_string()
+                }
+                ModifierError::AnonClass(m) => {
+                    format!("Cannot use the {m} modifier on an anonymous class")
+                }
+                ModifierError::Duplicate(m) => {
+                    format!("Multiple {m} modifiers are not allowed")
+                }
+                _ => unreachable!(),
+            };
+            return throw_err(msg, c.mod_err_line);
         }
         if is_anon {
             // Zend marks anonymous classes with ZEND_ACC_ANON_CLASS only
@@ -1877,6 +1918,7 @@ impl<'e> Compiler<'e> {
                     if c.kind == ClassKind::Enum {
                         return err(format!("Enum {cn} cannot include properties"), self.line);
                     }
+                    check_modifiers(modifiers)?;
                     let mut flags = modifiers_to_flags(modifiers);
                     if flags & acc::PPP_MASK == 0 {
                         flags |= acc::PUBLIC;
@@ -2014,6 +2056,7 @@ impl<'e> Compiler<'e> {
                     ty,
                     consts: cs,
                 } => {
+                    check_modifiers(modifiers)?;
                     let mut flags = modifiers_to_flags(modifiers);
                     if flags & acc::PPP_MASK == 0 {
                         flags |= acc::PUBLIC;
@@ -2167,6 +2210,7 @@ impl<'e> Compiler<'e> {
                                     Some(t) => Some(self.resolve_class_name(t, self.line)?),
                                     None => None,
                                 };
+                                check_modifiers(modifiers)?;
                                 let fl = modifiers_to_flags(modifiers);
                                 if fl & acc::STATIC != 0 {
                                     return err(

@@ -171,7 +171,14 @@ impl Vm {
             let op = &ops[ip];
             self.frames[fi].ip = ip as u32 + 1;
             self.dispatch(fi, op, ip);
-            if self.main_finished && fi == 0 {
+            // the cli-server can run a second script in the same request, so
+            // the main frame is not necessarily frame 0
+            if self.main_finished
+                && self
+                    .frames
+                    .get(fi)
+                    .is_some_and(|f| f.flags & fflags::MAIN != 0)
+            {
                 return;
             }
             if self.frames.len() != fi + 1 {

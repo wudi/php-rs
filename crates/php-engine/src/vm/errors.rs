@@ -215,15 +215,21 @@ impl Vm {
             m.extend_from_slice(format!(" on line {line}").as_bytes());
             self.log_err(&m);
         }
-        if self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0 {
+        if (self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0)
+            && self.ini_on(b"display_errors")
+        {
             let mut s = Vec::new();
             // PHP 8.4 output handlers (default: the CLI's) also format warnings
             if self.ini_on(b"html_errors") {
-                // main.c:1482: non-fatal messages are not HTML-escaped
+                // main.c:1482: only E_ERROR and E_PARSE messages are escaped
                 s.extend_from_slice(b"<br />\n<b>");
                 s.extend_from_slice(error_type_str(level).as_bytes());
                 s.extend_from_slice(b"</b>:  ");
-                s.extend_from_slice(msg);
+                if level == E::ERROR || level == E::PARSE {
+                    s.extend_from_slice(&crate::builtins::html::escape_html(self, msg));
+                } else {
+                    s.extend_from_slice(msg);
+                }
                 s.extend_from_slice(b" in <b>");
                 s.extend_from_slice(file);
                 s.extend_from_slice(format!("</b> on line <b>{line}</b><br />").as_bytes());
@@ -247,41 +253,11 @@ impl Vm {
             self.echo_bytes(&s);
         }
         if is_fatal {
+            // php_error_cb: a hidden fatal still fails the request
+            if !self.ini_on(b"display_errors") && !self.headers_sent && self.response_code <= 200 {
+                self.status_line = Some(b"HTTP/1.0 500 Internal Server Error".to_vec());
+            }
             self.fatal_bailout();
-        }
-    }
-
-    /// `php_log_err_with_severity` (main.c:922): the `error_log` file gets a
-    /// `[d-M-Y H:i:s e] ` prefix, else the CLI writes to stderr.
-    pub fn log_err(&mut self, msg: &[u8]) {
-        let path = self.ini.get(b"error_log".as_slice()).cloned();
-        match path {
-            Some(p) if !p.is_empty() => {
-                let stamp = crate::builtins::datetime::format_local(
-                    b"d-M-Y H:i:s e",
-                    crate::builtins::datetime::now_secs(),
-                    &self.ext.date_timezone,
-                );
-                let mut line = Vec::new();
-                line.push(b'[');
-                line.extend_from_slice(&stamp);
-                line.extend_from_slice(b"] ");
-                line.extend_from_slice(msg);
-                line.push(b'\n');
-                let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(
-                    std::path::Path::new(&String::from_utf8_lossy(&p).into_owned()),
-                ) {
-                    Ok(f) => f,
-                    Err(_) => return,
-                };
-                use std::io::Write;
-                let _ = f.write_all(&line);
-            }
-            _ => {
-                let mut line = msg.to_vec();
-                line.push(b'\n');
-                super::output::stderr_write(&line);
-            }
         }
     }
 
@@ -701,13 +677,36 @@ impl Vm {
             let file = ZStr::new(self.zval_to_bytes_silent(&ex_prop(&ex, EX_FILE)));
             let line = crate::vm::ops::to_long(&ex_prop(&ex, EX_LINE));
             let level = if is_parse { E::PARSE } else { E::COMPILE_ERROR };
-            let mut s = format!("\n{}: ", error_type_str(level)).into_bytes();
-            s.extend_from_slice(&msg);
-            s.extend_from_slice(b" in ");
-            s.extend_from_slice(&file);
-            s.extend_from_slice(format!(" on line {line}\n").as_bytes());
-            self.echo_bytes(&s);
+            let s = if self.ini_on(b"html_errors") {
+                let mut o = format!("<br />\n<b>{}</b>:  ", error_type_str(level)).into_bytes();
+                o.extend_from_slice(&crate::builtins::html::escape_html(self, &msg));
+                o.extend_from_slice(b" in <b>");
+                o.extend_from_slice(&file);
+                o.extend_from_slice(format!("</b> on line <b>{line}</b><br />\n").as_bytes());
+                o
+            } else {
+                let mut o = format!("\n{}: ", error_type_str(level)).into_bytes();
+                o.extend_from_slice(&msg);
+                o.extend_from_slice(b" in ");
+                o.extend_from_slice(&file);
+                o.extend_from_slice(format!(" on line {line}\n").as_bytes());
+                o
+            };
+            let display = self
+                .ini
+                .get(b"display_errors".as_slice())
+                .map(|v| v.as_bytes().to_vec())
+                .unwrap_or_else(|| b"1".to_vec());
+            let hidden = display.is_empty() || display == b"0";
+            if !hidden {
+                self.echo_bytes(&s);
+            }
+            // zend_error_cb sets EG(exit_status) = 255 for E_PARSE/E_COMPILE_ERROR
             self.exit_status = 255;
+            // php_error_cb: a hidden fatal still fails the request
+            if hidden && !self.headers_sent && self.response_code <= 200 {
+                self.status_line = Some(b"HTTP/1.0 500 Internal Server Error".to_vec());
+            }
             return;
         }
         // __toString of the exception (user overridable)
@@ -740,19 +739,38 @@ impl Vm {
         let file = self.zval_to_bytes_silent(&ex_prop(&ex, EX_FILE));
         let line = crate::vm::ops::to_long(&ex_prop(&ex, EX_LINE));
         let level_str = error_type_str(severity);
-        let mut out = format!("\n{level_str}: Uncaught ").into_bytes();
-        out.extend_from_slice(&str_val);
-        out.extend_from_slice(b"\n  thrown in ");
-        if file.is_empty() {
-            out.extend_from_slice(b"Unknown");
+        let file = if file.is_empty() {
+            b"Unknown".to_vec()
         } else {
-            out.extend_from_slice(&file);
-        }
-        out.extend_from_slice(format!(" on line {line}\n").as_bytes());
-        if self.error_reporting & severity != 0 {
+            file
+        };
+        let out = if self.ini_on(b"html_errors") {
+            // php_error_cb's E_ERROR branch: "  thrown" is the tail of the
+            // message, so the whole message is escaped.
+            let mut msg = b"Uncaught ".to_vec();
+            msg.extend_from_slice(&str_val);
+            msg.extend_from_slice(b"\n  thrown");
+            let mut o = format!("<br />\n<b>{level_str}</b>:  ").into_bytes();
+            o.extend_from_slice(&crate::builtins::html::escape_html(self, &msg));
+            o.extend_from_slice(b" in <b>");
+            o.extend_from_slice(&file);
+            o.extend_from_slice(format!("</b> on line <b>{line}</b><br />\n").as_bytes());
+            o
+        } else {
+            let mut o = format!("\n{level_str}: Uncaught ").into_bytes();
+            o.extend_from_slice(&str_val);
+            o.extend_from_slice(b"\n  thrown in ");
+            o.extend_from_slice(&file);
+            o.extend_from_slice(format!(" on line {line}\n").as_bytes());
+            o
+        };
+        if self.error_reporting & severity != 0 && self.ini_on(b"display_errors") {
             self.echo_bytes(&out);
         }
         if severity == E::ERROR {
+            if !self.ini_on(b"display_errors") && !self.headers_sent && self.response_code <= 200 {
+                self.status_line = Some(b"HTTP/1.0 500 Internal Server Error".to_vec());
+            }
             self.exit_status = 255;
         }
     }

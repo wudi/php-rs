@@ -22,9 +22,12 @@ fn escape(text: &[u8]) -> String {
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // php-style leading options: -n (ignored), -d name=value, --workers N
+    // php-style leading options: -n (ignored), -d name=value, --workers N,
+    // and the built-in server's -S addr:port / -t docroot
     let mut ini: Vec<(String, String)> = Vec::new();
     let mut workers = 0usize;
+    let mut listen: Option<String> = None;
+    let mut docroot: Option<String> = None;
     loop {
         match args.first().map(|s| s.as_str()) {
             Some("-n") => {
@@ -45,8 +48,25 @@ fn main() -> ExitCode {
                 let (k, v) = kv.split_once('=').unwrap_or((kv.as_str(), "1"));
                 ini.push((k.to_string(), v.to_string()));
             }
+            Some("-S") if args.len() > 1 => {
+                listen = Some(args.remove(1));
+                args.remove(0);
+            }
+            Some(s) if s.starts_with("-S") && s.len() > 2 => {
+                listen = Some(args.remove(0)[2..].to_string());
+            }
+            Some("-t") if args.len() > 1 => {
+                docroot = Some(args.remove(1));
+                args.remove(0);
+            }
+            Some(s) if s.starts_with("-t") && s.len() > 2 => {
+                docroot = Some(args.remove(0)[2..].to_string());
+            }
             _ => break,
         }
+    }
+    if let Some(addr) = listen {
+        return serve(&addr, docroot, args.first().cloned(), ini);
     }
     let new_vm = || {
         let mut vm = php_engine::Vm::new();
@@ -194,4 +214,43 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// `do_cli_server` (sapi/cli/php_cli_server.c:2823): bind, print the startup
+/// line, then serve until the process is killed.
+fn serve(
+    addr: &str,
+    docroot: Option<String>,
+    router: Option<String>,
+    ini: Vec<(String, String)>,
+) -> ExitCode {
+    let docroot = match docroot {
+        Some(d) => {
+            let p = std::path::Path::new(&d);
+            if !p.exists() {
+                eprintln!("Directory {d} does not exist.");
+                return ExitCode::from(1);
+            }
+            if !p.is_dir() {
+                eprintln!("{d} is not a directory.");
+                return ExitCode::from(1);
+            }
+            p.to_path_buf()
+        }
+        None => std::env::current_dir().unwrap_or_default(),
+    };
+    let server = match php_cli::server::Server::new(addr, docroot, router, ini) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[{time}] {e}", time = php_cli::server::log_time());
+            return ExitCode::from(1);
+        }
+    };
+    eprintln!(
+        "[{time}] {line}",
+        time = php_cli::server::log_time(),
+        line = server.startup_line()
+    );
+    server.run();
+    ExitCode::SUCCESS
 }

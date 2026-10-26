@@ -3662,7 +3662,7 @@ fn date_impl(vm: &mut Vm, args: &mut [Zval], gmt: bool) -> Zval {
 }
 
 /// `php_format_date(fmt, ts, 0)`: format a Unix timestamp as UTC.
-pub(crate) fn format_gmt(fmt: &[u8], ts: i64) -> Vec<u8> {
+pub fn format_gmt(fmt: &[u8], ts: i64) -> Vec<u8> {
     let mut t = TimeBox::new();
     unsafe { tl::timelib_unixtime2gmt(t.0, ts) };
     date_format(fmt, t.t(), false)

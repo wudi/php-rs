@@ -247,6 +247,27 @@ pub struct ObBuffer {
     pub gz_ctx: Option<Box<crate::builtins::zlib_ob::ObCtx>>,
 }
 
+/// What the `cli-server` SAPI knows about the request it is serving. Filled in
+/// by `php-cli` before `run_main`, read by `$_SERVER` registration, `$_GET`/
+/// `$_POST`/`$_COOKIE` parsing and `php://input`.
+#[derive(Default, Clone)]
+pub struct ServerRequest {
+    /// `sapi_cli_server_register_variables`'s `$_SERVER` entries, in order
+    pub server: Vec<(Vec<u8>, Vec<u8>)>,
+    /// the request headers, lowercased name => value (Zend's `headers`)
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// `getallheaders()`'s array: the headers in their original case
+    pub headers_original_case: Vec<(Vec<u8>, Vec<u8>)>,
+    pub query_string: Vec<u8>,
+    /// the raw request body (`php://input`)
+    pub body: Vec<u8>,
+    /// `SG(request_info).auth_user`/`auth_password` from `Authorization: Basic`
+    pub auth_user: Option<Vec<u8>>,
+    pub auth_password: Option<Vec<u8>>,
+    /// `SG(request_info).auth_digest` from `Authorization: Digest`
+    pub auth_digest: Option<Vec<u8>>,
+}
+
 pub struct Vm {
     pub frames: Vec<Frame>,
     pub functions: HashMap<ZStr, Rc<Func>>,
@@ -289,6 +310,21 @@ pub struct Vm {
     pub mimetype: Option<ZStr>,
     /// `SG(sapi_headers).send_default_content_type`
     pub send_default_content_type: bool,
+    /// `SG(sapi_headers).http_status_line`: the `header('HTTP/...')` line
+    pub status_line: Option<Vec<u8>>,
+    /// `SG(request_info).proto_num` (1000 = HTTP/1.0)
+    pub proto_num: i32,
+    /// `SG(request_info).request_method`, for `Location`'s 302/303 choice
+    pub request_method: Vec<u8>,
+    /// `sapi_module.name`: "cli", or "cli-server" under `php -S`
+    pub sapi_name: &'static str,
+    /// the SAPI keeps `header()` lines (cli-server) instead of dropping them
+    pub sapi_header_keep: bool,
+    /// `header()` used `SAPI_HEADER_REPLACE` (the default) rather than `$replace = false`
+    pub sapi_header_replace: bool,
+    /// the cli-server's request data: `$_SERVER` entries, the query string,
+    /// the raw body and the request headers in their original case
+    pub server_request: Option<ServerRequest>,
     pub error_reporting: i64,
     /// stack of (handler, mask)
     pub error_handlers: Vec<(Zval, i64)>,
@@ -400,6 +436,12 @@ impl crate::compile::CompileEnv for StubEnv {
 
 impl Vm {
     pub fn new() -> Vm {
+        Vm::new_for("cli")
+    }
+
+    /// A `Vm` for the named SAPI: `sapi_module.name` decides which constants
+    /// and functions exist (`PHP_SAPI`, `getallheaders`).
+    pub fn new_for(sapi: &'static str) -> Vm {
         let mut vm = Vm {
             frames: Vec::new(),
             functions: HashMap::new(),
@@ -425,6 +467,13 @@ impl Vm {
             output_start: None,
             mimetype: None,
             send_default_content_type: true,
+            status_line: None,
+            proto_num: 1000,
+            request_method: Vec::new(),
+            sapi_name: sapi,
+            sapi_header_keep: false,
+            sapi_header_replace: true,
+            server_request: None,
             error_reporting: E::ALL,
             error_handlers: Vec::new(),
             exception_handlers: Vec::new(),
@@ -883,6 +932,31 @@ impl Vm {
 
     /// Compile and run the main script.
     pub fn run_main(&mut self, path: &str) -> i32 {
+        self.run_script(path, false);
+        self.exit_status
+    }
+
+    /// The cli-server's router script: a returned `false` declines the request
+    /// (`php_cli_server_dispatch_router`). The request stays open: the caller
+    /// runs the target script next and calls `shutdown` once at the end.
+    pub fn run_router_main(&mut self, path: &str) -> bool {
+        let v = self.run_script_in_request(path, true);
+        matches!(v, Some(Zval::Bool(false)))
+    }
+
+    /// The cli-server's target script, executed in the router's request.
+    pub fn run_main_in_request(&mut self, path: &str) -> i32 {
+        self.run_script_in_request(path, false);
+        self.exit_status
+    }
+
+    fn run_script(&mut self, path: &str, want_retval: bool) -> Option<Zval> {
+        let ret = self.run_script_in_request(path, want_retval);
+        self.shutdown();
+        ret
+    }
+
+    fn run_script_in_request(&mut self, path: &str, want_retval: bool) -> Option<Zval> {
         let abs = std::fs::canonicalize(path)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| path.to_string());
@@ -890,13 +964,35 @@ impl Vm {
             Ok(s) => s,
             Err(_) => {
                 self.stderr_write(format!("Could not open input file: {path}\n").as_bytes());
-                return 1;
+                // php_execute_script fails, so the CLI exits 1
+                self.exit_status = 1;
+                return None;
             }
         };
-        self.main_file = ZStr::from(abs.clone());
-        self.included.insert(ZStr::from(abs.clone()));
-        self.included_order.push(ZStr::from(abs.clone()));
-        let src = strip_shebang(src);
+        self.execute_main_source(&src, &abs, want_retval)
+    }
+
+    /// Request startup + execute + (no shutdown) for one main script. Returns
+    /// the script's return value when `want_retval`.
+    fn execute_main_source(&mut self, src: &[u8], abs: &str, want_retval: bool) -> Option<Zval> {
+        // a second script in the same request (the cli-server router followed
+        // by its target): the finished router frame leaves its symbol table
+        // behind, and the target attaches to it by name
+        // (zend_attach_symbol_table)
+        let carried = match self.frames.last() {
+            Some(f) if f.flags & fflags::MAIN != 0 => {
+                let syms = self.frame_symbols(0);
+                self.frames.clear();
+                Some(syms)
+            }
+            _ => None,
+        };
+        self.main_finished = false;
+        self.main_file = ZStr::from(abs.to_string());
+        self.included.insert(ZStr::from(abs.to_string()));
+        self.included_order.push(ZStr::from(abs.to_string()));
+        let src = strip_shebang(src.to_vec());
+        let mut ret = None;
         match self.compile_source(&src, abs.as_bytes(), false) {
             Some(oa) => {
                 let main = Rc::new(Func {
@@ -915,11 +1011,16 @@ impl Vm {
                     hook: None,
                     statics: Default::default(),
                 });
-                let mut f = Frame::new(main, Some(oa));
+                let mut f = Frame::new(main, Some(oa.clone()));
                 f.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(f);
-                self.init_superglobals();
-                self.create_jit_globals();
+                match carried {
+                    Some(syms) => self.attach_symbols(syms),
+                    None => {
+                        self.init_superglobals();
+                        self.create_jit_globals();
+                    }
+                }
                 // the engine's own footprint (compiler, stub tables, globals)
                 // is outside the counter, as Zend's persistent allocations are
                 crate::mem::calibrate();
@@ -930,6 +1031,9 @@ impl Vm {
                 if self.exception.is_some() && !self.exiting {
                     self.uncaught_exception();
                 }
+                if want_retval {
+                    ret = Some(std::mem::take(&mut self.nested_ret));
+                }
             }
             // the main script failed to compile: `php_execute_script_ex`
             // reports the ParseError without running a user exception handler
@@ -938,8 +1042,7 @@ impl Vm {
             }
             None => {}
         }
-        self.shutdown();
-        self.exit_status
+        ret
     }
 
     /// zlib RINIT: `zlib.output_compression` starts the internal handler,
@@ -967,6 +1070,21 @@ impl Vm {
         }
         let display = crate::vm::calls::callable_name(&cb);
         self.ob_start(Some(cb), 0, 112, display);
+    }
+
+    /// `zend_attach_symbol_table`: a main script's CVs take the value of the
+    /// same-named global, and the rest stay in the symbol table.
+    fn attach_symbols(&mut self, syms: ZArray) {
+        for (k, v) in syms.iter() {
+            let name = match k {
+                crate::array::Key::Str(s) => s.as_bytes().to_vec(),
+                crate::array::Key::Int(_) => continue,
+            };
+            let slot = self.var_slot(0, &name);
+            if slot.is_undef() {
+                *slot = v.clone();
+            }
+        }
     }
 
     /// php_hash_environment / php_register_server_variables for the CLI.
@@ -1043,6 +1161,10 @@ impl Vm {
         }
         // $_ENV and $_REQUEST are auto_globals_jit: created at the first
         // compiled reference (activate_auto_global), not here
+        if let Some(req) = self.server_request.clone() {
+            self.init_request_superglobals(has(b'S'), has(b'G'), has(b'P'), has(b'C'), req);
+            return;
+        }
         *self.var_slot(0, b"_SERVER") = if has(b'S') {
             Zval::arr(server)
         } else {
@@ -1096,6 +1218,164 @@ impl Vm {
             };
             *self.var_slot(0, &name) = value;
         }
+    }
+
+    /// The `cli-server` half of `php_hash_environment`: `$_SERVER` comes from
+    /// the SAPI, `$_GET` from the query string, `$_POST` from the body and
+    /// `$_COOKIE` from the `Cookie` header, all gated on `variables_order`.
+    fn init_request_superglobals(
+        &mut self,
+        s: bool,
+        g: bool,
+        p: bool,
+        c: bool,
+        req: ServerRequest,
+    ) {
+        use crate::array::Key;
+        let mut server = ZArray::new();
+        if s {
+            for (k, v) in &req.server {
+                server.set(Key::from_bytes(k), Zval::Str(ZStr::from_slice(v)));
+            }
+            if let Some(u) = &req.auth_user {
+                server.set(
+                    Key::from_bytes(b"PHP_AUTH_USER"),
+                    Zval::Str(ZStr::from_slice(u)),
+                );
+            }
+            if let Some(pw) = &req.auth_password {
+                server.set(
+                    Key::from_bytes(b"PHP_AUTH_PW"),
+                    Zval::Str(ZStr::from_slice(pw)),
+                );
+            }
+            if let Some(d) = &req.auth_digest {
+                server.set(
+                    Key::from_bytes(b"PHP_AUTH_DIGEST"),
+                    Zval::Str(ZStr::from_slice(d)),
+                );
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            server.set(
+                Key::from_bytes(b"REQUEST_TIME_FLOAT"),
+                Zval::Double(now.as_secs_f64()),
+            );
+            server.set(
+                Key::from_bytes(b"REQUEST_TIME"),
+                Zval::Long(now.as_secs() as i64),
+            );
+            // a header name is CONTENT_TYPE/CONTENT_LENGTH, and also HTTP_*
+            let mut header_vars: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for (name, val) in &req.headers {
+                let mut key: Vec<u8> = name
+                    .iter()
+                    .map(|c| {
+                        if *c == b'-' {
+                            b'_'
+                        } else {
+                            c.to_ascii_uppercase()
+                        }
+                    })
+                    .collect();
+                let plain = key == b"CONTENT_TYPE" || key == b"CONTENT_LENGTH";
+                if plain {
+                    header_vars.push((key.clone(), val.clone()));
+                }
+                key.splice(0..0, b"HTTP_".iter().copied());
+                header_vars.push((key, val.clone()));
+            }
+            for (k, v) in header_vars {
+                server.set(Key::from_bytes(&k), Zval::Str(ZStr::from_slice(&v)));
+            }
+            if !req.query_string.is_empty() {
+                server.set(
+                    Key::from_bytes(b"QUERY_STRING"),
+                    Zval::Str(ZStr::from_slice(&req.query_string)),
+                );
+            }
+        }
+        let mut get = ZArray::new();
+        if g && !req.query_string.is_empty() {
+            crate::builtins::string::treat_data(
+                self,
+                &req.query_string,
+                &mut get,
+                crate::builtins::string::DataKind::Get,
+            );
+        }
+        let mut cookie = ZArray::new();
+        if c {
+            if let Some((_, v)) = req.headers.iter().find(|(k, _)| k == b"cookie") {
+                let v = v.clone();
+                crate::builtins::string::treat_data(
+                    self,
+                    &v,
+                    &mut cookie,
+                    crate::builtins::string::DataKind::Cookie,
+                );
+            }
+        }
+        let mut post = ZArray::new();
+        let mut files = ZArray::new();
+        let method = self.request_method.clone();
+        if p && method.eq_ignore_ascii_case(b"POST") && !self.headers_sent {
+            let ct = req
+                .headers
+                .iter()
+                .find(|(k, _)| k == b"content-type")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let kind = ct
+                .split(|&b| b == b';')
+                .next()
+                .map(|m| m.trim_ascii().to_ascii_lowercase())
+                .unwrap_or_default();
+            let body = req.body.clone();
+            if kind == b"application/x-www-form-urlencoded" {
+                crate::builtins::string::handle_post_urlencoded(self, &body, &mut post);
+            } else if kind == b"multipart/form-data" {
+                crate::builtins::string::handle_post_multipart(
+                    self, &ct, &body, &mut post, &mut files,
+                );
+            }
+        }
+        let mut request = ZArray::new();
+        let order = self
+            .ini
+            .get(b"request_order".as_slice())
+            .map(|v| v.to_vec())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                self.ini
+                    .get(b"variables_order".as_slice())
+                    .map(|v| v.to_vec())
+                    .unwrap_or_else(|| b"EGPCS".to_vec())
+            });
+        let mut done = [false; 3];
+        for ch in order {
+            let (src, slot) = match ch.to_ascii_uppercase() {
+                b'G' => (&get, 0),
+                b'P' => (&post, 1),
+                b'C' => (&cookie, 2),
+                _ => continue,
+            };
+            if std::mem::replace(&mut done[slot], true) {
+                continue;
+            }
+            merge_autoglobal(&mut request, src);
+        }
+        *self.var_slot(0, b"_GET") = Zval::arr(get);
+        *self.var_slot(0, b"_POST") = Zval::arr(post);
+        *self.var_slot(0, b"_FILES") = Zval::arr(files);
+        *self.var_slot(0, b"_COOKIE") = Zval::arr(cookie);
+        *self.var_slot(0, b"_REQUEST") = Zval::arr(request);
+        *self.var_slot(0, b"_SERVER") = if s {
+            Zval::arr(server)
+        } else {
+            Zval::new_arr()
+        };
     }
 
     /// Compile a file and list its opcodes (debugging aid).
@@ -1558,5 +1838,17 @@ fn strip_shebang(src: Vec<u8>) -> Vec<u8> {
         }
     } else {
         src
+    }
+}
+
+/// `php_autoglobal_merge`: arrays merge recursively, anything else overwrites.
+fn merge_autoglobal(dest: &mut ZArray, src: &ZArray) {
+    for (k, v) in src.iter() {
+        match (dest.get_mut(k), v.deref()) {
+            (Some(Zval::Arr(d)), Zval::Arr(s)) => merge_autoglobal(std::rc::Rc::make_mut(d), &s),
+            _ => {
+                dest.set(k.clone(), v.clone());
+            }
+        }
     }
 }

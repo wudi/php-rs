@@ -1403,8 +1403,54 @@ fn memory_reset_peak_usage(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn php_sapi_name(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::from("cli")
+fn php_sapi_name(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::from(vm.sapi_name)
+}
+
+/// `apache_request_headers()`: cli-server duplicates the request's headers
+/// in their original case; the plain CLI SAPI has no such function.
+pub(crate) fn apache_request_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let Some(req) = &vm.server_request else {
+        return Zval::Bool(false);
+    };
+    let mut a = ZArray::new();
+    for (k, v) in &req.headers_original_case {
+        a.set(
+            crate::array::Key::from_bytes(k),
+            Zval::Str(ZStr::from_slice(v)),
+        );
+    }
+    Zval::arr(a)
+}
+
+/// `apache_response_headers()` (`add_response_header`): every pending line as
+/// `name => value`, later duplicates overwriting.
+pub(crate) fn apache_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let mut a = ZArray::new();
+    for h in &vm.headers {
+        let Some(colon) = h.iter().position(|&c| c == b':') else {
+            continue;
+        };
+        let mut name = &h[..colon];
+        while let Some((last, rest)) = name.split_last() {
+            if *last != b' ' && *last != b'\t' {
+                break;
+            }
+            name = rest;
+        }
+        if name.is_empty() {
+            continue;
+        }
+        let value = h[colon + 1..]
+            .iter()
+            .position(|&c| c != b' ' && c != b'\t')
+            .map_or(&b""[..], |i| &h[colon + 1 + i..]);
+        a.set(
+            crate::array::Key::from_bytes(name),
+            Zval::Str(ZStr::from_slice(value)),
+        );
+    }
+    Zval::arr(a)
 }
 
 fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1751,11 +1797,19 @@ fn noop_null(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-/// `header()`: `sapi_header_op`, whose only surviving side effect here is
-/// the Content-Type and response-code bookkeeping.
+/// `header()`: `sapi_header_op`, whose only surviving side effect for the CLI
+/// is the Content-Type and response-code bookkeeping. The cli-server SAPI also
+/// keeps the line, and `$replace` picks SAPI_HEADER_REPLACE vs _ADD.
 fn header(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let line = vm.zval_to_bytes_silent(&arg(a, 0));
+    let replace = if has_arg(a, 1) {
+        crate::vm::ops::truthy(&arg(a, 1))
+    } else {
+        true
+    };
+    let saved = std::mem::replace(&mut vm.sapi_header_replace, replace);
     vm.header_op(&line);
+    vm.sapi_header_replace = saved;
     Zval::Null
 }
 
@@ -1778,9 +1832,7 @@ fn header_remove(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.warn("Header to delete may not contain colon.");
         return Zval::Null;
     }
-    let n = name.len();
-    vm.headers
-        .retain(|h| !(h.len() > n && h[n] == b':' && h[..n].eq_ignore_ascii_case(&name)));
+    vm.header_remove_named(&name);
     Zval::Null
 }
 
@@ -1801,9 +1853,15 @@ fn headers_sent(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(vm.headers_sent)
 }
 
-/// `headers_list()`: the CLI's header handler drops every line.
-fn headers_list(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::arr(ZArray::new())
+/// `headers_list()`: the CLI's header handler drops every line, so the list
+/// stays empty; the cli-server SAPI keeps them.
+fn headers_list(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::arr(ZArray::from_list(
+        vm.headers
+            .iter()
+            .map(|h| Zval::Str(ZStr::from_slice(h)))
+            .collect(),
+    ))
 }
 
 /// `http_response_code()` (head.c:370).
@@ -1826,6 +1884,9 @@ fn http_response_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             };
             vm.warn(msg);
             return Zval::Bool(false);
+        }
+        if vm.status_line.is_some() {
+            vm.warn("http_response_code(): Calling http_response_code() after header('HTTP/...') has no effect");
         }
         let old = vm.response_code;
         vm.response_code = code;
