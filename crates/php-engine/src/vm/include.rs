@@ -411,6 +411,8 @@ pub enum CompileFail {
     Parse(String, u32),
     /// compile error already reported (fatal)
     Fatal,
+    /// `CompileError` already thrown (catchable)
+    Thrown,
 }
 
 impl Vm {
@@ -437,7 +439,7 @@ impl Vm {
                 self.throw(o);
                 None
             }
-            Err(CompileFail::Fatal) => None,
+            Err(CompileFail::Fatal | CompileFail::Thrown) => None,
         }
     }
 
@@ -532,8 +534,19 @@ impl Vm {
                     return Err(CompileFail::Parse(e.msg, e.line));
                 }
                 let fname = ZStr::from_slice(filename);
-                if is_eval {
-                    // compile errors in eval are fatal too
+                if e.throw {
+                    // `zend_throw_exception(zend_ce_compile_error)`: with a
+                    // frame it is catchable (eval/include), without one
+                    // `php_execute_script_ex` reports it as a fatal error
+                    let o = self.new_exception(b"CompileError", e.msg.as_bytes(), 0);
+                    super::errors::set_ex_prop(&o, super::errors::EX_FILE, Zval::Str(fname));
+                    super::errors::set_ex_prop(
+                        &o,
+                        super::errors::EX_LINE,
+                        Zval::Long(e.line as i64),
+                    );
+                    self.throw(o);
+                    return Err(CompileFail::Thrown);
                 }
                 self.error_at(E::COMPILE_ERROR, &e.msg, fname, e.line);
                 Err(CompileFail::Fatal)

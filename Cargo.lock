@@ -951,6 +951,7 @@ version = "0.1.0"
 name = "php-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "php-engine",
  "php-lexer",
  "php-parser",

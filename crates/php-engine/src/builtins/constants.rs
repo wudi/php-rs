@@ -373,7 +373,7 @@ pub fn register(vm: &mut Vm) {
         ("DIRECTORY_SEPARATOR", "/"),
         ("PATH_SEPARATOR", ":"),
         ("PHP_SHLIB_SUFFIX", "so"),
-        ("PHP_SAPI", "cli"),
+        ("PHP_SAPI", vm.sapi_name),
         ("PHP_BINARY", php_binary()),
         ("DEFAULT_INCLUDE_PATH", ".:/usr/share/php"),
         ("PEAR_INSTALL_DIR", "/usr/share/php"),
@@ -411,6 +411,10 @@ pub fn register(vm: &mut Vm) {
 fn register_stub_constants(vm: &mut Vm) {
     use super::stub_consts::{ConstVal, GLOBAL_CONSTANTS};
     for (name, v) in GLOBAL_CONSTANTS {
+        // the cli-server SAPI registers its own PHP_SAPI
+        if *name == "PHP_SAPI" && vm.sapi_name == "cli-server" {
+            continue;
+        }
         let z = match *v {
             ConstVal::Int(i) => Zval::Long(i),
             ConstVal::Float(f) => Zval::Double(f),

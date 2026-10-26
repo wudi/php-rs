@@ -1194,11 +1194,17 @@ fn open_php(
         }
         b"stdout" => return Some(Opened::new(StreamData::Stdout, Some("PHP"), "STDIO", mode)),
         b"stderr" => return Some(Opened::new(StreamData::Stderr, Some("PHP"), "STDIO", mode)),
-        // php://input is its own "Input" op set over a temp stream
+        // php://input is its own "Input" op set over a temp stream; the
+        // cli-server SAPI seeds it with the request body
         b"input" => {
+            let buf = vm
+                .server_request
+                .as_ref()
+                .map(|r| r.body.clone())
+                .unwrap_or_default();
             return Some(Opened::new(
                 StreamData::Memory {
-                    buf: Vec::new(),
+                    buf,
                     pos: 0,
                     smax: 2 * 1024 * 1024,
                     spill: None,
