@@ -2469,12 +2469,18 @@ fn append_string(
 }
 
 /// php_conv_fp for 'F'/'e'/'E': (digits string without sign, is_negative)
-pub fn conv_fp(format: u8, num: f64, precision: usize) -> (Vec<u8>, bool) {
+pub fn conv_fp(format: u8, num: f64, precision: usize, dec_point: u8) -> (Vec<u8>, bool) {
     let neg = num.is_sign_negative() && num != 0.0 || (num == 0.0 && num.is_sign_negative());
     let a = num.abs();
     let mut s = Vec::new();
     if format == b'F' {
-        s.extend_from_slice(format!("{:.*}", precision, a).as_bytes());
+        let mut f = format!("{:.*}", precision, a).into_bytes();
+        if dec_point != b'.' {
+            if let Some(p) = f.iter_mut().find(|c| **c == b'.') {
+                *p = dec_point;
+            }
+        }
+        s.extend_from_slice(&f);
     } else {
         let (_, digits, decpt) = crate::vm::fmt::dtoa(a, Some(precision + 1));
         let mut d = digits.into_bytes();
@@ -2819,8 +2825,18 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                 } else {
                     let (st, neg) = match spec {
                         b'e' | b'E' | b'f' | b'F' => {
-                            let (digits, neg) =
-                                conv_fp(if spec == b'f' { b'F' } else { spec }, f, prec as usize);
+                            // only %f takes the LC_NUMERIC radix; %F and %e/%E use '.'
+                            let dp = if spec == b'f' {
+                                super::locale::decimal_point()
+                            } else {
+                                b'.'
+                            };
+                            let (digits, neg) = conv_fp(
+                                if spec == b'f' { b'F' } else { spec },
+                                f,
+                                prec as usize,
+                                dp,
+                            );
                             let mut st = Vec::new();
                             if neg {
                                 st.push(b'-');
@@ -2839,7 +2855,16 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                             } else {
                                 'e'
                             };
-                            let g = crate::vm::fmt::gcvt(f, prec as i32, exp_char);
+                            let g = if spec == b'g' || spec == b'G' {
+                                crate::vm::fmt::gcvt_dp(
+                                    f,
+                                    prec as i32,
+                                    exp_char,
+                                    super::locale::decimal_point(),
+                                )
+                            } else {
+                                crate::vm::fmt::gcvt(f, prec as i32, exp_char)
+                            };
                             let neg = g.starts_with('-');
                             let mut st = Vec::new();
                             if !neg && always_sign {
@@ -2875,7 +2900,8 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                     &mut out,
                     st.as_bytes(),
                     width,
-                    precision.max(0) as usize,
+                    // append2n passes max_width 0: any explicit precision truncates to nothing
+                    0,
                     padding,
                     left,
                     false,
