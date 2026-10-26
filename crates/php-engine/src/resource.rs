@@ -1273,6 +1273,9 @@ pub struct ContextData {
 pub struct ProcessData {
     pub child: std::process::Child,
     pub command: Vec<u8>,
+    /// `proc->pipes`: proc_close closes them before waiting, or the child
+    /// never sees EOF on its stdin (proc_open.c:288)
+    pub pipes: Vec<std::rc::Rc<Resource>>,
     pub cached: bool,
     pub running: bool,
     pub signaled: bool,
