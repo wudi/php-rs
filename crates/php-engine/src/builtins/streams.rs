@@ -1650,8 +1650,11 @@ pub(crate) fn close_stream(
         }
         super::filters::close_chain(vm, &write);
         super::filters::close_chain(vm, &read);
-        if let StreamData::User(us) = &mut s.data {
-            us.close(vm);
+        match &mut s.data {
+            StreamData::User(us) => us.close(vm),
+            // userspace.c:691: a dir stream closes with dir_closedir
+            StreamData::UserDir(us) => us.closedir(vm),
+            _ => {}
         }
     }
     *kind = ResourceKind::Closed;

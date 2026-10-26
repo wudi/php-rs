@@ -1737,7 +1737,10 @@ pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std:
 /// `php_stream_opendir` as the callers that discard the stream use it
 /// (scandir, SPL): the stream is closed at once, but the id it registered
 /// stays spent (zend_list.c:36).
-pub(crate) fn dir_entries_burning(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std::io::Error> {
+pub(crate) fn dir_entries_burning(
+    vm: &mut Vm,
+    path: &[u8],
+) -> Result<Vec<Vec<u8>>, std::io::Error> {
     let names = dir_entries(vm, path)?;
     crate::resource::burn_resource_id(vm);
     Ok(names)
@@ -1767,10 +1770,7 @@ fn dir_this_handle(vm: &mut Vm) -> Option<Zval> {
         return None;
     };
     // a closed resource no longer has the stream type (zend_resource_dtor)
-    let is_stream = matches!(
-        r.kind.try_borrow().as_deref(),
-        Ok(ResourceKind::Stream(_))
-    );
+    let is_stream = matches!(r.kind.try_borrow().as_deref(), Ok(ResourceKind::Stream(_)));
     if !is_stream {
         let fname = vm.current_function_name();
         vm.type_error(format!(
@@ -1824,9 +1824,8 @@ fn set_default_dir(z: &Zval) {
 }
 
 fn clear_default_dir(id: i64) {
-    let is_default = DEFAULT_DIR.with(|d| {
-        matches!(d.borrow().as_ref(), Some(Zval::Resource(r)) if r.id == id)
-    });
+    let is_default =
+        DEFAULT_DIR.with(|d| matches!(d.borrow().as_ref(), Some(Zval::Resource(r)) if r.id == id));
     if is_default {
         DEFAULT_DIR.with(|d| *d.borrow_mut() = None);
     }
@@ -1836,7 +1835,9 @@ fn dir_close(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let Some(h) = dir_this_handle(vm) else {
         return Zval::Null;
     };
-    let Zval::Resource(r) = &h else { unreachable!() };
+    let Zval::Resource(r) = &h else {
+        unreachable!()
+    };
     let id = r.id;
     if let Some(mut s) = user_dir_of(vm, &h) {
         s.user_dir_closedir(vm);
@@ -2044,7 +2045,9 @@ fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             None => Zval::Bool(false),
         };
     }
-    let Zval::Resource(r) = &v else { unreachable!() };
+    let Zval::Resource(r) = &v else {
+        unreachable!()
+    };
     with_dirs(|dirs| {
         let d = dirs.get_mut(&r.id).unwrap();
         if d.pos >= d.names.len() {
@@ -2065,7 +2068,9 @@ fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         s.user_dir_rewind(vm);
         return Zval::Null;
     }
-    let Zval::Resource(r) = &v else { unreachable!() };
+    let Zval::Resource(r) = &v else {
+        unreachable!()
+    };
     with_dirs(|d| d.get_mut(&r.id).unwrap().pos = 0);
     Zval::Null
 }
@@ -2075,7 +2080,9 @@ fn closedir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(v) = dir_arg(vm, &v) else {
         return Zval::Null;
     };
-    let Zval::Resource(r) = &v else { unreachable!() };
+    let Zval::Resource(r) = &v else {
+        unreachable!()
+    };
     let id = r.id;
     if let Some(mut s) = user_dir_of(vm, &v) {
         s.user_dir_closedir(vm);
@@ -2085,6 +2092,29 @@ fn closedir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     *r.kind.borrow_mut() = ResourceKind::Closed;
     clear_default_dir(id);
     Zval::Null
+}
+
+/// `php_stream_scandir` (streams.c:2520): list through `php_stream_opendir`,
+/// which a userspace wrapper serves with its own `dir_*` methods.
+fn scandir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std::io::Error> {
+    let Some(class) = super::streams::user_wrapper_class(vm, path) else {
+        return dir_entries_burning(vm, path);
+    };
+    let z = super::streams::open_user_dir(vm, path, &class, "scandir");
+    let mut s = match user_dir_of(vm, &z) {
+        Some(s) => s,
+        None => return Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+    };
+    let mut names = Vec::new();
+    while let Some(name) = s.user_dir_read(vm) {
+        names.push(name);
+    }
+    s.user_dir_closedir(vm);
+    drop(s);
+    if let Zval::Resource(r) = &z {
+        *r.kind.borrow_mut() = ResourceKind::Closed;
+    }
+    Ok(names)
 }
 
 fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -2104,7 +2134,7 @@ fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let mut names = match dir_entries_burning(vm, &path) {
+    let mut names = match scandir_entries(vm, &path) {
         Ok(n) => n,
         Err(e) => {
             let code = e.raw_os_error().unwrap_or(libc::ENOENT);
@@ -2538,6 +2568,10 @@ fn parse_ini_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn parse_ini_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    if path.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
     let bytes = match crate::builtins::streams::open_for_read(vm, &path, "parse_ini_file") {
         Some(b) => b,
         None => return Zval::Bool(false),
