@@ -61,6 +61,7 @@ pub mod string;
 pub mod stub_consts;
 pub mod stubs;
 pub mod timelib_ffi;
+pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
@@ -207,10 +208,13 @@ pub struct ExtState {
     pub zlib_handler_registered: bool,
     /// ZLIBG(ob_gzhandler): the shared deflate context of ob_gzhandler
     pub ob_gzhandler_ctx: Option<zlib_ob::ObCtx>,
+    /// BG(url_adapt_output_ex) / BG(url_adapt_session_ex)
+    pub output_scanner: url_scanner::Scanner,
+    pub session_scanner: url_scanner::Scanner,
     /// PS(): ext/session's globals
     pub session: session::SessionState,
     /// `EG(modified_ini_directives)`: the directives a runtime ini_set changed,
-    /// with the value they had before it
+    /// with the value it had before it
     pub ini_modified_runtime: Vec<(ZStr, ZStr)>,
 }
 
@@ -270,6 +274,8 @@ impl Default for ExtState {
             zlib_output_handler: ZStr::empty(),
             zlib_handler_registered: false,
             ob_gzhandler_ctx: None,
+            output_scanner: url_scanner::Scanner::default(),
+            session_scanner: url_scanner::Scanner::default(),
             session: session::SessionState::default(),
             ini_modified_runtime: Vec::new(),
         }
@@ -367,6 +373,9 @@ pub fn zpp_arg_override(
         2 | 3 if eq(b"strtr") => mask::STRING,
         // only its own strict check may report the type
         1 | 2 if eq(b"hash_equals") => mask::MIXED,
+        // Z_PARAM_NUMBER (math.c:1354): an int stays an int, and the message
+        // names "int|float"
+        1 if eq(b"number_format") => mask::LONG | mask::DOUBLE,
         // Z_PARAM_ZVAL then its own `> IS_STRING` check (basic_functions.c:1996)
         2 if eq(b"ini_set") || eq(b"ini_alter") => mask::MIXED,
         // Z_PARAM_STR_OR_NULL (file.c:1647): null is taken silently

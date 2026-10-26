@@ -165,6 +165,7 @@ pub(crate) fn locale_lock() -> std::sync::MutexGuard<'static, ()> {
 
 fn try_setlocale(vm: &mut Vm, cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
     let query = loc == b"0";
+    // string.c:4905: only an over-long name warns; every candidate is tried
     if !query && loc.len() >= 255 {
         vm.warn("setlocale(): Specified locale name is too long");
         return None;

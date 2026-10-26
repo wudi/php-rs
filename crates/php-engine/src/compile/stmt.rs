@@ -855,6 +855,14 @@ impl<'e> Compiler<'e> {
         self.cur().loops.last_mut().unwrap().is_switch = true;
         let mut case_jumps = Vec::new();
         for c in cases {
+            if c.semicolon {
+                self.line = c.line;
+                self.compile_warning(
+                    crate::vm::errors::E::DEPRECATED,
+                    "Case statements followed by a semicolon (;) are deprecated, use a colon (:) instead",
+                    c.line,
+                );
+            }
             if let Some(cond) = &c.cond {
                 self.line = cond.line;
                 let v = self.compile_expr(cond)?;

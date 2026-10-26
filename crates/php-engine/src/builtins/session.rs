@@ -2090,6 +2090,22 @@ fn reset_id(vm: &mut Vm) -> bool {
         Vec::new()
     };
     define_sid(vm, value);
+    // session.c:1660 (APPLY_TRANS_SID): with no session cookie in $_COOKIE the
+    // id is rewritten into URLs and forms through the session URL-Rewriter
+    if vm.ext.session.use_trans_sid && !vm.ext.session.use_only_cookies {
+        let has_cookie = if vm.ext.session.use_cookies {
+            let name = vm.ext.session.session_name.clone();
+            matches!(vm.var_get(0, b"_COOKIE"),
+                Some(Zval::Arr(a)) if a.get_str(name.as_bytes()).is_some())
+        } else {
+            false
+        };
+        if !has_cookie {
+            let name = vm.ext.session.session_name.clone();
+            crate::builtins::url_scanner::reset_vars(vm, true);
+            crate::builtins::url_scanner::add_var(vm, name.as_bytes(), id.as_bytes(), true);
+        }
+    }
     true
 }
 

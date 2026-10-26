@@ -523,8 +523,11 @@ fn encode_zval(
             return encode_zval(vm, buf, &v, options, enc);
         }
         Zval::Resource(_) => {
+            // json_encoder.c:682: no partial flag means nothing is written
             enc.error_code = ERROR_UNSUPPORTED_TYPE;
-            buf.push(b'0');
+            if options & PARTIAL_OUTPUT_ON_ERROR != 0 {
+                buf.extend_from_slice(b"null");
+            }
             return false;
         }
     }

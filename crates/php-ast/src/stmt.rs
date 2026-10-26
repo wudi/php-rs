@@ -148,6 +148,10 @@ pub struct SwitchCase {
     /// `None` is `default`.
     pub cond: Option<Expr>,
     pub body: Vec<Stmt>,
+    /// the case label ended with `;` (`ZEND_ALT_CASE_SYNTAX`): deprecated
+    pub semicolon: bool,
+    /// line of the `case`/`default` keyword
+    pub line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]

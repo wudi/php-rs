@@ -1082,6 +1082,12 @@ impl Vm {
                     let base = self.frames.len();
                     self.frames.push(f);
                     self.execute(base);
+                    if self.exception.is_some() {
+                        // a call that threw never delivers its return value, so
+                        // the caller drops it now (it is not in any frame slot)
+                        let v = std::mem::take(&mut self.nested_ret);
+                        drop(v);
+                    }
                     if self.exception.is_some() || self.exiting || self.bailout {
                         return None;
                     }
@@ -1463,8 +1469,9 @@ impl Vm {
                 }
             }
             _ => {
-                // variadic: collect the remaining args
-                let extra = std::mem::take(&mut self.frames[fi].args);
+                // variadic: collect the remaining args. The frame keeps them
+                // too, like Zend's extra-arg slots (`func_get_args` reads them).
+                let extra = self.frames[fi].args.clone();
                 let named = self.frames[fi].named_extra.take();
                 let mut arr = ZArray::new();
                 let p = func.params[i].clone();

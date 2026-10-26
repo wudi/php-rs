@@ -1387,8 +1387,16 @@ impl Vm {
         let v = match &container {
             Zval::Arr(_) => self.fetch_dim_read(&container, &key, false),
             Zval::Obj(_) => self.fetch_dim_read(&container, &key, false),
-            Zval::Str(_) => self.fetch_dim_read(&container, &key, false),
-            _ => Zval::Null,
+            v => {
+                // a string container is not read either (`!is_list &&` guards
+                // the string branch of zend_fetch_dimension_address_read)
+                // `is_list && Z_TYPE_P(container) > IS_NULL` warns per element
+                let d = v.deref();
+                if !matches!(d, Zval::Null | Zval::Undef) {
+                    self.warn(format!("Cannot use {} as array", d.type_name()));
+                }
+                Zval::Null
+            }
         };
         if self.exception.is_none() {
             self.set(fi, op.result, v);

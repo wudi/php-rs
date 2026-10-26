@@ -534,14 +534,12 @@ fn parse_int(text: &str, base: u32, unsigned: bool) -> Zval {
         _ => (false, text),
     };
     let digits = digits.trim_start_matches("0x").trim_start_matches("0X");
-    // strtoul/strtol: saturate, and %u reports values above LONG_MAX as a string
-    if unsigned {
-        let v = u64::from_str_radix(digits, base.max(2)).unwrap_or(u64::MAX);
-        let v = if neg { v.wrapping_neg() } else { v };
-        if v > i64::MAX as u64 {
-            return Zval::Str(ZStr::from(format!("{v}")));
-        }
-        return Zval::Long(v as i64);
+    // Zend stores `(zend_long)strtoul(..)`; %u reprints a negative result as
+    // unsigned (scanf.c:1037), so 2^64-1 is "-1" and prints as 18446744073709551615
+    let v = u64::from_str_radix(digits, base.max(2)).unwrap_or(0) as i64;
+    let v = if neg { v.wrapping_neg() } else { v };
+    if unsigned && v < 0 {
+        return Zval::Str(ZStr::from(format!("{}", v as u64)));
     }
     let v =
         i64::from_str_radix(digits, base.max(2)).unwrap_or(if neg { i64::MIN } else { i64::MAX });

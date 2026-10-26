@@ -2907,6 +2907,8 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                     b'X' => format!("{n:X}"),
                     _ => format!("{n:b}"),
                 };
+                // append2n passes max_width 0, so any precision empties the
+                // digits and only the padding is left (formatted_print.c:361)
                 append_string(
                     &mut out,
                     st.as_bytes(),
@@ -2999,7 +3001,7 @@ fn vprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn number_format(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let num = crate::vm::ops::to_double(&arg(args, 0));
+    let num = arg(args, 0);
     let dec = l(args, 1, 0);
     let dp = if has_arg(args, 2) && !arg(args, 2).is_null() {
         s(args, 2).to_vec()
@@ -3011,10 +3013,67 @@ fn number_format(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         b",".to_vec()
     };
-    zs(number_format_bytes(num, dec, &dp, &ts))
+    // ints (and doubles of >= 2^52, which have no fractional part left) take
+    // Zend's integer path: `(zend_long)` truncation, then long rounding
+    let out = match num {
+        Zval::Long(l) => number_format_long(l, dec, &dp, &ts),
+        Zval::Double(d) if d.abs() >= 4503599627370496.0 && crate::vm::ops::fits_long(d) => {
+            number_format_long(d as i64, dec, &dp, &ts)
+        }
+        v => number_format_bytes(crate::vm::ops::to_double(&v), dec, &dp, &ts),
+    };
+    zs(out)
+}
+
+/// `_php_math_number_format_long` (math.c:1226).
+fn number_format_long(num: i64, dec: i64, dp: &[u8], ts: &[u8]) -> Vec<u8> {
+    let neg = num < 0;
+    let mut tmpnum = num.unsigned_abs();
+    if dec < 0 {
+        // powers[] holds 10^0..10^19 on 64-bit (math.c:1229)
+        if dec < -19 {
+            tmpnum = 0;
+        } else {
+            let power = 10u64.pow((-dec) as u32);
+            let rest = tmpnum % power;
+            tmpnum /= power;
+            // half away from zero
+            tmpnum = if rest >= power / 2 {
+                tmpnum * power + power
+            } else {
+                tmpnum * power
+            };
+        }
+    }
+    let mut out = Vec::new();
+    if neg && tmpnum != 0 {
+        out.push(b'-');
+    }
+    let digits = tmpnum.to_string();
+    let ib = digits.as_bytes();
+    for (i, c) in ib.iter().enumerate() {
+        if i > 0 && (ib.len() - i) % 3 == 0 {
+            out.extend_from_slice(ts);
+        }
+        out.push(*c);
+    }
+    if dec > 0 {
+        out.extend_from_slice(dp);
+        out.resize(out.len() + dec as usize, b'0');
+    }
+    out
 }
 
 pub fn number_format_bytes(num: f64, dec: i64, dp: &[u8], ts: &[u8]) -> Vec<u8> {
+    // `%.*F` prints inf/nan; the non-digit early return keeps that verbatim,
+    // sign and separators included (spprintf.c:554)
+    if !num.is_finite() {
+        return if num.is_nan() {
+            b"nan".to_vec()
+        } else {
+            b"inf".to_vec()
+        };
+    }
     let dec_n = dec.max(0) as usize;
     let rounded = super::math::php_round(num, dec, 1);
     let neg = rounded < 0.0;

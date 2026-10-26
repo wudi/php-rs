@@ -137,8 +137,13 @@ fn main() -> ExitCode {
         }
         [flag, path, ..] if flag == "--run" => {
             let mut vm = new_vm();
-            vm.argv = args[1..]
-                .iter()
+            // `-f file -- args` consumes the `--` (php_cli.c:788)
+            let mut rest = args.get(2..).unwrap_or_default();
+            if rest.first().is_some_and(|a| a == "--") {
+                rest = &rest[1..];
+            }
+            vm.argv = std::iter::once(path)
+                .chain(rest.iter())
                 .map(|a| php_engine::zval::ZStr::from(a.as_str()))
                 .collect();
             let status = vm.run_main(path);
