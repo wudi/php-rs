@@ -1099,29 +1099,64 @@ impl NetSocket {
         }
     }
 
-    /// `stream_socket_sendto` with an explicit address.
+    /// `stream_socket_sendto` with an explicit address: `sock_sendto`
+    /// (xp_socket.c:275) is a bare `sendto`/`send`.  Our fds are non-blocking,
+    /// so a blocking stream polls for writability and retries like
+    /// `php_sockop_write`; a non-blocking one returns the transient errno.
     pub fn send_to(&mut self, data: &[u8], addr: &[u8]) -> Result<usize, i32> {
-        use std::os::unix::ffi::OsStrExt;
         let (host, port) = parse_host_port(addr, false).map_err(|_| libc::EINVAL)?;
-        match &mut self.sock {
-            Sock::Udp(s) => {
-                let sa = resolve(&host, port)
+        let fd = self.sock.fd();
+        // Some(_) is the sendto(2) target; None means a connected send(2)
+        let target: Option<([u8; 128], libc::socklen_t)> = match &mut self.sock {
+            Sock::Udp(_) => {
+                let a = resolve(&host, port)
                     .into_iter()
                     .next()
                     .ok_or(libc::EHOSTUNREACH)?;
-                s.try_send_to(data, sa).map_err(io_code)
+                let (_, buf, len) = sockaddr_of(&a);
+                Some((buf, len))
             }
-            Sock::UnixDgram(s) => {
-                let p = std::path::Path::new(std::ffi::OsStr::from_bytes(&host));
-                s.try_send_to(data, p).map_err(io_code)
+            Sock::UnixDgram(_) => {
+                let (sa, len) = crate::builtins::sockext::sockaddr_un(&host);
+                let mut buf = [0u8; 128];
+                unsafe { std::ptr::write(buf.as_mut_ptr().cast::<libc::sockaddr_un>(), sa) };
+                Some((buf, len))
             }
-            Sock::None => Err(libc::EBADF),
-            Sock::None | Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => Err(libc::EBADF),
-            Sock::Tcp(s) => s.try_write(data).map_err(io_code),
-            Sock::Unix(s) => s.try_write(data).map_err(io_code),
+            Sock::None | Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => return Err(libc::EBADF),
             Sock::Tls(s) => {
                 let fut = tokio::io::AsyncWriteExt::write(s, data);
-                block_on(fut).map_err(io_code)
+                return block_on(fut).map_err(io_code);
+            }
+            Sock::Tcp(_) | Sock::Unix(_) => None,
+        };
+        let timeout = self.op_timeout();
+        self.timed_out = false;
+        loop {
+            let rc = unsafe {
+                match &target {
+                    Some((buf, len)) => libc::sendto(
+                        fd,
+                        data.as_ptr().cast(),
+                        data.len(),
+                        0,
+                        buf.as_ptr().cast(),
+                        *len,
+                    ),
+                    None => libc::send(fd, data.as_ptr().cast(), data.len(), 0),
+                }
+            };
+            if rc >= 0 {
+                return Ok(rc as usize);
+            }
+            let code = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if !self.blocked || !matches!(code, libc::EAGAIN | libc::EWOULDBLOCK | libc::EINTR) {
+                return Err(code);
+            }
+            if !matches!(poll_ready(fd, true, timeout), Ok(true)) {
+                self.timed_out = true;
+                return Err(libc::EAGAIN);
             }
         }
     }

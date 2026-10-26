@@ -451,7 +451,7 @@ fn sockaddr_in6(addr: [u8; 16], port: u16, scope: u32) -> libc::sockaddr_in6 {
     sa
 }
 
-fn sockaddr_un(path: &[u8]) -> (libc::sockaddr_un, libc::socklen_t) {
+pub(crate) fn sockaddr_un(path: &[u8]) -> (libc::sockaddr_un, libc::socklen_t) {
     let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let n = path.len().min(sa.sun_path.len() - 1);
