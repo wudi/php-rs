@@ -3832,8 +3832,10 @@ fn sun_rise_set(vm: &mut Vm, args: &mut [Zval], sunset: bool) -> Zval {
         crate::vm::ops::to_double(&arg(args, 5))
     };
     if !matches!(retformat, 0..=2) {
+        // shared by date_sunrise()/date_sunset(): name the function as called
+        let name = if sunset { "date_sunset" } else { "date_sunrise" };
         vm.value_error(
-            "date_sunrise(): Argument #2 ($returnFormat) must be one of SUNFUNCS_RET_TIMESTAMP, SUNFUNCS_RET_STRING, or SUNFUNCS_RET_DOUBLE",
+            format!("{name}(): Argument #2 ($returnFormat) must be one of SUNFUNCS_RET_TIMESTAMP, SUNFUNCS_RET_STRING, or SUNFUNCS_RET_DOUBLE"),
         );
         return Zval::Null;
     }
