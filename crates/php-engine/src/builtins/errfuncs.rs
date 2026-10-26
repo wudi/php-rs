@@ -382,7 +382,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"opcache.jit" => "disable",
         b"filter.default" => "unsafe_raw",
         b"filter.default_flags" => "",
-        _ => return None,
+        _ => return crate::builtins::session::ini_default(n),
     })
 }
 
@@ -934,7 +934,43 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             None => return Zval::Bool(false),
         },
     };
+    // PHP_INI_PERDIR: zend_alter_ini_entry_ex refuses PHP_INI_USER first
+    if !startup && crate::builtins::session::is_perdir(&n) {
+        return Zval::Bool(false);
+    }
+    // ext/session's handlers run before the value is stored and may refuse it
+    if crate::builtins::session::is_session_ini(&n)
+        && n.as_slice() != b"session.trans_sid_tags"
+        && n.as_slice() != b"session.trans_sid_hosts"
+    {
+        if !crate::builtins::session::ini_handler(vm, &n, vs.as_bytes(), startup) {
+            return Zval::Bool(false);
+        }
+    }
     match n.as_slice() {
+        // OnUpdateSessionTags/OnUpdateSessionHosts (url_scanner_ex.re:102-161):
+        // ext/standard's, so the session state checks do not apply
+        b"session.trans_sid_tags" => {
+            if !vs
+                .as_bytes()
+                .starts_with(b"a=href,area=href,frame=src,form=")
+            {
+                ini_deprecated_name(
+                    vm,
+                    startup,
+                    "Usage of session.trans_sid_tags INI setting is deprecated",
+                );
+            }
+        }
+        b"session.trans_sid_hosts" => {
+            if !vs.is_empty() {
+                ini_deprecated_name(
+                    vm,
+                    startup,
+                    "Usage of session.trans_sid_hosts INI setting is deprecated",
+                );
+            }
+        }
         // OnUpdate_date_timezone: an invalid id is rejected with a warning
         b"date.timezone" => {
             let prev = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
@@ -1269,6 +1305,20 @@ fn ini_deprecated(vm: &mut Vm, startup: bool, name: &str) {
             "{}(): Use of {name} is deprecated",
             vm.current_function_name()
         ));
+    }
+}
+
+/// A docref'd `E_DEPRECATED` whose text is already complete.
+fn ini_deprecated_name(vm: &mut Vm, startup: bool, msg: &str) {
+    if startup {
+        vm.error_at(
+            crate::vm::E::DEPRECATED,
+            &format!("PHP Startup: {msg}"),
+            ZStr::from("Unknown"),
+            0,
+        );
+    } else {
+        vm.deprecated(format!("{}(): {msg}", vm.current_function_name()));
     }
 }
 

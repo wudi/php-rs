@@ -44,6 +44,7 @@ pub mod phonetic;
 pub mod reflection;
 pub mod scanf;
 pub mod serialize;
+pub mod session;
 pub mod signature;
 pub mod sockets;
 pub mod sockext;
@@ -206,6 +207,8 @@ pub struct ExtState {
     pub zlib_handler_registered: bool,
     /// ZLIBG(ob_gzhandler): the shared deflate context of ob_gzhandler
     pub ob_gzhandler_ctx: Option<zlib_ob::ObCtx>,
+    /// PS(): ext/session's globals
+    pub session: session::SessionState,
 }
 
 impl Default for ExtState {
@@ -264,6 +267,7 @@ impl Default for ExtState {
             zlib_output_handler: ZStr::empty(),
             zlib_handler_registered: false,
             ob_gzhandler_ctx: None,
+            session: session::SessionState::default(),
         }
     }
 }
@@ -321,6 +325,7 @@ pub fn register(vm: &mut Vm) {
         curl::FUNCS,
         zlib::FUNCS,
         filter::FUNCS,
+        session::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -334,6 +339,7 @@ pub fn register(vm: &mut Vm) {
     pcre::register(vm);
     mbregex::register(vm);
     zlib::register(vm);
+    session::register(vm);
 }
 
 /// Builtin arguments whose runtime ZPP type differs from the generated stub

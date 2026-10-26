@@ -566,6 +566,10 @@ impl SeqUnser {
         self.p
     }
 
+    pub fn set_pos(&mut self, p: usize) {
+        self.p = p;
+    }
+
     pub fn peek(&self) -> u8 {
         self.byte_at(self.p)
     }
