@@ -207,7 +207,10 @@ impl Vm {
                             // [$obj, 'Parent::method']: the member names its
                             // own class (`zend_is_callable_check_func`)
                             let cname = ZStr::from_slice(&mname[..p]);
-                            let Some(ce) = self.callable_class_ex(&cname, true) else {
+                            // the member is relative to the object's class
+                            let Some(ce) =
+                                self.callable_class_in(&cname, true, Some(o.ce().clone()), fi)
+                            else {
                                 self.lookup_class_or_error(&cname);
                                 return None;
                             };
@@ -234,7 +237,10 @@ impl Vm {
                             // ["Class", "Parent::method"]: the member names
                             // its own class (`zend_is_callable_check_func`)
                             let cname = ZStr::from_slice(&mname[..p]);
-                            let Some(parent) = self.callable_class_ex(&cname, true) else {
+                            // the member is relative to the first array member
+                            let Some(parent) =
+                                self.callable_class_in(&cname, true, Some(ce.clone()), fi)
+                            else {
                                 self.lookup_class_or_error(&cname);
                                 return None;
                             };
@@ -1883,7 +1889,9 @@ impl Vm {
                                         ),
                                     );
                                 }
-                                match self.callable_class_at(&cname, suppress, fi) {
+                                // the member names its own class, relative to
+                                // the first member (`ce_org` in Zend)
+                                match self.callable_class_in(&cname, true, Some(ce.clone()), fi) {
                                     Some(parent) => {
                                         self.method_callable(&parent, &m[p + 2..], scope.as_ref(), None)
                                     }
@@ -1989,7 +1997,7 @@ impl Vm {
                 ),
             );
         }
-        let Some(parent) = self.callable_class_at(&cname, suppress, fi) else {
+        let Some(parent) = self.callable_class_in(&cname, true, Some(ce.clone()), fi) else {
             return false;
         };
         if !o.ce().instance_of(&parent) {
