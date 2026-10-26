@@ -1797,6 +1797,11 @@ pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: D
         } else {
             url_decode(name, true)
         };
+        // PARSE_STRING runs the value through filter.default
+        let value = match kind {
+            DataKind::String => super::filter::sapi_filter_string(vm, value),
+            _ => value,
+        };
         register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
     }
 }
@@ -2035,7 +2040,10 @@ fn parse_str(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn addslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let st = s(args, 0);
+    zs(addslashes_str(s(args, 0).as_bytes()))
+}
+
+pub(crate) fn addslashes_str(st: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
     for &c in st.iter() {
         match c {
@@ -2047,7 +2055,7 @@ fn addslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
             c => out.push(c),
         }
     }
-    zs(out)
+    out
 }
 
 fn stripslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -3322,7 +3330,7 @@ fn strip_tags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(Zval::Str(a)) => Some(a.to_vec()),
         _ => None,
     };
-    zs(strip_tags_ex(&st, allow.as_deref()))
+    zs(strip_tags_ex(&st, allow.as_deref(), false))
 }
 
 /// `php_tag_find`: normalize the tag, then look for it as a substring of the
@@ -3353,7 +3361,7 @@ fn tag_allowed(tag: &[u8], set: &[u8]) -> bool {
 }
 
 /// `php_strip_tags_ex` (ext/standard/string.c).
-fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
+pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>, allow_tag_spaces: bool) -> Vec<u8> {
     let allow = allow.map(|a| a.to_ascii_lowercase());
     let allow = allow.as_deref();
     let buf = st;
@@ -3379,7 +3387,7 @@ fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
                     0 => {}
                     b'<' => {
                         if in_q != 0 {
-                        } else if at(p + 1).is_ascii_whitespace() {
+                        } else if at(p + 1).is_ascii_whitespace() && !allow_tag_spaces {
                             rp.push(c);
                         } else {
                             lc = b'<';
@@ -3416,7 +3424,7 @@ fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
                     0 => {}
                     b'<' => {
                         if in_q != 0 {
-                        } else if at(p + 1).is_ascii_whitespace() {
+                        } else if at(p + 1).is_ascii_whitespace() && !allow_tag_spaces {
                             reg(&mut tbuf, c);
                         } else {
                             depth += 1;

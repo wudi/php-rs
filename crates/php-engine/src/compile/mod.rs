@@ -534,6 +534,11 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn lookup_cv(&mut self, name: &[u8]) -> u32 {
+        // zend_compile_simple_var: a jit auto-global is created at the first
+        // reference, however the variable is used
+        if crate::compile::walk::is_auto_global(name) {
+            self.env.auto_global(name);
+        }
         let f = self.cur();
         if let Some(&i) = f.var_map.get(name) {
             return i;

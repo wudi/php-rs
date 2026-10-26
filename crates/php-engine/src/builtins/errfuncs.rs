@@ -310,12 +310,14 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"opcache.enable" => "1",
         b"opcache.enable_cli" => "0",
         b"opcache.jit" => "disable",
+        b"filter.default" => "unsafe_raw",
+        b"filter.default_flags" => "",
         _ => return None,
     })
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
-fn ini_atoi(s: &[u8]) -> i64 {
+pub(crate) fn ini_atoi(s: &[u8]) -> i64 {
     let mut i = 0;
     while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
         i += 1;
@@ -1049,6 +1051,30 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                     c
                 }
             };
+        }
+        // UpdateDefaultFilter / OnUpdateFlags: PHP_INI_SYSTEM|PERDIR, and a
+        // filter other than the default is deprecated
+        b"filter.default" => {
+            if !startup {
+                return Zval::Bool(false);
+            }
+            let id = super::filter::FILTER_LIST
+                .iter()
+                .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(vs.as_bytes()))
+                .map_or(0x0204, |(_, id)| *id);
+            if id != 0x0204 {
+                vm.error_at(
+                    crate::vm::E::DEPRECATED,
+                    "The filter.default ini setting is deprecated",
+                    ZStr::from("Unknown"),
+                    0,
+                );
+            }
+        }
+        b"filter.default_flags" => {
+            if !startup {
+                return Zval::Bool(false);
+            }
         }
         // OnChangeMaxMemoryLimit: PHP_INI_SYSTEM, and it resets memory_limit
         b"max_memory_limit" => {

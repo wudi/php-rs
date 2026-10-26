@@ -16,6 +16,7 @@ pub mod errfuncs;
 pub mod exceptions;
 pub mod exec;
 pub mod fiber;
+pub mod filter;
 pub mod filters;
 pub mod fs;
 pub mod funcs;
@@ -313,6 +314,7 @@ pub fn register(vm: &mut Vm) {
         http::FUNCS,
         curl::FUNCS,
         zlib::FUNCS,
+        filter::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
