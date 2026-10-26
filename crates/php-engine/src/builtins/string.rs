@@ -2475,12 +2475,14 @@ fn append_string(
 }
 
 /// php_conv_fp for 'F'/'e'/'E': (digits string without sign, is_negative)
-pub fn conv_fp(format: u8, num: f64, precision: usize) -> (Vec<u8>, bool) {
+pub fn conv_fp(format: u8, num: f64, precision: usize, dp: char) -> (Vec<u8>, bool) {
     let neg = num.is_sign_negative() && num != 0.0 || (num == 0.0 && num.is_sign_negative());
     let a = num.abs();
     let mut s = Vec::new();
     if format == b'F' {
-        s.extend_from_slice(format!("{:.*}", precision, a).as_bytes());
+        // `%f` prints the locale's decimal point; `%F` always uses '.'
+        let t = format!("{:.*}", precision, a).replace('.', &dp.to_string());
+        s.extend_from_slice(t.as_bytes());
     } else {
         let (_, digits, decpt) = crate::vm::fmt::dtoa(a, Some(precision + 1));
         let mut d = digits.into_bytes();
@@ -2825,8 +2827,17 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                 } else {
                     let (st, neg) = match spec {
                         b'e' | b'E' | b'f' | b'F' => {
-                            let (digits, neg) =
-                                conv_fp(if spec == b'f' { b'F' } else { spec }, f, prec as usize);
+                            let dp = if spec == b'f' {
+                                super::locale::decimal_point()
+                            } else {
+                                '.'
+                            };
+                            let (digits, neg) = conv_fp(
+                                if spec == b'f' { b'F' } else { spec },
+                                f,
+                                prec as usize,
+                                dp,
+                            );
                             let mut st = Vec::new();
                             if neg {
                                 st.push(b'-');
@@ -2845,7 +2856,14 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                             } else {
                                 'e'
                             };
-                            let g = crate::vm::fmt::gcvt(f, prec as i32, exp_char);
+                            let mut g = crate::vm::fmt::gcvt(f, prec as i32, exp_char);
+                            // %g/%G also take the locale's decimal point ('h'/'H' do not)
+                            if matches!(spec, b'g' | b'G') {
+                                let dp = super::locale::decimal_point();
+                                if dp != '.' {
+                                    g = g.replace('.', &dp.to_string());
+                                }
+                            }
                             let neg = g.starts_with('-');
                             let mut st = Vec::new();
                             if !neg && always_sign {
@@ -3718,8 +3736,15 @@ fn str_word_count_unused(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn nl_langinfo(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    Zval::Bool(false)
+fn nl_langinfo(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let item = l(args, 0, 0) as libc::nl_item;
+    // the pointer is into the process-global locale state setlocale writes
+    let _guard = super::locale::locale_lock();
+    let p = unsafe { libc::nl_langinfo(item) };
+    if p.is_null() {
+        return Zval::Bool(false);
+    }
+    zs(unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec())
 }
 
 fn count_chars(vm: &mut Vm, args: &mut [Zval]) -> Zval {

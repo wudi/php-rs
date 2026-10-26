@@ -122,7 +122,7 @@ fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         for c in cands {
             let Some(s) = vm.to_zstr(&c) else { continue };
-            if let Some(r) = try_setlocale(cat, s.as_bytes()) {
+            if let Some(r) = try_setlocale(vm, cat, s.as_bytes()) {
                 return Zval::Str(ZStr::new(r));
             }
         }
@@ -162,9 +162,22 @@ pub(crate) fn locale_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn try_setlocale(cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
+/// `LCONV_DECIMAL_POINT`: what `%f`/`%g` print in the current locale.
+pub(crate) fn decimal_point() -> char {
+    let _guard = locale_lock();
+    let p = unsafe { libc::localeconv() };
+    if p.is_null() || unsafe { *p }.decimal_point.is_null() {
+        return '.';
+    }
+    let b = unsafe { std::ffi::CStr::from_ptr((*p).decimal_point) }.to_bytes();
+    if b.is_empty() { '.' } else { b[0] as char }
+}
+
+fn try_setlocale(vm: &mut Vm, cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
     let query = loc == b"0";
+    // string.c:4905: only an over-long name warns; every candidate is tried
     if !query && loc.len() >= 255 {
+        vm.warn("setlocale(): Specified locale name is too long");
         return None;
     }
     let c = std::ffi::CString::new(loc).ok()?;
