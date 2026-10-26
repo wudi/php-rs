@@ -1340,6 +1340,13 @@ impl Resource {
     }
 }
 
+/// Take the next resource id without keeping it: Zend's `zend_list_insert`
+/// bumps `nNextFreeElement` even for a stream that is closed before PHP ever
+/// sees it, so every internal open burns one id (zend_list.c:36).
+pub fn burn_resource_id(vm: &mut Vm) {
+    vm.next_resource_id += 1;
+}
+
 /// Allocate a resource id and wrap it as a zval.
 pub fn make_resource(vm: &mut Vm, kind: ResourceKind) -> Zval {
     let id = vm.next_resource_id;

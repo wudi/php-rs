@@ -1726,6 +1726,15 @@ pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std:
     Ok(names)
 }
 
+/// `php_stream_opendir` as the callers that discard the stream use it
+/// (scandir, SPL): the stream is closed at once, but the id it registered
+/// stays spent (zend_list.c:36).
+pub(crate) fn dir_entries_burning(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std::io::Error> {
+    let names = dir_entries(vm, path)?;
+    crate::resource::burn_resource_id(vm);
+    Ok(names)
+}
+
 /// The directory stream inside a Directory object's `$handle`
 /// (`php_dir_get_directory_stream_from_this`, dir.c:181).
 fn dir_handle(vm: &mut Vm) -> Option<Zval> {
@@ -1739,22 +1748,38 @@ fn dir_handle(vm: &mut Vm) -> Option<Zval> {
     }
 }
 
-fn dir_close(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    if let Some(h) = dir_handle(vm) {
-        closedir(vm, &mut [h]);
+/// `php_dir_get_directory_stream_from_this`: the handle must still be an open
+/// dir stream, else the object's method reports it as closed (dir.c:181).
+fn dir_this_handle(vm: &mut Vm) -> Option<Zval> {
+    let h = dir_handle(vm)?;
+    let Zval::Resource(r) = &h else { unreachable!() };
+    if r.is_closed() || !with_dirs(|d| d.contains_key(&r.id)) {
+        let fname = vm.current_function_name();
+        vm.type_error(format!(
+            "{fname}(): cannot use Directory resource after it has been closed"
+        ));
+        return None;
     }
+    Some(h)
+}
+
+fn dir_close(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let Some(h) = dir_this_handle(vm) else {
+        return Zval::Null;
+    };
+    closedir(vm, &mut [h]);
     Zval::Null
 }
 
 fn dir_read(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    match dir_handle(vm) {
+    match dir_this_handle(vm) {
         Some(h) => readdir(vm, &mut [h]),
         None => Zval::Bool(false),
     }
 }
 
 fn dir_rewind(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    if let Some(h) = dir_handle(vm) {
+    if let Some(h) = dir_this_handle(vm) {
         rewinddir(vm, &mut [h]);
     }
     Zval::Null
@@ -1962,7 +1987,7 @@ fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let mut names = match dir_entries(vm, &path) {
+    let mut names = match dir_entries_burning(vm, &path) {
         Ok(n) => n,
         Err(e) => {
             let code = e.raw_os_error().unwrap_or(libc::ENOENT);
@@ -2389,17 +2414,9 @@ fn parse_ini_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn parse_ini_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
-    let bytes = match std::fs::read(os_path(&abs_path(vm, &path))) {
-        Ok(b) => b,
-        Err(e) => {
-            let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
-            vm.warn(format!(
-                "parse_ini_file({}): {}",
-                String::from_utf8_lossy(&path),
-                text
-            ));
-            return Zval::Bool(false);
-        }
+    let bytes = match crate::builtins::streams::open_for_read(vm, &path, "parse_ini_file") {
+        Some(b) => b,
+        None => return Zval::Bool(false),
     };
     let sections = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let raw = has_arg(args, 2) && crate::vm::ops::to_long(&arg(args, 2)) != 0;
