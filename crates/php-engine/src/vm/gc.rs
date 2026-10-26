@@ -40,12 +40,29 @@ thread_local! {
     static IMMUTABLE: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default());
 }
 
+/// A buffer entry. Zend keeps the bare `zend_refcounted*`, and the owner
+/// removes its slot when it is freed (`GC_REMOVE_FROM_BUFFER`), so the buffer
+/// never outlives what it points at — and never keeps it alive either.
 enum Root {
-    Obj(Weak<ZObject>),
-    Ref(Weak<Reference>),
+    Obj(*const ZObject),
+    Ref(*const Reference),
 }
 
-fn push_root(r: Root) {
+impl Root {
+    fn set_idx(&self, idx: u32) {
+        // SAFETY: an entry still in the buffer points at a live owner, and
+        // `remove_root` fixes the moved entry's index when it swaps.
+        unsafe {
+            match self {
+                Root::Obj(p) => (**p).gc_idx.set(idx),
+                Root::Ref(p) => (**p).gc_idx.set(idx),
+            }
+        }
+    }
+}
+
+/// Append `r` and return its 1-based index (`0` means "not buffered").
+fn push_root(r: Root) -> u32 {
     let n = ROOTS.with(|v| {
         let mut v = v.borrow_mut();
         v.push(r);
@@ -55,28 +72,52 @@ fn push_root(r: Root) {
         PENDING.with(|p| p.set(true));
         crate::object::request_safepoint();
     }
+    n as u32
 }
 
 /// `gc_check_possible_root` for an object whose refcount was decremented.
 pub fn possible_root(o: &Rc<ZObject>) {
-    if o.flags.get() & oflags::GC_BUFFERED != 0 || COLLECTING.with(|a| a.get()) {
+    if o.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) {
         return;
     }
-    o.flags.set(o.flags.get() | oflags::GC_BUFFERED);
-    push_root(Root::Obj(Rc::downgrade(o)));
+    let idx = push_root(Root::Obj(Rc::as_ptr(o)));
+    o.gc_idx.set(idx);
 }
 
 /// ... for a reference.
 pub fn possible_ref_root(r: &Rc<Reference>) {
-    if r.gc_buffered.get() || COLLECTING.with(|a| a.get()) {
+    if r.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) {
         return;
     }
     // only references holding collectable values can be in a cycle
     if !matches!(&*r.val.borrow(), Zval::Arr(_) | Zval::Obj(_) | Zval::Ref(_)) {
         return;
     }
-    r.gc_buffered.set(true);
-    push_root(Root::Ref(Rc::downgrade(r)));
+    let idx = push_root(Root::Ref(Rc::as_ptr(r)));
+    r.gc_idx.set(idx);
+}
+
+/// `GC_REMOVE_FROM_BUFFER`: the owner is being freed, so its slot goes too.
+/// The last entry moves into the hole and takes over its index.
+pub fn remove_root(idx: &Cell<u32>) {
+    let i = idx.replace(0) as usize;
+    if i == 0 {
+        return;
+    }
+    // a free during thread-local teardown finds the buffer already gone
+    let _ = ROOTS.try_with(|v| {
+        let Ok(mut v) = v.try_borrow_mut() else {
+            return;
+        };
+        let i = i - 1;
+        if i >= v.len() {
+            return;
+        }
+        v.swap_remove(i);
+        if let Some(moved) = v.get(i) {
+            moved.set_idx(i as u32 + 1);
+        }
+    });
 }
 
 pub fn register_immutable(a: &Rc<ZArray>) {
@@ -121,15 +162,7 @@ pub fn status() -> (i64, i64, usize, usize) {
         let s = s.borrow();
         (s.runs, s.collected)
     });
-    let roots = ROOTS.with(|r| {
-        r.borrow()
-            .iter()
-            .filter(|w| match w {
-                Root::Obj(w) => w.strong_count() > 0,
-                Root::Ref(w) => w.strong_count() > 0,
-            })
-            .count()
-    });
+    let roots = ROOTS.with(|r| r.borrow().len());
     (runs, collected, THRESHOLD.with(|t| t.get()), roots)
 }
 
@@ -430,29 +463,39 @@ impl Vm {
         let mut keys: Vec<Key> = Vec::new();
         let mut seen: std::collections::HashSet<Key> = Default::default();
         for o in &carry {
-            o.clear_flag(oflags::GC_BUFFERED);
+            o.gc_idx.set(0);
             if seen.insert(Key::Obj(o.as_ptr())) {
                 keys.push(Key::Obj(o.as_ptr()));
                 roots.push(o.rc().clone());
             }
         }
+        // the buffer holds raw pointers; a strong handle keeps each one alive
+        // for the duration of the pass
         for r in ROOTS.with(|r| std::mem::take(&mut *r.borrow_mut())) {
             match r {
-                Root::Obj(w) => {
-                    if let Some(o) = w.upgrade() {
-                        o.flags.set(o.flags.get() & !oflags::GC_BUFFERED);
-                        if seen.insert(Key::Obj(Rc::as_ptr(&o))) {
-                            keys.push(Key::Obj(Rc::as_ptr(&o)));
-                            roots.push(o);
-                        }
+                Root::Obj(p) => {
+                    // SAFETY: the owner removes its entry before it is freed
+                    let rc = unsafe {
+                        Rc::increment_strong_count(p);
+                        Rc::from_raw(p)
+                    };
+                    rc.gc_idx.set(0);
+                    if seen.insert(Key::Obj(p)) {
+                        keys.push(Key::Obj(p));
+                        roots.push(rc);
+                    } else {
+                        drop(rc);
                     }
                 }
-                Root::Ref(w) => {
-                    if let Some(r) = w.upgrade() {
-                        r.gc_buffered.set(false);
-                        keys.push(Key::Ref(Rc::as_ptr(&r)));
-                        refs.push(r);
-                    }
+                Root::Ref(p) => {
+                    // SAFETY: as above
+                    let rc = unsafe {
+                        Rc::increment_strong_count(p);
+                        Rc::from_raw(p)
+                    };
+                    rc.gc_idx.set(0);
+                    keys.push(Key::Ref(p));
+                    refs.push(rc);
                 }
             }
         }

@@ -28,8 +28,6 @@ pub mod oflags {
     pub const NATIVE_DTOR: u32 = 1 << 6;
     /// zend_create_graceful_exit(): unwinds through finally, never caught
     pub const GRACEFUL_EXIT: u32 = 1 << 7;
-    /// in the GC possible-root buffer
-    pub const GC_BUFFERED: u32 = 1 << 8;
     /// freed by the cycle collector (IS_OBJ_FREE_CALLED)
     pub const FREE_CALLED: u32 = 1 << 9;
 }
@@ -65,6 +63,8 @@ pub struct ZObject {
     pub prop_order: RefCell<Option<Vec<Key>>>,
     /// the object's property table's `nInternalPointer` (reset/next/prev)
     pub pos: Cell<u32>,
+    /// 1-based slot in the GC root buffer, 0 when not buffered
+    pub gc_idx: Cell<u32>,
 }
 
 struct Store {
@@ -110,6 +110,8 @@ impl Drop for ZObj {
 
 impl Drop for ZObject {
     fn drop(&mut self) {
+        // `zend_objects_store_del` removes the object from the GC root buffer
+        crate::vm::gc::remove_root(&self.gc_idx);
         // `zend_objects_store_del`: free_obj (releasing the properties, and
         // with them nested objects) runs before the handle is put on the
         // free list.
@@ -159,6 +161,7 @@ impl ZObj {
                 slot_flags: RefCell::new(vec![0; n]),
                 prop_order: RefCell::new(None),
                 pos: Cell::new(0),
+                gc_idx: Cell::new(0),
             }
         });
         ZObj(obj)
