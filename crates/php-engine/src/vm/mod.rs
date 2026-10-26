@@ -871,25 +871,43 @@ impl Vm {
         f.flags & fflags::MAIN != 0 || f.func.name.is_empty()
     }
 
+    /// Where a name lives for frame `fi`: the owning frame and its CV slot, or
+    /// `None` for the frame's dynamic symbol table. An include/eval shares the
+    /// caller's symbol table (zend_execute.c:4513), so a name that is not one
+    /// of its own CVs resolves against the includer.
+    fn var_owner(&self, fi: usize, name: &[u8]) -> (usize, Option<u32>) {
+        let mut i = fi;
+        loop {
+            let f = &self.frames[i];
+            if let Some(oa) = &f.oa {
+                if let Some(s) = oa.var_index(name) {
+                    return (i, Some(s));
+                }
+            }
+            if f.flags & fflags::NESTED == 0 || i == 0 {
+                return (i, None);
+            }
+            i -= 1;
+        }
+    }
+
     /// Look up a variable of frame `fi` by name (no creation).
     pub fn var_get(&self, fi: usize, name: &[u8]) -> Option<Zval> {
+        let (fi, slot) = self.var_owner(fi, name);
         let f = &self.frames[fi];
-        if let Some(oa) = &f.oa {
-            if let Some(i) = oa.var_index(name) {
-                let v = &f.slots[i as usize];
-                return if v.is_undef() { None } else { Some(v.clone()) };
-            }
+        if let Some(i) = slot {
+            let v = &f.slots[i as usize];
+            return if v.is_undef() { None } else { Some(v.clone()) };
         }
         f.sym.as_ref().and_then(|s| s.get_str(name)).cloned()
     }
 
     /// Pointer to a variable slot of frame `fi`, creating it if needed.
     pub fn var_slot(&mut self, fi: usize, name: &[u8]) -> &mut Zval {
+        let (fi, slot) = self.var_owner(fi, name);
         let f = &mut self.frames[fi];
-        if let Some(oa) = &f.oa {
-            if let Some(i) = oa.var_index(name) {
-                return &mut f.slots[i as usize];
-            }
+        if let Some(i) = slot {
+            return &mut f.slots[i as usize];
         }
         let sym = f.sym.get_or_insert_with(|| Box::new(ZArray::new()));
         let k = crate::array::Key::Str(ZStr::from_slice(name));
@@ -898,12 +916,11 @@ impl Vm {
     }
 
     pub fn var_unset(&mut self, fi: usize, name: &[u8]) {
+        let (fi, slot) = self.var_owner(fi, name);
         let f = &mut self.frames[fi];
-        if let Some(oa) = &f.oa {
-            if let Some(i) = oa.var_index(name) {
-                f.slots[i as usize] = Zval::Undef;
-                return;
-            }
+        if let Some(i) = slot {
+            f.slots[i as usize] = Zval::Undef;
+            return;
         }
         if let Some(s) = &mut f.sym {
             s.remove(&crate::array::Key::Str(ZStr::from_slice(name)));
@@ -914,7 +931,13 @@ impl Vm {
     /// $GLOBALS): name => value (references preserved).
     pub fn frame_symbols(&self, fi: usize) -> ZArray {
         let f = &self.frames[fi];
-        let mut a = ZArray::new();
+        // an include/eval shares the includer's symbol table: its names come
+        // first, then the included file's own CVs
+        let mut a = if f.flags & fflags::NESTED != 0 && fi > 0 {
+            self.frame_symbols(fi - 1)
+        } else {
+            ZArray::new()
+        };
         // Zend's main symbol table is one hash: CVs and dynamic names share
         // its insertion order, so sort the merged entries by slot position
         // (CVs first, then `sym`) is what the frames do here.

@@ -808,8 +808,23 @@ impl Vm {
 
             UnsetCv => {
                 if let Operand::Cv(i) = op.op1 {
-                    let old = std::mem::take(&mut self.frames[fi].slots[i as usize]);
-                    drop(old);
+                    // an include's CVs are references into the caller's symbol
+                    // table, so unsetting one unsets the caller's variable
+                    // (zend_detach_symbol_table)
+                    let nested = self.frames[fi].flags & fflags::NESTED != 0 && fi > 0;
+                    if nested {
+                        let name = self.frames[fi]
+                            .oa
+                            .as_ref()
+                            .and_then(|oa| oa.vars.get(i as usize))
+                            .cloned();
+                        if let Some(n) = name {
+                            self.var_unset(fi - 1, n.as_bytes());
+                        }
+                    } else {
+                        let old = std::mem::take(&mut self.frames[fi].slots[i as usize]);
+                        drop(old);
+                    }
                 }
             }
             UnsetVar => {
