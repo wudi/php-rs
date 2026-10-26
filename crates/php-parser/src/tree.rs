@@ -1076,18 +1076,35 @@ fn case_list(ctx: &Ctx, n: &PNode, out: &mut Vec<SwitchCase>) {
         return;
     }
     case_list(ctx, &c[0], out);
+    // `case_list T_CASE expr separator inner_statement_list`: the separator is
+    // c[3] (a terminal) for both `:` and `;`
+    let sep_is_semicolon =
+        matches!(c.get(3), Some(Node::Term { .. })) && ctx.tok_text(c.get(3).unwrap()).eq(b";");
+    // `case_list T_DEFAULT separator inner_statement_list` (3 children)
+    let semicolon = if c.len() == 5 {
+        sep_is_semicolon
+    } else {
+        c.len() == 4
+            && matches!(c.get(2), Some(Node::Term { .. }))
+            && ctx.tok_text(c.get(2).unwrap()).eq(b";")
+    };
+    let line = ctx.line_of(&c[1]);
+    let mut body = Vec::new();
+    top_statement_list(ctx, c.last().unwrap(), &mut body);
     if ctx.is_kw(&c[1], "case") {
-        let cond = expr_node(ctx, &c[2]);
-        let mut body = Vec::new();
-        top_statement_list(ctx, c.last().unwrap(), &mut body);
         out.push(SwitchCase {
-            cond: Some(cond),
+            cond: Some(expr_node(ctx, &c[2])),
             body,
+            semicolon,
+            line,
         });
     } else {
-        let mut body = Vec::new();
-        top_statement_list(ctx, c.last().unwrap(), &mut body);
-        out.push(SwitchCase { cond: None, body });
+        out.push(SwitchCase {
+            cond: None,
+            body,
+            semicolon,
+            line,
+        });
     }
 }
 
