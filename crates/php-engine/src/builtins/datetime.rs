@@ -975,6 +975,34 @@ fn date_properties(vm: &mut Vm, o: &ZObj) -> Option<ZArray> {
     None
 }
 
+/// The native fields `get_object_vars()` sees: DateInterval and DatePeriod
+/// install a `get_properties` handler, DateTime and DateTimeZone do not.
+pub fn object_vars_props(vm: &mut Vm, o: &ZObj) -> Option<ZArray> {
+    if is_period(o) {
+        let p = o.native(|p: &mut PeriodData| PeriodData {
+            start: p.start.clone(),
+            current: p.current.clone(),
+            end: p.end.clone(),
+            interval: p.interval.clone(),
+            recurrences: p.recurrences,
+            include_start_date: p.include_start_date,
+            include_end_date: p.include_end_date,
+            start_ce: p.start_ce.clone(),
+        })?;
+        return p.start.is_some().then(|| period_props(&p, vm));
+    }
+    if is_interval(o) {
+        let d = o.native(|d: &mut IntervalData| IntervalData {
+            diff: d.diff.clone(),
+            from_string: d.from_string,
+            date_string: d.date_string.clone(),
+            wall: d.wall,
+        })?;
+        return d.diff.is_some().then(|| interval_props(&d));
+    }
+    None
+}
+
 /// `date_interval_read_property`: DateInterval exposes its fields directly.
 pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
     if is_period(o) {
@@ -1532,7 +1560,37 @@ fn interval_internal_prop(n: &[u8]) -> bool {
     )
 }
 
-fn period_internal_prop(n: &[u8]) -> bool {
+pub fn is_period_obj(o: &ZObj) -> bool {
+    is_period(o)
+}
+
+/// `date_period_has_property`: an uninitialised period has none of its
+/// internal properties set (they still exist).
+pub fn period_isset(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    let _ = vm;
+    if !is_period(o) || !period_internal_prop(name.as_bytes()) {
+        return None;
+    }
+    let started = o
+        .native(|d: &mut PeriodData| d.start.is_some())
+        .unwrap_or(false);
+    (!started).then_some(false)
+}
+
+/// `date_period_unset_property`: the internal properties are readonly.
+pub fn period_unset(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    if !is_period(o) || !period_internal_prop(name.as_bytes()) {
+        return false;
+    }
+    vm.plain_error(format!(
+        "Cannot unset {}::${}",
+        o.ce().name.to_string_lossy(),
+        name.to_string_lossy()
+    ));
+    true
+}
+
+pub fn period_internal_prop(n: &[u8]) -> bool {
     matches!(
         n,
         b"start"
@@ -3310,10 +3368,21 @@ fn period_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let Some(a) = object_properties(vm, &o) else {
+    // `date_period_object_to_hash` then `add_common_properties`: the native
+    // fields come first and the custom ones last
+    let Some(p) = o.native(|p: &mut PeriodData| PeriodData {
+        start: p.start.clone(),
+        current: p.current.clone(),
+        end: p.end.clone(),
+        interval: p.interval.clone(),
+        recurrences: p.recurrences,
+        include_start_date: p.include_start_date,
+        include_end_date: p.include_end_date,
+        start_ce: p.start_ce.clone(),
+    }) else {
         return Zval::Null;
     };
-    let mut a = a;
+    let mut a = period_props(&p, vm);
     add_common_properties(&o, &mut a);
     Zval::arr(a)
 }
