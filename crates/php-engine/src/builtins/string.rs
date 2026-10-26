@@ -3325,7 +3325,7 @@ fn strip_tags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(Zval::Str(a)) => Some(a.to_vec()),
         _ => None,
     };
-    zs(strip_tags_ex(&st, allow.as_deref()))
+    zs(strip_tags_ex(&st, allow.as_deref(), false))
 }
 
 /// `php_tag_find`: normalize the tag, then look for it as a substring of the
@@ -3356,7 +3356,7 @@ fn tag_allowed(tag: &[u8], set: &[u8]) -> bool {
 }
 
 /// `php_strip_tags_ex` (ext/standard/string.c).
-pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
+pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>, allow_tag_spaces: bool) -> Vec<u8> {
     let allow = allow.map(|a| a.to_ascii_lowercase());
     let allow = allow.as_deref();
     let buf = st;
@@ -3382,7 +3382,7 @@ pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
                     0 => {}
                     b'<' => {
                         if in_q != 0 {
-                        } else if at(p + 1).is_ascii_whitespace() {
+                        } else if at(p + 1).is_ascii_whitespace() && !allow_tag_spaces {
                             rp.push(c);
                         } else {
                             lc = b'<';
@@ -3419,7 +3419,7 @@ pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
                     0 => {}
                     b'<' => {
                         if in_q != 0 {
-                        } else if at(p + 1).is_ascii_whitespace() {
+                        } else if at(p + 1).is_ascii_whitespace() && !allow_tag_spaces {
                             reg(&mut tbuf, c);
                         } else {
                             depth += 1;

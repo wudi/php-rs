@@ -273,7 +273,7 @@ fn php_filter_string(_vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult 
     let Zval::Str(s) = value else {
         return Ok(());
     };
-    let new = super::string::strip_tags_ex(s.as_bytes(), None);
+    let new = super::string::strip_tags_ex(s.as_bytes(), None, true);
     *value = if new.is_empty() && ctx.flags & EMPTY_STRING_NULL != 0 {
         Zval::Null
     } else {
@@ -1333,12 +1333,18 @@ fn zval_filter(vm: &mut Vm, value: &mut Zval, filter: i64, ctx: &Ctx) {
 
 /// `php_zval_filter_recursive`
 fn zval_filter_recursive(vm: &mut Vm, value: &mut Zval, filter: i64, ctx: &Ctx) {
+    // ZVAL_DEREF: a reference element is followed and its target mutated, so
+    // the variable the reference came from sees the filtered value
+    if let Zval::Ref(r) = value {
+        let mut v = r.get();
+        zval_filter_recursive(vm, &mut v, filter, ctx);
+        r.set(v);
+        return;
+    }
     if let Zval::Arr(a) = value {
         let arr = Rc::make_mut(a);
         for (_, el) in arr.iter_mut() {
-            let mut v = el.deref();
-            zval_filter_recursive(vm, &mut v, filter, ctx);
-            *el = v;
+            zval_filter_recursive(vm, el, filter, ctx);
         }
         return;
     }
@@ -1646,9 +1652,13 @@ fn filter_var(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn filter_input_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let fetch_from = to_long(&arg(a, 0));
-    let (op_ht, op_long) = match arg(a, 1).deref() {
-        Zval::Arr(arr) => (Some((*arr).clone()), 0),
-        v => (None, to_long(&v)),
+    let (op_ht, op_long) = if !has_arg(a, 1) {
+        (None, FILTER_DEFAULT)
+    } else {
+        match arg(a, 1).deref() {
+            Zval::Arr(arr) => (Some((*arr).clone()), 0),
+            v => (None, to_long(&v)),
+        }
     };
     let add_empty = !has_arg(a, 2) || truthy(&arg(a, 2));
 
@@ -1671,9 +1681,13 @@ fn filter_var_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Zval::Arr(input) = arg(a, 0) else {
         return Zval::Null;
     };
-    let (op_ht, op_long) = match arg(a, 1).deref() {
-        Zval::Arr(arr) => (Some((*arr).clone()), 0),
-        v => (None, to_long(&v)),
+    let (op_ht, op_long) = if !has_arg(a, 1) {
+        (None, FILTER_DEFAULT)
+    } else {
+        match arg(a, 1).deref() {
+            Zval::Arr(arr) => (Some((*arr).clone()), 0),
+            v => (None, to_long(&v)),
+        }
     };
     let add_empty = !has_arg(a, 2) || truthy(&arg(a, 2));
     if op_ht.is_none() && !id_exists(op_long) {
