@@ -1528,7 +1528,11 @@ fn restore_custom_properties(vm: &mut Vm, o: &ZObj, a: &ZArray, is_internal: fn(
                     if class == b"*" {
                         (Some(o.ce().clone()), prop.to_vec())
                     } else {
-                        (class_or_none(vm, class), prop.to_vec())
+                        // `update_property`: an unknown private class is skipped
+                        let Some(c) = class_or_none(vm, class) else {
+                            continue;
+                        };
+                        (Some(c), prop.to_vec())
                     }
                 }
                 None => (None, raw.to_vec()),
@@ -3477,64 +3481,80 @@ fn period_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-/// `php_date_period_initialize_from_hash`.
+/// `php_date_period_initialize_from_hash`: "this function does no rollback on
+/// error", so every accepted entry stays on the object.
 fn period_from_hash(_vm: &mut Vm, o: &ZObj, a: &ZArray) -> bool {
     // a date value must be a constructed date object, or null
-    let date_of = |v: &Zval| -> Option<(Option<TimeBox>, Option<Rc<ClassEntry>>)> {
-        match v {
-            Zval::Obj(x) if is_date_class(x.ce()) => Some((time_of(x), Some(x.ce().clone()))),
-            Zval::Null => Some((None, None)),
+    let date_of = |k: &[u8]| -> Option<Option<TimeBox>> {
+        match a.get_str(k)? {
+            Zval::Obj(x) if is_date_class(x.ce()) => {
+                let t = time_of(x)?;
+                o.native(|d: &mut PeriodData| {
+                    let ce = x.ce().clone();
+                    if k == b"start" {
+                        d.start = Some(t.clone());
+                        d.start_ce = Some(ce);
+                    } else if d.start_ce.is_some() {
+                        if k == b"end" {
+                            d.end = Some(t.clone());
+                        } else {
+                            d.current = Some(t.clone());
+                        }
+                    }
+                });
+                Some(Some(t))
+            }
+            Zval::Null => Some(None),
             _ => None,
         }
     };
-    let Some(start) = a.get_str(b"start").and_then(date_of) else {
-        return false;
-    };
-    let Some(end) = a.get_str(b"end").and_then(date_of) else {
-        return false;
-    };
-    let Some(current) = a.get_str(b"current").and_then(date_of) else {
-        return false;
-    };
     // end/current objects need the start object's class
-    if start.0.is_none() && (end.0.is_some() || current.0.is_some()) {
-        return false;
-    }
-    let interval = match a.get_str(b"interval") {
-        Some(Zval::Obj(x)) if is_interval(x) => {
-            x.native(|d: &mut IntervalData| d.diff.clone()).flatten()
+    for k in [&b"start"[..], b"end", b"current"] {
+        let Some(v) = date_of(k) else {
+            return false;
+        };
+        if k != b"start" && v.is_some() {
+            let has_ce = o.native(|d: &mut PeriodData| d.start_ce.is_some()).unwrap_or(false);
+            if !has_ce {
+                return false;
+            }
         }
-        _ => None,
-    };
-    let Some(interval) = interval else {
-        return false;
-    };
-    let Some(Zval::Long(recurrences)) = a.get_str(b"recurrences") else {
-        return false;
-    };
-    if !(0..=i32::MAX as i64).contains(recurrences) {
-        return false;
     }
-    let boolean = |k: &[u8]| match a.get_str(k) {
-        Some(Zval::Bool(b)) => Some(*b),
-        _ => None,
-    };
-    let (Some(inc_start), Some(inc_end)) =
-        (boolean(b"include_start_date"), boolean(b"include_end_date"))
-    else {
-        return false;
-    };
-    let (recurrences, rec_ce) = (*recurrences, start.1.clone());
-    o.native(|d: &mut PeriodData| {
-        d.start = start.0;
-        d.current = current.0;
-        d.end = end.0;
-        d.interval = Some(interval);
-        d.recurrences = recurrences;
-        d.include_start_date = inc_start;
-        d.include_end_date = inc_end;
-        d.start_ce = rec_ce;
-    });
+    match a.get_str(b"interval") {
+        // `Z_OBJCE_P(ht_entry) == date_ce_interval`: no subclass
+        Some(Zval::Obj(x)) if x.ce().lcname.as_bytes() == b"dateinterval" => {
+            let Some(diff) = x.native(|d: &mut IntervalData| d.diff.clone()).flatten() else {
+                return false;
+            };
+            o.native(|d: &mut PeriodData| d.interval = Some(diff));
+        }
+        _ => return false,
+    }
+    match a.get_str(b"recurrences") {
+        Some(Zval::Long(r)) if (0..=i32::MAX as i64).contains(r) => {
+            let r = *r;
+            o.native(|d: &mut PeriodData| d.recurrences = r);
+        }
+        _ => return false,
+    }
+    for (k, set) in [
+        (&b"include_start_date"[..], true),
+        (&b"include_end_date"[..], false),
+    ] {
+        match a.get_str(k) {
+            Some(Zval::Bool(b)) => {
+                let b = *b;
+                o.native(|d: &mut PeriodData| {
+                    if set {
+                        d.include_start_date = b;
+                    } else {
+                        d.include_end_date = b;
+                    }
+                });
+            }
+            _ => return false,
+        }
+    }
     true
 }
 
