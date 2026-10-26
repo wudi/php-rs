@@ -2572,7 +2572,9 @@ fn parse_ini_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let bytes = match crate::builtins::streams::open_for_read(vm, &path, "parse_ini_file") {
+    // zend_stream_fixup opens it like an include: a URL wrapper needs
+    // allow_url_include (zend_stream.c:137)
+    let bytes = match crate::builtins::streams::open_for_scanning(vm, &path, "parse_ini_file") {
         Some(b) => b,
         None => return Zval::Bool(false),
     };
