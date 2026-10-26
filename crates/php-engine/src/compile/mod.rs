@@ -485,6 +485,12 @@ impl<'e> Compiler<'e> {
             if let Some(&i) = f.lit_map.get(&k) {
                 return Operand::Const(i);
             }
+            // a literal string is interned: it has no refcount even when
+            // several op arrays share it (Z_REFCOUNTED_P is false)
+            let v = match v {
+                Zval::Str(s) => Zval::Str(ZStr::interned(s.rc())),
+                v => v,
+            };
             let i = f.literals.len() as u32;
             f.literals.push(v);
             f.lit_map.insert(k, i);

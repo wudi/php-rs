@@ -11,7 +11,7 @@ use crate::resource::Resource;
 
 /// A refcounted, copy-on-write byte string (`zend_string`).
 #[derive(Clone, Default)]
-pub struct ZStr(Rc<Vec<u8>>, bool);
+pub struct ZStr(Rc<Vec<u8>>, bool, bool);
 
 /// The bytes a `%s` conversion prints: everything before the first NUL.
 pub fn prefix_nul(b: &[u8]) -> &[u8] {
@@ -22,18 +22,18 @@ impl ZStr {
     pub fn new(v: Vec<u8>) -> ZStr {
         // the interned empty string carries IS_STR_VALID_UTF8
         let valid = v.is_empty();
-        ZStr(Rc::new(v), valid)
+        ZStr(Rc::new(v), valid, false)
     }
     /// A string known to be valid UTF-8 (`IS_STR_VALID_UTF8`).
     pub fn new_valid_utf8(v: Vec<u8>) -> ZStr {
-        ZStr(Rc::new(v), true)
+        ZStr(Rc::new(v), true, false)
     }
     pub fn from_slice(b: &[u8]) -> ZStr {
         // the interned empty string carries IS_STR_VALID_UTF8
-        ZStr(Rc::new(b.to_vec()), b.is_empty())
+        ZStr(Rc::new(b.to_vec()), b.is_empty(), false)
     }
     pub fn empty() -> ZStr {
-        thread_local!(static EMPTY: ZStr = ZStr(Rc::new(Vec::new()), true));
+        thread_local!(static EMPTY: ZStr = ZStr(Rc::new(Vec::new()), true, false));
         EMPTY.with(|e| e.clone())
     }
     /// `ZSTR_IS_VALID_UTF8`: a flag on the string, copied along with it.
@@ -56,6 +56,25 @@ impl ZStr {
     }
     pub fn ptr_eq(a: &ZStr, b: &ZStr) -> bool {
         Rc::ptr_eq(&a.0, &b.0)
+    }
+    /// How many zvals share these bytes (`Z_REFCOUNT_P` on a `zend_string`).
+    pub fn rc_count(&self) -> usize {
+        Rc::strong_count(&self.0)
+    }
+    /// The shared byte buffer, for `ZStr::interned`.
+    pub fn rc(&self) -> Rc<Vec<u8>> {
+        self.0.clone()
+    }
+    /// Mark these bytes as one of Zend's interned strings.
+    pub fn interned(rc: Rc<Vec<u8>>) -> ZStr {
+        // Zend flags only the empty string, the ASCII one-char strings and
+        // the known strings IS_STR_VALID_UTF8 (zend_string.c:105)
+        let valid = rc.len() <= 1 && rc.first().is_none_or(|c| *c < 0x80);
+        ZStr(rc, valid, true)
+    }
+    /// `Z_REFCOUNTED_P`: an interned string has no refcount to print.
+    pub fn is_interned(&self) -> bool {
+        self.2
     }
     /// Lossy UTF-8 view for messages.
     pub fn to_string_lossy(&self) -> String {

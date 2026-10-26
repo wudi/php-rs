@@ -511,7 +511,9 @@ impl<'e> Compiler<'e> {
             if it.by_ref || it.unpack {
                 return None;
             }
-            let v = Self::literal_value(&it.value)?;
+            // array elements of a literal are interned strings, like the
+            // literal strings in the op array
+            let v = Self::intern_elem(Self::literal_value(&it.value)?);
             match &it.key {
                 None => {
                     a.push(v)?;
@@ -537,6 +539,16 @@ impl<'e> Compiler<'e> {
             }
         }
         Some(a)
+    }
+
+    /// Strings stored in a literal array are not in the op array's literal
+    /// table: only the empty string and single characters are interned
+    /// (zend_empty_string / ZSTR_CHAR), the rest are ordinary strings.
+    fn intern_elem(v: Zval) -> Zval {
+        match v {
+            Zval::Str(s) if s.len() <= 1 => Zval::Str(ZStr::interned(s.rc())),
+            v => v,
+        }
     }
 
     /// Literal value of a constant-foldable expression.
@@ -570,7 +582,7 @@ impl<'e> Compiler<'e> {
                     if it.by_ref || it.unpack {
                         return None;
                     }
-                    let v = Self::literal_value(&it.value)?;
+                    let v = Self::intern_elem(Self::literal_value(&it.value)?);
                     match &it.key {
                         None => {
                             a.push(v)?;

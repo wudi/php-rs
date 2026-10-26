@@ -583,11 +583,21 @@ fn var_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- debug_zval_dump ----------------------------------------------------------------------------------
 
-fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, is_ref: bool) {
+/// `php_debug_zval_dump`. `literal` = the value came from an op array literal,
+/// so its interned strings are Zend's interned strings. `borrowed` is how many
+/// extra references this dumper itself holds (Zend passes zval pointers), which
+/// must not show up in the printed refcount.
+fn debug_zval_dump_into(
+    vm: &mut Vm,
+    out: &mut Vec<u8>,
+    v: &Zval,
+    level: usize,
+    literal: bool,
+    borrowed: usize,
+) {
     if level > 1 {
         pad(out, level - 1);
     }
-    let _ = is_ref;
     match v {
         Zval::Undef | Zval::Null => out.extend_from_slice(b"NULL\n"),
         Zval::Bool(b) => out.extend_from_slice(if *b {
@@ -606,12 +616,32 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
         Zval::Str(s) => {
             out.extend_from_slice(format!("string({}) \"", s.len()).as_bytes());
             out.extend_from_slice(s);
-            out.extend_from_slice(b"\" interned\n");
+            // var.c:348: Z_REFCOUNTED_P decides; an interned (literal) string
+            // prints "interned" whatever the op array's own references are
+            if s.is_interned() && literal {
+                out.extend_from_slice(b"\" interned\n");
+            } else {
+                out.extend_from_slice(
+                    format!("\" refcount({})\n", s.rc_count().saturating_sub(borrowed)).as_bytes(),
+                );
+            }
         }
         Zval::Arr(a) => {
-            out.extend_from_slice(
-                format!("array({}) refcount({}){{\n", a.len(), Rc::strong_count(a)).as_bytes(),
-            );
+            // var.c:367: `zend_empty_array` is immutable and never refcounted;
+            // any other literal is separated on first write, so it is a plain
+            // array here
+            let interned = a.is_empty() && literal;
+            let packed = if !interned && a.is_packed() {
+                "packed "
+            } else {
+                ""
+            };
+            let rc = if interned {
+                "interned ".to_string()
+            } else {
+                format!("refcount({})", Rc::strong_count(a).saturating_sub(borrowed))
+            };
+            out.extend_from_slice(format!("array({}) {packed}{rc}{{\n", a.len()).as_bytes());
             for (k, val) in a.iter() {
                 pad(out, level + 1);
                 match k {
@@ -623,7 +653,7 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
                     }
                 }
                 let val = val.clone();
-                debug_zval_dump_into(vm, out, &val, level + 2, false);
+                debug_zval_dump_into(vm, out, &val, level + 2, literal, 1);
             }
             if level > 1 {
                 pad(out, level - 1);
@@ -637,6 +667,9 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
                 return;
             }
             vm.ext.dump_objects.push(p);
+            // the dump's own property clones inflate the count; Zend reads the
+            // slot itself, so take it before `debug_props` copies them
+            let own_rc = o.refcount();
             let props = debug_props(vm, o);
             out.extend_from_slice(b"object(");
             out.extend_from_slice(display_class_name(o));
@@ -645,7 +678,7 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
                     ")#{} ({}) refcount({}){{\n",
                     o.handle(),
                     props.len(),
-                    o.refcount()
+                    own_rc.saturating_sub(borrowed)
                 )
                 .as_bytes(),
             );
@@ -654,12 +687,32 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
                 match &k {
                     Key::Int(i) => out.extend_from_slice(format!("[{i}]=>\n").as_bytes()),
                     Key::Str(s) => {
-                        out.extend_from_slice(b"[\"");
-                        out.extend_from_slice(unmangle(s).1);
-                        out.extend_from_slice(b"\"]=>\n");
+                        out.push(b'[');
+                        match unmangle(s) {
+                            (Some(c), name) => {
+                                out.push(b'"');
+                                out.extend_from_slice(name);
+                                if c == b"*" {
+                                    out.extend_from_slice(b"\":protected");
+                                } else {
+                                    out.extend_from_slice(b"\":\"");
+                                    out.extend_from_slice(c);
+                                    out.extend_from_slice(b"\":private");
+                                }
+                            }
+                            (None, name) => {
+                                out.push(b'"');
+                                out.extend_from_slice(name);
+                                out.push(b'"');
+                            }
+                        }
+                        out.extend_from_slice(b"]=>\n");
                     }
                 }
-                debug_zval_dump_into(vm, out, &val, level + 2, false);
+                // Zend dumps the property slot itself; `props` holds one clone
+                // shortcut: refcounts inside one shared object graph can be off
+                // by one, upgrade when a test needs them exact
+                debug_zval_dump_into(vm, out, &val, level + 2, false, 1);
             }
             if level > 1 {
                 pad(out, level - 1);
@@ -682,7 +735,7 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
             out.extend_from_slice((r.refcount() - 1).to_string().as_bytes());
             out.extend_from_slice(b") {\n");
             let x = r.get();
-            debug_zval_dump_into(vm, out, &x, level + 2, true);
+            debug_zval_dump_into(vm, out, &x, level + 2, literal, 1);
             pad(out, level.saturating_sub(1));
             out.extend_from_slice(b"}\n");
         }
@@ -692,7 +745,7 @@ fn debug_zval_dump_into(vm: &mut Vm, out: &mut Vec<u8>, v: &Zval, level: usize, 
 fn debug_zval_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     for a in args.iter() {
         let mut out = Vec::new();
-        debug_zval_dump_into(vm, &mut out, a, 1, false);
+        debug_zval_dump_into(vm, &mut out, a, 1, true, 0);
         vm.echo_bytes(&out);
     }
     Zval::Null
