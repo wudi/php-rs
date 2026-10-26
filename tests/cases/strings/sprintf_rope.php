@@ -21,3 +21,9 @@ try {
     echo $e->getMessage(), "\n";
 }
 var_dump(sprintf("%s-%s", [], []));
+// the rope ops keep the line of the last value expression
+var_dump(sprintf(
+    '%s-%s',
+    "a",
+    "b"
+));
