@@ -947,7 +947,9 @@ fn php_encode(vm: &mut Vm) -> Option<ZStr> {
             }
         });
     });
-    if fail {
+    // `smart_str_0` leaves an untouched buffer NULL, which the caller treats
+    // as an encode failure (session_encode() returns false)
+    if fail || out.is_empty() {
         return None;
     }
     Some(out)
@@ -955,7 +957,7 @@ fn php_encode(vm: &mut Vm) -> Option<ZStr> {
 
 fn php_binary_encode(vm: &mut Vm) -> Option<ZStr> {
     session_vars(vm)?;
-    Some(crate::builtins::serialize::serialize_seq(vm, |vm, buf| {
+    let out = crate::builtins::serialize::serialize_seq(vm, |vm, buf| {
         encode_loop(vm, buf, |vm, buf, key| {
             if key.as_bytes().len() > PS_BIN_MAX {
                 return;
@@ -966,7 +968,11 @@ fn php_binary_encode(vm: &mut Vm) -> Option<ZStr> {
                 crate::builtins::serialize::ser_value(vm, buf, &v);
             }
         });
-    }))
+    });
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
 }
 
 /// `php_session_encode` returns NULL (the caller writes an empty string).
@@ -1017,7 +1023,8 @@ fn php_decode(vm: &mut Vm, data: &[u8]) -> bool {
         let name = data[p..p + bar].to_vec();
         let q = p + bar + 1;
         u.set_pos(q);
-        match u.value(vm) {
+        // Zend stores the raw value, so a top-level R: keeps its reference
+        match u.value_raw(vm) {
             Some(v) => {
                 set_session_var(vm, &name, v);
                 let next = u.pos();
@@ -1032,6 +1039,9 @@ fn php_decode(vm: &mut Vm, data: &[u8]) -> bool {
                 break;
             }
         }
+    }
+    if ok {
+        normalize_vars(vm, &u);
     }
     u.finish(vm);
     ok
@@ -1052,7 +1062,8 @@ fn php_binary_decode(vm: &mut Vm, data: &[u8]) -> bool {
         let name = data[p + 1..p + 1 + namelen].to_vec();
         let q = p + namelen + 1;
         u.set_pos(q);
-        match u.value(vm) {
+        // Zend stores the raw value, so a top-level R: keeps its reference
+        match u.value_raw(vm) {
             Some(v) => {
                 set_session_var(vm, &name, v);
                 let next = u.pos();
@@ -1068,8 +1079,23 @@ fn php_binary_decode(vm: &mut Vm, data: &[u8]) -> bool {
             }
         }
     }
+    if ok {
+        normalize_vars(vm, &u);
+    }
     u.finish(vm);
     ok
+}
+
+/// `php_session_normalize_vars`: resolve the decoder's own cells across the
+/// whole `$_SESSION`, once every value is in, so a later `R:` can still turn an
+/// earlier variable into a real reference.
+fn normalize_vars(vm: &mut Vm, u: &crate::builtins::serialize::SeqUnser) {
+    let Some(r) = vm.ext.session.http_session_vars.clone() else {
+        return;
+    };
+    let mut v = r.get();
+    u.fix_now(&mut v);
+    r.set(v);
 }
 
 /// `php_session_decode`; a failure destroys the session (`cancel_decode`).
