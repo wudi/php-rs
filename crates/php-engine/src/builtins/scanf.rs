@@ -534,12 +534,18 @@ fn parse_int(text: &str, base: u32, unsigned: bool) -> Zval {
         _ => (false, text),
     };
     let digits = digits.trim_start_matches("0x").trim_start_matches("0X");
-    let v = i64::from_str_radix(digits, base.max(2)).unwrap_or(0);
-    let v = if neg { -v } else { v };
-    if unsigned && v < 0 {
-        return Zval::Str(ZStr::from(format!("{v}")));
+    // strtoul/strtol: saturate, and %u reports values above LONG_MAX as a string
+    if unsigned {
+        let v = u64::from_str_radix(digits, base.max(2)).unwrap_or(u64::MAX);
+        let v = if neg { v.wrapping_neg() } else { v };
+        if v > i64::MAX as u64 {
+            return Zval::Str(ZStr::from(format!("{v}")));
+        }
+        return Zval::Long(v as i64);
     }
-    Zval::Long(v)
+    let v = i64::from_str_radix(digits, base.max(2))
+        .unwrap_or(if neg { i64::MIN } else { i64::MAX });
+    Zval::Long(if neg { v.wrapping_neg() } else { v })
 }
 
 fn sscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {

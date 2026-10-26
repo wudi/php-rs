@@ -1084,26 +1084,11 @@ impl Stream {
         if self.position < 0 {
             return None; // the last seek failed: php reports -1/false
         }
-        if matches!(
-            self.data,
-            StreamData::Net(_) | StreamData::User(_) | StreamData::Gz(_)
-        ) {
-            // no seek op to ask: streams.c tracks stream->position itself
-            return Some(self.position as u64);
-        }
-        if let StreamData::Memory {
-            pos, spill: None, ..
-        } = &self.data
-        {
-            // streams.c tracks position separately from memory.c's fpos
-            return Some(self.position as u64);
-        }
-        // read-ahead bytes are logically still unread
-        let unread = self.unread_bytes() as u64;
-        self.data
-            .stream_position()
-            .ok()
-            .map(|p| p.saturating_sub(unread))
+        // `_php_stream_tell` (streams.c:1379) returns stream->position, which
+        // read-ahead already excludes and which only moves by bytes handed
+        // back. It diverges from the fd offset for an O_APPEND write, where
+        // the kernel writes at EOF while position keeps counting.
+        Some(self.position as u64)
     }
 
     /// The OS descriptor behind a stream, when it has one (proc_open's
