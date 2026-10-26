@@ -522,6 +522,11 @@ impl<'e> Compiler<'e> {
                 line,
             );
         }
+        // zend_compile_simple_var_no_cv: a jit auto-global is created when the
+        // compiler first sees it, even if it is only read
+        if crate::compile::walk::is_auto_global(name) {
+            self.env.auto_global(name);
+        }
         self.lookup_cv(name)
     }
 

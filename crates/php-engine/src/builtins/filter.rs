@@ -1060,7 +1060,7 @@ fn ipv4_status(ip: &[i32; 8]) -> (bool, bool, bool, bool) {
     } else if a == 172 && (16..=31).contains(&b) {
         private = true;
         true
-    } else if a == 192 && b == 0 && c == 0 && (0..=7).contains(&d) {
+    } else if a == 192 && b == 0 && c == 0 {
         true
     } else if a == 192 && b == 0 && c == 2 {
         true
@@ -1101,7 +1101,7 @@ fn ipv6_status(ip: &[i32; 8]) -> (bool, bool, bool, bool) {
     } else if ip[0] == 0x0064 && ip[1] == 0xff9b {
         global = true;
         true
-    } else if all(&[0, 0, 0, 0, 0, 0xffff, 0, 0]) {
+    } else if all(&[0, 0, 0, 0, 0, 0xffff, ip[6], ip[7]]) {
         reserved = true;
         true
     } else if ip[0] == 0x0100 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0 {
@@ -1492,7 +1492,8 @@ fn filter_array_handler(
             other => {
                 let id = to_long(other);
                 if !id_exists(id) {
-                    vm.warn(format!("Unknown filter with ID {id}"));
+                    let f = vm.current_function_name();
+                    vm.warn(format!("{f}(): Unknown filter with ID {id}"));
                 }
                 (None, id)
             }
@@ -1557,7 +1558,8 @@ fn filter_input(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
 
     if !id_exists(filter) {
-        vm.warn(format!("Unknown filter with ID {filter}"));
+        let f = vm.current_function_name();
+        vm.warn(format!("{f}(): Unknown filter with ID {filter}"));
         return Zval::Bool(false);
     }
     let input = match get_storage(vm, fetch_from) {
@@ -1625,7 +1627,8 @@ fn filter_var(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         v => (None, to_long(&v)),
     };
     if !id_exists(filter) {
-        vm.warn(format!("Unknown filter with ID {filter}"));
+        let f = vm.current_function_name();
+        vm.warn(format!("{f}(): Unknown filter with ID {filter}"));
         return Zval::Bool(false);
     }
     let mut ret = arg(a, 0);
@@ -1650,7 +1653,8 @@ fn filter_input_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let add_empty = !has_arg(a, 2) || truthy(&arg(a, 2));
 
     if op_ht.is_none() && !id_exists(op_long) {
-        vm.warn(format!("Unknown filter with ID {op_long}"));
+        let f = vm.current_function_name();
+        vm.warn(format!("{f}(): Unknown filter with ID {op_long}"));
         return Zval::Bool(false);
     }
     let input = match get_storage(vm, fetch_from) {
@@ -1673,7 +1677,8 @@ fn filter_var_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let add_empty = !has_arg(a, 2) || truthy(&arg(a, 2));
     if op_ht.is_none() && !id_exists(op_long) {
-        vm.warn(format!("Unknown filter with ID {op_long}"));
+        let f = vm.current_function_name();
+        vm.warn(format!("{f}(): Unknown filter with ID {op_long}"));
         return Zval::Bool(false);
     }
     filter_array_handler(vm, &input, op_ht.as_ref(), op_long, add_empty).unwrap_or(Zval::Null)

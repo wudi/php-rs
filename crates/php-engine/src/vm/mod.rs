@@ -624,13 +624,18 @@ impl Vm {
             })
             .cloned();
         let (since, message, user) = match &entry {
-            Some(c) => {
-                let Some((since, message)) = crate::vm::classes::deprecation_suffix(&c.attrs)
-                else {
-                    return;
-                };
-                (since, message, !c.internal)
-            }
+            // stub constants are registered eagerly, so their attributes come
+            // from the stub table rather than the entry
+            Some(c) => match crate::vm::classes::deprecation_suffix(&c.attrs) {
+                Some((since, message)) => (since, message, !c.internal),
+                None => {
+                    let Some((since, message)) = crate::builtins::stubs::deprecated_const(name)
+                    else {
+                        return;
+                    };
+                    (since.to_string(), message.to_string(), false)
+                }
+            },
             None => {
                 let Some((since, message)) = crate::builtins::stubs::deprecated_const(name) else {
                     return;
