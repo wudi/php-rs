@@ -589,6 +589,13 @@ impl Stream {
         }
     }
 
+    /// `php_userstreamop_closedir`.
+    pub fn user_dir_closedir(&mut self, vm: &mut Vm) {
+        if let StreamData::UserDir(us) = &mut self.data {
+            us.closedir(vm);
+        }
+    }
+
     /// Read up to `n` bytes. Returns None on a hard error.
     pub fn read_some(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
         self.read_impl(n.max(1), vm).ok()

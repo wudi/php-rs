@@ -26,9 +26,17 @@ fn with_dirs<R>(f: impl FnOnce(&mut std::collections::HashMap<i64, DirData>) -> 
     DIRS.with(|d| f(&mut d.borrow_mut()))
 }
 
+/// `DIRG(default_dir)`: the handle opendir()/dir() opened last, which a null
+/// argument falls back to. It holds a reference, as `php_set_default_dir`
+/// does (dir.c:62).
+thread_local! {
+    static DEFAULT_DIR: std::cell::RefCell<Option<Zval>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Drop a finished request's directory handles (`reset_thread_state`).
 pub fn reset_dirs() {
     DIRS.with(|d| d.borrow_mut().clear());
+    DEFAULT_DIR.with(|d| *d.borrow_mut() = None);
 }
 
 /// `Zval::Arr` from a freshly built array.
@@ -1735,39 +1743,108 @@ pub(crate) fn dir_entries_burning(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8
     Ok(names)
 }
 
-/// The directory stream inside a Directory object's `$handle`
-/// (`php_dir_get_directory_stream_from_this`, dir.c:181).
-fn dir_handle(vm: &mut Vm) -> Option<Zval> {
-    let o = vm.this()?;
-    let h = vm.read_property(&o, &ZStr::from("handle"), None, false);
-    if matches!(h.deref(), Zval::Resource(_)) {
-        Some(h.deref().clone())
-    } else {
-        vm.plain_error("Internal directory stream has been altered");
-        None
-    }
+/// A userspace dir stream: `stream_wrapper_register()`'s `dir_opendir`.
+fn is_user_dir(v: &Zval) -> bool {
+    let Zval::Resource(r) = v else { return false };
+    let Ok(k) = r.kind.try_borrow() else {
+        return false;
+    };
+    matches!(&*k, ResourceKind::Stream(s) if matches!(s.data, StreamData::UserDir(_)))
 }
 
-/// `php_dir_get_directory_stream_from_this`: the handle must still be an open
-/// dir stream, else the object's method reports it as closed (dir.c:181).
+fn is_dir_stream(v: &Zval) -> bool {
+    let Zval::Resource(r) = v else { return false };
+    is_user_dir(v) || with_dirs(|d| d.contains_key(&r.id))
+}
+
+/// The directory stream inside a Directory object's `$handle`
+/// (`php_dir_get_directory_stream_from_this`, dir.c:181).
 fn dir_this_handle(vm: &mut Vm) -> Option<Zval> {
-    let h = dir_handle(vm)?;
-    let Zval::Resource(r) = &h else { unreachable!() };
-    if r.is_closed() || !with_dirs(|d| d.contains_key(&r.id)) {
+    let o = vm.this()?;
+    let h = vm.read_property(&o, &ZStr::from("handle"), None, false);
+    let Zval::Resource(r) = h.deref() else {
+        vm.plain_error("Internal directory stream has been altered");
+        return None;
+    };
+    // a closed resource no longer has the stream type (zend_resource_dtor)
+    let is_stream = matches!(
+        r.kind.try_borrow().as_deref(),
+        Ok(ResourceKind::Stream(_))
+    );
+    if !is_stream {
         let fname = vm.current_function_name();
         vm.type_error(format!(
             "{fname}(): cannot use Directory resource after it has been closed"
         ));
         return None;
     }
-    Some(h)
+    if !is_dir_stream(&h) {
+        vm.plain_error("Internal directory stream has been altered");
+        return None;
+    }
+    Some(h.deref().clone())
+}
+
+/// `php_dir_get_directory_stream_from_user_arg` (dir.c:160): null means the
+/// last opened directory stream, and only a dir stream is accepted.
+fn dir_arg(vm: &mut Vm, v: &Zval) -> Option<Zval> {
+    let v = if v.is_null() {
+        let fname = vm.current_function_name();
+        vm.deprecated(format!(
+            "{fname}(): Passing null is deprecated, instead the last opened directory stream should be provided"
+        ));
+        let Some(d) = DEFAULT_DIR.with(|d| d.borrow().clone()) else {
+            vm.type_error("No resource supplied");
+            return None;
+        };
+        d
+    } else {
+        v.clone()
+    };
+    let Zval::Resource(r) = &v else {
+        vm.arg_type_error(
+            1,
+            &format!("must be of type resource or null, {} given", v.value_name()),
+        );
+        return None;
+    };
+    if r.is_closed() {
+        vm.arg_type_error(1, "must be an open stream resource");
+        return None;
+    }
+    if !is_dir_stream(&v) {
+        vm.arg_type_error(1, "must be a valid Directory resource");
+        return None;
+    }
+    Some(v)
+}
+
+fn set_default_dir(z: &Zval) {
+    DEFAULT_DIR.with(|d| *d.borrow_mut() = Some(z.clone()));
+}
+
+fn clear_default_dir(id: i64) {
+    let is_default = DEFAULT_DIR.with(|d| {
+        matches!(d.borrow().as_ref(), Some(Zval::Resource(r)) if r.id == id)
+    });
+    if is_default {
+        DEFAULT_DIR.with(|d| *d.borrow_mut() = None);
+    }
 }
 
 fn dir_close(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let Some(h) = dir_this_handle(vm) else {
         return Zval::Null;
     };
-    closedir(vm, &mut [h]);
+    let Zval::Resource(r) = &h else { unreachable!() };
+    let id = r.id;
+    if let Some(mut s) = user_dir_of(vm, &h) {
+        s.user_dir_closedir(vm);
+    } else {
+        with_dirs(|d| d.remove(&id));
+    }
+    *r.kind.borrow_mut() = ResourceKind::Closed;
+    clear_default_dir(id);
     Zval::Null
 }
 
@@ -1802,10 +1879,10 @@ pub static DIRECTORY: super::BuiltinClass = super::BuiltinClass {
 
 /// `dir()` (dir.c:153): the Directory object around an opendir() handle.
 fn dir_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let handle = opendir(vm, args);
-    let Zval::Resource(r) = &handle else {
+    let handle = opendir(vm, args, "dir");
+    if !is_dir_stream(&handle) {
         return handle;
-    };
+    }
     let Some(ce) = vm.find_class(b"Directory") else {
         return handle;
     };
@@ -1867,29 +1944,84 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
     z
 }
 
-fn opendir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn opendir_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    opendir(vm, args, "opendir")
+}
+
+/// `_php_do_opendir` (dir.c:108): the stream, opened the way
+/// `php_stream_opendir` does, plus its entries.
+fn opendir(vm: &mut Vm, args: &mut [Zval], fname: &str) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // php_stream_context_from_zval(zcontext, 0): creates the default context
+    if has_arg(args, 1) && !arg(args, 1).is_null() {
+        super::context::resolve(vm, args, 1, false);
+        if vm.exception.is_some() {
+            return Zval::Null;
+        }
+    } else {
+        super::context::default_context(vm);
+    }
     // a registered wrapper class lists through its own dir_* methods
     if let Some(class) = super::streams::user_wrapper_class(vm, &path) {
-        return super::streams::open_user_dir(vm, &path, &class, "opendir");
+        let z = super::streams::open_user_dir(vm, &path, &class, fname);
+        if is_dir_stream(&z) {
+            set_default_dir(&z);
+        }
+        return z;
     }
-    // streams.c:2206: no dir_opener logs "not implemented", then
-    // "Failed to open directory: ..." joins it
-    if is_zlib_wrapper(&path) {
-        vm.warn(format!(
-            "opendir({}): Failed to open directory: not implemented",
-            String::from_utf8_lossy(&path)
-        ));
+    // streams.c:2206: a wrapper without dir_opener logs "not implemented",
+    // and the caption joins it; an empty path is rejected before any wrapper
+    if path.is_empty() {
         return Zval::Bool(false);
     }
-    match dir_entries(vm, &path) {
-        Ok(names) => dir_resource(vm, names),
-        Err(e) => {
-            let code = e.raw_os_error().unwrap_or(libc::ENOENT);
+    let lower = path.to_ascii_lowercase();
+    let mut open = path.clone();
+    let text = if lower.starts_with(b"data:") {
+        Some("not implemented".to_string())
+    } else if let Some(scheme) = crate::builtins::streams::path_scheme(&path) {
+        let s = scheme.to_ascii_lowercase();
+        if !wrapper_known(vm, &path) {
+            warn_unknown_wrapper(vm, fname, &path);
+            Some(os_error_text(libc::ENOENT))
+        } else if s != b"file" && s != b"glob" {
+            Some("not implemented".to_string())
+        } else if s == b"file" {
+            // streams.c:2066: path_for_open drops the scheme and keeps one slash
+            let localhost = lower.starts_with(b"file://localhost/");
+            if !localhost && path.len() > 7 && path[7] != b'/' {
+                vm.warn(format!(
+                    "{fname}(): Remote host file access not supported, {}",
+                    String::from_utf8_lossy(&path)
+                ));
+                Some("no suitable wrapper could be found".to_string())
+            } else {
+                let rest = if localhost { &path[16..] } else { &path[5..] };
+                let mut i = rest.iter().position(|&c| c != b'/').unwrap_or(rest.len());
+                i = i.saturating_sub(1);
+                open = rest[i..].to_vec();
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let names = match text {
+        Some(t) => Err(t),
+        None => dir_entries(vm, &open)
+            .map_err(|e| os_error_text(e.raw_os_error().unwrap_or(libc::ENOENT))),
+    };
+    match names {
+        Ok(names) => {
+            let z = dir_resource(vm, names);
+            set_default_dir(&z);
+            z
+        }
+        Err(text) => {
             vm.warn(format!(
-                "opendir({}): {}",
-                String::from_utf8_lossy(&path),
-                os_error_text(code)
+                "{fname}({}): Failed to open directory: {text}",
+                String::from_utf8_lossy(&path)
             ));
             Zval::Bool(false)
         }
@@ -1901,35 +2033,20 @@ struct DirData {
     pos: usize,
 }
 
-/// The directory handle's resource id, or None after raising the type error.
-fn dir_id(vm: &mut Vm, v: &Zval) -> Option<i64> {
-    let Zval::Resource(r) = v else {
-        vm.arg_type_error(
-            1,
-            &format!("must be of type resource, {} given", v.value_name()),
-        );
-        return None;
-    };
-    if r.is_closed() || !with_dirs(|d| d.contains_key(&r.id)) {
-        vm.arg_type_error(1, "must be an open directory resource");
-        return None;
-    }
-    Some(r.id)
-}
-
 fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    let Some(v) = dir_arg(vm, &v) else {
+        return Zval::Null;
+    };
     if let Some(mut s) = user_dir_of(vm, &v) {
         return match s.user_dir_read(vm) {
             Some(name) => Zval::Str(ZStr::new(name)),
             None => Zval::Bool(false),
         };
     }
-    let Some(id) = dir_id(vm, &v) else {
-        return Zval::Bool(false);
-    };
+    let Zval::Resource(r) = &v else { unreachable!() };
     with_dirs(|dirs| {
-        let d = dirs.get_mut(&id).unwrap();
+        let d = dirs.get_mut(&r.id).unwrap();
         if d.pos >= d.names.len() {
             return Zval::Bool(false);
         }
@@ -1941,42 +2058,32 @@ fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    let Some(v) = dir_arg(vm, &v) else {
+        return Zval::Null;
+    };
     if let Some(mut s) = user_dir_of(vm, &v) {
         s.user_dir_rewind(vm);
         return Zval::Null;
     }
-    let Some(id) = dir_id(vm, &v) else {
-        return Zval::Bool(false);
-    };
-    with_dirs(|d| d.get_mut(&id).unwrap().pos = 0);
+    let Zval::Resource(r) = &v else { unreachable!() };
+    with_dirs(|d| d.get_mut(&r.id).unwrap().pos = 0);
     Zval::Null
 }
 
 fn closedir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    if let Zval::Resource(r) = &v {
-        let is_user = match &*r.kind.borrow() {
-            ResourceKind::Stream(s) => matches!(s.data, StreamData::UserDir(_)),
-            _ => false,
-        };
-        if is_user {
-            let mut k = r.kind.borrow_mut();
-            if let ResourceKind::Stream(s) = &mut *k {
-                if let StreamData::UserDir(us) = &mut s.data {
-                    us.closedir(vm);
-                }
-            }
-            *k = ResourceKind::Closed;
-            return Zval::Null;
-        }
-    }
-    let Some(id) = dir_id(vm, &v) else {
+    let Some(v) = dir_arg(vm, &v) else {
         return Zval::Null;
     };
-    with_dirs(|d| d.remove(&id));
-    if let Zval::Resource(r) = &v {
-        *r.kind.borrow_mut() = ResourceKind::Closed;
+    let Zval::Resource(r) = &v else { unreachable!() };
+    let id = r.id;
+    if let Some(mut s) = user_dir_of(vm, &v) {
+        s.user_dir_closedir(vm);
+    } else {
+        with_dirs(|d| d.remove(&id));
     }
+    *r.kind.borrow_mut() = ResourceKind::Closed;
+    clear_default_dir(id);
     Zval::Null
 }
 
@@ -1987,21 +2094,38 @@ fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
+    if has_arg(args, 2) && !arg(args, 2).is_null() {
+        super::context::resolve(vm, args, 2, false);
+        if vm.exception.is_some() {
+            return Zval::Null;
+        }
+    }
+    if path.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
     let mut names = match dir_entries_burning(vm, &path) {
         Ok(n) => n,
         Err(e) => {
             let code = e.raw_os_error().unwrap_or(libc::ENOENT);
             vm.warn(format!(
-                "scandir({}): {}",
+                "scandir({}): Failed to open directory: {}",
                 String::from_utf8_lossy(&path),
+                os_error_text(code)
+            ));
+            // php_stream_scandir failed: dir.c:557 reports the leftover errno
+            vm.warn(format!(
+                "scandir(): (errno {code}): {}",
                 os_error_text(code)
             ));
             return Zval::Bool(false);
         }
     };
+    // PHP_SCANDIR_SORT_ASCENDING is 0 and SORT_NONE 2; any other value sorts
+    // descending (dir.c:549)
     if order == 0 {
         names.sort();
-    } else if order == 1 {
+    } else if order != 2 {
         names.sort();
         names.reverse();
     }
@@ -2580,7 +2704,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("linkinfo", linkinfo),
     ("tempnam", tempnam),
     ("tmpfile", tmpfile),
-    ("opendir", opendir),
+    ("opendir", opendir_fn),
     ("dir", dir_fn),
     ("readdir", readdir),
     ("rewinddir", rewinddir),
