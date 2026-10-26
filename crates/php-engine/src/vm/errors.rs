@@ -115,6 +115,18 @@ impl Vm {
         self.error_at_bytes(level, msg.as_bytes(), file, line)
     }
 
+    /// `fatal_error_backtraces` is on unless explicitly disabled.
+    pub fn fatal_traces(&self) -> bool {
+        self.ini
+            .get(b"fatal_error_backtraces".as_slice())
+            .is_none_or(|v| {
+                !matches!(
+                    v.as_bytes(),
+                    b"" | b"0" | b"off" | b"Off" | b"false" | b"no"
+                )
+            })
+    }
+
     pub fn error_at_bytes(&mut self, level: i64, msg: &[u8], file: ZStr, line: u32) {
         if self.bailout {
             return;
@@ -136,15 +148,7 @@ impl Vm {
             self.uncaught_exception_with(E::WARNING);
         }
         // fatal_error_backtraces=0 (run-tests' default) omits the trace
-        let traces = self
-            .ini
-            .get(b"fatal_error_backtraces".as_slice())
-            .is_none_or(|v| {
-                !matches!(
-                    v.as_bytes(),
-                    b"" | b"0" | b"off" | b"Off" | b"false" | b"no"
-                )
-            });
+        let traces = self.fatal_traces();
         // `zend_exception_error` reports a ParseError/CompileError through
         // `zend_error_cb` directly, so it never carries a backtrace
         let backtrace = if is_fatal && level != E::PARSE && traces {

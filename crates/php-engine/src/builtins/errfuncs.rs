@@ -944,12 +944,10 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         && n.as_slice() != b"session.trans_sid_tags"
         && n.as_slice() != b"session.trans_sid_hosts"
     {
+        // a rejected value is not stored; at startup the handler has already
+        // put the directive's default back (zend_register_ini_entries_ex)
         if !crate::builtins::session::ini_handler(vm, &n, vs.as_bytes(), startup) {
-            // zend_register_ini_entries_ex keeps a rejected -d value visible
-            // only when the handler has no state pointer to fall back on
-            if !startup || crate::builtins::session::handler_has_state(&n) {
-                return Zval::Bool(false);
-            }
+            return Zval::Bool(false);
         }
     }
     match n.as_slice() {

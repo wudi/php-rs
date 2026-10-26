@@ -259,15 +259,6 @@ pub const INI_DEFAULTS: &[(&str, &str)] = &[
     ("session.upload_progress.min_freq", "1"),
 ];
 
-/// `STD_PHP_INI_ENTRY` stores its value through `mh_arg`, so a rejected `-d`
-/// value reverts to the default; the two `PHP_INI_ENTRY` directives keep it.
-pub fn handler_has_state(name: &[u8]) -> bool {
-    !matches!(
-        name,
-        b"session.save_handler" | b"session.serialize_handler"
-    )
-}
-
 /// The registered position of a directive, so `-d` values run in the order
 /// Zend applies them rather than the order they appear on the command line.
 pub fn ini_rank(name: &str) -> Option<usize> {
@@ -404,22 +395,36 @@ pub fn ini_handler(vm: &mut Vm, name: &[u8], v: &[u8], startup: bool) -> bool {
     if startup && !had_prefix {
         vm.ext.session.error_prefix = Some("PHP Startup");
     }
-    let ok = ini_handler_stage(vm, name, v);
+    let ok = ini_handler_stage(vm, name, v, startup);
     if startup && !had_prefix {
         vm.ext.session.error_prefix = None;
+    }
+    if startup && !ok {
+        // zend_register_ini_entries_ex: a rejected -d value is replaced by the
+        // directive's own default
+        if let Some(d) = ini_default(name) {
+            vm.ini.insert(ZStr::from_slice(name), ZStr::from(d));
+        }
     }
     ok
 }
 
-fn ini_handler_stage(vm: &mut Vm, name: &[u8], v: &[u8]) -> bool {
+fn ini_handler_stage(vm: &mut Vm, name: &[u8], v: &[u8], startup: bool) -> bool {
     match name {
         b"session.save_handler" => {
-            let err_type = if vm.ext.session.error_prefix.is_some() {
+            let err_type = if startup {
                 crate::vm::errors::E::ERROR
             } else {
                 crate::vm::errors::E::WARNING
             };
             match find_handler(v) {
+                // modules are not activated yet, so the name is stored and
+                // RINIT disables the session instead (session.c:619)
+                None if startup => {
+                    vm.ext.session.default_mod = vm.ext.session.save_handler;
+                    vm.ext.session.save_handler = None;
+                    true
+                }
                 None => {
                     let msg = format!(
                         "Session save handler \"{}\" cannot be found",
@@ -446,6 +451,10 @@ fn ini_handler_stage(vm: &mut Vm, name: &[u8], v: &[u8]) -> bool {
         b"session.serialize_handler" => match find_serializer(v) {
             Some(s) => {
                 vm.ext.session.serializer = Some(s);
+                true
+            }
+            None if startup => {
+                vm.ext.session.serializer = None;
                 true
             }
             None => {
@@ -813,8 +822,14 @@ fn perr(vm: &mut Vm, level: i64, msg: &str) {
 
 /// `php_log_err` half of `php_error_cb` for a message at "Unknown" line 0.
 fn log_unknown(vm: &mut Vm, level: i64, msg: &str) {
+    // main.c:1474: the logged line carries the fatal's backtrace too
+    let trace = if level & crate::vm::errors::E::FATAL != 0 && vm.fatal_traces() {
+        format!("\nStack trace:\n{}", vm.backtrace_string())
+    } else {
+        String::new()
+    };
     let line = format!(
-        "PHP {}:  {msg} in Unknown on line 0",
+        "PHP {}:  {msg} in Unknown on line 0{trace}",
         crate::vm::errors::error_type_str(level)
     );
     vm.log_err(line.as_bytes());
@@ -2391,9 +2406,10 @@ fn define_sid(vm: &mut Vm, value: Vec<u8>) {
         ],
         line: 0,
     }];
+    // an existing SID (a user `define`) is retyped in place and keeps its own
+    // attributes (session.c:1624)
     if let Some(c) = vm.constants.get_mut(b"SID".as_slice()) {
         c.value = Zval::Str(ZStr::from(value));
-        c.attrs = attrs;
         return;
     }
     vm.define_constant_ex(ZStr::from("SID"), Zval::Str(ZStr::from(value)), true, attrs);
