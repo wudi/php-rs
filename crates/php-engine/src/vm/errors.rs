@@ -210,11 +210,15 @@ impl Vm {
             let unknown = file.is_empty();
             let file = if unknown { &b"Unknown"[..] } else { &file };
             if self.ini_on(b"html_errors") {
-                // main.c:1482: non-fatal messages are not HTML-escaped
+                // main.c:1482: only E_ERROR and E_PARSE messages are escaped
                 s.extend_from_slice(b"<br />\n<b>");
                 s.extend_from_slice(error_type_str(level).as_bytes());
                 s.extend_from_slice(b"</b>:  ");
-                s.extend_from_slice(msg);
+                if level == E::ERROR || level == E::PARSE {
+                    s.extend_from_slice(&crate::builtins::html::escape_html(self, msg));
+                } else {
+                    s.extend_from_slice(msg);
+                }
                 s.extend_from_slice(b" in <b>");
                 s.extend_from_slice(file);
                 s.extend_from_slice(format!("</b> on line <b>{line}</b><br />").as_bytes());
