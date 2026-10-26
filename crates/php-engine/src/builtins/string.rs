@@ -68,7 +68,7 @@ pub(crate) fn url_encode(st: &[u8], raw: bool) -> Vec<u8> {
 }
 
 /// `php_url_decode_ex`; `plus` maps `+` to space.
-pub(crate) fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
+pub fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
     let mut i = 0;
     while i < st.len() {
@@ -1730,11 +1730,26 @@ pub(crate) fn register_variable(root: &mut ZArray, name: &[u8], val: &Zval, dept
 
 /// `php_default_treat_data` for `PARSE_STRING`.
 fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
-    let sep = vm
-        .ini
-        .get(b"arg_separator.input".as_slice())
-        .map(|v| v.to_vec())
-        .unwrap_or_else(|| b"&".to_vec());
+    treat_data(vm, input, target, DataKind::String);
+}
+
+/// `PARSE_GET`/`PARSE_COOKIE`/`PARSE_STRING` of `php_default_treat_data`.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum DataKind {
+    Get,
+    Cookie,
+    String,
+}
+
+pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: DataKind) {
+    let seps = match kind {
+        DataKind::Cookie => b";".to_vec(),
+        _ => vm
+            .ini
+            .get(b"arg_separator.input".as_slice())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| b"&".to_vec()),
+    };
     let max_vars = vm
         .ini
         .get(b"max_input_vars".as_slice())
@@ -1745,7 +1760,8 @@ fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
         })
         .unwrap_or(1000);
     let mut count = 0i64;
-    for pair in input.split(|&c| sep.contains(&c)) {
+    let cookie = kind == DataKind::Cookie;
+    for pair in input.split(|&c| seps.contains(&c)) {
         if pair.is_empty() {
             continue;
         }
@@ -1759,13 +1775,35 @@ fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
             vm.warn(format!("{f}(): {m}"));
             break;
         }
-        let (name, value) = match pair.iter().position(|&c| c == b'=') {
-            Some(e) => (&pair[..e], url_decode(&pair[e + 1..], true)),
-            None => (pair, Vec::new()),
+        let eq = pair.iter().position(|&c| c == b'=');
+        let mut name = match eq {
+            Some(e) => &pair[..e],
+            None => pair,
         };
-        let name = url_decode(name, true);
+        if cookie {
+            // "needed for multi-cookie header where ; can be followed by a space"
+            name = name.trim_ascii_start();
+            if eq.is_some() && name.is_empty() {
+                continue;
+            }
+        }
+        let value = match eq {
+            Some(e) => url_decode(&pair[e + 1..], !cookie),
+            None => Vec::new(),
+        };
+        // the name of a cookie is not decoded
+        let name = if cookie {
+            name.to_vec()
+        } else {
+            url_decode(name, true)
+        };
         register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
     }
+}
+
+/// `sapi_handle_post` for `application/x-www-form-urlencoded`.
+pub(crate) fn handle_post_urlencoded(vm: &mut Vm, body: &[u8], target: &mut ZArray) {
+    treat_data(vm, body, target, DataKind::String);
 }
 
 fn parse_str(vm: &mut Vm, args: &mut [Zval]) -> Zval {

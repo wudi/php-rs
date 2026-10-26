@@ -305,7 +305,12 @@ fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     // the CLI has no request body, so php://input is an empty temp stream
     if path.as_slice().eq_ignore_ascii_case(b"php://input") {
-        return Zval::Str(crate::zval::ZStr::empty());
+        let body = vm
+            .server_request
+            .as_ref()
+            .map(|r| r.body.clone())
+            .unwrap_or_default();
+        return Zval::Str(crate::zval::ZStr::new(body));
     }
     let ctx = super::context::resolve(vm, args, 2, false);
     let Some(mut s) =

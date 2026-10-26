@@ -19,7 +19,7 @@ pub mod types;
 pub mod vm;
 pub mod zval;
 
-pub use vm::Vm;
+pub use vm::{ServerRequest, Vm};
 
 /// Request teardown for a thread that reuses its thread-local engine state
 /// for the next request (the worker pool). Call *after* dropping the previous

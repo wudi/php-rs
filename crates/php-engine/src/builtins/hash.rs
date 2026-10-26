@@ -119,7 +119,7 @@ fn base64_encode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `php_base64_decode_impl` (ext/standard/base64.c): `-1` marks whitespace,
 /// `-2` any other byte outside the alphabet.
-pub(crate) fn base64_decode(st: &[u8], strict: bool) -> Option<Vec<u8>> {
+pub fn base64_decode(st: &[u8], strict: bool) -> Option<Vec<u8>> {
     let table = |c: u8| -> i32 {
         match c {
             b'A'..=b'Z' => (c - b'A') as i32,

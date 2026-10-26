@@ -150,7 +150,9 @@ impl Vm {
 
     /// `sapi_header_op` for the CLI: validate the line and keep the
     /// Content-Type side effect. The CLI's header handler returns 0, so the
-    /// line is dropped and `headers_list()` stays empty.
+    /// line is dropped and `headers_list()` stays empty. The cli-server SAPI's
+    /// handler keeps every line (`sapi_header_add_op`), so the same call
+    /// records it in `headers` for that mode.
     pub fn header_op(&mut self, line: &[u8]) -> bool {
         if self.headers_sent {
             let msg = match &self.output_start {
@@ -182,6 +184,7 @@ impl Vm {
             self.warn("Header may not contain NUL bytes");
             return false;
         }
+        let keep = self.sapi_header_keep;
         if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"HTTP/") {
             // sapi_extract_response_code: the first space followed by non-space
             self.response_code = line
@@ -195,21 +198,75 @@ impl Vm {
                         .collect();
                     String::from_utf8_lossy(&d).parse().unwrap_or(0)
                 });
+            // SG(sapi_headers).http_status_line: the line replaces the status
+            self.status_line = Some(line.to_vec());
             return true;
         }
-        if let Some(colon) = line.iter().position(|&c| c == b':')
-            && line[..colon].eq_ignore_ascii_case(b"Content-Type")
-        {
-            let mimetype = line[colon + 1..]
-                .iter()
-                .position(|&c| c != b' ')
-                .map_or(&b""[..], |i| &line[colon + 1 + i..]);
-            if self.mimetype.is_none() {
-                self.mimetype = Some(ZStr::from_slice(mimetype));
+        let mut stored = line.to_vec();
+        if let Some(colon) = line.iter().position(|&c| c == b':') {
+            let name = &line[..colon];
+            if name.eq_ignore_ascii_case(b"Content-Type") {
+                let mimetype = line[colon + 1..]
+                    .iter()
+                    .position(|&c| c != b' ')
+                    .map_or(&b""[..], |i| &line[colon + 1 + i..]);
+                if self.mimetype.is_none() {
+                    self.mimetype = Some(ZStr::from_slice(mimetype));
+                }
+                self.send_default_content_type = false;
+            } else if name.eq_ignore_ascii_case(b"Location") {
+                // sapi_header_op: a redirect status if none is set yet
+                if !(300..=399).contains(&self.response_code) && self.response_code != 201 {
+                    self.response_code = if self.proto_num > 1000
+                        && self.request_method != b"HEAD"
+                        && self.request_method != b"GET"
+                    {
+                        303
+                    } else {
+                        302
+                    };
+                }
+            } else if name.eq_ignore_ascii_case(b"WWW-Authenticate") {
+                self.response_code = 401;
             }
-            self.send_default_content_type = false;
+        }
+        if keep {
+            // SAPI_HEADER_ADD/REPLACE: replace drops the earlier lines of the
+            // same name first (sapi_header_add_op)
+            if self.sapi_header_replace {
+                self.headers
+                    .retain(|h| !same_header_name(h, &stored));
+            }
+            // Zend stores the Content-Type with the default charset applied
+            if stored.len() >= 13 && stored[..13].eq_ignore_ascii_case(b"Content-type:") {
+                stored = self.content_type_with_charset(&stored[13..]);
+            }
+            self.headers.push(stored);
         }
         true
+    }
+
+    /// `sapi_apply_default_charset`: `text/*` without a `charset=` gets the
+    /// default charset appended.
+    fn content_type_with_charset(&mut self, value: &[u8]) -> Vec<u8> {
+        let charset = self
+            .ini
+            .get(b"default_charset".as_slice())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| b"UTF-8".to_vec());
+        let value = &value[value.iter().take_while(|&&c| c == b' ').count()..];
+        if charset.is_empty() || !value.starts_with(b"text/") || find_sub(value, b"charset=") {
+            return value.to_vec();
+        }
+        let mut out = value.to_vec();
+        out.extend_from_slice(b";charset=");
+        out.extend_from_slice(&charset);
+        out
+    }
+
+    /// `header_remove($name)` for the cli-server: drop every line of that name.
+    pub fn header_remove_named(&mut self, name: &[u8]) {
+        self.headers.retain(|h| !same_header_name(h, name));
     }
 
     /// Run a buffer's handler over `data` with mode flags.
@@ -375,4 +432,17 @@ impl Vm {
     pub fn ob_discard_all(&mut self) {
         self.ob.clear();
     }
+}
+
+/// `sapi_remove_header`'s name test: `Name:` matches case-insensitively.
+fn same_header_name(a: &[u8], b: &[u8]) -> bool {
+    let name = |h: &[u8]| match h.iter().position(|&c| c == b':') {
+        Some(i) => h[..i].to_vec(),
+        None => h.to_vec(),
+    };
+    name(a).eq_ignore_ascii_case(&name(b))
+}
+
+fn find_sub(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
 }
