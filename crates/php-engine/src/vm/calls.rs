@@ -549,10 +549,6 @@ impl Vm {
             return;
         };
         self.set(fi, op.result, Zval::Obj(o.clone()));
-        let jmp = op.jmp;
-        if let Operand::Tmp(t) = op.result {
-            self.frames[fi].live_new.push((t, jmp));
-        }
         match ce.magic.ctor.clone() {
             None => {
                 self.frames[fi].ip = op.jmp;

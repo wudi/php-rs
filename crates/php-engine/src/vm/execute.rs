@@ -243,7 +243,7 @@ impl Vm {
             }
             // abandon calls being set up in this frame
             self.frames[fi].calls.clear();
-            self.free_live_new(fi, throw_op as u32);
+            self.free_live_new(fi, &oa, throw_op as u32);
             if self.dispatch_try_catch_finally(fi, &oa, current, throw_op) {
                 return true;
             }
@@ -284,19 +284,25 @@ impl Vm {
     /// `zend_cleanup_live_vars` for the ZEND_LIVE_NEW ranges that cover the
     /// throwing op: the object never finished construction, so its destructor
     /// is skipped but the handle is released right away.
-    fn free_live_new(&mut self, fi: usize, op_num: u32) {
+    ///
+    /// The ranges are static (`op_array.live_range` in Zend): a NEW op's
+    /// range runs from the op after it through its DO_FCALL (`New.jmp`), so
+    /// the list is read off the op array rather than recorded per execution.
+    fn free_live_new(&mut self, fi: usize, oa: &OpArray, op_num: u32) {
         let frame = &mut self.frames[fi];
-        let mut keep = Vec::new();
-        for &(t, end) in &frame.live_new {
-            if op_num >= end {
-                keep.push((t, end));
+        for (i, op) in oa.ops.iter().enumerate() {
+            if i as u32 >= op_num {
+                // ranges start after their NEW op: later ones cannot cover it
+                break;
+            }
+            if op.code != Opcode::New || op_num >= op.jmp {
                 continue;
             }
+            let Operand::Tmp(t) = op.result else { continue };
             if let Zval::Obj(o) = std::mem::take(&mut frame.slots[t as usize]) {
                 o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
             }
         }
-        frame.live_new = keep;
     }
 
     /// `zend_dispatch_try_catch_finally_helper`. Returns true if control

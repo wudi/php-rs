@@ -167,11 +167,6 @@ pub struct Frame {
     /// backtrace continues with (ReflectionGenerator splices a saved stack in
     /// after the current generator's frame).
     pub prev: Option<Box<Frame>>,
-    /// ZEND_LIVE_NEW ranges this frame keeps: the slot holding an object
-    /// whose constructor has not returned yet, and the ip the range ends at.
-    /// An exception inside that range releases the object with
-    /// `zend_object_store_ctor_failed` (zend_execute.c:4919).
-    pub live_new: Vec<(u32, u32)>,
     /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
     /// like Zend's ZEND_LIVE_SILENCE live ranges
     pub silence: Vec<(u32, i64)>,
@@ -204,7 +199,6 @@ impl Frame {
             named_extra: None,
             call_line: 0,
             ctor_this: None,
-            live_new: Vec::new(),
         }
     }
 
