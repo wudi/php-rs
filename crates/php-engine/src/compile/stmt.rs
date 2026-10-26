@@ -6,6 +6,19 @@ use super::{CResult, Compiler, FnKind, LoopJumps, LoopVar, err};
 use crate::opcode::{Opcode, Operand, TryCatch};
 use crate::zval::{ZStr, Zval};
 
+/// `zend_is_unticked_stmt`: statements that get no TICKS after them.
+fn is_unticked_stmt(k: &StmtKind) -> bool {
+    matches!(
+        k,
+        StmtKind::Block(_)
+            | StmtKind::Label(_)
+            | StmtKind::Const(_)
+            | StmtKind::Use(_)
+            | StmtKind::Function(_)
+            | StmtKind::Class(_)
+    )
+}
+
 /// DoFcall ext flag: result unused (for #[\NoDiscard]).
 pub const RESULT_UNUSED: u32 = 1;
 /// BindStatic ext mode bits (low bits = static index)
@@ -117,8 +130,29 @@ impl<'e> Compiler<'e> {
                 self.compile_namespace(name.as_ref(), body.as_deref(), s.line)
             }
             StmtKind::Block(b) if false => self.compile_top_stmts(b),
+            // `zend_compile_stmt` also handles top-level statements
             _ => self.compile_stmt(s),
         }
+    }
+
+    /// `zend_emit_tick`, including its "no two TICKS in a row" guard.
+    fn emit_tick(&mut self) {
+        if self
+            .cur()
+            .ops
+            .last()
+            .is_some_and(|o| o.code == Opcode::Ticks)
+        {
+            return;
+        }
+        let ext = self.ticks as u32;
+        self.emit_ext(
+            Opcode::Ticks,
+            Operand::Unused,
+            Operand::Unused,
+            Operand::Unused,
+            ext,
+        );
     }
 
     fn compile_namespace(
@@ -181,6 +215,15 @@ impl<'e> Compiler<'e> {
         if !matches!(s.kind, StmtKind::Declare(..)) {
             self.seen_non_declare = true;
         }
+        self.compile_stmt_inner(s, first)?;
+        // `zend_compile_stmt` tail: one TICKS per ticked statement
+        if self.ticks > 0 && !is_unticked_stmt(&s.kind) {
+            self.emit_tick();
+        }
+        Ok(())
+    }
+
+    fn compile_stmt_inner(&mut self, s: &Stmt, first: bool) -> CResult<()> {
         match &s.kind {
             StmtKind::Expr(e) => self.compile_expr_stmt(e),
             StmtKind::Echo(es) => {
@@ -438,6 +481,8 @@ impl<'e> Compiler<'e> {
         line: u32,
         first: bool,
     ) -> CResult<()> {
+        // `zend_compile_declare`: FC(declarables) is saved, restored after a body
+        let orig_ticks = self.ticks;
         for it in items {
             let name = it.name.to_ascii_lowercase();
             match name.as_slice() {
@@ -465,6 +510,9 @@ impl<'e> Compiler<'e> {
                 b"ticks" => {
                     if !matches!(it.value.kind, ExprKind::Int(_)) {
                         return err("declare(ticks) value must be a literal", line);
+                    }
+                    if let ExprKind::Int(n) = it.value.kind {
+                        self.ticks = n;
                     }
                 }
                 b"encoding" => {
@@ -499,6 +547,7 @@ impl<'e> Compiler<'e> {
         }
         if let Some(b) = body {
             self.compile_stmts(b)?;
+            self.ticks = orig_ticks;
         }
         Ok(())
     }

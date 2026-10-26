@@ -435,7 +435,8 @@ impl Vm {
     fn dispatch(&mut self, fi: usize, op: &Op, ip: usize) {
         use Opcode::*;
         match op.code {
-            Nop | Ticks => {}
+            Nop => {}
+            Ticks => self.run_ticks(op.ext),
             Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow
             | BoolXor | IsIdentical | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller
             | IsSmallerOrEqual | Spaceship => {

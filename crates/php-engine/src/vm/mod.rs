@@ -307,6 +307,10 @@ pub struct Vm {
     pub serialize_precision: i32,
     pub main_file: ZStr,
     pub shutdown_functions: Vec<(Zval, Vec<Zval>)>,
+    /// `BG(user_tick_functions)`: (callback, bound args, `calling`)
+    pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
+    /// `EG(ticks_count)`
+    pub ticks_count: u32,
     /// `spl_autoload_functions`: the resolved handler, its object and the
     /// calling scope, all fixed when the loader was registered
     pub autoloaders: Vec<crate::builtins::classobj::Autoloader>,
@@ -434,6 +438,8 @@ impl Vm {
             serialize_precision: -1,
             main_file: ZStr::empty(),
             shutdown_functions: Vec::new(),
+            tick_functions: Vec::new(),
+            ticks_count: 0,
             autoloaders: Vec::new(),
             autoload_extensions: None,
             autoloading: HashSet::new(),
@@ -1196,6 +1202,33 @@ impl Vm {
                 return;
             }
             self.exiting = false;
+            i += 1;
+        }
+    }
+
+    /// The ZEND_TICKS handler (zend_vm_def.h:8028).
+    pub fn run_ticks(&mut self, ticks: u32) {
+        self.ticks_count += 1;
+        if self.ticks_count < ticks {
+            return;
+        }
+        self.ticks_count = 0;
+        let mut i = 0;
+        while i < self.tick_functions.len() {
+            if !self.tick_functions[i].2 {
+                self.tick_functions[i].2 = true;
+                let (cb, args) = (
+                    self.tick_functions[i].0.clone(),
+                    self.tick_functions[i].1.clone(),
+                );
+                self.call_value(&cb, args);
+                if let Some(t) = self.tick_functions.get_mut(i) {
+                    t.2 = false;
+                }
+                if self.exception.is_some() || self.exiting || self.bailout {
+                    return;
+                }
+            }
             i += 1;
         }
     }

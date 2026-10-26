@@ -129,12 +129,9 @@ fn error_log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         // case 3: append to the named file, no prefix
         3 => {
             let path = vm.zval_to_bytes_silent(&arg(a, 2));
-            let mut f = match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(std::path::Path::new(
-                    &String::from_utf8_lossy(&path).into_owned(),
-                )) {
+            let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(
+                std::path::Path::new(&String::from_utf8_lossy(&path).into_owned()),
+            ) {
                 Ok(f) => f,
                 Err(_) => return Zval::Bool(false),
             };
@@ -237,6 +234,36 @@ fn register_shutdown_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let rest: Vec<Zval> = a[1..].to_vec();
     vm.shutdown_functions.push((cb, rest));
+    Zval::Null
+}
+
+/// `get_cfg_var()` (ext/standard/basic_functions.c:1307): reads the startup
+/// configuration hash, not the live ini directives, so `ini_set` is invisible.
+fn register_tick_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let cb = arg(a, 0);
+    let rest: Vec<Zval> = a[1..].to_vec();
+    vm.tick_functions.push((cb, rest, false));
+    Zval::Bool(true)
+}
+
+fn unregister_tick_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let cb = arg(a, 0);
+    // zend_fcc_equals: same function (or same object + method)
+    let key = crate::vm::calls::callable_name(&cb);
+    if let Some(i) = vm
+        .tick_functions
+        .iter()
+        .position(|(c, _, _)| crate::vm::calls::callable_name(c) == key)
+    {
+        if vm.tick_functions[i].2 {
+            vm.throw_error(
+                "Error",
+                "Registered tick function cannot be unregistered while it is being executed",
+            );
+            return Zval::Null;
+        }
+        vm.tick_functions.remove(i);
+    }
     Zval::Null
 }
 
@@ -1852,6 +1879,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("debug_backtrace", debug_backtrace),
     ("debug_print_backtrace", debug_print_backtrace),
     ("register_shutdown_function", register_shutdown_function),
+    ("register_tick_function", register_tick_function),
+    ("unregister_tick_function", unregister_tick_function),
     ("ini_get", ini_get),
     ("ini_set", ini_set),
     ("ini_parse_quantity", ini_parse_quantity),

@@ -208,11 +208,7 @@ impl Vm {
         if self.ini_on(b"log_errors")
             && (self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0)
         {
-            let mut m = format!(
-                "PHP {}:  ",
-                error_type_str(level)
-            )
-            .into_bytes();
+            let mut m = format!("PHP {}:  ", error_type_str(level)).into_bytes();
             m.extend_from_slice(msg);
             m.extend_from_slice(b" in ");
             m.extend_from_slice(file);
@@ -272,11 +268,9 @@ impl Vm {
                 line.extend_from_slice(b"] ");
                 line.extend_from_slice(msg);
                 line.push(b'\n');
-                let mut f = match std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(std::path::Path::new(&String::from_utf8_lossy(&p).into_owned()))
-                {
+                let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(
+                    std::path::Path::new(&String::from_utf8_lossy(&p).into_owned()),
+                ) {
                     Ok(f) => f,
                     Err(_) => return,
                 };

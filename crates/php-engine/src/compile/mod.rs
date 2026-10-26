@@ -300,6 +300,8 @@ pub struct Compiler<'e> {
     /// the next statement is a direct child of the file's statement list and
     /// every earlier one is a declare (`zend_is_first_statement`)
     pub(crate) encoding_first: bool,
+    /// `FC(declarables).ticks`: emit a Ticks op after each statement
+    pub(crate) ticks: i64,
 }
 
 thread_local! {
@@ -372,6 +374,7 @@ impl<'e> Compiler<'e> {
             cur_class_props: Vec::new(),
             cur_method_abstract: false,
             encoding_first: false,
+            ticks: 0,
         }
     }
 
