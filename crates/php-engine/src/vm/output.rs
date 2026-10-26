@@ -118,7 +118,7 @@ impl Vm {
                 buf.data.extend_from_slice(b);
                 if buf.chunk_size > 0 && buf.data.len() >= buf.chunk_size {
                     let lvl = self.ob.len() - 1;
-                    self.ob_flush_level(lvl, OB_WRITE);
+                    self.ob_write_down(lvl);
                 }
             }
             None => self.sapi_write(b),
@@ -152,11 +152,28 @@ impl Vm {
 
     /// Write directly to the next level down (or stdout).
     fn output_write_below(&mut self, level: usize, b: &[u8]) {
-        // a fatal inside the handler may have torn the whole stack down
-        match level.checked_sub(1).and_then(|i| self.ob.get_mut(i)) {
-            Some(buf) => buf.data.extend_from_slice(b),
-            None => self.sapi_write(b),
+        if b.is_empty() {
+            return;
         }
+        // a fatal inside the handler may have torn the whole stack down
+        let Some(below) = level.checked_sub(1).filter(|&i| i < self.ob.len()) else {
+            self.sapi_write(b);
+            return;
+        };
+        let buf = &mut self.ob[below];
+        buf.data.extend_from_slice(b);
+        // the data goes through the lower handler's own chunk limit
+        if buf.chunk_size > 0 && buf.data.len() >= buf.chunk_size {
+            self.ob_write_down(below);
+        }
+    }
+
+    /// Run one handler over its buffer and pass the result down
+    /// (`php_output_op`'s PHP_OUTPUT_HANDLER_WRITE pass, main/output.c:1118).
+    fn ob_write_down(&mut self, level: usize) {
+        let data = std::mem::take(&mut self.ob[level].data);
+        let out = self.ob_apply_handler(level, data, OB_WRITE);
+        self.output_write_below(level, &out);
     }
 
     /// `sapi_header_op` for the CLI: validate the line and keep the
