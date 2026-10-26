@@ -422,7 +422,8 @@ pub fn add_var(vm: &mut Vm, name: &[u8], value: &[u8], is_session: bool) {
     sc.url_app.extend_from_slice(&sname);
     sc.url_app.push(b'=');
     sc.url_app.extend_from_slice(&svalue);
-    sc.form_app.extend_from_slice(b"<input type=\"hidden\" name=\"");
+    sc.form_app
+        .extend_from_slice(b"<input type=\"hidden\" name=\"");
     sc.form_app.extend_from_slice(&hname);
     sc.form_app.extend_from_slice(b"\" value=\"");
     sc.form_app.extend_from_slice(&hvalue);
