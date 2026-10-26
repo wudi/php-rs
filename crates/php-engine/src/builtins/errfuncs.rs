@@ -256,6 +256,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"max_execution_time" => "0",
         b"default_charset" => "UTF-8",
         b"include_path" => ".:/usr/share/php",
+        b"enable_dl" => "1",
         b"date.timezone" => "UTC",
         b"date.default_latitude" => "31.7667",
         b"date.default_longitude" => "35.2333",
@@ -812,6 +813,15 @@ fn ini_on_value(v: &str) -> bool {
 }
 
 fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    // Z_PARAM_ZVAL + `Z_TYPE_P(new_value) > IS_STRING` (basic_functions.c:1996):
+    // its own check, so the message has no ", X given" suffix
+    if matches!(
+        arg(a, 1),
+        Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)
+    ) {
+        vm.arg_type_error(2, "must be of type string|int|float|bool|null");
+        return Zval::Null;
+    }
     ini_set_impl(vm, a, false)
 }
 
@@ -1159,6 +1169,16 @@ fn mb_encoding_changed_hook(vm: &mut Vm, n: &[u8]) {
 fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     vm.ini.remove(n.as_slice());
+    // zend_restore_ini_entry puts the startup value back, and a directive
+    // only `-d` defined reverts to its built-in default
+    if n == b"include_path" {
+        let d = vm.cfg.get(n.as_slice()).and_then(|v| match v {
+            Zval::Str(s) => Some(s.clone()),
+            _ => None,
+        });
+        let dflt = ini_default(&n).unwrap_or("");
+        vm.include_path = d.unwrap_or_else(|| ZStr::from(dflt));
+    }
     if n == b"precision" {
         vm.precision = 14;
     }
@@ -1170,12 +1190,45 @@ fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn set_include_path(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let old = vm.include_path.clone();
-    vm.include_path = vm.to_zstr(&arg(a, 0)).unwrap_or_default();
+    let new = vm.to_zstr(&arg(a, 0)).unwrap_or_default();
+    // zend_alter_ini_entry_ex with PHP_INI_USER: an empty value is refused
+    // and the old one stays
+    if new.is_empty() {
+        return Zval::Bool(false);
+    }
+    vm.ini.insert(ZStr::from("include_path"), new.clone());
+    vm.include_path = new;
     Zval::Str(old)
 }
 
 fn get_include_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Str(vm.include_path.clone())
+}
+
+/// `dl()` (ext/standard/dl.c:42). This build has no libdl support, so a load
+/// always fails, but the INI gate and the filename checks still report first.
+fn dl(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let f = vm.zval_to_bytes_silent(&arg(a, 0));
+    if !vm.ini_on(b"enable_dl") {
+        vm.warn("dl(): Dynamically loaded extensions aren't enabled");
+        return Zval::Bool(false);
+    }
+    // MAXPATHLEN
+    if f.len() >= 1024 {
+        vm.warn("dl(): Filename exceeds the maximum allowed length of 1024 characters");
+        return Zval::Bool(false);
+    }
+    if f.contains(&b'/') {
+        vm.warn("dl(): Temporary module name should contain only filename");
+        return Zval::Bool(false);
+    }
+    // shortcut: built without libdl (php-src dl.c's #else branch); a real load
+    // always fails here, upgrade when dynamic modules must work
+    vm.warn(format!(
+        "dl(): Cannot dynamically load {} - dynamic modules are not supported",
+        String::from_utf8_lossy(&f)
+    ));
+    Zval::Bool(false)
 }
 
 fn getcwd(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -1718,6 +1771,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ini_restore", ini_restore),
     ("set_include_path", set_include_path),
     ("get_include_path", get_include_path),
+    ("dl", dl),
     ("gc_collect_cycles", gc_collect_cycles),
     ("gc_enabled", gc_enabled),
     ("gc_enable", gc_enable),
