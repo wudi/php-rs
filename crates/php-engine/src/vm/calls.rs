@@ -1307,6 +1307,15 @@ impl Vm {
             if own_zpp {
                 continue;
             }
+            // ZPP's NUL check runs after the coercion, before the native body
+            if crate::builtins::zpp_path_arg(func, i + 1) {
+                if let Zval::Str(s) = self.frames[idx].args[i].deref() {
+                    if s.as_bytes().contains(&0) {
+                        self.arg_value_error(i + 1, "must not contain any null bytes");
+                        return false;
+                    }
+                }
+            }
             // per-arg ZPP overrides (strtr's frameless forms, the raw-"zz"
             // hash_equals): the native side declares them, vm only applies
             let over = crate::builtins::zpp_arg_override(func, i + 1, n);

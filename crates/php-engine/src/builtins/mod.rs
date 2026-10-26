@@ -401,6 +401,27 @@ pub fn zpp_arg_override(
     Some(TypeDecl::simple(m))
 }
 
+/// Zend's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that
+/// contains a NUL byte (ext/date's five).
+pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
+    let name = func.name.as_bytes();
+    let scoped = |lc: &[u8]| {
+        func.scope
+            .is_some_and(|s| crate::class::class_by_id(s).lcname.as_bytes() == lc)
+    };
+    match argno {
+        1 if name.eq_ignore_ascii_case(b"timezone_open") => true,
+        1 if name.eq_ignore_ascii_case(b"__construct") => scoped(b"datetimezone"),
+        // createFromFormat()/date_parse_from_format() take the datetime second
+        2 if name.eq_ignore_ascii_case(b"createfromformat")
+            || name.eq_ignore_ascii_case(b"date_parse_from_format") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 /// `reflection_method_invoke` checks the abstract flag *before* its own ZPP,
 /// so the stub arginfo must not run ahead of it at all.
 pub fn zpp_skipped(func: &crate::func::Func) -> bool {
