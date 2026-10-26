@@ -66,6 +66,7 @@ pub mod zlib_ob;
 
 use std::rc::Rc;
 
+use crate::array::ZArray;
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
@@ -169,6 +170,8 @@ pub struct ExtState {
     /// `guess_timezone()`: the zone set by date_default_timezone_set() or the
     /// `date.timezone` ini entry
     pub date_timezone: Vec<u8>,
+    /// `DATEG(last_errors)`: the warnings/errors the last parse reported
+    pub date_last_errors: Option<ZArray>,
     /// `EG(persistent_list)` entries for the socket transports: every open
     /// handle to a persistent id is the same resource
     pub net_persistent: Vec<(String, Zval)>,
@@ -240,6 +243,7 @@ impl Default for ExtState {
             mb_encoding_translation: false,
             mb_outconv_enabled: false,
             date_timezone: b"UTC".to_vec(),
+            date_last_errors: None,
             net_persistent: Vec::new(),
             sockets_last_error: 0,
             wrappers: streams::BUILTIN_WRAPPERS

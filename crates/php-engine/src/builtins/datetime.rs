@@ -168,6 +168,22 @@ fn free_errors(err: *mut tl::timelib_error_container) {
     }
 }
 
+/// `update_errors_warnings`: keep the last container that actually reported
+/// something; a clean parse clears it.
+fn update_errors_warnings(vm: &mut Vm, err: *mut tl::timelib_error_container) {
+    vm.ext.date_last_errors = None;
+    if err.is_null() {
+        return;
+    }
+    let e = unsafe { &*err };
+    if e.warning_count == 0 && e.error_count == 0 {
+        return;
+    }
+    let mut a = ZArray::new();
+    error_container(vm, &mut a, err);
+    vm.ext.date_last_errors = Some(a);
+}
+
 /// `timelib_strtotime` into an owned time plus its error container.
 fn strtotime(s: &[u8]) -> Option<(TimeBox, *mut tl::timelib_error_container)> {
     let mut err: *mut tl::timelib_error_container = std::ptr::null_mut();
@@ -395,6 +411,7 @@ fn initialize_date(
         }
     };
 
+    update_errors_warnings(vm, err);
     let mut parsed = parsed;
     let had_error = err.is_null() || unsafe { (*err).error_count } > 0;
     if had_error {
@@ -1203,10 +1220,21 @@ fn this_date(vm: &mut Vm) -> Option<ZObj> {
 
 /// `DATE_CHECK_INITIALIZED`: an unconstructed object is a `DateObjectError`.
 /// `date_throw_uninitialized_error`: names the internal base class a user
-/// subclass failed to construct.
-fn uninitialized_error(vm: &mut Vm, o: &ZObj) {
-    let name = o.ce().name.to_string_lossy();
-    let mut parent = o.ce().parent.clone();
+/// subclass failed to construct. `declared` is the `date_ce_*` the call site
+/// checks against (e.g. `DateTimeInterface`), used when the object's own class
+/// is internal.
+fn uninitialized_error(vm: &mut Vm, o: &ZObj, declared: Option<&str>) {
+    let ce = o.ce();
+    let name = ce.name.to_string_lossy();
+    if ce.flags & crate::class::cflags::INTERNAL != 0 {
+        let name = declared.unwrap_or(&name);
+        vm.throw_error(
+            "DateObjectError",
+            format!("Object of type {name} has not been correctly initialized by calling parent::__construct() in its constructor"),
+        );
+        return;
+    }
+    let mut parent = ce.parent.clone();
     let mut base = None;
     while let Some(c) = parent {
         if c.flags & crate::class::cflags::INTERNAL != 0 {
@@ -1226,12 +1254,18 @@ fn uninitialized_error(vm: &mut Vm, o: &ZObj) {
 }
 
 fn check_date_init(vm: &mut Vm, o: &ZObj) -> Option<()> {
+    check_date_init_as(vm, o, None)
+}
+
+/// `DATE_CHECK_INITIALIZED(dateobj->time, ce)` where `ce` is the declared
+/// class the callee accepts; `None` keeps the object's own class name.
+fn check_date_init_as(vm: &mut Vm, o: &ZObj, declared: Option<&str>) -> Option<()> {
     if o.native(|d: &mut DateData| d.time.is_some())
         .unwrap_or(false)
     {
         return Some(());
     }
-    uninitialized_error(vm, o);
+    uninitialized_error(vm, o, declared);
     None
 }
 
@@ -1239,7 +1273,7 @@ fn check_tz_init(vm: &mut Vm, o: &ZObj) -> Option<()> {
     if o.native(|d: &mut TzData| d.zone.is_some()).unwrap_or(false) {
         return Some(());
     }
-    uninitialized_error(vm, o);
+    uninitialized_error(vm, o, Some("DateTimeZone"));
     None
 }
 
@@ -1249,7 +1283,7 @@ fn check_interval_init(vm: &mut Vm, o: &ZObj) -> Option<()> {
     {
         return Some(());
     }
-    uninitialized_error(vm, o);
+    uninitialized_error(vm, o, Some("DateInterval"));
     None
 }
 
@@ -1529,7 +1563,12 @@ fn date_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     if !initialize_from_hash(vm, &o, &a) {
-        let name = o.ce().name.to_string_lossy();
+        // the message names the internal base class, not the subclass
+        let name: &str = if is_immutable(&o.ce()) {
+            "DateTimeImmutable"
+        } else {
+            "DateTime"
+        };
         vm.throw_error(
             "Error",
             format!("Invalid serialization data for {name} object"),
@@ -1722,10 +1761,11 @@ fn date_modify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((tmp, err)) = strtotime(&modifier) else {
         return Zval::Null;
     };
+    update_errors_warnings(vm, err);
     if let Some((pos, ch, msg)) = first_error(err) {
         free_errors(err);
         let ch = if ch == 0 { b' ' } else { ch };
-        let mut m = b"DateTime::modify(): Failed to parse time string (".to_vec();
+        let mut m = format!("{}(): Failed to parse time string (", vm.current_function_name()).into_bytes();
         m.extend_from_slice(&modifier);
         m.extend_from_slice(format!(") at position {pos} (").as_bytes());
         m.push(ch);
@@ -2603,23 +2643,23 @@ fn interval_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             });
             Zval::Null
         }
-        Err(()) => {
+        Err(what) => {
             vm.throw_error(
                 "DateMalformedIntervalStringException",
-                format!("Unknown or bad format ({})", String::from_utf8_lossy(&s)),
+                format!("{what} ({})", String::from_utf8_lossy(&s)),
             );
             Zval::Null
         }
     }
 }
 
-/// `date_interval_initialize`.
-fn interval_initialize(s: &[u8]) -> Result<RelBox, ()> {
+/// `date_interval_initialize`. The error is the exception message.
+fn interval_initialize(s: &[u8]) -> Result<RelBox, &'static str> {
     let (b, e, p, _r, err) = strtointerval(s);
     let had_error = err.is_null() || unsafe { (*err).error_count } > 0;
     if had_error {
         free_errors(err);
-        return Err(());
+        return Err("Unknown or bad format");
     }
     free_errors(err);
     if !p.is_null() {
@@ -2640,7 +2680,7 @@ fn interval_initialize(s: &[u8]) -> Result<RelBox, ()> {
             if !e.is_null() {
                 drop(TimeBox::from_raw(e));
             }
-            Err(())
+            Err("Failed to parse interval")
         }
     }
 }
@@ -2907,7 +2947,8 @@ fn interval_create_from_date_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if let Some((pos, ch, msg)) = first_error(err) {
         free_errors(err);
         let ch = if ch == 0 { b' ' } else { ch };
-        let mut m = b"DateInterval::createFromDateString(): Unknown or bad format (".to_vec();
+        // zend_throw_error() adds no function-name prefix
+        let mut m = b"Unknown or bad format (".to_vec();
         m.extend_from_slice(&s);
         m.extend_from_slice(format!(") at position {pos} (").as_bytes());
         m.push(ch);
@@ -2918,7 +2959,7 @@ fn interval_create_from_date_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     free_errors(err);
     if t.t().have_date != 0 || t.t().have_time != 0 || t.t().have_zone != 0 {
-        let mut m = b"DateInterval::createFromDateString(): String '".to_vec();
+        let mut m = b"String '".to_vec();
         m.extend_from_slice(&s);
         m.extend_from_slice(b"' contains non-relative elements");
         vm.throw_error_bytes("DateMalformedIntervalStringException", &m);
@@ -2972,7 +3013,7 @@ fn period_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         period_finish(vm, &o, name, options);
         return Zval::Null;
     };
-    check_date_init(vm, &start);
+    check_date_init_as(vm, &start, Some("DateTimeInterface"));
     if vm.exception.is_some() {
         return Zval::Null;
     }
@@ -2991,7 +3032,7 @@ fn period_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let options;
     match arg(args, 2) {
         Zval::Obj(e) => {
-            check_date_init(vm, &e);
+            check_date_init_as(vm, &e, Some("DateTimeInterface"));
             if vm.exception.is_some() {
                 return Zval::Null;
             }
@@ -3386,7 +3427,7 @@ fn check_period_init(vm: &mut Vm, o: &ZObj) -> Option<()> {
     {
         return Some(());
     }
-    uninitialized_error(vm, o);
+    uninitialized_error(vm, o, None);
     None
 }
 
@@ -4101,7 +4142,7 @@ fn idate_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .map(|s| s.as_bytes().to_vec())
         .unwrap_or_default();
     if fmt.len() != 1 {
-        vm.warn("idate format is one char");
+        vm.warn("idate(): idate format is one char");
         return Zval::Bool(false);
     }
     let ts = if has_arg(args, 1) && !arg(args, 1).is_null() {
@@ -4152,7 +4193,7 @@ fn idate_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         b'Z' => off.offset,
         b'U' => t.sse,
         _ => {
-            vm.warn("Unrecognized date format token");
+            vm.warn("idate(): Unrecognized date format token");
             return Zval::Bool(false);
         }
     };
@@ -4424,9 +4465,11 @@ fn timezone_location_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     location_of(vm, &o)
 }
 
-fn date_get_last_errors_fn(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    // shortcut: DATE_LAST_ERRORS is not tracked yet, so nothing is reported
-    Zval::Bool(false)
+fn date_get_last_errors_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    match &vm.ext.date_last_errors {
+        Some(a) => Zval::arr(a.clone()),
+        None => Zval::Bool(false),
+    }
 }
 
 fn timezone_name_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
