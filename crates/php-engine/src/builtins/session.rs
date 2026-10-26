@@ -1764,6 +1764,14 @@ fn call_handler(vm: &mut Vm, cb: &Zval, args: Vec<Zval>) -> Option<Zval> {
     }
     vm.ext.session.in_save_handler = true;
     let r = vm.call_value(cb, args);
+    if vm.main_finished && vm.ext.session.rshutdown_done && vm.exception.is_some() {
+        // at request shutdown EG(current_execute_data) is NULL, so a throw
+        // reports the fatal and bails out of ps_call_handler before it clears
+        // the flag (zend_exceptions.c:217); the close then warns about recursion
+        vm.uncaught_exception();
+        vm.bailout = true;
+        return None;
+    }
     vm.ext.session.in_save_handler = false;
     match r {
         Some(Zval::Undef) | None => None,
@@ -2207,6 +2215,11 @@ fn save_current_state(vm: &mut Vm, write: bool) {
                 None => ret = handler_write(vm, id.as_bytes(), b""),
             }
         }
+        if vm.bailout {
+            // a fatal error in the handler longjmps out of the C function,
+            // past the write-failure warning and the close
+            return;
+        }
         // a die()/exit in the handler bails out of the C function, so no
         // warning is reached
         if !ret && vm.exception.is_none() && !vm.exiting && !vm.bailout {
@@ -2518,6 +2531,9 @@ pub fn rshutdown(vm: &mut Vm) {
     vm.ext.session.error_prefix = Some("PHP Request Shutdown");
     if vm.ext.session.status == Status::Active {
         session_flush(vm, true);
+        // the zend_try around the flush catches a handler's fatal error
+        // (session.c:2916), so shutdown continues and the close below runs
+        vm.bailout = false;
     }
     rshutdown_globals(vm);
     vm.ext.session.mod_user_names = UserNames::default();
