@@ -1929,13 +1929,27 @@ impl Vm {
         suppress: bool,
         fi: usize,
     ) -> Option<Rc<ClassEntry>> {
+        let scope = self.scope_of(fi);
+        self.callable_class_in(name, suppress, scope, fi)
+    }
+
+    /// `zend_is_callable_check_class` with an explicit scope: an array
+    /// callable's member ("parent::m") resolves against the first member's
+    /// class, not the caller's.
+    fn callable_class_in(
+        &mut self,
+        name: &ZStr,
+        suppress: bool,
+        scope: Option<Rc<ClassEntry>>,
+        fi: usize,
+    ) -> Option<Rc<ClassEntry>> {
         let what = match name.as_bytes().to_ascii_lowercase().as_slice() {
             b"self" => "self",
             b"parent" => "parent",
             b"static" => "static",
             _ => return self.find_class(name),
         };
-        let scope = self.scope_of(fi)?;
+        let scope = scope?;
         if !suppress {
             self.error(
                 crate::vm::E::DEPRECATED,

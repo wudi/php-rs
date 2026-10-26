@@ -261,6 +261,40 @@ impl Vm {
         }
     }
 
+    /// `php_log_err_with_severity` (main.c:922): the `error_log` file gets a
+    /// `[d-M-Y H:i:s e] ` prefix, else the CLI writes to stderr.
+    pub fn log_err(&mut self, msg: &[u8]) {
+        let path = self.ini.get(b"error_log".as_slice()).cloned();
+        match path {
+            Some(p) if !p.is_empty() => {
+                let stamp = crate::builtins::datetime::format_local(
+                    b"d-M-Y H:i:s e",
+                    crate::builtins::datetime::now_secs(),
+                    &self.ext.date_timezone,
+                );
+                let mut line = Vec::new();
+                line.push(b'[');
+                line.extend_from_slice(&stamp);
+                line.extend_from_slice(b"] ");
+                line.extend_from_slice(msg);
+                line.push(b'\n');
+                let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(
+                    std::path::Path::new(&String::from_utf8_lossy(&p).into_owned()),
+                ) {
+                    Ok(f) => f,
+                    Err(_) => return,
+                };
+                use std::io::Write;
+                let _ = f.write_all(&line);
+            }
+            _ => {
+                let mut line = msg.to_vec();
+                line.push(b'\n');
+                super::output::stderr_write(&line);
+            }
+        }
+    }
+
     /// Stop the request after a fatal error.
     pub fn fatal_bailout(&mut self) {
         self.exit_status = 255;
