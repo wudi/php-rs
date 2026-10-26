@@ -1573,6 +1573,12 @@ impl<'e> Compiler<'e> {
         if Self::is_call(e) {
             return self.compile_expr(e);
         }
+        // `$this` has no variable slot: Zend emits FETCH_THIS for BP_VAR_W too,
+        // and only assignment targets are rejected (is_this_fetch)
+        if matches!(&e.kind, ExprKind::Var(n) if n == b"this") {
+            let t = self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused);
+            return Ok(self.emit_tmp(Opcode::MakeRef, t, Operand::Unused));
+        }
         let mut d = Vec::new();
         let t = self.compile_write_target(e, &mut d)?;
         let p = self.target_to_path(t, &mut d);

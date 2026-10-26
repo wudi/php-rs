@@ -483,6 +483,21 @@ impl Vm {
             } => {
                 let scope = self.scope_of(fi);
                 loop {
+                    if *pos >= keys.len() {
+                        // Zend iterates the live property table: properties
+                        // added by the body are visited after the ones present
+                        // at FE_RESET
+                        let live = self.visible_prop_names(obj, scope.as_ref());
+                        let before = keys.len();
+                        for n in live {
+                            if !keys.contains(&n) {
+                                keys.push(n);
+                            }
+                        }
+                        if keys.len() == before {
+                            return None;
+                        }
+                    }
                     let name = keys.get(*pos)?.clone();
                     *pos += 1;
                     // skip properties removed since the iteration started
