@@ -362,7 +362,10 @@ fn strtol10(v: &[u8]) -> (i64, bool) {
 /// digits as the radix allows. Trailing garbage is ignored; overflow saturates
 /// and reports ERANGE.
 fn strtol_c(v: &[u8], radix: i64) -> (i64, bool) {
-    let start = v.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(v.len());
+    let start = v
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .unwrap_or(v.len());
     let b = &v[start..];
     let (neg, b) = match b.first() {
         Some(b'-') => (true, &b[1..]),
@@ -1923,6 +1926,16 @@ fn user_update_timestamp(vm: &mut Vm, key: &[u8], val: &[u8]) -> bool {
     verify_bool(vm, r.as_ref())
 }
 
+/// The `s_validate_sid` slot: `files` always has one, `user` only when the
+/// userland handler defined validateId (session.c:2427).
+fn has_validate_sid(vm: &Vm) -> bool {
+    match vm.ext.session.save_handler {
+        Some(Handler::Files) => true,
+        Some(Handler::User) => !vm.ext.session.mod_user_names.validate_sid.is_undef(),
+        None => false,
+    }
+}
+
 /// The `s_update_timestamp` slot: only `user` overrides the dummy.
 fn has_update_timestamp(vm: &Vm) -> bool {
     vm.ext.session.save_handler == Some(Handler::User)
@@ -2138,6 +2151,7 @@ fn initialize(vm: &mut Vm) -> bool {
         }
     }
     if !reset_id(vm) {
+        // php_session_initialize's caller resets to NONE and drops the id
         session_abort(vm);
         return false;
     }
@@ -2362,6 +2376,7 @@ fn session_start_run(vm: &mut Vm) -> bool {
         vm.ext.session.id = None;
         return false;
     }
+    vm.ext.session.send_cookie = false;
     true
 }
 
@@ -2651,29 +2666,24 @@ fn session_create_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         id.extend_from_slice(prefix.as_bytes());
     }
+    let mut new_id = None;
     if !vm.ext.session.in_save_handler && vm.ext.session.status == Status::Active {
         let mut limit = 3;
-        loop {
-            let Some(new_id) = handler_create_sid(vm) else {
+        // a collision retries at most three times; running out leaves no id
+        while limit > 0 {
+            limit -= 1;
+            let Some(candidate) = handler_create_sid(vm) else {
                 break;
             };
-            if !has_update_timestamp(vm) {
-                id.extend_from_slice(new_id.as_bytes());
-                return Zval::Str(ZStr::from(id));
+            if !has_validate_sid(vm) || !handler_validate_sid(vm, candidate.as_bytes()) {
+                new_id = Some(candidate);
+                break;
             }
-            if handler_validate_sid(vm, new_id.as_bytes()) {
-                limit -= 1;
-                if limit == 0 {
-                    id.extend_from_slice(new_id.as_bytes());
-                    return Zval::Str(ZStr::from(id));
-                }
-                continue;
-            }
-            id.extend_from_slice(new_id.as_bytes());
-            return Zval::Str(ZStr::from(id));
         }
+    } else {
+        new_id = create_id(vm);
     }
-    match create_id(vm) {
+    match new_id {
         Some(new_id) => {
             id.extend_from_slice(new_id.as_bytes());
             Zval::Str(ZStr::from(id))
@@ -2762,7 +2772,7 @@ fn session_regenerate_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     vm.ext.session.id = Some(new_id.clone());
-    if vm.ext.session.use_strict_mode && has_update_timestamp(vm) {
+    if vm.ext.session.use_strict_mode && has_validate_sid(vm) {
         let mut limit = 3;
         let mut cur = new_id;
         while limit > 0 && handler_validate_sid(vm, cur.as_bytes()) {
