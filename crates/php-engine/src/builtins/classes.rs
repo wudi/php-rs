@@ -361,7 +361,7 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
         if !_empty {
             return Some(!v.deref().is_null());
         }
-        return Some(crate::vm::ops::truthy(&v));
+        return Some(!crate::vm::ops::truthy(&v));
     }
     if let Some(r) = super::spl_array::has_property(vm, o, _name, _empty, false) {
         return Some(r);

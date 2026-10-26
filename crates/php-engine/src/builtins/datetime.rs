@@ -667,8 +667,9 @@ pub(crate) fn date_format(fmt: &[u8], t: &tl::timelib_time, localtime: bool) -> 
                 out.push(if leap { b'1' } else { b'0' });
             }
             b'y' => out.extend_from_slice(format!("{:02}", y % 100).as_bytes()),
+            // php_date_llabs: wraps for INT64_MIN, so the sign is printed twice
             b'Y' => out.extend_from_slice(
-                format!("{}{:04}", if y < 0 { "-" } else { "" }, y.abs()).as_bytes(),
+                format!("{}{:04}", if y < 0 { "-" } else { "" }, y.unsigned_abs()).as_bytes(),
             ),
             b'x' => out.extend_from_slice(
                 format!(
@@ -680,12 +681,12 @@ pub(crate) fn date_format(fmt: &[u8], t: &tl::timelib_time, localtime: bool) -> 
                     } else {
                         ""
                     },
-                    y.abs()
+                    y.unsigned_abs()
                 )
                 .as_bytes(),
             ),
             b'X' => out.extend_from_slice(
-                format!("{}{:04}", if y < 0 { "-" } else { "+" }, y.abs()).as_bytes(),
+                format!("{}{:04}", if y < 0 { "-" } else { "+" }, y.unsigned_abs()).as_bytes(),
             ),
             b'a' => out.extend_from_slice(if h >= 12 { b"pm" } else { b"am" }),
             b'A' => out.extend_from_slice(if h >= 12 { b"PM" } else { b"AM" }),
@@ -1201,6 +1202,12 @@ pub fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
                 }
             };
             Some(if same { 0 } else { 1 })
+        }
+        // `date_interval_compare_objects`: P1M and P30D have no defined order,
+        // so intervals are never comparable (ZEND_UNCOMPARABLE is 1)
+        (false, false) if is_interval(x) && is_interval(y) => {
+            vm.warn("Cannot compare DateInterval objects");
+            Some(1)
         }
         _ => None,
     }
@@ -1979,19 +1986,10 @@ fn date_add_sub(vm: &mut Vm, args: &mut [Zval], sub: bool) -> Zval {
         _ => false,
     };
     if sub && (rel.r().have_weekday_relative != 0 || rel.r().have_special_relative != 0) {
-        // DateTime::sub() turns this warning into a DateInvalidOperationException
         let msg = "Only non-special relative time specifications are supported for subtraction";
-        if is_immutable(&o.ce()) {
-            vm.throw_error(
-                "DateInvalidOperationException",
-                format!("DateTimeImmutable::sub(): {msg}"),
-            );
-        } else {
-            vm.throw_error(
-                "DateInvalidOperationException",
-                format!("DateTime::sub(): {msg}"),
-            );
-        }
+        // DateTime::sub()/DateTimeImmutable::sub() install EH_THROW
+        let name = vm.current_function_name();
+        vm.throw_error("DateInvalidOperationException", format!("{name}(): {msg}"));
         return Zval::Null;
     }
     let immutable = is_immutable(&o.ce());
@@ -2938,7 +2936,8 @@ fn interval_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) {
     r.i = long(b"i", -1);
     r.s = long(b"s", -1);
     if let Some(v) = a.get_str(b"f") {
-        r.us = (crate::vm::ops::to_double(v) * 1_000_000.0) as i64;
+        // `zend_dval_to_lval` warns and wraps when the value is out of range
+        r.us = vm.dval_to_lval(crate::vm::ops::to_double(v) * 1_000_000.0);
     }
     r.weekday = long(b"weekday", -1) as c_int;
     r.weekday_behavior = long(b"weekday_behavior", -1) as c_int;
@@ -4902,6 +4901,14 @@ fn date_sub_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         check_interval_init(vm, &iv);
         return Zval::Null;
     };
+    // php_date_sub has no EH_THROW, so date_sub() only warns
+    let r = rel.r();
+    if r.have_weekday_relative != 0 || r.have_special_relative != 0 {
+        vm.warn(
+            "date_sub(): Only non-special relative time specifications are supported for subtraction",
+        );
+        return Zval::Obj(o);
+    }
     let wall = interval_wall(&iv);
     let Some(mut t) = time_of(&o) else {
         return Zval::Null;
