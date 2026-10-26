@@ -264,6 +264,8 @@ pub struct ServerRequest {
     /// `SG(request_info).auth_user`/`auth_password` from `Authorization: Basic`
     pub auth_user: Option<Vec<u8>>,
     pub auth_password: Option<Vec<u8>>,
+    /// `SG(request_info).auth_digest` from `Authorization: Digest`
+    pub auth_digest: Option<Vec<u8>>,
 }
 
 pub struct Vm {
@@ -942,7 +944,17 @@ impl Vm {
     /// the script's return value when `want_retval`.
     fn execute_main_source(&mut self, src: &[u8], abs: &str, want_retval: bool) -> Option<Zval> {
         // a second script in the same request (the cli-server router followed
-        // by its target) starts a fresh main frame
+        // by its target): the finished router frame leaves its symbol table
+        // behind, and the target attaches to it by name
+        // (zend_attach_symbol_table)
+        let carried = match self.frames.last() {
+            Some(f) if f.flags & fflags::MAIN != 0 => {
+                let syms = self.frame_symbols(0);
+                self.frames.clear();
+                Some(syms)
+            }
+            _ => None,
+        };
         self.main_finished = false;
         self.main_file = ZStr::from(abs.to_string());
         self.included.insert(ZStr::from(abs.to_string()));
@@ -967,11 +979,16 @@ impl Vm {
                     hook: None,
                     statics: Default::default(),
                 });
-                let mut f = Frame::new(main, Some(oa));
+                let mut f = Frame::new(main, Some(oa.clone()));
                 f.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(f);
-                self.init_superglobals();
-                self.create_jit_globals();
+                match carried {
+                    Some(syms) => self.attach_symbols(syms),
+                    None => {
+                        self.init_superglobals();
+                        self.create_jit_globals();
+                    }
+                }
                 // the engine's own footprint (compiler, stub tables, globals)
                 // is outside the counter, as Zend's persistent allocations are
                 crate::mem::calibrate();
@@ -1021,6 +1038,21 @@ impl Vm {
         }
         let display = crate::vm::calls::callable_name(&cb);
         self.ob_start(Some(cb), 0, 112, display);
+    }
+
+    /// `zend_attach_symbol_table`: a main script's CVs take the value of the
+    /// same-named global, and the rest stay in the symbol table.
+    fn attach_symbols(&mut self, syms: ZArray) {
+        for (k, v) in syms.iter() {
+            let name = match k {
+                crate::array::Key::Str(s) => s.as_bytes().to_vec(),
+                crate::array::Key::Int(_) => continue,
+            };
+            let slot = self.var_slot(0, &name);
+            if slot.is_undef() {
+                *slot = v.clone();
+            }
+        }
     }
 
     /// php_hash_environment / php_register_server_variables for the CLI.
@@ -1159,7 +1191,14 @@ impl Vm {
     /// The `cli-server` half of `php_hash_environment`: `$_SERVER` comes from
     /// the SAPI, `$_GET` from the query string, `$_POST` from the body and
     /// `$_COOKIE` from the `Cookie` header, all gated on `variables_order`.
-    fn init_request_superglobals(&mut self, s: bool, g: bool, p: bool, c: bool, req: ServerRequest) {
+    fn init_request_superglobals(
+        &mut self,
+        s: bool,
+        g: bool,
+        p: bool,
+        c: bool,
+        req: ServerRequest,
+    ) {
         use crate::array::Key;
         let mut server = ZArray::new();
         if s {
@@ -1167,10 +1206,22 @@ impl Vm {
                 server.set(Key::from_bytes(k), Zval::Str(ZStr::from_slice(v)));
             }
             if let Some(u) = &req.auth_user {
-                server.set(Key::from_bytes(b"PHP_AUTH_USER"), Zval::Str(ZStr::from_slice(u)));
+                server.set(
+                    Key::from_bytes(b"PHP_AUTH_USER"),
+                    Zval::Str(ZStr::from_slice(u)),
+                );
             }
             if let Some(pw) = &req.auth_password {
-                server.set(Key::from_bytes(b"PHP_AUTH_PW"), Zval::Str(ZStr::from_slice(pw)));
+                server.set(
+                    Key::from_bytes(b"PHP_AUTH_PW"),
+                    Zval::Str(ZStr::from_slice(pw)),
+                );
+            }
+            if let Some(d) = &req.auth_digest {
+                server.set(
+                    Key::from_bytes(b"PHP_AUTH_DIGEST"),
+                    Zval::Str(ZStr::from_slice(d)),
+                );
             }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1188,7 +1239,13 @@ impl Vm {
             for (name, val) in &req.headers {
                 let mut key: Vec<u8> = name
                     .iter()
-                    .map(|c| if *c == b'-' { b'_' } else { c.to_ascii_uppercase() })
+                    .map(|c| {
+                        if *c == b'-' {
+                            b'_'
+                        } else {
+                            c.to_ascii_uppercase()
+                        }
+                    })
                     .collect();
                 let plain = key == b"CONTENT_TYPE" || key == b"CONTENT_LENGTH";
                 if plain {
@@ -1229,6 +1286,7 @@ impl Vm {
             }
         }
         let mut post = ZArray::new();
+        let mut files = ZArray::new();
         let method = self.request_method.clone();
         if p && method.eq_ignore_ascii_case(b"POST") && !self.headers_sent {
             let ct = req
@@ -1237,13 +1295,18 @@ impl Vm {
                 .find(|(k, _)| k == b"content-type")
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
-            if ct
+            let kind = ct
                 .split(|&b| b == b';')
                 .next()
-                .is_some_and(|m| m.trim_ascii().eq_ignore_ascii_case(b"application/x-www-form-urlencoded"))
-            {
-                let body = req.body.clone();
+                .map(|m| m.trim_ascii().to_ascii_lowercase())
+                .unwrap_or_default();
+            let body = req.body.clone();
+            if kind == b"application/x-www-form-urlencoded" {
                 crate::builtins::string::handle_post_urlencoded(self, &body, &mut post);
+            } else if kind == b"multipart/form-data" {
+                crate::builtins::string::handle_post_multipart(
+                    self, &ct, &body, &mut post, &mut files,
+                );
             }
         }
         let mut request = ZArray::new();
@@ -1252,7 +1315,12 @@ impl Vm {
             .get(b"request_order".as_slice())
             .map(|v| v.to_vec())
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| self.ini.get(b"variables_order".as_slice()).map(|v| v.to_vec()).unwrap_or_else(|| b"EGPCS".to_vec()));
+            .unwrap_or_else(|| {
+                self.ini
+                    .get(b"variables_order".as_slice())
+                    .map(|v| v.to_vec())
+                    .unwrap_or_else(|| b"EGPCS".to_vec())
+            });
         let mut done = [false; 3];
         for ch in order {
             let (src, slot) = match ch.to_ascii_uppercase() {
@@ -1268,6 +1336,7 @@ impl Vm {
         }
         *self.var_slot(0, b"_GET") = Zval::arr(get);
         *self.var_slot(0, b"_POST") = Zval::arr(post);
+        *self.var_slot(0, b"_FILES") = Zval::arr(files);
         *self.var_slot(0, b"_COOKIE") = Zval::arr(cookie);
         *self.var_slot(0, b"_REQUEST") = Zval::arr(request);
         *self.var_slot(0, b"_SERVER") = if s {
@@ -1717,9 +1786,7 @@ fn strip_shebang(src: Vec<u8>) -> Vec<u8> {
 fn merge_autoglobal(dest: &mut ZArray, src: &ZArray) {
     for (k, v) in src.iter() {
         match (dest.get_mut(k), v.deref()) {
-            (Some(Zval::Arr(d)), Zval::Arr(s)) => {
-                merge_autoglobal(std::rc::Rc::make_mut(d), &s)
-            }
+            (Some(Zval::Arr(d)), Zval::Arr(s)) => merge_autoglobal(std::rc::Rc::make_mut(d), &s),
             _ => {
                 dest.set(k.clone(), v.clone());
             }

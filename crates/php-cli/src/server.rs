@@ -10,9 +10,9 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use php_engine::zval::ZStr;
 use php_engine::{ServerRequest, Vm};
 
 /// `php_cli_server_parse_addr`: `host:port`, or `[v6addr]:port`.
@@ -37,8 +37,10 @@ pub struct Request {
     method: String,
     /// the raw request target, `REQUEST_URI`
     uri: Vec<u8>,
-    /// the normalized path (`normalize_vpath`), `SCRIPT_NAME`'s base
-    vpath: Vec<u8>,
+    /// the normalized path (`normalize_vpath`), `SCRIPT_NAME`'s base. `None`
+    /// when the target is an absolute URI without a path, where the reference
+    /// leaves `request.vpath` NULL.
+    vpath: Option<Vec<u8>>,
     query_string: Vec<u8>,
     /// lowercased name => value, duplicates joined with ", " (`set-cookie` apart)
     headers: Vec<(Vec<u8>, Vec<u8>)>,
@@ -107,11 +109,13 @@ fn normalize_vpath(path: &[u8]) -> Vec<u8> {
 /// Returns (vpath, path_translated, path_info).
 fn translate_vpath(
     docroot: &[u8],
-    vpath: &[u8],
-) -> (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>) {
+    vpath: Option<&[u8]>,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) {
     const INDEX_FILES: [&[u8]; 2] = [b"index.php", b"index.html"];
     let mut buf = docroot.to_vec();
-    if !vpath.is_empty() {
+    if let Some(vpath) = vpath
+        && !vpath.is_empty()
+    {
         if !vpath.starts_with(b"/") {
             buf.push(b'/');
         }
@@ -146,8 +150,10 @@ fn translate_vpath(
                         buf = cand;
                         q = buf.len();
                     }
-                    // a directory without an index file: no translation
-                    None => return (vpath.to_vec(), None, None),
+                    // a directory without an index file: no translation, and
+                    // `request->vpath` keeps whatever it was (NULL for a
+                    // target that had no path at all)
+                    None => return (vpath.map(<[u8]>::to_vec), None, None),
                 }
             }
             break;
@@ -162,7 +168,11 @@ fn translate_vpath(
         prev_path = Some(buf[split..p.min(buf.len())].to_vec());
         q = split;
     }
-    (buf[docroot.len()..q].to_vec(), Some(buf[..q].to_vec()), prev_path)
+    (
+        Some(buf[docroot.len()..q].to_vec()),
+        Some(buf[..q].to_vec()),
+        prev_path,
+    )
 }
 
 fn ext_of(vpath: &[u8]) -> (usize, usize) {
@@ -229,7 +239,9 @@ fn status_string(code: i64) -> &'static str {
 /// `get_template_string`: the error page body templates.
 fn error_template(code: i64) -> &'static str {
     match code {
-        400 => "<h1>%s</h1><p>Your browser sent a request that this server could not understand.</p>",
+        400 => {
+            "<h1>%s</h1><p>Your browser sent a request that this server could not understand.</p>"
+        }
         404 => {
             "<h1>%s</h1><p>The requested resource <code class=\"url\">%s</code> was not found on this server.</p>"
         }
@@ -259,11 +271,11 @@ fn escape_html(s: &[u8]) -> String {
                         (!d.is_empty() && r[d.len()..].starts_with(';')).then(|| d.len() + 2)
                     })
                     .or_else(|| {
-                        let word: String =
-                            rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
-                        rest[word.len()..]
-                            .starts_with(';')
-                            .then(|| word.len() + 1)
+                        let word: String = rest
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric())
+                            .collect();
+                        rest[word.len()..].starts_with(';').then(|| word.len() + 1)
                     });
                 match entity {
                     Some(n) => {
@@ -373,49 +385,158 @@ impl Server {
         )
     }
 
-    /// Accept and serve requests until the process is killed. The reference
-    /// polls in a loop; here one connection is handled to completion at a time.
+    /// Accept and serve requests. The reference polls every client socket and
+    /// serves whoever is ready; a client that connects and stays silent (the
+    /// test harness opens one to check the port) must not block the others.
     pub fn run(&self) {
-        for stream in self.listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let Ok(peer) = stream.peer_addr() else {
+        // SIGINT/SIGTERM end the loop, like php_cli_server_sigint_handler; the
+        // default action would kill us mid-write, and proc_terminate() sends
+        // SIGTERM. sa_flags = 0: SA_RESTART would restart poll() forever and
+        // the flag below would never be read.
+        static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        extern "C" fn stop(_: libc::c_int) {
+            RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = stop as *const () as libc::sighandler_t;
+            sa.sa_flags = 0;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        }
+        let _ = self.listener.set_nonblocking(true);
+        let listen_fd = self.listener.as_raw_fd();
+        let mut clients: Vec<Client> = Vec::new();
+        while RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut fds: Vec<libc::pollfd> = Vec::with_capacity(clients.len() + 1);
+            fds.push(libc::pollfd {
+                fd: listen_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for c in &clients {
+                fds.push(libc::pollfd {
+                    fd: c.stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            // the event loop polls with a 1s timeout, so a signal is noticed
+            // even when nothing connects (php_cli_server_do_event_loop)
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+            if n < 0 {
                 continue;
-            };
-            let addr = format!("[{}]:{}", peer.ip(), peer.port());
-            logf(&format!("{addr} Accepted"));
-            let _ = self.handle(stream, &addr);
-            logf(&format!("{addr} Closing"));
+            }
+            if fds[0].revents != 0 {
+                self.accept_all(&mut clients);
+            }
+            // a client that is ready is served to completion, so walk backwards
+            // and swap_remove (the reference serves one at a time too)
+            for i in (1..fds.len()).rev() {
+                if fds[i].revents == 0 {
+                    continue;
+                }
+                let idx = i - 1;
+                if self.serve(&mut clients[idx]) {
+                    clients.swap_remove(idx);
+                }
+            }
         }
     }
 
-    fn handle(&self, mut stream: TcpStream, addr: &str) -> std::io::Result<()> {
-        let Some(req) = read_request(&mut stream)? else {
-            return Ok(());
+    fn accept_all(&self, clients: &mut Vec<Client>) {
+        while let Ok((stream, peer)) = self.listener.accept() {
+            let _ = stream.set_nonblocking(true);
+            let addr = format!("[{}]:{}", peer.ip(), peer.port());
+            logf(&format!("{addr} Accepted"));
+            clients.push(Client {
+                stream,
+                addr,
+                buf: Vec::new(),
+            });
+        }
+    }
+
+    /// Read what is available from one client and, once its request is
+    /// complete, answer it. `true` means the connection is done.
+    fn serve(&self, c: &mut Client) -> bool {
+        let mut chunk = [0u8; RECV_BUFFER - 1];
+        loop {
+            match c.stream.read(&mut chunk) {
+                Ok(0) => {
+                    // the reference tells an idle preconnection from a
+                    // truncated request (php_cli_server_client_read_request)
+                    if c.buf.is_empty() {
+                        logf(&format!(
+                            "{} Closed without sending a request; it was probably \
+                             just an unused speculative preconnection",
+                            c.addr
+                        ));
+                    } else {
+                        logf(&format!("{} Invalid request (Unexpected EOF)", c.addr));
+                    }
+                    return true;
+                }
+                Ok(n) => {
+                    c.buf.extend_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return true,
+            }
+        }
+        let req = match parse_request(&c.buf) {
+            Parse::NeedMore => return false,
+            Parse::Bad => {
+                logf(&format!(
+                    "{} Invalid request (Malformed HTTP request)",
+                    c.addr
+                ));
+                return true;
+            }
+            Parse::Done(req) => req,
         };
         logf(&format!(
-            "{addr} [{}]: {} {}",
+            "{} [{}]: {} {}",
+            c.addr,
             response_log_status(&req),
             req.method,
             String::from_utf8_lossy(&req.uri)
         ));
-        let resp = self.dispatch(&req, addr);
-        let mut out = resp;
-        stream.write_all(&out)?;
-        stream.flush()?;
-        out.clear();
-        let _ = req.keep_alive();
-        Ok(())
+        let resp = self.dispatch(&req, &c.addr);
+        let _ = c.stream.set_nonblocking(false);
+        let _ = c.stream.write_all(&resp);
+        let _ = c.stream.flush();
+        logf(&format!("{} Closing", c.addr));
+        true
     }
 
     fn dispatch(&self, req: &Request, addr: &str) -> Vec<u8> {
-        let (vpath, translated, path_info) = translate_vpath(&self.docroot, &req.vpath);
+        // php_http_parser maps an unknown method to PHP_HTTP_NOT_IMPLEMENTED
+        if !KNOWN_METHODS.contains(&req.method.as_str()) {
+            return error_page(req, 501, None);
+        }
+        let (vpath, translated, path_info) = translate_vpath(&self.docroot, req.vpath.as_deref());
         // `php_cli_server_dispatch` tests the extension of the translated
-        // vpath, before the router runs
-        let (ext_at, ext_len) = ext_of(&vpath);
-        let is_static =
-            ext_len != 3 || !vpath[ext_at..].eq_ignore_ascii_case(b"php") || translated.is_none();
-        let mut vm =
-            self.request_vm(req, addr, &vpath, translated.as_deref(), path_info.as_deref());
+        // vpath, before the router runs; a request with no path has no
+        // extension, so it is static
+        let is_static = match &vpath {
+            Some(v) => {
+                let (ext_at, ext_len) = ext_of(v);
+                ext_len != 3 || !v[ext_at..].eq_ignore_ascii_case(b"php") || translated.is_none()
+            }
+            None => true,
+        };
+        let mut vm = self.request_vm(
+            req,
+            addr,
+            vpath.as_deref(),
+            translated.as_deref(),
+            path_info.as_deref(),
+        );
         vm.sapi_header_keep = true;
         let mut out = Vec::new();
         let mut headers_done = false;
@@ -423,12 +544,10 @@ impl Server {
             let decline = self.run_router(&mut vm, router);
             // the router's writes go out at once, taking the headers with them
             if vm.headers_sent {
-                out.extend_from_slice(&finish(
-                    &mut vm,
-                    req.method == "HEAD",
-                    req.protocol,
-                    false,
-                ));
+                out.extend_from_slice(&finish(&mut vm, req.method == "HEAD", req.protocol, false));
+                // take_output handed the buffer back to stdout; the rest of
+                // the request keeps writing into the response
+                vm.capture_output();
                 headers_done = true;
             }
             if !decline {
@@ -475,6 +594,9 @@ impl Server {
         let path = String::from_utf8_lossy(path).into_owned();
         vm.run_main_in_request(&path);
         vm.shutdown();
+        if vm.response_code == 304 {
+            vm.send_default_content_type = false;
+        }
         finish(vm, req.method == "HEAD", req.protocol, headers_done)
     }
 
@@ -484,7 +606,7 @@ impl Server {
         &self,
         req: &Request,
         addr: &str,
-        vpath: &[u8],
+        vpath: Option<&[u8]>,
         translated: Option<&[u8]>,
         path_info: Option<&[u8]>,
     ) -> Vm {
@@ -531,7 +653,10 @@ impl Server {
         push(b"SERVER_PORT", self.port.to_string().as_bytes());
         push(b"REQUEST_URI", &req.uri);
         push(b"REQUEST_METHOD", req.method.as_bytes());
-        push(b"SCRIPT_NAME", vpath);
+        // a NULL request.vpath registers neither SCRIPT_NAME nor PHP_SELF
+        if let Some(vpath) = vpath {
+            push(b"SCRIPT_NAME", vpath);
+        }
         match (translated, &self.router) {
             (Some(t), _) => push(b"SCRIPT_FILENAME", t),
             (None, Some(r)) => push(b"SCRIPT_FILENAME", r.as_bytes()),
@@ -540,14 +665,20 @@ impl Server {
         if let Some(info) = path_info {
             push(b"PATH_INFO", info);
         }
-        let mut self_path = vpath.to_vec();
-        if let Some(info) = path_info {
-            self_path.extend_from_slice(info);
+        if let Some(vpath) = vpath {
+            let mut self_path = vpath.to_vec();
+            if let Some(info) = path_info {
+                self_path.extend_from_slice(info);
+            }
+            push(b"PHP_SELF", &self_path);
         }
-        push(b"PHP_SELF", &self_path);
-        let (auth_user, auth_password) = match req.header(b"authorization") {
-            Some(v) => handle_auth_data(v),
-            None => (None, None),
+        let auth = req.header(b"authorization").unwrap_or_default();
+        let (auth_user, auth_password) = handle_auth_data(auth);
+        // php_handle_auth_data keeps the raw parameters of a Digest header
+        let auth_digest = if auth.len() > 7 && auth[..7].eq_ignore_ascii_case(b"Digest ") {
+            Some(auth[7..].to_vec())
+        } else {
+            None
         };
         vm.server_request = Some(ServerRequest {
             server,
@@ -557,6 +688,7 @@ impl Server {
             body: req.body.clone(),
             auth_user,
             auth_password,
+            auth_digest,
         });
         vm
     }
@@ -588,7 +720,13 @@ impl Server {
         let mime = mime_type(&path[ext_at..ext_at + ext_len]);
         let mut out = Vec::new();
         out.extend_from_slice(
-            format!("HTTP/1.{} {} {}\r\n", req.protocol % 100, 200, status_string(200)).as_bytes(),
+            format!(
+                "HTTP/1.{} {} {}\r\n",
+                req.protocol % 100,
+                200,
+                status_string(200)
+            )
+            .as_bytes(),
         );
         append_essential_headers(&mut out, req);
         out.extend_from_slice(format!("Date: {}\r\n", http_date()).as_bytes());
@@ -626,6 +764,10 @@ fn response_log_status(req: &Request) -> i64 {
 /// raw parameters.
 fn handle_auth_data(v: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let lower = v.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix(b"digest ") {
+        let _ = rest;
+        return (None, None);
+    }
     if let Some(rest) = lower.strip_prefix(b"basic ") {
         let decoded = php_engine::builtins::hash::base64_decode(
             v[v.len() - rest.len()..].trim_ascii(),
@@ -640,117 +782,201 @@ fn handle_auth_data(v: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     (None, None)
 }
 
-/// Read one request off the socket. `None` means the peer went away without
-/// sending one (the speculative preconnection the reference logs about).
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 16384];
-    loop {
-        // the header block ends at the first blank line
-        if let Some(end) = find_head_end(&buf) {
-            let head = &buf[..end];
-            let mut lines = head.split(|&c| c == b'\n').map(|l| {
-                let l = l.strip_suffix(b"\r").unwrap_or(l);
-                l
-            });
-            let Some(request_line) = lines.next() else {
-                return Ok(None);
-            };
-            let parts: Vec<&[u8]> = request_line.split(|&c| c == b' ').collect();
-            if parts.len() < 3 {
-                return Ok(None);
-            }
-            let method = String::from_utf8_lossy(parts[0]).into_owned();
-            let target = parts[1];
-            // php_http_parser: http_major * 100 + http_minor
-            let protocol = match parts[2] {
-                b"HTTP/1.0" => 100,
-                b"HTTP/1.1" => 101,
-                b"HTTP/0.9" => 9,
-                _ => return Ok(None),
-            };
-            // on_path/on_query_string: the path is up to '?', the rest is the query
-            let (raw_path, query) = match target.iter().position(|&c| c == b'?') {
-                Some(i) => (&target[..i], &target[i + 1..]),
-                None => (target, &b""[..]),
-            };
-            let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-            let mut original: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-            for line in lines {
-                if line.is_empty() {
-                    continue;
-                }
-                let Some(colon) = line.iter().position(|&c| c == b':') else {
-                    continue;
-                };
-                let name = &line[..colon];
-                let value = line[colon + 1..]
-                    .iter()
-                    .position(|&c| c != b' ' && c != b'\t')
-                    .map_or(&b""[..], |i| &line[colon + 1 + i..]);
-                let lc = name.to_ascii_lowercase();
-                let with_comma = lc != b"set-cookie";
-                match headers.iter_mut().find(|(k, _)| *k == lc) {
-                    Some((_, v)) if with_comma => {
-                        v.extend_from_slice(b", ");
-                        v.extend_from_slice(value);
-                    }
-                    Some((_, v)) => *v = value.to_vec(),
-                    None => headers.push((lc.clone(), value.to_vec())),
-                }
-                original.push((name.to_vec(), value.to_vec()));
-            }
-            let content_length: usize = headers
-                .iter()
-                .find(|(k, _)| k == b"content-length")
-                .and_then(|(_, v)| std::str::from_utf8(v).ok()?.trim().parse().ok())
-                .unwrap_or(0);
-            let chunked = headers.iter().any(|(k, v)| {
-                k == b"transfer-encoding" && v.to_ascii_lowercase().contains(&b"chunked"[0])
-            });
-            // read the body
-            let mut body = buf[end + 4..].to_vec();
-            if chunked {
-                while !chunked_complete(&body) {
-                    let n = stream.read(&mut chunk)?;
-                    if n == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&chunk[..n]);
-                }
-                body = dechunk(&body);
-            } else {
-                while body.len() < content_length {
-                    let n = stream.read(&mut chunk)?;
-                    if n == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&chunk[..n]);
-                }
-                body.truncate(content_length);
-            }
-            let uri = target.to_vec();
-            return Ok(Some(Request {
-                vpath: normalize_vpath(raw_path),
-                method,
-                uri,
-                query_string: query.to_vec(),
-                headers,
-                headers_original_case: original,
-                body,
-                protocol,
-            }));
-        }
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
+/// One connection the poller watches (`php_cli_server_client`).
+struct Client {
+    stream: TcpStream,
+    addr: String,
+    /// bytes received so far; a request may need several reads
+    buf: Vec<u8>,
 }
 
-fn find_head_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
+/// The verdict of parsing one buffered request (`php_http_parser_execute`).
+enum Parse {
+    NeedMore,
+    Bad,
+    Done(Request),
+}
+
+/// Parse one request out of `buf`. `NeedMore` means the request is incomplete.
+fn parse_request(buf: &[u8]) -> Parse {
+    // the header block ends at the first blank line
+    if let Some((end, body_start)) = find_head_end(buf) {
+        // nread counts every header byte; past the cap the parse fails
+        if body_start > MAX_HEADER_SIZE {
+            return Parse::Bad;
+        }
+        let head = &buf[..end];
+        let mut lines = head.split(|&c| c == b'\n').map(|l| {
+            let l = l.strip_suffix(b"\r").unwrap_or(l);
+            l
+        });
+        let Some(request_line) = lines.next() else {
+            return Parse::NeedMore;
+        };
+        let parts: Vec<&[u8]> = request_line.split(|&c| c == b' ').collect();
+        if parts.len() < 3 {
+            return Parse::Bad;
+        }
+        let method = String::from_utf8_lossy(parts[0]).into_owned();
+        let target = parts[1];
+        // php_http_parser: http_major * 100 + http_minor
+        let protocol = match parts[2] {
+            b"HTTP/1.0" => 100,
+            b"HTTP/1.1" => 101,
+            b"HTTP/0.9" => 9,
+            _ => return Parse::Bad,
+        };
+        // on_path/on_query_string. php_http_parser only starts a path at a
+        // leading '/' or '*', or after the authority of an absolute URI, so
+        // "GET www.example.com:80" has no path at all.
+        // shortcut: "foo/bar" is taken as the path "/bar", where the
+        // reference rejects the whole request as malformed.
+        let path_at = if target.starts_with(b"/") || target.starts_with(b"*") {
+            Some(0)
+        } else {
+            target.iter().position(|&c| c == b'/')
+        };
+        let (raw_path, query) = match path_at {
+            Some(at) => match target[at..].iter().position(|&c| c == b'?') {
+                Some(i) => (Some(&target[at..at + i]), &target[at + i + 1..]),
+                None => (Some(&target[at..]), &b""[..]),
+            },
+            None => (None, &b""[..]),
+        };
+        // A path that spans the 16 KiB receive buffer makes on_path fire
+        // twice, and its second call fails the request. The reference's
+        // recv() reads at most 16383 bytes per call, so a request line
+        // reaching that offset always splits. Where exactly a short read
+        // lands is up to the socket, so only the always-fails case is
+        // modelled (bug73630a).
+        if let Some(p) = raw_path {
+            let path_end = parts[0].len() + 1 + path_at.unwrap() + p.len();
+            if path_end >= RECV_BUFFER - 1 {
+                return Parse::Bad;
+            }
+        }
+        let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut original: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        // php_http_parser's header callbacks: a line without a colon only
+        // reports the field, so it continues the previous name, and the
+        // pending value stays empty (on_header_field/on_header_value).
+        let mut pending: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
+        let save = |h: &mut Vec<(Vec<u8>, Vec<u8>)>,
+                    o: &mut Vec<(Vec<u8>, Vec<u8>)>,
+                    name: &[u8],
+                    value: &[u8]| {
+            let lc = name.to_ascii_lowercase();
+            let with_comma = lc != b"set-cookie";
+            match h.iter_mut().find(|(k, _)| *k == lc) {
+                Some((_, v)) if with_comma => {
+                    v.extend_from_slice(b", ");
+                    v.extend_from_slice(value);
+                }
+                Some((_, v)) => *v = value.to_vec(),
+                None => h.push((lc, value.to_vec())),
+            }
+            match o.iter_mut().find(|(k, _)| *k == name) {
+                Some((_, v)) if with_comma => {
+                    v.extend_from_slice(b", ");
+                    v.extend_from_slice(value);
+                }
+                Some((_, v)) => *v = value.to_vec(),
+                None => o.push((name.to_vec(), value.to_vec())),
+            }
+        };
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let colon = line.iter().position(|&c| c == b':');
+            let (name, value) = match colon {
+                Some(i) => {
+                    let value = &line[i + 1..];
+                    let skip = value.iter().take_while(|&&c| c == b' ').count();
+                    (&line[..i], Some(&value[skip..]))
+                }
+                None => (line, None),
+            };
+            match &mut pending {
+                // a value already ended: this line starts a new field
+                Some((n, v)) if v.is_some() => {
+                    save(
+                        &mut headers,
+                        &mut original,
+                        n,
+                        v.as_deref().unwrap_or_default(),
+                    );
+                    pending = Some((name.to_vec(), value.map(<[u8]>::to_vec)));
+                }
+                // a field-only line: the name continues
+                Some((n, _)) => {
+                    n.extend_from_slice(name);
+                    pending = Some((std::mem::take(n), value.map(<[u8]>::to_vec)));
+                }
+                None => pending = Some((name.to_vec(), value.map(<[u8]>::to_vec))),
+            }
+        }
+        if let Some((n, v)) = pending {
+            save(
+                &mut headers,
+                &mut original,
+                &n,
+                v.as_deref().unwrap_or_default(),
+            );
+        }
+        let content_length: usize = headers
+            .iter()
+            .find(|(k, _)| k == b"content-length")
+            .and_then(|(_, v)| std::str::from_utf8(v).ok()?.trim().parse().ok())
+            .unwrap_or(0);
+        let chunked = headers.iter().any(|(k, v)| {
+            k == b"transfer-encoding" && v.to_ascii_lowercase().contains(&b"chunked"[0])
+        });
+        // the body must be buffered in full before the request is ready
+        let body = &buf[body_start..];
+        if chunked {
+            if !chunked_complete(body) {
+                return Parse::NeedMore;
+            }
+        } else if body.len() < content_length {
+            return Parse::NeedMore;
+        }
+        let body = if chunked {
+            dechunk(body)
+        } else {
+            body[..content_length].to_vec()
+        };
+        let uri = target.to_vec();
+        return Parse::Done(Request {
+            vpath: raw_path.map(normalize_vpath),
+            method,
+            uri,
+            query_string: query.to_vec(),
+            headers,
+            headers_original_case: original,
+            body,
+            protocol,
+        });
+    }
+    Parse::NeedMore
+}
+
+/// The header block ends at the first empty line. php_http_parser accepts a
+/// bare LF as the line terminator, so `\r\n` is optional.
+/// Returns (end of the header lines, start of the body).
+fn find_head_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut start = 0;
+    for (i, &c) in buf.iter().enumerate() {
+        if c != b'\n' {
+            continue;
+        }
+        let line = &buf[start..i];
+        if line.is_empty() || line == b"\r" {
+            return Some((start, i + 1));
+        }
+        start = i + 1;
+    }
+    None
 }
 
 fn chunked_complete(body: &[u8]) -> bool {
@@ -770,10 +996,9 @@ fn dechunk(body: &[u8]) -> Vec<u8> {
             Some(p) => &size_hex[..p],
             None => size_hex,
         };
-        let Ok(size) = usize::from_str_radix(
-            std::str::from_utf8(size_hex).unwrap_or("").trim(),
-            16,
-        ) else {
+        let Ok(size) =
+            usize::from_str_radix(std::str::from_utf8(size_hex).unwrap_or("").trim(), 16)
+        else {
             break;
         };
         i += eol + 2;
@@ -844,26 +1069,7 @@ fn finish(vm: &mut Vm, head: bool, protocol: u32, headers_done: bool) -> Vec<u8>
         out.extend_from_slice(format!("Date: {}\r\n", http_date()).as_bytes());
     }
     out.extend_from_slice(b"Connection: close\r\n");
-    if vm.send_default_content_type {
-        let charset = vm
-            .ini
-            .get(b"default_charset".as_slice())
-            .map(|v| v.as_bytes().to_vec())
-            .unwrap_or_else(|| b"UTF-8".to_vec());
-        let mimetype = vm
-            .ini
-            .get(b"default_mimetype".as_slice())
-            .map(|v| v.as_bytes().to_vec())
-            .unwrap_or_else(|| b"text/html".to_vec());
-        let mut ct = b"Content-type: ".to_vec();
-        ct.extend_from_slice(&mimetype);
-        if !charset.is_empty() && mimetype.starts_with(b"text/") {
-            ct.extend_from_slice(b"; charset=");
-            ct.extend_from_slice(&charset);
-        }
-        vm.headers.push(ct);
-        vm.send_default_content_type = false;
-    }
+    vm.send_default_content_type();
     for h in &vm.headers {
         if h.is_empty() {
             continue;
@@ -925,29 +1131,52 @@ fn error_page(req: &Request, status: i64, _msg: Option<&str>) -> Vec<u8> {
     out
 }
 
-/// The static-file MIME map (sapi/cli/mime_type_map.h).
+/// `php_cli_server_client_read_request`'s `char buf[16384]`: one recv() never
+/// returns more, so a request line that reaches this offset is split in two.
+const RECV_BUFFER: usize = 16384;
+/// `PHP_HTTP_MAX_HEADER_SIZE`: more header bytes than this is a parse error.
+const MAX_HEADER_SIZE: usize = 80 * 1024;
+
+/// `method_strings` (sapi/cli/php_http_parser.c); anything else is
+/// PHP_HTTP_NOT_IMPLEMENTED and gets a 501.
+const KNOWN_METHODS: [&str; 27] = [
+    "DELETE",
+    "GET",
+    "HEAD",
+    "POST",
+    "PUT",
+    "PATCH",
+    "CONNECT",
+    "OPTIONS",
+    "TRACE",
+    "COPY",
+    "LOCK",
+    "MKCOL",
+    "MOVE",
+    "MKCALENDAR",
+    "PROPFIND",
+    "PROPPATCH",
+    "SEARCH",
+    "UNLOCK",
+    "REPORT",
+    "MKACTIVITY",
+    "CHECKOUT",
+    "MERGE",
+    "M-SEARCH",
+    "NOTIFY",
+    "SUBSCRIBE",
+    "UNSUBSCRIBE",
+    "NOTIMPLEMENTED",
+];
+
+/// `get_mime_type`: the extension looked up in `mime_type_map` (ASCII
+/// case-insensitive; the map is sorted).
 fn mime_type(ext: &[u8]) -> Option<&'static str> {
     let ext = String::from_utf8_lossy(ext).to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "css" => "text/css",
-        "csv" => "text/csv",
-        "gif" => "image/gif",
-        "htm" => "text/html",
-        "html" => "text/html",
-        "ico" => "image/x-icon",
-        "jpeg" | "jpg" => "image/jpeg",
-        "js" => "text/javascript",
-        "json" => "application/json",
-        "mjs" => "text/javascript",
-        "pdf" => "application/pdf",
-        "png" => "image/png",
-        "svg" => "image/svg+xml",
-        "txt" => "text/plain",
-        "webp" => "image/webp",
-        "xml" => "application/xml",
-        "zip" => "application/zip",
-        _ => return None,
-    })
+    crate::mime_types::MIME_TYPES
+        .binary_search_by(|(e, _)| (*e).cmp(ext.as_str()))
+        .ok()
+        .map(|i| crate::mime_types::MIME_TYPES[i].1)
 }
 
 /// A `Vm` with the command line's ini applied, output and stderr captured.

@@ -266,10 +266,14 @@ impl Default for ExtState {
 pub fn register(vm: &mut Vm) {
     // the cli-server SAPI adds its own functions (server_additional_functions)
     if vm.sapi_name == "cli-server" {
-        vm.builtin_fns.insert(b"apache_request_headers", errfuncs::apache_request_headers);
-        vm.builtin_fns.insert(b"getallheaders", errfuncs::apache_request_headers);
         vm.builtin_fns
-            .insert(b"apache_response_headers", errfuncs::apache_response_headers);
+            .insert(b"apache_request_headers", errfuncs::apache_request_headers);
+        vm.builtin_fns
+            .insert(b"getallheaders", errfuncs::apache_request_headers);
+        vm.builtin_fns.insert(
+            b"apache_response_headers",
+            errfuncs::apache_response_headers,
+        );
     }
     let tables: &[&[(&str, BuiltinFn)]] = &[
         string::FUNCS,

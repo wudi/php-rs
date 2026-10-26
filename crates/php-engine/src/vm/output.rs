@@ -131,6 +131,7 @@ impl Vm {
             if self.output_start.is_none() {
                 self.output_start = Some(self.current_location());
             }
+            self.send_default_content_type();
             self.headers_sent = true;
         }
         let _ = self.out.write_all(b);
@@ -234,8 +235,7 @@ impl Vm {
             // SAPI_HEADER_ADD/REPLACE: replace drops the earlier lines of the
             // same name first (sapi_header_add_op)
             if self.sapi_header_replace {
-                self.headers
-                    .retain(|h| !same_header_name(h, &stored));
+                self.headers.retain(|h| !same_header_name(h, &stored));
             }
             // Zend stores the Content-Type with the default charset applied
             if stored.len() >= 13 && stored[..13].eq_ignore_ascii_case(b"Content-type:") {
@@ -262,6 +262,32 @@ impl Vm {
         out.extend_from_slice(b";charset=");
         out.extend_from_slice(&charset);
         out
+    }
+
+    /// `sapi_send_headers`: the default Content-type is added to the header
+    /// list at send time, so `apache_response_headers()` sees it afterwards.
+    pub fn send_default_content_type(&mut self) {
+        if !self.send_default_content_type || !self.sapi_header_keep {
+            return;
+        }
+        let charset = self
+            .ini
+            .get(b"default_charset".as_slice())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| b"UTF-8".to_vec());
+        let mimetype = self
+            .ini
+            .get(b"default_mimetype".as_slice())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| b"text/html".to_vec());
+        let mut ct = b"Content-type: ".to_vec();
+        ct.extend_from_slice(&mimetype);
+        if !charset.is_empty() && mimetype.starts_with(b"text/") {
+            ct.extend_from_slice(b"; charset=");
+            ct.extend_from_slice(&charset);
+        }
+        self.headers.push(ct);
+        self.send_default_content_type = false;
     }
 
     /// `header_remove($name)` for the cli-server: drop every line of that name.
