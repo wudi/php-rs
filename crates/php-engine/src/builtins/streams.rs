@@ -28,59 +28,43 @@ pub(crate) fn os_error_text(code: i32) -> String {
     }
 }
 
-/// fopen mode -> (readable, writable, OpenOptions setup). None = bad mode.
-pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, std::fs::OpenOptions)> {
-    // php_stream_parse_fopen_modes (plain_wrapper.c:75): only mode[0] picks
-    // the flags and any '+' switches to read+write; other letters are ignored
-    let mut opts = std::fs::OpenOptions::new();
-    let plus = mode.contains(&b'+');
-    let (r, w) = match mode.first()? {
-        b'r' => {
-            opts.read(true);
-            if plus {
-                opts.write(true);
-            }
-            (true, plus)
-        }
-        b'w' => {
-            opts.create(true).truncate(true);
-            if plus {
-                opts.read(true).write(true);
-            } else {
-                opts.write(true);
-            }
-            (plus, true)
-        }
-        b'a' => {
-            opts.create(true).append(true);
-            if plus {
-                opts.read(true).write(true);
-            } else {
-                opts.write(true);
-            }
-            (plus, true)
-        }
-        b'x' => {
-            opts.create_new(true);
-            if plus {
-                opts.read(true).write(true);
-            } else {
-                opts.write(true);
-            }
-            (plus, true)
-        }
-        b'c' => {
-            opts.create(true);
-            if plus {
-                opts.read(true).write(true);
-            } else {
-                opts.write(true);
-            }
-            (plus, true)
-        }
+/// fopen mode -> (readable, writable, open(2) flags). None = bad mode.
+pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, u32)> {
+    // php_stream_parse_fopen_modes (plain_wrapper.c:82): only mode[0] picks
+    // the flags and any '+' switches to read+write; other letters are ignored.
+    // Raw flags, because OpenOptions::append() seeks before every write where
+    // O_APPEND alone would not.
+    let mut flags: i32 = match mode.first()? {
+        b'r' => 0,
+        b'w' => libc::O_TRUNC | libc::O_CREAT,
+        b'a' => libc::O_CREAT | libc::O_APPEND,
+        b'x' => libc::O_CREAT | libc::O_EXCL,
+        b'c' => libc::O_CREAT,
         _ => return None,
     };
-    Some((r, w, opts))
+    let plus = mode.contains(&b'+');
+    flags |= if plus {
+        libc::O_RDWR
+    } else if flags != 0 {
+        libc::O_WRONLY
+    } else {
+        libc::O_RDONLY
+    };
+    let writable = plus || flags & libc::O_WRONLY != 0;
+    Some((!writable, writable, flags as u32))
+}
+
+/// Open a plain path with the flags `php_stream_parse_fopen_modes` produced.
+pub fn open_flags(path: &[u8], flags: u32) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::FromRawFd;
+    let c = std::ffi::CString::new(path)
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // fopen's 0666, filtered by umask
+    let fd = unsafe { libc::open(c.as_ptr(), flags as i32, 0o666) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 /// php_stream_mode_from_str (main/streams/memory.c:271): 'a' append,
@@ -796,12 +780,8 @@ pub(crate) fn open_wrapper_as(
             ));
             return None;
         }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(readable)
-            .write(writable)
-            .truncate(mode.starts_with(b"w"))
-            .create(mode.starts_with(b"w") || mode.starts_with(b"a"));
-        let f = opts.open(std::ffi::OsStr::from_bytes(&rest)).ok()?;
+        let flags = parse_mode(mode)?.2;
+        let f = open_flags(rest, flags).ok()?;
         vm.ext.stat_cache.clear();
         return Some(Opened::new(
             StreamData::File(f),
@@ -822,15 +802,8 @@ pub(crate) fn open_wrapper_as(
         super::fs::warn_unknown_wrapper(vm, fname, path);
     }
     let plain = super::fs::unknown_wrapper_path(vm, path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(readable).write(writable);
-    if mode.starts_with(b"x") {
-        opts.create_new(true); // O_CREAT|O_EXCL (plain_wrapper.c:89)
-    } else {
-        opts.truncate(mode.starts_with(b"w"))
-            .create(mode.starts_with(b"w") || mode.starts_with(b"a") || mode.starts_with(b"c"));
-    }
-    match opts.open(std::ffi::OsStr::from_bytes(&plain)) {
+    let flags = parse_mode(mode).map_or(0, |m| m.2);
+    match open_flags(&plain, flags) {
         Ok(f) => {
             // plain_wrapper.c:415: mtime/ctime may have changed
             vm.ext.stat_cache.clear();
