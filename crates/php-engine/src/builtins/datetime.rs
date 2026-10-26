@@ -1341,10 +1341,12 @@ fn called_class(vm: &Vm) -> Option<Rc<ClassEntry>> {
     vm.frames.last().and_then(|f| f.called_scope.clone())
 }
 
-fn new_date_of(vm: &mut Vm, ce: Option<Rc<ClassEntry>>, immutable: bool) -> ZObj {
+/// `object_init_ex(return_value, called class)`: an abstract subclass of a date
+/// class cannot be built by its static constructors.
+fn new_date_of(vm: &mut Vm, ce: Option<Rc<ClassEntry>>, immutable: bool) -> Option<ZObj> {
     match ce {
-        Some(ce) => vm.instantiate_raw(&ce),
-        None => instantiate_date(vm, immutable),
+        Some(ce) => vm.instantiate(&ce),
+        None => Some(instantiate_date(vm, immutable)),
     }
 }
 
@@ -1364,7 +1366,9 @@ fn date_create_from_timestamp_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .map(|c| is_immutable(&c))
         .unwrap_or(false);
     let ce = called_class(vm);
-    let o = new_date_of(vm, ce, immutable);
+    let Some(o) = new_date_of(vm, ce, immutable) else {
+        return Zval::Null;
+    };
     set_from_timestamp(vm, &o, &arg(args, 0));
     Zval::Obj(o)
 }
@@ -1405,7 +1409,9 @@ fn date_create_from_other(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let t = time_of(&src);
     let ce = called_class(vm);
-    let o = new_date_of(vm, ce, immutable);
+    let Some(o) = new_date_of(vm, ce, immutable) else {
+        return Zval::Null;
+    };
     o.native(|d: &mut DateData| d.time = t);
     Zval::Obj(o)
 }
@@ -3206,9 +3212,11 @@ fn period_from_iso(vm: &mut Vm, o: &ZObj, func: &str, s: &[u8]) -> bool {
 }
 
 fn period_create_from_iso(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let ce = called_class(vm);
-    let o = match ce {
-        Some(ce) => vm.instantiate_raw(&ce),
+    let o = match called_class(vm) {
+        Some(ce) => match vm.instantiate(&ce) {
+            Some(o) => o,
+            None => return Zval::Null,
+        },
         None => instantiate_period(vm),
     };
     let s = vm
@@ -3318,8 +3326,9 @@ fn date_set_state(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         b"DateTime"
     };
-    let ce = class_or_none(vm, name);
-    let o = new_date_of(vm, ce, immutable);
+    // `php_date_instantiate(date_ce_date, ...)`: the base class, whatever the
+    // called scope is
+    let o = instantiate_date(vm, immutable);
     let Zval::Arr(a) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -4707,7 +4716,9 @@ fn date_create_from_format_impl(vm: &mut Vm, args: &mut [Zval], immutable: bool)
     let ce = called_class(vm);
     match initialize_date(vm, &mut time, Some(&s), Some(&fmt), tz.as_ref(), false) {
         InitResult::Ok => {
-            let o = new_date_of(vm, ce, immutable);
+            let Some(o) = new_date_of(vm, ce, immutable) else {
+                return Zval::Null;
+            };
             o.native(|d: &mut DateData| d.time = time);
             Zval::Obj(o)
         }
