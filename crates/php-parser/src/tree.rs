@@ -2450,13 +2450,13 @@ fn new_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         _ => {
             let i = 1;
             if ridx(&c[i]) == zend_y::R_ANONYMOUS_CLASS {
-                let decl = anonymous_class(ctx, &c[i]);
-                return expr(ExprKind::NewAnon(Box::new(decl), Vec::new()), line);
+                let (decl, args) = anonymous_class(ctx, &c[i]);
+                return expr(ExprKind::NewAnon(Box::new(decl), args), line);
             }
             if ridx(&c[i]) == zend_y::R_ATTRIBUTES {
-                let mut decl = anonymous_class(ctx, &c[i + 1]);
+                let (mut decl, args) = anonymous_class(ctx, &c[i + 1]);
                 decl.attrs = attributes(ctx, &c[i]);
-                return expr(ExprKind::NewAnon(Box::new(decl), Vec::new()), line);
+                return expr(ExprKind::NewAnon(Box::new(decl), args), line);
             }
             // T_NEW class_name_reference argument_list
             let class = class_name_reference(ctx, &c[i]);
@@ -2608,7 +2608,8 @@ fn argument(ctx: &Ctx, n: &PNode) -> Arg {
     }
 }
 
-fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
+/// The class declaration and the constructor arguments `new class(...)` passes.
+fn anonymous_class(ctx: &Ctx, n: &PNode) -> (ClassDecl, Vec<Arg>) {
     // anonymous_class: anonymous_class_modifiers_optional T_CLASS ctor_arguments extends_from implements_list backup_doc_comment '{' class_statement_list '}'
     let c = children(n);
     let mut is_final = false;
@@ -2654,7 +2655,6 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
         }
         i += 1;
     }
-    let _ctor_args = args;
     let mut extends = Vec::new();
     let mut implements = Vec::new();
     let mut members = Vec::new();
@@ -2676,7 +2676,7 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
         }
         i += 1;
     }
-    ClassDecl {
+    let decl = ClassDecl {
         attrs: Vec::new(),
         doc: ctx.doc_before(ctx.line_byte(n), false),
         kind: ClassKind::Class,
@@ -2692,7 +2692,8 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
         end_line: ctx.end_line_of(n),
         mod_err,
         mod_err_line,
-    }
+    };
+    (decl, args)
 }
 
 /// The modifier nodes of an `anonymous_class_modifiers` list, left to right.

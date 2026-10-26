@@ -2716,6 +2716,12 @@ fn interval_format(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    interval_format_of(vm, &o, args)
+}
+
+/// The interval comes from `$this` or, procedurally, from argument #1.
+fn interval_format_of(vm: &mut Vm, o: &ZObj, args: &[Zval]) -> Zval {
+    let o = o.clone();
     check_interval_init(vm, &o);
     if vm.exception.is_some() {
         return Zval::Null;
@@ -2995,7 +3001,14 @@ fn period_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // (DateTimeInterface, DateInterval, int|DateTime [, int]) or (string [, int])
     // a double __construct() call starts over from scratch
     o.native(|d: &mut PeriodData| *d = create_period_data());
-    let Zval::Obj(start) = arg(args, 0) else {
+    // the ZPP overloads are tried in order ("OOl|l", "OOO|l", "s|l"), so a
+    // DateTimeInterface that cannot be initialised falls through to "s|l"
+    let start_ok = matches!(&arg(args, 0), Zval::Obj(d)
+        if crate::vm::errors::is_instance_of_name(&d.ce(), b"datetimeinterface")
+            && d.native(|t: &mut DateData| t.time.is_some()).unwrap_or(false));
+    let start = if start_ok {
+        arg(args, 0)
+    } else {
         let Zval::Str(s) = arg(args, 0) else {
             vm.type_error(
                 "DatePeriod::__construct() accepts (DateTimeInterface, DateInterval, int [, int]), or (DateTimeInterface, DateInterval, DateTime [, int]), or (string [, int]) as arguments",
@@ -4943,7 +4956,10 @@ fn date_isodate_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn date_interval_format_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    interval_format(vm, args)
+    let Zval::Obj(o) = arg(args, 0) else {
+        return Zval::Null;
+    };
+    interval_format_of(vm, &o, args.get(1..).unwrap_or_default())
 }
 
 fn date_interval_create_from_date_string_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
