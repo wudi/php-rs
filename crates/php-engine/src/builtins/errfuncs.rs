@@ -294,6 +294,7 @@ fn ini_get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
     Some(match n {
         b"display_errors" => "1",
+        b"display_startup_errors" => "1",
         b"log_errors" => "0",
         b"error_reporting" => "",
         b"html_errors" => "0",
@@ -944,7 +945,11 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         && n.as_slice() != b"session.trans_sid_hosts"
     {
         if !crate::builtins::session::ini_handler(vm, &n, vs.as_bytes(), startup) {
-            return Zval::Bool(false);
+            // zend_register_ini_entries_ex keeps a rejected -d value visible
+            // only when the handler has no state pointer to fall back on
+            if !startup || crate::builtins::session::handler_has_state(&n) {
+                return Zval::Bool(false);
+            }
         }
     }
     match n.as_slice() {

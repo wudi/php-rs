@@ -300,6 +300,9 @@ pub struct Vm {
     pub out: std::io::BufWriter<output::Out>,
     /// bytes written to the real stdout so far
     pub headers_sent: bool,
+    /// `OG(flags) & PHP_OUTPUT_ACTIVATED`: module-startup writes go straight to
+    /// stdout without sending headers, so they do not set `headers_sent`
+    pub output_activated: bool,
     /// `SG(sapi_headers).headers`: pending header lines (CLI drops them)
     pub headers: Vec<Vec<u8>>,
     /// `SG(sapi_headers).http_response_code` (0 = none set)
@@ -464,6 +467,7 @@ impl Vm {
             ob_produced_output: false,
             out: std::io::BufWriter::with_capacity(1 << 16, output::Out::Stdout(std::io::stdout())),
             headers_sent: false,
+            output_activated: false,
             headers: Vec::new(),
             response_code: 0,
             output_start: None,
@@ -1043,6 +1047,12 @@ impl Vm {
                 // the engine's own footprint (compiler, stub tables, globals)
                 // is outside the counter, as Zend's persistent allocations are
                 crate::mem::calibrate();
+                // main.c:1898: php_output_activate() runs at request startup,
+                // before any module RINIT, so writes from here on send headers
+                self.output_activated = true;
+                // ext/session's RINIT runs after the superglobals exist and
+                // before the script starts (session.auto_start)
+                crate::builtins::session::rinit(self);
                 // zlib RINIT runs before main.c starts `output_handler`
                 self.start_zlib_output();
                 self.start_output_handler();
@@ -1447,6 +1457,8 @@ impl Vm {
             self.call_global_destructors();
         }
         self.ob_end_all();
+        // main.c:1999: extension RSHUTDOWN runs after the output buffers are gone
+        crate::builtins::session::rshutdown(self);
         // zend_shutdown_executor_values closes every resource in reverse
         // insertion order (zend_execute_API.c:277): a stream's write chain is
         // flushed and its user filters run their closing flush + onClose()

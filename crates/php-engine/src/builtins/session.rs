@@ -259,6 +259,21 @@ pub const INI_DEFAULTS: &[(&str, &str)] = &[
     ("session.upload_progress.min_freq", "1"),
 ];
 
+/// `STD_PHP_INI_ENTRY` stores its value through `mh_arg`, so a rejected `-d`
+/// value reverts to the default; the two `PHP_INI_ENTRY` directives keep it.
+pub fn handler_has_state(name: &[u8]) -> bool {
+    !matches!(
+        name,
+        b"session.save_handler" | b"session.serialize_handler"
+    )
+}
+
+/// The registered position of a directive, so `-d` values run in the order
+/// Zend applies them rather than the order they appear on the command line.
+pub fn ini_rank(name: &str) -> Option<usize> {
+    INI_DEFAULTS.iter().position(|(k, _)| *k == name)
+}
+
 /// The registered default of a session directive.
 pub fn ini_default(name: &[u8]) -> Option<&'static str> {
     INI_DEFAULTS
@@ -345,6 +360,36 @@ fn strtol10(v: &[u8]) -> (i64, bool) {
         return (0, false);
     }
     (t[..end].parse().unwrap_or(0), end == b.len())
+}
+
+/// C `strtol` on a 64-bit long: leading whitespace, optional sign, then as many
+/// digits as the radix allows. Trailing garbage is ignored; overflow saturates
+/// and reports ERANGE.
+fn strtol_c(v: &[u8], radix: i64) -> (i64, bool) {
+    let start = v.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(v.len());
+    let b = &v[start..];
+    let (neg, b) = match b.first() {
+        Some(b'-') => (true, &b[1..]),
+        Some(b'+') => (false, &b[1..]),
+        _ => (false, b),
+    };
+    let mut acc: i128 = 0;
+    for &c in b {
+        match (c as char).to_digit(radix as u32) {
+            Some(d) => acc = (acc * radix as i128 + d as i128).min(i64::MAX as i128 + 1),
+            None => break,
+        }
+    }
+    if neg {
+        acc = -acc;
+    }
+    if acc > i64::MAX as i128 {
+        (i64::MAX, true)
+    } else if acc < i64::MIN as i128 {
+        (i64::MIN, true)
+    } else {
+        (acc as i64, false)
+    }
 }
 
 /// A session directive's `on_modify` handler (session.c:605-910). Returns
@@ -1598,35 +1643,29 @@ fn files_open(vm: &mut Vm, save_path: &[u8], _name: &[u8]) -> bool {
     let mut dirdepth = 0usize;
     let mut filemode = 0o600u32;
     if parts.len() > 1 {
-        match std::str::from_utf8(&parts[0]).ok().and_then(|s| {
-            let t = s.trim_start();
-            t.parse::<i64>().ok()
-        }) {
-            Some(v) if v >= 0 => dirdepth = v as usize,
-            Some(_) => {
-                perr_plain(
-                    vm,
-                    crate::vm::errors::E::WARNING,
-                    "The first parameter in session.save_path is invalid",
-                );
-                return false;
-            }
-            None => {}
+        // ZEND_STRTOL: a partial parse is accepted, only ERANGE fails
+        let (v, erange) = strtol_c(&parts[0], 10);
+        if erange {
+            perr_plain(
+                vm,
+                crate::vm::errors::E::WARNING,
+                "The first parameter in session.save_path is invalid",
+            );
+            return false;
         }
+        dirdepth = v as usize;
     }
     if parts.len() > 2 {
-        let s = String::from_utf8_lossy(&parts[1]).into_owned();
-        match i64::from_str_radix(s.trim_start(), 8) {
-            Ok(v) if (0..=0o7777).contains(&v) => filemode = v as u32,
-            _ => {
-                perr_plain(
-                    vm,
-                    crate::vm::errors::E::WARNING,
-                    "The second parameter in session.save_path is invalid",
-                );
-                return false;
-            }
+        let (v, erange) = strtol_c(&parts[1], 8);
+        if erange || v < 0 || v > 0o7777 {
+            perr_plain(
+                vm,
+                crate::vm::errors::E::WARNING,
+                "The second parameter in session.save_path is invalid",
+            );
+            return false;
         }
+        filemode = v as u32;
     }
     let basedir = parts.last().cloned().unwrap_or_default();
     vm.ext.session.mod_data = Some(FilesData {

@@ -83,7 +83,14 @@ fn main() -> ExitCode {
             _ => 3,
         };
         let mut ordered: Vec<&(String, String)> = ini.iter().collect();
-        ordered.sort_by_key(|(k, _)| rank(k));
+        // ext/session's handlers run in registration order, which decides the
+        // order of its deprecations
+        ordered.sort_by_key(|(k, _)| {
+            (
+                rank(k),
+                php_engine::builtins::session::ini_rank(k.trim()).unwrap_or(0),
+            )
+        });
         for (k, v) in ordered {
             php_engine::builtins::errfuncs::startup_ini(&mut vm, k, v);
         }
