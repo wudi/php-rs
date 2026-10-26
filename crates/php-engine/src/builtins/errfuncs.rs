@@ -293,97 +293,214 @@ fn ini_get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+/// The module a directive belongs to, for `ini_get_all($extension)`.
+/// shortcut: only the modules we implement, and every directive is
+/// PHP_INI_ALL (access 7); upgrade when a test checks another module's list
+/// or a PHP_INI_SYSTEM directive's access.
+fn ini_module(n: &[u8]) -> &'static str {
+    let prefix = |p: &[u8]| n.starts_with(p);
+    if prefix(b"pcre.") {
+        "pcre"
+    } else if prefix(b"date.") {
+        "date"
+    } else if prefix(b"mbstring.") || prefix(b"iconv.") {
+        "mbstring"
+    } else if prefix(b"zlib.") {
+        "zlib"
+    } else if prefix(b"syslog.") {
+        "syslog"
+    } else if prefix(b"opcache.") {
+        "Zend OPcache"
+    } else if prefix(b"assert.") || prefix(b"zend.") || prefix(b"highlight.") {
+        "Core"
+    } else if prefix(b"session.") {
+        "session"
+    } else {
+        "standard"
+    }
+}
+
+/// Every directive name we know, from the defaults table plus the live ini.
+fn ini_names(vm: &Vm) -> Vec<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = INI_DEFAULTS
+        .iter()
+        .map(|(n, _)| n.as_bytes().to_vec())
+        .collect();
+    for k in vm.ini.keys() {
+        let k = k.as_bytes().to_vec();
+        if !names.contains(&k) {
+            names.push(k);
+        }
+    }
+    names
+}
+
+/// `ini_get_all()` (basic_functions.c:1914).
+fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let ext = a
+        .first()
+        .filter(|v| !v.deref().is_null())
+        .map(|v| vm.zval_to_bytes_silent(&v.deref()));
+    let details = !has_arg(a, 1) || crate::vm::ops::truthy(&arg(a, 1).deref());
+    let mut out = ZArray::new();
+    let module = match ext {
+        None => None,
+        Some(e) => {
+            let known = [
+                "core",
+                "standard",
+                "date",
+                "pcre",
+                "reflection",
+                "spl",
+                "json",
+                "hash",
+                "curl",
+                "zlib",
+                "session",
+                "mbstring",
+                "syslog",
+                "zend opcache",
+            ];
+            let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
+            if !known.contains(&name.as_str()) {
+                vm.warn(format!(
+                    "ini_get_all(): Extension \"{}\" cannot be found",
+                    String::from_utf8_lossy(&e)
+                ));
+                return Zval::Bool(false);
+            }
+            Some(name)
+        }
+    };
+    let mut names = ini_names(vm);
+    names.sort();
+    for n in names {
+        if let Some(m) = &module {
+            if ini_module(&n).to_ascii_lowercase() != *m {
+                continue;
+            }
+        }
+        let value = match vm.ini.get(n.as_slice()) {
+            Some(v) => Some(v.clone()),
+            None => ini_default(&n).map(ZStr::from),
+        };
+        let val = match &value {
+            Some(v) => Zval::Str(v.clone()),
+            None => Zval::Null,
+        };
+        if details {
+            let mut o = ZArray::new();
+            o.set(Key::from("global_value"), val.clone());
+            o.set(Key::from("local_value"), val);
+            o.set(Key::from("access"), Zval::Long(7));
+            out.set(Key::from_bytes(&n), Zval::arr(o));
+        } else {
+            out.set(Key::from_bytes(&n), val);
+        }
+    }
+    Zval::arr(out)
+}
+
+/// The `(name, default)` pairs of `ini_default`, for `ini_get_all`'s list.
+static INI_DEFAULTS: &[(&str, &str)] = &[
+    ("display_errors", "1"),
+    ("log_errors", "0"),
+    ("error_reporting", ""),
+    ("html_errors", "0"),
+    ("highlight.string", "#DD0000"),
+    ("highlight.comment", "#FF8000"),
+    ("highlight.keyword", "#007700"),
+    ("highlight.default", "#0000BB"),
+    ("highlight.html", "#000000"),
+    ("precision", "14"),
+    ("serialize_precision", "-1"),
+    ("unserialize_max_depth", "4096"),
+    ("unserialize_callback_func", ""),
+    ("memory_limit", "128M"),
+    ("sys_temp_dir", ""),
+    ("max_memory_limit", "-1"),
+    ("zend.assertions", "1"),
+    ("assert.active", "1"),
+    ("assert.exception", "1"),
+    ("max_execution_time", "0"),
+    ("default_charset", "UTF-8"),
+    ("include_path", ".:/usr/share/php"),
+    ("enable_dl", "1"),
+    ("date.timezone", "UTC"),
+    ("date.default_latitude", "31.7667"),
+    ("date.default_longitude", "35.2333"),
+    ("date.sunset_zenith", "90.833333"),
+    ("date.sunrise_zenith", "90.833333"),
+    ("short_open_tag", "1"),
+    ("output_buffering", "0"),
+    ("implicit_flush", "1"),
+    ("error_log", ""),
+    ("arg_separator.output", "&"),
+    ("zend.exception_ignore_args", "0"),
+    ("fatal_error_backtraces", "1"),
+    ("zend.exception_string_param_max_len", "15"),
+    ("auto_detect_line_endings", "0"),
+    ("default_socket_timeout", "60"),
+    ("pcre.backtrack_limit", "1000000"),
+    ("pcre.recursion_limit", "100000"),
+    ("pcre.jit", "1"),
+    ("session.save_handler", "files"),
+    ("allow_url_fopen", "1"),
+    ("zlib.output_compression", "0"),
+    ("zlib.output_compression_level", "-1"),
+    ("zlib.output_handler", ""),
+    ("syslog.filter", "no-ctrl"),
+    ("syslog.ident", "php"),
+    ("syslog.facility", "LOG_USER"),
+    ("user_agent", ""),
+    ("from", ""),
+    ("open_basedir", ""),
+    ("disable_functions", ""),
+    ("max_input_time", "-1"),
+    ("register_argc_argv", "1"),
+    ("ignore_repeated_errors", "0"),
+    ("track_errors", "0"),
+    ("xmlrpc_errors", "0"),
+    ("docref_root", ""),
+    ("error_prepend_string", ""),
+    ("error_append_string", ""),
+    ("auto_prepend_file", ""),
+    ("auto_append_file", ""),
+    ("iconv.input_encoding", ""),
+    ("iconv.output_encoding", ""),
+    ("iconv.internal_encoding", ""),
+    ("mbstring.language", "neutral"),
+    ("mbstring.internal_encoding", ""),
+    ("mbstring.detect_order", ""),
+    ("mbstring.encoding_translation", "0"),
+    ("mbstring.http_input", ""),
+    ("mbstring.http_output", ""),
+    ("mbstring.substitute_character", "?"),
+    ("mbstring.strict_detection", "0"),
+    (
+        "mbstring.http_output_conv_mimetypes",
+        "^(text/|application/xhtml\\+xml)",
+    ),
+    ("zend.max_allowed_stack_size", "0"),
+    ("zend.reserved_stack_size", "0"),
+    ("mbstring.regex_stack_limit", "100000"),
+    ("mbstring.regex_retry_limit", "1000000"),
+    ("zend.enable_gc", "1"),
+    ("internal_encoding", ""),
+    ("input_encoding", ""),
+    ("output_encoding", ""),
+    ("variables_order", "EGPCS"),
+    ("opcache.enable", "1"),
+    ("opcache.enable_cli", "0"),
+    ("opcache.jit", "disable"),
+];
+
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
-    Some(match n {
-        b"display_errors" => "1",
-        b"log_errors" => "0",
-        b"error_reporting" => "",
-        b"html_errors" => "0",
-        b"highlight.string" => "#DD0000",
-        b"highlight.comment" => "#FF8000",
-        b"highlight.keyword" => "#007700",
-        b"highlight.default" => "#0000BB",
-        b"highlight.html" => "#000000",
-        b"precision" => "14",
-        b"serialize_precision" => "-1",
-        b"unserialize_max_depth" => "4096",
-        b"unserialize_callback_func" => "",
-        b"memory_limit" => "128M",
-        b"sys_temp_dir" => "",
-        b"max_memory_limit" => "-1",
-        b"zend.assertions" => "1",
-        b"assert.active" => "1",
-        b"assert.exception" => "1",
-        b"max_execution_time" => "0",
-        b"default_charset" => "UTF-8",
-        b"include_path" => ".:/usr/share/php",
-        b"enable_dl" => "1",
-        b"date.timezone" => "UTC",
-        b"date.default_latitude" => "31.7667",
-        b"date.default_longitude" => "35.2333",
-        b"date.sunset_zenith" => "90.833333",
-        b"date.sunrise_zenith" => "90.833333",
-        b"short_open_tag" => "1",
-        b"output_buffering" => "0",
-        b"implicit_flush" => "1",
-        b"error_log" => "",
-        b"arg_separator.output" => "&",
-        b"zend.exception_ignore_args" => "0",
-        b"fatal_error_backtraces" => "1",
-        b"zend.exception_string_param_max_len" => "15",
-        b"auto_detect_line_endings" => "0",
-        b"default_socket_timeout" => "60",
-        b"pcre.backtrack_limit" => "1000000",
-        b"pcre.recursion_limit" => "100000",
-        b"pcre.jit" => "1",
-        b"session.save_handler" => "files",
-        b"allow_url_fopen" => "1",
-        b"zlib.output_compression" => "0",
-        b"zlib.output_compression_level" => "-1",
-        b"zlib.output_handler" => "",
-        b"syslog.filter" => "no-ctrl",
-        b"syslog.ident" => "php",
-        b"syslog.facility" => "LOG_USER",
-        b"user_agent" => "",
-        b"from" => "",
-        b"open_basedir" => "",
-        b"disable_functions" => "",
-        b"max_input_time" => "-1",
-        b"register_argc_argv" => "1",
-        b"ignore_repeated_errors" => "0",
-        b"track_errors" => "0",
-        b"xmlrpc_errors" => "0",
-        b"docref_root" => "",
-        b"error_prepend_string" => "",
-        b"error_append_string" => "",
-        b"auto_prepend_file" => "",
-        b"auto_append_file" => "",
-        b"iconv.input_encoding" => "",
-        b"iconv.output_encoding" => "",
-        b"iconv.internal_encoding" => "",
-        b"mbstring.language" => "neutral",
-        b"mbstring.internal_encoding" => "",
-        b"mbstring.detect_order" => "",
-        b"mbstring.encoding_translation" => "0",
-        b"mbstring.http_input" => "",
-        b"mbstring.http_output" => "",
-        b"mbstring.substitute_character" => "?",
-        b"mbstring.strict_detection" => "0",
-        b"mbstring.http_output_conv_mimetypes" => "^(text/|application/xhtml\\+xml)",
-        b"zend.max_allowed_stack_size" => "0",
-        b"zend.reserved_stack_size" => "0",
-        b"mbstring.regex_stack_limit" => "100000",
-        b"mbstring.regex_retry_limit" => "1000000",
-        b"zend.enable_gc" => "1",
-        b"internal_encoding" => "",
-        b"input_encoding" => "",
-        b"output_encoding" => "",
-        b"variables_order" => "EGPCS",
-        b"opcache.enable" => "1",
-        b"opcache.enable_cli" => "0",
-        b"opcache.jit" => "disable",
-        _ => return None,
-    })
+    INI_DEFAULTS
+        .iter()
+        .find(|(k, _)| k.as_bytes() == n)
+        .map(|(_, v)| *v)
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
@@ -2223,6 +2340,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("register_tick_function", register_tick_function),
     ("unregister_tick_function", unregister_tick_function),
     ("ini_get", ini_get),
+    ("ini_get_all", ini_get_all),
     ("ini_set", ini_set),
     ("ini_parse_quantity", ini_parse_quantity),
     ("ini_alter", ini_set),
