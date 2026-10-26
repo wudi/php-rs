@@ -90,13 +90,13 @@ impl Vm {
                 if m & mask::STRING != 0 {
                     return true;
                 }
-                m & mask::CALLABLE != 0 && self.is_callable(v, None)
+                m & mask::CALLABLE != 0 && self.is_callable_ex(v, None, true)
             }
             Zval::Arr(_) => {
                 if m & mask::ARRAY != 0 {
                     return true;
                 }
-                m & mask::CALLABLE != 0 && self.is_callable(v, None)
+                m & mask::CALLABLE != 0 && self.is_callable_ex(v, None, true)
             }
             Zval::Resource(_) => m & mask::RESOURCE != 0,
             Zval::Ref(r) => {

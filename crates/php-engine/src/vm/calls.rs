@@ -204,16 +204,50 @@ impl Vm {
                 match target {
                     Zval::Obj(o) => {
                         if let Some(p) = find_double_colon(&mname) {
-                            // [$obj, 'Parent::method']
-                            let cname = &mname[..p];
-                            let ce = self.lookup_class_or_error(cname)?;
+                            // [$obj, 'Parent::method']: the member names its
+                            // own class (`zend_is_callable_check_func`)
+                            let cname = ZStr::from_slice(&mname[..p]);
+                            let Some(ce) = self.callable_class_ex(&cname, true) else {
+                                self.lookup_class_or_error(&cname);
+                                return None;
+                            };
+                            self.error(
+                                crate::vm::E::DEPRECATED,
+                                format!(
+                                    "Callables of the form [\"{}\", \"{}\"] are deprecated",
+                                    o.class_name().c_str(),
+                                    mname.to_string_lossy()
+                                ),
+                            );
                             let m2 = &mname[p + 2..];
                             return self.static_call_for(fi, &ce, m2, Some(o.clone()));
                         }
                         self.method_call_for(fi, &o, &mname)
                     }
                     Zval::Str(cname) => {
-                        let ce = self.lookup_class_or_error(&cname)?;
+                        // "self"/"parent"/"static" resolve against this scope
+                        let Some(ce) = self.callable_class(&cname) else {
+                            self.lookup_class_or_error(&cname);
+                            return None;
+                        };
+                        if let Some(p) = find_double_colon(&mname) {
+                            // ["Class", "Parent::method"]: the member names
+                            // its own class (`zend_is_callable_check_func`)
+                            let cname = ZStr::from_slice(&mname[..p]);
+                            let Some(parent) = self.callable_class_ex(&cname, true) else {
+                                self.lookup_class_or_error(&cname);
+                                return None;
+                            };
+                            self.error(
+                                crate::vm::E::DEPRECATED,
+                                format!(
+                                    "Callables of the form [\"{}\", \"{}\"] are deprecated",
+                                    ce.name.to_string_lossy(),
+                                    mname.to_string_lossy()
+                                ),
+                            );
+                            return self.static_call_for(fi, &parent, &mname[p + 2..], None);
+                        }
                         self.static_call_for(fi, &ce, &mname, None)
                     }
                     _ => {
@@ -1776,6 +1810,31 @@ impl Vm {
     /// name for error messages via `name_out`.
     pub fn is_callable(&mut self, v: &Zval, name_out: Option<&mut ZStr>) -> bool {
         let fi = self.caller_frame_idx();
+        self.is_callable_at(v, name_out, fi, false)
+    }
+
+    /// `suppress` is `IS_CALLABLE_SUPPRESS_DEPRECATIONS`: ZPP checks an
+    /// internal parameter's callable type, and the later conversion reports
+    /// the deprecation once.
+    pub fn is_callable_ex(
+        &mut self,
+        v: &Zval,
+        name_out: Option<&mut ZStr>,
+        suppress: bool,
+    ) -> bool {
+        let fi = self.caller_frame_idx();
+        self.is_callable_at(v, name_out, fi, suppress)
+    }
+
+    /// `zend_is_callable_at_frame`: `fi` is the frame whose scope resolves
+    /// "self"/"parent"/"static" and private access.
+    pub fn is_callable_at(
+        &mut self,
+        v: &Zval,
+        name_out: Option<&mut ZStr>,
+        fi: usize,
+        suppress: bool,
+    ) -> bool {
         let scope = self.scope_of(fi);
         let name = callable_name(v);
         if let Some(n) = name_out {
@@ -1784,7 +1843,8 @@ impl Vm {
         match v {
             Zval::Str(s) => {
                 if let Some(p) = find_double_colon(s) {
-                    let Some(ce) = self.find_class(&s[..p]) else {
+                    let cname = ZStr::from_slice(&s[..p]);
+                    let Some(ce) = self.callable_class_at(&cname, suppress, fi) else {
                         return false;
                     };
                     return self.method_callable(&ce, &s[p + 2..], scope.as_ref(), None);
@@ -1804,19 +1864,42 @@ impl Vm {
                 match t {
                     Zval::Obj(o) => {
                         let ce = o.ce().clone();
-                        self.method_callable(&ce, &m, scope.as_ref(), Some(&o))
+                        self.obj_method_callable(&ce, &m, scope.as_ref(), &o, suppress, fi)
                     }
-                    Zval::Str(c) => match self.callable_class(&c) {
-                        Some(ce) => self.method_callable(&ce, &m, scope.as_ref(), None),
-                        None => false,
-                    },
+                    Zval::Str(c) => {
+                        let Some(ce) = self.callable_class_at(&c, suppress, fi) else {
+                            return false;
+                        };
+                        match find_double_colon(&m) {
+                            Some(p) => {
+                                let cname = ZStr::from_slice(&m[..p]);
+                                if !suppress {
+                                    self.error(
+                                        crate::vm::E::DEPRECATED,
+                                        format!(
+                                            "Callables of the form [\"{}\", \"{}\"] are deprecated",
+                                            ce.name.to_string_lossy(),
+                                            m.to_string_lossy()
+                                        ),
+                                    );
+                                }
+                                match self.callable_class_at(&cname, suppress, fi) {
+                                    Some(parent) => {
+                                        self.method_callable(&parent, &m[p + 2..], scope.as_ref(), None)
+                                    }
+                                    None => false,
+                                }
+                            }
+                            None => self.method_callable(&ce, &m, scope.as_ref(), None),
+                        }
+                    }
                     _ => false,
                 }
             }
             Zval::Obj(o) => o.ce().lcname.as_bytes() == b"closure" || o.ce().magic.invoke.is_some(),
             Zval::Ref(r) => {
                 let v = r.get();
-                self.is_callable(&v, None)
+                self.is_callable_at(&v, None, fi, suppress)
             }
             _ => false,
         }
@@ -1835,13 +1918,23 @@ impl Vm {
         name: &ZStr,
         suppress: bool,
     ) -> Option<Rc<ClassEntry>> {
+        let fi = self.caller_frame_idx();
+        self.callable_class_at(name, suppress, fi)
+    }
+
+    /// `callable_class_ex` in the scope of frame `fi`.
+    pub(crate) fn callable_class_at(
+        &mut self,
+        name: &ZStr,
+        suppress: bool,
+        fi: usize,
+    ) -> Option<Rc<ClassEntry>> {
         let what = match name.as_bytes().to_ascii_lowercase().as_slice() {
             b"self" => "self",
             b"parent" => "parent",
             b"static" => "static",
             _ => return self.find_class(name),
         };
-        let fi = self.caller_frame_idx();
         let scope = self.scope_of(fi)?;
         if !suppress {
             self.error(
@@ -1856,6 +1949,41 @@ impl Vm {
         }
     }
 
+    /// `[$obj, "Parent::method"]`: the member names its own class, which the
+    /// object must be an instance of.
+    fn obj_method_callable(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        m: &ZStr,
+        scope: Option<&Rc<ClassEntry>>,
+        o: &ZObj,
+        suppress: bool,
+        fi: usize,
+    ) -> bool {
+        let Some(p) = find_double_colon(m) else {
+            return self.method_callable(ce, m, scope, Some(o));
+        };
+        let cname = ZStr::from_slice(&m[..p]);
+        let mname = &m[p + 2..];
+        if !suppress {
+            self.error(
+                crate::vm::E::DEPRECATED,
+                format!(
+                    "Callables of the form [\"{}\", \"{}\"] are deprecated",
+                    ce.name.to_string_lossy(),
+                    String::from_utf8_lossy(m)
+                ),
+            );
+        }
+        let Some(parent) = self.callable_class_at(&cname, suppress, fi) else {
+            return false;
+        };
+        if !o.ce().instance_of(&parent) {
+            return false;
+        }
+        self.method_callable(&parent, mname, scope, Some(o))
+    }
+
     fn method_callable(
         &mut self,
         ce: &Rc<ClassEntry>,
@@ -1863,10 +1991,6 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         obj: Option<&ZObj>,
     ) -> bool {
-        let m = match find_double_colon(m) {
-            Some(p) => &m[p + 2..],
-            None => m,
-        };
         let lc = m.to_ascii_lowercase();
         match ce.methods.get(lc.as_slice()).cloned() {
             Some(f) => {
@@ -1942,9 +2066,13 @@ pub fn callable_name(v: &Zval) -> ZStr {
             ZStr::new(s)
         }
         Zval::Ref(r) => callable_name(&r.borrow()),
-        _ => ZStr::from(match v {
-            Zval::Null | Zval::Undef => "",
-            _ => "",
-        }),
+        // `zval_get_string_func`: scalars print, null and resources give ""
+        Zval::Long(l) => ZStr::from(l.to_string()),
+        // shortcut: the default precision, upgrade if an ini_set(precision)
+        // test needs the configured one here
+        Zval::Double(d) => ZStr::from(crate::vm::fmt::format_double_prec(*d, 14)),
+        Zval::Bool(true) => ZStr::from("1"),
+        Zval::Resource(r) => ZStr::from(format!("Resource id #{}", r.id)),
+        _ => ZStr::from(""),
     }
 }

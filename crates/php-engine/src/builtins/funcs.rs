@@ -130,11 +130,14 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
             if let Some(p) = crate::vm::calls::find_double_colon(&s) {
                 let cname = &s[..p];
                 // ZPP's is_callable() already ran the autoloaders
-                let Some(ce) = vm.find_class_noload(cname) else {
-                    return Some(format!(
-                        "class \"{}\" not found",
-                        String::from_utf8_lossy(cname)
-                    ));
+                let ce = match vm.callable_class_ex(&ZStr::from_slice(cname), true) {
+                    Some(ce) => ce,
+                    None => {
+                        return Some(format!(
+                            "class \"{}\" not found",
+                            String::from_utf8_lossy(cname)
+                        ));
+                    }
                 };
                 let mname = &s[p + 2..];
                 let lc = mname.to_ascii_lowercase();
@@ -181,10 +184,10 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                 return Some("array callback must have exactly two members".into());
             };
             // `zend_fcall_info_init` validates the class member first
-            let ce = match t.deref() {
-                Zval::Obj(o) => o.ce().clone(),
-                Zval::Str(cn) => match vm.find_class_noload(&cn) {
-                    Some(c) => c,
+            let (obj_ce, ce) = match t.deref() {
+                Zval::Obj(o) => (Some(o.ce().clone()), o.ce().clone()),
+                Zval::Str(cn) => match vm.callable_class_ex(&cn, true) {
+                    Some(c) => (None, c),
                     None => {
                         return Some(format!("class \"{}\" not found", cn.to_string_lossy()));
                     }
@@ -193,6 +196,26 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
             };
             let Zval::Str(mname) = m.deref() else {
                 return Some("second array member is not a valid method".into());
+            };
+            // `["Class", "Parent::method"]`: the member names its own class,
+            // and the first member must be that class or a subclass of it
+            let (ce, mname) = match crate::vm::calls::find_double_colon(&mname) {
+                Some(p) => {
+                    let cname = ZStr::from_slice(&mname[..p]);
+                    let Some(c) = vm.callable_class_ex(&cname, true) else {
+                        return Some(format!("class \"{}\" not found", cname.to_string_lossy()));
+                    };
+                    let first = obj_ce.clone().unwrap_or_else(|| ce.clone());
+                    if !first.instance_of(&c) {
+                        return Some(format!(
+                            "class {} is not a subclass of {}",
+                            first.name.to_string_lossy(),
+                            c.name.to_string_lossy()
+                        ));
+                    }
+                    (c, ZStr::from_slice(&mname[p + 2..]))
+                }
+                None => (ce, mname),
             };
             let lc = mname.to_ascii_lowercase();
             let scope = vm.scope_of(vm.caller_frame_idx());
@@ -217,7 +240,7 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                     f.name.to_string_lossy()
                 )),
                 // an object first member makes the call an instance call
-                Some(f) if f.flags & acc::STATIC == 0 && !matches!(t.deref(), Zval::Obj(_)) => {
+                Some(f) if f.flags & acc::STATIC == 0 && obj_ce.is_none() => {
                     Some(format!(
                         "non-static method {}::{}() cannot be called statically",
                         ce.name.to_string_lossy(),
