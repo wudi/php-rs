@@ -543,8 +543,8 @@ fn parse_int(text: &str, base: u32, unsigned: bool) -> Zval {
         }
         return Zval::Long(v as i64);
     }
-    let v = i64::from_str_radix(digits, base.max(2))
-        .unwrap_or(if neg { i64::MIN } else { i64::MAX });
+    let v =
+        i64::from_str_radix(digits, base.max(2)).unwrap_or(if neg { i64::MIN } else { i64::MAX });
     Zval::Long(if neg { v.wrapping_neg() } else { v })
 }
 

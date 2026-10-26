@@ -282,7 +282,11 @@ impl Vm {
                         );
                         return;
                     }
-                    crate::builtins::spl_iterators::fe_call(self, &it, b"rewind");
+                    if crate::builtins::datetime::is_period_iter(&it) {
+                        crate::builtins::datetime::period_iter_call(self, &it, b"rewind");
+                    } else {
+                        crate::builtins::spl_iterators::fe_call(self, &it, b"rewind");
+                    }
                     if self.exception.is_some() {
                         return;
                     }
@@ -599,8 +603,11 @@ impl Vm {
             FeIter::Iter { obj, first, h: _ } => {
                 // a RecursiveIteratorIterator subclass with a C-level iterator
                 // runs these without a call frame (zend_user_it_* vs
-                // spl_recursive_it_*)
+                // spl_recursive_it_*); DatePeriod's iterator is frame-free too
                 let call = |vm: &mut Vm, name: &[u8]| {
+                    if crate::builtins::datetime::is_period_iter(obj) {
+                        return crate::builtins::datetime::period_iter_call(vm, obj, name);
+                    }
                     crate::builtins::spl_iterators::fe_call(vm, obj, name)
                 };
                 if !*first {

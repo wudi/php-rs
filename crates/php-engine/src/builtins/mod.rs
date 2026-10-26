@@ -68,6 +68,7 @@ pub mod zlib_ob;
 
 use std::rc::Rc;
 
+use crate::array::ZArray;
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
@@ -171,6 +172,8 @@ pub struct ExtState {
     /// `guess_timezone()`: the zone set by date_default_timezone_set() or the
     /// `date.timezone` ini entry
     pub date_timezone: Vec<u8>,
+    /// `DATEG(last_errors)`: the warnings/errors the last parse reported
+    pub date_last_errors: Option<ZArray>,
     /// `EG(persistent_list)` entries for the socket transports: every open
     /// handle to a persistent id is the same resource
     pub net_persistent: Vec<(String, Zval)>,
@@ -242,6 +245,7 @@ impl Default for ExtState {
             mb_encoding_translation: false,
             mb_outconv_enabled: false,
             date_timezone: b"UTC".to_vec(),
+            date_last_errors: None,
             net_persistent: Vec::new(),
             sockets_last_error: 0,
             wrappers: streams::BUILTIN_WRAPPERS
@@ -403,10 +407,37 @@ pub fn zpp_arg_override(
     Some(TypeDecl::simple(m))
 }
 
+/// Zend's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that
+/// contains a NUL byte (ext/date's five).
+pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
+    let name = func.name.as_bytes();
+    let scoped = |lc: &[u8]| {
+        func.scope
+            .is_some_and(|s| crate::class::class_by_id(s).lcname.as_bytes() == lc)
+    };
+    match argno {
+        1 if name.eq_ignore_ascii_case(b"timezone_open") => true,
+        1 if name.eq_ignore_ascii_case(b"__construct") => scoped(b"datetimezone"),
+        // createFromFormat()/date_parse_from_format() take the datetime second
+        2 if name.eq_ignore_ascii_case(b"createfromformat")
+            || name.eq_ignore_ascii_case(b"date_parse_from_format") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 /// `reflection_method_invoke` checks the abstract flag *before* its own ZPP,
 /// so the stub arginfo must not run ahead of it at all.
 pub fn zpp_skipped(func: &crate::func::Func) -> bool {
-    func.name.as_bytes().eq_ignore_ascii_case(b"invoke")
+    // DatePeriod::__construct tries three QUIET overloads, then throws its own
+    // TypeError (php_date.c:5194)
+    (func.name.as_bytes().eq_ignore_ascii_case(b"__construct")
+        && func.scope.is_some_and(|s| {
+            crate::class::class_by_id(s).lcname.as_bytes() == b"dateperiod"
+        }))
+        || func.name.as_bytes().eq_ignore_ascii_case(b"invoke")
         || func.name.as_bytes().eq_ignore_ascii_case(b"invokeArgs")
         // ReflectionAttribute::__construct throws before its own ZPP
         || (func.name.as_bytes().eq_ignore_ascii_case(b"__construct")

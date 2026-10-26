@@ -204,6 +204,15 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             out.set(key, v.clone());
         }
     }
+    // DateInterval/DatePeriod install a `get_properties` handler that appends
+    // their native fields to the standard table
+    if let Some(a) = crate::builtins::datetime::object_vars_props(vm, &o) {
+        for (k, v) in a.iter() {
+            if out.get(k).is_none() {
+                out.set(k.clone(), v.clone());
+            }
+        }
+    }
     Zval::arr(out)
 }
 

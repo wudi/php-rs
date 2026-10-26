@@ -844,7 +844,9 @@ pub(crate) fn open_wrapper_as(
     let mut opts = std::fs::OpenOptions::new();
     // O_APPEND (plain_wrapper.c:php_stream_parse_fopen_modes): writes always
     // land at EOF while stream->position keeps tracking the seek position
-    opts.read(readable).write(writable).append(mode.starts_with(b"a"));
+    opts.read(readable)
+        .write(writable)
+        .append(mode.starts_with(b"a"));
     if mode.starts_with(b"x") {
         opts.create_new(true); // O_CREAT|O_EXCL (plain_wrapper.c:89)
     } else {

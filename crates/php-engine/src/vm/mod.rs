@@ -651,6 +651,8 @@ impl Vm {
             // from the stub table rather than the entry
             Some(c) => match crate::vm::classes::deprecation_suffix(&c.attrs) {
                 Some((since, message)) => (since, message, !c.internal),
+                // the extension registered the constant without its
+                // #[Deprecated] attribute; the stub table still has it
                 None => {
                     let Some((since, message)) = crate::builtins::stubs::deprecated_const(name)
                     else {

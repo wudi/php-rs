@@ -558,7 +558,8 @@ impl MetaScanner<'_> {
                         ch = self.getc();
                         let b = ch as u8;
                         if ch == 0
-                            || !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+                            || !(b.is_ascii_alphanumeric()
+                                || matches!(b, b'-' | b'_' | b'.' | b':'))
                         {
                             break;
                         }

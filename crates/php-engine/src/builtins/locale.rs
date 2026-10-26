@@ -284,7 +284,9 @@ fn nl_langinfo(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if p.is_null() {
         Zval::Bool(false)
     } else {
-        Zval::Str(ZStr::new(unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec()))
+        Zval::Str(ZStr::new(
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec(),
+        ))
     }
 }
 
