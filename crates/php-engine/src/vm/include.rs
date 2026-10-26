@@ -539,11 +539,7 @@ impl Vm {
                     // frame it is catchable (eval/include), without one
                     // `php_execute_script_ex` reports it as a fatal error
                     let o = self.new_exception(b"CompileError", e.msg.as_bytes(), 0);
-                    super::errors::set_ex_prop(
-                        &o,
-                        super::errors::EX_FILE,
-                        Zval::Str(fname),
-                    );
+                    super::errors::set_ex_prop(&o, super::errors::EX_FILE, Zval::Str(fname));
                     super::errors::set_ex_prop(
                         &o,
                         super::errors::EX_LINE,

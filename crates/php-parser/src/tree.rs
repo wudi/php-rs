@@ -1360,7 +1360,12 @@ fn property_hook(ctx: &Ctx, n: &PNode) -> PropertyHook {
     let c = children(n);
     let mut modifiers = Modifiers::default();
     if !children(&c[0]).is_empty() {
-        apply_member_modifiers(ctx, &children(&c[0])[0], ModTarget::PropertyHook, &mut modifiers);
+        apply_member_modifiers(
+            ctx,
+            &children(&c[0])[0],
+            ModTarget::PropertyHook,
+            &mut modifiers,
+        );
     }
     let by_ref = returns_ref(ctx, &c[1]);
     let name = ctx.text(&c[2]).to_vec();
