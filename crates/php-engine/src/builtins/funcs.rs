@@ -15,7 +15,12 @@ use crate::zval::{ZStr, Zval};
 
 fn func_get_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let fi = vm.caller_frame_idx();
-    if vm.frames[fi].flags & crate::vm::fflags::MAIN != 0 || vm.frames[fi].func.name.is_empty() {
+    // with the main script gone there is no previous frame at all, so
+    // Zend only reports the dynamic call (zend_builtin_functions.c:314)
+    if vm.main_finished && vm.forbid_dynamic_call() {
+        return Zval::Null;
+    }
+    if !vm.caller_is_code_frame(fi) {
         vm.plain_error("func_get_args() cannot be called from the global scope");
         return Zval::Null;
     }
@@ -27,7 +32,12 @@ fn func_get_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 fn func_num_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let fi = vm.caller_frame_idx();
-    if vm.frames[fi].flags & crate::vm::fflags::MAIN != 0 || vm.frames[fi].func.name.is_empty() {
+    // with the main script gone there is no previous frame at all, so
+    // Zend only reports the dynamic call (zend_builtin_functions.c:314)
+    if vm.main_finished && vm.forbid_dynamic_call() {
+        return Zval::Long(-1);
+    }
+    if !vm.caller_is_code_frame(fi) {
         vm.plain_error("func_num_args() must be called from a function context");
         return Zval::Null;
     }
@@ -39,7 +49,12 @@ fn func_num_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 fn func_get_arg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let fi = vm.caller_frame_idx();
-    if vm.frames[fi].flags & crate::vm::fflags::MAIN != 0 || vm.frames[fi].func.name.is_empty() {
+    // with the main script gone there is no previous frame at all, so
+    // Zend only reports the dynamic call (zend_builtin_functions.c:314)
+    if vm.main_finished && vm.forbid_dynamic_call() {
+        return Zval::Null;
+    }
+    if !vm.caller_is_code_frame(fi) {
         vm.plain_error("func_get_arg() cannot be called from the global scope");
         return Zval::Null;
     }
@@ -238,6 +253,12 @@ fn call_user_func_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn forward_static_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // basic_functions.c:1536: the caller must be inside a class scope
+    let caller_scope = vm.frames[vm.caller_frame_idx()].scope.is_some();
+    if vm.this().is_none() && !caller_scope {
+        vm.plain_error("Cannot call forward_static_call() when no class scope is active");
+        return Zval::Null;
+    }
     call_user_func(vm, args)
 }
 

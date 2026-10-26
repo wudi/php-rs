@@ -725,12 +725,20 @@ impl Vm {
     }
 
     /// The innermost user frame's file and line (`zend_get_executed_filename`).
+    /// After the main script returned its frame is still on the stack but Zend
+    /// cleared `EG(current_execute_data)`, so the walk finds nothing and
+    /// reports "[no active file]" (zend_execute_API.c:660).
     pub fn executed_location(&self) -> (ZStr, u32) {
-        match self.user_frame_idx() {
+        let idx = self
+            .frames
+            .iter()
+            .rposition(|f| f.is_user() && !(self.main_finished && f.flags & fflags::MAIN != 0));
+        match idx {
             Some(i) => {
                 let f = &self.frames[i];
                 (f.oa.as_ref().unwrap().filename.clone(), f.line())
             }
+            None if self.main_finished => (ZStr::from("[no active file]"), 0),
             None => (self.main_file.clone(), 0),
         }
     }
@@ -772,6 +780,17 @@ impl Vm {
         } else {
             n - 1
         }
+    }
+
+    /// `EX(prev_execute_data) && (ZEND_CALL_INFO(ex) & ZEND_CALL_CODE)`:
+    /// whether the caller runs top-level code. Once the main script returned,
+    /// `EG(current_execute_data)` is cleared, so the test sees no frame at all.
+    pub fn caller_is_code_frame(&self, fi: usize) -> bool {
+        let f = &self.frames[fi];
+        if self.main_finished && f.flags & fflags::MAIN != 0 {
+            return false;
+        }
+        f.flags & fflags::MAIN != 0 || f.func.name.is_empty()
     }
 
     /// Look up a variable of frame `fi` by name (no creation).
