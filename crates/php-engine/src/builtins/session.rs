@@ -262,6 +262,11 @@ pub const INI_DEFAULTS: &[(&str, &str)] = &[
 /// The registered position of a directive, so `-d` values run in the order
 /// Zend applies them rather than the order they appear on the command line.
 pub fn ini_rank(name: &str) -> Option<usize> {
+    // session.trans_sid_tags/hosts are ext/standard's, registered after
+    // session's own entries
+    if matches!(name, "session.trans_sid_tags" | "session.trans_sid_hosts") {
+        return Some(INI_DEFAULTS.len());
+    }
     INI_DEFAULTS.iter().position(|(k, _)| *k == name)
 }
 
