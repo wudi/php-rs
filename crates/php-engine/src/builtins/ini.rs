@@ -1469,17 +1469,13 @@ fn parse_ini_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         NORMAL
     };
-    let full = super::fs::abs_path(vm, &path);
-    let Some(bytes) = super::streams::open_for_read(vm, &full, "parse_ini_file") else {
+    // zend_stream_fixup opens it like an include: a data:// URL needs
+    // allow_url_include (zend_stream.c:137)
+    let Some(bytes) = super::streams::open_for_scanning(vm, &path, "parse_ini_file") else {
         return Zval::Bool(false);
     };
-    match parse(
-        vm,
-        &bytes,
-        sections,
-        mode,
-        Some(&String::from_utf8_lossy(&full)),
-    ) {
+    let shown = String::from_utf8_lossy(&super::fs::abs_path(vm, &path)).into_owned();
+    match parse(vm, &bytes, sections, mode, Some(&shown)) {
         Some(a) => Zval::from(a),
         None => Zval::Bool(false),
     }

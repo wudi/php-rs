@@ -517,9 +517,7 @@ fn php_filter_int(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
             None => error = true,
         }
     }
-    if error
-        || min_range.is_some_and(|m| ctx_value < m)
-        || max_range.is_some_and(|m| ctx_value > m)
+    if error || min_range.is_some_and(|m| ctx_value < m) || max_range.is_some_and(|m| ctx_value > m)
     {
         return validation_failed(vm, ctx, value);
     }
@@ -655,7 +653,8 @@ fn php_filter_float(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
             Ok(())
         }
         Some(NumInfo {
-            num: Num::Double(d), ..
+            num: Num::Double(d),
+            ..
         }) => {
             // a zero result carrying a non-zero digit is an underflow, and
             // non-finite values are rejected
@@ -1268,9 +1267,7 @@ fn apply_default_option(value: &mut Zval, ctx: &Ctx) {
     } else {
         matches!(value, Zval::Bool(false))
     };
-    if failed
-        && let Some(d) = ctx.options.as_ref().and_then(|a| a.get_str(b"default"))
-    {
+    if failed && let Some(d) = ctx.options.as_ref().and_then(|a| a.get_str(b"default")) {
         *value = d.clone();
     }
 }
