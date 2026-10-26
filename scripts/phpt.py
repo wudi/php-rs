@@ -53,6 +53,7 @@ same behaviour with its `<name>.php`).
 import fcntl
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -69,7 +70,7 @@ DEFAULT_TIMEOUT = float(os.environ.get("PHPT_TIMEOUT", 60))
 # EXTENSIONS is deliberately absent: it only means "skip when the reference
 # lacks this extension". Treating it as unsupported silently skipped every
 # mbstring and iconv test.
-UNSUPPORTED = {"POST", "POST_RAW", "GET", "COOKIE", "CGI", "STDIN", "ARGS",
+UNSUPPORTED = {"POST", "POST_RAW", "GET", "COOKIE", "CGI", "STDIN",
                "PUT", "GZIP_POST", "DEFLATE_POST", "FILE_EXTERNAL",
                "EXPECT_EXTERNAL", "EXPECTF_EXTERNAL", "EXPECTREGEX_EXTERNAL",
                "PHPDBG", "CAPTURE_STDIO", "REDIRECTTEST", "EXPECTHEADERS"}
@@ -348,10 +349,16 @@ def _check_locked(secs, path, d, timeout, verbose):
             # is then a no-op).
             clean = php_trim(secs[b"CLEAN"])
             _write(clean_file, clean)
-        ref = run([REF, "-n", "-d", "display_errors=1"] + ini + [test_file], d, timeout, env)
+        # --ARGS-- follows ` -- ` on the command line (run-tests.php:2305);
+        # `-f` is what makes the `--` separate the script from the arguments
+        args = ["--"] + shlex.split(secs[b"ARGS"].decode("utf-8", "surrogateescape")) \
+            if b"ARGS" in secs else []
+        ref = run([REF, "-n", "-d", "display_errors=1"] + ini
+                  + (["-f", test_file] if args else [test_file]) + args,
+                  d, timeout, env)
         if clean is not None:
             run([REF, "-n", clean_file], d, timeout, env)
-        got = run([BIN] + ini + ["--run", test_file], d, timeout, env)
+        got = run([BIN] + ini + ["--run", test_file] + args, d, timeout, env)
         if clean is not None:
             run([REF, "-n", clean_file], d, timeout, env)
     finally:

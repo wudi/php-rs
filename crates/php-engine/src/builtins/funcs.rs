@@ -14,58 +14,47 @@ use crate::vm::generator::GenState;
 use crate::zval::{ZStr, Zval};
 
 fn func_get_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let fi = vm.caller_frame_idx();
-    // with the main script gone there is no previous frame at all, so
-    // Zend only reports the dynamic call (zend_builtin_functions.c:314)
-    if vm.main_finished && vm.forbid_dynamic_call() {
-        return Zval::Null;
-    }
-    if !vm.caller_is_code_frame(fi) {
+    let ex = vm.caller_frame();
+    if ex.is_some_and(|fi| vm.caller_is_code_frame(fi)) {
         vm.plain_error("func_get_args() cannot be called from the global scope");
         return Zval::Null;
     }
     if vm.forbid_dynamic_call() {
         return Zval::Null;
     }
-    Zval::arr(vm.frame_args(fi))
+    match ex {
+        Some(fi) => Zval::arr(vm.frame_args(fi)),
+        None => Zval::new_arr(),
+    }
 }
 
 fn func_num_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let fi = vm.caller_frame_idx();
-    // with the main script gone there is no previous frame at all, so
-    // Zend only reports the dynamic call (zend_builtin_functions.c:314)
-    if vm.main_finished && vm.forbid_dynamic_call() {
-        return Zval::Long(-1);
-    }
-    if !vm.caller_is_code_frame(fi) {
+    let ex = vm.caller_frame();
+    if ex.is_some_and(|fi| vm.caller_is_code_frame(fi)) {
         vm.plain_error("func_num_args() must be called from a function context");
         return Zval::Null;
     }
     if vm.forbid_dynamic_call() {
         return Zval::Long(-1);
     }
-    Zval::Long(vm.frames[fi].num_args as i64)
+    Zval::Long(ex.map_or(-1, |fi| vm.frames[fi].num_args as i64))
 }
 
 fn func_get_arg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let fi = vm.caller_frame_idx();
-    // with the main script gone there is no previous frame at all, so
-    // Zend only reports the dynamic call (zend_builtin_functions.c:314)
-    if vm.main_finished && vm.forbid_dynamic_call() {
+    let n = crate::vm::ops::to_long(&arg(args, 0));
+    if n < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    if !vm.caller_is_code_frame(fi) {
+    let ex = vm.caller_frame();
+    if ex.is_some_and(|fi| vm.caller_is_code_frame(fi)) {
         vm.plain_error("func_get_arg() cannot be called from the global scope");
         return Zval::Null;
     }
     if vm.forbid_dynamic_call() {
         return Zval::Null;
     }
-    let n = crate::vm::ops::to_long(&arg(args, 0));
-    if n < 0 {
-        vm.arg_value_error(1, "must be greater than or equal to 0");
-        return Zval::Null;
-    }
+    let Some(fi) = ex else { return Zval::Null };
     let all = vm.frame_args(fi);
     match all.get_int(n) {
         Some(v) => v.deref(),

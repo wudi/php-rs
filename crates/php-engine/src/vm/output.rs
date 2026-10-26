@@ -118,22 +118,32 @@ impl Vm {
                 buf.data.extend_from_slice(b);
                 if buf.chunk_size > 0 && buf.data.len() >= buf.chunk_size {
                     let lvl = self.ob.len() - 1;
-                    self.ob_flush_level(lvl, OB_WRITE);
+                    self.ob_write_down(lvl);
                 }
             }
             None => self.sapi_write(b),
         }
     }
 
+    /// `sapi_send_headers`: the header callback runs before the flag is set,
+    /// and its own output re-enters the SAPI (SAPI.c:895).
+    pub fn send_headers(&mut self) {
+        if self.headers_sent {
+            return;
+        }
+        if self.output_start.is_none() {
+            self.output_start = Some(self.current_location());
+        }
+        self.send_default_content_type();
+        if let Some(cb) = self.header_callback.take() {
+            self.call_value(&cb, Vec::new());
+        }
+        self.headers_sent = true;
+    }
+
     /// The real SAPI write: records where output started, then writes.
     fn sapi_write(&mut self, b: &[u8]) {
-        if !self.headers_sent {
-            if self.output_start.is_none() {
-                self.output_start = Some(self.current_location());
-            }
-            self.send_default_content_type();
-            self.headers_sent = true;
-        }
+        self.send_headers();
         let _ = self.out.write_all(b);
         // plain_wrapper writes are unbuffered: each output call is
         // visible immediately (stderr/other processes interleave)
@@ -154,6 +164,14 @@ impl Vm {
         if buf.chunk_size > 0 && buf.data.len() >= buf.chunk_size {
             self.ob_flush_level(level, OB_WRITE);
         }
+    }
+
+    /// Run one handler over its buffer and pass the result down
+    /// (`php_output_op`'s PHP_OUTPUT_HANDLER_WRITE pass, main/output.c:1118).
+    fn ob_write_down(&mut self, level: usize) {
+        let data = std::mem::take(&mut self.ob[level].data);
+        let out = self.ob_apply_handler(level, data, OB_WRITE);
+        self.output_write_below(level, &out);
     }
 
     /// `sapi_header_op` for the CLI: validate the line and keep the
@@ -304,6 +322,13 @@ impl Vm {
 
     /// Run a buffer's handler over `data` with mode flags.
     fn ob_apply_handler(&mut self, level: usize, data: Vec<u8>, mode: i64) -> Vec<u8> {
+        // "URL-Rewriter" is ob_start()'s name for the URL rewriter, which is
+        // an internal handler (url_scanner_ex.re)
+        if self.ob[level].name.as_bytes() == b"URL-Rewriter" {
+            let is_session = self.ob[level].flags & 0x10000 != 0;
+            let flush = mode & (OB_FINAL | OB_FLUSH) != 0;
+            return crate::builtins::url_scanner::handler(&data, flush, self, is_session);
+        }
         // the internal iconv handler converts internal -> output encoding
         if self.ob[level].name.as_bytes() == b"ob_iconv_handler" {
             return crate::builtins::iconv::ob_handler(self, &data);

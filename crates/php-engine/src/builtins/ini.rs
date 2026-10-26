@@ -342,6 +342,11 @@ impl<'a> Scanner<'a> {
             }
             return Tok::EndOfLine;
         }
+        // `<*>[^] { return 0; }`: an unmatched byte ends the scan
+        if c == 0 {
+            self.pos = self.buf.len();
+            return Tok::Eof;
+        }
         self.pos += 1;
         Tok::Char(c)
     }

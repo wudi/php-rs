@@ -306,6 +306,8 @@ pub struct Vm {
     pub response_code: i64,
     /// `OG(output_start_filename)`/`lineno`: where output first reached the SAPI
     pub output_start: Option<(ZStr, u32)>,
+    /// `SG(callback_func)`: run by sapi_send_headers before `headers_sent`
+    pub header_callback: Option<Zval>,
     /// `SG(sapi_headers).mimetype`: the Content-Type set by header()
     pub mimetype: Option<ZStr>,
     /// `SG(sapi_headers).send_default_content_type`
@@ -467,6 +469,7 @@ impl Vm {
             headers: Vec::new(),
             response_code: 0,
             output_start: None,
+            header_callback: None,
             mimetype: None,
             send_default_content_type: true,
             status_line: None,
@@ -848,22 +851,32 @@ impl Vm {
 
     /// The frame of the calling user code when inside a builtin.
     pub fn caller_frame_idx(&self) -> usize {
-        let n = self.frames.len();
-        if n >= 2 && !self.frames[n - 1].is_user() {
-            n - 2
-        } else {
-            n - 1
+        match self.caller_frame() {
+            Some(fi) => fi,
+            None => self.frames.len() - 1,
         }
     }
 
+    /// `EX(prev_execute_data)`, skipping internal frames with no counterpart
+    /// in a Zend backtrace. `None` once the main script returned, when Zend has
+    /// cleared `EG(current_execute_data)`.
+    pub fn caller_frame(&self) -> Option<usize> {
+        let n = self.frames.len();
+        if n >= 2 && !self.frames[n - 1].is_user() {
+            let f = &self.frames[n - 2];
+            if !(self.main_finished && f.flags & fflags::MAIN != 0) {
+                return Some(n - 2);
+            }
+            return None;
+        }
+        Some(n - 1)
+    }
+
     /// `EX(prev_execute_data) && (ZEND_CALL_INFO(ex) & ZEND_CALL_CODE)`:
-    /// whether the caller runs top-level code. Once the main script returned,
-    /// `EG(current_execute_data)` is cleared, so the test sees no frame at all.
+    /// whether the caller is a non-function frame: the main script, an
+    /// include/eval body or a closure's top level.
     pub fn caller_is_code_frame(&self, fi: usize) -> bool {
         let f = &self.frames[fi];
-        if self.main_finished && f.flags & fflags::MAIN != 0 {
-            return false;
-        }
         f.flags & fflags::MAIN != 0 || f.func.name.is_empty()
     }
 
@@ -1447,6 +1460,10 @@ impl Vm {
             self.call_global_destructors();
         }
         self.ob_end_all();
+        // php_output_deactivate() sends the headers even when the script
+        // produced no output, so a registered header callback still runs
+        // (main/output.c:181)
+        self.send_headers();
         // zend_shutdown_executor_values closes every resource in reverse
         // insertion order (zend_execute_API.c:277): a stream's write chain is
         // flushed and its user filters run their closing flush + onClose()

@@ -1573,6 +1573,12 @@ impl<'e> Compiler<'e> {
         if Self::is_call(e) {
             return self.compile_expr(e);
         }
+        // `$this` has no variable slot: Zend emits FETCH_THIS for BP_VAR_W too,
+        // and only assignment targets are rejected (is_this_fetch)
+        if matches!(&e.kind, ExprKind::Var(n) if n == b"this") {
+            let t = self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused);
+            return Ok(self.emit_tmp(Opcode::MakeRef, t, Operand::Unused));
+        }
         let mut d = Vec::new();
         let t = self.compile_write_target(e, &mut d)?;
         let p = self.target_to_path(t, &mut d);
@@ -2214,99 +2220,109 @@ impl<'e> Compiler<'e> {
                     Operand::Unused,
                 )))
             }
+            b"sprintf" if !args.is_empty() => self.try_compile_sprintf(args, line),
             b"compact" | b"extract" | b"get_defined_vars" => {
                 let _ = line;
                 Ok(None)
             }
-            b"sprintf" => self.try_compile_sprintf(args, line),
             _ => Ok(None),
         }
     }
 
-    /// `zend_compile_func_sprintf`: a constant format of only `%s`/`%d`/`%%`
-    /// with a matching argument count becomes a rope, so there is no call
-    /// frame and conversion errors point at `{main}`.
+    /// `zend_compile_func_sprintf`: a constant `%s`/`%d`/`%%`-only format with
+    /// one argument per placeholder becomes a rope, so the string conversions
+    /// happen in the caller's frame and no sprintf frame shows up in a trace.
     fn try_compile_sprintf(&mut self, args: &[Arg], line: u32) -> CResult<Option<Operand>> {
-        let Some(ExprKind::Str(fmt)) = args.first().map(|a| &a.value.kind) else {
+        let ExprKind::Str(fmt) = &args[0].value.kind else {
             return Ok(None);
         };
-        let fmt = fmt.to_vec();
         if fmt.len() >= 256 {
             return Ok(None);
         }
-        // rope elements in order: a literal run, or a placeholder kind
-        enum Elem {
-            Lit(std::ops::Range<usize>),
-            Spot(u8),
-        }
-        let mut plan: Vec<Elem> = Vec::new();
-        let mut spots = 0;
-        let mut start = 0;
-        let mut i = 0;
-        while let Some(p) = fmt[i..].iter().position(|&b| b == b'%') {
-            let p = i + p;
-            let Some(&c) = fmt.get(p + 1) else {
+        let mut placeholders = 0;
+        let mut p = 0;
+        while let Some(i) = fmt[p..].iter().position(|&c| c == b'%') {
+            // a trailing '%' makes sprintf fail at runtime
+            let Some(&kind) = fmt.get(p + i + 1) else {
                 return Ok(None);
             };
-            match c {
-                c @ (b's' | b'd') => {
-                    plan.push(Elem::Lit(start..p));
-                    plan.push(Elem::Spot(c));
-                    spots += 1;
-                    start = p + 2;
-                    i = p + 2;
-                }
-                // the first '%' stays in the literal run, the escaped one starts
-                // the next run (zend_compile_func_sprintf's `p++`)
-                b'%' => {
-                    plan.push(Elem::Lit(start..p + 1));
-                    start = p + 2;
-                    i = p + 2;
-                }
+            match kind {
+                b's' | b'd' => placeholders += 1,
+                b'%' => {}
                 _ => return Ok(None),
             }
+            p += i + 2;
         }
-        plan.push(Elem::Lit(start..fmt.len()));
-        if spots != args.len() - 1 {
+        if placeholders != args.len() - 1 {
             return Ok(None);
         }
         if fmt.is_empty() {
-            return Ok(Some(self.lit_str(b"")));
+            let e = self.lit_str(b"");
+            return Ok(Some(e));
+        }
+        // the format is checked against the real function: an alias may name
+        // another function entirely (zend_compile_call resolves the name)
+        if self
+            .use_fn
+            .get(b"sprintf".as_slice())
+            .is_some_and(|full| full.as_bytes() != b"sprintf")
+            || !self.env.function_exists(b"sprintf")
+        {
+            return Ok(None);
         }
         // value expressions first: conversion errors must be reported the way
         // the function call reports them
-        let mut vals = Vec::with_capacity(spots);
+        let mut vals = Vec::with_capacity(args.len() - 1);
         for a in &args[1..] {
             vals.push(self.compile_expr(&a.value)?);
         }
-        let mut elems = Vec::new();
-        let mut n = 0;
-        for e in plan {
-            match e {
-                Elem::Lit(r) if r.is_empty() => {}
-                Elem::Lit(r) => {
-                    let s = self.lit_str(&fmt[r]);
-                    elems.push(s);
-                }
-                Elem::Spot(code) => {
-                    let t = self.new_tmp();
-                    let ext = if code == b'd' { CAST_LONG } else { CAST_STRING };
-                    self.emit_ext(Opcode::Cast, vals[n], Operand::Unused, t, ext);
-                    elems.push(t);
-                    n += 1;
+        self.line = line;
+        let r = self.new_tmp();
+        let mut first = true;
+        let mut vals = vals.into_iter();
+        let mut p = 0;
+        let mut offset = 0;
+        while let Some(i) = fmt[p..].iter().position(|&c| c == b'%') {
+            let q = p + i + 1;
+            // a literal '%' stays in the constant part before the placeholder
+            let chunk_end = if fmt[q] == b'%' { q } else { p + i };
+            if chunk_end != offset {
+                let lit = self.lit_str(&fmt[offset..chunk_end]);
+                if first {
+                    self.emit(Opcode::RopeInit, lit, Operand::Unused, r);
+                    first = false;
+                } else {
+                    self.emit(Opcode::RopeAdd, r, lit, r);
                 }
             }
+            if fmt[q] != b'%' {
+                let v = vals.next().unwrap_or(Operand::Unused);
+                let e = if fmt[q] == b'd' {
+                    let t = self.new_tmp();
+                    self.emit_ext(Opcode::Cast, v, Operand::Unused, t, CAST_LONG);
+                    t
+                } else {
+                    let t = self.new_tmp();
+                    self.emit_ext(Opcode::Cast, v, Operand::Unused, t, CAST_STRING);
+                    t
+                };
+                if first {
+                    self.emit(Opcode::RopeInit, e, Operand::Unused, r);
+                    first = false;
+                } else {
+                    self.emit(Opcode::RopeAdd, r, e, r);
+                }
+            }
+            p = q + 1;
+            offset = p;
         }
-        self.line = line;
-        if elems.len() == 1 {
-            return Ok(Some(elems[0]));
-        }
-        let r = self.new_tmp();
-        let mut it = elems.into_iter();
-        let first = it.next().unwrap();
-        self.emit(Opcode::RopeInit, first, Operand::Unused, r);
-        for e in it {
-            self.emit(Opcode::RopeAdd, r, e, r);
+        if offset != fmt.len() {
+            let lit = self.lit_str(&fmt[offset..]);
+            if first {
+                self.emit(Opcode::RopeInit, lit, Operand::Unused, r);
+            } else {
+                self.emit(Opcode::RopeAdd, r, lit, r);
+            }
         }
         Ok(Some(r))
     }

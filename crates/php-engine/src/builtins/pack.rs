@@ -476,7 +476,8 @@ fn unpack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         b.copy_from_slice(&input[p..p + 4]);
                         let x = u32::from_le_bytes(b);
                         let v = match ty {
-                            b'i' | b'l' => x as i32 as i64,
+                            b'i' => x as i32 as i64,
+                            b'l' => x as i32 as i64,
                             b'N' => u32::from_be_bytes(b) as i64,
                             _ => x as i64,
                         };
