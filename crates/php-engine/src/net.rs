@@ -1151,7 +1151,8 @@ impl NetSocket {
             let code = io::Error::last_os_error()
                 .raw_os_error()
                 .unwrap_or(libc::EIO);
-            if !self.blocked || !matches!(code, libc::EAGAIN | libc::EWOULDBLOCK | libc::EINTR) {
+            // EWOULDBLOCK is EAGAIN on every platform we build for
+            if !self.blocked || !matches!(code, libc::EAGAIN | libc::EINTR) {
                 return Err(code);
             }
             match poll_ready(fd, true, timeout) {
