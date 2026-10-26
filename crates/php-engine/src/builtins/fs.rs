@@ -10,13 +10,10 @@ use crate::resource::{ResourceKind, Stream, StreamData, make_resource, stream_of
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-/// Open directory handles (dir.c). Kept out of `resource.rs`, which this
-/// branch must not touch: the resource is an ordinary stream and the entry
-/// list lives here, keyed by the resource id.
-///
-/// Thread-local, not process-global: resource ids restart at 1 for every `Vm`,
-/// so a shared table would let two workers (or two requests on one worker)
-/// see each other's handles under the same id.
+// Open directory handles (dir.c): the entry list for each resource id.
+// Thread-local, not process-global: resource ids restart at 1 for every `Vm`,
+// so a shared table would let two workers (or two requests on one worker)
+// see each other's handles under the same id.
 thread_local! {
     static DIRS: std::cell::RefCell<std::collections::HashMap<i64, DirData>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -26,9 +23,9 @@ fn with_dirs<R>(f: impl FnOnce(&mut std::collections::HashMap<i64, DirData>) -> 
     DIRS.with(|d| f(&mut d.borrow_mut()))
 }
 
-/// `DIRG(default_dir)`: the handle opendir()/dir() opened last, which a null
-/// argument falls back to. It holds a reference, as `php_set_default_dir`
-/// does (dir.c:62).
+// `DIRG(default_dir)`: the handle opendir()/dir() opened last, which a null
+// argument falls back to. It holds a reference, as `php_set_default_dir`
+// does (dir.c:62).
 thread_local! {
     static DEFAULT_DIR: std::cell::RefCell<Option<Zval>> = const { std::cell::RefCell::new(None) };
 }
