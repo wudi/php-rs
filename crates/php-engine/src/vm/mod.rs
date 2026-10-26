@@ -300,6 +300,9 @@ pub struct Vm {
     pub out: std::io::BufWriter<output::Out>,
     /// bytes written to the real stdout so far
     pub headers_sent: bool,
+    /// `OG(flags) & PHP_OUTPUT_ACTIVATED`: module-startup writes go straight to
+    /// stdout without sending headers, so they do not set `headers_sent`
+    pub output_activated: bool,
     /// `SG(sapi_headers).headers`: pending header lines (CLI drops them)
     pub headers: Vec<Vec<u8>>,
     /// `SG(sapi_headers).http_response_code` (0 = none set)
@@ -466,6 +469,7 @@ impl Vm {
             ob_produced_output: false,
             out: std::io::BufWriter::with_capacity(1 << 16, output::Out::Stdout(std::io::stdout())),
             headers_sent: false,
+            output_activated: false,
             headers: Vec::new(),
             response_code: 0,
             output_start: None,
@@ -880,25 +884,43 @@ impl Vm {
         f.flags & fflags::MAIN != 0 || f.func.name.is_empty()
     }
 
+    /// Where a name lives for frame `fi`: the owning frame and its CV slot, or
+    /// `None` for the frame's dynamic symbol table. An include/eval shares the
+    /// caller's symbol table (zend_execute.c:4513), so a name that is not one
+    /// of its own CVs resolves against the includer.
+    fn var_owner(&self, fi: usize, name: &[u8]) -> (usize, Option<u32>) {
+        let mut i = fi;
+        loop {
+            let f = &self.frames[i];
+            if let Some(oa) = &f.oa {
+                if let Some(s) = oa.var_index(name) {
+                    return (i, Some(s));
+                }
+            }
+            if f.flags & fflags::NESTED == 0 || i == 0 {
+                return (i, None);
+            }
+            i -= 1;
+        }
+    }
+
     /// Look up a variable of frame `fi` by name (no creation).
     pub fn var_get(&self, fi: usize, name: &[u8]) -> Option<Zval> {
+        let (fi, slot) = self.var_owner(fi, name);
         let f = &self.frames[fi];
-        if let Some(oa) = &f.oa {
-            if let Some(i) = oa.var_index(name) {
-                let v = &f.slots[i as usize];
-                return if v.is_undef() { None } else { Some(v.clone()) };
-            }
+        if let Some(i) = slot {
+            let v = &f.slots[i as usize];
+            return if v.is_undef() { None } else { Some(v.clone()) };
         }
         f.sym.as_ref().and_then(|s| s.get_str(name)).cloned()
     }
 
     /// Pointer to a variable slot of frame `fi`, creating it if needed.
     pub fn var_slot(&mut self, fi: usize, name: &[u8]) -> &mut Zval {
+        let (fi, slot) = self.var_owner(fi, name);
         let f = &mut self.frames[fi];
-        if let Some(oa) = &f.oa {
-            if let Some(i) = oa.var_index(name) {
-                return &mut f.slots[i as usize];
-            }
+        if let Some(i) = slot {
+            return &mut f.slots[i as usize];
         }
         let sym = f.sym.get_or_insert_with(|| Box::new(ZArray::new()));
         let k = crate::array::Key::Str(ZStr::from_slice(name));
@@ -907,12 +929,11 @@ impl Vm {
     }
 
     pub fn var_unset(&mut self, fi: usize, name: &[u8]) {
+        let (fi, slot) = self.var_owner(fi, name);
         let f = &mut self.frames[fi];
-        if let Some(oa) = &f.oa {
-            if let Some(i) = oa.var_index(name) {
-                f.slots[i as usize] = Zval::Undef;
-                return;
-            }
+        if let Some(i) = slot {
+            f.slots[i as usize] = Zval::Undef;
+            return;
         }
         if let Some(s) = &mut f.sym {
             s.remove(&crate::array::Key::Str(ZStr::from_slice(name)));
@@ -923,7 +944,13 @@ impl Vm {
     /// $GLOBALS): name => value (references preserved).
     pub fn frame_symbols(&self, fi: usize) -> ZArray {
         let f = &self.frames[fi];
-        let mut a = ZArray::new();
+        // an include/eval shares the includer's symbol table: its names come
+        // first, then the included file's own CVs
+        let mut a = if f.flags & fflags::NESTED != 0 && fi > 0 {
+            self.frame_symbols(fi - 1)
+        } else {
+            ZArray::new()
+        };
         // Zend's main symbol table is one hash: CVs and dynamic names share
         // its insertion order, so sort the merged entries by slot position
         // (CVs first, then `sym`) is what the frames do here.
@@ -1056,6 +1083,12 @@ impl Vm {
                 // the engine's own footprint (compiler, stub tables, globals)
                 // is outside the counter, as Zend's persistent allocations are
                 crate::mem::calibrate();
+                // main.c:1898: php_output_activate() runs at request startup,
+                // before any module RINIT, so writes from here on send headers
+                self.output_activated = true;
+                // ext/session's RINIT runs after the superglobals exist and
+                // before the script starts (session.auto_start)
+                crate::builtins::session::rinit(self);
                 // zlib RINIT runs before main.c starts `output_handler`
                 self.start_zlib_output();
                 self.start_output_handler();
@@ -1460,10 +1493,15 @@ impl Vm {
             self.call_global_destructors();
         }
         self.ob_end_all();
+        // main.c:1999: extension RSHUTDOWN runs after the output buffers are gone
+        crate::builtins::session::rshutdown(self);
         // php_output_deactivate() sends the headers even when the script
         // produced no output, so a registered header callback still runs
         // (main/output.c:181)
         self.send_headers();
+        // main.c:2013: zend_deactivate() -> zend_ini_deactivate runs after the
+        // extensions' RSHUTDOWN
+        crate::builtins::errfuncs::ini_deactivate(self);
         // zend_shutdown_executor_values closes every resource in reverse
         // insertion order (zend_execute_API.c:277): a stream's write chain is
         // flushed and its user filters run their closing flush + onClose()

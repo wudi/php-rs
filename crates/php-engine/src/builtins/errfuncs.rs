@@ -313,7 +313,8 @@ fn ini_module(n: &[u8]) -> &'static str {
         "Zend OPcache"
     } else if prefix(b"assert.") || prefix(b"zend.") || prefix(b"highlight.") {
         "Core"
-    } else if prefix(b"session.") {
+    } else if prefix(b"session.") && !prefix(b"session.trans_sid_") {
+        // session.trans_sid_tags/hosts are ext/standard's entries
         "session"
     } else {
         "standard"
@@ -332,6 +333,12 @@ fn ini_names(vm: &Vm) -> Vec<Vec<u8>> {
             names.push(k);
         }
     }
+    // ext/session registers its own table (session.rs INI_DEFAULTS)
+    let extra: Vec<Vec<u8>> = crate::builtins::session::ini_names()
+        .map(|n| n.as_bytes().to_vec())
+        .filter(|n| !names.contains(n))
+        .collect();
+    names.extend(extra);
     names
 }
 
@@ -393,7 +400,13 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             let mut o = ZArray::new();
             o.set(Key::from("global_value"), val.clone());
             o.set(Key::from("local_value"), val);
-            o.set(Key::from("access"), Zval::Long(7));
+            // ext/session's own flags: the rest are PHP_INI_ALL
+            let access = if n.starts_with(b"session.") {
+                crate::builtins::session::ini_access(&n)
+            } else {
+                7
+            };
+            o.set(Key::from("access"), Zval::Long(access));
             out.set(Key::from_bytes(&n), Zval::arr(o));
         } else {
             out.set(Key::from_bytes(&n), val);
@@ -405,6 +418,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// The `(name, default)` pairs of `ini_default`, for `ini_get_all`'s list.
 static INI_DEFAULTS: &[(&str, &str)] = &[
     ("display_errors", "1"),
+    ("display_startup_errors", "1"),
     ("log_errors", "0"),
     ("error_reporting", ""),
     ("html_errors", "0"),
@@ -507,10 +521,12 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
 ];
 
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
-    INI_DEFAULTS
+    let hit = INI_DEFAULTS
         .iter()
         .find(|(k, _)| k.as_bytes() == n)
-        .map(|(_, v)| *v)
+        .map(|(_, v)| *v);
+    // session's own table holds the directives this one only lists a few of
+    hit.or_else(|| crate::builtins::session::ini_default(n))
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
@@ -1061,7 +1077,45 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             None => return Zval::Bool(false),
         },
     };
+    // PHP_INI_PERDIR: zend_alter_ini_entry_ex refuses PHP_INI_USER first
+    if !startup && crate::builtins::session::is_perdir(&n) {
+        return Zval::Bool(false);
+    }
+    // ext/session's handlers run before the value is stored and may refuse it
+    if crate::builtins::session::is_session_ini(&n)
+        && n.as_slice() != b"session.trans_sid_tags"
+        && n.as_slice() != b"session.trans_sid_hosts"
+    {
+        // a rejected value is not stored; at startup the handler has already
+        // put the directive's default back (zend_register_ini_entries_ex)
+        if !crate::builtins::session::ini_handler(vm, &n, vs.as_bytes(), startup) {
+            return Zval::Bool(false);
+        }
+    }
     match n.as_slice() {
+        // OnUpdateSessionTags/OnUpdateSessionHosts (url_scanner_ex.re:102-161):
+        // ext/standard's, so the session state checks do not apply
+        b"session.trans_sid_tags" => {
+            if !vs
+                .as_bytes()
+                .starts_with(b"a=href,area=href,frame=src,form=")
+            {
+                ini_deprecated_name(
+                    vm,
+                    startup,
+                    "Usage of session.trans_sid_tags INI setting is deprecated",
+                );
+            }
+        }
+        b"session.trans_sid_hosts" => {
+            if !vs.is_empty() {
+                ini_deprecated_name(
+                    vm,
+                    startup,
+                    "Usage of session.trans_sid_hosts INI setting is deprecated",
+                );
+            }
+        }
         // OnUpdate_date_timezone: an invalid id is rejected with a warning
         b"date.timezone" => {
             let prev = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
@@ -1366,6 +1420,25 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         }
         _ => {}
     }
+    // zend_alter_ini_entry_ex remembers the value an entry had before its first
+    // runtime change, so zend_ini_deactivate can re-run the handler with it
+    // (zend_ini.c:391); only the trans-sid handlers report anything there
+    if !startup
+        && matches!(
+            n.as_slice(),
+            b"session.trans_sid_tags" | b"session.trans_sid_hosts"
+        )
+        && !vm
+            .ext
+            .ini_modified_runtime
+            .iter()
+            .any(|(m, _)| m.as_bytes() == n.as_slice())
+    {
+        let orig = old.as_zstr().cloned().unwrap_or_else(ZStr::empty);
+        vm.ext
+            .ini_modified_runtime
+            .push((ZStr::new(n.clone()), orig));
+    }
     vm.ini.insert(ZStr::new(n.clone()), vs);
     // the mbstring hook re-derives its encodings and warns when unknown; at
     // startup `startup_ini_finish` already runs it for the whole set
@@ -1396,6 +1469,48 @@ fn ini_deprecated(vm: &mut Vm, startup: bool, name: &str) {
             "{}(): Use of {name} is deprecated",
             vm.current_function_name()
         ));
+    }
+}
+
+/// A docref'd `E_DEPRECATED` whose text is already complete.
+fn ini_deprecated_name(vm: &mut Vm, startup: bool, msg: &str) {
+    if startup {
+        vm.error_at(
+            crate::vm::E::DEPRECATED,
+            &format!("PHP Startup: {msg}"),
+            ZStr::from("Unknown"),
+            0,
+        );
+    } else {
+        vm.deprecated(format!("{}(): {msg}", vm.current_function_name()));
+    }
+}
+
+/// `zend_ini_deactivate` (zend_ini.c:130): every directive a runtime ini_set
+/// changed has its handler re-run with the value it had before the change.
+/// shortcut: only the two trans-sid handlers, the only ones that report at
+/// deactivate time, are replayed; upgrade if another handler gains a warning
+pub(crate) fn ini_deactivate(vm: &mut Vm) {
+    for (name, orig) in std::mem::take(&mut vm.ext.ini_modified_runtime) {
+        let msg = match name.as_bytes() {
+            b"session.trans_sid_hosts" if !orig.is_empty() => {
+                "Usage of session.trans_sid_hosts INI setting is deprecated"
+            }
+            b"session.trans_sid_tags"
+                if !orig
+                    .as_bytes()
+                    .starts_with(b"a=href,area=href,frame=src,form=") =>
+            {
+                "Usage of session.trans_sid_tags INI setting is deprecated"
+            }
+            _ => continue,
+        };
+        vm.error_at(
+            crate::vm::E::DEPRECATED,
+            &format!("PHP Request Shutdown: {msg}"),
+            ZStr::from("Unknown"),
+            0,
+        );
     }
 }
 

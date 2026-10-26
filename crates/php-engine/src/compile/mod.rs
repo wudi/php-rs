@@ -615,7 +615,12 @@ impl<'e> Compiler<'e> {
             .vars
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.as_bytes() != b"GLOBALS" && walk::is_auto_global(v.as_bytes()))
+            .filter(|(_, v)| {
+                // $GLOBALS and $_SESSION are not CVs; they resolve through the global symbol table.
+                v.as_bytes() != b"GLOBALS"
+                    && v.as_bytes() != b"_SESSION"
+                    && walk::is_auto_global(v.as_bytes())
+            })
             .map(|(i, _)| i as u32)
             .collect();
         Ok(OpArray {

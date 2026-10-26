@@ -711,7 +711,7 @@ impl Vm {
                 let n = self.rd(fi, op.op1);
                 let Some(name) = self.to_zstr(&n) else { return };
                 let target = if op.ext & 1 != 0 { 0 } else { fi };
-                let v = self.fetch_var_by_name(target, &name, op.code == FetchIs);
+                let v = self.fetch_var_by_name(target, &name, op.code == FetchIs, op.ext & 1 != 0);
                 self.set(fi, op.result, v);
             }
             FetchDimR | FetchDimIs | FetchDimFuncArg => {
@@ -808,8 +808,23 @@ impl Vm {
 
             UnsetCv => {
                 if let Operand::Cv(i) = op.op1 {
-                    let old = std::mem::take(&mut self.frames[fi].slots[i as usize]);
-                    drop(old);
+                    // an include's CVs are references into the caller's symbol
+                    // table, so unsetting one unsets the caller's variable
+                    // (zend_detach_symbol_table)
+                    let nested = self.frames[fi].flags & fflags::NESTED != 0 && fi > 0;
+                    if nested {
+                        let name = self.frames[fi]
+                            .oa
+                            .as_ref()
+                            .and_then(|oa| oa.vars.get(i as usize))
+                            .cloned();
+                        if let Some(n) = name {
+                            self.var_unset(fi - 1, n.as_bytes());
+                        }
+                    } else {
+                        let old = std::mem::take(&mut self.frames[fi].slots[i as usize]);
+                        drop(old);
+                    }
                 }
             }
             UnsetVar => {
@@ -1515,8 +1530,15 @@ impl Vm {
         p.segs.clear();
     }
 
-    /// Variable-variable / $GLOBALS read by name.
-    pub(crate) fn fetch_var_by_name(&mut self, target: usize, name: &[u8], is: bool) -> Zval {
+    /// Variable-variable / $GLOBALS read by name. `global` marks a
+    /// FETCH_GLOBAL read (the warning names the global variable).
+    pub(crate) fn fetch_var_by_name(
+        &mut self,
+        target: usize,
+        name: &[u8],
+        is: bool,
+        global: bool,
+    ) -> Zval {
         if name == b"GLOBALS" && target == 0 {
             return Zval::arr(self.frame_symbols(0));
         }
@@ -1530,7 +1552,8 @@ impl Vm {
             None => {
                 if !is {
                     self.warn(format!(
-                        "Undefined variable ${}",
+                        "Undefined {}variable ${}",
+                        if global { "global " } else { "" },
                         String::from_utf8_lossy(name)
                     ));
                 }

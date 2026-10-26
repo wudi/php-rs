@@ -44,6 +44,7 @@ pub mod phonetic;
 pub mod reflection;
 pub mod scanf;
 pub mod serialize;
+pub mod session;
 pub mod signature;
 pub mod sockets;
 pub mod sockext;
@@ -210,6 +211,11 @@ pub struct ExtState {
     /// BG(url_adapt_output_ex) / BG(url_adapt_session_ex)
     pub output_scanner: url_scanner::Scanner,
     pub session_scanner: url_scanner::Scanner,
+    /// PS(): ext/session's globals
+    pub session: session::SessionState,
+    /// `EG(modified_ini_directives)`: the directives a runtime ini_set changed,
+    /// with the value it had before it
+    pub ini_modified_runtime: Vec<(ZStr, ZStr)>,
 }
 
 impl Default for ExtState {
@@ -270,6 +276,8 @@ impl Default for ExtState {
             ob_gzhandler_ctx: None,
             output_scanner: url_scanner::Scanner::default(),
             session_scanner: url_scanner::Scanner::default(),
+            session: session::SessionState::default(),
+            ini_modified_runtime: Vec::new(),
         }
     }
 }
@@ -327,6 +335,7 @@ pub fn register(vm: &mut Vm) {
         curl::FUNCS,
         zlib::FUNCS,
         filter::FUNCS,
+        session::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -340,6 +349,7 @@ pub fn register(vm: &mut Vm) {
     pcre::register(vm);
     mbregex::register(vm);
     zlib::register(vm);
+    session::register(vm);
 }
 
 /// Builtin arguments whose runtime ZPP type differs from the generated stub
@@ -453,6 +463,13 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
             && func.scope.is_some_and(|s| {
                 crate::class::class_by_id(s).lcname.as_bytes() == b"reflectionattribute"
             }))
+        // session_set_save_handler parses "O|b" / "ffffff|f!f!f!" itself: the
+        // stub's `callable` types would report the wrong argument first
+        || (func.scope.is_none()
+            && func
+                .name
+                .as_bytes()
+                .eq_ignore_ascii_case(b"session_set_save_handler"))
 }
 
 /// Helper: argument `i` or Null if absent.

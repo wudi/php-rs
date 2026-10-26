@@ -143,6 +143,13 @@ impl Vm {
 
     /// The real SAPI write: records where output started, then writes.
     fn sapi_write(&mut self, b: &[u8]) {
+        if !self.output_activated {
+            // main/output.c:230: before a request activates output, a write
+            // goes straight to stdout and sends no headers
+            let _ = self.out.write_all(b);
+            let _ = self.out.flush();
+            return;
+        }
         self.send_headers();
         let _ = self.out.write_all(b);
         // plain_wrapper writes are unbuffered: each output call is

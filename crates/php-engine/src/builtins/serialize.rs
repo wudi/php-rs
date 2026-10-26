@@ -566,6 +566,10 @@ impl SeqUnser {
         self.p
     }
 
+    pub fn set_pos(&mut self, p: usize) {
+        self.p = p;
+    }
+
     pub fn peek(&self) -> u8 {
         self.byte_at(self.p)
     }
@@ -578,8 +582,10 @@ impl SeqUnser {
         self.p += 1;
     }
 
-    /// One value; `None` on a parse error (cursor left where it stopped).
-    pub fn value(&mut self, vm: &mut Vm) -> Option<Zval> {
+    /// One value, its internal cells unresolved; `None` on a parse error
+    /// (cursor left where it stopped). ext/session stores this and fixes the
+    /// whole `$_SESSION` once the last value is in.
+    pub fn value_raw(&mut self, vm: &mut Vm) -> Option<Zval> {
         let parser = Parser {
             buf: &self.buf,
             max: self.buf.len(),
@@ -589,9 +595,20 @@ impl SeqUnser {
         if !parser.unser(vm, &mut self.p, &root) {
             return None;
         }
-        let mut v = Zval::Ref(root);
+        Some(Zval::Ref(root))
+    }
+
+    pub fn value(&mut self, vm: &mut Vm) -> Option<Zval> {
+        let mut v = self.value_raw(vm)?;
         Fixup::new(&self.st).fix(&mut v);
         Some(v.unref())
+    }
+
+    /// Resolve the internal cells of a value that several `value_raw` calls
+    /// filled in: a later `R:` can turn an earlier value into a real
+    /// reference, so ext/session fixes `$_SESSION` once, at the end.
+    pub fn fix_now(&self, v: &mut Zval) {
+        Fixup::new(&self.st).fix(v);
     }
 
     /// Release the context: runs the delayed `__wakeup`/`__unserialize` calls.

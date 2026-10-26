@@ -109,6 +109,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::filters::STREAM_BUCKET,
     &super::zlib::INFLATE_CONTEXT,
     &super::zlib::DEFLATE_CONTEXT,
+    &super::session::SESSION_HANDLER,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {

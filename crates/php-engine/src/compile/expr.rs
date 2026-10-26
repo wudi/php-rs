@@ -216,8 +216,9 @@ impl<'e> Compiler<'e> {
                 if name == b"this" {
                     return Ok(self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused));
                 }
-                if name == b"GLOBALS" {
-                    let n = self.lit_str(b"GLOBALS");
+                if name == b"GLOBALS" || name == b"_SESSION" {
+                    // auto-globals are not CVs: FETCH_R with FETCH_GLOBAL
+                    let n = self.lit_str(name);
                     let t = self.new_tmp();
                     self.emit_ext(Opcode::FetchR, n, Operand::Unused, t, FETCH_GLOBAL);
                     return Ok(t);
@@ -357,7 +358,7 @@ impl<'e> Compiler<'e> {
                 // For @$var Zend forces a FETCH so the CV read happens inside
                 // the silenced section (zend_compile_silence).
                 let v = match &a.kind {
-                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
+                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" && n != b"_SESSION" => {
                         self.var_read(n, a.line);
                         let lit = self.lit_str(n);
                         self.emit_tmp(Opcode::FetchR, lit, Operand::Unused)
@@ -1032,6 +1033,18 @@ impl<'e> Compiler<'e> {
                 Ok(self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused))
             }
             ExprKind::Var(n) if n == b"GLOBALS" => self.compile_expr(e),
+            ExprKind::Var(n) if n == b"_SESSION" => {
+                let lit = self.lit_str(n);
+                let t = self.new_tmp();
+                d.push(self.mk_op(
+                    if is { Opcode::FetchIs } else { Opcode::FetchR },
+                    lit,
+                    Operand::Unused,
+                    t,
+                    FETCH_GLOBAL,
+                ));
+                Ok(t)
+            }
             ExprKind::Var(n) => {
                 // BP_VAR_IS (isset/??) never warns
                 let cv = if is {
@@ -1060,6 +1073,10 @@ impl<'e> Compiler<'e> {
     /// `??` left operand: BP_VAR_IS fetch.
     pub(crate) fn compile_var_is(&mut self, e: &Expr) -> CResult<Operand> {
         match &e.kind {
+            ExprKind::Var(n) if n == b"_SESSION" => {
+                let lit = self.lit_str(n);
+                Ok(self.emit_tmp_ext(Opcode::FetchIs, lit, Operand::Unused, FETCH_GLOBAL))
+            }
             ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
                 Ok(Operand::Cv(self.lookup_cv(n)))
             }
@@ -1259,6 +1276,10 @@ impl<'e> Compiler<'e> {
                 "$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax",
                 line,
             ),
+            ExprKind::Var(n) if n == b"_SESSION" => {
+                self.delayed_path(base, d)?;
+                Ok(Operand::Path)
+            }
             ExprKind::Var(n) => Ok(Operand::Cv(self.var_write(n))),
             ExprKind::VarVar(_)
             | ExprKind::Dim(..)
@@ -1295,6 +1316,10 @@ impl<'e> Compiler<'e> {
         let line = base.line;
         match &base.kind {
             ExprKind::Var(n) if n == b"this" => Ok(Operand::Unused),
+            ExprKind::Var(n) if n == b"_SESSION" => {
+                self.delayed_path(base, d)?;
+                Ok(Operand::Path)
+            }
             ExprKind::Var(n) => Ok(Operand::Cv(self.var_write(n))),
             ExprKind::VarVar(_)
             | ExprKind::Dim(..)
@@ -1331,6 +1356,16 @@ impl<'e> Compiler<'e> {
                     Operand::Unused,
                     Operand::Unused,
                     path_base::VAR,
+                ));
+            }
+            ExprKind::Var(n) if n == b"_SESSION" => {
+                let lit = self.lit_str(n);
+                d.push(self.mk_op(
+                    Opcode::PathBegin,
+                    lit,
+                    Operand::Unused,
+                    Operand::Unused,
+                    path_base::GLOBAL,
                 ));
             }
             ExprKind::Var(n) => {
@@ -1454,6 +1489,11 @@ impl<'e> Compiler<'e> {
                         "$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax",
                         line,
                     );
+                }
+                if n == b"_SESSION" {
+                    // auto-global: the write goes to the global symbol table
+                    let lit = self.lit_str(n);
+                    return Ok(WTarget::Global(lit));
                 }
                 Ok(WTarget::Cv(self.var_write(n)))
             }
@@ -1783,7 +1823,7 @@ impl<'e> Compiler<'e> {
             t2
         } else {
             match &source.kind {
-                ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
+                ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" && n != b"_SESSION" => {
                     Operand::Cv(self.var_write(n))
                 }
                 ExprKind::Var(n) if n == b"this" => {
@@ -1973,8 +2013,8 @@ impl<'e> Compiler<'e> {
                 Operand::Unused,
                 ext,
             )),
-            ExprKind::Var(n) if n == b"GLOBALS" => {
-                let n = self.lit_str(b"GLOBALS");
+            ExprKind::Var(n) if n == b"GLOBALS" || n == b"_SESSION" => {
+                let n = self.lit_str(n);
                 Ok(self.emit_tmp_ext(
                     Opcode::IssetIsEmptyVar,
                     n,
@@ -2411,7 +2451,7 @@ impl<'e> Compiler<'e> {
                 self.emit_ext(Opcode::SendVarEx, val, name_op, Operand::Unused, argno);
             } else if Self::is_variable(v) && !Self::contains_nullsafe(v) {
                 match &v.kind {
-                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
+                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" && n != b"_SESSION" => {
                         let cv = self.var_read(n, line);
                         self.emit_ext(
                             Opcode::SendVarEx,

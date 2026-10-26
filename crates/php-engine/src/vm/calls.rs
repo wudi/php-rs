@@ -834,8 +834,8 @@ impl Vm {
                 None => return Zval::Null,
             },
             super::PathBase::Static(cell, _) => cell.borrow().deref(),
-            super::PathBase::VarVar(n) => self.fetch_var_by_name(fi, &n, false),
-            super::PathBase::Global(n) => self.fetch_var_by_name(0, &n, false),
+            super::PathBase::VarVar(n) => self.fetch_var_by_name(fi, &n, false, false),
+            super::PathBase::Global(n) => self.fetch_var_by_name(0, &n, false, true),
             super::PathBase::None => return Zval::Null,
         };
         for seg in path.segs {
