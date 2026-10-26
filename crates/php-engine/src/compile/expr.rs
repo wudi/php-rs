@@ -2264,13 +2264,13 @@ impl<'e> Compiler<'e> {
         {
             return Ok(None);
         }
-        // the value expressions come first, so their errors see this line
+        // the value expressions come first; the rope ops keep the line the
+        // last one left behind (zend_compile_func_sprintf does not reset it)
         let mut vals = Vec::with_capacity(args.len() - 1);
         for a in &args[1..] {
             self.line = a.value.line;
             vals.push(self.compile_expr(&a.value)?);
         }
-        self.line = args[0].value.line;
         let r = self.new_tmp();
         let mut first = true;
         let mut vals = vals.into_iter();
