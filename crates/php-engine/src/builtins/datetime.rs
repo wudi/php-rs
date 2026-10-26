@@ -431,7 +431,20 @@ fn initialize_date(
     free_errors(err);
 
     // the timezone `$timezone` names, else the parsed zone, else the default
-    let tz = timezone.and_then(|o| tz_object_zone(o));
+    let tz = match timezone {
+        Some(o) if is_tz(o) => {
+            let Some(z) = tz_object_zone(o) else {
+                // date_initialize_timezone's `default:` case
+                vm.throw_error(
+                    "Error",
+                    "The DateTimeZone object has not been correctly initialized by its constructor",
+                );
+                return InitResult::ParseError(Vec::new());
+            };
+            Some(z)
+        }
+        _ => timezone.and_then(tz_object_zone),
+    };
     let mut now = TimeBox::new();
     match &tz {
         Some(z) => apply_zone(&mut now, z),
@@ -3584,10 +3597,17 @@ pub struct PeriodIterData {
     period: Option<ZObj>,
     index: i64,
     rewound: bool,
+    /// `zend_iterator_init` takes a store handle for the C-level wrapper, so
+    /// the iterator costs two handles (wrapper, then InternalIterator)
+    _wrapper: Option<crate::object::IterHandle>,
 }
 
 fn create_period_iter(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
-    Extra::Native(Box::new(PeriodIterData::default()))
+    let wrapper = Some(crate::object::IterHandle::take());
+    Extra::Native(Box::new(PeriodIterData {
+        _wrapper: wrapper,
+        ..Default::default()
+    }))
 }
 
 /// Is this the `InternalIterator` handed out by `DatePeriod::getIterator()`?
