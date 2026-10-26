@@ -1296,7 +1296,7 @@ fn parameter(ctx: &Ctx, n: &PNode) -> Param {
     let mut modifiers = Modifiers::default();
     if !children(&c[0]).is_empty() {
         // optional_cpp_modifiers: non_empty_member_modifiers
-        apply_member_modifiers(ctx, &children(&c[0])[0], &mut modifiers);
+        apply_member_modifiers(ctx, &children(&c[0])[0], ModTarget::Cpp, &mut modifiers);
     }
     let ty = optional_type(ctx, &c[1]);
     let by_ref = !children(&c[2]).is_empty();
@@ -1360,7 +1360,7 @@ fn property_hook(ctx: &Ctx, n: &PNode) -> PropertyHook {
     let c = children(n);
     let mut modifiers = Modifiers::default();
     if !children(&c[0]).is_empty() {
-        apply_member_modifiers(ctx, &children(&c[0])[0], &mut modifiers);
+        apply_member_modifiers(ctx, &children(&c[0])[0], ModTarget::PropertyHook, &mut modifiers);
     }
     let by_ref = returns_ref(ctx, &c[1]);
     let name = ctx.text(&c[2]).to_vec();
@@ -1396,27 +1396,118 @@ fn property_hook(ctx: &Ctx, n: &PNode) -> PropertyHook {
     }
 }
 
-fn apply_member_modifiers(ctx: &Ctx, n: &PNode, m: &mut Modifiers) {
+/// `zend_modifier_target`: which member a modifier list belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModTarget {
+    Property,
+    Method,
+    Constant,
+    Cpp,
+    PropertyHook,
+}
+
+impl ModTarget {
+    fn name(self) -> &'static str {
+        match self {
+            ModTarget::Property => "property",
+            ModTarget::Method => "method",
+            ModTarget::Constant => "class constant",
+            ModTarget::Cpp => "parameter",
+            ModTarget::PropertyHook => "property hook",
+        }
+    }
+}
+
+/// The line Zend reports a member-modifier error on: the lookahead token
+/// that triggered the reduction (`function`, `const`, the type, `$x`, the
+/// hook name), i.e. the first token after the modifier list.
+fn next_token_line(ctx: &Ctx, n: &PNode) -> u32 {
+    let Some(end) = last_tok(n).map(|l| crate::lexeme_span(l).end()) else {
+        return 0;
+    };
+    ctx.tokens
+        .iter()
+        .find(|t| t.start >= end)
+        .map_or(0, |t| t.line)
+}
+
+/// `zend_modifier_list_to_flags`: validate the list for `target` and record
+/// the first error Zend would throw (the parser cannot report one).
+fn apply_member_modifiers(ctx: &Ctx, n: &PNode, target: ModTarget, m: &mut Modifiers) {
     // non_empty_member_modifiers: member_modifier | non_empty_member_modifiers member_modifier
     let c = children(n);
     if c.len() == 2 {
-        apply_member_modifiers(ctx, &c[0], m);
+        apply_member_modifiers(ctx, &c[0], target, m);
     }
     let kw = ctx.kw(c.last().unwrap());
-    let slot = match kw.as_ref() {
-        b"public" => &mut m.public,
-        b"protected" => &mut m.protected,
-        b"private" => &mut m.private,
-        b"public(set)" => &mut m.public_set,
-        b"protected(set)" => &mut m.protected_set,
-        b"private(set)" => &mut m.private_set,
-        b"static" => &mut m.is_static,
-        b"abstract" => &mut m.is_abstract,
-        b"final" => &mut m.is_final,
-        b"readonly" => &mut m.readonly,
-        _ => return,
+    let set = |b: &mut bool| std::mem::replace(b, true);
+    // zend_modifier_token_to_flag: a modifier the target does not accept
+    // throws before zend_add_member_modifier runs
+    let (dup, access, dup_msg) = match kw.as_ref() {
+        b"public" if target != ModTarget::PropertyHook => (set(&mut m.public), true, "public"),
+        b"protected" if target != ModTarget::PropertyHook => {
+            (set(&mut m.protected), true, "protected")
+        }
+        b"private" if target != ModTarget::PropertyHook => (set(&mut m.private), true, "private"),
+        b"readonly" if matches!(target, ModTarget::Property | ModTarget::Cpp) => {
+            (set(&mut m.readonly), false, "readonly")
+        }
+        b"abstract" if matches!(target, ModTarget::Property | ModTarget::Method) => {
+            (set(&mut m.is_abstract), false, "abstract")
+        }
+        b"final" => (set(&mut m.is_final), false, "final"),
+        b"static" if matches!(target, ModTarget::Property | ModTarget::Method) => {
+            (set(&mut m.is_static), false, "static")
+        }
+        b"public(set)" if matches!(target, ModTarget::Property | ModTarget::Cpp) => {
+            (set(&mut m.public_set), true, "public(set)")
+        }
+        b"protected(set)" if matches!(target, ModTarget::Property | ModTarget::Cpp) => {
+            (set(&mut m.protected_set), true, "protected(set)")
+        }
+        b"private(set)" if matches!(target, ModTarget::Property | ModTarget::Cpp) => {
+            (set(&mut m.private_set), true, "private(set)")
+        }
+        _ => {
+            let name: &'static str = match kw.as_ref() {
+                b"public" => "public",
+                b"protected" => "protected",
+                b"private" => "private",
+                b"readonly" => "readonly",
+                b"abstract" => "abstract",
+                b"static" => "static",
+                b"public(set)" => "public(set)",
+                b"protected(set)" => "protected(set)",
+                b"private(set)" => "private(set)",
+                _ => return,
+            };
+            if m.err.is_none() {
+                m.err = Some(ModifierError::WrongTarget(name, target.name()));
+                m.err_line = next_token_line(ctx, n);
+            }
+            return;
+        }
     };
-    *slot = true;
+    if m.err.is_some() {
+        return;
+    }
+    // a second access-type modifier is a conflict, whether it repeats or not
+    let conflict = (m.public as u8 + m.protected as u8 + m.private as u8 > 1)
+        || (m.public_set as u8 + m.protected_set as u8 + m.private_set as u8 > 1);
+    // zend_add_member_modifier: abstract+final is checked before duplicates
+    if access && conflict {
+        m.err = Some(ModifierError::Access);
+    } else if m.is_abstract && m.is_final {
+        m.err = Some(ModifierError::FinalAbstract(match target {
+            ModTarget::Method => "method",
+            _ => "property",
+        }));
+    } else if dup {
+        m.err = Some(ModifierError::Duplicate(dup_msg));
+    } else {
+        return;
+    }
+    m.err_line = next_token_line(ctx, n);
 }
 
 fn class_decl(ctx: &Ctx, n: &PNode) -> ClassDecl {
@@ -1436,6 +1527,8 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
     let mut is_abstract = false;
     let mut is_final = false;
     let mut readonly = false;
+    let mut mod_err = None;
+    let mut mod_err_line = 0;
     let mut name: Option<Bytes> = None;
     let mut extends = Vec::new();
     let mut implements = Vec::new();
@@ -1446,11 +1539,28 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
     // Optional leading class_modifiers (named classes only).
     if !c.is_empty() && ridx(&c[0]) == zend_y::R_CLASS_MODIFIERS {
         for m in children(&c[0]) {
-            match ctx.kw(m).as_ref() {
-                b"abstract" => is_abstract = true,
-                b"final" => is_final = true,
-                b"readonly" => readonly = true,
-                _ => {}
+            let dup = match ctx.kw(m).as_ref() {
+                b"abstract" => std::mem::replace(&mut is_abstract, true),
+                b"final" => std::mem::replace(&mut is_final, true),
+                b"readonly" => std::mem::replace(&mut readonly, true),
+                _ => false,
+            };
+            // zend_add_class_modifier: duplicates first, then abstract+final
+            if mod_err.is_none() {
+                mod_err = if dup {
+                    Some(ModifierError::Duplicate(match ctx.kw(m).as_ref() {
+                        b"abstract" => "abstract",
+                        b"final" => "final",
+                        _ => "readonly",
+                    }))
+                } else if is_abstract && is_final {
+                    Some(ModifierError::FinalAbstractClass)
+                } else {
+                    None
+                };
+                if mod_err.is_some() {
+                    mod_err_line = ctx.line_of(m);
+                }
             }
         }
         i = 1;
@@ -1521,6 +1631,8 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
         members,
         line,
         end_line: ctx.end_line_of(n),
+        mod_err,
+        mod_err_line,
     }
 }
 
@@ -1565,7 +1677,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
             if pc.len() == 1 && ctx.is_kw(&pc[0], "var") {
                 modifiers.public = true;
             } else {
-                apply_member_modifiers(ctx, &pc[0], &mut modifiers);
+                apply_member_modifiers(ctx, &pc[0], ModTarget::Property, &mut modifiers);
             }
             let ty = optional_type(ctx, &c[1]);
             if ridx(&c[2]) == zend_y::R_PROPERTY_LIST {
@@ -1615,7 +1727,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
             let mut modifiers = Modifiers::default();
             let cc0 = children(&c[0]);
             if !cc0.is_empty() {
-                apply_member_modifiers(ctx, &cc0[0], &mut modifiers);
+                apply_member_modifiers(ctx, &cc0[0], ModTarget::Constant, &mut modifiers);
             }
             // class_const_modifiers T_CONST [type_expr] class_const_list ';'
             let (ty, ccl) = if ridx(&c[2]) == zend_y::R_CLASS_CONST_LIST {
@@ -1645,7 +1757,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
             let mut modifiers = Modifiers::default();
             let mc = children(&c[0]);
             if !mc.is_empty() {
-                apply_member_modifiers(ctx, &mc[0], &mut modifiers);
+                apply_member_modifiers(ctx, &mc[0], ModTarget::Method, &mut modifiers);
             }
             // method_modifiers function returns_ref identifier backup_doc_comment '(' parameter_list ')' return_type backup_fn_flags method_body backup_fn_flags
             let by_ref = returns_ref(ctx, &c[2]);
@@ -1747,7 +1859,7 @@ fn trait_adaptation(ctx: &Ctx, n: &PNode) -> TraitAdaptation {
         let mut alias: Option<Bytes> = None;
         match &c[2] {
             x if ridx_if(x) == Some(zend_y::R_MEMBER_MODIFIER) => {
-                apply_member_modifiers(ctx, x, &mut modifiers);
+                apply_member_modifiers(ctx, x, ModTarget::Method, &mut modifiers);
                 if c.len() > 3 {
                     alias = Some(ctx.text(&c[3]).to_vec());
                 }
@@ -2490,17 +2602,31 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
     let mut is_final = false;
     let mut readonly = false;
     let mut is_abstract = false;
+    let mut mod_err = None;
+    let mut mod_err_line = 0;
     let mut i = 0;
     if !c.is_empty() && ridx(&c[0]) == zend_y::R_ANONYMOUS_CLASS_MODIFIERS_OPTIONAL {
         let oc = children(&c[0]);
         if !oc.is_empty() {
             // anonymous_class_modifiers: class_modifier | anonymous_class_modifiers class_modifier
-            for m in ctx.flatten_modifiers(&oc[0]) {
-                match m {
+            for m in modifier_list(ctx, &oc[0]) {
+                let kw = ctx.kw(m);
+                // zend_add_anonymous_class_modifier
+                let err = match kw.as_ref() {
+                    b"abstract" => Some(ModifierError::AnonClass("abstract")),
+                    b"final" => Some(ModifierError::AnonClass("final")),
+                    b"readonly" if readonly => Some(ModifierError::Duplicate("readonly")),
+                    _ => None,
+                };
+                match kw.as_ref() {
                     b"abstract" => is_abstract = true,
                     b"final" => is_final = true,
                     b"readonly" => readonly = true,
                     _ => {}
+                }
+                if mod_err.is_none() && err.is_some() {
+                    mod_err = err;
+                    mod_err_line = ctx.line_of(m);
                 }
             }
         }
@@ -2552,19 +2678,20 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
         members,
         line: ctx.line_of(n),
         end_line: ctx.end_line_of(n),
+        mod_err,
+        mod_err_line,
     }
 }
 
-impl Ctx<'_> {
-    fn flatten_modifiers(&self, n: &PNode) -> Vec<&[u8]> {
-        let c = children(n);
-        if c.len() == 2 {
-            let mut out = self.flatten_modifiers(&c[0]);
-            out.push(self.text(&c[1]));
-            out
-        } else {
-            vec![self.text(n)]
-        }
+/// The modifier nodes of an `anonymous_class_modifiers` list, left to right.
+fn modifier_list<'a>(ctx: &Ctx, n: &'a PNode) -> Vec<&'a PNode> {
+    let c = children(n);
+    if c.len() == 2 {
+        let mut out = modifier_list(ctx, &c[0]);
+        out.push(&c[1]);
+        out
+    } else {
+        vec![n]
     }
 }
 

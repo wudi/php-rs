@@ -934,6 +934,8 @@ impl Vm {
             Ok(s) => s,
             Err(_) => {
                 self.stderr_write(format!("Could not open input file: {path}\n").as_bytes());
+                // php_execute_script fails, so the CLI exits 1
+                self.exit_status = 1;
                 return None;
             }
         };

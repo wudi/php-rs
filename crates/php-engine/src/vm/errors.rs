@@ -671,7 +671,7 @@ impl Vm {
                 o.extend_from_slice(&crate::builtins::html::escape_html(self, &msg));
                 o.extend_from_slice(b" in <b>");
                 o.extend_from_slice(&file);
-                o.extend_from_slice(format!("</b> on line <b>{line}</b><br />\n\n").as_bytes());
+                o.extend_from_slice(format!("</b> on line <b>{line}</b><br />\n").as_bytes());
                 o
             } else {
                 let mut o = format!("\n{}: ", error_type_str(level)).into_bytes();
@@ -681,8 +681,21 @@ impl Vm {
                 o.extend_from_slice(format!(" on line {line}\n").as_bytes());
                 o
             };
-            self.echo_bytes(&s);
+            let display = self
+                .ini
+                .get(b"display_errors".as_slice())
+                .map(|v| v.as_bytes().to_vec())
+                .unwrap_or_else(|| b"1".to_vec());
+            let hidden = display.is_empty() || display == b"0";
+            if !hidden {
+                self.echo_bytes(&s);
+            }
+            // zend_error_cb sets EG(exit_status) = 255 for E_PARSE/E_COMPILE_ERROR
             self.exit_status = 255;
+            // php_error_cb: a hidden fatal still fails the request
+            if hidden && !self.headers_sent && self.response_code <= 200 {
+                self.status_line = Some(b"HTTP/1.0 500 Internal Server Error".to_vec());
+            }
             return;
         }
         // __toString of the exception (user overridable)
