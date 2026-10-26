@@ -1830,8 +1830,13 @@ impl Vm {
     /// `zend_call_stack_overflowed(EG(stack_limit))`: the bare predicate, for
     /// call sites that report exhaustion their own way (json sets
     /// JSON_ERROR_DEPTH, var.c prints "nesting level too deep").
+    ///
+    /// The reserved size alone (32K by default) is too little for a Rust
+    /// frame's error path, so the check fires this much earlier; the message
+    /// still reports Zend's `stack_base - stack_limit`.
     pub fn stack_overflowed(&self) -> bool {
-        self.stack_limit != 0 && stack_position() <= self.stack_limit
+        const RUST_HEADROOM: usize = 128 * 1024;
+        self.stack_limit != 0 && stack_position() <= self.stack_limit.saturating_add(RUST_HEADROOM)
     }
 
     pub fn stack_overflow(&mut self) -> bool {
