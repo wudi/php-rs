@@ -245,6 +245,10 @@ fn ser_intern(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval, st: &RefCell<SerState>) 
     if vm.exception.is_some() {
         return;
     }
+    // var.c:1076 `php_serialize_check_stack_limit`
+    if vm.stack_overflow() {
+        return;
+    }
     let already = add_var_hash(st, v);
     if already != 0 {
         if already == -1 {

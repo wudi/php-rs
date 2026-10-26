@@ -151,6 +151,13 @@ fn var_dump_into(
             d.arrays.push(p);
             out.extend_from_slice(format!("array({}) {{\n", a.len()).as_bytes());
             for (k, val) in a.iter() {
+                // var.c:265 `zval_array_element_dump`: the element is replaced
+                // by the guard text, key and all
+                if vm.stack_overflowed() {
+                    pad(out, level + 1);
+                    out.extend_from_slice(b"nesting level too deep");
+                    continue;
+                }
                 match k {
                     Key::Int(i) => {
                         pad(out, level + 1);
@@ -201,6 +208,12 @@ fn var_dump_into(
             out.extend_from_slice(display_class_name(o));
             out.extend_from_slice(format!(")#{} ({}) {{\n", o.handle(), count).as_bytes());
             for (k, val, uninit) in props {
+                // var.c:66 `php_object_property_dump`, same shape as the array
+                if vm.stack_overflowed() {
+                    pad(out, level + 1);
+                    out.extend_from_slice(b"nesting level too deep");
+                    continue;
+                }
                 pad(out, level + 1);
                 match &k {
                     Key::Int(i) => out.extend_from_slice(format!("[{i}]=>\n").as_bytes()),
@@ -643,6 +656,12 @@ fn debug_zval_dump_into(
             };
             out.extend_from_slice(format!("array({}) {packed}{rc}{{\n", a.len()).as_bytes());
             for (k, val) in a.iter() {
+                // var.c:45 `php_array_element_dump`
+                if vm.stack_overflowed() {
+                    pad(out, level + 1);
+                    out.extend_from_slice(b"nesting level too deep");
+                    continue;
+                }
                 pad(out, level + 1);
                 match k {
                     Key::Int(i) => out.extend_from_slice(format!("[{i}]=>\n").as_bytes()),
@@ -683,6 +702,12 @@ fn debug_zval_dump_into(
                 .as_bytes(),
             );
             for (k, val, _) in props {
+                // var.c:286 `zval_object_property_dump`
+                if vm.stack_overflowed() {
+                    pad(out, level + 1);
+                    out.extend_from_slice(b"nesting level too deep");
+                    continue;
+                }
                 pad(out, level + 1);
                 match &k {
                     Key::Int(i) => out.extend_from_slice(format!("[{i}]=>\n").as_bytes()),

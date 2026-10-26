@@ -535,6 +535,15 @@ impl Vm {
             &mut [Zval::from("memory_limit"), Zval::from("128M")],
             true,
         );
+        // REGISTER_INI_ENTRIES also runs the stack handlers on their defaults,
+        // so `zend_call_stack_init` computes the limit even without `-d`
+        for k in ["zend.max_allowed_stack_size", "zend.reserved_stack_size"] {
+            let _ = crate::builtins::errfuncs::ini_set_impl(
+                &mut vm,
+                &mut [Zval::from(k), Zval::from("0")],
+                true,
+            );
+        }
         vm
     }
 
@@ -1790,8 +1799,15 @@ impl Vm {
         true
     }
 
+    /// `zend_call_stack_overflowed(EG(stack_limit))`: the bare predicate, for
+    /// call sites that report exhaustion their own way (json sets
+    /// JSON_ERROR_DEPTH, var.c prints "nesting level too deep").
+    pub fn stack_overflowed(&self) -> bool {
+        self.stack_limit != 0 && stack_position() <= self.stack_limit
+    }
+
     pub fn stack_overflow(&mut self) -> bool {
-        if self.stack_limit != 0 && stack_position() <= self.stack_limit {
+        if self.stack_overflowed() {
             stack_size_error(self);
             true
         } else {
