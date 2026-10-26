@@ -306,6 +306,8 @@ pub struct Vm {
     pub response_code: i64,
     /// `OG(output_start_filename)`/`lineno`: where output first reached the SAPI
     pub output_start: Option<(ZStr, u32)>,
+    /// `SG(callback_func)`: run by sapi_send_headers before `headers_sent`
+    pub header_callback: Option<Zval>,
     /// `SG(sapi_headers).mimetype`: the Content-Type set by header()
     pub mimetype: Option<ZStr>,
     /// `SG(sapi_headers).send_default_content_type`
@@ -467,6 +469,7 @@ impl Vm {
             headers: Vec::new(),
             response_code: 0,
             output_start: None,
+            header_callback: None,
             mimetype: None,
             send_default_content_type: true,
             status_line: None,
@@ -1440,6 +1443,10 @@ impl Vm {
             self.call_global_destructors();
         }
         self.ob_end_all();
+        // php_output_deactivate() sends the headers even when the script
+        // produced no output, so a registered header callback still runs
+        // (main/output.c:181)
+        self.send_headers();
         // zend_shutdown_executor_values closes every resource in reverse
         // insertion order (zend_execute_API.c:277): a stream's write chain is
         // flushed and its user filters run their closing flush + onClose()

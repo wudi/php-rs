@@ -2233,6 +2233,28 @@ fn header_remove(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+/// `header_register_callback()` (SAPI.c:111).
+fn header_register_callback(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let cb = arg(a, 0);
+    if !vm.is_callable(&cb, None) {
+        vm.type_error(format!(
+            "header_register_callback(): Argument #1 ($callback) must be a valid callback, {}",
+            match &cb {
+                Zval::Str(s) => format!(
+                    "function \"{}\" not found or invalid function name",
+                    s.to_string_lossy()
+                ),
+                _ => "no array or string given".into(),
+            }
+        ));
+        return Zval::Null;
+    }
+    // a callback registered after the headers went out is dropped: it would
+    // never run (SAPI.c:118)
+    vm.header_callback = if vm.headers_sent { None } else { Some(cb) };
+    Zval::Bool(true)
+}
+
 /// `headers_sent()`: reports where output started once the SAPI saw any.
 fn headers_sent(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let (file, line) = match (&vm.output_start, vm.headers_sent) {
@@ -2382,6 +2404,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("chdir", chdir),
     ("sys_get_temp_dir", sys_get_temp_dir),
     ("headers_sent", headers_sent),
+    ("header_register_callback", header_register_callback),
     ("headers_list", headers_list),
     ("header", header),
     ("header_remove", header_remove),

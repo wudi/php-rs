@@ -125,15 +125,25 @@ impl Vm {
         }
     }
 
+    /// `sapi_send_headers`: the header callback runs before the flag is set,
+    /// and its own output re-enters the SAPI (SAPI.c:895).
+    pub fn send_headers(&mut self) {
+        if self.headers_sent {
+            return;
+        }
+        if self.output_start.is_none() {
+            self.output_start = Some(self.current_location());
+        }
+        self.send_default_content_type();
+        if let Some(cb) = self.header_callback.take() {
+            self.call_value(&cb, Vec::new());
+        }
+        self.headers_sent = true;
+    }
+
     /// The real SAPI write: records where output started, then writes.
     fn sapi_write(&mut self, b: &[u8]) {
-        if !self.headers_sent {
-            if self.output_start.is_none() {
-                self.output_start = Some(self.current_location());
-            }
-            self.send_default_content_type();
-            self.headers_sent = true;
-        }
+        self.send_headers();
         let _ = self.out.write_all(b);
         // plain_wrapper writes are unbuffered: each output call is
         // visible immediately (stderr/other processes interleave)
