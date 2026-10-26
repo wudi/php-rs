@@ -3,7 +3,7 @@
 use php_ast::{Expr, ExprKind, Name, NameKind, Stmt, StmtKind, UseKind};
 
 use super::{CResult, Compiler, FnKind, LoopJumps, LoopVar, err};
-use crate::opcode::{Opcode, Operand, TryCatch};
+use crate::opcode::{Opcode, Operand, TryCatch, path_base};
 use crate::zval::{ZStr, Zval};
 
 /// DoFcall ext flag: result unused (for #[\NoDiscard]).
@@ -1122,6 +1122,21 @@ impl<'e> Compiler<'e> {
                     if name == b"this" {
                         return err("Cannot use $this as global variable", v.line);
                     }
+                    if name == b"_SESSION" {
+                        // no CV to bind: create the global itself (FETCH_W + ASSIGN_REF)
+                        let n = self.lit_str(name);
+                        self.emit_ext(
+                            Opcode::PathBegin,
+                            n,
+                            Operand::Unused,
+                            Operand::Unused,
+                            path_base::GLOBAL,
+                        );
+                        let t = self.new_tmp();
+                        self.emit(Opcode::MakeRef, Operand::Path, Operand::Unused, t);
+                        self.emit(Opcode::Free, t, Operand::Unused, Operand::Unused);
+                        continue;
+                    }
                     let cv = self.var_read(name, v.line);
                     let n = self.lit_str(name);
                     self.emit(Opcode::BindGlobal, Operand::Cv(cv), n, Operand::Unused);
@@ -1335,6 +1350,12 @@ impl<'e> Compiler<'e> {
             ExprKind::Var(n) => {
                 if n == b"this" {
                     return err("Cannot unset $this", v.line);
+                }
+                if n == b"_SESSION" {
+                    // auto-global: UNSET_VAR on the global symbol table
+                    let lit = self.lit_str(n);
+                    self.emit_ext(Opcode::UnsetVar, lit, Operand::Unused, Operand::Unused, 1);
+                    return Ok(());
                 }
                 let cv = self.lookup_cv(n);
                 self.emit(
