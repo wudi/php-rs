@@ -197,8 +197,21 @@ fn lexemes(
     short_tags: bool,
 ) -> Result<(Vec<DefaultLexeme<u32>>, Vec<php_lexer::LexError>), String> {
     let mut out = Vec::new();
-    let (tokens, errors) = php_lexer::tokenize_and_errors(src, short_tags);
+    let (tokens, mut errors) = php_lexer::tokenize_and_errors(src, short_tags);
     for t in tokens {
+        if t.kind == K::BadCharacter {
+            // Zend returns T_BAD_CHARACTER, which appears in no rule, so the
+            // parse fails at this token (zend_yytnamerr names the byte)
+            errors.push(php_lexer::LexError {
+                line: t.line,
+                message: format!(
+                    "syntax error, unexpected character 0x{:02X}",
+                    src.get(t.start).copied().unwrap_or(0)
+                ),
+                offset: t.start,
+            });
+            continue;
+        }
         let Some(name) = terminal(t.kind) else {
             continue;
         };
@@ -207,6 +220,8 @@ fn lexemes(
         };
         out.push(DefaultLexeme::new(id, t.start, t.end - t.start));
     }
+    // the first error in source order is the one Zend reports
+    errors.sort_by_key(|e| e.offset);
     Ok((out, errors))
 }
 
