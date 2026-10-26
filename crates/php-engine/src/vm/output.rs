@@ -307,6 +307,13 @@ impl Vm {
 
     /// Run a buffer's handler over `data` with mode flags.
     fn ob_apply_handler(&mut self, level: usize, data: Vec<u8>, mode: i64) -> Vec<u8> {
+        // "URL-Rewriter" is ob_start()'s name for the URL rewriter, which is
+        // an internal handler (url_scanner_ex.re)
+        if self.ob[level].name.as_bytes() == b"URL-Rewriter" {
+            let is_session = self.ob[level].flags & 0x10000 != 0;
+            let flush = mode & (OB_FINAL | OB_FLUSH) != 0;
+            return crate::builtins::url_scanner::handler(&data, flush, self, is_session);
+        }
         // the internal iconv handler converts internal -> output encoding
         if self.ob[level].name.as_bytes() == b"ob_iconv_handler" {
             return crate::builtins::iconv::ob_handler(self, &data);

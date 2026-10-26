@@ -59,6 +59,7 @@ pub mod string;
 pub mod stub_consts;
 pub mod stubs;
 pub mod timelib_ffi;
+pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
@@ -202,6 +203,9 @@ pub struct ExtState {
     pub zlib_handler_registered: bool,
     /// ZLIBG(ob_gzhandler): the shared deflate context of ob_gzhandler
     pub ob_gzhandler_ctx: Option<zlib_ob::ObCtx>,
+    /// BG(url_adapt_output_ex) / BG(url_adapt_session_ex)
+    pub output_scanner: url_scanner::Scanner,
+    pub session_scanner: url_scanner::Scanner,
 }
 
 impl Default for ExtState {
@@ -259,6 +263,8 @@ impl Default for ExtState {
             zlib_output_handler: ZStr::empty(),
             zlib_handler_registered: false,
             ob_gzhandler_ctx: None,
+            output_scanner: url_scanner::Scanner::default(),
+            session_scanner: url_scanner::Scanner::default(),
         }
     }
 }
