@@ -195,9 +195,10 @@ fn lexemes(
     ids: &HashMap<String, u32>,
     src: &[u8],
     short_tags: bool,
-) -> Result<Vec<DefaultLexeme<u32>>, String> {
+) -> Result<(Vec<DefaultLexeme<u32>>, Vec<php_lexer::LexError>), String> {
     let mut out = Vec::new();
-    for t in php_lexer::tokenize_with(src, short_tags) {
+    let (tokens, errors) = php_lexer::tokenize_and_errors(src, short_tags);
+    for t in tokens {
         let Some(name) = terminal(t.kind) else {
             continue;
         };
@@ -206,7 +207,7 @@ fn lexemes(
         };
         out.push(DefaultLexeme::new(id, t.start, t.end - t.start));
     }
-    Ok(out)
+    Ok((out, errors))
 }
 
 fn lexeme_span(l: &DefaultLexeme<u32>) -> lrpar::Span {
@@ -270,7 +271,7 @@ fn parse_tree(
     short_tags: bool,
 ) -> Result<lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>, ParseError> {
     let ids: HashMap<String, u32> = TOKENS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-    let lexemes = lexemes(&ids, src, short_tags).map_err(|name| ParseError {
+    let (lexemes, lex_errors) = lexemes(&ids, src, short_tags).map_err(|name| ParseError {
         line: 0,
         message: format!("no grammar terminal for {name}"),
     })?;
@@ -280,6 +281,22 @@ fn parse_tree(
     let lexer: LRNonStreamingLexer<LT> =
         LRNonStreamingLexer::new(&text, lexemes.into_iter().map(Ok).collect(), nl);
     let (tree, errs) = zend_y::parse(&lexer);
+    // a scanner error raised before the token the parser gave up on is the
+    // error Zend reports (the scanner's T_ERROR token fails the parse there)
+    let fail_start = match errs.first() {
+        None => None,
+        Some(lrpar::LexParseError::ParseError(p)) => Some(p.lexeme().span().start()),
+        Some(lrpar::LexParseError::LexError(_)) => Some(0),
+    };
+    if let Some(e) = lex_errors
+        .iter()
+        .find(|e| fail_start.is_none_or(|s| e.offset <= s))
+    {
+        return Err(ParseError {
+            line: e.line,
+            message: e.message.clone(),
+        });
+    }
     match errs.first() {
         None => tree.ok_or_else(|| ParseError {
             line: 0,
