@@ -3197,9 +3197,29 @@ fn session_set_save_handler(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         // the OOP form: an object implementing SessionHandlerInterface
         let obj = arg(args, 0);
         let Zval::Obj(o) = &obj else {
-            vm.arg_type_error(1, "must be of type SessionHandlerInterface|object");
+            vm.arg_type_error(
+                1,
+                &format!(
+                    "must be of type SessionHandlerInterface, {} given",
+                    obj.value_name()
+                ),
+            );
             return Zval::Null;
         };
+        // ZPP's `O` also demands SessionHandlerInterface
+        let iface = vm
+            .find_class_noload(b"SessionHandlerInterface")
+            .unwrap_or_else(|| o.ce().clone());
+        if !o.ce().instance_of(&iface) {
+            vm.arg_type_error(
+                1,
+                &format!(
+                    "must be of type SessionHandlerInterface, {} given",
+                    o.class_name().to_string_lossy()
+                ),
+            );
+            return Zval::Null;
+        }
         let register_shutdown = !matches!(arg(args, 1), Zval::Bool(false));
         if !can_change_handler(vm) {
             return Zval::Bool(false);
@@ -3251,6 +3271,32 @@ fn session_set_save_handler(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     );
     if vm.exception.is_some() {
         return Zval::Null;
+    }
+    // ZPP's "ffffff|f!f!f!": all six mandatory callables are validated before
+    // any of the call runs, and the count check comes first
+    if nargs < 6 {
+        vm.throw_error(
+            "ArgumentCountError",
+            format!("session_set_save_handler() expects at least 6 arguments, {nargs} given"),
+        );
+        return Zval::Null;
+    }
+    for i in 0..6 {
+        let cb = arg(args, i);
+        if !vm.is_callable(&cb, None) {
+            vm.exception = None;
+            super::funcs::callback_type_error(vm, &cb, i + 1, false);
+            return Zval::Null;
+        }
+    }
+    for i in 6..nargs {
+        let cb = arg(args, i);
+        // the trailing three are nullable
+        if !cb.is_null() && !vm.is_callable(&cb, None) {
+            vm.exception = None;
+            super::funcs::callback_type_error(vm, &cb, i + 1, true);
+            return Zval::Null;
+        }
     }
     if !can_change_handler(vm) {
         return Zval::Bool(false);
