@@ -516,18 +516,11 @@ impl Vm {
                 Some(NumInfo {
                     num: Num::Long(l), ..
                 }) => l,
+                // zval_get_long_func: a string float saturates silently
                 Some(NumInfo {
                     num: Num::Double(d),
                     ..
-                }) => {
-                    if !d.is_finite() || !fits_long(d) {
-                        self.warn(format!(
-                            "The float-string \"{}\" is not representable as an int, cast occurred",
-                            String::from_utf8_lossy(s)
-                        ));
-                    }
-                    dval_to_lval_cap(d)
-                }
+                }) => dval_to_lval_cap(d),
             },
             Zval::Obj(o) => {
                 if let Some(v) = crate::builtins::classes::object_cast_number(self, o, false) {

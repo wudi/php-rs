@@ -2188,8 +2188,97 @@ impl<'e> Compiler<'e> {
                 let _ = line;
                 Ok(None)
             }
+            b"sprintf" => self.try_compile_sprintf(args, line),
             _ => Ok(None),
         }
+    }
+
+    /// `zend_compile_func_sprintf`: a constant format of only `%s`/`%d`/`%%`
+    /// with a matching argument count becomes a rope, so there is no call
+    /// frame and conversion errors point at `{main}`.
+    fn try_compile_sprintf(&mut self, args: &[Arg], line: u32) -> CResult<Option<Operand>> {
+        let Some(ExprKind::Str(fmt)) = args.first().map(|a| &a.value.kind) else {
+            return Ok(None);
+        };
+        let fmt = fmt.to_vec();
+        if fmt.len() >= 256 {
+            return Ok(None);
+        }
+        // rope elements in order: a literal run, or a placeholder kind
+        enum Elem {
+            Lit(std::ops::Range<usize>),
+            Spot(u8),
+        }
+        let mut plan: Vec<Elem> = Vec::new();
+        let mut spots = 0;
+        let mut start = 0;
+        let mut i = 0;
+        while let Some(p) = fmt[i..].iter().position(|&b| b == b'%') {
+            let p = i + p;
+            let Some(&c) = fmt.get(p + 1) else {
+                return Ok(None);
+            };
+            match c {
+                c @ (b's' | b'd') => {
+                    plan.push(Elem::Lit(start..p));
+                    plan.push(Elem::Spot(c));
+                    spots += 1;
+                    start = p + 2;
+                    i = p + 2;
+                }
+                // the first '%' stays in the literal run, the escaped one starts
+                // the next run (zend_compile_func_sprintf's `p++`)
+                b'%' => {
+                    plan.push(Elem::Lit(start..p + 1));
+                    start = p + 2;
+                    i = p + 2;
+                }
+                _ => return Ok(None),
+            }
+        }
+        plan.push(Elem::Lit(start..fmt.len()));
+        if spots != args.len() - 1 {
+            return Ok(None);
+        }
+        if fmt.is_empty() {
+            return Ok(Some(self.lit_str(b"")));
+        }
+        // value expressions first: conversion errors must be reported the way
+        // the function call reports them
+        let mut vals = Vec::with_capacity(spots);
+        for a in &args[1..] {
+            vals.push(self.compile_expr(&a.value)?);
+        }
+        let mut elems = Vec::new();
+        let mut n = 0;
+        for e in plan {
+            match e {
+                Elem::Lit(r) if r.is_empty() => {}
+                Elem::Lit(r) => {
+                    let s = self.lit_str(&fmt[r]);
+                    elems.push(s);
+                }
+                Elem::Spot(code) => {
+                    let t = self.new_tmp();
+                    let ext = if code == b'd' { CAST_LONG } else { CAST_STRING };
+                    self.emit_ext(Opcode::Cast, vals[n], Operand::Unused, t, ext);
+                    elems.push(t);
+                    n += 1;
+                }
+            }
+        }
+        self.line = line;
+        if elems.len() == 1 {
+            return Ok(Some(elems[0]));
+        }
+        let r = self.new_tmp();
+        let mut it = elems.into_iter();
+        let first = it.next().unwrap();
+        self.emit(Opcode::RopeInit, first, Operand::Unused, r);
+        for e in it {
+            self.emit(Opcode::RopeAdd, r, e, r);
+        }
+        Ok(Some(r))
     }
 
     fn compile_assert(&mut self, n: &php_ast::Name, args: &[Arg], line: u32) -> CResult<Operand> {
