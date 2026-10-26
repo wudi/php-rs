@@ -3206,28 +3206,32 @@ fn session_set_save_handler(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         vm.ext.session.mod_user_class_name =
             Some(o.class_name().c_str().as_bytes().to_vec().into());
+        // Zend stores each handler as the callable array [obj, "method"]
         let objv = Zval::Obj(o.clone());
-        let mut names = UserNames::default();
-        for (slot, m) in [
-            (&mut names.open, "open"),
-            (&mut names.close, "close"),
-            (&mut names.read, "read"),
-            (&mut names.write, "write"),
-            (&mut names.destroy, "destroy"),
-            (&mut names.gc, "gc"),
-        ] {
-            *slot = UserCb(objv.clone());
-            let _ = m;
+        let method = |m: &str| {
+            UserCb(Zval::arr(ZArray::from_list(vec![
+                objv.clone(),
+                Zval::from(m),
+            ])))
+        };
+        let mut names = UserNames {
+            open: method("open"),
+            close: method("close"),
+            read: method("read"),
+            write: method("write"),
+            destroy: method("destroy"),
+            gc: method("gc"),
+            ..UserNames::default()
+        };
+        let has = |name: &[u8]| o.ce().methods.contains_key(name);
+        if has(b"create_sid") {
+            names.create_sid = method("create_sid");
         }
-        let has = |name: &str| o.ce().methods.contains_key(name.as_bytes());
-        if has("create_sid") {
-            names.create_sid = UserCb(objv.clone());
+        if has(b"validateid") {
+            names.validate_sid = method("validateid");
         }
-        if has("validateid") {
-            names.validate_sid = UserCb(objv.clone());
-        }
-        if has("updatetimestamp") {
-            names.update_timestamp = UserCb(objv.clone());
+        if has(b"updatetimestamp") {
+            names.update_timestamp = method("updatetimestamp");
         }
         vm.ext.session.mod_user_names = names;
         if register_shutdown {
