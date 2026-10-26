@@ -356,13 +356,33 @@ fn ini_constant(vm: &mut Vm, w: &[u8]) -> Vec<u8> {
 /// by the value grammar: string pieces concatenate, `|`, `&`, `^` (left fold)
 /// and `~`, `!` combine them as C `int`s.
 fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
-    // BOOL_TRUE/BOOL_FALSE/NULL_NULL are only valid as the whole value
-    let whole = v.trim_ascii().to_ascii_lowercase();
-    match whole.as_slice() {
-        b"true" | b"on" | b"yes" => return b"1".to_vec(),
-        b"false" | b"off" | b"no" | b"none" | b"null" => return Vec::new(),
-        _ => {}
+    // BOOL_TRUE/BOOL_FALSE/NULL_NULL are only valid as the whole value, and
+    // only unquoted (a quoted `"true"` is a plain TC_QUOTED_STRING)
+    if !matches!(v.trim_ascii_start().first(), Some(b'"' | b'\'')) {
+        let whole = v.trim_ascii().to_ascii_lowercase();
+        match whole.as_slice() {
+            b"true" | b"on" | b"yes" => return b"1".to_vec(),
+            b"false" | b"off" | b"no" | b"none" | b"null" => return Vec::new(),
+            _ => {}
+        }
     }
+    // ST_VALUE's comment rule eats a ';' outside quotes and the rest of the line
+    let v = {
+        let (mut q, mut cut) = (None::<u8>, v.len());
+        for (i, &c) in v.iter().enumerate() {
+            match (q, c) {
+                (None, b'"' | b'\'') => q = Some(c),
+                (Some(q0), c0) if c0 == q0 => q = None,
+                (None, b';') => {
+                    cut = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        // the `[ \t]*` before the comment belongs to it
+        v[..cut].trim_ascii_end()
+    };
     enum T {
         Op(u8),
         Text(Vec<u8>),
@@ -683,11 +703,14 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     // leading whitespace of the value (only the trailing run is dropped)
     let name = name.trim();
     let value = value.trim_end();
-    // php's ini scanner removes one pair of surrounding double quotes
-    let value = value
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .unwrap_or(value);
+    // A value the builder quotes never reaches ST_VALUE's operators, so it
+    // keeps its raw text; everything else goes through the ini scanner.
+    let value = if literal {
+        value.to_string()
+    } else {
+        String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
+    };
+    let value = value.as_str();
     match name {
         "zend.assertions" => {
             vm.assertions = value.trim().parse().unwrap_or(1);
@@ -715,20 +738,13 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
             vm.ini.insert(ZStr::from(name), ZStr::from(value));
         }
         _ => {
-            // a value the builder would quote is never scanned: only the
-            // unquoted form reaches ST_VALUE and its operators/constants
-            let value = if literal {
-                value.to_string()
-            } else {
-                String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
-            };
-            let mut a = [Zval::from(name), Zval::from(value.as_str())];
+            let mut a = [Zval::from(name), Zval::from(value)];
             let _ = ini_set_impl(vm, &mut a, true);
             if vm.ini.get(name.as_bytes()).is_none() {
-                vm.ini.insert(ZStr::from(name), ZStr::from(value.clone()));
+                vm.ini.insert(ZStr::from(name), ZStr::from(value));
             }
             // main.c:2396: a set allow_url_include is deprecated
-            if name == "allow_url_include" && ini_on_value(&value) {
+            if name == "allow_url_include" && ini_on_value(value) {
                 vm.error_at(
                     crate::vm::E::DEPRECATED,
                     "Directive 'allow_url_include' is deprecated",
@@ -1717,5 +1733,10 @@ mod tests {
         assert_eq!(eval(&mut vm, "true"), "1");
         assert_eq!(eval(&mut vm, "off"), "");
         assert_eq!(eval(&mut vm, "\"E_ALL\""), "E_ALL"); // quoted: no lookup
+        // ST_VALUE comment rule: ';' ends the value unless quoted
+        assert_eq!(eval(&mut vm, "UTC;"), "UTC");
+        assert_eq!(eval(&mut vm, "UTC ; x"), "UTC");
+        assert_eq!(eval(&mut vm, "\"UTC;\""), "UTC;");
+        assert_eq!(eval(&mut vm, "E_ALL;x"), "30719");
     }
 }
