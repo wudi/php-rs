@@ -499,7 +499,11 @@ fn get_meta_tags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     }
                 } else if last == MetaTok::Equal && looking_for_val {
                     if saw_name {
-                        name = Some(data.iter().map(|&c| if UNSAFE.contains(&c) { b'_' } else { c }).collect());
+                        name = Some(
+                            data.iter()
+                                .map(|&c| if UNSAFE.contains(&c) { b'_' } else { c })
+                                .collect(),
+                        );
                         have_name = true;
                     } else if saw_content {
                         value = Some(data);
@@ -521,7 +525,11 @@ fn get_meta_tags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             MetaTok::Str if last == MetaTok::Equal && looking_for_val => {
                 let data = lx.data.clone().unwrap_or_default();
                 if saw_name {
-                    name = Some(data.iter().map(|&c| if UNSAFE.contains(&c) { b'_' } else { c }).collect());
+                    name = Some(
+                        data.iter()
+                            .map(|&c| if UNSAFE.contains(&c) { b'_' } else { c })
+                            .collect(),
+                    );
                     have_name = true;
                 } else if saw_content {
                     value = Some(data);
@@ -543,7 +551,8 @@ fn get_meta_tags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 if have_name {
                     // keys are lowercased for BC and go in via the symtable,
                     // so a numeric name becomes an index
-                    let key = Key::from_bytes(&name.take().unwrap_or_default().to_ascii_lowercase());
+                    let key =
+                        Key::from_bytes(&name.take().unwrap_or_default().to_ascii_lowercase());
                     let v = if have_content { value.take() } else { None };
                     out.set(key, Zval::Str(ZStr::new(v.unwrap_or_default())));
                 }
