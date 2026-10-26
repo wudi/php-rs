@@ -2214,12 +2214,111 @@ impl<'e> Compiler<'e> {
                     Operand::Unused,
                 )))
             }
+            b"sprintf" if !args.is_empty() => self.try_compile_sprintf(args),
             b"compact" | b"extract" | b"get_defined_vars" => {
                 let _ = line;
                 Ok(None)
             }
             _ => Ok(None),
         }
+    }
+
+    /// `zend_compile_func_sprintf`: a constant `%s`/`%d`/`%%`-only format with
+    /// one argument per placeholder becomes a rope, so the string conversions
+    /// happen in the caller's frame and no sprintf frame shows up in a trace.
+    fn try_compile_sprintf(&mut self, args: &[Arg]) -> CResult<Option<Operand>> {
+        let ExprKind::Str(fmt) = &args[0].value.kind else {
+            return Ok(None);
+        };
+        if fmt.len() >= 256 {
+            return Ok(None);
+        }
+        let mut placeholders = 0;
+        let mut p = 0;
+        while let Some(i) = fmt[p..].iter().position(|&c| c == b'%') {
+            // a trailing '%' makes sprintf fail at runtime
+            let Some(&kind) = fmt.get(p + i + 1) else {
+                return Ok(None);
+            };
+            match kind {
+                b's' | b'd' => placeholders += 1,
+                b'%' => {}
+                _ => return Ok(None),
+            }
+            p += i + 2;
+        }
+        if placeholders != args.len() - 1 {
+            return Ok(None);
+        }
+        if fmt.is_empty() {
+            let e = self.lit_str(b"");
+            return Ok(Some(e));
+        }
+        // the format is checked against the real function: an alias may name
+        // another function entirely (zend_compile_call resolves the name)
+        if self
+            .use_fn
+            .get(b"sprintf".as_slice())
+            .is_some_and(|full| full.as_bytes() != b"sprintf")
+            || !self.env.function_exists(b"sprintf")
+        {
+            return Ok(None);
+        }
+        // the value expressions come first, so their errors see this line
+        let mut vals = Vec::with_capacity(args.len() - 1);
+        for a in &args[1..] {
+            self.line = a.value.line;
+            vals.push(self.compile_expr(&a.value)?);
+        }
+        self.line = args[0].value.line;
+        let r = self.new_tmp();
+        let mut first = true;
+        let mut vals = vals.into_iter();
+        let mut p = 0;
+        let mut offset = 0;
+        while let Some(i) = fmt[p..].iter().position(|&c| c == b'%') {
+            let q = p + i + 1;
+            // a literal '%' stays in the constant part before the placeholder
+            let chunk_end = if fmt[q] == b'%' { q } else { p + i };
+            if chunk_end != offset {
+                let lit = self.lit_str(&fmt[offset..chunk_end]);
+                if first {
+                    self.emit(Opcode::RopeInit, lit, Operand::Unused, r);
+                    first = false;
+                } else {
+                    self.emit(Opcode::RopeAdd, r, lit, r);
+                }
+            }
+            if fmt[q] != b'%' {
+                let v = vals.next().unwrap_or(Operand::Unused);
+                let e = if fmt[q] == b'd' {
+                    let t = self.new_tmp();
+                    self.emit_ext(Opcode::Cast, v, Operand::Unused, t, CAST_LONG);
+                    t
+                } else {
+                    let t = self.new_tmp();
+                    self.emit_ext(Opcode::Cast, v, Operand::Unused, t, CAST_STRING);
+                    t
+                };
+                if first {
+                    self.emit(Opcode::RopeInit, e, Operand::Unused, r);
+                    first = false;
+                } else {
+                    self.emit(Opcode::RopeAdd, r, e, r);
+                }
+            }
+            p = q + 1;
+            offset = p;
+        }
+        if offset != fmt.len() {
+            let lit = self.lit_str(&fmt[offset..]);
+            if first {
+                self.emit(Opcode::RopeInit, lit, Operand::Unused, r);
+            } else {
+                self.emit(Opcode::RopeAdd, r, lit, r);
+            }
+        }
+        Ok(Some(r))
     }
 
     fn compile_assert(&mut self, n: &php_ast::Name, args: &[Arg], line: u32) -> CResult<Operand> {
