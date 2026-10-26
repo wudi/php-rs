@@ -1278,6 +1278,25 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         }
         _ => {}
     }
+    // zend_alter_ini_entry_ex remembers the value an entry had before its first
+    // runtime change, so zend_ini_deactivate can re-run the handler with it
+    // (zend_ini.c:391); only the trans-sid handlers report anything there
+    if !startup
+        && matches!(
+            n.as_slice(),
+            b"session.trans_sid_tags" | b"session.trans_sid_hosts"
+        )
+        && !vm
+            .ext
+            .ini_modified_runtime
+            .iter()
+            .any(|(m, _)| m.as_bytes() == n.as_slice())
+    {
+        let orig = old.as_zstr().cloned().unwrap_or_else(ZStr::empty);
+        vm.ext
+            .ini_modified_runtime
+            .push((ZStr::new(n.clone()), orig));
+    }
     vm.ini.insert(ZStr::new(n.clone()), vs);
     // the mbstring hook re-derives its encodings and warns when unknown; at
     // startup `startup_ini_finish` already runs it for the whole set
@@ -1322,6 +1341,34 @@ fn ini_deprecated_name(vm: &mut Vm, startup: bool, msg: &str) {
         );
     } else {
         vm.deprecated(format!("{}(): {msg}", vm.current_function_name()));
+    }
+}
+
+/// `zend_ini_deactivate` (zend_ini.c:130): every directive a runtime ini_set
+/// changed has its handler re-run with the value it had before the change.
+/// shortcut: only the two trans-sid handlers, the only ones that report at
+/// deactivate time, are replayed; upgrade if another handler gains a warning
+pub(crate) fn ini_deactivate(vm: &mut Vm) {
+    for (name, orig) in std::mem::take(&mut vm.ext.ini_modified_runtime) {
+        let msg = match name.as_bytes() {
+            b"session.trans_sid_hosts" if !orig.is_empty() => {
+                "Usage of session.trans_sid_hosts INI setting is deprecated"
+            }
+            b"session.trans_sid_tags"
+                if !orig
+                    .as_bytes()
+                    .starts_with(b"a=href,area=href,frame=src,form=") =>
+            {
+                "Usage of session.trans_sid_tags INI setting is deprecated"
+            }
+            _ => continue,
+        };
+        vm.error_at(
+            crate::vm::E::DEPRECATED,
+            &format!("PHP Request Shutdown: {msg}"),
+            ZStr::from("Unknown"),
+            0,
+        );
     }
 }
 

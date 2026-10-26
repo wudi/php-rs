@@ -209,6 +209,9 @@ pub struct ExtState {
     pub ob_gzhandler_ctx: Option<zlib_ob::ObCtx>,
     /// PS(): ext/session's globals
     pub session: session::SessionState,
+    /// `EG(modified_ini_directives)`: the directives a runtime ini_set changed,
+    /// with the value they had before it
+    pub ini_modified_runtime: Vec<(ZStr, ZStr)>,
 }
 
 impl Default for ExtState {
@@ -268,6 +271,7 @@ impl Default for ExtState {
             zlib_handler_registered: false,
             ob_gzhandler_ctx: None,
             session: session::SessionState::default(),
+            ini_modified_runtime: Vec::new(),
         }
     }
 }

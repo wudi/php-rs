@@ -1482,6 +1482,9 @@ impl Vm {
         self.ob_end_all();
         // main.c:1999: extension RSHUTDOWN runs after the output buffers are gone
         crate::builtins::session::rshutdown(self);
+        // main.c:2013: zend_deactivate() -> zend_ini_deactivate runs after the
+        // extensions' RSHUTDOWN
+        crate::builtins::errfuncs::ini_deactivate(self);
         // zend_shutdown_executor_values closes every resource in reverse
         // insertion order (zend_execute_API.c:277): a stream's write chain is
         // flushed and its user filters run their closing flush + onClose()
