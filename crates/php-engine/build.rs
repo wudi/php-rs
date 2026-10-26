@@ -103,6 +103,11 @@ fn main() {
     if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
         println!("cargo:rustc-link-lib=resolv");
     }
+    // gmp-mpfr-sys with use-system-libs links `-lgmp` without a search path;
+    // Homebrew's libgmp lives outside the default one.
+    if cfg!(target_os = "macos") {
+        println!("cargo:rustc-link-search=native=/opt/homebrew/lib");
+    }
     let dir = Path::new("stubs");
     println!("cargo:rerun-if-changed=stubs");
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();

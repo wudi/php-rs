@@ -33,6 +33,8 @@ rustls-native-certs = "0.8.5"
 rustls-pemfile = "2.2.0"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib"] }
 libz-sys = "1.1.30"
+# ext/gmp: GMP integer FFI (system libgmp; see build.rs)
+gmp-mpfr-sys = { version = "1.7", default-features = false, features = ["use-system-libs"] }
 
 [build-dependencies]
 cc = "1"
