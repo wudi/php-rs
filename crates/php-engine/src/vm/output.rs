@@ -140,12 +140,19 @@ impl Vm {
         let _ = self.out.flush();
     }
 
-    /// Write directly to the next level down (or stdout).
-    fn output_write_below(&mut self, level: usize, b: &[u8]) {
-        // a fatal inside the handler may have torn the whole stack down
-        match level.checked_sub(1).and_then(|i| self.ob.get_mut(i)) {
-            Some(buf) => buf.data.extend_from_slice(b),
-            None => self.sapi_write(b),
+    /// Write into buffer `above - 1`, or to stdout when that buffer is gone.
+    /// A flushed handler's output is written like any other: the receiving
+    /// buffer runs its own chunk check (main/output.c:php_output_op).
+    fn output_write_below(&mut self, above: usize, b: &[u8]) {
+        let Some(level) = above.checked_sub(1).filter(|_| !self.ob.is_empty()) else {
+            self.sapi_write(b);
+            return;
+        };
+        let level = level.min(self.ob.len() - 1);
+        let buf = &mut self.ob[level];
+        buf.data.extend_from_slice(b);
+        if buf.chunk_size > 0 && buf.data.len() >= buf.chunk_size {
+            self.ob_flush_level(level, OB_WRITE);
         }
     }
 
