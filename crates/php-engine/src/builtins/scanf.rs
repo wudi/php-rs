@@ -534,10 +534,11 @@ fn parse_int(text: &str, base: u32, unsigned: bool) -> Zval {
         _ => (false, text),
     };
     let digits = digits.trim_start_matches("0x").trim_start_matches("0X");
-    let v = i64::from_str_radix(digits, base.max(2)).unwrap_or(0);
-    let v = if neg { -v } else { v };
+    // strtoul wraps into zend_long, so 2^64-1 is -1
+    let v = u64::from_str_radix(digits, base.max(2)).unwrap_or(0) as i64;
+    let v = if neg { v.wrapping_neg() } else { v };
     if unsigned && v < 0 {
-        return Zval::Str(ZStr::from(format!("{v}")));
+        return Zval::Str(ZStr::from(format!("{}", v as u64)));
     }
     Zval::Long(v)
 }

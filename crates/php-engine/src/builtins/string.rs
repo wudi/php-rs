@@ -1198,7 +1198,13 @@ fn strrev(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn strcmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    Zval::Long(crate::vm::ops::strcmp_norm(&s(args, 0), &s(args, 1)) as i64)
+    // zend_binary_strcmp returns memcmp's difference, not its sign
+    let (a, b) = (s(args, 0), s(args, 1));
+    let n = a.len().min(b.len());
+    match a[..n].iter().zip(&b[..n]).find(|(x, y)| x != y) {
+        Some((x, y)) => Zval::Long(*x as i64 - *y as i64),
+        None => Zval::Long(crate::vm::ops::strcmp_norm(&a[n..], &b[n..]) as i64),
+    }
 }
 
 fn strcasecmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -2871,11 +2877,13 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                     b'X' => format!("{n:X}"),
                     _ => format!("{n:b}"),
                 };
+                // append2n passes max_width 0, so any precision empties the
+                // digits and only the padding is left (formatted_print.c:361)
                 append_string(
                     &mut out,
                     st.as_bytes(),
                     width,
-                    precision.max(0) as usize,
+                    0,
                     padding,
                     left,
                     false,
@@ -3213,7 +3221,12 @@ fn substr_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         x.make_ascii_lowercase();
         y.make_ascii_lowercase();
     }
-    Zval::Long(crate::vm::ops::strcmp_norm(&x, &y) as i64)
+    // zend_binary_strncmp: memcmp's difference over the common prefix
+    let n = x.len().min(y.len());
+    match x[..n].iter().zip(&y[..n]).find(|(p, q)| p != q) {
+        Some((p, q)) => Zval::Long(*p as i64 - *q as i64),
+        None => Zval::Long(crate::vm::ops::strcmp_norm(&x[n..], &y[n..]) as i64),
+    }
 }
 
 fn quotemeta(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
