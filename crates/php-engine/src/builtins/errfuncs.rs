@@ -114,14 +114,43 @@ fn trigger_error(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn error_log(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn error_log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let m = match arg(a, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
     };
-    let mut line = m.to_vec();
-    line.push(b'\n');
-    crate::vm::output::stderr_write(&line);
+    match to_long(&arg(a, 1)) {
+        // _php_error_log_ex case 4: straight to the SAPI, no prefix
+        4 => {
+            let mut line = m.to_vec();
+            line.push(b'\n');
+            crate::vm::output::stderr_write(&line);
+        }
+        // case 3: append to the named file, no prefix
+        3 => {
+            let path = vm.zval_to_bytes_silent(&arg(a, 2));
+            let mut f = match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::path::Path::new(
+                    &String::from_utf8_lossy(&path).into_owned(),
+                )) {
+                Ok(f) => f,
+                Err(_) => return Zval::Bool(false),
+            };
+            use std::io::Write;
+            if f.write_all(&m).is_err() {
+                return Zval::Bool(false);
+            }
+        }
+        // case 2: no TCP logging in this build
+        2 => {
+            vm.value_error("TCP/IP option is not available for error logging");
+            return Zval::Bool(false);
+        }
+        // case 1 (mail) has no implementation; the default goes to the log
+        _ => vm.log_err(&m),
+    }
     Zval::Bool(true)
 }
 

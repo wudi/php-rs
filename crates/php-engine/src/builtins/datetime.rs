@@ -186,7 +186,7 @@ fn default_timezone(vm: &Vm) -> Vec<u8> {
     vm.ext.date_timezone.clone()
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -3666,6 +3666,15 @@ pub(crate) fn format_gmt(fmt: &[u8], ts: i64) -> Vec<u8> {
     let mut t = TimeBox::new();
     unsafe { tl::timelib_unixtime2gmt(t.0, ts) };
     date_format(fmt, t.t(), false)
+}
+
+/// `php_format_date(fmt, ts, 1)`: format a Unix timestamp in `tz`.
+pub(crate) fn format_local(fmt: &[u8], ts: i64, tz: &[u8]) -> Vec<u8> {
+    let mut t = TimeBox::new();
+    t.m().tz_info = parse_tzfile(tz, None);
+    t.m().zone_type = tl::TIMELIB_ZONETYPE_ID as u32;
+    unsafe { tl::timelib_unixtime2local(t.0, ts) };
+    date_format(fmt, t.t(), true)
 }
 
 /// `php_strftime`: format through libc, like the reference does.
