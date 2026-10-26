@@ -450,6 +450,13 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
             && func.scope.is_some_and(|s| {
                 crate::class::class_by_id(s).lcname.as_bytes() == b"reflectionattribute"
             }))
+        // session_set_save_handler parses "O|b" / "ffffff|f!f!f!" itself: the
+        // stub's `callable` types would report the wrong argument first
+        || (func.scope.is_none()
+            && func
+                .name
+                .as_bytes()
+                .eq_ignore_ascii_case(b"session_set_save_handler"))
 }
 
 /// Helper: argument `i` or Null if absent.

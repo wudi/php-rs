@@ -1174,7 +1174,8 @@ fn session_gc_run(vm: &mut Vm, immediate: bool) -> i64 {
             // a dedicated draw, so the mt_rand sequence is untouched
             let mut b = [0u8; 8];
             crate::builtins::math::getrandom(&mut b);
-            let draw = i64::from_le_bytes(b) % st.gc_divisor;
+            // unsigned: a signed remainder can be negative and always collect
+            let draw = (u64::from_le_bytes(b) % st.gc_divisor as u64) as i64;
             collect = draw < st.gc_probability;
         }
         if collect {
@@ -2158,23 +2159,23 @@ fn save_current_state(vm: &mut Vm, write: bool) {
         let mut handler_function_name = "write";
         if vm.ext.session.mod_data.is_some() || vm.ext.session.mod_user_implemented {
             let id = vm.ext.session.id.clone().unwrap_or_default();
-            let cur = session_encode(vm);
-            let val = cur.clone().unwrap_or_default();
-            if vm.ext.session.lazy_write
-                && vm.ext.session.session_vars.as_ref() == Some(&val)
-                && has_update_timestamp(vm)
-            {
-                handler_function_name = if vm.ext.session.mod_user_class_name.is_some() {
-                    "updateTimestamp"
-                } else {
-                    "update_timestamp"
-                };
-                ret = handler_update_timestamp(vm, id.as_bytes(), val.as_bytes());
-            } else {
-                ret = handler_write(vm, id.as_bytes(), val.as_bytes());
-            }
-            if cur.is_none() {
-                ret = handler_write(vm, id.as_bytes(), b"");
+            // a NULL encode (empty buffer) writes "" directly: it never
+            // compares equal for lazy_write (session.c:547)
+            match session_encode(vm) {
+                Some(val)
+                    if vm.ext.session.lazy_write
+                        && vm.ext.session.session_vars.as_ref() == Some(&val)
+                        && has_update_timestamp(vm) =>
+                {
+                    handler_function_name = if vm.ext.session.mod_user_class_name.is_some() {
+                        "updateTimestamp"
+                    } else {
+                        "update_timestamp"
+                    };
+                    ret = handler_update_timestamp(vm, id.as_bytes(), val.as_bytes());
+                }
+                Some(val) => ret = handler_write(vm, id.as_bytes(), val.as_bytes()),
+                None => ret = handler_write(vm, id.as_bytes(), b""),
             }
         }
         if !ret && vm.exception.is_none() {
@@ -2468,6 +2469,10 @@ pub fn rinit(vm: &mut Vm) {
     }
     if vm.ext.session.auto_start {
         session_start_run(vm);
+        // no op_array runs during RINIT, so zend_get_executed_filename_ex()
+        // is NULL and the "started from" location is not recorded
+        vm.ext.session.session_started_filename = None;
+        vm.ext.session.session_started_lineno = 0;
     }
     vm.ext.session.error_prefix = None;
 }
@@ -2502,6 +2507,16 @@ fn arg_str(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZStr> {
     vm.to_zstr(&v)
 }
 
+/// `Z_PARAM_PATH`: ZPP rejects embedded nulls before the function runs.
+fn path_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZStr> {
+    let s = arg_str(vm, args, i)?;
+    if s.as_bytes().contains(&0) {
+        vm.arg_value_error(i + 1, "must not contain any null bytes");
+        return None;
+    }
+    Some(s)
+}
+
 /// `php_can_change_session_setting`.
 fn can_change(vm: &mut Vm, setting: &str, check_cookies: bool) -> bool {
     if vm.ext.session.status == Status::Active {
@@ -2528,7 +2543,7 @@ fn alter_ini(vm: &mut Vm, name: &str, value: &[u8]) -> bool {
 }
 
 fn session_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let name = arg_str(vm, args, 0);
+    let name = path_arg(vm, args, 0);
     if name.is_some() && !can_change(vm, "name", false) {
         return Zval::Bool(false);
     }
@@ -2567,7 +2582,7 @@ fn session_module_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn session_save_path(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let name = arg_str(vm, args, 0);
+    let name = path_arg(vm, args, 0);
     if name.is_some() && !can_change(vm, "save path", false) {
         return Zval::Bool(false);
     }
@@ -2599,7 +2614,10 @@ fn session_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn session_create_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let prefix = arg_str(vm, args, 0).unwrap_or_default();
+    let prefix = path_arg(vm, args, 0).unwrap_or_default();
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
     let mut id = Vec::new();
     if !prefix.is_empty() {
         if prefix.as_bytes().len() > PS_MAX_SID_LENGTH {
@@ -3059,6 +3077,14 @@ fn session_set_cookie_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         v => {
             let n = crate::vm::ops::to_long(&v);
             lifetime = Some(n.to_string().into_bytes());
+            // positional form: Z_PARAM_STR_OR_NULL path/domain, then bools
+            path = arg_str(vm, args, 1).map(|s| s.to_vec());
+            domain = arg_str(vm, args, 2).map(|s| s.to_vec());
+            for (slot, i) in [(&mut secure, 3usize), (&mut httponly, 4)] {
+                if has_arg(args, i) && !arg(args, i).is_null() {
+                    *slot = Some(zval_is_true(&arg(args, i)));
+                }
+            }
         }
     }
     if let Some(v) = lifetime {
