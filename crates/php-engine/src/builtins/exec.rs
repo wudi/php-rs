@@ -703,6 +703,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         })
         .collect();
     entries.clear();
+
     // the parent pipe ends live on as stream resources
     let mut pipe_ends: Vec<(usize, Zval)> = Vec::new();
     let mut pipe_res: Vec<Rc<Resource>> = Vec::new();
@@ -779,10 +780,6 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // the original pty ends are dropped here, like proc_open.c:1573 closes
     // pty_master_fd/pty_slave_fd after the per-descriptor dups are taken
     drop(pty);
-
-    // proc_open.c:1501: the parent closes its copies of the childends, or
-    // a pipe would never see EOF once the child exits
-    entries.clear();
 
     // $pipes is by-ref; fresh arrays replace non-arrays like exec's $output
     if let Some(Zval::Ref(r)) = args.get(2) {
