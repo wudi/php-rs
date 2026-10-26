@@ -345,13 +345,14 @@ fn create_interval(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
 }
 
 fn create_period_data() -> PeriodData {
+    // date_object_new_period() leaves the struct zeroed until __construct
     PeriodData {
         start: None,
         current: None,
         end: None,
         interval: None,
         recurrences: 0,
-        include_start_date: true,
+        include_start_date: false,
         include_end_date: false,
         start_ce: None,
     }
@@ -2373,6 +2374,12 @@ fn tz_get_transitions(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    transitions_of(vm, &o, args)
+}
+
+/// The zone object comes from `$this` or, procedurally, from argument #1.
+fn transitions_of(vm: &mut Vm, o: &ZObj, args: &[Zval]) -> Zval {
+    let o = o.clone();
     check_tz_init(vm, &o);
     if vm.exception.is_some() {
         return Zval::Null;
@@ -4456,7 +4463,10 @@ fn timezone_open_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn timezone_transitions_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    tz_get_transitions(vm, args)
+    let Zval::Obj(o) = arg(args, 0) else {
+        return Zval::Null;
+    };
+    transitions_of(vm, &o, args.get(1..).unwrap_or_default())
 }
 
 fn timezone_location_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
