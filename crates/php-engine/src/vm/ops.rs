@@ -1335,8 +1335,12 @@ impl Vm {
                 v.clone()
             }
             Zval::Str(s) => {
+                // `increment_string` warns for every non-numeric string,
+                // alphanumeric or not (zend_operators.c:2624)
+                let deprecation =
+                    "Increment on non-numeric string is deprecated, use str_increment() instead";
                 if s.is_empty() {
-                    self.deprecated("Increment on non-alphanumeric string is deprecated");
+                    self.deprecated(deprecation);
                     return Zval::str("1");
                 }
                 match is_numeric_str(s, false) {
@@ -1351,9 +1355,7 @@ impl Vm {
                         ..
                     }) => Zval::Double(d + 1.0),
                     None => {
-                        if !s.iter().all(|c| c.is_ascii_alphanumeric()) {
-                            self.deprecated("Increment on non-alphanumeric string is deprecated");
-                        }
+                        self.deprecated(deprecation);
                         Zval::Str(ZStr::new(str_increment(s)))
                     }
                 }

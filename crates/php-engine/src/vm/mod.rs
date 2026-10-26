@@ -844,22 +844,32 @@ impl Vm {
 
     /// The frame of the calling user code when inside a builtin.
     pub fn caller_frame_idx(&self) -> usize {
-        let n = self.frames.len();
-        if n >= 2 && !self.frames[n - 1].is_user() {
-            n - 2
-        } else {
-            n - 1
+        match self.caller_frame() {
+            Some(fi) => fi,
+            None => self.frames.len() - 1,
         }
     }
 
+    /// `EX(prev_execute_data)`, skipping internal frames with no counterpart
+    /// in a Zend backtrace. `None` once the main script returned, when Zend has
+    /// cleared `EG(current_execute_data)`.
+    pub fn caller_frame(&self) -> Option<usize> {
+        let n = self.frames.len();
+        if n >= 2 && !self.frames[n - 1].is_user() {
+            let f = &self.frames[n - 2];
+            if !(self.main_finished && f.flags & fflags::MAIN != 0) {
+                return Some(n - 2);
+            }
+            return None;
+        }
+        Some(n - 1)
+    }
+
     /// `EX(prev_execute_data) && (ZEND_CALL_INFO(ex) & ZEND_CALL_CODE)`:
-    /// whether the caller runs top-level code. Once the main script returned,
-    /// `EG(current_execute_data)` is cleared, so the test sees no frame at all.
+    /// whether the caller is a non-function frame: the main script, an
+    /// include/eval body or a closure's top level.
     pub fn caller_is_code_frame(&self, fi: usize) -> bool {
         let f = &self.frames[fi];
-        if self.main_finished && f.flags & fflags::MAIN != 0 {
-            return false;
-        }
         f.flags & fflags::MAIN != 0 || f.func.name.is_empty()
     }
 

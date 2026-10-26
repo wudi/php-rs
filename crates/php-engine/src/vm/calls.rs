@@ -1460,8 +1460,9 @@ impl Vm {
                 }
             }
             _ => {
-                // variadic: collect the remaining args
-                let extra = std::mem::take(&mut self.frames[fi].args);
+                // variadic: collect the remaining args. The frame keeps them
+                // too, like Zend's extra-arg slots (`func_get_args` reads them).
+                let extra = self.frames[fi].args.clone();
                 let named = self.frames[fi].named_extra.take();
                 let mut arr = ZArray::new();
                 let p = func.params[i].clone();
