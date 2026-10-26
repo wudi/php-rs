@@ -575,7 +575,7 @@ impl Vm {
         if !allows_dynamic(&ce) {
             self.deprecated(format!(
                 "Creation of dynamic property {}::${} is deprecated",
-                ce.name.to_string_lossy(),
+                String::from_utf8_lossy(crate::builtins::var::display_class_name(o)),
                 String::from_utf8_lossy(name)
             ));
             if self.exception.is_some() {

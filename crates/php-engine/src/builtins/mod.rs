@@ -404,7 +404,13 @@ pub fn zpp_arg_override(
 /// `reflection_method_invoke` checks the abstract flag *before* its own ZPP,
 /// so the stub arginfo must not run ahead of it at all.
 pub fn zpp_skipped(func: &crate::func::Func) -> bool {
-    func.name.as_bytes().eq_ignore_ascii_case(b"invoke")
+    // DatePeriod::__construct tries three QUIET overloads, then throws its own
+    // TypeError (php_date.c:5194)
+    (func.name.as_bytes().eq_ignore_ascii_case(b"__construct")
+        && func.scope.is_some_and(|s| {
+            crate::class::class_by_id(s).lcname.as_bytes() == b"dateperiod"
+        }))
+        || func.name.as_bytes().eq_ignore_ascii_case(b"invoke")
         || func.name.as_bytes().eq_ignore_ascii_case(b"invokeArgs")
         // ReflectionAttribute::__construct throws before its own ZPP
         || (func.name.as_bytes().eq_ignore_ascii_case(b"__construct")

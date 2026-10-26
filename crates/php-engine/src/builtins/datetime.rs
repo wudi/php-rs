@@ -3001,38 +3001,14 @@ fn period_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // (DateTimeInterface, DateInterval, int|DateTime [, int]) or (string [, int])
     // a double __construct() call starts over from scratch
     o.native(|d: &mut PeriodData| *d = create_period_data());
-    // the ZPP overloads are tried in order ("OOl|l", "OOO|l", "s|l"), so a
-    // DateTimeInterface that cannot be initialised falls through to "s|l"
-    let start_ok = matches!(&arg(args, 0), Zval::Obj(d)
-        if crate::vm::errors::is_instance_of_name(&d.ce(), b"datetimeinterface")
-            && d.native(|t: &mut DateData| t.time.is_some()).unwrap_or(false));
-    let start = if start_ok {
-        arg(args, 0)
-    } else {
-        let Zval::Str(s) = arg(args, 0) else {
-            vm.type_error(
-                "DatePeriod::__construct() accepts (DateTimeInterface, DateInterval, int [, int]), or (DateTimeInterface, DateInterval, DateTime [, int]), or (string [, int]) as arguments",
-            );
-            return Zval::Null;
-        };
-        vm.deprecated(
-            "Calling DatePeriod::__construct(string $isostr, int $options = 0) is deprecated, use DatePeriod::createFromISO8601String() instead",
-        );
-        if vm.exception.is_some() {
-            return Zval::Null;
-        }
-        let options = if has_arg(args, 1) {
-            crate::vm::ops::to_long(&arg(args, 1))
-        } else {
-            0
-        };
-        let name = "DatePeriod::__construct";
-        if !period_from_iso(vm, &o, name, s.as_bytes()) {
-            return Zval::Null;
-        }
-        period_finish(vm, &o, name, options);
-        return Zval::Null;
+    // the ZPP overloads are tried in order ("OOl|l", "OOO|l", "s|l"), so an
+    // object that is not a DateTimeInterface falls through to the string form
+    let Zval::Obj(start) = arg(args, 0) else {
+        return period_construct_from_string(vm, &o, args);
     };
+    if !crate::vm::errors::is_instance_of_name(&start.ce(), b"datetimeinterface") {
+        return period_construct_from_string(vm, &o, args);
+    }
     check_date_init_as(vm, &start, Some("DateTimeInterface"));
     if vm.exception.is_some() {
         return Zval::Null;
@@ -3081,6 +3057,49 @@ fn period_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         d.start_ce = Some(start_ce);
     });
     period_finish(vm, &o, "DatePeriod::__construct", options);
+    Zval::Null
+}
+
+/// The `(string [, int])` overload of `DatePeriod::__construct`.
+fn period_construct_from_string(vm: &mut Vm, o: &ZObj, args: &[Zval]) -> Zval {
+    let v = arg(args, 0);
+    // "s|l" coerces any scalar, but takes one to two arguments
+    let scalar = has_arg(args, 0)
+        && matches!(
+            v,
+            Zval::Str(_) | Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
+        );
+    if !scalar || args.len() > 2 {
+        vm.type_error(
+            "DatePeriod::__construct() accepts (DateTimeInterface, DateInterval, int [, int]), or (DateTimeInterface, DateInterval, DateTime [, int]), or (string [, int]) as arguments",
+        );
+        return Zval::Null;
+    }
+    if v.is_null() {
+        vm.deprecated(
+            "DatePeriod::__construct(): Passing null to parameter #1 ($start) of type string is deprecated",
+        );
+        if vm.exception.is_some() {
+            return Zval::Null;
+        }
+    }
+    let s = vm.to_zstr(&v).unwrap_or_else(ZStr::empty);
+    vm.deprecated(
+        "Calling DatePeriod::__construct(string $isostr, int $options = 0) is deprecated, use DatePeriod::createFromISO8601String() instead",
+    );
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    let options = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        0
+    };
+    let name = "DatePeriod::__construct";
+    if !period_from_iso(vm, o, name, s.as_bytes()) {
+        return Zval::Null;
+    }
+    period_finish(vm, o, name, options);
     Zval::Null
 }
 
