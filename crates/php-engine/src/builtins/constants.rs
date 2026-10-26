@@ -532,18 +532,28 @@ fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn get_defined_constants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let categorize = has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0));
     let mut all = crate::array::ZArray::new();
+    let mut core = crate::array::ZArray::new();
     let mut user = crate::array::ZArray::new();
+    let mut session = crate::array::ZArray::new();
     for k in &vm.constant_order {
         if let Some(c) = vm.constants.get(k) {
             all.set(crate::array::Key::Str(k.clone()), c.value.clone());
             if !c.internal {
                 user.set(crate::array::Key::Str(k.clone()), c.value.clone());
+            } else if k.as_bytes() == b"SID" {
+                // zend_constant.module_number: SID belongs to ext/session, not Core
+                session.set(crate::array::Key::Str(k.clone()), c.value.clone());
+            } else {
+                core.set(crate::array::Key::Str(k.clone()), c.value.clone());
             }
         }
     }
     if categorize {
         let mut out = crate::array::ZArray::new();
-        out.set(crate::array::Key::from("Core"), Zval::arr(all));
+        out.set(crate::array::Key::from("Core"), Zval::arr(core));
+        if !session.is_empty() {
+            out.set(crate::array::Key::from("session"), Zval::arr(session));
+        }
         if !user.is_empty() {
             out.set(crate::array::Key::from("user"), Zval::arr(user));
         }
