@@ -3733,11 +3733,9 @@ fn internal_iter_fetch(vm: &mut Vm) -> Option<ZObj> {
     None
 }
 
-fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = internal_iter_fetch(vm) else {
-        return Zval::Null;
-    };
-    if !period_iter_ensure(vm, &o) {
+/// `InternalIterator::current`: a fresh date object for the period's cursor.
+fn period_iter_current(vm: &mut Vm, o: &ZObj) -> Zval {
+    if !period_iter_ensure(vm, o) {
         return Zval::Null;
     }
     let Some(period) = o
@@ -3757,15 +3755,48 @@ fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Obj(d)
 }
 
-fn internal_iter_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = internal_iter_fetch(vm) else {
-        return Zval::Null;
-    };
-    if !period_iter_ensure(vm, &o) {
+fn period_iter_key(vm: &mut Vm, o: &ZObj) -> Zval {
+    if !period_iter_ensure(vm, o) {
         return Zval::Null;
     }
     o.native(|d: &mut PeriodIterData| Zval::Long(d.index))
         .unwrap_or(Zval::Null)
+}
+
+fn period_iter_next(vm: &mut Vm, o: &ZObj) {
+    if !period_iter_ensure(vm, o) {
+        return;
+    }
+    let Some(period) = o
+        .native(|d: &mut PeriodIterData| d.period.clone())
+        .flatten()
+    else {
+        return;
+    };
+    let rel = period
+        .native(|p: &mut PeriodData| p.interval.clone())
+        .flatten();
+    let Some(rel) = rel else { return };
+    period.native(|p: &mut PeriodData| {
+        if let Some(cur) = &mut p.current {
+            period_advance(cur, &rel);
+        }
+    });
+    o.native(|d: &mut PeriodIterData| d.index += 1);
+}
+
+fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = internal_iter_fetch(vm) else {
+        return Zval::Null;
+    };
+    period_iter_current(vm, &o)
+}
+
+fn internal_iter_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = internal_iter_fetch(vm) else {
+        return Zval::Null;
+    };
+    period_iter_key(vm, &o)
 }
 
 fn internal_iter_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -3779,25 +3810,7 @@ fn internal_iter_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
-    if !period_iter_ensure(vm, &o) {
-        return Zval::Null;
-    }
-    let Some(period) = o
-        .native(|d: &mut PeriodIterData| d.period.clone())
-        .flatten()
-    else {
-        return Zval::Null;
-    };
-    let rel = period
-        .native(|p: &mut PeriodData| p.interval.clone())
-        .flatten();
-    let Some(rel) = rel else { return Zval::Null };
-    period.native(|p: &mut PeriodData| {
-        if let Some(cur) = &mut p.current {
-            period_advance(cur, &rel);
-        }
-    });
-    o.native(|d: &mut PeriodIterData| d.index += 1);
+    period_iter_next(vm, &o);
     Zval::Null
 }
 
@@ -3807,6 +3820,25 @@ fn internal_iter_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     };
     period_iter_rewind(vm, &o);
     Zval::Null
+}
+
+/// foreach over a DatePeriod runs the iterator funcs without a call frame, so
+/// an error thrown there has no `InternalIterator->...()` trace entry.
+pub fn period_iter_call(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
+    Some(match name {
+        b"rewind" => {
+            period_iter_rewind(vm, o);
+            Zval::Null
+        }
+        b"valid" => Zval::Bool(period_iter_valid(vm, o)),
+        b"current" => period_iter_current(vm, o),
+        b"key" => period_iter_key(vm, o),
+        b"next" => {
+            period_iter_next(vm, o);
+            Zval::Null
+        }
+        _ => return None,
+    })
 }
 
 pub static INTERNAL_ITERATOR: BuiltinClass = BuiltinClass {
