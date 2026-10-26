@@ -2207,7 +2207,9 @@ fn save_current_state(vm: &mut Vm, write: bool) {
                 None => ret = handler_write(vm, id.as_bytes(), b""),
             }
         }
-        if !ret && vm.exception.is_none() {
+        // a die()/exit in the handler bails out of the C function, so no
+        // warning is reached
+        if !ret && vm.exception.is_none() && !vm.exiting && !vm.bailout {
             let save_path = vm.ext.session.save_path.to_string_lossy();
             let msg = if vm.ext.session.mod_user_class_name.is_none()
                 && !vm.ext.session.mod_user_implemented
