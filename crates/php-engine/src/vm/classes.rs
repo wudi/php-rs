@@ -109,21 +109,19 @@ impl Vm {
                 php_ast::ClassKind::Enum => "enum",
                 _ => "class",
             };
+            // `zend_class_redeclaration_error` (zend_API.c:456)
             let prev = self.classes.get(&lc).cloned();
             let msg = match prev
                 .as_ref()
                 .and_then(|p| p.filename.clone().map(|f| (f, p.line_start)))
             {
                 Some((f, l)) => format!(
-                    "Cannot declare {what} {}, because the name is already in use (previously declared in {}:{})",
+                    "Cannot redeclare {what} {} (previously declared in {}:{})",
                     decl.name.to_string_lossy(),
                     f.to_string_lossy(),
                     l
                 ),
-                None => format!(
-                    "Cannot declare {what} {}, because the name is already in use",
-                    decl.name.to_string_lossy()
-                ),
+                None => format!("Cannot redeclare {what} {}", decl.name.to_string_lossy()),
             };
             let _ = early;
             self.link_error(msg, decl);

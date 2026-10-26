@@ -432,7 +432,14 @@ pub fn lazy_constant(vm: &mut Vm, name: &[u8]) -> Option<Zval> {
         let (file, _) = vm.current_location();
         return vm.halt_offsets.get(&file).map(|o| Zval::Long(*o as i64));
     }
-    None
+    // `zend_get_special_const`: true/false/null resolve case-insensitively
+    // even though only `TRUE`/`FALSE`/`NULL` are registered
+    match name.len() {
+        4 if name.eq_ignore_ascii_case(b"true") => Some(Zval::Bool(true)),
+        4 if name.eq_ignore_ascii_case(b"null") => Some(Zval::Null),
+        5 if name.eq_ignore_ascii_case(b"false") => Some(Zval::Bool(false)),
+        _ => None,
+    }
 }
 
 fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -457,7 +464,7 @@ fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     {
         let mut m = b"Constant ".to_vec();
         m.extend_from_slice(&name);
-        m.extend_from_slice(b" already defined");
+        m.extend_from_slice(b" already defined, this will be an error in PHP 9");
         let (f, l) = vm.current_location();
         vm.error_at_bytes(crate::vm::E::WARNING, &m, f, l);
         return Zval::Bool(false);

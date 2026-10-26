@@ -169,7 +169,11 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
     vm.error_reporting =
         fiber_er.unwrap_or_else(|| vm.ext.ini_error_reporting.unwrap_or(crate::vm::E::ALL));
 
+    // the fiber runs on its own stack: its limit replaces EG(stack_limit)
+    // (zend_fibers.c:603), and the closure sets it on first entry
+    let saved_limit = vm.stack_limit;
     let r = co.resume(input);
+    vm.stack_limit = saved_limit;
 
     let er = vm.error_reporting;
     with_fiber(o, |f| f.error_reporting = Some(er));
@@ -236,6 +240,9 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let vm = unsafe { &mut *vm_ptr };
             // only a weak handle here: a suspended fiber must stay collectable
             let fiber = || weak.upgrade().map(ZObj::from_rc);
+            // EG(stack_limit) counts from this stack now (zend_fibers.c:604);
+            // this closure runs at the top of it
+            vm.stack_limit = crate::vm::fiber_stack_limit(FIBER_STACK_SIZE);
             if let Some(f) = fiber() {
                 with_fiber(&f, |f| f.yielder = yielder as *const _);
             }

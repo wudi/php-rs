@@ -1,5 +1,6 @@
-//! ext/ctype and setlocale.
+//! ext/ctype, setlocale, localeconv and nl_langinfo.
 
+use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -122,7 +123,7 @@ fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         for c in cands {
             let Some(s) = vm.to_zstr(&c) else { continue };
-            if let Some(r) = try_setlocale(cat, s.as_bytes()) {
+            if let Some(r) = try_setlocale(vm, cat, s.as_bytes()) {
                 return Zval::Str(ZStr::new(r));
             }
         }
@@ -162,9 +163,10 @@ pub(crate) fn locale_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn try_setlocale(cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
+fn try_setlocale(vm: &mut Vm, cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
     let query = loc == b"0";
     if !query && loc.len() >= 255 {
+        vm.warn("setlocale(): Specified locale name is too long");
         return None;
     }
     let c = std::ffi::CString::new(loc).ok()?;
@@ -175,6 +177,116 @@ fn try_setlocale(cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
     } else {
         let s = unsafe { std::ffi::CStr::from_ptr(r) };
         Some(s.to_bytes().to_vec())
+    }
+}
+
+/// The decimal point of the current `LC_NUMERIC` locale (`LCONV_DECIMAL_POINT`,
+/// only the first byte: `*lconv->decimal_point`).
+pub(crate) fn decimal_point() -> u8 {
+    let _guard = locale_lock();
+    unsafe {
+        let p = (*libc::localeconv()).decimal_point;
+        if p.is_null() { b'.' } else { *p as u8 }
+    }
+}
+
+/// `localeconv()`: every string copied out of libc's static `lconv` under the
+/// lock, `grouping`/`mon_grouping` as arrays of the raw `CHAR_MAX`-style bytes.
+fn localeconv(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let mut out = ZArray::new();
+    let (strs, longs, grouping, mon_grouping) = {
+        let _guard = locale_lock();
+        let lc = unsafe { *libc::localeconv() };
+        let cs = |p: *const libc::c_char| -> Vec<u8> {
+            if p.is_null() {
+                Vec::new()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec()
+            }
+        };
+        (
+            [
+                cs(lc.decimal_point),
+                cs(lc.thousands_sep),
+                cs(lc.int_curr_symbol),
+                cs(lc.currency_symbol),
+                cs(lc.mon_decimal_point),
+                cs(lc.mon_thousands_sep),
+                cs(lc.positive_sign),
+                cs(lc.negative_sign),
+            ],
+            [
+                lc.int_frac_digits,
+                lc.frac_digits,
+                lc.p_cs_precedes,
+                lc.p_sep_by_space,
+                lc.n_cs_precedes,
+                lc.n_sep_by_space,
+                lc.p_sign_posn,
+                lc.n_sign_posn,
+            ],
+            cs(lc.grouping),
+            cs(lc.mon_grouping),
+        )
+    };
+    for (k, v) in [
+        "decimal_point",
+        "thousands_sep",
+        "int_curr_symbol",
+        "currency_symbol",
+        "mon_decimal_point",
+        "mon_thousands_sep",
+        "positive_sign",
+        "negative_sign",
+    ]
+    .iter()
+    .zip(strs)
+    {
+        out.set(Key::from_bytes(k.as_bytes()), Zval::Str(ZStr::new(v)));
+    }
+    for (k, v) in [
+        "int_frac_digits",
+        "frac_digits",
+        "p_cs_precedes",
+        "p_sep_by_space",
+        "n_cs_precedes",
+        "n_sep_by_space",
+        "p_sign_posn",
+        "n_sign_posn",
+    ]
+    .iter()
+    .zip(longs)
+    {
+        out.set(Key::from_bytes(k.as_bytes()), Zval::Long(v as i64));
+    }
+    // the C library encodes them as one char per group, CHAR_MAX meaning "no further"
+    let groups = |b: Vec<u8>| Zval::arr(b.into_iter().map(|c| Zval::Long(c as i64)).collect());
+    out.set(Key::from_bytes(b"grouping"), groups(grouping));
+    out.set(Key::from_bytes(b"mon_grouping"), groups(mon_grouping));
+    Zval::arr(out)
+}
+
+/// The items Zend's `nl_langinfo()` accepts. macOS `_langinfo.h` defines them
+/// contiguously CODESET(0)..CRNCYSTR(56), and PHP's `#ifdef` whitelist covers
+/// every one of those.
+fn langinfo_item(item: i64) -> bool {
+    (0..=56).contains(&item)
+}
+
+fn nl_langinfo(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let item = to_long(&arg(a, 0));
+    if !langinfo_item(item) {
+        vm.warn(format!("nl_langinfo(): Item '{item}' is not valid"));
+        return Zval::Bool(false);
+    }
+    let _guard = locale_lock();
+    let p = unsafe { libc::nl_langinfo(item as libc::nl_item) };
+    if p.is_null() {
+        Zval::Bool(false)
+    } else {
+        Zval::Str(ZStr::new(
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec(),
+        ))
     }
 }
 
@@ -191,5 +303,7 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("ctype_xdigit", ctype_xdigit),
     ("ctype_cntrl", ctype_cntrl),
     ("setlocale", setlocale),
+    ("localeconv", localeconv),
+    ("nl_langinfo", nl_langinfo),
     ("strcoll", strcoll),
 ];

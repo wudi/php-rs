@@ -274,7 +274,8 @@ pub fn php_round(value: f64, places: i64, mode: i64) -> f64 {
 /// strtol with a base (intval($s, $base)).
 pub fn strtol_base(s: &[u8], base: i64) -> i64 {
     let mut i = 0;
-    while i < s.len() && s[i].is_ascii_whitespace() {
+    // C `isspace` in the C locale: \v is whitespace there, not in Rust's set
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
         i += 1;
     }
     let mut neg = false;

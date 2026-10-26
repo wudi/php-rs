@@ -399,6 +399,7 @@ impl Opened {
 pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
     let o = open_wrapper_as(vm, path, b"rb", true, false, fname, &None)?;
     let mut s = o.into_stream(vm, path, true, false, fname);
+    burn_stream_id(vm, &s);
     let mut out = Vec::new();
     loop {
         match s.read_exact_up_to(8192, vm) {
@@ -427,6 +428,8 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8
             return None;
         }
         return match data_url_decode(&path[5..]) {
+            // no id is spent: zend_stream_fixup reads data:// without
+            // registering a stream
             Ok(buf) => Some(buf),
             Err(msg) => {
                 vm.warn(format!("{fname}({shown}): Failed to open stream: {msg}"));
@@ -439,7 +442,8 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8
 
 /// `php_stream_open_wrapper_ex(path, "rb", REPORT_ERRORS, NULL, context)`.
 /// The Stream is handed back directly: these callers read it to the end and
-/// drop it, so no resource is allocated.
+/// drop it, so no resource reaches PHP -- but the id it registered is still
+/// spent, as in Zend (zend_list.c:36).
 pub(crate) fn open_read(
     vm: &mut Vm,
     path: &[u8],
@@ -447,7 +451,9 @@ pub(crate) fn open_read(
     ctx: &Option<Zval>,
 ) -> Option<Stream> {
     let o = open_wrapper_as(vm, path, b"rb", true, false, fname, ctx)?;
-    Some(o.into_stream(vm, path, true, false, fname))
+    let s = o.into_stream(vm, path, true, false, fname);
+    burn_stream_id(vm, &s);
+    Some(s)
 }
 
 /// The same, opened for writing.
@@ -459,7 +465,19 @@ pub(crate) fn open_write(
     ctx: &Option<Zval>,
 ) -> Option<Stream> {
     let o = open_wrapper_as(vm, path, mode, false, true, fname, ctx)?;
-    Some(o.into_stream(vm, path, false, true, fname))
+    let s = o.into_stream(vm, path, false, true, fname);
+    burn_stream_id(vm, &s);
+    Some(s)
+}
+
+/// Spend the ids an internal open registers and then drops: one for the
+/// stream itself, and one more for the memory stream a TEMP or RFC2397 stream
+/// encloses (memory.c:567).
+fn burn_stream_id(vm: &mut Vm, s: &Stream) {
+    crate::resource::burn_resource_id(vm);
+    if matches!(s.stream_type, "TEMP" | "RFC2397") {
+        crate::resource::burn_resource_id(vm);
+    }
 }
 
 /// `php_stream_gzopen`'s inner half (zlib_fopen_wrapper.c:193): open the path
@@ -799,6 +817,7 @@ pub(crate) fn open_wrapper_as(
         let mut opts = std::fs::OpenOptions::new();
         opts.read(readable)
             .write(writable)
+            .append(mode.starts_with(b"a"))
             .truncate(mode.starts_with(b"w"))
             .create(mode.starts_with(b"w") || mode.starts_with(b"a"));
         let f = opts.open(std::ffi::OsStr::from_bytes(&rest)).ok()?;
@@ -823,7 +842,11 @@ pub(crate) fn open_wrapper_as(
     }
     let plain = super::fs::unknown_wrapper_path(vm, path);
     let mut opts = std::fs::OpenOptions::new();
-    opts.read(readable).write(writable);
+    // O_APPEND (plain_wrapper.c:php_stream_parse_fopen_modes): writes always
+    // land at EOF while stream->position keeps tracking the seek position
+    opts.read(readable)
+        .write(writable)
+        .append(mode.starts_with(b"a"));
     if mode.starts_with(b"x") {
         opts.create_new(true); // O_CREAT|O_EXCL (plain_wrapper.c:89)
     } else {
@@ -1632,8 +1655,11 @@ pub(crate) fn close_stream(
         }
         super::filters::close_chain(vm, &write);
         super::filters::close_chain(vm, &read);
-        if let StreamData::User(us) = &mut s.data {
-            us.close(vm);
+        match &mut s.data {
+            StreamData::User(us) => us.close(vm),
+            // userspace.c:691: a dir stream closes with dir_closedir
+            StreamData::UserDir(us) => us.closedir(vm),
+            _ => {}
         }
     }
     *kind = ResourceKind::Closed;

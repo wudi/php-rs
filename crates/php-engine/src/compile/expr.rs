@@ -16,6 +16,8 @@ pub const FETCH_GLOBAL: u32 = 1;
 pub const SEND_FROM_CALL: u32 = 1 << 8;
 /// SendVal flag: runtime by-ref check (SEND_VAL_EX)
 pub const SEND_VAL_EX: u32 = 1 << 9;
+/// SendVal flag: ZEND_SEND_USER, a by-ref parameter warns and wraps
+pub const SEND_USER: u32 = 1 << 10;
 /// BindLexical flags
 pub const BIND_REF: u32 = 1;
 pub const BIND_IMPLICIT: u32 = 2;
@@ -512,7 +514,9 @@ impl<'e> Compiler<'e> {
             if it.by_ref || it.unpack {
                 return None;
             }
-            let v = Self::literal_value(&it.value)?;
+            // array elements of a literal are interned strings, like the
+            // literal strings in the op array
+            let v = Self::intern_elem(Self::literal_value(&it.value)?);
             match &it.key {
                 None => {
                     a.push(v)?;
@@ -538,6 +542,16 @@ impl<'e> Compiler<'e> {
             }
         }
         Some(a)
+    }
+
+    /// Strings stored in a literal array are not in the op array's literal
+    /// table: only the empty string and single characters are interned
+    /// (zend_empty_string / ZSTR_CHAR), the rest are ordinary strings.
+    fn intern_elem(v: Zval) -> Zval {
+        match v {
+            Zval::Str(s) if s.len() <= 1 => Zval::Str(ZStr::interned(s.rc())),
+            v => v,
+        }
     }
 
     /// Literal value of a constant-foldable expression.
@@ -571,7 +585,7 @@ impl<'e> Compiler<'e> {
                     if it.by_ref || it.unpack {
                         return None;
                     }
-                    let v = Self::literal_value(&it.value)?;
+                    let v = Self::intern_elem(Self::literal_value(&it.value)?);
                     match &it.key {
                         None => {
                             a.push(v)?;
@@ -2215,7 +2229,23 @@ impl<'e> Compiler<'e> {
                     let arr = self.compile_expr(&args[1].value)?;
                     self.emit(Opcode::SendArray, arr, Operand::Unused, Operand::Unused);
                 } else {
-                    self.compile_args(&args[1..])?;
+                    // ZEND_SEND_USER (zend_compile_func_cuf): every argument is
+                    // a plain expression, and a by-ref parameter warns and is
+                    // wrapped instead of raising SEND_VAL_EX's Error
+                    for (i, a) in args[1..].iter().enumerate() {
+                        if a.unpack || a.name.is_some() {
+                            return Ok(None);
+                        }
+                        self.line = a.value.line;
+                        let v = self.compile_expr(&a.value)?;
+                        self.emit_ext(
+                            Opcode::SendVal,
+                            v,
+                            Operand::Unused,
+                            Operand::Unused,
+                            (i as u32 + 1) | SEND_USER,
+                        );
+                    }
                 }
                 self.line = line;
                 Ok(Some(self.emit_tmp(
@@ -2228,8 +2258,97 @@ impl<'e> Compiler<'e> {
                 let _ = line;
                 Ok(None)
             }
+            b"sprintf" => self.try_compile_sprintf(args, line),
             _ => Ok(None),
         }
+    }
+
+    /// `zend_compile_func_sprintf`: a constant format of only `%s`/`%d`/`%%`
+    /// with a matching argument count becomes a rope, so there is no call
+    /// frame and conversion errors point at `{main}`.
+    fn try_compile_sprintf(&mut self, args: &[Arg], line: u32) -> CResult<Option<Operand>> {
+        let Some(ExprKind::Str(fmt)) = args.first().map(|a| &a.value.kind) else {
+            return Ok(None);
+        };
+        let fmt = fmt.to_vec();
+        if fmt.len() >= 256 {
+            return Ok(None);
+        }
+        // rope elements in order: a literal run, or a placeholder kind
+        enum Elem {
+            Lit(std::ops::Range<usize>),
+            Spot(u8),
+        }
+        let mut plan: Vec<Elem> = Vec::new();
+        let mut spots = 0;
+        let mut start = 0;
+        let mut i = 0;
+        while let Some(p) = fmt[i..].iter().position(|&b| b == b'%') {
+            let p = i + p;
+            let Some(&c) = fmt.get(p + 1) else {
+                return Ok(None);
+            };
+            match c {
+                c @ (b's' | b'd') => {
+                    plan.push(Elem::Lit(start..p));
+                    plan.push(Elem::Spot(c));
+                    spots += 1;
+                    start = p + 2;
+                    i = p + 2;
+                }
+                // the first '%' stays in the literal run, the escaped one starts
+                // the next run (zend_compile_func_sprintf's `p++`)
+                b'%' => {
+                    plan.push(Elem::Lit(start..p + 1));
+                    start = p + 2;
+                    i = p + 2;
+                }
+                _ => return Ok(None),
+            }
+        }
+        plan.push(Elem::Lit(start..fmt.len()));
+        if spots != args.len() - 1 {
+            return Ok(None);
+        }
+        if fmt.is_empty() {
+            return Ok(Some(self.lit_str(b"")));
+        }
+        // value expressions first: conversion errors must be reported the way
+        // the function call reports them
+        let mut vals = Vec::with_capacity(spots);
+        for a in &args[1..] {
+            vals.push(self.compile_expr(&a.value)?);
+        }
+        let mut elems = Vec::new();
+        let mut n = 0;
+        for e in plan {
+            match e {
+                Elem::Lit(r) if r.is_empty() => {}
+                Elem::Lit(r) => {
+                    let s = self.lit_str(&fmt[r]);
+                    elems.push(s);
+                }
+                Elem::Spot(code) => {
+                    let t = self.new_tmp();
+                    let ext = if code == b'd' { CAST_LONG } else { CAST_STRING };
+                    self.emit_ext(Opcode::Cast, vals[n], Operand::Unused, t, ext);
+                    elems.push(t);
+                    n += 1;
+                }
+            }
+        }
+        self.line = line;
+        if elems.len() == 1 {
+            return Ok(Some(elems[0]));
+        }
+        let r = self.new_tmp();
+        let mut it = elems.into_iter();
+        let first = it.next().unwrap();
+        self.emit(Opcode::RopeInit, first, Operand::Unused, r);
+        for e in it {
+            self.emit(Opcode::RopeAdd, r, e, r);
+        }
+        Ok(Some(r))
     }
 
     fn compile_assert(&mut self, n: &php_ast::Name, args: &[Arg], line: u32) -> CResult<Operand> {
