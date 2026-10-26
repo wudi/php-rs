@@ -1648,6 +1648,43 @@ fn sys_getloadavg(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(load.iter().map(|d| Zval::Double(*d)).collect::<ZArray>())
 }
 
+/// `connection_status`/`connection_aborted`: the CLI never records an abort
+/// (`PG(connection_status)` stays 0).
+fn connection_status(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::Long(0)
+}
+fn connection_aborted(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    connection_status(vm, a)
+}
+
+/// `ignore_user_abort`: the old value, after optionally rewriting the
+/// directive (basic_functions.c:2133).
+fn ignore_user_abort(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let v = arg(a, 0);
+    let old = match vm.ini.get(b"ignore_user_abort".as_slice()) {
+        Some(s) => ini_parse_bool(s.as_bytes()),
+        None => false,
+    };
+    if !v.is_null() {
+        let on = crate::vm::ops::truthy(&v);
+        vm.ini.insert(
+            ZStr::from("ignore_user_abort"),
+            ZStr::from(if on { "1" } else { "0" }),
+        );
+    }
+    Zval::Long(old as i64)
+}
+
+/// `zend_ini_parse_bool` (zend_ini.c:563).
+fn ini_parse_bool(s: &[u8]) -> bool {
+    let ci = |w: &[u8]| s.len() == w.len() && s.eq_ignore_ascii_case(w);
+    if ci(b"true") || ci(b"yes") || ci(b"on") {
+        return true;
+    }
+    let t = String::from_utf8_lossy(s);
+    crate::builtins::math::strtol_base(t.as_bytes(), 10) != 0
+}
+
 fn noop_true(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
@@ -1820,7 +1857,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("getmypid", getmypid),
     ("getrusage", getrusage),
     ("sys_getloadavg", sys_getloadavg),
-    ("connection_aborted", noop_false),
+    ("connection_aborted", connection_aborted),
     ("get_extension_funcs", get_extension_funcs),
     ("get_cfg_var", get_cfg_var),
     ("getcwd", getcwd),
@@ -1831,8 +1868,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("header", header),
     ("header_remove", header_remove),
     ("http_response_code", http_response_code),
-    ("ignore_user_abort", noop_false),
-    ("connection_status", noop_false),
+    ("ignore_user_abort", ignore_user_abort),
+    ("connection_status", connection_status),
     ("ob_implicit_flush_dummy", noop_true),
     ("assert", assert_fn),
 ];
