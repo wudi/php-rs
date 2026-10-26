@@ -299,6 +299,10 @@ pub struct Vm {
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
     pub ini: HashMap<ZStr, ZStr>,
+    /// the startup configuration hash (`PG(configuration_hash)`): what
+    /// `-d` and the ini file defined, which `get_cfg_var` reads. Runtime
+    /// `ini_set` does not touch it.
+    pub cfg: HashMap<ZStr, Zval>,
     pub precision: i32,
     pub serialize_precision: i32,
     pub main_file: ZStr,
@@ -425,6 +429,7 @@ impl Vm {
             included: HashSet::new(),
             included_order: Vec::new(),
             ini: HashMap::new(),
+            cfg: HashMap::new(),
             precision: 14,
             serialize_precision: -1,
             main_file: ZStr::empty(),

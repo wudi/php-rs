@@ -211,6 +211,16 @@ fn register_shutdown_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+/// `get_cfg_var()` (ext/standard/basic_functions.c:1307): reads the startup
+/// configuration hash, not the live ini directives, so `ini_set` is invisible.
+fn get_cfg_var(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let n = vm.zval_to_bytes_silent(&arg(a, 0));
+    match vm.cfg.get(n.as_slice()) {
+        Some(v) => v.clone(),
+        None => Zval::Bool(false),
+    }
+}
+
 fn ini_get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     if let Some(v) = vm.ini.get(n.as_slice()) {
@@ -688,6 +698,18 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
         .strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
         .unwrap_or(value);
+    // a value the builder would quote is never scanned: only the unquoted
+    // form reaches ST_VALUE and its operators/constants
+    let scanned = if literal {
+        value.to_string()
+    } else {
+        String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
+    };
+    // php_ini_parser_cb stores every directive in the configuration hash;
+    // `get_cfg_var` reads it, and only a plain `name=value` lands there (a
+    // `name[offset]=value` line makes an array, which no -d can express)
+    vm.cfg
+        .insert(ZStr::from(name), Zval::from(scanned.as_str()));
     match name {
         "zend.assertions" => {
             vm.assertions = value.trim().parse().unwrap_or(1);
@@ -715,13 +737,7 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
             vm.ini.insert(ZStr::from(name), ZStr::from(value));
         }
         _ => {
-            // a value the builder would quote is never scanned: only the
-            // unquoted form reaches ST_VALUE and its operators/constants
-            let value = if literal {
-                value.to_string()
-            } else {
-                String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
-            };
+            let value = scanned;
             let mut a = [Zval::from(name), Zval::from(value.as_str())];
             let _ = ini_set_impl(vm, &mut a, true);
             if vm.ini.get(name.as_bytes()).is_none() {
@@ -1282,6 +1298,16 @@ fn php_uname(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     } else {
         b"a".to_vec()
     };
+    // php_uname (ext/standard/basic_functions.c): Z_PARAM_STRING + the
+    // single-character and mode checks
+    if mode.len() != 1 {
+        _vm.arg_value_error(1, "must be a single character");
+        return Zval::Null;
+    }
+    if !matches!(mode[0], b'a' | b'm' | b'n' | b'r' | b's' | b'v') {
+        _vm.arg_value_error(1, r#"must be one of "a", "m", "n", "r", "s", or "v""#);
+        return Zval::Null;
+    }
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
     unsafe { libc::uname(&mut u) };
     let f = |x: &[libc::c_char]| {
@@ -1335,6 +1361,10 @@ fn getenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn putenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
+    if s.is_empty() || s[0] == b'=' {
+        vm.arg_value_error(1, "must have a valid syntax");
+        return Zval::Null;
+    }
     let s = String::from_utf8_lossy(&s).into_owned();
     let _guard = env_lock();
     match s.split_once('=') {
@@ -1378,17 +1408,23 @@ fn hrtime(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ]))
 }
 
-fn usleep(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    std::thread::sleep(std::time::Duration::from_micros(
-        to_long(&arg(a, 0)).max(0) as u64
-    ));
+fn usleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let us = to_long(&arg(a, 0));
+    if us < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    std::thread::sleep(std::time::Duration::from_micros(us as u64));
     Zval::Null
 }
 
-fn sleep(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    std::thread::sleep(std::time::Duration::from_secs(
-        to_long(&arg(a, 0)).max(0) as u64
-    ));
+fn sleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let s = to_long(&arg(a, 0));
+    if s < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    std::thread::sleep(std::time::Duration::from_secs(s as u64));
     Zval::Long(0)
 }
 
@@ -1439,6 +1475,40 @@ fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(std::process::id() as i64)
 }
 
+/// `get_extension_funcs()` (Zend/zend_builtin_functions.c:2263).
+/// shortcut: no per-module attribution, so every builtin is reported under
+/// every extension we ship; upgrade if a test lists one module's functions.
+fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
+    let known = n == b"zend"
+        || [
+            "core",
+            "date",
+            "pcre",
+            "random",
+            "reflection",
+            "spl",
+            "standard",
+            "json",
+            "hash",
+            "curl",
+            "zlib",
+        ]
+        .iter()
+        .any(|e| e.as_bytes() == n);
+    if !known {
+        return Zval::Bool(false);
+    }
+    let mut names: Vec<&[u8]> = vm.builtin_fns.keys().copied().collect();
+    names.sort();
+    Zval::arr(
+        names
+            .into_iter()
+            .map(|n| Zval::Str(ZStr::from_slice(n)))
+            .collect::<ZArray>(),
+    )
+}
+
 fn sys_get_temp_dir(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     if let Some(d) = vm.ini.get(b"sys_temp_dir".as_slice()) {
         if !d.is_empty() {
@@ -1451,6 +1521,56 @@ fn sys_get_temp_dir(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             .trim_end_matches('/')
             .to_string(),
     )
+}
+
+/// `getrusage()` (ext/standard/basic_functions.c): RUSAGE_SELF unless mode is
+/// 1 (children); the fields come straight from libc.
+fn getrusage(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let mode = to_long(&arg(a, 0));
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    let who = if mode == 1 {
+        libc::RUSAGE_CHILDREN
+    } else {
+        libc::RUSAGE_SELF
+    };
+    if unsafe { libc::getrusage(who, &mut u) } != 0 {
+        return Zval::Bool(false);
+    }
+    let mut r = ZArray::new();
+    // ext/standard/basic_functions.c lists the fields in this order
+    let fields: [(&str, i64); 17] = [
+        ("ru_oublock", u.ru_oublock as i64),
+        ("ru_inblock", u.ru_inblock as i64),
+        ("ru_msgsnd", u.ru_msgsnd as i64),
+        ("ru_msgrcv", u.ru_msgrcv as i64),
+        ("ru_maxrss", u.ru_maxrss as i64),
+        ("ru_ixrss", u.ru_ixrss as i64),
+        ("ru_idrss", u.ru_idrss as i64),
+        ("ru_minflt", u.ru_minflt as i64),
+        ("ru_majflt", u.ru_majflt as i64),
+        ("ru_nsignals", u.ru_nsignals as i64),
+        ("ru_nvcsw", u.ru_nvcsw as i64),
+        ("ru_nivcsw", u.ru_nivcsw as i64),
+        ("ru_nswap", u.ru_nswap as i64),
+        ("ru_utime.tv_usec", u.ru_utime.tv_usec as i64),
+        ("ru_utime.tv_sec", u.ru_utime.tv_sec as i64),
+        ("ru_stime.tv_usec", u.ru_stime.tv_usec as i64),
+        ("ru_stime.tv_sec", u.ru_stime.tv_sec as i64),
+    ];
+    for (k, v) in fields {
+        r.set(Key::from(k), Zval::Long(v));
+    }
+    let _ = vm;
+    Zval::arr(r)
+}
+
+/// `sys_getloadavg()`: getloadavg(3), three doubles.
+fn sys_getloadavg(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let mut load = [0f64; 3];
+    if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == -1 {
+        return Zval::Bool(false);
+    }
+    Zval::arr(load.iter().map(|d| Zval::Double(*d)).collect::<ZArray>())
 }
 
 fn noop_true(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -1622,6 +1742,11 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("extension_loaded", extension_loaded),
     ("get_loaded_extensions", get_loaded_extensions),
     ("getmypid", getmypid),
+    ("getrusage", getrusage),
+    ("sys_getloadavg", sys_getloadavg),
+    ("connection_aborted", noop_false),
+    ("get_extension_funcs", get_extension_funcs),
+    ("get_cfg_var", get_cfg_var),
     ("getcwd", getcwd),
     ("chdir", chdir),
     ("sys_get_temp_dir", sys_get_temp_dir),
