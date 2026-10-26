@@ -589,6 +589,13 @@ impl Stream {
         }
     }
 
+    /// `php_userstreamop_closedir`.
+    pub fn user_dir_closedir(&mut self, vm: &mut Vm) {
+        if let StreamData::UserDir(us) = &mut self.data {
+            us.closedir(vm);
+        }
+    }
+
     /// Read up to `n` bytes. Returns None on a hard error.
     pub fn read_some(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
         self.read_impl(n.max(1), vm).ok()
@@ -1338,6 +1345,13 @@ impl Resource {
             ResourceKind::Closed => "Unknown",
         }
     }
+}
+
+/// Take the next resource id without keeping it: Zend's `zend_list_insert`
+/// bumps `nNextFreeElement` even for a stream that is closed before PHP ever
+/// sees it, so every internal open burns one id (zend_list.c:36).
+pub fn burn_resource_id(vm: &mut Vm) {
+    vm.next_resource_id += 1;
 }
 
 /// Allocate a resource id and wrap it as a zval.
