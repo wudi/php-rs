@@ -1744,6 +1744,11 @@ fn call_handler(vm: &mut Vm, cb: &Zval, args: Vec<Zval>) -> Option<Zval> {
         warn_str(vm, "Cannot call session save handler in a recursive manner");
         return None;
     }
+    if vm.exception.is_some() {
+        // zend_call_function refuses to run while an exception is pending, so
+        // a handler after a failed one does nothing (mod_user.c:35)
+        return None;
+    }
     vm.ext.session.in_save_handler = true;
     let r = vm.call_value(cb, args);
     vm.ext.session.in_save_handler = false;
@@ -3357,33 +3362,28 @@ fn session_set_save_handler(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if vm.ext.session.save_handler != Some(Handler::User) {
         set_user_handler(vm);
     }
-    let mut names = UserNames::default();
-    for (i, slot) in [
-        &mut names.open,
-        &mut names.close,
-        &mut names.read,
-        &mut names.write,
-        &mut names.destroy,
-        &mut names.gc,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    // only the mandatory six are replaced: an omitted optional keeps the
+    // handler installed by an earlier call (session.c:2283)
+    let names = &mut vm.ext.session.mod_user_names;
+    for (slot, i) in [
+        (&mut names.open, 0usize),
+        (&mut names.close, 1),
+        (&mut names.read, 2),
+        (&mut names.write, 3),
+        (&mut names.destroy, 4),
+        (&mut names.gc, 5),
+    ] {
         *slot = UserCb(arg(args, i));
     }
-    for (i, slot) in [
-        &mut names.create_sid,
-        &mut names.validate_sid,
-        &mut names.update_timestamp,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if has_arg(args, 6 + i) && !arg(args, 6 + i).is_null() {
-            *slot = UserCb(arg(args, 6 + i));
+    for (slot, i) in [
+        (&mut names.create_sid, 6usize),
+        (&mut names.validate_sid, 7),
+        (&mut names.update_timestamp, 8),
+    ] {
+        if has_arg(args, i) && !arg(args, i).is_null() {
+            *slot = UserCb(arg(args, i));
         }
     }
-    vm.ext.session.mod_user_names = names;
     Zval::Bool(true)
 }
 
@@ -3448,7 +3448,8 @@ fn sh_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn sh_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if !sanity_open(vm) {
-        return Zval::Null;
+        // PS_SANITY_CHECK_IS_OPEN returns false; an exception makes it moot
+        return Zval::Bool(false);
     }
     vm.ext.session.mod_user_is_open = false;
     Zval::Bool(with_default_mod(vm, |vm| {
@@ -3467,7 +3468,8 @@ fn sh_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 fn sh_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let key = vm.zval_to_bytes_silent(&arg(args, 0));
     if !sanity_open(vm) {
-        return Zval::Null;
+        // PS_SANITY_CHECK_IS_OPEN returns false; an exception makes it moot
+        return Zval::Bool(false);
     }
     match with_default_mod(vm, |vm| match vm.ext.session.save_handler {
         Some(Handler::Files) => files_read(vm, &key),
@@ -3482,7 +3484,8 @@ fn sh_write(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let key = vm.zval_to_bytes_silent(&arg(args, 0));
     let val = vm.zval_to_bytes_silent(&arg(args, 1));
     if !sanity_open(vm) {
-        return Zval::Null;
+        // PS_SANITY_CHECK_IS_OPEN returns false; an exception makes it moot
+        return Zval::Bool(false);
     }
     Zval::Bool(with_default_mod(vm, |vm| {
         match vm.ext.session.save_handler {
@@ -3495,7 +3498,8 @@ fn sh_write(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn sh_destroy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let key = vm.zval_to_bytes_silent(&arg(args, 0));
     if !sanity_open(vm) {
-        return Zval::Null;
+        // PS_SANITY_CHECK_IS_OPEN returns false; an exception makes it moot
+        return Zval::Bool(false);
     }
     Zval::Bool(with_default_mod(vm, |vm| {
         match vm.ext.session.save_handler {
@@ -3508,7 +3512,8 @@ fn sh_destroy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn sh_gc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let max = crate::vm::ops::to_long(&arg(args, 0));
     if !sanity_open(vm) {
-        return Zval::Null;
+        // PS_SANITY_CHECK_IS_OPEN returns false; an exception makes it moot
+        return Zval::Bool(false);
     }
     let n = with_default_mod(vm, |vm| match vm.ext.session.save_handler {
         Some(Handler::Files) => files_gc(vm, max),
