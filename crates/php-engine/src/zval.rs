@@ -323,7 +323,13 @@ impl Zval {
             Zval::Str(_) => "string",
             Zval::Arr(_) => "array",
             Zval::Obj(_) => "object",
-            Zval::Resource(_) => "resource",
+            Zval::Resource(r) => {
+                if r.is_closed() {
+                    "resource (closed)"
+                } else {
+                    "resource"
+                }
+            }
             Zval::Ref(r) => r.borrow().gettype(),
         }
     }

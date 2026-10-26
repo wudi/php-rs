@@ -684,6 +684,14 @@ fn ini_parse_quantity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `-d name=value` on the command line (INI_SYSTEM changes allowed).
+/// `name[offset]` as `-d` splits it (the ini scanner's `TC_OFFSET`).
+fn split_offset(name: &str) -> Option<(&str, &str)> {
+    let open = name.find('[')?;
+    let rest = &name[open + 1..];
+    let close = rest.find(']')?;
+    Some((&name[..open], &rest[..close]))
+}
+
 pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     // php_ini_builder_define: a value that does not start with an alnum or a
     // quote is written quoted, so the ini scanner never evaluates operators
@@ -706,9 +714,26 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     } else {
         String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
     };
-    // php_ini_parser_cb stores every directive in the configuration hash;
-    // `get_cfg_var` reads it, and only a plain `name=value` lands there (a
-    // `name[offset]=value` line makes an array, which no -d can express)
+    // `php_ini_parser_cb` stores every directive in the configuration hash;
+    // `name[offset]=value` (ZEND_INI_PARSER_POP_ENTRY) builds an array under
+    // the bare name instead, and `ini_get` never sees it
+    if let Some((bare, off)) = split_offset(name) {
+        let key = Key::from_bytes(bare.as_bytes());
+        let mut a = match vm.cfg.get(bare.as_bytes()) {
+            Some(Zval::Arr(rc)) => (**rc).clone(),
+            _ => ZArray::new(),
+        };
+        if off.is_empty() {
+            a.push(Zval::from(scanned.as_str()));
+        } else {
+            a.set(
+                Key::from_bytes(off.as_bytes()),
+                Zval::from(scanned.as_str()),
+            );
+        }
+        vm.cfg.insert(ZStr::from(bare), Zval::arr(a));
+        return;
+    }
     vm.cfg
         .insert(ZStr::from(name), Zval::from(scanned.as_str()));
     match name {

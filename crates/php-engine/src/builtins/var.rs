@@ -935,10 +935,23 @@ fn settype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Bool(false);
         }
     };
+    // a failed object-to-string cast leaves an empty string behind, as
+    // convert_to_string does before it throws
+    if t == b"string" && vm.exception.is_some() {
+        r.set(Zval::Str(ZStr::empty()));
+        return Zval::Bool(false);
+    }
     if vm.exception.is_some() {
         return Zval::Bool(false);
     }
-    r.set(nv);
+    // `ZEND_REF_HAS_TYPE_SOURCES`: the conversion happens on a copy and the
+    // result goes through the typed-property check (type.c:96)
+    if r.has_sources() {
+        let r = r.clone();
+        vm.assign_to_typed_ref(&r, nv);
+    } else {
+        r.set(nv);
+    }
     Zval::Bool(true)
 }
 
