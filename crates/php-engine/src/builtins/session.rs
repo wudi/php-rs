@@ -1710,6 +1710,11 @@ fn files_open(vm: &mut Vm, save_path: &[u8], _name: &[u8]) -> bool {
         filemode = v as u32;
     }
     let basedir = parts.last().cloned().unwrap_or_default();
+    // PS_OPEN_FUNC(files) closes the previous module data first; leaving the
+    // fd open keeps its flock, so the next read would block forever
+    if let Some(d) = vm.ext.session.mod_data.as_mut() {
+        files_close(d);
+    }
     vm.ext.session.mod_data = Some(FilesData {
         last_key: None,
         basedir,
