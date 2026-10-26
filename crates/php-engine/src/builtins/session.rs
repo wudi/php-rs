@@ -1197,11 +1197,12 @@ fn session_gc_run(vm: &mut Vm, immediate: bool) -> i64 {
 // Cookie + cache limiter
 // =====================================================================================
 
-/// `sapi_add_header_ex(..., replace, ...)`.
-fn add_header(vm: &mut Vm, line: &[u8], replace: bool) {
+/// `sapi_add_header_ex(..., replace, ...)`; FAILURE aborts the caller.
+fn add_header(vm: &mut Vm, line: &[u8], replace: bool) -> bool {
     let saved = std::mem::replace(&mut vm.sapi_header_replace, replace);
-    vm.header_op(line);
+    let ok = vm.header_op(line);
     vm.sapi_header_replace = saved;
+    ok
 }
 
 /// `php_session_headers_already_sent_error`.
@@ -1298,8 +1299,7 @@ fn send_cookie(vm: &mut Vm) -> bool {
         line.extend_from_slice(st.cookie_samesite.as_bytes());
     }
     remove_cookie(vm);
-    add_header(vm, &line, false);
-    true
+    add_header(vm, &line, false)
 }
 
 /// `last_modified()`: the served script's mtime.
