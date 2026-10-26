@@ -1351,6 +1351,8 @@ impl<'a> Parser<'a> {
                     return self.finish_nested(p);
                 }
                 let mut arr = ZArray::with_capacity(elements as usize);
+                // var_unserializer.re: `zend_hash_real_init_mixed`
+                arr.make_hash();
                 let ok = self.nested_array(vm, p, &mut arr, elements);
                 rval.set(Zval::arr(arr));
                 if !ok {
