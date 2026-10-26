@@ -466,6 +466,262 @@ fn file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     arr(lines)
 }
 
+// ---- get_meta_tags (file.c:233 + php_next_meta_token at 2137) ----
+
+const META_BUFSIZE: usize = 8192;
+
+#[derive(PartialEq)]
+enum MetaTok {
+    Eof,
+    OpenTag,
+    CloseTag,
+    Slash,
+    Equal,
+    Space,
+    Id(Vec<u8>),
+    Str(Vec<u8>),
+    Other,
+}
+
+/// `php_meta_tags_data` + `php_next_meta_token`: the HTML tokenizer
+/// `get_meta_tags` drives. `ulc`/`lc` are C's one-char pushback.
+struct MetaScanner<'a> {
+    src: &'a [u8],
+    pos: usize,
+    eof: bool,
+    ulc: bool,
+    lc: i32,
+    in_meta: bool,
+}
+
+impl MetaScanner<'_> {
+    fn getc(&mut self) -> i32 {
+        if self.pos >= self.src.len() {
+            self.eof = true;
+            return -1;
+        }
+        let c = self.src[self.pos];
+        self.pos += 1;
+        c as i32
+    }
+
+    fn token(&mut self) -> MetaTok {
+        loop {
+            let ch = if self.ulc {
+                // a pushed-back char is dropped once the stream is at EOF
+                if self.eof {
+                    return MetaTok::Eof;
+                }
+                self.ulc = false;
+                self.lc
+            } else {
+                if self.eof {
+                    return MetaTok::Eof;
+                }
+                let c = self.getc();
+                if c == 0 {
+                    return MetaTok::Eof; // a NUL byte ends the scan
+                }
+                c
+            };
+            match ch as u8 {
+                b'<' => return MetaTok::OpenTag,
+                b'>' => return MetaTok::CloseTag,
+                b'=' => return MetaTok::Equal,
+                b'/' => return MetaTok::Slash,
+                q @ (b'\'' | b'"') => {
+                    let mut buf = Vec::new();
+                    let mut ch = 0;
+                    while !self.eof {
+                        ch = self.getc();
+                        if ch == 0 || ch as u8 == q || ch as u8 == b'<' || ch as u8 == b'>' {
+                            break;
+                        }
+                        buf.push(ch as u8);
+                        if buf.len() == META_BUFSIZE {
+                            break;
+                        }
+                    }
+                    if ch as u8 == b'<' || ch as u8 == b'>' {
+                        // was just an apostrophe: the tag char belongs to the caller
+                        self.ulc = true;
+                        self.lc = ch;
+                    }
+                    return MetaTok::Str(buf);
+                }
+                b'\n' | b'\r' | b'\t' => {}
+                b' ' => return MetaTok::Space,
+                c if c.is_ascii_alphanumeric() => {
+                    let mut buf = vec![c];
+                    let mut ch = c as i32;
+                    while !self.eof {
+                        ch = self.getc();
+                        let b = ch as u8;
+                        if ch == 0
+                            || !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+                        {
+                            break;
+                        }
+                        buf.push(b);
+                        if buf.len() == META_BUFSIZE {
+                            break;
+                        }
+                    }
+                    // an identifier ending in a letter or '-' consumed nothing extra
+                    if !(ch as u8).is_ascii_alphabetic() && ch as u8 != b'-' {
+                        self.ulc = true;
+                        self.lc = ch;
+                    }
+                    return MetaTok::Id(buf);
+                }
+                _ => return MetaTok::Other,
+            }
+        }
+    }
+}
+
+/// `PHP_META_UNSAFE` ".\\+*?[^]$() " and the BC lowercase, cut at the first NUL
+/// as `strlen(name)` would.
+fn meta_name(t: &[u8]) -> Vec<u8> {
+    let t = &t[..t.iter().position(|&b| b == 0).unwrap_or(t.len())];
+    t.iter()
+        .map(|&b| {
+            if b".\\+*?[^]$() ".contains(&b) {
+                b'_'
+            } else {
+                b.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+fn get_meta_tags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let path = path_bytes(vm, &arg(args, 0));
+    let use_path = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    let open_path = if use_path {
+        vm.resolve_include_path(vm.caller_frame_idx(), &path)
+            .map(|p| p.as_os_str().as_bytes().to_vec())
+            .unwrap_or(path)
+    } else {
+        path
+    };
+    let Some(mut s) = crate::builtins::streams::open_read(vm, &open_path, "get_meta_tags", &None)
+    else {
+        return Zval::Bool(false);
+    };
+    let mut bytes = Vec::new();
+    loop {
+        match s.read_some(8192, vm) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => bytes.extend_from_slice(&b),
+            None => break,
+        }
+    }
+    drop(s);
+
+    let mut out = ZArray::new();
+    let mut sc = MetaScanner {
+        src: &bytes,
+        pos: 0,
+        eof: false,
+        ulc: false,
+        lc: 0,
+        in_meta: false,
+    };
+    let mut in_tag = false;
+    let mut done = false;
+    let mut looking_for_val = false;
+    let (mut have_name, mut have_content) = (false, false);
+    let (mut saw_name, mut saw_content) = (false, false);
+    let mut name: Option<Vec<u8>> = None;
+    let mut value: Option<Vec<u8>> = None;
+    let mut tok_last = MetaTok::Eof;
+
+    while !done {
+        let tok = sc.token();
+        if tok == MetaTok::Eof {
+            break;
+        }
+        match &tok {
+            MetaTok::Id(t) => {
+                if tok_last == MetaTok::OpenTag {
+                    sc.in_meta = t.eq_ignore_ascii_case(b"meta");
+                } else if tok_last == MetaTok::Slash && in_tag {
+                    if t.eq_ignore_ascii_case(b"head") {
+                        done = true;
+                    }
+                } else if tok_last == MetaTok::Equal && looking_for_val {
+                    if saw_name {
+                        name = Some(meta_name(t));
+                        have_name = true;
+                    } else if saw_content {
+                        value = Some(t.clone());
+                        have_content = true;
+                    }
+                    looking_for_val = false;
+                } else if sc.in_meta {
+                    if t.eq_ignore_ascii_case(b"name") {
+                        saw_name = true;
+                        saw_content = false;
+                        looking_for_val = true;
+                    } else if t.eq_ignore_ascii_case(b"content") {
+                        saw_name = false;
+                        saw_content = true;
+                        looking_for_val = true;
+                    }
+                }
+            }
+            MetaTok::Str(t) => {
+                if tok_last == MetaTok::Equal && looking_for_val {
+                    if saw_name {
+                        name = Some(meta_name(t));
+                        have_name = true;
+                    } else if saw_content {
+                        value = Some(t.clone());
+                        have_content = true;
+                    }
+                    looking_for_val = false;
+                }
+            }
+            MetaTok::OpenTag => {
+                if looking_for_val {
+                    looking_for_val = false;
+                    have_name = false;
+                    saw_name = false;
+                    have_content = false;
+                    saw_content = false;
+                }
+                in_tag = true;
+            }
+            MetaTok::CloseTag => {
+                if have_name {
+                    let n = name.take().unwrap_or_default();
+                    let v = if have_content {
+                        let v = value.as_deref().unwrap_or_default();
+                        // add_assoc_string stops at the first NUL
+                        v[..v.iter().position(|&b| b == 0).unwrap_or(v.len())].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    out.set(Key::from_bytes(&n), Zval::Str(ZStr::new(v)));
+                }
+                name = None;
+                value = None;
+                in_tag = false;
+                looking_for_val = false;
+                have_name = false;
+                saw_name = false;
+                have_content = false;
+                saw_content = false;
+                sc.in_meta = false;
+            }
+            _ => {}
+        }
+        tok_last = tok;
+    }
+    arr(out)
+}
+
 fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -2564,6 +2820,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("file_get_contents", file_get_contents),
     ("file_put_contents", file_put_contents),
     ("file", file),
+    ("get_meta_tags", get_meta_tags),
     ("readfile", readfile),
     ("fpassthru", fpassthru),
     ("filesize", filesize),

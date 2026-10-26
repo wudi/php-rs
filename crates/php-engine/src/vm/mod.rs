@@ -1577,23 +1577,22 @@ impl Vm {
                 }
             }
         }
-        // remaining objects in creation (handle) order
-        for o in crate::object::live_objects() {
-            if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0
-                && o.flags() & crate::object::oflags::NATIVE_DTOR != 0
-            {
-                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
-                self.native_dtor(&o);
-                if self.bailout {
-                    return;
+        // remaining objects in creation (handle) order. The sweep repeats
+        // because `objects->top` grows while it runs: an object a destructor
+        // creates is destructed by the same loop (zend_objects_API.c:46).
+        loop {
+            let mut ran = false;
+            for o in crate::object::live_objects() {
+                if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED != 0 {
+                    continue;
                 }
-                continue;
-            }
-            if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0 {
                 o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
-                // spl_filesystem_object_destroy_object: a non-default dtor_obj
-                // runs even without __destruct (it closes the stream)
-                if crate::builtins::spl_directory::is_fs(&o) {
+                ran = true;
+                if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
+                    self.native_dtor(&o);
+                } else if crate::builtins::spl_directory::is_fs(&o) {
+                    // spl_filesystem_object_destroy_object: a non-default dtor_obj
+                    // runs even without __destruct (it closes the stream)
                     crate::builtins::spl_directory::destroy_object(self, &o);
                 } else if let Some(d) = o.ce().magic.dtor.clone() {
                     self.call_destructor(&o, &d);
@@ -1601,6 +1600,9 @@ impl Vm {
                 if self.bailout {
                     return;
                 }
+            }
+            if !ran {
+                break;
             }
         }
         crate::object::set_no_dtors(true);
