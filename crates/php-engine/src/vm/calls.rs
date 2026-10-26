@@ -1082,6 +1082,12 @@ impl Vm {
                     let base = self.frames.len();
                     self.frames.push(f);
                     self.execute(base);
+                    if self.exception.is_some() {
+                        // a call that threw never delivers its return value, so
+                        // the caller drops it now (it is not in any frame slot)
+                        let v = std::mem::take(&mut self.nested_ret);
+                        drop(v);
+                    }
                     if self.exception.is_some() || self.exiting || self.bailout {
                         return None;
                     }
