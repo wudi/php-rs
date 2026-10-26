@@ -270,6 +270,11 @@ pub fn ini_rank(name: &str) -> Option<usize> {
     INI_DEFAULTS.iter().position(|(k, _)| *k == name)
 }
 
+/// The directive names above, for `ini_get_all`'s list.
+pub fn ini_names() -> impl Iterator<Item = &'static str> {
+    INI_DEFAULTS.iter().map(|(k, _)| *k)
+}
+
 /// The registered default of a session directive.
 pub fn ini_default(name: &[u8]) -> Option<&'static str> {
     INI_DEFAULTS

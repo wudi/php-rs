@@ -313,7 +313,8 @@ fn ini_module(n: &[u8]) -> &'static str {
         "Zend OPcache"
     } else if prefix(b"assert.") || prefix(b"zend.") || prefix(b"highlight.") {
         "Core"
-    } else if prefix(b"session.") {
+    } else if prefix(b"session.") && !prefix(b"session.trans_sid_") {
+        // session.trans_sid_tags/hosts are ext/standard's entries
         "session"
     } else {
         "standard"
@@ -332,6 +333,12 @@ fn ini_names(vm: &Vm) -> Vec<Vec<u8>> {
             names.push(k);
         }
     }
+    // ext/session registers its own table (session.rs INI_DEFAULTS)
+    let extra: Vec<Vec<u8>> = crate::builtins::session::ini_names()
+        .map(|n| n.as_bytes().to_vec())
+        .filter(|n| !names.contains(n))
+        .collect();
+    names.extend(extra);
     names
 }
 
@@ -393,7 +400,13 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             let mut o = ZArray::new();
             o.set(Key::from("global_value"), val.clone());
             o.set(Key::from("local_value"), val);
-            o.set(Key::from("access"), Zval::Long(7));
+            // ext/session's own flags: the rest are PHP_INI_ALL
+            let access = if n.starts_with(b"session.") {
+                crate::builtins::session::ini_access(&n)
+            } else {
+                7
+            };
+            o.set(Key::from("access"), Zval::Long(access));
             out.set(Key::from_bytes(&n), Zval::arr(o));
         } else {
             out.set(Key::from_bytes(&n), val);
