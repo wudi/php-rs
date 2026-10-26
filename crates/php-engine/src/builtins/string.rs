@@ -1797,6 +1797,11 @@ pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: D
         } else {
             url_decode(name, true)
         };
+        // PARSE_STRING runs the value through filter.default
+        let value = match kind {
+            DataKind::String => super::filter::sapi_filter_string(vm, value),
+            _ => value,
+        };
         register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
     }
 }

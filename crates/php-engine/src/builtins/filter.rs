@@ -84,7 +84,7 @@ fn id_exists(id: i64) -> bool {
 }
 
 /// `filter_list` (filter.c:42), in table order.
-const FILTER_LIST: &[(&str, i64)] = &[
+pub(crate) const FILTER_LIST: &[(&str, i64)] = &[
     ("int", VALIDATE_INT),
     ("boolean", VALIDATE_BOOL),
     ("float", VALIDATE_FLOAT),
