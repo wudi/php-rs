@@ -80,6 +80,15 @@ pub fn is_strict_properties(lcname: &[u8]) -> bool {
     std::str::from_utf8(lcname).is_ok_and(|k| STRICT_PROPERTIES.binary_search(&k).is_ok())
 }
 
+/// Is `prop` of class `lcname` marked `@virtual` in the stub (no backing slot)?
+pub fn is_virtual_prop(lcname: &[u8], prop: &[u8]) -> bool {
+    std::str::from_utf8(lcname).is_ok_and(|k| {
+        VIRTUAL_PROPS
+            .binary_search_by(|(c, p)| (c.as_bytes(), p.as_bytes()).cmp(&(k.as_bytes(), prop)))
+            .is_ok()
+    })
+}
+
 /// Build the Func for a builtin function from its stub signature.
 pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<Func> {
     if let Some(src) = func_stub(lcname) {

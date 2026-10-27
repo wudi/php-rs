@@ -316,6 +316,8 @@ fn ini_module(n: &[u8]) -> &'static str {
     } else if prefix(b"session.") && !prefix(b"session.trans_sid_") {
         // session.trans_sid_tags/hosts are ext/standard's entries
         "session"
+    } else if prefix(b"bcmath.") {
+        "bcmath"
     } else {
         "standard"
     }
@@ -368,6 +370,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "mbstring",
                 "syslog",
                 "zend opcache",
+                "bcmath",
             ];
             let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
             if !known.contains(&name.as_str()) {
@@ -398,7 +401,18 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         if details {
             let mut o = ZArray::new();
-            o.set(Key::from("global_value"), val.clone());
+            // global_value is `orig_value`: the startup configuration hash
+            // (what -d/php.ini set); ini_set only moves local_value
+            let global = match vm.cfg.get(n.as_slice()) {
+                Some(Zval::Str(s)) => Zval::Str(s.clone()),
+                Some(Zval::Long(l)) => Zval::from(l.to_string()),
+                Some(Zval::Bool(b)) => Zval::from(if *b { "1" } else { "" }),
+                _ => match ini_default(&n) {
+                    Some(d) => Zval::from(d),
+                    None => val.clone(),
+                },
+            };
+            o.set(Key::from("global_value"), global);
             o.set(Key::from("local_value"), val);
             // ext/session's own flags: the rest are PHP_INI_ALL
             let access = if n.starts_with(b"session.") {
@@ -518,6 +532,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("opcache.jit", "disable"),
     ("filter.default", "unsafe_raw"),
     ("filter.default_flags", ""),
+    ("bcmath.scale", "0"),
 ];
 
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
@@ -1173,6 +1188,20 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             vm.stack_limit = crate::vm::stack_limit(crate::vm::max_allowed_stack());
         }
         b"precision" => vm.precision = to_long(&Zval::Str(vs.clone())) as i32,
+        // OnUpdateScale (bcmath.c): zend_ini_parse_quantity_warn, 0..=INT_MAX
+        b"bcmath.scale" => {
+            let (nv, warn) = parse_quantity(vs.as_bytes());
+            if let Some(w) = warn {
+                vm.warn(format!("Invalid \"bcmath.scale\" setting. {w}"));
+            }
+            if !(0..=i32::MAX as i64).contains(&nv) {
+                // keep the entry so startup_ini's fallback does not store it
+                if let Zval::Str(o) = &old {
+                    vm.ini.insert(ZStr::new(n.clone()), o.clone());
+                }
+                return Zval::Bool(false);
+            }
+        }
         b"serialize_precision" => vm.serialize_precision = to_long(&Zval::Str(vs.clone())) as i32,
         b"error_reporting" => {
             vm.error_reporting = to_long(&Zval::Str(vs.clone()));
@@ -2185,6 +2214,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"hash"
             | b"curl"
             | b"zlib"
+            | b"bcmath"
             | b"bz2"
             | b"zip"
     ))
@@ -2204,6 +2234,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "hash",
             "curl",
             "zlib",
+            "bcmath",
             "bz2",
             "zip",
         ]
