@@ -49,7 +49,7 @@ fn check_pid(vm: &mut Vm, pid: i64, argno: usize, lower: i64, upper: i64) -> boo
         // posix.c passes the bounds through ZEND_LONG_FMT ("%lld"): the
         // optimized arm64 build zero-extends the int argument into the
         // vararg slot, so a negative INT_MIN lower bound is printed as 2^31
-        let shown = if lower < 0 && upper == libc::INT_MAX as i64 {
+        let shown = if lower < 0 && upper == libc::c_int::MAX as i64 {
             lower as u32 as i64
         } else {
             lower
@@ -133,7 +133,7 @@ fn kill(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(sig) = long_arg(vm, a, 1) else {
         return Zval::Null;
     };
-    if !check_pid(vm, pid, 1, libc::INT_MIN as i64, libc::INT_MAX as i64) {
+    if !check_pid(vm, pid, 1, libc::c_int::MIN as i64, libc::c_int::MAX as i64) {
         return Zval::Null;
     }
     if unsafe { libc::kill(pid as libc::pid_t, sig as libc::c_int) } < 0 {
@@ -150,8 +150,8 @@ fn setpgid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(pgid) = long_arg(vm, a, 1) else {
         return Zval::Null;
     };
-    if !check_pid(vm, pid, 1, 0, libc::INT_MAX as i64)
-        || !check_pid(vm, pgid, 2, 0, libc::INT_MAX as i64)
+    if !check_pid(vm, pid, 1, 0, libc::c_int::MAX as i64)
+        || !check_pid(vm, pgid, 2, 0, libc::c_int::MAX as i64)
     {
         return Zval::Null;
     }
@@ -178,7 +178,7 @@ fn getsid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(v) = long_arg(vm, a, 0) else {
         return Zval::Null;
     };
-    if !check_pid(vm, v, 1, 0, libc::INT_MAX as i64) {
+    if !check_pid(vm, v, 1, 0, libc::c_int::MAX as i64) {
         return Zval::Null;
     }
     let r = unsafe { libc::getsid(v as libc::pid_t) };
@@ -305,10 +305,10 @@ fn fd_arg(vm: &mut Vm, v: &Zval, func: &str, want_coerce: bool) -> Result<Option
             }
             // ttyname falls back to zval_get_long, whose object warning fires
             let fd = vm.to_long_cast(v);
-            if !(0..=libc::INT_MAX as i64).contains(&fd) {
+            if !(0..=libc::c_int::MAX as i64).contains(&fd) {
                 vm.warn(format!(
                     "{func}(): Argument #1 ($file_descriptor) must be between 0 and {}",
-                    libc::INT_MAX
+                    libc::c_int::MAX
                 ));
                 last_error(vm, libc::EBADF);
                 return Err(());
@@ -316,10 +316,10 @@ fn fd_arg(vm: &mut Vm, v: &Zval, func: &str, want_coerce: bool) -> Result<Option
             return Ok(Some(fd as RawFd));
         }
         let fd = coerced.unwrap();
-        if !(0..=libc::INT_MAX as i64).contains(&fd) {
+        if !(0..=libc::c_int::MAX as i64).contains(&fd) {
             vm.warn(format!(
                 "{func}(): Argument #1 ($file_descriptor) must be between 0 and {}",
-                libc::INT_MAX
+                libc::c_int::MAX
             ));
             last_error(vm, libc::EBADF);
             return Err(());
@@ -476,6 +476,8 @@ fn access_impl(vm: &mut Vm, a: &[Zval], eaccess: bool) -> Zval {
 fn access(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     access_impl(vm, a, false)
 }
+// same gate as the FUNCS entry below (macOS libc lacks eaccess)
+#[cfg(not(target_os = "macos"))]
 fn eaccess(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     access_impl(vm, a, true)
 }
@@ -716,10 +718,10 @@ fn fd_arg_fpathconf(vm: &mut Vm, v: &Zval) -> Result<Option<RawFd>, ()> {
             return Err(());
         }
         let fd = crate::vm::ops::to_long(v);
-        if !(0..=libc::INT_MAX as i64).contains(&fd) {
+        if !(0..=libc::c_int::MAX as i64).contains(&fd) {
             vm.warn(format!(
                 "posix_fpathconf(): Argument #1 ($file_descriptor) must be between 0 and {}",
-                libc::INT_MAX
+                libc::c_int::MAX
             ));
             last_error(vm, libc::EBADF);
             return Err(());
