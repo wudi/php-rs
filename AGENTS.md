@@ -110,6 +110,9 @@ reports those as `stale`, not `failed`. Known cases:
   failure. Use a 60 s timeout before believing it.
 - `tests/cases/exec/proc_open.php` — pre-existing intermittent flake, unrelated
   to any change. Re-run before investigating.
+- `ext/zip/tests/bug64342_0.phpt` — echoes `md5(uniqid())`; each interpreter
+  prints a different random name (both match the test's own EXPECTF), so the
+  differential comparison can never pass. Not a php-rs bug.
 
 Check a suspicious failure with the harness itself (`-v` prints the first
 differing line of reference vs php-rs output):
