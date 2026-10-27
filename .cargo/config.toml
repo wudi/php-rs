@@ -1,0 +1,6 @@
+# Homebrew's SDK bzip2.pc (probed by bzip2-sys) emits -L/usr/lib, which
+# makes ld64 resolve -lpcre2-8 to macOS's shared-cache PCRE2 (no JIT) and
+# every preg_* warn "JIT compilation failed: bad JIT option". Put the
+# Homebrew pcre2 first on the linker search path so the real one wins.
+[build]
+rustflags = ["-L", "native=/opt/homebrew/opt/pcre2/lib"]

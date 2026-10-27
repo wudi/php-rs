@@ -2,6 +2,7 @@
 //! (`stubs.rs`); this module holds the native implementations.
 
 pub mod array;
+pub mod bz2;
 pub mod classes;
 pub mod classobj;
 pub mod constants;
@@ -311,6 +312,7 @@ pub fn register(vm: &mut Vm) {
         scanf::FUNCS,
         html::FUNCS,
         array::FUNCS,
+        bz2::FUNCS,
         var::FUNCS,
         serialize::FUNCS,
         math::FUNCS,
