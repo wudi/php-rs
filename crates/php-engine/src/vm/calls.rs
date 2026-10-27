@@ -1334,9 +1334,12 @@ impl Vm {
                 match &p.default {
                     // the `= UNKNOWN` cvalue sentinel is not a real default:
                     // the arg stays absent and the body reads it as not passed
-                    // (mt_rand(), rand())
+                    // (array_keys' $filter_value, mt_rand()). Later positional
+                    // params must not be filled either — a pushed default would
+                    // shift the vec and turn has_arg(args, i) true for the
+                    // sentinel slot.
                     Some(d) if matches!(d, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN") =>
-                        {}
+                        break,
                     Some(d) => {
                         let d = d.clone();
                         let Some(v) = self.eval_const_expr(&d, None, None) else {
