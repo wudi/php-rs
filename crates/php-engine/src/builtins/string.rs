@@ -3710,19 +3710,6 @@ pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>, allow_tag_spaces: b
     rp
 }
 
-fn lcg_value(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    Zval::Double(rand_f64())
-}
-
-fn rand_f64() -> f64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(1);
-    (n % 1_000_000) as f64 / 1_000_000.0
-}
-
 fn str_word_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
@@ -3787,10 +3774,10 @@ fn count_chars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn str_shuffle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut v = s(args, 0).to_vec();
-    let n = v.len();
-    for i in (1..n).rev() {
-        let j = vm.rand.next_range(0, i as i64) as usize;
-        v.swap(i, j);
+    // php_binary_string_shuffle() over the default engine
+    let mut src = super::random::GlobalEngine;
+    if !super::random::shuffle_bytes_with(vm, &mut src, &mut v) {
+        return Zval::Null;
     }
     zs(v)
 }
@@ -3876,7 +3863,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("addcslashes", addcslashes),
     ("stripcslashes", stripcslashes),
     ("strip_tags", strip_tags),
-    ("lcg_value", lcg_value),
     ("uniqid", uniqid),
     ("count_chars", count_chars),
     ("str_shuffle", str_shuffle),
