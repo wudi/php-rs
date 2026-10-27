@@ -214,7 +214,7 @@ impl Vm {
 
     /// `zend_parse_arg_long_weak`: Some(Some(l)) ok, Some(None) not
     /// convertible, None exception.
-    fn parse_arg_long_weak(&mut self, v: &Zval) -> Option<Option<i64>> {
+    pub(crate) fn parse_arg_long_weak(&mut self, v: &Zval) -> Option<Option<i64>> {
         Some(match v {
             Zval::Double(d) => {
                 if d.is_nan() || !fits_long(*d) {
