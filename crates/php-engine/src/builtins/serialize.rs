@@ -1624,8 +1624,8 @@ impl<'a> Parser<'a> {
         *p += 2;
         let has_unserialize = !incomplete && ce.magic.unserialize.is_some();
         // var_unserializer.re:1332: `ce->serialize != NULL && !has_unserialize`
-        let has_c_serialize = !incomplete
-            && (is_serializable_impl(&ce) || super::classes::has_c_serialize(&ce));
+        let has_c_serialize =
+            !incomplete && (is_serializable_impl(&ce) || super::classes::has_c_serialize(&ce));
         if has_c_serialize && !has_unserialize {
             vm.warn(format!(
                 "Erroneous data format for unserializing '{}'",

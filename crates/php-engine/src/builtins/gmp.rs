@@ -121,8 +121,9 @@ pub fn mpz_set_str(s: &[u8], base: i64) -> Option<BigInt> {
     Some(if negative { -n } else { n })
 }
 
-/// `mpz_get_str` with `num_to_text` per base; the alphabet is lowercase up to
-/// 36 and uppercase-first above (`0-9A-Za-z`).
+/// `mpz_get_str` with `num_to_text` per base (`mpz/get_str.c:47`): the
+/// alphabet is lowercase up to 36, and the default uppercase-first one is
+/// kept for 37..62 and for every negative base.
 pub fn mpz_get_str(n: &BigInt, base: i64) -> String {
     const LOWER: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     const UPPER: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -135,7 +136,8 @@ pub fn mpz_get_str(n: &BigInt, base: i64) -> String {
     } else if base > -2 {
         (10, LOWER)
     } else {
-        ((-base) as u32, LOWER)
+        // a negative base is its magnitude, alphabet unchanged
+        ((-base) as u32, UPPER)
     };
     let (sign, mag) = n.clone().into_parts();
     let digits = mag.to_radix_be(radix);
@@ -205,8 +207,8 @@ fn tdiv_qr(a: &BigInt, b: &BigInt) -> (BigInt, BigInt) {
 fn cdiv_qr(a: &BigInt, b: &BigInt) -> (BigInt, BigInt) {
     let mut q = a / b;
     let mut r = a % b;
-    // ceil: the remainder must have b's sign
-    if !r.is_zero() && (r.sign() == Sign::Plus) != (b.sign() == Sign::Plus) {
+    // ceil: the remainder must have the opposite sign to b
+    if !r.is_zero() && (r.sign() == Sign::Plus) == (b.sign() == Sign::Plus) {
         q += 1;
         r -= b;
     }
@@ -218,9 +220,15 @@ fn fdiv_qr(a: &BigInt, b: &BigInt) -> (BigInt, BigInt) {
     num_integer::Integer::div_mod_floor(a, b)
 }
 
-/// `mpz_mod`: `r = a - b * floor(a / b)`, so it takes b's sign.
+/// `mpz_mod`: `r = a - b * floor(a / b)`; the result takes b's sign (mpz/mod.c
+/// computes `mpz_tdiv_r` then adds |b| once when the remainder is negative).
 fn mpz_mod(a: &BigInt, b: &BigInt) -> BigInt {
-    fdiv_qr(a, b).1
+    let mut r = a % b;
+    if r.sign() == Sign::Minus {
+        // the divisor is used as an absolute value
+        r += b.abs();
+    }
+    r
 }
 
 // ---- import / export -------------------------------------------------------------------------
@@ -301,110 +309,84 @@ const WARM_UP: usize = 2000;
 
 /// `default_state` of rand/randmt.c: the MT buffer for the unseeded generator.
 static DEFAULT_STATE: [u32; MT_N] = [
-    0xD247B233, 0x9E5AA8F1, 0x0FFA981B, 0x9DCB0980, 0x74200F2B, 0xA576D044,
-    0xE9F05ADF, 0x1538BFF5, 0x59818BBF, 0xCF9E58D8, 0x09FCE032, 0x6A1C663F,
-    0x5116E78A, 0x69B3E0FA, 0x6D92D665, 0xD0A8BE98, 0xF669B734, 0x41AC1B68,
-    0x630423F1, 0x4B8D6B8A, 0xC2C46DD7, 0x5680747D, 0x43703E8F, 0x3B6103D2,
-    0x49E5EB3F, 0xCBDAB4C1, 0x9C988E23, 0x747BEE0B, 0x9111E329, 0x9F031B5A,
-    0xECCA71B9, 0x2AFE4EF8, 0x8421C7ED, 0xAC89AFF1, 0xAED90DF3, 0x2DD74F01,
-    0x14906A13, 0x75873FA9, 0xFF83F877, 0x5028A0C9, 0x11B4C41D, 0x7CAEDBC4,
-    0x8672D0A7, 0x48A7C109, 0x8320E59F, 0xBC0B3D5F, 0x75A30886, 0xF9E0D128,
-    0x41AF7580, 0x239BB94D, 0xC67A3C81, 0x74EEBD6E, 0xBC02B53C, 0x727EA449,
-    0x6B8A2806, 0x5853B0DA, 0xBDE032F4, 0xCE234885, 0x320D6145, 0x48CC053F,
-    0x00DBC4D2, 0xD55A2397, 0xE1059B6F, 0x1C3E05D1, 0x09657C64, 0xD07CB661,
-    0x6E982E34, 0x6DD1D777, 0xEDED1071, 0xD79DFD65, 0xF816DDCE, 0xB6FAF1E4,
-    0x1C771074, 0x311835BD, 0x18F952F7, 0xF8F40350, 0x4ECED354, 0x7C8AC12B,
-    0x31A9994D, 0x4FD47747, 0xDC227A23, 0x6DFAFDDF, 0x6796E748, 0x0C6F634F,
-    0xF992FA1D, 0x4CF670C9, 0x067DFD31, 0xA7A3E1A5, 0x8CD7D9DF, 0x972CCB34,
-    0x67C82156, 0xD548F6A8, 0x045CEC21, 0xF3240BFB, 0xDEF656A7, 0x43DE08C5,
-    0xDAD1F92F, 0x3726C56B, 0x1409F19A, 0x942FD147, 0xB926749C, 0xADDC31B8,
-    0x53D0D869, 0xD1BA52FE, 0x6722DF8C, 0x22D95A74, 0x7DC1B52A, 0x1DEC6FD5,
-    0x7262874D, 0x0A725DC9, 0xE6A8193D, 0xA052835A, 0xDC9AD928, 0xE59EBB90,
-    0x70DBA9FF, 0xD612749D, 0x5A5A638C, 0x6086EC37, 0x2A579709, 0x1449EA3A,
-    0xBC8E3C06, 0x2F900666, 0xFBE74FD1, 0x6B35B911, 0xF8335008, 0xEF1E979D,
-    0x738AB29D, 0xA2DC0FDC, 0x7696305D, 0xF5429DAC, 0x8C41813B, 0x8073E02E,
-    0xBEF83CCD, 0x7B50A95A, 0x05EE5862, 0x00829ECE, 0x8CA1958C, 0xBE4EA2E2,
-    0x4293BB73, 0x656F7B23, 0x417316D8, 0x4467D7CF, 0x2200E63B, 0x109050C8,
-    0x814CBE47, 0x36B1D4A8, 0x36AF9305, 0x308327B3, 0xEBCD7344, 0xA738DE27,
-    0x5A10C399, 0x4142371D, 0x64A18528, 0x0B31E8B2, 0x641057B9, 0x6AFC363B,
-    0x108AD953, 0x9D4DA234, 0x0C2D9159, 0x1C8A1A1F, 0x310C66BA, 0x87AA1070,
-    0xDAC832FF, 0x0A433422, 0x7AF15812, 0x2D8D9BD0, 0x995A25E9, 0x25326CAC,
-    0xA34384DB, 0x4C8421CC, 0x4F0315EC, 0x29E8649E, 0xA7732D6F, 0x2E94D3E3,
-    0x7D98A340, 0x397C4D74, 0x659DB4DE, 0x747D4E9A, 0xD9DB8435, 0x4659DBE9,
-    0x313E6DC5, 0x29D104DC, 0x9F226CBA, 0x452F18B0, 0xD0BC5068, 0x844CA299,
-    0x782B294E, 0x4AE2EB7B, 0xA4C475F8, 0x70A81311, 0x4B3E8BCC, 0x7E20D4BA,
-    0xABCA33C9, 0x57BE2960, 0x44F9B419, 0x2E567746, 0x72EB757A, 0x102CC0E8,
-    0xB07F32B9, 0xD0DABD59, 0xBA85AD6B, 0xF3E20667, 0x98D77D81, 0x197AFA47,
-    0x518EE9AC, 0xE10CE5A2, 0x01CF2C2A, 0xD3A3AF3D, 0x16DDFD65, 0x669232F8,
-    0x1C50A301, 0xB93D9151, 0x9354D3F4, 0x847D79D0, 0xD5FE2EC6, 0x1F7B0610,
-    0xFA6B90A5, 0xC5879041, 0x2E7DC05E, 0x423F1F32, 0xEF623DDB, 0x49C13280,
-    0x98714E92, 0xC7B6E4AD, 0xC4318466, 0x0737F312, 0x4D3C003F, 0x9ACC1F1F,
-    0x5F1C926D, 0x085FA771, 0x185A83A2, 0xF9AA159D, 0x0B0B0132, 0xF98E7A43,
-    0xCD9EBDBE, 0x0190CB29, 0x10D93FB6, 0x3B8A4D97, 0x66A65A41, 0xE43E766F,
-    0x77BE3C41, 0xB9686364, 0xCB36994D, 0x6846A287, 0x567E77F7, 0x36178DD8,
-    0xBDE6B1F2, 0xB6EFDC64, 0x82950324, 0x42053F47, 0xC09BE51C, 0x0942D762,
-    0x35F92C7F, 0x367DEC61, 0x6EE3D983, 0xDBAAF78A, 0x265D2C47, 0x8EB4BF5C,
-    0x33B232D7, 0xB0137E77, 0x373C39A7, 0x8D2B2E76, 0xC7510F01, 0x50F9E032,
-    0x7B1FDDDB, 0x724C2AAE, 0xB10ECB31, 0xCCA3D1B8, 0x7F0BCF10, 0x4254BBBD,
-    0xE3F93B97, 0x2305039B, 0x53120E22, 0x1A2F3B9A, 0x0FDDBD97, 0x0118561E,
-    0x0A798E13, 0x9E0B3ACD, 0xDB6C9F15, 0xF512D0A2, 0x9E8C3A28, 0xEE2184AE,
-    0x0051EC2F, 0x2432F74F, 0xB0AA66EA, 0x55128D88, 0xF7D83A38, 0x4DAE8E82,
-    0x3FDC98D6, 0x5F0BD341, 0x7244BE1D, 0xC7B48E78, 0x2D473053, 0x43892E20,
-    0xBA0F1F2A, 0x524D4895, 0x2E10BCB1, 0x4C372D81, 0x5C3E50CD, 0xCF61CC2E,
-    0x931709AB, 0x81B3AEFC, 0x39E9405E, 0x7FFE108C, 0x4FBB3FF8, 0x06ABE450,
-    0x7F5BF51E, 0xA4E3CDFD, 0xDB0F6C6F, 0x159A1227, 0x3B9FED55, 0xD20B6F7F,
-    0xFBE9CC83, 0x64856619, 0xBF52B8AF, 0x9D7006B0, 0x71165BC6, 0xAE324AEE,
-    0x29D27F2C, 0x794C2086, 0x74445CE2, 0x782915CC, 0xD4CE6886, 0x3289AE7C,
-    0x53DEF297, 0x4185F7ED, 0x88B72400, 0x3C09DC11, 0xBCE3AAB6, 0x6A75934A,
-    0xB267E399, 0x000DF1BF, 0x193BA5E2, 0xFA3E1977, 0x179E14F6, 0x1EEDE298,
-    0x691F0B06, 0xB84F78AC, 0xC1C15316, 0xFFFF3AD6, 0x0B457383, 0x518CD612,
-    0x05A00F3E, 0xD5B7D275, 0x4C5ECCD7, 0xE02CD0BE, 0x5558E9F2, 0x0C89BBF0,
-    0xA3D96227, 0x2832D2B2, 0xF667B897, 0xD4556554, 0xF9D2F01F, 0xFA1E3FAE,
-    0x52C2E1EE, 0xE5451F31, 0x7E849729, 0xDABDB67A, 0x54BF5E7E, 0xF831C271,
-    0x5F1A17E3, 0x9D140AFE, 0x92741C47, 0x48CFABCE, 0x9CBBE477, 0x9C3EE57F,
-    0xB07D4C39, 0xCC21BCE2, 0x697708B1, 0x58DA2A6B, 0x2370DB16, 0x6E641948,
-    0xACC5BD52, 0x868F24CC, 0xCA1DB0F5, 0x4CADA492, 0x3F443E54, 0xC4A4D5E9,
-    0xF00AD670, 0xE93C86E0, 0xFE90651A, 0xDDE532A3, 0xA66458DF, 0xAB7D7151,
-    0x0E2E775F, 0xC9109F99, 0x8D96D59F, 0x73CEF14C, 0xC74E88E9, 0x02712DC0,
-    0x04F41735, 0x2E5914A2, 0x59F4B2FB, 0x0287FC83, 0x80BC0343, 0xF6B32559,
-    0xC74178D4, 0xF1D99123, 0x383CCC07, 0xACC0637D, 0x0863A548, 0xA6FCAC85,
-    0x2A13EFF0, 0xAF2EEDB1, 0x41E72750, 0xE0C6B342, 0x5DA22B46, 0x635559E0,
-    0xD2EA40AC, 0x10AA98C0, 0x19096497, 0x112C542B, 0x2C85040C, 0xA868E7D0,
-    0x6E260188, 0xF596D390, 0xC3BB5D7A, 0x7A2AA937, 0xDFD15032, 0x6780AE3B,
-    0xDB5F9CD8, 0x8BD266B0, 0x7744AF12, 0xB463B1B0, 0x589629C9, 0xE30DBC6E,
-    0x880F5569, 0x209E6E16, 0x9DECA50C, 0x02987A57, 0xBED3EA57, 0xD3A678AA,
-    0x70DD030D, 0x0CFD9C5D, 0x92A18E99, 0xF5740619, 0x7F6F0A7D, 0x134CAF9A,
-    0x70F5BAE4, 0x23DCA7B5, 0x4D788FCD, 0xC7F07847, 0xBCF77DA1, 0x9071D568,
-    0xFC627EA1, 0xAE004B77, 0x66B54BCB, 0x7EF2DAAC, 0xDCD5AC30, 0xB9BDF730,
-    0x505A97A7, 0x9D881FD3, 0xADB796CC, 0x94A1D202, 0x97535D7F, 0x31EC20C0,
-    0xB1887A98, 0xC1475069, 0xA6F73AF3, 0x71E4E067, 0x46A569DE, 0xD2ADE430,
-    0x6F0762C7, 0xF50876F4, 0x53510542, 0x03741C3E, 0x53502224, 0xD8E54D60,
-    0x3C44AB1A, 0x34972B46, 0x74BFA89D, 0xD7D768E0, 0x37E605DC, 0xE13D1BDF,
-    0x5051C421, 0xB9E057BE, 0xB717A14C, 0xA1730C43, 0xB99638BE, 0xB5D5F36D,
-    0xE960D9EA, 0x6B1388D3, 0xECB6D3B6, 0xBDBE8B83, 0x2E29AFC5, 0x764D71EC,
-    0x4B8F4F43, 0xC21DDC00, 0xA63F657F, 0x82678130, 0xDBF535AC, 0xA594FC58,
-    0x942686BC, 0xBD9B657B, 0x4A0F9B61, 0x44FF184F, 0x38E10A2F, 0x61910626,
-    0x5E247636, 0x7106D137, 0xC62802F0, 0xBD1D1F00, 0x7CC0DCB2, 0xED634909,
-    0xDC13B24E, 0x9799C499, 0xD77E3D6A, 0x14773B68, 0x967A4FB7, 0x35EECFB1,
-    0x2A5110B8, 0xE2F0AF94, 0x9D09DEA5, 0x20255D27, 0x5771D34B, 0xE1089EE4,
-    0x246F330B, 0x8F7CAEE5, 0xD3064712, 0x75CAFBEE, 0xB94F7028, 0xED953666,
-    0x5D1975B4, 0x5AF81271, 0x13BE2025, 0x85194659, 0x30805331, 0xEC9D46C0,
-    0xBC027C36, 0x2AF84188, 0xC2141B80, 0xC02B1E4A, 0x04D36177, 0xFC50E9D7,
-    0x39CE79DA, 0x917E0A00, 0xEF7A0BF4, 0xA98BD8D1, 0x19424DD2, 0x9439DF1F,
-    0xC42AF746, 0xADDBE83E, 0x85221F0D, 0x45563E90, 0x9095EC52, 0x77887B25,
-    0x8AE46064, 0xBD43B71A, 0xBB541956, 0x7366CF9D, 0xEE8E1737, 0xB5A727C9,
-    0x5076B3E7, 0xFC70BACA, 0xCE135B75, 0xC4E91AA3, 0xF0341911, 0x53430C3F,
-    0x886B0824, 0x6BB5B8B7, 0x33E21254, 0xF193B456, 0x5B09617F, 0x215FFF50,
-    0x48D97EF1, 0x356479AB, 0x6EA9DDC4, 0x0D352746, 0xA2F5CE43, 0xB226A1B3,
-    0x1329EA3C, 0x7A337CC2, 0xB5CCE13D, 0x563E3B5B, 0x534E8E8F, 0x561399C9,
-    0xE1596392, 0xB0F03125, 0x4586645B, 0x1F371847, 0x94EAABD1, 0x41F97EDD,
-    0xE3E5A39B, 0x71C774E2, 0x507296F4, 0x5960133B, 0x7852C494, 0x3F5B2691,
-    0xA3F87774, 0x5A7AF89E, 0x17DA3F28, 0xE9D9516D, 0xFCC1C1D5, 0xE4618628,
-    0x04081047, 0xD8E4DB5F, 0xDC380416, 0x8C4933E2, 0x95074D53, 0xB1B0032D,
-    0xCC8102EA, 0x71641243, 0x98D6EB6A, 0x90FEC945, 0xA0914345, 0x6FAB037D,
-    0x70F49C4D, 0x05BF5B0E, 0x927AAF7F, 0xA1940F61, 0xFEE0756F, 0xF815369F,
-    0x5C00253B, 0xF2B9762F, 0x4AEB3CCC, 0x1069F386, 0xFBA4E7B9, 0x70332665,
-    0x6BCA810E, 0x85AB8058, 0xAE4B2B2F, 0x9D120712, 0xBEE8EACB, 0x776A1112,
+    0xD247B233, 0x9E5AA8F1, 0x0FFA981B, 0x9DCB0980, 0x74200F2B, 0xA576D044, 0xE9F05ADF, 0x1538BFF5,
+    0x59818BBF, 0xCF9E58D8, 0x09FCE032, 0x6A1C663F, 0x5116E78A, 0x69B3E0FA, 0x6D92D665, 0xD0A8BE98,
+    0xF669B734, 0x41AC1B68, 0x630423F1, 0x4B8D6B8A, 0xC2C46DD7, 0x5680747D, 0x43703E8F, 0x3B6103D2,
+    0x49E5EB3F, 0xCBDAB4C1, 0x9C988E23, 0x747BEE0B, 0x9111E329, 0x9F031B5A, 0xECCA71B9, 0x2AFE4EF8,
+    0x8421C7ED, 0xAC89AFF1, 0xAED90DF3, 0x2DD74F01, 0x14906A13, 0x75873FA9, 0xFF83F877, 0x5028A0C9,
+    0x11B4C41D, 0x7CAEDBC4, 0x8672D0A7, 0x48A7C109, 0x8320E59F, 0xBC0B3D5F, 0x75A30886, 0xF9E0D128,
+    0x41AF7580, 0x239BB94D, 0xC67A3C81, 0x74EEBD6E, 0xBC02B53C, 0x727EA449, 0x6B8A2806, 0x5853B0DA,
+    0xBDE032F4, 0xCE234885, 0x320D6145, 0x48CC053F, 0x00DBC4D2, 0xD55A2397, 0xE1059B6F, 0x1C3E05D1,
+    0x09657C64, 0xD07CB661, 0x6E982E34, 0x6DD1D777, 0xEDED1071, 0xD79DFD65, 0xF816DDCE, 0xB6FAF1E4,
+    0x1C771074, 0x311835BD, 0x18F952F7, 0xF8F40350, 0x4ECED354, 0x7C8AC12B, 0x31A9994D, 0x4FD47747,
+    0xDC227A23, 0x6DFAFDDF, 0x6796E748, 0x0C6F634F, 0xF992FA1D, 0x4CF670C9, 0x067DFD31, 0xA7A3E1A5,
+    0x8CD7D9DF, 0x972CCB34, 0x67C82156, 0xD548F6A8, 0x045CEC21, 0xF3240BFB, 0xDEF656A7, 0x43DE08C5,
+    0xDAD1F92F, 0x3726C56B, 0x1409F19A, 0x942FD147, 0xB926749C, 0xADDC31B8, 0x53D0D869, 0xD1BA52FE,
+    0x6722DF8C, 0x22D95A74, 0x7DC1B52A, 0x1DEC6FD5, 0x7262874D, 0x0A725DC9, 0xE6A8193D, 0xA052835A,
+    0xDC9AD928, 0xE59EBB90, 0x70DBA9FF, 0xD612749D, 0x5A5A638C, 0x6086EC37, 0x2A579709, 0x1449EA3A,
+    0xBC8E3C06, 0x2F900666, 0xFBE74FD1, 0x6B35B911, 0xF8335008, 0xEF1E979D, 0x738AB29D, 0xA2DC0FDC,
+    0x7696305D, 0xF5429DAC, 0x8C41813B, 0x8073E02E, 0xBEF83CCD, 0x7B50A95A, 0x05EE5862, 0x00829ECE,
+    0x8CA1958C, 0xBE4EA2E2, 0x4293BB73, 0x656F7B23, 0x417316D8, 0x4467D7CF, 0x2200E63B, 0x109050C8,
+    0x814CBE47, 0x36B1D4A8, 0x36AF9305, 0x308327B3, 0xEBCD7344, 0xA738DE27, 0x5A10C399, 0x4142371D,
+    0x64A18528, 0x0B31E8B2, 0x641057B9, 0x6AFC363B, 0x108AD953, 0x9D4DA234, 0x0C2D9159, 0x1C8A1A1F,
+    0x310C66BA, 0x87AA1070, 0xDAC832FF, 0x0A433422, 0x7AF15812, 0x2D8D9BD0, 0x995A25E9, 0x25326CAC,
+    0xA34384DB, 0x4C8421CC, 0x4F0315EC, 0x29E8649E, 0xA7732D6F, 0x2E94D3E3, 0x7D98A340, 0x397C4D74,
+    0x659DB4DE, 0x747D4E9A, 0xD9DB8435, 0x4659DBE9, 0x313E6DC5, 0x29D104DC, 0x9F226CBA, 0x452F18B0,
+    0xD0BC5068, 0x844CA299, 0x782B294E, 0x4AE2EB7B, 0xA4C475F8, 0x70A81311, 0x4B3E8BCC, 0x7E20D4BA,
+    0xABCA33C9, 0x57BE2960, 0x44F9B419, 0x2E567746, 0x72EB757A, 0x102CC0E8, 0xB07F32B9, 0xD0DABD59,
+    0xBA85AD6B, 0xF3E20667, 0x98D77D81, 0x197AFA47, 0x518EE9AC, 0xE10CE5A2, 0x01CF2C2A, 0xD3A3AF3D,
+    0x16DDFD65, 0x669232F8, 0x1C50A301, 0xB93D9151, 0x9354D3F4, 0x847D79D0, 0xD5FE2EC6, 0x1F7B0610,
+    0xFA6B90A5, 0xC5879041, 0x2E7DC05E, 0x423F1F32, 0xEF623DDB, 0x49C13280, 0x98714E92, 0xC7B6E4AD,
+    0xC4318466, 0x0737F312, 0x4D3C003F, 0x9ACC1F1F, 0x5F1C926D, 0x085FA771, 0x185A83A2, 0xF9AA159D,
+    0x0B0B0132, 0xF98E7A43, 0xCD9EBDBE, 0x0190CB29, 0x10D93FB6, 0x3B8A4D97, 0x66A65A41, 0xE43E766F,
+    0x77BE3C41, 0xB9686364, 0xCB36994D, 0x6846A287, 0x567E77F7, 0x36178DD8, 0xBDE6B1F2, 0xB6EFDC64,
+    0x82950324, 0x42053F47, 0xC09BE51C, 0x0942D762, 0x35F92C7F, 0x367DEC61, 0x6EE3D983, 0xDBAAF78A,
+    0x265D2C47, 0x8EB4BF5C, 0x33B232D7, 0xB0137E77, 0x373C39A7, 0x8D2B2E76, 0xC7510F01, 0x50F9E032,
+    0x7B1FDDDB, 0x724C2AAE, 0xB10ECB31, 0xCCA3D1B8, 0x7F0BCF10, 0x4254BBBD, 0xE3F93B97, 0x2305039B,
+    0x53120E22, 0x1A2F3B9A, 0x0FDDBD97, 0x0118561E, 0x0A798E13, 0x9E0B3ACD, 0xDB6C9F15, 0xF512D0A2,
+    0x9E8C3A28, 0xEE2184AE, 0x0051EC2F, 0x2432F74F, 0xB0AA66EA, 0x55128D88, 0xF7D83A38, 0x4DAE8E82,
+    0x3FDC98D6, 0x5F0BD341, 0x7244BE1D, 0xC7B48E78, 0x2D473053, 0x43892E20, 0xBA0F1F2A, 0x524D4895,
+    0x2E10BCB1, 0x4C372D81, 0x5C3E50CD, 0xCF61CC2E, 0x931709AB, 0x81B3AEFC, 0x39E9405E, 0x7FFE108C,
+    0x4FBB3FF8, 0x06ABE450, 0x7F5BF51E, 0xA4E3CDFD, 0xDB0F6C6F, 0x159A1227, 0x3B9FED55, 0xD20B6F7F,
+    0xFBE9CC83, 0x64856619, 0xBF52B8AF, 0x9D7006B0, 0x71165BC6, 0xAE324AEE, 0x29D27F2C, 0x794C2086,
+    0x74445CE2, 0x782915CC, 0xD4CE6886, 0x3289AE7C, 0x53DEF297, 0x4185F7ED, 0x88B72400, 0x3C09DC11,
+    0xBCE3AAB6, 0x6A75934A, 0xB267E399, 0x000DF1BF, 0x193BA5E2, 0xFA3E1977, 0x179E14F6, 0x1EEDE298,
+    0x691F0B06, 0xB84F78AC, 0xC1C15316, 0xFFFF3AD6, 0x0B457383, 0x518CD612, 0x05A00F3E, 0xD5B7D275,
+    0x4C5ECCD7, 0xE02CD0BE, 0x5558E9F2, 0x0C89BBF0, 0xA3D96227, 0x2832D2B2, 0xF667B897, 0xD4556554,
+    0xF9D2F01F, 0xFA1E3FAE, 0x52C2E1EE, 0xE5451F31, 0x7E849729, 0xDABDB67A, 0x54BF5E7E, 0xF831C271,
+    0x5F1A17E3, 0x9D140AFE, 0x92741C47, 0x48CFABCE, 0x9CBBE477, 0x9C3EE57F, 0xB07D4C39, 0xCC21BCE2,
+    0x697708B1, 0x58DA2A6B, 0x2370DB16, 0x6E641948, 0xACC5BD52, 0x868F24CC, 0xCA1DB0F5, 0x4CADA492,
+    0x3F443E54, 0xC4A4D5E9, 0xF00AD670, 0xE93C86E0, 0xFE90651A, 0xDDE532A3, 0xA66458DF, 0xAB7D7151,
+    0x0E2E775F, 0xC9109F99, 0x8D96D59F, 0x73CEF14C, 0xC74E88E9, 0x02712DC0, 0x04F41735, 0x2E5914A2,
+    0x59F4B2FB, 0x0287FC83, 0x80BC0343, 0xF6B32559, 0xC74178D4, 0xF1D99123, 0x383CCC07, 0xACC0637D,
+    0x0863A548, 0xA6FCAC85, 0x2A13EFF0, 0xAF2EEDB1, 0x41E72750, 0xE0C6B342, 0x5DA22B46, 0x635559E0,
+    0xD2EA40AC, 0x10AA98C0, 0x19096497, 0x112C542B, 0x2C85040C, 0xA868E7D0, 0x6E260188, 0xF596D390,
+    0xC3BB5D7A, 0x7A2AA937, 0xDFD15032, 0x6780AE3B, 0xDB5F9CD8, 0x8BD266B0, 0x7744AF12, 0xB463B1B0,
+    0x589629C9, 0xE30DBC6E, 0x880F5569, 0x209E6E16, 0x9DECA50C, 0x02987A57, 0xBED3EA57, 0xD3A678AA,
+    0x70DD030D, 0x0CFD9C5D, 0x92A18E99, 0xF5740619, 0x7F6F0A7D, 0x134CAF9A, 0x70F5BAE4, 0x23DCA7B5,
+    0x4D788FCD, 0xC7F07847, 0xBCF77DA1, 0x9071D568, 0xFC627EA1, 0xAE004B77, 0x66B54BCB, 0x7EF2DAAC,
+    0xDCD5AC30, 0xB9BDF730, 0x505A97A7, 0x9D881FD3, 0xADB796CC, 0x94A1D202, 0x97535D7F, 0x31EC20C0,
+    0xB1887A98, 0xC1475069, 0xA6F73AF3, 0x71E4E067, 0x46A569DE, 0xD2ADE430, 0x6F0762C7, 0xF50876F4,
+    0x53510542, 0x03741C3E, 0x53502224, 0xD8E54D60, 0x3C44AB1A, 0x34972B46, 0x74BFA89D, 0xD7D768E0,
+    0x37E605DC, 0xE13D1BDF, 0x5051C421, 0xB9E057BE, 0xB717A14C, 0xA1730C43, 0xB99638BE, 0xB5D5F36D,
+    0xE960D9EA, 0x6B1388D3, 0xECB6D3B6, 0xBDBE8B83, 0x2E29AFC5, 0x764D71EC, 0x4B8F4F43, 0xC21DDC00,
+    0xA63F657F, 0x82678130, 0xDBF535AC, 0xA594FC58, 0x942686BC, 0xBD9B657B, 0x4A0F9B61, 0x44FF184F,
+    0x38E10A2F, 0x61910626, 0x5E247636, 0x7106D137, 0xC62802F0, 0xBD1D1F00, 0x7CC0DCB2, 0xED634909,
+    0xDC13B24E, 0x9799C499, 0xD77E3D6A, 0x14773B68, 0x967A4FB7, 0x35EECFB1, 0x2A5110B8, 0xE2F0AF94,
+    0x9D09DEA5, 0x20255D27, 0x5771D34B, 0xE1089EE4, 0x246F330B, 0x8F7CAEE5, 0xD3064712, 0x75CAFBEE,
+    0xB94F7028, 0xED953666, 0x5D1975B4, 0x5AF81271, 0x13BE2025, 0x85194659, 0x30805331, 0xEC9D46C0,
+    0xBC027C36, 0x2AF84188, 0xC2141B80, 0xC02B1E4A, 0x04D36177, 0xFC50E9D7, 0x39CE79DA, 0x917E0A00,
+    0xEF7A0BF4, 0xA98BD8D1, 0x19424DD2, 0x9439DF1F, 0xC42AF746, 0xADDBE83E, 0x85221F0D, 0x45563E90,
+    0x9095EC52, 0x77887B25, 0x8AE46064, 0xBD43B71A, 0xBB541956, 0x7366CF9D, 0xEE8E1737, 0xB5A727C9,
+    0x5076B3E7, 0xFC70BACA, 0xCE135B75, 0xC4E91AA3, 0xF0341911, 0x53430C3F, 0x886B0824, 0x6BB5B8B7,
+    0x33E21254, 0xF193B456, 0x5B09617F, 0x215FFF50, 0x48D97EF1, 0x356479AB, 0x6EA9DDC4, 0x0D352746,
+    0xA2F5CE43, 0xB226A1B3, 0x1329EA3C, 0x7A337CC2, 0xB5CCE13D, 0x563E3B5B, 0x534E8E8F, 0x561399C9,
+    0xE1596392, 0xB0F03125, 0x4586645B, 0x1F371847, 0x94EAABD1, 0x41F97EDD, 0xE3E5A39B, 0x71C774E2,
+    0x507296F4, 0x5960133B, 0x7852C494, 0x3F5B2691, 0xA3F87774, 0x5A7AF89E, 0x17DA3F28, 0xE9D9516D,
+    0xFCC1C1D5, 0xE4618628, 0x04081047, 0xD8E4DB5F, 0xDC380416, 0x8C4933E2, 0x95074D53, 0xB1B0032D,
+    0xCC8102EA, 0x71641243, 0x98D6EB6A, 0x90FEC945, 0xA0914345, 0x6FAB037D, 0x70F49C4D, 0x05BF5B0E,
+    0x927AAF7F, 0xA1940F61, 0xFEE0756F, 0xF815369F, 0x5C00253B, 0xF2B9762F, 0x4AEB3CCC, 0x1069F386,
+    0xFBA4E7B9, 0x70332665, 0x6BCA810E, 0x85AB8058, 0xAE4B2B2F, 0x9D120712, 0xBEE8EACB, 0x776A1112,
 ];
 
 pub struct RandState {
@@ -650,9 +632,7 @@ pub fn probab_prime_p(n: &BigInt, reps: i64) -> i64 {
     // divides n (pprime_p.c:73)
     {
         let r = mod_u64(&nn, 0xE221_F97C_30E9_4E1D);
-        for p in [
-            3u64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53,
-        ] {
+        for p in [3u64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53] {
             if r % p == 0 {
                 return 0;
             }
@@ -698,10 +678,11 @@ fn mod_u64(n: &BigInt, m: u64) -> u64 {
 /// `mpz_millerrabin`: BPSW first, then `reps - 24` random rounds once past
 /// 35*2^46.
 fn millerrabin(n: &BigInt, mut reps: i64) -> i64 {
-    // n = 1 + 2^k * q with q odd
+    // millerrabin.c: k = mpn_scan1(nm, 0), q = nm >> k, then ++k
     let nm: BigInt = n >> 1usize;
-    let k = nm.trailing_zeros().unwrap_or(0) + 1;
-    let q: BigInt = &nm >> (k - 1);
+    let k = nm.trailing_zeros().unwrap_or(0);
+    let q: BigInt = &nm >> k as usize;
+    let k = k + 1;
     let is_prime = mr_round(n, &BigInt::from(2u32), &q, k) && stronglucas(n);
     if is_prime {
         // 35 * 2^46
@@ -746,10 +727,7 @@ fn mr_round(n: &BigInt, x: &BigInt, q: &BigInt, k: u64) -> bool {
 }
 
 fn mod_eq_m1(x: &BigInt, m: &BigInt) -> bool {
-    if x.sign() != Sign::Plus || x.magnitude() != m.magnitude() {
-        return false;
-    }
-    *x == m - 1u32
+    x.sign() == Sign::Plus && *x == m - 1u32
 }
 
 /// `mpz_stronglucas` (BPSW's Lucas half), with the D selection chain.
@@ -781,8 +759,7 @@ fn stronglucas(n: &BigInt) -> bool {
         d = 17; // Q = -4
     } else {
         // a square would never be found by the D search
-        if n.magnitude().to_u64_digits().first().copied().unwrap_or(0) & 6 == 0
-            && perfect_square(n)
+        if n.magnitude().to_u64_digits().first().copied().unwrap_or(0) & 6 == 0 && perfect_square(n)
         {
             return false;
         }
@@ -830,7 +807,11 @@ fn max_d(n: &BigInt) -> u64 {
         }
         2 => {
             let v: BigUint = n.magnitude().clone();
-            num_integer::Roots::sqrt(&v).to_u64_digits().first().copied().unwrap_or(0)
+            num_integer::Roots::sqrt(&v)
+                .to_u64_digits()
+                .first()
+                .copied()
+                .unwrap_or(0)
         }
         _ => u64::MAX,
     }
@@ -949,13 +930,15 @@ fn lucas_mod(n: &BigInt, q: i64, b0: i64) -> Option<(BigInt, BigInt)> {
     }
     if b0 > 1 {
         // Q^k = (V_k^2 - U_k^2)/4 + Q*U_k^2
+        let u = &qk * &qk;
         let mut t2 = &t1 * &t1;
-        t2 -= &qk * &qk;
-        t2 >>= 2usize;
+        t2 -= &u;
+        // mpz_tdiv_q_2exp truncates toward zero; `>>` would floor
+        t2 /= 4u32;
         if q > 0 {
-            t2 += &qk * q as u64;
+            t2 += &u * q as u64;
         } else {
-            t2 -= &qk * (-q) as u64;
+            t2 -= &u * (-q) as u64;
         }
         qk = &t2 % n;
     }
@@ -1085,7 +1068,10 @@ fn mpz_hamdist(a: &BigInt, b: &BigInt) -> i64 {
     }
     if a.sign() == Sign::Minus {
         // two's complement distance of |a| and |b|
-        let (x, y) = ((-a - 1u32).magnitude().clone(), (-b - 1u32).magnitude().clone());
+        let (x, y) = (
+            (-a - 1u32).magnitude().clone(),
+            (-b - 1u32).magnitude().clone(),
+        );
         let bits = x.bits().max(y.bits());
         (0..bits).filter(|i| x.bit(*i) != y.bit(*i)).count() as i64
     } else {
@@ -1187,104 +1173,92 @@ fn fac_ui(n: u64) -> BigInt {
     r
 }
 
-/// `mpz_bin_ui` for n possibly negative, k >= 0.
+/// `mpz_bin_ui`: `bin(n,k) = 0` when `k > n >= 0`, and
+/// `(-1)^k * bin(-n+k-1, k)` for a negative n (bin_ui.c:337).
 fn bin_ui(n: &BigInt, k: u64) -> BigInt {
-    let mut k = k;
-    let mut n = n.clone();
-    let mut r = BigInt::one();
-    if k == 0 {
-        return r;
-    }
-    if n.sign() == Sign::Minus {
-        // (-1)^k * C(k - n - 1, k)
-        r = bin_ui(&(-&n - 1u32), k);
-        let mut acc = BigInt::one();
-        // C(k + |n| - 1, k)
-        let mut i = 0u64;
-        while i < k {
-            acc = acc * (&n + k as u32 - i) / (i + 1);
-            i += 1;
-        }
-        let _ = &mut r;
-        let val = acc;
-        return if k % 2 == 1 { -val } else { val };
-    }
-    if k > n.to_u64().unwrap_or(u64::MAX) {
-        return BigInt::zero();
-    }
-    let mut i = 0u64;
-    while i < k {
-        r = r * (&n - i) / (i + 1);
-        i += 1;
-    }
-    n = BigInt::zero();
-    let _ = n;
-    let _ = &mut k;
-    r
-}
-
-/// `mpz_gcdext`: returns (g, s, t) with a*s + b*t = g, following GMP's
-/// smallest-cofactor convention.
-fn gcdext(a: &BigInt, b: &BigInt) -> (BigInt, BigInt, BigInt) {
-    // Swap so that |a| >= |b|
-    let (a, b) = if a.magnitude() < b.magnitude() {
-        (b.clone(), a.clone())
+    let (m, negate) = if n.sign() == Sign::Minus {
+        // bin(n,k) = (-1)^k * bin(-n+k-1, k): ni = -n-1, so the top is ni+k
+        (-n - 1u32 + k, k % 2 == 1)
     } else {
-        (a.clone(), b.clone())
-    };
-    if b.is_zero() {
-        let g = a.abs();
-        let s = if a.sign() == Sign::Minus { -BigInt::one() } else { BigInt::one() };
-        return (g, s, BigInt::zero());
-    }
-    // Bezout from the extended Euclidean algorithm, then pick the smallest
-    // non-negative cofactor (mpn_gcdext's normalisation).
-    let (g, s, t) = extended_gcd(&a, &b);
-    let g = g.abs();
-    let (mut s, mut t) = (s, t);
-    if g.sign() == Sign::Minus {
-        s = -s;
-        t = -t;
-    }
-    // reduce s into [0, |b|/g)
-    let step = (&b / &g).abs();
-    if !step.is_zero() {
-        let mut q = &s / &step;
-        let mut r = &s - &q * &step;
-        if r.sign() == Sign::Minus {
-            q -= 1;
-            r += &step;
+        if n < &BigInt::from(k) {
+            return BigInt::zero();
         }
-        s = r;
-        t = (&g - &s * &a) / &b;
-        let _ = q;
+        (n.clone(), false)
+    };
+    // C(m, k) = C(m, m-k) when that is smaller
+    let kk = match m.to_u64() {
+        Some(mu) => k.min(mu - k),
+        None => k,
+    };
+    let mut r = BigInt::one();
+    for i in 0..kk {
+        // exact at every step: C(m, i+1) = C(m, i) * (m-i) / (i+1)
+        r = r * (&m - i) / (i + 1);
     }
-    (g, s, t)
+    if negate { -r } else { r }
 }
 
-fn extended_gcd(a: &BigInt, b: &BigInt) -> (BigInt, BigInt, BigInt) {
-    let e = num_integer::Integer::extended_gcd(a, b);
-    (e.gcd, e.x, e.y)
+/// `mpz_gcdext`: (g, s, t) with `a*s + b*t = g`. GMP computes the smallest
+/// cofactor for the operand with the larger magnitude and derives the other
+/// from it (mpz/gcdext.c:49), so the pair matches even though any solution
+/// is valid.
+fn gcdext(a: &BigInt, b: &BigInt) -> (BigInt, BigInt, BigInt) {
+    if b.is_zero() {
+        // g = |a|, s = sgn(a), t = 0
+        let s = match a.sign() {
+            Sign::NoSign => BigInt::zero(),
+            Sign::Plus => BigInt::one(),
+            Sign::Minus => -BigInt::one(),
+        };
+        return (a.abs(), s, BigInt::zero());
+    }
+    if a.is_zero() {
+        // g = |b|, s = 0, t = |b| / b
+        let t = match b.sign() {
+            Sign::Plus => BigInt::one(),
+            Sign::Minus => -BigInt::one(),
+            Sign::NoSign => BigInt::zero(),
+        };
+        return (b.abs(), BigInt::zero(), t);
+    }
+    // after the swap, `u` is the larger operand and gets the small cofactor
+    let swapped = a.magnitude() < b.magnitude();
+    let (u, v) = if swapped { (b, a) } else { (a, b) };
+    let e = num_integer::Integer::extended_gcd(u, v);
+    let g = e.gcd;
+    let mut su = e.x; // coefficient of u
+    // reduce it into (-|v|/2g, |v|/2g]
+    let m = (v / &g).abs();
+    if !m.is_zero() {
+        let mut r = &su % &m;
+        if r.sign() == Sign::Minus {
+            r += &m;
+        }
+        if r > &m / 2u32 {
+            r -= &m;
+        }
+        su = r;
+    }
+    // t = (g - s*u) / v, exact
+    let tv = (&g - &su * u) / v;
+    if swapped { (g, tv, su) } else { (g, su, tv) }
 }
 
-/// `mpz_invert`; None when there is no inverse.
+/// `mpz_invert`: the gcdext cofactor for `x`, made positive against `n`.
 fn invert(a: &BigInt, m: &BigInt) -> Option<BigInt> {
-    let m = m.clone();
-    let a = mpz_mod(a, &m);
-    let (g, s, _t) = extended_gcd(&a, &m);
-    if !g.magnitude().is_one() {
+    let (g, s, _t) = gcdext(a, m);
+    if !g.is_one() {
         return None;
     }
-    let mut r = mpz_mod(&s, &m);
-    if r.is_zero() && m.magnitude().is_one() {
-        r = BigInt::zero();
+    if s.sign() == Sign::Minus {
+        Some(if m.sign() == Sign::Minus {
+            &s - m
+        } else {
+            &s + m
+        })
+    } else {
+        Some(s)
     }
-    // the result follows the modulus's sign
-    if m.sign() == Sign::Minus && !r.is_zero() {
-        r += &m;
-        r = mpz_mod(&r, &m);
-    }
-    Some(r)
 }
 
 /// `mpz_powm`.
@@ -1350,12 +1324,8 @@ pub fn gmp_clone(o: &ZObj) -> Option<Extra> {
         return None;
     }
     Some(
-        o.native(|d: &mut GmpData| {
-            Extra::Native(Box::new(GmpData {
-                num: d.num.clone(),
-            }))
-        })
-        .unwrap_or(Extra::None),
+        o.native(|d: &mut GmpData| Extra::Native(Box::new(GmpData { num: d.num.clone() })))
+            .unwrap_or(Extra::None),
     )
 }
 
@@ -1388,6 +1358,23 @@ fn strval_str(n: &BigInt, base: i64) -> ZStr {
 
 /// `convert_zstr_to_gmp`: PHP's 0x/0o/0b prefix shortcut, then `mpz_set_str`.
 fn convert_zstr_to_gmp(vm: &mut Vm, s: &[u8], base: i64, arg_pos: u32) -> Option<BigInt> {
+    match convert_zstr_quiet(s, base) {
+        Some(n) => Some(n),
+        None => {
+            if arg_pos == 0 {
+                vm.value_error("Number is not an integer string");
+            } else {
+                vm.arg_value_error(arg_pos as usize, "is not an integer string");
+            }
+            None
+        }
+    }
+}
+
+/// The parse half of `convert_zstr_to_gmp`, without the error. The unserialize
+/// paths use it because they replace any pending ValueError with their own
+/// "Could not unserialize number" exception.
+fn convert_zstr_quiet(s: &[u8], base: i64) -> Option<BigInt> {
     let mut start = 0usize;
     while start < s.len() && is_space(s[start]) {
         start += 1;
@@ -1409,17 +1396,7 @@ fn convert_zstr_to_gmp(vm: &mut Vm, s: &[u8], base: i64, arg_pos: u32) -> Option
         }
     }
     let body = if skip_lead { &rest[2..] } else { rest };
-    match mpz_set_str(body, base) {
-        Some(n) => Some(n),
-        None => {
-            if arg_pos == 0 {
-                vm.value_error("Number is not an integer string");
-            } else {
-                vm.arg_value_error(arg_pos as usize, "is not an integer string");
-            }
-            None
-        }
-    }
+    mpz_set_str(body, base)
 }
 
 /// `ZEND_ARG_USES_STRICT_TYPES()` as a builtin body sees it: the strictness of
@@ -1441,12 +1418,9 @@ fn parse_into_mpz(vm: &mut Vm, v: &Zval, argno: u32, is_operator: bool) -> Optio
     match v.deref() {
         Zval::Obj(o) if is_gmp(&o) => Some(gmp_num(&o)),
         Zval::Obj(_) => None,
-        Zval::Str(s) => convert_zstr_to_gmp(
-            vm,
-            s.as_bytes(),
-            0,
-            if is_operator { 0 } else { argno },
-        ),
+        Zval::Str(s) => {
+            convert_zstr_to_gmp(vm, s.as_bytes(), 0, if is_operator { 0 } else { argno })
+        }
         Zval::Long(l) => Some(BigInt::from(l)),
         ref other => {
             if caller_strict(vm) {
@@ -1772,9 +1746,7 @@ fn gmp_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 arg_l = 0;
                 true
             } else if let Zval::Obj(o) = other {
-                if o.ce().magic.tostring.is_some()
-                    || crate::builtins::classes::has_string_cast(o)
-                {
+                if o.ce().magic.tostring.is_some() || crate::builtins::classes::has_string_cast(o) {
                     match vm.object_to_string(&o.clone()) {
                         Some(s) => {
                             arg_str = Some(s);
@@ -1851,6 +1823,7 @@ fn gmp_div_qr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
+/// `mpz_div_q`: quotient rounded toward -inf.
 fn gmp_div_q(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
@@ -1865,7 +1838,11 @@ fn gmp_div_q(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mode) = rounding_mode(vm, args) else {
         return Zval::Null;
     };
-    let (q, _) = div_round(&a, &b, mode);
+    let q = match mode {
+        1 => cdiv_qr(&a, &b).0,
+        2 => fdiv_qr(&a, &b).0,
+        _ => &a / &b,
+    };
     new_gmp(vm, q)
 }
 
@@ -1883,7 +1860,11 @@ fn gmp_div_r(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mode) = rounding_mode(vm, args) else {
         return Zval::Null;
     };
-    let (_, r) = div_round(&a, &b, mode);
+    let r = match mode {
+        1 => cdiv_qr(&a, &b).1,
+        2 => fdiv_qr(&a, &b).1,
+        _ => a % b,
+    };
     new_gmp(vm, r)
 }
 
@@ -2522,7 +2503,9 @@ fn shift_op(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval) -> Opt
         Zval::Long(l) => *l,
         Zval::Obj(o) if is_gmp(o) => mpz_get_si(&gmp_num(o)),
         Zval::Double(d) => {
-            let l = vm.dval_to_lval_safe(*d);
+            // shift_operator_helper uses zval_get_long(), whose is_strict is
+            // false, so an inexact float converts silently
+            let l = vm.dval_to_lval(*d);
             if vm.exception.is_some() {
                 return None;
             }
@@ -2599,8 +2582,21 @@ fn gmp_serialize_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     a.push(Zval::Str(strval_str(&gmp_num(&this), 16)));
     let props = crate::builtins::serialize::object_props(&this);
     if !props.is_empty() {
+        // zend_proptable_to_symtable(ht, always_duplicate=1): one numeric
+        // string key turns every numeric key into its integer form
+        let convert = props
+            .iter()
+            .any(|(k, _)| matches!(k, Key::Str(s) if Key::from_bytes(s.as_bytes()) != *k));
         let mut sym = ZArray::new();
         for (k, v) in props {
+            let k = if convert {
+                match &k {
+                    Key::Str(s) => Key::from_bytes(s.as_bytes()),
+                    Key::Int(i) => Key::Int(*i),
+                }
+            } else {
+                k
+            };
             sym.set(k, v);
         }
         a.push(Zval::arr(sym));
@@ -2628,19 +2624,18 @@ fn gmp_unserialize_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.throw_error("Exception", "Could not unserialize number");
         return Zval::Null;
     };
-    match convert_zstr_to_gmp(vm, s.as_bytes(), 16, 0) {
+    match convert_zstr_quiet(s.as_bytes(), 16) {
         Some(n) => set_gmp(&this, n),
         None => {
-            if vm.exception.is_none() {
-                vm.throw_error("Exception", "Could not unserialize number");
-            }
+            vm.throw_error("Exception", "Could not unserialize number");
             return Zval::Null;
         }
     }
     if let Some(p) = arr.get_int(1) {
         match p.deref() {
             Zval::Arr(props) => {
-                load_props(&this, &props);
+                // object_properties_load: undeclared keys are dynamic
+                load_props_checked(vm, &this, &props);
             }
             _ => {
                 vm.throw_error("Exception", "Could not unserialize properties");
@@ -2656,6 +2651,27 @@ fn load_props(o: &ZObj, props: &Rc<ZArray>) {
     let slot = d.get_or_insert_with(|| Box::new(ZArray::new()));
     for (k, v) in props.iter() {
         slot.set(k.clone(), v.clone());
+    }
+}
+
+/// `object_properties_load` (zend_API.c:1744): the deprecation fires per key,
+/// with the raw integer for a numeric key.
+fn load_props_checked(vm: &mut Vm, o: &ZObj, props: &Rc<ZArray>) {
+    let mut items = Vec::new();
+    for (k, v) in props.iter() {
+        let name = match &k {
+            Key::Int(i) => i.to_string(),
+            Key::Str(s) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
+        };
+        items.push((k.clone(), v.clone(), name));
+    }
+    for (k, v, name) in items {
+        if vm.check_dynamic_creation_unser(o, name.as_bytes()) != Some(true) {
+            return;
+        }
+        let mut d = o.dyn_props.borrow_mut();
+        let slot = d.get_or_insert_with(|| Box::new(ZArray::new()));
+        slot.set(k, v);
     }
 }
 
@@ -2686,9 +2702,7 @@ fn gmp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 }
                 true
             } else if let Zval::Obj(o) = other {
-                if o.ce().magic.tostring.is_some()
-                    || crate::builtins::classes::has_string_cast(o)
-                {
+                if o.ce().magic.tostring.is_some() || crate::builtins::classes::has_string_cast(o) {
                     match vm.object_to_string(&o.clone()) {
                         Some(s) => {
                             arg_str = Some(s);
@@ -2755,12 +2769,10 @@ pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> bool {
     let mut u = SeqUnser::new(vm, buf);
     let num = u.value(vm);
     match num {
-        Some(Zval::Str(s)) => match convert_zstr_to_gmp(vm, s.as_bytes(), 10, 0) {
+        Some(Zval::Str(s)) => match convert_zstr_quiet(s.as_bytes(), 10) {
             Some(n) => set_gmp(o, n),
             None => {
-                if vm.exception.is_none() {
-                    vm.throw_error("Exception", "Could not unserialize number");
-                }
+                vm.throw_error("Exception", "Could not unserialize number");
                 u.finish(vm);
                 return false;
             }
@@ -2856,3 +2868,27 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("gmp_nextprime", gmp_nextprime),
     ("gmp_binomial", gmp_binomial),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `gmp_prob_prime` must agree with GMP for primes well past 64 bits;
+    /// the reference answers below come from `php -n` with the real ext/gmp.
+    #[test]
+    fn probab_prime_p_large() {
+        let prime = |d: &str| d.parse::<BigInt>().unwrap();
+        for d in [
+            "72057594037928017",
+            "288230376151711813",
+            "1152921504606847009",
+            "1267650600228229401496703205653",
+            "1267650600228229401496703218439",
+        ] {
+            assert_eq!(probab_prime_p(&prime(d), 0), 1, "{d}");
+        }
+        // composite: 2^64 + 1 = 274177 * 67280421310721
+        let composite = (BigInt::one() << 64u32) + 1u32;
+        assert_eq!(probab_prime_p(&composite, 25), 0);
+    }
+}

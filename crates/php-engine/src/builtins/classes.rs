@@ -578,8 +578,8 @@ pub fn has_string_cast(o: &ZObj) -> bool {
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
     if o.ce().lcname.as_bytes() == b"gmp" && for_debug {
-        // gmp_get_debug_info: the properties plus "num"
-        let props = vm.object_raw_props(o, true);
+        // gmp_get_debug_info: zend_std_get_properties plus "num"
+        let props = vm.object_std_props(o, true);
         return super::gmp::debug_info(o, props);
     }
     if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {
