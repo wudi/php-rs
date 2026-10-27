@@ -304,8 +304,12 @@ impl Stream {
                     buf[..k].copy_from_slice(&b);
                     Ok(k)
                 }
-                // the op already warned; -1 is reported without a notice
-                None => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+                // the op warned and returns -1: not a hard error, the read
+                // just ends here (streams.c:795 with php_zip_ops_read's -1)
+                None => {
+                    self.eof = true;
+                    Ok(0)
+                }
             },
             StreamData::User(us) => match us.read(vm, n) {
                 Some(b) => {
@@ -1080,8 +1084,14 @@ impl Stream {
         self.rbuf.clear();
         self.readpos = 0;
         self.writepos = 0;
-        // php_zip_ops_seek: zip_fseek + zip_ftell report the new offset
+        // php_zip_ops_seek: zip_fseek + zip_ftell report the new offset. The
+        // non-seekable ops set has seek == NULL, so _php_stream_seek fails
+        // before ever touching the zip_file_t (a failed zip_fseek would poison
+        // it: the following zip_fread returns -1).
         if let StreamData::Zip(z) = &mut self.data {
+            if !z.seekable {
+                return false;
+            }
             let ok = z.seek(abs, whence);
             self.position = z.tell().unwrap_or(self.position);
             if ok {
