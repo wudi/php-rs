@@ -880,6 +880,10 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 vm.warn(format!("Invalid \"bcmath.scale\" setting. {w}"));
             }
             if !(0..=i32::MAX as i64).contains(&nv) {
+                // keep the entry so startup_ini's fallback does not store it
+                if let Zval::Str(o) = &old {
+                    vm.ini.insert(ZStr::new(n.clone()), o.clone());
+                }
                 return Zval::Bool(false);
             }
         }
