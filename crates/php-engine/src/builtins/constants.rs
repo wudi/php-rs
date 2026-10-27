@@ -389,15 +389,14 @@ pub fn register(vm: &mut Vm) {
         ("PHP_CONFIG_FILE_SCAN_DIR", "/etc/php/8.5/cli/conf.d"),
         ("PHP_MANDIR", "/usr/share/man"),
         ("PHP_BUILD_DATE", "Sep 24 2026 14:40:52"),
-        ("PCRE_VERSION", "10.46 2025-08-27"),
+        // PCRE_* is live-queried from the linked pcre2 in pcre::register, which
+        // runs after this table (constants are first-wins)
         ("ICONV_IMPL", "libiconv"),
         ("ICONV_VERSION", "1.11"),
     ];
     for (n, v) in strs {
         def(vm, n, Zval::from(*v));
     }
-    def(vm, "PCRE_VERSION_MAJOR", Zval::Long(10));
-    def(vm, "PCRE_VERSION_MINOR", Zval::Long(46));
     def(vm, "PCRE_JIT_SUPPORT", Zval::Bool(true));
     def(vm, "ICONV_MIME_DECODE_STRICT", Zval::Long(1));
     def(vm, "ICONV_MIME_DECODE_CONTINUE_ON_ERROR", Zval::Long(2));

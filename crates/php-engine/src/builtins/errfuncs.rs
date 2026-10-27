@@ -835,7 +835,7 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
     if digits_end == digits_start {
         return (0, no_digits());
     }
-    let mut out_of_range = |r: i64| {
+    let out_of_range = |r: i64| {
         (
             r,
             invalid(
@@ -938,7 +938,7 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     // `name[offset]=value` (ZEND_INI_PARSER_POP_ENTRY) builds an array under
     // the bare name instead, and `ini_get` never sees it
     if let Some((bare, off)) = split_offset(name) {
-        let key = Key::from_bytes(bare.as_bytes());
+        let _key = Key::from_bytes(bare.as_bytes());
         let mut a = match vm.cfg.get(bare.as_bytes()) {
             Some(Zval::Arr(rc)) => (**rc).clone(),
             _ => ZArray::new(),
@@ -1739,7 +1739,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
         // the zlib module registers PHP_VERSION as its version
         let ext = _vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-        if ext == b"zlib" {
+        if ext == b"zlib" || ext == b"bz2" {
             return Zval::from(super::constants::PHP_VERSION);
         }
         if ext == b"zip" {
@@ -1943,9 +1943,10 @@ fn php_getopt(
     optchr: &mut usize,
     dash: &mut bool,
     optind: &mut usize,
-    mut arg_start: usize,
 ) -> Option<GetoptOut> {
     let mut idx: isize = -1;
+    // mirrors the C static of the same name; assigned before every read
+    let mut arg_start;
     if *optind >= argv.len() {
         return None;
     }
@@ -2122,7 +2123,7 @@ fn getopt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let argv: Vec<Vec<u8>> = vm.argv.iter().map(|s| s.as_bytes().to_vec()).collect();
     let mut out = ZArray::new();
     let (mut optchr, mut dash, mut optind) = (0, false, 1usize);
-    while let Some(r) = php_getopt(&argv, &opts, &mut optchr, &mut dash, &mut optind, 0) {
+    while let Some(r) = php_getopt(&argv, &opts, &mut optchr, &mut dash, &mut optind) {
         if r.invalid {
             continue;
         }
@@ -2184,6 +2185,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"hash"
             | b"curl"
             | b"zlib"
+            | b"bz2"
             | b"zip"
     ))
 }
@@ -2202,6 +2204,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "hash",
             "curl",
             "zlib",
+            "bz2",
             "zip",
         ]
         .iter()
@@ -2232,6 +2235,7 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             "hash",
             "curl",
             "zlib",
+            "bz2",
             "zip",
         ]
         .iter()
@@ -2352,12 +2356,6 @@ fn ini_parse_bool(s: &[u8]) -> bool {
 
 fn noop_true(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
-}
-fn noop_false(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::Bool(false)
-}
-fn noop_null(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::Null
 }
 
 /// `header()`: `sapi_header_op`, whose only surviving side effect for the CLI

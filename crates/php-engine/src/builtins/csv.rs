@@ -131,11 +131,6 @@ fn csv_escape_arg(args: &[Zval], nargs: usize, escape_idx: usize) -> Option<Zval
     }
 }
 
-fn None_or_escape(vm: &mut Vm, args: &mut [Zval], i: usize) -> Option<i32> {
-    let e = handle_escape(vm, arg2(args, i), i + 1);
-    (e != ESCAPE_ERROR).then_some(e)
-}
-
 /// file.c:1594 php_bc_fgetcsv_empty_line: a blank line gives [null].
 pub(crate) fn php_bc_fgetcsv_empty_line() -> Zval {
     let mut a = ZArray::new();

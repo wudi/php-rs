@@ -310,7 +310,7 @@ fn get_defined_vars(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 // ---- Closure -------------------------------------------------------------------------------------------
 
 /// Closure debug info: name/file/line (+ static, this, parameter).
-pub fn closure_debug_info(vm: &mut Vm, o: &ZObj) -> ZArray {
+pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
     let mut a = ZArray::new();
     let info = Vm::closure_data(o, |c| {
         (

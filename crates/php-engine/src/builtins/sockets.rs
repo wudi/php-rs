@@ -35,13 +35,6 @@ enum Tls {
     On,
 }
 
-/// `scheme://rest` -> transport family and the address part.  transports.c
-/// truncates the scheme to 31 bytes for the error text and does not lowercase
-/// it, so neither do we.
-fn split(addr: &[u8]) -> Result<(Family, &[u8]), String> {
-    split_tls(addr).map(|(f, _, r)| (f, r))
-}
-
 fn split_tls(addr: &[u8]) -> Result<(Family, Tls, &[u8]), String> {
     let n = addr
         .iter()
@@ -492,7 +485,7 @@ fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be a finite value");
         return Zval::Bool(false);
     }
-    let mut s = match stream_of(vm, &v) {
+    let s = match stream_of(vm, &v) {
         Some(s) => s,
         None => return Zval::Bool(false),
     };

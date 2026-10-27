@@ -327,7 +327,7 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zv
                 return finish(out, conversions, true);
             }
         }
-        let mut store = |out: &mut ZArray, v: Zval, idx: Option<usize>, suppressed: bool| {
+        let store = |out: &mut ZArray, v: Zval, idx: Option<usize>, suppressed: bool| {
             if suppressed {
                 return;
             }

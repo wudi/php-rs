@@ -2,8 +2,6 @@
 //!
 //! The tables are generated from php-src's `ext/standard/html_tables`.
 
-mod ents_basic;
-mod ents_basic_apos;
 mod ents_html401;
 mod ents_html5;
 mod ents_html5_multi;
@@ -509,7 +507,7 @@ fn utf8_char(st: &[u8], i: usize) -> Result<(u32, usize), usize> {
 
 /// `unescape_inverse_map`: the length of a valid entity starting at the `&`
 /// at `at`, or None.
-fn valid_entity_at(st: &[u8], at: usize, flags: i64, all: bool, cs: Charset) -> Option<usize> {
+fn valid_entity_at(st: &[u8], at: usize, flags: i64, _all: bool, _cs: Charset) -> Option<usize> {
     if at >= st.len() {
         return None;
     }

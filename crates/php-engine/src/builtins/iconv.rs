@@ -25,7 +25,6 @@ fn ascii() -> Enc {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IErr {
     Success,
-    Converter,
     WrongCharset,
     TooBig,
     IllegalSeq,
@@ -41,7 +40,6 @@ fn show_error(vm: &mut Vm, err: IErr, out_charset: &[u8], in_charset: &[u8]) {
     let p = |m: String| format!("{f}(): {m}");
     match err {
         IErr::Success => {}
-        IErr::Converter => vm.warn(p("Cannot open converter".into())),
         IErr::WrongCharset => vm.warn(p(format!(
             "Wrong encoding, conversion from \"{}\" to \"{}\" is not allowed",
             String::from_utf8_lossy(in_charset),

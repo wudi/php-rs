@@ -47,6 +47,9 @@ pub enum StreamData {
     Gz(Box<crate::builtins::zlib::GzHandle>),
     /// zip:// and ZipArchive::getStream (ext/zip/zip_stream.c)
     Zip(Box<crate::builtins::zip::ZipStream>),
+    /// `php_stream_bz2io_ops` (ext/bz2/bz2.c): a libbz2 BZFILE over a dup of
+    /// the descriptor it was opened on.
+    Bz(Box<crate::builtins::bz2::BzHandle>),
 }
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
@@ -107,7 +110,7 @@ impl StreamData {
                 let len = buf.len() as u64;
                 let (ok, new) = match pos {
                     SeekFrom::Start(o) => (true, o),
-                    SeekFrom::Current(o) => match ((*fpos as i64).checked_add(o)) {
+                    SeekFrom::Current(o) => match (*fpos as i64).checked_add(o) {
                         Some(n) if n >= 0 => (true, n as u64),
                         _ => (false, 0),
                     },
@@ -311,6 +314,19 @@ impl Stream {
                     Ok(0)
                 }
             },
+            StreamData::Bz(b) => {
+                let (bytes, failed) = b.read(n);
+                if bytes.is_empty() || b.eof {
+                    self.eof = true;
+                }
+                if failed {
+                    return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                }
+                let k = bytes.len();
+                buf[..k].copy_from_slice(&bytes);
+                Ok(k)
+            }
+>>>>>>> master
             StreamData::User(us) => match us.read(vm, n) {
                 Some(b) => {
                     let k = b.len();
@@ -850,6 +866,9 @@ impl Stream {
         };
         match &mut self.data {
             StreamData::Gz(g) => g.write(data),
+            // a failed BZ2_bzwrite (-1) is a 0-byte write, not a notice: the
+            // error surfaces through bzerror (SEQUENCE_ERROR after bzflush)
+            StreamData::Bz(b) => b.write(data).or(Some(0)),
             StreamData::User(us) => match us.write(vm, data) {
                 Some(n) => Some(n),
                 None => None,
@@ -986,6 +1005,7 @@ impl Stream {
                 vm,
                 &f,
                 crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
+                false,
             ) {
                 self.absorb_flush(crate::builtins::filters::Chain::Write, &out, vm);
             }
@@ -1065,8 +1085,9 @@ impl Stream {
                 }
             };
         }
-        if let StreamData::Net(_) = self.data {
-            // streams.c:1460: emulate a forward SEEK_CUR with reads
+        // the socket and BZip2 op sets have no seek (xp_socket.c, bz2.c); a
+        // forward SEEK_CUR is emulated with reads (streams.c:1460)
+        if matches!(self.data, StreamData::Net(_) | StreamData::Bz(_)) {
             if orig_whence == 1 && offset >= 0 {
                 let mut left = offset;
                 while left > 0 {
@@ -1141,6 +1162,8 @@ impl Stream {
             StreamData::PipeRead(f) | StreamData::PipeWrite(f) => Some(f.as_raw_fd()),
             StreamData::Popen { file, .. } => Some(file.as_raw_fd()),
             StreamData::Gz(g) => g.inner.as_raw_fd(),
+            // the BZFILE owns a dup of the descriptor it was opened on
+            StreamData::Bz(_) => None,
             StreamData::Stdin => Some(0),
             StreamData::Stdout => Some(1),
             StreamData::Stderr => Some(2),
@@ -1177,6 +1200,7 @@ impl Stream {
                 vm,
                 &f,
                 crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
+                false,
             ) else {
                 return false;
             };
@@ -1201,6 +1225,8 @@ impl Stream {
             StreamData::Gz(g) => g.flush(),
             // php_zip_ops_flush: success without doing anything
             StreamData::Zip(_) => true,
+            // php_bz2iop_flush: BZ2_bzflush is a stub that just returns 0
+            StreamData::Bz(_) => true,
             _ => false,
         }
     }
@@ -1257,6 +1283,7 @@ fn suppress_read_notice(d: &StreamData) -> bool {
     matches!(
         d,
         StreamData::Gz(_)
+            | StreamData::Bz(_)
             | StreamData::Memory { .. }
             | StreamData::Stdout
             | StreamData::Stderr
@@ -1271,7 +1298,7 @@ fn suppress_read_notice(d: &StreamData) -> bool {
 fn suppress_write_notice(d: &StreamData) -> bool {
     matches!(
         d,
-        StreamData::Memory { .. } | StreamData::User(_) | StreamData::Gz(_)
+        StreamData::Memory { .. } | StreamData::User(_) | StreamData::Gz(_) | StreamData::Bz(_)
     )
 }
 

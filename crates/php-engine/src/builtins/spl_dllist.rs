@@ -11,7 +11,6 @@ use std::rc::Rc;
 use super::{BuiltinClass, arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::Func;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};

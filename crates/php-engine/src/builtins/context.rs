@@ -11,7 +11,7 @@ use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::resource::{ContextData, ResourceKind, make_resource};
 use crate::vm::Vm;
-use crate::zval::{ZStr, Zval};
+use crate::zval::Zval;
 
 /// `FG(default_context)`, created on first use like the C macro.
 pub fn default_context(vm: &mut Vm) -> Zval {
