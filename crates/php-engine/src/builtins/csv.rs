@@ -58,6 +58,8 @@ fn char_arg(vm: &mut Vm, v: Option<Zval>, arg_num: usize) -> Result<Option<u8>, 
 
 fn fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    // num_args snapshotted before default fill (ZEND_NUM_ARGS semantics)
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
@@ -71,7 +73,10 @@ fn fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let enclosure = e.unwrap_or(b'"');
-    let Some(escape) = None_or_escape(vm, args, 4) else {
+    let Some(escape) = (|| {
+        let e = handle_escape(vm, csv_escape_arg(args, nargs, 5), 5);
+        (e != ESCAPE_ERROR).then_some(e)
+    })() else {
         return Zval::Bool(false);
     };
     // file.c:1799: null or 0 means "no limit"; any other negative throws.
@@ -111,6 +116,19 @@ fn fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// arg i or None when not passed (used for defaulting).
 fn arg2(args: &[Zval], i: usize) -> Option<Zval> {
     args.get(i).filter(|v| !v.is_undef()).map(|v| v.deref())
+}
+
+/// fputcsv/fgetcsv/str_getcsv's `escape`: C's ZPP (Z_PARAM_STR without a
+/// default, file.c:1646 / string.c:5486) leaves escape_str NULL when the arg is
+/// omitted — the arginfo default "\" is cosmetic — so the omitted case must
+/// deprecate even when the vm filled it. `escape_idx` is the escape slot
+/// (4 for str_getcsv, 5 for fputcsv, 5 for fgetcsv counting $length).
+fn csv_escape_arg(args: &[Zval], nargs: usize, escape_idx: usize) -> Option<Zval> {
+    if nargs <= escape_idx - 1 {
+        None
+    } else {
+        arg2(args, escape_idx - 1)
+    }
 }
 
 fn None_or_escape(vm: &mut Vm, args: &mut [Zval], i: usize) -> Option<i32> {
@@ -312,6 +330,8 @@ fn is_space(c: u8) -> bool {
 
 fn fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    // num_args snapshotted before default fill (ZEND_NUM_ARGS semantics)
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
@@ -329,7 +349,7 @@ fn fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let enclosure = e.unwrap_or(b'"');
-    let escape = match handle_escape(vm, arg2(args, 4), 5) {
+    let escape = match handle_escape(vm, csv_escape_arg(args, nargs, 5), 5) {
         ESCAPE_ERROR => return Zval::Bool(false),
         e => e,
     };
@@ -401,6 +421,9 @@ pub(crate) fn build_csv_line(
 
 fn str_getcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let string = vm.zval_to_bytes_silent(&arg(args, 0));
+    // C's ZPP has no default for escape (basic_functions Z_PARAM_STR), so the
+    // omitted case deprecates even though the arginfo default is filled
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let Ok(d) = char_arg(vm, arg2(args, 1), 2) else {
         return Zval::Bool(false);
     };
@@ -409,7 +432,7 @@ fn str_getcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let enclosure = e.unwrap_or(b'"');
-    let escape = match handle_escape(vm, arg2(args, 3), 4) {
+    let escape = match handle_escape(vm, csv_escape_arg(args, nargs, 4), 4) {
         ESCAPE_ERROR => return Zval::Bool(false),
         e => e,
     };

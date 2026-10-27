@@ -1387,8 +1387,9 @@ pub(crate) fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    // no length means grow mode (file.c:877): read to EOL with no cap
-    let len = if has_arg(args, 1) {
+    // no length means grow mode (file.c:877): read to EOL with no cap;
+    // $length defaults to null, so a filled default must read as "no cap"
+    let len = if has_arg(args, 1) && !arg(args, 1).is_null() {
         let l = crate::vm::ops::to_long(&arg(args, 1));
         if l <= 0 {
             vm.arg_value_error(2, "must be greater than 0");
@@ -1515,7 +1516,8 @@ fn vfprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 pub(crate) fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let data = vm.zval_to_bytes_silent(&arg(args, 1));
-    let n = if has_arg(args, 2) {
+    // $length defaults to null (= whole data); Z_PARAM_LONG_OR_NULL (file.c:984)
+    let n = if has_arg(args, 2) && !arg(args, 2).is_null() {
         let l = crate::vm::ops::to_long(&arg(args, 2));
         if l < 0 {
             0

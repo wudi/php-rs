@@ -2592,7 +2592,15 @@ fn extract(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None => arr(args, 0),
     };
     let flags = l(args, 1, 0);
-    let has_prefix = has_arg(args, 2);
+    // the C code checks its own ZEND_NUM_ARGS() < 3 (array.c:2626); num_args
+    // is snapshotted before defaults fill in, so it is that count
+    let own = vm.frames.len();
+    let n = vm
+        .frames
+        .get(own - 1)
+        .map(|f| f.num_args as usize)
+        .unwrap_or(0);
+    let has_prefix = n > 2 && has_arg(args, 2);
     let prefix = if has_prefix {
         vm.zval_to_bytes_silent(&arg(args, 2))
     } else {

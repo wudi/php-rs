@@ -298,7 +298,9 @@ fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let length = if has_arg(args, 4) {
+    // $length defaults to null: a filled default must read as "no limit",
+    // so check nullness, not presence (file.c: Z_PARAM_LENGTH_OR_NULL)
+    let length = if has_arg(args, 4) && !arg(args, 4).is_null() {
         let l = crate::vm::ops::to_long(&arg(args, 4));
         if l < 0 {
             vm.arg_value_error(5, "must be greater than or equal to 0");

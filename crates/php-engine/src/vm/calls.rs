@@ -1328,10 +1328,15 @@ impl Vm {
         // beyond args.len() must be filled too (zend_vm callers of
         // ZEND_INIT_FUNC with defaults; addFromString's FL_OVERWRITE hid this
         // as ER_EXISTS before). invoke/invokeArgs parse their own args.
-        for i in 0..(if own_zpp { 0 } else { nparams.min(required.max(n)) }) {
+        for i in 0..(if own_zpp { 0 } else { nparams }) {
             if i >= self.frames[idx].args.len() {
                 let p = &func.params[i];
                 match &p.default {
+                    // the `= UNKNOWN` cvalue sentinel is not a real default:
+                    // the arg stays absent and the body reads it as not passed
+                    // (mt_rand(), rand())
+                    Some(d) if matches!(d, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN") =>
+                        {}
                     Some(d) => {
                         let d = d.clone();
                         let Some(v) = self.eval_const_expr(&d, None, None) else {
