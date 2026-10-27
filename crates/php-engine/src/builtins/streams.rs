@@ -1460,8 +1460,12 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
             // (gzwrite.c returns 0), so the write op reports nothing
             return Some(0);
         } else if s.stream_type == "BZIP2" {
-            // BZ2_bzwrite on a read handle is BZ_SEQUENCE_ERROR (-1), which
-            // bzerror reports; the write op itself reports nothing
+            // php_bz2iop_write runs BZ2_bzwrite even on a read handle: the
+            // SEQUENCE_ERROR it sets in the bzFile is what bzerror reports,
+            // and the write op itself reports nothing
+            if let StreamData::Bz(b) = &mut s.data {
+                let _ = b.write(data);
+            }
             return None;
         } else if !matches!(s.stream_type, "Input" | "MEMORY" | "TEMP") {
             vm.notice(format!(
