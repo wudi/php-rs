@@ -185,14 +185,17 @@ fn str2num(s: &[u8], scale: usize, auto_scale: bool) -> Option<(Bc, usize)> {
     } else {
         return None;
     }
-    // auto_scale keeps the raw fraction (C's num carries n_scale = full
-    // fraction length, trailing zeros included); manual scale truncates and
-    // then re-strips trailing zeros
+    // the num keeps `str_scale` (trailing zeros excluded); `full_scale` is the
+    // raw fraction length that becomes `intern->scale` (bc_str2num)
     let mut fs = frac;
     let mut str_scale = fs.len();
+    while fs.last() == Some(&b'0') {
+        fs = &fs[..fs.len() - 1];
+        str_scale -= 1;
+    }
     if !auto_scale && str_scale > scale {
         // truncate to `scale`, then re-strip trailing zeros
-        fs = &fs[..scale];
+        fs = &frac[..scale];
         str_scale = fs.len();
         while fs.last() == Some(&b'0') {
             fs = &fs[..fs.len() - 1];
@@ -1152,6 +1155,19 @@ pub enum PowErr {
 }
 
 fn auto_pow(a: &Bc, e: &Bc, a_fs: usize) -> Result<(Bc, usize), PowErr> {
+    pow_internal(a, e, a_fs, 0, true)
+}
+
+/// `bcmath_number_pow_internal(a, e, ..., n1_full_scale, &scale, auto_scale, is_op)`.
+/// The returned scale is `intern->scale`; the num itself has its trailing
+/// zeros stripped, and `bc_num2str_ex` pads back to that scale.
+fn pow_internal(
+    a: &Bc,
+    e: &Bc,
+    a_fs: usize,
+    explicit: usize,
+    auto: bool,
+) -> Result<(Bc, usize), PowErr> {
     if e.scale != 0 {
         return Err(PowErr::Frac);
     }
@@ -1170,29 +1186,32 @@ fn auto_pow(a: &Bc, e: &Bc, a_fs: usize) -> Result<(Bc, usize), PowErr> {
             v as i64
         }
     };
-    let (scale, expand) = if exponent > 0 {
-        (a_fs.checked_mul(exponent as usize).ok_or(PowErr::Overflow)?, false)
-    } else if exponent < 0 {
-        (a_fs + EXPAND_SCALE, true)
-    } else {
-        (0, false)
-    };
+    let mut scale = explicit;
+    let mut expand = false;
+    if auto {
+        if exponent > 0 {
+            scale = a_fs.checked_mul(exponent as usize).ok_or(PowErr::Overflow)?;
+            if scale < a_fs {
+                return Err(PowErr::Overflow);
+            }
+        } else if exponent < 0 {
+            scale = a_fs.checked_add(EXPAND_SCALE).ok_or(PowErr::Overflow)?;
+            expand = true;
+        } else {
+            scale = 0;
+        }
+    }
     let mut r = match bc_raise(a, exponent, scale) {
         Ok(r) => r,
         Err(RaiseStatus::DivZero) => return Err(PowErr::DivZero),
         Err(_) => return Err(PowErr::Overflow),
     };
-    // only the negative-exponent (1/power) result gets trailing zeros removed
+    strip_trailing(&mut r);
     if expand {
-        strip_trailing(&mut r);
+        let diff = scale.saturating_sub(r.scale);
+        scale -= diff.min(EXPAND_SCALE);
     }
-    if expand {
-        let diff = scale - r.scale;
-        let scale = scale - diff.min(EXPAND_SCALE);
-        return Ok((r, scale));
-    }
-    let rs = r.scale;
-    Ok((r, rs))
+    Ok((r, scale))
 }
 
 fn new_number(vm: &mut Vm, n: Bc, scale: usize) -> Option<Zval> {
@@ -1447,7 +1466,7 @@ fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Z
             let s = if is_null { afs.max(nfs) } else { scale };
             bc_mod(&a, &n, s).map(|r| (r, s))
         }
-        Opcode::Pow => match auto_pow(&a, &n, afs) {
+        Opcode::Pow => match pow_internal(&a, &n, afs, scale, is_null) {
             Ok((r, s)) => Some((r, s)),
             Err(e) => {
                 match e {
