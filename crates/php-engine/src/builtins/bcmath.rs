@@ -441,8 +441,8 @@ fn bc_floor_ceil(a: &Bc, is_floor: bool) -> Bc {
     };
     if a.scale == 0 || a.neg != is_floor {
         // positive+floor / negative+ceil: done
-    } else if a.is_zero_for_scale(a.scale) {
-        // fraction all zero
+    } else if (&a.mag % BigInt::from(10u32).pow(a.scale as u32)).is_zero() {
+        // fraction digits all zero
     } else {
         r.mag += 1;
     }
@@ -1143,9 +1143,17 @@ fn auto_mod(a: &Bc, b: &Bc, a_fs: usize, b_fs: usize) -> Option<Bc> {
     Some(r)
 }
 
-fn auto_pow(a: &Bc, e: &Bc, a_fs: usize) -> Result<(Bc, usize), ()> {
+/// Pow failure kinds (`bc_pow_err`): the caller raises the right error.
+pub enum PowErr {
+    Frac,
+    TooLarge,
+    DivZero,
+    Overflow,
+}
+
+fn auto_pow(a: &Bc, e: &Bc, a_fs: usize) -> Result<(Bc, usize), PowErr> {
     if e.scale != 0 {
-        return Err(());
+        return Err(PowErr::Frac);
     }
     let exponent = {
         let s = e.mag.to_string();
@@ -1153,7 +1161,7 @@ fn auto_pow(a: &Bc, e: &Bc, a_fs: usize) -> Result<(Bc, usize), ()> {
         for c in s.bytes() {
             v = v * 10 + (c - b'0') as i128;
             if v > i64::MAX as i128 {
-                return Err(());
+                return Err(PowErr::TooLarge);
             }
         }
         if e.neg {
@@ -1163,7 +1171,7 @@ fn auto_pow(a: &Bc, e: &Bc, a_fs: usize) -> Result<(Bc, usize), ()> {
         }
     };
     let (scale, expand) = if exponent > 0 {
-        (a_fs.checked_mul(exponent as usize).ok_or(())?, false)
+        (a_fs.checked_mul(exponent as usize).ok_or(PowErr::Overflow)?, false)
     } else if exponent < 0 {
         (a_fs + EXPAND_SCALE, true)
     } else {
@@ -1171,7 +1179,8 @@ fn auto_pow(a: &Bc, e: &Bc, a_fs: usize) -> Result<(Bc, usize), ()> {
     };
     let mut r = match bc_raise(a, exponent, scale) {
         Ok(r) => r,
-        Err(_) => return Err(()),
+        Err(RaiseStatus::DivZero) => return Err(PowErr::DivZero),
+        Err(_) => return Err(PowErr::Overflow),
     };
     // only the negative-exponent (1/power) result gets trailing zeros removed
     if expand {
@@ -1271,30 +1280,8 @@ pub fn do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval
         },
         Opcode::Pow => match auto_pow(&n1, &n2, fs1) {
             Ok((r, s)) => Some((r, s)),
-            Err(()) => {
-                // distinguish the three pow errors
-                if n2.scale != 0 {
-                    vm.value_error("exponent cannot have a fractional part");
-                } else {
-                    let too_large = {
-                        let s = n2.mag.to_string();
-                        let mut v: i128 = 0;
-                        let mut over = false;
-                        for c in s.bytes() {
-                            v = v * 10 + (c - b'0') as i128;
-                            if v > i64::MAX as i128 {
-                                over = true;
-                                break;
-                            }
-                        }
-                        over
-                    };
-                    if too_large {
-                        vm.value_error("exponent is too large");
-                    } else {
-                        vm.value_error("exponent is too large");
-                    }
-                }
+            Err(e) => {
+                pow_err_op(vm, &e);
                 return None;
             }
         },
@@ -1302,6 +1289,18 @@ pub fn do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval
     }?;
     let (r, scale) = r;
     new_number(vm, r, scale)
+}
+
+/// `bc_pow_err` for operators (arg_num = 0).
+fn pow_err_op(vm: &mut Vm, e: &PowErr) {
+    match e {
+        PowErr::Frac => vm.value_error("exponent cannot have a fractional part"),
+        PowErr::TooLarge => vm.value_error("exponent is too large"),
+        PowErr::DivZero => vm.throw_error("DivisionByZeroError", "Negative power of zero"),
+        PowErr::Overflow => {
+            vm.value_error("exponent is too large, the number of digits overflowed")
+        }
+    }
 }
 
 /// `bcmath_number_compare`.
@@ -1450,11 +1449,16 @@ fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Z
         }
         Opcode::Pow => match auto_pow(&a, &n, afs) {
             Ok((r, s)) => Some((r, s)),
-            Err(()) => {
-                if n.scale != 0 {
-                    vm.arg_value_error(1, "exponent cannot have a fractional part");
-                } else {
-                    vm.arg_value_error(1, "exponent is too large");
+            Err(e) => {
+                match e {
+                    PowErr::Frac => vm.arg_value_error(1, "exponent cannot have a fractional part"),
+                    PowErr::TooLarge => vm.arg_value_error(1, "exponent is too large"),
+                    PowErr::DivZero => {
+                        vm.throw_error("DivisionByZeroError", "Negative power of zero")
+                    }
+                    PowErr::Overflow => {
+                        vm.arg_value_error(1, "exponent is too large, the number of digits overflowed")
+                    }
                 }
                 return Zval::Null;
             }
