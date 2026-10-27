@@ -2356,11 +2356,22 @@ fn get_from(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zval {
             n = -1;
         }
     }
-    unsafe { zip_fclose(zf) };
     if n < 0 {
-        vm.warn("ZipArchive::getFromName(): Cannot read entry");
+        // php_zip_file_error: read the message while zf is still open —
+        // zip_fclose clears it (php_error_docref prints "func(): ...")
+        let msg = unsafe {
+            let e = zip_file_get_error(zf);
+            zip_error_strerror(e)
+        };
+        let msg = to_str(msg);
+        unsafe { zip_fclose(zf) };
+        vm.warn(format!(
+            "{}(): Cannot read entry: {msg}",
+            vm.current_function_name()
+        ));
         return Zval::Bool(false);
     }
+    unsafe { zip_fclose(zf) };
     buf.truncate(n as usize);
     Zval::Str(ZStr::from_slice(&buf))
 }
