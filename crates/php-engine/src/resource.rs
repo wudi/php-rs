@@ -1064,8 +1064,9 @@ impl Stream {
                 }
             };
         }
-        if let StreamData::Net(_) = self.data {
-            // streams.c:1460: emulate a forward SEEK_CUR with reads
+        // the socket and BZip2 op sets have no seek (xp_socket.c, bz2.c); a
+        // forward SEEK_CUR is emulated with reads (streams.c:1460)
+        if matches!(self.data, StreamData::Net(_) | StreamData::Bz(_)) {
             if orig_whence == 1 && offset >= 0 {
                 let mut left = offset;
                 while left > 0 {
@@ -1185,9 +1186,8 @@ impl Stream {
             },
             // php_gziop_flush: gzflush(Z_SYNC_FLUSH)
             StreamData::Gz(g) => g.flush(),
-            // php_bz2iop_flush: BZ2_bzflush; on a read stream it is a
-            // SEQUENCE_ERROR, which ffush reports as false
-            StreamData::Bz(_) => false,
+            // php_bz2iop_flush: BZ2_bzflush is a stub that just returns 0
+            StreamData::Bz(_) => true,
             _ => false,
         }
     }

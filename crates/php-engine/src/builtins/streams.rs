@@ -1462,7 +1462,10 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
         } else if s.stream_type == "BZIP2" {
             // BZ2_bzwrite on a read handle is BZ_SEQUENCE_ERROR (-1); the
             // error surfaces through bzerror, the write op reports nothing
-            return Some(0);
+            if let StreamData::Bz(b) = &mut s.data {
+                b.last_err.set(-1);
+            }
+            return None;
         } else if !matches!(s.stream_type, "Input" | "MEMORY" | "TEMP") {
             vm.notice(format!(
                 "{fname}(): Write of {} bytes failed with errno=9 Bad file descriptor",

@@ -4,7 +4,7 @@
 //! The codec is libbz2 itself, linked the way ext/bz2 links it (`-lbz2`): the
 //! same calls in the same order give the same bytes and the same error codes.
 
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{c_char, c_int, c_uint, c_void};
 
 use super::{arg, has_arg};
 use crate::resource::{ResourceKind, Stream, StreamData};
@@ -39,7 +39,6 @@ unsafe extern "C" {
     fn BZ2_bzread(b: *mut BzFile, buf: *mut c_void, len: c_int) -> c_int;
     fn BZ2_bzwrite(b: *mut BzFile, buf: *mut c_void, len: c_int) -> c_int;
     fn BZ2_bzclose(b: *mut BzFile);
-    fn BZ2_bzerror(b: *mut BzFile, errnum: *mut c_int) -> *const c_char;
     fn BZ2_bzBuffToBuffCompress(
         dest: *mut c_char,
         dest_len: *mut c_uint,
@@ -73,6 +72,9 @@ pub struct BzHandle {
     /// the inner stream this handle was opened on (bzopen on a resource);
     /// php_bz2iop_close frees it with the BZFILE
     pub inner: Option<std::rc::Rc<crate::resource::Resource>>,
+    /// bzFile->lastErr (bzlib.c): a failed BZ2_bzwrite stays visible to
+    /// bzerror; BZ2_bzread/bzwrite update it through here
+    pub last_err: std::cell::Cell<c_int>,
 }
 
 impl Drop for BzHandle {
@@ -99,6 +101,7 @@ impl BzHandle {
             bz,
             eof: false,
             inner: None,
+            last_err: std::cell::Cell::new(0),
         }
     }
 
@@ -121,6 +124,7 @@ impl BzHandle {
                 // it is not safe to keep reading after an error, see #72613
                 self.eof = true;
                 if got < 0 {
+                    self.last_err.set(-1);
                     buf.truncate(total);
                     return (buf, total == 0);
                 }
@@ -145,6 +149,9 @@ impl BzHandle {
                 )
             };
             if n < 0 {
+                // the stdio layer's BZ2_bzwrite on a read handle: the
+                // SEQUENCE_ERROR it sets is what bzerror reports
+                self.last_err.set(-1);
                 return if wrote == 0 { None } else { Some(wrote) };
             }
             if n == 0 {
@@ -156,17 +163,29 @@ impl BzHandle {
     }
 
     /// `BZ2_bzerror`, the error string plus its number.
-    fn error(&mut self) -> (i64, Vec<u8>) {
-        let mut errnum = 0;
-        let p = unsafe { BZ2_bzerror(self.bz, &mut errnum) };
-        let msg = if p.is_null() {
-            Vec::new()
-        } else {
-            unsafe { CStr::from_ptr(p) }.to_bytes().to_vec()
-        };
-        (errnum as i64, msg)
+    fn error(&self) -> (i64, Vec<u8>) {
+        // BZ2_bzerror only reads bzFile->lastErr, which a write through the
+        // stream layer cannot reach: our own last_err is the copy to report
+        let errnum = self.last_err.get();
+        let idx = (errnum * -1) as usize;
+        let msg = BZ_ERROR_STRINGS.get(idx).copied().unwrap_or("UNKNOWN");
+        (errnum as i64, msg.as_bytes().to_vec())
     }
 }
+
+/// bzerrorstrings (bzlib.c), indexed by the negated error code.
+const BZ_ERROR_STRINGS: &[&str] = &[
+    "OK",
+    "SEQUENCE_ERROR",
+    "PARAM_ERROR",
+    "MEM_ERROR",
+    "DATA_ERROR",
+    "DATA_ERROR_MAGIC",
+    "IO_ERROR",
+    "UNEXPECTED_EOF",
+    "OUTBUFF_FULL",
+    "CONFIG_ERROR",
+];
 
 /// `php_bz2_bzdopen` (bz2.c:170): bzlib closes the descriptor it is given, so
 /// it gets a duplicate and the closed original stays with the inner stream.
