@@ -1604,10 +1604,15 @@ fn number_sqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((scale, is_null)) = method_scale(vm, args, 0, 1) else { return Zval::Null };
     let Some(this) = vm.this() else { return Zval::Null };
     let a = number_bc(&this);
-    let scale = if is_null { scale + EXPAND_SCALE } else { scale };
+    // auto scale: intern->scale + BC_MATH_NUMBER_EXPAND_SCALE
+    let scale = if is_null { number_scale(&this) + EXPAND_SCALE } else { scale };
     match bc_sqrt(&a, scale) {
-        Some(mut r) => {
-            r.scale = r.scale.min(scale);
+        Some(r) => {
+            let (mag, s) = truncate(r.mag, r.scale, scale.min(r.scale));
+            let mut r = Bc { mag, scale: s, neg: r.neg };
+            if r.is_zero() {
+                r.neg = false;
+            }
             strip_trailing(&mut r);
             let scale = if is_null {
                 let diff = scale - r.scale;
