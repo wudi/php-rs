@@ -204,7 +204,8 @@ fn pack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             b'c' | b'C' => {
                 let n = if n < 0 { (args.len() - ai) as i64 } else { n };
                 for _ in 0..n.max(0) {
-                    let v = crate::vm::ops::to_long(&arg(args, ai));
+                    // php_pack uses zval_get_long: an out-of-range float warns
+                    let v = vm.to_long_cast(&arg(args, ai));
                     ai += 1;
                     out.push(v as u8);
                 }
@@ -215,7 +216,8 @@ fn pack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 let big = matches!(code, b'n' | b'N' | b'J');
                 let n = if n < 0 { (args.len() - ai) as i64 } else { n };
                 for _ in 0..n.max(0) {
-                    let v = crate::vm::ops::to_long(&arg(args, ai));
+                    // php_pack uses zval_get_long: an out-of-range float warns
+                    let v = vm.to_long_cast(&arg(args, ai));
                     ai += 1;
                     let start = out.len();
                     out.resize(start + size as usize, 0);
@@ -474,6 +476,7 @@ fn unpack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         b.copy_from_slice(&input[p..p + 4]);
                         let x = u32::from_le_bytes(b);
                         let v = match ty {
+                            b'i' => x as i32 as i64,
                             b'l' => x as i32 as i64,
                             b'N' => u32::from_be_bytes(b) as i64,
                             _ => x as i64,

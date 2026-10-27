@@ -359,7 +359,7 @@ fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
     let names = if d.glob {
         glob_entries(vm, pattern).ok_or(0)
     } else {
-        fs::dir_entries(vm, path).map_err(|e| e.raw_os_error().unwrap_or(0))
+        fs::dir_entries_burning(vm, path).map_err(|e| e.raw_os_error().unwrap_or(0))
     };
     if path.len() > 1 && path.ends_with(b"/") {
         d.path = Some(ZStr::from_slice(&path[..path.len() - 1]));

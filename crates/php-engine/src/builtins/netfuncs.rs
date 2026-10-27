@@ -1490,6 +1490,9 @@ fn stream_wrapper_register(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         ));
         return Zval::Bool(false);
     }
+    // userspace.c:476 registers a resource for the wrapper that lives until
+    // the protocol is unregistered, so its id stays spent
+    crate::resource::burn_resource_id(vm);
     vm.ext.wrappers.push(protocol.clone());
     vm.ext.user_wrappers.push((protocol, class));
     Zval::Bool(true)

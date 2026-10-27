@@ -516,18 +516,11 @@ impl Vm {
                 Some(NumInfo {
                     num: Num::Long(l), ..
                 }) => l,
+                // zval_get_long_func: a string float saturates silently
                 Some(NumInfo {
                     num: Num::Double(d),
                     ..
-                }) => {
-                    if !d.is_finite() || !fits_long(d) {
-                        self.warn(format!(
-                            "The float-string \"{}\" is not representable as an int, cast occurred",
-                            String::from_utf8_lossy(s)
-                        ));
-                    }
-                    dval_to_lval_cap(d)
-                }
+                }) => dval_to_lval_cap(d),
             },
             Zval::Obj(o) => {
                 if let Some(v) = crate::builtins::classes::object_cast_number(self, o, false) {
@@ -1335,8 +1328,12 @@ impl Vm {
                 v.clone()
             }
             Zval::Str(s) => {
+                // `increment_string` warns for every non-numeric string,
+                // alphanumeric or not (zend_operators.c:2624)
+                let deprecation =
+                    "Increment on non-numeric string is deprecated, use str_increment() instead";
                 if s.is_empty() {
-                    self.deprecated("Increment on non-alphanumeric string is deprecated");
+                    self.deprecated(deprecation);
                     return Zval::str("1");
                 }
                 match is_numeric_str(s, false) {
@@ -1351,9 +1348,7 @@ impl Vm {
                         ..
                     }) => Zval::Double(d + 1.0),
                     None => {
-                        if !s.iter().all(|c| c.is_ascii_alphanumeric()) {
-                            self.deprecated("Increment on non-alphanumeric string is deprecated");
-                        }
+                        self.deprecated(deprecation);
                         Zval::Str(ZStr::new(str_increment(s)))
                     }
                 }

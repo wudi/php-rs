@@ -16,6 +16,8 @@ pub const FETCH_GLOBAL: u32 = 1;
 pub const SEND_FROM_CALL: u32 = 1 << 8;
 /// SendVal flag: runtime by-ref check (SEND_VAL_EX)
 pub const SEND_VAL_EX: u32 = 1 << 9;
+/// SendVal flag: ZEND_SEND_USER, a by-ref parameter warns and wraps
+pub const SEND_USER: u32 = 1 << 10;
 /// BindLexical flags
 pub const BIND_REF: u32 = 1;
 pub const BIND_IMPLICIT: u32 = 2;
@@ -214,8 +216,9 @@ impl<'e> Compiler<'e> {
                 if name == b"this" {
                     return Ok(self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused));
                 }
-                if name == b"GLOBALS" {
-                    let n = self.lit_str(b"GLOBALS");
+                if name == b"GLOBALS" || name == b"_SESSION" {
+                    // auto-globals are not CVs: FETCH_R with FETCH_GLOBAL
+                    let n = self.lit_str(name);
                     let t = self.new_tmp();
                     self.emit_ext(Opcode::FetchR, n, Operand::Unused, t, FETCH_GLOBAL);
                     return Ok(t);
@@ -355,7 +358,7 @@ impl<'e> Compiler<'e> {
                 // For @$var Zend forces a FETCH so the CV read happens inside
                 // the silenced section (zend_compile_silence).
                 let v = match &a.kind {
-                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
+                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" && n != b"_SESSION" => {
                         self.var_read(n, a.line);
                         let lit = self.lit_str(n);
                         self.emit_tmp(Opcode::FetchR, lit, Operand::Unused)
@@ -511,7 +514,9 @@ impl<'e> Compiler<'e> {
             if it.by_ref || it.unpack {
                 return None;
             }
-            let v = Self::literal_value(&it.value)?;
+            // array elements of a literal are interned strings, like the
+            // literal strings in the op array
+            let v = Self::intern_elem(Self::literal_value(&it.value)?);
             match &it.key {
                 None => {
                     a.push(v)?;
@@ -537,6 +542,16 @@ impl<'e> Compiler<'e> {
             }
         }
         Some(a)
+    }
+
+    /// Strings stored in a literal array are not in the op array's literal
+    /// table: only the empty string and single characters are interned
+    /// (zend_empty_string / ZSTR_CHAR), the rest are ordinary strings.
+    fn intern_elem(v: Zval) -> Zval {
+        match v {
+            Zval::Str(s) if s.len() <= 1 => Zval::Str(ZStr::interned(s.rc())),
+            v => v,
+        }
     }
 
     /// Literal value of a constant-foldable expression.
@@ -570,7 +585,7 @@ impl<'e> Compiler<'e> {
                     if it.by_ref || it.unpack {
                         return None;
                     }
-                    let v = Self::literal_value(&it.value)?;
+                    let v = Self::intern_elem(Self::literal_value(&it.value)?);
                     match &it.key {
                         None => {
                             a.push(v)?;
@@ -1018,6 +1033,18 @@ impl<'e> Compiler<'e> {
                 Ok(self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused))
             }
             ExprKind::Var(n) if n == b"GLOBALS" => self.compile_expr(e),
+            ExprKind::Var(n) if n == b"_SESSION" => {
+                let lit = self.lit_str(n);
+                let t = self.new_tmp();
+                d.push(self.mk_op(
+                    if is { Opcode::FetchIs } else { Opcode::FetchR },
+                    lit,
+                    Operand::Unused,
+                    t,
+                    FETCH_GLOBAL,
+                ));
+                Ok(t)
+            }
             ExprKind::Var(n) => {
                 // BP_VAR_IS (isset/??) never warns
                 let cv = if is {
@@ -1046,6 +1073,10 @@ impl<'e> Compiler<'e> {
     /// `??` left operand: BP_VAR_IS fetch.
     pub(crate) fn compile_var_is(&mut self, e: &Expr) -> CResult<Operand> {
         match &e.kind {
+            ExprKind::Var(n) if n == b"_SESSION" => {
+                let lit = self.lit_str(n);
+                Ok(self.emit_tmp_ext(Opcode::FetchIs, lit, Operand::Unused, FETCH_GLOBAL))
+            }
             ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
                 Ok(Operand::Cv(self.lookup_cv(n)))
             }
@@ -1245,6 +1276,10 @@ impl<'e> Compiler<'e> {
                 "$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax",
                 line,
             ),
+            ExprKind::Var(n) if n == b"_SESSION" => {
+                self.delayed_path(base, d)?;
+                Ok(Operand::Path)
+            }
             ExprKind::Var(n) => Ok(Operand::Cv(self.var_write(n))),
             ExprKind::VarVar(_)
             | ExprKind::Dim(..)
@@ -1281,6 +1316,10 @@ impl<'e> Compiler<'e> {
         let line = base.line;
         match &base.kind {
             ExprKind::Var(n) if n == b"this" => Ok(Operand::Unused),
+            ExprKind::Var(n) if n == b"_SESSION" => {
+                self.delayed_path(base, d)?;
+                Ok(Operand::Path)
+            }
             ExprKind::Var(n) => Ok(Operand::Cv(self.var_write(n))),
             ExprKind::VarVar(_)
             | ExprKind::Dim(..)
@@ -1317,6 +1356,16 @@ impl<'e> Compiler<'e> {
                     Operand::Unused,
                     Operand::Unused,
                     path_base::VAR,
+                ));
+            }
+            ExprKind::Var(n) if n == b"_SESSION" => {
+                let lit = self.lit_str(n);
+                d.push(self.mk_op(
+                    Opcode::PathBegin,
+                    lit,
+                    Operand::Unused,
+                    Operand::Unused,
+                    path_base::GLOBAL,
                 ));
             }
             ExprKind::Var(n) => {
@@ -1441,6 +1490,11 @@ impl<'e> Compiler<'e> {
                         line,
                     );
                 }
+                if n == b"_SESSION" {
+                    // auto-global: the write goes to the global symbol table
+                    let lit = self.lit_str(n);
+                    return Ok(WTarget::Global(lit));
+                }
                 Ok(WTarget::Cv(self.var_write(n)))
             }
             ExprKind::VarVar(inner) => {
@@ -1558,6 +1612,12 @@ impl<'e> Compiler<'e> {
     pub(crate) fn compile_fetch_ref(&mut self, e: &Expr) -> CResult<Operand> {
         if Self::is_call(e) {
             return self.compile_expr(e);
+        }
+        // `$this` has no variable slot: Zend emits FETCH_THIS for BP_VAR_W too,
+        // and only assignment targets are rejected (is_this_fetch)
+        if matches!(&e.kind, ExprKind::Var(n) if n == b"this") {
+            let t = self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused);
+            return Ok(self.emit_tmp(Opcode::MakeRef, t, Operand::Unused));
         }
         let mut d = Vec::new();
         let t = self.compile_write_target(e, &mut d)?;
@@ -1763,7 +1823,7 @@ impl<'e> Compiler<'e> {
             t2
         } else {
             match &source.kind {
-                ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
+                ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" && n != b"_SESSION" => {
                     Operand::Cv(self.var_write(n))
                 }
                 ExprKind::Var(n) if n == b"this" => {
@@ -1953,8 +2013,8 @@ impl<'e> Compiler<'e> {
                 Operand::Unused,
                 ext,
             )),
-            ExprKind::Var(n) if n == b"GLOBALS" => {
-                let n = self.lit_str(b"GLOBALS");
+            ExprKind::Var(n) if n == b"GLOBALS" || n == b"_SESSION" => {
+                let n = self.lit_str(n);
                 Ok(self.emit_tmp_ext(
                     Opcode::IssetIsEmptyVar,
                     n,
@@ -2175,7 +2235,23 @@ impl<'e> Compiler<'e> {
                     let arr = self.compile_expr(&args[1].value)?;
                     self.emit(Opcode::SendArray, arr, Operand::Unused, Operand::Unused);
                 } else {
-                    self.compile_args(&args[1..])?;
+                    // ZEND_SEND_USER (zend_compile_func_cuf): every argument is
+                    // a plain expression, and a by-ref parameter warns and is
+                    // wrapped instead of raising SEND_VAL_EX's Error
+                    for (i, a) in args[1..].iter().enumerate() {
+                        if a.unpack || a.name.is_some() {
+                            return Ok(None);
+                        }
+                        self.line = a.value.line;
+                        let v = self.compile_expr(&a.value)?;
+                        self.emit_ext(
+                            Opcode::SendVal,
+                            v,
+                            Operand::Unused,
+                            Operand::Unused,
+                            (i as u32 + 1) | SEND_USER,
+                        );
+                    }
                 }
                 self.line = line;
                 Ok(Some(self.emit_tmp(
@@ -2184,12 +2260,111 @@ impl<'e> Compiler<'e> {
                     Operand::Unused,
                 )))
             }
+            b"sprintf" if !args.is_empty() => self.try_compile_sprintf(args, line),
             b"compact" | b"extract" | b"get_defined_vars" => {
                 let _ = line;
                 Ok(None)
             }
             _ => Ok(None),
         }
+    }
+
+    /// `zend_compile_func_sprintf`: a constant `%s`/`%d`/`%%`-only format with
+    /// one argument per placeholder becomes a rope, so the string conversions
+    /// happen in the caller's frame and no sprintf frame shows up in a trace.
+    fn try_compile_sprintf(&mut self, args: &[Arg], line: u32) -> CResult<Option<Operand>> {
+        let ExprKind::Str(fmt) = &args[0].value.kind else {
+            return Ok(None);
+        };
+        if fmt.len() >= 256 {
+            return Ok(None);
+        }
+        let mut placeholders = 0;
+        let mut p = 0;
+        while let Some(i) = fmt[p..].iter().position(|&c| c == b'%') {
+            // a trailing '%' makes sprintf fail at runtime
+            let Some(&kind) = fmt.get(p + i + 1) else {
+                return Ok(None);
+            };
+            match kind {
+                b's' | b'd' => placeholders += 1,
+                b'%' => {}
+                _ => return Ok(None),
+            }
+            p += i + 2;
+        }
+        if placeholders != args.len() - 1 {
+            return Ok(None);
+        }
+        if fmt.is_empty() {
+            let e = self.lit_str(b"");
+            return Ok(Some(e));
+        }
+        // the format is checked against the real function: an alias may name
+        // another function entirely (zend_compile_call resolves the name)
+        if self
+            .use_fn
+            .get(b"sprintf".as_slice())
+            .is_some_and(|full| full.as_bytes() != b"sprintf")
+            || !self.env.function_exists(b"sprintf")
+        {
+            return Ok(None);
+        }
+        // value expressions first: conversion errors must be reported the way
+        // the function call reports them
+        let mut vals = Vec::with_capacity(args.len() - 1);
+        for a in &args[1..] {
+            vals.push(self.compile_expr(&a.value)?);
+        }
+        self.line = line;
+        let r = self.new_tmp();
+        let mut first = true;
+        let mut vals = vals.into_iter();
+        let mut p = 0;
+        let mut offset = 0;
+        while let Some(i) = fmt[p..].iter().position(|&c| c == b'%') {
+            let q = p + i + 1;
+            // a literal '%' stays in the constant part before the placeholder
+            let chunk_end = if fmt[q] == b'%' { q } else { p + i };
+            if chunk_end != offset {
+                let lit = self.lit_str(&fmt[offset..chunk_end]);
+                if first {
+                    self.emit(Opcode::RopeInit, lit, Operand::Unused, r);
+                    first = false;
+                } else {
+                    self.emit(Opcode::RopeAdd, r, lit, r);
+                }
+            }
+            if fmt[q] != b'%' {
+                let v = vals.next().unwrap_or(Operand::Unused);
+                let e = if fmt[q] == b'd' {
+                    let t = self.new_tmp();
+                    self.emit_ext(Opcode::Cast, v, Operand::Unused, t, CAST_LONG);
+                    t
+                } else {
+                    let t = self.new_tmp();
+                    self.emit_ext(Opcode::Cast, v, Operand::Unused, t, CAST_STRING);
+                    t
+                };
+                if first {
+                    self.emit(Opcode::RopeInit, e, Operand::Unused, r);
+                    first = false;
+                } else {
+                    self.emit(Opcode::RopeAdd, r, e, r);
+                }
+            }
+            p = q + 1;
+            offset = p;
+        }
+        if offset != fmt.len() {
+            let lit = self.lit_str(&fmt[offset..]);
+            if first {
+                self.emit(Opcode::RopeInit, lit, Operand::Unused, r);
+            } else {
+                self.emit(Opcode::RopeAdd, r, lit, r);
+            }
+        }
+        Ok(Some(r))
     }
 
     fn compile_assert(&mut self, n: &php_ast::Name, args: &[Arg], line: u32) -> CResult<Operand> {
@@ -2276,7 +2451,7 @@ impl<'e> Compiler<'e> {
                 self.emit_ext(Opcode::SendVarEx, val, name_op, Operand::Unused, argno);
             } else if Self::is_variable(v) && !Self::contains_nullsafe(v) {
                 match &v.kind {
-                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" => {
+                    ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" && n != b"_SESSION" => {
                         let cv = self.var_read(n, line);
                         self.emit_ext(
                             Opcode::SendVarEx,

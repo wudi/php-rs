@@ -692,7 +692,12 @@ impl Vm {
                 return;
             }
             let src = match std::fs::read(&path) {
-                Ok(s) => s,
+                Ok(s) => {
+                    // zend_stream_open registers a stream the include then
+                    // drops: its id stays spent (zend_list.c:36)
+                    crate::resource::burn_resource_id(self);
+                    s
+                }
                 Err(_) => {
                     self.set(fi, op.result, Zval::Bool(false));
                     return;
@@ -729,6 +734,7 @@ impl Vm {
         let Ok(src) = std::fs::read(&canon) else {
             return false;
         };
+        crate::resource::burn_resource_id(self);
         self.included.insert(canon_z.clone());
         self.included_order.push(canon_z.clone());
         let _ = self.exec_include(fi, &src, &canon_z, false);

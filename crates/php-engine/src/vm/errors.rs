@@ -98,6 +98,13 @@ impl Vm {
     /// `zend_error`: raise a non-exception diagnostic at the current location.
     pub fn error(&mut self, level: i64, msg: impl AsRef<str>) {
         let (file, line) = self.current_location();
+        // get_filename_lineno: zend_get_executed_filename_ex() returning NULL
+        // reports "Unknown", not the "[no active file]" of the public API
+        let file = if file.as_bytes() == b"[no active file]" {
+            ZStr::from("Unknown")
+        } else {
+            file
+        };
         self.error_at(level, msg.as_ref(), file, line);
     }
 
@@ -113,6 +120,18 @@ impl Vm {
 
     pub fn error_at(&mut self, level: i64, msg: &str, file: ZStr, line: u32) {
         self.error_at_bytes(level, msg.as_bytes(), file, line)
+    }
+
+    /// `fatal_error_backtraces` is on unless explicitly disabled.
+    pub fn fatal_traces(&self) -> bool {
+        self.ini
+            .get(b"fatal_error_backtraces".as_slice())
+            .is_none_or(|v| {
+                !matches!(
+                    v.as_bytes(),
+                    b"" | b"0" | b"off" | b"Off" | b"false" | b"no"
+                )
+            })
     }
 
     pub fn error_at_bytes(&mut self, level: i64, msg: &[u8], file: ZStr, line: u32) {
@@ -136,15 +155,7 @@ impl Vm {
             self.uncaught_exception_with(E::WARNING);
         }
         // fatal_error_backtraces=0 (run-tests' default) omits the trace
-        let traces = self
-            .ini
-            .get(b"fatal_error_backtraces".as_slice())
-            .is_none_or(|v| {
-                !matches!(
-                    v.as_bytes(),
-                    b"" | b"0" | b"off" | b"Off" | b"false" | b"no"
-                )
-            });
+        let traces = self.fatal_traces();
         // `zend_exception_error` reports a ParseError/CompileError through
         // `zend_error_cb` directly, so it never carries a backtrace
         let backtrace = if is_fatal && level != E::PARSE && traces {
@@ -202,13 +213,30 @@ impl Vm {
             file.clone(),
             line,
         ));
+        // EG(last_fatal_error_backtrace): error_get_last() reports it
+        self.last_fatal_trace = if is_fatal && traces {
+            Some(self.debug_backtrace(0, false, false))
+        } else {
+            None
+        };
+        let unknown = file.is_empty();
+        let file = if unknown { &b"Unknown"[..] } else { &file };
+        // php_error_cb logs before it displays
+        if self.ini_on(b"log_errors")
+            && (self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0)
+        {
+            let mut m = format!("PHP {}:  ", error_type_str(level)).into_bytes();
+            m.extend_from_slice(msg);
+            m.extend_from_slice(b" in ");
+            m.extend_from_slice(file);
+            m.extend_from_slice(format!(" on line {line}").as_bytes());
+            self.log_err(&m);
+        }
         if (self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0)
             && self.ini_on(b"display_errors")
         {
             let mut s = Vec::new();
             // PHP 8.4 output handlers (default: the CLI's) also format warnings
-            let unknown = file.is_empty();
-            let file = if unknown { &b"Unknown"[..] } else { &file };
             if self.ini_on(b"html_errors") {
                 // main.c:1482: only E_ERROR and E_PARSE messages are escaped
                 s.extend_from_slice(b"<br />\n<b>");
@@ -247,6 +275,40 @@ impl Vm {
                 self.status_line = Some(b"HTTP/1.0 500 Internal Server Error".to_vec());
             }
             self.fatal_bailout();
+        }
+    }
+
+    /// `php_log_err_with_severity` (main.c:922): the `error_log` file gets a
+    /// `[d-M-Y H:i:s e] ` prefix, else the CLI writes to stderr.
+    pub fn log_err(&mut self, msg: &[u8]) {
+        let path = self.ini.get(b"error_log".as_slice()).cloned();
+        match path {
+            Some(p) if !p.is_empty() => {
+                let stamp = crate::builtins::datetime::format_local(
+                    b"d-M-Y H:i:s e",
+                    crate::builtins::datetime::now_secs(),
+                    &self.ext.date_timezone,
+                );
+                let mut line = Vec::new();
+                line.push(b'[');
+                line.extend_from_slice(&stamp);
+                line.extend_from_slice(b"] ");
+                line.extend_from_slice(msg);
+                line.push(b'\n');
+                let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(
+                    std::path::Path::new(&String::from_utf8_lossy(&p).into_owned()),
+                ) {
+                    Ok(f) => f,
+                    Err(_) => return,
+                };
+                use std::io::Write;
+                let _ = f.write_all(&line);
+            }
+            _ => {
+                let mut line = msg.to_vec();
+                line.push(b'\n');
+                super::output::stderr_write(&line);
+            }
         }
     }
 

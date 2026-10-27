@@ -24,8 +24,8 @@ use crate::zval::{ZStr, Zval};
 
 /// ENT_HTML_DOC_TYPE_MASK
 const DOCTYPE_MASK: i64 = 48;
-const QUOTE_SINGLE: i64 = 1;
-const QUOTE_DOUBLE: i64 = 2;
+pub(crate) const QUOTE_SINGLE: i64 = 1;
+pub(crate) const QUOTE_DOUBLE: i64 = 2;
 const IGNORE_ERRORS: i64 = 4;
 const SUBSTITUTE_ERRORS: i64 = 8;
 const DISALLOWED: i64 = 128;
@@ -207,20 +207,35 @@ fn from_uni(cs: Charset, cp: u32) -> Option<u8> {
 /// `php_escape_html_entities_ex` with `ENT_QUOTES | ENT_SUBSTITUTE` in the
 /// default charset, as `escape_html()` in main.c calls it.
 pub fn escape_html(vm: &Vm, st: &[u8]) -> Vec<u8> {
-    let cs = match default_charset(vm).as_slice() {
-        b"UTF-8" | b"utf-8" | b"" => Charset::Utf8,
-        name => CHARSETS
-            .iter()
-            .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
-            .map_or(Charset::Utf8, |(_, c)| *c),
-    };
     escape(
         st,
         QUOTE_SINGLE | QUOTE_DOUBLE | SUBSTITUTE_ERRORS,
         true,
         false,
-        cs,
+        default_cs(vm),
     )
+}
+
+fn default_cs(vm: &Vm) -> Charset {
+    match default_charset(vm).as_slice() {
+        b"UTF-8" | b"utf-8" | b"" => Charset::Utf8,
+        name => CHARSETS
+            .iter()
+            .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
+            .map_or(Charset::Utf8, |(_, c)| *c),
+    }
+}
+
+/// `php_escape_html_entities_ex` with `all = 1`, `charset_hint = NULL` and
+/// `quiet = 0`, as ext/filter calls it.
+pub(crate) fn escape_entities_ex(
+    vm: &Vm,
+    st: &[u8],
+    all: bool,
+    quotes: i64,
+    double_encode: bool,
+) -> Vec<u8> {
+    escape(st, quotes, double_encode, all, default_cs(vm))
 }
 
 /// `php_escape_html_entities_ex`.

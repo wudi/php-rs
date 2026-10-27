@@ -194,6 +194,19 @@ fn flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+/// `output_add_rewrite_var()` (main/output.c:1614).
+fn output_add_rewrite_var(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let name = vm.zval_to_bytes_silent(&arg(args, 0));
+    let value = vm.zval_to_bytes_silent(&arg(args, 1));
+    crate::builtins::url_scanner::add_var(vm, &name, &value, false);
+    Zval::Bool(true)
+}
+
+fn output_reset_rewrite_vars(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    crate::builtins::url_scanner::reset_vars(vm, false);
+    Zval::Bool(true)
+}
+
 fn ob_implicit_flush(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
@@ -258,6 +271,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ob_clean", ob_clean),
     ("ob_flush", ob_flush),
     ("flush", flush),
+    ("output_add_rewrite_var", output_add_rewrite_var),
+    ("output_reset_rewrite_vars", output_reset_rewrite_vars),
     ("ob_implicit_flush", ob_implicit_flush),
     ("ob_list_handlers", ob_list_handlers),
     ("ob_get_status", ob_get_status),
