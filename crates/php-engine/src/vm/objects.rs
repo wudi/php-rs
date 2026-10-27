@@ -649,6 +649,21 @@ impl Vm {
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, scope.as_ref()) {
             PropLookup::Slot(i, info) => {
+                // `@virtual` properties have no backing slot: get_property_ptr_ptr
+                // returns NULL and everything goes through read_property
+                if info.is_virtual() && info.hooks[0].is_none() && info.hooks[1].is_none() {
+                    if let Some(cur) =
+                        crate::builtins::classes::read_property_hook(self, o, name, false)
+                    {
+                        if self.exception.is_some() {
+                            return Loc::Err;
+                        }
+                        if mode == FetchMode::Unset {
+                            return Loc::Stop;
+                        }
+                        return Loc::Temp(cur);
+                    }
+                }
                 let undef = o.props.borrow()[i].is_undef();
                 if undef {
                     let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;

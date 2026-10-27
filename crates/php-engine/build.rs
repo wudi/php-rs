@@ -115,6 +115,7 @@ fn main() {
     let mut modules: BTreeMap<String, String> = BTreeMap::new();
     let mut not_serializable: Vec<String> = Vec::new();
     let mut strict_properties: Vec<String> = Vec::new();
+    let mut virtual_props: Vec<(String, String)> = Vec::new();
     let mut deprecated_consts: BTreeMap<String, (String, String)> = BTreeMap::new();
     // top-level constants: name -> (extension, index within the stub file)
     let mut const_modules: BTreeMap<String, (String, usize)> = BTreeMap::new();
@@ -225,6 +226,34 @@ fn main() {
                 } else {
                     format!("{ns}\\{name}")
                 };
+                // `/** @virtual */ public ... $x;` properties (no backing slot)
+                for (off, l) in lines[i..=j.min(lines.len() - 1)].iter().enumerate() {
+                    // the property name is the first `$token` after the last
+                    // "public" (type words precede it; `function` lines have none)
+                    let pname = match l.rsplit_once("public ") {
+                        Some((_, r)) => r
+                            .split(|c: char| c != '$' && !c.is_ascii_alphanumeric() && c != '_')
+                            .find(|t| t.starts_with('$') && t.len() > 1)
+                            .map(|t| t[1..].to_string())
+                            .unwrap_or_default(),
+                        None => continue,
+                    };
+                    if pname.is_empty() {
+                        continue;
+                    }
+                    // docblock on this line or directly above (skip attribute lines)
+                    let docbed = lines[i + off].contains("@virtual")
+                        || (off > 0 && {
+                            let mut k = off;
+                            while k > 0 && lines[i + k - 1].trim().starts_with("#[") {
+                                k -= 1;
+                            }
+                            k > 0 && lines[i + k - 1].contains("@virtual")
+                        });
+                    if docbed {
+                        virtual_props.push((full.to_ascii_lowercase(), pname.to_ascii_lowercase()));
+                    }
+                }
                 // docblock directly above: `@not-serializable`
                 if attr_start > 0 && lines[attr_start - 1].trim_end().ends_with("*/") {
                     let mut k = attr_start - 1;
@@ -294,6 +323,10 @@ fn main() {
     strict_properties.sort();
     out.push_str(&format!(
         "pub static STRICT_PROPERTIES: &[&str] = &{strict_properties:?};\n"
+    ));
+    virtual_props.sort();
+    out.push_str(&format!(
+        "pub static VIRTUAL_PROPS: &[(&str, &str)] = &{virtual_props:?};\n"
     ));
     let mut consts_by_module: Vec<(&String, &String, &usize)> =
         const_modules.iter().map(|(n, (m, i))| (n, m, i)).collect();

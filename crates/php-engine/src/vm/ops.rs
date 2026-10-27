@@ -268,6 +268,12 @@ fn skip_ws(s: &[u8]) -> &[u8] {
 
 /// `zend_is_true` without diagnostics.
 pub fn truthy(v: &Zval) -> bool {
+    unsafe { truthy_vm(v, std::ptr::null_mut()) }
+}
+
+/// truthy with an optional Vm pointer for object bool-cast hooks (unsafe:
+/// only pass a valid Vm when the hook needs none, like bcmath's).
+unsafe fn truthy_vm(v: &Zval, _vm: *mut Vm) -> bool {
     match v {
         Zval::Undef | Zval::Null => false,
         Zval::Bool(b) => *b,
@@ -275,9 +281,16 @@ pub fn truthy(v: &Zval) -> bool {
         Zval::Double(d) => *d != 0.0,
         Zval::Str(s) => !(s.is_empty() || s.as_bytes() == b"0"),
         Zval::Arr(a) => a.len() > 0,
-        Zval::Obj(_) => true,
+        Zval::Obj(o) => {
+            // zend_object_is_true -> cast_object(_IS_BOOL); the bcmath cast
+            // hook is pure (no vm access needed)
+            match crate::builtins::classes::object_cast_number(unsafe { &mut *_vm }, o, false) {
+                Some(Zval::Bool(b)) => b,
+                _ => true,
+            }
+        }
         Zval::Resource(_) => true,
-        Zval::Ref(r) => truthy(&r.borrow()),
+        Zval::Ref(r) => unsafe { truthy_vm(&r.borrow(), _vm) },
     }
 }
 
@@ -523,7 +536,11 @@ impl Vm {
                 }) => dval_to_lval_cap(d),
             },
             Zval::Obj(o) => {
-                if let Some(v) = crate::builtins::classes::object_cast_number(self, o, false) {
+                // cast_object(_IS_NUMBER): a _IS_BOOL-only hook (bcmath) means
+                // failure -> warning + 1
+                if let Some(v @ (Zval::Long(_) | Zval::Double(_))) =
+                    crate::builtins::classes::object_cast_number(self, o, false)
+                {
                     return to_long(&v);
                 }
                 self.warn(format!(
@@ -543,7 +560,9 @@ impl Vm {
     pub fn to_double_cast(&mut self, v: &Zval) -> f64 {
         match v {
             Zval::Obj(o) => {
-                if let Some(v) = crate::builtins::classes::object_cast_number(self, o, true) {
+                if let Some(v @ (Zval::Long(_) | Zval::Double(_))) =
+                    crate::builtins::classes::object_cast_number(self, o, true)
+                {
                     return to_double(&v);
                 }
                 self.warn(format!(
@@ -775,38 +794,35 @@ impl Vm {
         }
         match code {
             Opcode::Concat => self.concat(a, b),
-            Opcode::Add => {
-                if let (Arr(x), Arr(y)) = (a.deref(), b.deref()) {
-                    // array union
-                    let mut r = (*x).clone();
-                    for (k, v) in y.iter() {
-                        if !r.contains_key(k) {
-                            r.set(k.clone(), v.clone());
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Mod | Opcode::Pow => {
+                // BcMath\Number handles these ops itself (bcmath_number_do_operation)
+                if let Some(v) = crate::builtins::classes::object_do_operation(self, code, a, b) {
+                    return v;
+                }
+                if self.exception.is_some() {
+                    return Undef;
+                }
+                match code {
+                    Opcode::Add => {
+                        // array union (zend_binary_op_add)
+                        if let (Arr(x), Arr(y)) = (a.deref(), b.deref()) {
+                            let mut r = (*x).clone();
+                            for (k, v) in y.iter() {
+                                if !r.contains_key(k) {
+                                    r.set(k.clone(), v.clone());
+                                }
+                            }
+                            return Zval::arr(r);
                         }
+                        self.arith(code, "+", a, b)
                     }
-                    return Zval::arr(r);
+                    Opcode::Sub => self.arith(code, "-", a, b),
+                    Opcode::Mul => self.arith(code, "*", a, b),
+                    Opcode::Div => self.arith(code, "/", a, b),
+                    Opcode::Mod => self.arith_mod(a, b),
+                    Opcode::Pow => self.arith(code, "**", a, b),
+                    _ => unreachable!(),
                 }
-                self.arith(code, "+", a, b)
-            }
-            Opcode::Sub => self.arith(code, "-", a, b),
-            Opcode::Mul => self.arith(code, "*", a, b),
-            Opcode::Div => self.arith(code, "/", a, b),
-            Opcode::Pow => self.arith(code, "**", a, b),
-            Opcode::Mod => {
-                let Some(x) = self.to_int_operand(a, "%", a, b) else {
-                    return Undef;
-                };
-                let Some(y) = self.to_int_operand(b, "%", a, b) else {
-                    return Undef;
-                };
-                if y == 0 {
-                    self.throw_error("DivisionByZeroError", "Modulo by zero");
-                    return Undef;
-                }
-                if y == -1 {
-                    return Long(0);
-                }
-                Long(x % y)
             }
             Opcode::Sl | Opcode::Sr => {
                 let opname = if code == Opcode::Sl { "<<" } else { ">>" };
@@ -882,6 +898,24 @@ impl Vm {
             Opcode::Spaceship => Long(self.compare(a, b) as i64),
             _ => unreachable!("binary_op {:?}", code),
         }
+    }
+
+    /// `%` on ints (zend_mod_operator after `zendi_try_get_long`).
+    fn arith_mod(&mut self, a: &Zval, b: &Zval) -> Zval {
+        let Some(x) = self.to_int_operand(a, "%", a, b) else {
+            return Zval::Undef;
+        };
+        let Some(y) = self.to_int_operand(b, "%", a, b) else {
+            return Zval::Undef;
+        };
+        if y == 0 {
+            self.throw_error("DivisionByZeroError", "Modulo by zero");
+            return Zval::Undef;
+        }
+        if y == -1 {
+            return Zval::Long(0);
+        }
+        Zval::Long(x % y)
     }
 
     fn arith(&mut self, code: Opcode, op: &str, a: &Zval, b: &Zval) -> Zval {
@@ -1110,6 +1144,16 @@ impl Vm {
                 return self.compare_objects(a.as_obj().unwrap(), b.as_obj().unwrap());
             }
             if let Bool(_) = other {
+                // zend_compare: cast_object(_IS_BOOL) first; on failure object
+                // compares as true
+                if let Some(v) = crate::builtins::classes::object_cast_number(self, &object, false)
+                {
+                    return if obj_lhs {
+                        self.compare(&v, &other)
+                    } else {
+                        self.compare(&other, &v)
+                    };
+                }
                 let casted = Bool(true);
                 return if obj_lhs {
                     self.compare(&casted, &other)
@@ -1367,6 +1411,13 @@ impl Vm {
                 {
                     return Zval::Long(l + 1);
                 }
+                // BcMath\Number: increment_function tries do_operation(ZEND_ADD, 1)
+                let one = Zval::Long(1);
+                if let Some(v) =
+                    crate::builtins::classes::object_do_operation(self, Opcode::Add, v, &one)
+                {
+                    return v;
+                }
                 self.type_error(format!("Cannot increment {}", o.class_name().c_str()));
                 Zval::Undef
             }
@@ -1429,6 +1480,13 @@ impl Vm {
                     crate::builtins::classes::object_do_operation_number(self, o)
                 {
                     return Zval::Long(l - 1);
+                }
+                // BcMath\Number: decrement_function tries do_operation(ZEND_SUB, 1)
+                let one = Zval::Long(1);
+                if let Some(v) =
+                    crate::builtins::classes::object_do_operation(self, Opcode::Sub, v, &one)
+                {
+                    return v;
                 }
                 self.type_error(format!("Cannot decrement {}", o.class_name().c_str()));
                 Zval::Undef
