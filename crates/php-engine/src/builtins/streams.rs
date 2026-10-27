@@ -1709,7 +1709,10 @@ pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         0
     };
     // the socket, BZip2 and zip ops have no seek (xp_socket.c / bz2.c: NULL)
-    let no_seek = matches!(s.data, StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_));
+    let no_seek = matches!(
+        s.data,
+        StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_)
+    );
     let ok = s.seek_sync(offset, whence, vm);
     drop(s);
     if !ok && no_seek {
@@ -1725,7 +1728,10 @@ pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let no_seek = matches!(s.data, StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_));
+    let no_seek = matches!(
+        s.data,
+        StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_)
+    );
     let ok = s.seek_sync(0, 0, vm);
     drop(s);
     if !ok && no_seek {

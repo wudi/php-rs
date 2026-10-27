@@ -11,7 +11,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_void};
 use std::rc::Rc;
 
-use super::{BuiltinClass, arg, has_arg, this_obj};
+use super::{BuiltinClass, arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
@@ -831,10 +831,13 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
     if !std::fs::metadata(crate::builtins::fs::os_path(&dir_full)).is_ok()
         && std::fs::create_dir_all(crate::builtins::fs::os_path(&dir_full)).is_err()
     {
-        vm.warn(format!(
-            "ZipArchive::extractTo(): {}",
-            std::io::Error::last_os_error()
-        ));
+        // plain_wrapper.c:1446 reports strerror(errno) alone, not Rust's
+        // Display ("Not a directory (os error 20)")
+        let text = std::io::Error::last_os_error()
+            .raw_os_error()
+            .map(super::streams::os_error_text)
+            .unwrap_or_default();
+        vm.warn(format!("ZipArchive::extractTo(): {text}"));
         return false;
     }
     if is_dir_only {
@@ -886,7 +889,7 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
     // n < 0 covers both a zip_fread error (CRC) and a failed write; the
     // "Cannot extract" warning only when libzip has an error code set
     // (php_zip.c:298)
-    let mut n: i64 = 0;
+    let mut n: i64;
     loop {
         let mut b = [0u8; 8192];
         n = unsafe { zip_fread(zf, b.as_mut_ptr() as *mut c_void, 8192) };
@@ -1143,23 +1146,30 @@ fn z_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
 
-    // an already-open archive is closed first
-    if let Some(a) = with_obj(&o, |d| d.archive.take()).flatten() {
-        let mut a = a.borrow_mut();
-        let za = a.za;
+    // an already-open archive is closed first; it stays attached until the
+    // close succeeds, so a callback's close()/open() sees "Already being
+    // closed" exactly as php_zip.c:1538 does
+    if let Some(a) = with_obj(&o, |d| d.archive.clone()).flatten() {
+        if a.borrow().closing {
+            vm.throw_error("Error", "Already being closed");
+            return Zval::Null;
+        }
+        let za = a.borrow().za;
         if !za.is_null() {
-            if a.closing {
-                vm.throw_error("Error", "Already being closed");
-                return Zval::Null;
+            {
+                let mut a = a.borrow_mut();
+                a.closing = true;
+                a.cb.vm = vm as *mut Vm;
             }
-            a.closing = true;
             let err = unsafe { zip_close(za) };
-            a.closing = false;
+            a.borrow_mut().cb.vm = std::ptr::null_mut();
+            a.borrow_mut().closing = false;
             if err != 0 {
                 vm.warn("ZipArchive::open(): Empty string as source");
                 return Zval::Bool(false);
             }
-            a.za = std::ptr::null_mut();
+            a.borrow_mut().za = std::ptr::null_mut();
+            with_obj(&o, |d| d.archive = None);
         }
     }
     with_obj(&o, |d| d.filename = None);
@@ -1176,7 +1186,7 @@ fn z_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
     let c = cstr(&resolved);
     let mut err: c_int = 0;
-    let za = unsafe { zip_open(c.as_ptr(), flags, &mut err) };
+    let za = zip_open(c.as_ptr(), flags, &mut err);
     if za.is_null() || err != 0 {
         return Zval::Long(err as i64);
     }
@@ -1215,28 +1225,26 @@ fn z_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         vm.throw_error("Error", "Already being closed");
         return Zval::Null;
     }
-    let (err, strerror) = {
+    // The borrow must not span zip_close: a progress/cancel callback can call
+    // back into the object (gh23747) and needs to read the same RefCell.
+    {
         let mut a = a.borrow_mut();
         a.closing = true;
         a.cb.vm = vm as *mut Vm;
-        let err = unsafe { zip_close(za) };
-        a.cb.vm = std::ptr::null_mut();
-        a.closing = false;
-        let msg = if err != 0 {
-            to_str(unsafe { zip_strerror(za) })
-        } else {
-            String::new()
+    }
+    let err = unsafe { zip_close(za) };
+    a.borrow_mut().cb.vm = std::ptr::null_mut();
+    a.borrow_mut().closing = false;
+    let strerror = if err != 0 {
+        let msg = to_str(unsafe { zip_strerror(za) });
+        // saved for status/statusSys/getStatusString
+        let (ze, se) = unsafe {
+            let e = zip_get_error(za);
+            (zip_error_code_zip(e), zip_error_code_system(e))
         };
-        if err != 0 {
-            // saved for status/statusSys/getStatusString
-            let (ze, se) = unsafe {
-                let e = zip_get_error(za);
-                (zip_error_code_zip(e), zip_error_code_system(e))
-            };
-            (err, (msg, ze, se))
-        } else {
-            (err, (msg, 0, 0))
-        }
+        (msg, ze, se)
+    } else {
+        (String::new(), 0, 0)
     };
     let (msg, ze, se) = strerror;
     if err != 0 {
@@ -2281,10 +2289,13 @@ fn z_extract_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if std::fs::metadata(crate::builtins::fs::os_path(&pathto)).is_err()
         && std::fs::create_dir_all(crate::builtins::fs::os_path(&pathto)).is_err()
     {
-        vm.warn(format!(
-            "ZipArchive::extractTo(): {}",
-            std::io::Error::last_os_error()
-        ));
+        // plain_wrapper.c:1446 reports strerror(errno) alone, not Rust's
+        // Display ("Not a directory (os error 20)")
+        let text = std::io::Error::last_os_error()
+            .raw_os_error()
+            .map(super::streams::os_error_text)
+            .unwrap_or_default();
+        vm.warn(format!("ZipArchive::extractTo(): {text}"));
         return Zval::Bool(false);
     }
 
@@ -2459,7 +2470,7 @@ fn get_stream(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zval {
     let Some(sb) = sb else {
         return Zval::Bool(false);
     };
-    let Some(filename) = filename else {
+    let Some(_filename) = filename else {
         return Zval::Bool(false);
     };
 
@@ -2561,7 +2572,7 @@ fn z_register_cancel_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ret == 0)
 }
 
-fn z_is_compression_method_supported(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_is_compression_method_supported(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let method = crate::vm::ops::to_long(&arg(args, 0)) as i32;
     let enc = match arg(args, 1).deref() {
         Zval::Bool(b) => b,
@@ -2570,7 +2581,7 @@ fn z_is_compression_method_supported(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_compression_method_supported(method, enc as c_int) } != 0)
 }
 
-fn z_is_encryption_method_supported(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_is_encryption_method_supported(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let method = crate::vm::ops::to_long(&arg(args, 0)) as u16;
     let enc = match arg(args, 1).deref() {
         Zval::Bool(b) => b,
@@ -2737,7 +2748,7 @@ impl ZipStream {
             return None;
         }
         let cd = cstr(dir);
-        let za = unsafe { zip_open(cd.as_ptr(), ZIP_CREATE, std::ptr::null_mut()) };
+        let za = zip_open(cd.as_ptr(), ZIP_CREATE, std::ptr::null_mut());
         if za.is_null() {
             return None;
         }
@@ -2787,7 +2798,7 @@ pub fn open_zip_url(
     }
     let dir = &p[..hash];
     let cd = cstr(dir);
-    let za = unsafe { zip_open(cd.as_ptr(), ZIP_CREATE, std::ptr::null_mut()) };
+    let za = zip_open(cd.as_ptr(), ZIP_CREATE, std::ptr::null_mut());
     if za.is_null() {
         return None;
     }
@@ -2902,7 +2913,7 @@ fn zip_open_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let mut err: c_int = 0;
-    let za = unsafe { zip_open(cstr(&resolved).as_ptr(), 0, &mut err) };
+    let za = zip_open(cstr(&resolved).as_ptr(), 0, &mut err);
     if za.is_null() {
         return Zval::Long(err as i64);
     }

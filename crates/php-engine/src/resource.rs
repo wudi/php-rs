@@ -326,7 +326,6 @@ impl Stream {
                 buf[..k].copy_from_slice(&bytes);
                 Ok(k)
             }
->>>>>>> master
             StreamData::User(us) => match us.read(vm, n) {
                 Some(b) => {
                     let k = b.len();
