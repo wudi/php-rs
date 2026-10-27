@@ -739,7 +739,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
     let replace = arg(args, 1);
     let subject = arg(args, 2);
     let mut count = 0i64;
-    let mut do_subject = |vm: &mut Vm, subj: &[u8], count: &mut i64| -> Vec<u8> {
+    let do_subject = |vm: &mut Vm, subj: &[u8], count: &mut i64| -> Vec<u8> {
         match &search {
             Zval::Arr(sa) => {
                 let mut cur = subj.to_vec();
@@ -1197,8 +1197,25 @@ fn strrev(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(v)
 }
 
+/// `zend_binary_strncmp`: the raw memcmp difference of the common prefix, then
+/// a three-way length compare. strcmp() (not `<=>`) returns this unnormalized.
+fn bin_ncmp(a: &[u8], b: &[u8], n: usize) -> i64 {
+    let common = n.min(a.len()).min(b.len());
+    for i in 0..common {
+        let d = a[i] as i64 - b[i] as i64;
+        if d != 0 {
+            return d;
+        }
+    }
+    match n.min(a.len()).cmp(&n.min(b.len())) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
 fn strcmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    Zval::Long(crate::vm::ops::strcmp_norm(&s(args, 0), &s(args, 1)) as i64)
+    Zval::Long(bin_ncmp(&s(args, 0), &s(args, 1), usize::MAX))
 }
 
 fn strcasecmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1211,7 +1228,11 @@ fn strcasecmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Long(d as i64);
         }
     }
-    Zval::Long(crate::vm::ops::strcmp_norm(&a[n..], &c[n..]) as i64)
+    Zval::Long(match a.len().cmp(&c.len()) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    })
 }
 
 fn strncmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1220,25 +1241,7 @@ fn strncmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(3, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    let a = s(args, 0);
-    let c = s(args, 1);
-    let n = n as usize;
-    // zend_binary_strncmp: memcmp of the common prefix, then lengths
-    let common = n.min(a.len()).min(c.len());
-    for i in 0..common {
-        if a[i] != c[i] {
-            return Zval::Long(a[i] as i32 as i64 - c[i] as i32 as i64);
-        }
-    }
-    // ZEND_THREEWAY_COMPARE(MIN(length, len1), MIN(length, len2))
-    let (la, lc) = (n.min(a.len()), n.min(c.len()));
-    Zval::Long(if la < lc {
-        -1
-    } else if la > lc {
-        1
-    } else {
-        0
-    })
+    Zval::Long(bin_ncmp(&s(args, 0), &s(args, 1), n as usize))
 }
 
 fn strncasecmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1584,11 +1587,6 @@ pub fn htmlspecialchars_bytes(st: &[u8], flags: i64, double_encode: bool) -> Vec
     out
 }
 
-fn htmlspecialchars(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let flags = l(args, 1, 3 | 8);
-    zs(htmlspecialchars_bytes(&s(args, 0), flags, b(args, 3, true)))
-}
-
 fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     const DOCTYPE_MASK: i64 = 48;
     let st = s(args, 0);
@@ -1796,6 +1794,11 @@ pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: D
             name.to_vec()
         } else {
             url_decode(name, true)
+        };
+        // PARSE_STRING runs the value through filter.default
+        let value = match kind {
+            DataKind::String => super::filter::sapi_filter_string(vm, value),
+            _ => value,
         };
         register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
     }
@@ -2035,7 +2038,10 @@ fn parse_str(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn addslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let st = s(args, 0);
+    zs(addslashes_str(s(args, 0).as_bytes()))
+}
+
+pub(crate) fn addslashes_str(st: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
     for &c in st.iter() {
         match c {
@@ -2047,7 +2053,7 @@ fn addslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
             c => out.push(c),
         }
     }
-    zs(out)
+    out
 }
 
 fn stripslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -2469,12 +2475,18 @@ fn append_string(
 }
 
 /// php_conv_fp for 'F'/'e'/'E': (digits string without sign, is_negative)
-pub fn conv_fp(format: u8, num: f64, precision: usize) -> (Vec<u8>, bool) {
+pub fn conv_fp(format: u8, num: f64, precision: usize, dec_point: u8) -> (Vec<u8>, bool) {
     let neg = num.is_sign_negative() && num != 0.0 || (num == 0.0 && num.is_sign_negative());
     let a = num.abs();
     let mut s = Vec::new();
     if format == b'F' {
-        s.extend_from_slice(format!("{:.*}", precision, a).as_bytes());
+        let mut f = format!("{:.*}", precision, a).into_bytes();
+        if dec_point != b'.' {
+            if let Some(p) = f.iter_mut().find(|c| **c == b'.') {
+                *p = dec_point;
+            }
+        }
+        s.extend_from_slice(&f);
     } else {
         let (_, digits, decpt) = crate::vm::fmt::dtoa(a, Some(precision + 1));
         let mut d = digits.into_bytes();
@@ -2819,8 +2831,18 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                 } else {
                     let (st, neg) = match spec {
                         b'e' | b'E' | b'f' | b'F' => {
-                            let (digits, neg) =
-                                conv_fp(if spec == b'f' { b'F' } else { spec }, f, prec as usize);
+                            // only %f takes the LC_NUMERIC radix; %F and %e/%E use '.'
+                            let dp = if spec == b'f' {
+                                super::locale::decimal_point()
+                            } else {
+                                b'.'
+                            };
+                            let (digits, neg) = conv_fp(
+                                if spec == b'f' { b'F' } else { spec },
+                                f,
+                                prec as usize,
+                                dp,
+                            );
                             let mut st = Vec::new();
                             if neg {
                                 st.push(b'-');
@@ -2839,7 +2861,16 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                             } else {
                                 'e'
                             };
-                            let g = crate::vm::fmt::gcvt(f, prec as i32, exp_char);
+                            let g = if spec == b'g' || spec == b'G' {
+                                crate::vm::fmt::gcvt_dp(
+                                    f,
+                                    prec as i32,
+                                    exp_char,
+                                    super::locale::decimal_point(),
+                                )
+                            } else {
+                                crate::vm::fmt::gcvt(f, prec as i32, exp_char)
+                            };
                             let neg = g.starts_with('-');
                             let mut st = Vec::new();
                             if !neg && always_sign {
@@ -2871,11 +2902,14 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                     b'X' => format!("{n:X}"),
                     _ => format!("{n:b}"),
                 };
+                // append2n passes max_width 0, so any precision empties the
+                // digits and only the padding is left (formatted_print.c:361)
                 append_string(
                     &mut out,
                     st.as_bytes(),
                     width,
-                    precision.max(0) as usize,
+                    // append2n passes max_width 0: any explicit precision truncates to nothing
+                    0,
                     padding,
                     left,
                     false,
@@ -2962,7 +2996,7 @@ fn vprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn number_format(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let num = crate::vm::ops::to_double(&arg(args, 0));
+    let num = arg(args, 0);
     let dec = l(args, 1, 0);
     let dp = if has_arg(args, 2) && !arg(args, 2).is_null() {
         s(args, 2).to_vec()
@@ -2974,10 +3008,67 @@ fn number_format(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         b",".to_vec()
     };
-    zs(number_format_bytes(num, dec, &dp, &ts))
+    // ints (and doubles of >= 2^52, which have no fractional part left) take
+    // Zend's integer path: `(zend_long)` truncation, then long rounding
+    let out = match num {
+        Zval::Long(l) => number_format_long(l, dec, &dp, &ts),
+        Zval::Double(d) if d.abs() >= 4503599627370496.0 && crate::vm::ops::fits_long(d) => {
+            number_format_long(d as i64, dec, &dp, &ts)
+        }
+        v => number_format_bytes(crate::vm::ops::to_double(&v), dec, &dp, &ts),
+    };
+    zs(out)
+}
+
+/// `_php_math_number_format_long` (math.c:1226).
+fn number_format_long(num: i64, dec: i64, dp: &[u8], ts: &[u8]) -> Vec<u8> {
+    let neg = num < 0;
+    let mut tmpnum = num.unsigned_abs();
+    if dec < 0 {
+        // powers[] holds 10^0..10^19 on 64-bit (math.c:1229)
+        if dec < -19 {
+            tmpnum = 0;
+        } else {
+            let power = 10u64.pow((-dec) as u32);
+            let rest = tmpnum % power;
+            tmpnum /= power;
+            // half away from zero
+            tmpnum = if rest >= power / 2 {
+                tmpnum * power + power
+            } else {
+                tmpnum * power
+            };
+        }
+    }
+    let mut out = Vec::new();
+    if neg && tmpnum != 0 {
+        out.push(b'-');
+    }
+    let digits = tmpnum.to_string();
+    let ib = digits.as_bytes();
+    for (i, c) in ib.iter().enumerate() {
+        if i > 0 && (ib.len() - i) % 3 == 0 {
+            out.extend_from_slice(ts);
+        }
+        out.push(*c);
+    }
+    if dec > 0 {
+        out.extend_from_slice(dp);
+        out.resize(out.len() + dec as usize, b'0');
+    }
+    out
 }
 
 pub fn number_format_bytes(num: f64, dec: i64, dp: &[u8], ts: &[u8]) -> Vec<u8> {
+    // `%.*F` prints inf/nan; the non-digit early return keeps that verbatim,
+    // sign and separators included (spprintf.c:554)
+    if !num.is_finite() {
+        return if num.is_nan() {
+            b"nan".to_vec()
+        } else {
+            b"inf".to_vec()
+        };
+    }
     let dec_n = dec.max(0) as usize;
     let rounded = super::math::php_round(num, dec, 1);
     let neg = rounded < 0.0;
@@ -3202,18 +3293,28 @@ fn substr_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         None
     };
-    let ci = b(args, 4, false);
-    let a = &h[o as usize..];
-    let (mut x, mut y) = (a.to_vec(), n.to_vec());
-    if let Some(cl) = cmp_len {
-        x.truncate(cl);
-        y.truncate(cl);
+    let cs = b(args, 4, false);
+    let x = &h[o as usize..];
+    // string.c:6252: no length means the longer of the two remainders
+    let cl = cmp_len.unwrap_or_else(|| n.len().max(x.len()));
+    // zend_binary_str(n)casecmp_l: raw byte difference, then three-way length
+    let common = cl.min(x.len()).min(n.len());
+    for i in 0..common {
+        let (a, c) = (x[i], n[i]);
+        let d = if cs {
+            a.to_ascii_lowercase() as i64 - c.to_ascii_lowercase() as i64
+        } else {
+            a as i64 - c as i64
+        };
+        if d != 0 {
+            return Zval::Long(d);
+        }
     }
-    if ci {
-        x.make_ascii_lowercase();
-        y.make_ascii_lowercase();
-    }
-    Zval::Long(crate::vm::ops::strcmp_norm(&x, &y) as i64)
+    Zval::Long(match cl.min(x.len()).cmp(&cl.min(n.len())) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    })
 }
 
 fn quotemeta(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -3322,7 +3423,7 @@ fn strip_tags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(Zval::Str(a)) => Some(a.to_vec()),
         _ => None,
     };
-    zs(strip_tags_ex(&st, allow.as_deref()))
+    zs(strip_tags_ex(&st, allow.as_deref(), false))
 }
 
 /// `php_tag_find`: normalize the tag, then look for it as a substring of the
@@ -3353,7 +3454,7 @@ fn tag_allowed(tag: &[u8], set: &[u8]) -> bool {
 }
 
 /// `php_strip_tags_ex` (ext/standard/string.c).
-fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
+pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>, allow_tag_spaces: bool) -> Vec<u8> {
     let allow = allow.map(|a| a.to_ascii_lowercase());
     let allow = allow.as_deref();
     let buf = st;
@@ -3379,7 +3480,7 @@ fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
                     0 => {}
                     b'<' => {
                         if in_q != 0 {
-                        } else if at(p + 1).is_ascii_whitespace() {
+                        } else if at(p + 1).is_ascii_whitespace() && !allow_tag_spaces {
                             rp.push(c);
                         } else {
                             lc = b'<';
@@ -3416,7 +3517,7 @@ fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>) -> Vec<u8> {
                     0 => {}
                     b'<' => {
                         if in_q != 0 {
-                        } else if at(p + 1).is_ascii_whitespace() {
+                        } else if at(p + 1).is_ascii_whitespace() && !allow_tag_spaces {
                             reg(&mut tbuf, c);
                         } else {
                             depth += 1;
@@ -3648,10 +3749,6 @@ fn str_word_count_unused(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn nl_langinfo(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    Zval::Bool(false)
-}
-
 fn count_chars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
     let mode = l(args, 1, 0);
@@ -3776,7 +3873,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("strip_tags", strip_tags),
     ("lcg_value", lcg_value),
     ("uniqid", uniqid),
-    ("nl_langinfo", nl_langinfo),
     ("count_chars", count_chars),
     ("str_shuffle", str_shuffle),
     ("str_rot13", str_rot13),

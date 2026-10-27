@@ -28,59 +28,43 @@ pub(crate) fn os_error_text(code: i32) -> String {
     }
 }
 
-/// fopen mode -> (readable, writable, OpenOptions setup). None = bad mode.
-pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, std::fs::OpenOptions)> {
-    // php_stream_parse_fopen_modes (plain_wrapper.c:75): only mode[0] picks
-    // the flags and any '+' switches to read+write; other letters are ignored
-    let mut opts = std::fs::OpenOptions::new();
-    let plus = mode.contains(&b'+');
-    let (r, w) = match mode.first()? {
-        b'r' => {
-            opts.read(true);
-            if plus {
-                opts.write(true);
-            }
-            (true, plus)
-        }
-        b'w' => {
-            opts.create(true).truncate(true);
-            if plus {
-                opts.read(true).write(true);
-            } else {
-                opts.write(true);
-            }
-            (plus, true)
-        }
-        b'a' => {
-            opts.create(true).append(true);
-            if plus {
-                opts.read(true).write(true);
-            } else {
-                opts.write(true);
-            }
-            (plus, true)
-        }
-        b'x' => {
-            opts.create_new(true);
-            if plus {
-                opts.read(true).write(true);
-            } else {
-                opts.write(true);
-            }
-            (plus, true)
-        }
-        b'c' => {
-            opts.create(true);
-            if plus {
-                opts.read(true).write(true);
-            } else {
-                opts.write(true);
-            }
-            (plus, true)
-        }
+/// fopen mode -> (readable, writable, open(2) flags). None = bad mode.
+pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, u32)> {
+    // php_stream_parse_fopen_modes (plain_wrapper.c:82): only mode[0] picks
+    // the flags and any '+' switches to read+write; other letters are ignored.
+    // Raw flags, because OpenOptions::append() seeks before every write where
+    // O_APPEND alone would not.
+    let mut flags: i32 = match mode.first()? {
+        b'r' => 0,
+        b'w' => libc::O_TRUNC | libc::O_CREAT,
+        b'a' => libc::O_CREAT | libc::O_APPEND,
+        b'x' => libc::O_CREAT | libc::O_EXCL,
+        b'c' => libc::O_CREAT,
         _ => return None,
     };
-    Some((r, w, opts))
+    let plus = mode.contains(&b'+');
+    flags |= if plus {
+        libc::O_RDWR
+    } else if flags != 0 {
+        libc::O_WRONLY
+    } else {
+        libc::O_RDONLY
+    };
+    let writable = plus || flags & libc::O_WRONLY != 0;
+    Some((!writable, writable, flags as u32))
+}
+
+/// Open a plain path with the flags `php_stream_parse_fopen_modes` produced.
+pub fn open_flags(path: &[u8], flags: u32) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::FromRawFd;
+    let c = std::ffi::CString::new(path)
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // fopen's 0666, filtered by umask
+    let fd = unsafe { libc::open(c.as_ptr(), flags as i32, 0o666) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 /// php_stream_mode_from_str (main/streams/memory.c:271): 'a' append,
@@ -137,7 +121,7 @@ fn data_url_decode(path: &[u8]) -> Result<Vec<u8>, String> {
             b'/' => 63,
             _ => 255,
         };
-        let mut vals: Vec<u8> = data
+        let vals: Vec<u8> = data
             .iter()
             .filter(|&&c| b64(c) != 255)
             .map(|&c| b64(c))
@@ -399,6 +383,7 @@ impl Opened {
 pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
     let o = open_wrapper_as(vm, path, b"rb", true, false, fname, &None)?;
     let mut s = o.into_stream(vm, path, true, false, fname);
+    burn_stream_id(vm, &s);
     let mut out = Vec::new();
     loop {
         match s.read_exact_up_to(8192, vm) {
@@ -427,6 +412,8 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8
             return None;
         }
         return match data_url_decode(&path[5..]) {
+            // no id is spent: zend_stream_fixup reads data:// without
+            // registering a stream
             Ok(buf) => Some(buf),
             Err(msg) => {
                 vm.warn(format!("{fname}({shown}): Failed to open stream: {msg}"));
@@ -439,7 +426,8 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8
 
 /// `php_stream_open_wrapper_ex(path, "rb", REPORT_ERRORS, NULL, context)`.
 /// The Stream is handed back directly: these callers read it to the end and
-/// drop it, so no resource is allocated.
+/// drop it, so no resource reaches PHP -- but the id it registered is still
+/// spent, as in Zend (zend_list.c:36).
 pub(crate) fn open_read(
     vm: &mut Vm,
     path: &[u8],
@@ -447,7 +435,9 @@ pub(crate) fn open_read(
     ctx: &Option<Zval>,
 ) -> Option<Stream> {
     let o = open_wrapper_as(vm, path, b"rb", true, false, fname, ctx)?;
-    Some(o.into_stream(vm, path, true, false, fname))
+    let s = o.into_stream(vm, path, true, false, fname);
+    burn_stream_id(vm, &s);
+    Some(s)
 }
 
 /// The same, opened for writing.
@@ -459,7 +449,19 @@ pub(crate) fn open_write(
     ctx: &Option<Zval>,
 ) -> Option<Stream> {
     let o = open_wrapper_as(vm, path, mode, false, true, fname, ctx)?;
-    Some(o.into_stream(vm, path, false, true, fname))
+    let s = o.into_stream(vm, path, false, true, fname);
+    burn_stream_id(vm, &s);
+    Some(s)
+}
+
+/// Spend the ids an internal open registers and then drops: one for the
+/// stream itself, and one more for the memory stream a TEMP or RFC2397 stream
+/// encloses (memory.c:567).
+fn burn_stream_id(vm: &mut Vm, s: &Stream) {
+    crate::resource::burn_resource_id(vm);
+    if matches!(s.stream_type, "TEMP" | "RFC2397") {
+        crate::resource::burn_resource_id(vm);
+    }
 }
 
 /// `php_stream_gzopen`'s inner half (zlib_fopen_wrapper.c:193): open the path
@@ -769,6 +771,30 @@ pub(crate) fn open_wrapper_as(
             }
         };
     }
+    // the compress.bzip2 wrapper (bz2.c:281, php_stream_bzip2_wrapper)
+    if lower.starts_with(b"compress.bzip2://") {
+        // the wrapper's own opener returns NULL without logging on a bad mode,
+        // so the display layer falls back to "operation failed"
+        if super::bz2::bz2_mode_rejected(mode) {
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open stream: operation failed"
+            ));
+            return None;
+        }
+        return super::bz2::bz_open(
+            vm,
+            path,
+            mode,
+            mode.first() == Some(&b'r'),
+            mode.first() == Some(&b'w'),
+            fname,
+            ctx,
+        )
+        .map(|mut o| {
+            o.wrapper_type = Some("BZip2");
+            o
+        });
+    }
     // the compress.zlib wrapper (zlib_fopen_wrapper.c:281)
     if lower.starts_with(b"compress.zlib://") {
         let Some((r, w, _)) = parse_mode(mode) else {
@@ -796,12 +822,8 @@ pub(crate) fn open_wrapper_as(
             ));
             return None;
         }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(readable)
-            .write(writable)
-            .truncate(mode.starts_with(b"w"))
-            .create(mode.starts_with(b"w") || mode.starts_with(b"a"));
-        let f = opts.open(std::ffi::OsStr::from_bytes(&rest)).ok()?;
+        let flags = parse_mode(mode)?.2;
+        let f = open_flags(rest, flags).ok()?;
         vm.ext.stat_cache.clear();
         return Some(Opened::new(
             StreamData::File(f),
@@ -822,15 +844,8 @@ pub(crate) fn open_wrapper_as(
         super::fs::warn_unknown_wrapper(vm, fname, path);
     }
     let plain = super::fs::unknown_wrapper_path(vm, path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(readable).write(writable);
-    if mode.starts_with(b"x") {
-        opts.create_new(true); // O_CREAT|O_EXCL (plain_wrapper.c:89)
-    } else {
-        opts.truncate(mode.starts_with(b"w"))
-            .create(mode.starts_with(b"w") || mode.starts_with(b"a") || mode.starts_with(b"c"));
-    }
-    match opts.open(std::ffi::OsStr::from_bytes(&plain)) {
+    let flags = parse_mode(mode).map_or(0, |m| m.2);
+    match open_flags(&plain, flags) {
         Ok(f) => {
             // plain_wrapper.c:415: mtime/ctime may have changed
             vm.ext.stat_cache.clear();
@@ -1094,20 +1109,6 @@ fn open_data(vm: &mut Vm, path: &[u8], mode: &[u8]) -> Result<Opened, String> {
     );
     o.wrapper_data = Some(std::rc::Rc::new(meta));
     Ok(o)
-}
-
-/// PHP resolves relative paths against the VM cwd, not the process cwd.
-fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
-    if p.starts_with(b"/") {
-        p.to_vec()
-    } else {
-        let mut out = vm.cwd.as_bytes().to_vec();
-        if !out.ends_with(b"/") {
-            out.push(b'/');
-        }
-        out.extend_from_slice(p);
-        out
-    }
 }
 
 /// `_php_stream_mode_to_str` (memory.c:283): the memory/temp streams keep a
@@ -1444,6 +1445,14 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
             // gzwrite on a read-only gzFile takes no bytes and leaves no errno
             // (gzwrite.c returns 0), so the write op reports nothing
             return Some(0);
+        } else if s.stream_type == "BZip2" {
+            // php_bz2iop_write runs BZ2_bzwrite even on a read handle: the
+            // SEQUENCE_ERROR it sets in the bzFile is what bzerror reports,
+            // and the write op itself reports nothing
+            if let StreamData::Bz(b) = &mut s.data {
+                let _ = b.write(data);
+            }
+            return None;
         } else if !matches!(s.stream_type, "Input" | "MEMORY" | "TEMP") {
             vm.notice(format!(
                 "{fname}(): Write of {} bytes failed with errno=9 Bad file descriptor",
@@ -1601,7 +1610,8 @@ pub(crate) fn close_stream(
             ResourceKind::Stream(s) => s.write_filters.clone(),
             _ => return,
         };
-        let out = super::filters::flush_chain(vm, &filters, super::filters::PSFS_FLAG_FLUSH_CLOSE);
+        let out =
+            super::filters::flush_chain(vm, &filters, super::filters::PSFS_FLAG_FLUSH_CLOSE, false);
         if let Some(out) = out {
             if let Some(mut s) = crate::resource::stream_of_resource(vm, r) {
                 s.absorb_flush(super::filters::Chain::Write, &out, vm);
@@ -1632,8 +1642,22 @@ pub(crate) fn close_stream(
         }
         super::filters::close_chain(vm, &write);
         super::filters::close_chain(vm, &read);
-        if let StreamData::User(us) = &mut s.data {
-            us.close(vm);
+        match &mut s.data {
+            StreamData::User(us) => us.close(vm),
+            // userspace.c:691: a dir stream closes with dir_closedir
+            StreamData::UserDir(us) => us.closedir(vm),
+            // php_bz2iop_close frees the inner stream the handle was opened
+            // on (bz2.c:117); the Drop on BzHandle does the bookkeeping
+            StreamData::Bz(b) => {
+                let inner = b.inner.take();
+                drop(kind);
+                if let Some(inner) = inner {
+                    close_stream(vm, &inner, false);
+                }
+                // re-borrow to set Closed below
+                kind = r.kind.borrow_mut();
+            }
+            _ => {}
         }
     }
     *kind = ResourceKind::Closed;
@@ -1670,10 +1694,11 @@ pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let net = matches!(s.data, StreamData::Net(_));
+    // the socket and BZip2 ops have no seek (xp_socket.c / bz2.c: NULL)
+    let no_seek = matches!(s.data, StreamData::Net(_) | StreamData::Bz(_));
     let ok = s.seek_sync(offset, whence, vm);
     drop(s);
-    if !ok && net {
+    if !ok && no_seek {
         // a socket's only seek is the in-buffer move and the forward SEEK_CUR
         // emulation (streams.c:1395, 1460); the rest warns
         vm.warn("fseek(): Stream does not support seeking");
@@ -1686,16 +1711,16 @@ pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let net = matches!(s.data, StreamData::Net(_));
+    let no_seek = matches!(s.data, StreamData::Net(_) | StreamData::Bz(_));
     let ok = s.seek_sync(0, 0, vm);
     drop(s);
-    if !ok && net {
+    if !ok && no_seek {
         vm.warn("rewind(): Stream does not support seeking");
     }
     Zval::Bool(ok)
 }
 
-fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1731,7 +1756,10 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(us.set_truncation(vm, size));
     }
     // only the plain and userspace wrappers implement TRUNCATE_API
-    if matches!(s.data, StreamData::Net(_) | StreamData::Gz(_)) {
+    if matches!(
+        s.data,
+        StreamData::Net(_) | StreamData::Gz(_) | StreamData::Bz(_)
+    ) {
         drop(s);
         vm.warn("ftruncate(): Can't truncate this stream!");
         return Zval::Bool(false);
@@ -2092,6 +2120,8 @@ fn is_seekable(s: &Stream) -> bool {
         StreamData::UserDir(_) => false,
         // php_stream_gzio_ops has php_gziop_seek
         StreamData::Gz(_) => true,
+        // the BZip2 op set has no seek (bz2.c)
+        StreamData::Bz(_) => false,
         StreamData::PipeRead(_)
         | StreamData::PipeWrite(_)
         | StreamData::Duplex(_)
@@ -2428,7 +2458,8 @@ fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // streamsfuncs.c:1316 flushes with finish=1 (PSFS_FLAG_FLUSH_CLOSE); the
     // bytes it emits go to the read buffer or the stream
     let rest = super::filters::downstream(&filter);
-    let Some(out) = super::filters::flush_chain(vm, &rest, super::filters::PSFS_FLAG_FLUSH_CLOSE)
+    let Some(out) =
+        super::filters::flush_chain(vm, &rest, super::filters::PSFS_FLAG_FLUSH_CLOSE, true)
     else {
         vm.warn("stream_filter_remove(): Unable to flush filter, not removing");
         return Zval::Bool(false);
@@ -2696,8 +2727,6 @@ fn stream_isatty(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     Zval::Bool(unsafe { libc::isatty(fd) } == 1)
 }
-
-use std::os::unix::ffi::OsStrExt;
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("fopen", fopen),

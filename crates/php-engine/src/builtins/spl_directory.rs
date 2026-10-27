@@ -9,7 +9,6 @@
 //! the same fields the C code does.
 
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 
 use super::fs;
@@ -359,7 +358,7 @@ fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
     let names = if d.glob {
         glob_entries(vm, pattern).ok_or(0)
     } else {
-        fs::dir_entries(vm, path).map_err(|e| e.raw_os_error().unwrap_or(0))
+        fs::dir_entries_burning(vm, path).map_err(|e| e.raw_os_error().unwrap_or(0))
     };
     if path.len() > 1 && path.ends_with(b"/") {
         d.path = Some(ZStr::from_slice(&path[..path.len() - 1]));
@@ -538,7 +537,7 @@ fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
         let c = std::ffi::CString::new(full).unwrap_or_default();
         return Zval::Bool(unsafe { libc::access(c.as_ptr(), amode) } == 0);
     }
-    let follow = !matches!(kind, StatKind::Lperms | StatKind::IsLink | StatKind::Type);
+    let follow = !matches!(kind, StatKind::IsLink | StatKind::Type);
     let Some(b) = fs::do_stat(vm, path, if follow { 0 } else { 1 }) else {
         // IS_EXISTS_CHECK suppresses the warning entirely
         if !kind.is_exists_check() {
@@ -553,7 +552,7 @@ fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
     };
     const S_IFMT: i64 = 0o170000;
     match kind {
-        StatKind::Perms | StatKind::Lperms => Zval::Long(b.mode),
+        StatKind::Perms => Zval::Long(b.mode),
         StatKind::Inode => Zval::Long(b.ino),
         StatKind::Size => Zval::Long(b.size),
         StatKind::Owner => Zval::Long(b.uid),
@@ -586,7 +585,6 @@ enum StatKind {
     IsFile,
     IsDir,
     IsLink,
-    Lperms,
 }
 
 impl StatKind {
@@ -608,11 +606,10 @@ impl StatKind {
                 | StatKind::IsFile
                 | StatKind::IsDir
                 | StatKind::IsLink
-                | StatKind::Lperms
         )
     }
     fn is_link_operation(self) -> bool {
-        matches!(self, StatKind::Type | StatKind::IsLink | StatKind::Lperms)
+        matches!(self, StatKind::Type | StatKind::IsLink)
     }
 }
 
@@ -1576,7 +1573,7 @@ fn read_line_ex(vm: &mut Vm, o: &ZObj, silent: bool) -> bool {
         let eof = with_fs(o, |d| {
             free_line(d);
             d.stream.is_some() && {
-                let mut s = stream_mut(vm, d);
+                let s = stream_mut(vm, d);
                 s.as_ref().map(|s| s.at_eof()).unwrap_or(true)
             }
         })
@@ -2109,7 +2106,8 @@ fn file_fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
-    let (mut delim, mut encl, esc) = with_fs(&o, |d| (d.delimiter, d.enclosure, d.escape)).unwrap();
+    let (mut delim, mut encl, _esc) =
+        with_fs(&o, |d| (d.delimiter, d.enclosure, d.escape)).unwrap();
     if has_arg(args, 0) && !matches!(arg(args, 0), Zval::Null) {
         let b = vm.zval_to_bytes_silent(&arg(args, 0));
         if b.len() != 1 {
@@ -2748,8 +2746,3 @@ pub static GLOB_ITERATOR: BuiltinClass = fs_class!("globiterator", GLOB_METHODS,
 pub static SPL_FILE_OBJECT: BuiltinClass = fs_class!("splfileobject", FILE_METHODS, create_file);
 pub static SPL_TEMP_FILE_OBJECT: BuiltinClass =
     fs_class!("spltempfileobject", TEMP_METHODS, create_file);
-
-/// True when the class uses the native filesystem iterator protocol.
-pub(crate) fn is_fs_object(o: &ZObj) -> bool {
-    is_fs(o)
-}

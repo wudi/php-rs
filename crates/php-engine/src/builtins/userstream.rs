@@ -265,7 +265,7 @@ impl UserStream {
                             if fd.is_none() {
                                 // cast.c:316: the recursive cast runs with
                                 // show_err, so its failure is reported too
-                                let label = s.stream_type.clone();
+                                let label = s.stream_type;
                                 let f = vm.current_function_name();
                                 vm.warn(format!(
                                     "{f}(): Cannot represent a stream of type {label} as a select()able descriptor"

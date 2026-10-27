@@ -389,15 +389,14 @@ pub fn register(vm: &mut Vm) {
         ("PHP_CONFIG_FILE_SCAN_DIR", "/etc/php/8.5/cli/conf.d"),
         ("PHP_MANDIR", "/usr/share/man"),
         ("PHP_BUILD_DATE", "Sep 24 2026 14:40:52"),
-        ("PCRE_VERSION", "10.46 2025-08-27"),
+        // PCRE_* is live-queried from the linked pcre2 in pcre::register, which
+        // runs after this table (constants are first-wins)
         ("ICONV_IMPL", "libiconv"),
         ("ICONV_VERSION", "1.11"),
     ];
     for (n, v) in strs {
         def(vm, n, Zval::from(*v));
     }
-    def(vm, "PCRE_VERSION_MAJOR", Zval::Long(10));
-    def(vm, "PCRE_VERSION_MINOR", Zval::Long(46));
     def(vm, "PCRE_JIT_SUPPORT", Zval::Bool(true));
     def(vm, "ICONV_MIME_DECODE_STRICT", Zval::Long(1));
     def(vm, "ICONV_MIME_DECODE_CONTINUE_ON_ERROR", Zval::Long(2));
@@ -432,7 +431,14 @@ pub fn lazy_constant(vm: &mut Vm, name: &[u8]) -> Option<Zval> {
         let (file, _) = vm.current_location();
         return vm.halt_offsets.get(&file).map(|o| Zval::Long(*o as i64));
     }
-    None
+    // `zend_get_special_const`: true/false/null resolve case-insensitively
+    // even though only `TRUE`/`FALSE`/`NULL` are registered
+    match name.len() {
+        4 if name.eq_ignore_ascii_case(b"true") => Some(Zval::Bool(true)),
+        4 if name.eq_ignore_ascii_case(b"null") => Some(Zval::Null),
+        5 if name.eq_ignore_ascii_case(b"false") => Some(Zval::Bool(false)),
+        _ => None,
+    }
 }
 
 fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -457,7 +463,7 @@ fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     {
         let mut m = b"Constant ".to_vec();
         m.extend_from_slice(&name);
-        m.extend_from_slice(b" already defined");
+        m.extend_from_slice(b" already defined, this will be an error in PHP 9");
         let (f, l) = vm.current_location();
         vm.error_at_bytes(crate::vm::E::WARNING, &m, f, l);
         return Zval::Bool(false);
@@ -525,18 +531,28 @@ fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn get_defined_constants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let categorize = has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0));
     let mut all = crate::array::ZArray::new();
+    let mut core = crate::array::ZArray::new();
     let mut user = crate::array::ZArray::new();
+    let mut session = crate::array::ZArray::new();
     for k in &vm.constant_order {
         if let Some(c) = vm.constants.get(k) {
             all.set(crate::array::Key::Str(k.clone()), c.value.clone());
             if !c.internal {
                 user.set(crate::array::Key::Str(k.clone()), c.value.clone());
+            } else if k.as_bytes() == b"SID" {
+                // zend_constant.module_number: SID belongs to ext/session, not Core
+                session.set(crate::array::Key::Str(k.clone()), c.value.clone());
+            } else {
+                core.set(crate::array::Key::Str(k.clone()), c.value.clone());
             }
         }
     }
     if categorize {
         let mut out = crate::array::ZArray::new();
-        out.set(crate::array::Key::from("Core"), Zval::arr(all));
+        out.set(crate::array::Key::from("Core"), Zval::arr(core));
+        if !session.is_empty() {
+            out.set(crate::array::Key::from("session"), Zval::arr(session));
+        }
         if !user.is_empty() {
             out.set(crate::array::Key::from("user"), Zval::arr(user));
         }

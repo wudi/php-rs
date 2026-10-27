@@ -584,7 +584,7 @@ fn has_dimension_in(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool, exists: bool) 
         return false;
     };
     match store_get(o, &key) {
-        Some(v) if exists => true,
+        Some(_v) if exists => true,
         Some(v) if empty => !crate::vm::ops::truthy(&v.deref()),
         Some(v) => !v.deref().is_null(),
         None => empty,
@@ -683,7 +683,7 @@ pub(crate) fn read_dim_w(
     match store(o) {
         Store::Arr(owner, a) => {
             let mut arr = (*a).clone();
-            let v = match arr.get(&key) {
+            let _v = match arr.get(&key) {
                 Some(v) => v.clone(),
                 None => {
                     // only BP_VAR_RW warns; BP_VAR_W creates the slot quietly

@@ -90,13 +90,13 @@ impl Vm {
                 if m & mask::STRING != 0 {
                     return true;
                 }
-                m & mask::CALLABLE != 0 && self.is_callable(v, None)
+                m & mask::CALLABLE != 0 && self.is_callable_ex(v, None, true)
             }
             Zval::Arr(_) => {
                 if m & mask::ARRAY != 0 {
                     return true;
                 }
-                m & mask::CALLABLE != 0 && self.is_callable(v, None)
+                m & mask::CALLABLE != 0 && self.is_callable_ex(v, None, true)
             }
             Zval::Resource(_) => m & mask::RESOURCE != 0,
             Zval::Ref(r) => {
@@ -214,7 +214,7 @@ impl Vm {
 
     /// `zend_parse_arg_long_weak`: Some(Some(l)) ok, Some(None) not
     /// convertible, None exception.
-    fn parse_arg_long_weak(&mut self, v: &Zval) -> Option<Option<i64>> {
+    pub(crate) fn parse_arg_long_weak(&mut self, v: &Zval) -> Option<Option<i64>> {
         Some(match v {
             Zval::Double(d) => {
                 if d.is_nan() || !fits_long(*d) {

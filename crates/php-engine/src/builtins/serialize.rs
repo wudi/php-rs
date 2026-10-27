@@ -245,6 +245,10 @@ fn ser_intern(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval, st: &RefCell<SerState>) 
     if vm.exception.is_some() {
         return;
     }
+    // var.c:1076 `php_serialize_check_stack_limit`
+    if vm.stack_overflow() {
+        return;
+    }
     let already = add_var_hash(st, v);
     if already != 0 {
         if already == -1 {
@@ -527,7 +531,7 @@ fn sleep_props(vm: &mut Vm, o: &ZObj, names: &Rc<ZArray>) -> Option<Vec<(ZStr, Z
 /// Serialize several values into one buffer sharing a var_hash
 /// (`PHP_VAR_SERIALIZE_INIT` .. `DESTROY`), as SPL's `serialize()` does.
 pub fn serialize_seq(vm: &mut Vm, f: impl FnOnce(&mut Vm, &mut Vec<u8>)) -> ZStr {
-    let st = ser_init(vm);
+    let _st = ser_init(vm);
     let mut buf = Vec::new();
     f(vm, &mut buf);
     ser_destroy(vm);
@@ -562,6 +566,10 @@ impl SeqUnser {
         self.p
     }
 
+    pub fn set_pos(&mut self, p: usize) {
+        self.p = p;
+    }
+
     pub fn peek(&self) -> u8 {
         self.byte_at(self.p)
     }
@@ -574,8 +582,10 @@ impl SeqUnser {
         self.p += 1;
     }
 
-    /// One value; `None` on a parse error (cursor left where it stopped).
-    pub fn value(&mut self, vm: &mut Vm) -> Option<Zval> {
+    /// One value, its internal cells unresolved; `None` on a parse error
+    /// (cursor left where it stopped). ext/session stores this and fixes the
+    /// whole `$_SESSION` once the last value is in.
+    pub fn value_raw(&mut self, vm: &mut Vm) -> Option<Zval> {
         let parser = Parser {
             buf: &self.buf,
             max: self.buf.len(),
@@ -585,9 +595,20 @@ impl SeqUnser {
         if !parser.unser(vm, &mut self.p, &root) {
             return None;
         }
-        let mut v = Zval::Ref(root);
+        Some(Zval::Ref(root))
+    }
+
+    pub fn value(&mut self, vm: &mut Vm) -> Option<Zval> {
+        let mut v = self.value_raw(vm)?;
         Fixup::new(&self.st).fix(&mut v);
         Some(v.unref())
+    }
+
+    /// Resolve the internal cells of a value that several `value_raw` calls
+    /// filled in: a later `R:` can turn an earlier value into a real
+    /// reference, so ext/session fixes `$_SESSION` once, at the end.
+    pub fn fix_now(&self, v: &mut Zval) {
+        Fixup::new(&self.st).fix(v);
     }
 
     /// Release the context: runs the delayed `__wakeup`/`__unserialize` calls.
@@ -1347,6 +1368,8 @@ impl<'a> Parser<'a> {
                     return self.finish_nested(p);
                 }
                 let mut arr = ZArray::with_capacity(elements as usize);
+                // var_unserializer.re: `zend_hash_real_init_mixed`
+                arr.make_hash();
                 let ok = self.nested_array(vm, p, &mut arr, elements);
                 rval.set(Zval::arr(arr));
                 if !ok {

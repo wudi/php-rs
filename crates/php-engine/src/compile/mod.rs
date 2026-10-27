@@ -172,7 +172,6 @@ pub(crate) struct ClassCtx {
     pub is_trait: bool,
     pub is_interface: bool,
     pub has_parent: bool,
-    pub is_enum: bool,
 }
 
 /// Per-function compilation state (`CG(context)` + active op array).
@@ -204,13 +203,10 @@ pub(crate) struct FnCtx {
     pub return_type: Option<TypeDecl>,
     /// function name for __FUNCTION__ / __METHOD__
     pub fn_name: ZStr,
-    /// variables an arrow fn captures from its parent (auto-use)
-    pub arrow_uses: Vec<ZStr>,
     pub in_finally: u32,
     /// try nesting index for FAST_RET's outer try
     pub cur_try: Option<u32>,
     pub line_start: u32,
-    pub is_static_closure: bool,
     /// `CG(context).has_assigned_to_http_response_header`: a write or a
     /// parameter of that name silences the read deprecation
     pub has_assigned_to_http_response_header: bool,
@@ -250,11 +246,9 @@ impl FnCtx {
             has_return_type: false,
             return_type: None,
             fn_name,
-            arrow_uses: Vec::new(),
             in_finally: 0,
             cur_try: None,
             line_start: line,
-            is_static_closure: false,
             has_assigned_to_http_response_header: false,
         }
     }
@@ -263,7 +257,6 @@ impl FnCtx {
 pub struct Compiler<'e> {
     pub(crate) env: &'e dyn CompileEnv,
     pub(crate) filename: ZStr,
-    pub(crate) src: &'e [u8],
     pub(crate) ns: Option<ZStr>,
     /// lowercase alias → name
     pub(crate) use_class: HashMap<Vec<u8>, ZStr>,
@@ -279,8 +272,6 @@ pub struct Compiler<'e> {
     /// lowercase names of classes early-bound in this compilation
     pub(crate) bound_classes: Vec<Vec<u8>>,
     pub(crate) declared_fns: Vec<Vec<u8>>,
-    pub(crate) closure_counter: u32,
-    pub(crate) anon_counter: u32,
     pub(crate) halt_offset: Option<usize>,
     /// nesting of function bodies (top-level statements are at depth 0)
     pub(crate) stmt_depth: u32,
@@ -304,6 +295,8 @@ pub struct Compiler<'e> {
     /// the next statement is a direct child of the file's statement list and
     /// every earlier one is a declare (`zend_is_first_statement`)
     pub(crate) encoding_first: bool,
+    /// `FC(declarables).ticks`: emit a Ticks op after each statement
+    pub(crate) ticks: i64,
 }
 
 thread_local! {
@@ -354,11 +347,10 @@ const RESERVED_CLASS_NAMES: &[&str] = &[
 ];
 
 impl<'e> Compiler<'e> {
-    pub fn new(env: &'e dyn CompileEnv, filename: &[u8], src: &'e [u8]) -> Compiler<'e> {
+    pub fn new(env: &'e dyn CompileEnv, filename: &[u8]) -> Compiler<'e> {
         Compiler {
             env,
             filename: ZStr::from_slice(filename),
-            src,
             ns: None,
             use_class: HashMap::new(),
             use_fn: HashMap::new(),
@@ -371,8 +363,6 @@ impl<'e> Compiler<'e> {
             hoisted_classes: Vec::new(),
             bound_classes: Vec::new(),
             declared_fns: Vec::new(),
-            closure_counter: 0,
-            anon_counter: 0,
             halt_offset: None,
             stmt_depth: 0,
             seen_non_declare: false,
@@ -387,6 +377,7 @@ impl<'e> Compiler<'e> {
             cur_class_props: Vec::new(),
             cur_method_abstract: false,
             encoding_first: false,
+            ticks: 0,
         }
     }
 
@@ -497,6 +488,12 @@ impl<'e> Compiler<'e> {
             if let Some(&i) = f.lit_map.get(&k) {
                 return Operand::Const(i);
             }
+            // a literal string is interned: it has no refcount even when
+            // several op arrays share it (Z_REFCOUNTED_P is false)
+            let v = match v {
+                Zval::Str(s) => Zval::Str(ZStr::interned(s.rc())),
+                v => v,
+            };
             let i = f.literals.len() as u32;
             f.literals.push(v);
             f.lit_map.insert(k, i);
@@ -534,6 +531,11 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn lookup_cv(&mut self, name: &[u8]) -> u32 {
+        // zend_compile_simple_var: a jit auto-global is created at the first
+        // reference, however the variable is used
+        if crate::compile::walk::is_auto_global(name) {
+            self.env.auto_global(name);
+        }
         let f = self.cur();
         if let Some(&i) = f.var_map.get(name) {
             return i;
@@ -601,7 +603,12 @@ impl<'e> Compiler<'e> {
             .vars
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.as_bytes() != b"GLOBALS" && walk::is_auto_global(v.as_bytes()))
+            .filter(|(_, v)| {
+                // $GLOBALS and $_SESSION are not CVs; they resolve through the global symbol table.
+                v.as_bytes() != b"GLOBALS"
+                    && v.as_bytes() != b"_SESSION"
+                    && walk::is_auto_global(v.as_bytes())
+            })
             .map(|(i, _)| i as u32)
             .collect();
         Ok(OpArray {
@@ -759,10 +766,6 @@ impl<'e> Compiler<'e> {
         self.class_ctx.last().map(|c| c.name.clone())
     }
 
-    pub(crate) fn in_class(&self) -> bool {
-        !self.class_ctx.is_empty()
-    }
-
     pub(crate) fn compile_warning(&mut self, level: i64, msg: impl Into<String>, line: u32) {
         self.warnings.push((level, msg.into(), line));
     }
@@ -773,10 +776,12 @@ pub fn compile(
     env: &dyn CompileEnv,
     prog: &Program,
     filename: &[u8],
-    src: &[u8],
+    // the source text itself is only needed by the lexer stage; compile() keeps
+    // the parameter for API symmetry with the caller's read of the file
+    _src: &[u8],
     is_eval: bool,
 ) -> CResult<(CompiledFile, Vec<(i64, String, u32)>)> {
-    let mut c = Compiler::new(env, filename, src);
+    let mut c = Compiler::new(env, filename);
     c.is_eval = is_eval;
     c.compile_file(prog)
 }

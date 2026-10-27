@@ -3,8 +3,21 @@
 use php_ast::{Expr, ExprKind, Name, NameKind, Stmt, StmtKind, UseKind};
 
 use super::{CResult, Compiler, FnKind, LoopJumps, LoopVar, err};
-use crate::opcode::{Opcode, Operand, TryCatch};
+use crate::opcode::{Opcode, Operand, TryCatch, path_base};
 use crate::zval::{ZStr, Zval};
+
+/// `zend_is_unticked_stmt`: statements that get no TICKS after them.
+fn is_unticked_stmt(k: &StmtKind) -> bool {
+    matches!(
+        k,
+        StmtKind::Block(_)
+            | StmtKind::Label(_)
+            | StmtKind::Const(_)
+            | StmtKind::Use(_)
+            | StmtKind::Function(_)
+            | StmtKind::Class(_)
+    )
+}
 
 /// DoFcall ext flag: result unused (for #[\NoDiscard]).
 pub const RESULT_UNUSED: u32 = 1;
@@ -117,8 +130,29 @@ impl<'e> Compiler<'e> {
                 self.compile_namespace(name.as_ref(), body.as_deref(), s.line)
             }
             StmtKind::Block(b) if false => self.compile_top_stmts(b),
+            // `zend_compile_stmt` also handles top-level statements
             _ => self.compile_stmt(s),
         }
+    }
+
+    /// `zend_emit_tick`, including its "no two TICKS in a row" guard.
+    fn emit_tick(&mut self) {
+        if self
+            .cur()
+            .ops
+            .last()
+            .is_some_and(|o| o.code == Opcode::Ticks)
+        {
+            return;
+        }
+        let ext = self.ticks as u32;
+        self.emit_ext(
+            Opcode::Ticks,
+            Operand::Unused,
+            Operand::Unused,
+            Operand::Unused,
+            ext,
+        );
     }
 
     fn compile_namespace(
@@ -181,6 +215,15 @@ impl<'e> Compiler<'e> {
         if !matches!(s.kind, StmtKind::Declare(..)) {
             self.seen_non_declare = true;
         }
+        self.compile_stmt_inner(s, first)?;
+        // `zend_compile_stmt` tail: one TICKS per ticked statement
+        if self.ticks > 0 && !is_unticked_stmt(&s.kind) {
+            self.emit_tick();
+        }
+        Ok(())
+    }
+
+    fn compile_stmt_inner(&mut self, s: &Stmt, first: bool) -> CResult<()> {
         match &s.kind {
             StmtKind::Expr(e) => self.compile_expr_stmt(e),
             StmtKind::Echo(es) => {
@@ -438,6 +481,8 @@ impl<'e> Compiler<'e> {
         line: u32,
         first: bool,
     ) -> CResult<()> {
+        // `zend_compile_declare`: FC(declarables) is saved, restored after a body
+        let orig_ticks = self.ticks;
         for it in items {
             let name = it.name.to_ascii_lowercase();
             match name.as_slice() {
@@ -465,6 +510,9 @@ impl<'e> Compiler<'e> {
                 b"ticks" => {
                     if !matches!(it.value.kind, ExprKind::Int(_)) {
                         return err("declare(ticks) value must be a literal", line);
+                    }
+                    if let ExprKind::Int(n) = it.value.kind {
+                        self.ticks = n;
                     }
                 }
                 b"encoding" => {
@@ -499,6 +547,7 @@ impl<'e> Compiler<'e> {
         }
         if let Some(b) = body {
             self.compile_stmts(b)?;
+            self.ticks = orig_ticks;
         }
         Ok(())
     }
@@ -806,6 +855,14 @@ impl<'e> Compiler<'e> {
         self.cur().loops.last_mut().unwrap().is_switch = true;
         let mut case_jumps = Vec::new();
         for c in cases {
+            if c.semicolon {
+                self.line = c.line;
+                self.compile_warning(
+                    crate::vm::errors::E::DEPRECATED,
+                    "Case statements followed by a semicolon (;) are deprecated, use a colon (:) instead",
+                    c.line,
+                );
+            }
             if let Some(cond) = &c.cond {
                 self.line = cond.line;
                 let v = self.compile_expr(cond)?;
@@ -1122,6 +1179,21 @@ impl<'e> Compiler<'e> {
                     if name == b"this" {
                         return err("Cannot use $this as global variable", v.line);
                     }
+                    if name == b"_SESSION" {
+                        // no CV to bind: create the global itself (FETCH_W + ASSIGN_REF)
+                        let n = self.lit_str(name);
+                        self.emit_ext(
+                            Opcode::PathBegin,
+                            n,
+                            Operand::Unused,
+                            Operand::Unused,
+                            path_base::GLOBAL,
+                        );
+                        let t = self.new_tmp();
+                        self.emit(Opcode::MakeRef, Operand::Path, Operand::Unused, t);
+                        self.emit(Opcode::Free, t, Operand::Unused, Operand::Unused);
+                        continue;
+                    }
                     let cv = self.var_read(name, v.line);
                     let n = self.lit_str(name);
                     self.emit(Opcode::BindGlobal, Operand::Cv(cv), n, Operand::Unused);
@@ -1335,6 +1407,12 @@ impl<'e> Compiler<'e> {
             ExprKind::Var(n) => {
                 if n == b"this" {
                     return err("Cannot unset $this", v.line);
+                }
+                if n == b"_SESSION" {
+                    // auto-global: UNSET_VAR on the global symbol table
+                    let lit = self.lit_str(n);
+                    self.emit_ext(Opcode::UnsetVar, lit, Operand::Unused, Operand::Unused, 1);
+                    return Ok(());
                 }
                 let cv = self.lookup_cv(n);
                 self.emit(

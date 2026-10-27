@@ -294,25 +294,6 @@ fn jis0208(row: u32, cell: u32) -> u32 {
     }
 }
 
-fn sjis_pair(lead: u8, trail: u8) -> u32 {
-    let off = if lead <= 0x9F {
-        lead as u32 - 0x81
-    } else {
-        lead as u32 - 0xC1
-    };
-    let row = off * 2 + 0x21;
-    if trail >= 0x9F {
-        jis0208(row + 1, trail as u32 - 0x9F + 0x21)
-    } else {
-        let c = if trail < 0x7F {
-            trail as u32 - 0x40
-        } else {
-            trail as u32 - 0x41
-        };
-        jis0208(row, c + 0x21)
-    }
-}
-
 fn halfwidth(c: u32) -> bool {
     (0xFF61..=0xFF9F).contains(&c)
 }
@@ -800,7 +781,7 @@ fn sjis_units(s: &[u8], mac: bool) -> Vec<Unit> {
 fn sjismac_units(s: &[u8]) -> Vec<Unit> {
     let mut out = Vec::new();
     let mut i = 0;
-    let mut push = |out: &mut Vec<Unit>, cp: u32, start: usize, len: usize| {
+    let push = |out: &mut Vec<Unit>, cp: u32, start: usize, len: usize| {
         out.push(Unit { cp, start, len });
     };
     while i < s.len() {
@@ -1221,7 +1202,7 @@ fn sjis_mobile_units(s: &[u8], kind: Kind) -> Vec<Unit> {
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
-        let mut push = |out: &mut Vec<Unit>, cp: u32, start: usize, len: usize| {
+        let push = |out: &mut Vec<Unit>, cp: u32, start: usize, len: usize| {
             out.push(Unit { cp, start, len });
         };
         if c == 0x1B && kind == Kind::SjisSb {
@@ -2436,7 +2417,6 @@ fn check_utf7(s: &[u8], imap: bool) -> bool {
                     if imap {
                         return false;
                     }
-                    base64 = true;
                     return !surrogate;
                 }
                 let n = utf7_b64(s[p], imap);
@@ -2727,7 +2707,6 @@ fn iso2022jp2004_units(s: &[u8]) -> Vec<Unit> {
                     start,
                     len: 1,
                 });
-                p = e;
                 break;
             }
             let c2 = s[p];
@@ -2909,7 +2888,6 @@ fn iso2022jpms_units(s: &[u8]) -> Vec<Unit> {
                     start,
                     len: 1,
                 });
-                p = e;
                 break;
             }
             let c2 = s[p];
@@ -3050,7 +3028,6 @@ fn kddi_units(s: &[u8]) -> Vec<Unit> {
         p += 1;
         if c == 0x1B {
             if e - p < 2 {
-                p = e;
                 out.push(Unit {
                     cp: BAD,
                     start,
@@ -3143,7 +3120,7 @@ fn kddi_units(s: &[u8]) -> Vec<Unit> {
                         _ => 0,
                     };
                 }
-                let mut snd = 0;
+                let snd;
                 if (84 * 94..91 * 94).contains(&idx) {
                     idx += 22 * 94;
                     let (a, b) = kddi2unicode(idx as u32);
@@ -4324,7 +4301,7 @@ const HAN2ZEN_GLUE: u32 = 0x10000;
 /// `mb_convert_kana_codepoint`: returns the converted codepoint, whether
 /// `next` was consumed, and an optional second output codepoint.
 fn convert_kana_codepoint(c: u32, next: u32, mode: u32) -> (u32, bool, u32) {
-    let (mut second, mut consumed) = (0, false);
+    let (mut second, consumed) = (0, false);
     let half = (0xFF61..=0xFF9F).contains(&c);
     if mode & HAN2ZEN_ALL != 0
         && (0x21..=0x7D).contains(&c)
@@ -10983,30 +10960,6 @@ fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Ve
         }
         _ => false,
     }
-}
-
-/// the converted copy of a string or array value, `None` for other types
-fn convert_value(vm: &mut Vm, v: &Zval, from: Enc, to: Enc, seen: &mut Vec<usize>) -> Option<Zval> {
-    match v {
-        Zval::Str(s) => Some(Zval::Str(out_zstr(to, convert(vm, from, to, s.as_bytes())))),
-        Zval::Arr(a) => Some(Zval::arr(convert_arr(vm, a, from, to, seen))),
-        _ => None,
-    }
-}
-
-fn convert_arr(
-    vm: &mut Vm,
-    a: &std::rc::Rc<ZArray>,
-    from: Enc,
-    to: Enc,
-    seen: &mut Vec<usize>,
-) -> ZArray {
-    let mut out = ZArray::new();
-    for (k, v) in a.iter() {
-        let v = convert_value(vm, v, from, to, seen).unwrap_or_else(|| v.clone());
-        out.set(k.clone(), v);
-    }
-    out
 }
 
 /// `mb_convert_variables`

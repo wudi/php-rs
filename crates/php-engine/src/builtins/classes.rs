@@ -110,6 +110,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::zlib::INFLATE_CONTEXT,
     &super::zlib::DEFLATE_CONTEXT,
     &super::bcmath::NUMBER,
+    &super::session::SESSION_HANDLER,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -346,6 +347,9 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
     if super::bcmath::number_unset_property(vm, o, name) {
         return true;
     }
+    if super::datetime::period_unset(vm, o, name) {
+        return true;
+    }
     super::spl_array::unset_property(vm, o, name).is_some()
 }
 
@@ -358,6 +362,10 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
     if super::datetime::read_property(vm, o, name).is_some() {
         return Some(true);
     }
+    // an uninitialised DatePeriod still reports its internal properties
+    if super::datetime::is_period_obj(o) && super::datetime::period_internal_prop(name.as_bytes()) {
+        return Some(true);
+    }
     super::spl_array::has_property(vm, o, name, false, true)
 }
 
@@ -367,11 +375,15 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
     }
     // date_interval_has_property / date_period_has_property read the property
     // first and fall back to the std handler
+    if let Some(set) = super::datetime::period_isset(vm, o, _name) {
+        // the hook answers "is set" for isset() and "is empty" for empty()
+        return Some(if _empty { !set } else { set });
+    }
     if let Some(v) = super::datetime::read_property(vm, o, _name) {
         if !_empty {
             return Some(!v.deref().is_null());
         }
-        return Some(crate::vm::ops::truthy(&v));
+        return Some(!crate::vm::ops::truthy(&v));
     }
     if let Some(r) = super::spl_array::has_property(vm, o, _name, _empty, false) {
         return Some(r);

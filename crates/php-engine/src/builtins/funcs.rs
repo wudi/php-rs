@@ -14,43 +14,47 @@ use crate::vm::generator::GenState;
 use crate::zval::{ZStr, Zval};
 
 fn func_get_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let fi = vm.caller_frame_idx();
-    if vm.frames[fi].flags & crate::vm::fflags::MAIN != 0 || vm.frames[fi].func.name.is_empty() {
+    let ex = vm.caller_frame();
+    if ex.is_some_and(|fi| vm.caller_is_code_frame(fi)) {
         vm.plain_error("func_get_args() cannot be called from the global scope");
         return Zval::Null;
     }
     if vm.forbid_dynamic_call() {
         return Zval::Null;
     }
-    Zval::arr(vm.frame_args(fi))
+    match ex {
+        Some(fi) => Zval::arr(vm.frame_args(fi)),
+        None => Zval::new_arr(),
+    }
 }
 
 fn func_num_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let fi = vm.caller_frame_idx();
-    if vm.frames[fi].flags & crate::vm::fflags::MAIN != 0 || vm.frames[fi].func.name.is_empty() {
+    let ex = vm.caller_frame();
+    if ex.is_some_and(|fi| vm.caller_is_code_frame(fi)) {
         vm.plain_error("func_num_args() must be called from a function context");
         return Zval::Null;
     }
     if vm.forbid_dynamic_call() {
         return Zval::Long(-1);
     }
-    Zval::Long(vm.frames[fi].num_args as i64)
+    Zval::Long(ex.map_or(-1, |fi| vm.frames[fi].num_args as i64))
 }
 
 fn func_get_arg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let fi = vm.caller_frame_idx();
-    if vm.frames[fi].flags & crate::vm::fflags::MAIN != 0 || vm.frames[fi].func.name.is_empty() {
+    let n = crate::vm::ops::to_long(&arg(args, 0));
+    if n < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    let ex = vm.caller_frame();
+    if ex.is_some_and(|fi| vm.caller_is_code_frame(fi)) {
         vm.plain_error("func_get_arg() cannot be called from the global scope");
         return Zval::Null;
     }
     if vm.forbid_dynamic_call() {
         return Zval::Null;
     }
-    let n = crate::vm::ops::to_long(&arg(args, 0));
-    if n < 0 {
-        vm.arg_value_error(1, "must be greater than or equal to 0");
-        return Zval::Null;
-    }
+    let Some(fi) = ex else { return Zval::Null };
     let all = vm.frame_args(fi);
     match all.get_int(n) {
         Some(v) => v.deref(),
@@ -115,11 +119,14 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
             if let Some(p) = crate::vm::calls::find_double_colon(&s) {
                 let cname = &s[..p];
                 // ZPP's is_callable() already ran the autoloaders
-                let Some(ce) = vm.find_class_noload(cname) else {
-                    return Some(format!(
-                        "class \"{}\" not found",
-                        String::from_utf8_lossy(cname)
-                    ));
+                let ce = match vm.callable_class_ex(&ZStr::from_slice(cname), true) {
+                    Some(ce) => ce,
+                    None => {
+                        return Some(format!(
+                            "class \"{}\" not found",
+                            String::from_utf8_lossy(cname)
+                        ));
+                    }
                 };
                 let mname = &s[p + 2..];
                 let lc = mname.to_ascii_lowercase();
@@ -166,10 +173,10 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                 return Some("array callback must have exactly two members".into());
             };
             // `zend_fcall_info_init` validates the class member first
-            let ce = match t.deref() {
-                Zval::Obj(o) => o.ce().clone(),
-                Zval::Str(cn) => match vm.find_class_noload(&cn) {
-                    Some(c) => c,
+            let (obj_ce, ce) = match t.deref() {
+                Zval::Obj(o) => (Some(o.ce().clone()), o.ce().clone()),
+                Zval::Str(cn) => match vm.callable_class_ex(&cn, true) {
+                    Some(c) => (None, c),
                     None => {
                         return Some(format!("class \"{}\" not found", cn.to_string_lossy()));
                     }
@@ -178,6 +185,28 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
             };
             let Zval::Str(mname) = m.deref() else {
                 return Some("second array member is not a valid method".into());
+            };
+            // `["Class", "Parent::method"]`: the member names its own class,
+            // relative to the first member, which must be a subclass of it
+            // (`zend_is_callable_check_func`, zend_API.c:3919)
+            let (ce, mname) = match crate::vm::calls::find_double_colon(&mname) {
+                Some(p) => {
+                    let cname = ZStr::from_slice(&mname[..p]);
+                    let Some(c) =
+                        vm.callable_class_in(&cname, true, Some(ce.clone()), vm.caller_frame_idx())
+                    else {
+                        return Some(format!("class \"{}\" not found", cname.to_string_lossy()));
+                    };
+                    if !ce.instance_of(&c) {
+                        return Some(format!(
+                            "class {} is not a subclass of {}",
+                            ce.name.to_string_lossy(),
+                            c.name.to_string_lossy()
+                        ));
+                    }
+                    (c, ZStr::from_slice(&mname[p + 2..]))
+                }
+                None => (ce, mname),
             };
             let lc = mname.to_ascii_lowercase();
             let scope = vm.scope_of(vm.caller_frame_idx());
@@ -202,13 +231,11 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                     f.name.to_string_lossy()
                 )),
                 // an object first member makes the call an instance call
-                Some(f) if f.flags & acc::STATIC == 0 && !matches!(t.deref(), Zval::Obj(_)) => {
-                    Some(format!(
-                        "non-static method {}::{}() cannot be called statically",
-                        ce.name.to_string_lossy(),
-                        f.name.to_string_lossy()
-                    ))
-                }
+                Some(f) if f.flags & acc::STATIC == 0 && obj_ce.is_none() => Some(format!(
+                    "non-static method {}::{}() cannot be called statically",
+                    ce.name.to_string_lossy(),
+                    f.name.to_string_lossy()
+                )),
                 Some(_) => None,
             }
         }
@@ -238,6 +265,12 @@ fn call_user_func_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn forward_static_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // basic_functions.c:1536: the caller must be inside a class scope
+    let caller_scope = vm.frames[vm.caller_frame_idx()].scope.is_some();
+    if vm.this().is_none() && !caller_scope {
+        vm.plain_error("Cannot call forward_static_call() when no class scope is active");
+        return Zval::Null;
+    }
     call_user_func(vm, args)
 }
 
@@ -277,7 +310,7 @@ fn get_defined_vars(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 // ---- Closure -------------------------------------------------------------------------------------------
 
 /// Closure debug info: name/file/line (+ static, this, parameter).
-pub fn closure_debug_info(vm: &mut Vm, o: &ZObj) -> ZArray {
+pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
     let mut a = ZArray::new();
     let info = Vm::closure_data(o, |c| {
         (

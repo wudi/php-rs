@@ -71,7 +71,7 @@ fn fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let enclosure = e.unwrap_or(b'"');
-    let Some(escape) = None_or_escape(vm, args, 4) else {
+    let Some(escape) = none_or_escape(vm, args, 4) else {
         return Zval::Bool(false);
     };
     // file.c:1799: null or 0 means "no limit"; any other negative throws.
@@ -113,7 +113,7 @@ fn arg2(args: &[Zval], i: usize) -> Option<Zval> {
     args.get(i).filter(|v| !v.is_undef()).map(|v| v.deref())
 }
 
-fn None_or_escape(vm: &mut Vm, args: &mut [Zval], i: usize) -> Option<i32> {
+fn none_or_escape(vm: &mut Vm, args: &mut [Zval], i: usize) -> Option<i32> {
     let e = handle_escape(vm, arg2(args, i), i + 1);
     (e != ESCAPE_ERROR).then_some(e)
 }

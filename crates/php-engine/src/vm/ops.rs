@@ -290,7 +290,7 @@ unsafe fn truthy_vm(v: &Zval, _vm: *mut Vm) -> bool {
             }
         }
         Zval::Resource(_) => true,
-        Zval::Ref(r) => truthy_vm(&r.borrow(), _vm),
+        Zval::Ref(r) => unsafe { truthy_vm(&r.borrow(), _vm) },
     }
 }
 
@@ -529,18 +529,11 @@ impl Vm {
                 Some(NumInfo {
                     num: Num::Long(l), ..
                 }) => l,
+                // zval_get_long_func: a string float saturates silently
                 Some(NumInfo {
                     num: Num::Double(d),
                     ..
-                }) => {
-                    if !d.is_finite() || !fits_long(d) {
-                        self.warn(format!(
-                            "The float-string \"{}\" is not representable as an int, cast occurred",
-                            String::from_utf8_lossy(s)
-                        ));
-                    }
-                    dval_to_lval_cap(d)
-                }
+                }) => dval_to_lval_cap(d),
             },
             Zval::Obj(o) => {
                 // cast_object(_IS_NUMBER): a _IS_BOOL-only hook (bcmath) means
@@ -818,22 +811,6 @@ impl Vm {
                     Opcode::Pow => self.arith(code, "**", a, b),
                     _ => unreachable!(),
                 }
-            }
-            Opcode::Mod => {
-                let Some(x) = self.to_int_operand(a, "%", a, b) else {
-                    return Undef;
-                };
-                let Some(y) = self.to_int_operand(b, "%", a, b) else {
-                    return Undef;
-                };
-                if y == 0 {
-                    self.throw_error("DivisionByZeroError", "Modulo by zero");
-                    return Undef;
-                }
-                if y == -1 {
-                    return Long(0);
-                }
-                Long(x % y)
             }
             Opcode::Sl | Opcode::Sr => {
                 let opname = if code == Opcode::Sl { "<<" } else { ">>" };
@@ -1383,8 +1360,12 @@ impl Vm {
                 v.clone()
             }
             Zval::Str(s) => {
+                // `increment_string` warns for every non-numeric string,
+                // alphanumeric or not (zend_operators.c:2624)
+                let deprecation =
+                    "Increment on non-numeric string is deprecated, use str_increment() instead";
                 if s.is_empty() {
-                    self.deprecated("Increment on non-alphanumeric string is deprecated");
+                    self.deprecated(deprecation);
                     return Zval::str("1");
                 }
                 match is_numeric_str(s, false) {
@@ -1399,9 +1380,7 @@ impl Vm {
                         ..
                     }) => Zval::Double(d + 1.0),
                     None => {
-                        if !s.iter().all(|c| c.is_ascii_alphanumeric()) {
-                            self.deprecated("Increment on non-alphanumeric string is deprecated");
-                        }
+                        self.deprecated(deprecation);
                         Zval::Str(ZStr::new(str_increment(s)))
                     }
                 }

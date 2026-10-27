@@ -168,6 +168,22 @@ fn free_errors(err: *mut tl::timelib_error_container) {
     }
 }
 
+/// `update_errors_warnings`: keep the last container that actually reported
+/// something; a clean parse clears it.
+fn update_errors_warnings(vm: &mut Vm, err: *mut tl::timelib_error_container) {
+    vm.ext.date_last_errors = None;
+    if err.is_null() {
+        return;
+    }
+    let e = unsafe { &*err };
+    if e.warning_count == 0 && e.error_count == 0 {
+        return;
+    }
+    let mut a = ZArray::new();
+    error_container(vm, &mut a, err);
+    vm.ext.date_last_errors = Some(a);
+}
+
 /// `timelib_strtotime` into an owned time plus its error container.
 fn strtotime(s: &[u8]) -> Option<(TimeBox, *mut tl::timelib_error_container)> {
     let mut err: *mut tl::timelib_error_container = std::ptr::null_mut();
@@ -186,7 +202,7 @@ fn default_timezone(vm: &Vm) -> Vec<u8> {
     vm.ext.date_timezone.clone()
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -215,15 +231,6 @@ pub struct TzRef {
 }
 
 impl TzRef {
-    fn id(name: &[u8]) -> TzRef {
-        TzRef {
-            kind: tl::TIMELIB_ZONETYPE_ID,
-            tzi: parse_tzfile(name, None),
-            offset: 0,
-            dst: 0,
-            abbr: Vec::new(),
-        }
-    }
     fn from_time(t: &tl::timelib_time) -> TzRef {
         TzRef {
             kind: t.zone_type as c_int,
@@ -329,13 +336,14 @@ fn create_interval(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
 }
 
 fn create_period_data() -> PeriodData {
+    // date_object_new_period() leaves the struct zeroed until __construct
     PeriodData {
         start: None,
         current: None,
         end: None,
         interval: None,
         recurrences: 0,
-        include_start_date: true,
+        include_start_date: false,
         include_end_date: false,
         start_ce: None,
     }
@@ -363,7 +371,7 @@ fn initialize_date(
     time_str: Option<&[u8]>,
     format: Option<&[u8]>,
     timezone: Option<&ZObj>,
-    ctor: bool,
+    _ctor: bool,
 ) -> InitResult {
     let mut time_str = time_str.unwrap_or(b"").to_vec();
     if time_str.is_empty() && format.is_none() {
@@ -395,6 +403,7 @@ fn initialize_date(
         }
     };
 
+    update_errors_warnings(vm, err);
     let mut parsed = parsed;
     let had_error = err.is_null() || unsafe { (*err).error_count } > 0;
     if had_error {
@@ -413,7 +422,20 @@ fn initialize_date(
     free_errors(err);
 
     // the timezone `$timezone` names, else the parsed zone, else the default
-    let tz = timezone.and_then(|o| tz_object_zone(o));
+    let tz = match timezone {
+        Some(o) if is_tz(o) => {
+            let Some(z) = tz_object_zone(o) else {
+                // date_initialize_timezone's `default:` case
+                vm.throw_error(
+                    "Error",
+                    "The DateTimeZone object has not been correctly initialized by its constructor",
+                );
+                return InitResult::ParseError(Vec::new());
+            };
+            Some(z)
+        }
+        _ => timezone.and_then(tz_object_zone),
+    };
     let mut now = TimeBox::new();
     match &tz {
         Some(z) => apply_zone(&mut now, z),
@@ -649,8 +671,9 @@ pub(crate) fn date_format(fmt: &[u8], t: &tl::timelib_time, localtime: bool) -> 
                 out.push(if leap { b'1' } else { b'0' });
             }
             b'y' => out.extend_from_slice(format!("{:02}", y % 100).as_bytes()),
+            // php_date_llabs: wraps for INT64_MIN, so the sign is printed twice
             b'Y' => out.extend_from_slice(
-                format!("{}{:04}", if y < 0 { "-" } else { "" }, y.abs()).as_bytes(),
+                format!("{}{:04}", if y < 0 { "-" } else { "" }, y.unsigned_abs()).as_bytes(),
             ),
             b'x' => out.extend_from_slice(
                 format!(
@@ -662,12 +685,12 @@ pub(crate) fn date_format(fmt: &[u8], t: &tl::timelib_time, localtime: bool) -> 
                     } else {
                         ""
                     },
-                    y.abs()
+                    y.unsigned_abs()
                 )
                 .as_bytes(),
             ),
             b'X' => out.extend_from_slice(
-                format!("{}{:04}", if y < 0 { "-" } else { "+" }, y.abs()).as_bytes(),
+                format!("{}{:04}", if y < 0 { "-" } else { "+" }, y.unsigned_abs()).as_bytes(),
             ),
             b'a' => out.extend_from_slice(if h >= 12 { b"pm" } else { b"am" }),
             b'A' => out.extend_from_slice(if h >= 12 { b"PM" } else { b"AM" }),
@@ -838,7 +861,7 @@ fn instantiate_period_date(vm: &mut Vm, ce: &Option<Rc<ClassEntry>>) -> ZObj {
 
 fn period_props(p: &PeriodData, vm: &mut Vm) -> ZArray {
     let mut a = ZArray::new();
-    let mut mk = |t: &Option<TimeBox>, vm: &mut Vm| -> Zval {
+    let mk = |t: &Option<TimeBox>, vm: &mut Vm| -> Zval {
         match t {
             Some(t) => {
                 let o = instantiate_period_date(vm, &p.start_ce);
@@ -878,10 +901,6 @@ fn period_props(p: &PeriodData, vm: &mut Vm) -> ZArray {
 
 // ---- object handlers ---------------------------------------------------------
 
-fn lc(o: &ZObj) -> Vec<u8> {
-    o.ce().lcname.as_bytes().to_vec()
-}
-
 fn is_interval(o: &ZObj) -> bool {
     o.ce().is_subclass_of_name(b"dateinterval")
 }
@@ -896,7 +915,7 @@ fn is_tz(o: &ZObj) -> bool {
 
 /// `get_properties_for`: the debug/array/serialize view of a date object.
 pub fn object_properties(vm: &mut Vm, o: &ZObj) -> Option<ZArray> {
-    let mut a = date_properties(vm, o)?;
+    let a = date_properties(vm, o)?;
     // slots and dynamic properties come first, then the computed ones
     // (`zend_std_get_properties` before the fields the extension adds)
     let mut m = ZArray::new();
@@ -953,6 +972,34 @@ fn date_properties(vm: &mut Vm, o: &ZObj) -> Option<ZArray> {
             start_ce: p.start_ce.clone(),
         })?;
         return Some(period_props(&p, vm));
+    }
+    None
+}
+
+/// The native fields `get_object_vars()` sees: DateInterval and DatePeriod
+/// install a `get_properties` handler, DateTime and DateTimeZone do not.
+pub fn object_vars_props(vm: &mut Vm, o: &ZObj) -> Option<ZArray> {
+    if is_period(o) {
+        let p = o.native(|p: &mut PeriodData| PeriodData {
+            start: p.start.clone(),
+            current: p.current.clone(),
+            end: p.end.clone(),
+            interval: p.interval.clone(),
+            recurrences: p.recurrences,
+            include_start_date: p.include_start_date,
+            include_end_date: p.include_end_date,
+            start_ce: p.start_ce.clone(),
+        })?;
+        return p.start.is_some().then(|| period_props(&p, vm));
+    }
+    if is_interval(o) {
+        let d = o.native(|d: &mut IntervalData| IntervalData {
+            diff: d.diff.clone(),
+            from_string: d.from_string,
+            date_string: d.date_string.clone(),
+            wall: d.wall,
+        })?;
+        return d.diff.is_some().then(|| interval_props(&d));
     }
     None
 }
@@ -1102,7 +1149,7 @@ pub fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
         (true, true) => {
             let tx = x.native(|d: &mut DateData| d.time.clone()).flatten();
             let ty = y.native(|d: &mut DateData| d.time.clone()).flatten();
-            let (Some(mut tx), Some(mut ty)) = (tx, ty) else {
+            let (Some(tx), Some(ty)) = (tx, ty) else {
                 vm.throw_error(
                     "DateObjectError",
                     "Trying to compare an incomplete DateTime or DateTimeImmutable object",
@@ -1156,6 +1203,12 @@ pub fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
             };
             Some(if same { 0 } else { 1 })
         }
+        // `date_interval_compare_objects`: P1M and P30D have no defined order,
+        // so intervals are never comparable (ZEND_UNCOMPARABLE is 1)
+        (false, false) if is_interval(x) && is_interval(y) => {
+            vm.warn("Cannot compare DateInterval objects");
+            Some(1)
+        }
         _ => None,
     }
 }
@@ -1203,10 +1256,21 @@ fn this_date(vm: &mut Vm) -> Option<ZObj> {
 
 /// `DATE_CHECK_INITIALIZED`: an unconstructed object is a `DateObjectError`.
 /// `date_throw_uninitialized_error`: names the internal base class a user
-/// subclass failed to construct.
-fn uninitialized_error(vm: &mut Vm, o: &ZObj) {
-    let name = o.ce().name.to_string_lossy();
-    let mut parent = o.ce().parent.clone();
+/// subclass failed to construct. `declared` is the `date_ce_*` the call site
+/// checks against (e.g. `DateTimeInterface`), used when the object's own class
+/// is internal.
+fn uninitialized_error(vm: &mut Vm, o: &ZObj, declared: Option<&str>) {
+    let ce = o.ce();
+    let name = ce.name.to_string_lossy();
+    if ce.flags & crate::class::cflags::INTERNAL != 0 {
+        let name = declared.unwrap_or(&name);
+        vm.throw_error(
+            "DateObjectError",
+            format!("Object of type {name} has not been correctly initialized by calling parent::__construct() in its constructor"),
+        );
+        return;
+    }
+    let mut parent = ce.parent.clone();
     let mut base = None;
     while let Some(c) = parent {
         if c.flags & crate::class::cflags::INTERNAL != 0 {
@@ -1226,12 +1290,18 @@ fn uninitialized_error(vm: &mut Vm, o: &ZObj) {
 }
 
 fn check_date_init(vm: &mut Vm, o: &ZObj) -> Option<()> {
+    check_date_init_as(vm, o, None)
+}
+
+/// `DATE_CHECK_INITIALIZED(dateobj->time, ce)` where `ce` is the declared
+/// class the callee accepts; `None` keeps the object's own class name.
+fn check_date_init_as(vm: &mut Vm, o: &ZObj, declared: Option<&str>) -> Option<()> {
     if o.native(|d: &mut DateData| d.time.is_some())
         .unwrap_or(false)
     {
         return Some(());
     }
-    uninitialized_error(vm, o);
+    uninitialized_error(vm, o, declared);
     None
 }
 
@@ -1239,7 +1309,7 @@ fn check_tz_init(vm: &mut Vm, o: &ZObj) -> Option<()> {
     if o.native(|d: &mut TzData| d.zone.is_some()).unwrap_or(false) {
         return Some(());
     }
-    uninitialized_error(vm, o);
+    uninitialized_error(vm, o, Some("DateTimeZone"));
     None
 }
 
@@ -1249,17 +1319,8 @@ fn check_interval_init(vm: &mut Vm, o: &ZObj) -> Option<()> {
     {
         return Some(());
     }
-    uninitialized_error(vm, o);
+    uninitialized_error(vm, o, Some("DateInterval"));
     None
-}
-
-/// Run `f` with the object's time (cloned out, written back when mutable).
-fn with_date<R>(vm: &mut Vm, o: &ZObj, f: impl FnOnce(&mut Vm, &mut TimeBox) -> R) -> Option<R> {
-    check_date_init(vm, o)?;
-    let mut t = o.native(|d: &mut DateData| d.time.clone())??;
-    let r = f(vm, &mut t);
-    o.native(|d: &mut DateData| d.time = Some(t));
-    Some(r)
 }
 
 fn time_of(o: &ZObj) -> Option<TimeBox> {
@@ -1306,19 +1367,17 @@ fn called_class(vm: &Vm) -> Option<Rc<ClassEntry>> {
     vm.frames.last().and_then(|f| f.called_scope.clone())
 }
 
-fn new_date_of(vm: &mut Vm, ce: Option<Rc<ClassEntry>>, immutable: bool) -> ZObj {
+/// `object_init_ex(return_value, called class)`: an abstract subclass of a date
+/// class cannot be built by its static constructors.
+fn new_date_of(vm: &mut Vm, ce: Option<Rc<ClassEntry>>, immutable: bool) -> Option<ZObj> {
     match ce {
-        Some(ce) => vm.instantiate_raw(&ce),
-        None => instantiate_date(vm, immutable),
+        Some(ce) => vm.instantiate(&ce),
+        None => Some(instantiate_date(vm, immutable)),
     }
 }
 
 fn date_create_from_format_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     date_create_from_format_impl(vm, args, false)
-}
-
-fn date_create_from_format_immutable_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    date_create_from_format_impl(vm, args, true)
 }
 
 fn date_create_from_timestamp_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1329,7 +1388,9 @@ fn date_create_from_timestamp_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .map(|c| is_immutable(&c))
         .unwrap_or(false);
     let ce = called_class(vm);
-    let o = new_date_of(vm, ce, immutable);
+    let Some(o) = new_date_of(vm, ce, immutable) else {
+        return Zval::Null;
+    };
     set_from_timestamp(vm, &o, &arg(args, 0));
     Zval::Obj(o)
 }
@@ -1370,7 +1431,9 @@ fn date_create_from_other(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let t = time_of(&src);
     let ce = called_class(vm);
-    let o = new_date_of(vm, ce, immutable);
+    let Some(o) = new_date_of(vm, ce, immutable) else {
+        return Zval::Null;
+    };
     o.native(|d: &mut DateData| d.time = t);
     Zval::Obj(o)
 }
@@ -1459,7 +1522,11 @@ fn restore_custom_properties(vm: &mut Vm, o: &ZObj, a: &ZArray, is_internal: fn(
                     if class == b"*" {
                         (Some(o.ce().clone()), prop.to_vec())
                     } else {
-                        (class_or_none(vm, class), prop.to_vec())
+                        // `update_property`: an unknown private class is skipped
+                        let Some(c) = class_or_none(vm, class) else {
+                            continue;
+                        };
+                        (Some(c), prop.to_vec())
                     }
                 }
                 None => (None, raw.to_vec()),
@@ -1491,7 +1558,37 @@ fn interval_internal_prop(n: &[u8]) -> bool {
     )
 }
 
-fn period_internal_prop(n: &[u8]) -> bool {
+pub fn is_period_obj(o: &ZObj) -> bool {
+    is_period(o)
+}
+
+/// `date_period_has_property`: an uninitialised period has none of its
+/// internal properties set (they still exist).
+pub fn period_isset(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    let _ = vm;
+    if !is_period(o) || !period_internal_prop(name.as_bytes()) {
+        return None;
+    }
+    let started = o
+        .native(|d: &mut PeriodData| d.start.is_some())
+        .unwrap_or(false);
+    (!started).then_some(false)
+}
+
+/// `date_period_unset_property`: the internal properties are readonly.
+pub fn period_unset(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    if !is_period(o) || !period_internal_prop(name.as_bytes()) {
+        return false;
+    }
+    vm.plain_error(format!(
+        "Cannot unset {}::${}",
+        o.ce().name.to_string_lossy(),
+        name.to_string_lossy()
+    ));
+    true
+}
+
+pub fn period_internal_prop(n: &[u8]) -> bool {
     matches!(
         n,
         b"start"
@@ -1529,7 +1626,12 @@ fn date_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     if !initialize_from_hash(vm, &o, &a) {
-        let name = o.ce().name.to_string_lossy();
+        // the message names the internal base class, not the subclass
+        let name: &str = if is_immutable(&o.ce()) {
+            "DateTimeImmutable"
+        } else {
+            "DateTime"
+        };
         vm.throw_error(
             "Error",
             format!("Invalid serialization data for {name} object"),
@@ -1619,7 +1721,7 @@ fn date_get_timestamp(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let Some(mut t) = time_of(&o) else {
+    let Some(t) = time_of(&o) else {
         return Zval::Null;
     };
     if t.t().sse_uptodate == 0 {
@@ -1722,10 +1824,15 @@ fn date_modify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((tmp, err)) = strtotime(&modifier) else {
         return Zval::Null;
     };
+    update_errors_warnings(vm, err);
     if let Some((pos, ch, msg)) = first_error(err) {
         free_errors(err);
         let ch = if ch == 0 { b' ' } else { ch };
-        let mut m = b"DateTime::modify(): Failed to parse time string (".to_vec();
+        let mut m = format!(
+            "{}(): Failed to parse time string (",
+            vm.current_function_name()
+        )
+        .into_bytes();
         m.extend_from_slice(&modifier);
         m.extend_from_slice(format!(") at position {pos} (").as_bytes());
         m.push(ch);
@@ -1870,19 +1977,10 @@ fn date_add_sub(vm: &mut Vm, args: &mut [Zval], sub: bool) -> Zval {
         _ => false,
     };
     if sub && (rel.r().have_weekday_relative != 0 || rel.r().have_special_relative != 0) {
-        // DateTime::sub() turns this warning into a DateInvalidOperationException
         let msg = "Only non-special relative time specifications are supported for subtraction";
-        if is_immutable(&o.ce()) {
-            vm.throw_error(
-                "DateInvalidOperationException",
-                format!("DateTimeImmutable::sub(): {msg}"),
-            );
-        } else {
-            vm.throw_error(
-                "DateInvalidOperationException",
-                format!("DateTime::sub(): {msg}"),
-            );
-        }
+        // DateTime::sub()/DateTimeImmutable::sub() install EH_THROW
+        let name = vm.current_function_name();
+        vm.throw_error("DateInvalidOperationException", format!("{name}(): {msg}"));
         return Zval::Null;
     }
     let immutable = is_immutable(&o.ce());
@@ -1929,10 +2027,10 @@ fn date_diff(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let absolute = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
-    let Some(mut a) = time_of(&o) else {
+    let Some(a) = time_of(&o) else {
         return Zval::Null;
     };
-    let Some(mut b) = time_of(&other) else {
+    let Some(b) = time_of(&other) else {
         return Zval::Null;
     };
     let diff = unsafe { tl::timelib_diff(a.0, b.0) };
@@ -2333,6 +2431,12 @@ fn tz_get_transitions(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    transitions_of(vm, &o, args)
+}
+
+/// The zone object comes from `$this` or, procedurally, from argument #1.
+fn transitions_of(vm: &mut Vm, o: &ZObj, args: &[Zval]) -> Zval {
+    let o = o.clone();
     check_tz_init(vm, &o);
     if vm.exception.is_some() {
         return Zval::Null;
@@ -2365,7 +2469,7 @@ fn tz_get_transitions(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let abbrs = tz.timezone_abbr;
 
     let iso = |ts: i64| -> Vec<u8> {
-        let mut t = TimeBox::new();
+        let t = TimeBox::new();
         unsafe { tl::timelib_unixtime2gmt(t.0, ts) };
         let t = t.t();
         format!(
@@ -2603,23 +2707,23 @@ fn interval_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             });
             Zval::Null
         }
-        Err(()) => {
+        Err(what) => {
             vm.throw_error(
                 "DateMalformedIntervalStringException",
-                format!("Unknown or bad format ({})", String::from_utf8_lossy(&s)),
+                format!("{what} ({})", String::from_utf8_lossy(&s)),
             );
             Zval::Null
         }
     }
 }
 
-/// `date_interval_initialize`.
-fn interval_initialize(s: &[u8]) -> Result<RelBox, ()> {
+/// `date_interval_initialize`. The error is the exception message.
+fn interval_initialize(s: &[u8]) -> Result<RelBox, &'static str> {
     let (b, e, p, _r, err) = strtointerval(s);
     let had_error = err.is_null() || unsafe { (*err).error_count } > 0;
     if had_error {
         free_errors(err);
-        return Err(());
+        return Err("Unknown or bad format");
     }
     free_errors(err);
     if !p.is_null() {
@@ -2627,8 +2731,8 @@ fn interval_initialize(s: &[u8]) -> Result<RelBox, ()> {
     }
     match (!b.is_null()).then_some(b).zip((!e.is_null()).then_some(e)) {
         Some((b, e)) => {
-            let mut b = TimeBox::from_raw(b);
-            let mut e = TimeBox::from_raw(e);
+            let b = TimeBox::from_raw(b);
+            let e = TimeBox::from_raw(e);
             unsafe { tl::timelib_update_ts(b.0, std::ptr::null_mut()) };
             unsafe { tl::timelib_update_ts(e.0, std::ptr::null_mut()) };
             Ok(RelBox(unsafe { tl::timelib_diff(b.0, e.0) }))
@@ -2640,7 +2744,7 @@ fn interval_initialize(s: &[u8]) -> Result<RelBox, ()> {
             if !e.is_null() {
                 drop(TimeBox::from_raw(e));
             }
-            Err(())
+            Err("Failed to parse interval")
         }
     }
 }
@@ -2669,6 +2773,12 @@ fn interval_format(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    interval_format_of(vm, &o, args)
+}
+
+/// The interval comes from `$this` or, procedurally, from argument #1.
+fn interval_format_of(vm: &mut Vm, o: &ZObj, args: &[Zval]) -> Zval {
+    let o = o.clone();
     check_interval_init(vm, &o);
     if vm.exception.is_some() {
         return Zval::Null;
@@ -2817,7 +2927,8 @@ fn interval_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) {
     r.i = long(b"i", -1);
     r.s = long(b"s", -1);
     if let Some(v) = a.get_str(b"f") {
-        r.us = (crate::vm::ops::to_double(v) * 1_000_000.0) as i64;
+        // `zend_dval_to_lval` warns and wraps when the value is out of range
+        r.us = vm.dval_to_lval(crate::vm::ops::to_double(v) * 1_000_000.0);
     }
     r.weekday = long(b"weekday", -1) as c_int;
     r.weekday_behavior = long(b"weekday_behavior", -1) as c_int;
@@ -2907,7 +3018,8 @@ fn interval_create_from_date_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if let Some((pos, ch, msg)) = first_error(err) {
         free_errors(err);
         let ch = if ch == 0 { b' ' } else { ch };
-        let mut m = b"DateInterval::createFromDateString(): Unknown or bad format (".to_vec();
+        // zend_throw_error() adds no function-name prefix
+        let mut m = b"Unknown or bad format (".to_vec();
         m.extend_from_slice(&s);
         m.extend_from_slice(format!(") at position {pos} (").as_bytes());
         m.push(ch);
@@ -2918,7 +3030,7 @@ fn interval_create_from_date_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     free_errors(err);
     if t.t().have_date != 0 || t.t().have_time != 0 || t.t().have_zone != 0 {
-        let mut m = b"DateInterval::createFromDateString(): String '".to_vec();
+        let mut m = b"String '".to_vec();
         m.extend_from_slice(&s);
         m.extend_from_slice(b"' contains non-relative elements");
         vm.throw_error_bytes("DateMalformedIntervalStringException", &m);
@@ -2947,32 +3059,15 @@ fn period_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // (DateTimeInterface, DateInterval, int|DateTime [, int]) or (string [, int])
     // a double __construct() call starts over from scratch
     o.native(|d: &mut PeriodData| *d = create_period_data());
+    // the ZPP overloads are tried in order ("OOl|l", "OOO|l", "s|l"), so an
+    // object that is not a DateTimeInterface falls through to the string form
     let Zval::Obj(start) = arg(args, 0) else {
-        let Zval::Str(s) = arg(args, 0) else {
-            vm.type_error(
-                "DatePeriod::__construct() accepts (DateTimeInterface, DateInterval, int [, int]), or (DateTimeInterface, DateInterval, DateTime [, int]), or (string [, int]) as arguments",
-            );
-            return Zval::Null;
-        };
-        vm.deprecated(
-            "Calling DatePeriod::__construct(string $isostr, int $options = 0) is deprecated, use DatePeriod::createFromISO8601String() instead",
-        );
-        if vm.exception.is_some() {
-            return Zval::Null;
-        }
-        let options = if has_arg(args, 1) {
-            crate::vm::ops::to_long(&arg(args, 1))
-        } else {
-            0
-        };
-        let name = "DatePeriod::__construct";
-        if !period_from_iso(vm, &o, name, s.as_bytes()) {
-            return Zval::Null;
-        }
-        period_finish(vm, &o, name, options);
-        return Zval::Null;
+        return period_construct_from_string(vm, &o, args);
     };
-    check_date_init(vm, &start);
+    if !crate::vm::errors::is_instance_of_name(&start.ce(), b"datetimeinterface") {
+        return period_construct_from_string(vm, &o, args);
+    }
+    check_date_init_as(vm, &start, Some("DateTimeInterface"));
     if vm.exception.is_some() {
         return Zval::Null;
     }
@@ -2991,7 +3086,7 @@ fn period_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let options;
     match arg(args, 2) {
         Zval::Obj(e) => {
-            check_date_init(vm, &e);
+            check_date_init_as(vm, &e, Some("DateTimeInterface"));
             if vm.exception.is_some() {
                 return Zval::Null;
             }
@@ -3020,6 +3115,49 @@ fn period_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         d.start_ce = Some(start_ce);
     });
     period_finish(vm, &o, "DatePeriod::__construct", options);
+    Zval::Null
+}
+
+/// The `(string [, int])` overload of `DatePeriod::__construct`.
+fn period_construct_from_string(vm: &mut Vm, o: &ZObj, args: &[Zval]) -> Zval {
+    let v = arg(args, 0);
+    // "s|l" coerces any scalar, but takes one to two arguments
+    let scalar = has_arg(args, 0)
+        && matches!(
+            v,
+            Zval::Str(_) | Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
+        );
+    if !scalar || args.len() > 2 {
+        vm.type_error(
+            "DatePeriod::__construct() accepts (DateTimeInterface, DateInterval, int [, int]), or (DateTimeInterface, DateInterval, DateTime [, int]), or (string [, int]) as arguments",
+        );
+        return Zval::Null;
+    }
+    if v.is_null() {
+        vm.deprecated(
+            "DatePeriod::__construct(): Passing null to parameter #1 ($start) of type string is deprecated",
+        );
+        if vm.exception.is_some() {
+            return Zval::Null;
+        }
+    }
+    let s = vm.to_zstr(&v).unwrap_or_else(ZStr::empty);
+    vm.deprecated(
+        "Calling DatePeriod::__construct(string $isostr, int $options = 0) is deprecated, use DatePeriod::createFromISO8601String() instead",
+    );
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    let options = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        0
+    };
+    let name = "DatePeriod::__construct";
+    if !period_from_iso(vm, o, name, s.as_bytes()) {
+        return Zval::Null;
+    }
+    period_finish(vm, o, name, options);
     Zval::Null
 }
 
@@ -3103,8 +3241,8 @@ fn period_from_iso(vm: &mut Vm, o: &ZObj, func: &str, s: &[u8]) -> bool {
         );
         return false;
     }
-    let mut start = start.unwrap();
-    if let Some(mut e) = end {
+    let start = start.unwrap();
+    if let Some(e) = end {
         unsafe { tl::timelib_update_ts(e.0, std::ptr::null_mut()) };
         o.native(|d: &mut PeriodData| d.end = Some(e));
     }
@@ -3126,9 +3264,11 @@ fn period_from_iso(vm: &mut Vm, o: &ZObj, func: &str, s: &[u8]) -> bool {
 }
 
 fn period_create_from_iso(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let ce = called_class(vm);
-    let o = match ce {
-        Some(ce) => vm.instantiate_raw(&ce),
+    let o = match called_class(vm) {
+        Some(ce) => match vm.instantiate(&ce) {
+            Some(o) => o,
+            None => return Zval::Null,
+        },
         None => instantiate_period(vm),
     };
     let s = vm
@@ -3222,10 +3362,21 @@ fn period_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let Some(a) = object_properties(vm, &o) else {
+    // `date_period_object_to_hash` then `add_common_properties`: the native
+    // fields come first and the custom ones last
+    let Some(p) = o.native(|p: &mut PeriodData| PeriodData {
+        start: p.start.clone(),
+        current: p.current.clone(),
+        end: p.end.clone(),
+        interval: p.interval.clone(),
+        recurrences: p.recurrences,
+        include_start_date: p.include_start_date,
+        include_end_date: p.include_end_date,
+        start_ce: p.start_ce.clone(),
+    }) else {
         return Zval::Null;
     };
-    let mut a = a;
+    let mut a = period_props(&p, vm);
     add_common_properties(&o, &mut a);
     Zval::arr(a)
 }
@@ -3238,8 +3389,9 @@ fn date_set_state(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         b"DateTime"
     };
-    let ce = class_or_none(vm, name);
-    let o = new_date_of(vm, ce, immutable);
+    // `php_date_instantiate(date_ce_date, ...)`: the base class, whatever the
+    // called scope is
+    let o = instantiate_date(vm, immutable);
     let Zval::Arr(a) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -3319,64 +3471,82 @@ fn period_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-/// `php_date_period_initialize_from_hash`.
+/// `php_date_period_initialize_from_hash`: "this function does no rollback on
+/// error", so every accepted entry stays on the object.
 fn period_from_hash(_vm: &mut Vm, o: &ZObj, a: &ZArray) -> bool {
     // a date value must be a constructed date object, or null
-    let date_of = |v: &Zval| -> Option<(Option<TimeBox>, Option<Rc<ClassEntry>>)> {
-        match v {
-            Zval::Obj(x) if is_date_class(x.ce()) => Some((time_of(x), Some(x.ce().clone()))),
-            Zval::Null => Some((None, None)),
+    let date_of = |k: &[u8]| -> Option<Option<TimeBox>> {
+        match a.get_str(k)? {
+            Zval::Obj(x) if is_date_class(x.ce()) => {
+                let t = time_of(x)?;
+                o.native(|d: &mut PeriodData| {
+                    let ce = x.ce().clone();
+                    if k == b"start" {
+                        d.start = Some(t.clone());
+                        d.start_ce = Some(ce);
+                    } else if d.start_ce.is_some() {
+                        if k == b"end" {
+                            d.end = Some(t.clone());
+                        } else {
+                            d.current = Some(t.clone());
+                        }
+                    }
+                });
+                Some(Some(t))
+            }
+            Zval::Null => Some(None),
             _ => None,
         }
     };
-    let Some(start) = a.get_str(b"start").and_then(date_of) else {
-        return false;
-    };
-    let Some(end) = a.get_str(b"end").and_then(date_of) else {
-        return false;
-    };
-    let Some(current) = a.get_str(b"current").and_then(date_of) else {
-        return false;
-    };
     // end/current objects need the start object's class
-    if start.0.is_none() && (end.0.is_some() || current.0.is_some()) {
-        return false;
-    }
-    let interval = match a.get_str(b"interval") {
-        Some(Zval::Obj(x)) if is_interval(x) => {
-            x.native(|d: &mut IntervalData| d.diff.clone()).flatten()
+    for k in [&b"start"[..], b"end", b"current"] {
+        let Some(v) = date_of(k) else {
+            return false;
+        };
+        if k != b"start" && v.is_some() {
+            let has_ce = o
+                .native(|d: &mut PeriodData| d.start_ce.is_some())
+                .unwrap_or(false);
+            if !has_ce {
+                return false;
+            }
         }
-        _ => None,
-    };
-    let Some(interval) = interval else {
-        return false;
-    };
-    let Some(Zval::Long(recurrences)) = a.get_str(b"recurrences") else {
-        return false;
-    };
-    if !(0..=i32::MAX as i64).contains(recurrences) {
-        return false;
     }
-    let boolean = |k: &[u8]| match a.get_str(k) {
-        Some(Zval::Bool(b)) => Some(*b),
-        _ => None,
-    };
-    let (Some(inc_start), Some(inc_end)) =
-        (boolean(b"include_start_date"), boolean(b"include_end_date"))
-    else {
-        return false;
-    };
-    let (recurrences, rec_ce) = (*recurrences, start.1.clone());
-    o.native(|d: &mut PeriodData| {
-        d.start = start.0;
-        d.current = current.0;
-        d.end = end.0;
-        d.interval = Some(interval);
-        d.recurrences = recurrences;
-        d.include_start_date = inc_start;
-        d.include_end_date = inc_end;
-        d.start_ce = rec_ce;
-    });
+    match a.get_str(b"interval") {
+        // `Z_OBJCE_P(ht_entry) == date_ce_interval`: no subclass
+        Some(Zval::Obj(x)) if x.ce().lcname.as_bytes() == b"dateinterval" => {
+            let Some(diff) = x.native(|d: &mut IntervalData| d.diff.clone()).flatten() else {
+                return false;
+            };
+            o.native(|d: &mut PeriodData| d.interval = Some(diff));
+        }
+        _ => return false,
+    }
+    match a.get_str(b"recurrences") {
+        Some(Zval::Long(r)) if (0..=i32::MAX as i64).contains(r) => {
+            let r = *r;
+            o.native(|d: &mut PeriodData| d.recurrences = r);
+        }
+        _ => return false,
+    }
+    for (k, set) in [
+        (&b"include_start_date"[..], true),
+        (&b"include_end_date"[..], false),
+    ] {
+        match a.get_str(k) {
+            Some(Zval::Bool(b)) => {
+                let b = *b;
+                o.native(|d: &mut PeriodData| {
+                    if set {
+                        d.include_start_date = b;
+                    } else {
+                        d.include_end_date = b;
+                    }
+                });
+            }
+            _ => return false,
+        }
+    }
     true
 }
 
@@ -3386,7 +3556,7 @@ fn check_period_init(vm: &mut Vm, o: &ZObj) -> Option<()> {
     {
         return Some(());
     }
-    uninitialized_error(vm, o);
+    uninitialized_error(vm, o, None);
     None
 }
 
@@ -3407,10 +3577,17 @@ pub struct PeriodIterData {
     period: Option<ZObj>,
     index: i64,
     rewound: bool,
+    /// `zend_iterator_init` takes a store handle for the C-level wrapper, so
+    /// the iterator costs two handles (wrapper, then InternalIterator)
+    _wrapper: Option<crate::object::IterHandle>,
 }
 
 fn create_period_iter(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
-    Extra::Native(Box::new(PeriodIterData::default()))
+    let wrapper = Some(crate::object::IterHandle::take());
+    Extra::Native(Box::new(PeriodIterData {
+        _wrapper: wrapper,
+        ..Default::default()
+    }))
 }
 
 /// Is this the `InternalIterator` handed out by `DatePeriod::getIterator()`?
@@ -3536,11 +3713,9 @@ fn internal_iter_fetch(vm: &mut Vm) -> Option<ZObj> {
     None
 }
 
-fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = internal_iter_fetch(vm) else {
-        return Zval::Null;
-    };
-    if !period_iter_ensure(vm, &o) {
+/// `InternalIterator::current`: a fresh date object for the period's cursor.
+fn period_iter_current(vm: &mut Vm, o: &ZObj) -> Zval {
+    if !period_iter_ensure(vm, o) {
         return Zval::Null;
     }
     let Some(period) = o
@@ -3560,15 +3735,48 @@ fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Obj(d)
 }
 
-fn internal_iter_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = internal_iter_fetch(vm) else {
-        return Zval::Null;
-    };
-    if !period_iter_ensure(vm, &o) {
+fn period_iter_key(vm: &mut Vm, o: &ZObj) -> Zval {
+    if !period_iter_ensure(vm, o) {
         return Zval::Null;
     }
     o.native(|d: &mut PeriodIterData| Zval::Long(d.index))
         .unwrap_or(Zval::Null)
+}
+
+fn period_iter_next(vm: &mut Vm, o: &ZObj) {
+    if !period_iter_ensure(vm, o) {
+        return;
+    }
+    let Some(period) = o
+        .native(|d: &mut PeriodIterData| d.period.clone())
+        .flatten()
+    else {
+        return;
+    };
+    let rel = period
+        .native(|p: &mut PeriodData| p.interval.clone())
+        .flatten();
+    let Some(rel) = rel else { return };
+    period.native(|p: &mut PeriodData| {
+        if let Some(cur) = &mut p.current {
+            period_advance(cur, &rel);
+        }
+    });
+    o.native(|d: &mut PeriodIterData| d.index += 1);
+}
+
+fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = internal_iter_fetch(vm) else {
+        return Zval::Null;
+    };
+    period_iter_current(vm, &o)
+}
+
+fn internal_iter_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = internal_iter_fetch(vm) else {
+        return Zval::Null;
+    };
+    period_iter_key(vm, &o)
 }
 
 fn internal_iter_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -3582,25 +3790,7 @@ fn internal_iter_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
-    if !period_iter_ensure(vm, &o) {
-        return Zval::Null;
-    }
-    let Some(period) = o
-        .native(|d: &mut PeriodIterData| d.period.clone())
-        .flatten()
-    else {
-        return Zval::Null;
-    };
-    let rel = period
-        .native(|p: &mut PeriodData| p.interval.clone())
-        .flatten();
-    let Some(rel) = rel else { return Zval::Null };
-    period.native(|p: &mut PeriodData| {
-        if let Some(cur) = &mut p.current {
-            period_advance(cur, &rel);
-        }
-    });
-    o.native(|d: &mut PeriodIterData| d.index += 1);
+    period_iter_next(vm, &o);
     Zval::Null
 }
 
@@ -3610,6 +3800,25 @@ fn internal_iter_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     };
     period_iter_rewind(vm, &o);
     Zval::Null
+}
+
+/// foreach over a DatePeriod runs the iterator funcs without a call frame, so
+/// an error thrown there has no `InternalIterator->...()` trace entry.
+pub fn period_iter_call(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
+    Some(match name {
+        b"rewind" => {
+            period_iter_rewind(vm, o);
+            Zval::Null
+        }
+        b"valid" => Zval::Bool(period_iter_valid(vm, o)),
+        b"current" => period_iter_current(vm, o),
+        b"key" => period_iter_key(vm, o),
+        b"next" => {
+            period_iter_next(vm, o);
+            Zval::Null
+        }
+        _ => return None,
+    })
 }
 
 pub static INTERNAL_ITERATOR: BuiltinClass = BuiltinClass {
@@ -3663,9 +3872,18 @@ fn date_impl(vm: &mut Vm, args: &mut [Zval], gmt: bool) -> Zval {
 
 /// `php_format_date(fmt, ts, 0)`: format a Unix timestamp as UTC.
 pub fn format_gmt(fmt: &[u8], ts: i64) -> Vec<u8> {
-    let mut t = TimeBox::new();
+    let t = TimeBox::new();
     unsafe { tl::timelib_unixtime2gmt(t.0, ts) };
     date_format(fmt, t.t(), false)
+}
+
+/// `php_format_date(fmt, ts, 1)`: format a Unix timestamp in `tz`.
+pub(crate) fn format_local(fmt: &[u8], ts: i64, tz: &[u8]) -> Vec<u8> {
+    let mut t = TimeBox::new();
+    t.m().tz_info = parse_tzfile(tz, None);
+    t.m().zone_type = tl::TIMELIB_ZONETYPE_ID as u32;
+    unsafe { tl::timelib_unixtime2local(t.0, ts) };
+    date_format(fmt, t.t(), true)
 }
 
 /// `php_strftime`: format through libc, like the reference does.
@@ -3791,8 +4009,14 @@ fn sun_rise_set(vm: &mut Vm, args: &mut [Zval], sunset: bool) -> Zval {
         crate::vm::ops::to_double(&arg(args, 5))
     };
     if !matches!(retformat, 0..=2) {
+        // shared by date_sunrise()/date_sunset(): name the function as called
+        let name = if sunset {
+            "date_sunset"
+        } else {
+            "date_sunrise"
+        };
         vm.value_error(
-            "date_sunrise(): Argument #2 ($returnFormat) must be one of SUNFUNCS_RET_TIMESTAMP, SUNFUNCS_RET_STRING, or SUNFUNCS_RET_DOUBLE",
+            format!("{name}(): Argument #2 ($returnFormat) must be one of SUNFUNCS_RET_TIMESTAMP, SUNFUNCS_RET_STRING, or SUNFUNCS_RET_DOUBLE"),
         );
         return Zval::Null;
     }
@@ -3997,7 +4221,7 @@ fn strtotime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if parse_error {
         return Zval::Bool(false);
     }
-    let mut t = t;
+    let t = t;
     let mut now = TimeBox::new();
     now.m().tz_info = tzi;
     now.m().zone_type = tl::TIMELIB_ZONETYPE_ID as u32;
@@ -4101,7 +4325,7 @@ fn idate_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .map(|s| s.as_bytes().to_vec())
         .unwrap_or_default();
     if fmt.len() != 1 {
-        vm.warn("idate format is one char");
+        vm.warn("idate(): idate format is one char");
         return Zval::Bool(false);
     }
     let ts = if has_arg(args, 1) && !arg(args, 1).is_null() {
@@ -4152,7 +4376,7 @@ fn idate_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         b'Z' => off.offset,
         b'U' => t.sse,
         _ => {
-            vm.warn("Unrecognized date format token");
+            vm.warn("idate(): Unrecognized date format token");
             return Zval::Bool(false);
         }
     };
@@ -4413,7 +4637,10 @@ fn timezone_open_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn timezone_transitions_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    tz_get_transitions(vm, args)
+    let Zval::Obj(o) = arg(args, 0) else {
+        return Zval::Null;
+    };
+    transitions_of(vm, &o, args.get(1..).unwrap_or_default())
 }
 
 fn timezone_location_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -4424,9 +4651,11 @@ fn timezone_location_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     location_of(vm, &o)
 }
 
-fn date_get_last_errors_fn(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    // shortcut: DATE_LAST_ERRORS is not tracked yet, so nothing is reported
-    Zval::Bool(false)
+fn date_get_last_errors_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    match &vm.ext.date_last_errors {
+        Some(a) => Zval::arr(a.clone()),
+        None => Zval::Bool(false),
+    }
 }
 
 fn timezone_name_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -4506,7 +4735,7 @@ fn date_timestamp_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let Some(mut t) = time_of(&o) else {
+    let Some(t) = time_of(&o) else {
         return Zval::Null;
     };
     if t.t().sse_uptodate == 0 {
@@ -4620,7 +4849,9 @@ fn date_create_from_format_impl(vm: &mut Vm, args: &mut [Zval], immutable: bool)
     let ce = called_class(vm);
     match initialize_date(vm, &mut time, Some(&s), Some(&fmt), tz.as_ref(), false) {
         InitResult::Ok => {
-            let o = new_date_of(vm, ce, immutable);
+            let Some(o) = new_date_of(vm, ce, immutable) else {
+                return Zval::Null;
+            };
             o.native(|d: &mut DateData| d.time = time);
             Zval::Obj(o)
         }
@@ -4715,6 +4946,14 @@ fn date_sub_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         check_interval_init(vm, &iv);
         return Zval::Null;
     };
+    // php_date_sub has no EH_THROW, so date_sub() only warns
+    let r = rel.r();
+    if r.have_weekday_relative != 0 || r.have_special_relative != 0 {
+        vm.warn(
+            "date_sub(): Only non-special relative time specifications are supported for subtraction",
+        );
+        return Zval::Obj(o);
+    }
     let wall = interval_wall(&iv);
     let Some(mut t) = time_of(&o) else {
         return Zval::Null;
@@ -4745,10 +4984,10 @@ fn date_diff_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let absolute = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
-    let Some(mut ta) = time_of(&a) else {
+    let Some(ta) = time_of(&a) else {
         return Zval::Null;
     };
-    let Some(mut tb) = time_of(&b) else {
+    let Some(tb) = time_of(&b) else {
         return Zval::Null;
     };
     let diff = unsafe { tl::timelib_diff(ta.0, tb.0) };
@@ -4888,7 +5127,10 @@ fn date_isodate_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn date_interval_format_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    interval_format(vm, args)
+    let Zval::Obj(o) = arg(args, 0) else {
+        return Zval::Null;
+    };
+    interval_format_of(vm, &o, args.get(1..).unwrap_or_default())
 }
 
 fn date_interval_create_from_date_string_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -5048,12 +5290,6 @@ pub static DATE_PERIOD: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
-
-fn not_impl(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let name = vm.current_function_name();
-    vm.plain_error(format!("{name}() is not implemented in php-rs"));
-    Zval::Null
-}
 
 /// `DATE_*` format constants (the stub's `DateTimeInterface::ATOM` refers to them).
 pub fn register(vm: &mut Vm) {

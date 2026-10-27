@@ -64,15 +64,11 @@ enum State {
         lbchars: Option<Vec<u8>>,
         binary: bool,
         force_encode_first: bool,
-        lb_ptr: usize,
-        lb_cnt: usize,
     },
     QpDec {
         lbchars: Option<Vec<u8>>,
         scan_stat: u32,
         next_char: u32,
-        lb_ptr: usize,
-        lb_cnt: usize,
     },
 }
 
@@ -83,7 +79,6 @@ struct ZState {
     st: Box<super::zlib::ZStream>,
     /// `data->finished`: deflate has a flush pending, inflate saw Z_STREAM_END
     finished: bool,
-    deflate: bool,
 }
 
 /// `php_conv_get_ulong_prop_ex` (filters.c:1080): a negative value clamps to 0.
@@ -294,15 +289,11 @@ impl Conv {
                 lbchars: lbchars.clone(),
                 binary: *binary,
                 force_encode_first: *force_encode_first,
-                lb_ptr: 0,
-                lb_cnt: 0,
             },
             Mode::QpDecode { lbchars } => State::QpDec {
                 lbchars: lbchars.clone(),
                 scan_stat: 0,
                 next_char: 0,
-                lb_ptr: 0,
-                lb_cnt: 0,
             },
             Mode::ZlibDeflate { .. } | Mode::ZlibInflate { .. } => State::Base64Dec {
                 urem: 0,
@@ -325,11 +316,7 @@ impl Conv {
                 if st.init_deflate(*level as i32, *window as i32, *memory as i32, 0) != 0 {
                     return Conv::new(Mode::Base64Decode);
                 }
-                Some(ZState {
-                    st,
-                    finished: true,
-                    deflate: true,
-                })
+                Some(ZState { st, finished: true })
             }
             Mode::ZlibInflate { window } => {
                 let mut st = Box::new(super::zlib::ZStream::new(true));
@@ -339,7 +326,6 @@ impl Conv {
                 Some(ZState {
                     st,
                     finished: false,
-                    deflate: false,
                 })
             }
             _ => None,
@@ -549,14 +535,10 @@ impl Conv {
             lbchars,
             binary,
             force_encode_first,
-            lb_ptr,
-            lb_cnt,
         } = &mut self.st
         else {
             unreachable!()
         };
-        let _ = lb_ptr;
-        let _ = lb_cnt;
         // The C filter tracks trailing whitespace with a lookahead whose
         // state spans calls. A bucket here is a whole convert() input, so the
         // lookahead runs inside one pass; the carried lb_cnt/lb_ptr only

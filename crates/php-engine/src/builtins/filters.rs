@@ -80,6 +80,8 @@ pub enum Kind {
     Dechunk(crate::builtins::http::Dechunk),
     /// consumed (filters.c:1651)
     Consumed { consumed: i64, offset: Option<i64> },
+    /// bzip2.compress / bzip2.decompress (bz2_filter.c)
+    Bz(Box<super::bz2::Bz2Filter>),
     /// a class registered with stream_filter_register() (user_filters.c:196)
     User {
         class: ZStr,
@@ -184,7 +186,10 @@ pub fn create(
             consumed: 0,
             offset: None,
         }
-    } else if factory == "bzip2.*" || factory == "convert.iconv.*" {
+    } else if factory == "bzip2.*" {
+        let f = super::bz2::create_filter(vm, name, params)?;
+        Kind::Bz(Box::new(f))
+    } else if factory == "convert.iconv.*" {
         // registered but not implemented here; the C build fails creation too
         // when the codec is missing
         return None;
@@ -287,6 +292,7 @@ pub fn flush_chain(
     vm: &mut crate::vm::Vm,
     chain: &[Rc<RefCell<Filter>>],
     flags: i64,
+    reset_after_first: bool,
 ) -> Option<Vec<u8>> {
     let mut brig = Brigade::default();
     let mut flags = flags;
@@ -299,8 +305,12 @@ pub fn flush_chain(
             return None;
         }
         brig = out;
-        // filter.c:433: only the first filter of the chain sees the flush flag
-        flags = PSFS_FLAG_NORMAL;
+        // filter.c:433 (stream_filter_remove only): downstream sees NORMAL.
+        // The flush/close paths (_php_stream_write_filtered) pass the same
+        // flags to every filter, so a base64 tail is emitted on close.
+        if reset_after_first {
+            flags = PSFS_FLAG_NORMAL;
+        }
     }
     Some(
         brig.buckets
@@ -401,7 +411,6 @@ fn run_one(
                 // zlib_filter.c:86 logs "zlib: %s" as a notice, then the
                 // stream read fails
                 if let Some(msg) = c.error.take() {
-                    drop(c);
                     // php_error_docref names the running user function (fread)
                     let fname = vm.current_function_name();
                     vm.notice(format!("{fname}(): zlib: {msg}"));
@@ -432,6 +441,37 @@ fn run_one(
             let _ = offset;
             *consumed += n;
             (PSFS_PASS_ON, out)
+        }
+        Kind::Bz(b) => {
+            // a flushing round carries no bucket, but the codecs still run
+            // their "Spit it out!" pass (bz2_filter.c:151, 316)
+            let buckets = if input.buckets.is_empty() && flags != PSFS_FLAG_NORMAL {
+                vec![Rc::new(RefCell::new(Bucket { buf: Vec::new() }))]
+            } else {
+                input.buckets
+            };
+            let mut out = Brigade::default();
+            for bucket in buckets {
+                let (status, data) = b.run(&bucket.borrow().buf, flags);
+                if !data.is_empty() {
+                    out.push(Rc::new(RefCell::new(Bucket { buf: data })));
+                }
+                // bz2_filter.c:124: "Something bad happened" is a notice
+                if b.notice {
+                    b.notice = false;
+                    let fname = vm.current_function_name();
+                    vm.notice(format!("{fname}(): bzip2 decompression failed"));
+                }
+                if status == PSFS_ERR_FATAL {
+                    return (PSFS_ERR_FATAL, out);
+                }
+                if status == PSFS_PASS_ON {
+                    // the C filter returns immediately on its early
+                    // PSFS_PASS_ON (empty outbuf at STREAM_END)
+                    return (PSFS_PASS_ON, out);
+                }
+            }
+            (PSFS_FEED_ME, out)
         }
         Kind::User { .. } => unreachable!(),
     }

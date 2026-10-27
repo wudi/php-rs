@@ -33,6 +33,8 @@ struct HeredocLabel {
 pub struct LexError {
     pub line: u32,
     pub message: String,
+    /// byte offset of the token being scanned when the error was raised
+    pub offset: usize,
 }
 
 pub struct Lexer<'a> {
@@ -66,6 +68,16 @@ pub fn tokenize(src: &[u8]) -> Vec<Token> {
 
 /// Like [`tokenize`], with the `short_open_tag` setting chosen by the caller.
 pub fn tokenize_with(src: &[u8], short_tags: bool) -> Vec<Token> {
+    scan(src, short_tags).0
+}
+
+/// [`tokenize_with`] plus the scanner errors. The parser reports the first
+/// error raised no later than the token it failed on (`T_ERROR` in Zend).
+pub fn tokenize_and_errors(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>) {
+    scan(src, short_tags)
+}
+
+fn scan(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>) {
     let mut lexer = Lexer::new(src).with_short_tags(short_tags);
     let mut tokens = Vec::new();
     let mut need_tokens: Option<u8> = None;
@@ -95,7 +107,7 @@ pub fn tokenize_with(src: &[u8], short_tags: bool) -> Vec<Token> {
             None => {}
         }
     }
-    tokens
+    (tokens, lexer.errors)
 }
 
 impl<'a> Lexer<'a> {
@@ -136,6 +148,7 @@ impl<'a> Lexer<'a> {
         self.errors.push(LexError {
             line: self.line,
             message: message.to_string(),
+            offset: self.pos,
         });
     }
 
@@ -439,7 +452,8 @@ impl<'a> Lexer<'a> {
         let mut p = start + if doc { 4 } else { 2 };
         loop {
             if p >= self.src.len() {
-                self.error("Unterminated comment");
+                let line = self.line;
+                self.error(&format!("Unterminated comment starting line {line}"));
                 break;
             }
             if self.src[p] == b'*' && self.at(p + 1) == b'/' {
@@ -634,7 +648,10 @@ impl<'a> Lexer<'a> {
         let mut p = start + prefix + 1;
         while p < self.src.len() {
             match self.src[p] {
-                b'"' => return (T::ConstantEncapsedString, p + 1),
+                b'"' => {
+                    self.check_unicode_escapes(start + prefix + 1, p);
+                    return (T::ConstantEncapsedString, p + 1);
+                }
                 b'$' if is_label_start(self.at(p + 1)) || self.at(p + 1) == b'{' => break,
                 b'{' if self.at(p + 1) == b'$' => break,
                 b'\\' => p += 2,
@@ -643,6 +660,53 @@ impl<'a> Lexer<'a> {
         }
         self.state = State::DoubleQuotes;
         (T::Char(b'"'), start + prefix + 1)
+    }
+
+    /// `\u{...}` validation, done once per string chunk because the escape
+    /// decoder in the parser has no error channel. Zend raised the error after
+    /// the whole chunk was scanned (`zend_scan_escape_string`).
+    fn check_unicode_escapes(&mut self, start: usize, end: usize) {
+        let text = &self.src[start..end.min(self.src.len())];
+        let mut i = 0;
+        while i < text.len() {
+            if text[i] != b'\\' {
+                i += 1;
+                continue;
+            }
+            if text.get(i + 1) != Some(&b'u') {
+                i += 2;
+                continue;
+            }
+            if text.get(i + 2) != Some(&b'{') {
+                i += 2;
+                continue;
+            }
+            let body = i + 3;
+            let mut j = body;
+            while j < text.len() && text[j] != b'}' {
+                j += 1;
+            }
+            let message =
+                if j < text.len() && j > body && text[body..j].iter().all(u8::is_ascii_hexdigit) {
+                    let hex = std::str::from_utf8(&text[body..j]).unwrap_or("");
+                    match u64::from_str_radix(hex, 16) {
+                        Ok(cp) if cp <= 0x10FFFF => None,
+                        _ => Some("Invalid UTF-8 codepoint escape sequence: Codepoint too large"),
+                    }
+                } else {
+                    Some("Invalid UTF-8 codepoint escape sequence")
+                };
+            if let Some(message) = message {
+                let line = self.line + text[..i].iter().filter(|&&b| b == b'\n').count() as u32;
+                self.errors.push(LexError {
+                    line,
+                    message: message.to_string(),
+                    offset: self.pos,
+                });
+                return;
+            }
+            i = j + 1;
+        }
     }
 
     /// `$var`, `${`, `{$` inside a double-quoted/backquoted/heredoc body.
@@ -693,6 +757,9 @@ impl<'a> Lexer<'a> {
                 break;
             }
             p += if b == b'\\' { 2 } else { 1 };
+        }
+        if quote == b'"' || quote == b'`' {
+            self.check_unicode_escapes(start, p);
         }
         Some((T::EncapsedAndWhitespace, p.min(self.src.len())))
     }
@@ -816,6 +883,9 @@ impl<'a> Lexer<'a> {
                     if let Some(indent) = self.heredoc_end_at(p) {
                         self.heredocs.last_mut().unwrap().indentation = indent;
                         self.state = State::EndHeredoc;
+                        if interpolate {
+                            self.check_unicode_escapes(start, p);
+                        }
                         return Some((T::EncapsedAndWhitespace, p));
                     }
                 }
@@ -835,10 +905,11 @@ impl<'a> Lexer<'a> {
                 _ => {}
             }
         }
-        Some((
-            T::EncapsedAndWhitespace,
-            p.max(start + 1).min(self.src.len()),
-        ))
+        let end = p.max(start + 1).min(self.src.len());
+        if interpolate {
+            self.check_unicode_escapes(start, end);
+        }
+        Some((T::EncapsedAndWhitespace, end))
     }
 
     fn lex_heredoc(&mut self, start: usize) -> Option<(TokenKind, usize)> {

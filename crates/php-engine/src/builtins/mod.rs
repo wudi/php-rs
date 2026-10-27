@@ -3,6 +3,7 @@
 
 pub mod array;
 pub mod bcmath;
+pub mod bz2;
 pub mod classes;
 pub mod classobj;
 pub mod constants;
@@ -17,6 +18,7 @@ pub mod errfuncs;
 pub mod exceptions;
 pub mod exec;
 pub mod fiber;
+pub mod filter;
 pub mod filters;
 pub mod fs;
 pub mod funcs;
@@ -26,6 +28,7 @@ pub mod highlight;
 pub mod html;
 pub mod http;
 pub mod iconv;
+pub mod ini;
 pub mod json;
 pub mod lazy;
 pub mod locale;
@@ -40,9 +43,11 @@ pub mod parent_hook;
 pub mod parse_error;
 pub mod pcre;
 pub mod phonetic;
+pub mod posix;
 pub mod reflection;
 pub mod scanf;
 pub mod serialize;
+pub mod session;
 pub mod signature;
 pub mod sockets;
 pub mod sockext;
@@ -59,6 +64,7 @@ pub mod string;
 pub mod stub_consts;
 pub mod stubs;
 pub mod timelib_ffi;
+pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
@@ -67,6 +73,7 @@ pub mod zlib_ob;
 
 use std::rc::Rc;
 
+use crate::array::ZArray;
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
@@ -170,11 +177,15 @@ pub struct ExtState {
     /// `guess_timezone()`: the zone set by date_default_timezone_set() or the
     /// `date.timezone` ini entry
     pub date_timezone: Vec<u8>,
+    /// `DATEG(last_errors)`: the warnings/errors the last parse reported
+    pub date_last_errors: Option<ZArray>,
     /// `EG(persistent_list)` entries for the socket transports: every open
     /// handle to a persistent id is the same resource
     pub net_persistent: Vec<(String, Zval)>,
     /// `SOCKETS_G(last_error)` (ext/sockets/sockets.c)
     pub sockets_last_error: i32,
+    /// `POSIX_G(last_error)` (ext/posix/posix.c)
+    pub posix_last_error: i32,
     /// the volatile wrapper hash (`FG(stream_wrappers)`), in registration order
     pub wrappers: Vec<ZStr>,
     /// the protocols stream_wrapper_register() added, with the class each one
@@ -202,6 +213,14 @@ pub struct ExtState {
     pub zlib_handler_registered: bool,
     /// ZLIBG(ob_gzhandler): the shared deflate context of ob_gzhandler
     pub ob_gzhandler_ctx: Option<zlib_ob::ObCtx>,
+    /// BG(url_adapt_output_ex) / BG(url_adapt_session_ex)
+    pub output_scanner: url_scanner::Scanner,
+    pub session_scanner: url_scanner::Scanner,
+    /// PS(): ext/session's globals
+    pub session: session::SessionState,
+    /// `EG(modified_ini_directives)`: the directives a runtime ini_set changed,
+    /// with the value it had before it
+    pub ini_modified_runtime: Vec<(ZStr, ZStr)>,
 }
 
 impl Default for ExtState {
@@ -241,8 +260,10 @@ impl Default for ExtState {
             mb_encoding_translation: false,
             mb_outconv_enabled: false,
             date_timezone: b"UTC".to_vec(),
+            date_last_errors: None,
             net_persistent: Vec::new(),
             sockets_last_error: 0,
+            posix_last_error: 0,
             wrappers: streams::BUILTIN_WRAPPERS
                 .iter()
                 .map(|w| ZStr::from(*w))
@@ -259,6 +280,10 @@ impl Default for ExtState {
             zlib_output_handler: ZStr::empty(),
             zlib_handler_registered: false,
             ob_gzhandler_ctx: None,
+            output_scanner: url_scanner::Scanner::default(),
+            session_scanner: url_scanner::Scanner::default(),
+            session: session::SessionState::default(),
+            ini_modified_runtime: Vec::new(),
         }
     }
 }
@@ -289,6 +314,7 @@ pub fn register(vm: &mut Vm) {
         scanf::FUNCS,
         html::FUNCS,
         array::FUNCS,
+        bz2::FUNCS,
         var::FUNCS,
         serialize::FUNCS,
         math::FUNCS,
@@ -301,6 +327,7 @@ pub fn register(vm: &mut Vm) {
         funcs::FUNCS,
         classobj::FUNCS,
         errfuncs::FUNCS,
+        ini::FUNCS,
         constants::FUNCS,
         json::FUNCS,
         pcre::FUNCS,
@@ -315,6 +342,9 @@ pub fn register(vm: &mut Vm) {
         http::FUNCS,
         curl::FUNCS,
         zlib::FUNCS,
+        filter::FUNCS,
+        session::FUNCS,
+        posix::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -328,6 +358,7 @@ pub fn register(vm: &mut Vm) {
     pcre::register(vm);
     mbregex::register(vm);
     zlib::register(vm);
+    session::register(vm);
 }
 
 /// Builtin arguments whose runtime ZPP type differs from the generated stub
@@ -351,6 +382,11 @@ pub fn zpp_arg_override(
         2 | 3 if eq(b"strtr") => mask::STRING,
         // only its own strict check may report the type
         1 | 2 if eq(b"hash_equals") => mask::MIXED,
+        // Z_PARAM_NUMBER (math.c:1354): an int stays an int, and the message
+        // names "int|float"
+        1 if eq(b"number_format") => mask::LONG | mask::DOUBLE,
+        // Z_PARAM_ZVAL then its own `> IS_STRING` check (basic_functions.c:1996)
+        2 if eq(b"ini_set") || eq(b"ini_alter") => mask::MIXED,
         // Z_PARAM_STR_OR_NULL (file.c:1647): null is taken silently
         6 if eq(b"fputcsv") => mask::STRING | mask::NULL,
         // SplDoublyLinkedList's offset* params are typed by docblock only
@@ -423,16 +459,50 @@ pub fn zpp_arg_override(
     Some(TypeDecl::simple(m))
 }
 
+/// Zend's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that
+/// contains a NUL byte (ext/date's five).
+pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
+    let name = func.name.as_bytes();
+    let scoped = |lc: &[u8]| {
+        func.scope
+            .is_some_and(|s| crate::class::class_by_id(s).lcname.as_bytes() == lc)
+    };
+    match argno {
+        1 if name.eq_ignore_ascii_case(b"timezone_open") => true,
+        1 if name.eq_ignore_ascii_case(b"__construct") => scoped(b"datetimezone"),
+        // createFromFormat()/date_parse_from_format() take the datetime second
+        2 if name.eq_ignore_ascii_case(b"createfromformat")
+            || name.eq_ignore_ascii_case(b"date_parse_from_format") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 /// `reflection_method_invoke` checks the abstract flag *before* its own ZPP,
 /// so the stub arginfo must not run ahead of it at all.
 pub fn zpp_skipped(func: &crate::func::Func) -> bool {
-    func.name.as_bytes().eq_ignore_ascii_case(b"invoke")
+    // DatePeriod::__construct tries three QUIET overloads, then throws its own
+    // TypeError (php_date.c:5194)
+    (func.name.as_bytes().eq_ignore_ascii_case(b"__construct")
+        && func.scope.is_some_and(|s| {
+            crate::class::class_by_id(s).lcname.as_bytes() == b"dateperiod"
+        }))
+        || func.name.as_bytes().eq_ignore_ascii_case(b"invoke")
         || func.name.as_bytes().eq_ignore_ascii_case(b"invokeArgs")
         // ReflectionAttribute::__construct throws before its own ZPP
         || (func.name.as_bytes().eq_ignore_ascii_case(b"__construct")
             && func.scope.is_some_and(|s| {
                 crate::class::class_by_id(s).lcname.as_bytes() == b"reflectionattribute"
             }))
+        // session_set_save_handler parses "O|b" / "ffffff|f!f!f!" itself: the
+        // stub's `callable` types would report the wrong argument first
+        || (func.scope.is_none()
+            && func
+                .name
+                .as_bytes()
+                .eq_ignore_ascii_case(b"session_set_save_handler"))
 }
 
 /// Helper: argument `i` or Null if absent.

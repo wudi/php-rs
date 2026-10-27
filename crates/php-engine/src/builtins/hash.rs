@@ -1,7 +1,5 @@
 //! ext/standard/md5.c, sha1.c, crc32.c, base64.c and quoted_printable.c.
 
-use std::os::unix::ffi::OsStrExt;
-
 use super::{arg, has_arg};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -76,17 +74,15 @@ fn file_hash(vm: &mut Vm, args: &mut [Zval], sha: bool) -> Zval {
         vm.value_error("Path must not be empty");
         return Zval::Null;
     }
-    let data = match std::fs::read(std::ffi::OsStr::from_bytes(&name)) {
-        Ok(d) => d,
-        Err(_) => {
-            let (f, l) = vm.current_location();
-            let mut m = b"".to_vec();
-            m.extend_from_slice(if sha { b"sha1_file(" } else { b"md5_file(" });
-            m.extend_from_slice(&name);
-            m.extend_from_slice(b"): Failed to open stream: No such file or directory");
-            vm.error_at_bytes(crate::vm::E::WARNING, &m, f, l);
-            return Zval::Bool(false);
-        }
+    // through the stream wrappers, as php_stream_open_wrapper_ex: a directory
+    // opens and hashes as empty (it is a dir stream, not a plain file)
+    let data = match crate::builtins::streams::open_for_read(
+        vm,
+        &name,
+        if sha { "sha1_file" } else { "md5_file" },
+    ) {
+        Some(d) => d,
+        None => return Zval::Bool(false),
     };
     if sha {
         let d = sha1_digest(&data);

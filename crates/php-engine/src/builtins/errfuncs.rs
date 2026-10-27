@@ -1,5 +1,7 @@
 //! Error handling, backtraces, ini, shutdown, runtime info.
 
+use std::rc::Rc;
+
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
@@ -114,14 +116,40 @@ fn trigger_error(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn error_log(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn error_log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let m = match arg(a, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
     };
-    let mut line = m.to_vec();
-    line.push(b'\n');
-    crate::vm::output::stderr_write(&line);
+    match to_long(&arg(a, 1)) {
+        // _php_error_log_ex case 4: straight to the SAPI, no prefix
+        4 => {
+            let mut line = m.to_vec();
+            line.push(b'\n');
+            crate::vm::output::stderr_write(&line);
+        }
+        // case 3: append to the named file, no prefix
+        3 => {
+            let path = vm.zval_to_bytes_silent(&arg(a, 2));
+            let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(
+                std::path::Path::new(&String::from_utf8_lossy(&path).into_owned()),
+            ) {
+                Ok(f) => f,
+                Err(_) => return Zval::Bool(false),
+            };
+            use std::io::Write;
+            if f.write_all(&m).is_err() {
+                return Zval::Bool(false);
+            }
+        }
+        // case 2: no TCP logging in this build
+        2 => {
+            vm.value_error("TCP/IP option is not available for error logging");
+            return Zval::Bool(false);
+        }
+        // case 1 (mail) has no implementation; the default goes to the log
+        _ => vm.log_err(&m),
+    }
     Zval::Bool(true)
 }
 
@@ -133,6 +161,9 @@ fn error_get_last(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             a.set(Key::from("message"), Zval::from(m.as_str()));
             a.set(Key::from("file"), Zval::Str(f.clone()));
             a.set(Key::from("line"), Zval::Long(*l as i64));
+            if let Some(t) = &vm.last_fatal_trace {
+                a.set(Key::from("trace"), Zval::arr(t.clone()));
+            }
             Zval::arr(a)
         }
         None => Zval::Null,
@@ -211,6 +242,46 @@ fn register_shutdown_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+/// `get_cfg_var()` (ext/standard/basic_functions.c:1307): reads the startup
+/// configuration hash, not the live ini directives, so `ini_set` is invisible.
+fn register_tick_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let cb = arg(a, 0);
+    let rest: Vec<Zval> = a[1..].to_vec();
+    vm.tick_functions.push((cb, rest, false));
+    Zval::Bool(true)
+}
+
+fn unregister_tick_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let cb = arg(a, 0);
+    // zend_fcc_equals: same function (or same object + method)
+    let key = crate::vm::calls::callable_name(&cb);
+    if let Some(i) = vm
+        .tick_functions
+        .iter()
+        .position(|(c, _, _)| crate::vm::calls::callable_name(c) == key)
+    {
+        if vm.tick_functions[i].2 {
+            vm.throw_error(
+                "Error",
+                "Registered tick function cannot be unregistered while it is being executed",
+            );
+            return Zval::Null;
+        }
+        vm.tick_functions.remove(i);
+    }
+    Zval::Null
+}
+
+/// `get_cfg_var()` (ext/standard/basic_functions.c:1307): reads the startup
+/// configuration hash, not the live ini directives, so `ini_set` is invisible.
+fn get_cfg_var(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let n = vm.zval_to_bytes_silent(&arg(a, 0));
+    match vm.cfg.get(n.as_slice()) {
+        Some(v) => v.clone(),
+        None => Zval::Bool(false),
+    }
+}
+
 fn ini_get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     if let Some(v) = vm.ini.get(n.as_slice()) {
@@ -222,101 +293,245 @@ fn ini_get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+/// The module a directive belongs to, for `ini_get_all($extension)`.
+/// shortcut: only the modules we implement, and every directive is
+/// PHP_INI_ALL (access 7); upgrade when a test checks another module's list
+/// or a PHP_INI_SYSTEM directive's access.
+fn ini_module(n: &[u8]) -> &'static str {
+    let prefix = |p: &[u8]| n.starts_with(p);
+    if prefix(b"pcre.") {
+        "pcre"
+    } else if prefix(b"date.") {
+        "date"
+    } else if prefix(b"mbstring.") || prefix(b"iconv.") {
+        "mbstring"
+    } else if prefix(b"zlib.") {
+        "zlib"
+    } else if prefix(b"syslog.") {
+        "syslog"
+    } else if prefix(b"opcache.") {
+        "Zend OPcache"
+    } else if prefix(b"assert.") || prefix(b"zend.") || prefix(b"highlight.") {
+        "Core"
+    } else if prefix(b"session.") && !prefix(b"session.trans_sid_") {
+        // session.trans_sid_tags/hosts are ext/standard's entries
+        "session"
+    } else {
+        "standard"
+    }
+}
+
+/// Every directive name we know, from the defaults table plus the live ini.
+fn ini_names(vm: &Vm) -> Vec<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = INI_DEFAULTS
+        .iter()
+        .map(|(n, _)| n.as_bytes().to_vec())
+        .collect();
+    for k in vm.ini.keys() {
+        let k = k.as_bytes().to_vec();
+        if !names.contains(&k) {
+            names.push(k);
+        }
+    }
+    // ext/session registers its own table (session.rs INI_DEFAULTS)
+    let extra: Vec<Vec<u8>> = crate::builtins::session::ini_names()
+        .map(|n| n.as_bytes().to_vec())
+        .filter(|n| !names.contains(n))
+        .collect();
+    names.extend(extra);
+    names
+}
+
+/// `ini_get_all()` (basic_functions.c:1914).
+fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let ext = a
+        .first()
+        .filter(|v| !v.deref().is_null())
+        .map(|v| vm.zval_to_bytes_silent(&v.deref()));
+    let details = !has_arg(a, 1) || crate::vm::ops::truthy(&arg(a, 1).deref());
+    let mut out = ZArray::new();
+    let module = match ext {
+        None => None,
+        Some(e) => {
+            let known = [
+                "core",
+                "standard",
+                "date",
+                "pcre",
+                "reflection",
+                "spl",
+                "json",
+                "hash",
+                "curl",
+                "zlib",
+                "session",
+                "mbstring",
+                "syslog",
+                "zend opcache",
+            ];
+            let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
+            if !known.contains(&name.as_str()) {
+                vm.warn(format!(
+                    "ini_get_all(): Extension \"{}\" cannot be found",
+                    String::from_utf8_lossy(&e)
+                ));
+                return Zval::Bool(false);
+            }
+            Some(name)
+        }
+    };
+    let mut names = ini_names(vm);
+    names.sort();
+    for n in names {
+        if let Some(m) = &module {
+            if ini_module(&n).to_ascii_lowercase() != *m {
+                continue;
+            }
+        }
+        let value = match vm.ini.get(n.as_slice()) {
+            Some(v) => Some(v.clone()),
+            None => ini_default(&n).map(ZStr::from),
+        };
+        let val = match &value {
+            Some(v) => Zval::Str(v.clone()),
+            None => Zval::Null,
+        };
+        if details {
+            let mut o = ZArray::new();
+            o.set(Key::from("global_value"), val.clone());
+            o.set(Key::from("local_value"), val);
+            // ext/session's own flags: the rest are PHP_INI_ALL
+            let access = if n.starts_with(b"session.") {
+                crate::builtins::session::ini_access(&n)
+            } else {
+                7
+            };
+            o.set(Key::from("access"), Zval::Long(access));
+            out.set(Key::from_bytes(&n), Zval::arr(o));
+        } else {
+            out.set(Key::from_bytes(&n), val);
+        }
+    }
+    Zval::arr(out)
+}
+
+/// The `(name, default)` pairs of `ini_default`, for `ini_get_all`'s list.
+static INI_DEFAULTS: &[(&str, &str)] = &[
+    ("display_errors", "1"),
+    ("display_startup_errors", "1"),
+    ("log_errors", "0"),
+    ("error_reporting", ""),
+    ("html_errors", "0"),
+    ("highlight.string", "#DD0000"),
+    ("highlight.comment", "#FF8000"),
+    ("highlight.keyword", "#007700"),
+    ("highlight.default", "#0000BB"),
+    ("highlight.html", "#000000"),
+    ("precision", "14"),
+    ("serialize_precision", "-1"),
+    ("unserialize_max_depth", "4096"),
+    ("unserialize_callback_func", ""),
+    ("memory_limit", "128M"),
+    ("sys_temp_dir", ""),
+    ("max_memory_limit", "-1"),
+    ("zend.assertions", "1"),
+    ("assert.active", "1"),
+    ("assert.exception", "1"),
+    ("max_execution_time", "0"),
+    ("default_charset", "UTF-8"),
+    ("include_path", ".:/usr/share/php"),
+    ("enable_dl", "1"),
+    ("date.timezone", "UTC"),
+    ("date.default_latitude", "31.7667"),
+    ("date.default_longitude", "35.2333"),
+    ("date.sunset_zenith", "90.833333"),
+    ("date.sunrise_zenith", "90.833333"),
+    ("short_open_tag", "1"),
+    ("output_buffering", "0"),
+    ("implicit_flush", "1"),
+    ("error_log", ""),
+    ("arg_separator.output", "&"),
+    ("url_rewriter.tags", "form="),
+    ("url_rewriter.hosts", ""),
+    ("session.trans_sid_tags", "a=href,area=href,frame=src,form="),
+    ("session.trans_sid_hosts", ""),
+    ("session.use_only_cookies", "1"),
+    ("session.use_cookies", "1"),
+    ("session.use_strict_mode", "0"),
+    ("session.use_trans_sid", "0"),
+    ("zend.exception_ignore_args", "0"),
+    ("fatal_error_backtraces", "1"),
+    ("zend.exception_string_param_max_len", "15"),
+    ("auto_detect_line_endings", "0"),
+    ("default_socket_timeout", "60"),
+    ("pcre.backtrack_limit", "1000000"),
+    ("pcre.recursion_limit", "100000"),
+    ("pcre.jit", "1"),
+    ("session.save_handler", "files"),
+    ("allow_url_fopen", "1"),
+    ("zlib.output_compression", "0"),
+    ("zlib.output_compression_level", "-1"),
+    ("zlib.output_handler", ""),
+    ("syslog.filter", "no-ctrl"),
+    ("syslog.ident", "php"),
+    ("syslog.facility", "LOG_USER"),
+    ("user_agent", ""),
+    ("from", ""),
+    ("open_basedir", ""),
+    ("disable_functions", ""),
+    ("max_input_time", "-1"),
+    ("register_argc_argv", "1"),
+    ("ignore_repeated_errors", "0"),
+    ("track_errors", "0"),
+    ("xmlrpc_errors", "0"),
+    ("docref_root", ""),
+    ("error_prepend_string", ""),
+    ("error_append_string", ""),
+    ("auto_prepend_file", ""),
+    ("auto_append_file", ""),
+    ("iconv.input_encoding", ""),
+    ("iconv.output_encoding", ""),
+    ("iconv.internal_encoding", ""),
+    ("mbstring.language", "neutral"),
+    ("mbstring.internal_encoding", ""),
+    ("mbstring.detect_order", ""),
+    ("mbstring.encoding_translation", "0"),
+    ("mbstring.http_input", ""),
+    ("mbstring.http_output", ""),
+    ("mbstring.substitute_character", "?"),
+    ("mbstring.strict_detection", "0"),
+    (
+        "mbstring.http_output_conv_mimetypes",
+        "^(text/|application/xhtml\\+xml)",
+    ),
+    ("zend.max_allowed_stack_size", "0"),
+    ("zend.reserved_stack_size", "0"),
+    ("mbstring.regex_stack_limit", "100000"),
+    ("mbstring.regex_retry_limit", "1000000"),
+    ("zend.enable_gc", "1"),
+    ("internal_encoding", ""),
+    ("input_encoding", ""),
+    ("output_encoding", ""),
+    ("variables_order", "EGPCS"),
+    ("opcache.enable", "1"),
+    ("opcache.enable_cli", "0"),
+    ("opcache.jit", "disable"),
+    ("filter.default", "unsafe_raw"),
+    ("filter.default_flags", ""),
+    ("bcmath.scale", "0"),
+];
+
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
-    Some(match n {
-        b"display_errors" => "1",
-        b"log_errors" => "0",
-        b"error_reporting" => "",
-        b"html_errors" => "0",
-        b"highlight.string" => "#DD0000",
-        b"highlight.comment" => "#FF8000",
-        b"highlight.keyword" => "#007700",
-        b"highlight.default" => "#0000BB",
-        b"highlight.html" => "#000000",
-        b"precision" => "14",
-        b"serialize_precision" => "-1",
-        b"unserialize_max_depth" => "4096",
-        b"unserialize_callback_func" => "",
-        b"memory_limit" => "128M",
-        b"sys_temp_dir" => "",
-        b"max_memory_limit" => "-1",
-        b"zend.assertions" => "1",
-        b"assert.active" => "1",
-        b"assert.exception" => "1",
-        b"max_execution_time" => "0",
-        b"bcmath.scale" => "0",
-        b"default_charset" => "UTF-8",
-        b"include_path" => ".:/usr/share/php",
-        b"date.timezone" => "UTC",
-        b"date.default_latitude" => "31.7667",
-        b"date.default_longitude" => "35.2333",
-        b"date.sunset_zenith" => "90.833333",
-        b"date.sunrise_zenith" => "90.833333",
-        b"short_open_tag" => "1",
-        b"output_buffering" => "0",
-        b"implicit_flush" => "1",
-        b"error_log" => "",
-        b"arg_separator.output" => "&",
-        b"zend.exception_ignore_args" => "0",
-        b"fatal_error_backtraces" => "1",
-        b"zend.exception_string_param_max_len" => "15",
-        b"auto_detect_line_endings" => "0",
-        b"default_socket_timeout" => "60",
-        b"pcre.backtrack_limit" => "1000000",
-        b"pcre.recursion_limit" => "100000",
-        b"pcre.jit" => "1",
-        b"session.save_handler" => "files",
-        b"allow_url_fopen" => "1",
-        b"zlib.output_compression" => "0",
-        b"zlib.output_compression_level" => "-1",
-        b"zlib.output_handler" => "",
-        b"syslog.filter" => "no-ctrl",
-        b"syslog.ident" => "php",
-        b"syslog.facility" => "LOG_USER",
-        b"user_agent" => "",
-        b"from" => "",
-        b"open_basedir" => "",
-        b"disable_functions" => "",
-        b"max_input_time" => "-1",
-        b"register_argc_argv" => "1",
-        b"ignore_repeated_errors" => "0",
-        b"track_errors" => "0",
-        b"xmlrpc_errors" => "0",
-        b"docref_root" => "",
-        b"error_prepend_string" => "",
-        b"error_append_string" => "",
-        b"auto_prepend_file" => "",
-        b"auto_append_file" => "",
-        b"iconv.input_encoding" => "",
-        b"iconv.output_encoding" => "",
-        b"iconv.internal_encoding" => "",
-        b"mbstring.language" => "neutral",
-        b"mbstring.internal_encoding" => "",
-        b"mbstring.detect_order" => "",
-        b"mbstring.encoding_translation" => "0",
-        b"mbstring.http_input" => "",
-        b"mbstring.http_output" => "",
-        b"mbstring.substitute_character" => "?",
-        b"mbstring.strict_detection" => "0",
-        b"mbstring.http_output_conv_mimetypes" => "^(text/|application/xhtml\\+xml)",
-        b"zend.max_allowed_stack_size" => "0",
-        b"zend.reserved_stack_size" => "0",
-        b"mbstring.regex_stack_limit" => "100000",
-        b"mbstring.regex_retry_limit" => "1000000",
-        b"zend.enable_gc" => "1",
-        b"internal_encoding" => "",
-        b"input_encoding" => "",
-        b"output_encoding" => "",
-        b"variables_order" => "EGPCS",
-        b"opcache.enable" => "1",
-        b"opcache.enable_cli" => "0",
-        b"opcache.jit" => "disable",
-        _ => return None,
-    })
+    let hit = INI_DEFAULTS
+        .iter()
+        .find(|(k, _)| k.as_bytes() == n)
+        .map(|(_, v)| *v);
+    // session's own table holds the directives this one only lists a few of
+    hit.or_else(|| crate::builtins::session::ini_default(n))
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
-fn ini_atoi(s: &[u8]) -> i64 {
+pub(crate) fn ini_atoi(s: &[u8]) -> i64 {
     let mut i = 0;
     while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
         i += 1;
@@ -357,13 +572,33 @@ fn ini_constant(vm: &mut Vm, w: &[u8]) -> Vec<u8> {
 /// by the value grammar: string pieces concatenate, `|`, `&`, `^` (left fold)
 /// and `~`, `!` combine them as C `int`s.
 fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
-    // BOOL_TRUE/BOOL_FALSE/NULL_NULL are only valid as the whole value
-    let whole = v.trim_ascii().to_ascii_lowercase();
-    match whole.as_slice() {
-        b"true" | b"on" | b"yes" => return b"1".to_vec(),
-        b"false" | b"off" | b"no" | b"none" | b"null" => return Vec::new(),
-        _ => {}
+    // BOOL_TRUE/BOOL_FALSE/NULL_NULL are only valid as the whole value, and
+    // only unquoted (a quoted `"true"` is a plain TC_QUOTED_STRING)
+    if !matches!(v.trim_ascii_start().first(), Some(b'"' | b'\'')) {
+        let whole = v.trim_ascii().to_ascii_lowercase();
+        match whole.as_slice() {
+            b"true" | b"on" | b"yes" => return b"1".to_vec(),
+            b"false" | b"off" | b"no" | b"none" | b"null" => return Vec::new(),
+            _ => {}
+        }
     }
+    // ST_VALUE's comment rule eats a ';' outside quotes and the rest of the line
+    let v = {
+        let (mut q, mut cut) = (None::<u8>, v.len());
+        for (i, &c) in v.iter().enumerate() {
+            match (q, c) {
+                (None, b'"' | b'\'') => q = Some(c),
+                (Some(q0), c0) if c0 == q0 => q = None,
+                (None, b';') => {
+                    cut = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        // the `[ \t]*` before the comment belongs to it
+        v[..cut].trim_ascii_end()
+    };
     enum T {
         Op(u8),
         Text(Vec<u8>),
@@ -601,7 +836,7 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
     if digits_end == digits_start {
         return (0, no_digits());
     }
-    let mut out_of_range = |r: i64| {
+    let out_of_range = |r: i64| {
         (
             r,
             invalid(
@@ -674,6 +909,14 @@ fn ini_parse_quantity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `-d name=value` on the command line (INI_SYSTEM changes allowed).
+/// `name[offset]` as `-d` splits it (the ini scanner's `TC_OFFSET`).
+fn split_offset(name: &str) -> Option<(&str, &str)> {
+    let open = name.find('[')?;
+    let rest = &name[open + 1..];
+    let close = rest.find(']')?;
+    Some((&name[..open], &rest[..close]))
+}
+
 pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     // php_ini_builder_define: a value that does not start with an alnum or a
     // quote is written quoted, so the ini scanner never evaluates operators
@@ -684,11 +927,32 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     // leading whitespace of the value (only the trailing run is dropped)
     let name = name.trim();
     let value = value.trim_end();
-    // php's ini scanner removes one pair of surrounding double quotes
-    let value = value
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .unwrap_or(value);
+    // A value the builder quotes never reaches ST_VALUE's operators and keeps
+    // its own quotes; everything else goes through the ini scanner.
+    let value = if literal {
+        value.to_string()
+    } else {
+        String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
+    };
+    let value: &str = &value;
+    // `php_ini_parser_cb` stores every directive in the configuration hash;
+    // `name[offset]=value` (ZEND_INI_PARSER_POP_ENTRY) builds an array under
+    // the bare name instead, and `ini_get` never sees it
+    if let Some((bare, off)) = split_offset(name) {
+        let _key = Key::from_bytes(bare.as_bytes());
+        let mut a = match vm.cfg.get(bare.as_bytes()) {
+            Some(Zval::Arr(rc)) => (**rc).clone(),
+            _ => ZArray::new(),
+        };
+        if off.is_empty() {
+            a.push(Zval::from(value));
+        } else {
+            a.set(Key::from_bytes(off.as_bytes()), Zval::from(value));
+        }
+        vm.cfg.insert(ZStr::from(bare), Zval::arr(a));
+        return;
+    }
+    vm.cfg.insert(ZStr::from(name), Zval::from(value));
     match name {
         "zend.assertions" => {
             vm.assertions = value.trim().parse().unwrap_or(1);
@@ -716,20 +980,13 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
             vm.ini.insert(ZStr::from(name), ZStr::from(value));
         }
         _ => {
-            // a value the builder would quote is never scanned: only the
-            // unquoted form reaches ST_VALUE and its operators/constants
-            let value = if literal {
-                value.to_string()
-            } else {
-                String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
-            };
-            let mut a = [Zval::from(name), Zval::from(value.as_str())];
+            let mut a = [Zval::from(name), Zval::from(value)];
             let _ = ini_set_impl(vm, &mut a, true);
             if vm.ini.get(name.as_bytes()).is_none() {
-                vm.ini.insert(ZStr::from(name), ZStr::from(value.clone()));
+                vm.ini.insert(ZStr::from(name), ZStr::from(value));
             }
             // main.c:2396: a set allow_url_include is deprecated
-            if name == "allow_url_include" && ini_on_value(&value) {
+            if name == "allow_url_include" && ini_on_value(value) {
                 vm.error_at(
                     crate::vm::E::DEPRECATED,
                     "Directive 'allow_url_include' is deprecated",
@@ -797,6 +1054,12 @@ fn ini_on_value(v: &str) -> bool {
 }
 
 fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    // Z_PARAM_ZVAL + `Z_TYPE_P(new_value) > IS_STRING` (basic_functions.c:1996):
+    // its own check, so the message has no ", X given" suffix
+    if matches!(arg(a, 1), Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)) {
+        vm.arg_type_error(2, "must be of type string|int|float|bool|null");
+        return Zval::Null;
+    }
     ini_set_impl(vm, a, false)
 }
 
@@ -815,7 +1078,45 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             None => return Zval::Bool(false),
         },
     };
+    // PHP_INI_PERDIR: zend_alter_ini_entry_ex refuses PHP_INI_USER first
+    if !startup && crate::builtins::session::is_perdir(&n) {
+        return Zval::Bool(false);
+    }
+    // ext/session's handlers run before the value is stored and may refuse it
+    if crate::builtins::session::is_session_ini(&n)
+        && n.as_slice() != b"session.trans_sid_tags"
+        && n.as_slice() != b"session.trans_sid_hosts"
+    {
+        // a rejected value is not stored; at startup the handler has already
+        // put the directive's default back (zend_register_ini_entries_ex)
+        if !crate::builtins::session::ini_handler(vm, &n, vs.as_bytes(), startup) {
+            return Zval::Bool(false);
+        }
+    }
     match n.as_slice() {
+        // OnUpdateSessionTags/OnUpdateSessionHosts (url_scanner_ex.re:102-161):
+        // ext/standard's, so the session state checks do not apply
+        b"session.trans_sid_tags" => {
+            if !vs
+                .as_bytes()
+                .starts_with(b"a=href,area=href,frame=src,form=")
+            {
+                ini_deprecated_name(
+                    vm,
+                    startup,
+                    "Usage of session.trans_sid_tags INI setting is deprecated",
+                );
+            }
+        }
+        b"session.trans_sid_hosts" => {
+            if !vs.is_empty() {
+                ini_deprecated_name(
+                    vm,
+                    startup,
+                    "Usage of session.trans_sid_hosts INI setting is deprecated",
+                );
+            }
+        }
         // OnUpdate_date_timezone: an invalid id is rejected with a warning
         b"date.timezone" => {
             let prev = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
@@ -1065,6 +1366,30 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 }
             };
         }
+        // UpdateDefaultFilter / OnUpdateFlags: PHP_INI_SYSTEM|PERDIR, and a
+        // filter other than the default is deprecated
+        b"filter.default" => {
+            if !startup {
+                return Zval::Bool(false);
+            }
+            let id = super::filter::FILTER_LIST
+                .iter()
+                .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(vs.as_bytes()))
+                .map_or(0x0204, |(_, id)| *id);
+            if id != 0x0204 {
+                vm.error_at(
+                    crate::vm::E::DEPRECATED,
+                    "The filter.default ini setting is deprecated",
+                    ZStr::from("Unknown"),
+                    0,
+                );
+            }
+        }
+        b"filter.default_flags" => {
+            if !startup {
+                return Zval::Bool(false);
+            }
+        }
         // OnChangeMaxMemoryLimit: PHP_INI_SYSTEM, and it resets memory_limit
         b"max_memory_limit" => {
             if !startup {
@@ -1110,6 +1435,25 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         }
         _ => {}
     }
+    // zend_alter_ini_entry_ex remembers the value an entry had before its first
+    // runtime change, so zend_ini_deactivate can re-run the handler with it
+    // (zend_ini.c:391); only the trans-sid handlers report anything there
+    if !startup
+        && matches!(
+            n.as_slice(),
+            b"session.trans_sid_tags" | b"session.trans_sid_hosts"
+        )
+        && !vm
+            .ext
+            .ini_modified_runtime
+            .iter()
+            .any(|(m, _)| m.as_bytes() == n.as_slice())
+    {
+        let orig = old.as_zstr().cloned().unwrap_or_else(ZStr::empty);
+        vm.ext
+            .ini_modified_runtime
+            .push((ZStr::new(n.clone()), orig));
+    }
     vm.ini.insert(ZStr::new(n.clone()), vs);
     // the mbstring hook re-derives its encodings and warns when unknown; at
     // startup `startup_ini_finish` already runs it for the whole set
@@ -1143,6 +1487,48 @@ fn ini_deprecated(vm: &mut Vm, startup: bool, name: &str) {
     }
 }
 
+/// A docref'd `E_DEPRECATED` whose text is already complete.
+fn ini_deprecated_name(vm: &mut Vm, startup: bool, msg: &str) {
+    if startup {
+        vm.error_at(
+            crate::vm::E::DEPRECATED,
+            &format!("PHP Startup: {msg}"),
+            ZStr::from("Unknown"),
+            0,
+        );
+    } else {
+        vm.deprecated(format!("{}(): {msg}", vm.current_function_name()));
+    }
+}
+
+/// `zend_ini_deactivate` (zend_ini.c:130): every directive a runtime ini_set
+/// changed has its handler re-run with the value it had before the change.
+/// shortcut: only the two trans-sid handlers, the only ones that report at
+/// deactivate time, are replayed; upgrade if another handler gains a warning
+pub(crate) fn ini_deactivate(vm: &mut Vm) {
+    for (name, orig) in std::mem::take(&mut vm.ext.ini_modified_runtime) {
+        let msg = match name.as_bytes() {
+            b"session.trans_sid_hosts" if !orig.is_empty() => {
+                "Usage of session.trans_sid_hosts INI setting is deprecated"
+            }
+            b"session.trans_sid_tags"
+                if !orig
+                    .as_bytes()
+                    .starts_with(b"a=href,area=href,frame=src,form=") =>
+            {
+                "Usage of session.trans_sid_tags INI setting is deprecated"
+            }
+            _ => continue,
+        };
+        vm.error_at(
+            crate::vm::E::DEPRECATED,
+            &format!("PHP Request Shutdown: {msg}"),
+            ZStr::from("Unknown"),
+            0,
+        );
+    }
+}
+
 /// `mbstring_internal_encoding_changed_hook`: output_encoding drives the
 /// http output encoding until mbstring.http_output is set explicitly.
 fn mb_encoding_changed_hook(vm: &mut Vm, n: &[u8]) {
@@ -1158,6 +1544,16 @@ fn mb_encoding_changed_hook(vm: &mut Vm, n: &[u8]) {
 fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     vm.ini.remove(n.as_slice());
+    // zend_restore_ini_entry puts the startup value back, and a directive
+    // only `-d` defined reverts to its built-in default
+    if n == b"include_path" {
+        let d = vm.cfg.get(n.as_slice()).and_then(|v| match v {
+            Zval::Str(s) => Some(s.clone()),
+            _ => None,
+        });
+        let dflt = ini_default(&n).unwrap_or("");
+        vm.include_path = d.unwrap_or_else(|| ZStr::from(dflt));
+    }
     if n == b"precision" {
         vm.precision = 14;
     }
@@ -1169,12 +1565,45 @@ fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn set_include_path(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let old = vm.include_path.clone();
-    vm.include_path = vm.to_zstr(&arg(a, 0)).unwrap_or_default();
+    let new = vm.to_zstr(&arg(a, 0)).unwrap_or_default();
+    // zend_alter_ini_entry_ex with PHP_INI_USER: an empty value is refused
+    // and the old one stays
+    if new.is_empty() {
+        return Zval::Bool(false);
+    }
+    vm.ini.insert(ZStr::from("include_path"), new.clone());
+    vm.include_path = new;
     Zval::Str(old)
 }
 
 fn get_include_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Str(vm.include_path.clone())
+}
+
+/// `dl()` (ext/standard/dl.c:42). This build has no libdl support, so a load
+/// always fails, but the INI gate and the filename checks still report first.
+fn dl(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let f = vm.zval_to_bytes_silent(&arg(a, 0));
+    if !vm.ini_on(b"enable_dl") {
+        vm.warn("dl(): Dynamically loaded extensions aren't enabled");
+        return Zval::Bool(false);
+    }
+    // MAXPATHLEN
+    if f.len() >= 1024 {
+        vm.warn("dl(): Filename exceeds the maximum allowed length of 1024 characters");
+        return Zval::Bool(false);
+    }
+    if f.contains(&b'/') {
+        vm.warn("dl(): Temporary module name should contain only filename");
+        return Zval::Bool(false);
+    }
+    // shortcut: built without libdl (php-src dl.c's #else branch); a real load
+    // always fails here, upgrade when dynamic modules must work
+    vm.warn(format!(
+        "dl(): Cannot dynamically load {} - dynamic modules are not supported",
+        String::from_utf8_lossy(&f)
+    ));
+    Zval::Bool(false)
 }
 
 fn getcwd(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -1325,7 +1754,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
         // the zlib module registers PHP_VERSION as its version
         let ext = _vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-        if ext == b"zlib" {
+        if ext == b"zlib" || ext == b"bz2" {
             return Zval::from(super::constants::PHP_VERSION);
         }
         return Zval::Bool(false);
@@ -1343,6 +1772,16 @@ fn php_uname(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     } else {
         b"a".to_vec()
     };
+    // php_uname (ext/standard/basic_functions.c): Z_PARAM_STRING + the
+    // single-character and mode checks
+    if mode.len() != 1 {
+        _vm.arg_value_error(1, "must be a single character");
+        return Zval::Null;
+    }
+    if !matches!(mode[0], b'a' | b'm' | b'n' | b'r' | b's' | b'v') {
+        _vm.arg_value_error(1, r#"must be one of "a", "m", "n", "r", "s", or "v""#);
+        return Zval::Null;
+    }
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
     unsafe { libc::uname(&mut u) };
     let f = |x: &[libc::c_char]| {
@@ -1396,6 +1835,10 @@ fn getenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn putenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
+    if s.is_empty() || s[0] == b'=' {
+        vm.arg_value_error(1, "must have a valid syntax");
+        return Zval::Null;
+    }
     let s = String::from_utf8_lossy(&s).into_owned();
     let _guard = env_lock();
     match s.split_once('=') {
@@ -1439,22 +1882,304 @@ fn hrtime(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ]))
 }
 
-fn usleep(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    std::thread::sleep(std::time::Duration::from_micros(
-        to_long(&arg(a, 0)).max(0) as u64
-    ));
+fn usleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let us = to_long(&arg(a, 0));
+    if us < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    std::thread::sleep(std::time::Duration::from_micros(us as u64));
     Zval::Null
 }
 
-fn sleep(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    std::thread::sleep(std::time::Duration::from_secs(
-        to_long(&arg(a, 0)).max(0) as u64
-    ));
+fn sleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let s = to_long(&arg(a, 0));
+    if s < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    std::thread::sleep(std::time::Duration::from_secs(s as u64));
     Zval::Long(0)
 }
 
 fn set_time_limit(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
+}
+
+/// One `opt_struct` entry: a short option char or a long name, and whether
+/// the value is required (1) or optional (2).
+struct OptSpec {
+    chr: u8,
+    need_param: u8,
+    name: Option<Vec<u8>>,
+}
+
+/// `parse_opts` (basic_functions.c:894): "ab:c::" -> three entries.
+fn parse_opts(o: &[u8]) -> Vec<OptSpec> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < o.len() && o[i].is_ascii_alphanumeric() {
+        let chr = o[i];
+        i += 1;
+        let mut need_param = 0;
+        if o.get(i) == Some(&b':') {
+            need_param = 1;
+            i += 1;
+            if o.get(i) == Some(&b':') {
+                need_param = 2;
+                i += 1;
+            }
+        }
+        out.push(OptSpec {
+            chr,
+            need_param,
+            name: None,
+        });
+    }
+    out
+}
+
+/// One `php_getopt` result; `invalid` is PHP_GETOPT_INVALID_ARG.
+struct GetoptOut {
+    /// `php_optidx`: the entry that matched
+    idx: usize,
+    arg: Option<Vec<u8>>,
+    invalid: bool,
+}
+
+/// `php_getopt` (main/getopt.c:55). `None` is EOF. `optchr`/`dash` are the C
+/// statics, carried by the caller across one getopt() call.
+fn php_getopt(
+    argv: &[Vec<u8>],
+    opts: &[OptSpec],
+    optchr: &mut usize,
+    dash: &mut bool,
+    optind: &mut usize,
+) -> Option<GetoptOut> {
+    let mut idx: isize = -1;
+    // mirrors the C static of the same name; assigned before every read
+    let mut arg_start;
+    if *optind >= argv.len() {
+        return None;
+    }
+    let cur = argv[*optind].as_slice();
+    if !*dash {
+        // a lone "-" is stdin, not an option list
+        if cur.first() != Some(&b'-') || cur.len() < 2 {
+            return None;
+        }
+    }
+    if cur.len() > 1 && cur[1] == b'-' {
+        if cur.len() == 2 {
+            *optind += 1;
+            return None;
+        }
+        arg_start = 2;
+        // <arg>=<val>
+        let mut arg_end = cur.len() - 1;
+        if let Some(p) = cur[2..arg_end].iter().position(|&c| c == b'=') {
+            arg_end = p;
+            arg_start += 1;
+        } else {
+            arg_end -= 1;
+        }
+        loop {
+            idx += 1;
+            let Some(o) = opts.get(idx as usize) else {
+                *optind += 1;
+                return Some(GetoptOut {
+                    idx: 0,
+                    arg: None,
+                    invalid: true,
+                });
+            };
+            if o.chr == b'-' && o.name.is_none() {
+                // the sentinel: option not found
+                *optind += 1;
+                return Some(GetoptOut {
+                    idx: 0,
+                    arg: None,
+                    invalid: true,
+                });
+            }
+            if let Some(n) = &o.name {
+                if cur[2..].starts_with(n) && arg_end == n.len() {
+                    break;
+                }
+            }
+        }
+        *optchr = 0;
+        *dash = false;
+        arg_start += opts[idx as usize].name.as_deref().map_or(0, <[u8]>::len);
+    } else {
+        if !*dash {
+            *dash = true;
+            *optchr = 1;
+        }
+        if cur.get(*optchr) == Some(&b':') {
+            *dash = false;
+            *optind += 1;
+            return Some(GetoptOut {
+                idx: 0,
+                arg: None,
+                invalid: true,
+            });
+        }
+        arg_start = 1 + *optchr;
+    }
+    if idx < 0 {
+        loop {
+            idx += 1;
+            let Some(o) = opts.get(idx as usize) else {
+                return Some(GetoptOut {
+                    idx: 0,
+                    arg: None,
+                    invalid: true,
+                });
+            };
+            if o.chr == b'-' && o.name.is_none() {
+                if cur.get(*optchr + 1).is_none() {
+                    *dash = false;
+                    *optind += 1;
+                } else {
+                    *optchr += 1;
+                }
+                return Some(GetoptOut {
+                    idx: 0,
+                    arg: None,
+                    invalid: true,
+                });
+            }
+            if cur.get(*optchr) == Some(&o.chr) {
+                break;
+            }
+        }
+    }
+    let spec = &opts[idx as usize];
+    let mut arg = None;
+    if spec.need_param > 0 {
+        // -<arg> <val>, -<arg>=<val> or -<arg><val>
+        *dash = false;
+        if cur.get(arg_start).is_none() {
+            *optind += 1;
+            if *optind == argv.len() {
+                if spec.need_param == 1 {
+                    return Some(GetoptOut {
+                        idx: idx as usize,
+                        arg: None,
+                        invalid: true,
+                    });
+                }
+            } else if spec.need_param == 1 {
+                arg = Some(argv[*optind].clone());
+                *optind += 1;
+            }
+        } else if cur[arg_start] == b'=' {
+            arg_start += 1;
+            arg = Some(cur[arg_start..].to_vec());
+            *optind += 1;
+        } else {
+            arg = Some(cur[arg_start..].to_vec());
+            *optind += 1;
+        }
+    } else if arg_start >= 2 && cur[1] != b'-' {
+        // several short options in one argument
+        if cur.get(*optchr + 1).is_none() {
+            *dash = false;
+            *optind += 1;
+        } else {
+            *optchr += 1;
+        }
+    } else {
+        *optind += 1;
+    }
+    Some(GetoptOut {
+        idx: idx as usize,
+        arg,
+        invalid: false,
+    })
+}
+
+/// `getopt()` (basic_functions.c:933): parses the process argv.
+fn getopt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let options = vm.zval_to_bytes_silent(&arg(a, 0));
+    let mut opts = parse_opts(&options);
+    if let Some(arr) = a.get(1).and_then(|v| v.deref().as_arr().cloned()) {
+        for (_, v) in arr.iter() {
+            let mut name = vm.zval_to_bytes_silent(&v.deref());
+            let mut need_param = 0;
+            if name.last() == Some(&b':') {
+                name.pop();
+                need_param = 1;
+                if name.last() == Some(&b':') {
+                    name.pop();
+                    need_param = 2;
+                }
+            }
+            opts.push(OptSpec {
+                chr: 0,
+                need_param,
+                name: Some(name),
+            });
+        }
+    }
+    // the '-' sentinel ends the table (basic_functions.c:1040)
+    opts.push(OptSpec {
+        chr: b'-',
+        need_param: 0,
+        name: None,
+    });
+    if let Some(Zval::Ref(r)) = a.get(2) {
+        r.set(Zval::Long(1));
+    }
+    let argv: Vec<Vec<u8>> = vm.argv.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let mut out = ZArray::new();
+    let (mut optchr, mut dash, mut optind) = (0, false, 1usize);
+    while let Some(r) = php_getopt(&argv, &opts, &mut optchr, &mut dash, &mut optind) {
+        if r.invalid {
+            continue;
+        }
+        let optname: Vec<u8> = match &opts[r.idx].name {
+            Some(n) => n.clone(),
+            None => vec![opts[r.idx].chr],
+        };
+        let val = match &r.arg {
+            Some(s) => Zval::Str(ZStr::from_slice(s)),
+            None => Zval::Bool(false),
+        };
+        // a numeric name is an index key unless it has a leading zero
+        let key = match crate::vm::ops::is_numeric_str(&optname, false) {
+            Some(crate::vm::ops::NumInfo {
+                num: crate::vm::ops::Num::Long(i),
+                ..
+            }) if !(optname.len() > 1 && optname[0] == b'0') => Some(Key::Int(i)),
+            _ => None,
+        };
+        let slot = match key {
+            Some(k) => out.lookup_or_insert(k, Zval::Undef),
+            None => out.lookup_or_insert(Key::from_bytes(&optname), Zval::Undef),
+        };
+        let slot = out.entry_at_pos_mut(slot.0);
+        if matches!(slot.deref(), Zval::Undef) {
+            *slot = val;
+        } else {
+            // a repeated option collects its values in a list; the first
+            // value becomes element 0 (convert_to_array)
+            if !matches!(slot.deref(), Zval::Arr(_)) {
+                let first = std::mem::replace(slot, Zval::arr(ZArray::new()));
+                if let Zval::Arr(arr) = slot {
+                    Rc::make_mut(arr).push(first);
+                }
+            }
+            if let Zval::Arr(arr) = slot {
+                Rc::make_mut(arr).push(val);
+            }
+        }
+    }
+    if let Some(Zval::Ref(r)) = a.get(2) {
+        r.set(Zval::Long(optind as i64));
+    }
+    Zval::arr(out)
 }
 
 fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1504,6 +2229,41 @@ fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(std::process::id() as i64)
 }
 
+/// `get_extension_funcs()` (Zend/zend_builtin_functions.c:2263).
+/// shortcut: no per-module attribution, so every builtin is reported under
+/// every extension we ship; upgrade if a test lists one module's functions.
+fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
+    let known = n == b"zend"
+        || [
+            "core",
+            "date",
+            "pcre",
+            "random",
+            "reflection",
+            "spl",
+            "standard",
+            "json",
+            "hash",
+            "curl",
+            "zlib",
+            "bz2",
+        ]
+        .iter()
+        .any(|e| e.as_bytes() == n);
+    if !known {
+        return Zval::Bool(false);
+    }
+    let mut names: Vec<&[u8]> = vm.builtin_fns.keys().copied().collect();
+    names.sort();
+    Zval::arr(
+        names
+            .into_iter()
+            .map(|n| Zval::Str(ZStr::from_slice(n)))
+            .collect::<ZArray>(),
+    )
+}
+
 fn sys_get_temp_dir(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     if let Some(d) = vm.ini.get(b"sys_temp_dir".as_slice()) {
         if !d.is_empty() {
@@ -1518,14 +2278,95 @@ fn sys_get_temp_dir(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     )
 }
 
+/// `getrusage()` (ext/standard/basic_functions.c): RUSAGE_SELF unless mode is
+/// 1 (children); the fields come straight from libc.
+fn getrusage(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let mode = to_long(&arg(a, 0));
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    let who = if mode == 1 {
+        libc::RUSAGE_CHILDREN
+    } else {
+        libc::RUSAGE_SELF
+    };
+    if unsafe { libc::getrusage(who, &mut u) } != 0 {
+        return Zval::Bool(false);
+    }
+    let mut r = ZArray::new();
+    // ext/standard/basic_functions.c lists the fields in this order
+    let fields: [(&str, i64); 17] = [
+        ("ru_oublock", u.ru_oublock as i64),
+        ("ru_inblock", u.ru_inblock as i64),
+        ("ru_msgsnd", u.ru_msgsnd as i64),
+        ("ru_msgrcv", u.ru_msgrcv as i64),
+        ("ru_maxrss", u.ru_maxrss as i64),
+        ("ru_ixrss", u.ru_ixrss as i64),
+        ("ru_idrss", u.ru_idrss as i64),
+        ("ru_minflt", u.ru_minflt as i64),
+        ("ru_majflt", u.ru_majflt as i64),
+        ("ru_nsignals", u.ru_nsignals as i64),
+        ("ru_nvcsw", u.ru_nvcsw as i64),
+        ("ru_nivcsw", u.ru_nivcsw as i64),
+        ("ru_nswap", u.ru_nswap as i64),
+        ("ru_utime.tv_usec", u.ru_utime.tv_usec as i64),
+        ("ru_utime.tv_sec", u.ru_utime.tv_sec as i64),
+        ("ru_stime.tv_usec", u.ru_stime.tv_usec as i64),
+        ("ru_stime.tv_sec", u.ru_stime.tv_sec as i64),
+    ];
+    for (k, v) in fields {
+        r.set(Key::from(k), Zval::Long(v));
+    }
+    let _ = vm;
+    Zval::arr(r)
+}
+
+/// `sys_getloadavg()`: getloadavg(3), three doubles.
+fn sys_getloadavg(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let mut load = [0f64; 3];
+    if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == -1 {
+        return Zval::Bool(false);
+    }
+    Zval::arr(load.iter().map(|d| Zval::Double(*d)).collect::<ZArray>())
+}
+
+/// `connection_status`/`connection_aborted`: the CLI never records an abort
+/// (`PG(connection_status)` stays 0).
+fn connection_status(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    Zval::Long(0)
+}
+fn connection_aborted(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    connection_status(vm, a)
+}
+
+/// `ignore_user_abort`: the old value, after optionally rewriting the
+/// directive (basic_functions.c:2133).
+fn ignore_user_abort(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let v = arg(a, 0);
+    let old = match vm.ini.get(b"ignore_user_abort".as_slice()) {
+        Some(s) => ini_parse_bool(s.as_bytes()),
+        None => false,
+    };
+    if !v.is_null() {
+        let on = crate::vm::ops::truthy(&v);
+        vm.ini.insert(
+            ZStr::from("ignore_user_abort"),
+            ZStr::from(if on { "1" } else { "0" }),
+        );
+    }
+    Zval::Long(old as i64)
+}
+
+/// `zend_ini_parse_bool` (zend_ini.c:563).
+fn ini_parse_bool(s: &[u8]) -> bool {
+    let ci = |w: &[u8]| s.len() == w.len() && s.eq_ignore_ascii_case(w);
+    if ci(b"true") || ci(b"yes") || ci(b"on") {
+        return true;
+    }
+    let t = String::from_utf8_lossy(s);
+    crate::builtins::math::strtol_base(t.as_bytes(), 10) != 0
+}
+
 fn noop_true(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
-}
-fn noop_false(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::Bool(false)
-}
-fn noop_null(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::Null
 }
 
 /// `header()`: `sapi_header_op`, whose only surviving side effect for the CLI
@@ -1565,6 +2406,28 @@ fn header_remove(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     vm.header_remove_named(&name);
     Zval::Null
+}
+
+/// `header_register_callback()` (SAPI.c:111).
+fn header_register_callback(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let cb = arg(a, 0);
+    if !vm.is_callable(&cb, None) {
+        vm.type_error(format!(
+            "header_register_callback(): Argument #1 ($callback) must be a valid callback, {}",
+            match &cb {
+                Zval::Str(s) => format!(
+                    "function \"{}\" not found or invalid function name",
+                    s.to_string_lossy()
+                ),
+                _ => "no array or string given".into(),
+            }
+        ));
+        return Zval::Null;
+    }
+    // a callback registered after the headers went out is dropped: it would
+    // never run (SAPI.c:118)
+    vm.header_callback = if vm.headers_sent { None } else { Some(cb) };
+    Zval::Bool(true)
 }
 
 /// `headers_sent()`: reports where output started once the SAPI saw any.
@@ -1671,13 +2534,17 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("debug_backtrace", debug_backtrace),
     ("debug_print_backtrace", debug_print_backtrace),
     ("register_shutdown_function", register_shutdown_function),
+    ("register_tick_function", register_tick_function),
+    ("unregister_tick_function", unregister_tick_function),
     ("ini_get", ini_get),
+    ("ini_get_all", ini_get_all),
     ("ini_set", ini_set),
     ("ini_parse_quantity", ini_parse_quantity),
     ("ini_alter", ini_set),
     ("ini_restore", ini_restore),
     ("set_include_path", set_include_path),
     ("get_include_path", get_include_path),
+    ("dl", dl),
     ("gc_collect_cycles", gc_collect_cycles),
     ("gc_enabled", gc_enabled),
     ("gc_enable", gc_enable),
@@ -1698,20 +2565,27 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("hrtime", hrtime),
     ("usleep", usleep),
     ("sleep", sleep),
+    ("getopt", getopt),
     ("set_time_limit", set_time_limit),
     ("extension_loaded", extension_loaded),
     ("get_loaded_extensions", get_loaded_extensions),
     ("getmypid", getmypid),
+    ("getrusage", getrusage),
+    ("sys_getloadavg", sys_getloadavg),
+    ("connection_aborted", connection_aborted),
+    ("get_extension_funcs", get_extension_funcs),
+    ("get_cfg_var", get_cfg_var),
     ("getcwd", getcwd),
     ("chdir", chdir),
     ("sys_get_temp_dir", sys_get_temp_dir),
     ("headers_sent", headers_sent),
+    ("header_register_callback", header_register_callback),
     ("headers_list", headers_list),
     ("header", header),
     ("header_remove", header_remove),
     ("http_response_code", http_response_code),
-    ("ignore_user_abort", noop_false),
-    ("connection_status", noop_false),
+    ("ignore_user_abort", ignore_user_abort),
+    ("connection_status", connection_status),
     ("ob_implicit_flush_dummy", noop_true),
     ("assert", assert_fn),
 ];
@@ -1736,5 +2610,10 @@ mod tests {
         assert_eq!(eval(&mut vm, "true"), "1");
         assert_eq!(eval(&mut vm, "off"), "");
         assert_eq!(eval(&mut vm, "\"E_ALL\""), "E_ALL"); // quoted: no lookup
+        // ST_VALUE comment rule: ';' ends the value unless quoted
+        assert_eq!(eval(&mut vm, "UTC;"), "UTC");
+        assert_eq!(eval(&mut vm, "UTC ; x"), "UTC");
+        assert_eq!(eval(&mut vm, "\"UTC;\""), "UTC;");
+        assert_eq!(eval(&mut vm, "E_ALL;x"), "30719");
     }
 }

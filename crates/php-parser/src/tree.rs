@@ -1076,18 +1076,35 @@ fn case_list(ctx: &Ctx, n: &PNode, out: &mut Vec<SwitchCase>) {
         return;
     }
     case_list(ctx, &c[0], out);
+    // `case_list T_CASE expr separator inner_statement_list`: the separator is
+    // c[3] (a terminal) for both `:` and `;`
+    let sep_is_semicolon =
+        matches!(c.get(3), Some(Node::Term { .. })) && ctx.tok_text(c.get(3).unwrap()).eq(b";");
+    // `case_list T_DEFAULT separator inner_statement_list` (3 children)
+    let semicolon = if c.len() == 5 {
+        sep_is_semicolon
+    } else {
+        c.len() == 4
+            && matches!(c.get(2), Some(Node::Term { .. }))
+            && ctx.tok_text(c.get(2).unwrap()).eq(b";")
+    };
+    let line = ctx.line_of(&c[1]);
+    let mut body = Vec::new();
+    top_statement_list(ctx, c.last().unwrap(), &mut body);
     if ctx.is_kw(&c[1], "case") {
-        let cond = expr_node(ctx, &c[2]);
-        let mut body = Vec::new();
-        top_statement_list(ctx, c.last().unwrap(), &mut body);
         out.push(SwitchCase {
-            cond: Some(cond),
+            cond: Some(expr_node(ctx, &c[2])),
             body,
+            semicolon,
+            line,
         });
     } else {
-        let mut body = Vec::new();
-        top_statement_list(ctx, c.last().unwrap(), &mut body);
-        out.push(SwitchCase { cond: None, body });
+        out.push(SwitchCase {
+            cond: None,
+            body,
+            semicolon,
+            line,
+        });
     }
 }
 
@@ -1334,7 +1351,7 @@ fn parameter(ctx: &Ctx, n: &PNode) -> Param {
 }
 
 /// Byte offset just past a node's last terminal.
-fn var_end(ctx: &Ctx, n: &PNode) -> usize {
+fn var_end(_ctx: &Ctx, n: &PNode) -> usize {
     last_tok(n).map_or(0, |l| crate::lexeme_span(l).end())
 }
 
@@ -2450,13 +2467,13 @@ fn new_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         _ => {
             let i = 1;
             if ridx(&c[i]) == zend_y::R_ANONYMOUS_CLASS {
-                let decl = anonymous_class(ctx, &c[i]);
-                return expr(ExprKind::NewAnon(Box::new(decl), Vec::new()), line);
+                let (decl, args) = anonymous_class(ctx, &c[i]);
+                return expr(ExprKind::NewAnon(Box::new(decl), args), line);
             }
             if ridx(&c[i]) == zend_y::R_ATTRIBUTES {
-                let mut decl = anonymous_class(ctx, &c[i + 1]);
+                let (mut decl, args) = anonymous_class(ctx, &c[i + 1]);
                 decl.attrs = attributes(ctx, &c[i]);
-                return expr(ExprKind::NewAnon(Box::new(decl), Vec::new()), line);
+                return expr(ExprKind::NewAnon(Box::new(decl), args), line);
             }
             // T_NEW class_name_reference argument_list
             let class = class_name_reference(ctx, &c[i]);
@@ -2608,7 +2625,8 @@ fn argument(ctx: &Ctx, n: &PNode) -> Arg {
     }
 }
 
-fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
+/// The class declaration and the constructor arguments `new class(...)` passes.
+fn anonymous_class(ctx: &Ctx, n: &PNode) -> (ClassDecl, Vec<Arg>) {
     // anonymous_class: anonymous_class_modifiers_optional T_CLASS ctor_arguments extends_from implements_list backup_doc_comment '{' class_statement_list '}'
     let c = children(n);
     let mut is_final = false;
@@ -2654,7 +2672,6 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
         }
         i += 1;
     }
-    let _ctor_args = args;
     let mut extends = Vec::new();
     let mut implements = Vec::new();
     let mut members = Vec::new();
@@ -2676,7 +2693,7 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
         }
         i += 1;
     }
-    ClassDecl {
+    let decl = ClassDecl {
         attrs: Vec::new(),
         doc: ctx.doc_before(ctx.line_byte(n), false),
         kind: ClassKind::Class,
@@ -2692,7 +2709,8 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> ClassDecl {
         end_line: ctx.end_line_of(n),
         mod_err,
         mod_err_line,
-    }
+    };
+    (decl, args)
 }
 
 /// The modifier nodes of an `anonymous_class_modifiers` list, left to right.

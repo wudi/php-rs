@@ -3,7 +3,6 @@
 use std::rc::Rc;
 
 use super::{E, PathBase, Seg, Vm, fflags};
-use crate::array::ZArray;
 use crate::compile::expr::{SC_EMPTY, SC_EXPR, SC_ISSET};
 use crate::opcode::{Op, OpArray, Opcode, Operand, fetch_class, path_base};
 use crate::zval::{ZStr, Zval};
@@ -442,7 +441,8 @@ impl Vm {
     fn dispatch(&mut self, fi: usize, op: &Op, ip: usize) {
         use Opcode::*;
         match op.code {
-            Nop | Ticks => {}
+            Nop => {}
+            Ticks => self.run_ticks(op.ext),
             Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow
             | BoolXor | IsIdentical | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller
             | IsSmallerOrEqual | Spaceship => {
@@ -710,7 +710,7 @@ impl Vm {
                 let n = self.rd(fi, op.op1);
                 let Some(name) = self.to_zstr(&n) else { return };
                 let target = if op.ext & 1 != 0 { 0 } else { fi };
-                let v = self.fetch_var_by_name(target, &name, op.code == FetchIs);
+                let v = self.fetch_var_by_name(target, &name, op.code == FetchIs, op.ext & 1 != 0);
                 self.set(fi, op.result, v);
             }
             FetchDimR | FetchDimIs | FetchDimFuncArg => {
@@ -807,8 +807,23 @@ impl Vm {
 
             UnsetCv => {
                 if let Operand::Cv(i) = op.op1 {
-                    let old = std::mem::take(&mut self.frames[fi].slots[i as usize]);
-                    drop(old);
+                    // an include's CVs are references into the caller's symbol
+                    // table, so unsetting one unsets the caller's variable
+                    // (zend_detach_symbol_table)
+                    let nested = self.frames[fi].flags & fflags::NESTED != 0 && fi > 0;
+                    if nested {
+                        let name = self.frames[fi]
+                            .oa
+                            .as_ref()
+                            .and_then(|oa| oa.vars.get(i as usize))
+                            .cloned();
+                        if let Some(n) = name {
+                            self.var_unset(fi - 1, n.as_bytes());
+                        }
+                    } else {
+                        let old = std::mem::take(&mut self.frames[fi].slots[i as usize]);
+                        drop(old);
+                    }
                 }
             }
             UnsetVar => {
@@ -1371,8 +1386,16 @@ impl Vm {
         let v = match &container {
             Zval::Arr(_) => self.fetch_dim_read(&container, &key, false),
             Zval::Obj(_) => self.fetch_dim_read(&container, &key, false),
-            Zval::Str(_) => self.fetch_dim_read(&container, &key, false),
-            _ => Zval::Null,
+            v => {
+                // a string container is not read either (`!is_list &&` guards
+                // the string branch of zend_fetch_dimension_address_read)
+                // `is_list && Z_TYPE_P(container) > IS_NULL` warns per element
+                let d = v.deref();
+                if !matches!(d, Zval::Null | Zval::Undef) {
+                    self.warn(format!("Cannot use {} as array", d.type_name()));
+                }
+                Zval::Null
+            }
         };
         if self.exception.is_none() {
             self.set(fi, op.result, v);
@@ -1506,8 +1529,15 @@ impl Vm {
         p.segs.clear();
     }
 
-    /// Variable-variable / $GLOBALS read by name.
-    pub(crate) fn fetch_var_by_name(&mut self, target: usize, name: &[u8], is: bool) -> Zval {
+    /// Variable-variable / $GLOBALS read by name. `global` marks a
+    /// FETCH_GLOBAL read (the warning names the global variable).
+    pub(crate) fn fetch_var_by_name(
+        &mut self,
+        target: usize,
+        name: &[u8],
+        is: bool,
+        global: bool,
+    ) -> Zval {
         if name == b"GLOBALS" && target == 0 {
             return Zval::arr(self.frame_symbols(0));
         }
@@ -1521,7 +1551,8 @@ impl Vm {
             None => {
                 if !is {
                     self.warn(format!(
-                        "Undefined variable ${}",
+                        "Undefined {}variable ${}",
+                        if global { "global " } else { "" },
                         String::from_utf8_lossy(name)
                     ));
                 }
@@ -1865,13 +1896,6 @@ impl Vm {
             _ => empty,
         }
     }
-
-    /// $GLOBALS-style frame lookup helper for frames by index.
-    pub(crate) fn globals_array(&self) -> ZArray {
-        self.frame_symbols(0)
-    }
 }
 
 impl super::ops::NumInfo {}
-
-pub(crate) use super::ops::is_ws_pub;

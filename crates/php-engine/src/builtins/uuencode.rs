@@ -78,7 +78,6 @@ fn uudecode(src: &[u8]) -> Option<Vec<u8>> {
     let mut len;
     loop {
         if s >= e {
-            len = 0;
             break;
         }
         len = dec(src[s]) as usize;
@@ -90,7 +89,7 @@ fn uudecode(src: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         total_len += len;
-        let mut ee = s + if len == 45 {
+        let ee = s + if len == 45 {
             60
         } else {
             (len as f64 * 1.33).floor() as usize

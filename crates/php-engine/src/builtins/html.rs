@@ -2,8 +2,6 @@
 //!
 //! The tables are generated from php-src's `ext/standard/html_tables`.
 
-mod ents_basic;
-mod ents_basic_apos;
 mod ents_html401;
 mod ents_html5;
 mod ents_html5_multi;
@@ -24,8 +22,8 @@ use crate::zval::{ZStr, Zval};
 
 /// ENT_HTML_DOC_TYPE_MASK
 const DOCTYPE_MASK: i64 = 48;
-const QUOTE_SINGLE: i64 = 1;
-const QUOTE_DOUBLE: i64 = 2;
+pub(crate) const QUOTE_SINGLE: i64 = 1;
+pub(crate) const QUOTE_DOUBLE: i64 = 2;
 const IGNORE_ERRORS: i64 = 4;
 const SUBSTITUTE_ERRORS: i64 = 8;
 const DISALLOWED: i64 = 128;
@@ -207,20 +205,35 @@ fn from_uni(cs: Charset, cp: u32) -> Option<u8> {
 /// `php_escape_html_entities_ex` with `ENT_QUOTES | ENT_SUBSTITUTE` in the
 /// default charset, as `escape_html()` in main.c calls it.
 pub fn escape_html(vm: &Vm, st: &[u8]) -> Vec<u8> {
-    let cs = match default_charset(vm).as_slice() {
-        b"UTF-8" | b"utf-8" | b"" => Charset::Utf8,
-        name => CHARSETS
-            .iter()
-            .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
-            .map_or(Charset::Utf8, |(_, c)| *c),
-    };
     escape(
         st,
         QUOTE_SINGLE | QUOTE_DOUBLE | SUBSTITUTE_ERRORS,
         true,
         false,
-        cs,
+        default_cs(vm),
     )
+}
+
+fn default_cs(vm: &Vm) -> Charset {
+    match default_charset(vm).as_slice() {
+        b"UTF-8" | b"utf-8" | b"" => Charset::Utf8,
+        name => CHARSETS
+            .iter()
+            .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
+            .map_or(Charset::Utf8, |(_, c)| *c),
+    }
+}
+
+/// `php_escape_html_entities_ex` with `all = 1`, `charset_hint = NULL` and
+/// `quiet = 0`, as ext/filter calls it.
+pub(crate) fn escape_entities_ex(
+    vm: &Vm,
+    st: &[u8],
+    all: bool,
+    quotes: i64,
+    double_encode: bool,
+) -> Vec<u8> {
+    escape(st, quotes, double_encode, all, default_cs(vm))
 }
 
 /// `php_escape_html_entities_ex`.
@@ -494,7 +507,7 @@ fn utf8_char(st: &[u8], i: usize) -> Result<(u32, usize), usize> {
 
 /// `unescape_inverse_map`: the length of a valid entity starting at the `&`
 /// at `at`, or None.
-fn valid_entity_at(st: &[u8], at: usize, flags: i64, all: bool, cs: Charset) -> Option<usize> {
+fn valid_entity_at(st: &[u8], at: usize, flags: i64, _all: bool, _cs: Charset) -> Option<usize> {
     if at >= st.len() {
         return None;
     }
