@@ -284,6 +284,9 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::f
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    if let Some(v) = super::bcmath::number_read_property(vm, o, _name, _is) {
+        return Some(v);
+    }
     if let Some(v) = super::datetime::read_property(vm, o, _name) {
         return Some(v);
     }
@@ -304,6 +307,9 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    if let Some(r) = super::bcmath::number_write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
     if let Some(r) = super::datetime::write_property(vm, o, _name, _v) {
         return Some(r);
     }
@@ -332,12 +338,18 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
 
 /// `spl_array_unset_property`: true when the store handled the unset.
 pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    if super::bcmath::number_unset_property(vm, o, name) {
+        return true;
+    }
     super::spl_array::unset_property(vm, o, name).is_some()
 }
 
 /// `has_property` with `ZEND_PROPERTY_EXISTS` (property_exists): true even for
 /// a null value.
 pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    if let Some(r) = super::bcmath::number_property_exists(vm, o, name) {
+        return Some(r);
+    }
     if super::datetime::read_property(vm, o, name).is_some() {
         return Some(true);
     }
@@ -345,6 +357,9 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 }
 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    if let Some(r) = super::bcmath::number_isset_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
     // date_interval_has_property / date_period_has_property read the property
     // first and fall back to the std handler
     if let Some(v) = super::datetime::read_property(vm, o, _name) {
@@ -364,6 +379,13 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
 }
 
 pub fn object_cast_number(_vm: &mut Vm, _o: &ZObj, _double: bool) -> Option<Zval> {
+    // bcmath_number_cast_object: only _IS_BOOL succeeds
+    if _double {
+        return None;
+    }
+    if _o.ce().lcname.as_bytes() == b"bcmath\\number" {
+        return Some(Zval::Bool(super::bcmath::number_cast_bool(_o)));
+    }
     None
 }
 
@@ -371,7 +393,15 @@ pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
     None
 }
 
+/// BcMath\Number participates in `+ - * / % **` via bcmath's own rules.
+pub fn object_do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval) -> Option<Zval> {
+    super::bcmath::do_operation(vm, code, a, b)
+}
+
 pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
+    if let Some(r) = super::bcmath::number_compare(vm, a, b) {
+        return Some(r);
+    }
     if let Some(r) = super::datetime::compare(vm, a, b) {
         return Some(r);
     }
@@ -426,6 +456,9 @@ pub fn has_string_cast(_o: &ZObj) -> bool {
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {
+        return Some(a);
+    }
     if let Some(a) = super::datetime::object_properties(vm, o) {
         return Some(a);
     }
@@ -584,6 +617,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(e) = super::bcmath::number_clone(o) {
+        return Some(e);
+    }
     if let Some(e) = super::hashext::clone_ctx(vm, o) {
         return Some(e);
     }

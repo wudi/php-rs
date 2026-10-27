@@ -1025,9 +1025,17 @@ pub fn number_isset_property(_vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -
         return None;
     }
     match name.as_bytes() {
-        b"value" => Some(if empty { !number_bc(o).is_zero() } else { true }),
-        b"scale" => Some(if empty { number_scale(o) != 0 } else { true }),
-        _ => Some(false),
+        // virtual props: read the hook value, then zend_is_true / != null
+        b"value" => {
+            let s = value_str(_vm, o);
+            Some(if empty {
+                !(s.len() != 0 && s.as_bytes() != b"0")
+            } else {
+                true
+            })
+        }
+        b"scale" => Some(if empty { number_scale(o) == 0 } else { true }),
+        _ => Some(empty), // strict class: isset=false, empty=true
     }
 }
 
@@ -1092,9 +1100,13 @@ fn parse_operand(vm: &mut Vm, v: &Zval, err_arg: Option<u32>, left: bool) -> Opt
 const EXPAND_SCALE: usize = 10;
 
 /// `bcmath_number_add_internal` / `_sub_internal` / `_mul_internal`.
-fn auto_add_sub_mul(a: &Bc, b: &Bc, a_fs: usize, b_fs: usize, mul: bool) -> Bc {
-    let scale = if mul { a_fs + b_fs } else { a_fs.max(b_fs) };
-    let mut r = if mul { bc_mul(a, b, scale) } else { bc_add(a, b, scale) };
+fn auto_add_sub_mul(a: &Bc, b: &Bc, a_fs: usize, b_fs: usize, op: u8) -> Bc {
+    let scale = if op == b'*' { a_fs + b_fs } else { a_fs.max(b_fs) };
+    let mut r = match op {
+        b'*' => bc_mul(a, b, scale),
+        b'-' => bc_sub(a, b, scale),
+        _ => bc_add(a, b, scale),
+    };
     r.scale = r.scale.min(scale);
     if r.is_zero() {
         r.neg = false;
@@ -1232,11 +1244,11 @@ pub fn do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval
         return None;
     }
     let r = match code {
-        Opcode::Add => Some((auto_add_sub_mul(&n1, &n2, fs1, fs2, false), 0)),
-        Opcode::Sub => Some((auto_add_sub_mul(&n1, &n2, fs1, fs2, false), 0)),
-        Opcode::Mul => Some((auto_add_sub_mul(&n1, &n2, fs1, fs2, true), 0)),
-        Opcode::Div => auto_div(&n1, &n2, fs1).map(|(r, s)| (r, s)),
-        Opcode::Mod => auto_mod(&n1, &n2, fs1, fs2).map(|r| (r, 0)),
+        Opcode::Add => Some((auto_add_sub_mul(&n1, &n2, fs1, fs2, b'+'), fs1.max(fs2))),
+        Opcode::Sub => Some((auto_add_sub_mul(&n1, &n2, fs1, fs2, b'-'), fs1.max(fs2))),
+        Opcode::Mul => Some((auto_add_sub_mul(&n1, &n2, fs1, fs2, b'*'), fs1 + fs2)),
+        Opcode::Div => auto_div(&n1, &n2, fs1),
+        Opcode::Mod => auto_mod(&n1, &n2, fs1, fs2).map(|r| (r, fs1.max(fs2))),
         Opcode::Pow => match auto_pow(&n1, &n2, fs1) {
             Ok((r, s)) => Some((r, s)),
             Err(()) => {
@@ -1402,8 +1414,9 @@ fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Z
     let a = number_bc(&this);
     let afs = number_scale(&this);
     let res: Option<(Bc, usize)> = match code {
-        Opcode::Add | Opcode::Sub => Some((auto_add_sub_mul(&a, &n, afs, nfs, false), if is_null { scale } else { 0 })),
-        Opcode::Mul => Some((auto_add_sub_mul(&a, &n, afs, nfs, true), if is_null { scale } else { 0 })),
+        Opcode::Add => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'+'), if is_null { afs.max(nfs) } else { scale })),
+        Opcode::Sub => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'-'), if is_null { afs.max(nfs) } else { scale })),
+        Opcode::Mul => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'*'), if is_null { afs + nfs } else { scale })),
         Opcode::Div => auto_div(&a, &n, afs),
         Opcode::Mod => auto_mod(&a, &n, afs, nfs).map(|r| (r, 0)),
         Opcode::Pow => match auto_pow(&a, &n, afs) {
