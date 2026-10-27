@@ -348,6 +348,21 @@ impl Vm {
                     };
                     // ZPP 'A' accepts objects but still names the type "array"
                     let mut need = t.to_string_plain();
+                    // a ZPP override replaced a class union: internal arginfo
+                    // stores class+mask separately and Zend renders the mask
+                    // bits first, class last ("int|string|BcMath\Number")
+                    if !t.classes.is_empty() && internal {
+                        let bits = crate::types::TypeDecl::simple(t.mask).to_string_plain();
+                        let cn = match &t.classes[0] {
+                            crate::types::TypeClass::Name(n) => n.to_string_lossy(),
+                            crate::types::TypeClass::Inter(ns) => ns
+                                .iter()
+                                .map(|n| n.to_string_lossy())
+                                .collect::<Vec<_>>()
+                                .join("&"),
+                        };
+                        need = if bits.is_empty() { cn } else { format!("{bits}|{cn}") };
+                    }
                     let ab = crate::types::mask::ARRAY | crate::types::mask::OBJECT;
                     if internal && t.classes.is_empty() && t.mask & !crate::types::mask::NULL == ab
                     {

@@ -394,6 +394,19 @@ pub fn zpp_arg_override(
                 _ => return None,
             }
         }
+        // BcMath\Number methods parse `BcMath\Number|string|int` themselves
+        // (BCMATH_PARAM_NUMBER_OR_STR_OR_LONG); only the null deprecation
+        // needs the vm, and it must name the declared type
+        1 if func.scope.is_some_and(|s| {
+            crate::class::class_by_id(s).lcname.as_bytes() == b"bcmath\\number"
+        }) && matches!(
+            func.name.as_bytes(),
+            b"add" | b"sub" | b"mul" | b"div" | b"mod" | b"divmod" | b"pow" | b"powmod"
+                | b"compare"
+        ) =>
+        {
+            return Some(TypeDecl::simple(mask::MIXED));
+        }
         _ => return None,
     };
     Some(TypeDecl::simple(m))
