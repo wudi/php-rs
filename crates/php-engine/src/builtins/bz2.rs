@@ -4,73 +4,57 @@
 //! The codec is libbz2 itself, linked the way ext/bz2 links it (`-lbz2`): the
 //! same calls in the same order give the same bytes and the same error codes.
 
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
 use super::{arg, has_arg};
 use crate::resource::{ResourceKind, Stream, StreamData};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
+use bzip2_sys as bz_sys;
 
 // ------------------------------------------------------------------- libbz2
 
-#[repr(C)]
-pub struct bz_stream {
-    pub next_in: *mut c_char,
-    pub avail_in: c_uint,
-    pub total_in_lo32: c_uint,
-    pub total_in_hi32: c_uint,
-    pub next_out: *mut c_char,
-    pub avail_out: c_uint,
-    pub total_out_lo32: c_uint,
-    pub total_out_hi32: c_uint,
-    pub state: *mut c_void,
-    pub bzalloc: Option<extern "C" fn(*mut c_void, c_int, c_int) -> *mut c_void>,
-    pub bzfree: Option<extern "C" fn(*mut c_void, *mut c_void)>,
-    pub opaque: *mut c_void,
-}
+pub use bz_sys::bz_stream;
 
 /// Opaque `BZFILE` (bzlib.h keeps its layout private).
 pub enum BzFile {}
 
-const BZ_RUN: c_int = 0;
-const BZ_FLUSH: c_int = 1;
-const BZ_FINISH: c_int = 2;
+const BZ_RUN: c_int = bz_sys::BZ_RUN as c_int;
+const BZ_FLUSH: c_int = bz_sys::BZ_FLUSH as c_int;
+const BZ_FINISH: c_int = bz_sys::BZ_FINISH as c_int;
 
-const BZ_OK: c_int = 0;
-const BZ_RUN_OK: c_int = 1;
-const BZ_FLUSH_OK: c_int = 2;
-const BZ_FINISH_OK: c_int = 3;
-const BZ_STREAM_END: c_int = 4;
-const BZ_MEM_ERROR: c_int = -3;
+const BZ_OK: c_int = bz_sys::BZ_OK as c_int;
+const BZ_RUN_OK: c_int = bz_sys::BZ_RUN_OK as c_int;
+const BZ_FLUSH_OK: c_int = bz_sys::BZ_FLUSH_OK as c_int;
+const BZ_FINISH_OK: c_int = bz_sys::BZ_FINISH_OK as c_int;
+const BZ_STREAM_END: c_int = bz_sys::BZ_STREAM_END as c_int;
+const BZ_MEM_ERROR: c_int = bz_sys::BZ_MEM_ERROR as c_int;
 
+// bzip2-sys only ships the stream-level API; the stdio layer php's ops are
+// built on comes from the system libbz2, which bzip2-sys links anyway
+// (build.rs probes pkg-config first, so BZ_NO_STDIO is not in play here).
 #[link(name = "bz2")]
-extern "C" {
-    fn BZ2_bzCompressInit(
-        strm: *mut bz_stream,
-        block_size_100k: c_int,
-        verbosity: c_int,
-        work_factor: c_int,
-    ) -> c_int;
-    fn BZ2_bzCompress(strm: *mut bz_stream, action: c_int) -> c_int;
-    fn BZ2_bzCompressEnd(strm: *mut bz_stream) -> c_int;
-    fn BZ2_bzDecompressInit(strm: *mut bz_stream, verbosity: c_int, small: c_int) -> c_int;
-    fn BZ2_bzDecompress(strm: *mut bz_stream) -> c_int;
-    fn BZ2_bzDecompressEnd(strm: *mut bz_stream) -> c_int;
-    fn BZ2_bzBuffToBuffCompress(
-        dest: *mut c_char,
-        dest_len: *mut c_uint,
-        source: *mut c_char,
-        source_len: c_uint,
-        block_size_100k: c_int,
-        verbosity: c_int,
-        work_factor: c_int,
-    ) -> c_int;
+unsafe extern "C" {
     fn BZ2_bzdopen(fd: c_int, mode: *const c_char) -> *mut BzFile;
     fn BZ2_bzread(b: *mut BzFile, buf: *mut c_void, len: c_int) -> c_int;
     fn BZ2_bzwrite(b: *mut BzFile, buf: *mut c_void, len: c_int) -> c_int;
     fn BZ2_bzclose(b: *mut BzFile);
     fn BZ2_bzerror(b: *mut BzFile, errnum: *mut c_int) -> *const c_char;
+    fn BZ2_bzBuffToBuffCompress(
+        dest: *mut c_char,
+        dest_len: *mut c_uint,
+        source: *const c_char,
+        source_len: c_uint,
+        block_size_100k: c_int,
+        verbosity: c_int,
+        work_factor: c_int,
+    ) -> c_int;
 }
+
+use bz_sys::{
+    BZ2_bzCompress, BZ2_bzCompressEnd, BZ2_bzCompressInit, BZ2_bzDecompress, BZ2_bzDecompressEnd,
+    BZ2_bzDecompressInit,
+};
 
 /// The bz_stream totals are a 64-bit counter split in two halves.
 fn total_out(strm: &bz_stream) -> usize {
@@ -80,11 +64,15 @@ fn total_out(strm: &bz_stream) -> usize {
 // -------------------------------------------------------------- BZ2 streams
 
 /// `struct php_bz2_stream_data_t` (bz2.c:60): the BZFILE, which owns a dup of
-/// the descriptor it was opened on (bzlib closes it in BZ2_bzclose).
+/// the descriptor it was opened on (bzlib closes it in BZ2_bzclose), plus the
+/// inner stream resource the handle was layered over (freed on close).
 pub struct BzHandle {
     bz: *mut BzFile,
     /// php_bz2iop_read sets stream->eof when a read stops before the count
     pub eof: bool,
+    /// the inner stream this handle was opened on (bzopen on a resource);
+    /// php_bz2iop_close frees it with the BZFILE
+    pub inner: Option<std::rc::Rc<crate::resource::Resource>>,
 }
 
 impl Drop for BzHandle {
@@ -93,12 +81,25 @@ impl Drop for BzHandle {
             unsafe { BZ2_bzclose(self.bz) };
             self.bz = std::ptr::null_mut();
         }
+        // php_bz2iop_close frees the inner stream with the BZFILE (bz2.c:117),
+        // also when the handle dies without an explicit bzclose
+        if let Some(inner) = self.inner.take() {
+            if let Ok(mut k) = inner.kind.try_borrow_mut() {
+                // a GC drop has no Vm: the filter chains of the inner stream
+                // (never used by bzopen's resource path) are skipped here
+                *k = crate::resource::ResourceKind::Closed;
+            }
+        }
     }
 }
 
 impl BzHandle {
     pub fn new(bz: *mut BzFile) -> BzHandle {
-        BzHandle { bz, eof: false }
+        BzHandle {
+            bz,
+            eof: false,
+            inner: None,
+        }
     }
 
     /// `php_bz2iop_read` (bz2.c:67): `BZ2_bzread` in INT_MAX-sized pieces until
@@ -191,6 +192,13 @@ fn cstring(b: &[u8]) -> std::ffi::CString {
     .unwrap_or_default()
 }
 
+/// The mode check `_php_stream_bz2open` does before anything (bz2.c:216): an
+/// empty mode, or a multi-byte mode not starting with r or w, is rejected
+/// before anything is opened.
+pub(crate) fn bz2_mode_rejected(mode: &[u8]) -> bool {
+    mode.is_empty() || (mode[0] != b'w' && mode[0] != b'r' && mode.len() > 1)
+}
+
 /// `_php_stream_bz2open` (bz2.c:202) for `bzopen()` and the
 /// `compress.bzip2://` wrapper: open the path under the wrapper machinery and
 /// hand a dup of its descriptor to bzlib.
@@ -211,13 +219,13 @@ pub(crate) fn bz_open(
     };
     // bz2.c:216: an empty mode, or one that is neither "r" nor "w" alone, is
     // rejected before anything is opened
-    if mode.is_empty() || (mode[0] != b'w' && mode[0] != b'r' && mode.len() > 1) {
+    if bz2_mode_rejected(mode) {
         return None;
     }
     // REPORT_ERRORS: the inner wrapper reports its own failures under our name
     let o = super::streams::open_wrapper_as(vm, inner, mode, readable, writable, fname, ctx)?;
     vm.next_resource_id += 1;
-    let mut s = o.into_stream(vm, inner, readable, writable, fname);
+    let s = o.into_stream(vm, inner, readable, writable, fname);
     let Some(fd) = s.as_raw_fd() else {
         vm.warn(format!(
             "{fname}(): Cannot represent a stream of type {} as a File Descriptor",
@@ -240,17 +248,12 @@ pub(crate) fn bz_open(
 }
 
 /// `_php_stream_bz2open_from_BZFILE` (bz2.c:185): the stream has no orig_path.
-fn bz_stream(vm: &mut Vm, bz: *mut BzFile, mode: &[u8], fname: &str) -> Stream {
+fn bz_stream(vm: &mut Vm, handle: BzHandle, mode: &[u8], fname: &str) -> Stream {
     let (readable, writable) = super::streams::parse_mode(mode)
         .map(|(r, w, _)| (r, w))
         .unwrap_or((false, true));
-    let mut s = super::streams::Opened::new(
-        StreamData::Bz(Box::new(BzHandle::new(bz))),
-        None,
-        "BZIP2",
-        mode,
-    )
-    .into_stream(vm, b"", readable, writable, fname);
+    let mut s = super::streams::Opened::new(StreamData::Bz(Box::new(handle)), None, "BZIP2", mode)
+        .into_stream(vm, b"", readable, writable, fname);
     s.path = ZStr::empty();
     s
 }
@@ -292,7 +295,16 @@ fn bzopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         Zval::Resource(r) => {
             let r = r.clone();
-            let Some(mut stream) = crate::resource::stream_of_resource(vm, &r) else {
+            // php_stream_from_zval: a closed stream is the macro's own
+            // TypeError, which fires before every other check
+            if r.is_closed() {
+                vm.throw_error(
+                    "TypeError",
+                    "bzopen(): supplied resource is not a valid stream resource",
+                );
+                return Zval::Null;
+            }
+            let Some(stream) = crate::resource::stream_of_resource(vm, &r) else {
                 vm.arg_type_error(1, "must be a stream resource");
                 return Zval::Null;
             };
@@ -352,7 +364,10 @@ fn bzopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             if bz.is_null() {
                 return Zval::Bool(false);
             }
-            let st = bz_stream(vm, bz, &mode, "bzopen");
+            let mut handle = BzHandle::new(bz);
+            // php_bz2iop_close frees the inner stream with the BZFILE
+            handle.inner = Some(r);
+            let st = bz_stream(vm, handle, &mode, "bzopen");
             crate::resource::make_resource(vm, ResourceKind::Stream(st))
         }
         other => {
@@ -465,7 +480,10 @@ fn bzcompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // MIN(ZSTR_MAX_LEN, UINT_MAX) (zend_string.h:108)
     let min = u32::MAX as u64;
     if (chunk_len as u64) < source.len() as u64 || chunk_len as u64 > min {
-        vm.arg_value_error(1, &format!("must have a length less than or equal to {min}"));
+        vm.arg_value_error(
+            1,
+            &format!("must have a length less than or equal to {min}"),
+        );
         return Zval::Null;
     }
     let mut dest = vec![0u8; chunk_len];
@@ -511,7 +529,7 @@ fn bzdecompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let size = total_out(&bzs);
         bzs.avail_out = src_len as c_uint;
         dest.resize(size + src_len + 1, 0);
-        bzs.next_out = dest.as_mut_ptr().add(size) as *mut c_char;
+        bzs.next_out = unsafe { dest.as_mut_ptr().add(size) } as *mut c_char;
     };
     let out = if error == BZ_STREAM_END || error == BZ_OK {
         let size = total_out(&bzs);
@@ -717,15 +735,15 @@ impl Bz2Filter {
         let closing = flags & super::filters::PSFS_FLAG_FLUSH_CLOSE != 0;
         // a stream that already saw BZ_FINISH cannot take another call
         if !self.finished
-            && (closing
-                || (flags & super::filters::PSFS_FLAG_FLUSH_INC != 0 && !self.is_flushed))
+            && (closing || (flags & super::filters::PSFS_FLAG_FLUSH_INC != 0 && !self.is_flushed))
         {
             // Spit it out!
             loop {
                 let strm = &mut self.strm;
                 strm.next_in = self.inbuf.as_mut_ptr() as *mut c_char;
                 strm.next_out = self.outbuf.as_mut_ptr() as *mut c_char;
-                let st = unsafe { BZ2_bzCompress(strm, if closing { BZ_FINISH } else { BZ_FLUSH }) };
+                let st =
+                    unsafe { BZ2_bzCompress(strm, if closing { BZ_FINISH } else { BZ_FLUSH }) };
                 self.is_flushed = true;
                 if spit(&mut out, &self.outbuf, &mut self.strm) {
                     status = super::filters::PSFS_PASS_ON;
@@ -794,7 +812,10 @@ pub fn create_filter(vm: &mut Vm, name: &str, params: &Zval) -> Option<Bz2Filter
             if let Some(v) = a.get_str(b"blocks") {
                 let t = crate::vm::ops::to_long(&v.deref());
                 if !(1..=9).contains(&t) {
-                    docref(vm, format!("Invalid parameter given for number of blocks to allocate ({t})"));
+                    docref(
+                        vm,
+                        format!("Invalid parameter given for number of blocks to allocate ({t})"),
+                    );
                 } else {
                     blocks = t;
                 }

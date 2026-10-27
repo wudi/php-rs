@@ -771,6 +771,30 @@ pub(crate) fn open_wrapper_as(
             }
         };
     }
+    // the compress.bzip2 wrapper (bz2.c:281, php_stream_bzip2_wrapper)
+    if lower.starts_with(b"compress.bzip2://") {
+        // the wrapper's own opener returns NULL without logging on a bad mode,
+        // so the display layer falls back to "operation failed"
+        if super::bz2::bz2_mode_rejected(mode) {
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open stream: operation failed"
+            ));
+            return None;
+        }
+        return super::bz2::bz_open(
+            vm,
+            path,
+            mode,
+            mode.first() == Some(&b'r'),
+            mode.first() == Some(&b'w'),
+            fname,
+            ctx,
+        )
+        .map(|mut o| {
+            o.wrapper_type = Some("BZip2");
+            o
+        });
+    }
     // the compress.zlib wrapper (zlib_fopen_wrapper.c:281)
     if lower.starts_with(b"compress.zlib://") {
         let Some((r, w, _)) = parse_mode(mode) else {
@@ -1435,6 +1459,10 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
             // gzwrite on a read-only gzFile takes no bytes and leaves no errno
             // (gzwrite.c returns 0), so the write op reports nothing
             return Some(0);
+        } else if s.stream_type == "BZIP2" {
+            // BZ2_bzwrite on a read handle is BZ_SEQUENCE_ERROR (-1); the
+            // error surfaces through bzerror, the write op reports nothing
+            return Some(0);
         } else if !matches!(s.stream_type, "Input" | "MEMORY" | "TEMP") {
             vm.notice(format!(
                 "{fname}(): Write of {} bytes failed with errno=9 Bad file descriptor",
@@ -1627,6 +1655,17 @@ pub(crate) fn close_stream(
             StreamData::User(us) => us.close(vm),
             // userspace.c:691: a dir stream closes with dir_closedir
             StreamData::UserDir(us) => us.closedir(vm),
+            // php_bz2iop_close frees the inner stream the handle was opened
+            // on (bz2.c:117); the Drop on BzHandle does the bookkeeping
+            StreamData::Bz(b) => {
+                let inner = b.inner.take();
+                drop(kind);
+                if let Some(inner) = inner {
+                    close_stream(vm, &inner, false);
+                }
+                // re-borrow to set Closed below
+                kind = r.kind.borrow_mut();
+            }
             _ => {}
         }
     }
@@ -1664,10 +1703,11 @@ pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let net = matches!(s.data, StreamData::Net(_));
+    // the socket and BZip2 ops have no seek (xp_socket.c / bz2.c: NULL)
+    let no_seek = matches!(s.data, StreamData::Net(_) | StreamData::Bz(_));
     let ok = s.seek_sync(offset, whence, vm);
     drop(s);
-    if !ok && net {
+    if !ok && no_seek {
         // a socket's only seek is the in-buffer move and the forward SEEK_CUR
         // emulation (streams.c:1395, 1460); the rest warns
         vm.warn("fseek(): Stream does not support seeking");
@@ -1680,16 +1720,16 @@ pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let net = matches!(s.data, StreamData::Net(_));
+    let no_seek = matches!(s.data, StreamData::Net(_) | StreamData::Bz(_));
     let ok = s.seek_sync(0, 0, vm);
     drop(s);
-    if !ok && net {
+    if !ok && no_seek {
         vm.warn("rewind(): Stream does not support seeking");
     }
     Zval::Bool(ok)
 }
 
-fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1725,7 +1765,10 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(us.set_truncation(vm, size));
     }
     // only the plain and userspace wrappers implement TRUNCATE_API
-    if matches!(s.data, StreamData::Net(_) | StreamData::Gz(_)) {
+    if matches!(
+        s.data,
+        StreamData::Net(_) | StreamData::Gz(_) | StreamData::Bz(_)
+    ) {
         drop(s);
         vm.warn("ftruncate(): Can't truncate this stream!");
         return Zval::Bool(false);
@@ -2086,6 +2129,8 @@ fn is_seekable(s: &Stream) -> bool {
         StreamData::UserDir(_) => false,
         // php_stream_gzio_ops has php_gziop_seek
         StreamData::Gz(_) => true,
+        // the BZip2 op set has no seek (bz2.c)
+        StreamData::Bz(_) => false,
         StreamData::PipeRead(_)
         | StreamData::PipeWrite(_)
         | StreamData::Duplex(_)
