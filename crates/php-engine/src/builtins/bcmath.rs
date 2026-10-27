@@ -1436,6 +1436,11 @@ fn pow_err_op(vm: &mut Vm, e: &PowErr) {
 
 /// `bcmath_number_compare`.
 pub fn number_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
+    // the handler lives on BcMath\Number's ce: other object pairs fall through
+    let is_num = |v: &Zval| matches!(v.deref(), Zval::Obj(o) if o.ce().is_subclass_of_name(b"bcmath\\number"));
+    if !is_num(a) && !is_num(b) {
+        return None;
+    }
     let oa = parse_operand(vm, a, None, true);
     let ob = parse_operand(vm, b, None, false);
     let (Some((n1, _)), Some((n2, _))) = (oa, ob) else {
