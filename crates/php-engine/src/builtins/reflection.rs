@@ -5736,6 +5736,7 @@ static INI_MODULES: &[(&str, &str)] = &[
     ("iconv.input_encoding", "iconv"),
     ("iconv.output_encoding", "iconv"),
     ("iconv.internal_encoding", "iconv"),
+    ("bcmath.scale", "bcmath"),
 ];
 
 // ---- ReflectionGenerator / ReflectionFiber / ReflectionConstant -------------------------------

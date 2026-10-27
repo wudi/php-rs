@@ -244,6 +244,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         b"assert.active" => "1",
         b"assert.exception" => "1",
         b"max_execution_time" => "0",
+        b"bcmath.scale" => "0",
         b"default_charset" => "UTF-8",
         b"include_path" => ".:/usr/share/php",
         b"date.timezone" => "UTC",
@@ -872,6 +873,16 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             vm.stack_limit = crate::vm::stack_limit(crate::vm::max_allowed_stack());
         }
         b"precision" => vm.precision = to_long(&Zval::Str(vs.clone())) as i32,
+        // OnUpdateScale (bcmath.c): zend_ini_parse_quantity_warn, 0..=INT_MAX
+        b"bcmath.scale" => {
+            let (nv, warn) = parse_quantity(vs.as_bytes());
+            if let Some(w) = warn {
+                vm.warn(format!("Invalid \"bcmath.scale\" setting. {w}"));
+            }
+            if !(0..=i32::MAX as i64).contains(&nv) {
+                return Zval::Bool(false);
+            }
+        }
         b"serialize_precision" => vm.serialize_precision = to_long(&Zval::Str(vs.clone())) as i32,
         b"error_reporting" => {
             vm.error_reporting = to_long(&Zval::Str(vs.clone()));
@@ -1457,6 +1468,8 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"hash"
             | b"curl"
             | b"zlib"
+            | b"bcmath"
+            | b"bz2"
     ))
 }
 
@@ -1474,6 +1487,8 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "hash",
             "curl",
             "zlib",
+            "bcmath",
+            "bz2",
         ]
         .iter()
         .map(|s| Zval::from(*s))
