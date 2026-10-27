@@ -28,6 +28,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::enums::UNIT_ENUM,
     &super::enums::BACKED_ENUM,
     &super::classobj::STDCLASS,
+    &super::classobj::WEAK_REFERENCE,
     &super::classobj::SENSITIVE_PARAMETER_VALUE,
     &super::classobj::ATTRIBUTE,
     &super::classobj::RETURN_TYPE_WILL_CHANGE,
