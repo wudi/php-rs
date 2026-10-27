@@ -427,7 +427,10 @@ fn mknod(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let minor = a.get(3).map(crate::vm::ops::to_long).unwrap_or(0);
     if (mode & libc::S_IFCHR as i64) != 0 || (mode & libc::S_IFBLK as i64) != 0 {
         if major == 0 {
-            vm.arg_value_error(3, "cannot be 0 for the POSIX_S_IFCHR and POSIX_S_IFBLK modes");
+            vm.arg_value_error(
+                3,
+                "cannot be 0 for the POSIX_S_IFCHR and POSIX_S_IFBLK modes",
+            );
             return Zval::Null;
         }
     }
@@ -496,9 +499,9 @@ fn group_to_array(g: &libc::group) -> ZArray {
             if p.is_null() {
                 break;
             }
-            members.push(zs(
-                unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec(),
-            ));
+            members.push(zs(unsafe { std::ffi::CStr::from_ptr(p) }
+                .to_bytes()
+                .to_vec()));
             i += 1;
         }
     }
@@ -705,7 +708,10 @@ fn fd_arg_fpathconf(vm: &mut Vm, v: &Zval) -> Result<Option<RawFd>, ()> {
         if !matches!(v.deref(), Zval::Long(_)) {
             vm.arg_type_error(
                 1,
-                &format!("must be of type int|resource, {} given", v.deref().value_name()),
+                &format!(
+                    "must be of type int|resource, {} given",
+                    v.deref().value_name()
+                ),
             );
             return Err(());
         }
@@ -739,7 +745,9 @@ fn fd_arg_fpathconf(vm: &mut Vm, v: &Zval) -> Result<Option<RawFd>, ()> {
     match fd {
         Some(fd) if fd >= 0 => Ok(Some(fd)),
         _ => {
-            vm.warn(format!("posix_fpathconf(): Could not use stream of type '{label}'"));
+            vm.warn(format!(
+                "posix_fpathconf(): Could not use stream of type '{label}'"
+            ));
             Err(())
         }
     }
