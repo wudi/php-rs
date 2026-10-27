@@ -1168,7 +1168,7 @@ impl NetSocket {
 
     /// `stream_socket_recvfrom`: the bytes plus the sender's text address.
     /// `flags` carries STREAM_PEEK/STREAM_OOB, which are `MSG_*` on the wire.
-    pub fn recv_from(&mut self, n: usize, flags: i64) -> Result<(Vec<u8>, Option<Vec<u8>>), i32> {
+    pub fn recv_from(&mut self, n: usize, _flags: i64) -> Result<(Vec<u8>, Option<Vec<u8>>), i32> {
         let timeout = self.op_timeout();
         self.timed_out = false;
         let mut buf = vec![0u8; n.max(1)];

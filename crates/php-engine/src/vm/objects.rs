@@ -1440,7 +1440,7 @@ impl Vm {
             }
             return MethodLookup::NotFound;
         };
-        let mut f = f;
+        let f = f;
         if f.flags & (acc::PRIVATE | acc::PROTECTED | acc::CHANGED) != 0 {
             if f.scope != scope.map(|s| s.id) {
                 if f.flags & acc::CHANGED != 0 {

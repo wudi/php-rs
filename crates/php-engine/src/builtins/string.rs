@@ -739,7 +739,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
     let replace = arg(args, 1);
     let subject = arg(args, 2);
     let mut count = 0i64;
-    let mut do_subject = |vm: &mut Vm, subj: &[u8], count: &mut i64| -> Vec<u8> {
+    let do_subject = |vm: &mut Vm, subj: &[u8], count: &mut i64| -> Vec<u8> {
         match &search {
             Zval::Arr(sa) => {
                 let mut cur = subj.to_vec();
@@ -1585,11 +1585,6 @@ pub fn htmlspecialchars_bytes(st: &[u8], flags: i64, double_encode: bool) -> Vec
         i += 1;
     }
     out
-}
-
-fn htmlspecialchars(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let flags = l(args, 1, 3 | 8);
-    zs(htmlspecialchars_bytes(&s(args, 0), flags, b(args, 3, true)))
 }
 
 fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {

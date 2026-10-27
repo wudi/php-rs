@@ -121,7 +121,7 @@ fn data_url_decode(path: &[u8]) -> Result<Vec<u8>, String> {
             b'/' => 63,
             _ => 255,
         };
-        let mut vals: Vec<u8> = data
+        let vals: Vec<u8> = data
             .iter()
             .filter(|&&c| b64(c) != 255)
             .map(|&c| b64(c))
@@ -1085,20 +1085,6 @@ fn open_data(vm: &mut Vm, path: &[u8], mode: &[u8]) -> Result<Opened, String> {
     );
     o.wrapper_data = Some(std::rc::Rc::new(meta));
     Ok(o)
-}
-
-/// PHP resolves relative paths against the VM cwd, not the process cwd.
-fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
-    if p.starts_with(b"/") {
-        p.to_vec()
-    } else {
-        let mut out = vm.cwd.as_bytes().to_vec();
-        if !out.ends_with(b"/") {
-            out.push(b'/');
-        }
-        out.extend_from_slice(p);
-        out
-    }
 }
 
 /// `_php_stream_mode_to_str` (memory.c:283): the memory/temp streams keep a
@@ -2690,8 +2676,6 @@ fn stream_isatty(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     Zval::Bool(unsafe { libc::isatty(fd) } == 1)
 }
-
-use std::os::unix::ffi::OsStrExt;
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("fopen", fopen),

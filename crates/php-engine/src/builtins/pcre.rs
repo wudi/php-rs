@@ -1441,7 +1441,7 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
     if !skip {
         let m = Matcher::new(vm, pce, s);
         let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-        let mut start_offset = 0usize;
+        let mut start_offset;
         let mut count = m.first(0, options);
         'outer: loop {
             if count >= 0 {

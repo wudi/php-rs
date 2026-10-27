@@ -1351,7 +1351,7 @@ fn parameter(ctx: &Ctx, n: &PNode) -> Param {
 }
 
 /// Byte offset just past a node's last terminal.
-fn var_end(ctx: &Ctx, n: &PNode) -> usize {
+fn var_end(_ctx: &Ctx, n: &PNode) -> usize {
     last_tok(n).map_or(0, |l| crate::lexeme_span(l).end())
 }
 

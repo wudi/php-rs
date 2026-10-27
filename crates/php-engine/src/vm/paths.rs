@@ -32,6 +32,9 @@ pub enum FetchMode {
     RefAssign,
 }
 
+// the payloads are never read: holding the reference itself is the point,
+// so the kept value survives until the operation finishes
+#[allow(dead_code)]
 pub(crate) enum Keep {
     Ref(ZRef),
     Obj(ZObj),

@@ -3,7 +3,6 @@
 use std::rc::Rc;
 
 use super::{E, PathBase, Seg, Vm, fflags};
-use crate::array::ZArray;
 use crate::compile::expr::{SC_EMPTY, SC_EXPR, SC_ISSET};
 use crate::opcode::{Op, OpArray, Opcode, Operand, fetch_class, path_base};
 use crate::zval::{ZStr, Zval};
@@ -1897,13 +1896,6 @@ impl Vm {
             _ => empty,
         }
     }
-
-    /// $GLOBALS-style frame lookup helper for frames by index.
-    pub(crate) fn globals_array(&self) -> ZArray {
-        self.frame_symbols(0)
-    }
 }
 
 impl super::ops::NumInfo {}
-
-pub(crate) use super::ops::is_ws_pub;

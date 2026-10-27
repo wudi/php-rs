@@ -401,7 +401,6 @@ fn run_one(
                 // zlib_filter.c:86 logs "zlib: %s" as a notice, then the
                 // stream read fails
                 if let Some(msg) = c.error.take() {
-                    drop(c);
                     // php_error_docref names the running user function (fread)
                     let fname = vm.current_function_name();
                     vm.notice(format!("{fname}(): zlib: {msg}"));

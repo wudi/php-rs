@@ -458,7 +458,7 @@ fn array_splice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Arr(a) => Rc::strong_count(a),
         _ => return Zval::Null,
     };
-    let alone = arr_rc == 1;
+    let _alone = arr_rc == 1;
     let entries: Vec<(Key, Zval)> = {
         let cur = r.borrow();
         let Zval::Arr(a) = &*cur else {
@@ -519,10 +519,7 @@ fn array_splice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // reference. Either way GC_DELREF(in_hash) reaches 0 and Zend reports it
     // (array.c:3550, GH-16649). A destructor that leaves the variable alone
     // keeps the table reachable and the splice stands.
-    let mut hold = match &*r.borrow() {
-        Zval::Arr(a) => a.clone(),
-        _ => return Zval::Null,
-    };
+    let hold;
     // install the spliced contents; a table somebody else still shares is
     // separated first, as zend_hash_splice's caller does
     {
@@ -744,27 +741,6 @@ fn elem_ref(r: &ZRef, k: &Key) -> Option<ZRef> {
     Some(crate::vm::make_ref(a.get_mut(k)?))
 }
 
-/// Position of `k` in the table currently behind `r`, or None when it is gone.
-fn key_pos(r: &ZRef, k: &Key) -> Option<usize> {
-    match &*r.borrow() {
-        Zval::Arr(a) => a.find_pos(k),
-        Zval::Obj(o) => {
-            let ce = o.ce().clone();
-            if let Key::Str(kn) = k {
-                if let Some(i) = ce.slots.iter().position(|p| {
-                    crate::vm::objects::mangle_prop_name(p).as_bytes() == kn.as_bytes()
-                }) {
-                    return Some(i);
-                }
-            }
-            let d = o.dyn_props.borrow();
-            let d = d.as_ref()?;
-            d.find_pos(k)
-        }
-        _ => None,
-    }
-}
-
 /// Live slot at or after `p` in the table behind `r` (a hash iterator's
 /// `pos`), plus the key and the table identity.
 fn slot_at(r: &ZRef, p: usize) -> Option<(Key, usize)> {
@@ -935,7 +911,7 @@ fn array_key_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     ));
                     Key::Int(r.id)
                 }
-                other => match vm.dim_to_key(&k, crate::vm::execute::DimCtx::Read) {
+                _other => match vm.dim_to_key(&k, crate::vm::execute::DimCtx::Read) {
                     Some(k) => k,
                     None => return Zval::Null,
                 },
@@ -2034,7 +2010,7 @@ fn set_op(
     }
     let first = arrays[0].clone();
     let mut out = ZArray::new();
-    let mut eq_val = |vm: &mut Vm, x: &Zval, y: &Zval| -> bool {
+    let eq_val = |vm: &mut Vm, x: &Zval, y: &Zval| -> bool {
         match &val_call {
             Some(c) => vm
                 .invoke_call(clone_call(c), vec![x.clone(), y.clone()])
@@ -2047,7 +2023,7 @@ fn set_op(
             },
         }
     };
-    let mut eq_key = |vm: &mut Vm, x: &Key, y: &Key| -> bool {
+    let eq_key = |vm: &mut Vm, x: &Key, y: &Key| -> bool {
         match &key_call {
             Some(c) => vm
                 .invoke_call(clone_call(c), vec![x.to_zval(), y.to_zval()])

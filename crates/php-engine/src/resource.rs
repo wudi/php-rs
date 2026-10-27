@@ -105,7 +105,7 @@ impl StreamData {
                 let len = buf.len() as u64;
                 let (ok, new) = match pos {
                     SeekFrom::Start(o) => (true, o),
-                    SeekFrom::Current(o) => match ((*fpos as i64).checked_add(o)) {
+                    SeekFrom::Current(o) => match (*fpos as i64).checked_add(o) {
                         Some(n) if n >= 0 => (true, n as u64),
                         _ => (false, 0),
                     },

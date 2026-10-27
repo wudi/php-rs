@@ -45,10 +45,6 @@ impl StorageData {
         }
     }
 
-    fn info(&self, i: usize) -> Zval {
-        self.items[i].1.deref()
-    }
-
     /// `spl_object_storage_attach`: an existing element keeps its position
     /// and only has its info replaced.
     fn attach(&mut self, key: &Key, obj: &ZObj, info: Zval) {
