@@ -1201,8 +1201,11 @@ fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    if has_arg(args, 1) {
-        let path = path_bytes(vm, &arg(args, 1));
+    // the stub's default "" is not the C default (NULL): with no path the
+    // whole cache goes (filestat.c:697 clears CurrentStatFile unconditionally)
+    let path = arg(args, 1);
+    if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
+        let path = path_bytes(vm, &path);
         vm.ext.stat_cache.remove(&(path.clone(), true));
         vm.ext.stat_cache.remove(&(path, false));
     } else {
