@@ -855,14 +855,31 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
     if zf.is_null() {
         return false;
     }
-    let mut out = match std::fs::File::create(crate::builtins::fs::os_path(&fullpath)) {
-        Ok(f) => f,
-        Err(e) => {
+    // php_stream_open_wrapper(fullpath, "w+b", REPORT_ERRORS) (php_zip.c:269):
+    // a user wrapper's stream_open answers, and only plain files hit the disk
+    let ctx = Some(super::context::default_context(vm));
+    let opened = match super::streams::open_wrapper_as(
+        vm,
+        &fullpath,
+        b"w+b",
+        true,
+        true,
+        "ZipArchive::extractTo",
+        &ctx,
+    ) {
+        Some(o) => o.into_stream(vm, &fullpath, true, true, "ZipArchive::extractTo"),
+        None => {
             unsafe { zip_fclose(zf) };
-            vm.warn(format!(
-                "ZipArchive::extractTo()({}): Failed to open stream: {e}",
-                String::from_utf8_lossy(&fullpath)
-            ));
+            return false;
+        }
+    };
+    let Zval::Resource(res) = make_resource(vm, ResourceKind::Stream(opened)) else {
+        unreachable!()
+    };
+    let mut out = match crate::resource::stream_of_resource(vm, &res) {
+        Some(s) => s,
+        None => {
+            unsafe { zip_fclose(zf) };
             return false;
         }
     };
@@ -876,12 +893,13 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
         if n <= 0 {
             break;
         }
-        if std::io::Write::write_all(&mut out, &b[..n as usize]).is_err() {
+        if out.write(&b[..n as usize], vm).is_none() {
             n = -1;
             break;
         }
     }
     drop(out);
+    super::streams::close_stream(vm, &res, false);
     if n < 0 {
         let msg = unsafe {
             let e = zip_file_get_error(zf);
