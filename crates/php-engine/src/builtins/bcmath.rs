@@ -1447,8 +1447,11 @@ fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Z
     // for add/sub/mul with explicit scale, the result is truncated to it
     let (r, rs) = match code {
         Opcode::Add | Opcode::Sub | Opcode::Mul if !is_null => {
-            let mut r = r;
-            r.scale = r.scale.min(scale);
+            let (mag, s) = truncate(r.mag, r.scale, scale.min(r.scale));
+            let mut r = Bc { mag, scale: s, neg: r.neg };
+            if r.is_zero() {
+                r.neg = false;
+            }
             strip_trailing(&mut r);
             let rs = r.scale;
             (r, rs)
