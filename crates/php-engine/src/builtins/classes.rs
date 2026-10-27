@@ -251,6 +251,11 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     }
     for p in &mut d.props {
         p.doc = p.doc.take().filter(|d| exposed_doc(d));
+        // gen_stub marks @virtual properties with ZEND_ACC_VIRTUAL
+        // (BcMath\Number's value/scale have no backing slot)
+        if crate::builtins::stubs::is_virtual_prop(lc, p.name.as_bytes()) {
+            p.flags |= crate::func::acc::VIRTUAL;
+        }
     }
     for c in &mut d.consts {
         c.doc = c.doc.take().filter(|d| exposed_doc(d));
