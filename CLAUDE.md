@@ -92,9 +92,8 @@ a subagent — must fix any warning it introduces before the work is reported do
   is never read` → `_` prefix or drop, but check for a real lost-write first; unused
   import/static/variant → delete, or allow+comment if part of a generated/cross-crate enum.
 - Mechanical fixes first: `cargo fix --lib --release --allow-dirty` then `cargo fmt --all`.
-- Prove no behavior change: `cargo test` (expect 40 passed / 0 failed / 1 ignored) and
-  `REF_PHP=/opt/homebrew/bin/php tests/run.sh` (expect 432 passed / 0 failed or better) must not
-  regress.
+- Prove no behavior change: `cargo test` and `REF_PHP=/opt/homebrew/bin/php tests/run.sh`
+  must not regress (record the counts before your change; after, counts may only improve).
 
 ## Generated tables (`mb_tables.rs`)
 
