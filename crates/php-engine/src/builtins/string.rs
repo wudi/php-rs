@@ -2082,8 +2082,10 @@ fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::empty_str();
     }
     // strtr() is frameless: the 2-arg form parses $from as array, the 3-arg
-    // form as string, so the reported type differs by arity
-    if args.len() == 2 || !has_arg(args, 2) {
+    // form as string, so the reported type differs by arity. The args vec is
+    // default-filled to nparams, so the arity comes from ZEND_NUM_ARGS.
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    if nargs <= 2 {
         let Zval::Arr(map) = arg(args, 1) else {
             let t = arg(args, 1).value_name();
             vm.type_error(format!(

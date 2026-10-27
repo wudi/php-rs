@@ -1714,15 +1714,16 @@ fn touch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     }
-    let mtime = if has_arg(args, 1) {
-        crate::vm::ops::to_long(&arg(args, 1))
-    } else {
-        now_secs()
+    // filestat.c:664 — an omitted or null mtime/atime means "now", and the
+    // args vec is default-filled (the stub's default is null), so the check
+    // must be for null, not for presence
+    let mtime = match arg(args, 1).deref() {
+        Zval::Null => now_secs(),
+        v => crate::vm::ops::to_long(&v),
     };
-    let atime = if has_arg(args, 2) {
-        crate::vm::ops::to_long(&arg(args, 2))
-    } else {
-        mtime
+    let atime = match arg(args, 2).deref() {
+        Zval::Null => mtime,
+        v => crate::vm::ops::to_long(&v),
     };
     let c = cstring(&full);
     let times = [
@@ -2712,19 +2713,33 @@ fn set_buffer(vm: &mut Vm, args: &mut [Zval], option: i64) -> Zval {
 }
 
 fn disk_space(vm: &mut Vm, args: &mut [Zval], free: bool) -> Zval {
+    // Z_PARAM_PATH (filestat.c:246) rejects null bytes before anything else
+    let name = vm.current_function_name();
     let path = path_bytes(vm, &arg(args, 0));
+    if path.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
     let full = abs_path(vm, &path);
+    if super::fs::check_open_basedir(vm, &full) {
+        return Zval::Bool(false);
+    }
     let c = cstring(&full);
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         vm.warn(format!(
-            "disk_free_space(): {}",
+            "{name}(): {}",
             os_error_text(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
         ));
         return Zval::Bool(false);
     }
     let blocks = if free { st.f_bavail } else { st.f_blocks };
-    Zval::Double(blocks as f64 * st.f_frsize as f64)
+    let unit = if st.f_frsize != 0 {
+        st.f_frsize
+    } else {
+        st.f_bsize
+    };
+    Zval::Double(blocks as f64 * unit as f64)
 }
 
 fn disk_free_space(vm: &mut Vm, args: &mut [Zval]) -> Zval {

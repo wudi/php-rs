@@ -1344,7 +1344,13 @@ impl Vm {
                     }
                     Some(d) => {
                         let d = d.clone();
-                        let Some(v) = self.eval_const_expr(&d, None, None) else {
+                        // a builtin's default is baked into its arginfo at
+                        // compile time in C, so evaluating it warns nothing
+                        // (date_sunrise's SUNFUNCS_RET_STRING default)
+                        let saved = std::mem::replace(&mut self.const_eval_silent, true);
+                        let v = self.eval_const_expr(&d, None, None);
+                        self.const_eval_silent = saved;
+                        let Some(v) = v else {
                             return false;
                         };
                         self.frames[idx].args.push(v);
@@ -1370,7 +1376,10 @@ impl Vm {
                 match &p.default {
                     Some(d) => {
                         let d = d.clone();
-                        let Some(v) = self.eval_const_expr(&d, None, None) else {
+                        let saved = std::mem::replace(&mut self.const_eval_silent, true);
+                        let v = self.eval_const_expr(&d, None, None);
+                        self.const_eval_silent = saved;
+                        let Some(v) = v else {
                             return false;
                         };
                         self.frames[idx].args[i] = v;

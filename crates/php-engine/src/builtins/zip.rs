@@ -548,6 +548,16 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
     }
 }
 
+/// A property `php_zip_get_properties` overwrites from its handler on every
+/// access, so a value written into the property table never sticks.
+pub fn is_handler_prop(o: &ZObj, name: &ZStr) -> bool {
+    o.ce().is_subclass_of_name(b"ziparchive")
+        && matches!(
+            name.as_bytes(),
+            b"lastId" | b"status" | b"statusSys" | b"numFiles" | b"filename" | b"comment"
+        )
+}
+
 /// `php_zip_write_property`: true when `name` is a read-only handler property
 /// (the caller turns that into the Error).
 pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
