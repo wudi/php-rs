@@ -185,11 +185,10 @@ fn str2num(s: &[u8], scale: usize, auto_scale: bool) -> Option<(Bc, usize)> {
     } else {
         return None;
     }
-    // strip trailing zeros for the stored value
+    // auto_scale keeps the raw fraction (C's num carries n_scale = full
+    // fraction length, trailing zeros included); manual scale truncates and
+    // then re-strips trailing zeros
     let mut fs = frac;
-    while fs.last() == Some(&b'0') {
-        fs = &fs[..fs.len() - 1];
-    }
     let mut str_scale = fs.len();
     if !auto_scale && str_scale > scale {
         // truncate to `scale`, then re-strip trailing zeros
@@ -373,6 +372,9 @@ fn bc_raise(a: &Bc, exponent: i64, scale: usize) -> Result<Bc, RaiseStatus> {
         let q = num / den;
         (q, scale)
     } else {
+        // C: the value is truncated at min(scale, n_scale·exp) —
+        // rscale = MIN(n_scale·exp, MAX(scale, n_scale)) then
+        // n_scale = MIN(scale, rscale) leaves exactly that
         let p = mag.pow(exp as u32);
         truncate(p, full_scale as usize, scale.min(full_scale as usize))
     };
@@ -549,11 +551,15 @@ fn bc_round(a: &Bc, precision: i64, mode: i64) -> (Bc, usize) {
                 true
             } else {
                 match mode {
-                    // up only when the last kept digit is odd (half-even)
+                    // half-even: up unless the last kept digit is even;
+                    // half-odd: up unless the last kept digit is odd
                     ROUND_HALF_EVEN => {
                         rounded_len != 0 && (digit(rounded_len - 1) - b'0') % 2 == 1
                     }
-                    _ => rounded_len != 0 && (digit(rounded_len - 1) - b'0') % 2 == 0,
+                    ROUND_HALF_ODD => {
+                        !(rounded_len != 0 && (digit(rounded_len - 1) - b'0') % 2 == 1)
+                    }
+                    _ => false,
                 }
             }
         }
@@ -720,7 +726,23 @@ fn bcdiv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     simple_binop(vm, args, bc_div, 3)
 }
 fn bcmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    simple_binop(vm, args, bc_mod, 3)
+    let Some(scale) = get_scale(vm, args, 2, 3) else { return Zval::Null };
+    let Some((a, _)) = parse_str(&arg_str(&arg(args, 0))) else {
+        vm.arg_value_error(1, "is not well-formed");
+        return Zval::Null;
+    };
+    let Some((b, _)) = parse_str(&arg_str(&arg(args, 1))) else {
+        vm.arg_value_error(2, "is not well-formed");
+        return Zval::Null;
+    };
+    match bc_mod(&a, &b, scale) {
+        Some(r) => zstr(&r, scale),
+        None => {
+            // bcmod throws "Modulo by zero" (bcmath.c:452)
+            vm.throw_error("DivisionByZeroError", "Modulo by zero");
+            Zval::Null
+        }
+    }
 }
 fn bcdivmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(scale) = get_scale(vm, args, 2, 3) else { return Zval::Null };
@@ -1151,7 +1173,10 @@ fn auto_pow(a: &Bc, e: &Bc, a_fs: usize) -> Result<(Bc, usize), ()> {
         Ok(r) => r,
         Err(_) => return Err(()),
     };
-    strip_trailing(&mut r);
+    // only the negative-exponent (1/power) result gets trailing zeros removed
+    if expand {
+        strip_trailing(&mut r);
+    }
     if expand {
         let diff = scale - r.scale;
         let scale = scale - diff.min(EXPAND_SCALE);
