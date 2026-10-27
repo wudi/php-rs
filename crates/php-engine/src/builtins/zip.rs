@@ -1239,6 +1239,9 @@ fn z_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         d.archive = None;
         d.filename = None;
     });
+    // php_zip.c:1668: close clears the stat cache — an empty zip is deleted,
+    // not created, so a cached stat would outlive the file
+    vm.ext.stat_cache.clear();
     Zval::Bool(err == 0)
 }
 
