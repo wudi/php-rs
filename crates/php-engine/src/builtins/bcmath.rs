@@ -1697,7 +1697,8 @@ fn number_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 fn number_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let fail = |vm: &mut Vm| -> Zval {
-        vm.plain_error("Invalid serialization data for BcMath\\Number object");
+        // zend_throw_exception_ex(NULL, ...): the base Exception class
+        vm.throw_error("Exception", "Invalid serialization data for BcMath\\Number object");
         Zval::Null
     };
     let arr = match arg(args, 0) {
