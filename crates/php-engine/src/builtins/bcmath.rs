@@ -613,8 +613,10 @@ fn bc_round(a: &Bc, precision: i64, mode: i64) -> (Bc, usize) {
         }
         (q, precision as usize)
     };
+    // check_zero: a zero result keeps the caller-visible scale (only the sign
+    // and n_scale are cleared); num2str pads back to it.
     if mag.is_zero() {
-        return (Bc::zero(0), 0);
+        return (Bc { mag, scale, neg: false }, scale);
     }
     (Bc { mag, scale, neg: a.neg }, scale)
 }
@@ -938,14 +940,14 @@ fn is_number(o: &ZObj) -> bool {
 }
 
 fn is_bcmath_number(o: &ZObj) -> bool {
-    o.ce().name.as_bytes() == b"BcMath\\Number"
+    o.ce().lcname.as_bytes() == b"bcmath\\number"
 }
 
 fn number_create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(NumData { num: None, scale: 1 }))
 }
 
-fn number_clone(o: &ZObj) -> Option<Extra> {
+pub fn number_clone(o: &ZObj) -> Option<Extra> {
     if !is_bcmath_number(o) {
         return None;
     }
@@ -977,7 +979,7 @@ fn number_scale(o: &ZObj) -> usize {
     o.native(|d: &mut NumData| d.scale).unwrap_or(0)
 }
 
-fn number_read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, _is: bool) -> Option<Zval> {
+pub fn number_read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, _is: bool) -> Option<Zval> {
     if !is_bcmath_number(o) {
         return None;
     }
@@ -988,7 +990,7 @@ fn number_read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, _is: bool) -> Option
     }
 }
 
-fn number_write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+pub fn number_write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
     if !is_bcmath_number(o) {
         return None;
     }
@@ -1003,7 +1005,7 @@ fn number_write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, _v: &Zval) -> Optio
     None
 }
 
-fn number_unset_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+pub fn number_unset_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
     if !is_bcmath_number(o) {
         return false;
     }
@@ -1018,7 +1020,7 @@ fn number_unset_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
     false
 }
 
-fn number_isset_property(_vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -> Option<bool> {
+pub fn number_isset_property(_vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -> Option<bool> {
     if !is_bcmath_number(o) {
         return None;
     }
@@ -1029,14 +1031,14 @@ fn number_isset_property(_vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -> Op
     }
 }
 
-fn number_property_exists(_vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+pub fn number_property_exists(_vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
     if !is_bcmath_number(o) {
         return None;
     }
     Some(matches!(name.as_bytes(), b"value" | b"scale"))
 }
 
-fn number_properties(_vm: &mut Vm, o: &ZObj, _for_debug: bool) -> Option<ZArray> {
+pub fn number_properties(_vm: &mut Vm, o: &ZObj, _for_debug: bool) -> Option<ZArray> {
     if !is_bcmath_number(o) {
         return None;
     }
@@ -1046,7 +1048,7 @@ fn number_properties(_vm: &mut Vm, o: &ZObj, _for_debug: bool) -> Option<ZArray>
     Some(a)
 }
 
-fn number_cast_bool(o: &ZObj) -> bool {
+pub fn number_cast_bool(o: &ZObj) -> bool {
     !number_bc(o).is_zero()
 }
 
@@ -1271,7 +1273,7 @@ pub fn do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval
 }
 
 /// `bcmath_number_compare`.
-fn number_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
+pub fn number_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     let oa = parse_operand(vm, a, None, true);
     let ob = parse_operand(vm, b, None, false);
     let (Some((n1, _)), Some((n2, _))) = (oa, ob) else {
@@ -1696,7 +1698,7 @@ fn number_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 pub static NUMBER: BuiltinClass = BuiltinClass {
-    name: "number",
+    name: "bcmath\\number",
     methods: &[
         ("__construct", number_construct),
         ("add", number_add),

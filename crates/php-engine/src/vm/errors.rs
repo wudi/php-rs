@@ -591,7 +591,9 @@ impl Vm {
         let f = &self.frames[idx];
         let mut a = ZArray::new();
         if !f.is_user() {
-            for v in &f.args {
+            // `debug_backtrace_get_args` walks ZEND_CALL_NUM_ARGS — the count
+            // actually passed — not the default-filled args array
+            for v in f.args.iter().take((f.num_args as usize).min(f.args.len())) {
                 a.push(v.deref());
             }
             return a;
