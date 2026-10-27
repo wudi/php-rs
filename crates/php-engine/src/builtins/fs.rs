@@ -51,7 +51,7 @@ fn path_bytes(vm: &Vm, v: &Zval) -> Vec<u8> {
     vm.zval_to_bytes_silent(v)
 }
 
-fn os_path(b: &[u8]) -> &std::ffi::OsStr {
+pub(crate) fn os_path(b: &[u8]) -> &std::ffi::OsStr {
     std::ffi::OsStr::from_bytes(b)
 }
 
@@ -970,6 +970,14 @@ fn lstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     stat_fn("lstat", STAT_PLAIN | URL_STAT_LINK)(vm, args)
 }
 
+/// `php_zip_ops_stat` (zip_stream.c) through the stream's orig_path.
+fn zip_ops_stat(s: &Stream) -> Option<super::zip::ZipStat> {
+    if let StreamData::Zip(z) = &s.data {
+        return z.stat(s.path.as_bytes());
+    }
+    None
+}
+
 /// `php_stream_stat` for the ops that implement it: the plain file wrapper and
 /// memory.c's synthetic stat (TEMP forwards to its inner stream).
 pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
@@ -997,6 +1005,26 @@ pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
                 blocks: -1,
             }),
         },
+        // php_zip_ops_stat (zip_stream.c): re-open the archive from
+        // stream->orig_path and stat the entry after the '#'
+        StreamData::Zip(_) => {
+            let b = zip_ops_stat(s)?;
+            Some(StatBuf {
+                dev: 0,
+                ino: -1,
+                mode: if b.is_dir { 0o40000 } else { 0o100000 },
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: -1,
+                size: if b.is_dir { 0 } else { b.size as i64 },
+                atime: b.mtime,
+                mtime: b.mtime,
+                ctime: b.mtime,
+                blksize: -1,
+                blocks: -1,
+            })
+        }
         _ => None,
     }
 }

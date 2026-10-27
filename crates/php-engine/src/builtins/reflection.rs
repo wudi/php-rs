@@ -5327,6 +5327,7 @@ fn module_version(m: &str) -> Option<&'static str> {
         "Core" | "standard" | "Reflection" | "SPL" | "date" | "pcre" | "json" | "mbstring"
         | "iconv" | "hash" | "random" | "curl" | "sockets" | "filter" | "ctype" | "tokenizer"
         | "uri" | "session" => Some(super::constants::PHP_VERSION),
+        "zip" => Some(super::zip::VERSION),
         _ => None,
     }
 }

@@ -45,6 +45,8 @@ pub enum StreamData {
     /// of the inner stream's descriptor. `direct` is gzdirect()'s answer:
     /// non-gzip input is copied through unchanged.
     Gz(Box<crate::builtins::zlib::GzHandle>),
+    /// zip:// and ZipArchive::getStream (ext/zip/zip_stream.c)
+    Zip(Box<crate::builtins::zip::ZipStream>),
 }
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
@@ -290,6 +292,19 @@ impl Stream {
                     self.eof |= g.eof();
                     Ok(k)
                 }
+                None => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            },
+            StreamData::Zip(z) => match z.read(n, vm) {
+                Some(b) => {
+                    // php_zip_ops_read: a short read or 0 sets stream->eof
+                    if b.is_empty() || b.len() < n {
+                        self.eof = true;
+                    }
+                    let k = b.len();
+                    buf[..k].copy_from_slice(&b);
+                    Ok(k)
+                }
+                // the op already warned; -1 is reported without a notice
                 None => Err(std::io::Error::from_raw_os_error(libc::EIO)),
             },
             StreamData::User(us) => match us.read(vm, n) {
@@ -1065,6 +1080,15 @@ impl Stream {
         self.rbuf.clear();
         self.readpos = 0;
         self.writepos = 0;
+        // php_zip_ops_seek: zip_fseek + zip_ftell report the new offset
+        if let StreamData::Zip(z) = &mut self.data {
+            let ok = z.seek(abs, whence);
+            self.position = z.tell().unwrap_or(self.position);
+            if ok {
+                self.eof = false;
+            }
+            return ok;
+        }
         let ok = match whence {
             0 => self.data.seek(SeekFrom::Start(abs as u64)).is_ok(),
             _ => self.data.seek(SeekFrom::End(abs)).is_ok(),
@@ -1165,6 +1189,8 @@ impl Stream {
             },
             // php_gziop_flush: gzflush(Z_SYNC_FLUSH)
             StreamData::Gz(g) => g.flush(),
+            // php_zip_ops_flush: success without doing anything
+            StreamData::Zip(_) => true,
             _ => false,
         }
     }
@@ -1227,6 +1253,8 @@ fn suppress_read_notice(d: &StreamData) -> bool {
             | StreamData::Output
             // the user-space ops report nothing themselves (userspace.c:573)
             | StreamData::User(_)
+            // php_zip_ops_read warns "Zip stream error:" itself
+            | StreamData::Zip(_)
     )
 }
 
@@ -1289,6 +1317,10 @@ pub enum ResourceKind {
     Brigade(Rc<RefCell<crate::builtins::filters::Brigade>>),
     /// a `le_stream_filter` resource `stream_filter_append()` returned
     Filter(Rc<RefCell<crate::builtins::filters::Filter>>),
+    /// zip_open()'s handle ("Zip Directory")
+    ZipDir(Box<crate::builtins::zip::ZipDir>),
+    /// zip_read()'s handle ("Zip Entry")
+    ZipEntry(Box<crate::builtins::zip::ZipEntry>),
     Closed,
 }
 
@@ -1330,6 +1362,8 @@ impl Resource {
             ResourceKind::Bucket(_) => "userfilter.bucket",
             ResourceKind::Brigade(_) => "userfilter.bucket brigade",
             ResourceKind::Filter(_) => "stream filter",
+            ResourceKind::ZipDir(_) => "Zip Directory",
+            ResourceKind::ZipEntry(_) => "Zip Entry",
             ResourceKind::Closed => "Unknown",
         }
     }

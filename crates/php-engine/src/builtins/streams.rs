@@ -785,6 +785,18 @@ pub(crate) fn open_wrapper_as(
             o
         });
     }
+    // the zip wrapper (zip_stream.c:php_stream_zip_opener): no '#' means the
+    // wrapper logs nothing and the caller reports "operation failed"
+    if lower.starts_with(b"zip://") {
+        return super::zip::open_zip_url(vm, path, mode, ctx).or_else(|| {
+            if vm.exception.is_none() {
+                vm.warn(format!(
+                    "{fname}({shown}): Failed to open stream: operation failed"
+                ));
+            }
+            None
+        });
+    }
     if lower.starts_with(b"file://") {
         // file:// requires an absolute path; the wrapper rejects the rest
         // (plain_wrapper.c:php_plain_files_url_opener).
@@ -1664,10 +1676,10 @@ pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let net = matches!(s.data, StreamData::Net(_));
+    let no_seek = matches!(s.data, StreamData::Net(_) | StreamData::Zip(_));
     let ok = s.seek_sync(offset, whence, vm);
     drop(s);
-    if !ok && net {
+    if !ok && no_seek {
         // a socket's only seek is the in-buffer move and the forward SEEK_CUR
         // emulation (streams.c:1395, 1460); the rest warns
         vm.warn("fseek(): Stream does not support seeking");
@@ -1680,10 +1692,10 @@ pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let net = matches!(s.data, StreamData::Net(_));
+    let no_seek = matches!(s.data, StreamData::Net(_) | StreamData::Zip(_));
     let ok = s.seek_sync(0, 0, vm);
     drop(s);
-    if !ok && net {
+    if !ok && no_seek {
         vm.warn("rewind(): Stream does not support seeking");
     }
     Zval::Bool(ok)
@@ -2084,8 +2096,10 @@ fn is_seekable(s: &Stream) -> bool {
         // stream_seek clears PHP_STREAM_FLAG_NO_SEEK on first use
         StreamData::User(us) => !us.no_seek,
         StreamData::UserDir(_) => false,
-        // php_stream_gzio_ops has php_gziop_seek
+        // php_stream_gzio_ops has php_gziop_seek; zip_stream.c picks the seek
+        // ops when zip_file_is_seekable said so
         StreamData::Gz(_) => true,
+        StreamData::Zip(z) => z.seekable,
         StreamData::PipeRead(_)
         | StreamData::PipeWrite(_)
         | StreamData::Duplex(_)

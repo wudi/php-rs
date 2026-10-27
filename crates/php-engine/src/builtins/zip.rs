@@ -72,11 +72,11 @@ mod ffi {
     }
 
     pub type zip_progress_cb = extern "C" fn(*mut zip_t, c_double, *mut c_void);
-    pub type zip_cancel_cb = extern "C" fn(*mut zip_t, *mut c_void);
+    pub type zip_cancel_cb = extern "C" fn(*mut zip_t, *mut c_void) -> c_int;
     pub type zip_free_cb = extern "C" fn(*mut c_void);
 
-    extern "C" {
-        pub fn zip_open(path: *const c_char, flags: c_int, errp: *mut c_int) -> *mut zip_t;
+    unsafe extern "C" {
+        pub safe fn zip_open(path: *const c_char, flags: c_int, errp: *mut c_int) -> *mut zip_t;
         pub fn zip_close(za: *mut zip_t) -> c_int;
         pub fn zip_discard(za: *mut zip_t);
         pub fn zip_get_error(za: *mut zip_t) -> *mut zip_error_t;
@@ -101,8 +101,11 @@ mod ffi {
             flags: zip_flags_t,
             sb: *mut zip_stat,
         ) -> c_int;
-        pub fn zip_name_locate(za: *mut zip_t, name: *const c_char, flags: zip_flags_t)
-        -> zip_int64_t;
+        pub fn zip_name_locate(
+            za: *mut zip_t,
+            name: *const c_char,
+            flags: zip_flags_t,
+        ) -> zip_int64_t;
         pub fn zip_get_name(
             za: *mut zip_t,
             index: zip_uint64_t,
@@ -130,11 +133,7 @@ mod ffi {
             src: *mut zip_source_t,
             flags: zip_flags_t,
         ) -> zip_int64_t;
-        pub fn zip_dir_add(
-            za: *mut zip_t,
-            name: *const c_char,
-            flags: zip_flags_t,
-        ) -> zip_int64_t;
+        pub fn zip_dir_add(za: *mut zip_t, name: *const c_char, flags: zip_flags_t) -> zip_int64_t;
         pub fn zip_file_replace(
             za: *mut zip_t,
             index: zip_uint64_t,
@@ -181,11 +180,8 @@ mod ffi {
             flags: zip_flags_t,
         ) -> *const c_char;
         pub fn zip_set_archive_flag(za: *mut zip_t, flag: zip_flags_t, value: c_int) -> c_int;
-        pub fn zip_get_archive_flag(
-            za: *mut zip_t,
-            flag: zip_flags_t,
-            flags: zip_flags_t,
-        ) -> c_int;
+        pub fn zip_get_archive_flag(za: *mut zip_t, flag: zip_flags_t, flags: zip_flags_t)
+        -> c_int;
         pub fn zip_file_get_comment(
             za: *mut zip_t,
             index: zip_uint64_t,
@@ -276,8 +272,13 @@ fn stat_name(sb: &zip_stat) -> Option<Vec<u8>> {
 
 /// A NUL-terminated copy of a PHP string, as C sees it: an embedded NUL ends it.
 fn cstr(b: &[u8]) -> CString {
-    CString::new(b.iter().copied().take_while(|&c| c != 0).collect::<Vec<u8>>())
-        .unwrap_or_default()
+    CString::new(
+        b.iter()
+            .copied()
+            .take_while(|&c| c != 0)
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap_or_default()
 }
 
 fn to_str(p: *const c_char) -> String {
@@ -301,6 +302,8 @@ fn bytes_at(p: *const c_char, len: usize) -> Vec<u8> {
 /// hands out, so a stream keeps the `zip_t` alive past the object.
 pub struct Archive {
     za: *mut zip_t,
+    /// the archive's `close` flag (php_zip.h): close()/open() reentry guard
+    closing: bool,
     /// payloads `addFromString` handed to libzip; never moved while the archive
     /// lives (a `Box<[u8]>` keeps its address)
     buffers: Vec<Box<[u8]>>,
@@ -342,7 +345,7 @@ extern "C" fn cancel_trampoline(_za: *mut zip_t, ud: *mut c_void) -> c_int {
         return -1;
     };
     let ret = ret.deref();
-    match crate::vm::ops::to_long_checked(&ret) {
+    match try_long(&ret) {
         Some(n) => n as c_int,
         None => {
             vm.type_error(format!(
@@ -357,10 +360,29 @@ extern "C" fn cancel_trampoline(_za: *mut zip_t, ud: *mut c_void) -> c_int {
 
 extern "C" fn no_free(_ud: *mut c_void) {}
 
+/// `zval_try_get_long`
+fn try_long(v: &Zval) -> Option<i64> {
+    match v {
+        Zval::Long(i) => Some(*i),
+        Zval::Null | Zval::Bool(false) => Some(0),
+        Zval::Bool(true) => Some(1),
+        Zval::Double(d) => Some(*d as i64),
+        Zval::Str(s) => match crate::vm::ops::is_numeric_str(s.as_bytes(), true) {
+            Some(n) => Some(match n.num {
+                crate::vm::ops::Num::Long(i) => i,
+                crate::vm::ops::Num::Double(d) => d as i64,
+            }),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
 impl Archive {
     fn new(za: *mut zip_t) -> Archive {
         Archive {
             za,
+            closing: false,
             buffers: Vec::new(),
             cb: Box::new(CbState {
                 vm: std::ptr::null_mut(),
@@ -517,25 +539,26 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
             })
             .flatten();
             match c {
-                Some(Some(b)) => Some(Zval::Str(ZStr::from_slice(&b))),
+                Some(b) => Some(Zval::Str(ZStr::from_slice(&b))),
                 // a NULL comment reads as the empty string (php_zip_property_reader)
-                _ => Some(Zval::Str(ZStr::from(""))),
+                None => Some(Zval::Str(ZStr::from(""))),
             }
         }
         _ => None,
     }
 }
 
-/// `php_zip_write_property`.
-pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+/// `php_zip_write_property`: true when `name` is a read-only handler property
+/// (the caller turns that into the Error).
+pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
     if o.ce().lcname.as_bytes() != b"ziparchive" {
-        return None;
+        return false;
     }
     if !matches!(
         name.as_bytes(),
         b"lastId" | b"status" | b"statusSys" | b"numFiles" | b"filename" | b"comment"
     ) {
-        return None;
+        return false;
     }
     vm.throw_error(
         "Error",
@@ -545,18 +568,44 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
             name.to_string_lossy()
         ),
     );
-    Some(())
+    true
 }
 
-/// `php_zip_get_properties`: the virtual handlers land in the property table
-/// `var_dump`/`get_object_vars` read.
-pub fn object_properties(vm: &mut Vm, o: &ZObj, base: ZArray) -> Option<ZArray> {
+/// `php_zip_has_property` (`type`: 0 = isset, 1 = empty, 2 = property_exists).
+pub fn has_property(vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -> Option<bool> {
     if o.ce().lcname.as_bytes() != b"ziparchive" {
         return None;
     }
-    let mut a = base;
+    if !matches!(
+        name.as_bytes(),
+        b"lastId" | b"status" | b"statusSys" | b"numFiles" | b"filename" | b"comment"
+    ) {
+        return None;
+    }
+    if empty {
+        // empty(): truthiness of the value
+        let v = read_property(vm, o, name)?;
+        return Some(!crate::vm::ops::truthy(&v));
+    }
+    // isset(): non-null; property_exists: always true
+    let v = read_property(vm, o, name)?;
+    Some(!v.deref().is_null())
+}
+
+/// `php_zip_get_properties`: std props first, then the virtual handlers land
+/// in the table `var_dump`/`get_object_vars` read.
+pub fn object_properties(vm: &mut Vm, o: &ZObj, _for_debug: bool) -> Option<ZArray> {
+    if o.ce().lcname.as_bytes() != b"ziparchive" {
+        return None;
+    }
+    let mut a = vm.object_std_props(o, _for_debug);
     for n in [
-        "lastId", "status", "statusSys", "numFiles", "filename", "comment",
+        "lastId",
+        "status",
+        "statusSys",
+        "numFiles",
+        "filename",
+        "comment",
     ] {
         if let Some(v) = read_property(vm, o, &ZStr::from(n)) {
             a.set(Key::from(n), v);
@@ -760,8 +809,8 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
         file_basename = basename(&cleaned);
     }
 
-    if !std::fs::metadata(std::ffi::OsStr::from_bytes(&dir_full)).is_ok()
-        && std::fs::create_dir_all(std::ffi::OsStr::from_bytes(&dir_full)).is_err()
+    if !std::fs::metadata(crate::builtins::fs::os_path(&dir_full)).is_ok()
+        && std::fs::create_dir_all(crate::builtins::fs::os_path(&dir_full)).is_err()
     {
         vm.warn(format!(
             "ZipArchive::extractTo(): {}",
@@ -787,7 +836,7 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
     if zf.is_null() {
         return false;
     }
-    let mut out = match std::fs::File::create(std::ffi::OsStr::from_bytes(&fullpath)) {
+    let mut out = match std::fs::File::create(crate::builtins::fs::os_path(&fullpath)) {
         Ok(f) => f,
         Err(e) => {
             unsafe { zip_fclose(zf) };
@@ -855,7 +904,7 @@ fn add_file(
         vm.warn("ZipArchive::addFile(): No such file or directory");
         return -1;
     };
-    if std::fs::metadata(std::ffi::OsStr::from_bytes(&resolved)).is_err() {
+    if std::fs::metadata(crate::builtins::fs::os_path(&resolved)).is_err() {
         vm.warn("ZipArchive::addFile(): No such file or directory");
         return -1;
     }
@@ -923,7 +972,7 @@ fn parse_options(vm: &mut Vm, opts_z: &Zval) -> Result<ZipOptions, ()> {
     };
     let get = |k: &str| -> Option<Zval> {
         let key = Key::from(k);
-        a.iter().find(|(kk, _)| *kk == key).map(|(_, v)| v.deref())
+        a.iter().find(|(kk, _)| **kk == key).map(|(_, v)| v.deref())
     };
     if let Some(v) = get("remove_all_path") {
         if !matches!(v, Zval::Bool(_)) {
@@ -971,10 +1020,7 @@ fn parse_options(vm: &mut Vm, opts_z: &Zval) -> Result<ZipOptions, ()> {
             o.enc_password = Some(s.as_bytes().to_vec());
         }
     }
-    for (name, slot) in [
-        ("remove_path", 0usize),
-        ("add_path", 1usize),
-    ] {
+    for (name, slot) in [("remove_path", 0usize), ("add_path", 1usize)] {
         if let Some(v) = get(name) {
             let Zval::Str(s) = v else {
                 vm.type_error(format!(
@@ -1028,10 +1074,7 @@ fn return_sb(sb: &zip_stat) -> Zval {
     a.set(Key::from("size"), Zval::Long(sb.size as i64));
     a.set(Key::from("mtime"), Zval::Long(sb.mtime));
     a.set(Key::from("comp_size"), Zval::Long(sb.comp_size as i64));
-    a.set(
-        Key::from("comp_method"),
-        Zval::Long(sb.comp_method as i64),
-    );
+    a.set(Key::from("comp_method"), Zval::Long(sb.comp_method as i64));
     a.set(
         Key::from("encryption_method"),
         Zval::Long(sb.encryption_method as i64),
@@ -1059,25 +1102,17 @@ fn z_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
 
     // an already-open archive is closed first
-    let existing = with_obj(&o, |d| {
-        if d.archive.as_ref().is_some_and(|a| a.borrow().cb.progress.is_some() || true) {
-            Some(d.archive.take())
-        } else {
-            None
-        }
-    })
-    .flatten();
-    if let Some(a) = existing {
+    if let Some(a) = with_obj(&o, |d| d.archive.take()).flatten() {
         let mut a = a.borrow_mut();
-        let za = a.za();
+        let za = a.za;
         if !za.is_null() {
-            if a.cb_close {
+            if a.closing {
                 vm.throw_error("Error", "Already being closed");
                 return Zval::Null;
             }
-            a.cb_close = true;
+            a.closing = true;
             let err = unsafe { zip_close(za) };
-            a.cb_close = false;
+            a.closing = false;
             if err != 0 {
                 vm.warn("ZipArchive::open(): Empty string as source");
                 return Zval::Bool(false);
@@ -1089,7 +1124,7 @@ fn z_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
     // libzip >= 1.6 refuses an empty file as an archive; PHP flips the flag
     if flags & (ZIP_TRUNCATE | ZIP_RDONLY) == 0 {
-        if let Ok(m) = std::fs::metadata(std::ffi::OsStr::from_bytes(&resolved)) {
+        if let Ok(m) = std::fs::metadata(crate::builtins::fs::os_path(&resolved)) {
             if m.len() == 0 {
                 vm.deprecated("ZipArchive::open(): Using empty file as ZipArchive is deprecated");
                 flags |= ZIP_TRUNCATE;
@@ -1134,18 +1169,22 @@ fn z_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(a) = with_obj(&o, |d| d.archive.clone()).flatten() else {
         return Zval::Null;
     };
-    if a.borrow().cb_close {
+    if a.borrow().closing {
         vm.throw_error("Error", "Already being closed");
         return Zval::Null;
     }
     let (err, strerror) = {
         let mut a = a.borrow_mut();
-        a.cb_close = true;
+        a.closing = true;
         a.cb.vm = vm as *mut Vm;
         let err = unsafe { zip_close(za) };
         a.cb.vm = std::ptr::null_mut();
-        a.cb_close = false;
-        let msg = if err != 0 { to_str(unsafe { zip_strerror(za) }) } else { String::new() };
+        a.closing = false;
+        let msg = if err != 0 {
+            to_str(unsafe { zip_strerror(za) })
+        } else {
+            String::new()
+        };
         if err != 0 {
             // saved for status/statusSys/getStatusString
             let (ze, se) = unsafe {
@@ -1317,7 +1356,11 @@ fn z_add_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let entry = if entry.is_empty() { filename.clone() } else { entry };
+    let entry = if entry.is_empty() {
+        filename.clone()
+    } else {
+        entry
+    };
     let Some(za) = za_or_err(vm, &o) else {
         return Zval::Null;
     };
@@ -1381,7 +1424,7 @@ fn zip_glob(vm: &mut Vm, pattern: &[u8], flags: i64, out: &mut ZArray) -> i64 {
     for i in 0..gl.gl_pathc {
         let p = unsafe { CStr::from_ptr(*gl.gl_pathv.add(i)) }.to_bytes();
         if flags & ONLYDIR != 0 {
-            match std::fs::metadata(std::ffi::OsStr::from_bytes(p)) {
+            match std::fs::metadata(crate::builtins::fs::os_path(p)) {
                 Ok(m) if m.is_dir() => {}
                 _ => continue,
             }
@@ -1396,7 +1439,7 @@ fn zip_glob(vm: &mut Vm, pattern: &[u8], flags: i64, out: &mut ZArray) -> i64 {
 /// `php_zip_pcre` (php_zip.c:717).
 fn zip_pcre(vm: &mut Vm, pattern: &[u8], path: &[u8], out: &mut ZArray) -> i64 {
     let full = crate::builtins::fs::abs_path(vm, path);
-    let mut names: Vec<Vec<u8>> = match std::fs::read_dir(std::ffi::OsStr::from_bytes(&full)) {
+    let mut names: Vec<Vec<u8>> = match std::fs::read_dir(crate::builtins::fs::os_path(&full)) {
         Ok(rd) => rd
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().as_encoded_bytes().to_vec())
@@ -1420,13 +1463,17 @@ fn zip_pcre(vm: &mut Vm, pattern: &[u8], path: &[u8], out: &mut ZArray) -> i64 {
             ));
             break;
         }
-        if !crate::builtins::pcre::preg_matches(pattern, &name, vm) {
+        let Some(pce) = crate::builtins::pcre::get_compiled(vm, pattern) else {
+            vm.warn("ZipArchive::addPattern(): Invalid expression");
+            return -1;
+        };
+        if !crate::builtins::pcre::regex_is_match(vm, &pce, &ZStr::from_slice(&name)) {
             continue;
         }
         let mut fullpath = full.clone();
         fullpath.push(b'/');
         fullpath.extend_from_slice(&name);
-        match std::fs::metadata(std::ffi::OsStr::from_bytes(&fullpath)) {
+        match std::fs::metadata(crate::builtins::fs::os_path(&fullpath)) {
             Ok(m) if m.is_dir() => continue,
             Ok(_) => {}
             Err(_) => {
@@ -1449,10 +1496,7 @@ fn add_from_pattern(vm: &mut Vm, args: &mut [Zval], pcre: bool) -> Zval {
     };
     let pattern = vm.zval_to_bytes_silent(&arg(args, 0));
     let (path, opts_z) = if pcre {
-        (
-            vm.zval_to_bytes_silent(&arg(args, 1)),
-            arg(args, 2),
-        )
+        (vm.zval_to_bytes_silent(&arg(args, 1)), arg(args, 2))
     } else {
         (b".".to_vec(), arg(args, 2))
     };
@@ -1545,14 +1589,14 @@ fn add_from_pattern(vm: &mut Vm, args: &mut [Zval], pcre: bool) -> Zval {
         }
         with_obj(&o, |d| d.last_id = id);
         if opts.comp_method >= 0
-            && unsafe {
-                zip_set_file_compression(za, id as u64, opts.comp_method, opts.comp_flags)
-            } != 0
+            && unsafe { zip_set_file_compression(za, id as u64, opts.comp_method, opts.comp_flags) }
+                != 0
         {
             return Zval::Bool(false);
         }
         if opts.enc_method >= 0 {
-            if unsafe { zip_file_set_encryption(za, id as u64, ZIP_EM_NONE, std::ptr::null()) } < 0 {
+            if unsafe { zip_file_set_encryption(za, id as u64, ZIP_EM_NONE, std::ptr::null()) } < 0
+            {
                 vm.warn("ZipArchive::addGlob(): password reset failed");
                 return Zval::Bool(false);
             }
@@ -1673,9 +1717,9 @@ fn z_set_archive_comment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must be less than 65535 bytes");
         return Zval::Null;
     }
-    Zval::Bool(unsafe {
-        zip_set_archive_comment(za, cstr(&comment).as_ptr(), comment.len() as u16)
-    } == 0)
+    Zval::Bool(
+        unsafe { zip_set_archive_comment(za, cstr(&comment).as_ptr(), comment.len() as u16) } == 0,
+    )
 }
 
 fn z_get_archive_comment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1800,9 +1844,11 @@ fn z_set_external_attributes_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if idx < 0 {
         return Zval::Bool(false);
     }
-    Zval::Bool(unsafe {
-        zip_file_set_external_attributes(za, idx as u64, flags, opsys as u8, attr as u32)
-    } >= 0)
+    Zval::Bool(
+        unsafe {
+            zip_file_set_external_attributes(za, idx as u64, flags, opsys as u8, attr as u32)
+        } >= 0,
+    )
 }
 
 fn z_set_external_attributes_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1819,9 +1865,11 @@ fn z_set_external_attributes_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if stat_index_or_none(za, index, 0).is_none() {
         return Zval::Bool(false);
     }
-    Zval::Bool(unsafe {
-        zip_file_set_external_attributes(za, index as u64, flags, opsys as u8, attr as u32)
-    } >= 0)
+    Zval::Bool(
+        unsafe {
+            zip_file_set_external_attributes(za, index as u64, flags, opsys as u8, attr as u32)
+        } >= 0,
+    )
 }
 
 fn get_external_attributes(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zval {
@@ -1829,12 +1877,7 @@ fn get_external_attributes(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zva
         return Zval::Null;
     };
     let (idx, opsys_i, attr_i, flags_i) = if by_name {
-        (
-            0i64,
-            1usize,
-            2usize,
-            3usize,
-        )
+        (0i64, 1usize, 2usize, 3usize)
     } else {
         (crate::vm::ops::to_long(&arg(args, 0)), 1, 2, 3)
     };
@@ -1864,7 +1907,8 @@ fn get_external_attributes(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zva
     let flags = crate::vm::ops::to_long(&arg(args, if by_name { 3 } else { 3 })) as zip_flags_t;
     let mut opsys: u8 = 0;
     let mut attr: u32 = 0;
-    if unsafe { zip_file_get_external_attributes(za, index as u64, flags, &mut opsys, &mut attr) } < 0
+    if unsafe { zip_file_get_external_attributes(za, index as u64, flags, &mut opsys, &mut attr) }
+        < 0
     {
         return Zval::Bool(false);
     }
@@ -2177,8 +2221,8 @@ fn z_extract_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if pathto.is_empty() {
         return Zval::Bool(false);
     }
-    if std::fs::metadata(std::ffi::OsStr::from_bytes(&pathto)).is_err()
-        && std::fs::create_dir_all(std::ffi::OsStr::from_bytes(&pathto)).is_err()
+    if std::fs::metadata(crate::builtins::fs::os_path(&pathto)).is_err()
+        && std::fs::create_dir_all(crate::builtins::fs::os_path(&pathto)).is_err()
     {
         vm.warn(format!(
             "ZipArchive::extractTo(): {}",
@@ -2435,12 +2479,7 @@ fn z_register_cancel_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let mut a = cb.borrow_mut();
         let ud = &mut *a.cb as *mut CbState as *mut c_void;
         let r = unsafe {
-            zip_register_cancel_callback_with_state(
-                za,
-                Some(cancel_trampoline),
-                Some(no_free),
-                ud,
-            )
+            zip_register_cancel_callback_with_state(za, Some(cancel_trampoline), Some(no_free), ud)
         };
         if r == 0 {
             a.cb.cancel = Some(f);
@@ -2512,9 +2551,15 @@ pub static ZIP_ARCHIVE: BuiltinClass = BuiltinClass {
         ("getstreamname", z_get_stream_name),
         ("getstream", z_get_stream_alias),
         ("setexternalattributesname", z_set_external_attributes_name),
-        ("setexternalattributesindex", z_set_external_attributes_index),
+        (
+            "setexternalattributesindex",
+            z_set_external_attributes_index,
+        ),
         ("getexternalattributesname", z_get_external_attributes_name),
-        ("getexternalattributesindex", z_get_external_attributes_index),
+        (
+            "getexternalattributesindex",
+            z_get_external_attributes_index,
+        ),
         ("setcompressionname", z_set_compression_name),
         ("setcompressionindex", z_set_compression_index),
         ("setencryptionname", z_set_encryption_name),
@@ -2585,6 +2630,22 @@ impl ZipStream {
         Some(buf)
     }
 
+    /// `php_zip_ops_seek`: zip_fseek + zip_ftell give the new offset.
+    pub fn seek(&mut self, offset: i64, whence: i64) -> bool {
+        if self.zf.is_null() {
+            return false;
+        }
+        unsafe { zip_fseek(self.zf, offset, whence as c_int) == 0 }
+    }
+
+    pub fn tell(&self) -> Option<i64> {
+        if self.zf.is_null() {
+            return None;
+        }
+        let p = unsafe { zip_ftell(self.zf) };
+        if p < 0 { None } else { Some(p) }
+    }
+
     /// php_zip_ops_stat re-reads the archive: `stream->orig_path` carries the
     /// entry after a `#`.
     pub fn stat(&self, path: &[u8]) -> Option<ZipStat> {
@@ -2629,7 +2690,12 @@ pub struct ZipStat {
 const ZIP_FL_NOCASE: zip_flags_t = 1;
 
 /// `php_stream_zip_opener` (zip_stream.c:288).
-pub fn open_zip_url(vm: &mut Vm, path: &[u8], mode: &[u8], ctx: &Option<Zval>) -> Option<super::streams::Opened> {
+pub fn open_zip_url(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    ctx: &Option<Zval>,
+) -> Option<super::streams::Opened> {
     let Some(hash) = path.iter().position(|&c| c == b'#') else {
         return None;
     };
@@ -2725,7 +2791,11 @@ fn res_kind<'a>(
         let name = vm.current_function_name();
         vm.warn(format!(
             "{name}(): supplied resource is not a valid {} resource",
-            if want_dir { "Zip Directory" } else { "Zip Entry" }
+            if want_dir {
+                "Zip Directory"
+            } else {
+                "Zip Entry"
+            }
         ));
         return None;
     };
@@ -2733,7 +2803,11 @@ fn res_kind<'a>(
         let name = vm.current_function_name();
         vm.warn(format!(
             "{name}(): supplied resource is not a valid {} resource",
-            if want_dir { "Zip Directory" } else { "Zip Entry" }
+            if want_dir {
+                "Zip Directory"
+            } else {
+                "Zip Entry"
+            }
         ));
         return None;
     }
@@ -2744,7 +2818,11 @@ fn res_kind<'a>(
             let name = vm.current_function_name();
             vm.warn(format!(
                 "{name}(): supplied resource is not a valid {} resource",
-                if want_dir { "Zip Directory" } else { "Zip Entry" }
+                if want_dir {
+                    "Zip Directory"
+                } else {
+                    "Zip Entry"
+                }
             ));
             None
         }
@@ -2957,7 +3035,10 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("zip_entry_name", zip_entry_name_fn),
     ("zip_entry_compressedsize", zip_entry_compressedsize_fn),
     ("zip_entry_filesize", zip_entry_filesize_fn),
-    ("zip_entry_compressionmethod", zip_entry_compressionmethod_fn),
+    (
+        "zip_entry_compressionmethod",
+        zip_entry_compressionmethod_fn,
+    ),
 ];
 
 /// `phpversion("zip")` / `ReflectionExtension::getVersion()`.
