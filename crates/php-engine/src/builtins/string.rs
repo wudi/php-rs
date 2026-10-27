@@ -3726,14 +3726,33 @@ fn str_word_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+thread_local! {
+    /// uniqid.c's `prev_tv`: successive calls must differ, so the clock is
+    /// polled until the microsecond moves
+    static PREV_TV: std::cell::Cell<(i64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 fn uniqid(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    PREV_TV.with(|p| {
+        loop {
+            let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let now = (d.as_secs() as i64, d.subsec_micros());
+            if now != p.get() {
+                p.set(now);
+                break;
+            }
+        }
+    });
+    let now = PREV_TV.with(|p| p.get());
     let mut out = s(args, 0).to_vec();
-    out.extend_from_slice(format!("{:08x}{:05x}", d.as_secs(), d.subsec_micros()).as_bytes());
+    out.extend_from_slice(format!("{:08x}{:05x}", now.0, now.1 % 0x100000).as_bytes());
     if b(args, 1, false) {
-        // Zend appends "%.8F" of the microsecond fraction: `0.` + 8 digits
-        out.extend_from_slice(format!("0.{:08}", d.subsec_micros() * 100).as_bytes());
+        // uniqid.c:75: "%.8F" of a random 32-bit value scaled into [0, 10)
+        let mut bytes = [0u8; 4];
+        crate::builtins::math::getrandom(&mut bytes);
+        let seed = (u32::from_ne_bytes(bytes) as f64 / u32::MAX as f64) * 10.0;
+        out.extend_from_slice(format!("{seed:.8}").as_bytes());
     }
     zs(out)
 }

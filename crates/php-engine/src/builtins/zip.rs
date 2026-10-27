@@ -2523,6 +2523,9 @@ fn z_register_progress_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         if r == 0 {
             a.cb.progress = Some(f);
+            // the callback must survive to the archive's release at object
+            // drop (php_zip.c:1090 closes there too), so the vm pointer stays
+            a.cb.vm = vm as *mut Vm;
         }
         r
     };
@@ -2551,6 +2554,7 @@ fn z_register_cancel_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         if r == 0 {
             a.cb.cancel = Some(f);
+            a.cb.vm = vm as *mut Vm;
         }
         r
     };
