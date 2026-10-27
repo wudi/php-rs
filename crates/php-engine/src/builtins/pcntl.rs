@@ -666,6 +666,10 @@ fn elem_string(vm: &mut Vm, v: &Zval) -> Option<ZStr> {
 }
 
 fn exec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    // ZPP sees ZEND_NUM_ARGS(): the stub's `= []` defaults are filled by the
+    // engine, but passing no `$env_vars` must inherit the environment rather
+    // than exec with an empty one.
+    let n = nargs(vm);
     let path_b = vm.zval_to_bytes_silent(&arg(a, 0));
     if path_b.contains(&0) {
         // Z_PARAM_PATH reports this itself
@@ -674,7 +678,7 @@ fn exec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let path = cstring(&path_b);
     let mut argv_store: Vec<std::ffi::CString> = vec![path.clone()];
-    if has_arg(a, 1) {
+    if n > 1 {
         let Zval::Arr(args) = arg(a, 1) else {
             return Zval::Bool(false);
         };
@@ -693,7 +697,7 @@ fn exec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     argv.push(std::ptr::null());
 
     let mut env_store: Vec<std::ffi::CString> = Vec::new();
-    let with_env = has_arg(a, 2);
+    let with_env = n > 2;
     if with_env {
         let Zval::Arr(env) = arg(a, 2) else {
             return Zval::Bool(false);
