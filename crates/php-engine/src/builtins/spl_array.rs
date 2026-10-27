@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::{BuiltinClass, arg, has_arg, this_obj};
+use super::{BuiltinClass, arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::object::{Extra, ZObj};
@@ -584,7 +584,7 @@ fn has_dimension_in(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool, exists: bool) 
         return false;
     };
     match store_get(o, &key) {
-        Some(v) if exists => true,
+        Some(_v) if exists => true,
         Some(v) if empty => !crate::vm::ops::truthy(&v.deref()),
         Some(v) => !v.deref().is_null(),
         None => empty,
@@ -683,7 +683,7 @@ pub(crate) fn read_dim_w(
     match store(o) {
         Store::Arr(owner, a) => {
             let mut arr = (*a).clone();
-            let v = match arr.get(&key) {
+            let _v = match arr.get(&key) {
                 Some(v) => v.clone(),
                 None => {
                     // only BP_VAR_RW warns; BP_VAR_W creates the slot quietly
@@ -880,7 +880,10 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    if !has_arg(args, 0) {
+    // the args vec is nparams wide after default filling, so "given" must come
+    // from ZEND_NUM_ARGS, not has_arg (spl_array.c:1006, 1016, 1022)
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    if nargs == 0 {
         return Zval::Null; /* nothing to do */
     }
     // zend_parse_parameters("|AlC") validates every argument before the body
@@ -888,14 +891,15 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Long(i) => i,
         _ => 0,
     };
-    if has_arg(args, 2) {
+    if nargs > 2 {
         let Some(iter_class) = parse_class_arg(vm, args, 3, "ArrayIterator") else {
             return Zval::Null;
         };
         with_data(&o, |d| d.iterator_class = Rc::from(iter_class.as_str()));
     }
     let array = arg(args, 0);
-    set_array(vm, &o, &array, flags, !has_arg(args, 1));
+    // just_array: inherit the flags of a passed ArrayObject/ArrayIterator
+    set_array(vm, &o, &array, flags, nargs == 1);
     Zval::Null
 }
 

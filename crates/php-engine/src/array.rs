@@ -184,6 +184,45 @@ impl Default for ZArray {
     }
 }
 
+impl Drop for ZArray {
+    /// Nested tables would otherwise be freed by recursive drop glue, whose
+    /// per-level frame overflows the 8 MB main stack around 50k-100k nest
+    /// levels (`for (...) $a = [$a];` at shutdown). Unwrap the chain
+    /// iteratively instead, in the glue's order: forward within a table, a
+    /// child's whole subtree before the next bucket (`zend_hash_destroy`).
+    fn drop(&mut self) {
+        use crate::zval::Zval as Z;
+        use std::rc::Rc;
+        // no nested table: the default glue is one frame deep, so skip the
+        // stack allocation (the common case)
+        if !self.data.iter().any(|b| matches!(b.val, Z::Arr(_))) {
+            return;
+        }
+        let mut stack: Vec<std::vec::IntoIter<Bucket>> =
+            vec![std::mem::take(&mut self.data).into_iter()];
+        while let Some(it) = stack.last_mut() {
+            match it.next() {
+                // key drops before the value, as the glue drops fields
+                Some(Bucket { key: _, val }) => match val {
+                    Z::Arr(rc) => match Rc::try_unwrap(rc) {
+                        Ok(mut a) => {
+                            a.index = None; // the table dies before its buckets
+                            let data = std::mem::take(&mut a.data);
+                            drop(a);
+                            stack.push(data.into_iter());
+                        }
+                        Err(rc2) => drop(rc2), // shared: cannot recurse
+                    },
+                    v => drop(v),
+                },
+                None => {
+                    stack.pop();
+                }
+            }
+        }
+    }
+}
+
 impl ZArray {
     pub fn new() -> ZArray {
         ZArray {
@@ -199,10 +238,9 @@ impl ZArray {
     }
 
     pub fn with_capacity(n: usize) -> ZArray {
-        ZArray {
-            data: Vec::with_capacity(n),
-            ..ZArray::new()
-        }
+        let mut a = ZArray::new();
+        a.data = Vec::with_capacity(n);
+        a
     }
 
     /// A packed list `[v0, v1, ...]`.

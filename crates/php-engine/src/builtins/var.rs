@@ -823,6 +823,8 @@ fn get_debug_type(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         "resource (userfilter.bucket brigade)"
                     }
                     crate::resource::ResourceKind::Filter(_) => "resource (stream filter)",
+                    crate::resource::ResourceKind::ZipDir(_) => "resource (Zip Directory)",
+                    crate::resource::ResourceKind::ZipEntry(_) => "resource (Zip Entry)",
                     crate::resource::ResourceKind::Closed => "resource (closed)",
                 });
             }

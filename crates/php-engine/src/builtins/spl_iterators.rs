@@ -28,7 +28,6 @@ const CIT_STRING_FLAGS: i64 =
 
 const REGIT_USE_KEY: i64 = 0x1;
 const REGIT_INVERTED: i64 = 0x2;
-const REGIT_MODE_MATCH: i64 = 0;
 const REGIT_MODE_GET_MATCH: i64 = 1;
 const REGIT_MODE_ALL_MATCHES: i64 = 2;
 const REGIT_MODE_SPLIT: i64 = 3;

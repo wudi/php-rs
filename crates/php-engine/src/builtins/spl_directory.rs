@@ -9,7 +9,6 @@
 //! the same fields the C code does.
 
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 
 use super::fs;
@@ -538,7 +537,7 @@ fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
         let c = std::ffi::CString::new(full).unwrap_or_default();
         return Zval::Bool(unsafe { libc::access(c.as_ptr(), amode) } == 0);
     }
-    let follow = !matches!(kind, StatKind::Lperms | StatKind::IsLink | StatKind::Type);
+    let follow = !matches!(kind, StatKind::IsLink | StatKind::Type);
     let Some(b) = fs::do_stat(vm, path, if follow { 0 } else { 1 }) else {
         // IS_EXISTS_CHECK suppresses the warning entirely
         if !kind.is_exists_check() {
@@ -553,7 +552,7 @@ fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
     };
     const S_IFMT: i64 = 0o170000;
     match kind {
-        StatKind::Perms | StatKind::Lperms => Zval::Long(b.mode),
+        StatKind::Perms => Zval::Long(b.mode),
         StatKind::Inode => Zval::Long(b.ino),
         StatKind::Size => Zval::Long(b.size),
         StatKind::Owner => Zval::Long(b.uid),
@@ -586,7 +585,6 @@ enum StatKind {
     IsFile,
     IsDir,
     IsLink,
-    Lperms,
 }
 
 impl StatKind {
@@ -608,11 +606,10 @@ impl StatKind {
                 | StatKind::IsFile
                 | StatKind::IsDir
                 | StatKind::IsLink
-                | StatKind::Lperms
         )
     }
     fn is_link_operation(self) -> bool {
-        matches!(self, StatKind::Type | StatKind::IsLink | StatKind::Lperms)
+        matches!(self, StatKind::Type | StatKind::IsLink)
     }
 }
 
@@ -1576,7 +1573,7 @@ fn read_line_ex(vm: &mut Vm, o: &ZObj, silent: bool) -> bool {
         let eof = with_fs(o, |d| {
             free_line(d);
             d.stream.is_some() && {
-                let mut s = stream_mut(vm, d);
+                let s = stream_mut(vm, d);
                 s.as_ref().map(|s| s.at_eof()).unwrap_or(true)
             }
         })
@@ -1855,7 +1852,10 @@ fn temp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
-    let max_memory = if has_arg(args, 0) {
+    // ZEND_NUM_ARGS, not has_arg: the args vec is default-filled to nparams
+    // (spl_directory.c:2077, 2085, 2087)
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    let max_memory = if nargs > 0 {
         crate::vm::ops::to_long(&arg(args, 0))
     } else {
         2 * 1024 * 1024
@@ -1867,7 +1867,7 @@ fn temp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let name: Vec<u8> = if max_memory < 0 {
         b"php://memory".to_vec()
-    } else if has_arg(args, 0) {
+    } else if nargs > 0 {
         format!("php://temp/maxmemory:{max_memory}").into_bytes()
     } else {
         b"php://temp".to_vec()
@@ -2109,7 +2109,10 @@ fn file_fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
-    let (mut delim, mut encl, esc) = with_fs(&o, |d| (d.delimiter, d.enclosure, d.escape)).unwrap();
+    // ZEND_NUM_ARGS: the args vec is default-filled to nparams
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    let (mut delim, mut encl, _esc) =
+        with_fs(&o, |d| (d.delimiter, d.enclosure, d.escape)).unwrap();
     if has_arg(args, 0) && !matches!(arg(args, 0), Zval::Null) {
         let b = vm.zval_to_bytes_silent(&arg(args, 0));
         if b.len() != 1 {
@@ -2131,7 +2134,9 @@ fn file_fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let mut tmp = FsData::new(FsType::File);
         tmp.escape = d.0;
         tmp.is_escape_default = d.1;
-        match csv_escape(vm, has_arg(args, 2).then(|| arg(args, 2)), 3, &tmp) {
+        // ZEND_NUM_ARGS: the vec is default-filled, so has_arg is always true
+        let given = nargs > 2;
+        match csv_escape(vm, given.then(|| arg(args, 2)), 3, &tmp) {
             Some(e) => e,
             None => return Zval::Null,
         }
@@ -2153,6 +2158,8 @@ fn file_fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
+    // ZEND_NUM_ARGS: the args vec is default-filled to nparams
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     // CHECK_SPL_FILE_OBJECT_IS_INITIALIZED runs before the escape parameter is
     // even looked at (spl_directory.c:2367)
     if with_fs(&o, |d| d.stream.is_none()).unwrap_or(true) {
@@ -2184,7 +2191,7 @@ fn file_fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut tmp = FsData::new(FsType::File);
     tmp.escape = esc_val;
     tmp.is_escape_default = esc_def;
-    let esc = match csv_escape(vm, has_arg(args, 3).then(|| arg(args, 3)), 4, &tmp) {
+    let esc = match csv_escape(vm, (nargs > 3).then(|| arg(args, 3)), 4, &tmp) {
         Some(e) => e,
         None => return Zval::Null,
     };
@@ -2228,11 +2235,14 @@ fn file_set_csv_control(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         encl = b[0];
     }
-    let esc = super::csv::handle_escape(vm, has_arg(args, 2).then(|| arg(args, 2)), 3);
+    // ZEND_NUM_ARGS: the args vec is default-filled, so an omitted escape
+    // still reaches handle_escape and its deprecation (spl_directory.c:2423)
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    let explicit = nargs > 2;
+    let esc = super::csv::handle_escape(vm, explicit.then(|| arg(args, 2)), 3);
     if esc == -2 {
         return Zval::Null;
     }
-    let explicit = has_arg(args, 2);
     with_fs(&o, |d| {
         if explicit {
             d.is_escape_default = false;
@@ -2748,8 +2758,3 @@ pub static GLOB_ITERATOR: BuiltinClass = fs_class!("globiterator", GLOB_METHODS,
 pub static SPL_FILE_OBJECT: BuiltinClass = fs_class!("splfileobject", FILE_METHODS, create_file);
 pub static SPL_TEMP_FILE_OBJECT: BuiltinClass =
     fs_class!("spltempfileobject", TEMP_METHODS, create_file);
-
-/// True when the class uses the native filesystem iterator protocol.
-pub(crate) fn is_fs_object(o: &ZObj) -> bool {
-    is_fs(o)
-}

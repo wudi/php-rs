@@ -316,6 +316,8 @@ fn ini_module(n: &[u8]) -> &'static str {
     } else if prefix(b"session.") && !prefix(b"session.trans_sid_") {
         // session.trans_sid_tags/hosts are ext/standard's entries
         "session"
+    } else if prefix(b"bcmath.") {
+        "bcmath"
     } else {
         "standard"
     }
@@ -368,6 +370,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "mbstring",
                 "syslog",
                 "zend opcache",
+                "bcmath",
             ];
             let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
             if !known.contains(&name.as_str()) {
@@ -398,7 +401,18 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         if details {
             let mut o = ZArray::new();
-            o.set(Key::from("global_value"), val.clone());
+            // global_value is `orig_value`: the startup configuration hash
+            // (what -d/php.ini set); ini_set only moves local_value
+            let global = match vm.cfg.get(n.as_slice()) {
+                Some(Zval::Str(s)) => Zval::Str(s.clone()),
+                Some(Zval::Long(l)) => Zval::from(l.to_string()),
+                Some(Zval::Bool(b)) => Zval::from(if *b { "1" } else { "" }),
+                _ => match ini_default(&n) {
+                    Some(d) => Zval::from(d),
+                    None => val.clone(),
+                },
+            };
+            o.set(Key::from("global_value"), global);
             o.set(Key::from("local_value"), val);
             // ext/session's own flags: the rest are PHP_INI_ALL
             let access = if n.starts_with(b"session.") {
@@ -518,6 +532,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("opcache.jit", "disable"),
     ("filter.default", "unsafe_raw"),
     ("filter.default_flags", ""),
+    ("bcmath.scale", "0"),
 ];
 
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
@@ -835,7 +850,7 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
     if digits_end == digits_start {
         return (0, no_digits());
     }
-    let mut out_of_range = |r: i64| {
+    let out_of_range = |r: i64| {
         (
             r,
             invalid(
@@ -938,7 +953,7 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     // `name[offset]=value` (ZEND_INI_PARSER_POP_ENTRY) builds an array under
     // the bare name instead, and `ini_get` never sees it
     if let Some((bare, off)) = split_offset(name) {
-        let key = Key::from_bytes(bare.as_bytes());
+        let _key = Key::from_bytes(bare.as_bytes());
         let mut a = match vm.cfg.get(bare.as_bytes()) {
             Some(Zval::Arr(rc)) => (**rc).clone(),
             _ => ZArray::new(),
@@ -1173,6 +1188,20 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             vm.stack_limit = crate::vm::stack_limit(crate::vm::max_allowed_stack());
         }
         b"precision" => vm.precision = to_long(&Zval::Str(vs.clone())) as i32,
+        // OnUpdateScale (bcmath.c): zend_ini_parse_quantity_warn, 0..=INT_MAX
+        b"bcmath.scale" => {
+            let (nv, warn) = parse_quantity(vs.as_bytes());
+            if let Some(w) = warn {
+                vm.warn(format!("Invalid \"bcmath.scale\" setting. {w}"));
+            }
+            if !(0..=i32::MAX as i64).contains(&nv) {
+                // keep the entry so startup_ini's fallback does not store it
+                if let Zval::Str(o) = &old {
+                    vm.ini.insert(ZStr::new(n.clone()), o.clone());
+                }
+                return Zval::Bool(false);
+            }
+        }
         b"serialize_precision" => vm.serialize_precision = to_long(&Zval::Str(vs.clone())) as i32,
         b"error_reporting" => {
             vm.error_reporting = to_long(&Zval::Str(vs.clone()));
@@ -1739,8 +1768,11 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
         // the zlib module registers PHP_VERSION as its version
         let ext = _vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-        if ext == b"zlib" {
+        if ext == b"zlib" || ext == b"bz2" || ext == b"pcntl" {
             return Zval::from(super::constants::PHP_VERSION);
+        }
+        if ext == b"zip" {
+            return Zval::from(super::zip::VERSION);
         }
         return Zval::Bool(false);
     }
@@ -1877,6 +1909,28 @@ fn usleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+fn time_nanosleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let sec = to_long(&arg(a, 0));
+    let nsec = to_long(&arg(a, 1));
+    if sec < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    if nsec < 0 {
+        vm.arg_value_error(2, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    if nsec > 999_999_999 {
+        vm.throw_error(
+            "ValueError",
+            "Nanoseconds was not in the range 0 to 999 999 999 or seconds was negative",
+        );
+        return Zval::Null;
+    }
+    std::thread::sleep(std::time::Duration::new(sec as u64, nsec as u32));
+    Zval::Bool(true)
+}
+
 fn sleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let s = to_long(&arg(a, 0));
     if s < 0 {
@@ -1940,9 +1994,10 @@ fn php_getopt(
     optchr: &mut usize,
     dash: &mut bool,
     optind: &mut usize,
-    mut arg_start: usize,
 ) -> Option<GetoptOut> {
     let mut idx: isize = -1;
+    // mirrors the C static of the same name; assigned before every read
+    let mut arg_start;
     if *optind >= argv.len() {
         return None;
     }
@@ -2119,7 +2174,7 @@ fn getopt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let argv: Vec<Vec<u8>> = vm.argv.iter().map(|s| s.as_bytes().to_vec()).collect();
     let mut out = ZArray::new();
     let (mut optchr, mut dash, mut optind) = (0, false, 1usize);
-    while let Some(r) = php_getopt(&argv, &opts, &mut optchr, &mut dash, &mut optind, 0) {
+    while let Some(r) = php_getopt(&argv, &opts, &mut optchr, &mut dash, &mut optind) {
         if r.invalid {
             continue;
         }
@@ -2181,6 +2236,10 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"hash"
             | b"curl"
             | b"zlib"
+            | b"bcmath"
+            | b"bz2"
+            | b"pcntl"
+            | b"zip"
     ))
 }
 
@@ -2198,6 +2257,10 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "hash",
             "curl",
             "zlib",
+            "bcmath",
+            "bz2",
+            "pcntl",
+            "zip",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2227,6 +2290,9 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             "hash",
             "curl",
             "zlib",
+            "bz2",
+            "pcntl",
+            "zip",
         ]
         .iter()
         .any(|e| e.as_bytes() == n);
@@ -2346,12 +2412,6 @@ fn ini_parse_bool(s: &[u8]) -> bool {
 
 fn noop_true(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
-}
-fn noop_false(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::Bool(false)
-}
-fn noop_null(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::Null
 }
 
 /// `header()`: `sapi_header_op`, whose only surviving side effect for the CLI
@@ -2549,6 +2609,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("time", time),
     ("hrtime", hrtime),
     ("usleep", usleep),
+    ("time_nanosleep", time_nanosleep),
     ("sleep", sleep),
     ("getopt", getopt),
     ("set_time_limit", set_time_limit),

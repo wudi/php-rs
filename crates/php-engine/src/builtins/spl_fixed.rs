@@ -12,7 +12,7 @@ use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
-use crate::zval::{ZStr, Zval};
+use crate::zval::Zval;
 
 pub(crate) struct FixedData {
     /// `array->elements`; `len()` is `array->size` outside a resize, and the

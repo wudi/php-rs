@@ -396,12 +396,11 @@ fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn strtok(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let str = s(args, 0);
-    let tok = if has_arg(args, 1) {
-        s(args, 1)
-    } else {
-        str.clone()
-    };
-    if has_arg(args, 1) {
+    // $token defaults to null: an omitted arg is NULL after the default
+    // fill, and C (string.c) uses tok=NULL -> tok=str, keeping the state
+    let has_tok = has_arg(args, 1) && !arg(args, 1).is_null();
+    let tok = if has_tok { s(args, 1) } else { str.clone() };
+    if has_tok {
         vm.ext.strtok = Some((str.to_vec(), 0));
     } else if vm.ext.strtok.is_none() {
         vm.warn("strtok(): Both arguments must be provided when starting tokenization");
@@ -739,7 +738,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
     let replace = arg(args, 1);
     let subject = arg(args, 2);
     let mut count = 0i64;
-    let mut do_subject = |vm: &mut Vm, subj: &[u8], count: &mut i64| -> Vec<u8> {
+    let do_subject = |vm: &mut Vm, subj: &[u8], count: &mut i64| -> Vec<u8> {
         match &search {
             Zval::Arr(sa) => {
                 let mut cur = subj.to_vec();
@@ -1587,11 +1586,6 @@ pub fn htmlspecialchars_bytes(st: &[u8], flags: i64, double_encode: bool) -> Vec
     out
 }
 
-fn htmlspecialchars(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let flags = l(args, 1, 3 | 8);
-    zs(htmlspecialchars_bytes(&s(args, 0), flags, b(args, 3, true)))
-}
-
 fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     const DOCTYPE_MASK: i64 = 48;
     let st = s(args, 0);
@@ -2088,8 +2082,10 @@ fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::empty_str();
     }
     // strtr() is frameless: the 2-arg form parses $from as array, the 3-arg
-    // form as string, so the reported type differs by arity
-    if args.len() == 2 || !has_arg(args, 2) {
+    // form as string, so the reported type differs by arity. The args vec is
+    // default-filled to nparams, so the arity comes from ZEND_NUM_ARGS.
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    if nargs <= 2 {
         let Zval::Arr(map) = arg(args, 1) else {
             let t = arg(args, 1).value_name();
             vm.type_error(format!(
@@ -3714,14 +3710,33 @@ fn str_word_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+thread_local! {
+    /// uniqid.c's `prev_tv`: successive calls must differ, so the clock is
+    /// polled until the microsecond moves
+    static PREV_TV: std::cell::Cell<(i64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 fn uniqid(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    PREV_TV.with(|p| {
+        loop {
+            let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let now = (d.as_secs() as i64, d.subsec_micros());
+            if now != p.get() {
+                p.set(now);
+                break;
+            }
+        }
+    });
+    let now = PREV_TV.with(|p| p.get());
     let mut out = s(args, 0).to_vec();
-    out.extend_from_slice(format!("{:08x}{:05x}", d.as_secs(), d.subsec_micros()).as_bytes());
+    out.extend_from_slice(format!("{:08x}{:05x}", now.0, now.1 % 0x100000).as_bytes());
     if b(args, 1, false) {
-        // Zend appends "%.8F" of the microsecond fraction: `0.` + 8 digits
-        out.extend_from_slice(format!("0.{:08}", d.subsec_micros() * 100).as_bytes());
+        // uniqid.c:75: "%.8F" of a random 32-bit value scaled into [0, 10)
+        let mut bytes = [0u8; 4];
+        crate::builtins::random::cspng(&mut bytes);
+        let seed = (u32::from_ne_bytes(bytes) as f64 / u32::MAX as f64) * 10.0;
+        out.extend_from_slice(format!("{seed:.8}").as_bytes());
     }
     zs(out)
 }

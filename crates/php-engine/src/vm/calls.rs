@@ -1166,6 +1166,14 @@ impl Vm {
                 if self.exception.is_some() || self.exiting || self.bailout {
                     return None;
                 }
+                // `ZEND_VM_FCALL_INTERRUPT_CHECK` after the internal call
+                // returns (and after every user-function call completes)
+                if crate::builtins::pcntl::interrupt_pending() {
+                    crate::builtins::pcntl::dispatch_interrupt(self);
+                    if self.exception.is_some() || self.exiting || self.bailout {
+                        return None;
+                    }
+                }
                 if nested {
                     return Some(r);
                 }
@@ -1290,7 +1298,10 @@ impl Vm {
     ) -> bool {
         let nparams = func.num_params();
         let variadic = func.is_variadic();
-        let required = func.required as usize;
+        let (required, nparams) = match crate::builtins::zpp_count_override(func) {
+            Some((min, max)) => (min, max),
+            None => (func.required as usize, nparams),
+        };
         let n = self.frames[idx].args.len();
         // formatted lazily: only the error paths below need it
         let fname = || super::errors::func_display_name(func);
@@ -1328,7 +1339,52 @@ impl Vm {
                 return false;
             }
         }
-        // named-arg gaps: defaults
+        // named-arg gaps + defaults past the passed args: a defaulted param
+        // beyond args.len() must be filled too (zend_vm callers of
+        // ZEND_INIT_FUNC with defaults; addFromString's FL_OVERWRITE hid this
+        // as ER_EXISTS before). invoke/invokeArgs parse their own args.
+        for i in 0..(if own_zpp { 0 } else { nparams }) {
+            if i >= self.frames[idx].args.len() {
+                let p = &func.params[i];
+                match &p.default {
+                    // the `= UNKNOWN` cvalue sentinel is not a real default:
+                    // the arg stays absent and the body reads it as not passed
+                    // (array_keys' $filter_value, mt_rand()). Later positional
+                    // params must not be filled either — a pushed default would
+                    // shift the vec and turn has_arg(args, i) true for the
+                    // sentinel slot.
+                    Some(d) if matches!(d, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN") =>
+                    {
+                        break;
+                    }
+                    Some(d) => {
+                        let d = d.clone();
+                        // a builtin's default is baked into its arginfo at
+                        // compile time in C, so evaluating it warns nothing
+                        // (date_sunrise's SUNFUNCS_RET_STRING default)
+                        let saved = std::mem::replace(&mut self.const_eval_silent, true);
+                        let v = self.eval_const_expr(&d, None, None);
+                        self.const_eval_silent = saved;
+                        let Some(v) = v else {
+                            return false;
+                        };
+                        self.frames[idx].args.push(v);
+                    }
+                    None => {
+                        self.throw_error(
+                            "ArgumentCountError",
+                            format!(
+                                "{}(): Argument #{} (${}) not passed",
+                                fname(),
+                                i + 1,
+                                p.name.to_string_lossy()
+                            ),
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
         for i in 0..n.min(nparams) {
             if self.frames[idx].args[i].is_undef() {
                 let p = &func.params[i];
@@ -1347,7 +1403,10 @@ impl Vm {
                 match &p.default {
                     Some(d) => {
                         let d = d.clone();
-                        let Some(v) = self.eval_const_expr(&d, None, None) else {
+                        let saved = std::mem::replace(&mut self.const_eval_silent, true);
+                        let v = self.eval_const_expr(&d, None, None);
+                        self.const_eval_silent = saved;
+                        let Some(v) = v else {
                             return false;
                         };
                         self.frames[idx].args[i] = v;

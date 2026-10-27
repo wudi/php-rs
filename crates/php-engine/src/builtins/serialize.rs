@@ -531,7 +531,7 @@ fn sleep_props(vm: &mut Vm, o: &ZObj, names: &Rc<ZArray>) -> Option<Vec<(ZStr, Z
 /// Serialize several values into one buffer sharing a var_hash
 /// (`PHP_VAR_SERIALIZE_INIT` .. `DESTROY`), as SPL's `serialize()` does.
 pub fn serialize_seq(vm: &mut Vm, f: impl FnOnce(&mut Vm, &mut Vec<u8>)) -> ZStr {
-    let st = ser_init(vm);
+    let _st = ser_init(vm);
     let mut buf = Vec::new();
     f(vm, &mut buf);
     ser_destroy(vm);
@@ -1838,6 +1838,16 @@ impl<'a> Parser<'a> {
                     Zval::Long(i) => ZStr::from(i.to_string()),
                     _ => return false,
                 };
+                // php_zip_get_properties re-inserts the handler's value on
+                // every access, so a serialized value never sticks and is not
+                // type-checked either (var_unserializer.re:825)
+                if super::zip::is_handler_prop(o, &key) {
+                    let cell = self.new_cell(Zval::Null);
+                    if !self.unser(vm, p, &cell) {
+                        return false;
+                    }
+                    continue;
+                }
                 // declared slot under this exact (mangled) name?
                 let mut slot_info = ce
                     .slots

@@ -51,8 +51,53 @@ fn path_bytes(vm: &Vm, v: &Zval) -> Vec<u8> {
     vm.zval_to_bytes_silent(v)
 }
 
-fn os_path(b: &[u8]) -> &std::ffi::OsStr {
+pub(crate) fn os_path(b: &[u8]) -> &std::ffi::OsStr {
     std::ffi::OsStr::from_bytes(b)
+}
+
+/// `php_check_open_basedir_ex` (main/fopen_wrappers.c:299): when
+/// open_basedir is set, `path` must resolve inside one of the allowed
+/// prefixes; on violation warn and return true.
+pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
+    let Some(bd) = vm
+        .ini
+        .get(ZStr::from("open_basedir").as_bytes())
+        .map(|s| s.as_bytes().to_vec())
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    const MAXPATHLEN: usize = 1024;
+    if path.len() > MAXPATHLEN - 1 {
+        vm.warn(format!(
+            "File name is longer than the maximum allowed path length on this platform ({MAXPATHLEN}): {}",
+            String::from_utf8_lossy(path)
+        ));
+        return true;
+    }
+    // `php_check_specific_open_basedir`: expand the path (falling back to the
+    // nearest existing ancestor), then require it to sit under an expanded
+    // basedir entry (fopen_wrappers.c:142)
+    let resolved = expand_kept_tail(path, 0).unwrap_or_else(|| abs_path(vm, path));
+    for base in bd.split(|&b| b == b':') {
+        let Some(expanded) = expand_kept_tail(base, 0) else {
+            continue;
+        };
+        let mut prefix = expanded.clone();
+        if prefix.last() != Some(&b'/') {
+            prefix.push(b'/');
+        }
+        if resolved.starts_with(&prefix) {
+            return false;
+        }
+    }
+    let f = vm.current_function_name();
+    vm.warn(format!(
+        "{f}(): open_basedir restriction in effect. File({}) is not within the allowed path(s): ({})",
+        String::from_utf8_lossy(path),
+        String::from_utf8_lossy(&bd)
+    ));
+    true
 }
 
 /// PHP resolves relative paths against the VM cwd, not the process cwd.
@@ -298,7 +343,9 @@ fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let length = if has_arg(args, 4) {
+    // $length defaults to null: a filled default must read as "no limit",
+    // so check nullness, not presence (file.c: Z_PARAM_LENGTH_OR_NULL)
+    let length = if has_arg(args, 4) && !arg(args, 4).is_null() {
         let l = crate::vm::ops::to_long(&arg(args, 4));
         if l < 0 {
             vm.arg_value_error(5, "must be greater than or equal to 0");
@@ -970,6 +1017,14 @@ fn lstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     stat_fn("lstat", STAT_PLAIN | URL_STAT_LINK)(vm, args)
 }
 
+/// `php_zip_ops_stat` (zip_stream.c) through the stream's orig_path.
+fn zip_ops_stat(s: &Stream) -> Option<super::zip::ZipStat> {
+    if let StreamData::Zip(z) = &s.data {
+        return z.stat(s.path.as_bytes());
+    }
+    None
+}
+
 /// `php_stream_stat` for the ops that implement it: the plain file wrapper and
 /// memory.c's synthetic stat (TEMP forwards to its inner stream).
 pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
@@ -997,6 +1052,26 @@ pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
                 blocks: -1,
             }),
         },
+        // php_zip_ops_stat (zip_stream.c): re-open the archive from
+        // stream->orig_path and stat the entry after the '#'
+        StreamData::Zip(_) => {
+            let b = zip_ops_stat(s)?;
+            Some(StatBuf {
+                dev: 0,
+                ino: -1,
+                mode: if b.is_dir { 0o40000 } else { 0o100000 },
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: -1,
+                size: if b.is_dir { 0 } else { b.size as i64 },
+                atime: b.mtime,
+                mtime: b.mtime,
+                ctime: b.mtime,
+                blksize: -1,
+                blocks: -1,
+            })
+        }
         _ => None,
     }
 }
@@ -1171,8 +1246,11 @@ fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    if has_arg(args, 1) {
-        let path = path_bytes(vm, &arg(args, 1));
+    // the stub's default "" is not the C default (NULL): with no path the
+    // whole cache goes (filestat.c:697 clears CurrentStatFile unconditionally)
+    let path = arg(args, 1);
+    if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
+        let path = path_bytes(vm, &path);
         vm.ext.stat_cache.remove(&(path.clone(), true));
         vm.ext.stat_cache.remove(&(path, false));
     } else {
@@ -1636,15 +1714,16 @@ fn touch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     }
-    let mtime = if has_arg(args, 1) {
-        crate::vm::ops::to_long(&arg(args, 1))
-    } else {
-        now_secs()
+    // filestat.c:664 — an omitted or null mtime/atime means "now", and the
+    // args vec is default-filled (the stub's default is null), so the check
+    // must be for null, not for presence
+    let mtime = match arg(args, 1).deref() {
+        Zval::Null => now_secs(),
+        v => crate::vm::ops::to_long(&v),
     };
-    let atime = if has_arg(args, 2) {
-        crate::vm::ops::to_long(&arg(args, 2))
-    } else {
-        mtime
+    let atime = match arg(args, 2).deref() {
+        Zval::Null => mtime,
+        v => crate::vm::ops::to_long(&v),
     };
     let c = cstring(&full);
     let times = [
@@ -1715,7 +1794,7 @@ pub(crate) fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) 
 /// existing components are canonicalized, the first one that is missing is
 /// kept as written along with everything after it, so `nope/../f.txt` survives
 /// while a trailing slash still requires the last component to be a directory.
-fn expand_kept_tail(path: &[u8], depth: u32) -> Option<Vec<u8>> {
+pub(crate) fn expand_kept_tail(path: &[u8], depth: u32) -> Option<Vec<u8>> {
     if depth > 40 {
         return None; // LINK_MAX
     }
@@ -2634,19 +2713,33 @@ fn set_buffer(vm: &mut Vm, args: &mut [Zval], option: i64) -> Zval {
 }
 
 fn disk_space(vm: &mut Vm, args: &mut [Zval], free: bool) -> Zval {
+    // Z_PARAM_PATH (filestat.c:246) rejects null bytes before anything else
+    let name = vm.current_function_name();
     let path = path_bytes(vm, &arg(args, 0));
+    if path.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
     let full = abs_path(vm, &path);
+    if super::fs::check_open_basedir(vm, &full) {
+        return Zval::Bool(false);
+    }
     let c = cstring(&full);
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         vm.warn(format!(
-            "disk_free_space(): {}",
+            "{name}(): {}",
             os_error_text(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
         ));
         return Zval::Bool(false);
     }
     let blocks = if free { st.f_bavail } else { st.f_blocks };
-    Zval::Double(blocks as f64 * st.f_frsize as f64)
+    let unit = if st.f_frsize != 0 {
+        st.f_frsize
+    } else {
+        st.f_bsize
+    };
+    Zval::Double(blocks as f64 * unit as f64)
 }
 
 fn disk_free_space(vm: &mut Vm, args: &mut [Zval]) -> Zval {

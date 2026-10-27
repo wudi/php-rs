@@ -131,7 +131,7 @@ fn pack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let mut out = Vec::new();
     let mut ai = 1usize;
-    let mut str_arg = |vm: &mut Vm, ai: &mut usize| -> Vec<u8> {
+    let str_arg = |vm: &mut Vm, ai: &mut usize| -> Vec<u8> {
         let v = match args.get(*ai) {
             Some(v) => vm.zval_to_bytes_silent(v),
             None => Vec::new(),

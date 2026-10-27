@@ -310,7 +310,7 @@ fn get_defined_vars(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 // ---- Closure -------------------------------------------------------------------------------------------
 
 /// Closure debug info: name/file/line (+ static, this, parameter).
-pub fn closure_debug_info(vm: &mut Vm, o: &ZObj) -> ZArray {
+pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
     let mut a = ZArray::new();
     let info = Vm::closure_data(o, |c| {
         (
@@ -796,7 +796,170 @@ impl Vm {
     }
 }
 
+/// `php_canonicalize_version` (versioning.c:28): `[-_+]` -> `.`, and a dot
+/// between a digit and a non-digit.
+fn canonicalize_version(v: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 2);
+    let mut lp = v.first().copied().unwrap_or(b'.');
+    out.push(lp);
+    for &c in &v[1..] {
+        let lq = *out.last().unwrap();
+        let special = matches!(c, b'-' | b'_' | b'+');
+        let isdig = |x: u8| x.is_ascii_digit() && x != b'.';
+        let isndig = |x: u8| !x.is_ascii_digit() && x != b'.';
+        if special {
+            if lq != b'.' {
+                out.push(b'.');
+            }
+        } else if (isndig(lp) && isdig(c)) || (isdig(lp) && isndig(c)) {
+            if lq != b'.' {
+                out.push(b'.');
+            }
+            out.push(c);
+        } else if !c.is_ascii_alphanumeric() {
+            if lq != b'.' {
+                out.push(b'.');
+            }
+        } else {
+            out.push(c);
+        }
+        lp = c;
+    }
+    if out.last() == Some(&b'.') {
+        out.pop();
+    }
+    out
+}
+
+/// `compare_special_version_forms` (versioning.c:89): dev < alpha/a < beta/b
+/// < RC/rc < # (a plain number) < pl/p.
+fn special_order(f: &[u8]) -> i32 {
+    for (name, order) in [
+        (&b"dev"[..], 0),
+        (&b"alpha"[..], 1),
+        (&b"a"[..], 1),
+        (&b"beta"[..], 2),
+        (&b"b"[..], 2),
+        (&b"RC"[..], 3),
+        (&b"rc"[..], 3),
+        (&b"#"[..], 4),
+        (&b"pl"[..], 5),
+        (&b"p"[..], 5),
+    ] {
+        if f.starts_with(name) {
+            return order;
+        }
+    }
+    -1
+}
+
+/// `php_version_compare` (versioning.c:126).
+fn version_cmp(orig1: &[u8], orig2: &[u8]) -> i32 {
+    let norm = |a: i32| a.clamp(-1, 1);
+    if orig1.is_empty() || orig2.is_empty() {
+        return if orig1.is_empty() && orig2.is_empty() {
+            0
+        } else if !orig1.is_empty() {
+            1
+        } else {
+            -1
+        };
+    }
+    let ver1 = canonicalize_version(orig1);
+    let ver2 = canonicalize_version(orig2);
+    let mut p1 = 0usize;
+    let mut p2 = 0usize;
+    // n1/n2: true = there was a dot (more parts follow)
+    let mut n1 = false;
+    let mut n2 = false;
+    let mut compare = 0i32;
+    fn part(v: &[u8], p: usize) -> (bool, &[u8]) {
+        let end = v[p..]
+            .iter()
+            .position(|&c| c == b'.')
+            .map_or(v.len(), |i| p + i);
+        (p < end, &v[p..end])
+    }
+    // while (*p1 && *p2): both must have a current part
+    while p1 < ver1.len() && p2 < ver2.len() {
+        n1 = ver1[p1..].contains(&b'.');
+        n2 = ver2[p2..].contains(&b'.');
+        let (e1, c1) = part(&ver1, p1);
+        let (e2, c2) = part(&ver2, p2);
+        let d1 = c1.first().is_some_and(|c| c.is_ascii_digit());
+        let d2 = c2.first().is_some_and(|c| c.is_ascii_digit());
+        let _ = (e1, e2);
+        if d1 && d2 {
+            let l1: i64 = std::str::from_utf8(c1)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let l2: i64 = std::str::from_utf8(c2)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            compare = norm((l1 - l2) as i32);
+        } else if !d1 && !d2 {
+            compare = norm(special_order(c1) - special_order(c2));
+        } else if d1 {
+            compare = norm(special_order(b"#N#") - special_order(c2));
+        } else {
+            compare = norm(special_order(c1) - special_order(b"#N#"));
+        }
+        if compare != 0 {
+            break;
+        }
+        p1 = if n1 { p1 + c1.len() + 1 } else { ver1.len() };
+        p2 = if n2 { p2 + c2.len() + 1 } else { ver2.len() };
+    }
+    if compare == 0 && n1 && p1 < ver1.len() {
+        // ver1 has a tail ver2 lacks: a number wins, otherwise
+        // php_version_compare(part, "#N#") (versioning.c:212)
+        if ver1[p1..].first().is_some_and(|c| c.is_ascii_digit()) {
+            compare = 1;
+        } else {
+            compare = (special_order(&ver1[p1..]) - 4).clamp(-1, 1);
+        }
+    } else if compare == 0 && n2 && p2 < ver2.len() {
+        if ver2[p2..].first().is_some_and(|c| c.is_ascii_digit()) {
+            compare = -1;
+        } else {
+            compare = (4 - special_order(&ver2[p2..])).clamp(-1, 1);
+        }
+    }
+    compare
+}
+
+fn version_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v1 = vm.zval_to_bytes_silent(&arg(args, 0));
+    let v2 = vm.zval_to_bytes_silent(&arg(args, 1));
+    // ZPP "S!": omitted or null op means "return the comparison"
+    let op = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        Some(vm.zval_to_bytes_silent(&arg(args, 2)))
+    } else {
+        None
+    };
+    let c = version_cmp(&v1, &v2);
+    let Some(op) = op else {
+        return Zval::Long(c as i64);
+    };
+    let b = match op.as_slice() {
+        b"<" | b"lt" => c == -1,
+        b"<=" | b"le" => c != 1,
+        b">" | b"gt" => c == 1,
+        b">=" | b"ge" => c != -1,
+        b"==" | b"=" | b"eq" => c == 0,
+        b"!=" | b"<>" | b"ne" => c != 0,
+        _ => {
+            vm.arg_value_error(3, "must be a valid comparison operator");
+            return Zval::Bool(false);
+        }
+    };
+    Zval::Bool(b)
+}
+
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("version_compare", version_compare),
     ("func_get_args", func_get_args),
     ("func_num_args", func_num_args),
     ("func_get_arg", func_get_arg),

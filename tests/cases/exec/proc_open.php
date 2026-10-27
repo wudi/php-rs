@@ -28,7 +28,13 @@ var_dump(proc_close($p));
 $p = proc_open(['/bin/echo', 'hello world'], [1 => ['pipe','w']], $pipes);
 var_dump(stream_get_contents($pipes[1]));
 fclose($pipes[1]);
-$s = proc_get_status($p); unset($s['pid']); var_dump($s);
+// poll: whether the echo has exited yet is otherwise a race with the parent
+for ($i = 0; $i < 200; $i++) {
+    $s = proc_get_status($p);
+    if (!$s['running']) break;
+    usleep(50000);
+}
+unset($s['pid']); var_dump($s);
 proc_close($p);
 
 // file descriptor

@@ -56,11 +56,6 @@ impl Request {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_slice())
     }
-
-    fn keep_alive(&self) -> bool {
-        // the reference answers every request with "Connection: close"
-        false
-    }
 }
 
 /// `normalize_vpath`: URL-decode, collapse slashes, drop `.`/`..` segments.

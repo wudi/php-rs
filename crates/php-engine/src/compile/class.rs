@@ -1794,7 +1794,6 @@ impl<'e> Compiler<'e> {
             is_trait: c.kind == ClassKind::Trait,
             is_interface: c.kind == ClassKind::Interface,
             has_parent: parent.is_some(),
-            is_enum: c.kind == ClassKind::Enum,
         });
         let saved_parent = std::mem::replace(&mut self.cur_parent_name, parent.clone());
         let saved_ro = std::mem::replace(&mut self.cur_class_readonly, c.readonly);

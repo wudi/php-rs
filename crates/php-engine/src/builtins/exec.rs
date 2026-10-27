@@ -486,18 +486,19 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     vm.value_error("Missing mode parameter for 'file'");
                     return Zval::Bool(false);
                 };
-                let (_readable, _writable, flags) =
-                    match crate::builtins::streams::parse_mode(&mode) {
-                        Some(x) => x,
-                        None => {
-                            vm.warn(format!(
-                            "proc_open({}): failed to open stream: `{mode}' is not a valid mode",
+                let (_readable, _writable, flags) = match crate::builtins::streams::parse_mode(
+                    &mode,
+                ) {
+                    Some(x) => x,
+                    None => {
+                        vm.warn(format!(
+                            "proc_open({path}): failed to open stream: `{mode}' is not a valid mode",
                             path = String::from_utf8_lossy(&path),
                             mode = String::from_utf8_lossy(&mode)
                         ));
-                            return Zval::Bool(false);
-                        }
-                    };
+                        return Zval::Bool(false);
+                    }
+                };
                 match crate::builtins::streams::open_flags(&path, flags) {
                     Ok(f) => ProcDesc::Raw(f.into()),
                     Err(e) => {
@@ -856,9 +857,9 @@ fn make_socketpair(vm: &mut Vm) -> Option<(OwnedFd, OwnedFd)> {
     Some(unsafe { (OwnedFd::from_raw_fd(parent), OwnedFd::from_raw_fd(child)) })
 }
 
-/// proc_open.c:75 openpty: macOS exports it from libSystem, so a plain extern
-/// resolves it. NULL termios/winsize gives the defaults (ECHO and ONLCR on),
-/// which is what php-src relies on ("hi" comes back as "hi\r\n").
+// proc_open.c:75 openpty: macOS exports it from libSystem, so a plain extern
+// resolves it. NULL termios/winsize gives the defaults (ECHO and ONLCR on),
+// which is what php-src relies on ("hi" comes back as "hi\r\n").
 unsafe extern "C" {
     fn openpty(
         amaster: *mut libc::c_int,

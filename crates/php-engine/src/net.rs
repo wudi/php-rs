@@ -76,9 +76,114 @@ pub fn runtime() -> &'static Runtime {
     })
 }
 
-/// Run `fut` to completion on the shared runtime, from a PHP thread.
+/// Run `fut` to completion on this thread's runtime, from a PHP thread.
 pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    // after a fork the child drives its own current-thread runtime, and only
+    // `Runtime::block_on` drives that runtime's IO and timer drivers
+    // (`Handle::block_on` would not)
+    if CHILD_RT.with(|c| c.get().is_some()) {
+        return CHILD_RT.with(|c| c.get().unwrap().block_on(fut));
+    }
     runtime().handle().block_on(fut)
+}
+
+/// The runtime this thread must drive sockets with: the shared one, or the
+/// child's own after a `pcntl_fork()`.
+fn handle() -> tokio::runtime::Handle {
+    if let Some(h) = CHILD_RT.with(|c| c.get().map(|rt| rt.handle().clone())) {
+        return h;
+    }
+    runtime().handle().clone()
+}
+
+/// `pcntl_fork()` in the child: only the forking thread survives, so the
+/// multi-thread runtime's worker threads are gone (in the child) and a socket
+/// driven by them would never wake. The child gets a fresh current-thread
+/// runtime of its own.
+///
+/// The old runtime is *not* dropped: dropping it joins worker threads that do
+/// not exist in this process.
+///
+/// Sockets must additionally be re-adopted on the new runtime; see
+/// [`reopen_in_child`].
+pub fn after_fork() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to start the tokio runtime after fork");
+    CHILD_RT.with(|c| {
+        let _ = c.set(rt);
+    });
+}
+
+thread_local! {
+    /// The runtime this thread uses after a fork.
+    static CHILD_RT: std::cell::OnceCell<Runtime> = const { std::cell::OnceCell::new() };
+}
+
+/// `pcntl_fork()` in the child: a socket inherits the parent's fd but not the
+/// tokio registration that woke the parent's reader, so re-adopt it on the
+/// child's runtime. TLS streams are left alone (their rustls state cannot be
+/// rebuilt from an fd).
+pub fn reopen_in_child(sock: &mut Sock) {
+    use std::os::unix::io::FromRawFd;
+    let fd = sock.fd();
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: the fd is live and owned by the old Sock; the old value is
+    // forgotten so only the new one closes it.
+    unsafe {
+        let _g = handle().enter();
+        match std::mem::replace(sock, Sock::None) {
+            Sock::Tcp(old) => {
+                let std = std::net::TcpStream::from_raw_fd(fd);
+                std::mem::forget(old);
+                if let Ok(t) = TcpStream::from_std(std) {
+                    *sock = Sock::Tcp(t);
+                }
+            }
+            Sock::Udp(old) => {
+                let std = std::net::UdpSocket::from_raw_fd(fd);
+                std::mem::forget(old);
+                if let Ok(t) = UdpSocket::from_std(std) {
+                    *sock = Sock::Udp(t);
+                }
+            }
+            Sock::Unix(old) => {
+                let std = std::os::unix::net::UnixStream::from_raw_fd(fd);
+                std::mem::forget(old);
+                if let Ok(t) = UnixStream::from_std(std) {
+                    *sock = Sock::Unix(t);
+                }
+            }
+            Sock::UnixDgram(old) => {
+                let std = std::os::unix::net::UnixDatagram::from_raw_fd(fd);
+                std::mem::forget(old);
+                if let Ok(t) = UnixDatagram::from_std(std) {
+                    *sock = Sock::UnixDgram(t);
+                }
+            }
+            Sock::ListenerTcp(old) => {
+                let std = std::net::TcpListener::from_raw_fd(fd);
+                std::mem::forget(old);
+                if let Ok(t) = TcpListener::from_std(std) {
+                    *sock = Sock::ListenerTcp(t);
+                }
+            }
+            Sock::ListenerUnix(old) => {
+                let std = std::os::unix::net::UnixListener::from_raw_fd(fd);
+                std::mem::forget(old);
+                if let Ok(t) = UnixListener::from_std(std) {
+                    *sock = Sock::ListenerUnix(t);
+                }
+            }
+            // TLS keeps its rustls session; a plain fd is not enough to
+            // rebuild it
+            other @ Sock::Tls(_) => *sock = other,
+            Sock::None => {}
+        }
+    }
 }
 
 /// Seconds + microseconds -> Duration (stream_set_timeout's two args).
@@ -167,6 +272,12 @@ pub fn atoi(s: &[u8]) -> u16 {
 /// `socktype` is libc's SOCK_STREAM/SOCK_DGRAM: it changes the address list
 /// for a few hosts, which is visible through `gethostbynamel`-style output.
 pub fn resolve_typed(host: &[u8], port: u16, socktype: i32) -> Vec<SocketAddr> {
+    // parse_url keeps an IPv6 literal's brackets, and the http/ftp wrappers
+    // pass its `host` straight here; the sockaddr wants the bare address.
+    let host = host
+        .strip_prefix(b"[")
+        .and_then(|h| h.strip_suffix(b"]"))
+        .unwrap_or(host);
     let name = String::from_utf8_lossy(host);
     if let Ok(ip) = name.parse::<IpAddr>() {
         return vec![SocketAddr::new(ip, port)];
@@ -402,7 +513,7 @@ pub fn tcp_connect_async(host: &[u8], port: u16) -> Result<TcpStream, (i32, Stri
             return Err((c, err_text(c)));
         }
     }
-    let _enter = runtime().enter();
+    let _enter = handle().enter();
     // SAFETY: the fd is a fresh non-blocking TCP socket owned by this call
     let std = unsafe { std::net::TcpStream::from_raw_fd(fd) };
     TcpStream::from_std(std).map_err(|e| {
@@ -466,7 +577,7 @@ pub fn unix_connect(
 /// Turn a raw fd into a tokio socket (`stream_socket_pair`).
 pub fn adopt_fd(fd: std::os::unix::io::RawFd) -> Option<Sock> {
     use std::os::unix::io::FromRawFd;
-    let _enter = runtime().enter();
+    let _enter = handle().enter();
     let std = unsafe { std::net::TcpStream::from_raw_fd(fd) };
     std.set_nonblocking(true).ok()?;
     // SAFETY: the fd is owned by the returned std socket, which tokio takes
@@ -496,7 +607,7 @@ pub fn connect_opt(
     nodelay: bool,
 ) -> Result<Sock, (i32, String)> {
     use std::os::unix::ffi::OsStrExt;
-    let _enter = runtime().enter();
+    let _enter = handle().enter();
     match family {
         Family::Tcp => {
             let s = tcp_connect(host, port, timeout).map(Sock::Tcp)?;
@@ -804,7 +915,7 @@ pub fn bind_socket(
     use std::os::unix::ffi::OsStrExt;
     // every tokio socket registers with the reactor, which needs the
     // runtime *entered* (`Handle::current()`), not merely created
-    let _enter = runtime().enter();
+    let _enter = handle().enter();
     let os = std::ffi::OsStr::from_bytes(host);
     match family {
         Family::Unix => {
@@ -1168,7 +1279,7 @@ impl NetSocket {
 
     /// `stream_socket_recvfrom`: the bytes plus the sender's text address.
     /// `flags` carries STREAM_PEEK/STREAM_OOB, which are `MSG_*` on the wire.
-    pub fn recv_from(&mut self, n: usize, flags: i64) -> Result<(Vec<u8>, Option<Vec<u8>>), i32> {
+    pub fn recv_from(&mut self, n: usize, _flags: i64) -> Result<(Vec<u8>, Option<Vec<u8>>), i32> {
         let timeout = self.op_timeout();
         self.timed_out = false;
         let mut buf = vec![0u8; n.max(1)];

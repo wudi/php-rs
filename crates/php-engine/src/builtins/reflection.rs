@@ -314,54 +314,6 @@ fn type_kind(ty: &TypeDecl) -> &'static [u8] {
     }
     b"reflectionnamedtype"
 }
-/// Number of distinct builtin type parts in a mask (`MAY_BE_ANY` counts once).
-fn scalar_parts(m: u32) -> u32 {
-    if m & mask::MIXED != 0 {
-        return 1;
-    }
-    let mut n = 0;
-    if m & mask::ITERABLE != 0 {
-        n += 1;
-    }
-    if m & mask::STATIC != 0 {
-        n += 1;
-    }
-    if m & mask::CALLABLE != 0 {
-        n += 1;
-    }
-    if m & mask::RESOURCE != 0 {
-        n += 1;
-    }
-    if m & mask::OBJECT != 0 {
-        n += 1;
-    }
-    if m & mask::ARRAY != 0 {
-        n += 1;
-    }
-    if m & mask::STRING != 0 {
-        n += 1;
-    }
-    if m & mask::LONG != 0 {
-        n += 1;
-    }
-    if m & mask::DOUBLE != 0 {
-        n += 1;
-    }
-    if m & mask::BOOL == mask::BOOL {
-        n += 1;
-    } else if m & mask::FALSE != 0 {
-        n += 1;
-    } else if m & mask::TRUE != 0 {
-        n += 1;
-    }
-    if m & mask::VOID != 0 {
-        n += 1;
-    }
-    if m & mask::NEVER != 0 {
-        n += 1;
-    }
-    n
-}
 /// `reflection_type_factory(type, rv, 1)` — parameter/property/return types.
 fn named_type(vm: &mut Vm, ty: &TypeDecl) -> Zval {
     type_object(vm, ty, true)
@@ -814,13 +766,6 @@ fn rc_get_reflection_constant(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(k) => constant_object(vm, ce, name, k),
         None => Zval::Bool(false),
     }
-}
-/// `_addconstant`: skips private constants of ancestors; honours `$filter`.
-fn const_matches(ce: &Rc<ClassEntry>, k: &ClassConst, filter: u32) -> bool {
-    if k.flags & acc::PRIVATE != 0 && k.ce != ce.id {
-        return false;
-    }
-    k.flags & filter != 0
 }
 fn rc_get_constant(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
@@ -1370,7 +1315,7 @@ fn rm_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let arg1 = arg(args, 0);
     let arg2 = arg(args, 1);
-    let (mut cname, mut method_name, orig_obj) = match (&arg1, &arg2) {
+    let (cname, method_name, orig_obj) = match (&arg1, &arg2) {
         (Zval::Obj(o), _) => {
             let Some(m) = str_arg(arg2) else {
                 vm.arg_value_error(
@@ -2099,11 +2044,13 @@ fn rprop_get_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let scope = get_class(&this(vm));
             vm.read_property(&o, &name, scope.as_ref(), false)
         }
-        Zval::Null if !has_arg(args, 0) => {
+        _ => {
+            // ZPP "O!" leaves object NULL when the arg is omitted (its filled
+            // `= null` default must count as omitted), and the body then
+            // raises "must be provided" for instance properties
             vm.arg_type_error(1, "must be provided for instance properties");
             Zval::Null
         }
-        _ => Zval::Null,
     }
 }
 fn static_value(vm: &mut Vm, id: crate::class::ClassId, p: &PropInfo) -> Zval {
@@ -2497,7 +2444,7 @@ fn lazy_compatible(vm: &mut Vm, p: Option<Rc<PropInfo>>, name: &ZStr, method: &s
 fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     const M: &str = "setRawValueWithoutLazyInitialization";
     let name = prop_ref_name(&this(vm)).unwrap_or_default();
-    let p = get_prop(&this(vm));
+    let _p = get_prop(&this(vm));
     let Some(o) = prop_object(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2512,7 +2459,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     const M: &str = "skipLazyInitialization";
     let name = prop_ref_name(&this(vm)).unwrap_or_default();
-    let p = get_prop(&this(vm));
+    let _p = get_prop(&this(vm));
     let Some(o) = prop_object(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2521,7 +2468,7 @@ fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 fn rprop_is_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let p = get_prop(&this(vm));
+    let _p = get_prop(&this(vm));
     let Some(o) = prop_object(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2549,7 +2496,9 @@ fn rprop_is_initialized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             );
         }
     }
-    if !has_arg(args, 0) {
+    // ZPP "O!": omitted or null leaves object NULL, and the body then
+    // raises "must be provided" for instance properties
+    if arg(args, 0).is_null() {
         vm.arg_type_error(1, "must be provided for instance properties");
         return Zval::Null;
     }
@@ -3211,7 +3160,7 @@ fn zval_text(v: &Zval) -> String {
         // `_const_string` / `_class_const_string` pass `zero_frac=false`
         Zval::Double(d) => crate::vm::fmt::gcvt(*d, 14, 'E'),
         Zval::Arr(_) => "Array".into(),
-        Zval::Obj(o) => format!("Object"), // resolved by the caller
+        Zval::Obj(_o) => format!("Object"), // resolved by the caller
         _ => "Object".into(),
     }
 }
@@ -3554,7 +3503,7 @@ fn fold_cexpr_scoped(
         CExpr::Const { name, .. } if consts => {
             let saved = vm.exception.take();
             let v = vm.lookup_constant(name.as_bytes(), true);
-            let threw = vm.exception.is_some();
+            let _threw = vm.exception.is_some();
             vm.exception = saved;
             // only a scalar or constant array substitutes; an array holding
             // objects keeps its AST spelling
@@ -3569,7 +3518,7 @@ fn fold_cexpr_scoped(
         CExpr::ClassConst { .. } if consts => {
             let saved = vm.exception.take();
             let v = vm.eval_const_expr(e, scope, scope);
-            let threw = vm.exception.is_some();
+            let _threw = vm.exception.is_some();
             vm.exception = saved;
             // `zend_try_ct_eval_class_const` only substitutes a scalar or a
             // constant array; an array of enum cases keeps its AST
@@ -3579,8 +3528,6 @@ fn fold_cexpr_scoped(
             }
         }
         CExpr::Const { .. } | CExpr::ClassConst { .. } => None,
-        // no constant substitution, but a literal subtree still folds
-        CExpr::Ternary(..) | CExpr::Coalesce(..) if !consts => None,
         CExpr::Dim(a, i) => {
             let c = fold_cexpr_scoped(vm, a, consts, scope)?;
             let k = fold_cexpr_scoped(vm, i, consts, scope)?;
@@ -5311,7 +5258,7 @@ fn rex_is_persistent(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let _ = vm;
     Zval::Bool(true)
 }
-fn rex_in_php(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_in_php(_vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 fn rex_get_version(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -5329,7 +5276,8 @@ fn module_version(m: &str) -> Option<&'static str> {
     match m {
         "Core" | "standard" | "Reflection" | "SPL" | "date" | "pcre" | "json" | "mbstring"
         | "iconv" | "hash" | "random" | "curl" | "sockets" | "filter" | "ctype" | "tokenizer"
-        | "uri" | "session" => Some(super::constants::PHP_VERSION),
+        | "uri" | "session" | "bz2" | "pcntl" => Some(super::constants::PHP_VERSION),
+        "zip" => Some(super::zip::VERSION),
         _ => None,
     }
 }
@@ -5769,6 +5717,7 @@ static INI_MODULES: &[(&str, &str)] = &[
     ("iconv.input_encoding", "iconv"),
     ("iconv.output_encoding", "iconv"),
     ("iconv.internal_encoding", "iconv"),
+    ("bcmath.scale", "bcmath"),
 ];
 
 // ---- ReflectionGenerator / ReflectionFiber / ReflectionConstant -------------------------------

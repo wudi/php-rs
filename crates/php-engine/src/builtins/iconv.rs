@@ -25,7 +25,6 @@ fn ascii() -> Enc {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IErr {
     Success,
-    Converter,
     WrongCharset,
     TooBig,
     IllegalSeq,
@@ -41,7 +40,6 @@ fn show_error(vm: &mut Vm, err: IErr, out_charset: &[u8], in_charset: &[u8]) {
     let p = |m: String| format!("{f}(): {m}");
     match err {
         IErr::Success => {}
-        IErr::Converter => vm.warn(p("Cannot open converter".into())),
         IErr::WrongCharset => vm.warn(p(format!(
             "Wrong encoding, conversion from \"{}\" to \"{}\" is not allowed",
             String::from_utf8_lossy(in_charset),
@@ -426,7 +424,9 @@ fn bytes_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Vec<u8> {
 /// The `$encoding` argument of the character functions. `None` means the
 /// length check already warned.
 fn charset_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Option<Vec<u8>> {
-    if has_arg(a, i) {
+    // ZPP "s!": omitted OR explicit null both mean "use the internal
+    // encoding" (iconv.c: charset == NULL -> get_internal_encoding())
+    if has_arg(a, i) && !arg(a, i).is_null() {
         let name = bytes_arg(vm, a, i);
         if name.len() >= CSNMAXLEN {
             vm.warn(format!(

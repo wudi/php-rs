@@ -28,6 +28,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::enums::UNIT_ENUM,
     &super::enums::BACKED_ENUM,
     &super::classobj::STDCLASS,
+    &super::classobj::WEAK_REFERENCE,
     &super::classobj::SENSITIVE_PARAMETER_VALUE,
     &super::classobj::ATTRIBUTE,
     &super::classobj::RETURN_TYPE_WILL_CHANGE,
@@ -114,7 +115,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::filters::STREAM_BUCKET,
     &super::zlib::INFLATE_CONTEXT,
     &super::zlib::DEFLATE_CONTEXT,
+    &super::bcmath::NUMBER,
     &super::session::SESSION_HANDLER,
+    &super::zip::ZIP_ARCHIVE,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -256,6 +259,11 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     }
     for p in &mut d.props {
         p.doc = p.doc.take().filter(|d| exposed_doc(d));
+        // gen_stub marks @virtual properties with ZEND_ACC_VIRTUAL
+        // (BcMath\Number's value/scale have no backing slot)
+        if crate::builtins::stubs::is_virtual_prop(lc, p.name.as_bytes()) {
+            p.flags |= crate::func::acc::VIRTUAL;
+        }
     }
     for c in &mut d.consts {
         c.doc = c.doc.take().filter(|d| exposed_doc(d));
@@ -289,6 +297,12 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::f
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    if let Some(v) = super::bcmath::number_read_property(vm, o, _name, _is) {
+        return Some(v);
+    }
+    if let Some(v) = super::zip::read_property(vm, o, _name) {
+        return Some(v);
+    }
     if let Some(v) = super::datetime::read_property(vm, o, _name) {
         return Some(v);
     }
@@ -305,10 +319,20 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
 pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
     super::datetime::period_write_error(vm, o, name);
+    // php_zip_get_property_ptr_ptr: a handler property has no ptr, so a
+    // compound/by-ref write reaches the read-only error before the typed slot
+    super::zip::write_property(vm, o, name);
     None
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    if let Some(r) = super::bcmath::number_write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
+    // php_zip_write_property: a handler property is read-only
+    if super::zip::write_property(vm, o, _name) {
+        return Some(None);
+    }
     if let Some(r) = super::datetime::write_property(vm, o, _name, _v) {
         return Some(r);
     }
@@ -337,6 +361,9 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
 
 /// `spl_array_unset_property`: true when the store handled the unset.
 pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    if super::bcmath::number_unset_property(vm, o, name) {
+        return true;
+    }
     if super::datetime::period_unset(vm, o, name) {
         return true;
     }
@@ -346,6 +373,13 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
 /// `has_property` with `ZEND_PROPERTY_EXISTS` (property_exists): true even for
 /// a null value.
 pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    if let Some(r) = super::bcmath::number_property_exists(vm, o, name) {
+        return Some(r);
+    }
+    // php_zip_has_property: a handler property exists even when unreadable
+    if super::zip::has_property(vm, o, name, false) == Some(true) {
+        return Some(true);
+    }
     if super::datetime::read_property(vm, o, name).is_some() {
         return Some(true);
     }
@@ -357,6 +391,12 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 }
 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    if let Some(r) = super::bcmath::number_isset_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
+    if let Some(set) = super::zip::has_property(vm, o, _name, _empty) {
+        return Some(set);
+    }
     // date_interval_has_property / date_period_has_property read the property
     // first and fall back to the std handler
     if let Some(set) = super::datetime::period_isset(vm, o, _name) {
@@ -380,6 +420,13 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
 }
 
 pub fn object_cast_number(_vm: &mut Vm, _o: &ZObj, _double: bool) -> Option<Zval> {
+    // bcmath_number_cast_object: only _IS_BOOL succeeds
+    if _double {
+        return None;
+    }
+    if _o.ce().lcname.as_bytes() == b"bcmath\\number" {
+        return Some(Zval::Bool(super::bcmath::number_cast_bool(_o)));
+    }
     None
 }
 
@@ -387,7 +434,20 @@ pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
     None
 }
 
+/// BcMath\Number participates in `+ - * / % **` via bcmath's own rules.
+pub fn object_do_operation(
+    vm: &mut Vm,
+    code: crate::opcode::Opcode,
+    a: &Zval,
+    b: &Zval,
+) -> Option<Zval> {
+    super::bcmath::do_operation(vm, code, a, b)
+}
+
 pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
+    if let Some(r) = super::bcmath::number_compare(vm, a, b) {
+        return Some(r);
+    }
     if let Some(r) = super::datetime::compare(vm, a, b) {
         return Some(r);
     }
@@ -442,6 +502,12 @@ pub fn has_string_cast(_o: &ZObj) -> bool {
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {
+        return Some(a);
+    }
+    if let Some(a) = super::zip::object_properties(vm, o, for_debug) {
+        return Some(a);
+    }
     if let Some(a) = super::datetime::object_properties(vm, o) {
         return Some(a);
     }
@@ -600,6 +666,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(e) = super::bcmath::number_clone(o) {
+        return Some(e);
+    }
     if let Some(e) = super::random::clone_engine(o) {
         return Some(e);
     }
