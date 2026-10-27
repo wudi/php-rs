@@ -2096,11 +2096,13 @@ fn rprop_get_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let scope = get_class(&this(vm));
             vm.read_property(&o, &name, scope.as_ref(), false)
         }
-        Zval::Null if !has_arg(args, 0) => {
+        _ => {
+            // ZPP "O!" leaves object NULL when the arg is omitted (its filled
+            // `= null` default must count as omitted), and the body then
+            // raises "must be provided" for instance properties
             vm.arg_type_error(1, "must be provided for instance properties");
             Zval::Null
         }
-        _ => Zval::Null,
     }
 }
 fn static_value(vm: &mut Vm, id: crate::class::ClassId, p: &PropInfo) -> Zval {
@@ -2546,7 +2548,9 @@ fn rprop_is_initialized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             );
         }
     }
-    if !has_arg(args, 0) {
+    // ZPP "O!": omitted or null leaves object NULL, and the body then
+    // raises "must be provided" for instance properties
+    if arg(args, 0).is_null() {
         vm.arg_type_error(1, "must be provided for instance properties");
         return Zval::Null;
     }

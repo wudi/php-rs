@@ -396,12 +396,11 @@ fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn strtok(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let str = s(args, 0);
-    let tok = if has_arg(args, 1) {
-        s(args, 1)
-    } else {
-        str.clone()
-    };
-    if has_arg(args, 1) {
+    // $token defaults to null: an omitted arg is NULL after the default
+    // fill, and C (string.c) uses tok=NULL -> tok=str, keeping the state
+    let has_tok = has_arg(args, 1) && !arg(args, 1).is_null();
+    let tok = if has_tok { s(args, 1) } else { str.clone() };
+    if has_tok {
         vm.ext.strtok = Some((str.to_vec(), 0));
     } else if vm.ext.strtok.is_none() {
         vm.warn("strtok(): Both arguments must be provided when starting tokenization");
