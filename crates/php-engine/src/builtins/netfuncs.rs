@@ -264,52 +264,54 @@ fn ini_get_str(vm: &Vm, name: &str) -> String {
 /// `php_inet_ntop`: AF_INET/AF_INET6 via inet_ntop, else getnameinfo without
 /// the scope-id suffix.
 unsafe fn sockaddr_ntop(sa: *const libc::sockaddr) -> Option<String> {
-    if sa.is_null() {
-        return None;
-    }
-    let family = (*sa).sa_family as libc::c_int;
-    let addr: &[u8] = match family {
-        libc::AF_INET => {
-            let sin = sa.cast::<libc::sockaddr_in>();
-            std::slice::from_raw_parts(std::ptr::addr_of!((*sin).sin_addr).cast(), 4)
+    unsafe {
+        if sa.is_null() {
+            return None;
         }
-        libc::AF_INET6 => {
-            let sin6 = sa.cast::<libc::sockaddr_in6>();
-            &(*sin6).sin6_addr.s6_addr
+        let family = (*sa).sa_family as libc::c_int;
+        let addr: &[u8] = match family {
+            libc::AF_INET => {
+                let sin = sa.cast::<libc::sockaddr_in>();
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sin).sin_addr).cast(), 4)
+            }
+            libc::AF_INET6 => {
+                let sin6 = sa.cast::<libc::sockaddr_in6>();
+                &(*sin6).sin6_addr.s6_addr
+            }
+            _ => &[],
+        };
+        if !addr.is_empty()
+            && let Some(s) = ntop(family, addr)
+        {
+            return Some(s);
         }
-        _ => &[],
-    };
-    if !addr.is_empty()
-        && let Some(s) = ntop(family, addr)
-    {
-        return Some(s);
+        if !matches!(family, libc::AF_INET | libc::AF_INET6) {
+            return None;
+        }
+        let len = if family == libc::AF_INET6 {
+            std::mem::size_of::<libc::sockaddr_in6>()
+        } else {
+            std::mem::size_of::<libc::sockaddr_in>()
+        } as libc::socklen_t;
+        let mut buf = [0 as libc::c_char; 1025]; // NI_MAXHOST
+        if libc::getnameinfo(
+            sa,
+            len,
+            buf.as_mut_ptr(),
+            buf.len() as libc::socklen_t,
+            std::ptr::null_mut(),
+            0,
+            libc::NI_NUMERICHOST,
+        ) != 0
+        {
+            return None;
+        }
+        let mut s = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
+        if let Some(i) = s.find('%') {
+            s.truncate(i);
+        }
+        Some(s)
     }
-    if !matches!(family, libc::AF_INET | libc::AF_INET6) {
-        return None;
-    }
-    let len = if family == libc::AF_INET6 {
-        std::mem::size_of::<libc::sockaddr_in6>()
-    } else {
-        std::mem::size_of::<libc::sockaddr_in>()
-    } as libc::socklen_t;
-    let mut buf = [0 as libc::c_char; 1025]; // NI_MAXHOST
-    if libc::getnameinfo(
-        sa,
-        len,
-        buf.as_mut_ptr(),
-        buf.len() as libc::socklen_t,
-        std::ptr::null_mut(),
-        0,
-        libc::NI_NUMERICHOST,
-    ) != 0
-    {
-        return None;
-    }
-    let mut s = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
-    if let Some(i) = s.find('%') {
-        s.truncate(i);
-    }
-    Some(s)
 }
 
 /// `iface_append_unicast`.
@@ -321,20 +323,22 @@ unsafe fn iface_append_unicast(
     broadcast: *const libc::sockaddr,
     ptp: *const libc::sockaddr,
 ) {
-    let mut u = ZArray::new();
-    u.set(Key::from("flags"), Zval::Long(flags));
-    if !addr.is_null() {
-        u.set(Key::from("family"), Zval::Long((*addr).sa_family as i64));
-        if let Some(h) = sockaddr_ntop(addr) {
-            u.set(Key::from("address"), Zval::Str(ZStr::from(h.as_str())));
+    unsafe {
+        let mut u = ZArray::new();
+        u.set(Key::from("flags"), Zval::Long(flags));
+        if !addr.is_null() {
+            u.set(Key::from("family"), Zval::Long((*addr).sa_family as i64));
+            if let Some(h) = sockaddr_ntop(addr) {
+                u.set(Key::from("address"), Zval::Str(ZStr::from(h.as_str())));
+            }
         }
-    }
-    for (k, sa) in [("netmask", netmask), ("broadcast", broadcast), ("ptp", ptp)] {
-        if let Some(h) = sockaddr_ntop(sa) {
-            u.set(Key::from(k), Zval::Str(ZStr::from(h.as_str())));
+        for (k, sa) in [("netmask", netmask), ("broadcast", broadcast), ("ptp", ptp)] {
+            if let Some(h) = sockaddr_ntop(sa) {
+                u.set(Key::from(k), Zval::Str(ZStr::from(h.as_str())));
+            }
         }
+        unicast.push(Zval::arr(u));
     }
-    unicast.push(Zval::arr(u));
 }
 
 fn net_get_interfaces(vm: &mut Vm, _args: &mut [Zval]) -> Zval {

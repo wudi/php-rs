@@ -1441,7 +1441,7 @@ fn socket_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let level = to_i64(&arg(args, 1)) as libc::c_int;
     let optname = to_i64(&arg(args, 2)) as libc::c_int;
     with_sock(&o, |st| {
-        let mut arr = |st: &mut SockState, keys: [&str; 2], vals: [i64; 2]| {
+        let arr = |st: &mut SockState, keys: [&str; 2], vals: [i64; 2]| {
             let mut a = ZArray::new();
             a.set(Key::from(keys[0]), Zval::Long(vals[0]));
             a.set(Key::from(keys[1]), Zval::Long(vals[1]));

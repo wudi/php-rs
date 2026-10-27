@@ -13,7 +13,7 @@ use super::{BuiltinClass, arg, has_arg};
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
-use crate::resource::{ResourceKind, StreamData, make_resource, stream_of};
+use crate::resource::{ResourceKind, make_resource};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -69,8 +69,6 @@ pub fn buffer_size_guess(in_len: usize) -> usize {
 pub struct ZStream {
     pub z: z::z_stream,
     inflate: bool,
-    /// `ctx->inflateDict`: `inflateSetDictionary` needs it back on Z_NEED_DICT
-    dict: Option<Vec<u8>>,
 }
 
 impl Drop for ZStream {
@@ -92,11 +90,11 @@ impl Drop for ZStream {
 /// cannot be zero-initialized: hand zlib its default allocator explicitly
 /// (zcalloc/zcfree in zutil.c).
 unsafe extern "C" fn z_alloc(_opaque: z::voidpf, items: z::uInt, size: z::uInt) -> z::voidpf {
-    libc::calloc(items as usize, size as usize)
+    unsafe { libc::calloc(items as usize, size as usize) }
 }
 
 unsafe extern "C" fn z_free(_opaque: z::voidpf, addr: z::voidpf) {
-    libc::free(addr)
+    unsafe { libc::free(addr) }
 }
 
 fn empty_stream() -> z::z_stream {
@@ -123,7 +121,6 @@ impl ZStream {
         ZStream {
             z: empty_stream(),
             inflate,
-            dict: None,
         }
     }
 
@@ -893,7 +890,7 @@ pub fn gz_open(
         vm.warn("gzopen(): Cannot open a zlib stream for reading and writing at the same time!");
         return None;
     }
-    let shown = String::from_utf8_lossy(path);
+    let _shown = String::from_utf8_lossy(path);
     // the wrapper strips its own prefix before handing the path on
     let lower = path.to_ascii_lowercase();
     let inner: &[u8] = if lower.starts_with(b"compress.zlib://") {

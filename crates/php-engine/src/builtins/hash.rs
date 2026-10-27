@@ -1,7 +1,5 @@
 //! ext/standard/md5.c, sha1.c, crc32.c, base64.c and quoted_printable.c.
 
-use std::os::unix::ffi::OsStrExt;
-
 use super::{arg, has_arg};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;

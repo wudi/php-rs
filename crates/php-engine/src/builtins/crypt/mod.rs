@@ -293,12 +293,6 @@ fn sha512_digest(data: &[u8]) -> Vec<u8> {
 
 // -------------------------------------------------------------- Blowfish
 
-const BF_INIT_P: [u32; 18] = [
-    0x243f6a88, 0x85a308d3, 0x13198a2e, 0x03707344, 0xa4093822, 0x299f31d0, 0x082efa98, 0xec4e6c89,
-    0x452821e6, 0x38d01377, 0xbe5466cf, 0x34e90c6c, 0xc0ac29b7, 0xc97c50dd, 0x3f84d5b5, 0xb5470917,
-    0x9216d5d9, 0x8979fb1b,
-];
-
 const BF_MAGIC: [u32; 6] = [
     0x4F727068, 0x65616E42, 0x65686F6C, 0x64657253, 0x63727944, 0x6F756274,
 ];
@@ -359,44 +353,12 @@ impl BfCtx {
             }
         }
     }
-
-    fn expand_key(&mut self, key: &[u8]) {
-        let mut pos = 0usize;
-        for i in 0..18 {
-            self.p[i] ^= next_u32_wrap(key, &mut pos);
-        }
-        let (mut l, mut r) = (0u32, 0u32);
-        for i in 0..9 {
-            (l, r) = self.encrypt(l, r);
-            self.p[i * 2] = l;
-            self.p[i * 2 + 1] = r;
-        }
-        for i in 0..4 {
-            for j in 0..128 {
-                (l, r) = self.encrypt(l, r);
-                self.s[i][j * 2] = l;
-                self.s[i][j * 2 + 1] = r;
-            }
-        }
-    }
-}
-
-fn next_u32_wrap(buf: &[u8], pos: &mut usize) -> u32 {
-    let mut v = 0u32;
-    for _ in 0..4 {
-        if *pos >= buf.len() {
-            *pos = 0;
-        }
-        v = (v << 8) | buf[*pos] as u32;
-        *pos += 1;
-    }
-    v
 }
 
 fn bf_decode(src: &[u8], size: usize) -> Option<Vec<u8>> {
     let mut dst = Vec::with_capacity(size);
     let mut i = 0usize;
-    let mut at = |i: &mut usize| -> Option<u8> {
+    let at = |i: &mut usize| -> Option<u8> {
         let c = *src.get(*i)?;
         *i += 1;
         let t = c.wrapping_sub(0x20);
@@ -490,7 +452,7 @@ fn bf_set_key(key: &[u8], flags: u8) -> ([u32; 18], [u32; 18]) {
         }
         diff |= tmp[0] ^ tmp[1];
         expanded[i] = tmp[bug];
-        initial[i] = BF_INIT_P[i] ^ tmp[bug];
+        initial[i] = bf_tables::P[i] ^ tmp[bug];
     }
     let mut d = diff;
     d |= d >> 16;
@@ -608,17 +570,6 @@ const DES_IP: [u8; 64] = [
     58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6,
     64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61,
     53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
-];
-
-const DES_FP: [u8; 64] = [
-    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30,
-    37, 5, 45, 13, 53, 21, 61, 29, 36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
-    34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
-];
-
-const DES_E: [u8; 48] = [
-    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17, 16, 17, 18,
-    19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
 ];
 
 const DES_P: [u8; 32] = [
@@ -886,13 +837,7 @@ fn build_masks() -> DesTables {
     t
 }
 
-fn do_des(
-    mut l_in: u32,
-    mut r_in: u32,
-    mut count: u32,
-    saltbits: u32,
-    st: &DesState,
-) -> (u32, u32) {
+fn do_des(l_in: u32, r_in: u32, mut count: u32, saltbits: u32, st: &DesState) -> (u32, u32) {
     let t = tables();
     let mut l = 0u32;
     let mut r = 0u32;

@@ -19,7 +19,6 @@ const CORRUPTED: u32 = 0x1;
 const WRITE_LOCKED: u32 = 0x2;
 
 const EXTR_DATA: i64 = 1;
-const EXTR_PRIORITY: i64 = 2;
 const EXTR_BOTH: i64 = 3;
 const EXTR_MASK: i64 = 3;
 

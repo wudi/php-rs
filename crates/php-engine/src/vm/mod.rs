@@ -1665,12 +1665,6 @@ impl Vm {
         crate::object::set_no_dtors(true);
     }
 
-    fn global_count(&self) -> usize {
-        let f = &self.frames[0];
-        f.slots.iter().filter(|v| !v.is_undef()).count()
-            + f.sym.as_ref().map(|s| s.len()).unwrap_or(0)
-    }
-
     /// Run queued destructors (objects whose last reference went away).
     pub fn run_dtors(&mut self) {
         self.gc_safepoint();

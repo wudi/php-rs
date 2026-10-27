@@ -997,7 +997,6 @@ fn normalize(v: V, mode: i64) -> V {
 
 enum PE {
     Tok(Tok),
-    Err(String),
 }
 
 /// The INI grammar (`zend_ini_parser.y`) over the token stream, writing the
@@ -1444,7 +1443,7 @@ fn parse(
     }
 }
 
-fn mode_of(vm: &mut Vm, v: &Zval) -> i64 {
+fn mode_of(_vm: &mut Vm, v: &Zval) -> i64 {
     crate::vm::ops::to_long(v)
 }
 

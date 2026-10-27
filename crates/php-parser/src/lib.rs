@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 
-use cfgrammar::TIdx;
 use lrlex::{DefaultLexeme, DefaultLexerTypes, LRNonStreamingLexer};
 use lrpar::Lexeme;
 use php_lexer::TokenKind as K;
