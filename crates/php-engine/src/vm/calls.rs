@@ -1166,6 +1166,14 @@ impl Vm {
                 if self.exception.is_some() || self.exiting || self.bailout {
                     return None;
                 }
+                // `ZEND_VM_FCALL_INTERRUPT_CHECK` after the internal call
+                // returns (and after every user-function call completes)
+                if crate::builtins::pcntl::interrupt_pending() {
+                    crate::builtins::pcntl::dispatch_interrupt(self);
+                    if self.exception.is_some() || self.exiting || self.bailout {
+                        return None;
+                    }
+                }
                 if nested {
                     return Some(r);
                 }
@@ -1290,35 +1298,42 @@ impl Vm {
     ) -> bool {
         let nparams = func.num_params();
         let variadic = func.is_variadic();
-        let required = func.required as usize;
+        let (required, nparams) = match crate::builtins::zpp_count_override(func) {
+            Some((min, max)) => (min, max),
+            None => (func.required as usize, nparams),
+        };
         let n = self.frames[idx].args.len();
         // formatted lazily: only the error paths below need it
         let fname = || super::errors::func_display_name(func);
         // a builtin that runs its own ZPP (ReflectionMethod::invoke*)
         let own_zpp = crate::builtins::zpp_skipped(func);
+        // a stub `= UNKNOWN` default carries no arginfo `default_value`, so the
+        // native ZPP's own ZEND_PARSE_PARAMETERS_START owns the arity
+        let (min_args, max_args) =
+            crate::builtins::zpp_arity(func, n).unwrap_or((required, nparams));
         if func.flags & acc::USER_ARG_INFO == 0 && !own_zpp {
-            if n < required {
-                let exact = !variadic && required == nparams;
+            if n < min_args {
+                let exact = !variadic && min_args == max_args;
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
-                        "{}() expects {} {required} argument{}, {n} given",
+                        "{}() expects {} {min_args} argument{}, {n} given",
                         fname(),
                         if exact { "exactly" } else { "at least" },
-                        if required == 1 { "" } else { "s" }
+                        if min_args == 1 { "" } else { "s" }
                     ),
                 );
                 return false;
             }
-            if !variadic && n > nparams {
-                let exact = required == nparams;
+            if !variadic && n > max_args {
+                let exact = min_args == max_args;
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
-                        "{}() expects {} {nparams} argument{}, {n} given",
+                        "{}() expects {} {max_args} argument{}, {n} given",
                         fname(),
                         if exact { "exactly" } else { "at most" },
-                        if nparams == 1 { "" } else { "s" }
+                        if max_args == 1 { "" } else { "s" }
                     ),
                 );
                 return false;
@@ -1373,6 +1388,18 @@ impl Vm {
         for i in 0..n.min(nparams) {
             if self.frames[idx].args[i].is_undef() {
                 let p = &func.params[i];
+                if crate::builtins::zpp_unknown_default(p) {
+                    self.throw_error(
+                        "ArgumentCountError",
+                        format!(
+                            "{}(): Argument #{} (${}) must be passed explicitly, because the default value is not known",
+                            fname(),
+                            i + 1,
+                            p.name.to_string_lossy()
+                        ),
+                    );
+                    return false;
+                }
                 match &p.default {
                     Some(d) => {
                         let d = d.clone();

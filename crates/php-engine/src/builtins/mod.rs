@@ -17,6 +17,7 @@ pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
 pub mod exec;
+pub mod exif;
 pub mod fiber;
 pub mod filter;
 pub mod filters;
@@ -42,9 +43,11 @@ pub mod output;
 pub mod pack;
 pub mod parent_hook;
 pub mod parse_error;
+pub mod pcntl;
 pub mod pcre;
 pub mod phonetic;
 pub mod posix;
+pub mod random;
 pub mod reflection;
 pub mod scanf;
 pub mod serialize;
@@ -155,6 +158,9 @@ pub struct ExtState {
     pub unser_level: u32,
     pub unser_data: Option<Rc<std::cell::RefCell<serialize::UnserState>>>,
     pub mt_seeded: bool,
+    /// `RANDOM_G(combined_lcg)`: the two `int32_t` words behind `lcg_value()`
+    pub combined_lcg: [i32; 2],
+    pub combined_lcg_seeded: bool,
     /// running fibers, outermost first (`EG(active_fiber)` chain)
     pub fiber_chain: Vec<ZObj>,
     /// the error_reporting INI value (unaffected by `@`)
@@ -188,6 +194,10 @@ pub struct ExtState {
     pub sockets_last_error: i32,
     /// `POSIX_G(last_error)` (ext/posix/posix.c)
     pub posix_last_error: i32,
+    /// `PCNTL_G(...)` (ext/pcntl/pcntl.c): the signal table plus the
+    /// request-scoped flags. The pending-signal ring itself is process-global
+    /// in `pcntl.rs` because the C handler must reach it.
+    pub pcntl: pcntl::PcntlState,
     /// the volatile wrapper hash (`FG(stream_wrappers)`), in registration order
     pub wrappers: Vec<ZStr>,
     /// the protocols stream_wrapper_register() added, with the class each one
@@ -253,6 +263,8 @@ impl Default for ExtState {
             unser_level: 0,
             unser_data: None,
             mt_seeded: false,
+            combined_lcg: [0; 2],
+            combined_lcg_seeded: false,
             fiber_chain: Vec::new(),
             ini_error_reporting: None,
             umask: 0,
@@ -268,6 +280,7 @@ impl Default for ExtState {
             net_persistent: Vec::new(),
             sockets_last_error: 0,
             posix_last_error: 0,
+            pcntl: Default::default(),
             wrappers: streams::BUILTIN_WRAPPERS
                 .iter()
                 .map(|w| ZStr::from(*w))
@@ -324,6 +337,7 @@ pub fn register(vm: &mut Vm) {
         var::FUNCS,
         serialize::FUNCS,
         math::FUNCS,
+        random::FUNCS,
         datetime::FUNCS,
         locale::FUNCS,
         mbstring::FUNCS,
@@ -351,7 +365,9 @@ pub fn register(vm: &mut Vm) {
         filter::FUNCS,
         session::FUNCS,
         posix::FUNCS,
+        pcntl::FUNCS,
         zip::FUNCS,
+        exif::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -366,6 +382,22 @@ pub fn register(vm: &mut Vm) {
     mbregex::register(vm);
     zlib::register(vm);
     session::register(vm);
+    exif::register(vm);
+}
+
+/// Arity the runtime ZPP enforces when it differs from the stub arginfo.
+/// `pcntl_setqos_class` declares an optional default in its stub, yet ZPP is
+/// `START(1, 1)` and rejects both zero and two arguments.
+pub fn zpp_count_override(func: &crate::func::Func) -> Option<(usize, usize)> {
+    if func.scope.is_none()
+        && func
+            .name
+            .as_bytes()
+            .eq_ignore_ascii_case(b"pcntl_setqos_class")
+    {
+        return Some((1, 1));
+    }
+    None
 }
 
 /// Builtin arguments whose runtime ZPP type differs from the generated stub
@@ -517,6 +549,28 @@ pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// Native ZPP arity when it differs from the stub's, because a stub parameter
+/// declared `= UNKNOWN` carries no `default_value` for Zend to count with.
+/// `mt_rand()`/`rand()` take no argument at all or otherwise exactly two
+/// (random.c:523 parses `ZEND_PARSE_PARAMETERS_START(2, 2)` after the argc==0
+/// shortcut).
+pub fn zpp_arity(func: &crate::func::Func, nargs: usize) -> Option<(usize, usize)> {
+    let name = func.name.as_bytes();
+    if func.scope.is_none()
+        && nargs > 0
+        && (name.eq_ignore_ascii_case(b"mt_rand") || name.eq_ignore_ascii_case(b"rand"))
+    {
+        return Some((2, 2));
+    }
+    None
+}
+
+/// A stub parameter declared `= UNKNOWN` has no arginfo `default_value`:
+/// `zend_verify_missing_args` cannot fill a named-arg gap for it.
+pub fn zpp_unknown_default(param: &crate::func::ParamInfo) -> bool {
+    param.default_text.as_deref() == Some("UNKNOWN")
 }
 
 /// `reflection_method_invoke` checks the abstract flag *before* its own ZPP,

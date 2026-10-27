@@ -698,6 +698,9 @@ fn ini_on(vm: &Vm, name: &str) -> bool {
     vm.ini_on(name.as_bytes())
 }
 
+/// `report_errors` is `REPORT_ERRORS` in the open options: without it the
+/// wrapper's logged errors stay in the list and no "Failed to open stream"
+/// caption is printed (exif passes no REPORT_ERRORS).
 pub(crate) fn open_wrapper_as(
     vm: &mut Vm,
     path: &[u8],
@@ -707,8 +710,27 @@ pub(crate) fn open_wrapper_as(
     fname: &str,
     ctx: &Option<Zval>,
 ) -> Option<Opened> {
+    open_wrapper_ex(vm, path, mode, readable, writable, fname, ctx, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_wrapper_ex(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    readable: bool,
+    writable: bool,
+    fname: &str,
+    ctx: &Option<Zval>,
+    report_errors: bool,
+) -> Option<Opened> {
     let lower = path.to_ascii_lowercase();
     let shown = String::from_utf8_lossy(path);
+    let log = |vm: &mut Vm, msg: String| {
+        if report_errors {
+            vm.warn(msg);
+        }
+    };
     if lower.starts_with(b"php://") {
         return open_php(
             vm,
@@ -736,7 +758,10 @@ pub(crate) fn open_wrapper_as(
             }
             Err(msg) => {
                 // php_stream_wrapper_log_error -> wrapper error list -> caption
-                vm.warn(format!("{fname}({shown}): Failed to open stream: {msg}"));
+                log(
+                    vm,
+                    format!("{fname}({shown}): Failed to open stream: {msg}"),
+                );
                 None
             }
         };
@@ -745,12 +770,18 @@ pub(crate) fn open_wrapper_as(
     // allow_url_include)
     if (lower.starts_with(b"http://") || lower.starts_with(b"https://")) && readable {
         if !vm.ini_on(b"allow_url_fopen") {
-            vm.warn(format!(
-                "{fname}(): http:// wrapper is disabled in the server configuration by allow_url_fopen=0"
-            ));
-            vm.warn(format!(
-                "{fname}({shown}): Failed to open stream: no suitable wrapper could be found"
-            ));
+            log(
+                vm,
+                format!(
+                    "{fname}(): http:// wrapper is disabled in the server configuration by allow_url_fopen=0"
+                ),
+            );
+            log(
+                vm,
+                format!(
+                    "{fname}({shown}): Failed to open stream: no suitable wrapper could be found"
+                ),
+            );
             return None;
         }
         return match super::http::open_http(vm, path, mode, ctx, fname) {
@@ -763,10 +794,13 @@ pub(crate) fn open_wrapper_as(
                 } else {
                     errors.join("\n")
                 };
-                vm.warn(format!(
-                    "{fname}({}): Failed to open stream: {msg}",
-                    strip_url_passwd(&shown)
-                ));
+                log(
+                    vm,
+                    format!(
+                        "{fname}({}): Failed to open stream: {msg}",
+                        strip_url_passwd(&shown)
+                    ),
+                );
                 None
             }
         };
@@ -799,9 +833,10 @@ pub(crate) fn open_wrapper_as(
     if lower.starts_with(b"compress.zlib://") {
         let Some((r, w, _)) = parse_mode(mode) else {
             // the wrapper logs "operation failed" and fopen reports that
-            vm.warn(format!(
-                "{fname}({shown}): Failed to open stream: operation failed"
-            ));
+            log(
+                vm,
+                format!("{fname}({shown}): Failed to open stream: operation failed"),
+            );
             return None;
         };
         return open_gz(vm, path, mode, r, w, false, fname, ctx).map(|mut o| {
@@ -826,12 +861,16 @@ pub(crate) fn open_wrapper_as(
         // (plain_wrapper.c:php_plain_files_url_opener).
         let rest = &path[7..];
         if !rest.starts_with(b"/") {
-            vm.warn(format!(
-                "{fname}(): Remote host file access not supported, {shown}"
-            ));
-            vm.warn(format!(
-                "{fname}({shown}): Failed to open stream: no suitable wrapper could be found"
-            ));
+            log(
+                vm,
+                format!("{fname}(): Remote host file access not supported, {shown}"),
+            );
+            log(
+                vm,
+                format!(
+                    "{fname}({shown}): Failed to open stream: no suitable wrapper could be found"
+                ),
+            );
             return None;
         }
         let flags = parse_mode(mode)?.2;
@@ -875,7 +914,10 @@ pub(crate) fn open_wrapper_as(
             } else {
                 e.raw_os_error().map(os_error_text).unwrap_or(e.to_string())
             };
-            vm.warn(format!("{fname}({shown}): Failed to open stream: {text}"));
+            log(
+                vm,
+                format!("{fname}({shown}): Failed to open stream: {text}"),
+            );
             None
         }
     }

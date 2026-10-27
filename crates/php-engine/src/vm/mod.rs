@@ -382,7 +382,7 @@ pub struct Vm {
     pub stack_limit: usize,
     pub assertions: i64,
     /// cached closures for first-class callables of builtin functions
-    pub rand: crate::builtins::math::RandState,
+    pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
     pub halt_offsets: HashMap<ZStr, usize>,
     /// a fatal error stack trace collector (8.5 fatal_error_backtraces)
@@ -1495,6 +1495,7 @@ impl Vm {
         self.ob_end_all();
         // main.c:1999: extension RSHUTDOWN runs after the output buffers are gone
         crate::builtins::session::rshutdown(self);
+        crate::builtins::pcntl::rshutdown(self);
         // php_output_deactivate() sends the headers even when the script
         // produced no output, so a registered header callback still runs
         // (main/output.c:181)
@@ -1567,6 +1568,12 @@ impl Vm {
             return;
         }
         self.ticks_count = 0;
+        // pcntl's RINIT registers its dispatcher with php_add_tick_function, so
+        // it runs before any register_tick_function callback
+        crate::builtins::pcntl::tick(self);
+        if self.exception.is_some() || self.exiting || self.bailout {
+            return;
+        }
         let mut i = 0;
         while i < self.tick_functions.len() {
             if !self.tick_functions[i].2 {
