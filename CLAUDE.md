@@ -79,6 +79,22 @@ Cross-cutting details:
   php-src regressions, retain the extracted case under `tests/cases/php_src_lang/` and run the
   original `.phpt` against the local source tree as well.
 
+## Zero-warning gate (required)
+
+`cargo build --release` must report **0 warnings**. Every change — whether made directly or by
+a subagent — must fix any warning it introduces before the work is reported done:
+
+- Run `cargo build --release 2>&1 | grep -c warning` as part of the completion gate; it must be 0.
+- The only acceptable suppression is `#[allow(...)]` with a one-line why-comment.
+- Category → action: stray `mut` → remove; `libc::INT_MAX`/`INT_MIN` deprecated → `c_int::MAX`/`MIN`;
+  E0133 (unsafe op in unsafe fn, edition-2024 lint) → minimal scoped `unsafe { }` per site — never
+  blanket-allow, and sanity-check the pointer math while there; `unused variable` / `value assigned
+  is never read` → `_` prefix or drop, but check for a real lost-write first; unused
+  import/static/variant → delete, or allow+comment if part of a generated/cross-crate enum.
+- Mechanical fixes first: `cargo fix --lib --release --allow-dirty` then `cargo fmt --all`.
+- Prove no behavior change: `cargo test` and `REF_PHP=/opt/homebrew/bin/php tests/run.sh`
+  must not regress (record the counts before your change; after, counts may only improve).
+
 ## Generated tables (`mb_tables.rs`)
 
 `crates/php-engine/src/builtins/mb_tables.rs` is generated. **Do not hand-edit it**; edit

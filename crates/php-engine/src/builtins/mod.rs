@@ -2,6 +2,7 @@
 //! (`stubs.rs`); this module holds the native implementations.
 
 pub mod array;
+pub mod bz2;
 pub mod classes;
 pub mod classobj;
 pub mod constants;
@@ -41,6 +42,7 @@ pub mod parent_hook;
 pub mod parse_error;
 pub mod pcre;
 pub mod phonetic;
+pub mod posix;
 pub mod reflection;
 pub mod scanf;
 pub mod serialize;
@@ -181,6 +183,8 @@ pub struct ExtState {
     pub net_persistent: Vec<(String, Zval)>,
     /// `SOCKETS_G(last_error)` (ext/sockets/sockets.c)
     pub sockets_last_error: i32,
+    /// `POSIX_G(last_error)` (ext/posix/posix.c)
+    pub posix_last_error: i32,
     /// the volatile wrapper hash (`FG(stream_wrappers)`), in registration order
     pub wrappers: Vec<ZStr>,
     /// the protocols stream_wrapper_register() added, with the class each one
@@ -258,6 +262,7 @@ impl Default for ExtState {
             date_last_errors: None,
             net_persistent: Vec::new(),
             sockets_last_error: 0,
+            posix_last_error: 0,
             wrappers: streams::BUILTIN_WRAPPERS
                 .iter()
                 .map(|w| ZStr::from(*w))
@@ -307,6 +312,7 @@ pub fn register(vm: &mut Vm) {
         scanf::FUNCS,
         html::FUNCS,
         array::FUNCS,
+        bz2::FUNCS,
         var::FUNCS,
         serialize::FUNCS,
         math::FUNCS,
@@ -336,6 +342,7 @@ pub fn register(vm: &mut Vm) {
         zlib::FUNCS,
         filter::FUNCS,
         session::FUNCS,
+        posix::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
