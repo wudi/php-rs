@@ -1164,7 +1164,7 @@ fn create_id(vm: &mut Vm) -> Option<ZStr> {
     let len = vm.ext.session.sid_length.clamp(0, PS_MAX_SID_LENGTH as i64) as usize;
     let bits = vm.ext.session.sid_bits_per_character.clamp(1, 6) as u8;
     let mut rbuf = vec![0u8; len];
-    crate::builtins::math::getrandom(&mut rbuf);
+    crate::builtins::random::cspng(&mut rbuf);
     Some(ZStr::new(bin_to_readable(&rbuf, len, bits)))
 }
 
@@ -1186,7 +1186,7 @@ fn session_gc_run(vm: &mut Vm, immediate: bool) -> i64 {
         if !collect && st.gc_probability > 0 && st.gc_divisor > 0 {
             // a dedicated draw, so the mt_rand sequence is untouched
             let mut b = [0u8; 8];
-            crate::builtins::math::getrandom(&mut b);
+            crate::builtins::random::cspng(&mut b);
             // unsigned: a signed remainder can be negative and always collect
             let draw = (u64::from_le_bytes(b) % st.gc_divisor as u64) as i64;
             collect = draw < st.gc_probability;

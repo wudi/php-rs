@@ -382,7 +382,7 @@ pub struct Vm {
     pub stack_limit: usize,
     pub assertions: i64,
     /// cached closures for first-class callables of builtin functions
-    pub rand: crate::builtins::math::RandState,
+    pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
     pub halt_offsets: HashMap<ZStr, usize>,
     /// a fatal error stack trace collector (8.5 fatal_error_backtraces)

@@ -76,6 +76,11 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::spl_iterators::EMPTY_ITERATOR,
     &super::spl_iterators::RECURSIVE_ITERATOR_ITERATOR,
     &super::spl_iterators::RECURSIVE_TREE_ITERATOR,
+    &super::random::MT19937,
+    &super::random::PCG,
+    &super::random::XOSHIRO,
+    &super::random::SECURE,
+    &super::random::RANDOMIZER,
     &super::reflection::REFLECTION_CLASS,
     &super::reflection::REFLECTION_OBJECT,
     &super::reflection::REFLECTION_FUNCTION_ABSTRACT,
@@ -662,6 +667,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::bcmath::number_clone(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::random::clone_engine(o) {
         return Some(e);
     }
     if let Some(e) = super::hashext::clone_ctx(vm, o) {
