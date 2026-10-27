@@ -1407,8 +1407,17 @@ fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Z
         Opcode::Add => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'+'), if is_null { afs.max(nfs) } else { scale })),
         Opcode::Sub => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'-'), if is_null { afs.max(nfs) } else { scale })),
         Opcode::Mul => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'*'), if is_null { afs + nfs } else { scale })),
-        Opcode::Div => auto_div(&a, &n, afs),
-        Opcode::Mod => auto_mod(&a, &n, afs, nfs).map(|r| (r, afs.max(nfs))),
+        Opcode::Div => {
+            if is_null {
+                auto_div(&a, &n, afs)
+            } else {
+                bc_div(&a, &n, scale).map(|r| (r, scale))
+            }
+        }
+        Opcode::Mod => {
+            let s = if is_null { afs.max(nfs) } else { scale };
+            bc_mod(&a, &n, s).map(|r| (r, s))
+        }
         Opcode::Pow => match auto_pow(&a, &n, afs) {
             Ok((r, s)) => Some((r, s)),
             Err(()) => {
