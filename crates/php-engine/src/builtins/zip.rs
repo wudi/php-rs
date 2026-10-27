@@ -786,6 +786,15 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
         }
     }
     let expanded = realpath_expand(file);
+    // virtual_file_ex keeps a trailing slash (it marks a directory entry);
+    // tsrm_realpath_r drops it, so restore it before the is_dir_only test
+    let expanded = if file.last() == Some(&b'/') && expanded.last() != Some(&b'/') {
+        let mut e = expanded;
+        e.push(b'/');
+        e
+    } else {
+        expanded
+    };
     let Some(cleaned) = make_relative_path(&expanded).map(|c| c.to_vec()) else {
         return false;
     };
@@ -857,29 +866,34 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
             return false;
         }
     };
-    let mut ok = true;
+    // n < 0 covers both a zip_fread error (CRC) and a failed write; the
+    // "Cannot extract" warning only when libzip has an error code set
+    // (php_zip.c:298)
+    let mut n: i64 = 0;
     loop {
         let mut b = [0u8; 8192];
-        let n = unsafe { zip_fread(zf, b.as_mut_ptr() as *mut c_void, 8192) };
+        n = unsafe { zip_fread(zf, b.as_mut_ptr() as *mut c_void, 8192) };
         if n <= 0 {
             break;
         }
         if std::io::Write::write_all(&mut out, &b[..n as usize]).is_err() {
-            ok = false;
+            n = -1;
             break;
         }
     }
     drop(out);
-    if !ok {
+    if n < 0 {
         let msg = unsafe {
             let e = zip_file_get_error(zf);
-            zip_error_strerror(e)
+            to_str(zip_error_strerror(e))
         };
-        vm.warn(format!(
-            "ZipArchive::extractTo(): Cannot extract \"{}\": \"{}\"",
-            String::from_utf8_lossy(file),
-            to_str(msg)
-        ));
+        if !msg.is_empty() && msg != "No error" {
+            vm.warn(format!(
+                "ZipArchive::extractTo(): Cannot extract \"{}\": \"{}\"",
+                String::from_utf8_lossy(file),
+                msg
+            ));
+        }
     }
     // restore the entry's mtime on the extracted file
     let c = cstr(&fullpath);
@@ -894,8 +908,8 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
         },
     ];
     unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) };
-    let n = unsafe { zip_fclose(zf) };
-    ok && n == 0
+    let close = unsafe { zip_fclose(zf) };
+    n >= 0 && close == 0
 }
 
 // ---- php_zip.c:335 php_zip_add_file ------------------------------------------
