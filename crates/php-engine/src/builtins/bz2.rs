@@ -243,7 +243,7 @@ pub(crate) fn bz_open(
     let mut o = super::streams::Opened::new(
         StreamData::Bz(Box::new(BzHandle::new(bz))),
         None,
-        "BZIP2",
+        "BZip2",
         mode,
     );
     o.context = ctx.clone();
@@ -255,7 +255,7 @@ fn bz_stream(vm: &mut Vm, handle: BzHandle, mode: &[u8], fname: &str) -> Stream 
     let (readable, writable) = super::streams::parse_mode(mode)
         .map(|(r, w, _)| (r, w))
         .unwrap_or((false, true));
-    let mut s = super::streams::Opened::new(StreamData::Bz(Box::new(handle)), None, "BZIP2", mode)
+    let mut s = super::streams::Opened::new(StreamData::Bz(Box::new(handle)), None, "BZip2", mode)
         .into_stream(vm, b"", readable, writable, fname);
     s.path = ZStr::empty();
     s

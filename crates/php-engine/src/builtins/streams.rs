@@ -1459,7 +1459,7 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
             // gzwrite on a read-only gzFile takes no bytes and leaves no errno
             // (gzwrite.c returns 0), so the write op reports nothing
             return Some(0);
-        } else if s.stream_type == "BZIP2" {
+        } else if s.stream_type == "BZip2" {
             // php_bz2iop_write runs BZ2_bzwrite even on a read handle: the
             // SEQUENCE_ERROR it sets in the bzFile is what bzerror reports,
             // and the write op itself reports nothing
