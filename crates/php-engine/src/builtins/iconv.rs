@@ -424,7 +424,9 @@ fn bytes_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Vec<u8> {
 /// The `$encoding` argument of the character functions. `None` means the
 /// length check already warned.
 fn charset_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Option<Vec<u8>> {
-    if has_arg(a, i) {
+    // ZPP "s!": omitted OR explicit null both mean "use the internal
+    // encoding" (iconv.c: charset == NULL -> get_internal_encoding())
+    if has_arg(a, i) && !arg(a, i).is_null() {
         let name = bytes_arg(vm, a, i);
         if name.len() >= CSNMAXLEN {
             vm.warn(format!(

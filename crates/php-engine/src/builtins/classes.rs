@@ -28,6 +28,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::enums::UNIT_ENUM,
     &super::enums::BACKED_ENUM,
     &super::classobj::STDCLASS,
+    &super::classobj::WEAK_REFERENCE,
     &super::classobj::SENSITIVE_PARAMETER_VALUE,
     &super::classobj::ATTRIBUTE,
     &super::classobj::RETURN_TYPE_WILL_CHANGE,
@@ -111,6 +112,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::zlib::DEFLATE_CONTEXT,
     &super::bcmath::NUMBER,
     &super::session::SESSION_HANDLER,
+    &super::zip::ZIP_ARCHIVE,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -293,6 +295,9 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     if let Some(v) = super::bcmath::number_read_property(vm, o, _name, _is) {
         return Some(v);
     }
+    if let Some(v) = super::zip::read_property(vm, o, _name) {
+        return Some(v);
+    }
     if let Some(v) = super::datetime::read_property(vm, o, _name) {
         return Some(v);
     }
@@ -309,12 +314,19 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
 pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
     super::datetime::period_write_error(vm, o, name);
+    // php_zip_get_property_ptr_ptr: a handler property has no ptr, so a
+    // compound/by-ref write reaches the read-only error before the typed slot
+    super::zip::write_property(vm, o, name);
     None
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
     if let Some(r) = super::bcmath::number_write_property(vm, o, _name, _v) {
         return Some(r);
+    }
+    // php_zip_write_property: a handler property is read-only
+    if super::zip::write_property(vm, o, _name) {
+        return Some(None);
     }
     if let Some(r) = super::datetime::write_property(vm, o, _name, _v) {
         return Some(r);
@@ -359,6 +371,10 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
     if let Some(r) = super::bcmath::number_property_exists(vm, o, name) {
         return Some(r);
     }
+    // php_zip_has_property: a handler property exists even when unreadable
+    if super::zip::has_property(vm, o, name, false) == Some(true) {
+        return Some(true);
+    }
     if super::datetime::read_property(vm, o, name).is_some() {
         return Some(true);
     }
@@ -372,6 +388,9 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
     if let Some(r) = super::bcmath::number_isset_property(vm, o, _name, _empty) {
         return Some(r);
+    }
+    if let Some(set) = super::zip::has_property(vm, o, _name, _empty) {
+        return Some(set);
     }
     // date_interval_has_property / date_period_has_property read the property
     // first and fall back to the std handler
@@ -479,6 +498,9 @@ pub fn has_string_cast(_o: &ZObj) -> bool {
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
     if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {
+        return Some(a);
+    }
+    if let Some(a) = super::zip::object_properties(vm, o, for_debug) {
         return Some(a);
     }
     if let Some(a) = super::datetime::object_properties(vm, o) {

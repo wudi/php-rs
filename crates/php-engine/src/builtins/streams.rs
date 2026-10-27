@@ -809,6 +809,18 @@ pub(crate) fn open_wrapper_as(
             o
         });
     }
+    // the zip wrapper (zip_stream.c:php_stream_zip_opener): no '#' means the
+    // wrapper logs nothing and the caller reports "operation failed"
+    if lower.starts_with(b"zip://") {
+        return super::zip::open_zip_url(vm, path, mode, ctx).or_else(|| {
+            if vm.exception.is_none() {
+                vm.warn(format!(
+                    "{fname}({shown}): Failed to open stream: operation failed"
+                ));
+            }
+            None
+        });
+    }
     if lower.starts_with(b"file://") {
         // file:// requires an absolute path; the wrapper rejects the rest
         // (plain_wrapper.c:php_plain_files_url_opener).
@@ -1385,8 +1397,9 @@ pub(crate) fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    // no length means grow mode (file.c:877): read to EOL with no cap
-    let len = if has_arg(args, 1) {
+    // no length means grow mode (file.c:877): read to EOL with no cap;
+    // $length defaults to null, so a filled default must read as "no cap"
+    let len = if has_arg(args, 1) && !arg(args, 1).is_null() {
         let l = crate::vm::ops::to_long(&arg(args, 1));
         if l <= 0 {
             vm.arg_value_error(2, "must be greater than 0");
@@ -1521,7 +1534,8 @@ fn vfprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 pub(crate) fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let data = vm.zval_to_bytes_silent(&arg(args, 1));
-    let n = if has_arg(args, 2) {
+    // $length defaults to null (= whole data); Z_PARAM_LONG_OR_NULL (file.c:984)
+    let n = if has_arg(args, 2) && !arg(args, 2).is_null() {
         let l = crate::vm::ops::to_long(&arg(args, 2));
         if l < 0 {
             0
@@ -1694,8 +1708,11 @@ pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    // the socket and BZip2 ops have no seek (xp_socket.c / bz2.c: NULL)
-    let no_seek = matches!(s.data, StreamData::Net(_) | StreamData::Bz(_));
+    // the socket, BZip2 and zip ops have no seek (xp_socket.c / bz2.c: NULL)
+    let no_seek = matches!(
+        s.data,
+        StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_)
+    );
     let ok = s.seek_sync(offset, whence, vm);
     drop(s);
     if !ok && no_seek {
@@ -1711,7 +1728,10 @@ pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let no_seek = matches!(s.data, StreamData::Net(_) | StreamData::Bz(_));
+    let no_seek = matches!(
+        s.data,
+        StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_)
+    );
     let ok = s.seek_sync(0, 0, vm);
     drop(s);
     if !ok && no_seek {
@@ -2118,8 +2138,10 @@ fn is_seekable(s: &Stream) -> bool {
         // stream_seek clears PHP_STREAM_FLAG_NO_SEEK on first use
         StreamData::User(us) => !us.no_seek,
         StreamData::UserDir(_) => false,
-        // php_stream_gzio_ops has php_gziop_seek
+        // php_stream_gzio_ops has php_gziop_seek; zip_stream.c picks the seek
+        // ops when zip_file_is_seekable said so
         StreamData::Gz(_) => true,
+        StreamData::Zip(z) => z.seekable,
         // the BZip2 op set has no seek (bz2.c)
         StreamData::Bz(_) => false,
         StreamData::PipeRead(_)

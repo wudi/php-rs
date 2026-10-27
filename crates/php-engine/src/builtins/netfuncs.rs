@@ -1275,10 +1275,13 @@ fn setcookie_impl(vm: &mut Vm, args: &mut [Zval], is_raw: bool) -> Zval {
     let mut samesite: Option<Vec<u8>> = None;
     let mut partitioned = false;
 
-    if has_arg(args, 2) {
+    // ZEND_NUM_ARGS: args is default-filled to nparams, so arity must come
+    // from the frame (php_network.c setcookie)
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    if nargs > 2 {
         let v = arg(args, 2);
         if let Zval::Arr(a) = &v {
-            if args.len() > 3 {
+            if nargs > 3 {
                 vm.throw_error(
                     "ArgumentCountError",
                     format!(

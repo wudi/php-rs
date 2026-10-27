@@ -1,12 +1,12 @@
 //! Class/object functions (Zend builtins, SPL helpers).
 
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::func::{BuiltinFn, acc};
-use crate::object::ZObj;
+use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::objects::unmangle;
 use crate::zval::{ZStr, Zval};
@@ -42,6 +42,63 @@ pub static SENSITIVE_PARAMETER_VALUE: BuiltinClass = BuiltinClass::new(
 );
 
 pub static STDCLASS: BuiltinClass = BuiltinClass::new("stdclass", &[]);
+
+// ---- Zend/zend_weakrefs.c -------------------------------------------------------------------
+
+/// A `Weak<ZObject>` in the object's native slot; `get()` upgrades it.
+struct WeakRefData(Weak<crate::object::ZObject>);
+
+fn weakref_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Zval::Obj(o) = arg(args, 0).deref() else {
+        return Zval::Null;
+    };
+    let weak = o.downgrade();
+    let Some(ce) = vm.find_class(b"WeakReference") else {
+        return Zval::Null;
+    };
+    let r = vm.instantiate_raw(&ce);
+    let _ = r.native::<WeakRefData, ()>(|d| d.0 = weak);
+    Zval::Obj(r)
+}
+
+fn weakref_get(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = vm.this() else {
+        return Zval::Null;
+    };
+    let Some(w) =
+        o.native::<WeakRefData, Option<Weak<crate::object::ZObject>>>(|d| Some(d.0.clone()))
+    else {
+        return Zval::Null;
+    };
+    let Some(w) = w else { return Zval::Null };
+    match w.upgrade() {
+        Some(rc) => Zval::Obj(crate::object::ZObj::from_rc(rc)),
+        None => Zval::Null,
+    }
+}
+
+pub static WEAK_REFERENCE: BuiltinClass = BuiltinClass {
+    name: "weakreference",
+    methods: &[
+        ("create", weakref_create),
+        ("get", weakref_get),
+        ("__construct", weakref_ctor),
+    ],
+    create: Some(|_, _| Extra::Native(Box::new(WeakRefData(Weak::new())))),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+
+fn weakref_ctor(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    // zend_weakrefs.c: weakref_constructor
+    vm.plain_error(
+        "Direct instantiation of WeakReference is not allowed, use WeakReference::create instead",
+    );
+    Zval::Null
+}
 
 // ---- zend_attributes.c ---------------------------------------------------------------------
 

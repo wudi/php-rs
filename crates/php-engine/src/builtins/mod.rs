@@ -68,6 +68,7 @@ pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
+pub mod zip;
 pub mod zlib;
 pub mod zlib_ob;
 
@@ -345,6 +346,7 @@ pub fn register(vm: &mut Vm) {
         filter::FUNCS,
         session::FUNCS,
         posix::FUNCS,
+        zip::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

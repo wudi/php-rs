@@ -381,7 +381,10 @@ fn stream_context_get_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn stream_context_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    if args.len() == 2 {
+    // the C check is ZEND_NUM_ARGS() == 2; the filled default would
+    // otherwise make the 2-arg call look like 3
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    if nargs == 2 {
         vm.deprecated(
             "Calling stream_context_set_option() with 2 arguments is deprecated, use stream_context_set_options() instead",
         );
