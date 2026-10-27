@@ -1166,6 +1166,14 @@ impl Vm {
                 if self.exception.is_some() || self.exiting || self.bailout {
                     return None;
                 }
+                // `ZEND_VM_FCALL_INTERRUPT_CHECK` after the internal call
+                // returns (and after every user-function call completes)
+                if crate::builtins::pcntl::interrupt_pending() {
+                    crate::builtins::pcntl::dispatch_interrupt(self);
+                    if self.exception.is_some() || self.exiting || self.bailout {
+                        return None;
+                    }
+                }
                 if nested {
                     return Some(r);
                 }
@@ -1290,7 +1298,10 @@ impl Vm {
     ) -> bool {
         let nparams = func.num_params();
         let variadic = func.is_variadic();
-        let required = func.required as usize;
+        let (required, nparams) = match crate::builtins::zpp_count_override(func) {
+            Some((min, max)) => (min, max),
+            None => (func.required as usize, nparams),
+        };
         let n = self.frames[idx].args.len();
         // formatted lazily: only the error paths below need it
         let fname = || super::errors::func_display_name(func);

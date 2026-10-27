@@ -1768,7 +1768,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
         // the zlib module registers PHP_VERSION as its version
         let ext = _vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-        if ext == b"zlib" || ext == b"bz2" {
+        if ext == b"zlib" || ext == b"bz2" || ext == b"pcntl" {
             return Zval::from(super::constants::PHP_VERSION);
         }
         if ext == b"zip" {
@@ -1907,6 +1907,28 @@ fn usleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     std::thread::sleep(std::time::Duration::from_micros(us as u64));
     Zval::Null
+}
+
+fn time_nanosleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let sec = to_long(&arg(a, 0));
+    let nsec = to_long(&arg(a, 1));
+    if sec < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    if nsec < 0 {
+        vm.arg_value_error(2, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    if nsec > 999_999_999 {
+        vm.throw_error(
+            "ValueError",
+            "Nanoseconds was not in the range 0 to 999 999 999 or seconds was negative",
+        );
+        return Zval::Null;
+    }
+    std::thread::sleep(std::time::Duration::new(sec as u64, nsec as u32));
+    Zval::Bool(true)
 }
 
 fn sleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2216,6 +2238,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"zlib"
             | b"bcmath"
             | b"bz2"
+            | b"pcntl"
             | b"zip"
     ))
 }
@@ -2236,6 +2259,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "zlib",
             "bcmath",
             "bz2",
+            "pcntl",
             "zip",
         ]
         .iter()
@@ -2267,6 +2291,7 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             "curl",
             "zlib",
             "bz2",
+            "pcntl",
             "zip",
         ]
         .iter()
@@ -2584,6 +2609,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("time", time),
     ("hrtime", hrtime),
     ("usleep", usleep),
+    ("time_nanosleep", time_nanosleep),
     ("sleep", sleep),
     ("getopt", getopt),
     ("set_time_limit", set_time_limit),

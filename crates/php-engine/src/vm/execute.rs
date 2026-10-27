@@ -205,6 +205,19 @@ impl Vm {
             if self.exiting || self.bailout {
                 return;
             }
+            // `ZEND_VM_ENTER_EX`: the interrupt check runs after every opcode
+            // handler; pcntl's dispatcher delivers what its C handler queued
+            // (only asynchronous handling sets EG(vm_interrupt))
+            if crate::builtins::pcntl::interrupt_pending() {
+                crate::builtins::pcntl::dispatch_interrupt(self);
+                if self.exception.is_some()
+                    || self.exiting
+                    || self.bailout
+                    || self.frames.len() != fi + 1
+                {
+                    return;
+                }
+            }
             // a tripped memory_limit aborts at the allocating opcode
             if crate::mem::overflow_pending() {
                 self.memory_overflow();

@@ -41,6 +41,7 @@ pub mod output;
 pub mod pack;
 pub mod parent_hook;
 pub mod parse_error;
+pub mod pcntl;
 pub mod pcre;
 pub mod phonetic;
 pub mod posix;
@@ -187,6 +188,10 @@ pub struct ExtState {
     pub sockets_last_error: i32,
     /// `POSIX_G(last_error)` (ext/posix/posix.c)
     pub posix_last_error: i32,
+    /// `PCNTL_G(...)` (ext/pcntl/pcntl.c): the signal table plus the
+    /// request-scoped flags. The pending-signal ring itself is process-global
+    /// in `pcntl.rs` because the C handler must reach it.
+    pub pcntl: pcntl::PcntlState,
     /// the volatile wrapper hash (`FG(stream_wrappers)`), in registration order
     pub wrappers: Vec<ZStr>,
     /// the protocols stream_wrapper_register() added, with the class each one
@@ -265,6 +270,7 @@ impl Default for ExtState {
             net_persistent: Vec::new(),
             sockets_last_error: 0,
             posix_last_error: 0,
+            pcntl: Default::default(),
             wrappers: streams::BUILTIN_WRAPPERS
                 .iter()
                 .map(|w| ZStr::from(*w))
@@ -346,6 +352,7 @@ pub fn register(vm: &mut Vm) {
         filter::FUNCS,
         session::FUNCS,
         posix::FUNCS,
+        pcntl::FUNCS,
         zip::FUNCS,
     ];
     for t in tables {
@@ -361,6 +368,21 @@ pub fn register(vm: &mut Vm) {
     mbregex::register(vm);
     zlib::register(vm);
     session::register(vm);
+}
+
+/// Arity the runtime ZPP enforces when it differs from the stub arginfo.
+/// `pcntl_setqos_class` declares an optional default in its stub, yet ZPP is
+/// `START(1, 1)` and rejects both zero and two arguments.
+pub fn zpp_count_override(func: &crate::func::Func) -> Option<(usize, usize)> {
+    if func.scope.is_none()
+        && func
+            .name
+            .as_bytes()
+            .eq_ignore_ascii_case(b"pcntl_setqos_class")
+    {
+        return Some((1, 1));
+    }
+    None
 }
 
 /// Builtin arguments whose runtime ZPP type differs from the generated stub
