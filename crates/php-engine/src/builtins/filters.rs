@@ -292,6 +292,7 @@ pub fn flush_chain(
     vm: &mut crate::vm::Vm,
     chain: &[Rc<RefCell<Filter>>],
     flags: i64,
+    reset_after_first: bool,
 ) -> Option<Vec<u8>> {
     let mut brig = Brigade::default();
     let mut flags = flags;
@@ -304,8 +305,12 @@ pub fn flush_chain(
             return None;
         }
         brig = out;
-        // filter.c:433: only the first filter of the chain sees the flush flag
-        flags = PSFS_FLAG_NORMAL;
+        // filter.c:433 (stream_filter_remove only): downstream sees NORMAL.
+        // The flush/close paths (_php_stream_write_filtered) pass the same
+        // flags to every filter, so a base64 tail is emitted on close.
+        if reset_after_first {
+            flags = PSFS_FLAG_NORMAL;
+        }
     }
     Some(
         brig.buckets

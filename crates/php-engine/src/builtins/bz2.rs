@@ -590,6 +590,9 @@ pub struct Bz2Filter {
     concatenated: bool,
     /// compress: the last call was a BZ_FLUSH/BZ_FINISH
     is_flushed: bool,
+    /// compress: BZ2_bzCompressInit's parameters, applied lazily
+    blocks: c_int,
+    work: c_int,
     /// compress: BZ_FINISH already completed
     finished: bool,
     /// the "bzip2 decompression failed" notice is owed
@@ -620,6 +623,8 @@ impl Bz2Filter {
             outbuf,
             status: if compress { RUNNING } else { UNINITIALIZED },
             compress,
+            blocks: 0,
+            work: 0,
             small: false,
             concatenated: false,
             is_flushed: true,
@@ -628,12 +633,13 @@ impl Bz2Filter {
         }
     }
 
-    /// `BZ2_bzCompressInit` at factory time (bz2_filter.c:391).
+    /// Init lazily in run_compress, not at factory time like bz2_filter.c:391:
+    /// CompressInit stores &strm inside libbz2's state, so it must not move
+    /// afterwards (the filter is boxed after the factory returns).
     fn compress_filter(blocks: c_int, work: c_int) -> Option<Bz2Filter> {
         let mut f = Bz2Filter::base(true);
-        if unsafe { BZ2_bzCompressInit(&mut f.strm, blocks, 0, work) } != BZ_OK {
-            return None;
-        }
+        f.blocks = blocks;
+        f.work = work;
         Some(f)
     }
 
@@ -721,6 +727,14 @@ impl Bz2Filter {
     /// `php_bz2_compress_filter` (bz2_filter.c:203).
     fn run_compress(&mut self, input: &[u8], flags: i64) -> (i64, Vec<u8>) {
         let mut out = Vec::new();
+        if self.blocks != 0 {
+            // first run after the move into the filter brigade is safe now
+            let (blocks, work) = (self.blocks, self.work);
+            self.blocks = 0;
+            if unsafe { BZ2_bzCompressInit(&mut self.strm, blocks, 0, work) } != BZ_OK {
+                return (super::filters::PSFS_ERR_FATAL, out);
+            }
+        }
         let mut status = super::filters::PSFS_FEED_ME;
         let mut bin = 0usize;
         while bin < input.len() {
@@ -752,6 +766,7 @@ impl Bz2Filter {
             }
         }
         let closing = flags & super::filters::PSFS_FLAG_FLUSH_CLOSE != 0;
+
         // a stream that already saw BZ_FINISH cannot take another call
         if !self.finished
             && (closing || (flags & super::filters::PSFS_FLAG_FLUSH_INC != 0 && !self.is_flushed))

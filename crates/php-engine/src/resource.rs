@@ -985,6 +985,7 @@ impl Stream {
                 vm,
                 &f,
                 crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
+                false,
             ) {
                 self.absorb_flush(crate::builtins::filters::Chain::Write, &out, vm);
             }
@@ -1164,6 +1165,7 @@ impl Stream {
                 vm,
                 &f,
                 crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
+                false,
             ) else {
                 return false;
             };
