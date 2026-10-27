@@ -1448,6 +1448,13 @@ fn zip_glob(vm: &mut Vm, pattern: &[u8], flags: i64, out: &mut ZArray) -> i64 {
         unsafe { libc::globfree(&mut gl) };
         return 0;
     }
+    // php_zip.c:702: the dirname of the first match decides; -1 makes the
+    // caller return false
+    let first = unsafe { CStr::from_ptr(*gl.gl_pathv) }.to_bytes();
+    if crate::builtins::fs::check_open_basedir(vm, first) {
+        unsafe { libc::globfree(&mut gl) };
+        return -1;
+    }
     let mut n = 0i64;
     for i in 0..gl.gl_pathc {
         let p = unsafe { CStr::from_ptr(*gl.gl_pathv.add(i)) }.to_bytes();
@@ -1466,6 +1473,10 @@ fn zip_glob(vm: &mut Vm, pattern: &[u8], flags: i64, out: &mut ZArray) -> i64 {
 
 /// `php_zip_pcre` (php_zip.c:717).
 fn zip_pcre(vm: &mut Vm, pattern: &[u8], path: &[u8], out: &mut ZArray) -> i64 {
+    // php_zip.c:764
+    if crate::builtins::fs::check_open_basedir(vm, path) {
+        return -1;
+    }
     let full = crate::builtins::fs::abs_path(vm, path);
     let mut names: Vec<Vec<u8>> = match std::fs::read_dir(crate::builtins::fs::os_path(&full)) {
         Ok(rd) => rd

@@ -55,6 +55,51 @@ pub(crate) fn os_path(b: &[u8]) -> &std::ffi::OsStr {
     std::ffi::OsStr::from_bytes(b)
 }
 
+/// `php_check_open_basedir_ex` (main/fopen_wrappers.c:299): when
+/// open_basedir is set, `path` must resolve inside one of the allowed
+/// prefixes; on violation warn and return true.
+pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
+    let Some(bd) = vm
+        .ini
+        .get(ZStr::from("open_basedir").as_bytes())
+        .map(|s| s.as_bytes().to_vec())
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    const MAXPATHLEN: usize = 1024;
+    if path.len() > MAXPATHLEN - 1 {
+        vm.warn(format!(
+            "File name is longer than the maximum allowed path length on this platform ({MAXPATHLEN}): {}",
+            String::from_utf8_lossy(path)
+        ));
+        return true;
+    }
+    // `php_check_specific_open_basedir`: expand the path (falling back to the
+    // nearest existing ancestor), then require it to sit under an expanded
+    // basedir entry (fopen_wrappers.c:142)
+    let resolved = expand_kept_tail(path, 0).unwrap_or_else(|| abs_path(vm, path));
+    for base in bd.split(|&b| b == b':') {
+        let Some(expanded) = expand_kept_tail(base, 0) else {
+            continue;
+        };
+        let mut prefix = expanded.clone();
+        if prefix.last() != Some(&b'/') {
+            prefix.push(b'/');
+        }
+        if resolved.starts_with(&prefix) {
+            return false;
+        }
+    }
+    let f = vm.current_function_name();
+    vm.warn(format!(
+        "{f}(): open_basedir restriction in effect. File({}) is not within the allowed path(s): ({})",
+        String::from_utf8_lossy(path),
+        String::from_utf8_lossy(&bd)
+    ));
+    true
+}
+
 /// PHP resolves relative paths against the VM cwd, not the process cwd.
 pub(crate) fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
     // an empty path is the cwd, same as "." (vcwd_realpath)
@@ -1748,7 +1793,7 @@ pub(crate) fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) 
 /// existing components are canonicalized, the first one that is missing is
 /// kept as written along with everything after it, so `nope/../f.txt` survives
 /// while a trailing slash still requires the last component to be a directory.
-fn expand_kept_tail(path: &[u8], depth: u32) -> Option<Vec<u8>> {
+pub(crate) fn expand_kept_tail(path: &[u8], depth: u32) -> Option<Vec<u8>> {
     if depth > 40 {
         return None; // LINK_MAX
     }
