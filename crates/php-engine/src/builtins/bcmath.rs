@@ -89,18 +89,10 @@ impl Bc {
     /// `bc_compare` (`_bc_do_compare`, use_sign=true).
     fn cmp(&self, other: &Bc, scale: usize) -> i32 {
         if self.neg != other.neg {
-            // both zero-at-scale → EQUAL (e.g. 0.00 <=> -0.00)
-            let zeroish = |n: &Bc| {
-                (n.scale > scale && n.n_len() == 1 && n.is_zero_for_scale(scale))
-                    || (n.scale <= scale && n.is_zero_for_scale(scale) && n.scale > scale)
-            };
-            let z1 = self.scale > scale
-                && self.n_len() == 1
-                && self.mag.is_zero();
-            let z2 = other.scale > scale
-                && other.n_len() == 1
-                && other.mag.is_zero();
-            let _ = zeroish;
+            // both zero at n_len 1 and at `scale` → EQUAL (0.001 <=> -0.0011
+            // at scale 0: both integer parts are 0)
+            let z1 = self.n_len() == 1 && self.is_zero_for_scale(scale);
+            let z2 = other.n_len() == 1 && other.is_zero_for_scale(scale);
             if z1 && z2 {
                 return 0;
             }
@@ -384,11 +376,9 @@ fn bc_raise(a: &Bc, exponent: i64, scale: usize) -> Result<Bc, RaiseStatus> {
         let p = mag.pow(exp as u32);
         truncate(p, full_scale as usize, scale.min(full_scale as usize))
     };
-    let mut neg = !pow.is_zero() && a.neg && exp % 2 == 1;
-    if is_neg {
-        // bc_divide(1, power): the sign of 1/x is the sign of x
-        neg = !pow.is_zero() && a.neg && true;
-    }
+    // power_sign: MINUS only when the base is negative and the exponent odd;
+    // 1/power keeps that sign (bc_divide(1, power) preserves x's sign)
+    let neg = !pow.is_zero() && a.neg && exp % 2 == 1;
     let nz = !pow.is_zero();
     Ok(Bc { mag: pow, scale: pow_scale, neg: neg && nz })
 }
@@ -1237,8 +1227,23 @@ pub fn do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval
         Opcode::Add => Some((auto_add_sub_mul(&n1, &n2, fs1, fs2, b'+'), fs1.max(fs2))),
         Opcode::Sub => Some((auto_add_sub_mul(&n1, &n2, fs1, fs2, b'-'), fs1.max(fs2))),
         Opcode::Mul => Some((auto_add_sub_mul(&n1, &n2, fs1, fs2, b'*'), fs1 + fs2)),
-        Opcode::Div => auto_div(&n1, &n2, fs1),
-        Opcode::Mod => auto_mod(&n1, &n2, fs1, fs2).map(|r| (r, fs1.max(fs2))),
+        Opcode::Div => {
+            match auto_div(&n1, &n2, fs1) {
+                Some(x) => Some(x),
+                // Division by zero (bcmath_number_div_internal)
+                None => {
+                    vm.throw_error("DivisionByZeroError", "Division by zero");
+                    return None;
+                }
+            }
+        }
+        Opcode::Mod => match auto_mod(&n1, &n2, fs1, fs2) {
+            Some(r) => Some((r, fs1.max(fs2))),
+            None => {
+                vm.throw_error("DivisionByZeroError", "Modulo by zero");
+                return None;
+            }
+        },
         Opcode::Pow => match auto_pow(&n1, &n2, fs1) {
             Ok((r, s)) => Some((r, s)),
             Err(()) => {
