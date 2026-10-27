@@ -46,7 +46,15 @@ fn last_error(vm: &mut Vm, e: i32) {
 /// (INT_MIN/INT_MAX on this platform).
 fn check_pid(vm: &mut Vm, pid: i64, argno: usize, lower: i64, upper: i64) -> bool {
     if pid < lower || pid > upper {
-        vm.arg_value_error(argno, &format!("must be between {lower} and {upper}"));
+        // posix.c passes the bounds through ZEND_LONG_FMT ("%lld"): the
+        // optimized arm64 build zero-extends the int argument into the
+        // vararg slot, so a negative INT_MIN lower bound is printed as 2^31
+        let shown = if lower < 0 && upper == libc::INT_MAX as i64 {
+            lower as u32 as i64
+        } else {
+            lower
+        };
+        vm.arg_value_error(argno, &format!("must be between {shown} and {upper}"));
         return false;
     }
     true
@@ -265,46 +273,49 @@ fn times(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 /// `Err(())` means a warning/error was emitted and the caller returns false.
 fn fd_arg(vm: &mut Vm, v: &Zval, func: &str, want_coerce: bool) -> Result<Option<RawFd>, ()> {
     let Zval::Resource(r) = v else {
-        let long_ok = matches!(v.deref(), Zval::Long(_));
-        if !long_ok {
+        // the manual ZPP: zend_parse_arg_long (weak coercion), then on failure
+        // the value-name warning; ttyname continues with zval_get_long
+        let coerced = match v.deref() {
+            Zval::Long(l) => Some(l),
+            Zval::Ref(_) | Zval::Double(_) | Zval::Str(_) | Zval::Bool(_) | Zval::Null => {
+                match vm.parse_arg_long_weak(&v) {
+                    Some(Some(l)) => Some(l),
+                    Some(None) | None => None,
+                }
+            }
+            _ => None,
+        };
+        if coerced.is_none() {
             if matches!(v.deref(), Zval::Null) {
+                // zend_parse_arg_long_weak: IS_NULL -> zend_null_arg_deprecated
                 vm.deprecated(format!(
                     "{func}(): Passing null to parameter #1 ($file_descriptor) of type int is deprecated"
                 ));
+                if !want_coerce {
+                    return Ok(None);
+                }
             } else {
                 vm.warn(format!(
                     "{func}(): Argument #1 ($file_descriptor) must be of type int|resource, {} given",
                     v.deref().value_name()
                 ));
             }
-            if want_coerce {
-                // zval_get_long warns for objects it cannot convert
-                if matches!(v.deref(), Zval::Obj(_)) {
-                    vm.warn(format!(
-                        "Object of class {} could not be converted to int",
-                        match v.deref() {
-                            Zval::Obj(o) => o.class_name().c_str(),
-                            _ => String::new(),
-                        }
-                    ));
-                }
-                let fd = crate::vm::ops::to_long(v);
-                if !(0..=libc::INT_MAX as i64).contains(&fd) {
-                    vm.warn(format!(
-                        "{func}(): Argument #1 ($file_descriptor) must be between 0 and {}",
-                        libc::INT_MAX
-                    ));
-                    last_error(vm, libc::EBADF);
-                    return Err(());
-                }
-                return Ok(Some(fd as RawFd));
+            if !want_coerce {
+                return Ok(None);
             }
-            // isatty/fpathconf stop here (isatty keeps the deprecated/coerced
-            // value: the ZPP failure message then fd = zval_get_long applies
-            // only to ttyname; isatty returns false without a range check)
-            return Ok(None);
+            // ttyname falls back to zval_get_long, whose object warning fires
+            let fd = vm.to_long_cast(v);
+            if !(0..=libc::INT_MAX as i64).contains(&fd) {
+                vm.warn(format!(
+                    "{func}(): Argument #1 ($file_descriptor) must be between 0 and {}",
+                    libc::INT_MAX
+                ));
+                last_error(vm, libc::EBADF);
+                return Err(());
+            }
+            return Ok(Some(fd as RawFd));
         }
-        let fd = crate::vm::ops::to_long(v);
+        let fd = coerced.unwrap();
         if !(0..=libc::INT_MAX as i64).contains(&fd) {
             vm.warn(format!(
                 "{func}(): Argument #1 ($file_descriptor) must be between 0 and {}",
@@ -561,31 +572,15 @@ fn getpwuid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 const UNLIMITED: &[u8] = b"unlimited";
 
-/// The limits[] table this platform compiles in (RLIMIT_VMEM/RLIMIT_OFILE and
-/// the Linux-only AS/LOCKS/MSGQUEUE/... entries do not exist on macOS; Linux
-/// adds RLIMIT_AS "totalmem" between "stack" and "rss").
-#[cfg(target_os = "macos")]
+/// The limits[] table posix.c compiles in on this platform. The reference
+/// build defines RLIMIT_AS (as "totalmem") even on macOS, so the list is the
+/// same everywhere: no RLIMIT_VMEM/RLIMIT_OFILE/RLIMIT_KQUEUES/RLIMIT_NPTS.
 fn rlimit_list() -> &'static [(libc::c_int, &'static [u8])] {
     &[
         (libc::RLIMIT_CORE, b"core"),
         (libc::RLIMIT_DATA, b"data"),
         (libc::RLIMIT_STACK, b"stack"),
-        (libc::RLIMIT_RSS, b"rss"),
-        (libc::RLIMIT_NPROC, b"maxproc"),
-        (libc::RLIMIT_MEMLOCK, b"memlock"),
-        (libc::RLIMIT_CPU, b"cpu"),
-        (libc::RLIMIT_FSIZE, b"filesize"),
-        (libc::RLIMIT_NOFILE, b"openfiles"),
-    ]
-}
-
-#[cfg(not(target_os = "macos"))]
-fn rlimit_list() -> &'static [(libc::c_int, &'static [u8])] {
-    &[
-        (libc::RLIMIT_CORE, b"core"),
-        (libc::RLIMIT_DATA, b"data"),
-        (libc::RLIMIT_STACK, b"stack"),
-        (libc::RLIMIT_AS, b"totalmem"),
+        (5, b"totalmem"), // RLIMIT_AS
         (libc::RLIMIT_RSS, b"rss"),
         (libc::RLIMIT_NPROC, b"maxproc"),
         (libc::RLIMIT_MEMLOCK, b"memlock"),
@@ -703,13 +698,61 @@ fn pathconf(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     zl(r as i64)
 }
 
+/// `posix_fpathconf`'s arg parsing (posix.c: zend_argument_type_error, not the
+/// manual-ZPP warning path ttyname/isatty take).
+fn fd_arg_fpathconf(vm: &mut Vm, v: &Zval) -> Result<Option<RawFd>, ()> {
+    let Zval::Resource(r) = v else {
+        if !matches!(v.deref(), Zval::Long(_)) {
+            vm.arg_type_error(
+                1,
+                &format!("must be of type int|resource, {} given", v.deref().value_name()),
+            );
+            return Err(());
+        }
+        let fd = crate::vm::ops::to_long(v);
+        if !(0..=libc::INT_MAX as i64).contains(&fd) {
+            vm.warn(format!(
+                "posix_fpathconf(): Argument #1 ($file_descriptor) must be between 0 and {}",
+                libc::INT_MAX
+            ));
+            last_error(vm, libc::EBADF);
+            return Err(());
+        }
+        return Ok(Some(fd as RawFd));
+    };
+    let mut k = match r.kind.try_borrow_mut() {
+        Ok(k) => k,
+        Err(_) => return Ok(None),
+    };
+    let ResourceKind::Stream(s) = &mut *k else {
+        vm.throw_error(
+            "TypeError",
+            "posix_fpathconf(): supplied resource is not a valid stream resource",
+        );
+        return Err(());
+    };
+    let label = s.wrapper_type.unwrap_or(s.stream_type);
+    let fd = match &mut s.data {
+        StreamData::User(us) => us.cast(vm, 3),
+        _ => cast_fd(s),
+    };
+    match fd {
+        Some(fd) if fd >= 0 => Ok(Some(fd)),
+        _ => {
+            vm.warn(format!("posix_fpathconf(): Could not use stream of type '{label}'"));
+            Err(())
+        }
+    }
+}
+
 fn fpathconf(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let v = arg(a, 0).clone();
     let Some(name) = long_arg(vm, a, 1) else {
         return Zval::Null;
     };
-    let Some(fd) = fd_arg(vm, &v, "posix_fpathconf", false).ok().flatten() else {
-        return Zval::Bool(false);
+    let fd = match fd_arg_fpathconf(vm, &v) {
+        Ok(Some(fd)) => fd,
+        _ => return Zval::Bool(false),
     };
     let r = unsafe { libc::fpathconf(fd, name as libc::c_int) };
     if r < 0 && errno() != 0 {
