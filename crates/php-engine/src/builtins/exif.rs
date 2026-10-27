@@ -4431,10 +4431,8 @@ fn exif_imagetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(mut s) = super::streams::open_read(vm, &bytes, "exif_imagetype", &None) else {
         return Zval::Bool(false);
     };
-    let mut head = [0u8; 12];
-    let n = s.read_exact_up_to(12, vm).unwrap_or_default();
-    head[..n.len()].copy_from_slice(&n);
-    let itype = get_image_type(&head, n.len(), &bytes, vm);
+    let head = s.read_exact_up_to(12, vm).unwrap_or_default();
+    let itype = get_image_type(&mut s, &head, &bytes, vm);
     if itype == IMAGE_FILETYPE_UNKNOWN {
         Zval::Bool(false)
     } else {
@@ -4442,9 +4440,178 @@ fn exif_imagetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-/// `php_getimagetype`, limited to the header checks its signature table needs.
-/// The reads that come up short print ext/standard/image.c's own notice.
-fn get_image_type(b: &[u8], n: usize, input: &[u8], vm: &mut Vm) -> i32 {
+fn be32(v: &[u8]) -> u32 {
+    u32::from_be_bytes([v[0], v[1], v[2], v[3]])
+}
+
+/// One byte through the stream: `php_stream_getc` (None at EOF/error).
+/// `php_is_image_avif` -> `AvifInfoIdentifyStream` -> `ParseFtyp`
+/// (ext/standard/libavifinfo/avifinfo.c:796): only the first box is read.
+fn avif_identify(s: &mut Stream, vm: &mut Vm) -> bool {
+    if !s.seek(0, 0, vm) {
+        return false;
+    }
+    let Some(h) = s.read_exact_up_to(8, vm) else {
+        return false;
+    };
+    if h.len() != 8 {
+        return false;
+    }
+    let typ = &h[4..8];
+    let mut size = be32(&h[0..4]);
+    let mut header = 8u32;
+    if size == 1 {
+        let Some(h2) = s.read_exact_up_to(8, vm) else {
+            return false;
+        };
+        if h2.len() != 8 || be32(&h2[0..4]) != 0 {
+            return false;
+        }
+        size = be32(&h2[4..8]);
+        header = 16;
+    } else if size == 0 {
+        // AVIFINFO_MAX_SIZE (UINT32_MAX): "extends to all remaining bytes"
+        size = u32::MAX;
+    }
+    if size < header || typ != b"ftyp" {
+        return false;
+    }
+    let content = size - header;
+    if content < 8 {
+        return false; // major_brand, minor_version
+    }
+    let mut i = 0u32;
+    while i + 4 <= content {
+        let Some(d) = s.read_exact_up_to(4, vm) else {
+            return false;
+        };
+        if d.len() != 4 {
+            return false;
+        }
+        if i != 4 && (d == b"avif" || d == b"avis") {
+            return true;
+        }
+        if i > 32 * 4 {
+            return false; // "Be reasonable"
+        }
+        i += 4;
+    }
+    false
+}
+
+/// `php_get_wbmp` (ext/standard/image.c:919).
+fn wbmp_identify(s: &mut Stream, vm: &mut Vm) -> bool {
+    if !s.seek(0, 0, vm) {
+        return false;
+    }
+    if getc(s, vm) != Some(0) {
+        return false;
+    }
+    // skip the extended header
+    loop {
+        match getc(s, vm) {
+            None => return false,
+            Some(i) if i & 0x80 == 0 => break,
+            Some(_) => {}
+        }
+    }
+    let mut width = 0u32;
+    loop {
+        let Some(i) = getc(s, vm) else { return false };
+        width = (width << 7) | u32::from(i & 0x7f);
+        if width > 2048 {
+            return false;
+        }
+        if i & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut height = 0u32;
+    loop {
+        let Some(i) = getc(s, vm) else { return false };
+        height = (height << 7) | u32::from(i & 0x7f);
+        if height > 2048 {
+            return false;
+        }
+        if i & 0x80 == 0 {
+            break;
+        }
+    }
+    width != 0 && height != 0
+}
+
+/// `sscanf(line, "#define %s %d", name, &value) == 2`.
+fn sscanf_define(line: &[u8]) -> Option<(&[u8], i64)> {
+    let line = line.strip_prefix(b"#define".as_slice())?;
+    let ws = |b: u8| b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0b || b == 0x0c;
+    let mut p = 0;
+    while p < line.len() && ws(line[p]) {
+        p += 1;
+    }
+    let start = p;
+    while p < line.len() && !ws(line[p]) {
+        p += 1;
+    }
+    if p == start {
+        return None;
+    }
+    let name = &line[start..p];
+    while p < line.len() && ws(line[p]) {
+        p += 1;
+    }
+    let mut neg = false;
+    if p < line.len() && (line[p] == b'+' || line[p] == b'-') {
+        neg = line[p] == b'-';
+        p += 1;
+    }
+    let digits = p;
+    while p < line.len() && line[p].is_ascii_digit() {
+        p += 1;
+    }
+    if p == digits {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for &d in &line[digits..p] {
+        v = v.wrapping_mul(10).wrapping_add(i64::from(d - b'0'));
+    }
+    Some((name, if neg { -v } else { v }))
+}
+
+/// `php_get_xbm` (ext/standard/image.c:994): scan lines for the width and
+/// height `#define`s.
+fn xbm_identify(s: &mut Stream, vm: &mut Vm) -> bool {
+    if !s.seek(0, 0, vm) {
+        return false;
+    }
+    let mut width = 0u32;
+    let mut height = 0u32;
+    while let Some(line) = s.get_line(usize::MAX, vm) {
+        let Some((name, value)) = sscanf_define(&line) else {
+            continue;
+        };
+        // strrchr(name, '_'): the type is what follows the last underscore
+        let typ = name.rsplit(|&b| b == b'_').next().unwrap_or(name);
+        if typ == b"width" {
+            width = value as u32;
+            if height != 0 {
+                break;
+            }
+        }
+        if typ == b"height" {
+            height = value as u32;
+            if width != 0 {
+                break;
+            }
+        }
+    }
+    width != 0 && height != 0
+}
+
+/// `php_getimagetype` (ext/standard/image.c:1370), in the same order. `b` holds
+/// the first bytes read; the AVIF/WBMP/XBM checks rewind and read the stream
+/// themselves, exactly as the C code does.
+fn get_image_type(s: &mut Stream, b: &[u8], input: &[u8], vm: &mut Vm) -> i32 {
     let short = |vm: &mut Vm| {
         vm.notice(format!(
             "exif_imagetype(): Error reading from {}!",
@@ -4452,7 +4619,7 @@ fn get_image_type(b: &[u8], n: usize, input: &[u8], vm: &mut Vm) -> i32 {
         ));
         IMAGE_FILETYPE_UNKNOWN
     };
-    if n < 3 {
+    if b.len() < 3 {
         return short(vm);
     }
     if &b[..3] == b"GIF" {
@@ -4462,7 +4629,7 @@ fn get_image_type(b: &[u8], n: usize, input: &[u8], vm: &mut Vm) -> i32 {
         return IMAGE_FILETYPE_JPEG;
     }
     if &b[..3] == b"\x89PN" {
-        if n < 8 {
+        if b.len() < 8 {
             return short(vm);
         }
         return if &b[..8] == b"\x89PNG\r\n\x1a\n" {
@@ -4487,8 +4654,9 @@ fn get_image_type(b: &[u8], n: usize, input: &[u8], vm: &mut Vm) -> i32 {
     if &b[..3] == b"\xFF\x4F\xFF" {
         return 9;
     }
-    if &b[..3] == b"FOR" {
-        if n < 12 {
+    if &b[..3] == b"RIF" {
+        // RIFF: a short read or a non-WEBP form is unknown, with no fallbacks
+        if b.len() < 12 {
             return short(vm);
         }
         return if &b[8..12] == b"WEBP" {
@@ -4497,7 +4665,7 @@ fn get_image_type(b: &[u8], n: usize, input: &[u8], vm: &mut Vm) -> i32 {
             IMAGE_FILETYPE_UNKNOWN
         };
     }
-    if n < 4 {
+    if b.len() < 4 {
         return short(vm);
     }
     if &b[..4] == b"II\x2A\x00" {
@@ -4513,15 +4681,28 @@ fn get_image_type(b: &[u8], n: usize, input: &[u8], vm: &mut Vm) -> i32 {
         return 17;
     }
     // WBMP may be smaller than 12 bytes, so its read failure is deferred
-    if n < 12 {
-        return short(vm);
-    }
-    if &b[..12] == b"\x00\x00\x00\x0CjP  \r\n\x87\n" {
+    let twelve = b.len() >= 12;
+    if twelve && &b[..12] == b"\x00\x00\x00\x0CjP  \r\n\x87\n" {
         return 10;
     }
-    if &b[4..8] == b"ftyp" && (&b[8..12] == b"mif1" || &b[8..12] == b"heic" || &b[8..12] == b"heix")
+    if avif_identify(s, vm) {
+        return 19;
+    }
+    // after the AVIF check so an AVIF is not identified as HEIF (GH-20201)
+    if twelve
+        && &b[4..8] == b"ftyp"
+        && (&b[8..12] == b"mif1" || &b[8..12] == b"heic" || &b[8..12] == b"heix")
     {
         return IMAGE_FILETYPE_HEIF;
+    }
+    if wbmp_identify(s, vm) {
+        return 15;
+    }
+    if !twelve {
+        return short(vm);
+    }
+    if xbm_identify(s, vm) {
+        return 16;
     }
     IMAGE_FILETYPE_UNKNOWN
 }
