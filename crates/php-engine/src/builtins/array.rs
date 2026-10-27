@@ -1082,10 +1082,15 @@ fn sum_product(vm: &mut Vm, args: &[Zval], product: bool) -> Zval {
         // out to 0 (strings, resources) with a warning, for BC (array.c:6510)
         let v = match &v {
             Zval::Obj(o) => {
-                match crate::builtins::classes::object_do_operation_number(vm, o) {
-                    Some(crate::vm::ops::Num::Long(n)) => Zval::Long(n),
-                    Some(crate::vm::ops::Num::Double(n)) => Zval::Double(n),
-                    None => {
+                // Z_OBJ_HT cast_object(_IS_NUMBER), not the operator hook
+                match crate::builtins::classes::object_cast_number(
+                    vm,
+                    o,
+                    crate::builtins::classes::NumWant::Number,
+                ) {
+                    Some(Zval::Long(n)) => Zval::Long(n),
+                    Some(Zval::Double(n)) => Zval::Double(n),
+                    _ => {
                         // the cast raised a TypeError, which array_sum drops
                         vm.exception = None;
                         vm.warn(format!(

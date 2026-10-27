@@ -22,6 +22,7 @@ pub mod filter;
 pub mod filters;
 pub mod fs;
 pub mod funcs;
+pub mod gmp;
 pub mod hash;
 pub mod hashext;
 pub mod highlight;
@@ -222,6 +223,8 @@ pub struct ExtState {
     /// `EG(modified_ini_directives)`: the directives a runtime ini_set changed,
     /// with the value it had before it
     pub ini_modified_runtime: Vec<(ZStr, ZStr)>,
+    /// `GMPG(random_state)`: ext/gmp's own MT19937 stream
+    pub gmp_rand: gmp::RandState,
 }
 
 impl Default for ExtState {
@@ -285,6 +288,7 @@ impl Default for ExtState {
             session_scanner: url_scanner::Scanner::default(),
             session: session::SessionState::default(),
             ini_modified_runtime: Vec::new(),
+            gmp_rand: Default::default(),
         }
     }
 }
@@ -305,6 +309,7 @@ pub fn register(vm: &mut Vm) {
     let tables: &[&[(&str, BuiltinFn)]] = &[
         string::FUNCS,
         bcmath::FUNCS,
+        gmp::FUNCS,
         highlight::FUNCS,
         hash::FUNCS,
         hashext::FUNCS,
@@ -456,9 +461,32 @@ pub fn zpp_arg_override(
         {
             return Some(TypeDecl::simple(mask::MIXED));
         }
+        n if gmp_mpz_arg(name, n) => return Some(TypeDecl::simple(mask::MIXED)),
         _ => return None,
     };
     Some(TypeDecl::simple(m))
+}
+
+/// ext/gmp's `GMP_Z_PARAM_INTO_MPZ_PTR` parses `GMP|string|int` itself
+/// (gmp.c:163), including the null-to-int deprecation it produces.
+fn gmp_mpz_arg(name: &[u8], argno: usize) -> bool {
+    let (lo, hi) = match name {
+        b"gmp_add" | b"gmp_sub" | b"gmp_mul" | b"gmp_div_qr" | b"gmp_div_q" | b"gmp_div_r"
+        | b"gmp_div" | b"gmp_mod" | b"gmp_divexact" | b"gmp_gcd" | b"gmp_gcdext" | b"gmp_lcm"
+        | b"gmp_invert" | b"gmp_jacobi" | b"gmp_legendre" | b"gmp_kronecker" | b"gmp_cmp"
+        | b"gmp_and" | b"gmp_or" | b"gmp_xor" | b"gmp_hamdist" | b"gmp_random_range"
+        | b"gmp_powm" => (1, 2),
+        b"gmp_neg" | b"gmp_abs" | b"gmp_fact" | b"gmp_sqrt" | b"gmp_sqrtrem"
+        | b"gmp_perfect_square" | b"gmp_perfect_power" | b"gmp_sign" | b"gmp_random_seed"
+        | b"gmp_com" | b"gmp_popcount" | b"gmp_nextprime" => (1, 1),
+        b"gmp_root" | b"gmp_rootrem" | b"gmp_pow" | b"gmp_testbit" | b"gmp_scan0"
+        | b"gmp_scan1" | b"gmp_binomial" => (1, 1),
+        b"gmp_import" | b"gmp_export" => (1, 1),
+        b"gmp_intval" => (1, 1),
+        b"gmp_strval" | b"gmp_prob_prime" => (1, 1),
+        _ => return false,
+    };
+    (lo..=hi).contains(&argno)
 }
 
 /// Zend's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that

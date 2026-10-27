@@ -94,6 +94,19 @@ pub fn is_serializable_impl(ce: &ClassEntry) -> bool {
     ce.is_subclass_of_name(b"serializable")
 }
 
+/// `C:<len>:"<name>":<datalen>:{<payload>}` for a `ce->serialize` handler.
+fn ser_c_payload(buf: &mut Vec<u8>, name: &[u8], payload: &[u8]) {
+    buf.extend_from_slice(b"C:");
+    buf.extend_from_slice(name.len().to_string().as_bytes());
+    buf.extend_from_slice(b":\"");
+    buf.extend_from_slice(name);
+    buf.extend_from_slice(b"\":");
+    buf.extend_from_slice(payload.len().to_string().as_bytes());
+    buf.extend_from_slice(b":{");
+    buf.extend_from_slice(payload);
+    buf.push(b'}');
+}
+
 // =================================================================================================
 // serialize
 // =================================================================================================
@@ -342,15 +355,7 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
         };
         let ok = match &r {
             Some(Zval::Str(s)) if vm.exception.is_none() => {
-                buf.extend_from_slice(b"C:");
-                buf.extend_from_slice(ce.name.len().to_string().as_bytes());
-                buf.extend_from_slice(b":\"");
-                buf.extend_from_slice(&ce.name);
-                buf.extend_from_slice(b"\":");
-                buf.extend_from_slice(s.len().to_string().as_bytes());
-                buf.extend_from_slice(b":{");
-                buf.extend_from_slice(s);
-                buf.push(b'}');
+                ser_c_payload(buf, &ce.name, s);
                 true
             }
             Some(Zval::Null) => false,
@@ -372,6 +377,19 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
                 *x = -1;
             }
             buf.extend_from_slice(b"N;");
+        }
+        return;
+    }
+    // a native C unserializer (`ce->serialize`, like ext/gmp's)
+    if super::classes::has_c_serialize(&ce) {
+        match super::classes::c_serialize(vm, o) {
+            Some(payload) if vm.exception.is_none() => ser_c_payload(buf, &ce.name, &payload),
+            _ => {
+                if let Some(x) = st.borrow_mut().ht.get_mut(&(o.as_ptr() as usize)) {
+                    *x = -1;
+                }
+                buf.extend_from_slice(b"N;");
+            }
         }
         return;
     }
@@ -1605,7 +1623,10 @@ impl<'a> Parser<'a> {
         }
         *p += 2;
         let has_unserialize = !incomplete && ce.magic.unserialize.is_some();
-        if is_serializable_impl(&ce) && !has_unserialize {
+        // var_unserializer.re:1332: `ce->serialize != NULL && !has_unserialize`
+        let has_c_serialize = !incomplete
+            && (is_serializable_impl(&ce) || super::classes::has_c_serialize(&ce));
+        if has_c_serialize && !has_unserialize {
             vm.warn(format!(
                 "Erroneous data format for unserializing '{}'",
                 cname(&ce.name)
@@ -1649,7 +1670,7 @@ impl<'a> Parser<'a> {
             *p += datalen;
             return false;
         }
-        if !is_serializable_impl(ce) {
+        if !is_serializable_impl(ce) && !super::classes::has_c_serialize(ce) {
             vm.warn(format!("Class {} has no unserializer", cname(&ce.name)));
             let Some(o) = vm.instantiate(ce) else {
                 return false;
@@ -1660,9 +1681,14 @@ impl<'a> Parser<'a> {
                 return false;
             };
             rval.set(Zval::Obj(o.clone()));
-            let data = Zval::Str(ZStr::from_slice(&self.buf[*p..*p + datalen]));
+            let payload = &self.buf[*p..*p + datalen];
             if let Some(f) = ce.methods.get(b"unserialize".as_slice()).cloned() {
+                let data = Zval::Str(ZStr::from_slice(payload));
                 let _ = vm.call_method_func(o, f, vec![data]);
+            } else if let Some(r) = super::classes::c_unserialize(vm, &o, payload) {
+                if !r {
+                    return false;
+                }
             }
             if vm.exception.is_some() {
                 return false;
