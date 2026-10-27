@@ -486,19 +486,19 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     vm.value_error("Missing mode parameter for 'file'");
                     return Zval::Bool(false);
                 };
-                let (_readable, _writable, opts) = match crate::builtins::streams::parse_mode(&mode)
-                {
-                    Some(x) => x,
-                    None => {
-                        vm.warn(format!(
+                let (_readable, _writable, flags) =
+                    match crate::builtins::streams::parse_mode(&mode) {
+                        Some(x) => x,
+                        None => {
+                            vm.warn(format!(
                             "proc_open({}): failed to open stream: `{mode}' is not a valid mode",
                             path = String::from_utf8_lossy(&path),
                             mode = String::from_utf8_lossy(&mode)
                         ));
-                        return Zval::Bool(false);
-                    }
-                };
-                match opts.open(std::ffi::OsStr::from_bytes(&path)) {
+                            return Zval::Bool(false);
+                        }
+                    };
+                match crate::builtins::streams::open_flags(&path, flags) {
                     Ok(f) => ProcDesc::Raw(f.into()),
                     Err(e) => {
                         vm.warn(format!(
@@ -691,79 +691,91 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
 
-    // the parent pipe ends live on as stream resources; the childends were
-    // consumed by the child (proc_open.c:1501 closes any it still holds)
+    // proc_open.c:1501: the parent closes the childends it still holds, or a
+    // pipe never sees EOF once the child exits
+    let parent_ends: Vec<(usize, OwnedFd, bool)> = parent_ends
+        .into_iter()
+        .map(|(fd, end)| {
+            let child_reads = entries
+                .iter()
+                .any(|(f, d)| *f == fd && matches!(d, ProcDesc::Pipe(_, true)));
+            (fd, end, child_reads)
+        })
+        .collect();
+    entries.clear();
+
+    // the parent pipe ends live on as stream resources
     let mut pipe_ends: Vec<(usize, Zval)> = Vec::new();
-    for (fd, end) in parent_ends {
-        let child_reads = entries
-            .iter()
-            .any(|(f, d)| *f == fd && matches!(d, ProcDesc::Pipe(_, true)));
+    let mut pipe_res: Vec<Rc<Resource>> = Vec::new();
+    for (fd, end, child_reads) in parent_ends {
         let data = if child_reads {
             StreamData::PipeWrite(std::fs::File::from(end))
         } else {
             StreamData::PipeRead(std::fs::File::from(end))
         };
-        pipe_ends.push((
-            fd,
-            make_resource(
-                vm,
-                ResourceKind::Stream(Stream {
-                    data,
-                    path: ZStr::empty(),
-                    mode: ZStr::from(if child_reads { "w" } else { "r" }),
-                    readable: !child_reads,
-                    writable: child_reads,
-                    eof: false,
-                    position: 0,
-                    stream_type: "STDIO",
-                    wrapper_type: None,
-                    wrapper_data: None,
-                    rbuf: Vec::new(),
-                    dechunk: None,
-                    readpos: 0,
-                    writepos: 0,
-                    pending_read: None,
-                    buffered: false,
-                    context: None,
-                    persistent: false,
-                    read_filters: Vec::new(),
-                    write_filters: Vec::new(),
-                    chunk_size: crate::resource::CHUNK_SIZE,
-                }),
-            ),
-        ));
+        let z = make_resource(
+            vm,
+            ResourceKind::Stream(Stream {
+                data,
+                path: ZStr::empty(),
+                mode: ZStr::from(if child_reads { "w" } else { "r" }),
+                readable: !child_reads,
+                writable: child_reads,
+                eof: false,
+                position: 0,
+                stream_type: "STDIO",
+                wrapper_type: None,
+                wrapper_data: None,
+                rbuf: Vec::new(),
+                dechunk: None,
+                readpos: 0,
+                writepos: 0,
+                pending_read: None,
+                buffered: false,
+                context: None,
+                persistent: false,
+                read_filters: Vec::new(),
+                write_filters: Vec::new(),
+                chunk_size: crate::resource::CHUNK_SIZE,
+            }),
+        );
+        if let Zval::Resource(r) = &z {
+            pipe_res.push(r.clone());
+        }
+        pipe_ends.push((fd, z));
     }
     // socketpair parent ends and pty masters: mode "r+" (proc_open.c:1506)
     for (fd, end) in duplex {
-        pipe_ends.push((
-            fd,
-            make_resource(
-                vm,
-                ResourceKind::Stream(Stream {
-                    data: StreamData::Duplex(std::fs::File::from(end)),
-                    path: ZStr::empty(),
-                    mode: ZStr::from("r+"),
-                    readable: true,
-                    writable: true,
-                    eof: false,
-                    position: 0,
-                    stream_type: "STDIO",
-                    wrapper_type: None,
-                    wrapper_data: None,
-                    rbuf: Vec::new(),
-                    dechunk: None,
-                    readpos: 0,
-                    writepos: 0,
-                    pending_read: None,
-                    buffered: false,
-                    context: None,
-                    persistent: false,
-                    read_filters: Vec::new(),
-                    write_filters: Vec::new(),
-                    chunk_size: crate::resource::CHUNK_SIZE,
-                }),
-            ),
-        ));
+        let z = make_resource(
+            vm,
+            ResourceKind::Stream(Stream {
+                data: StreamData::Duplex(std::fs::File::from(end)),
+                path: ZStr::empty(),
+                mode: ZStr::from("r+"),
+                readable: true,
+                writable: true,
+                eof: false,
+                position: 0,
+                stream_type: "STDIO",
+                wrapper_type: None,
+                wrapper_data: None,
+                rbuf: Vec::new(),
+                dechunk: None,
+                readpos: 0,
+                writepos: 0,
+                pending_read: None,
+                buffered: false,
+                context: None,
+                persistent: false,
+                read_filters: Vec::new(),
+                write_filters: Vec::new(),
+                chunk_size: crate::resource::CHUNK_SIZE,
+            }),
+        );
+        if let Zval::Resource(r) = &z {
+            pipe_res.push(r.clone());
+        }
+        pipe_ends.push((fd, z));
     }
     // the original pty ends are dropped here, like proc_open.c:1573 closes
     // pty_master_fd/pty_slave_fd after the per-descriptor dups are taken
@@ -783,6 +795,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         ResourceKind::Process(ProcessData {
             child,
             command,
+            pipes: pipe_res,
             cached: false,
             running: true,
             signaled: false,
@@ -993,6 +1006,11 @@ fn proc_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     drop(p.child.stdin.take());
     drop(p.child.stdout.take());
     drop(p.child.stderr.take());
+    for r in std::mem::take(&mut p.pipes) {
+        if !r.is_closed() {
+            crate::builtins::streams::close_stream(vm, &r, false);
+        }
+    }
     match p.child.wait() {
         Ok(st) => {
             use std::os::unix::process::ExitStatusExt;

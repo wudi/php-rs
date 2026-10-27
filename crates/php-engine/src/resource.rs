@@ -589,6 +589,13 @@ impl Stream {
         }
     }
 
+    /// `php_userstreamop_closedir`.
+    pub fn user_dir_closedir(&mut self, vm: &mut Vm) {
+        if let StreamData::UserDir(us) = &mut self.data {
+            us.closedir(vm);
+        }
+    }
+
     /// Read up to `n` bytes. Returns None on a hard error.
     pub fn read_some(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
         self.read_impl(n.max(1), vm).ok()
@@ -1084,26 +1091,11 @@ impl Stream {
         if self.position < 0 {
             return None; // the last seek failed: php reports -1/false
         }
-        if matches!(
-            self.data,
-            StreamData::Net(_) | StreamData::User(_) | StreamData::Gz(_)
-        ) {
-            // no seek op to ask: streams.c tracks stream->position itself
-            return Some(self.position as u64);
-        }
-        if let StreamData::Memory {
-            pos, spill: None, ..
-        } = &self.data
-        {
-            // streams.c tracks position separately from memory.c's fpos
-            return Some(self.position as u64);
-        }
-        // read-ahead bytes are logically still unread
-        let unread = self.unread_bytes() as u64;
-        self.data
-            .stream_position()
-            .ok()
-            .map(|p| p.saturating_sub(unread))
+        // `_php_stream_tell` (streams.c:1379) returns stream->position, which
+        // read-ahead already excludes and which only moves by bytes handed
+        // back. It diverges from the fd offset for an O_APPEND write, where
+        // the kernel writes at EOF while position keeps counting.
+        Some(self.position as u64)
     }
 
     /// The OS descriptor behind a stream, when it has one (proc_open's
@@ -1273,6 +1265,9 @@ pub struct ContextData {
 pub struct ProcessData {
     pub child: std::process::Child,
     pub command: Vec<u8>,
+    /// `proc->pipes`: proc_close closes them before waiting, or the child
+    /// never sees EOF on its stdin (proc_open.c:288)
+    pub pipes: Vec<std::rc::Rc<Resource>>,
     pub cached: bool,
     pub running: bool,
     pub signaled: bool,
@@ -1338,6 +1333,13 @@ impl Resource {
             ResourceKind::Closed => "Unknown",
         }
     }
+}
+
+/// Take the next resource id without keeping it: Zend's `zend_list_insert`
+/// bumps `nNextFreeElement` even for a stream that is closed before PHP ever
+/// sees it, so every internal open burns one id (zend_list.c:36).
+pub fn burn_resource_id(vm: &mut Vm) {
+    vm.next_resource_id += 1;
 }
 
 /// Allocate a resource id and wrap it as a zval.

@@ -259,6 +259,12 @@ impl ZArray {
         self.index.is_none()
     }
 
+    /// Force hash mode: `unserialize()` can never produce a packed array
+    /// (var_unserializer.re calls `zend_hash_real_init_mixed`).
+    pub fn make_hash(&mut self) {
+        self.to_hash();
+    }
+
     // ---- lookup -----------------------------------------------------------
 
     #[inline]

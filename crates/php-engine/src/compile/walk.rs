@@ -288,6 +288,7 @@ const AUTO_GLOBALS: &[&[u8]] = &[
     b"_ENV",
     b"_REQUEST",
     b"_FILES",
+    b"_SESSION",
 ];
 
 pub fn is_auto_global(name: &[u8]) -> bool {

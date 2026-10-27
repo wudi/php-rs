@@ -300,12 +300,17 @@ pub struct Vm {
     pub out: std::io::BufWriter<output::Out>,
     /// bytes written to the real stdout so far
     pub headers_sent: bool,
+    /// `OG(flags) & PHP_OUTPUT_ACTIVATED`: module-startup writes go straight to
+    /// stdout without sending headers, so they do not set `headers_sent`
+    pub output_activated: bool,
     /// `SG(sapi_headers).headers`: pending header lines (CLI drops them)
     pub headers: Vec<Vec<u8>>,
     /// `SG(sapi_headers).http_response_code` (0 = none set)
     pub response_code: i64,
     /// `OG(output_start_filename)`/`lineno`: where output first reached the SAPI
     pub output_start: Option<(ZStr, u32)>,
+    /// `SG(callback_func)`: run by sapi_send_headers before `headers_sent`
+    pub header_callback: Option<Zval>,
     /// `SG(sapi_headers).mimetype`: the Content-Type set by header()
     pub mimetype: Option<ZStr>,
     /// `SG(sapi_headers).send_default_content_type`
@@ -335,10 +340,18 @@ pub struct Vm {
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
     pub ini: HashMap<ZStr, ZStr>,
+    /// the startup configuration hash (`PG(configuration_hash)`): what
+    /// `-d` and the ini file defined, which `get_cfg_var` reads. Runtime
+    /// `ini_set` does not touch it.
+    pub cfg: HashMap<ZStr, Zval>,
     pub precision: i32,
     pub serialize_precision: i32,
     pub main_file: ZStr,
     pub shutdown_functions: Vec<(Zval, Vec<Zval>)>,
+    /// `BG(user_tick_functions)`: (callback, bound args, `calling`)
+    pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
+    /// `EG(ticks_count)`
+    pub ticks_count: u32,
     /// `spl_autoload_functions`: the resolved handler, its object and the
     /// calling scope, all fixed when the loader was registered
     pub autoloaders: Vec<crate::builtins::classobj::Autoloader>,
@@ -349,6 +362,8 @@ pub struct Vm {
     /// return value handed back by a nested execute
     pub nested_ret: Zval,
     pub last_error: Option<(i64, String, ZStr, u32)>,
+    /// `EG(last_fatal_error_backtrace)`: the trace `error_get_last()` reports
+    pub last_fatal_trace: Option<ZArray>,
     /// `EG(error_handling)`: EH_THROW turns warnings into an exception of
     /// this class instead of reporting them (main.c:1368).
     pub error_throw: Option<&'static [u8]>,
@@ -454,9 +469,11 @@ impl Vm {
             ob_produced_output: false,
             out: std::io::BufWriter::with_capacity(1 << 16, output::Out::Stdout(std::io::stdout())),
             headers_sent: false,
+            output_activated: false,
             headers: Vec::new(),
             response_code: 0,
             output_start: None,
+            header_callback: None,
             mimetype: None,
             send_default_content_type: true,
             status_line: None,
@@ -474,15 +491,19 @@ impl Vm {
             included: HashSet::new(),
             included_order: Vec::new(),
             ini: HashMap::new(),
+            cfg: HashMap::new(),
             precision: 14,
             serialize_precision: -1,
             main_file: ZStr::empty(),
             shutdown_functions: Vec::new(),
+            tick_functions: Vec::new(),
+            ticks_count: 0,
             autoloaders: Vec::new(),
             autoload_extensions: None,
             autoloading: HashSet::new(),
             nested_ret: Zval::Null,
             last_error: None,
+            last_fatal_trace: None,
             error_throw: None,
             ref_prop: None,
             builtin_fns: HashMap::new(),
@@ -524,6 +545,15 @@ impl Vm {
             &mut [Zval::from("memory_limit"), Zval::from("128M")],
             true,
         );
+        // REGISTER_INI_ENTRIES also runs the stack handlers on their defaults,
+        // so `zend_call_stack_init` computes the limit even without `-d`
+        for k in ["zend.max_allowed_stack_size", "zend.reserved_stack_size"] {
+            let _ = crate::builtins::errfuncs::ini_set_impl(
+                &mut vm,
+                &mut [Zval::from(k), Zval::from("0")],
+                true,
+            );
+        }
         vm
     }
 
@@ -624,13 +654,20 @@ impl Vm {
             })
             .cloned();
         let (since, message, user) = match &entry {
-            Some(c) => {
-                let Some((since, message)) = crate::vm::classes::deprecation_suffix(&c.attrs)
-                else {
-                    return;
-                };
-                (since, message, !c.internal)
-            }
+            // stub constants are registered eagerly, so their attributes come
+            // from the stub table rather than the entry
+            Some(c) => match crate::vm::classes::deprecation_suffix(&c.attrs) {
+                Some((since, message)) => (since, message, !c.internal),
+                // the extension registered the constant without its
+                // #[Deprecated] attribute; the stub table still has it
+                None => {
+                    let Some((since, message)) = crate::builtins::stubs::deprecated_const(name)
+                    else {
+                        return;
+                    };
+                    (since.to_string(), message.to_string(), false)
+                }
+            },
             None => {
                 let Some((since, message)) = crate::builtins::stubs::deprecated_const(name) else {
                     return;
@@ -769,12 +806,20 @@ impl Vm {
     }
 
     /// The innermost user frame's file and line (`zend_get_executed_filename`).
+    /// After the main script returned its frame is still on the stack but Zend
+    /// cleared `EG(current_execute_data)`, so the walk finds nothing and
+    /// reports "[no active file]" (zend_execute_API.c:660).
     pub fn executed_location(&self) -> (ZStr, u32) {
-        match self.user_frame_idx() {
+        let idx = self
+            .frames
+            .iter()
+            .rposition(|f| f.is_user() && !(self.main_finished && f.flags & fflags::MAIN != 0));
+        match idx {
             Some(i) => {
                 let f = &self.frames[i];
                 (f.oa.as_ref().unwrap().filename.clone(), f.line())
             }
+            None if self.main_finished => (ZStr::from("[no active file]"), 0),
             None => (self.main_file.clone(), 0),
         }
     }
@@ -810,33 +855,72 @@ impl Vm {
 
     /// The frame of the calling user code when inside a builtin.
     pub fn caller_frame_idx(&self) -> usize {
+        match self.caller_frame() {
+            Some(fi) => fi,
+            None => self.frames.len() - 1,
+        }
+    }
+
+    /// `EX(prev_execute_data)`, skipping internal frames with no counterpart
+    /// in a Zend backtrace. `None` once the main script returned, when Zend has
+    /// cleared `EG(current_execute_data)`.
+    pub fn caller_frame(&self) -> Option<usize> {
         let n = self.frames.len();
         if n >= 2 && !self.frames[n - 1].is_user() {
-            n - 2
-        } else {
-            n - 1
+            let f = &self.frames[n - 2];
+            if !(self.main_finished && f.flags & fflags::MAIN != 0) {
+                return Some(n - 2);
+            }
+            return None;
+        }
+        Some(n - 1)
+    }
+
+    /// `EX(prev_execute_data) && (ZEND_CALL_INFO(ex) & ZEND_CALL_CODE)`:
+    /// whether the caller is a non-function frame: the main script, an
+    /// include/eval body or a closure's top level.
+    pub fn caller_is_code_frame(&self, fi: usize) -> bool {
+        let f = &self.frames[fi];
+        f.flags & fflags::MAIN != 0 || f.func.name.is_empty()
+    }
+
+    /// Where a name lives for frame `fi`: the owning frame and its CV slot, or
+    /// `None` for the frame's dynamic symbol table. An include/eval shares the
+    /// caller's symbol table (zend_execute.c:4513), so a name that is not one
+    /// of its own CVs resolves against the includer.
+    fn var_owner(&self, fi: usize, name: &[u8]) -> (usize, Option<u32>) {
+        let mut i = fi;
+        loop {
+            let f = &self.frames[i];
+            if let Some(oa) = &f.oa {
+                if let Some(s) = oa.var_index(name) {
+                    return (i, Some(s));
+                }
+            }
+            if f.flags & fflags::NESTED == 0 || i == 0 {
+                return (i, None);
+            }
+            i -= 1;
         }
     }
 
     /// Look up a variable of frame `fi` by name (no creation).
     pub fn var_get(&self, fi: usize, name: &[u8]) -> Option<Zval> {
+        let (fi, slot) = self.var_owner(fi, name);
         let f = &self.frames[fi];
-        if let Some(oa) = &f.oa {
-            if let Some(i) = oa.var_index(name) {
-                let v = &f.slots[i as usize];
-                return if v.is_undef() { None } else { Some(v.clone()) };
-            }
+        if let Some(i) = slot {
+            let v = &f.slots[i as usize];
+            return if v.is_undef() { None } else { Some(v.clone()) };
         }
         f.sym.as_ref().and_then(|s| s.get_str(name)).cloned()
     }
 
     /// Pointer to a variable slot of frame `fi`, creating it if needed.
     pub fn var_slot(&mut self, fi: usize, name: &[u8]) -> &mut Zval {
+        let (fi, slot) = self.var_owner(fi, name);
         let f = &mut self.frames[fi];
-        if let Some(oa) = &f.oa {
-            if let Some(i) = oa.var_index(name) {
-                return &mut f.slots[i as usize];
-            }
+        if let Some(i) = slot {
+            return &mut f.slots[i as usize];
         }
         let sym = f.sym.get_or_insert_with(|| Box::new(ZArray::new()));
         let k = crate::array::Key::Str(ZStr::from_slice(name));
@@ -845,12 +929,11 @@ impl Vm {
     }
 
     pub fn var_unset(&mut self, fi: usize, name: &[u8]) {
+        let (fi, slot) = self.var_owner(fi, name);
         let f = &mut self.frames[fi];
-        if let Some(oa) = &f.oa {
-            if let Some(i) = oa.var_index(name) {
-                f.slots[i as usize] = Zval::Undef;
-                return;
-            }
+        if let Some(i) = slot {
+            f.slots[i as usize] = Zval::Undef;
+            return;
         }
         if let Some(s) = &mut f.sym {
             s.remove(&crate::array::Key::Str(ZStr::from_slice(name)));
@@ -861,7 +944,13 @@ impl Vm {
     /// $GLOBALS): name => value (references preserved).
     pub fn frame_symbols(&self, fi: usize) -> ZArray {
         let f = &self.frames[fi];
-        let mut a = ZArray::new();
+        // an include/eval shares the includer's symbol table: its names come
+        // first, then the included file's own CVs
+        let mut a = if f.flags & fflags::NESTED != 0 && fi > 0 {
+            self.frame_symbols(fi - 1)
+        } else {
+            ZArray::new()
+        };
         // Zend's main symbol table is one hash: CVs and dynamic names share
         // its insertion order, so sort the merged entries by slot position
         // (CVs first, then `sym`) is what the frames do here.
@@ -994,6 +1083,12 @@ impl Vm {
                 // the engine's own footprint (compiler, stub tables, globals)
                 // is outside the counter, as Zend's persistent allocations are
                 crate::mem::calibrate();
+                // main.c:1898: php_output_activate() runs at request startup,
+                // before any module RINIT, so writes from here on send headers
+                self.output_activated = true;
+                // ext/session's RINIT runs after the superglobals exist and
+                // before the script starts (session.auto_start)
+                crate::builtins::session::rinit(self);
                 // zlib RINIT runs before main.c starts `output_handler`
                 self.start_zlib_output();
                 self.start_output_handler();
@@ -1398,6 +1493,15 @@ impl Vm {
             self.call_global_destructors();
         }
         self.ob_end_all();
+        // main.c:1999: extension RSHUTDOWN runs after the output buffers are gone
+        crate::builtins::session::rshutdown(self);
+        // php_output_deactivate() sends the headers even when the script
+        // produced no output, so a registered header callback still runs
+        // (main/output.c:181)
+        self.send_headers();
+        // main.c:2013: zend_deactivate() -> zend_ini_deactivate runs after the
+        // extensions' RSHUTDOWN
+        crate::builtins::errfuncs::ini_deactivate(self);
         // zend_shutdown_executor_values closes every resource in reverse
         // insertion order (zend_execute_API.c:277): a stream's write chain is
         // flushed and its user filters run their closing flush + onClose()
@@ -1456,6 +1560,33 @@ impl Vm {
         }
     }
 
+    /// The ZEND_TICKS handler (zend_vm_def.h:8028).
+    pub fn run_ticks(&mut self, ticks: u32) {
+        self.ticks_count += 1;
+        if self.ticks_count < ticks {
+            return;
+        }
+        self.ticks_count = 0;
+        let mut i = 0;
+        while i < self.tick_functions.len() {
+            if !self.tick_functions[i].2 {
+                self.tick_functions[i].2 = true;
+                let (cb, args) = (
+                    self.tick_functions[i].0.clone(),
+                    self.tick_functions[i].1.clone(),
+                );
+                self.call_value(&cb, args);
+                if let Some(t) = self.tick_functions.get_mut(i) {
+                    t.2 = false;
+                }
+                if self.exception.is_some() || self.exiting || self.bailout {
+                    return;
+                }
+            }
+            i += 1;
+        }
+    }
+
     /// `shutdown_destructors` + `zend_objects_store_call_destructors`.
     pub fn call_global_destructors(&mut self) {
         self.in_shutdown = true;
@@ -1503,23 +1634,22 @@ impl Vm {
                 }
             }
         }
-        // remaining objects in creation (handle) order
-        for o in crate::object::live_objects() {
-            if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0
-                && o.flags() & crate::object::oflags::NATIVE_DTOR != 0
-            {
-                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
-                self.native_dtor(&o);
-                if self.bailout {
-                    return;
+        // remaining objects in creation (handle) order. The sweep repeats
+        // because `objects->top` grows while it runs: an object a destructor
+        // creates is destructed by the same loop (zend_objects_API.c:46).
+        loop {
+            let mut ran = false;
+            for o in crate::object::live_objects() {
+                if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED != 0 {
+                    continue;
                 }
-                continue;
-            }
-            if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0 {
                 o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
-                // spl_filesystem_object_destroy_object: a non-default dtor_obj
-                // runs even without __destruct (it closes the stream)
-                if crate::builtins::spl_directory::is_fs(&o) {
+                ran = true;
+                if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
+                    self.native_dtor(&o);
+                } else if crate::builtins::spl_directory::is_fs(&o) {
+                    // spl_filesystem_object_destroy_object: a non-default dtor_obj
+                    // runs even without __destruct (it closes the stream)
                     crate::builtins::spl_directory::destroy_object(self, &o);
                 } else if let Some(d) = o.ce().magic.dtor.clone() {
                     self.call_destructor(&o, &d);
@@ -1527,6 +1657,9 @@ impl Vm {
                 if self.bailout {
                     return;
                 }
+            }
+            if !ran {
+                break;
             }
         }
         crate::object::set_no_dtors(true);
@@ -1681,9 +1814,11 @@ pub fn stack_limit(size: i64) -> usize {
     if size == -1 {
         return 0;
     }
+    // `zend_call_stack_get`: the real stack top, so the reserved size is a
+    // full reserve and not partly spent by the init frame
     let base = STACK_BASE.with(|b| {
         if b.get() == 0 {
-            b.set(stack_position());
+            b.set(stack_top());
         }
         b.get()
     });
@@ -1702,6 +1837,17 @@ pub fn stack_limit(size: i64) -> usize {
     below + reserved
 }
 
+/// `zend_fiber_stack_limit`: a fiber stack's own limit, `reserved` bytes
+/// above its bottom (`zend_fibers.c:338`).
+pub fn fiber_stack_limit(size: usize) -> usize {
+    let reserved = RESERVED.with(|r| match r.get() {
+        0 => 32 * 1024,
+        n => n,
+    });
+    // the caller sits at the top of the fiber stack
+    stack_position().saturating_sub(size) + reserved
+}
+
 /// `zend_call_stack_get`: the main thread's stack bounds.
 fn stack_size() -> usize {
     unsafe {
@@ -1712,6 +1858,18 @@ fn stack_size() -> usize {
         }
     }
     8 * 1024 * 1024
+}
+
+/// The stack top (`EG(call_stack).base`): the address the stack grows down
+/// from, so a `size` below it is the whole usable stack.
+fn stack_top() -> usize {
+    unsafe {
+        let top = libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize;
+        if top != 0 {
+            return top;
+        }
+    }
+    stack_position() + stack_size()
 }
 
 impl Vm {
@@ -1733,8 +1891,20 @@ impl Vm {
         true
     }
 
+    /// `zend_call_stack_overflowed(EG(stack_limit))`: the bare predicate, for
+    /// call sites that report exhaustion their own way (json sets
+    /// JSON_ERROR_DEPTH, var.c prints "nesting level too deep").
+    ///
+    /// The reserved size alone (32K by default) is too little for a Rust
+    /// frame's error path, so the check fires this much earlier; the message
+    /// still reports Zend's `stack_base - stack_limit`.
+    pub fn stack_overflowed(&self) -> bool {
+        const RUST_HEADROOM: usize = 128 * 1024;
+        self.stack_limit != 0 && stack_position() <= self.stack_limit.saturating_add(RUST_HEADROOM)
+    }
+
     pub fn stack_overflow(&mut self) -> bool {
-        if self.stack_limit != 0 && stack_position() <= self.stack_limit {
+        if self.stack_overflowed() {
             stack_size_error(self);
             true
         } else {

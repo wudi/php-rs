@@ -26,6 +26,12 @@ pub fn dtoa(f: f64, ndigit: Option<usize>) -> (bool, String, i32) {
 
 /// `zend_gcvt(value, precision, '.', exp_char)`; precision -1 = mode 0.
 pub fn gcvt(f: f64, precision: i32, exp_char: char) -> String {
+    gcvt_dp(f, precision, exp_char, b'.')
+}
+
+/// `zend_gcvt(value, precision, dec_point, exp_char)`; `dec_point` is the
+/// `LC_NUMERIC` radix only for `printf("%g")`/`"%G"`.
+pub fn gcvt_dp(f: f64, precision: i32, exp_char: char, dec_point: u8) -> String {
     if f.is_nan() {
         return "NAN".into();
     }
@@ -62,7 +68,7 @@ pub fn gcvt(f: f64, precision: i32, exp_char: char) -> String {
         };
         let b = digits.as_bytes();
         out.push(b[0] as char);
-        out.push('.');
+        out.push(dec_point as char);
         if b.len() == 1 {
             out.push('0');
         } else {
@@ -72,7 +78,8 @@ pub fn gcvt(f: f64, precision: i32, exp_char: char) -> String {
         out.push(esign);
         out.push_str(&e.to_string());
     } else if decpt < 0 {
-        out.push_str("0.");
+        out.push('0');
+        out.push(dec_point as char);
         for _ in 0..(-decpt) {
             out.push('0');
         }
@@ -92,7 +99,7 @@ pub fn gcvt(f: f64, precision: i32, exp_char: char) -> String {
             if decpt == 0 {
                 out.push('0');
             }
-            out.push('.');
+            out.push(dec_point as char);
             out.push_str(&digits[decpt as usize..]);
         }
     }

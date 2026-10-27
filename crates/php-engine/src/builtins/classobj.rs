@@ -204,6 +204,15 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             out.set(key, v.clone());
         }
     }
+    // DateInterval/DatePeriod install a `get_properties` handler that appends
+    // their native fields to the standard table
+    if let Some(a) = crate::builtins::datetime::object_vars_props(vm, &o) {
+        for (k, v) in a.iter() {
+            if out.get(k).is_none() {
+                out.set(k.clone(), v.clone());
+            }
+        }
+    }
     Zval::arr(out)
 }
 
@@ -604,14 +613,14 @@ impl Autoloader {
 fn resolve_autoloader(vm: &mut Vm, cb: &Zval) -> Option<Autoloader> {
     let fi = vm.user_frame_idx()?;
     // "self"/"parent"/"static" resolve at the registering scope; the ZPP
-    // is_callable() check already emitted the deprecation
+    // check suppresses the deprecation, so this conversion reports it
     let call = match cb.deref() {
         Zval::Arr(a) => match (
             a.get_int(0).map(|v| v.deref()),
             a.get_int(1).map(|v| v.deref()),
         ) {
             (Some(Zval::Str(c)), Some(Zval::Str(m))) => {
-                let ce = vm.callable_class_ex(&c, true)?;
+                let ce = vm.callable_class_ex(&c, false)?;
                 vm.static_call_for(fi, &ce, &m, None)?
             }
             _ => vm.callable_to_call(fi, cb, false)?,

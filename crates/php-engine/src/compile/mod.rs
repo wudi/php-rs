@@ -304,6 +304,8 @@ pub struct Compiler<'e> {
     /// the next statement is a direct child of the file's statement list and
     /// every earlier one is a declare (`zend_is_first_statement`)
     pub(crate) encoding_first: bool,
+    /// `FC(declarables).ticks`: emit a Ticks op after each statement
+    pub(crate) ticks: i64,
 }
 
 thread_local! {
@@ -387,6 +389,7 @@ impl<'e> Compiler<'e> {
             cur_class_props: Vec::new(),
             cur_method_abstract: false,
             encoding_first: false,
+            ticks: 0,
         }
     }
 
@@ -497,6 +500,12 @@ impl<'e> Compiler<'e> {
             if let Some(&i) = f.lit_map.get(&k) {
                 return Operand::Const(i);
             }
+            // a literal string is interned: it has no refcount even when
+            // several op arrays share it (Z_REFCOUNTED_P is false)
+            let v = match v {
+                Zval::Str(s) => Zval::Str(ZStr::interned(s.rc())),
+                v => v,
+            };
             let i = f.literals.len() as u32;
             f.literals.push(v);
             f.lit_map.insert(k, i);
@@ -534,6 +543,11 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn lookup_cv(&mut self, name: &[u8]) -> u32 {
+        // zend_compile_simple_var: a jit auto-global is created at the first
+        // reference, however the variable is used
+        if crate::compile::walk::is_auto_global(name) {
+            self.env.auto_global(name);
+        }
         let f = self.cur();
         if let Some(&i) = f.var_map.get(name) {
             return i;
@@ -601,7 +615,12 @@ impl<'e> Compiler<'e> {
             .vars
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.as_bytes() != b"GLOBALS" && walk::is_auto_global(v.as_bytes()))
+            .filter(|(_, v)| {
+                // $GLOBALS and $_SESSION are not CVs; they resolve through the global symbol table.
+                v.as_bytes() != b"GLOBALS"
+                    && v.as_bytes() != b"_SESSION"
+                    && walk::is_auto_global(v.as_bytes())
+            })
             .map(|(i, _)| i as u32)
             .collect();
         Ok(OpArray {
