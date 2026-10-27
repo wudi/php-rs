@@ -500,7 +500,7 @@ fn zip_status_sys(d: &ZipObj) -> i64 {
 pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
     let _ = vm;
     let n = name.as_bytes();
-    if o.ce().lcname.as_bytes() != b"ziparchive" {
+    if !o.ce().is_subclass_of_name(b"ziparchive") {
         return None;
     }
     match n {
@@ -551,7 +551,7 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
 /// `php_zip_write_property`: true when `name` is a read-only handler property
 /// (the caller turns that into the Error).
 pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
-    if o.ce().lcname.as_bytes() != b"ziparchive" {
+    if !o.ce().is_subclass_of_name(b"ziparchive") {
         return false;
     }
     if !matches!(
@@ -573,7 +573,7 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
 
 /// `php_zip_has_property` (`type`: 0 = isset, 1 = empty, 2 = property_exists).
 pub fn has_property(vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -> Option<bool> {
-    if o.ce().lcname.as_bytes() != b"ziparchive" {
+    if !o.ce().is_subclass_of_name(b"ziparchive") {
         return None;
     }
     if !matches!(
@@ -595,10 +595,13 @@ pub fn has_property(vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -> Option<b
 /// `php_zip_get_properties`: std props first, then the virtual handlers land
 /// in the table `var_dump`/`get_object_vars` read.
 pub fn object_properties(vm: &mut Vm, o: &ZObj, _for_debug: bool) -> Option<ZArray> {
-    if o.ce().lcname.as_bytes() != b"ziparchive" {
+    if !o.ce().is_subclass_of_name(b"ziparchive") {
         return None;
     }
-    let mut a = vm.object_std_props(o, _for_debug);
+    // php_zip_get_properties writes the handler values into the std props
+    // table in handler order, so they lead even for a subclass with real
+    // properties of its own
+    let mut a = ZArray::new();
     for n in [
         "lastId",
         "status",
@@ -610,6 +613,13 @@ pub fn object_properties(vm: &mut Vm, o: &ZObj, _for_debug: bool) -> Option<ZArr
         if let Some(v) = read_property(vm, o, &ZStr::from(n)) {
             a.set(Key::from(n), v);
         }
+    }
+    for (k, v) in vm.object_std_props(o, _for_debug).iter() {
+        if v.is_undef() {
+            // the stub's @readonly typed props are never backed
+            continue;
+        }
+        a.set(k.clone(), v.clone());
     }
     Some(a)
 }
@@ -2623,7 +2633,9 @@ impl ZipStream {
                 zip_error_fini(e);
                 s
             };
-            vm.warn(format!("Zip stream error: {msg}"));
+            // php_error_docref inside the op names the reading function
+            let fname = vm.current_function_name();
+            vm.warn(format!("{fname}(): Zip stream error: {msg}"));
             return None;
         }
         buf.truncate(got as usize);
@@ -2787,46 +2799,29 @@ fn res_kind<'a>(
     v: &'a Zval,
     want_dir: bool,
 ) -> Option<std::cell::Ref<'a, ResourceKind>> {
+    // zend_parse_parameters("r") + zend_fetch_resource both throw TypeError
+    // (zend_list.c:99); zend_list_close on the wrong kind throws as well
+    let name = vm.current_function_name();
+    let what = if want_dir {
+        "Zip Directory"
+    } else {
+        "Zip Entry"
+    };
     let Zval::Resource(r) = v else {
-        let name = vm.current_function_name();
-        vm.warn(format!(
-            "{name}(): supplied resource is not a valid {} resource",
-            if want_dir {
-                "Zip Directory"
-            } else {
-                "Zip Entry"
-            }
-        ));
+        vm.arg_type_error(
+            1,
+            &format!("must be of type resource, {} given", v.deref().value_name()),
+        );
         return None;
     };
-    if r.is_closed() {
-        let name = vm.current_function_name();
-        vm.warn(format!(
-            "{name}(): supplied resource is not a valid {} resource",
-            if want_dir {
-                "Zip Directory"
-            } else {
-                "Zip Entry"
-            }
+    let kind = r.kind.borrow();
+    if matches!(&*kind, ResourceKind::ZipDir(_)) != want_dir || r.is_closed() {
+        vm.type_error(format!(
+            "{name}(): supplied resource is not a valid {what} resource"
         ));
         return None;
     }
-    let kind = r.kind.borrow();
-    match (&*kind, want_dir) {
-        (ResourceKind::ZipDir(_), true) | (ResourceKind::ZipEntry(_), false) => Some(kind),
-        _ => {
-            let name = vm.current_function_name();
-            vm.warn(format!(
-                "{name}(): supplied resource is not a valid {} resource",
-                if want_dir {
-                    "Zip Directory"
-                } else {
-                    "Zip Entry"
-                }
-            ));
-            None
-        }
-    }
+    Some(kind)
 }
 
 fn zip_open_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {

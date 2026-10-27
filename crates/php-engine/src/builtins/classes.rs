@@ -304,6 +304,9 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
 pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
     super::datetime::period_write_error(vm, o, name);
+    // php_zip_get_property_ptr_ptr: a handler property has no ptr, so a
+    // compound/by-ref write reaches the read-only error before the typed slot
+    super::zip::write_property(vm, o, name);
     None
 }
 
