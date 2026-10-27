@@ -1426,7 +1426,8 @@ fn zip_glob(vm: &mut Vm, pattern: &[u8], flags: i64, out: &mut ZArray) -> i64 {
         return -1;
     }
     const ONLYDIR: i64 = 1 << 30;
-    const AVAILABLE: i64 = 1 | (1 << 10) | (1 << 3) | (1 << 2) | (1 << 4) | (1 << 5);
+    // PHP_GLOB_AVAILABLE_FLAGS = BRACE|MARK|NOSORT|NOCHECK|NOESCAPE|ERR|ONLYDIR
+    const AVAILABLE: i64 = 128 | 8 | 32 | 16 | 4096 | 4 | 1073741824;
     if AVAILABLE & flags != flags {
         vm.warn(
             "ZipArchive::addGlob(): At least one of the passed flags is invalid or not supported on this platform",

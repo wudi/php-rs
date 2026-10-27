@@ -1324,7 +1324,36 @@ impl Vm {
                 return false;
             }
         }
-        // named-arg gaps: defaults
+        // named-arg gaps + defaults past the passed args: a defaulted param
+        // beyond args.len() must be filled too (zend_vm callers of
+        // ZEND_INIT_FUNC with defaults; addFromString's FL_OVERWRITE hid this
+        // as ER_EXISTS before)
+        for i in 0..nparams.min(required.max(n)) {
+            if i >= self.frames[idx].args.len() {
+                let p = &func.params[i];
+                match &p.default {
+                    Some(d) => {
+                        let d = d.clone();
+                        let Some(v) = self.eval_const_expr(&d, None, None) else {
+                            return false;
+                        };
+                        self.frames[idx].args.push(v);
+                    }
+                    None => {
+                        self.throw_error(
+                            "ArgumentCountError",
+                            format!(
+                                "{}(): Argument #{} (${}) not passed",
+                                fname(),
+                                i + 1,
+                                p.name.to_string_lossy()
+                            ),
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
         for i in 0..n.min(nparams) {
             if self.frames[idx].args[i].is_undef() {
                 let p = &func.params[i];
