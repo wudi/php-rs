@@ -320,22 +320,26 @@ fn bc_divmod(a: &Bc, b: &Bc, scale: usize) -> Option<(Bc, Bc)> {
     if b.is_zero() {
         return None;
     }
-    // quotient like bc_divide with scale 0
-    let num = a.mag.clone() * BigInt::from(10u32).pow(b.scale as u32);
-    let den = b.mag.clone() * BigInt::from(10u32).pow(a.scale as u32);
+    // quotient: |a|/|b| truncated toward zero (scale 0, like bc_divide(…,0))
+    let num = &a.mag * BigInt::from(10u32).pow(b.scale as u32);
+    let den = &b.mag * BigInt::from(10u32).pow(a.scale as u32);
     let q = num / den;
     let qneg = !q.is_zero() && (a.neg != b.neg);
     let quot = if q.is_zero() { Bc::zero(0) } else { Bc { mag: q.clone(), scale: 0, neg: qneg } };
-    // remainder: num1 − quot·num2, exact at rscale
+    // remainder: num1 − quot·num2, exact at rscale (libbcmath computes it via
+    // bc_multiply/bc_sub at rscale; the product may carry more fraction digits
+    // than rscale, which the subtraction handles by aligning grids)
     let rscale = a.scale.max(b.scale + scale);
-    let prod = &q * b.mag.clone();
-    // q was computed on the 10^-(a.scale+b.scale) grid; quot·num2 at grid rscale
-    let prod = prod * BigInt::from(10u32).pow(rscale.saturating_sub(a.scale + b.scale) as u32);
-    let a_at = a.mag.clone() * BigInt::from(10u32).pow((rscale - a.scale) as u32);
-    let r = a_at - prod;
+    let grid = rscale.max(a.scale + b.scale);
+    // num1 − quot·num2 with signs on the common grid; q is the true quotient
+    let signed_q = if qneg { -&q } else { q.clone() };
+    let signed_b = if b.neg { -&b.mag } else { b.mag.clone() };
+    let prod = signed_q * signed_b * BigInt::from(10u32).pow((grid - b.scale) as u32);
+    let signed_a = if a.neg { -&a.mag } else { a.mag.clone() };
+    let r = signed_a * BigInt::from(10u32).pow((grid - a.scale) as u32) - prod;
     let rneg = r.sign() == Sign::Minus;
     let r = if rneg { -r } else { r };
-    let (r, rs) = truncate(r, rscale, scale.min(rscale));
+    let (r, rs) = truncate(r, grid, scale.min(rscale));
     let rem = if r.is_zero() {
         Bc::zero(0)
     } else {
