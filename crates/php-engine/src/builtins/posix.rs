@@ -801,6 +801,9 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("posix_mkfifo", mkfifo),
     ("posix_mknod", mknod),
     ("posix_access", access),
+    // macOS libc has no eaccess() (config.m4's AC_CHECK_FUNCS failed on the
+    // reference build), so posix_eaccess does not exist there
+    #[cfg(not(target_os = "macos"))]
     ("posix_eaccess", eaccess),
     ("posix_getgrnam", getgrnam),
     ("posix_getgrgid", getgrgid),
