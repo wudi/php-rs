@@ -361,7 +361,11 @@ impl Vm {
                                 .collect::<Vec<_>>()
                                 .join("&"),
                         };
-                        need = if bits.is_empty() { cn } else { format!("{bits}|{cn}") };
+                        need = if bits.is_empty() {
+                            cn
+                        } else {
+                            format!("{bits}|{cn}")
+                        };
                     }
                     let ab = crate::types::mask::ARRAY | crate::types::mask::OBJECT;
                     if internal && t.classes.is_empty() && t.mask & !crate::types::mask::NULL == ab

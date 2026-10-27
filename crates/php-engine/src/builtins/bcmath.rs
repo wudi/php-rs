@@ -10,13 +10,13 @@ use num_bigint::{BigInt, Sign};
 use num_traits::Zero;
 
 use crate::array::{Key, ZArray};
-use crate::class::{cflags, ClassEntry};
+use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-use super::{arg, has_arg, BuiltinClass};
+use super::{BuiltinClass, arg, has_arg};
 
 // ---- the number ---------------------------------------------------------------------------
 
@@ -33,13 +33,25 @@ const I32_MAX: i64 = i32::MAX as i64;
 
 impl Bc {
     fn zero(scale: usize) -> Bc {
-        Bc { mag: BigInt::zero(), scale, neg: false }
+        Bc {
+            mag: BigInt::zero(),
+            scale,
+            neg: false,
+        }
     }
     fn one() -> Bc {
-        Bc { mag: 1.into(), scale: 0, neg: false }
+        Bc {
+            mag: 1.into(),
+            scale: 0,
+            neg: false,
+        }
     }
     fn from_long(l: i64) -> Bc {
-        Bc { mag: (l.unsigned_abs() as u64).into(), scale: 0, neg: l < 0 }
+        Bc {
+            mag: (l.unsigned_abs() as u64).into(),
+            scale: 0,
+            neg: l < 0,
+        }
     }
 
     /// digits before the decimal point (`n_len`, ≥ 1)
@@ -55,10 +67,11 @@ impl Bc {
     fn is_zero_for_scale(&self, scale: usize) -> bool {
         let s = scale.min(self.scale);
         let m = (&self.mag).clone();
-        m < BigInt::from(10u32).pow(if self.scale > s { (self.scale - s) as u32 } else { 0 })
-    }
-    fn scaled(&self) -> BigInt {
-        self.mag.clone()
+        m < BigInt::from(10u32).pow(if self.scale > s {
+            (self.scale - s) as u32
+        } else {
+            0
+        })
     }
 
     /// value × 10^extra (adding `extra` fraction digits)
@@ -68,9 +81,6 @@ impl Bc {
         } else {
             self.mag.clone() * BigInt::from(10u32).pow(extra as u32)
         }
-    }
-    fn from_scaled(mag: BigInt, scale: usize, neg: bool) -> Bc {
-        Bc { mag, scale, neg }
     }
 
     /// `_bc_do_compare(use_sign=false)`: compare magnitudes truncated at
@@ -217,7 +227,14 @@ fn str2num(s: &[u8], scale: usize, auto_scale: bool) -> Option<(Bc, usize)> {
         mag = mag * 10 + (c - b'0') as u32;
     }
     let nz = !mag.is_zero();
-    Some((Bc { mag, scale: str_scale, neg: neg && nz }, full_scale))
+    Some((
+        Bc {
+            mag,
+            scale: str_scale,
+            neg: neg && nz,
+        },
+        full_scale,
+    ))
 }
 
 fn parse_str(s: &ZStr) -> Option<(Bc, usize)> {
@@ -246,7 +263,11 @@ fn bc_add(a: &Bc, b: &Bc, scale_min: usize) -> Bc {
         (true, false) => sub_mag(&y, &x, a.neg, s),
     };
     let nz = !mag.is_zero();
-    Bc { mag, scale: s, neg: neg && nz }
+    Bc {
+        mag,
+        scale: s,
+        neg: neg && nz,
+    }
 }
 
 /// signed (x - y) where x is magnitude of the positive side
@@ -263,7 +284,11 @@ fn bc_mul(a: &Bc, b: &Bc, scale: usize) -> Bc {
     let full = a.scale + b.scale;
     let (mag, s) = truncate(mag, full, prod_scale);
     let nz = !mag.is_zero();
-    Bc { mag, scale: s, neg: nz && (a.neg != b.neg) }
+    Bc {
+        mag,
+        scale: s,
+        neg: nz && (a.neg != b.neg),
+    }
 }
 
 /// keep `keep` of the last `full` digits of `mag`
@@ -309,7 +334,15 @@ fn bc_divmod(a: &Bc, b: &Bc, scale: usize) -> Option<(Bc, Bc)> {
     let den = &b.mag * BigInt::from(10u32).pow(a.scale as u32);
     let q = num / den;
     let qneg = !q.is_zero() && (a.neg != b.neg);
-    let quot = if q.is_zero() { Bc::zero(0) } else { Bc { mag: q.clone(), scale: 0, neg: qneg } };
+    let quot = if q.is_zero() {
+        Bc::zero(0)
+    } else {
+        Bc {
+            mag: q.clone(),
+            scale: 0,
+            neg: qneg,
+        }
+    };
     // remainder: num1 − quot·num2, exact at rscale (libbcmath computes it via
     // bc_multiply/bc_sub at rscale; the product may carry more fraction digits
     // than rscale, which the subtraction handles by aligning grids)
@@ -327,7 +360,11 @@ fn bc_divmod(a: &Bc, b: &Bc, scale: usize) -> Option<(Bc, Bc)> {
     let rem = if r.is_zero() {
         Bc::zero(0)
     } else {
-        Bc { mag: r, scale: rs, neg: rneg }
+        Bc {
+            mag: r,
+            scale: rs,
+            neg: rneg,
+        }
     };
     Some((quot, rem))
 }
@@ -338,7 +375,6 @@ fn bc_mod(a: &Bc, b: &Bc, scale: usize) -> Option<Bc> {
 
 #[derive(PartialEq, Clone, Copy)]
 enum RaiseStatus {
-    Ok,
     DivZero,
     Overflow,
 }
@@ -385,11 +421,14 @@ fn bc_raise(a: &Bc, exponent: i64, scale: usize) -> Result<Bc, RaiseStatus> {
     // 1/power keeps that sign (bc_divide(1, power) preserves x's sign)
     let neg = !pow.is_zero() && a.neg && exp % 2 == 1;
     let nz = !pow.is_zero();
-    Ok(Bc { mag: pow, scale: pow_scale, neg: neg && nz })
+    Ok(Bc {
+        mag: pow,
+        scale: pow_scale,
+        neg: neg && nz,
+    })
 }
 
 enum RaiseModStatus {
-    Ok,
     BaseFrac,
     ExpoFrac,
     ExpoNeg,
@@ -471,7 +510,6 @@ const ROUND_HALF_ODD: i64 = 4;
 const ROUND_CEILING: i64 = 5;
 const ROUND_FLOOR: i64 = 6;
 const ROUND_TOWARD_ZERO: i64 = 7;
-const ROUND_AWAY_FROM_ZERO: i64 = 8;
 
 /// `bc_round`: returns (number, result scale).
 fn bc_round(a: &Bc, precision: i64, mode: i64) -> (Bc, usize) {
@@ -519,7 +557,14 @@ fn bc_round(a: &Bc, precision: i64, mode: i64) -> (Bc, usize) {
         for _ in 0..(-precision) {
             m *= 10;
         }
-        return (Bc { mag: m, scale: 0, neg }, 0);
+        return (
+            Bc {
+                mag: m,
+                scale: 0,
+                neg,
+            },
+            0,
+        );
     }
 
     // pads with zeros at the end if necessary
@@ -529,7 +574,14 @@ fn bc_round(a: &Bc, precision: i64, mode: i64) -> (Bc, usize) {
             mag *= 10;
         }
         let neg = a.neg && !mag.is_zero();
-        return (Bc { mag, scale: precision as usize, neg }, precision as usize);
+        return (
+            Bc {
+                mag,
+                scale: precision as usize,
+                neg,
+            },
+            precision as usize,
+        );
     }
 
     // rounded_len = n_len + precision; 0 means rounding 50 to 100 or 0
@@ -556,9 +608,7 @@ fn bc_round(a: &Bc, precision: i64, mode: i64) -> (Bc, usize) {
                 match mode {
                     // half-even: up unless the last kept digit is even;
                     // half-odd: up unless the last kept digit is odd
-                    ROUND_HALF_EVEN => {
-                        rounded_len != 0 && (digit(rounded_len - 1) - b'0') % 2 == 1
-                    }
+                    ROUND_HALF_EVEN => rounded_len != 0 && (digit(rounded_len - 1) - b'0') % 2 == 1,
                     ROUND_HALF_ODD => {
                         !(rounded_len != 0 && (digit(rounded_len - 1) - b'0') % 2 == 1)
                     }
@@ -605,9 +655,23 @@ fn bc_round(a: &Bc, precision: i64, mode: i64) -> (Bc, usize) {
     // check_zero: a zero result keeps the caller-visible scale (only the sign
     // and n_scale are cleared); num2str pads back to it.
     if mag.is_zero() {
-        return (Bc { mag, scale, neg: false }, scale);
+        return (
+            Bc {
+                mag,
+                scale,
+                neg: false,
+            },
+            scale,
+        );
     }
-    (Bc { mag, scale, neg: a.neg }, scale)
+    (
+        Bc {
+            mag,
+            scale,
+            neg: a.neg,
+        },
+        scale,
+    )
 }
 /// `bc_sqrt`: Newton's method with libbcmath's cscale ramp.
 fn bc_sqrt(a: &Bc, scale: usize) -> Option<Bc> {
@@ -622,8 +686,16 @@ fn bc_sqrt(a: &Bc, scale: usize) -> Option<Bc> {
     }
     let rscale = scale.max(a.scale);
     let mut guess_scale;
-    let two = Bc { mag: 2.into(), scale: 0, neg: false };
-    let half = Bc { mag: 5.into(), scale: 1, neg: false };
+    let two = Bc {
+        mag: 2.into(),
+        scale: 0,
+        neg: false,
+    };
+    let half = Bc {
+        mag: 5.into(),
+        scale: 1,
+        neg: false,
+    };
     let mut guess;
     if a.cmp(&Bc::one(), a.scale) < 0 {
         // between 0 and 1
@@ -632,7 +704,11 @@ fn bc_sqrt(a: &Bc, scale: usize) -> Option<Bc> {
     } else {
         // initial guess 10^(n_len/2)
         let e = a.n_len() / 2;
-        guess = Bc { mag: BigInt::from(10u32).pow(e as u32), scale: 0, neg: false };
+        guess = Bc {
+            mag: BigInt::from(10u32).pow(e as u32),
+            scale: 0,
+            neg: false,
+        };
         guess_scale = 3;
     }
     loop {
@@ -697,8 +773,15 @@ fn vm_scale(vm: &Vm) -> i64 {
 
 // ---- the functions ------------------------------------------------------------------------
 
-fn simple_binop(vm: &mut Vm, args: &mut [Zval], f: fn(&Bc, &Bc, usize) -> Option<Bc>, argno: usize) -> Zval {
-    let Some(scale) = get_scale(vm, args, 2, argno) else { return Zval::Null };
+fn simple_binop(
+    vm: &mut Vm,
+    args: &mut [Zval],
+    f: fn(&Bc, &Bc, usize) -> Option<Bc>,
+    argno: usize,
+) -> Zval {
+    let Some(scale) = get_scale(vm, args, 2, argno) else {
+        return Zval::Null;
+    };
     let Some((a, _)) = parse_str(&arg_str(&arg(args, 0))) else {
         vm.arg_value_error(1, "is not well-formed");
         return Zval::Null;
@@ -729,7 +812,9 @@ fn bcdiv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     simple_binop(vm, args, bc_div, 3)
 }
 fn bcmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(scale) = get_scale(vm, args, 2, 3) else { return Zval::Null };
+    let Some(scale) = get_scale(vm, args, 2, 3) else {
+        return Zval::Null;
+    };
     let Some((a, _)) = parse_str(&arg_str(&arg(args, 0))) else {
         vm.arg_value_error(1, "is not well-formed");
         return Zval::Null;
@@ -748,7 +833,9 @@ fn bcmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 fn bcdivmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(scale) = get_scale(vm, args, 2, 3) else { return Zval::Null };
+    let Some(scale) = get_scale(vm, args, 2, 3) else {
+        return Zval::Null;
+    };
     let Some((a, _)) = parse_str(&arg_str(&arg(args, 0))) else {
         vm.arg_value_error(1, "is not well-formed");
         return Zval::Null;
@@ -790,7 +877,9 @@ fn exponent_long(vm: &mut Vm, e: &Bc, argno: usize) -> Option<i64> {
 }
 
 fn bcpow(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(scale) = get_scale(vm, args, 2, 3) else { return Zval::Null };
+    let Some(scale) = get_scale(vm, args, 2, 3) else {
+        return Zval::Null;
+    };
     let Some((a, _)) = parse_str(&arg_str(&arg(args, 0))) else {
         vm.arg_value_error(1, "is not well-formed");
         return Zval::Null;
@@ -799,7 +888,9 @@ fn bcpow(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "is not well-formed");
         return Zval::Null;
     };
-    let Some(exponent) = exponent_long(vm, &e, 2) else { return Zval::Null };
+    let Some(exponent) = exponent_long(vm, &e, 2) else {
+        return Zval::Null;
+    };
     match bc_raise(&a, exponent, scale) {
         Ok(r) => zstr(&r, scale),
         Err(RaiseStatus::DivZero) => {
@@ -810,12 +901,13 @@ fn bcpow(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             vm.arg_value_error(2, "exponent is too large, the number of digits overflowed");
             Zval::Null
         }
-        Err(_) => Zval::Null,
     }
 }
 
 fn bcpowmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(scale) = get_scale(vm, args, 3, 4) else { return Zval::Null };
+    let Some(scale) = get_scale(vm, args, 3, 4) else {
+        return Zval::Null;
+    };
     let Some((a, _)) = parse_str(&arg_str(&arg(args, 0))) else {
         vm.arg_value_error(1, "is not well-formed");
         return Zval::Null;
@@ -846,7 +938,7 @@ fn bcpowmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             vm.arg_value_error(3, "cannot have a fractional part");
             Zval::Null
         }
-        Err(RaiseModStatus::ModZero) | Err(RaiseModStatus::Ok) => {
+        Err(RaiseModStatus::ModZero) => {
             vm.throw_error("DivisionByZeroError", "Modulo by zero");
             Zval::Null
         }
@@ -854,7 +946,9 @@ fn bcpowmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn bcsqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(scale) = get_scale(vm, args, 1, 2) else { return Zval::Null };
+    let Some(scale) = get_scale(vm, args, 1, 2) else {
+        return Zval::Null;
+    };
     let Some((a, _)) = parse_str(&arg_str(&arg(args, 0))) else {
         vm.arg_value_error(1, "is not well-formed");
         return Zval::Null;
@@ -869,14 +963,14 @@ fn bcsqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn bccomp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(scale) = get_scale(vm, args, 2, 3) else { return Zval::Null };
-    let Some(a) = str2num(&arg_str(&arg(args, 0)).as_bytes(), scale, false)
-    else {
+    let Some(scale) = get_scale(vm, args, 2, 3) else {
+        return Zval::Null;
+    };
+    let Some(a) = str2num(&arg_str(&arg(args, 0)).as_bytes(), scale, false) else {
         vm.arg_value_error(1, "is not well-formed");
         return Zval::Null;
     };
-    let Some(b) = str2num(&arg_str(&arg(args, 1)).as_bytes(), scale, false)
-    else {
+    let Some(b) = str2num(&arg_str(&arg(args, 1)).as_bytes(), scale, false) else {
         vm.arg_value_error(2, "is not well-formed");
         return Zval::Null;
     };
@@ -898,7 +992,11 @@ fn floor_ceil(vm: &mut Vm, args: &mut [Zval], is_floor: bool) -> Zval {
 }
 
 fn bcround(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let precision = if has_arg(args, 1) { crate::vm::ops::to_long(&arg(args, 1)) } else { 0 };
+    let precision = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        0
+    };
     if precision > I32_MAX || precision < i64::MIN + 1 {
         vm.arg_value_error(2, "must be between -9223372036854775808 and 2147483647");
         return Zval::Null;
@@ -927,7 +1025,8 @@ fn bcscale(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             vm.arg_value_error(1, "must be between 0 and 2147483647");
             return Zval::Null;
         }
-        vm.ini.insert(ZStr::from("bcmath.scale"), ZStr::from(l.to_string()));
+        vm.ini
+            .insert(ZStr::from("bcmath.scale"), ZStr::from(l.to_string()));
     }
     Zval::Long(old)
 }
@@ -939,30 +1038,33 @@ struct NumData {
     scale: usize,
 }
 
-fn is_number(o: &ZObj) -> bool {
-    o.ce().lcname.as_bytes() == b"bmath\\number" || o.ce().lcname.as_bytes() == b"number"
-        && o.ce().name.as_bytes() == b"BcMath\\Number"
-}
-
 fn is_bcmath_number(o: &ZObj) -> bool {
     o.ce().lcname.as_bytes() == b"bcmath\\number"
 }
 
 fn number_create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
-    Extra::Native(Box::new(NumData { num: None, scale: 1 }))
+    Extra::Native(Box::new(NumData {
+        num: None,
+        scale: 1,
+    }))
 }
 
 pub fn number_clone(o: &ZObj) -> Option<Extra> {
     if !is_bcmath_number(o) {
         return None;
     }
-    Some(o.native(|d: &mut NumData| Extra::Native(Box::new(NumData {
-        num: d.num.clone(),
-        scale: d.scale,
-    }))).unwrap_or(Extra::None))
+    Some(
+        o.native(|d: &mut NumData| {
+            Extra::Native(Box::new(NumData {
+                num: d.num.clone(),
+                scale: d.scale,
+            }))
+        })
+        .unwrap_or(Extra::None),
+    )
 }
 
-fn value_str(vm: &Vm, o: &ZObj) -> ZStr {
+fn value_str(_vm: &Vm, o: &ZObj) -> ZStr {
     o.native(|d: &mut NumData| match &d.num {
         Some(n) => ZStr::new(num2str(n, d.scale)),
         None => ZStr::from("0"),
@@ -995,7 +1097,12 @@ pub fn number_read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, _is: bool) -> Op
     }
 }
 
-pub fn number_write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+pub fn number_write_property(
+    vm: &mut Vm,
+    o: &ZObj,
+    name: &ZStr,
+    _v: &Zval,
+) -> Option<Option<Zval>> {
     if !is_bcmath_number(o) {
         return None;
     }
@@ -1106,7 +1213,11 @@ const EXPAND_SCALE: usize = 10;
 
 /// `bcmath_number_add_internal` / `_sub_internal` / `_mul_internal`.
 fn auto_add_sub_mul(a: &Bc, b: &Bc, a_fs: usize, b_fs: usize, op: u8) -> Bc {
-    let scale = if op == b'*' { a_fs + b_fs } else { a_fs.max(b_fs) };
+    let scale = if op == b'*' {
+        a_fs + b_fs
+    } else {
+        a_fs.max(b_fs)
+    };
     let mut r = match op {
         b'*' => bc_mul(a, b, scale),
         b'-' => bc_sub(a, b, scale),
@@ -1124,7 +1235,9 @@ fn strip_trailing(r: &mut Bc) {
     if r.scale == 0 {
         return;
     }
-    while r.scale > 0 && r.mag.is_zero() || (!r.mag.is_zero() && (&r.mag % 10u32).is_zero() && r.scale > 0) {
+    while r.scale > 0 && r.mag.is_zero()
+        || (!r.mag.is_zero() && (&r.mag % 10u32).is_zero() && r.scale > 0)
+    {
         r.scale -= 1;
         r.mag = &r.mag / 10;
     }
@@ -1180,17 +1293,15 @@ fn pow_internal(
                 return Err(PowErr::TooLarge);
             }
         }
-        if e.neg {
-            -(v as i64)
-        } else {
-            v as i64
-        }
+        if e.neg { -(v as i64) } else { v as i64 }
     };
     let mut scale = explicit;
     let mut expand = false;
     if auto {
         if exponent > 0 {
-            scale = a_fs.checked_mul(exponent as usize).ok_or(PowErr::Overflow)?;
+            scale = a_fs
+                .checked_mul(exponent as usize)
+                .ok_or(PowErr::Overflow)?;
             if scale < a_fs {
                 return Err(PowErr::Overflow);
             }
@@ -1227,7 +1338,6 @@ fn new_number(vm: &mut Vm, n: Bc, scale: usize) -> Option<Zval> {
 /// `bcmath_number_do_operation`.
 pub fn do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval) -> Option<Zval> {
     use crate::opcode::Opcode;
-    use crate::zval::Ty;
     match code {
         Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Mod | Opcode::Pow => {}
         _ => return None,
@@ -1338,7 +1448,13 @@ pub fn number_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
 
 /// `BCMATH_PARAM_NUMBER_OR_STR_OR_LONG`: the argument must be Number|string|int
 /// (weak coercion for floats/bools); errors with Zend's message otherwise.
-fn method_operand(vm: &mut Vm, args: &[Zval], i: usize, argno: usize, pname: &str) -> Option<(Bc, usize)> {
+fn method_operand(
+    vm: &mut Vm,
+    args: &[Zval],
+    i: usize,
+    argno: usize,
+    pname: &str,
+) -> Option<(Bc, usize)> {
     if !has_arg(args, i) {
         return None;
     }
@@ -1433,30 +1549,51 @@ fn method_scale(vm: &mut Vm, args: &[Zval], i: usize, argno: usize) -> Option<(u
             Some((l as usize, false))
         }
         _ => {
-            vm.arg_type_error(argno, &format!("must be of type ?int, {} given", v.value_name()));
+            vm.arg_type_error(
+                argno,
+                &format!("must be of type ?int, {} given", v.value_name()),
+            );
             None
         }
     }
 }
 
-fn num_this(vm: &mut Vm) -> Option<Bc> {
-    let o = vm.this()?;
-    Some(number_bc(&o))
-}
-
 fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Zval {
     use crate::opcode::Opcode;
-    let Some((n, nfs)) = method_operand(vm, args, 0, 1, if matches!(code, Opcode::Pow) { "exponent" } else { "num" }) else {
+    let Some((n, nfs)) = method_operand(
+        vm,
+        args,
+        0,
+        1,
+        if matches!(code, Opcode::Pow) {
+            "exponent"
+        } else {
+            "num"
+        },
+    ) else {
         return Zval::Null;
     };
-    let Some((scale, is_null)) = method_scale(vm, args, 1, 2) else { return Zval::Null };
-    let Some(this) = vm.this() else { return Zval::Null };
+    let Some((scale, is_null)) = method_scale(vm, args, 1, 2) else {
+        return Zval::Null;
+    };
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
     let a = number_bc(&this);
     let afs = number_scale(&this);
     let res: Option<(Bc, usize)> = match code {
-        Opcode::Add => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'+'), if is_null { afs.max(nfs) } else { scale })),
-        Opcode::Sub => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'-'), if is_null { afs.max(nfs) } else { scale })),
-        Opcode::Mul => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'*'), if is_null { afs + nfs } else { scale })),
+        Opcode::Add => Some((
+            auto_add_sub_mul(&a, &n, afs, nfs, b'+'),
+            if is_null { afs.max(nfs) } else { scale },
+        )),
+        Opcode::Sub => Some((
+            auto_add_sub_mul(&a, &n, afs, nfs, b'-'),
+            if is_null { afs.max(nfs) } else { scale },
+        )),
+        Opcode::Mul => Some((
+            auto_add_sub_mul(&a, &n, afs, nfs, b'*'),
+            if is_null { afs + nfs } else { scale },
+        )),
         Opcode::Div => {
             if is_null {
                 auto_div(&a, &n, afs)
@@ -1477,9 +1614,10 @@ fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Z
                     PowErr::DivZero => {
                         vm.throw_error("DivisionByZeroError", "Negative power of zero")
                     }
-                    PowErr::Overflow => {
-                        vm.arg_value_error(1, "exponent is too large, the number of digits overflowed")
-                    }
+                    PowErr::Overflow => vm.arg_value_error(
+                        1,
+                        "exponent is too large, the number of digits overflowed",
+                    ),
                 }
                 return Zval::Null;
             }
@@ -1502,7 +1640,11 @@ fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Z
     let (r, rs) = match code {
         Opcode::Add | Opcode::Sub | Opcode::Mul if !is_null => {
             let (mag, s) = truncate(r.mag, r.scale, scale.min(r.scale));
-            let mut r = Bc { mag, scale: s, neg: r.neg };
+            let mut r = Bc {
+                mag,
+                scale: s,
+                neg: r.neg,
+            };
             if r.is_zero() {
                 r.neg = false;
             }
@@ -1538,17 +1680,27 @@ fn number_pow(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn number_divmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((n, nfs)) = method_operand(vm, args, 0, 1, "num") else { return Zval::Null };
-    let Some((scale, is_null)) = method_scale(vm, args, 1, 2) else { return Zval::Null };
-    let Some(this) = vm.this() else { return Zval::Null };
+    let Some((n, nfs)) = method_operand(vm, args, 0, 1, "num") else {
+        return Zval::Null;
+    };
+    let Some((scale, is_null)) = method_scale(vm, args, 1, 2) else {
+        return Zval::Null;
+    };
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
     let a = number_bc(&this);
     let scale = if is_null { afs_max(&this, nfs) } else { scale };
     match bc_divmod(&a, &n, scale) {
         Some((mut q, mut r)) => {
             strip_trailing(&mut q);
             strip_trailing(&mut r);
-            let Some(qv) = new_number(vm, q, 0) else { return Zval::Null };
-            let Some(rv) = new_number(vm, r, scale) else { return Zval::Null };
+            let Some(qv) = new_number(vm, q, 0) else {
+                return Zval::Null;
+            };
+            let Some(rv) = new_number(vm, r, scale) else {
+                return Zval::Null;
+            };
             let mut arr = ZArray::new();
             arr.set(Key::Int(0), qv);
             arr.set(Key::Int(1), rv);
@@ -1566,10 +1718,18 @@ fn afs_max(this: &ZObj, nfs: usize) -> usize {
 }
 
 fn number_powmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((e, _)) = method_operand(vm, args, 0, 1, "exponent") else { return Zval::Null };
-    let Some((m, _)) = method_operand(vm, args, 1, 2, "modulus") else { return Zval::Null };
-    let Some((scale, _is_null)) = method_scale(vm, args, 2, 3) else { return Zval::Null };
-    let Some(this) = vm.this() else { return Zval::Null };
+    let Some((e, _)) = method_operand(vm, args, 0, 1, "exponent") else {
+        return Zval::Null;
+    };
+    let Some((m, _)) = method_operand(vm, args, 1, 2, "modulus") else {
+        return Zval::Null;
+    };
+    let Some((scale, _is_null)) = method_scale(vm, args, 2, 3) else {
+        return Zval::Null;
+    };
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
     let a = number_bc(&this);
     match bc_raisemod(&a, &e, &m, scale) {
         Ok(mut r) => {
@@ -1595,7 +1755,7 @@ fn number_powmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             vm.arg_value_error(2, "cannot have a fractional part");
             Zval::Null
         }
-        Err(RaiseModStatus::ModZero) | Err(RaiseModStatus::Ok) => {
+        Err(RaiseModStatus::ModZero) => {
             vm.throw_error("DivisionByZeroError", "Modulo by zero");
             Zval::Null
         }
@@ -1603,15 +1763,27 @@ fn number_powmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn number_sqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((scale, is_null)) = method_scale(vm, args, 0, 1) else { return Zval::Null };
-    let Some(this) = vm.this() else { return Zval::Null };
+    let Some((scale, is_null)) = method_scale(vm, args, 0, 1) else {
+        return Zval::Null;
+    };
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
     let a = number_bc(&this);
     // auto scale: intern->scale + BC_MATH_NUMBER_EXPAND_SCALE
-    let scale = if is_null { number_scale(&this) + EXPAND_SCALE } else { scale };
+    let scale = if is_null {
+        number_scale(&this) + EXPAND_SCALE
+    } else {
+        scale
+    };
     match bc_sqrt(&a, scale) {
         Some(r) => {
             let (mag, s) = truncate(r.mag, r.scale, scale.min(r.scale));
-            let mut r = Bc { mag, scale: s, neg: r.neg };
+            let mut r = Bc {
+                mag,
+                scale: s,
+                neg: r.neg,
+            };
             if r.is_zero() {
                 r.neg = false;
             }
@@ -1635,9 +1807,15 @@ fn number_sqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn number_compare_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((n, _)) = method_operand(vm, args, 0, 1, "num") else { return Zval::Null };
-    let Some((scale, is_null)) = method_scale(vm, args, 1, 2) else { return Zval::Null };
-    let Some(this) = vm.this() else { return Zval::Null };
+    let Some((n, _)) = method_operand(vm, args, 0, 1, "num") else {
+        return Zval::Null;
+    };
+    let Some((scale, is_null)) = method_scale(vm, args, 1, 2) else {
+        return Zval::Null;
+    };
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
     let a = number_bc(&this);
     let scale = if is_null { a.scale.max(n.scale) } else { scale };
     Zval::Long(a.cmp(&n, scale) as i64)
@@ -1650,7 +1828,9 @@ fn number_ceil(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     floor_ceil_method(vm, false)
 }
 fn floor_ceil_method(vm: &mut Vm, is_floor: bool) -> Zval {
-    let Some(this) = vm.this() else { return Zval::Null };
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
     let a = number_bc(&this);
     let r = bc_floor_ceil(&a, is_floor);
     match new_number(vm, r, 0) {
@@ -1660,7 +1840,11 @@ fn floor_ceil_method(vm: &mut Vm, is_floor: bool) -> Zval {
 }
 
 fn number_round(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let precision = if has_arg(args, 0) { crate::vm::ops::to_long(&arg(args, 0)) } else { 0 };
+    let precision = if has_arg(args, 0) {
+        crate::vm::ops::to_long(&arg(args, 0))
+    } else {
+        0
+    };
     if precision > I32_MAX || precision < i64::MIN + 1 {
         vm.arg_value_error(1, "must be between -9223372036854775808 and 2147483647");
         return Zval::Null;
@@ -1673,7 +1857,9 @@ fn number_round(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         ROUND_HALF_UP
     };
-    let Some(this) = vm.this() else { return Zval::Null };
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
     let a = number_bc(&this);
     let (mut r, rs) = bc_round(&a, precision, mode);
     strip_trailing(&mut r);
@@ -1684,12 +1870,16 @@ fn number_round(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn number_tostring(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(this) = vm.this() else { return Zval::Null };
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
     Zval::Str(value_str(vm, &this))
 }
 
 fn number_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(this) = vm.this() else { return Zval::Null };
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
     let mut a = ZArray::new();
     a.set(Key::from("value"), Zval::Str(value_str(vm, &this)));
     Zval::arr(a)
@@ -1698,7 +1888,10 @@ fn number_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 fn number_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let fail = |vm: &mut Vm| -> Zval {
         // zend_throw_exception_ex(NULL, ...): the base Exception class
-        vm.throw_error("Exception", "Invalid serialization data for BcMath\\Number object");
+        vm.throw_error(
+            "Exception",
+            "Invalid serialization data for BcMath\\Number object",
+        );
         Zval::Null
     };
     let arr = match arg(args, 0) {
@@ -1706,12 +1899,18 @@ fn number_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         _ => return fail(vm),
     };
     let v = arr.get_str(b"value").map(|v| v.deref());
-    let Some(Zval::Str(s)) = v else { return fail(vm) };
+    let Some(Zval::Str(s)) = v else {
+        return fail(vm);
+    };
     if s.as_bytes().is_empty() {
         return fail(vm);
     }
-    let Some(this) = vm.this() else { return Zval::Null };
-    let init = this.native(|d: &mut NumData| d.num.is_some()).unwrap_or(false);
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
+    let init = this
+        .native(|d: &mut NumData| d.num.is_some())
+        .unwrap_or(false);
     if init {
         vm.plain_error("Cannot modify readonly property BcMath\\Number::$value");
         return Zval::Null;
@@ -1732,8 +1931,12 @@ fn number_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn number_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(this) = vm.this() else { return Zval::Null };
-    let init = this.native(|d: &mut NumData| d.num.is_some()).unwrap_or(false);
+    let Some(this) = vm.this() else {
+        return Zval::Null;
+    };
+    let init = this
+        .native(|d: &mut NumData| d.num.is_some())
+        .unwrap_or(false);
     if init {
         vm.plain_error("Cannot modify readonly property BcMath\\Number::$value");
         return Zval::Null;

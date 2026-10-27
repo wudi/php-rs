@@ -399,7 +399,12 @@ pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
 }
 
 /// BcMath\Number participates in `+ - * / % **` via bcmath's own rules.
-pub fn object_do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval) -> Option<Zval> {
+pub fn object_do_operation(
+    vm: &mut Vm,
+    code: crate::opcode::Opcode,
+    a: &Zval,
+    b: &Zval,
+) -> Option<Zval> {
     super::bcmath::do_operation(vm, code, a, b)
 }
 
