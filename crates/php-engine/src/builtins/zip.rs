@@ -2662,25 +2662,26 @@ impl ZipStream {
     /// entry after a `#`.
     pub fn stat(&self, path: &[u8]) -> Option<ZipStat> {
         let hash = path.iter().position(|&c| c == b'#')?;
-        let mut p = path;
-        if p.len() >= 6 && p[..6].eq_ignore_ascii_case(b"zip://") {
-            p = &p[6..];
-        }
+        let p = if path.len() >= 6 && path[..6].eq_ignore_ascii_case(b"zip://") {
+            &path[6..]
+        } else {
+            path
+        };
+        // `hash` indexes the original path; p dropped the scheme
+        let hash = hash - (path.len() - p.len());
         let fragment = &p[hash + 1..];
-        let file = &p[..path.len().wrapping_sub(path.len() - hash)];
-        let _ = file;
-        let fname = b'#';
-        let _ = fname;
         let dir = &p[..hash];
         if dir.len() >= MAXPATHLEN {
             return None;
         }
-        let za = unsafe { zip_open(cstr(dir).as_ptr(), ZIP_CREATE, std::ptr::null_mut()) };
+        let cd = cstr(dir);
+        let za = unsafe { zip_open(cd.as_ptr(), ZIP_CREATE, std::ptr::null_mut()) };
         if za.is_null() {
             return None;
         }
         let mut sb: zip_stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe { zip_stat(za, cstr(fragment).as_ptr(), ZIP_FL_NOCASE, &mut sb) };
+        let cf = cstr(fragment);
+        let rc = unsafe { zip_stat(za, cf.as_ptr(), ZIP_FL_NOCASE, &mut sb) };
         unsafe { zip_close(za) };
         if rc != 0 {
             return None;
@@ -2711,17 +2712,20 @@ pub fn open_zip_url(
     let Some(hash) = path.iter().position(|&c| c == b'#') else {
         return None;
     };
-    let mut p = path;
-    if p.len() >= 6 && p[..6].eq_ignore_ascii_case(b"zip://") {
-        p = &p[6..];
-    }
+    let p = if path.len() >= 6 && path[..6].eq_ignore_ascii_case(b"zip://") {
+        &path[6..]
+    } else {
+        path
+    };
+    // `hash` indexes the original path; p dropped the scheme
+    let hash = hash - (path.len() - p.len());
     let fragment = &p[hash + 1..];
-    if mode.first() != Some(&b'r') || p.len() >= MAXPATHLEN {
+    if fragment.is_empty() || mode.first() != Some(&b'r') || p.len() >= MAXPATHLEN {
         return None;
     }
-    let dir = &p[..p.len() - (p.len() - hash)];
-    let dir = &dir[..dir.len().min(hash)];
-    let za = unsafe { zip_open(cstr(dir).as_ptr(), ZIP_CREATE, std::ptr::null_mut()) };
+    let dir = &p[..hash];
+    let cd = cstr(dir);
+    let za = unsafe { zip_open(cd.as_ptr(), ZIP_CREATE, std::ptr::null_mut()) };
     if za.is_null() {
         return None;
     }
@@ -2738,7 +2742,8 @@ pub fn open_zip_url(
             _ => vm.warn("Can't set zip password"),
         }
     }
-    let zf = unsafe { zip_fopen(za, cstr(fragment).as_ptr(), 0) };
+    let cf = cstr(fragment);
+    let zf = unsafe { zip_fopen(za, cf.as_ptr(), 0) };
     if zf.is_null() {
         unsafe { zip_close(za) };
         return None;
