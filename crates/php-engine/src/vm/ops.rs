@@ -803,7 +803,19 @@ impl Vm {
                     return Undef;
                 }
                 match code {
-                    Opcode::Add => self.arith(code, "+", a, b),
+                    Opcode::Add => {
+                        // array union (zend_binary_op_add)
+                        if let (Arr(x), Arr(y)) = (a.deref(), b.deref()) {
+                            let mut r = (*x).clone();
+                            for (k, v) in y.iter() {
+                                if !r.contains_key(k) {
+                                    r.set(k.clone(), v.clone());
+                                }
+                            }
+                            return Zval::arr(r);
+                        }
+                        self.arith(code, "+", a, b)
+                    }
                     Opcode::Sub => self.arith(code, "-", a, b),
                     Opcode::Mul => self.arith(code, "*", a, b),
                     Opcode::Div => self.arith(code, "/", a, b),

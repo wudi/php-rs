@@ -316,6 +316,8 @@ fn ini_module(n: &[u8]) -> &'static str {
     } else if prefix(b"session.") && !prefix(b"session.trans_sid_") {
         // session.trans_sid_tags/hosts are ext/standard's entries
         "session"
+    } else if prefix(b"bcmath.") {
+        "bcmath"
     } else {
         "standard"
     }
@@ -368,6 +370,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "mbstring",
                 "syslog",
                 "zend opcache",
+                "bcmath",
             ];
             let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
             if !known.contains(&name.as_str()) {
@@ -398,7 +401,18 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         if details {
             let mut o = ZArray::new();
-            o.set(Key::from("global_value"), val.clone());
+            // global_value is `orig_value`: the startup configuration hash
+            // (what -d/php.ini set); ini_set only moves local_value
+            let global = match vm.cfg.get(n.as_slice()) {
+                Some(Zval::Str(s)) => Zval::Str(s.clone()),
+                Some(Zval::Long(l)) => Zval::from(l.to_string()),
+                Some(Zval::Bool(b)) => Zval::from(if *b { "1" } else { "" }),
+                _ => match ini_default(&n) {
+                    Some(d) => Zval::from(d),
+                    None => val.clone(),
+                },
+            };
+            o.set(Key::from("global_value"), global);
             o.set(Key::from("local_value"), val);
             // ext/session's own flags: the rest are PHP_INI_ALL
             let access = if n.starts_with(b"session.") {
