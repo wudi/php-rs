@@ -73,27 +73,17 @@ impl Bc {
         Bc { mag, scale, neg }
     }
 
-    /// `_bc_do_compare(use_sign=false)`: compare magnitudes truncated at `scale`.
+    /// `_bc_do_compare(use_sign=false)`: compare magnitudes truncated at
+    /// `scale` fraction digits (both on the 10^-scale grid).
     fn cmp_mag(&self, other: &Bc, scale: usize) -> std::cmp::Ordering {
-        let e1 = self.scale.min(scale);
-        let e2 = other.scale.min(scale);
-        let a = self.with_extra(e2);
-        let b = other.with_extra(e1);
-        // both were multiplied to a common 10^-scale grid
-        let (a, b) = match (scale + self.scale - e1).cmp(&(scale + other.scale - e2)) {
-            std::cmp::Ordering::Greater => {
-                let f = (scale + self.scale - e1) - (scale + other.scale - e2);
-                let b = b * BigInt::from(10u32).pow(f as u32);
-                (a, b)
+        let to_grid = |n: &Bc| {
+            if n.scale > scale {
+                &n.mag / BigInt::from(10u32).pow((n.scale - scale) as u32)
+            } else {
+                n.mag.clone() * BigInt::from(10u32).pow((scale - n.scale) as u32)
             }
-            std::cmp::Ordering::Less => {
-                let f = (scale + other.scale - e2) - (scale + self.scale - e1);
-                let a = a * BigInt::from(10u32).pow(f as u32);
-                (a, b)
-            }
-            _ => (a, b),
         };
-        a.cmp(&b)
+        to_grid(self).cmp(&to_grid(other))
     }
 
     /// `bc_compare` (`_bc_do_compare`, use_sign=true).
@@ -1418,7 +1408,7 @@ fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Z
         Opcode::Sub => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'-'), if is_null { afs.max(nfs) } else { scale })),
         Opcode::Mul => Some((auto_add_sub_mul(&a, &n, afs, nfs, b'*'), if is_null { afs + nfs } else { scale })),
         Opcode::Div => auto_div(&a, &n, afs),
-        Opcode::Mod => auto_mod(&a, &n, afs, nfs).map(|r| (r, 0)),
+        Opcode::Mod => auto_mod(&a, &n, afs, nfs).map(|r| (r, afs.max(nfs))),
         Opcode::Pow => match auto_pow(&a, &n, afs) {
             Ok((r, s)) => Some((r, s)),
             Err(()) => {
