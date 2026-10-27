@@ -832,6 +832,7 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("ERA_D_FMT", ConstVal::Int(46)),
     ("ERA_D_T_FMT", ConstVal::Int(47)),
     ("ERA_T_FMT", ConstVal::Int(48)),
+    ("EXIF_USE_MBSTRING", ConstVal::Int(1)),
     ("EXTR_IF_EXISTS", ConstVal::Int(6)),
     ("EXTR_OVERWRITE", ConstVal::Int(0)),
     ("EXTR_PREFIX_ALL", ConstVal::Int(3)),

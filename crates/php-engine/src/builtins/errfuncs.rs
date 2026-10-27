@@ -318,6 +318,8 @@ fn ini_module(n: &[u8]) -> &'static str {
         "session"
     } else if prefix(b"bcmath.") {
         "bcmath"
+    } else if prefix(b"exif.") {
+        "exif"
     } else {
         "standard"
     }
@@ -335,8 +337,9 @@ fn ini_names(vm: &Vm) -> Vec<Vec<u8>> {
             names.push(k);
         }
     }
-    // ext/session registers its own table (session.rs INI_DEFAULTS)
+    // ext/session and ext/exif register their own tables
     let extra: Vec<Vec<u8>> = crate::builtins::session::ini_names()
+        .chain(crate::builtins::exif::ini_names())
         .map(|n| n.as_bytes().to_vec())
         .filter(|n| !names.contains(n))
         .collect();
@@ -368,6 +371,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "zlib",
                 "session",
                 "mbstring",
+                "exif",
                 "syslog",
                 "zend opcache",
                 "bcmath",
@@ -542,6 +546,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
         .map(|(_, v)| *v);
     // session's own table holds the directives this one only lists a few of
     hit.or_else(|| crate::builtins::session::ini_default(n))
+        .or_else(|| crate::builtins::exif::ini_default(n))
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
@@ -1106,6 +1111,10 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         if !crate::builtins::session::ini_handler(vm, &n, vs.as_bytes(), startup) {
             return Zval::Bool(false);
         }
+    }
+    // ext/exif's OnUpdateEncode/OnUpdateDecode reject an unusable encoding
+    if n.starts_with(b"exif.") && !crate::builtins::exif::ini_handler(vm, &n, vs.as_bytes()) {
+        return Zval::Bool(false);
     }
     match n.as_slice() {
         // OnUpdateSessionTags/OnUpdateSessionHosts (url_scanner_ex.re:102-161):
@@ -1766,9 +1775,9 @@ pub(crate) fn apache_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
-        // the zlib module registers PHP_VERSION as its version
+        // the zlib and exif modules register PHP_VERSION as their version
         let ext = _vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-        if ext == b"zlib" || ext == b"bz2" || ext == b"pcntl" {
+        if ext == b"zlib" || ext == b"bz2" || ext == b"pcntl" || ext == b"exif" {
             return Zval::from(super::constants::PHP_VERSION);
         }
         if ext == b"zip" {
@@ -2240,6 +2249,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"bz2"
             | b"pcntl"
             | b"zip"
+            | b"exif"
     ))
 }
 
@@ -2261,6 +2271,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "bz2",
             "pcntl",
             "zip",
+            "exif",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2293,6 +2304,7 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             "bz2",
             "pcntl",
             "zip",
+            "exif",
         ]
         .iter()
         .any(|e| e.as_bytes() == n);

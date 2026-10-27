@@ -17,6 +17,7 @@ pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
 pub mod exec;
+pub mod exif;
 pub mod fiber;
 pub mod filter;
 pub mod filters;
@@ -361,6 +362,7 @@ pub fn register(vm: &mut Vm) {
         posix::FUNCS,
         pcntl::FUNCS,
         zip::FUNCS,
+        exif::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -375,6 +377,7 @@ pub fn register(vm: &mut Vm) {
     mbregex::register(vm);
     zlib::register(vm);
     session::register(vm);
+    exif::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.
