@@ -1327,8 +1327,8 @@ impl Vm {
         // named-arg gaps + defaults past the passed args: a defaulted param
         // beyond args.len() must be filled too (zend_vm callers of
         // ZEND_INIT_FUNC with defaults; addFromString's FL_OVERWRITE hid this
-        // as ER_EXISTS before)
-        for i in 0..nparams.min(required.max(n)) {
+        // as ER_EXISTS before). invoke/invokeArgs parse their own args.
+        for i in 0..(if own_zpp { 0 } else { nparams.min(required.max(n)) }) {
             if i >= self.frames[idx].args.len() {
                 let p = &func.params[i];
                 match &p.default {
