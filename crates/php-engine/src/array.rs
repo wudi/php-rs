@@ -193,6 +193,11 @@ impl Drop for ZArray {
     fn drop(&mut self) {
         use crate::zval::Zval as Z;
         use std::rc::Rc;
+        // no nested table: the default glue is one frame deep, so skip the
+        // stack allocation (the common case)
+        if !self.data.iter().any(|b| matches!(b.val, Z::Arr(_))) {
+            return;
+        }
         let mut stack: Vec<std::vec::IntoIter<Bucket>> =
             vec![std::mem::take(&mut self.data).into_iter()];
         while let Some(it) = stack.last_mut() {
