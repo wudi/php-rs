@@ -165,9 +165,7 @@ impl BzHandle {
         let msg = if msg.is_null() {
             Vec::new()
         } else {
-            unsafe { std::ffi::CStr::from_ptr(msg) }
-                .to_bytes()
-                .to_vec()
+            unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes().to_vec()
         };
         (errnum as i64, msg)
     }

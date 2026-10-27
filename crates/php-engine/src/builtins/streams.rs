@@ -1620,7 +1620,8 @@ pub(crate) fn close_stream(
             ResourceKind::Stream(s) => s.write_filters.clone(),
             _ => return,
         };
-        let out = super::filters::flush_chain(vm, &filters, super::filters::PSFS_FLAG_FLUSH_CLOSE, false);
+        let out =
+            super::filters::flush_chain(vm, &filters, super::filters::PSFS_FLAG_FLUSH_CLOSE, false);
         if let Some(out) = out {
             if let Some(mut s) = crate::resource::stream_of_resource(vm, r) {
                 s.absorb_flush(super::filters::Chain::Write, &out, vm);
@@ -2467,7 +2468,8 @@ fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // streamsfuncs.c:1316 flushes with finish=1 (PSFS_FLAG_FLUSH_CLOSE); the
     // bytes it emits go to the read buffer or the stream
     let rest = super::filters::downstream(&filter);
-    let Some(out) = super::filters::flush_chain(vm, &rest, super::filters::PSFS_FLAG_FLUSH_CLOSE, true)
+    let Some(out) =
+        super::filters::flush_chain(vm, &rest, super::filters::PSFS_FLAG_FLUSH_CLOSE, true)
     else {
         vm.warn("stream_filter_remove(): Unable to flush filter, not removing");
         return Zval::Bool(false);
