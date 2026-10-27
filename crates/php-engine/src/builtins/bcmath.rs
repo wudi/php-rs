@@ -1244,7 +1244,9 @@ pub fn do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval
     let mut coerce = |v: &Zval, left: bool| -> Option<Option<(Bc, usize)>> {
         match v.deref() {
             Zval::Obj(_) | Zval::Long(_) | Zval::Str(_) => {
-                parse_operand(vm, v, None, left).map(Some)
+                // a malformed string raises here ("Left/Right string operand
+                // cannot be converted to BcMath\Number")
+                parse_operand(vm, v, Some(0), left).map(Some)
             }
             Zval::Double(d) => {
                 if d == d.trunc() && d.is_finite() && d >= i64::MIN as f64 && d <= i64::MAX as f64 {
