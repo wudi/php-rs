@@ -1824,6 +1824,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
             || ext == b"xml"
             || ext == b"uri"
             || ext == b"sqlite3"
+            || ext == b"sodium"
         {
             return Zval::from(super::constants::PHP_VERSION);
         }
@@ -2306,6 +2307,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"openssl"
             | b"calendar"
             | b"readline"
+            | b"sodium"
     ))
 }
 
@@ -2334,6 +2336,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "openssl",
             "calendar",
             "readline",
+            "sodium",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2370,9 +2373,11 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
-    if n == b"readline" || n == b"calendar" {
+    if n == b"readline" || n == b"calendar" || n == b"sodium" {
         let funcs = if n == b"calendar" {
             super::calendar::FUNCS
+        } else if n == b"sodium" {
+            super::sodium::FUNCS
         } else {
             super::readline::FUNCS
         };

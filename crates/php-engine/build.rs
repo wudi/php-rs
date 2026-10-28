@@ -568,4 +568,22 @@ fn main() {
     if let Some(dir) = sqlite_lib {
         println!("cargo:rustc-link-search=native={dir}");
     }
+
+    // libsodium is not a system library on macOS; the reference PHP links
+    // Homebrew's. shortcut: only /opt/homebrew is checked; set SODIUM_LIB_DIR
+    // for any other install.
+    let sodium_lib = std::env::var("SODIUM_LIB_DIR")
+        .ok()
+        .filter(|p| Path::new(p).join("libsodium.dylib").exists())
+        .or_else(|| {
+            let brew = "/opt/homebrew/opt/libsodium/lib";
+            Path::new(brew)
+                .join("libsodium.dylib")
+                .exists()
+                .then(|| brew.to_string())
+        });
+    if let Some(dir) = sodium_lib {
+        println!("cargo:rustc-link-search=native={dir}");
+    }
+    println!("cargo:rustc-link-lib=sodium");
 }

@@ -67,6 +67,23 @@ pub fn set_ex_prop(o: &ZObj, slot: usize, v: Zval) {
     }
 }
 
+/// `sodium_remove_param_values_from_backtrace` (libsodium.c:125): replace
+/// every frame's `args` with an empty array.
+fn clear_trace_args(o: &ZObj) {
+    let mut p = o.props.borrow_mut();
+    let Some(Zval::Arr(trace)) = p.get_mut(EX_TRACE) else {
+        return;
+    };
+    for (_, frame) in Rc::make_mut(trace).iter_mut() {
+        if let Zval::Arr(f) = frame {
+            let f = Rc::make_mut(f);
+            if f.get_str(b"args").is_some() {
+                f.set(Key::from("args"), Zval::new_arr());
+            }
+        }
+    }
+}
+
 /// `zend_exception_set_previous`: append `prev` at the end of `ex`'s chain.
 pub fn set_previous(ex: &ZObj, prev: &ZObj) {
     if ZObj::ptr_eq(ex, prev) || prev.flags() & crate::object::oflags::GRACEFUL_EXIT != 0 {
@@ -337,6 +354,17 @@ impl Vm {
         set_ex_prop(&o, EX_MESSAGE, Zval::Str(ZStr::from_slice(msg)));
         if code != 0 {
             set_ex_prop(&o, EX_CODE, Zval::Long(code));
+        }
+        // ext/sodium drops every frame's argument values: its create_object
+        // hook does it for SodiumException (libsodium.c:142), and each
+        // PHP_FUNCTION does it after a ZPP failure (libsodium.c:198).
+        if class == b"SodiumException"
+            || self.frames.last().is_some_and(|f| {
+                f.flags & fflags::INTERNAL != 0
+                    && f.func.name.as_bytes().starts_with(b"sodium_")
+            })
+        {
+            clear_trace_args(&o);
         }
         o
     }

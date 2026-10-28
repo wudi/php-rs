@@ -58,6 +58,7 @@ pub mod scanf;
 pub mod serialize;
 pub mod session;
 pub mod signature;
+pub mod sodium;
 pub mod sockets;
 pub mod sockext;
 pub mod spl_array;
@@ -392,6 +393,7 @@ pub fn register(vm: &mut Vm) {
         pdo::FUNCS,
         openssl::FUNCS,
         readline::FUNCS,
+        sodium::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -409,6 +411,7 @@ pub fn register(vm: &mut Vm) {
     exif::register(vm);
     xml::register(vm);
     openssl::register(vm);
+    sodium::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.
@@ -533,6 +536,19 @@ pub fn zpp_arg_override(
                 || (argno == 2 && func.name.as_bytes() == b"powmod")) =>
         {
             return Some(TypeDecl::simple(mask::MIXED));
+        }
+        // sodium's by-reference string params are parsed as raw zvals ("z"):
+        // a wrong type reports SodiumException, not the engine's TypeError
+        1 if eq(b"sodium_memzero")
+            || eq(b"sodium_increment")
+            || eq(b"sodium_add")
+            || eq(b"sodium_crypto_generichash_update")
+            || eq(b"sodium_crypto_generichash_final")
+            || eq(b"sodium_crypto_secretstream_xchacha20poly1305_push")
+            || eq(b"sodium_crypto_secretstream_xchacha20poly1305_pull")
+            || eq(b"sodium_crypto_secretstream_xchacha20poly1305_rekey") =>
+        {
+            mask::MIXED
         }
         n if gmp_mpz_arg(name, n) => return Some(TypeDecl::simple(mask::MIXED)),
         _ => return None,
