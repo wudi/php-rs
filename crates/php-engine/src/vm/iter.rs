@@ -284,6 +284,8 @@ impl Vm {
                     }
                     if crate::builtins::datetime::is_period_iter(&it) {
                         crate::builtins::datetime::period_iter_call(self, &it, b"rewind");
+                    } else if crate::builtins::pdo::is_pdo_iter(&it) {
+                        crate::builtins::pdo::iter_call(self, &it, b"rewind");
                     } else {
                         crate::builtins::spl_iterators::fe_call(self, &it, b"rewind");
                     }
@@ -622,6 +624,9 @@ impl Vm {
                 let call = |vm: &mut Vm, name: &[u8]| {
                     if crate::builtins::datetime::is_period_iter(obj) {
                         return crate::builtins::datetime::period_iter_call(vm, obj, name);
+                    }
+                    if crate::builtins::pdo::is_pdo_iter(obj) {
+                        return crate::builtins::pdo::iter_call(vm, obj, name);
                     }
                     crate::builtins::spl_iterators::fe_call(vm, obj, name)
                 };
