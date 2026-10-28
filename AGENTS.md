@@ -114,10 +114,11 @@ reports those as `stale`, not `failed`. Known cases:
   prints a different random name (both match the test's own EXPECTF), so the
   differential comparison can never pass. Not a php-rs bug.
 - `ext/sqlite3/tests/sqlite3_21_security.phpt` — same class: the filename comes
-  from `uniqid()`, so only the hex digits differ. Tests that print `time()`
-  (e.g. `sqlite3_10_bound_value_name.phpt`, `sqlite3_12_unfinalized_stmt_cleanup.phpt`,
-  `sqlite3_23_escape_string.phpt`) flip between pass and fail whenever the
-  reference and php-rs runs straddle a second boundary.
+  from `uniqid()`, so only the hex digits differ. Tests that compare `time()`
+  (`sqlite3_10_bound_value_name.phpt`, `sqlite3_12_unfinalized_stmt_cleanup.phpt`,
+  `sqlite3_13_skip_all_cleanup.phpt`, `sqlite3_23_escape_string.phpt`) flip
+  between pass and fail whenever the reference and php-rs runs straddle a
+  second boundary.
 - `ext/zip/tests/gh23747.phpt`, `ext/zip/tests/oo_extract_array_keys.phpt` —
   php-rs matches the test's own `--EXPECT--`; the Homebrew reference build
   differs (an extra libzip close warning, and an extractTo result), so they
