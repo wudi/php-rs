@@ -1654,7 +1654,29 @@ fn fetch_value(vm: &mut Vm, st: &Rc<Stmt>, colno: i64, type_override: Option<i64
                     },
                 },
                 param::NULL => Zval::Null,
-                // PARAM_LOB would wrap the value in a read-only memory stream
+                // pdo_stmt.c:584: PARAM_LOB hands a string back as a read-only
+                // memory stream (only a string: other types pass through)
+                param::LOB => match dest {
+                    Zval::Str(s) => {
+                        let o = super::streams::Opened::new(
+                            crate::resource::StreamData::Memory {
+                                buf: s.as_bytes().to_vec(),
+                                pos: 0,
+                                smax: usize::MAX,
+                                spill: None,
+                            },
+                            None,
+                            "MEMORY",
+                            b"rb",
+                        );
+                        let st = o.into_stream(vm, b"", true, false, "PDO");
+                        crate::resource::make_resource(
+                            vm,
+                            crate::resource::ResourceKind::Stream(st),
+                        )
+                    }
+                    _ => dest,
+                },
                 _ => dest,
             };
         }
