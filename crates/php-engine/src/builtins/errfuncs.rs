@@ -2366,6 +2366,16 @@ fn get_current_user(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 /// every extension we ship; upgrade if a test lists one module's functions.
 fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
+    // the stub's function table is the module's whole surface, so readline
+    // needs no attribution guesswork
+    if n == b"readline" {
+        return Zval::arr(
+            super::readline::FUNCS
+                .iter()
+                .map(|(name, _)| Zval::Str(ZStr::from(*name)))
+                .collect::<ZArray>(),
+        );
+    }
     let known = n == b"zend"
         || [
             "core",
