@@ -1,6 +1,6 @@
 <?php
 // utils: bin2hex/hex2bin/base64/pad/unpad/memzero/increment/add/compare
-$bin = random_bytes(32);
+$bin = str_repeat("u", 32);
 $hex = sodium_bin2hex($bin);
 var_dump($hex === bin2hex($bin));
 var_dump(sodium_hex2bin($hex) === $bin);

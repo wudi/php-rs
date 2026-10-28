@@ -19,13 +19,13 @@ $p = sodium_crypto_scalarmult_base($n);
 var_dump(sodium_bin2hex($p));
 var_dump(sodium_bin2hex(sodium_crypto_scalarmult($n, $p)));
 
-$r = sodium_crypto_core_ristretto255_from_hash(random_bytes(SODIUM_CRYPTO_CORE_RISTRETTO255_HASHBYTES));
+$r = sodium_crypto_core_ristretto255_from_hash(str_repeat("h", SODIUM_CRYPTO_CORE_RISTRETTO255_HASHBYTES));
 var_dump(sodium_crypto_core_ristretto255_is_valid_point($r));
 var_dump(sodium_bin2hex(sodium_crypto_core_ristretto255_add($r, $r)) === sodium_bin2hex(sodium_crypto_core_ristretto255_add($r, $r)));
-$sc = random_bytes(SODIUM_CRYPTO_CORE_RISTRETTO255_SCALARBYTES);
+$sc = sodium_crypto_core_ristretto255_scalar_reduce(str_repeat("s", 64));
 var_dump(sodium_bin2hex(sodium_crypto_core_ristretto255_scalar_add($sc, str_repeat("\0", 32))) === sodium_bin2hex($sc));
 
-$key = random_bytes(SODIUM_CRYPTO_SECRETSTREAM_XCHACHA20POLY1305_KEYBYTES);
+$key = str_repeat("k", SODIUM_CRYPTO_SECRETSTREAM_XCHACHA20POLY1305_KEYBYTES);
 [$st, $header] = sodium_crypto_secretstream_xchacha20poly1305_init_push($key);
 $e = sodium_crypto_secretstream_xchacha20poly1305_push($st, "m1", "", SODIUM_CRYPTO_SECRETSTREAM_XCHACHA20POLY1305_TAG_MESSAGE);
 $e2 = sodium_crypto_secretstream_xchacha20poly1305_push($st, "m2", "ad", SODIUM_CRYPTO_SECRETSTREAM_XCHACHA20POLY1305_TAG_FINAL);
