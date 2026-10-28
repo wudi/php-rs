@@ -80,11 +80,7 @@ impl Vm {
                     Zval::Obj(ob) => Some(ob.ce().clone()),
                     Zval::Str(s) => self.lookup_class_or_error(&s),
                     _ => {
-                        self.plain_error(
-                            "Cannot use value of type ".to_string()
-                                + &v.value_name()
-                                + " as class name",
-                        );
+                        self.plain_error("Class name must be a valid object or a string");
                         None
                     }
                 }

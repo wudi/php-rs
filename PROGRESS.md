@@ -51,3 +51,14 @@
   - `enum/no-write-properties-through-foreach-reference.phpt`
   - `enum/no-write-properties-through-references.phpt`
   - `property_hooks/gh16185_002.phpt`
+
+## Fix 2: Dynamic class operand error message
+- Root cause:
+  - When a dynamic class name expression is not an object or string (such as `null`, `int`, etc.), Zend throws Error with message `Class name must be a valid object or a string` (in `zend_vm_def.h:3575` / `ZEND_FETCH_CLASS`), not `Cannot use value of type ... as class name`.
+- Files changed:
+  - `crates/php-engine/src/vm/calls.rs`: align dynamic class operand error message.
+- Tests unblocked / fixed:
+  - `dynamic_call/dynamic_call_004.phpt`
+  - `nullsafe_operator/019.phpt`
+  - `varSyntax/static_prop_on_int_expr_class.phpt`
+  - `isset/bug80030.phpt`
