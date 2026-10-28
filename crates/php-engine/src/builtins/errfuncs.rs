@@ -1154,6 +1154,22 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 );
             }
         }
+        // OnUpdateAutoDetectLineEndings (file.c:144): a truthy value is
+        // deprecated
+        b"auto_detect_line_endings" => {
+            if ini_on_value(&String::from_utf8_lossy(vs.as_bytes())) {
+                if startup {
+                    vm.error_at(
+                        crate::vm::E::DEPRECATED,
+                        "auto_detect_line_endings is deprecated",
+                        ZStr::from("Unknown"),
+                        0,
+                    );
+                } else {
+                    vm.deprecated("auto_detect_line_endings is deprecated");
+                }
+            }
+        }
         // OnUpdate_date_timezone: an invalid id is rejected with a warning
         b"date.timezone" => {
             let prev = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
@@ -1644,6 +1660,11 @@ fn dl(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn getcwd(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    use std::os::unix::ffi::OsStrExt;
+    // a deleted cwd makes VCWD_GETCWD fail
+    if std::fs::metadata(std::ffi::OsStr::from_bytes(vm.cwd.as_bytes())).is_err() {
+        return Zval::Bool(false);
+    }
     Zval::Str(vm.cwd.clone())
 }
 
@@ -1660,6 +1681,7 @@ fn chdir(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     match std::fs::canonicalize(&path) {
         Ok(path) if path.is_dir() => {
             vm.cwd = ZStr::from(path.to_string_lossy().into_owned());
+            vm.ext.stat_cache.clear();
             Zval::Bool(true)
         }
         Ok(_) => chdir_error(vm, libc::ENOTDIR),
@@ -2315,6 +2337,24 @@ fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(std::process::id() as i64)
 }
 
+/// `php_get_current_user()` (ext/standard/pageinfo.c:21): the passwd name of
+/// the effective uid, then $USER/$LOGNAME, then "".
+fn get_current_user(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let pw = unsafe { libc::getpwuid(libc::geteuid()) };
+    if !pw.is_null() {
+        let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) };
+        return Zval::Str(ZStr::new(name.to_bytes().to_vec()));
+    }
+    for k in ["USER", "LOGNAME"] {
+        if let Ok(v) = std::env::var(k)
+            && !v.is_empty()
+        {
+            return Zval::Str(ZStr::from(v));
+        }
+    }
+    Zval::Str(ZStr::empty())
+}
+
 /// `get_extension_funcs()` (Zend/zend_builtin_functions.c:2263).
 /// shortcut: no per-module attribution, so every builtin is reported under
 /// every extension we ship; upgrade if a test lists one module's functions.
@@ -2664,6 +2704,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("extension_loaded", extension_loaded),
     ("get_loaded_extensions", get_loaded_extensions),
     ("getmypid", getmypid),
+    ("get_current_user", get_current_user),
     ("getrusage", getrusage),
     ("sys_getloadavg", sys_getloadavg),
     ("connection_aborted", connection_aborted),

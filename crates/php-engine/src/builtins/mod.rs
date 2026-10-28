@@ -275,7 +275,12 @@ impl Default for ExtState {
             combined_lcg_seeded: false,
             fiber_chain: Vec::new(),
             ini_error_reporting: None,
-            umask: 0,
+            // the process umask php inherits (umask(2) round-trip to read it)
+            umask: {
+                let old = unsafe { libc::umask(0) };
+                unsafe { libc::umask(old) };
+                old as u32
+            },
             stat_cache: Default::default(),
             mb_http_output: None,
             mb_http_output_set: false,

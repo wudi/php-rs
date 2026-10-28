@@ -311,6 +311,9 @@ pub struct Opened {
     /// clears it), and the rfc2397 ops have no write op at all, so the
     /// stream never writes however fopen was called
     pub read_only: bool,
+    /// php://stdio and php://fd take neither their flags nor their mode from
+    /// fopen (php_fopen_wrapper.c:394): both ops are always there
+    pub ignore_mode: bool,
 }
 
 impl Opened {
@@ -331,10 +334,18 @@ impl Opened {
             context: None,
             filters: Vec::new(),
             read_only: false,
+            ignore_mode: false,
         }
     }
 
     /// The Stream a wrapper's Opened turns into (streams.c's stream fields).
+    /// php://stdio and php://fd ignore the fopen mode (and its read/write
+    /// flags): the stdio ops are always both (php_fopen_wrapper.c:394).
+    fn mode_ignored(mut self) -> Opened {
+        self.ignore_mode = true;
+        self
+    }
+
     pub fn into_stream(
         self,
         vm: &mut Vm,
@@ -350,6 +361,7 @@ impl Opened {
         let user = matches!(self.data, StreamData::User(_) | StreamData::UserDir(_));
         // a read-only wrapper (data://) has no write op no matter the mode
         let writable = writable && !self.read_only;
+        let (readable, writable) = (readable || self.ignore_mode, writable || self.ignore_mode);
         let mut s = Stream {
             data: self.data,
             path: ZStr::from_slice(path),
@@ -724,6 +736,11 @@ pub(crate) fn open_wrapper_ex(
     ctx: &Option<Zval>,
     report_errors: bool,
 ) -> Option<Opened> {
+    // streams.c:2247: an empty path is a ValueError, before any wrapper runs
+    if path.is_empty() {
+        vm.throw_error("ValueError", "Path must not be empty");
+        return None;
+    }
     let lower = path.to_ascii_lowercase();
     let shown = String::from_utf8_lossy(path);
     let log = |vm: &mut Vm, msg: String| {
@@ -857,6 +874,26 @@ pub(crate) fn open_wrapper_ex(
         });
     }
     if lower.starts_with(b"file://") {
+        // streams.c:2043, 2108: an unregistered (or disabled) file wrapper
+        if !super::fs::wrapper_known(vm, path) {
+            log(
+                vm,
+                format!(
+                    "{fname}(): Unable to find the wrapper \"file\" - did you forget to enable it when you configured PHP?"
+                ),
+            );
+            log(
+                vm,
+                format!("{fname}(): file:// wrapper is disabled in the server configuration"),
+            );
+            log(
+                vm,
+                format!(
+                    "{fname}({shown}): Failed to open stream: no suitable wrapper could be found"
+                ),
+            );
+            return None;
+        }
         // file:// requires an absolute path; the wrapper rejects the rest
         // (plain_wrapper.c:php_plain_files_url_opener).
         let rest = &path[7..];
@@ -895,6 +932,18 @@ pub(crate) fn open_wrapper_ex(
         super::fs::warn_unknown_wrapper(vm, fname, path);
     }
     let plain = super::fs::unknown_wrapper_path(vm, path);
+    // php_plain_files_stream_opener checks open_basedir before opening and
+    // leaves errno at EPERM (plain_wrapper.c:1265, fopen_wrappers.c:338)
+    if super::fs::check_open_basedir(vm, &plain) {
+        log(
+            vm,
+            format!("{fname}({shown}): Failed to open stream: Operation not permitted"),
+        );
+        return None;
+    }
+    // _php_stream_fopen opens the expanded realpath, which collapses `a/../`
+    // lexically even when `a` is missing (plain_wrapper.c:1166)
+    let plain = super::fs::expand_filepath(vm, &plain, None).unwrap_or(plain);
     let flags = parse_mode(mode).map_or(0, |m| m.2);
     match open_flags(&plain, flags) {
         Ok(f) => {
@@ -1271,40 +1320,65 @@ fn open_php(
         }
         // php://memory/temp in "r" mode still expose a write op; memory.c:50
         // rejects the write itself, which streams.c:1339 never sees
-        b"stdin" => return Some(Opened::new(StreamData::Stdin, Some("PHP"), "STDIO", mode)),
-        b"fd/0" => return Some(Opened::new(StreamData::Stdin, Some("PHP"), "STDIO", mode)),
-        b"fd/1" => return Some(Opened::new(StreamData::Stdout, Some("PHP"), "STDIO", mode)),
-        b"fd/2" => return Some(Opened::new(StreamData::Stderr, Some("PHP"), "STDIO", mode)),
+        b"stdin" => {
+            return Some(Opened::new(StreamData::Stdin, Some("PHP"), "STDIO", mode).mode_ignored());
+        }
+        b"fd/0" => {
+            return Some(Opened::new(StreamData::Stdin, Some("PHP"), "STDIO", mode).mode_ignored());
+        }
+        b"fd/1" => {
+            return Some(
+                Opened::new(StreamData::Stdout, Some("PHP"), "STDIO", mode).mode_ignored(),
+            );
+        }
+        b"fd/2" => {
+            return Some(
+                Opened::new(StreamData::Stderr, Some("PHP"), "STDIO", mode).mode_ignored(),
+            );
+        }
         _ => {}
     }
     if lower.starts_with(b"fd/") {
         let rest = &orig[3..];
-        if !rest.is_empty() && rest.iter().all(|b| b.is_ascii_digit()) {
-            let n: i64 = std::str::from_utf8(rest).ok()?.parse().ok()?;
-            let fd = unsafe { libc::dup(n as libc::c_int) };
-            if fd < 0 {
-                let err = std::io::Error::last_os_error();
-                vm.warn(format!(
-                    "{fname}({shown}): Failed to open stream: Error duping file descriptor {n}; possibly it doesn't exist: [{}]: {}",
-                    err.raw_os_error().unwrap_or(0),
-                    os_error_text(err.raw_os_error().unwrap_or(0))
-                ));
-                return None;
-            }
-            use std::os::unix::io::FromRawFd;
-            // SAFETY: fd is a fresh dup() we now own
-            return Some(Opened::new(
+        // ZEND_STRTOL(start, &end, 10) with *end == '\0': the number has to
+        // span the whole rest
+        let Some(n) = std::str::from_utf8(rest)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+        else {
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open stream: php://fd/ stream must be specified in the form php://fd/<orig fd>"
+            ));
+            return None;
+        };
+        let dtablesize = unsafe { libc::getdtablesize() };
+        if n < 0 || n >= dtablesize as i64 {
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open stream: The file descriptors must be non-negative numbers smaller than {dtablesize}"
+            ));
+            return None;
+        }
+        let fd = unsafe { libc::dup(n as libc::c_int) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            vm.warn(format!(
+                "{fname}({shown}): Failed to open stream: Error duping file descriptor {n}; possibly it doesn't exist: [{}]: {}",
+                err.raw_os_error().unwrap_or(0),
+                os_error_text(err.raw_os_error().unwrap_or(0))
+            ));
+            return None;
+        }
+        use std::os::unix::io::FromRawFd;
+        // SAFETY: fd is a fresh dup() we now own
+        return Some(
+            Opened::new(
                 StreamData::File(unsafe { std::fs::File::from_raw_fd(fd) }),
                 Some("PHP"),
                 "STDIO",
                 mode,
-            ));
-        }
-        fail(
-            vm,
-            "php://fd/ stream must be specified in the form php://fd/<orig fd>",
+            )
+            .mode_ignored(),
         );
-        return None;
     }
     if lower.starts_with(b"filter/") {
         return open_php_filter(
@@ -1741,6 +1815,9 @@ pub(crate) fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    if super::fs::dir_stream_rewind(&v) {
+        return Zval::Long(0);
+    }
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Long(-1);
     };
@@ -1750,11 +1827,7 @@ pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    // the socket, BZip2 and zip ops have no seek (xp_socket.c / bz2.c: NULL)
-    let no_seek = matches!(
-        s.data,
-        StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_)
-    );
+    let no_seek = no_seek(&s);
     let ok = s.seek_sync(offset, whence, vm);
     drop(s);
     if !ok && no_seek {
@@ -1765,15 +1838,28 @@ pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(if ok { 0 } else { -1 })
 }
 
+/// Streams whose ops either lack seek or carry PHP_STREAM_FLAG_NO_SEEK: the
+/// socket/BZip2/zip ops (xp_socket.c, bz2.c) and php://stdout/stderr on a pipe
+/// (plain_wrapper.c:310).
+fn no_seek(s: &crate::resource::Stream) -> bool {
+    let pipe = |fd: i32| unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } < 0;
+    match s.data {
+        StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_) => true,
+        StreamData::Stdout => pipe(libc::STDOUT_FILENO),
+        StreamData::Stderr => pipe(libc::STDERR_FILENO),
+        _ => false,
+    }
+}
+
 pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    if super::fs::dir_stream_rewind(&v) {
+        return Zval::Bool(true);
+    }
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let no_seek = matches!(
-        s.data,
-        StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_)
-    );
+    let no_seek = no_seek(&s);
     let ok = s.seek_sync(0, 0, vm);
     drop(s);
     if !ok && no_seek {

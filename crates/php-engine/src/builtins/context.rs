@@ -53,9 +53,10 @@ pub fn resolve(vm: &mut Vm, args: &[Zval], i: usize, no_default: bool) -> Zval {
         }
         // zend_fetch_resource_ex: a resource of the wrong type is a TypeError
         let fname = vm.current_function_name();
-        vm.plain_error(format!(
-            "{fname}(): supplied resource is not a valid Stream-Context resource"
-        ));
+        vm.throw_error(
+            "TypeError",
+            format!("{fname}(): supplied resource is not a valid Stream-Context resource"),
+        );
         return Zval::Null;
     }
     if no_default {

@@ -846,10 +846,12 @@ fn get_real_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(Some(name)) = name else {
         return Zval::Bool(false);
     };
-    match std::fs::canonicalize(std::ffi::OsStr::from_bytes(&fs::abs_path(
-        vm,
-        name.as_bytes(),
-    ))) {
+    // VCWD_REALPATH resolves "" as the cwd (zend_virtual_cwd.c:virtual_realpath)
+    let full = match name.is_empty() {
+        true => vm.cwd.as_bytes().to_vec(),
+        false => fs::abs_path(vm, name.as_bytes()),
+    };
+    match std::fs::canonicalize(std::ffi::OsStr::from_bytes(&full)) {
         Ok(p) => Zval::Str(ZStr::new(
             std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()).to_vec(),
         )),
@@ -2087,22 +2089,12 @@ fn file_fscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let fmt = vm.zval_to_bytes_silent(&arg(args, 0));
-    let parsed = super::fs::scan_format(&line, &fmt);
-    if args.len() > 1 {
-        let mut assigned = 0i64;
-        for (i, val) in parsed.iter().enumerate() {
-            if let Some(Zval::Ref(r)) = args.get_mut(i + 1) {
-                *r.0.val.borrow_mut() = val.clone();
-                assigned += 1;
-            }
-        }
-        return Zval::Long(assigned);
-    }
-    let mut a = crate::array::ZArray::new();
-    for v in parsed {
-        a.push(v);
-    }
-    Zval::Arr(std::rc::Rc::new(a))
+    let vars = if args.len() > 1 {
+        Some(&args[1..])
+    } else {
+        None
+    };
+    super::scanf::scan_internal(vm, &line, &fmt, vars)
 }
 
 fn file_fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {

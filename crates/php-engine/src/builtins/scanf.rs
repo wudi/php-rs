@@ -1,20 +1,24 @@
-//! ext/standard/scanf.c: `sscanf()`.
+//! ext/standard/scanf.c: `sscanf()` and the scanner shared with `fscanf()`.
 
-use super::{arg, has_arg};
+use super::arg;
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-const SUPPRESS: u32 = 1;
-const NOSKIP: u32 = 2;
-const SIGNOK: u32 = 4;
-const NODIGITS: u32 = 8;
-const NOZERO: u32 = 16;
-const XOK: u32 = 32;
-const PTOK: u32 = 64;
-const EXPOK: u32 = 128;
-const UNSIGNED: u32 = 256;
+const NOSKIP: u32 = 0x1;
+const SUPPRESS: u32 = 0x2;
+const UNSIGNED: u32 = 0x4;
+const SIGNOK: u32 = 0x10;
+const NODIGITS: u32 = 0x20;
+const NOZERO: u32 = 0x40;
+const XOK: u32 = 0x80;
+const PTOK: u32 = 0x100;
+const EXPOK: u32 = 0x200;
+
+/// `SCAN_MAX_ARGS`, the artificial limit for `%n$` with no variables.
+const MAX_ARGS: u64 = 0xFF;
+const STATIC_LIST_SIZE: usize = 16;
 
 struct CharSet {
     chars: Vec<u8>,
@@ -24,54 +28,60 @@ struct CharSet {
 
 impl CharSet {
     fn contains(&self, c: u8) -> bool {
-        let mut m = self.chars.contains(&c) || self.ranges.iter().any(|&(s, e)| s <= c && c <= e);
-        if self.exclude {
-            m = !m;
-        }
-        m
+        let m = self.chars.contains(&c) || self.ranges.iter().any(|&(s, e)| s <= c && c <= e);
+        if self.exclude { !m } else { m }
     }
 }
 
-/// `BuildCharSet`; returns the format position just past the closing `]`.
-fn build_charset(format: &[u8], mut i: usize) -> (CharSet, usize) {
+/// `BuildCharSet`; `format` points just past the `[`. Returns the set and the
+/// position just past the closing `]`.
+fn build_charset(format: &[u8], mut fmt: usize) -> (CharSet, usize) {
     let at = |k: usize| format.get(k).copied().unwrap_or(0);
     let mut exclude = false;
-    if at(i) == b'^' {
+    let mut ch = fmt;
+    if at(ch) == b'^' {
         exclude = true;
-        i += 1;
+        fmt += 1;
+        ch = fmt;
     }
-    let start = i;
-    if at(i) == b']' {
-        i += 1;
+    // scan for the closing `]` the same way the C does, then build
+    let mut end = fmt + 1;
+    if at(ch) == b']' {
+        ch = end;
+        end += 1;
     }
-    while at(i) != b']' {
-        i += 1;
+    while ch < format.len() && at(ch) != b']' {
+        ch = end;
+        end += 1;
     }
-    let body = &format[start..i];
     let mut chars = Vec::new();
     let mut ranges = Vec::new();
-    let mut k = 0;
-    // a leading `]` or `-` is literal
-    if body.first().is_some_and(|&c| c == b']' || c == b'-') {
-        chars.push(body[0]);
-        k = 1;
+    ch = fmt;
+    fmt += 1;
+    let mut start = at(ch);
+    if at(ch) == b']' || at(ch) == b'-' {
+        chars.push(at(ch));
+        ch = fmt;
+        fmt += 1;
     }
-    while k < body.len() {
-        let c = body[k];
-        if c == b'-' && k + 1 < body.len() && body[k + 1] == b']' {
-            chars.push(c);
-            k += 1;
-        } else if c == b'-' && k > 0 && k + 1 < body.len() {
-            let lo = body[k - 1];
-            let hi = body[k + 1];
-            ranges.push(if lo < hi { (lo, hi) } else { (hi, lo) });
-            k += 2;
-        } else {
-            if !(c == b'-' && k + 1 < body.len()) {
-                chars.push(c);
+    while ch < format.len() && at(ch) != b']' {
+        if at(fmt) == b'-' {
+            start = at(ch);
+        } else if at(ch) == b'-' {
+            if at(fmt) == b']' {
+                chars.push(start);
+                chars.push(at(ch));
+            } else {
+                ch = fmt;
+                fmt += 1;
+                let hi = at(ch);
+                ranges.push(if start < hi { (start, hi) } else { (hi, start) });
             }
-            k += 1;
+        } else {
+            chars.push(at(ch));
         }
+        ch = fmt;
+        fmt += 1;
     }
     (
         CharSet {
@@ -79,7 +89,7 @@ fn build_charset(format: &[u8], mut i: usize) -> (CharSet, usize) {
             ranges,
             exclude,
         },
-        i + 1,
+        fmt,
     )
 }
 
@@ -87,101 +97,288 @@ fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
-/// `ValidateFormat`: count the assignment slots so the result array starts
-/// out full of NULLs (`php_sscanf_internal` pre-fills `totalVars` entries).
-fn validate_format(vm: &mut Vm, format: &[u8]) -> Option<usize> {
-    // Zend tracks `objIndex` (incremented after every spec) and `xpgSize`
-    // (the highest `%n$`); the result size is xpgSize when used, else objIndex.
-    let mut obj_index = 0usize;
-    let mut xpg_size = 0usize;
-    let mut i = 0;
-    while i < format.len() {
-        if format[i] != b'%' {
-            i += 1;
-            continue;
+fn parse_uint(format: &[u8], start: usize) -> (u64, usize) {
+    let mut v: u64 = 0;
+    let mut i = start;
+    while let Some(&c) = format.get(i) {
+        if !c.is_ascii_digit() {
+            break;
         }
+        v = v.saturating_mul(10).saturating_add((c - b'0') as u64);
         i += 1;
-        if format.get(i) == Some(&b'%') {
-            i += 1;
+    }
+    (v, i)
+}
+
+/// `ValidateFormat`. Returns `totalVars`, or `None` after throwing a
+/// `ValueError`.
+fn validate_format(vm: &mut Vm, format: &[u8], num_vars: usize) -> Option<usize> {
+    let at = |k: usize| format.get(k).copied().unwrap_or(0);
+    let mut nassign = vec![0u32; num_vars.max(STATIC_LIST_SIZE)];
+    let mut xpg_size = 0u64;
+    let mut obj_index = 0u64;
+    let mut got_xpg = false;
+    let mut got_seq = false;
+    let mut f = 0usize;
+    while f < format.len() {
+        let mut ch = at(f);
+        f += 1;
+        if ch != b'%' {
             continue;
         }
-        let mut suppressed = false;
-        if format.get(i) == Some(&b'*') {
-            suppressed = true;
-            i += 1;
-        } else if format.get(i).is_some_and(|c| c.is_ascii_digit()) {
-            let start = i;
-            while i < format.len() && format[i].is_ascii_digit() {
-                i += 1;
-            }
-            if format.get(i) == Some(&b'$') {
-                let n: usize = std::str::from_utf8(&format[start..i])
-                    .ok()
-                    .and_then(|x| x.parse().ok())
-                    .unwrap_or(0);
-                if n == 0 || n > 255 {
+        ch = at(f);
+        f += 1;
+        if ch == b'%' {
+            continue;
+        }
+        let mut suppress = false;
+        if ch == b'*' {
+            suppress = true;
+            ch = at(f);
+            f += 1;
+        } else if ch.is_ascii_digit() {
+            let (value, end) = parse_uint(format, f - 1);
+            if at(end) != b'$' {
+                // notXpg
+                got_seq = true;
+                if got_xpg {
+                    vm.throw_error_bytes(
+                        "ValueError",
+                        b"cannot mix \"%\" and \"%n$\" conversion specifiers",
+                    );
+                    return None;
+                }
+            } else {
+                f = end + 1;
+                ch = at(f);
+                f += 1;
+                got_xpg = true;
+                if got_seq {
+                    vm.throw_error_bytes(
+                        "ValueError",
+                        b"cannot mix \"%\" and \"%n$\" conversion specifiers",
+                    );
+                    return None;
+                }
+                if value < 1 || (num_vars > 0 && value > num_vars as u64) {
                     vm.throw_error_bytes("ValueError", b"\"%n$\" argument index out of range");
                     return None;
                 }
-                xpg_size = xpg_size.max(n);
-                obj_index = n - 1;
-                i += 1;
-            }
-        }
-        while i < format.len() && format[i].is_ascii_digit() {
-            i += 1;
-        }
-        if matches!(format.get(i), Some(b'l' | b'L' | b'h')) {
-            i += 1;
-        }
-        match format.get(i).copied().unwrap_or(0) {
-            b'n' | b'd' | b'D' | b'i' | b'o' | b'x' | b'X' | b'u' | b'f' | b'e' | b'E' | b'g'
-            | b's' | b'c' => {}
-            b'[' => {
-                i += 1;
-                if format.get(i) == Some(&b'^') {
-                    i += 1;
-                }
-                if format.get(i) == Some(&b']') {
-                    i += 1;
-                }
-                while format.get(i) != Some(&b']') {
-                    if i >= format.len() {
-                        vm.throw_error_bytes("ValueError", b"Unmatched [ in format string");
+                if num_vars == 0 {
+                    if value > MAX_ARGS {
+                        vm.throw_error_bytes("ValueError", b"\"%n$\" argument index out of range");
                         return None;
                     }
-                    i += 1;
+                    xpg_size = xpg_size.max(value);
                 }
+                obj_index = value - 1;
             }
-            c => {
-                let m = format!("Bad scan conversion character \"{}\"", c as char);
-                vm.throw_error_bytes("ValueError", m.as_bytes());
+        } else {
+            // notXpg
+            got_seq = true;
+            if got_xpg {
+                vm.throw_error_bytes(
+                    "ValueError",
+                    b"cannot mix \"%\" and \"%n$\" conversion specifiers",
+                );
                 return None;
             }
         }
-        if !suppressed {
+        // width specifier, then an ignored `l`/`L`/`h` size specifier
+        if ch.is_ascii_digit() {
+            let (_, end) = parse_uint(format, f - 1);
+            f = end;
+            ch = at(f);
+            f += 1;
+        }
+        if matches!(ch, b'l' | b'L' | b'h') {
+            ch = at(f);
+            f += 1;
+        }
+        if !suppress && num_vars > 0 && obj_index >= num_vars as u64 {
+            vm.throw_error_bytes(
+                "ValueError",
+                b"Different numbers of variable names and field specifiers",
+            );
+            return None;
+        }
+        match ch {
+            b'n' | b'd' | b'D' | b'i' | b'o' | b'x' | b'X' | b'u' | b'f' | b'e' | b'E' | b'g'
+            | b's' | b'c' => {}
+            b'[' => {
+                if f >= format.len() {
+                    return bad_set(vm);
+                }
+                ch = at(f);
+                f += 1;
+                if ch == b'^' {
+                    if f >= format.len() {
+                        return bad_set(vm);
+                    }
+                    ch = at(f);
+                    f += 1;
+                }
+                if ch == b']' {
+                    if f >= format.len() {
+                        return bad_set(vm);
+                    }
+                    ch = at(f);
+                    f += 1;
+                }
+                while ch != b']' {
+                    if f >= format.len() {
+                        return bad_set(vm);
+                    }
+                    ch = at(f);
+                    f += 1;
+                }
+            }
+            c => {
+                // a NUL `%c` truncates the C-built message at the NUL
+                let m = if c == 0 {
+                    b"Bad scan conversion character \"".to_vec()
+                } else {
+                    format!("Bad scan conversion character \"{}\"", c as char).into_bytes()
+                };
+                vm.throw_error_bytes("ValueError", &m);
+                return None;
+            }
+        }
+        if !suppress {
+            if obj_index >= nassign.len() as u64 {
+                let new_space = if xpg_size > 0 {
+                    xpg_size as usize
+                } else {
+                    nassign.len() + STATIC_LIST_SIZE
+                };
+                nassign.resize(new_space, 0);
+            }
+            nassign[obj_index as usize] += 1;
             obj_index += 1;
         }
-        i += 1;
     }
-    Some(if xpg_size > 0 { xpg_size } else { obj_index })
+
+    let total = if num_vars == 0 {
+        if xpg_size > 0 {
+            xpg_size as usize
+        } else {
+            obj_index as usize
+        }
+    } else {
+        num_vars
+    };
+    if nassign.len() < total {
+        nassign.resize(total, 0);
+    }
+    for &n in nassign.iter().take(total) {
+        if n > 1 {
+            vm.throw_error_bytes(
+                "ValueError",
+                b"Variable is assigned by multiple \"%n$\" conversion specifiers",
+            );
+            return None;
+        }
+        if xpg_size == 0 && n == 0 {
+            vm.throw_error_bytes(
+                "ValueError",
+                b"Variable is not assigned by any conversion specifiers",
+            );
+            return None;
+        }
+    }
+    Some(total)
 }
 
-fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zval, i64) {
-    let Some(total) = validate_format(vm, format) else {
-        return (Zval::Null, 0);
+fn bad_set(vm: &mut Vm) -> Option<usize> {
+    vm.throw_error_bytes("ValueError", b"Unmatched [ in format string");
+    None
+}
+
+fn parse_int(text: &str, base: u32, unsigned: bool) -> Zval {
+    let (neg, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
     };
-    let mut out = ZArray::new();
-    for i in 0..total {
-        out.set(crate::array::Key::Int(i as i64), Zval::Null);
+    let digits = digits.trim_start_matches("0x").trim_start_matches("0X");
+    let mag = u64::from_str_radix(digits, base.max(2)).unwrap_or(u64::MAX);
+    if unsigned {
+        // `(zend_long) strtoull(...)`: a negative result is printed unsigned
+        let u = if neg { mag.wrapping_neg() } else { mag };
+        let v = u as i64;
+        if v < 0 {
+            return Zval::Str(ZStr::from(format!("{u}")));
+        }
+        return Zval::Long(v);
     }
+    let v = if neg {
+        if mag > 1u64 << 63 {
+            i64::MIN
+        } else {
+            (mag as i64).wrapping_neg()
+        }
+    } else if mag > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        mag as i64
+    };
+    Zval::Long(v)
+}
+
+/// `php_sscanf_internal` with `varStart == 0`. `vars` are the caller's
+/// by-reference slots; `None` means the result array form.
+pub(crate) fn scan_internal(
+    vm: &mut Vm,
+    string: &[u8],
+    format: &[u8],
+    vars: Option<&[Zval]>,
+) -> Zval {
+    // The C works on NUL-terminated buffers, so an embedded NUL truncates.
+    let n = string.iter().position(|&c| c == 0).unwrap_or(string.len());
+    let string = &string[..n];
+    let n = format.iter().position(|&c| c == 0).unwrap_or(format.len());
+    let format = &format[..n];
+    let num_vars = vars.map_or(0, |v| v.len());
+    let Some(total) = validate_format(vm, format, num_vars) else {
+        return Zval::Null;
+    };
+
+    let mut out = ZArray::new();
+    if num_vars == 0 {
+        for i in 0..total {
+            out.set(crate::array::Key::Int(i as i64), Zval::Null);
+        }
+    }
+
+    let at = |s: usize| string.get(s).copied().unwrap_or(0);
+    let fat = |k: usize| format.get(k).copied().unwrap_or(0);
     let mut s = 0usize;
     let mut f = 0usize;
     let mut conversions = 0i64;
-    let mut next = 0usize;
-    let at = |s: usize| string.get(s).copied().unwrap_or(0);
+    let mut underflow = false;
+    let mut obj_index = 0usize;
+
+    // Assign one conversion result at `obj_index`, mirroring the C's
+    // `if (numVars && objIndex >= argCount) break;` (skip, keep the index).
+    let assign = |vars: Option<&[Zval]>, out: &mut ZArray, obj_index: &mut usize, v: Zval| {
+        match vars {
+            Some(vs) => {
+                if *obj_index >= vs.len() {
+                    return;
+                }
+                if let Some(Zval::Ref(r)) = vs.get(*obj_index) {
+                    r.set(v);
+                }
+            }
+            None => {
+                out.set(crate::array::Key::Int(*obj_index as i64), v);
+            }
+        }
+        *obj_index += 1;
+    };
+
     while f < format.len() {
-        let ch = format[f];
+        let mut ch = fat(f);
         f += 1;
         if is_space(ch) {
             while s < string.len() && is_space(at(s)) {
@@ -190,88 +387,65 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zv
             continue;
         }
         if ch != b'%' {
+            // literal
             if s >= string.len() {
-                return finish(out, conversions, true);
+                underflow = true;
+                break;
             }
-            if at(s) != ch {
-                return finish(out, conversions, false);
-            }
+            let sch = at(s);
             s += 1;
+            if ch != sch {
+                break;
+            }
             continue;
         }
-        // `%%` is a literal percent
-        if format.get(f) == Some(&b'%') {
-            f += 1;
+        ch = fat(f);
+        f += 1;
+        if ch == b'%' {
+            // literal percent
             if s >= string.len() {
-                return finish(out, conversions, true);
+                underflow = true;
+                break;
             }
-            if at(s) != b'%' {
-                return finish(out, conversions, false);
-            }
+            let sch = at(s);
             s += 1;
+            if b'%' != sch {
+                break;
+            }
             continue;
         }
         let mut flags = 0u32;
-        let mut ch = format.get(f).copied().unwrap_or(0);
-        f += 1;
-        // Zend's `objIndex` is a running counter, not the array length: a
-        // `%n$` spec rewinds it, and later plain specs continue from there.
-        let mut obj_index: Option<usize> = Some(next);
         if ch == b'*' {
             flags |= SUPPRESS;
-            ch = format.get(f).copied().unwrap_or(0);
+            ch = fat(f);
             f += 1;
         } else if ch.is_ascii_digit() {
-            // `%n$` positional specifier
-            let start = f - 1;
-            let mut j = start;
-            while j < format.len() && format[j].is_ascii_digit() {
-                j += 1;
-            }
-            if format.get(j) == Some(&b'$') {
-                let n: usize = std::str::from_utf8(&format[start..j])
-                    .ok()
-                    .and_then(|x| x.parse().ok())
-                    .unwrap_or(0);
-                f = j + 1;
-                ch = format.get(f).copied().unwrap_or(0);
+            let (value, end) = parse_uint(format, f - 1);
+            if fat(end) == b'$' {
+                obj_index = value as usize - 1;
+                f = end + 1;
+                ch = fat(f);
                 f += 1;
-                obj_index = Some(n.saturating_sub(1));
             }
         }
         let mut width: usize = 0;
         if ch.is_ascii_digit() {
-            let start = f - 1;
-            let mut j = start;
-            while j < format.len() && format[j].is_ascii_digit() {
-                j += 1;
-            }
-            width = std::str::from_utf8(&format[start..j])
-                .ok()
-                .and_then(|x| x.parse().ok())
-                .unwrap_or(0);
-            f = j;
-            ch = format.get(f).copied().unwrap_or(0);
+            let (w, end) = parse_uint(format, f - 1);
+            width = w as usize;
+            f = end;
+            ch = fat(f);
             f += 1;
         }
         if matches!(ch, b'l' | b'L' | b'h') {
-            ch = format.get(f).copied().unwrap_or(0);
+            ch = fat(f);
             f += 1;
         }
         let op;
         let mut base = 0u32;
         match ch {
             b'n' => {
-                if flags & SUPPRESS == 0 {
-                    let k = obj_index.unwrap_or(next);
-                    match vars.as_ref().and_then(|a| a.get(k)) {
-                        Some(Zval::Ref(r)) => r.set(Zval::Long(s as i64)),
-                        _ => {
-                            out.set(crate::array::Key::Int(k as i64), Zval::Long(s as i64));
-                            Zval::Null
-                        }
-                    };
-                    next = k + 1;
+                if flags & SUPPRESS == 0 && obj_index < vars.map_or(usize::MAX, |v| v.len()) {
+                    assign(vars, &mut out, &mut obj_index, Zval::Long(s as i64));
                 }
                 conversions += 1;
                 continue;
@@ -310,72 +484,57 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zv
                 op = b'[';
                 flags |= NOSKIP;
             }
-            _ => {
-                let m = format!("Bad scan conversion character \"{}\"", ch as char);
-                vm.throw_error_bytes("ValueError", m.as_bytes());
-                return (Zval::Null, 0);
-            }
+            _ => unreachable!("ValidateFormat rejects unknown conversions"),
         }
         if s >= string.len() {
-            return finish(out, conversions, true);
+            underflow = true;
+            break;
         }
         if flags & NOSKIP == 0 {
             while s < string.len() && is_space(at(s)) {
                 s += 1;
             }
             if s >= string.len() {
-                return finish(out, conversions, true);
+                underflow = true;
+                break;
             }
         }
-        let store = |out: &mut ZArray, v: Zval, idx: Option<usize>, suppressed: bool| {
-            if suppressed {
-                return;
-            }
-            let k = idx.unwrap_or(next);
-            match vars.as_ref().and_then(|a| a.get(k)) {
-                Some(Zval::Ref(r)) => r.set(v),
-                _ => {
-                    out.set(crate::array::Key::Int(k as i64), v);
-                    Zval::Null
-                }
-            };
-        };
         match op {
             b's' => {
-                let w = if width == 0 { usize::MAX } else { width };
+                let mut w = if width == 0 { usize::MAX } else { width };
                 let mut end = s;
-                let mut left = w;
                 while end < string.len() && !is_space(at(end)) {
                     end += 1;
-                    left -= 1;
-                    if left == 0 {
+                    w -= 1;
+                    if w == 0 {
                         break;
                     }
                 }
                 let v = Zval::Str(ZStr::new(string[s..end].to_vec()));
-                store(&mut out, v, obj_index, flags & SUPPRESS != 0);
-                next = obj_index.unwrap_or(next) + 1;
+                if flags & SUPPRESS == 0 {
+                    assign(vars, &mut out, &mut obj_index, v);
+                }
                 s = end;
             }
             b'[' => {
                 let (set, after) = build_charset(format, f);
                 f = after;
-                let w = if width == 0 { usize::MAX } else { width };
+                let mut w = if width == 0 { usize::MAX } else { width };
                 let mut end = s;
-                let mut left = w;
                 while end < string.len() && set.contains(at(end)) {
                     end += 1;
-                    left -= 1;
-                    if left == 0 {
+                    w -= 1;
+                    if w == 0 {
                         break;
                     }
                 }
                 if end == s {
-                    return finish(out, conversions, false);
+                    break;
                 }
                 let v = Zval::Str(ZStr::new(string[s..end].to_vec()));
-                store(&mut out, v, obj_index, flags & SUPPRESS != 0);
-                next = obj_index.unwrap_or(next) + 1;
+                if flags & SUPPRESS == 0 {
+                    assign(vars, &mut out, &mut obj_index, v);
+                }
                 s = end;
             }
             b'i' => {
@@ -384,6 +543,7 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zv
                 let mut buf: Vec<u8> = Vec::new();
                 while w > 0 && s < string.len() {
                     let c = at(s);
+                    let mut take = true;
                     match c {
                         b'0' => {
                             if base == 16 {
@@ -409,32 +569,34 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zv
                             if base == 0 {
                                 base = 10;
                             }
-                            if base <= 8 {
-                                break;
+                            take = base > 8;
+                            if take {
+                                flags &= !(SIGNOK | XOK | NODIGITS);
                             }
-                            flags &= !(SIGNOK | XOK | NODIGITS);
                         }
                         b'A'..=b'F' | b'a'..=b'f' => {
-                            if base <= 10 {
-                                break;
+                            take = base > 10;
+                            if take {
+                                flags &= !(SIGNOK | XOK | NODIGITS);
                             }
-                            flags &= !(SIGNOK | XOK | NODIGITS);
                         }
                         b'+' | b'-' => {
-                            if flags & SIGNOK == 0 {
-                                break;
+                            take = flags & SIGNOK != 0;
+                            if take {
+                                flags &= !SIGNOK;
                             }
-                            flags &= !SIGNOK;
                         }
                         b'x' | b'X' => {
-                            if flags & XOK != 0 && buf.len() == 1 {
+                            take = flags & XOK != 0 && buf.len() == 1;
+                            if take {
                                 base = 16;
                                 flags &= !XOK;
-                            } else {
-                                break;
                             }
                         }
-                        _ => break,
+                        _ => take = false,
+                    }
+                    if !take {
+                        break;
                     }
                     buf.push(c);
                     s += 1;
@@ -442,9 +604,9 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zv
                 }
                 if flags & NODIGITS != 0 {
                     if s >= string.len() {
-                        return finish(out, conversions, true);
+                        underflow = true;
                     }
-                    return finish(out, conversions, false);
+                    break;
                 }
                 if matches!(buf.last(), Some(b'x' | b'X')) {
                     buf.pop();
@@ -453,8 +615,7 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zv
                 if flags & SUPPRESS == 0 {
                     let text = String::from_utf8_lossy(&buf).into_owned();
                     let v = parse_int(&text, base, flags & UNSIGNED != 0);
-                    store(&mut out, v, obj_index, false);
-                    next = obj_index.unwrap_or(next) + 1;
+                    assign(vars, &mut out, &mut obj_index, v);
                 }
             }
             _ => {
@@ -464,29 +625,31 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zv
                 let mut buf: Vec<u8> = Vec::new();
                 while w > 0 && s < string.len() {
                     let c = at(s);
+                    let mut take = true;
                     match c {
-                        b'0'..=b'9' => {
-                            flags &= !(SIGNOK | NODIGITS);
-                        }
+                        b'0'..=b'9' => flags &= !(SIGNOK | NODIGITS),
                         b'+' | b'-' => {
-                            if flags & SIGNOK == 0 {
-                                break;
+                            take = flags & SIGNOK != 0;
+                            if take {
+                                flags &= !SIGNOK;
                             }
-                            flags &= !SIGNOK;
                         }
                         b'.' => {
-                            if flags & PTOK == 0 {
-                                break;
+                            take = flags & PTOK != 0;
+                            if take {
+                                flags &= !(SIGNOK | PTOK);
                             }
-                            flags &= !(SIGNOK | PTOK);
                         }
                         b'e' | b'E' => {
-                            if (flags & (NODIGITS | EXPOK)) != EXPOK {
-                                break;
+                            take = (flags & (NODIGITS | EXPOK)) == EXPOK;
+                            if take {
+                                flags = (flags & !(EXPOK | PTOK)) | SIGNOK | NODIGITS;
                             }
-                            flags = (flags & !(EXPOK | PTOK)) | SIGNOK | NODIGITS;
                         }
-                        _ => break,
+                        _ => take = false,
+                    }
+                    if !take {
+                        break;
                     }
                     buf.push(c);
                     s += 1;
@@ -495,55 +658,41 @@ fn scan(vm: &mut Vm, string: &[u8], format: &[u8], vars: Option<&[Zval]>) -> (Zv
                 if flags & NODIGITS != 0 {
                     if flags & EXPOK != 0 {
                         if s >= string.len() {
-                            return finish(out, conversions, true);
+                            underflow = true;
                         }
-                        return finish(out, conversions, false);
+                        break;
                     }
-                    buf.pop();
+                    // a bad exponent ('e' and maybe a sign): back up
+                    let last = buf.pop();
                     s -= 1;
-                    if !matches!(buf.last(), Some(b'e' | b'E')) {
-                        s -= 1;
+                    if !matches!(last, Some(b'e' | b'E')) {
                         buf.pop();
+                        s -= 1;
                     }
                 }
                 if flags & SUPPRESS == 0 {
                     let text = String::from_utf8_lossy(&buf).into_owned();
                     let d: f64 = text.parse().unwrap_or(0.0);
-                    store(&mut out, Zval::Double(d), obj_index, false);
-                    next = obj_index.unwrap_or(next) + 1;
+                    assign(vars, &mut out, &mut obj_index, Zval::Double(d));
                 }
             }
         }
         conversions += 1;
     }
-    finish(out, conversions, false)
-}
 
-/// `done:` in `php_sscanf_internal`.
-fn finish(out: ZArray, conversions: i64, underflow: bool) -> (Zval, i64) {
+    // done:
     if underflow && conversions == 0 {
-        return (Zval::Null, conversions);
+        return if num_vars > 0 {
+            Zval::Long(-1)
+        } else {
+            Zval::Null
+        };
     }
-    (Zval::arr(out), conversions)
-}
-
-fn parse_int(text: &str, base: u32, unsigned: bool) -> Zval {
-    let (neg, digits) = match text.as_bytes().first() {
-        Some(b'-') => (true, &text[1..]),
-        Some(b'+') => (false, &text[1..]),
-        _ => (false, text),
-    };
-    let digits = digits.trim_start_matches("0x").trim_start_matches("0X");
-    // Zend stores `(zend_long)strtoul(..)`; %u reprints a negative result as
-    // unsigned (scanf.c:1037), so 2^64-1 is "-1" and prints as 18446744073709551615
-    let v = u64::from_str_radix(digits, base.max(2)).unwrap_or(0) as i64;
-    let v = if neg { v.wrapping_neg() } else { v };
-    if unsigned && v < 0 {
-        return Zval::Str(ZStr::from(format!("{}", v as u64)));
+    if num_vars > 0 {
+        Zval::Long(conversions)
+    } else {
+        Zval::arr(out)
     }
-    let v =
-        i64::from_str_radix(digits, base.max(2)).unwrap_or(if neg { i64::MIN } else { i64::MAX });
-    Zval::Long(if neg { v.wrapping_neg() } else { v })
 }
 
 fn sscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -555,36 +704,12 @@ fn sscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Str(s) => s.to_vec(),
         v => vm.zval_to_bytes_silent(&v),
     };
-    let vars = if has_arg(args, 2) {
+    let vars = if args.len() > 2 {
         Some(&args[2..])
     } else {
         None
     };
-    // every supplied variable must be assigned exactly once
-    if let Some(vs) = vars {
-        if let Some(n) = validate_format(vm, &format) {
-            if vs.len() > n {
-                vm.throw_error_bytes(
-                    "ValueError",
-                    b"Variable is not assigned by any conversion specifiers",
-                );
-                return Zval::Null;
-            }
-        } else {
-            return Zval::Null;
-        }
-    }
-    let (r, conversions) = scan(vm, &string, &format, vars);
-    if vars.is_some() {
-        // with by-reference variables Zend returns the conversion count
-        if matches!(r, Zval::Null) {
-            Zval::Null
-        } else {
-            Zval::Long(conversions)
-        }
-    } else {
-        r
-    }
+    scan_internal(vm, &string, &format, vars)
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[("sscanf", sscanf)];

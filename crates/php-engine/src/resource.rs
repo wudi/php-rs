@@ -252,8 +252,13 @@ impl Stream {
     fn ops_read(&mut self, n: usize, vm: &mut Vm) -> std::io::Result<usize> {
         let n = n.max(1);
         let mut buf = vec![0u8; n];
+        let mut plain = false;
         let got = match &mut self.data {
-            StreamData::File(f) => f.read(&mut buf),
+            StreamData::File(f) => {
+                // plain_wrapper.c:502: a plain-file read clears the stat cache
+                plain = true;
+                f.read(&mut buf)
+            }
             StreamData::Stdin => std::io::stdin().read(&mut buf),
             StreamData::PipeRead(p) => p.read(&mut buf),
             StreamData::Duplex(f) => f.read(&mut buf),
@@ -356,6 +361,9 @@ impl Stream {
             // "w" gives EBADF
             _ => Err(std::io::Error::from_raw_os_error(libc::EBADF)),
         }?;
+        if plain {
+            vm.ext.stat_cache.clear();
+        }
         match got {
             0 => self.eof = true,
             k => {
@@ -673,13 +681,35 @@ impl Stream {
     /// stopping after an inclusive `\n`. The read-ahead stays in `rbuf`, which
     /// is what `unread_bytes` reports.
     pub fn get_line(&mut self, maxlen: usize, vm: &mut Vm) -> Option<Vec<u8>> {
+        // PHP_STREAM_FLAG_DETECT_EOL (streams.c:323, php_stream_locate_eol).
+        // shortcut: re-detected per call instead of latching on the stream.
+        let detect = vm
+            .ini
+            .get(b"auto_detect_line_endings".as_slice())
+            .is_some_and(|v| {
+                !matches!(
+                    v.as_bytes(),
+                    b"" | b"0" | b"off" | b"Off" | b"false" | b"no" | b"None" | b"none"
+                )
+            });
         let mut out = Vec::new();
         loop {
             let avail = self.writepos - self.readpos;
             if avail > 0 {
-                let eol = self.rbuf[self.readpos..self.writepos]
-                    .iter()
-                    .position(|&b| b == b'\n');
+                let hay = &self.rbuf[self.readpos..self.writepos];
+                let eol = if detect {
+                    let cr = hay.iter().position(|&b| b == b'\r');
+                    let lf = hay.iter().position(|&b| b == b'\n');
+                    match (cr, lf) {
+                        // a lone CR (not part of CRLF, no earlier LF) is the EOL
+                        (Some(c), Some(l)) if l != c + 1 && l >= c => Some(c),
+                        (_, Some(l)) => Some(l),
+                        (Some(c), None) => Some(c),
+                        (None, None) => None,
+                    }
+                } else {
+                    hay.iter().position(|&b| b == b'\n')
+                };
                 let (mut cpysz, mut done) = match eol {
                     Some(i) => (i + 1, true),
                     None => (avail, false),
@@ -1046,8 +1076,13 @@ impl Stream {
                 };
                 if abs < 0 {
                     // memory.c SEEK_SET<0: fpos=0, newoffs=-1; a plain file's
-                    // lseek fails and leaves stream->position alone
-                    if let StreamData::Memory { pos, .. } = &mut self.data {
+                    // lseek fails and leaves stream->position alone. A
+                    // TEMP/RFC2397 stream delegates to its inner memory stream
+                    // with SEEK_SET, which streams.c:1438 rejects before the
+                    // op, so that position stays put too.
+                    if let StreamData::Memory { pos, .. } = &mut self.data
+                        && !matches!(self.stream_type, "TEMP" | "RFC2397")
+                    {
                         *pos = 0;
                         self.position = -1;
                     }

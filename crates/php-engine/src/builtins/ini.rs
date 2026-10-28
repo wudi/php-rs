@@ -277,6 +277,29 @@ impl<'a> Scanner<'a> {
             self.state = if self.mode == RAW { St::Raw } else { St::Value };
             return Tok::Char(b'=');
         }
+        // a blank line and a comment both match longer than the whitespace
+        // run a LABEL could claim, and re2c picks the longest match
+        let mut w = self.pos;
+        while is_tabs_spaces(self.at(w)) {
+            w += 1;
+        }
+        if self.at(w) == b';' || matches!(self.at(w), b'\r' | b'\n') {
+            self.pos = w;
+            if self.at(self.pos) == b';' {
+                while self.pos < self.buf.len() && !matches!(self.at(self.pos), b'\r' | b'\n') {
+                    self.pos += 1;
+                }
+            }
+            if self.pos < self.buf.len() {
+                if self.at(self.pos) == b'\r' && self.at(self.pos + 1) == b'\n' {
+                    self.pos += 2;
+                } else {
+                    self.pos += 1;
+                }
+                self.line += 1;
+            }
+            return Tok::EndOfLine;
+        }
         // `{LABEL}"["{TABS_AND_SPACES}*`
         let lab = self.label_end(self.pos);
         if lab > self.pos && self.at(lab) == b'[' {
@@ -294,9 +317,14 @@ impl<'a> Scanner<'a> {
                     break;
                 }
             }
+            // EAT_LEADING_WHITESPACE(), as on the label rule
+            let mut s = self.pos;
+            while s < t && is_tabs_spaces(self.at(s)) {
+                s += 1;
+            }
             self.pos = e;
             self.state = St::Offset;
-            return Tok::Offset(self.text(self.start, t));
+            return Tok::Offset(self.text(s, t));
         }
         // the longest match wins: `one` is a label, `on` is BOOL_TRUE
         match self.bool_end(lab) {
@@ -310,37 +338,27 @@ impl<'a> Scanner<'a> {
             }
             None => {}
         }
-        if lab > self.pos {
+        // spaces are LABEL_CHARs and tabs are not, so the label wins only when
+        // its run is at least as long as the whitespace run (ties go to the
+        // earlier rule, {LABEL})
+        if lab > self.pos && lab >= w {
             self.pos = lab;
+            // EAT_LEADING_WHITESPACE()
+            let mut s = self.start;
+            while s < lab && is_tabs_spaces(self.at(s)) {
+                s += 1;
+            }
             let mut t = lab;
-            while t > self.start && is_tabs_spaces(self.at(t - 1)) {
+            while t > s && is_tabs_spaces(self.at(t - 1)) {
                 t -= 1;
             }
-            return Tok::Label(self.text(self.start, t));
+            return Tok::Label(self.text(s, t));
         }
-        if c == b'\r' || c == b'\n' {
-            if c == b'\r' && self.at(self.pos + 1) == b'\n' {
-                self.pos += 2;
-            } else {
-                self.pos += 1;
-            }
-            self.line += 1;
-            return Tok::EndOfLine;
-        }
-        if is_tabs_spaces(c) || c == b';' {
-            // comment: `{TABS_AND_SPACES}*[;][^\r\n]*{NEWLINE}`
-            while self.pos < self.buf.len() && !matches!(self.at(self.pos), b'\r' | b'\n') {
-                self.pos += 1;
-            }
-            if self.pos < self.buf.len() {
-                if self.at(self.pos) == b'\r' && self.at(self.pos + 1) == b'\n' {
-                    self.pos += 2;
-                } else {
-                    self.pos += 1;
-                }
-                self.line += 1;
-            }
-            return Tok::EndOfLine;
+        if is_tabs_spaces(c) {
+            // `<INITIAL,ST_RAW>{TABS_AND_SPACES}+ { goto restart; }`
+            self.pos = w;
+            self.start = w;
+            return self.lex_initial();
         }
         // `<*>[^] { return 0; }`: an unmatched byte ends the scan
         if c == 0 {
@@ -1473,12 +1491,20 @@ fn parse_ini_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         NORMAL
     };
+    // the ini scanner reports errors against the name as passed
+    let shown = String::from_utf8_lossy(&super::fs::abs_path(vm, &path)).into_owned();
+    // php_fopen_wrapper_for_zend opens with USE_PATH (main.c:1651)
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        vm.resolve_include_path(vm.caller_frame_idx(), &path)
+            .map(|p| p.as_os_str().as_bytes().to_vec())
+            .unwrap_or(path)
+    };
     // zend_stream_fixup opens it like an include: a data:// URL needs
     // allow_url_include (zend_stream.c:137)
     let Some(bytes) = super::streams::open_for_scanning(vm, &path, "parse_ini_file") else {
         return Zval::Bool(false);
     };
-    let shown = String::from_utf8_lossy(&super::fs::abs_path(vm, &path)).into_owned();
     match parse(vm, &bytes, sections, mode, Some(&shown)) {
         Some(a) => Zval::from(a),
         None => Zval::Bool(false),

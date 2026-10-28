@@ -275,16 +275,21 @@ fn php_exec_ex(vm: &mut Vm, args: &mut [Zval], mode: u8, fname: &str) -> Zval {
 }
 
 fn php_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // the popen read that fetches the output clears the stat cache
+    vm.ext.stat_cache.clear();
     php_exec_ex(vm, args, 0, "exec")
 }
 fn php_system(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    vm.ext.stat_cache.clear();
     php_exec_ex(vm, args, 1, "system")
 }
 fn php_passthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    vm.ext.stat_cache.clear();
     php_exec_ex(vm, args, 3, "passthru")
 }
 
 fn php_shell_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    vm.ext.stat_cache.clear();
     let Some(cmd) = cmd_bytes(vm, args, "shell_exec") else {
         return Zval::Bool(false);
     };
@@ -436,6 +441,17 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             // proc_open.c:1315: a stream is dup'd onto the child's fd
             if !matches!(v, Zval::Resource(_)) {
                 vm.arg_value_error(2, "must only contain arrays and streams");
+                return Zval::Bool(false);
+            }
+            // php_stream_from_zval: a resource of the wrong kind is a TypeError
+            let Zval::Resource(r) = &v else {
+                unreachable!()
+            };
+            if !matches!(*r.kind.borrow(), crate::resource::ResourceKind::Stream(_)) {
+                vm.throw_error(
+                    "TypeError",
+                    "proc_open(): supplied resource is not a valid stream resource",
+                );
                 return Zval::Bool(false);
             }
             let raw = crate::resource::stream_of(vm, &v).and_then(|s| s.as_raw_fd());
