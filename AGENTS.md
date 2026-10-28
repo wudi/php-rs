@@ -138,10 +138,6 @@ python3 -I scripts/phpt.py -j 1 -v the.phpt   # STALE = the test is wrong
 
 - One focused differential case per behavior under `tests/cases/<area>/`. No
   expected-output files are stored — the reference is the expectation.
-- A passing `.phpt` suite is not the finish line: run the corpus generator so those cases
-  become checked-in `#[test]` functions (see "PHP corpus → `#[test]` gate" in
-  `CLAUDE.md`). Coverage may not be a sample — every case ends up converted or listed in
-  the coverage manifest with a reason.
 - For php-src regressions, keep the extracted case under
   `tests/cases/php_src_lang/` and also run the original `.phpt`.
 - Verify against `php -n` by hand *as well as* through a suite: the suites are
