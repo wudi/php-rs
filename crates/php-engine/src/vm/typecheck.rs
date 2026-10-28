@@ -204,7 +204,7 @@ impl Vm {
         if m & mask::BOOL == mask::BOOL {
             match v {
                 Zval::Long(_) | Zval::Double(_) | Zval::Str(_) => {
-                    return Some(Zval::Bool(super::ops::truthy(v)));
+                    return Some(Zval::Bool(self.is_true(v)));
                 }
                 _ => {}
             }

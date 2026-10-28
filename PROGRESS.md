@@ -89,4 +89,32 @@
   - `exit/ast_print_assert_exit_const.phpt`
   - `exit/ast_print_assert_exit_function.phpt`
 
+## Fix 5: Float NAN coercion warnings across casts and settype
+- Root cause:
+  - In PHP 8.5+, coercing a `NAN` float value to other types (`bool`, `null`, `array`, `object`, `string`) emits `Warning: unexpected NAN value was coerced to {type}` (`zend_nan_coerced_to_type_warning` in `zend_operators.c`).
+  - `(array)` and `(object)` casts on `NAN`, as well as `(null)` casts, were missing the diagnostic.
+  - Scalar type check bool coercion was calling `truthy` instead of `is_true` and omitting the warning.
+  - In `settype`, when converting a `NAN` float to `array` or `object`, the diagnostic must fire before array/object creation so that user error handlers modifying the referenced slot are properly reflected in the wrapped element (e.g. `array(1) { [0] => NULL }`), matching Zend `convert_scalar_to_array` / `convert_to_object`.
+- Files changed:
+  - `crates/php-engine/src/vm/ops.rs`: add NAN coercion warnings in `to_array_cast`, `to_object_cast`, and `cast(CAST_NULL)`.
+  - `crates/php-engine/src/vm/typecheck.rs`: use `is_true` in `coerce_scalar` for `mask::BOOL`.
+  - `crates/php-engine/src/builtins/var.rs`: emit NAN diagnostic and capture mutated reference values for array and object settype.
+- Tests unblocked / fixed:
+  - `type_coercion/nan_to_other.phpt`
+  - `type_coercion/gh22112.phpt`
+  - `type_coercion/settype/settype_array_nan_with_error_handler.phpt`
+  - `type_coercion/settype/settype_array_nan_with_error_handler2.phpt`
+  - `type_coercion/settype/settype_bool_nan_with_error_handler.phpt`
+  - `type_coercion/settype/settype_bool_nan_with_error_handler2.phpt`
+  - `type_coercion/settype/settype_bool_nan_with_error_handler3.phpt`
+  - `type_coercion/settype/settype_null_nan_with_error_handler.phpt`
+  - `type_coercion/settype/settype_null_nan_with_error_handler2.phpt`
+  - `type_coercion/settype/settype_null_nan_with_error_handler3.phpt`
+  - `type_coercion/settype/settype_object_nan_with_error_handler.phpt`
+  - `type_coercion/settype/settype_object_nan_with_error_handler2.phpt`
+  - `type_coercion/settype/settype_string_nan_with_error_handler.phpt`
+  - `type_coercion/settype/settype_string_nan_with_error_handler2.phpt`
+  - `type_coercion/settype/settype_string_nan_with_error_handler3.phpt`
+
+
 

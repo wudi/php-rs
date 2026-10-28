@@ -1003,9 +1003,37 @@ fn settype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         b"float" | b"double" => vm.cast(CAST_DOUBLE, &v),
         b"string" => vm.cast(CAST_STRING, &v),
         b"bool" | b"boolean" => vm.cast(CAST_BOOL, &v),
-        b"array" => vm.cast(CAST_ARRAY, &v),
-        b"object" => vm.cast(CAST_OBJECT, &v),
-        b"null" => Zval::Null,
+        b"array" => {
+            if let Zval::Double(d) = &v {
+                if d.is_nan() {
+                    vm.warn("unexpected NAN value was coerced to array");
+                    let cur = r.get();
+                    Zval::arr(ZArray::from_list(vec![cur]))
+                } else {
+                    vm.cast(CAST_ARRAY, &v)
+                }
+            } else {
+                vm.cast(CAST_ARRAY, &v)
+            }
+        }
+        b"object" => {
+            if let Zval::Double(d) = &v {
+                if d.is_nan() {
+                    vm.warn("unexpected NAN value was coerced to object");
+                    let cur = r.get();
+                    let o = vm.new_stdclass();
+                    let mut d = ZArray::new();
+                    d.set(Key::from("scalar"), cur);
+                    *o.dyn_props.borrow_mut() = Some(Box::new(d));
+                    Zval::Obj(o)
+                } else {
+                    vm.cast(CAST_OBJECT, &v)
+                }
+            } else {
+                vm.cast(CAST_OBJECT, &v)
+            }
+        }
+        b"null" => vm.cast(CAST_NULL, &v),
         _ => {
             if t == b"resource" {
                 vm.value_error("Cannot convert to resource type");

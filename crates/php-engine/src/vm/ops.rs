@@ -1539,6 +1539,10 @@ impl Vm {
                 let x = r.get();
                 self.to_array_cast(&x)
             }
+            Zval::Double(d) if d.is_nan() => {
+                self.warn("unexpected NAN value was coerced to array");
+                Zval::arr(ZArray::from_list(vec![Zval::Double(*d)]))
+            }
             v => Zval::arr(ZArray::from_list(vec![v.clone()])),
         }
     }
@@ -1566,6 +1570,15 @@ impl Vm {
                 let x = r.get();
                 self.to_object_cast(&x)
             }
+            Zval::Double(d) if d.is_nan() => {
+                let dval = *d;
+                self.warn("unexpected NAN value was coerced to object");
+                let o = self.new_stdclass();
+                let mut table = ZArray::new();
+                table.set(Key::from("scalar"), Zval::Double(dval));
+                *o.dyn_props.borrow_mut() = Some(Box::new(table));
+                Zval::Obj(o)
+            }
             v => {
                 let o = self.new_stdclass();
                 let mut d = ZArray::new();
@@ -1579,7 +1592,14 @@ impl Vm {
     pub fn cast(&mut self, kind: u32, v: &Zval) -> Zval {
         use crate::compile::expr::*;
         match kind {
-            CAST_NULL => Zval::Null,
+            CAST_NULL => {
+                if let Zval::Double(d) = v {
+                    if d.is_nan() {
+                        self.warn("unexpected NAN value was coerced to null");
+                    }
+                }
+                Zval::Null
+            }
             CAST_BOOL => Zval::Bool(self.is_true(v)),
             CAST_LONG => Zval::Long(self.to_long_cast(v)),
             CAST_DOUBLE => Zval::Double(self.to_double_cast(v)),
