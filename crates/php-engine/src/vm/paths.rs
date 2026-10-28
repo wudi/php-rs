@@ -775,7 +775,7 @@ impl Vm {
                     // typed static
                     self.plain_error(format!(
                         "Cannot access uninitialized non-nullable property {}::${} by reference",
-                        crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                        crate::class::class_by_id(info.ce).name.c_str(),
                         info.name.to_string_lossy()
                     ));
                     return None;

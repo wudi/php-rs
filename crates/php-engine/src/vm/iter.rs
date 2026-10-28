@@ -554,7 +554,7 @@ impl Vm {
                             let decl = crate::class::class_by_id(info.ce);
                             self.plain_error(format!(
                                 "Cannot acquire reference to readonly property {}::${}",
-                                decl.name.to_string_lossy(),
+                                decl.name.c_str(),
                                 String::from_utf8_lossy(plain)
                             ));
                             return None;
@@ -576,7 +576,7 @@ impl Vm {
                                 let decl = crate::class::class_by_id(info.ce);
                                 self.plain_error(format!(
                                     "Cannot acquire reference to readonly property {}::${}",
-                                    decl.name.to_string_lossy(),
+                                    decl.name.c_str(),
                                     name.to_string_lossy()
                                 ));
                                 return None;

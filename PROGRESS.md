@@ -134,6 +134,17 @@
   - `type_declarations/typed_properties_097.phpt`
   - `type_declarations/union_types/incdec_prop.phpt`
 
-
-
-
+## Fix 7: Anonymous class name formatting and private property unmangling
+- Root cause:
+  - Zend stores anonymous class names with an embedded NUL byte separating the display name from file location (`"class@anonymous\0/path/to/file.php:line$0"`). Error diagnostics in C use `%s` printf formatting, terminating at `\0` to print `"class@anonymous"`. Using `.to_string_lossy()` leaked the full filename tail into error messages.
+  - Mangled private property names on anonymous classes have two NUL bytes (`\0class@anonymous\0file:line$0\0prop`), causing `unmangle()` to fail to split the property name.
+- Files changed:
+  - `crates/php-engine/src/vm/objects.rs`: update `unmangle` to parse past the second NUL byte in anonymous class mangled names; use `ce.name.c_str()` across object diagnostics.
+  - `crates/php-engine/src/vm/paths.rs`: use `decl.name.c_str()` in static property reference access error.
+  - `crates/php-engine/src/vm/iter.rs`: use `decl.name.c_str()` in property iteration reference errors.
+- Tests unblocked / fixed:
+  - `anon/012.phpt`
+  - `type_declarations/typed_properties_002.phpt`
+  - `type_declarations/typed_properties_003.phpt`
+  - `type_declarations/typed_properties_004.phpt`
+  - `type_declarations/typed_properties_005.phpt`

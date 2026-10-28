@@ -204,7 +204,7 @@ impl Vm {
         self.plain_error(format!(
             "Cannot access {} property {}::${}",
             visibility_str(info.flags),
-            ce.name.to_string_lossy(),
+            ce.name.c_str(),
             String::from_utf8_lossy(name)
         ));
     }
@@ -268,7 +268,7 @@ impl Vm {
                     if !is {
                         self.plain_error(format!(
                             "Typed property {}::${} must not be accessed before initialization",
-                            crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                            crate::class::class_by_id(info.ce).name.c_str(),
                             name.to_string_lossy()
                         ));
                     }
@@ -342,7 +342,7 @@ impl Vm {
             if declared {
                 self.plain_error(format!(
                     "Typed property {}::${} must not be accessed before initialization",
-                    ce.name.to_string_lossy(),
+                    ce.name.c_str(),
                     name.to_string_lossy()
                 ));
             } else {
@@ -502,12 +502,12 @@ impl Vm {
             "protected(set)"
         };
         let from = match scope {
-            Some(s) => format!("scope {}", s.name.to_string_lossy()),
+            Some(s) => format!("scope {}", s.name.c_str()),
             None => "global scope".to_string(),
         };
         self.plain_error(format!(
             "Cannot {operation} {vis} property {}::${} from {from}",
-            decl.name.to_string_lossy(),
+            decl.name.c_str(),
             info.name.to_string_lossy()
         ));
     }
@@ -531,7 +531,7 @@ impl Vm {
             if initialized {
                 self.plain_error(format!(
                     "Cannot modify readonly property {}::${}",
-                    decl.name.to_string_lossy(),
+                    decl.name.c_str(),
                     info.name.to_string_lossy()
                 ));
                 return Some(false);
@@ -558,7 +558,7 @@ impl Vm {
         {
             self.plain_error(format!(
                 "Cannot create dynamic property {}::${}",
-                ce.name.to_string_lossy(),
+                ce.name.c_str(),
                 String::from_utf8_lossy(name)
             ));
             return Some(false);
@@ -589,7 +589,7 @@ impl Vm {
         {
             self.plain_error(format!(
                 "Cannot create dynamic property {}::${}",
-                ce.name.to_string_lossy(),
+                ce.name.c_str(),
                 String::from_utf8_lossy(name)
             ));
             return Some(false);
@@ -622,7 +622,7 @@ impl Vm {
                     let decl = crate::class::class_by_id(info.ce);
                     self.plain_error(format!(
                         "Cannot indirectly modify readonly property {}::${}",
-                        decl.name.to_string_lossy(),
+                        decl.name.c_str(),
                         name.to_string_lossy()
                     ));
                     return None;
@@ -707,7 +707,7 @@ impl Vm {
                         let decl = crate::class::class_by_id(info.ce);
                         self.plain_error(format!(
                             "Typed property {}::${} must not be accessed before initialization",
-                            decl.name.to_string_lossy(),
+                            decl.name.c_str(),
                             name.to_string_lossy()
                         ));
                         return Loc::Err;
@@ -729,7 +729,7 @@ impl Vm {
                     if info.is_readonly() {
                         self.plain_error(format!(
                             "Cannot indirectly modify readonly property {}::${}",
-                            decl.name.to_string_lossy(),
+                            decl.name.c_str(),
                             name.to_string_lossy()
                         ));
                     } else {
@@ -751,7 +751,7 @@ impl Vm {
                             FetchMode::Ref if !t.allows_null() => {
                                 self.plain_error(format!(
                                     "Cannot access uninitialized non-nullable property {}::${} by reference",
-                                    crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                                    crate::class::class_by_id(info.ce).name.c_str(),
                                     name.to_string_lossy()
                                 ));
                                 return Loc::Err;
@@ -767,7 +767,7 @@ impl Vm {
                             {
                                 self.plain_error(format!(
                                     "Typed property {}::${} must not be accessed before initialization",
-                                    crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                                    crate::class::class_by_id(info.ce).name.c_str(),
                                     name.to_string_lossy()
                                 ));
                                 return Loc::Err;
@@ -839,7 +839,7 @@ impl Vm {
                 if !matches!(v, Zval::Obj(_)) {
                     self.plain_error(format!(
                         "Indirect modification of {}::${} is not allowed",
-                        ce.name.to_string_lossy(),
+                        ce.name.c_str(),
                         name.to_string_lossy()
                     ));
                     return Loc::Err;
@@ -971,7 +971,7 @@ impl Vm {
                         .unwrap_or_else(|| o.ce().clone());
                     self.plain_error(format!(
                         "Typed property {}::${} must not be accessed before initialization",
-                        decl.name.to_string_lossy(),
+                        decl.name.c_str(),
                         name.to_string_lossy()
                     ));
                     return None;
@@ -1044,7 +1044,7 @@ impl Vm {
                         .unwrap_or_else(|| o.ce().clone());
                     self.plain_error(format!(
                         "Typed property {}::${} must not be accessed before initialization",
-                        decl.name.to_string_lossy(),
+                        decl.name.c_str(),
                         name.to_string_lossy()
                     ));
                     return None;
@@ -1227,7 +1227,7 @@ impl Vm {
                     if initialized {
                         self.plain_error(format!(
                             "Cannot unset readonly property {}::${}",
-                            decl.name.to_string_lossy(),
+                            decl.name.c_str(),
                             info.name.to_string_lossy()
                         ));
                         return;
@@ -1262,7 +1262,7 @@ impl Vm {
             PropLookup::Hooked(_) => {
                 self.plain_error(format!(
                     "Cannot unset hooked property {}::${}",
-                    ce.name.to_string_lossy(),
+                    ce.name.c_str(),
                     name.to_string_lossy()
                 ));
             }
@@ -1312,7 +1312,7 @@ impl Vm {
                     if !is && info.ty.is_some() {
                         self.plain_error(format!(
                             "Typed property {}::${} must not be accessed before initialization",
-                            crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                            crate::class::class_by_id(info.ce).name.c_str(),
                             name.to_string_lossy()
                         ));
                     }
@@ -1368,7 +1368,7 @@ impl Vm {
                 if info.is_virtual() && info.hooks[0].is_none() {
                     self.plain_error(format!(
                         "Property {}::${} is write-only",
-                        o.class_name().to_string_lossy(),
+                        o.class_name().c_str(),
                         name.to_string_lossy()
                     ));
                     return Zval::Null;
@@ -1383,7 +1383,7 @@ impl Vm {
                     if info.ty.is_some() {
                         self.plain_error(format!(
                             "Typed property {}::${} must not be accessed before initialization",
-                            crate::class::class_by_id(info.ce).name.to_string_lossy(),
+                            crate::class::class_by_id(info.ce).name.c_str(),
                             name.to_string_lossy()
                         ));
                     }
@@ -1469,7 +1469,7 @@ impl Vm {
                 if !silent {
                     self.plain_error(format!(
                         "Access to undeclared static property {}::${}",
-                        ce.name.to_string_lossy(),
+                        ce.name.c_str(),
                         String::from_utf8_lossy(name)
                     ));
                 }
@@ -1489,7 +1489,7 @@ impl Vm {
                     self.plain_error(format!(
                         "Cannot access {} property {}::${}",
                         visibility_str(info.flags),
-                        ce.name.to_string_lossy(),
+                        ce.name.c_str(),
                         String::from_utf8_lossy(name)
                     ));
                 }
@@ -1637,10 +1637,7 @@ impl Vm {
             } else {
                 "abstract class"
             };
-            self.plain_error(format!(
-                "Cannot instantiate {what} {}",
-                ce.name.to_string_lossy()
-            ));
+            self.plain_error(format!("Cannot instantiate {what} {}", ce.name.c_str()));
             return None;
         }
         if let Some(b) = ce.builtin {
@@ -1653,12 +1650,12 @@ impl Vm {
                 if ce.name.as_bytes().eq_ignore_ascii_case(b"closure") {
                     self.plain_error(format!(
                         "Instantiation of class {} is not allowed",
-                        ce.name.to_string_lossy()
+                        ce.name.c_str()
                     ));
                 } else {
                     self.plain_error(format!(
                         "The \"{}\" class is reserved for internal use and cannot be manually instantiated",
-                        ce.name.to_string_lossy()
+                        ce.name.c_str()
                     ));
                 }
                 return None;
@@ -1706,7 +1703,7 @@ impl Vm {
         {
             self.plain_error(format!(
                 "Trying to clone an uncloneable object of class {}",
-                ce.name.to_string_lossy()
+                ce.name.c_str()
             ));
             return None;
         }
@@ -1720,13 +1717,13 @@ impl Vm {
                 };
                 if !ok {
                     let from = match &scope {
-                        Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                        Some(s) => format!("scope {}", s.name.c_str()),
                         None => "global scope".into(),
                     };
                     self.plain_error(format!(
                         "Call to {} method {}::__clone() from {from}",
                         visibility_str(c.flags),
-                        ce.name.to_string_lossy()
+                        ce.name.c_str()
                     ));
                     return None;
                 }
@@ -1996,7 +1993,12 @@ pub fn mangle_prop_name(info: &PropInfo) -> ZStr {
 pub fn unmangle(name: &[u8]) -> (Option<&[u8]>, &[u8]) {
     if name.first() == Some(&0) {
         if let Some(p) = name[1..].iter().position(|&c| c == 0) {
-            return (Some(&name[1..1 + p]), &name[2 + p..]);
+            let class = &name[1..1 + p];
+            let rem = &name[2 + p..];
+            if let Some(q) = rem.iter().position(|&c| c == 0) {
+                return (Some(class), &rem[q + 1..]);
+            }
+            return (Some(class), rem);
         }
     }
     (None, name)
