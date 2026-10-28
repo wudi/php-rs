@@ -18,11 +18,11 @@ REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 12 -t 60 \
 These are cheaper than the extensions they unblock, and several are prerequisites
 for more than one extension.
 
-1. **`Zend/tests` is the largest oracle we have — 5331 core-language tests — and it had
-   never been run**: the directory was `d---------` in the checkout. First measurement
-   (2026-10-28, on a copy): **3429 passed / 1232 failed / 120 skipped / 549 stale**.
-   Record it in AGENTS.md and treat a drop as a hard regression; it guards the engine far
-   better than `tests/lang` (272 tests).
+1. **`Zend/tests` is the largest oracle we have — 5331 core-language tests**:
+   - First measurement (2026-10-28): 3429 passed / 1232 failed / 120 skipped / 549 stale.
+   - Batch 1 (weakrefs, get_class_vars, clone typecheck, gc frame scan, fibers limit): 3510 passed / 1159 failed.
+   - Batch 2 (readonly & asymmetric visibility, typed property inc/dec & compound assign, anonymous class names/methods, float NAN coercion, AST exit format, const redefinition warning text): **3608 passed / 1061 failed / 120 skipped / 542 stale** (+179 passed / -171 failed overall).
+   - Remaining major clusters: lazy objects (~140 tests), fibers/generators GC cycle teardown (~25 tests), parser error lookahead tokens (~19 tests).
    Two blockers found while measuring, both worth fixing before anyone re-runs it:
    - `Zend/tests/arginfo_zpp_mismatch.phpt` calls every internal function as
      `f(null, null)`, and our `chmod(null, null)` chmods the *cwd* to mode 000 —
