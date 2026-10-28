@@ -113,6 +113,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::bcmath::NUMBER,
     &super::session::SESSION_HANDLER,
     &super::zip::ZIP_ARCHIVE,
+    &super::sqlite3::SQLITE3,
+    &super::sqlite3::SQLITE3_STMT,
+    &super::sqlite3::SQLITE3_RESULT,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {

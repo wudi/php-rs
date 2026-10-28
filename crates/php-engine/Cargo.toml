@@ -37,6 +37,10 @@ num-bigint = "0.5.1"
 num-integer = "0.1.47"
 num-traits = "0.2.19"
 bzip2-sys = "0.1.13"
+# raw SQLite bindings only (the prebuilt 3.14 bindings, no bundled build); the
+# library itself is the system one — build.rs points the linker at Homebrew's
+# so SQLite3::version() reports what the reference PHP links
+libsqlite3-sys = { version = "0.28", features = ["bundled_bindings"] }
 
 [build-dependencies]
 cc = "1"
