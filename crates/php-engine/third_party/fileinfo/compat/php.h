@@ -129,10 +129,13 @@ static inline const void *php_memnstr(const void *haystack, const void *needle, 
 
 int spprintf(char **pbuf, size_t max_len, const char *format, ...);
 int vspprintf(char **pbuf, size_t max_len, const char *format, va_list ap);
+typedef void (*php_error_cb_t)(int type, const char *msg);
+void php_compat_set_error_cb(php_error_cb_t cb);
 void php_error_docref(const char *docref, int type, const char *format, ...);
 void zend_error_noreturn(int type, const char *format, ...);
 #define E_ERROR 1
 #define E_WARNING 2
+#define E_NOTICE 8
 
 // Stream types and functions
 typedef struct _php_stream php_stream;

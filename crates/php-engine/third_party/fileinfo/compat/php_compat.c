@@ -3,11 +3,29 @@
 #include "ext/pcre/php_pcre.h"
 #include <stdarg.h>
 
+static _Thread_local php_error_cb_t g_error_cb = NULL;
+
+void php_compat_set_error_cb(php_error_cb_t cb) {
+    g_error_cb = cb;
+}
+
 void php_error_docref(const char *docref, int type, const char *format, ...) {
     (void)docref;
-    (void)type;
-    (void)format;
-    // Warnings in libmagic can be silenced or logged if needed
+    va_list args;
+    va_start(args, format);
+    char *buf = NULL;
+    int len = vasprintf(&buf, format, args);
+    va_end(args);
+    if (len >= 0 && buf) {
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+            buf[len - 1] = '\0';
+            len--;
+        }
+        if (g_error_cb) {
+            g_error_cb(type, buf);
+        }
+        free(buf);
+    }
 }
 
 void zend_error_noreturn(int type, const char *format, ...) {
@@ -48,7 +66,12 @@ char *php_stream_get_line(php_stream *stream, char *buf, size_t maxlen, size_t *
 
 ssize_t php_stream_read(php_stream *stream, char *buf, size_t count) {
     if (!stream || !stream->fp) return -1;
-    return (ssize_t)fread(buf, 1, count, stream->fp);
+    ssize_t n = (ssize_t)read(fileno(stream->fp), buf, count);
+    if (n < 0) {
+        php_error_docref(NULL, E_NOTICE, "Read of 8192 bytes failed with errno=%d %s",
+                         errno, strerror(errno));
+    }
+    return n;
 }
 
 int php_stream_close(php_stream *stream) {

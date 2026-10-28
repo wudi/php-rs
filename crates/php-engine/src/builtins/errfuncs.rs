@@ -2308,6 +2308,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"calendar"
             | b"readline"
             | b"sodium"
+            | b"fileinfo"
     ))
 }
 
@@ -2337,6 +2338,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "calendar",
             "readline",
             "sodium",
+            "fileinfo",
         ]
         .iter()
         .map(|s| Zval::from(*s))

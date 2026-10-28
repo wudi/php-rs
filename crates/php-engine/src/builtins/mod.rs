@@ -20,6 +20,7 @@ pub mod exceptions;
 pub mod exec;
 pub mod exif;
 pub mod fiber;
+pub mod fileinfo;
 pub mod filter;
 pub mod filters;
 pub mod fs;
@@ -394,6 +395,7 @@ pub fn register(vm: &mut Vm) {
         openssl::FUNCS,
         readline::FUNCS,
         sodium::FUNCS,
+        fileinfo::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
