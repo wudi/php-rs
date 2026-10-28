@@ -801,4 +801,102 @@ impl Vm {
             }
         }
     }
+
+    /// `-a`'s request startup: everything `php -a` does before the first
+    /// prompt, plus the persistent scope the snippets run in
+    /// (`readline_shell_run` passes a NULL scope to `zend_eval_stringl`, i.e.
+    /// the global symbol table).
+    pub fn repl_start(&mut self) {
+        self.main_finished = false;
+        self.main_file = ZStr::from("Standard input code");
+        let oa = self
+            .compile_source(b"<?php\n", b"Standard input code", false)
+            .expect("the empty shell scope compiles");
+        let main = Rc::new(Func {
+            name: ZStr::empty(),
+            scope: None,
+            flags: 0,
+            params: Vec::new(),
+            required: 0,
+            ret_type: None,
+            body: FuncBody::User(oa.clone()),
+            attrs: Vec::new(),
+            doc: None,
+            line_start: 0,
+            line_end: 0,
+            trait_scope: None,
+            hook: None,
+            statics: Default::default(),
+        });
+        let mut f = Frame::new(main, Some(oa));
+        f.flags = fflags::MAIN | fflags::NESTED | fflags::SHELL;
+        self.frames.push(f);
+        self.init_superglobals();
+        self.create_jit_globals();
+        crate::mem::calibrate();
+        self.output_activated = true;
+        crate::builtins::session::rinit(self);
+        self.start_zlib_output();
+        self.start_output_handler();
+        self.sapi_shell = true;
+    }
+
+    /// One shell snippet: `zend_eval_stringl(code, ..., "php shell code")`.
+    /// A compile failure leaves a ParseError in `self.exception`, exactly as
+    /// the C function returns FAILURE with `EG(exception)` set.
+    pub fn repl_eval(&mut self, code: &[u8]) {
+        self.repl_eval_named(code, b"php shell code");
+    }
+
+    /// `zend_eval_stringl(code, ..., filename)`: `cli.prompt`'s backtick code
+    /// evaluates as "php prompt code", the shell's snippets as "php shell
+    /// code".
+    pub fn repl_eval_named(&mut self, code: &[u8], filename: &[u8]) {
+        let mut src = b"<?php ".to_vec();
+        src.extend_from_slice(code);
+        let Some(oa) = self.compile_source(&src, filename, true) else {
+            return;
+        };
+        let main = Rc::new(Func {
+            name: ZStr::empty(),
+            scope: None,
+            flags: 0,
+            params: Vec::new(),
+            required: 0,
+            ret_type: None,
+            body: FuncBody::User(oa.clone()),
+            attrs: Vec::new(),
+            doc: None,
+            line_start: 0,
+            line_end: 0,
+            trait_scope: None,
+            hook: None,
+            statics: Default::default(),
+        });
+        let mut f = Frame::new(main, Some(oa.clone()));
+        f.flags = fflags::NESTED | fflags::EVAL;
+        // a NULL scope shares the global symbol table: every CV of the
+        // snippet is the same variable the previous snippets used
+        for (i, name) in oa.vars.iter().enumerate() {
+            if name.as_bytes() == b"this" {
+                continue;
+            }
+            let r = self.var_ref(0, name);
+            f.slots[i] = Zval::Ref(r);
+        }
+        let base = self.frames.len();
+        self.frames.push(f);
+        self.execute(base);
+        // the snippet frame is gone; its variables must not stay references
+        // in the shell scope (Zend's symbol table holds plain values)
+        if let Some(sym) = self.frames[0].sym.as_mut() {
+            for v in sym.values_mut() {
+                if let Zval::Ref(r) = v {
+                    if r.refcount() == 1 && !r.has_sources() {
+                        *v = r.get();
+                    }
+                }
+            }
+        }
+    }
 }

@@ -496,10 +496,11 @@ impl Vm {
                 idx -= 1;
                 continue;
             }
-            let prev = if idx == 0 {
-                None
-            } else {
-                Some(&self.frames[idx - 1])
+            // `-a`'s persistent shell scope is not a caller: Zend runs the
+            // shell's eval code with prev_execute_data == NULL
+            let prev = match idx.checked_sub(1).map(|i| &self.frames[i]) {
+                Some(p) if p.flags & fflags::SHELL == 0 => Some(p),
+                _ => None,
             };
             if prev.is_none() && call.flags & fflags::MAIN != 0 {
                 break;
@@ -563,7 +564,11 @@ impl Vm {
                     frame.set(Key::from("args"), Zval::arr(args.clone()));
                 }
             } else {
-                let kind = if call.flags & fflags::EVAL != 0 {
+                // no caller at all: the eval is the top of the stack and Zend
+                // never names it, only the frames it called
+                let kind = if prev.is_none() {
+                    None
+                } else if call.flags & fflags::EVAL != 0 {
                     Some("eval")
                 } else if call.flags & fflags::INCLUDE != 0 {
                     // the include kind is recorded on the including op

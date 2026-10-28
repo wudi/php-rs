@@ -318,6 +318,8 @@ fn ini_module(n: &[u8]) -> &'static str {
         "session"
     } else if prefix(b"bcmath.") {
         "bcmath"
+    } else if prefix(b"cli.") {
+        "readline"
     } else if prefix(b"exif.") {
         "exif"
     } else if prefix(b"sqlite3.") {
@@ -518,6 +520,8 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("error_prepend_string", ""),
     ("error_append_string", ""),
     ("auto_prepend_file", ""),
+    ("cli.pager", ""),
+    ("cli.prompt", "\\b \\> "),
     ("auto_append_file", ""),
     ("iconv.input_encoding", ""),
     ("iconv.output_encoding", ""),
@@ -2300,6 +2304,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"uri"
             | b"sqlite3"
             | b"openssl"
+            | b"readline"
     ))
 }
 
@@ -2326,6 +2331,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "uri",
             "sqlite3",
             "openssl",
+            "readline",
         ]
         .iter()
         .map(|s| Zval::from(*s))

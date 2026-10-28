@@ -64,6 +64,9 @@ pub mod fflags {
     pub const DYNAMIC: u32 = 1 << 14;
     /// `set_exception_handler` call: a top-level frame with no caller location
     pub const EXC_HANDLER: u32 = 1 << 15;
+    /// `-a`'s persistent shell scope: the snippet frames' caller
+    /// (`readline_cli.c:readline_shell_run`'s NULL scope)
+    pub const SHELL: u32 = 1 << 16;
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.
@@ -369,6 +372,10 @@ pub struct Vm {
     /// `CLIR_G(prompt_str)`: the SAPI write is appended here as well as to
     /// stdout while a backtick expression in `cli.prompt` runs
     pub sapi_capture: Option<Vec<u8>>,
+    /// the `-a` shell installed the SAPI write callbacks
+    pub sapi_shell: bool,
+    /// `pager_pipe`: bytes the shell wrote go to `cli.pager`'s stdin too
+    pub sapi_pager: Option<Vec<u8>>,
     pub last_error: Option<(i64, String, ZStr, u32)>,
     /// `EG(last_fatal_error_backtrace)`: the trace `error_get_last()` reports
     pub last_fatal_trace: Option<ZArray>,
@@ -513,6 +520,8 @@ impl Vm {
             nested_ret: Zval::Null,
             sapi_last_char: 0,
             sapi_capture: None,
+            sapi_shell: false,
+            sapi_pager: None,
             last_error: None,
             last_fatal_trace: None,
             error_throw: None,

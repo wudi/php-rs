@@ -152,6 +152,16 @@ impl Vm {
         self.sapi_last_char = b[b.len() - 1];
         if let Some(cap) = &mut self.sapi_capture {
             cap.extend_from_slice(b);
+        } else if self.sapi_shell
+            && self
+                .ini
+                .get(b"cli.pager".as_slice())
+                .is_some_and(|v| !v.as_bytes().is_empty())
+        {
+            // `popen(cli.pager, "w")`, buffered until the snippet ends
+            self.sapi_pager
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(b);
         }
         if !self.output_activated {
             // main/output.c:230: before a request activates output, a write
@@ -165,6 +175,32 @@ impl Vm {
         // plain_wrapper writes are unbuffered: each output call is
         // visible immediately (stderr/other processes interleave)
         let _ = self.out.flush();
+    }
+
+    /// `pclose(pager_pipe)`: run `cli.pager` under the shell, hand it what the
+    /// snippet wrote, and wait for it.
+    pub fn sapi_pager_flush(&mut self) {
+        let Some(buf) = self.sapi_pager.take() else {
+            return;
+        };
+        let Some(pager) = self.ini.get(b"cli.pager".as_slice()).cloned() else {
+            return;
+        };
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+        let mut child = match std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(std::ffi::OsStr::from_bytes(pager.as_bytes()))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if let Some(mut w) = child.stdin.take() {
+            let _ = w.write_all(&buf);
+        }
+        let _ = child.wait();
     }
 
     /// Write into buffer `above - 1`, or to stdout when that buffer is gone.

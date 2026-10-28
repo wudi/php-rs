@@ -223,6 +223,18 @@ impl Scan {
             println!("{m}");
             return Some(ExitCode::from(1));
         }
+        if self.interactive {
+            // php_cli.c:869 prints the banner before do_repeat, so every mode
+            // that reaches it prints one
+            match self.mode() {
+                Mode::Standard => return Some(run_shell(&self, end, args)),
+                // -a -l/-s/-w: the banner, then the mode php-rs does not implement
+                _ => {
+                    print!("Interactive shell\n\n");
+                    return None;
+                }
+            }
+        }
         if self.saw_r && self.mode() == Mode::Direct {
             return Some(run(&self, end, args));
         }
@@ -419,4 +431,42 @@ fn run(s: &Scan, end: usize, args: &[String]) -> ExitCode {
         .collect();
     vm.script_filename = Some(ZStr::from(script_filename));
     ExitCode::from(vm.run_direct(&code) as u8)
+}
+
+/// `php -a` (php_cli.c:869-962): the banner, the optional script whose
+/// presence only fills the superglobals, then the interactive shell.
+fn run_shell(s: &Scan, end: usize, args: &[String]) -> ExitCode {
+    use std::io::Write;
+
+    print!("Interactive shell\n\n");
+    let _ = std::io::stdout().flush();
+    // `script_file = argv[php_optind]` unless -f set it or the previous
+    // argument was the `--` separator
+    let mut script = s.script_file.clone();
+    let mut rest = end;
+    if end < args.len() && script.is_none() && !(end > 0 && args[end - 1] == "--") {
+        script = Some(args[end].clone());
+        rest = end + 1;
+    }
+    if let Some(f) = &script {
+        if std::fs::File::open(f).is_err() {
+            eprintln!("Could not open input file: {f}");
+            return ExitCode::from(1);
+        }
+    }
+    let self_name = script
+        .clone()
+        .unwrap_or_else(|| "Standard input code".to_string());
+    let mut vm = crate::build_vm(&s.ini);
+    vm.argv = std::iter::once(self_name)
+        .chain(args[rest..].iter().cloned())
+        .map(|a| ZStr::from(a.as_str()))
+        .collect();
+    vm.script_filename = Some(ZStr::from(script.unwrap_or_default()));
+    vm.repl_start();
+    php_engine::builtins::readline::cli_shell_run(&mut vm);
+    vm.shutdown();
+    // request shutdown's output still runs through the shell's write hook
+    vm.sapi_pager_flush();
+    ExitCode::from(vm.exit_status as u8)
 }

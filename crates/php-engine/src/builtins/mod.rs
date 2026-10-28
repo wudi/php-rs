@@ -49,6 +49,7 @@ pub mod pcre;
 pub mod phonetic;
 pub mod posix;
 pub mod random;
+pub mod readline;
 pub mod reflection;
 pub mod scanf;
 pub mod serialize;
@@ -385,6 +386,7 @@ pub fn register(vm: &mut Vm) {
         exif::FUNCS,
         sqlite3::FUNCS,
         openssl::FUNCS,
+        readline::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

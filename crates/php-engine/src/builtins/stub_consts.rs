@@ -1427,6 +1427,7 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("P_PGID", ConstVal::Int(2)),
     ("P_PID", ConstVal::Int(1)),
     ("RADIXCHAR", ConstVal::Int(50)),
+    ("READLINE_LIB", ConstVal::Str("libedit")),
     ("SCANDIR_SORT_ASCENDING", ConstVal::Int(0)),
     ("SCANDIR_SORT_DESCENDING", ConstVal::Int(1)),
     ("SCANDIR_SORT_NONE", ConstVal::Int(2)),
