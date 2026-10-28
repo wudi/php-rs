@@ -1,0 +1,3325 @@
+//! ext/pdo (`ext/pdo/pdo_dbh.c`, `pdo_stmt.c`) plus the `PdoDriver` boundary.
+//!
+//! The driver interface mirrors `pdo_dbh_methods`/`pdo_stmt_methods`: a driver
+//! owns the connection and prepared statements, this module owns the Zend
+//! surface (ZPP-shaped argument handling, fetch modes, error modes). Drivers
+//! are `Rc<dyn PdoDriver>` stored in the PDO object's native state; the sqlite
+//! one lives in `pdo_sqlite.rs` over the same `libsqlite3-sys` bindings as
+//! `sqlite3.rs`.
+
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use super::{BuiltinClass, arg, has_arg, this_obj};
+use crate::array::{Key, ZArray};
+use crate::class::ClassEntry;
+use crate::func::BuiltinFn;
+use crate::object::{Extra, ZObj};
+use crate::vm::errors::{EX_CODE, EX_MESSAGE, set_ex_prop};
+use crate::vm::{E, Vm};
+use crate::zval::{ZStr, ZRef, Zval};
+
+pub const FUNCS: &[(&str, BuiltinFn)] = &[("pdo_drivers", pdo_drivers)];
+
+// ---- constants mirroring php_pdo_driver.h ------------------------------------
+
+/// `enum pdo_fetch_type` plus `PDO_FETCH_FLAGS`.
+pub mod fetch {
+    pub const USE_DEFAULT: i64 = 0;
+    pub const LAZY: i64 = 1;
+    pub const ASSOC: i64 = 2;
+    pub const NUM: i64 = 3;
+    pub const BOTH: i64 = 4;
+    pub const OBJ: i64 = 5;
+    pub const BOUND: i64 = 6;
+    pub const COLUMN: i64 = 7;
+    pub const CLASS: i64 = 8;
+    pub const INTO: i64 = 9;
+    pub const FUNC: i64 = 10;
+    pub const NAMED: i64 = 11;
+    pub const KEY_PAIR: i64 = 12;
+
+    pub const GROUP: i64 = 1 << 5;
+    pub const UNIQUE: i64 = 1 << 6;
+    pub const CLASSTYPE: i64 = 1 << 7;
+    pub const PROPS_LATE: i64 = 1 << 8;
+    pub const SERIALIZE: i64 = 1 << 9;
+    pub const FLAGS: i64 = 0xFFFFFFF0u32 as i64;
+    pub const FIRST_INVALID: i64 = 1 << 10;
+}
+
+/// `enum pdo_param_type`.
+pub mod param {
+    pub const NULL: i64 = 0;
+    pub const INT: i64 = 1;
+    pub const STR: i64 = 2;
+    pub const LOB: i64 = 3;
+    pub const STMT: i64 = 4;
+    pub const BOOL: i64 = 5;
+}
+
+pub mod attr {
+    pub const AUTOCOMMIT: i64 = 0;
+    pub const PREFETCH: i64 = 1;
+    pub const TIMEOUT: i64 = 2;
+    pub const ERRMODE: i64 = 3;
+    pub const SERVER_VERSION: i64 = 4;
+    pub const CLIENT_VERSION: i64 = 5;
+    pub const CASE: i64 = 8;
+    pub const CURSOR: i64 = 10;
+    pub const ORACLE_NULLS: i64 = 11;
+    pub const PERSISTENT: i64 = 12;
+    pub const STATEMENT_CLASS: i64 = 13;
+    pub const DRIVER_NAME: i64 = 16;
+    pub const STRINGIFY_FETCHES: i64 = 17;
+    pub const DEFAULT_FETCH_MODE: i64 = 19;
+    pub const EMULATE_PREPARES: i64 = 20;
+    pub const DRIVER_SPECIFIC: i64 = 1000;
+}
+
+pub mod errmode {
+    pub const SILENT: i64 = 0;
+    pub const WARNING: i64 = 1;
+    pub const EXCEPTION: i64 = 2;
+}
+
+pub mod nulls {
+    pub const NATURAL: i64 = 0;
+    pub const EMPTY_STRING: i64 = 1;
+    pub const TO_STRING: i64 = 2;
+}
+
+pub const ERR_NONE: &[u8] = b"00000";
+
+// ---- SQLSTATE descriptions (ext/pdo/pdo_sqlstate.c) --------------------------
+
+static SQLSTATE: &[(&[u8], &str)] = &include!("pdo_sqlstate.rs");
+
+fn sqlstate_desc(code: &[u8]) -> Option<&'static str> {
+    SQLSTATE
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, d)| *d)
+}
+
+// ---- driver boundary ---------------------------------------------------------
+
+/// A bound parameter (`struct pdo_bound_param_data`). `value` keeps the
+/// reference for `bindParam`, as Zend does with `ZVAL_COPY`.
+pub struct BoundParam {
+    pub paramno: i64,
+    pub name: Option<Vec<u8>>,
+    pub is_param: bool,
+    pub param_type: i64,
+    pub value: Zval,
+}
+
+/// `pdo_dbh_methods`: one connection. Errors are reported through the shared
+/// `Db` (sqlstate) and `fetch_err`.
+pub trait PdoDriver {
+    fn driver_name(&self) -> &'static str;
+    fn prepare(&self, vm: &mut Vm, sql: &[u8], st: &Stmt) -> bool;
+    /// `doer`: rows affected, or None on error (already reported).
+    fn do_query(&self, vm: &mut Vm, sql: &[u8]) -> Option<i64>;
+    fn last_insert_id(&self, name: Option<&[u8]>) -> Option<Vec<u8>>;
+    fn quote(&self, vm: &mut Vm, s: &[u8], typ: i64) -> Option<Vec<u8>>;
+    fn begin(&self, vm: &mut Vm) -> bool;
+    fn commit(&self, vm: &mut Vm) -> bool;
+    fn rollback(&self, vm: &mut Vm) -> bool;
+    fn in_transaction(&self) -> bool;
+    fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
+    /// false = attribute unsupported (the caller reports it).
+    fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
+    /// `fetch_err`: (native code, message) when the last operation failed.
+    fn fetch_err(&self) -> Option<(i64, Vec<u8>)>;
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// `pdo_stmt_methods`: one prepared statement.
+pub trait PdoStmt {
+    fn execute(&self, vm: &mut Vm, st: &Stmt) -> bool;
+    /// `fetcher` + `get_col`: the whole row, materialized.
+    fn fetch(&self, vm: &mut Vm, st: &Stmt) -> Option<Vec<Zval>>;
+    /// `describer` for column `col`: its name.
+    fn describe(&self, col: usize) -> Option<ZStr>;
+    fn column_count(&self) -> i64;
+    fn row_count(&self) -> i64;
+    fn close_cursor(&self);
+    fn column_meta(&self, vm: &mut Vm, st: &Stmt, col: usize) -> Option<ZArray>;
+    fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
+    fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
+}
+
+// ---- per-connection state ----------------------------------------------------
+
+/// Column data filled by `pdo_stmt_describe_columns`.
+pub struct Column {
+    pub name: ZStr,
+}
+
+pub struct Db {
+    pub driver: RefCell<Option<Rc<dyn PdoDriver>>>,
+    /// `dbh->error_code`: "" before any error, "00000" after a clear.
+    pub error_code: RefCell<Vec<u8>>,
+    pub error_mode: Cell<i64>,
+    pub desired_case: Cell<i64>,
+    pub oracle_nulls: Cell<i64>,
+    pub default_fetch_type: Cell<i64>,
+    pub stringify: Cell<bool>,
+    pub is_persistent: Cell<bool>,
+    pub in_txn: Cell<bool>,
+    /// `dbh->def_stmt_ce` and `def_stmt_ctor_args`
+    pub def_stmt: RefCell<Option<Rc<ClassEntry>>>,
+    pub def_stmt_ctor_args: RefCell<Option<Zval>>,
+    /// `dbh->query_stmt`: the statement whose error the db reports
+    pub query_stmt: RefCell<Option<ZObj>>,
+    /// the PDO object itself; statements keep it alive like
+    /// `database_object_handle`
+    pub db_obj: RefCell<Option<ZObj>>,
+}
+
+impl Db {
+    pub fn new() -> Rc<Db> {
+        Rc::new(Db {
+            driver: RefCell::new(None),
+            error_code: RefCell::new(Vec::new()),
+            error_mode: Cell::new(errmode::EXCEPTION),
+            desired_case: Cell::new(0),
+            oracle_nulls: Cell::new(nulls::NATURAL),
+            default_fetch_type: Cell::new(fetch::BOTH),
+            stringify: Cell::new(false),
+            is_persistent: Cell::new(false),
+            in_txn: Cell::new(false),
+            def_stmt: RefCell::new(None),
+            def_stmt_ctor_args: RefCell::new(None),
+            query_stmt: RefCell::new(None),
+            db_obj: RefCell::new(None),
+        })
+    }
+
+    fn driver(&self) -> Option<Rc<dyn PdoDriver>> {
+        self.driver.borrow().clone()
+    }
+
+    fn clear_err(&self) {
+        self.error_code.borrow_mut().clear();
+        self.error_code.borrow_mut().extend_from_slice(ERR_NONE);
+        *self.query_stmt.borrow_mut() = None;
+    }
+
+    fn has_error(&self) -> bool {
+        self.error_code.borrow().as_slice() != ERR_NONE
+    }
+
+    fn set_code(&self, code: &[u8]) {
+        let mut c = self.error_code.borrow_mut();
+        c.clear();
+        c.extend_from_slice(code);
+    }
+
+    fn in_transaction(&self) -> bool {
+        match self.driver() {
+            Some(d) => d.in_transaction(),
+            None => self.in_txn.get(),
+        }
+    }
+}
+
+/// `php_pdo_dbh_fetch_object`.
+pub struct DbObj {
+    pub d: Rc<Db>,
+}
+
+/// `php_pdo_stmt_fetch_object`: the statement state. `driver` is None for an
+/// object that was never prepared by a PDO connection.
+pub struct Stmt {
+    pub db: Rc<Db>,
+    pub driver: RefCell<Option<Rc<dyn PdoStmt>>>,
+    pub query_string: RefCell<Vec<u8>>,
+    pub active_query: RefCell<Option<Vec<u8>>>,
+    pub executed: Cell<bool>,
+    pub row_count: Cell<i64>,
+    pub column_count: Cell<i64>,
+    pub columns: RefCell<Vec<Column>>,
+    pub params: RefCell<Vec<BoundParam>>,
+    pub bound_columns: RefCell<Vec<BoundParam>>,
+    pub fetch: RefCell<FetchCfg>,
+    pub default_fetch_type: Cell<i64>,
+    /// `stmt->error_code`
+    pub error_code: RefCell<Vec<u8>>,
+    /// the current row, for `get_col` (FETCH_LAZY/PDORow and bound columns)
+    pub current: RefCell<Option<Vec<Zval>>>,
+    /// `stmt->lazy_object_ref`
+    pub lazy_row: RefCell<Option<ZObj>>,
+    pub in_fetch: Cell<bool>,
+}
+
+/// `stmt->fetch` (the `pdo_fetch` union plus the column).
+pub struct FetchCfg {
+    pub column: i64,
+    pub cls: Option<Rc<ClassEntry>>,
+    pub ctor_args: Option<Zval>,
+    pub into: Option<ZObj>,
+    pub func: Option<Zval>,
+}
+
+impl Default for FetchCfg {
+    fn default() -> Self {
+        FetchCfg {
+            column: -1,
+            cls: None,
+            ctor_args: None,
+            into: None,
+            func: None,
+        }
+    }
+}
+
+impl Stmt {
+    pub fn new(db: Rc<Db>) -> Rc<Stmt> {
+        Rc::new(Stmt {
+            db,
+            driver: RefCell::new(None),
+            query_string: RefCell::new(Vec::new()),
+            active_query: RefCell::new(None),
+            executed: Cell::new(false),
+            row_count: Cell::new(0),
+            column_count: Cell::new(0),
+            columns: RefCell::new(Vec::new()),
+            params: RefCell::new(Vec::new()),
+            bound_columns: RefCell::new(Vec::new()),
+            fetch: RefCell::new(FetchCfg::default()),
+            default_fetch_type: Cell::new(fetch::BOTH),
+            error_code: RefCell::new(Vec::new()),
+            current: RefCell::new(None),
+            lazy_row: RefCell::new(None),
+            in_fetch: Cell::new(false),
+        })
+    }
+
+    fn clear_err(&self) {
+        let mut c = self.error_code.borrow_mut();
+        c.clear();
+        c.extend_from_slice(ERR_NONE);
+    }
+
+    fn driver(&self) -> Option<Rc<dyn PdoStmt>> {
+        self.driver.borrow().clone()
+    }
+}
+
+impl Drop for Stmt {
+    fn drop(&mut self) {
+        self.lazy_row.get_mut().take();
+    }
+}
+
+pub struct StmtObj {
+    pub s: Rc<Stmt>,
+}
+
+/// State of a `PDORow` (`pdo_row_t`): the statement whose current row it
+/// shows. The row object holds no values; `row_prop_read` calls `fetch_value`
+/// on the statement, as Zend does.
+pub struct RowObj {
+    pub stmt: Option<ZObj>,
+}
+
+/// State of the `InternalIterator` returned by `PDOStatement::getIterator()`.
+pub struct PdoIterData {
+    pub stmt: Option<ZObj>,
+    key: i64,
+    ahead: Option<Zval>,
+    rewound: bool,
+}
+
+fn db_of(o: &ZObj) -> Option<Rc<Db>> {
+    o.native::<DbObj, _>(|d| d.d.clone())
+}
+
+fn stmt_of(o: &ZObj) -> Option<Rc<Stmt>> {
+    o.native::<StmtObj, _>(|s| s.s.clone())
+}
+
+// ---- error reporting (ext/pdo/pdo_dbh.c) --------------------------------------
+
+/// `pdo_throw_exception`: errorInfo `[sqlstate, errcode, msg]`, int code.
+fn throw_pdo_exception(vm: &mut Vm, sqlstate: &[u8], errcode: i64, msg: &[u8]) {
+    let text = format!(
+        "SQLSTATE[{}] [{}] {}",
+        String::from_utf8_lossy(sqlstate),
+        errcode,
+        String::from_utf8_lossy(msg)
+    );
+    let ex = vm.new_exception(b"PDOException", text.as_bytes(), errcode);
+    let mut info = ZArray::new();
+    info.push(Zval::Str(ZStr::from_slice(sqlstate)));
+    info.push(Zval::Long(errcode));
+    info.push(Zval::Str(ZStr::from_slice(msg)));
+    set_ex_prop(&ex, crate::vm::errors::EX_ERROR_INFO_PDO, Zval::arr(info));
+    vm.throw(ex);
+}
+
+fn new_pdo_exception(vm: &mut Vm, message: &str, code: Zval, info: Option<Zval>) -> ZObj {
+    let ex = vm.new_exception(b"PDOException", message.as_bytes(), 0);
+    set_ex_prop(&ex, EX_CODE, code);
+    if let Some(i) = info {
+        set_ex_prop(&ex, crate::vm::errors::EX_ERROR_INFO_PDO, i);
+    }
+    ex
+}
+
+/// `pdo_raise_impl_error`.
+pub fn raise_impl_error(db: &Rc<Db>, st: Option<&Rc<Stmt>>, sqlstate: &[u8], supp: Option<&str>) {
+    // the caller's Vm is required to warn/throw; reached through `Db`'s owner
+    DB_ERR.with(|e| {
+        if let Some(vm) = unsafe { e.get().as_mut() } {
+            raise_impl_error_vm(vm, db, st, sqlstate, supp);
+        }
+    });
+}
+
+thread_local! {
+    /// the live VM, set around every PDO entry point so deeply nested error
+    /// helpers can report (drivers call them from `&self` methods)
+    static DB_ERR: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+struct ErrGuard {
+    prev: *mut Vm,
+}
+
+impl Drop for ErrGuard {
+    fn drop(&mut self) {
+        DB_ERR.with(|e| e.set(self.prev));
+    }
+}
+
+fn err_guard(vm: &mut Vm) -> ErrGuard {
+    let prev = DB_ERR.with(|e| e.replace(vm as *mut Vm));
+    ErrGuard { prev }
+}
+
+fn raise_impl_error_vm(
+    vm: &mut Vm,
+    db: &Rc<Db>,
+    st: Option<&Rc<Stmt>>,
+    sqlstate: &[u8],
+    supp: Option<&str>,
+) {
+    match st {
+        Some(s) => {
+            let mut c = s.error_code.borrow_mut();
+            c.clear();
+            c.extend_from_slice(sqlstate);
+        }
+        None => db.set_code(sqlstate),
+    }
+    let desc = sqlstate_desc(sqlstate).unwrap_or("<<Unknown error>>");
+    let state = String::from_utf8_lossy(sqlstate);
+    let message = match supp {
+        Some(s) => format!("SQLSTATE[{state}]: {desc}: {s}"),
+        None => format!("SQLSTATE[{state}]: {desc}"),
+    };
+    if db.error_mode.get() != errmode::EXCEPTION {
+        vm.warn(&message);
+        return;
+    }
+    let mut info = ZArray::new();
+    info.push(Zval::Str(ZStr::from_slice(sqlstate)));
+    info.push(Zval::Long(0));
+    let ex = new_pdo_exception(
+        vm,
+        &message,
+        Zval::Str(ZStr::from_slice(sqlstate)),
+        Some(Zval::arr(info)),
+    );
+    vm.throw(ex);
+}
+
+/// `pdo_handle_error`: the driver-reported failure, from the dbh or a stmt.
+pub fn handle_error(vm: &mut Vm, db: &Rc<Db>, st: Option<&Rc<Stmt>>) {
+    let mode = db.error_mode.get();
+    if mode == errmode::SILENT {
+        return;
+    }
+    let code = match st {
+        Some(s) => s.error_code.borrow().clone(),
+        None => db.error_code.borrow().clone(),
+    };
+    let desc = sqlstate_desc(&code).unwrap_or("<<Unknown error>>");
+    let fetched = db.driver().and_then(|d| d.fetch_err());
+    let mut info = ZArray::new();
+    info.push(Zval::Str(ZStr::from_slice(&code)));
+    let mut native_code = 0;
+    let mut supp: Option<Vec<u8>> = None;
+    if let Some((errcode, msg)) = fetched {
+        native_code = errcode;
+        supp = Some(msg);
+    }
+    if native_code != 0 || supp.is_some() {
+        info.push(Zval::Long(native_code));
+        info.push(Zval::Str(ZStr::from_slice(supp.as_deref().unwrap_or(b""))));
+    }
+    let state = String::from_utf8_lossy(&code);
+    let message = match (&supp, native_code) {
+        (Some(m), n) if n != 0 => format!(
+            "SQLSTATE[{state}]: {desc}: {n} {}",
+            String::from_utf8_lossy(m)
+        ),
+        (Some(m), _) => format!("SQLSTATE[{state}]: {desc}: {}", String::from_utf8_lossy(m)),
+        (None, _) => format!("SQLSTATE[{state}]: {desc}"),
+    };
+    if mode == errmode::WARNING {
+        vm.warn(&message);
+        return;
+    }
+    if vm.exception.is_none() {
+        let ex = new_pdo_exception(
+            vm,
+            &message,
+            Zval::Str(ZStr::from_slice(&code)),
+            Some(Zval::arr(info)),
+        );
+        vm.throw(ex);
+    }
+}
+
+/// The error_info slot of PDOException (`?array $errorInfo`), whose offset
+/// follows the Exception slots.
+fn pdo_error_info_slot() -> usize {
+    crate::vm::errors::EX_ERROR_INFO_PDO
+}
+
+fn handle_dbh_err(vm: &mut Vm, db: &Rc<Db>) {
+    if db.has_error() {
+        handle_error(vm, db, None);
+    }
+}
+
+fn handle_stmt_err(vm: &mut Vm, st: &Rc<Stmt>) {
+    if st.error_code.borrow().as_slice() != ERR_NONE {
+        handle_error(vm, &st.db, Some(st));
+    }
+}
+
+// ---- object plumbing ---------------------------------------------------------
+
+fn create_db(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+    Extra::Native(Box::new(DbObj { d: Db::new() }))
+}
+
+fn create_stmt(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+    // `new PDOStatement` leaves the statement uninitialized (no dbh); the
+    // state is only ever installed by PDO::prepare()/query()
+    Extra::Native(Box::new(None::<StmtObj>))
+}
+
+fn create_row(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+    Extra::Native(Box::new(RowObj { stmt: None }))
+}
+
+fn this_db(vm: &mut Vm) -> Option<(ZObj, Rc<Db>)> {
+    let o = this_obj(vm)?;
+    let d = db_of(&o)?;
+    Some((o, d))
+}
+
+fn this_stmt(vm: &mut Vm) -> Option<(ZObj, Rc<Stmt>)> {
+    let o = this_obj(vm)?;
+    let s = stmt_of(&o)?;
+    Some((o, s))
+}
+
+/// `PDO_CONSTRUCT_CHECK`.
+fn construct_check(vm: &mut Vm, o: &ZObj, db: &Rc<Db>) -> bool {
+    if db.driver.borrow().is_some() {
+        return true;
+    }
+    let name = o.ce().name.to_string_lossy();
+    vm.throw_error("Error", format!("{name} object is uninitialized"));
+    false
+}
+
+/// `PHP_STMT_GET_OBJ`: an uninitialized statement object.
+fn stmt_get_obj(vm: &mut Vm) -> Option<(ZObj, Rc<Stmt>)> {
+    let (o, s) = this_stmt(vm)?;
+    if s.driver.borrow().is_none() {
+        let name = o.ce().name.to_string_lossy();
+        vm.throw_error("Error", format!("{name} object is uninitialized"));
+        return None;
+    }
+    Some((o, s))
+}
+
+fn new_stmt_object(
+    vm: &mut Vm,
+    ce: &Rc<ClassEntry>,
+    db: &Rc<Db>,
+    db_obj: &ZObj,
+    query: &[u8],
+) -> Option<ZObj> {
+    let o = vm.instantiate(ce)?;
+    let s = Rc::new(Stmt {
+        db: db.clone(),
+        driver: RefCell::new(None),
+        query_string: RefCell::new(query.to_vec()),
+        active_query: RefCell::new(None),
+        executed: Cell::new(false),
+        row_count: Cell::new(0),
+        column_count: Cell::new(0),
+        columns: RefCell::new(Vec::new()),
+        params: RefCell::new(Vec::new()),
+        bound_columns: RefCell::new(Vec::new()),
+        fetch: RefCell::new(FetchCfg::default()),
+        default_fetch_type: Cell::new(db.default_fetch_type.get()),
+        error_code: RefCell::new(Vec::new()),
+        current: RefCell::new(None),
+        lazy_row: RefCell::new(None),
+        in_fetch: Cell::new(false),
+    });
+    *db.db_obj.borrow_mut() = Some(db_obj.clone());
+    o.native::<Option<StmtObj>, _>(|slot| *slot = Some(StmtObj { s }))?;
+    Some(o)
+}
+
+// ---- PDO::__construct / connect ----------------------------------------------
+
+/// `pdo_attr_lval` for an options array key.
+fn attr_lval(options: Option<&ZArray>, idx: i64, def: i64) -> i64 {
+    match options.and_then(|o| o.get_int(idx)) {
+        Some(v) => crate::vm::ops::to_long(&v.deref()),
+        None => def,
+    }
+}
+
+/// `create_driver_specific_pdo_object` for the sqlite-only build.
+fn create_driver_specific(
+    vm: &mut Vm,
+    driver_name: &str,
+    called: &Rc<ClassEntry>,
+    creating: bool,
+) -> Option<Rc<ClassEntry>> {
+    let pdo = vm.find_class_noload(b"pdo")?;
+    let specific: Option<Rc<ClassEntry>> = if driver_name == "sqlite" {
+        vm.find_class_noload(b"pdo\\sqlite")
+    } else {
+        None
+    };
+    // a driver-specific class in the called scope chain
+    let from_called = specific
+        .as_ref()
+        .filter(|ce| called.instance_of(ce))
+        .map(|_| called.clone());
+    let method = if creating { "connect" } else { "__construct" };
+    let is_pdo = Rc::ptr_eq(called, &pdo) || called.lcname.as_bytes() == b"pdo";
+    if let Some(cc) = from_called {
+        match &specific {
+            Some(sp) if sp.instance_of(sp) => {
+                let _ = sp;
+                return Some(cc);
+            }
+            _ => {
+                let msg = if specific.is_none() {
+                    format!(
+                        "{}::{method}() cannot be used for connecting to an unknown driver, call PDO::{method}() instead",
+                        cc.name.to_string_lossy()
+                    )
+                } else {
+                    let sp = specific.as_ref().unwrap();
+                    format!(
+                        "{}::{method}() cannot be used for connecting to the \"{driver_name}\" driver, either call {}::{method}() or PDO::{method}() instead",
+                        cc.name.to_string_lossy(),
+                        sp.name.to_string_lossy()
+                    )
+                };
+                let ex = vm.new_exception(b"PDOException", msg.as_bytes(), 0);
+                vm.throw(ex);
+                return None;
+            }
+        }
+    }
+    // non-driver-specific PDO subclass: legacy behaviour for the constructor
+    if !is_pdo && !creating {
+        return Some(called.clone());
+    }
+    if let Some(sp) = specific {
+        if !is_pdo {
+            let msg = format!(
+                "{}::{method}() cannot be used for connecting to the \"{driver_name}\" driver, either call {}::{method}() or PDO::{method}() instead",
+                called.name.to_string_lossy(),
+                sp.name.to_string_lossy()
+            );
+            let ex = vm.new_exception(b"PDOException", msg.as_bytes(), 0);
+            vm.throw(ex);
+            return None;
+        }
+        if creating {
+            return Some(sp);
+        }
+    }
+    Some(called.clone())
+}
+
+/// `php_pdo_internal_construct_driver`.
+fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> {
+    let _g = err_guard(vm);
+    let called = vm
+        .frames
+        .last()
+        .and_then(|f| f.called_scope.clone())
+        .or_else(|| vm.find_class_noload(b"pdo"))?;
+    let dsn = vm.zval_to_bytes_silent(&arg(args, 0));
+    let mut data_source = dsn;
+    let mut alt = String::new();
+    let colon = data_source.iter().position(|&b| b == b':');
+    let colon = match colon {
+        Some(c) => c,
+        None => {
+            let key = format!("pdo.dsn.{}", String::from_utf8_lossy(&data_source));
+            match vm.ini_get_str(&key) {
+                Some(v) if !v.is_empty() => {
+                    alt = key;
+                    data_source = v.into_bytes();
+                    match data_source.iter().position(|&b| b == b':') {
+                        Some(c) => c,
+                        None => {
+                            vm.arg_error(
+                                "PDOException",
+                                1,
+                                &format!("invalid data source name (via INI: {alt})"),
+                            );
+                            return None;
+                        }
+                    }
+                }
+                _ => {
+                    vm.arg_error("PDOException", 1, "must be a valid data source name");
+                    return None;
+                }
+            }
+        }
+    };
+    if data_source.starts_with(b"uri:") {
+        vm.deprecated("Looking up the DSN from a URI is deprecated due to possible security concerns with DSNs coming from remote URIs");
+        if vm.exception.is_some() {
+            return None;
+        }
+        let uri = &data_source[4..];
+        match vm.file_get_first_line(uri) {
+            Some(line) => {
+                data_source = line;
+                match data_source.iter().position(|&b| b == b':') {
+                    Some(c) => colon = c,
+                    None => {
+                        vm.arg_error(
+                            "PDOException",
+                            1,
+                            "must be a valid data source name (via URI)",
+                        );
+                        return None;
+                    }
+                }
+            }
+            None => {
+                vm.arg_error("PDOException", 1, "must be a valid data source URI");
+                return None;
+            }
+        }
+    }
+    let driver_name = String::from_utf8_lossy(&data_source[..colon]).to_string();
+    if driver_name != "sqlite" {
+        let ex = vm.new_exception(b"PDOException", b"could not find driver", 0);
+        vm.throw(ex);
+        return None;
+    }
+    let ce = create_driver_specific(vm, &driver_name, &called, creating)?;
+    if vm.exception.is_some() {
+        return None;
+    }
+    let obj = if creating {
+        vm.instantiate(&ce)?
+    } else {
+        this_obj(vm)?
+    };
+    let db = db_of(&obj)?;
+    *db.db_obj.borrow_mut() = Some(obj.clone());
+    // constructor options
+    let username = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        Some(vm.zval_to_bytes_silent(&arg(args, 1)))
+    } else {
+        None
+    };
+    let password = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        Some(vm.zval_to_bytes_silent(&arg(args, 2)))
+    } else {
+        None
+    };
+    let options: Option<ZArray> = match arg(args, 3).deref() {
+        Zval::Arr(a) => Some((*a).clone()),
+        _ => None,
+    };
+    if let Some(opts) = &options {
+        let p = opts.get_int(attr::PERSISTENT).map(|v| v.deref());
+        if let Some(p) = p {
+            db.is_persistent.set(crate::vm::ops::truthy(&p));
+        }
+    }
+    db.default_fetch_type.set(fetch::BOTH);
+    db.error_mode
+        .set(attr_lval(options.as_ref(), attr::ERRMODE, errmode::EXCEPTION));
+    let source = data_source[colon + 1..].to_vec();
+    let old_mode = db.error_mode.get();
+    // a constructor error is thrown even in ERRMODE_WARNING
+    db.error_mode.set(errmode::EXCEPTION);
+    let ok = super::pdo_sqlite::open(vm, &db, &source, &username, &password, options.as_ref());
+    db.error_mode.set(old_mode);
+    if !ok {
+        return None;
+    }
+    // numeric option keys are applied after the connection exists
+    if let Some(opts) = &options {
+        for (k, v) in opts.iter() {
+            if let Key::Int(_) = k {
+                if let Key::Int(i) = k {
+                    if let Zval::Long(_) = v.deref() {
+                    }
+                    let _ = i;
+                }
+            }
+        }
+    }
+    if let Some(opts) = &options {
+        db.error_mode.set(old_mode);
+        for (k, v) in opts.iter() {
+            let Key::Int(idx) = k else { continue };
+            let idx = *idx;
+            set_db_attribute(vm, &db, idx, &v.deref(), 3);
+            if vm.exception.is_some() {
+                return None;
+            }
+        }
+    }
+    Some(obj)
+}
+
+fn pdo_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    if construct_driver(vm, args, false).is_some() {
+        return Zval::Null;
+    }
+    Zval::Null
+}
+
+fn pdo_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    match construct_driver(vm, args, true) {
+        Some(o) => Zval::Obj(o),
+        None => Zval::Null,
+    }
+}
+
+// ---- attributes --------------------------------------------------------------
+
+/// `pdo_get_long_param`: long/true/false/numeric string, else TypeError.
+fn long_param(vm: &mut Vm, v: &Zval, argno: usize) -> Option<i64> {
+    match v.deref() {
+        Zval::Long(l) => Some(l),
+        Zval::Bool(b) => Some(b as i64),
+        Zval::Str(s) => match crate::vm::ops::is_numeric_str(&s, false) {
+            Some(info) => Some(crate::vm::ops::to_long(&Zval::Str(s))),
+            None => {
+                vm.arg_type_error(
+                    argno,
+                    &format!(
+                        "Attribute value must be of type int for selected attribute, {} given",
+                        v.deref().value_name()
+                    ),
+                );
+                None
+            }
+        },
+        _ => {
+            vm.arg_type_error(
+                argno,
+                &format!(
+                    "Attribute value must be of type int for selected attribute, {} given",
+                    v.deref().value_name()
+                ),
+            );
+            None
+        }
+    }
+}
+
+fn bool_param(vm: &mut Vm, v: &Zval, argno: usize) -> Option<bool> {
+    match v.deref() {
+        Zval::Bool(b) => Some(b),
+        Zval::Long(l) => Some(l != 0),
+        other => {
+            vm.arg_type_error(
+                argno,
+                &format!(
+                    "Attribute value must be of type bool for selected attribute, {} given",
+                    other.value_name()
+                ),
+            );
+            None
+        }
+    }
+}
+
+/// `pdo_dbh_attribute_set`.
+fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: usize) -> bool {
+    match attrno {
+        attr::ERRMODE => {
+            let Some(l) = long_param(vm, value, argno) else {
+                return false;
+            };
+            if !(errmode::SILENT..=errmode::EXCEPTION).contains(&l) {
+                vm.arg_value_error(argno, "Error mode must be one of the PDO::ERRMODE_* constants");
+                return false;
+            }
+            db.error_mode.set(l);
+            true
+        }
+        attr::CASE => {
+            let Some(l) = long_param(vm, value, argno) else {
+                return false;
+            };
+            if !(0..=2).contains(&l) {
+                vm.arg_value_error(argno, "Case folding mode must be one of the PDO::CASE_* constants");
+                return false;
+            }
+            db.desired_case.set(l);
+            true
+        }
+        attr::ORACLE_NULLS => {
+            let Some(l) = long_param(vm, value, argno) else {
+                return false;
+            };
+            db.oracle_nulls.set(l);
+            true
+        }
+        attr::DEFAULT_FETCH_MODE => {
+            let l = match value.deref() {
+                Zval::Arr(a) => {
+                    if let Some(first) = a.get_int(0) {
+                        if let Zval::Long(f) = first.deref() {
+                            if f == fetch::INTO || f == fetch::CLASS {
+                                vm.arg_value_error(argno, "PDO::FETCH_INTO and PDO::FETCH_CLASS cannot be set as the default fetch mode");
+                                return false;
+                            }
+                        }
+                    }
+                    crate::vm::ops::to_long(&value.deref())
+                }
+                _ => match long_param(vm, value, argno) {
+                    Some(l) => l,
+                    None => return false,
+                },
+            };
+            if l == fetch::USE_DEFAULT {
+                vm.arg_value_error(argno, "Fetch mode must be a bitmask of PDO::FETCH_* constants");
+                return false;
+            }
+            db.default_fetch_type.set(l);
+            true
+        }
+        attr::STRINGIFY_FETCHES => {
+            let Some(b) = bool_param(vm, value, argno) else {
+                return false;
+            };
+            db.stringify.set(b);
+            if let Some(d) = db.driver() {
+                d.set_attribute(vm, attrno, value);
+            }
+            true
+        }
+        attr::STATEMENT_CLASS => {
+            if db.is_persistent.get() {
+                raise_impl_error(
+                    db,
+                    None,
+                    b"HY000",
+                    Some("PDO::ATTR_STATEMENT_CLASS cannot be used with persistent PDO instances"),
+                );
+                handle_dbh_err(vm, db);
+                return false;
+            }
+            let Zval::Arr(a) = value.deref() else {
+                vm.arg_type_error(
+                    argno,
+                    &format!(
+                        "PDO::ATTR_STATEMENT_CLASS value must be of type array, {} given",
+                        value.deref().value_name()
+                    ),
+                );
+                return false;
+            };
+            let Some(item) = a.get_int(0) else {
+                vm.arg_value_error(
+                    argno,
+                    "PDO::ATTR_STATEMENT_CLASS value must be an array with the format array(classname, constructor_args)",
+                );
+                return false;
+            };
+            let Zval::Str(name) = item.deref() else {
+                vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be a valid class");
+                return false;
+            };
+            let Some(pce) = vm.find_class(&name.as_bytes().to_vec()) else {
+                vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be a valid class");
+                return false;
+            };
+            let Some(base) = vm.find_class_noload(b"pdostatement") else {
+                return false;
+            };
+            if !pce.instance_of(&base) {
+                vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be derived from PDOStatement");
+                return false;
+            }
+            if let Some(ctor) = &pce.constructor {
+                if crate::func::acc::is_public(ctor.flags) {
+                    vm.type_error("User-supplied statement class cannot have a public constructor");
+                    return false;
+                }
+            }
+            *db.def_stmt.borrow_mut() = Some(pce);
+            let mut args_val = None;
+            if let Some(item) = a.get_int(1) {
+                if let Zval::Arr(_) = item.deref() {
+                    args_val = Some(item.clone());
+                } else {
+                    vm.arg_type_error(
+                        argno,
+                        &format!(
+                            "PDO::ATTR_STATEMENT_CLASS constructor_args must be of type ?array, {} given",
+                            item.deref().value_name()
+                        ),
+                    );
+                    return false;
+                }
+            }
+            *db.def_stmt_ctor_args.borrow_mut() = args_val;
+            true
+        }
+        _ => {
+            let Some(d) = db.driver() else {
+                raise_impl_error(
+                    db,
+                    None,
+                    b"IM001",
+                    Some("driver does not support setting attributes"),
+                );
+                handle_dbh_err(vm, db);
+                return false;
+            };
+            db.clear_err();
+            if d.set_attribute(vm, attrno, value) {
+                return true;
+            }
+            handle_dbh_err(vm, db);
+            false
+        }
+    }
+}
+
+fn set_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    let attrno = crate::vm::ops::to_long(&arg(args, 0).deref());
+    let value = arg(args, 1);
+    db.clear_err();
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    Zval::Bool(set_db_attribute(vm, &db, attrno, &value, 2))
+}
+
+fn get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    let attrno = crate::vm::ops::to_long(&arg(args, 0).deref());
+    db.clear_err();
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    match attrno {
+        attr::PERSISTENT => Zval::Bool(db.is_persistent.get()),
+        attr::CASE => Zval::Long(db.desired_case.get()),
+        attr::ORACLE_NULLS => Zval::Long(db.oracle_nulls.get()),
+        attr::ERRMODE => Zval::Long(db.error_mode.get()),
+        attr::DRIVER_NAME => match db.driver() {
+            Some(d) => Zval::Str(ZStr::from(d.driver_name())),
+            None => Zval::Null,
+        },
+        attr::STATEMENT_CLASS => {
+            let mut a = ZArray::new();
+            if let Some(ce) = db.def_stmt.borrow().clone() {
+                a.push(Zval::Str(ce.name.clone()));
+            }
+            if let Some(args) = db.def_stmt_ctor_args.borrow().clone() {
+                a.push(args);
+            }
+            Zval::arr(a)
+        }
+        attr::DEFAULT_FETCH_MODE => Zval::Long(db.default_fetch_type.get()),
+        attr::STRINGIFY_FETCHES => Zval::Bool(db.stringify.get()),
+        _ => {
+            let Some(d) = db.driver() else {
+                return Zval::Null;
+            };
+            if let Some(v) = d.get_attribute(vm, attrno) {
+                return v;
+            }
+            raise_impl_error(
+                &db,
+                None,
+                b"IM001",
+                Some("driver does not support that attribute"),
+            );
+            handle_dbh_err(vm, &db);
+            Zval::Null
+        }
+    }
+}
+
+// ---- prepare / query / exec ---------------------------------------------------
+
+/// `pdo_stmt_construct`: write `queryString`, then call a user statement
+/// class's constructor with the configured arguments.
+fn stmt_construct(vm: &mut Vm, st: &ZObj, s: &Rc<Stmt>, ctor_args: Option<&Zval>) {
+    let name = ZStr::from("queryString");
+    let qs = Zval::Str(ZStr::from_slice(&s.query_string.borrow()));
+    let ce = st.ce().clone();
+    vm.write_property_scoped(st, &name, qs, Some(&ce), false);
+    if let Some(ctor) = &ce.constructor {
+        let ctor = ctor.clone();
+        let Some(obj) = vm.instantiate(ce.clone()) else {
+            return;
+        };
+        let _ = obj;
+        // `pdo_call_fetch_object_constructor`-style named call: ctor args are
+        // passed positionally to the already built object
+        let args: Vec<Zval> = match ctor_args.map(|a| a.deref()) {
+            Some(Zval::Arr(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
+            _ => Vec::new(),
+        };
+        vm.call_known_method(&ctor, st, args);
+    }
+}
+
+fn prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((db_obj, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &db_obj, &db) {
+        return Zval::Null;
+    }
+    let statement = vm.zval_to_bytes_silent(&arg(args, 0));
+    if statement.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
+    db.clear_err();
+    let options: Option<ZArray> = match arg(args, 1).deref() {
+        Zval::Arr(a) => Some((*a).clone()),
+        _ => None,
+    };
+    let default_ce = || vm.find_class_noload(b"pdostatement");
+    let mut ctor_args: Option<Zval> = None;
+    let dbstmt_ce = match options.as_ref().and_then(|o| o.get_int(attr::STATEMENT_CLASS)) {
+        Some(value) => {
+            let Zval::Arr(a) = value.deref() else {
+                vm.type_error(format!(
+                    "PDO::ATTR_STATEMENT_CLASS value must be of type array, {} given",
+                    value.deref().value_name()
+                ));
+                return Zval::Null;
+            };
+            let Some(item) = a.get_int(0) else {
+                vm.value_error(
+                    "PDO::ATTR_STATEMENT_CLASS value must be an array with the format array(classname, constructor_args)",
+                );
+                return Zval::Null;
+            };
+            let Zval::Str(name) = item.deref() else {
+                vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be a valid class");
+                return Zval::Null;
+            };
+            let Some(pce) = vm.find_class(&name.as_bytes().to_vec()) else {
+                vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be a valid class");
+                return Zval::Null;
+            };
+            let Some(base) = vm.find_class_noload(b"pdostatement") else {
+                return Zval::Null;
+            };
+            if !pce.instance_of(&base) {
+                vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be derived from PDOStatement");
+                return Zval::Null;
+            }
+            if let Some(ctor) = &pce.constructor {
+                if crate::func::acc::is_public(ctor.flags) {
+                    vm.type_error("User-supplied statement class cannot have a public constructor");
+                    return Zval::Null;
+                }
+            }
+            if let Some(item) = a.get_int(1) {
+                if let Zval::Arr(_) = item.deref() {
+                    ctor_args = Some(item.clone());
+                } else {
+                    vm.type_error(format!(
+                        "PDO::ATTR_STATEMENT_CLASS constructor_args must be of type ?array, {} given",
+                        item.deref().value_name()
+                    ));
+                    return Zval::Null;
+                }
+            }
+            Some(pce)
+        }
+        None => {
+            ctor_args = db.def_stmt_ctor_args.borrow().clone();
+            db.def_stmt.borrow().clone().or_else(default_ce)
+        }
+    };
+    let Some(dbstmt_ce) = dbstmt_ce else {
+        return Zval::Null;
+    };
+    if ctor_args.is_some() && dbstmt_ce.constructor.is_none() {
+        vm.plain_error("User-supplied statement does not accept constructor arguments");
+        return Zval::Null;
+    }
+    let Some(stmt_obj) = new_stmt_object(vm, &dbstmt_ce, &db, &db_obj, &statement) else {
+        if vm.exception.is_none() {
+            vm.plain_error("Cannot instantiate user-supplied statement class");
+        }
+        return Zval::Null;
+    };
+    let Some(st) = stmt_of(&stmt_obj) else {
+        return Zval::Null;
+    };
+    let Some(driver) = db.driver() else {
+        return Zval::Null;
+    };
+    if driver.prepare(vm, &statement, &st) {
+        stmt_construct(vm, &stmt_obj, &st, ctor_args.as_ref());
+        return Zval::Obj(stmt_obj);
+    }
+    handle_dbh_err(vm, &db);
+    Zval::Bool(false)
+}
+
+fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((db_obj, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &db_obj, &db) {
+        return Zval::Null;
+    }
+    let statement = vm.zval_to_bytes_silent(&arg(args, 0));
+    if statement.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
+    db.clear_err();
+    let Some(base) = db.def_stmt.borrow().clone().or_else(|| vm.find_class_noload(b"pdostatement")) else {
+        return Zval::Null;
+    };
+    let ctor_args = {
+        let d = db.def_stmt_ctor_args.borrow();
+        if db.def_stmt.borrow().is_some() {
+            d.clone()
+        } else {
+            None
+        }
+    };
+    if ctor_args.is_some() && base.constructor.is_none() {
+        vm.plain_error("User-supplied statement does not accept constructor arguments");
+        return Zval::Null;
+    }
+    let Some(stmt_obj) = new_stmt_object(vm, &base, &db, &db_obj, &statement) else {
+        if vm.exception.is_none() {
+            vm.plain_error("Cannot instantiate user-supplied statement class");
+        }
+        return Zval::Null;
+    };
+    let Some(st) = stmt_of(&stmt_obj) else {
+        return Zval::Null;
+    };
+    let Some(driver) = db.driver() else {
+        return Zval::Null;
+    };
+    if !driver.prepare(vm, &statement, &st) {
+        handle_dbh_err(vm, &db);
+        return Zval::Bool(false);
+    }
+    st.clear_err();
+    let mode_is_null = !has_arg(args, 1) || arg(args, 1).is_null();
+    if !mode_is_null {
+        let mode = crate::vm::ops::to_long(&arg(args, 1).deref());
+        let rest = &args[2.min(args.len())..];
+        if !setup_fetch_mode(vm, &st, mode, 2, rest) {
+            return Zval::Null;
+        }
+    }
+    st.clear_err();
+    let ok = driver.execute(vm, &st);
+    if ok {
+        let mut ret = true;
+        if !st.executed.get() {
+            if st.columns.borrow().is_empty() {
+                ret = describe_columns(vm, &st);
+            }
+            st.executed.set(true);
+        }
+        if ret {
+            // `pdo_stmt_construct` calls the class constructor
+            stmt_construct(vm, &stmt_obj, &st, ctor_args.as_ref());
+            return Zval::Obj(stmt_obj);
+        }
+    }
+    *db.query_stmt.borrow_mut() = Some(stmt_obj);
+    handle_stmt_err(vm, &st);
+    Zval::Bool(false)
+}
+
+fn exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    let sql = vm.zval_to_bytes_silent(&arg(args, 0));
+    if sql.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
+    db.clear_err();
+    let Some(d) = db.driver() else {
+        return Zval::Null;
+    };
+    match d.do_query(vm, &sql) {
+        Some(n) => Zval::Long(n),
+        None => {
+            handle_dbh_err(vm, &db);
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn quote(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    let s = vm.zval_to_bytes_silent(&arg(args, 0));
+    if has_arg(args, 1) {
+        let t = crate::vm::ops::to_long(&arg(args, 1).deref());
+        let t = t & !(crate::vm::ops::to_long(&arg(args, 1).deref()) & 0);
+        let _ = t;
+    }
+    let typ = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1).deref())
+    } else {
+        param::STR
+    };
+    let Some(d) = db.driver() else {
+        return Zval::Null;
+    };
+    match d.quote(vm, &s, typ) {
+        Some(q) => Zval::Str(ZStr::new(q)),
+        None => Zval::Bool(false),
+    }
+}
+
+fn last_insert_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    db.clear_err();
+    let name = if has_arg(args, 0) && !arg(args, 0).is_null() {
+        Some(vm.zval_to_bytes_silent(&arg(args, 0)))
+    } else {
+        None
+    };
+    let Some(d) = db.driver() else {
+        return Zval::Null;
+    };
+    match d.last_insert_id(name.as_deref()) {
+        Some(v) => Zval::Str(ZStr::new(v)),
+        None => {
+            handle_dbh_err(vm, &db);
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn begin_transaction(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    if db.in_transaction() {
+        let ex = vm.new_exception(
+            b"PDOException",
+            b"There is already an active transaction",
+            0,
+        );
+        vm.throw(ex);
+        return Zval::Null;
+    }
+    let Some(d) = db.driver() else {
+        return Zval::Null;
+    };
+    if d.begin(vm) {
+        db.in_txn.set(true);
+        return Zval::Bool(true);
+    }
+    handle_dbh_err(vm, &db);
+    Zval::Bool(false)
+}
+
+fn commit(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    if !db.in_transaction() {
+        let ex = vm.new_exception(b"PDOException", b"There is no active transaction", 0);
+        vm.throw(ex);
+        return Zval::Null;
+    }
+    let Some(d) = db.driver() else {
+        return Zval::Null;
+    };
+    if d.commit(vm) {
+        db.in_txn.set(false);
+        return Zval::Bool(true);
+    }
+    handle_dbh_err(vm, &db);
+    Zval::Bool(false)
+}
+
+fn roll_back(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    if !db.in_transaction() {
+        let ex = vm.new_exception(b"PDOException", b"There is no active transaction", 0);
+        vm.throw(ex);
+        return Zval::Null;
+    }
+    let Some(d) = db.driver() else {
+        return Zval::Null;
+    };
+    if d.rollback(vm) {
+        db.in_txn.set(false);
+        return Zval::Bool(true);
+    }
+    handle_dbh_err(vm, &db);
+    Zval::Bool(false)
+}
+
+fn in_transaction(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    Zval::Bool(db.in_transaction())
+}
+
+fn error_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    if let Some(q) = db.query_stmt.borrow().as_ref().and_then(stmt_of) {
+        return Zval::Str(ZStr::from_slice(&q.error_code.borrow()));
+    }
+    let code = db.error_code.borrow().clone();
+    if code.is_empty() {
+        return Zval::Null;
+    }
+    Zval::Str(ZStr::from_slice(&code))
+}
+
+fn error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, db)) = this_db(vm) else {
+        return Zval::Null;
+    };
+    if !construct_check(vm, &o, &db) {
+        return Zval::Null;
+    }
+    let query_stmt = db.query_stmt.borrow().clone();
+    let code = match query_stmt.as_ref().and_then(stmt_of) {
+        Some(q) => q.error_code.borrow().clone(),
+        None => db.error_code.borrow().clone(),
+    };
+    let mut a = ZArray::new();
+    a.push(Zval::Str(ZStr::from_slice(&code)));
+    if code.as_slice() != ERR_NONE {
+        if let Some(d) = db.driver() {
+            if let Some((errcode, msg)) = d.fetch_err() {
+                a.push(Zval::Long(errcode));
+                a.push(Zval::Str(ZStr::new(msg)));
+            }
+        }
+    }
+    while a.len() < 3 {
+        a.push(Zval::Null);
+    }
+    Zval::arr(a)
+}
+
+fn get_available_drivers(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _ = vm;
+    let mut a = ZArray::new();
+    a.push(Zval::from("sqlite"));
+    Zval::arr(a)
+}
+
+fn pdo_drivers(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    get_available_drivers(vm, args)
+}
+
+// ---- PDOStatement -------------------------------------------------------------
+
+/// `pdo_stmt_describe_columns`: fill names, apply ATTR_CASE, map named bound
+/// columns to their index.
+fn describe_columns(vm: &mut Vm, st: &Rc<Stmt>) -> bool {
+    let Some(d) = st.driver() else {
+        return false;
+    };
+    let n = st.column_count.get();
+    let mut cols = Vec::with_capacity(n.max(0) as usize);
+    for i in 0..n {
+        match d.describe(i as usize) {
+            Some(mut name) => {
+                match st.db.desired_case.get() {
+                    // sqlite's native case is natural
+                    1 => name = ZStr::from_slice(&name.as_bytes().to_ascii_lowercase()),
+                    2 => name = ZStr::from_slice(&name.as_bytes().to_ascii_uppercase()),
+                    _ => {}
+                }
+                cols.push(Column { name });
+            }
+            None => return false,
+        }
+    }
+    for (i, col) in cols.iter().enumerate() {
+        if let Some(p) = st
+            .bound_columns
+            .borrow_mut()
+            .iter_mut()
+            .find(|p| p.name.as_deref() == Some(col.name.as_bytes()))
+        {
+            p.paramno = i as i64;
+        }
+    }
+    *st.columns.borrow_mut() = cols;
+    let _ = vm;
+    true
+}
+
+/// `fetch_value`: get_col + ORACLE_NULLS + stringify + type override.
+fn fetch_value(vm: &mut Vm, st: &Rc<Stmt>, colno: i64, type_override: Option<i64>) -> Zval {
+    if colno < 0 {
+        vm.value_error("Column index must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    let count = st.column_count.get();
+    if colno >= count {
+        vm.value_error("Invalid column index");
+        return Zval::Null;
+    }
+    let raw = st
+        .current
+        .borrow()
+        .as_ref()
+        .and_then(|r| r.get(colno as usize).cloned())
+        .unwrap_or(Zval::Null);
+    let mut dest = raw;
+    if let Zval::Str(s) = &dest {
+        if s.as_bytes().is_empty() && st.db.oracle_nulls.get() == nulls::EMPTY_STRING {
+            dest = Zval::Null;
+        }
+    }
+    let mut over = type_override;
+    if st.db.stringify.get() {
+        over = Some(param::STR);
+    }
+    if let Some(t) = over {
+        if !dest.is_null() {
+            dest = match t {
+                param::INT => vm.to_long_zval(&dest),
+                param::BOOL => Zval::Bool(crate::vm::ops::truthy(&dest)),
+                param::STR => match dest {
+                    Zval::Bool(false) => Zval::from("0"),
+                    Zval::Bool(true) => Zval::from("1"),
+                    Zval::Double(_) | Zval::Long(_) => match vm.to_zstr(&dest) {
+                        Some(s) => Zval::Str(s),
+                        None => Zval::empty_str(),
+                    },
+                    Zval::Str(s) => Zval::Str(s),
+                    Zval::Null => Zval::Null,
+                    _ => match vm.to_zstr(&dest) {
+                        Some(s) => Zval::Str(s),
+                        None => Zval::empty_str(),
+                    },
+                },
+                param::NULL => Zval::Null,
+                // PARAM_LOB would wrap the value in a read-only memory stream
+                _ => dest,
+            };
+        }
+    }
+    if dest.is_null() && st.db.oracle_nulls.get() == nulls::TO_STRING {
+        dest = Zval::empty_str();
+    }
+    dest
+}
+
+/// `do_fetch_common`: fetch the next row unless already pre-fetched, then
+/// refresh the bound column variables.
+fn do_fetch_common(vm: &mut Vm, st: &Rc<Stmt>) -> bool {
+    if !st.executed.get() {
+        return false;
+    }
+    let Some(d) = st.driver() else {
+        return false;
+    };
+    let row = match d.fetch(vm, st) {
+        Some(r) => r,
+        None => return false,
+    };
+    st.column_count
+        .set(st.column_count.get().max(row.len() as i64));
+    *st.current.borrow_mut() = Some(row);
+    if st.columns.borrow().is_empty() && !describe_columns(vm, st) {
+        return false;
+    }
+    let cols = st.bound_columns.borrow().clone();
+    for p in &cols {
+        if p.paramno >= 0 {
+            if let Zval::Ref(r) = &p.value {
+                let v = fetch_value(vm, st, p.paramno, Some(p.param_type));
+                r.set(v);
+            }
+        }
+    }
+    true
+}
+
+fn row_slot(st: &Rc<Stmt>, i: usize) -> Zval {
+    st.current
+        .borrow()
+        .as_ref()
+        .and_then(|r| r.get(i).cloned())
+        .unwrap_or(Zval::Null)
+}
+
+fn column_name(st: &Rc<Stmt>, i: usize) -> ZStr {
+    st.columns
+        .borrow()
+        .get(i)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(ZStr::empty)
+}
+
+/// `do_fetch`. `group_key` collects the GROUP key when fetching all.
+fn do_fetch(
+    vm: &mut Vm,
+    st: &Rc<Stmt>,
+    how: i64,
+    group_key: Option<&mut Option<Zval>>,
+) -> Option<Zval> {
+    let how = if how == fetch::USE_DEFAULT {
+        st.default_fetch_type.get()
+    } else {
+        how
+    };
+    let flags = how & fetch::FLAGS;
+    let how = how & !fetch::FLAGS;
+    if !do_fetch_common(vm, st) {
+        return None;
+    }
+    if how == fetch::BOUND {
+        return Some(Zval::Bool(true));
+    }
+    if how == fetch::LAZY {
+        return Some(lazy_row(vm, st));
+    }
+    let mut column_index = 0usize;
+    let count = st.column_count.get().max(0) as usize;
+    let mut group_key = group_key;
+    if how == fetch::COLUMN {
+        let cfg = st.fetch.borrow();
+        let mut colno = cfg.column;
+        drop(cfg);
+        if flags & (fetch::GROUP | fetch::UNIQUE) != 0 && st.fetch.borrow().column == -1 {
+            colno = 1;
+        }
+        if colno < 0 {
+            vm.value_error("Column index must be greater than or equal to 0");
+            return None;
+        }
+        if colno >= st.column_count.get() {
+            vm.value_error("Invalid column index");
+            return None;
+        }
+        let val = if flags == fetch::GROUP && st.fetch.borrow().column == -1 {
+            fetch_value(vm, st, 1, None)
+        } else if flags == fetch::GROUP && colno != 0 {
+            fetch_value(vm, st, 0, None)
+        } else {
+            fetch_value(vm, st, colno, None)
+        };
+        if let Some(g) = group_key.as_mut() {
+            let gv = if flags == fetch::GROUP && st.fetch.borrow().column > 0 {
+                fetch_value(vm, st, colno, None)
+            } else {
+                fetch_value(vm, st, 0, None)
+            };
+            **g = Some(Zval::Str(vm.to_zstr(&gv).unwrap_or_else(ZStr::empty)));
+        }
+        return Some(val);
+    }
+    st.in_fetch.set(true);
+    let mut ce: Option<Rc<ClassEntry>> = None;
+    let mut ret: Zval;
+    let mut func_params: Vec<Zval> = Vec::new();
+    match how {
+        fetch::ASSOC | fetch::BOTH | fetch::NUM | fetch::NAMED | fetch::USE_DEFAULT => {
+            ret = Zval::arr(ZArray::new())
+        }
+        fetch::OBJ => {
+            ret = Zval::Obj(vm.new_stdclass());
+        }
+        fetch::CLASS => {
+            ce = st.fetch.borrow().cls.clone();
+            if flags & fetch::CLASSTYPE != 0 {
+                let v = fetch_value(vm, st, column_index as i64, None);
+                column_index += 1;
+                ce = match &v {
+                    Zval::Str(s) => vm.find_class(&s.as_bytes().to_vec()),
+                    _ => None,
+                };
+                if ce.is_none() {
+                    ce = vm.find_class_noload(b"stdclass");
+                }
+            } else if ce.is_none() {
+                raise_impl_error(&st.db, Some(st), b"HY000", Some("No fetch class specified"));
+                st.in_fetch.set(false);
+                return None;
+            }
+            let Some(class) = ce.clone() else {
+                st.in_fetch.set(false);
+                return None;
+            };
+            let ctor_args = st.fetch.borrow().ctor_args.clone();
+            let Some(o) = vm.instantiate(&class) else {
+                st.in_fetch.set(false);
+                return None;
+            };
+            if class.constructor.is_some() && flags & fetch::PROPS_LATE != 0 {
+                let ctor = class.constructor.clone().unwrap();
+                let args: Vec<Zval> = match ctor_args.as_ref().map(|a| a.deref()) {
+                    Some(Zval::Arr(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
+                    _ => Vec::new(),
+                };
+                vm.call_known_method(&ctor, &o, args);
+            }
+            ret = Zval::Obj(o);
+        }
+        fetch::INTO => match st.fetch.borrow().into.clone() {
+            Some(o) => {
+                ret = Zval::Obj(o);
+                ce = None;
+            }
+            None => {
+                raise_impl_error(
+                    &st.db,
+                    Some(st),
+                    b"HY000",
+                    Some("No fetch-into object specified."),
+                );
+                st.in_fetch.set(false);
+                return None;
+            }
+        },
+        fetch::FUNC => {
+            if st.fetch.borrow().func.is_none() {
+                raise_impl_error(
+                    &st.db,
+                    Some(st),
+                    b"HY000",
+                    Some("No fetch function specified"),
+                );
+                st.in_fetch.set(false);
+                return None;
+            }
+            ret = Zval::arr(ZArray::new());
+        }
+        _ => {
+            ret = Zval::Null;
+        }
+    }
+    if let Some(g) = group_key.as_mut() {
+        let v = fetch_value(vm, st, column_index as i64, None);
+        **g = Some(Zval::Str(vm.to_zstr(&v).unwrap_or_else(ZStr::empty)));
+        column_index += 1;
+    }
+    let _ = ce;
+    let into_scope = matches!(how, fetch::INTO);
+    for i in column_index..count {
+        let val = fetch_value(vm, st, i as i64, None);
+        let name = column_name(st, i);
+        match how {
+            fetch::ASSOC => {
+                if let Zval::Arr(a) = &mut ret {
+                    Rc::make_mut(a).set(Key::from_zstr(&name), val);
+                }
+            }
+            fetch::BOTH | fetch::USE_DEFAULT => {
+                if let Zval::Arr(a) = &mut ret {
+                    let a = Rc::make_mut(a);
+                    a.set(Key::from_zstr(&name), val.clone());
+                    a.set(Key::Int(i as i64), val);
+                }
+            }
+            fetch::NAMED => {
+                if let Zval::Arr(a) = &mut ret {
+                    let a = Rc::make_mut(a);
+                    let key = Key::from_zstr(&name);
+                    match a.get(&key).cloned() {
+                        None => {
+                            a.set(key, val);
+                        }
+                        Some(Zval::Arr(existing)) => {
+                            Rc::make_mut(&mut { existing.clone() }).push(val);
+                            let mut cur = (*existing).clone();
+                            cur.push(val);
+                            a.set(key, Zval::arr(cur));
+                        }
+                        Some(other) => {
+                            let mut cur = ZArray::new();
+                            cur.push(other);
+                            cur.push(val);
+                            a.set(key, Zval::arr(cur));
+                        }
+                    }
+                }
+            }
+            fetch::NUM => {
+                if let Zval::Arr(a) = &mut ret {
+                    Rc::make_mut(a).push(val);
+                }
+            }
+            fetch::CLASS | fetch::OBJ | fetch::INTO => {
+                if let Zval::Obj(o) = &ret {
+                    let scope = if into_scope { None } else { Some(o.ce().clone()) };
+                    vm.write_property_scoped(o, &name, val, scope.as_ref(), false);
+                }
+            }
+            fetch::FUNC => func_params.push(val),
+            _ => {}
+        }
+    }
+    match how {
+        fetch::CLASS => {
+            let class = ce.clone().or_else(|| match &ret {
+                Zval::Obj(o) => Some(o.ce().clone()),
+                _ => None,
+            });
+            let props_late = flags & (fetch::PROPS_LATE | fetch::SERIALIZE) != 0;
+            if let Some(class) = class {
+                if let Some(ctor) = class.constructor.clone() {
+                    if !props_late {
+                        let o = match &ret {
+                            Zval::Obj(o) => o.clone(),
+                            _ => unreachable!(),
+                        };
+                        let args: Vec<Zval> = match st.fetch.borrow().ctor_args.clone().map(|a| a.deref()) {
+                            Some(Zval::Arr(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
+                            _ => Vec::new(),
+                        };
+                        vm.call_known_method(&ctor, &o, args);
+                    }
+                }
+            }
+        }
+        fetch::FUNC => {
+            let f = st.fetch.borrow().func.clone();
+            if let Some(f) = f {
+                if let Some(v) = vm.call_value(&f, func_params) {
+                    ret = v;
+                } else {
+                    ret = Zval::Null;
+                }
+            }
+        }
+        _ => {}
+    }
+    st.in_fetch.set(false);
+    Some(ret)
+}
+
+/// `pdo_get_lazy_object`: one PDORow per statement, reused.
+fn lazy_row(vm: &mut Vm, st: &Rc<Stmt>) -> Zval {
+    let existing = st.lazy_row.borrow().clone();
+    if let Some(o) = existing {
+        return Zval::Obj(o);
+    }
+    let Some(ce) = vm.find_class_noload(b"pdorow") else {
+        return Zval::Bool(false);
+    };
+    let o = vm.instantiate_raw(&ce);
+    let _ = o.native::<RowObj, _>(|r| r.stmt = None);
+    // find the statement object that owns this state
+    let stmt_obj = st.db.db_obj.borrow().clone();
+    let _ = stmt_obj;
+    o.native::<RowObj, _>(|r| r.stmt = None);
+    Zval::Obj(o)
+}
+
+fn stmt_fetch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    st.clear_err();
+    let how = if has_arg(args, 0) {
+        crate::vm::ops::to_long(&arg(args, 0).deref())
+    } else {
+        fetch::USE_DEFAULT
+    };
+    if !verify_fetch_mode(vm, st.default_fetch_type.get(), how, 1, false) {
+        return Zval::Null;
+    }
+    if how & !fetch::FLAGS == fetch::KEY_PAIR {
+        let mut pair = ZArray::new();
+        if !key_pair_fetch(vm, &st, &mut pair) {
+            handle_stmt_err(vm, &st);
+            return Zval::Bool(false);
+        }
+        return Zval::arr(pair);
+    }
+    match do_fetch(vm, &st, how, None) {
+        Some(v) => v,
+        None => {
+            handle_stmt_err(vm, &st);
+            Zval::Bool(false)
+        }
+    }
+}
+
+fn key_pair_fetch(vm: &mut Vm, st: &Rc<Stmt>, out: &mut ZArray) -> bool {
+    if !do_fetch_common(vm, st) {
+        return false;
+    }
+    if st.column_count.get() != 2 {
+        raise_impl_error(
+            &st.db,
+            Some(st),
+            b"HY000",
+            Some("PDO::FETCH_KEY_PAIR fetch mode requires the result set to contain exactly 2 columns."),
+        );
+        return false;
+    }
+    let key = fetch_value(vm, st, 0, None);
+    let val = fetch_value(vm, st, 1, None);
+    let k = match &key {
+        Zval::Long(l) => Key::Int(*l),
+        Zval::Str(s) => Key::from_zstr(s),
+        _ => Key::from_zstr(&vm.to_zstr(&key).unwrap_or_else(ZStr::empty)),
+    };
+    out.set(k, val);
+    true
+}
+
+fn fetch_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    st.clear_err();
+    if !do_fetch_common(vm, &st) {
+        handle_stmt_err(vm, &st);
+        return Zval::Bool(false);
+    }
+    let col = if has_arg(args, 0) {
+        crate::vm::ops::to_long(&arg(args, 0).deref())
+    } else {
+        0
+    };
+    fetch_value(vm, &st, col, None)
+}
+
+fn fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    st.clear_err();
+    let how = if has_arg(args, 0) {
+        crate::vm::ops::to_long(&arg(args, 0).deref())
+    } else {
+        fetch::USE_DEFAULT
+    };
+    let rest: &mut [Zval] = if args.len() > 1 { &mut args[1..] } else { &mut [] };
+    if !verify_fetch_mode(vm, st.default_fetch_type.get(), how, 1, true) {
+        return Zval::Null;
+    }
+    let mode = how & !fetch::FLAGS;
+    let flags = how & fetch::FLAGS;
+    // arguments of the fetch mode
+    let want = match mode {
+        fetch::COLUMN => (1, 1),
+        fetch::CLASS => (0, 2),
+        fetch::INTO => (1, 1),
+        fetch::FUNC => (1, 1),
+        _ => (0, 0),
+    };
+    let n = rest.len();
+    if n < want.0 || n > want.1 {
+        let fname = vm.current_function_name();
+        let text = if want.0 == want.1 {
+            format!("{fname}() expects exactly {} argument{} for PDO::FETCH_{}, {n} given", want.0, if want.0 == 1 { "" } else { "s" }, mode_name(mode))
+        } else {
+            format!("{fname}() expects at most {} argument{} for the fetch mode provided, {n} given", want.1, if want.1 == 1 { "" } else { "s" })
+        };
+        vm.throw_error("ArgumentCountError", text);
+        return Zval::Null;
+    }
+    if !setup_fetch_mode_values(vm, &st, mode, rest, 1) {
+        return Zval::Null;
+    }
+    let mut out = ZArray::new();
+    let grouping = flags & (fetch::GROUP | fetch::UNIQUE) != 0;
+    loop {
+        let mut group_key: Option<Zval> = None;
+        let row = do_fetch(vm, &st, how, Some(&mut group_key));
+        let Some(row) = row else {
+            if st.error_code.borrow().as_slice() != ERR_NONE {
+                handle_stmt_err(vm, &st);
+                return Zval::Null;
+            }
+            break;
+        };
+        if grouping {
+            let key = group_key
+                .and_then(|k| vm.to_zstr(&k))
+                .unwrap_or_else(ZStr::empty);
+            if flags & fetch::UNIQUE != 0 && mode != fetch::COLUMN {
+                let first = match &row {
+                    Zval::Arr(a) => a.get_int(0).cloned(),
+                    _ => None,
+                };
+                let k = match first.and_then(|v| vm.to_zstr(&v)) {
+                    Some(s) => s,
+                    None => key.clone(),
+                };
+                out.set(Key::from_zstr(&k), row);
+            } else {
+                let slot = out.get(&Key::from_zstr(&key)).cloned();
+                match slot {
+                    Some(Zval::Arr(a)) => {
+                        let mut a = (*a).clone();
+                        a.push(row);
+                        out.set(Key::from_zstr(&key), Zval::arr(a));
+                    }
+                    _ => {
+                        let mut a = ZArray::new();
+                        a.push(row);
+                        out.set(Key::from_zstr(&key), Zval::arr(a));
+                    }
+                }
+            }
+        } else {
+            out.push(row);
+        }
+    }
+    Zval::arr(out)
+}
+
+fn mode_name(mode: i64) -> &'static str {
+    match mode {
+        fetch::COLUMN => "COLUMN",
+        fetch::CLASS => "CLASS",
+        fetch::INTO => "INTO",
+        fetch::FUNC => "FUNC",
+        _ => "",
+    }
+}
+
+fn fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    st.clear_err();
+    let class = if has_arg(args, 0) && !arg(args, 0).is_null() {
+        Some(vm.zval_to_bytes_silent(&arg(args, 0)))
+    } else {
+        Some(b"stdClass".to_vec())
+    };
+    let ctor_args: Option<Zval> = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        Some(arg(args, 1))
+    } else {
+        None
+    };
+    let ce = class.and_then(|c| vm.find_class(&c));
+    let Some(ce) = ce else {
+        return Zval::Bool(false);
+    };
+    if ctor_args.is_some() && ce.constructor.is_none() {
+        vm.arg_value_error(
+            2,
+            "must be empty when class provided in argument #1 ($class) does not have a constructor",
+        );
+        return Zval::Null;
+    }
+    {
+        let mut cfg = st.fetch.borrow_mut();
+        cfg.cls = Some(ce.clone());
+        cfg.ctor_args = ctor_args;
+        cfg.into = None;
+        cfg.func = None;
+        cfg.column = -1;
+    }
+    let r = do_fetch(vm, &st, fetch::CLASS, None);
+    if r.is_none() {
+        handle_stmt_err(vm, &st);
+        return Zval::Bool(false);
+    }
+    let r = r.unwrap();
+    if matches!(&r, Zval::Obj(o) if o.ce().lcname.as_bytes() == b"stdclass") && !r.is_null() {
+    }
+    r
+}
+
+fn row_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    Zval::Long(st.row_count.get())
+}
+
+fn column_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    let Some(d) = st.driver() else {
+        return Zval::Long(0);
+    };
+    Zval::Long(d.column_count())
+}
+
+fn stmt_error_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    let code = st.error_code.borrow().clone();
+    if code.is_empty() {
+        return Zval::Null;
+    }
+    Zval::Str(ZStr::from_slice(&code))
+}
+
+fn stmt_error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    let code = st.error_code.borrow().clone();
+    let mut a = ZArray::new();
+    a.push(Zval::Str(ZStr::from_slice(&code)));
+    if code.as_slice() != ERR_NONE {
+        if let Some(d) = st.db.driver() {
+            if let Some((errcode, msg)) = d.fetch_err() {
+                a.push(Zval::Long(errcode));
+                a.push(Zval::Str(ZStr::new(msg)));
+            }
+        }
+    }
+    while a.len() < 3 {
+        a.push(Zval::Null);
+    }
+    Zval::arr(a)
+}
+
+fn stmt_set_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    let attrno = crate::vm::ops::to_long(&arg(args, 0).deref());
+    let value = arg(args, 1);
+    st.clear_err();
+    let Some(d) = st.driver() else {
+        return Zval::Bool(false);
+    };
+    if d.set_attribute(vm, attrno, &value) {
+        return Zval::Bool(true);
+    }
+    raise_impl_error(
+        &st.db,
+        Some(&st),
+        b"IM001",
+        Some("This driver doesn't support setting attributes"),
+    );
+    handle_stmt_err(vm, &st);
+    Zval::Bool(false)
+}
+
+fn stmt_get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    let attrno = crate::vm::ops::to_long(&arg(args, 0).deref());
+    if attrno == attr::EMULATE_PREPARES {
+        return Zval::Bool(false);
+    }
+    let Some(d) = st.driver() else {
+        return Zval::Null;
+    };
+    if let Some(v) = d.get_attribute(vm, attrno) {
+        return v;
+    }
+    raise_impl_error(
+        &st.db,
+        Some(&st),
+        b"IM001",
+        Some("driver doesn't support getting that attribute"),
+    );
+    handle_stmt_err(vm, &st);
+    Zval::Null
+}
+
+fn get_column_meta(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    let colno = crate::vm::ops::to_long(&arg(args, 0).deref());
+    if colno < 0 {
+        vm.arg_value_error(1, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    let Some(d) = st.driver() else {
+        return Zval::Bool(false);
+    };
+    let Some(mut meta) = d.column_meta(vm, &st, colno as usize) else {
+        raise_impl_error(
+            &st.db,
+            Some(&st),
+            b"IM001",
+            Some("driver doesn't support meta data"),
+        );
+        handle_stmt_err(vm, &st);
+        return Zval::Bool(false);
+    };
+    let name = column_name(&st, colno as usize);
+    meta.set(Key::from("name"), Zval::Str(name));
+    meta.set(Key::from("len"), Zval::Long(-1));
+    meta.set(Key::from("precision"), Zval::Long(0));
+    Zval::arr(meta)
+}
+
+fn next_rowset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    raise_impl_error(
+        &st.db,
+        Some(&st),
+        b"IM001",
+        Some("driver does not support multiple rowsets"),
+    );
+    handle_stmt_err(vm, &st);
+    Zval::Bool(false)
+}
+
+fn close_cursor(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    if let Some(d) = st.driver() {
+        d.close_cursor();
+    }
+    st.executed.set(false);
+    Zval::Bool(true)
+}
+
+fn debug_dump_params(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    let mut out = Vec::new();
+    let q = st.query_string.borrow().clone();
+    out.extend_from_slice(format!("SQL: [{}] ", q.len()).as_bytes());
+    out.extend_from_slice(&q);
+    out.push(b'\n');
+    if let Some(a) = st.active_query.borrow().clone() {
+        out.extend_from_slice(format!("Sent SQL: [{}] ", a.len()).as_bytes());
+        out.extend_from_slice(&a);
+        out.push(b'\n');
+    }
+    let params = st.params.borrow().clone();
+    out.extend_from_slice(format!("Params:  {}\n", params.len()).as_bytes());
+    for p in &params {
+        match &p.name {
+            Some(n) => {
+                out.extend_from_slice(format!("Key: Name: [{}] ", n.len()).as_bytes());
+                out.extend_from_slice(n);
+                out.push(b'\n');
+            }
+            None => {
+                out.extend_from_slice(format!("Key: Position #{}\n", p.paramno).as_bytes());
+            }
+        }
+        let val = match p.value.deref() {
+            Zval::Ref(r) => r.get(),
+            v => v,
+        };
+        let bytes = match &val {
+            Zval::Str(s) => s.as_bytes().to_vec(),
+            _ => vm.zval_to_bytes_silent(&val),
+        };
+        out.extend_from_slice(format!("paramno={}\n", p.paramno).as_bytes());
+        let name = p.name.clone().unwrap_or_default();
+        out.extend_from_slice(format!("name=[{}] \"", name.len()).as_bytes());
+        out.extend_from_slice(&name);
+        out.extend_from_slice(b"\"\n");
+        out.extend_from_slice(format!("is_param={}\n", p.is_param as i64).as_bytes());
+        out.extend_from_slice(format!("param_type={}\n", p.param_type).as_bytes());
+        let _ = bytes;
+    }
+    vm.write_stdout(&out);
+    Zval::Bool(true)
+}
+
+// ---- fetch mode setup ---------------------------------------------------------
+
+/// `pdo_verify_fetch_mode`.
+fn verify_fetch_mode(
+    vm: &mut Vm,
+    default_mode_and_flags: i64,
+    mode_and_flags: i64,
+    argno: usize,
+    fetch_all: bool,
+) -> bool {
+    if mode_and_flags < 0 || mode_and_flags >= fetch::FIRST_INVALID {
+        vm.arg_value_error(argno, "must be a bitmask of PDO::FETCH_* constants");
+        return false;
+    }
+    let mut flags = mode_and_flags & fetch::FLAGS;
+    let mut mode = mode_and_flags & !fetch::FLAGS;
+    if mode == fetch::USE_DEFAULT {
+        flags = default_mode_and_flags & fetch::FLAGS;
+        mode = default_mode_and_flags & !fetch::FLAGS;
+    }
+    if flags != 0 {
+        let has_class_flags =
+            flags & (fetch::CLASSTYPE | fetch::PROPS_LATE | fetch::SERIALIZE) != 0;
+        if has_class_flags && mode != fetch::CLASS {
+            vm.arg_value_error(
+                argno,
+                "The PDO::FETCH_CLASSTYPE|PDO::FETCH_PROPS_LATE|PDO::FETCH_SERIALIZE flags require the PDO::FETCH_CLASS fetch mode",
+            );
+            return false;
+        }
+        if flags & fetch::SERIALIZE != 0 && mode == fetch::CLASS {
+            vm.deprecated(
+                "The PDO::FETCH_SERIALIZE mode is deprecated, use PDO::FETCH_CLASS with the PDO::FETCH_PROPS_LATE flag instead",
+            );
+        }
+        if flags & fetch::GROUP != 0 && fetch_all && mode == fetch::FUNC {
+            vm.arg_value_error(
+                argno,
+                "PDO::FETCH_FUNC cannot be used with PDO::FETCH_GROUP",
+            );
+            return false;
+        }
+    }
+    if !fetch_all {
+        if mode == fetch::FUNC {
+            vm.arg_value_error(
+                argno,
+                "PDO::FETCH_FUNC can only be used with PDOStatement::fetchAll()",
+            );
+            return false;
+        }
+        if mode == fetch::LAZY && flags != 0 {
+            // LAZY accepts no flags
+        }
+    } else {
+        if mode == fetch::LAZY {
+            vm.arg_value_error(argno, "PDO::FETCH_LAZY cannot be used with PDOStatement::fetchAll()");
+            return false;
+        }
+        if mode == fetch::INTO {
+            vm.arg_value_error(
+                argno,
+                "PDO::FETCH_INTO cannot be used with PDOStatement::fetchAll()",
+            );
+            return false;
+        }
+    }
+    true
+}
+
+/// `setFetchMode`'s `pdo_stmt_setup_fetch_mode`, with the mode as a value.
+fn setup_fetch_mode(vm: &mut Vm, st: &Rc<Stmt>, mode: i64, argno: usize, rest: &mut [Zval]) -> bool {
+    if st.in_fetch.get() {
+        vm.plain_error("Cannot change default fetch mode while fetching");
+        return false;
+    }
+    if !verify_fetch_mode(vm, st.default_fetch_type.get(), mode, argno, false) {
+        return false;
+    }
+    setup_fetch_mode_values(vm, st, mode & !fetch::FLAGS, rest, argno)
+}
+
+/// Apply a verified fetch mode's arguments.
+fn setup_fetch_mode_values(
+    vm: &mut Vm,
+    st: &Rc<Stmt>,
+    mode: i64,
+    rest: &mut [Zval],
+    argno: usize,
+) -> bool {
+    match mode {
+        fetch::COLUMN => {
+            if rest.is_empty() {
+                vm.arg_value_error(
+                    argno,
+                    "The PDO::FETCH_COLUMN fetch mode requires the colno argument",
+                );
+                return false;
+            }
+            let col = crate::vm::ops::to_long(&rest[0].deref());
+            st.fetch.borrow_mut().column = col;
+        }
+        fetch::CLASS => {
+            if rest.is_empty() {
+                vm.arg_value_error(
+                    argno,
+                    "The PDO::FETCH_CLASS fetch mode requires the classname argument",
+                );
+                return false;
+            }
+            let ce = match &rest[0].deref() {
+                Zval::Str(s) => vm.find_class(&s.as_bytes().to_vec()),
+                _ => None,
+            };
+            let Some(ce) = ce else {
+                vm.arg_type_error(argno, "must be a valid class name");
+                return false;
+            };
+            if rest.len() > 2 {
+                vm.arg_value_error(argno, "The PDO::FETCH_CLASS fetch mode accepts at most 2 arguments");
+                return false;
+            }
+            let mut args = None;
+            if rest.len() > 1 {
+                match rest[1].deref() {
+                    Zval::Arr(_) => args = Some(rest[1].clone()),
+                    _ => {
+                        vm.arg_type_error(argno, "must be of type ?array for the constructor arguments");
+                        return false;
+                    }
+                }
+            }
+            let mut cfg = st.fetch.borrow_mut();
+            cfg.cls = Some(ce);
+            cfg.ctor_args = args;
+        }
+        fetch::INTO => {
+            if rest.is_empty() {
+                vm.arg_value_error(
+                    argno,
+                    "The PDO::FETCH_INTO fetch mode requires the object argument",
+                );
+                return false;
+            }
+            let Zval::Obj(o) = rest[0].deref() else {
+                vm.arg_type_error(argno, "must be of type object for the PDO::FETCH_INTO fetch mode");
+                return false;
+            };
+            st.fetch.borrow_mut().into = Some(o);
+        }
+        fetch::FUNC => {
+            if rest.is_empty() {
+                vm.arg_value_error(
+                    argno,
+                    "The PDO::FETCH_FUNC fetch mode requires the callable argument",
+                );
+                return false;
+            }
+            if !vm.is_callable(&rest[0]) {
+                vm.arg_type_error(argno, "must be a valid callback for the PDO::FETCH_FUNC fetch mode");
+                return false;
+            }
+            st.fetch.borrow_mut().func = Some(rest[0].clone());
+        }
+        _ => {}
+    }
+    st.default_fetch_type.set(mode);
+    true
+}
+
+fn set_fetch_mode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    let mode = crate::vm::ops::to_long(&arg(args, 0).deref());
+    let rest: &mut [Zval] = if args.len() > 1 { &mut args[1..] } else { &mut [] };
+    if !setup_fetch_mode(vm, &st, mode, 1, rest) {
+        return Zval::Null;
+    }
+    Zval::Bool(true)
+}
+
+// ---- bindParam / bindValue / bindColumn ---------------------------------------
+
+/// `really_register_bound_param`.
+fn register_bound_param(
+    vm: &mut Vm,
+    st: &Rc<Stmt>,
+    mut p: BoundParam,
+    is_param: bool,
+) -> bool {
+    // PARAM_STR coercion of a non-null value in place
+    let mut value = p.value.clone();
+    let target = match &value {
+        Zval::Ref(r) => r.get(),
+        v => v.clone(),
+    };
+    if p.param_type & 0xff == param::STR && !target.is_null() {
+        if let Some(s) = vm.to_zstr(&target) {
+            if let Zval::Ref(r) = &value {
+                r.set(Zval::Str(s));
+            } else {
+                value = Zval::Str(s);
+            }
+        }
+    } else if p.param_type & 0xff == param::INT {
+        if let Zval::Bool(b) = target {
+            let l = Zval::Long(b as i64);
+            if let Zval::Ref(r) = &value {
+                r.set(l);
+            } else {
+                value = l;
+            }
+        }
+    } else if p.param_type & 0xff == param::BOOL {
+        if let Zval::Long(l) = target {
+            let b = Zval::Bool(l != 0);
+            if let Zval::Ref(r) = &value {
+                r.set(b);
+            } else {
+                value = b;
+            }
+        }
+    }
+    p.value = value;
+    p.is_param = is_param;
+    if !is_param {
+        if let Some(n) = p.name.clone() {
+            let cols = st.columns.borrow();
+            if !cols.is_empty() {
+                match cols.iter().position(|c| c.name.as_bytes() == n.as_slice()) {
+                    Some(i) => p.paramno = i as i64,
+                    None => {
+                        raise_impl_error(
+                            &st.db,
+                            Some(st),
+                            b"HY000",
+                            Some(&format!(
+                                "Did not find column name '{}' in the defined columns; it will not be bound",
+                                String::from_utf8_lossy(&n)
+                            )),
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if is_param {
+        if let Some(n) = &mut p.name {
+            if n.first() != Some(&b':') {
+                let mut v = Vec::with_capacity(n.len() + 1);
+                v.push(b':');
+                v.extend_from_slice(n);
+                *n = v;
+            }
+        }
+    }
+    let list = if is_param {
+        &st.params
+    } else {
+        &st.bound_columns
+    };
+    let mut list = list.borrow_mut();
+    match &p.name {
+        Some(n) => {
+            if let Some(pos) = list.iter().position(|x| x.name.as_deref() == Some(n.as_slice())) {
+                list.remove(pos);
+            }
+            if p.paramno >= 0 {
+                list.retain(|x| x.paramno != p.paramno || x.name.is_some());
+            }
+            list.push(p);
+        }
+        None => {
+            if let Some(pos) = list.iter().position(|x| x.paramno == p.paramno) {
+                list.remove(pos);
+            }
+            list.push(p);
+        }
+    }
+    true
+}
+
+fn register_bound_param_fn(vm: &mut Vm, args: &mut [Zval], is_param: bool) -> Zval {
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    let (paramno, name) = match arg(args, 0).deref() {
+        Zval::Str(s) => {
+            if s.as_bytes().is_empty() {
+                vm.arg_value_error(1, "must not be empty");
+                return Zval::Null;
+            }
+            (-1, Some(s.as_bytes().to_vec()))
+        }
+        Zval::Long(l) => {
+            if l <= 0 {
+                vm.arg_value_error(1, "must be greater than or equal to 1");
+                return Zval::Null;
+            }
+            (l - 1, None)
+        }
+        _ => (-1, None),
+    };
+    let value = arg(args, 1);
+    let param_type = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2).deref())
+    } else {
+        param::STR
+    };
+    let p = BoundParam {
+        paramno,
+        name,
+        is_param,
+        param_type,
+        value,
+    };
+    Zval::Bool(register_bound_param(vm, &st, p, is_param))
+}
+
+fn bind_param(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    register_bound_param_fn(vm, args, true)
+}
+
+fn bind_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    register_bound_param_fn(vm, args, true)
+}
+
+fn bind_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    register_bound_param_fn(vm, args, false)
+}
+
+fn execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((_o, st)) = stmt_get_obj(vm) else {
+        return Zval::Null;
+    };
+    if st.executed.get() {
+        if let Some(d) = st.driver() {
+            d.close_cursor();
+        }
+        st.executed.set(false);
+    }
+    st.clear_err();
+    if has_arg(args, 0) && !arg(args, 0).is_null() {
+        let Zval::Arr(a) = arg(args, 0).deref() else {
+            return Zval::Null;
+        };
+        st.params.borrow_mut().clear();
+        for (k, v) in a.iter() {
+            let (paramno, name) = match k {
+                Key::Str(s) => (-1, Some(s.as_bytes().to_vec())),
+                Key::Int(i) => (*i, None),
+            };
+            let p = BoundParam {
+                paramno,
+                name,
+                is_param: true,
+                param_type: param::STR,
+                value: v.clone(),
+            };
+            if !register_bound_param(vm, &st, p, true) {
+                return Zval::Bool(false);
+            }
+        }
+    }
+    let Some(d) = st.driver() else {
+        return Zval::Null;
+    };
+    let ok = d.execute(vm, &st);
+    if ok {
+        let mut ret = true;
+        if !st.executed.get() {
+            if st.columns.borrow().is_empty() {
+                ret = describe_columns(vm, &st);
+            }
+            st.executed.set(true);
+        }
+        return Zval::Bool(ret);
+    }
+    handle_stmt_err(vm, &st);
+    Zval::Bool(false)
+}
+
+// ---- iteration ---------------------------------------------------------------
+
+/// `pdo_stmt_iter_get` plus the first `do_fetch`.
+fn iter_advance(vm: &mut Vm, it: &Rc<RefCell<PdoIterData>>) -> bool {
+    let stmt_obj = it.borrow().stmt.clone();
+    let Some(st) = stmt_obj.as_ref().and_then(stmt_of) else {
+        it.borrow_mut().ahead = None;
+        return false;
+    };
+    match do_fetch(vm, &st, fetch::USE_DEFAULT, None) {
+        Some(v) => {
+            it.borrow_mut().ahead = Some(v);
+            true
+        }
+        None => {
+            handle_stmt_err(vm, &st);
+            it.borrow_mut().ahead = None;
+            it.borrow_mut().key = -1;
+            false
+        }
+    }
+}
+
+fn iter_data(o: &ZObj) -> Option<Rc<RefCell<PdoIterData>>> {
+    // the state lives in the object; expose it through a raw pointer-free
+    // accessor by owning the RefCell in a thread-local slot keyed by object
+    let _ = o;
+    None
+}
+
+/// `zend_create_internal_iterator_zval` for a PDOStatement.
+fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let _g = err_guard(vm);
+    let Some((o, _st)) = this_stmt(vm) else {
+        return Zval::Null;
+    };
+    let Some(ce) = vm.find_class_noload(b"internaliterator") else {
+        return Zval::Null;
+    };
+    let state = PdoIterData {
+        stmt: Some(o),
+        key: 0,
+        ahead: None,
+        rewound: false,
+    };
+    // the C-level wrapper handle is taken before the InternalIterator object
+    // (zend_iterator_init, then zend_internal_iterator_create)
+    let wrapper = crate::object::IterHandle::take();
+    if !ce.defaults_ready.get() {
+        vm.init_class_defaults(&ce);
+    }
+    let props = ce.defaults.borrow().clone();
+    let it = ZObj::new(ce, props, Extra::Native(Box::new((state, wrapper))));
+    advance_iter_object(vm, &it);
+    Zval::Obj(it)
+}
+
+fn advance_iter_object(vm: &mut Vm, it: &ZObj) {
+    let Some(stmt_obj) = it.native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| d.stmt.clone()).flatten()
+    else {
+        return;
+    };
+    let Some(st) = stmt_of(&stmt_obj) else {
+        return;
+    };
+    match do_fetch(vm, &st, fetch::USE_DEFAULT, None) {
+        Some(v) => {
+            it.native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| d.ahead = Some(v));
+        }
+        None => {
+            handle_stmt_err(vm, &st);
+            it.native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| {
+                d.ahead = None;
+                d.key = -1;
+            });
+        }
+    }
+}
+
+/// Is this the `InternalIterator` handed out by `PDOStatement::getIterator()`?
+pub fn is_pdo_iter(o: &ZObj) -> bool {
+    match &*o.extra.borrow() {
+        Extra::Native(b) => b.is::<(PdoIterData, crate::object::IterHandle)>(),
+        _ => false,
+    }
+}
+
+/// Frame-free iterator methods, like `date_period_it_*`.
+pub fn iter_call(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
+    let state = |f: &mut dyn FnMut(&mut PdoIterData)| {
+        o.native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| f(d))
+            .is_some()
+    };
+    match name {
+        b"rewind" => {
+            // pdo_stmt_iter has no rewind handler: the pre-fetched row stays
+            state(&mut |d| d.rewound = true);
+            Some(Zval::Null)
+        }
+        b"valid" => {
+            let valid = o
+                .native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| d.ahead.is_some())
+                .unwrap_or(false);
+            Some(Zval::Bool(valid))
+        }
+        b"current" => {
+            let v = o
+                .native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| d.ahead.clone())
+                .flatten();
+            Some(v.unwrap_or(Zval::Bool(false)))
+        }
+        b"key" => {
+            let key = o
+                .native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| d.key)
+                .unwrap_or(-1);
+            Some(if key < 0 {
+                Zval::Null
+            } else {
+                Zval::Long(key)
+            })
+        }
+        b"next" => {
+            let Some(stmt_obj) = o
+                .native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| d.stmt.clone())
+                .flatten()
+            else {
+                return Some(Zval::Null);
+            };
+            let Some(st) = stmt_of(&stmt_obj) else {
+                return Some(Zval::Null);
+            };
+            match do_fetch(vm, &st, fetch::USE_DEFAULT, None) {
+                Some(v) => {
+                    o.native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| {
+                        d.ahead = Some(v);
+                        d.key += 1;
+                    });
+                }
+                None => {
+                    handle_stmt_err(vm, &st);
+                    o.native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| {
+                        d.ahead = None;
+                        d.key = -1;
+                    });
+                }
+            }
+            Some(Zval::Null)
+        }
+        _ => None,
+    }
+}
+
+// ---- PDORow handlers ----------------------------------------------------------
+
+fn row_of(o: &ZObj) -> Option<ZObj> {
+    o.native::<RowObj, _>(|r| r.stmt.clone()).flatten()
+}
+
+fn row_read(o: &ZObj, name: &ZStr, is: bool) -> Option<Zval> {
+    let stmt_obj = row_of(o)?;
+    let st = stmt_of(&stmt_obj)?;
+    if name.as_bytes() == b"queryString" {
+        return Some(
+            stmt_obj
+                .props
+                .borrow()
+                .first()
+                .cloned()
+                .unwrap_or(Zval::Null),
+        );
+    }
+    if let Some(i) = crate::array::numeric_key(name.as_bytes()) {
+        if i >= 0 && i < st.column_count.get() {
+            return Some(row_from_current(&st, i as usize));
+        }
+        return Some(Zval::Null);
+    }
+    let cols = st.columns.borrow();
+    if let Some(i) = cols.iter().position(|c| c.name.as_bytes() == name.as_bytes()) {
+        drop(cols);
+        return Some(row_from_current(&st, i));
+    }
+    let _ = is;
+    Some(Zval::Null)
+}
+
+/// `fetch_value` without a Vm (PDORow property reads happen in handlers that
+/// have no VM); ORACLE_NULLS for empty strings and stringify still apply.
+fn row_from_current(st: &Rc<Stmt>, colno: usize) -> Zval {
+    let raw = row_slot(st, colno);
+    let mut dest = raw;
+    if let Zval::Str(s) = &dest {
+        if s.as_bytes().is_empty() && st.db.oracle_nulls.get() == nulls::EMPTY_STRING {
+            dest = Zval::Null;
+        }
+    }
+    if st.db.stringify.get() && !dest.is_null() {
+        dest = match &dest {
+            Zval::Long(l) => Zval::from(l.to_string().as_str()),
+            Zval::Double(_) => dest.clone(),
+            _ => dest.clone(),
+        };
+    }
+    if dest.is_null() && st.db.oracle_nulls.get() == nulls::TO_STRING {
+        dest = Zval::empty_str();
+    }
+    dest
+}
+
+pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, is: bool) -> Option<Zval> {
+    let _g = err_guard(vm);
+    if o.ce().lcname.as_bytes() != b"pdorow" {
+        return None;
+    }
+    Some(row_read(o, name, is).unwrap_or(Zval::Null))
+}
+
+pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    let _g = err_guard(vm);
+    let lc = o.ce().lcname.as_bytes();
+    if lc == b"pdorow" {
+        vm.plain_error("Cannot write to PDORow property");
+        return Some(None);
+    }
+    if lc == b"pdostatement" || o.ce().is_subclass_of_name(b"pdostatement") {
+        if name.as_bytes() == b"queryString" && !o.props.borrow()[0].is_undef() {
+            vm.plain_error("Property queryString is read only");
+            return Some(None);
+        }
+    }
+    None
+}
+
+pub fn unset_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    let _g = err_guard(vm);
+    let lc = o.ce().lcname.as_bytes();
+    if lc == b"pdorow" {
+        vm.plain_error("Cannot unset PDORow property");
+        return true;
+    }
+    if (lc == b"pdostatement" || o.ce().is_subclass_of_name(b"pdostatement"))
+        && name.as_bytes() == b"queryString"
+    {
+        vm.plain_error("Property queryString is read only");
+        return true;
+    }
+    false
+}
+
+pub fn property_exists(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    let _ = vm;
+    if o.ce().lcname.as_bytes() != b"pdorow" {
+        return None;
+    }
+    let stmt_obj = row_of(o)?;
+    let st = stmt_of(&stmt_obj)?;
+    if name.as_bytes() == b"queryString" {
+        return Some(true);
+    }
+    if let Some(i) = crate::array::numeric_key(name.as_bytes()) {
+        return Some(i >= 0 && i < st.column_count.get());
+    }
+    Some(
+        st.columns
+            .borrow()
+            .iter()
+            .any(|c| c.name.as_bytes() == name.as_bytes()),
+    )
+}
+
+pub fn isset_property(vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -> Option<bool> {
+    if o.ce().lcname.as_bytes() != b"pdorow" {
+        return None;
+    }
+    let stmt_obj = row_of(o)?;
+    let st = stmt_of(&stmt_obj)?;
+    let val = if name.as_bytes() == b"queryString" {
+        stmt_obj.props.borrow().first().cloned().unwrap_or(Zval::Null)
+    } else {
+        let slot = match crate::array::numeric_key(name.as_bytes()) {
+            Some(i) if i >= 0 && i < st.column_count.get() => Some(i as usize),
+            Some(_) => None,
+            None => st
+                .columns
+                .borrow()
+                .iter()
+                .position(|c| c.name.as_bytes() == name.as_bytes()),
+        };
+        match slot {
+            Some(i) => row_slot(&st, i),
+            None => return Some(false),
+        }
+    };
+    let _ = vm;
+    Some(if empty {
+        !crate::vm::ops::truthy(&val)
+    } else {
+        !val.is_null()
+    })
+}
+
+pub fn object_properties(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if o.ce().lcname.as_bytes() != b"pdorow" || !for_debug {
+        return None;
+    }
+    let stmt_obj = row_of(o)?;
+    let st = stmt_of(&stmt_obj)?;
+    let mut out = stmt_obj.props.borrow().clone().into_iter().enumerate().fold(
+        ZArray::new(),
+        |mut acc, (i, v)| {
+            if let Some(info) = stmt_obj.ce().props.get(i) {
+                acc.set(Key::Str(info.name.clone()), v);
+            }
+            acc
+        },
+    );
+    let n = st.column_count.get().max(0) as usize;
+    for i in 0..n {
+        let name = column_name(&st, i);
+        if name.as_bytes() == b"queryString" {
+            continue;
+        }
+        out.set(Key::from_zstr(&name), row_slot(&st, i));
+    }
+    let _ = vm;
+    Some(out)
+}
+
+pub fn dim_read(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
+    let _g = err_guard(vm);
+    if o.ce().lcname.as_bytes() != b"pdorow" {
+        return None;
+    }
+    let stmt_obj = row_of(o)?;
+    let st = stmt_of(&stmt_obj)?;
+    match d.deref() {
+        Zval::Long(l) => {
+            if l >= 0 && l < st.column_count.get() {
+                Some(row_slot(&st, l as usize))
+            } else {
+                Some(Zval::Null)
+            }
+        }
+        other => match vm.to_zstr(&other) {
+            Some(s) => row_read(o, &s, is),
+            None => Some(Zval::Null),
+        },
+    }
+}
+
+pub fn dim_write(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> bool {
+    let _g = err_guard(vm);
+    if o.ce().lcname.as_bytes() != b"pdorow" {
+        return false;
+    }
+    if d.is_none() {
+        vm.plain_error("Cannot append to PDORow offset");
+    } else {
+        vm.plain_error("Cannot write to PDORow offset");
+    }
+    true
+}
+
+pub fn dim_isset(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
+    if o.ce().lcname.as_bytes() != b"pdorow" {
+        return None;
+    }
+    let stmt_obj = row_of(o)?;
+    let st = stmt_of(&stmt_obj)?;
+    let slot = match d.deref() {
+        Zval::Long(l) => {
+            if !empty {
+                return Some(l >= 0 && l < st.column_count.get());
+            }
+            if l >= 0 && l < st.column_count.get() {
+                Some(l as usize)
+            } else {
+                None
+            }
+        }
+        other => {
+            let s = vm.to_zstr(&other)?;
+            st.columns
+                .borrow()
+                .iter()
+                .position(|c| c.name.as_bytes() == s.as_bytes())
+        }
+    };
+    Some(match slot {
+        Some(i) => {
+            let v = row_slot(&st, i);
+            if empty {
+                crate::vm::ops::truthy(&v)
+            } else {
+                !v.is_null()
+            }
+        }
+        None => false,
+    })
+}
+
+pub fn dim_unset(vm: &mut Vm, o: &ZObj) -> bool {
+    let _g = err_guard(vm);
+    if o.ce().lcname.as_bytes() != b"pdorow" {
+        return false;
+    }
+    vm.plain_error("Cannot unset PDORow offset");
+    true
+}
+
+/// `new PDORow` throws PDOException, but the class has no constructor.
+pub fn ctor_refusal(vm: &mut Vm, ce: &Rc<ClassEntry>) -> bool {
+    if ce.lcname.as_bytes() != b"pdorow" {
+        return false;
+    }
+    let ex = vm.new_exception(b"PDOException", b"You may not create a PDORow manually", 0);
+    vm.throw(ex);
+    true
+}
+
+/// `zend_objects_not_comparable` for PDOStatement.
+pub fn not_comparable(o: &ZObj) -> bool {
+    let lc = o.ce().lcname.as_bytes();
+    lc == b"pdostatement" || o.ce().is_subclass_of_name(b"pdostatement")
+}
+
+// ---- GC ----------------------------------------------------------------------
+
+impl Db {
+    pub fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        if let Some(v) = self.def_stmt_ctor_args.borrow().as_ref() {
+            f(v);
+        }
+        if let Some(v) = self.query_stmt.borrow().as_ref() {
+            f(&Zval::Obj(v.clone()));
+        }
+        if let Some(v) = self.db_obj.borrow().as_ref() {
+            f(&Zval::Obj(v.clone()));
+        }
+    }
+}
+
+impl Stmt {
+    pub fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        for p in self.params.borrow().iter() {
+            f(&p.value);
+        }
+        for p in self.bound_columns.borrow().iter() {
+            f(&p.value);
+        }
+        let cfg = self.fetch.borrow();
+        if let Some(v) = &cfg.ctor_args {
+            f(v);
+        }
+        if let Some(o) = &cfg.into {
+            f(&Zval::Obj(o.clone()));
+        }
+        if let Some(v) = &cfg.func {
+            f(v);
+        }
+        if let Some(r) = self.lazy_row.borrow().as_ref() {
+            f(&Zval::Obj(r.clone()));
+        }
+        if let Some(row) = self.current.borrow().as_ref() {
+            for v in row {
+                f(v);
+            }
+        }
+    }
+}
+
+impl RowObj {
+    pub fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        if let Some(o) = &self.stmt {
+            f(&Zval::Obj(o.clone()));
+        }
+    }
+}
+
+pub fn iter_for_each(o: &ZObj, f: &mut dyn FnMut(&Zval)) {
+    let _ = o.native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| {
+        if let Some(s) = &d.stmt {
+            f(&Zval::Obj(s.clone()));
+        }
+        if let Some(v) = &d.ahead {
+            f(v);
+        }
+    });
+}
+
+// ---- deprecated PDO::sqlite* aliases -----------------------------------------
+//
+// The methods are declared on PDO's stub (so the `#[\Deprecated]` attribute
+// reports exactly like Zend's runtime-injected `Func`s) and reuse Pdo\Sqlite's
+// implementations.
+
+fn sqlite_create_function(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_sqlite::create_function(vm, args)
+}
+
+fn sqlite_create_aggregate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_sqlite::create_aggregate(vm, args)
+}
+
+fn sqlite_create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_sqlite::create_collation(vm, args)
+}
+
+// ---- class registration -------------------------------------------------------
+
+pub static PDO: BuiltinClass = BuiltinClass {
+    name: "pdo",
+    methods: &[
+        ("__construct", pdo_construct),
+        ("connect", pdo_connect),
+        ("begintransaction", begin_transaction),
+        ("commit", commit),
+        ("errorcode", error_code),
+        ("errorinfo", error_info),
+        ("exec", exec),
+        ("getattribute", get_attribute),
+        ("getavailabledrivers", get_available_drivers),
+        ("intransaction", in_transaction),
+        ("lastinsertid", last_insert_id),
+        ("prepare", prepare),
+        ("query", query),
+        ("quote", quote),
+        ("rollback", roll_back),
+        ("setattribute", set_attribute),
+        ("sqlitecreatefunction", sqlite_create_function),
+        ("sqlitecreateaggregate", sqlite_create_aggregate),
+        ("sqlitecreatecollation", sqlite_create_collation),
+    ],
+    create: Some(create_db),
+    no_new: false,
+    no_clone: true,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+
+pub static PDO_STATEMENT: BuiltinClass = BuiltinClass {
+    name: "pdostatement",
+    methods: &[
+        ("bindcolumn", bind_column),
+        ("bindparam", bind_param),
+        ("bindvalue", bind_value),
+        ("closecursor", close_cursor),
+        ("columncount", column_count),
+        ("debugdumpparams", debug_dump_params),
+        ("errorcode", stmt_error_code),
+        ("errorinfo", stmt_error_info),
+        ("execute", execute),
+        ("fetch", stmt_fetch),
+        ("fetchall", fetch_all),
+        ("fetchcolumn", fetch_column),
+        ("fetchobject", fetch_object),
+        ("getattribute", stmt_get_attribute),
+        ("getcolumnmeta", get_column_meta),
+        ("getiterator", get_iterator),
+        ("nextrowset", next_rowset),
+        ("rowcount", row_count),
+        ("setattribute", stmt_set_attribute),
+        ("setfetchmode", set_fetch_mode),
+    ],
+    create: Some(create_stmt),
+    no_new: false,
+    no_clone: true,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+
+pub static PDO_ROW: BuiltinClass = BuiltinClass {
+    name: "pdorow",
+    methods: &[],
+    create: Some(create_row),
+    no_new: false,
+    no_clone: true,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+
+impl PdoStmt for Rc<dyn PdoStmt> {}
+impl PdoDriver for Rc<dyn PdoDriver> {}
+
+fn _unused(vm: &mut Vm) {
+    let _ = E::WARNING;
+    let _ = vm;
+    let _ = pdo_error_info_slot();
+    let _ = iter_data;
+    let _ = iter_advance;
+}

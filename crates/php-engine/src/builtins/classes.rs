@@ -157,16 +157,20 @@ fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
     let lc = d.name.to_ascii_lowercase();
     let strip_ns = lc.rsplit(|&b| b == b'\\').next().unwrap_or(&lc);
     for c in &mut d.consts {
-        if !matches!(&c.expr, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN")
+        // a namespaced stub resolves `UNKNOWN` to "Ns\UNKNOWN", keeping the
+        // unresolved name as the fallback
+        if !matches!(&c.expr, crate::constexpr::CExpr::Const { name, fallback }
+            if name.as_bytes() == b"UNKNOWN"
+                || fallback.as_ref().is_some_and(|f| f.as_bytes() == b"UNKNOWN"))
         {
             continue;
         }
         // the table is keyed by the declaration's name; constant names keep
         // their case, so a direct comparison is enough
-        let Some((_, _, v)) = CLASS_CONSTANTS
-            .iter()
-            .find(|(cls, n, _)| cls.as_bytes() == strip_ns && n.as_bytes() == c.name.as_bytes())
-        else {
+        let Some((_, _, v)) = CLASS_CONSTANTS.iter().find(|(cls, n, _)| {
+            (cls.as_bytes() == lc.as_bytes() || cls.as_bytes() == strip_ns)
+                && n.as_bytes() == c.name.as_bytes()
+        }) else {
             continue;
         };
         c.expr = crate::constexpr::CExpr::Lit(match *v {

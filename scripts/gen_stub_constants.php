@@ -216,7 +216,7 @@ foreach (stub_constants($STUBS) as $row) {
             continue; // literal class constants are compiled from the stub as they are
         }
         [$cls, $name] = explode('::', $full, 2);
-        if ($cls !== '' && !str_contains($cls, '\\')) {
+        if ($cls !== '') {
             try {
                 $rc = new ReflectionClass($cls);
             } catch (Throwable $e) {
@@ -272,7 +272,7 @@ foreach ($classes as $full) {
         $skipped[] = ['', $full, 'type'];
         continue;
     }
-    $lc = strtolower($cls);
+    $lc = addslashes(strtolower($cls));
     $emit["c\0$lc\0$name"] = "    (\"$lc\", \"$name\", $v),\n";
 }
 ksort($emit, SORT_STRING);
