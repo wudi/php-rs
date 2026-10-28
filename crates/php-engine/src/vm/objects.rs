@@ -8,7 +8,7 @@ use super::paths::{FetchMode, Keep, Loc, follow};
 use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, PropInfo};
 use crate::func::{Func, acc};
-use crate::object::{Extra, SLOT_RO_INIT, SLOT_UNSET, ZObj};
+use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj};
 use crate::zval::{ZRef, ZStr, Zval};
 
 const GUARD_GET: u8 = 1;
@@ -405,7 +405,7 @@ impl Vm {
                 if info.is_readonly() {
                     o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
                 }
-                o.slot_flags.borrow_mut()[i] &= !SLOT_UNSET;
+                o.slot_flags.borrow_mut()[i] &= !(SLOT_UNSET | SLOT_REINIT);
                 let slot: *mut Zval = &mut o.props.borrow_mut()[i];
                 Some(self.assign_to_slot(slot, v))
             }
@@ -469,91 +469,82 @@ impl Vm {
         }
     }
 
+    pub(crate) fn has_set_access(info: &PropInfo, scope: Option<&Rc<ClassEntry>>) -> bool {
+        let set_vis = info.flags & acc::PPP_SET_MASK;
+        if set_vis == 0 || set_vis == acc::PUBLIC_SET {
+            return true;
+        }
+        let decl = crate::class::class_by_id(info.ce);
+        match scope {
+            Some(s) => {
+                if set_vis == acc::PRIVATE_SET {
+                    s.id == decl.id
+                } else {
+                    check_protected(&decl, Some(s))
+                }
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn asymmetric_visibility_error(
+        &mut self,
+        info: &PropInfo,
+        operation: &str,
+        scope: Option<&Rc<ClassEntry>>,
+    ) {
+        let decl = crate::class::class_by_id(info.ce);
+        let vis = if info.flags & acc::PRIVATE_SET != 0 {
+            "private(set)"
+        } else if info.flags & acc::READONLY != 0 {
+            "protected(set) readonly"
+        } else {
+            "protected(set)"
+        };
+        let from = match scope {
+            Some(s) => format!("scope {}", s.name.to_string_lossy()),
+            None => "global scope".to_string(),
+        };
+        self.plain_error(format!(
+            "Cannot {operation} {vis} property {}::${} from {from}",
+            decl.name.to_string_lossy(),
+            info.name.to_string_lossy()
+        ));
+    }
+
     /// Readonly / asymmetric visibility checks for a write. Ok(false) = error raised.
     fn check_write_visibility(
         &mut self,
         info: &PropInfo,
-        ce: &Rc<ClassEntry>,
-        name: &[u8],
+        _ce: &Rc<ClassEntry>,
+        _name: &[u8],
         scope: Option<&Rc<ClassEntry>>,
         o: &ZObj,
         slot: usize,
     ) -> Option<bool> {
         let decl = crate::class::class_by_id(info.ce);
         if info.is_readonly() {
-            let initialized = !o.props.borrow()[slot].is_undef()
-                || o.slot_flags.borrow()[slot] & SLOT_RO_INIT != 0;
-            if initialized && !crate::builtins::classes::in_clone_scope(self, o) {
+            let reinit = o.slot_flags.borrow()[slot] & SLOT_REINIT != 0;
+            let initialized = (!o.props.borrow()[slot].is_undef()
+                || o.slot_flags.borrow()[slot] & SLOT_RO_INIT != 0)
+                && !reinit;
+            if initialized {
                 self.plain_error(format!(
                     "Cannot modify readonly property {}::${}",
-                    ce.name.to_string_lossy(),
-                    String::from_utf8_lossy(name)
+                    decl.name.to_string_lossy(),
+                    info.name.to_string_lossy()
                 ));
                 return Some(false);
             }
-            // initialization only from the declaring scope (or a child for protected(set)...)
-            let ok_scope = match scope {
-                Some(s) => {
-                    s.id == decl.id
-                        || (info.flags & acc::PRIVATE_SET == 0
-                            && info.flags & acc::PRIVATE == 0
-                            && s.instance_of(&decl)
-                            && false)
-                        || (info.flags & (acc::PROTECTED_SET) != 0 && s.instance_of(&decl))
-                }
-                None => false,
-            };
-            if !ok_scope {
-                let from = match scope {
-                    Some(s) => format!("scope {}", s.name.to_string_lossy()),
-                    None => "global scope".to_string(),
-                };
-                if initialized {
-                    self.plain_error(format!(
-                        "Cannot modify readonly property {}::${}",
-                        ce.name.to_string_lossy(),
-                        String::from_utf8_lossy(name)
-                    ));
-                } else {
-                    self.plain_error(format!(
-                        "Cannot initialize readonly property {}::${} from {from}",
-                        ce.name.to_string_lossy(),
-                        String::from_utf8_lossy(name)
-                    ));
-                }
+            if !Self::has_set_access(info, scope) {
+                self.asymmetric_visibility_error(info, "modify", scope);
                 return Some(false);
             }
             return Some(true);
         }
-        let set_vis = info.flags & acc::PPP_SET_MASK;
-        if set_vis != 0 && set_vis != acc::PUBLIC_SET {
-            let ok = match scope {
-                Some(s) => {
-                    if set_vis == acc::PRIVATE_SET {
-                        s.id == decl.id
-                    } else {
-                        check_protected(&decl, Some(s))
-                    }
-                }
-                None => false,
-            };
-            if !ok {
-                let vis = if set_vis == acc::PRIVATE_SET {
-                    "private(set)"
-                } else {
-                    "protected(set)"
-                };
-                let from = match scope {
-                    Some(s) => format!("scope {}", s.name.to_string_lossy()),
-                    None => "global scope".to_string(),
-                };
-                self.plain_error(format!(
-                    "Cannot modify {vis} property {}::${} from {from}",
-                    ce.name.to_string_lossy(),
-                    String::from_utf8_lossy(name)
-                ));
-                return Some(false);
-            }
+        if !Self::has_set_access(info, scope) {
+            self.asymmetric_visibility_error(info, "modify", scope);
+            return Some(false);
         }
         Some(true)
     }
@@ -627,6 +618,15 @@ impl Vm {
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, scope.as_ref()) {
             PropLookup::Slot(i, info) => {
+                if info.is_readonly() {
+                    let decl = crate::class::class_by_id(info.ce);
+                    self.plain_error(format!(
+                        "Cannot indirectly modify readonly property {}::${}",
+                        decl.name.to_string_lossy(),
+                        name.to_string_lossy()
+                    ));
+                    return None;
+                }
                 if !self.check_write_visibility(&info, &ce, name, scope.as_ref(), o, i)? {
                     return None;
                 }
@@ -703,6 +703,45 @@ impl Vm {
                     if mode == FetchMode::Unset {
                         return Loc::Stop;
                     }
+                    if mode == FetchMode::Rw && info.ty.is_some() {
+                        let decl = crate::class::class_by_id(info.ce);
+                        self.plain_error(format!(
+                            "Typed property {}::${} must not be accessed before initialization",
+                            decl.name.to_string_lossy(),
+                            name.to_string_lossy()
+                        ));
+                        return Loc::Err;
+                    }
+                }
+                if info.is_readonly() || !Self::has_set_access(&info, scope.as_ref()) {
+                    let initialized = !undef || o.slot_flags.borrow()[i] & SLOT_RO_INIT != 0;
+                    let cur = o.props.borrow()[i].deref();
+                    if mode == FetchMode::RwQuiet {
+                        return Loc::Temp(cur);
+                    }
+                    if mode == FetchMode::Unset && !initialized {
+                        return Loc::Stop;
+                    }
+                    if matches!(cur, Zval::Obj(_)) {
+                        return Loc::Temp(cur);
+                    }
+                    let decl = crate::class::class_by_id(info.ce);
+                    if info.is_readonly() {
+                        self.plain_error(format!(
+                            "Cannot indirectly modify readonly property {}::${}",
+                            decl.name.to_string_lossy(),
+                            name.to_string_lossy()
+                        ));
+                    } else {
+                        self.asymmetric_visibility_error(
+                            &info,
+                            "indirectly modify",
+                            scope.as_ref(),
+                        );
+                    }
+                    return Loc::Err;
+                }
+                if undef {
                     if let Some(t) = &info.ty {
                         match mode {
                             // get_property_ptr_ptr never reports an
@@ -739,20 +778,6 @@ impl Vm {
                         self.undefined_property(o, name);
                         o.props.borrow_mut()[i] = Zval::Null;
                     }
-                }
-                if info.is_readonly() && mode != FetchMode::Unset {
-                    let initialized = !o.props.borrow()[i].is_undef();
-                    if initialized || scope.as_ref().map(|s| s.id) != Some(info.ce) {
-                        self.plain_error(format!(
-                            "Cannot modify readonly property {}::${}",
-                            ce.name.to_string_lossy(),
-                            name.to_string_lossy()
-                        ));
-                        return Loc::Err;
-                    }
-                }
-                if !self.check_write_visibility_quiet(&info, &ce, name, scope.as_ref()) {
-                    return Loc::Err;
                 }
                 let p: *mut Zval = &mut o.props.borrow_mut()[i];
                 Loc::Ptr(unsafe { follow(p, keep) })
@@ -830,47 +855,6 @@ impl Vm {
                 Loc::Err
             }
         }
-    }
-
-    fn check_write_visibility_quiet(
-        &mut self,
-        info: &PropInfo,
-        ce: &Rc<ClassEntry>,
-        name: &[u8],
-        scope: Option<&Rc<ClassEntry>>,
-    ) -> bool {
-        let set_vis = info.flags & acc::PPP_SET_MASK;
-        if set_vis == 0 || set_vis == acc::PUBLIC_SET || info.is_readonly() {
-            return true;
-        }
-        let decl = crate::class::class_by_id(info.ce);
-        let ok = match scope {
-            Some(s) => {
-                if set_vis == acc::PRIVATE_SET {
-                    s.id == decl.id
-                } else {
-                    check_protected(&decl, Some(s))
-                }
-            }
-            None => false,
-        };
-        if !ok {
-            let vis = if set_vis == acc::PRIVATE_SET {
-                "private(set)"
-            } else {
-                "protected(set)"
-            };
-            let from = match scope {
-                Some(s) => format!("scope {}", s.name.to_string_lossy()),
-                None => "global scope".to_string(),
-            };
-            self.plain_error(format!(
-                "Cannot modify {vis} property {}::${} from {from}",
-                ce.name.to_string_lossy(),
-                String::from_utf8_lossy(name)
-            ));
-        }
-        ok
     }
 
     fn magic_get_for_write(&mut self, o: &ZObj, name: &ZStr, quiet: bool) -> Loc {
@@ -960,13 +944,23 @@ impl Vm {
                 Some(self.assign_to_slot(p, r))
             }
             Loc::Temp(cur) => {
-                // overloaded: read via __get, write via __set
+                if cur.is_undef() {
+                    let decl = info
+                        .as_ref()
+                        .map(|i| crate::class::class_by_id(i.ce))
+                        .unwrap_or_else(|| o.ce().clone());
+                    self.plain_error(format!(
+                        "Typed property {}::${} must not be accessed before initialization",
+                        decl.name.to_string_lossy(),
+                        name.to_string_lossy()
+                    ));
+                    return None;
+                }
                 let r = self.binary_op(code, &cur.deref(), &v);
                 if self.exception.is_some() {
                     return None;
                 }
-                self.write_property(fi, o, name, r.clone());
-                Some(r)
+                self.write_property(fi, o, name, r)
             }
             _ => None,
         }
@@ -1008,16 +1002,33 @@ impl Vm {
                 Some(if pre { stored } else { old })
             }
             Loc::Temp(cur) => {
+                if cur.is_undef() {
+                    let decl = info
+                        .as_ref()
+                        .map(|i| crate::class::class_by_id(i.ce))
+                        .unwrap_or_else(|| o.ce().clone());
+                    self.plain_error(format!(
+                        "Typed property {}::${} must not be accessed before initialization",
+                        decl.name.to_string_lossy(),
+                        name.to_string_lossy()
+                    ));
+                    return None;
+                }
                 let old = cur.deref();
+                let had_exc = self.exception.take();
                 let new = if inc {
                     self.increment(&old)
                 } else {
                     self.decrement(&old)
                 };
+                let inc_exc = self.exception.take();
+                self.write_property(fi, o, name, new.clone());
+                if self.exception.is_none() {
+                    self.exception = inc_exc.or(had_exc);
+                }
                 if self.exception.is_some() {
                     return None;
                 }
-                self.write_property(fi, o, name, new.clone());
                 Some(if pre { new } else { old })
             }
             _ => None,
@@ -1077,6 +1088,9 @@ impl Vm {
                             return false;
                         }
                         return self.isset_property_scoped(o, name, scope, check_empty);
+                    }
+                    if o.slot_flags.borrow()[i] & SLOT_UNSET == 0 {
+                        return check_empty;
                     }
                     None
                 }
@@ -1156,31 +1170,6 @@ impl Vm {
         match self.prop_lookup(&ce, name, scope.as_ref()) {
             PropLookup::Slot(i, info) => {
                 let undef = o.props.borrow()[i].is_undef();
-                if info.is_readonly() {
-                    let in_scope = scope.as_ref().map(|s| s.id) == Some(info.ce);
-                    if !undef || !in_scope || o.slot_flags.borrow()[i] & SLOT_RO_INIT != 0 {
-                        if in_scope && undef {
-                            // uninitialized readonly in scope: allowed
-                        } else {
-                            self.plain_error(format!(
-                                "Cannot unset readonly property {}::${}{}",
-                                ce.name.to_string_lossy(),
-                                name.to_string_lossy(),
-                                if in_scope || !undef {
-                                    String::new()
-                                } else {
-                                    match scope.as_ref() {
-                                        Some(s) => {
-                                            format!(" from scope {}", s.name.to_string_lossy())
-                                        }
-                                        None => " from global scope".into(),
-                                    }
-                                }
-                            ));
-                            return;
-                        }
-                    }
-                }
                 if undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
                     if let Some(u) = ce.magic.unset.clone() {
                         if !Self::guard_active(o, name, GUARD_UNSET) {
@@ -1195,7 +1184,22 @@ impl Vm {
                         }
                     }
                 }
-                if !self.check_write_visibility_quiet(&info, &ce, name, scope.as_ref()) {
+                let decl = crate::class::class_by_id(info.ce);
+                if info.is_readonly() {
+                    let reinit = o.slot_flags.borrow()[i] & SLOT_REINIT != 0;
+                    let initialized =
+                        (!undef || o.slot_flags.borrow()[i] & SLOT_RO_INIT != 0) && !reinit;
+                    if initialized {
+                        self.plain_error(format!(
+                            "Cannot unset readonly property {}::${}",
+                            decl.name.to_string_lossy(),
+                            info.name.to_string_lossy()
+                        ));
+                        return;
+                    }
+                }
+                if !Self::has_set_access(&info, scope.as_ref()) {
+                    self.asymmetric_visibility_error(&info, "unset", scope.as_ref());
                     return;
                 }
                 let old = std::mem::take(&mut o.props.borrow_mut()[i]);

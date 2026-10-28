@@ -549,6 +549,16 @@ impl Vm {
                         if props[i].is_undef() {
                             continue;
                         }
+                        let info = &ce.slots[i];
+                        if *by_ref && info.is_readonly() {
+                            let decl = crate::class::class_by_id(info.ce);
+                            self.plain_error(format!(
+                                "Cannot acquire reference to readonly property {}::${}",
+                                decl.name.to_string_lossy(),
+                                String::from_utf8_lossy(plain)
+                            ));
+                            return None;
+                        }
                         if *by_ref {
                             let r = super::make_ref(&mut props[i]);
                             return Some((key, Zval::Ref(r)));
@@ -557,10 +567,19 @@ impl Vm {
                     }
                     let key = Zval::Str(name.clone());
                     match self.prop_lookup(&ce, &name, scope.as_ref()) {
-                        super::objects::PropLookup::Slot(i, _) => {
+                        super::objects::PropLookup::Slot(i, info) => {
                             let mut props = o.props.borrow_mut();
                             if props[i].is_undef() {
                                 continue;
+                            }
+                            if *by_ref && info.is_readonly() {
+                                let decl = crate::class::class_by_id(info.ce);
+                                self.plain_error(format!(
+                                    "Cannot acquire reference to readonly property {}::${}",
+                                    decl.name.to_string_lossy(),
+                                    name.to_string_lossy()
+                                ));
+                                return None;
                             }
                             if *by_ref {
                                 let r = super::make_ref(&mut props[i]);

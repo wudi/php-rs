@@ -1,0 +1,53 @@
+# Progress notes for Zend/tests fixes
+
+## Baseline (master a3ade45)
+- Measurement: `passed 3510, failed 1159, skipped 120, stale 542` (scripts/phpt.py -j 12 -t 60)
+- Differential tests: `passed 532, failed 0, skipped 0` (tests/run.sh)
+- Unit tests: 104 passed, 1 ignored (cargo test)
+
+## Fix 1: Readonly property and asymmetric visibility modification semantics
+- Root cause:
+  - PHP 8.4 asymmetric visibility and readonly properties require precise error formatting:
+    `Cannot {operation} {visibility} property {decl}::${prop} from {scope}`
+    where visibility is `protected(set) readonly` for public readonly properties, `private(set)`, or `protected(set)`.
+  - Indirect modification (`$obj->prop[] = ...`, `$obj->prop['k'] = ...`, `$ref = &$obj->prop`) of readonly or restricted-set properties must throw `Cannot indirectly modify readonly property` or `Cannot indirectly modify {visibility} property ... from {scope}` unless the property currently holds an object (in which case a temporary copy is returned matching Zend).
+  - Assigning a reference to a readonly property (`$obj->prop =& $var`) must be rejected with indirect modification error.
+  - Iteration by reference over declared readonly properties (`foreach ($obj as &$prop)`) must throw `Cannot acquire reference to readonly property`.
+  - In `__clone()` and `clone with`, readonly properties can be re-initialized at most once per slot via `SLOT_REINIT` (Zend's `IS_PROP_REINITABLE`).
+  - `isset` on an uninitialized declared property without `SLOT_UNSET` must not invoke `__isset`.
+- Files changed:
+  - `crates/php-engine/src/object.rs`: add `SLOT_REINIT`.
+  - `crates/php-engine/src/builtins/classes.rs`: set/clear `SLOT_REINIT` in `enter_clone`/`leave_clone`.
+  - `crates/php-engine/src/vm/objects.rs`: update `check_write_visibility`, `has_set_access`, `asymmetric_visibility_error`, `property_location`, `unset_property`, `isset_property_scoped`.
+  - `crates/php-engine/src/vm/paths.rs`: pass `FetchMode::Rw` for compound property assignment container.
+  - `crates/php-engine/src/vm/iter.rs`: check readonly properties during by-ref object property iteration.
+- Tests unblocked / fixed:
+  - `readonly_props/array_append_initialization.phpt`
+  - `readonly_props/by_ref_foreach.phpt`
+  - `readonly_props/cache_slot.phpt`
+  - `readonly_props/gh7942.phpt`
+  - `readonly_props/initialization_scope.phpt`
+  - `readonly_props/magic_get_set.phpt`
+  - `readonly_props/readonly_clone_error1.phpt`
+  - `readonly_props/readonly_clone_error4.phpt`
+  - `readonly_props/readonly_clone_error5.phpt`
+  - `readonly_props/readonly_clone_error7.phpt`
+  - `readonly_props/readonly_clone_success1.phpt`
+  - `readonly_props/readonly_clone_success2.phpt`
+  - `readonly_props/readonly_modification.phpt`
+  - `readonly_props/unset.phpt`
+  - `readonly_props/variation.phpt`
+  - `readonly_props/variation_nested.phpt`
+  - `asymmetric_visibility/dim_add.phpt`
+  - `asymmetric_visibility/nested_write.phpt`
+  - `asymmetric_visibility/reference.phpt`
+  - `asymmetric_visibility/reference_2.phpt`
+  - `asymmetric_visibility/variation.phpt`
+  - `asymmetric_visibility/variation_nested.phpt`
+  - `asymmetric_visibility/__unset.phpt`
+  - `asymmetric_visibility/bug001.phpt`
+  - `enum/no-pass-properties-by-ref.phpt`
+  - `enum/no-return-properties-by-ref.phpt`
+  - `enum/no-write-properties-through-foreach-reference.phpt`
+  - `enum/no-write-properties-through-references.phpt`
+  - `property_hooks/gh16185_002.phpt`

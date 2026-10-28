@@ -889,10 +889,16 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
 
 pub fn enter_clone(vm: &mut Vm, o: &ZObj) {
     vm.ext.clone_stack.push(o.as_ptr());
+    for f in o.slot_flags.borrow_mut().iter_mut() {
+        *f |= crate::object::SLOT_REINIT;
+    }
 }
 
-pub fn leave_clone(vm: &mut Vm, _o: &ZObj) {
+pub fn leave_clone(vm: &mut Vm, o: &ZObj) {
     vm.ext.clone_stack.pop();
+    for f in o.slot_flags.borrow_mut().iter_mut() {
+        *f &= !crate::object::SLOT_REINIT;
+    }
 }
 
 /// Readonly properties may be reinitialized inside __clone.

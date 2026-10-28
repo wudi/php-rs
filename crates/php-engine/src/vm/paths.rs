@@ -383,11 +383,11 @@ impl Vm {
     }
 
     /// The object a property op targets.
-    fn obj_container(&mut self, fi: usize, o: Operand) -> Option<Zval> {
+    fn obj_container(&mut self, fi: usize, o: Operand, mode: FetchMode) -> Option<Zval> {
         match o {
             Operand::Unused => self.this_or_error(fi).map(Zval::Obj),
             Operand::Path => {
-                let w = self.resolve_path(fi, FetchMode::W);
+                let w = self.resolve_path(fi, mode);
                 match w.loc {
                     Loc::Ptr(p) => Some(unsafe { (*p).deref() }),
                     Loc::Temp(v) => Some(v.deref()),
@@ -1096,7 +1096,12 @@ impl Vm {
         } else {
             self.rd(fi, data)
         };
-        let Some(obj) = self.obj_container(fi, op.op1) else {
+        let c_mode = if compound {
+            FetchMode::Rw
+        } else {
+            FetchMode::W
+        };
+        let Some(obj) = self.obj_container(fi, op.op1, c_mode) else {
             return;
         };
         let Some(name) = self.to_zstr(&n) else { return };
@@ -1283,7 +1288,7 @@ impl Vm {
 
     pub(crate) fn op_incdec_obj(&mut self, fi: usize, op: &Op) {
         let n = self.rd(fi, op.op2);
-        let Some(obj) = self.obj_container(fi, op.op1) else {
+        let Some(obj) = self.obj_container(fi, op.op1, FetchMode::Rw) else {
             return;
         };
         let Some(name) = self.to_zstr(&n) else { return };

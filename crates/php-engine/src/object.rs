@@ -36,6 +36,8 @@ pub mod oflags {
 pub const SLOT_RO_INIT: u8 = 1;
 /// Slot flag: property was explicitly unset (magic __get applies).
 pub const SLOT_UNSET: u8 = 2;
+/// Slot flag: property can be reinitialized inside __clone (IS_PROP_REINITABLE).
+pub const SLOT_REINIT: u8 = 4;
 
 /// Builtin per-object state.
 pub enum Extra {
