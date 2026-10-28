@@ -37,8 +37,9 @@ struct State {
     completion: Option<Zval>,
     /// `_prepped_callback`
     callback: Option<Zval>,
-    /// the line `readline_callback_read_char()` has consumed so far
-    callback_line: Vec<u8>,
+    /// libedit dispatches the first completed line (one byte per call) to the
+    /// callback as ""; from then on a call takes a whole line
+    callback_primed: bool,
     /// libedit's history list
     history: Vec<Vec<u8>>,
     /// `rl_initialize` keeps one terminal editor per process
@@ -128,7 +129,15 @@ fn php_completion(line: &str, pos: usize) -> Option<(usize, Vec<rustyline::compl
 
 /// `rl_initialize`: one editor per process, seeded with libedit's history.
 fn make_editor() -> Editor {
-    let config = rustyline::Config::builder()
+    use rustyline::config::Configurer;
+
+    // libedit writes no escape sequences for these modes, and no bell when a
+    // completion has no match
+    let mut builder = rustyline::Config::builder()
+        .bracketed_paste(false)
+        .bell_style(rustyline::config::BellStyle::None);
+    Configurer::enable_synchronized_output(&mut builder, false);
+    let config = builder
         .max_history_size(usize::MAX / 2)
         .unwrap_or_default()
         .history_ignore_space(false)
@@ -793,12 +802,13 @@ fn readline_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::arr(out);
     }
     let what = vm.zval_to_bytes_silent(&arg(a, 0));
-    let passed = has_arg(a, 1);
+    // the frame's count predates the default fill, so it is ZEND_NUM_ARGS():
+    // `$value` defaults to null and a filler null must not read as a setter
+    let passed = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0) > 1;
     let eq = |s: &[u8]| what.eq_ignore_ascii_case(s);
     if eq(b"line_buffer") {
-        let old = with(|s| std::mem::take(&mut s.line_buffer));
+        let old = with(|s| s.line_buffer.clone());
         if passed {
-            // try_convert_to_string: a failure discards the old value
             let Some(v) = vm.to_zstr(&arg(a, 1)) else {
                 return Zval::Null;
             };
@@ -819,7 +829,7 @@ fn readline_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Str(ZStr::from(LIBRARY_VERSION));
     }
     if eq(b"readline_name") {
-        let old = with(|s| std::mem::take(&mut s.readline_name));
+        let old = with(|s| s.readline_name.clone());
         if passed {
             let Some(v) = vm.to_zstr(&arg(a, 1)) else {
                 return Zval::Null;
@@ -884,42 +894,52 @@ fn readline_callback_handler_install(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let cb = arg(a, 1);
     with(|s| {
         s.callback = Some(cb);
-        s.callback_line.clear();
+        s.callback_primed = false;
     });
     Zval::Bool(true)
 }
 
-fn readline_callback_read_char(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn readline_callback_read_char(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let Some(cb) = with(|s| s.callback.clone()) else {
         return Zval::Null;
     };
-    let mut done = None;
-    match read_byte() {
-        Some(b'\n') => {
-            let line = with(|s| std::mem::take(&mut s.callback_line));
-            done = Some(Some(line));
+    if !with(|s| s.callback_primed) {
+        // the first line is consumed a byte per call and reaches the callback
+        // as "" (measured on the libedit build)
+        return match read_byte() {
+            None => callback_dispatch(vm, &cb, None),
+            Some(b'\n' | b'\r') => {
+                with(|s| s.callback_primed = true);
+                callback_dispatch(vm, &cb, Some(Vec::new()))
+            }
+            Some(_) => Zval::Null,
+        };
+    }
+    let mut line = Vec::new();
+    loop {
+        match read_byte() {
+            // a partial line at end of input is dropped; the next call
+            // reports end of input
+            None if line.is_empty() => return callback_dispatch(vm, &cb, None),
+            None => return Zval::Null,
+            Some(b'\n' | b'\r') => return callback_dispatch(vm, &cb, Some(line)),
+            Some(b) => line.push(b),
         }
-        Some(b) => with(|s| s.callback_line.push(b)),
-        None => done = Some(None),
     }
-    let Some(line) = done else { return Zval::Null };
-    let vm = CUR_VM.with(|c| c.get());
-    if vm.is_null() {
-        return Zval::Null;
-    }
-    // SAFETY: the caller of `cli_shell_run`/the builtin holds the only `&mut`
-    let vm = unsafe { &mut *vm };
+}
+
+fn callback_dispatch(vm: &mut Vm, cb: &Zval, line: Option<Vec<u8>>) -> Zval {
     let arg = match line {
         Some(l) => Zval::Str(ZStr::new(l)),
         None => Zval::Null,
     };
-    vm.call_value(&cb, vec![arg]);
+    vm.call_value(cb, vec![arg]);
     Zval::Null
 }
 
 fn readline_callback_handler_remove(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let had = with(|s| {
-        s.callback_line.clear();
+        s.callback_primed = false;
         s.callback.take().is_some()
     });
     Zval::Bool(had)
