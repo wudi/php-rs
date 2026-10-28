@@ -1063,7 +1063,10 @@ impl Vm {
                             self.set(fi, op.result, Zval::Obj(c));
                         }
                     }
-                    _ => self.plain_error("__clone method called on non-object"),
+                    v => self.type_error(format!(
+                        "clone(): Argument #1 ($object) must be of type object, {} given",
+                        v.value_name()
+                    )),
                 }
             }
             DeclareClass => {
