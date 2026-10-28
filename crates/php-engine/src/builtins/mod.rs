@@ -4,6 +4,7 @@
 pub mod array;
 pub mod bcmath;
 pub mod bz2;
+pub mod calendar;
 pub mod classes;
 pub mod classobj;
 pub mod constants;
@@ -349,6 +350,7 @@ pub fn register(vm: &mut Vm) {
         html::FUNCS,
         array::FUNCS,
         bz2::FUNCS,
+        calendar::FUNCS,
         var::FUNCS,
         serialize::FUNCS,
         math::FUNCS,
