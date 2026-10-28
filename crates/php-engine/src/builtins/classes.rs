@@ -127,6 +127,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::sqlite3::SQLITE3,
     &super::sqlite3::SQLITE3_STMT,
     &super::sqlite3::SQLITE3_RESULT,
+    &super::openssl::PKEY_CLASS,
+    &super::openssl::CERT_CLASS,
+    &super::openssl::CSR_CLASS,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {

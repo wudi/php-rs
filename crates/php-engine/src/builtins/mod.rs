@@ -39,6 +39,7 @@ pub mod mb_tables;
 pub mod mbregex;
 pub mod mbstring;
 pub mod netfuncs;
+pub mod openssl;
 pub mod output;
 pub mod pack;
 pub mod parent_hook;
@@ -239,6 +240,9 @@ pub struct ExtState {
     pub ini_modified_runtime: Vec<(ZStr, ZStr)>,
     /// `GMPG(random_state)`: ext/gmp's own MT19937 stream
     pub gmp_rand: gmp::RandState,
+    /// OPENSSL_G(errors): the 15-entry error ring `openssl_error_string()` pops
+    /// from (php_openssl_store_errors, openssl.c:355)
+    pub openssl_errors: std::collections::VecDeque<u64>,
 }
 
 impl Default for ExtState {
@@ -306,6 +310,7 @@ impl Default for ExtState {
             session: session::SessionState::default(),
             ini_modified_runtime: Vec::new(),
             gmp_rand: Default::default(),
+            openssl_errors: std::collections::VecDeque::new(),
         }
     }
 }
@@ -374,6 +379,7 @@ pub fn register(vm: &mut Vm) {
         zip::FUNCS,
         exif::FUNCS,
         sqlite3::FUNCS,
+        openssl::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -390,6 +396,7 @@ pub fn register(vm: &mut Vm) {
     session::register(vm);
     exif::register(vm);
     xml::register(vm);
+    openssl::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.

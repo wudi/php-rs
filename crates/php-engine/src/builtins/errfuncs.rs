@@ -1804,6 +1804,9 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
         if ext == b"zip" {
             return Zval::from(super::zip::VERSION);
         }
+        if ext == b"openssl" {
+            return Zval::from(super::openssl::VERSION);
+        }
         return Zval::Bool(false);
     }
     Zval::from(super::constants::PHP_VERSION)
@@ -2274,6 +2277,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"xml"
             | b"uri"
             | b"sqlite3"
+            | b"openssl"
     ))
 }
 
@@ -2299,6 +2303,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "xml",
             "uri",
             "sqlite3",
+            "openssl",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2333,6 +2338,9 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             "zip",
             "exif",
             "xml",
+            // uri and sqlite3 expose classes only; the reference returns false
+            // for them, so they must stay out of this list
+            "openssl",
         ]
         .iter()
         .any(|e| e.as_bytes() == n);
