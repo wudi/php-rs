@@ -1768,7 +1768,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
         // the zlib module registers PHP_VERSION as its version
         let ext = _vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-        if ext == b"zlib" || ext == b"bz2" || ext == b"pcntl" {
+        if ext == b"zlib" || ext == b"bz2" || ext == b"pcntl" || ext == b"xml" {
             return Zval::from(super::constants::PHP_VERSION);
         }
         if ext == b"zip" {
@@ -2240,6 +2240,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"bz2"
             | b"pcntl"
             | b"zip"
+            | b"xml"
     ))
 }
 
@@ -2261,6 +2262,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "bz2",
             "pcntl",
             "zip",
+            "xml",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2293,6 +2295,7 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             "bz2",
             "pcntl",
             "zip",
+            "xml",
         ]
         .iter()
         .any(|e| e.as_bytes() == n);

@@ -277,6 +277,9 @@ fn children(k: Key) -> Vec<Key> {
                     }
                     Extra::Native(b) => {
                         // native object state that holds zvals
+                        if let Some(d) = b.downcast_ref::<crate::builtins::xml::XmlData>() {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
                         if let Some(d) =
                             b.downcast_ref::<crate::builtins::spl_storage::StorageData>()
                         {

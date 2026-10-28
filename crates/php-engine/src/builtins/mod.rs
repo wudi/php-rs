@@ -69,6 +69,7 @@ pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
+pub mod xml;
 pub mod zip;
 pub mod zlib;
 pub mod zlib_ob;
@@ -353,6 +354,7 @@ pub fn register(vm: &mut Vm) {
         session::FUNCS,
         posix::FUNCS,
         pcntl::FUNCS,
+        xml::FUNCS,
         zip::FUNCS,
     ];
     for t in tables {
@@ -368,6 +370,7 @@ pub fn register(vm: &mut Vm) {
     mbregex::register(vm);
     zlib::register(vm);
     session::register(vm);
+    xml::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.
@@ -411,6 +414,21 @@ pub fn zpp_arg_override(
         1 if eq(b"number_format") => mask::LONG | mask::DOUBLE,
         // Z_PARAM_ZVAL then its own `> IS_STRING` check (basic_functions.c:1996)
         2 if eq(b"ini_set") || eq(b"ini_alter") => mask::MIXED,
+        // ext/xml's handler setters parse "OF!"/"OS"/"Oz" themselves: the
+        // stub's callable|string|null would report the wrong TypeError
+        2 | 3
+            if eq(b"xml_set_element_handler")
+                || eq(b"xml_set_character_data_handler")
+                || eq(b"xml_set_processing_instruction_handler")
+                || eq(b"xml_set_default_handler")
+                || eq(b"xml_set_unparsed_entity_decl_handler")
+                || eq(b"xml_set_notation_decl_handler")
+                || eq(b"xml_set_external_entity_ref_handler")
+                || eq(b"xml_set_start_namespace_decl_handler")
+                || eq(b"xml_set_end_namespace_decl_handler") =>
+        {
+            mask::MIXED
+        }
         // Z_PARAM_STR_OR_NULL (file.c:1647): null is taken silently
         6 if eq(b"fputcsv") => mask::STRING | mask::NULL,
         // SplDoublyLinkedList's offset* params are typed by docblock only
