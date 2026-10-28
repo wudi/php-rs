@@ -932,16 +932,36 @@ impl Vm {
                 if self.exception.is_some() {
                     return None;
                 }
-                let r = match info
-                    .as_ref()
-                    .and_then(|i| i.ty.clone().map(|t| (i.clone(), t)))
-                {
-                    Some((i, t)) => {
-                        self.coerce_prop_value_strict(&i, &t, r, self.frame_strict(fi))?
+                let typed_ref = keep.iter().rev().find_map(|k| {
+                    if let Keep::Ref(r) = k {
+                        if r.0.val.as_ptr() == p && r.has_sources() {
+                            Some(r.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
-                    None => r,
+                });
+                let res = if let Some(ref_obj) = typed_ref {
+                    let res = self.assign_to_typed_ref(&ref_obj, r);
+                    if self.exception.is_some() {
+                        return None;
+                    }
+                    res
+                } else {
+                    let r = match info
+                        .as_ref()
+                        .and_then(|i| i.ty.clone().map(|t| (i.clone(), t)))
+                    {
+                        Some((i, t)) => {
+                            self.coerce_prop_value_strict(&i, &t, r, self.frame_strict(fi))?
+                        }
+                        None => r,
+                    };
+                    self.assign_to_slot(p, r)
                 };
-                Some(self.assign_to_slot(p, r))
+                Some(res)
             }
             Loc::Temp(cur) => {
                 if cur.is_undef() {
@@ -991,12 +1011,27 @@ impl Vm {
                 if self.exception.is_some() {
                     return None;
                 }
-                let new = match info
-                    .as_ref()
-                    .and_then(|i| i.ty.clone().map(|t| (i.clone(), t)))
-                {
-                    Some((i, t)) => self.coerce_prop_incdec(&i, &t, new, inc)?,
-                    None => new,
+                let typed_ref = keep.iter().rev().find_map(|k| {
+                    if let Keep::Ref(r) = k {
+                        if r.0.val.as_ptr() == p && r.has_sources() {
+                            Some(r.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                });
+                let new = if let Some(r) = typed_ref {
+                    self.coerce_ref_incdec(&r, new, inc)?
+                } else {
+                    match info
+                        .as_ref()
+                        .and_then(|i| i.ty.clone().map(|t| (i.clone(), t)))
+                    {
+                        Some((i, t)) => self.coerce_prop_incdec(&i, &t, new, inc)?,
+                        None => new,
+                    }
                 };
                 let stored = self.assign_to_slot(p, new);
                 Some(if pre { stored } else { old })

@@ -459,7 +459,7 @@ impl Vm {
             }
             _ => return,
         };
-        let r = self.compound_assign_slot(p, code, v);
+        let r = self.compound_assign_slot(p, code, v, &_keep);
         if let Some(r) = r {
             self.set(fi, op.result, r);
         }
@@ -471,18 +471,32 @@ impl Vm {
         p: *mut Zval,
         code: Opcode,
         v: Zval,
+        keep: &[Keep],
     ) -> Option<Zval> {
-        // fast path: string append
-        if code == Opcode::Concat {
-            if let Zval::Str(_) = unsafe { &*p } {
-                let s = match &v {
-                    Zval::Str(s) => s.clone(),
-                    other => self.to_zstr(other)?,
-                };
-                let z = unsafe { &mut *p };
-                if let Zval::Str(cur) = z {
-                    cur.make_mut().extend_from_slice(&s);
-                    return Some(z.clone());
+        let typed_ref = keep.iter().rev().find_map(|k| {
+            if let Keep::Ref(r) = k {
+                if r.0.val.as_ptr() == p && r.has_sources() {
+                    Some(r.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        if typed_ref.is_none() {
+            // fast path: string append
+            if code == Opcode::Concat {
+                if let Zval::Str(_) = unsafe { &*p } {
+                    let s = match &v {
+                        Zval::Str(s) => s.clone(),
+                        other => self.to_zstr(other)?,
+                    };
+                    let z = unsafe { &mut *p };
+                    if let Zval::Str(cur) = z {
+                        cur.make_mut().extend_from_slice(&s);
+                        return Some(z.clone());
+                    }
                 }
             }
         }
@@ -491,7 +505,15 @@ impl Vm {
         if self.exception.is_some() {
             return None;
         }
-        Some(self.assign_to_slot(p, r))
+        if let Some(ref_obj) = typed_ref {
+            let res = self.assign_to_typed_ref(&ref_obj, r);
+            if self.exception.is_some() {
+                return None;
+            }
+            Some(res)
+        } else {
+            Some(self.assign_to_slot(p, r))
+        }
     }
 
     pub(crate) fn op_assign_ref(&mut self, fi: usize, op: &Op) {
@@ -1054,7 +1076,7 @@ impl Vm {
                         }
                     },
                 };
-                self.compound_assign_slot(slot, code, v)
+                self.compound_assign_slot(slot, code, v, &keep)
             }
             Zval::Str(_) => {
                 if key.is_none() {
@@ -1224,7 +1246,25 @@ impl Vm {
         if self.exception.is_some() {
             return;
         }
-        let stored = self.assign_to_slot(p, new);
+        let typed_ref = keep.iter().rev().find_map(|k| {
+            if let Keep::Ref(r) = k {
+                if r.0.val.as_ptr() == p && r.has_sources() {
+                    Some(r.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        let stored = if let Some(r) = typed_ref {
+            match self.coerce_ref_incdec(&r, new, inc) {
+                Some(v) => v,
+                None => old.clone(),
+            }
+        } else {
+            self.assign_to_slot(p, new)
+        };
         let r = match op.code {
             Opcode::PreInc | Opcode::PreDec => stored,
             _ => old,
@@ -1279,7 +1319,25 @@ impl Vm {
         if self.exception.is_some() {
             return;
         }
-        let stored = self.assign_to_slot(slot, new);
+        let typed_ref = seg_keep.iter().rev().find_map(|k| {
+            if let Keep::Ref(r) = k {
+                if r.0.val.as_ptr() == slot && r.has_sources() {
+                    Some(r.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        let stored = if let Some(r) = typed_ref {
+            match self.coerce_ref_incdec(&r, new, inc) {
+                Some(v) => v,
+                None => old.clone(),
+            }
+        } else {
+            self.assign_to_slot(slot, new)
+        };
         drop(temp);
         drop(seg_keep);
         drop(w.keep);

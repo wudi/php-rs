@@ -116,5 +116,24 @@
   - `type_coercion/settype/settype_string_nan_with_error_handler2.phpt`
   - `type_coercion/settype/settype_string_nan_with_error_handler3.phpt`
 
+## Fix 6: Compound assignment and inc/dec through typed property references
+- Root cause:
+  - When assigning through a reference bound to typed properties (e.g. `$_ = &$a->foo; $_ .= "1"` or `$a->_ = &$a->foo; $a->_ += 1`), `compound_assign_slot` and inc/dec operators unwrapped the reference (`follow()`), operating directly on the inner value and bypassing `assign_to_typed_ref`.
+  - When an integer typed reference is incremented or decremented past `PHP_INT_MAX` or `PHP_INT_MIN`, Zend raises `Cannot {increment|decrement} a reference held by property {class}::${prop} of type {type} past its {maximal|minimal} value` (`zend_throw_incdec_ref_error` in `zend_execute.c`), rather than overflowing into a float.
+  - Anonymous class names in diagnostic error messages must be truncated at the first NUL byte (`decl.name.c_str()`) matching Zend `%s` printf formatting, avoiding raw `\0file:line` tails.
+- Files changed:
+  - `crates/php-engine/src/vm/paths.rs`: pass `keep` to `compound_assign_slot`, check for typed references in compound assignments and `op_incdec_var` / `op_incdec_dim`.
+  - `crates/php-engine/src/vm/objects.rs`: validate typed references in `property_compound_assign` and `property_incdec`.
+  - `crates/php-engine/src/vm/typecheck.rs`: implement `coerce_ref_incdec`, use `decl.name.c_str()` for anonymous class name formatting.
+- Tests unblocked / fixed:
+  - `type_declarations/typed_properties_044.phpt`
+  - `type_declarations/typed_properties_062.phpt`
+  - `type_declarations/typed_properties_063.phpt`
+  - `type_declarations/typed_properties_064.phpt`
+  - `type_declarations/typed_properties_065.phpt`
+  - `type_declarations/typed_properties_097.phpt`
+  - `type_declarations/union_types/incdec_prop.phpt`
+
+
 
 

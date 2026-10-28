@@ -491,7 +491,7 @@ impl Vm {
                     self.type_error(format!(
                         "Cannot assign {} to property {}::${} of type {}",
                         v.value_name(),
-                        decl.name.to_string_lossy(),
+                        decl.name.c_str(),
                         info.name.to_string_lossy(),
                         t.to_string_resolved(Some(&sn), pn.as_deref(), None, false)
                     ));
@@ -514,7 +514,7 @@ impl Vm {
                 self.type_error(format!(
                     "Cannot {} property {}::${} of type {} past its {} value",
                     if inc { "increment" } else { "decrement" },
-                    decl.name.to_string_lossy(),
+                    decl.name.c_str(),
                     info.name.to_string_lossy(),
                     t.to_string_plain(),
                     if inc { "maximal" } else { "minimal" }
@@ -523,6 +523,34 @@ impl Vm {
             }
         }
         self.coerce_prop_value(info, t, v)
+    }
+
+    pub(crate) fn coerce_ref_incdec(&mut self, r: &ZRef, v: Zval, inc: bool) -> Option<Zval> {
+        if let Zval::Double(_) = v {
+            let sources = r.0.sources.borrow();
+            for info in sources.iter() {
+                if let Some(t) = &info.ty {
+                    if t.mask & mask::LONG != 0 && t.mask & mask::DOUBLE == 0 {
+                        let decl = crate::class::class_by_id(info.ce);
+                        self.type_error(format!(
+                            "Cannot {} a reference held by property {}::${} of type {} past its {} value",
+                            if inc { "increment" } else { "decrement" },
+                            decl.name.c_str(),
+                            info.name.to_string_lossy(),
+                            t.to_string_plain(),
+                            if inc { "maximal" } else { "minimal" }
+                        ));
+                        return None;
+                    }
+                }
+            }
+        }
+        let res = self.assign_to_typed_ref(r, v);
+        if self.exception.is_some() {
+            None
+        } else {
+            Some(res)
+        }
     }
 
     /// Assignment through a reference bound to typed properties.
@@ -548,7 +576,7 @@ impl Vm {
                         self.type_error(format!(
                             "Cannot assign {} to reference held by property {}::${} of type {}",
                             bad.value_name(),
-                            decl.name.to_string_lossy(),
+                            decl.name.c_str(),
                             info.name.to_string_lossy(),
                             t.to_string_plain()
                         ));
