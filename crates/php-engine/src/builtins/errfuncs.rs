@@ -1774,6 +1774,9 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
         if ext == b"zip" {
             return Zval::from(super::zip::VERSION);
         }
+        if ext == b"openssl" {
+            return Zval::from(super::openssl::VERSION);
+        }
         return Zval::Bool(false);
     }
     Zval::from(super::constants::PHP_VERSION)
@@ -2240,6 +2243,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"bz2"
             | b"pcntl"
             | b"zip"
+            | b"openssl"
     ))
 }
 
@@ -2261,6 +2265,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "bz2",
             "pcntl",
             "zip",
+            "openssl",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2293,6 +2298,7 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             "bz2",
             "pcntl",
             "zip",
+            "openssl",
         ]
         .iter()
         .any(|e| e.as_bytes() == n);

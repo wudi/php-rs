@@ -27,7 +27,7 @@ pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
     sha1::Sha1::digest(data).into()
 }
 
-fn hex(v: &[u8]) -> Vec<u8> {
+pub(crate) fn hex(v: &[u8]) -> Vec<u8> {
     const H: &[u8; 16] = b"0123456789abcdef";
     let mut out = Vec::with_capacity(v.len() * 2);
     for &b in v {

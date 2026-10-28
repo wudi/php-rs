@@ -1,0 +1,88 @@
+<?php
+// requires: openssl
+// csr_new / csr_get_subject / csr_export / csr_sign with a fixed key
+$pem = <<<'PEM'
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEArMpFePSNUHNHCiUWfsSPQxHaQTpDfogEISIMuGq5JhEuHWyl
+HRe51JWZGi39a/PY9rAClfg/qqPnuxwFDoovhQsq9Kd0JnsXW11CMSqiBimf8vyg
+GE/V2DIOiex7Ab8+5zEL7cCrNyXfDk+DuoT7Np3jaSE/u31OMUAzFz4/EL7Zqzlk
+IMkHB/GSwLIJB8VbHt4Hunf28bLreTcjO/5QpNkSFtJ1PvbWRv3WheR5ykQQWGKF
+9VgwYwS0Lu7YktLF2RGFZhIypUK8jazJiwsBRQ0faSCpAXTSPYh12GDegwAiKqGk
+L+fayUdWGnnpYTVOysYL8mCoi9Ar0BPgtHEVvwIDAQABAoIBAGpg7XyWMxpAno/k
+XYEWSo0kRJa75CnWW5R6fhJbwjlpglajONQ8czAqGeRARDFeI0lc+3qRJ8FKv7Q2
+f/Z/pNnoEj4liiDWz350X/gdIztgDRVv6rCNFj7QMps/eEuPDo8PZySs5bxCGJ2a
+3qLKlE7/za4/xhkMAEPaHppEvFb15dpomqP2Fjqei9afp8tD+xJv9BGtkFIy9acw
+94AWQi974kgW7ZzfEf8RqHM0ExKiESCc26knbcBu0tQ892YHggMccUMk/UrVgR5d
+vuGOBurlYGLBstSDSKCCe6la4N/FX3FiC3WhVNescnuTZPXcX3zebh7roGjgrTdd
+6UJYBIECgYEA09XYihdwW66G9Y09OatzlzBh1Rvzjv2Vl5NmWHHb6vh38H4PcOof
+S1pT0JvRzpt8uEs4i+Eda5PyQyp4iGtD+DQ07Dxh2jiixsE3PRFRG2wg2QCgDHnS
+6vgV1VOqA/A4on4nhxLZXxhX4YvHaJYlm1bZ+amG+j5XiI/NtHJm9k8CgYEA0NB9
+bAoaZnc06+T8rMaO45boX5SvYsCZbtY3VRl75SrbMal0IKfnXHELVHuei12LmlMs
+LuFgG8jGO3+ncxUqMytoGvrmk/cM9tCNbDKVHtFbqz0qt9lkDAwLsBougKnVsNDW
+Aae/tz/wYXJct86unfLh0xtvkx5Iz1we4cS1fZECgYA8YR+vfK7R8xUUuIVTAsOX
+vHqmO6lYgH87DRCG9S0x9FB7g/LyxEjXOY/aTg+nTDpobUhY1nmESE8tRdXFTI27
+GWZcT3m0sZ/z9u6/wUfVAST7tWnpJHAx+TR/8bDsHnSGHF836O98Y3vpFeZosSNW
++5J1zxRiD5LzocmIPXOLkQKBgEgHApxXx898YwbTj8zRGMysay89DFpV8RboUWHL
+To83/y/cMbBp+kZKwAu+MGwGMndjJSRunUY4NRik6c+qh0nrORfFX+++Efy4529g
+60scEDC7Apc0J2x4Yze1cED1VD6PaqJbiKffKD2UwyKr6lOVSgwVtKDcm2Tbc9OQ
+lMHhAoGBAIPwYVxzWM6I6pr8x2TucpBZZReLytz7uzybMNvbKCrwlETbNNXubnfp
+nPuPKzpeRI0y26pIIAbijzFW0MXq+kIu3H7we8TaImsJ1AaQCTYeoLWBVcr6RISk
+3d4i7iT35aWCuhPVve0FNIv/u3jrqX2H2C2MXMiLOsw1GFxPvpi4
+-----END RSA PRIVATE KEY-----
+PEM;
+
+$key = openssl_pkey_get_private($pem);
+$dn = [
+    'countryName' => 'GB',
+    'stateOrProvinceName' => 'England',
+    'localityName' => 'London',
+    'organizationName' => 'PHP.net',
+    'organizationalUnitName' => 'openssl',
+    'commonName' => 'uk.php.net',
+    'emailAddress' => 'a@b.c',
+];
+$csr = openssl_csr_new($dn, $key, ['digest_alg' => 'sha256']);
+var_dump($csr instanceof OpenSSLCertificateSigningRequest);
+var_dump(openssl_csr_get_subject($csr));
+var_dump(openssl_csr_get_subject($csr, false));
+$csrout = '';
+var_dump(openssl_csr_export($csr, $csrout), strlen($csrout));
+$l = explode("\n", $csrout);
+var_dump($l[0], $l[count($l) - 2]);
+var_dump(md5(base64_decode(implode('', array_slice($l, 1, -2)))));
+var_dump(preg_replace('/\s+/', '', openssl_pkey_get_details(openssl_csr_get_public_key($csr))['key']) === preg_replace('/\s+/', '', openssl_pkey_get_details($key)['key']));
+var_dump(openssl_csr_get_public_key($csr) instanceof OpenSSLAsymmetricKey);
+
+// sign: self-signed with a fixed serial
+$cert = openssl_csr_sign($csr, null, $key, 30, ['digest_alg' => 'sha256'], 1234);
+var_dump($cert instanceof OpenSSLCertificate);
+$info = openssl_x509_parse($cert);
+var_dump($info['serialNumber'], $info['version'], $info['signatureTypeSN']);
+var_dump($info['subject'] === $info['issuer']);
+var_dump($info['subject']);
+var_dump(openssl_x509_verify($cert, openssl_pkey_get_details($key)['key']));
+var_dump(openssl_x509_check_private_key($cert, $key));
+
+// hex serial
+$c2 = openssl_csr_sign($csr, null, $key, 1, ['digest_alg' => 'sha1'], '0x7b');
+$i2 = openssl_x509_parse($c2);
+var_dump($i2['serialNumber'], $i2['serialNumberHex'], $i2['signatureTypeSN']);
+// libcrypto's a2i_ASN1_INTEGER rejects non-hex input and overlong strings
+var_dump(@openssl_csr_sign($csr, null, $key, 1, ['digest_alg' => 'sha1'], 0, 'DEADBEEG'));
+var_dump(@openssl_csr_sign($csr, null, $key, 1, ['digest_alg' => 'sha1'], 0, '0xDEADBEEF'));
+var_dump(@openssl_csr_sign($csr, null, $key, 1, ['digest_alg' => 'sha1'], 0, str_repeat('FF', 101)));
+// default serial is random; only the type is stable
+$c3 = openssl_csr_sign($csr, null, $key, 1);
+var_dump(is_int(openssl_x509_parse($c3)['serialNumber']));
+
+function t($f) {
+    try { var_dump($f()); } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
+}
+t(fn() => openssl_csr_sign($csr, null, $key, -1));
+t(fn() => openssl_csr_sign($csr, null, $key, 99999));
+t(fn() => @openssl_csr_sign($csr, null, $key, 1, ['digest_alg' => 'nope']));
+t(fn() => @openssl_csr_new($dn, 'not a key'));
+t(fn() => @openssl_csr_sign('not a csr', null, $key, 1));
+while (openssl_error_string() !== false);
+var_dump(@openssl_csr_new([], $key));
+while (openssl_error_string() !== false);
