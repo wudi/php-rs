@@ -68,6 +68,8 @@ pub mod string;
 pub mod stub_consts;
 pub mod stubs;
 pub mod timelib_ffi;
+pub mod uri;
+pub mod uri_ffi;
 pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;

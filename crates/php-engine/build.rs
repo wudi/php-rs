@@ -97,6 +97,120 @@ fn build_timelib() {
     b.warnings(false).opt_level(2).compile("timelib");
 }
 
+/// Vendored lexbor (php-src `ext/lexbor/lexbor`): the WHATWG URL parser used by
+/// `Uri\WhatWg\Url`, including its IDNA/punycode and encoding tables. Only the
+/// subtrees ext/uri reaches are vendored; `core/*.c` follows the file list in
+/// ext/lexbor/config.m4 so the code paths behave exactly like the reference.
+fn build_lexbor() {
+    let dir = Path::new("third_party/lexbor");
+    let core = [
+        "array_obj.c",
+        "array.c",
+        "avl.c",
+        "bst.c",
+        "conv.c",
+        "diyfp.c",
+        "dobject.c",
+        "dtoa.c",
+        "hash.c",
+        "mem.c",
+        "mraw.c",
+        "plog.c",
+        "print.c",
+        "serialize.c",
+        "shs.c",
+        "str.c",
+        "strtod.c",
+    ];
+    let mut sources: Vec<String> = core.iter().map(|f| format!("core/{f}")).collect();
+    for f in [
+        "decode.c",
+        "encode.c",
+        "encoding.c",
+        "multi.c",
+        "range.c",
+        "res.c",
+        "single.c",
+    ] {
+        sources.push(format!("encoding/{f}"));
+    }
+    // multi.c and single.c are the generated single/multi-byte encoding tables.
+    // ext/uri only ever parses with the UTF-8 output encoding, but res.c links
+    // every table, so the whole set is vendored rather than forked.
+    for f in [
+        "unicode/unicode.c",
+        "unicode/idna.c",
+        "punycode/punycode.c",
+        "url/url.c",
+    ] {
+        sources.push(f.to_string());
+    }
+    let mut b = cc::Build::new();
+    // headers are included as `lexbor/core/base.h`, as in php-src's ext/lexbor
+    b.include(dir.parent().unwrap())
+        .define("LEXBOR_STATIC", None);
+    for s in &sources {
+        b.file(dir.join(s));
+        println!("cargo:rerun-if-changed={}", dir.join(s).display());
+    }
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("core/lexbor.h").display()
+    );
+    b.file(Path::new("src/builtins/lexbor_memory.c"));
+    b.warnings(false).opt_level(2).compile("lexbor");
+}
+
+/// Vendored uriparser (php-src `ext/uri/uriparser`): the RFC 3986 parser behind
+/// `Uri\Rfc3986\Uri`. The source list and defines mirror ext/uri/config.m4.
+fn build_uriparser() {
+    let dir = Path::new("third_party/uriparser");
+    let sources = [
+        "UriCommon.c",
+        "UriCompare.c",
+        "UriCopy.c",
+        "UriEscape.c",
+        "UriFile.c",
+        "UriIp4.c",
+        "UriIp4Base.c",
+        "UriMemory.c",
+        "UriNormalize.c",
+        "UriNormalizeBase.c",
+        "UriParse.c",
+        "UriParseBase.c",
+        "UriQuery.c",
+        "UriRecompose.c",
+        "UriResolve.c",
+        "UriSetFragment.c",
+        "UriSetHostAuto.c",
+        "UriSetHostCommon.c",
+        "UriSetHostIp4.c",
+        "UriSetHostIp6.c",
+        "UriSetHostIpFuture.c",
+        "UriSetHostRegName.c",
+        "UriSetPath.c",
+        "UriSetPort.c",
+        "UriSetQuery.c",
+        "UriSetScheme.c",
+        "UriSetUserInfo.c",
+        "UriShorten.c",
+        "UriVersion.c",
+    ];
+    let mut b = cc::Build::new();
+    b.include(dir.join("include"))
+        .define("URI_STATIC_BUILD", None)
+        .define("URI_NO_UNICODE", None)
+        .define("URI_ENABLE_ANSI", None);
+    for s in sources {
+        b.file(dir.join("src").join(s));
+        println!(
+            "cargo:rerun-if-changed={}",
+            dir.join("src").join(s).display()
+        );
+    }
+    b.warnings(false).opt_level(2).compile("uriparser");
+}
+
 /// php-src's ext/xml/compat.c (the expat-compatible layer over libxml2),
 /// compiled verbatim against the system libxml2 the reference PHP links.
 fn build_xml() {
@@ -150,6 +264,8 @@ fn xml_include_dir() -> String {
 
 fn main() {
     build_timelib();
+    build_lexbor();
+    build_uriparser();
     build_xml();
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
     if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
