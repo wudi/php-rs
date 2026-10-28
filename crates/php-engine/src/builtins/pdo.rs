@@ -371,7 +371,7 @@ fn new_pdo_exception(vm: &mut Vm, message: &str, code: Zval, info: Option<Zval>)
 }
 
 /// `pdo_raise_impl_error`.
-pub fn raise_impl_error(db: &Rc<Db>, st: Option<&Rc<Stmt>>, sqlstate: &[u8], supp: Option<&str>) {
+pub fn raise_impl_error(db: &Rc<Db>, st: Option<&Stmt>, sqlstate: &[u8], supp: Option<&str>) {
     // the caller's Vm is required to warn/throw; reached through `Db`'s owner
     DB_ERR.with(|e| {
         if let Some(vm) = unsafe { e.get().as_mut() } {
@@ -404,7 +404,7 @@ fn err_guard(vm: &mut Vm) -> ErrGuard {
 fn raise_impl_error_vm(
     vm: &mut Vm,
     db: &Rc<Db>,
-    st: Option<&Rc<Stmt>>,
+    st: Option<&Stmt>,
     sqlstate: &[u8],
     supp: Option<&str>,
 ) {
@@ -506,7 +506,7 @@ fn handle_stmt_err(vm: &mut Vm, st: &Rc<Stmt>) {
 
 // ---- object plumbing ---------------------------------------------------------
 
-fn create_db(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+pub fn create_db(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(DbObj { d: Db::new() }))
 }
 

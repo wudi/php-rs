@@ -47,6 +47,8 @@ pub mod parent_hook;
 pub mod parse_error;
 pub mod pcntl;
 pub mod pcre;
+pub mod pdo;
+pub mod pdo_sqlite;
 pub mod phonetic;
 pub mod posix;
 pub mod random;
@@ -387,6 +389,7 @@ pub fn register(vm: &mut Vm) {
         zip::FUNCS,
         exif::FUNCS,
         sqlite3::FUNCS,
+        pdo::FUNCS,
         openssl::FUNCS,
         readline::FUNCS,
     ];
