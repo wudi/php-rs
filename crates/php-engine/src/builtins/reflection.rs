@@ -30,6 +30,8 @@ const NO_CTORLESS: &[&[u8]] = &[
     b"reflectiongenerator",
     b"reflectionreference",
     b"socket",
+    b"uri\\rfc3986\\uri",
+    b"uri\\whatwg\\url",
     b"weakmap",
     b"weakreference",
 ];
@@ -1833,7 +1835,10 @@ fn rp_default_available(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn no_parameter_default(vm: &mut Vm) -> bool {
     let f = get_func(&this(vm));
     let Some(f) = f else { return true };
-    let has = with_param(vm, |p| p.default.is_some()).unwrap_or(false);
+    let has = with_param(vm, |p| {
+        p.default.is_some() && !crate::builtins::zpp_unknown_default(p)
+    })
+    .unwrap_or(false);
     if f.is_user() {
         return !has;
     }
@@ -5273,7 +5278,7 @@ fn module_version(m: &str) -> Option<&'static str> {
     match m {
         "Core" | "standard" | "Reflection" | "SPL" | "date" | "pcre" | "json" | "mbstring"
         | "iconv" | "hash" | "random" | "curl" | "sockets" | "filter" | "ctype" | "tokenizer"
-        | "uri" | "session" | "bz2" | "pcntl" => Some(super::constants::PHP_VERSION),
+        | "uri" | "session" | "bz2" | "pcntl" | "sqlite3" => Some(super::constants::PHP_VERSION),
         "zip" => Some(super::zip::VERSION),
         _ => None,
     }
@@ -5431,6 +5436,7 @@ static NULL_INI_DEFAULTS: &[&str] = &[
     "fiber.stack_size",
     "mbstring.substitute_character",
     "filter.default_flags",
+    "sqlite3.extension_dir",
 ];
 fn rex_get_dependencies(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
@@ -5715,6 +5721,8 @@ static INI_MODULES: &[(&str, &str)] = &[
     ("iconv.output_encoding", "iconv"),
     ("iconv.internal_encoding", "iconv"),
     ("bcmath.scale", "bcmath"),
+    ("sqlite3.defensive", "sqlite3"),
+    ("sqlite3.extension_dir", "sqlite3"),
 ];
 
 // ---- ReflectionGenerator / ReflectionFiber / ReflectionConstant -------------------------------

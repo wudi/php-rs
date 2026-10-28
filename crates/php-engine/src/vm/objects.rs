@@ -587,7 +587,33 @@ impl Vm {
 
     /// Dynamic property creation during unserialize (`process_nested_object_data`).
     pub(crate) fn check_dynamic_creation_unser(&mut self, o: &ZObj, name: &[u8]) -> Option<bool> {
-        self.check_dynamic_creation(o, name)
+        // object_properties_load reports a property_info it looked up, which
+        // is ZEND_WRONG_PROPERTY_INFO (printed as an empty name) for a name
+        // that is not declared; the "::$1" form comes from the integer-key
+        // branch, which passes the key through raw.
+        let ce = o.ce().clone();
+        if ce.flags & crate::class::cflags::READONLY != 0
+            || ce.is_enum()
+            || ce.flags & crate::class::cflags::NO_DYNAMIC_PROPERTIES != 0
+        {
+            self.plain_error(format!(
+                "Cannot create dynamic property {}::${}",
+                ce.name.to_string_lossy(),
+                String::from_utf8_lossy(name)
+            ));
+            return Some(false);
+        }
+        if !allows_dynamic(&ce) {
+            self.deprecated(format!(
+                "Creation of dynamic property {}::${} is deprecated",
+                String::from_utf8_lossy(crate::builtins::var::display_class_name(o)),
+                String::from_utf8_lossy(name)
+            ));
+            if self.exception.is_some() {
+                return None;
+            }
+        }
+        Some(true)
     }
 
     pub(crate) fn write_property_ref(
@@ -1761,13 +1787,10 @@ impl Vm {
         }
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
+            // integer keys survive here: object_properties_load inserts them
+            // with zend_hash_index_update during unserialize
             for (k, v) in d.iter() {
-                // a dynamic property's name is always a string key
-                let key = match k {
-                    Key::Int(i) => Key::Str(ZStr::from(i.to_string())),
-                    Key::Str(s) => Key::Str(s.clone()),
-                };
-                entries.push((key, v.clone()));
+                entries.push((k.clone(), v.clone()));
             }
         }
         o.order_props(&mut entries);

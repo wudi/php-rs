@@ -50,6 +50,9 @@ pub enum StreamData {
     /// `php_stream_bz2io_ops` (ext/bz2/bz2.c): a libbz2 BZFILE over a dup of
     /// the descriptor it was opened on.
     Bz(Box<crate::builtins::bz2::BzHandle>),
+    /// `php_stream_sqlite3_ops` (ext/sqlite3/sqlite3.c): a blob handle from
+    /// SQLite3::openBlob().
+    SqliteBlob(Box<crate::builtins::sqlite3::BlobStream>),
 }
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
@@ -136,6 +139,7 @@ impl StreamData {
                 *fpos = new.min(usize::MAX as u64) as usize;
                 Ok(new)
             }
+            StreamData::SqliteBlob(b) => b.seek(pos),
             _ => Err(std::io::Error::from_raw_os_error(libc::ESPIPE)),
         }
     }
@@ -146,6 +150,7 @@ impl StreamData {
                 Some(f) => f.stream_position(),
                 None => Ok(*pos as u64),
             },
+            StreamData::SqliteBlob(b) => Ok(b.position().max(0) as u64),
             _ => Err(std::io::Error::from_raw_os_error(libc::ESPIPE)),
         }
     }
@@ -337,6 +342,15 @@ impl Stream {
                     self.eof |= us.eof;
                     Err(std::io::Error::from_raw_os_error(libc::EIO))
                 }
+            },
+            // php_sqlite3_stream_read flags eof as soon as the request reaches
+            // the end of the blob, even when it also returns bytes
+            StreamData::SqliteBlob(b) => match b.read_into(&mut buf) {
+                Ok((k, at_end)) => {
+                    self.eof |= at_end;
+                    Ok(k)
+                }
+                Err(e) => Err(e),
             },
             // the stdio ops read through a real read(2): a plain file opened
             // "w" gives EBADF
@@ -865,6 +879,7 @@ impl Stream {
         };
         match &mut self.data {
             StreamData::Gz(g) => g.write(data),
+            StreamData::SqliteBlob(b) => b.write(data, vm),
             // a failed BZ2_bzwrite (-1) is a 0-byte write, not a notice: the
             // error surfaces through bzerror (SEQUENCE_ERROR after bzflush)
             StreamData::Bz(b) => b.write(data).or(Some(0)),
@@ -1104,6 +1119,19 @@ impl Stream {
         self.rbuf.clear();
         self.readpos = 0;
         self.writepos = 0;
+        // php_sqlite3_stream_seek writes -1 through *newoffs on a failed seek,
+        // so stream->position becomes -1 rather than staying put
+        if let StreamData::SqliteBlob(b) = &mut self.data {
+            let ok = match whence {
+                0 => b.seek(SeekFrom::Start(abs as u64)).is_ok(),
+                _ => b.seek(SeekFrom::End(abs)).is_ok(),
+            };
+            self.position = if ok { b.position() } else { -1 };
+            if ok {
+                self.eof = false;
+            }
+            return ok;
+        }
         // php_zip_ops_seek: zip_fseek + zip_ftell report the new offset. The
         // non-seekable ops set has seek == NULL, so _php_stream_seek fails
         // before ever touching the zip_file_t (a failed zip_fseek would poison

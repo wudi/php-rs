@@ -97,8 +97,176 @@ fn build_timelib() {
     b.warnings(false).opt_level(2).compile("timelib");
 }
 
+/// Vendored lexbor (php-src `ext/lexbor/lexbor`): the WHATWG URL parser used by
+/// `Uri\WhatWg\Url`, including its IDNA/punycode and encoding tables. Only the
+/// subtrees ext/uri reaches are vendored; `core/*.c` follows the file list in
+/// ext/lexbor/config.m4 so the code paths behave exactly like the reference.
+fn build_lexbor() {
+    let dir = Path::new("third_party/lexbor");
+    let core = [
+        "array_obj.c",
+        "array.c",
+        "avl.c",
+        "bst.c",
+        "conv.c",
+        "diyfp.c",
+        "dobject.c",
+        "dtoa.c",
+        "hash.c",
+        "mem.c",
+        "mraw.c",
+        "plog.c",
+        "print.c",
+        "serialize.c",
+        "shs.c",
+        "str.c",
+        "strtod.c",
+    ];
+    let mut sources: Vec<String> = core.iter().map(|f| format!("core/{f}")).collect();
+    for f in [
+        "decode.c",
+        "encode.c",
+        "encoding.c",
+        "multi.c",
+        "range.c",
+        "res.c",
+        "single.c",
+    ] {
+        sources.push(format!("encoding/{f}"));
+    }
+    // multi.c and single.c are the generated single/multi-byte encoding tables.
+    // ext/uri only ever parses with the UTF-8 output encoding, but res.c links
+    // every table, so the whole set is vendored rather than forked.
+    for f in [
+        "unicode/unicode.c",
+        "unicode/idna.c",
+        "punycode/punycode.c",
+        "url/url.c",
+    ] {
+        sources.push(f.to_string());
+    }
+    let mut b = cc::Build::new();
+    // headers are included as `lexbor/core/base.h`, as in php-src's ext/lexbor
+    b.include(dir.parent().unwrap())
+        .define("LEXBOR_STATIC", None);
+    for s in &sources {
+        b.file(dir.join(s));
+        println!("cargo:rerun-if-changed={}", dir.join(s).display());
+    }
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("core/lexbor.h").display()
+    );
+    b.file(Path::new("src/builtins/lexbor_memory.c"));
+    b.warnings(false).opt_level(2).compile("lexbor");
+}
+
+/// Vendored uriparser (php-src `ext/uri/uriparser`): the RFC 3986 parser behind
+/// `Uri\Rfc3986\Uri`. The source list and defines mirror ext/uri/config.m4.
+fn build_uriparser() {
+    let dir = Path::new("third_party/uriparser");
+    let sources = [
+        "UriCommon.c",
+        "UriCompare.c",
+        "UriCopy.c",
+        "UriEscape.c",
+        "UriFile.c",
+        "UriIp4.c",
+        "UriIp4Base.c",
+        "UriMemory.c",
+        "UriNormalize.c",
+        "UriNormalizeBase.c",
+        "UriParse.c",
+        "UriParseBase.c",
+        "UriQuery.c",
+        "UriRecompose.c",
+        "UriResolve.c",
+        "UriSetFragment.c",
+        "UriSetHostAuto.c",
+        "UriSetHostCommon.c",
+        "UriSetHostIp4.c",
+        "UriSetHostIp6.c",
+        "UriSetHostIpFuture.c",
+        "UriSetHostRegName.c",
+        "UriSetPath.c",
+        "UriSetPort.c",
+        "UriSetQuery.c",
+        "UriSetScheme.c",
+        "UriSetUserInfo.c",
+        "UriShorten.c",
+        "UriVersion.c",
+    ];
+    let mut b = cc::Build::new();
+    b.include(dir.join("include"))
+        .define("URI_STATIC_BUILD", None)
+        .define("URI_NO_UNICODE", None)
+        .define("URI_ENABLE_ANSI", None);
+    for s in sources {
+        b.file(dir.join("src").join(s));
+        println!(
+            "cargo:rerun-if-changed={}",
+            dir.join("src").join(s).display()
+        );
+    }
+    b.warnings(false).opt_level(2).compile("uriparser");
+}
+
+/// php-src's ext/xml/compat.c (the expat-compatible layer over libxml2),
+/// compiled verbatim against the system libxml2 the reference PHP links.
+fn build_xml() {
+    let dir = Path::new("third_party/xml");
+    let inc = xml_include_dir();
+    let mut b = cc::Build::new();
+    b.include(dir);
+    b.include(&inc);
+    b.flag_if_supported("-Wno-deprecated-declarations");
+    b.file(dir.join("compat.c"));
+    println!("cargo:rerun-if-changed={}", dir.join("compat.c").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("xml_compat.h").display()
+    );
+    b.warnings(false).opt_level(2).compile("php_xml");
+    println!("cargo:rustc-link-lib=xml2");
+}
+
+/// Where `<libxml/parser.h>` lives. macOS keeps libxml2 inside the SDK, so ask
+/// the compiler for its default search list; LINUX_LIBXML_INCLUDE overrides.
+fn xml_include_dir() -> String {
+    if let Ok(p) = std::env::var("LINUX_LIBXML_INCLUDE") {
+        return p;
+    }
+    // macOS: the SDK headers must win over a stale /usr/local/include/libxml2,
+    // because the binary links the system dylib they describe.
+    for p in ["/usr/include/libxml2", "/opt/homebrew/include/libxml2"] {
+        if Path::new(p).join("libxml/parser.h").exists() {
+            return p.to_string();
+        }
+    }
+    // macOS: the SDK path `cc` uses; the .tbd lives beside it.
+    let out = std::process::Command::new("xcrun")
+        .args(["--show-sdk-path"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    if let Some(sdk) = out {
+        let inc = format!("{sdk}/usr/include/libxml2");
+        if Path::new(&inc).join("libxml/parser.h").exists() {
+            // No `rustc-link-search` for the SDK lib dir: /usr/lib is a default
+            // search path, and adding it flips -lcurl/-lxml2 onto the older
+            // system dylibs instead of the Homebrew ones the rest of the build uses.
+            return inc;
+        }
+    }
+    "/usr/include/libxml2".into()
+}
+
 fn main() {
     build_timelib();
+    build_lexbor();
+    build_uriparser();
+    build_xml();
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
     if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
         println!("cargo:rustc-link-lib=resolv");
@@ -379,4 +547,22 @@ fn main() {
         println!("cargo:rustc-link-search=native={dir}");
     }
     println!("cargo:rustc-link-lib=zip");
+
+    // Homebrew's libsqlite3 first: pkg-config resolves an SDK copy whose
+    // version differs from the one the reference PHP links and reports.
+    // shortcut: only /opt/homebrew is checked; set SQLITE3_LIB_DIR for any
+    // other install.
+    let sqlite_lib = std::env::var("SQLITE3_LIB_DIR")
+        .ok()
+        .filter(|p| Path::new(p).join("libsqlite3.dylib").exists())
+        .or_else(|| {
+            let brew = "/opt/homebrew/opt/sqlite/lib";
+            Path::new(brew)
+                .join("libsqlite3.dylib")
+                .exists()
+                .then(|| brew.to_string())
+        });
+    if let Some(dir) = sqlite_lib {
+        println!("cargo:rustc-link-search=native={dir}");
+    }
 }
