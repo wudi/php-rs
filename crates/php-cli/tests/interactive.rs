@@ -1,10 +1,9 @@
 //! `php -a`: the interactive shell, byte-for-byte against `/opt/homebrew/bin/php -n`.
 //!
-//! stdin is a pipe, so no prompt reaches stdout: libedit hands the prompt to
-//! `CLIR_G(prompt_str)` in `readline_shell_ub_write` instead of writing it, and
-//! only a real terminal draws it. Every expected string below was measured from
-//! the reference with `-n`, so the tests need no reference binary; each run gets
-//! its own `$HOME` so the shell's `~/.php_history` never touches the real one.
+//! stdin is a pipe, so no prompt reaches stdout: libedit only draws prompts on
+//! a terminal. Every expected string below was measured from the reference with
+//! `-n`, so the tests need no reference binary; each run gets its own `$HOME`
+//! so the shell's `~/.php_history` never touches the real one.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -60,6 +59,31 @@ const BANNER: &str = "Interactive shell\n\n";
 #[test]
 fn end_of_input_prints_only_the_banner() {
     check(shell("eof", b""), BANNER, "", 0);
+}
+
+#[test]
+fn a_missing_terminfo_entry_warns_like_the_reference() {
+    // `TERM=VT100` fails libedit's termcap lookup, so the library itself
+    // prints this on stderr; the bytes are the ones the reference emits.
+    let d = scratch("termcap");
+    let out = Command::new(BIN)
+        .args(["-n", "-a"])
+        .env("TERM", "VT100")
+        .env("HOME", &d)
+        .env_remove("PHP_HISTFILE")
+        .current_dir(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|c| c.wait_with_output())
+        .expect("failed to run php-rs");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), BANNER);
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "No entry for terminal type \"VT100\";\nusing dumb terminal settings.\n"
+    );
+    assert!(out.status.success());
 }
 
 #[test]

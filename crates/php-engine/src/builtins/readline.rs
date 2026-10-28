@@ -1,13 +1,13 @@
 //! ext/readline: `readline()` and friends (`ext/readline/readline.c`) and the
 //! `php -a` interactive shell (`ext/readline/readline_cli.c`).
 //!
-//! The reference build links libedit. This one uses `rustyline` when stdin is
-//! a terminal and reads one byte at a time otherwise, so the pipe lane has no
-//! prompts or echo, exactly like `el_wgetc`. The history file encoding
-//! (`_HiStOrY_V2_`) and `readline_info()`'s libedit key set are implemented
-//! directly, so the observable state matches.
+//! The reference build links libedit, so this one links the same library and
+//! lets it own everything a terminal decides: prompt rendering, editing, the
+//! non-tty read path, the terminfo warning, end of input, and the history file
+//! codec (`<editline/readline.h>`; signatures below are copied from it).
 
 use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, CString, c_char, c_int};
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
@@ -16,39 +16,56 @@ use crate::vm::ops::to_long;
 use crate::vm::{E, Vm};
 use crate::zval::{ZStr, Zval};
 
-/// libedit's `rl_library_version` (the reference links libedit)
-const LIBRARY_VERSION: &str = "EditLine wrapper";
 /// `DEFAULT_PROMPT` (readline_cli.c:58)
 const DEFAULT_PROMPT: &str = "\\b \\> ";
-const HISTFILE_MAGIC: &[u8] = b"_HiStOrY_V2_\n";
 
-type Editor = rustyline::Editor<Helper, rustyline::history::DefaultHistory>;
+// libedit's readline compatibility layer.
+#[link(name = "edit")]
+unsafe extern "C" {
+    fn readline(prompt: *const c_char) -> *mut c_char;
+    fn add_history(line: *const c_char) -> c_int;
+    fn using_history();
+    fn clear_history();
+    fn read_history(file: *const c_char) -> c_int;
+    fn write_history(file: *const c_char) -> c_int;
+    fn rl_redisplay();
+    fn rl_on_new_line() -> c_int;
+    fn rl_callback_handler_install(prompt: *const c_char, handler: extern "C" fn(*mut c_char));
+    fn rl_callback_read_char();
+    fn rl_callback_handler_remove();
+    fn rl_completion_matches(
+        text: *const c_char,
+        generator: extern "C" fn(*const c_char, c_int) -> *mut c_char,
+    ) -> *mut *mut c_char;
+    static mut rl_line_buffer: *mut c_char;
+    static mut rl_point: c_int;
+    static mut rl_end: c_int;
+    static mut rl_library_version: *const c_char;
+    static mut rl_readline_name: *mut c_char;
+    static mut rl_attempted_completion_over: c_int;
+    static mut rl_attempted_completion_function:
+        Option<extern "C" fn(*const c_char, c_int, c_int) -> *mut *mut c_char>;
+}
 
-/// The readline module's globals (`rl_*` and the two callback zvals).
+/// The module's PHP-side state: the two callback zvals and the C copies the
+/// `readline_info()` setters hand to libedit.
 #[derive(Default)]
 struct State {
-    /// `rl_line_buffer`: the last line the editor returned, terminator included
-    line_buffer: Vec<u8>,
-    point: i64,
-    end: i64,
-    readline_name: Vec<u8>,
-    attempted_completion_over: i64,
     /// `_readline_completion`
     completion: Option<Zval>,
     /// `_prepped_callback`
     callback: Option<Zval>,
-    /// libedit dispatches the first completed line (one byte per call) to the
-    /// callback as ""; from then on a call takes a whole line
-    callback_primed: bool,
-    /// libedit's history list
-    history: Vec<Vec<u8>>,
-    /// `rl_initialize` keeps one terminal editor per process
-    editor: Option<Editor>,
+    /// `_readline_array`: entries the completion generator walks, one per call
+    matches: Vec<CString>,
+    match_index: usize,
+    /// `php_readline_custom_line_buffer` / `..._readline_name`
+    line_buffer_copy: Option<CString>,
+    name_copy: Option<CString>,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
-    /// the VM a completion callback re-enters from inside the editor
+    /// the VM a completion/callback re-enters from inside libedit
     static CUR_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
 }
 
@@ -56,361 +73,128 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
-// ---- the terminal editor ------------------------------------------------
+/// A byte string as libedit would see it: a C string, so the first NUL ends it.
+fn cstr(b: &[u8]) -> CString {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    CString::new(&b[..end]).expect("no interior NUL")
+}
 
-/// `rl_attempted_completion_function`: the callback registered by
-/// `readline_completion_function()`.
-#[derive(Default)]
-struct Helper;
-
-impl rustyline::completion::Completer for Helper {
-    type Candidate = rustyline::completion::Pair;
-    fn complete(
-        &self,
-        line: &str,
-        pos: usize,
-        _ctx: &rustyline::Context<'_>,
-    ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
-        Ok(php_completion(line, pos).unwrap_or((pos, Vec::new())))
+/// Read one of libedit's `char *` globals as bytes (`SAFE_STRING`: NULL is "").
+fn cbytes(p: *const c_char) -> Vec<u8> {
+    if p.is_null() {
+        return Vec::new();
     }
+    // SAFETY: libedit keeps these NUL-terminated for the life of the process
+    unsafe { CStr::from_ptr(p) }.to_bytes().to_vec()
 }
-impl rustyline::hint::Hinter for Helper {
-    type Hint = String;
-}
-impl rustyline::highlight::Highlighter for Helper {}
-impl rustyline::validate::Validator for Helper {}
-impl rustyline::Helper for Helper {}
 
-/// `php_readline_completion_cb`: call the PHP callback with (text, start, end)
-/// and turn the array it returns into candidates.
-fn php_completion(line: &str, pos: usize) -> Option<(usize, Vec<rustyline::completion::Pair>)> {
-    let cb = with(|s| s.completion.clone())?;
-    let vm = CUR_VM.with(|c| c.get());
-    if vm.is_null() {
+// ---- reading lines -------------------------------------------------------
+
+/// `readline(prompt)`: the line without its terminator, or NULL at end of
+/// input. libedit owns the prompt, the echo, the non-tty path and EOF.
+fn read_line(vm: *mut Vm, prompt: Option<&[u8]>) -> Option<Vec<u8>> {
+    let p = prompt.map(cstr);
+    // SAFETY: libedit only reads the prompt for the duration of the call
+    let ptr = p.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
+    // the completion callback may re-enter the VM from inside libedit
+    CUR_VM.with(|c| c.set(vm));
+    // SAFETY: libedit returns a malloc'd C string or NULL
+    let raw = unsafe { readline(ptr) };
+    CUR_VM.with(|c| c.set(std::ptr::null_mut()));
+    if raw.is_null() {
         return None;
     }
-    let start = line[..pos]
-        .rfind(|c: char| {
-            !(c.is_alphanumeric() || c == '_' || c == '$' || c == '\\' || c == '#' || c == ':')
-        })
-        .map_or(0, |i| {
-            i + line[i..].chars().next().map_or(1, |c| c.len_utf8())
-        });
-    let text = &line[start..pos];
-    // SAFETY: `read_line_tty` publishes its caller's `&mut Vm` for exactly the
-    // editor call and does not touch it until the pointer is withdrawn.
+    // SAFETY: `raw` is a C string libedit allocated and nothing else frees
+    let line = unsafe { CStr::from_ptr(raw) }.to_bytes().to_vec();
+    // SAFETY: `readline()`'s result is libedit's malloc, freed the same way
+    unsafe { libc::free(raw as *mut libc::c_void) };
+    Some(line)
+}
+
+/// `php_readline_completion_cb`: ask PHP for candidates, then let libedit
+/// expand them (it computes the common prefix and frees the strings).
+extern "C" fn completion_cb(text: *const c_char, start: c_int, end: c_int) -> *mut *mut c_char {
+    let Some(cb) = with(|s| s.completion.clone()) else {
+        return std::ptr::null_mut();
+    };
+    let vm = CUR_VM.with(|c| c.get());
+    if vm.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `text` is libedit's C string for the duration of this call
+    let text = unsafe { CStr::from_ptr(text) };
+    // SAFETY: the read publishes its caller's `&mut Vm` for exactly this call
     let vm = unsafe { &mut *vm };
     let r = vm.call_value(
         &cb,
         vec![
-            Zval::Str(ZStr::from(text)),
+            Zval::Str(ZStr::from_slice(text.to_bytes())),
             Zval::Long(start as i64),
-            Zval::Long(pos as i64),
+            Zval::Long(end as i64),
         ],
-    )?;
-    let Zval::Arr(a) = r.deref() else {
-        return None;
+    );
+    let Some(r) = r else {
+        return std::ptr::null_mut();
     };
-    let mut out = Vec::new();
-    for v in a.values() {
-        let Some(s) = vm.to_zstr(&v.deref()) else {
-            continue;
-        };
-        let s = s.to_string_lossy();
-        if s.starts_with(text) {
-            out.push(rustyline::completion::Pair {
-                display: s.clone(),
-                replacement: s,
-            });
-        }
-    }
-    (!out.is_empty()).then_some((start, out))
-}
-
-/// `rl_initialize`: one editor per process, seeded with libedit's history.
-fn make_editor() -> Editor {
-    use rustyline::config::Configurer;
-
-    // libedit writes no escape sequences for these modes, and no bell when a
-    // completion has no match
-    let mut builder = rustyline::Config::builder()
-        .bracketed_paste(false)
-        .bell_style(rustyline::config::BellStyle::None);
-    Configurer::enable_synchronized_output(&mut builder, false);
-    let config = builder
-        .max_history_size(usize::MAX / 2)
-        .unwrap_or_default()
-        .history_ignore_space(false)
-        // libedit keeps duplicates
-        .history_ignore_dups(false)
-        .unwrap_or_default()
-        .auto_add_history(false)
-        .build();
-    let mut ed = Editor::with_default(config).expect("the terminal editor starts");
-    for entry in with(|s| s.history.clone()) {
-        let _ = ed.add_history_entry(String::from_utf8_lossy(&entry).into_owned());
-    }
-    ed
-}
-
-fn read_line_tty(vm: *mut Vm, prompt: &[u8]) -> Option<Vec<u8>> {
-    let mut ed = match with(|s| s.editor.take()) {
-        Some(ed) => ed,
-        None => make_editor(),
-    };
-    let p = String::from_utf8_lossy(prompt).into_owned();
-    CUR_VM.with(|c| c.set(vm));
-    let r = ed.readline(&p);
-    CUR_VM.with(|c| c.set(std::ptr::null_mut()));
-    with(|s| s.editor = Some(ed));
-    let line = r.ok()?.into_bytes();
-    let mut raw = line.clone();
-    raw.push(b'\n');
-    with(|s| {
-        s.line_buffer = raw;
-        s.point = 0;
-        s.end = 0;
-    });
-    Some(line)
-}
-
-fn read_byte() -> Option<u8> {
-    let mut b = 0u8;
-    loop {
-        let n = unsafe { libc::read(0, &mut b as *mut u8 as *mut libc::c_void, 1) };
-        match n {
-            1 => return Some(b),
-            0 => return None,
-            _ => {
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    return None;
-                }
+    let mut matches = Vec::new();
+    if let Zval::Arr(a) = r.deref() {
+        for v in a.values() {
+            if let Some(s) = vm.to_zstr(&v.deref()) {
+                matches.push(cstr(s.as_bytes()));
             }
         }
     }
-}
-
-/// `readline(prompt)`: the line without its terminator, or NULL at end of
-/// input. Off a terminal libedit prints no prompt and echoes nothing.
-fn read_line(vm: *mut Vm, prompt: &[u8]) -> Option<Vec<u8>> {
-    if unsafe { libc::isatty(0) } == 1 {
-        return read_line_tty(vm, prompt);
-    }
-    let mut raw = Vec::new();
-    let mut term = None;
-    loop {
-        match read_byte() {
-            // libedit ends a line at "\r" as well, and keeps it in the buffer
-            Some(b @ (b'\n' | b'\r')) => {
-                term = Some(b);
-                break;
-            }
-            Some(b) => raw.push(b),
-            None => {
-                // a last line with no terminator is still handed to the
-                // caller; only the next call reports NULL
-                if raw.is_empty() {
-                    return None;
-                }
-                break;
-            }
+    if matches.is_empty() {
+        // libedit reads matches[2], so the empty list is three pointers
+        // (readline.c: `matches = calloc(3, sizeof(char *))`)
+        let empty = cstr(b"");
+        let arr =
+            unsafe { libc::calloc(3, std::mem::size_of::<*mut c_char>()) } as *mut *mut c_char;
+        if arr.is_null() {
+            return std::ptr::null_mut();
         }
-    }
-    // both the return value and rl_line_buffer are C strings: everything from
-    // a NUL on, terminator included, is invisible to PHP
-    let nul = raw.iter().position(|&b| b == 0);
-    if let Some(k) = nul {
-        raw.truncate(k);
-    }
-    // rl_line_buffer keeps the terminator readline() strips
-    let mut buf = raw.clone();
-    if nul.is_none() {
-        if let Some(t) = term {
-            buf.push(t);
+        // SAFETY: `arr` is three nulled slots; libedit frees entries and array
+        unsafe {
+            *arr = libc::strdup(empty.as_ptr());
         }
+        return arr;
     }
     with(|s| {
-        s.line_buffer = buf;
-        s.point = 0;
-        s.end = 0;
+        s.matches = matches;
+        s.match_index = 0;
     });
-    // a line whose first byte is a NUL reads back as a NULL line (but the
-    // line is consumed, and line_buffer does get truncated to "")
-    if nul == Some(0) {
-        return None;
-    }
-    // readline() strips a trailing "\n" but not a "\r"
-    if nul.is_none() && term == Some(b'\r') {
-        raw.push(b'\r');
-    }
-    Some(raw)
+    // SAFETY: `rl_completion_matches` walks the generator below
+    unsafe { rl_completion_matches(text.as_ptr(), match_gen) }
 }
 
-// ---- history file (`_HiStOrY_V2_`) --------------------------------------
-
-/// libedit's history encoding: space/backslash/tab/newline as octal, C0 as
-/// `\^X`, 0x7f as `\^?`, 0x80..0x9f as `\M^X`, everything else verbatim.
-/// A NUL ends the entry (libedit stores C strings).
-fn encode_entry(e: &[u8], out: &mut Vec<u8>) {
-    for &b in e {
-        match b {
-            0 => break,
-            b' ' | b'\\' | b'\t' | b'\n' => out.extend_from_slice(format!("\\{b:03o}").as_bytes()),
-            1..=31 => {
-                out.push(b'\\');
-                out.push(b'^');
-                out.push(b + 0x40);
-            }
-            0x7f => out.extend_from_slice(b"\\^?"),
-            0x80..=0x9f => {
-                out.extend_from_slice(b"\\M^");
-                out.push((b & 0x1f) | 0x40);
-            }
-            _ => out.push(b),
-        }
-    }
-}
-
-fn decode_entry(line: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < line.len() {
-        let b = line[i];
-        i += 1;
-        if b != b'\\' {
-            if b == 0 {
-                break;
-            }
-            out.push(b);
-            continue;
-        }
-        let Some(&c) = line.get(i) else { break };
-        i += 1;
-        match c {
-            b'0'..=b'7' => {
-                let mut v = (c - b'0') as u32;
-                let mut n = 1;
-                while n < 3 {
-                    match line.get(i) {
-                        Some(&d @ b'0'..=b'7') => {
-                            v = v * 8 + (d - b'0') as u32;
-                            i += 1;
-                            n += 1;
-                        }
-                        _ => break,
-                    }
-                }
-                if v == 0 {
-                    break;
-                }
-                out.push(v as u8);
-            }
-            b'x' => {
-                let mut v = 0u32;
-                let mut n = 0;
-                while n < 2 {
-                    match line.get(i).and_then(|d| (*d as char).to_digit(16)) {
-                        Some(d) => {
-                            v = v * 16 + d;
-                            i += 1;
-                            n += 1;
-                        }
-                        None => break,
-                    }
-                }
-                if v == 0 {
-                    break;
-                }
-                out.push(v as u8);
-            }
-            b'n' => out.push(b'\n'),
-            b't' => out.push(b'\t'),
-            b'r' => out.push(b'\r'),
-            b'b' => out.push(8),
-            b'f' => out.push(12),
-            b'v' => out.push(11),
-            b'a' => out.push(7),
-            b'e' => out.push(0x1b),
-            b'^' => {
-                let Some(&d) = line.get(i) else { break };
-                i += 1;
-                out.push(if d == b'?' { 0x7f } else { d & 0x1f });
-            }
-            b'M' => match line.get(i) {
-                Some(b'-') => {
-                    let Some(&d) = line.get(i + 1) else { break };
-                    i += 2;
-                    out.push(d | 0x80);
-                }
-                Some(b'^') => {
-                    let Some(&d) = line.get(i + 1) else { break };
-                    i += 2;
-                    out.push((d & 0x1f) | 0x80);
-                }
-                // `\M` alone: the backslash is dropped, as for any other char
-                _ => out.push(b'M'),
-            },
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// `read_history(path)`: appends to the current list. libedit refuses a file
-/// without the V2 header.
-fn load_history(path: &[u8]) -> bool {
-    let name = String::from_utf8_lossy(path).into_owned();
-    let Ok(data) = std::fs::read(&name) else {
-        return false;
-    };
-    let Some(rest) = data.strip_prefix(HISTFILE_MAGIC) else {
-        return false;
-    };
-    let mut parts: Vec<&[u8]> = rest.split(|&b| b == b'\n').collect();
-    if parts.last() == Some(&&b""[..]) {
-        parts.pop();
-    }
+/// `_readline_command_generator`: the next entry that starts with `text`.
+extern "C" fn match_gen(text: *const c_char, state: c_int) -> *mut c_char {
+    // SAFETY: `text` is libedit's C string for the duration of this call
+    let text = unsafe { CStr::from_ptr(text) }.to_bytes();
     with(|s| {
-        for p in parts {
-            s.history.push(decode_entry(p));
+        if state == 0 {
+            s.match_index = 0;
         }
-    });
-    true
-}
-
-/// `write_history(path)`: truncates the file and writes the whole list.
-fn save_history(path: &[u8]) -> bool {
-    let mut out = HISTFILE_MAGIC.to_vec();
-    with(|s| {
-        for e in &s.history {
-            encode_entry(e, &mut out);
-            out.push(b'\n');
+        loop {
+            let Some(entry) = s.matches.get(s.match_index) else {
+                return std::ptr::null_mut();
+            };
+            let hit = entry.as_bytes().starts_with(text);
+            let ptr = entry.as_ptr();
+            s.match_index += 1;
+            if hit {
+                // SAFETY: libedit frees every match with free()
+                return unsafe { libc::strdup(ptr) };
+            }
         }
-    });
-    let name = String::from_utf8_lossy(path).into_owned();
-    std::fs::write(&name, &out).is_ok()
+    })
 }
 
-fn add_history(entry: &[u8]) {
-    let mut ed = with(|s| {
-        s.history.push(entry.to_vec());
-        s.editor.take()
-    });
-    if let Some(ed) = &mut ed {
-        let _ = ed.add_history_entry(String::from_utf8_lossy(entry).into_owned());
-    }
-    with(|s| s.editor = ed);
-}
-
-fn clear_history() {
-    let mut ed = with(|s| {
-        s.history.clear();
-        s.editor.take()
-    });
-    if let Some(ed) = &mut ed {
-        let _ = ed.clear_history();
-    }
-    with(|s| s.editor = ed);
+/// `add_history`: libedit copies the line into its own list.
+fn history_add(line: &[u8]) {
+    let c = cstr(line);
+    // SAFETY: libedit only reads the argument
+    unsafe { add_history(c.as_ptr()) };
 }
 
 // ---- prompts and the input state machine --------------------------------
@@ -705,13 +489,15 @@ pub fn cli_shell_run(vm: &mut Vm) -> i32 {
             p
         }
     };
-    load_history(&history_file);
+    let histfile = cstr(&history_file);
+    // SAFETY: libedit reads the file; a missing one is not an error
+    unsafe { read_history(histfile.as_ptr()) };
 
     // EG(exit_status) = 0; earlier snippets keep whatever they set
     vm.exit_status = 0;
     let mut code: Vec<u8> = Vec::new();
     let mut history_lines_to_write = 0usize;
-    while let Some(line) = read_line(vm as *mut Vm, &prompt) {
+    while let Some(line) = read_line(vm as *mut Vm, Some(&prompt)) {
         if line == b"exit" || line == b"quit" {
             break;
         }
@@ -728,7 +514,7 @@ pub fn cli_shell_run(vm: &mut Vm) -> i32 {
                     Zval::Str(ZStr::from_slice(value)),
                 ];
                 crate::builtins::errfuncs::ini_set_impl(vm, &mut args, false);
-                add_history(&line);
+                history_add(&line);
                 prompt = get_prompt(vm, "php", '>');
                 continue;
             }
@@ -736,7 +522,7 @@ pub fn cli_shell_run(vm: &mut Vm) -> i32 {
         code.extend_from_slice(&line);
         code.push(b'\n');
         if !line.is_empty() {
-            add_history(&line);
+            history_add(&line);
             history_lines_to_write += 1;
         }
         let (valid, next) = is_valid_code(vm, &code);
@@ -745,7 +531,10 @@ pub fn cli_shell_run(vm: &mut Vm) -> i32 {
             continue;
         }
         if history_lines_to_write > 0 {
-            save_history(&history_file);
+            // libedit truncates and rewrites the whole list: readline_cli.c's
+            // HAVE_LIBEDIT branch
+            // SAFETY: libedit writes the file named above
+            unsafe { write_history(histfile.as_ptr()) };
             history_lines_to_write = 0;
         }
         vm.repl_eval(&code);
@@ -767,12 +556,13 @@ pub fn cli_shell_run(vm: &mut Vm) -> i32 {
 
 // ---- the extension's functions ------------------------------------------
 
-fn readline(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn php_readline(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    // `|s!`: an absent or null prompt reaches libedit as NULL
     let prompt = match a.first().map(|v| v.deref()) {
-        Some(Zval::Str(s)) => s.to_vec(),
-        _ => Vec::new(),
+        Some(Zval::Str(s)) => Some(s.to_vec()),
+        _ => None,
     };
-    match read_line(vm as *mut Vm, &prompt) {
+    match read_line(vm as *mut Vm, prompt.as_deref()) {
         Some(line) => Zval::Str(ZStr::new(line)),
         None => Zval::Bool(false),
     }
@@ -780,25 +570,27 @@ fn readline(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn readline_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if !has_arg(a, 0) || matches!(arg(a, 0), Zval::Null) {
-        let (line_buffer, point, end, name, over) = with(|s| {
+        // SAFETY: plain reads of libedit's globals
+        let (line_buffer, point, end, version, name, over) = unsafe {
             (
-                s.line_buffer.clone(),
-                s.point,
-                s.end,
-                s.readline_name.clone(),
-                s.attempted_completion_over,
+                cbytes(rl_line_buffer),
+                rl_point,
+                rl_end,
+                cbytes(rl_library_version),
+                cbytes(rl_readline_name),
+                rl_attempted_completion_over,
             )
-        });
+        };
         let mut out = ZArray::new();
         out.set(Key::from("line_buffer"), Zval::Str(ZStr::new(line_buffer)));
-        out.set(Key::from("point"), Zval::Long(point));
-        out.set(Key::from("end"), Zval::Long(end));
-        out.set(
-            Key::from("library_version"),
-            Zval::Str(ZStr::from(LIBRARY_VERSION)),
-        );
+        out.set(Key::from("point"), Zval::Long(point as i64));
+        out.set(Key::from("end"), Zval::Long(end as i64));
+        out.set(Key::from("library_version"), Zval::Str(ZStr::new(version)));
         out.set(Key::from("readline_name"), Zval::Str(ZStr::new(name)));
-        out.set(Key::from("attempted_completion_over"), Zval::Long(over));
+        out.set(
+            Key::from("attempted_completion_over"),
+            Zval::Long(over as i64),
+        );
         return Zval::arr(out);
     }
     let what = vm.zval_to_bytes_silent(&arg(a, 0));
@@ -807,156 +599,193 @@ fn readline_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let passed = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0) > 1;
     let eq = |s: &[u8]| what.eq_ignore_ascii_case(s);
     if eq(b"line_buffer") {
-        let old = with(|s| s.line_buffer.clone());
+        // SAFETY: plain read of libedit's global
+        let old = cbytes(unsafe { rl_line_buffer });
         if passed {
             let Some(v) = vm.to_zstr(&arg(a, 1)) else {
                 return Zval::Null;
             };
-            with(|s| {
-                s.end = v.as_bytes().len() as i64;
-                s.line_buffer = v.to_vec();
-            });
+            let len = v.as_bytes().len() as c_int;
+            let copy = cstr(v.as_bytes());
+            // SAFETY: libedit only reads the buffer; the copy lives in STATE.
+            // `rl_end` is the PHP string's length, NULs included (readline.c)
+            unsafe {
+                rl_line_buffer = copy.as_ptr() as *mut c_char;
+                rl_end = len;
+            }
+            with(|s| s.line_buffer_copy = Some(copy));
         }
         return Zval::Str(ZStr::new(old));
     }
     if eq(b"point") {
-        return Zval::Long(with(|s| s.point));
+        // SAFETY: plain read of libedit's global
+        return Zval::Long(unsafe { rl_point } as i64);
     }
     if eq(b"end") {
-        return Zval::Long(with(|s| s.end));
+        // SAFETY: plain read of libedit's global
+        return Zval::Long(unsafe { rl_end } as i64);
     }
     if eq(b"library_version") {
-        return Zval::Str(ZStr::from(LIBRARY_VERSION));
+        // SAFETY: plain read of libedit's global
+        return Zval::Str(ZStr::new(cbytes(unsafe { rl_library_version })));
     }
     if eq(b"readline_name") {
-        let old = with(|s| s.readline_name.clone());
+        // SAFETY: plain read of libedit's global
+        let old = cbytes(unsafe { rl_readline_name });
         if passed {
             let Some(v) = vm.to_zstr(&arg(a, 1)) else {
                 return Zval::Null;
             };
-            with(|s| s.readline_name = v.to_vec());
+            let copy = cstr(v.as_bytes());
+            // SAFETY: libedit only reads the name; the copy lives in STATE
+            unsafe { rl_readline_name = copy.as_ptr() as *mut c_char };
+            with(|s| s.name_copy = Some(copy));
         }
         return Zval::Str(ZStr::new(old));
     }
     if eq(b"attempted_completion_over") {
-        let old = with(|s| s.attempted_completion_over);
+        // SAFETY: plain read of libedit's global
+        let old = unsafe { rl_attempted_completion_over };
         if passed {
-            let v = to_long(&arg(a, 1));
-            with(|s| s.attempted_completion_over = v);
+            let v = to_long(&arg(a, 1)) as c_int;
+            // SAFETY: plain write of libedit's global
+            unsafe { rl_attempted_completion_over = v };
         }
-        return Zval::Long(old);
+        return Zval::Long(old as i64);
     }
     Zval::Null
 }
 
 fn readline_add_history(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let line = vm.zval_to_bytes_silent(&arg(a, 0));
-    add_history(&line);
+    history_add(&line);
     Zval::Bool(true)
 }
 
 fn readline_clear_history(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    clear_history();
+    // libedit needs the history list allocated first (readline.c)
+    // SAFETY: libedit's own history API
+    unsafe {
+        using_history();
+        clear_history();
+    }
     Zval::Bool(true)
 }
 
-fn readline_read_history(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let path = match arg(a, 0) {
-        Zval::Str(s) => s.to_vec(),
-        // a NULL filename: libedit fails instead of reading a default file
-        _ => return Zval::Bool(false),
-    };
-    if crate::builtins::fs::check_open_basedir(vm, &path) {
-        return Zval::Bool(false);
+/// The path argument of `readline_read_history`/`readline_write_history`:
+/// NULL when absent or null (`|p!`), which libedit maps to its default file.
+fn path_arg(a: &mut [Zval]) -> Option<Vec<u8>> {
+    match a.first().map(|v| v.deref()) {
+        Some(Zval::Str(s)) => Some(s.to_vec()),
+        _ => None,
     }
-    Zval::Bool(load_history(&path))
+}
+
+fn readline_read_history(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let path = path_arg(a);
+    if let Some(p) = &path {
+        if crate::builtins::fs::check_open_basedir(vm, p) {
+            return Zval::Bool(false);
+        }
+    }
+    let c = path.as_ref().map(|p| cstr(p));
+    let ptr = c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    // SAFETY: libedit reads the named file (NULL: its default)
+    Zval::Bool(unsafe { read_history(ptr) } == 0)
 }
 
 fn readline_write_history(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let path = match arg(a, 0) {
-        Zval::Str(s) => s.to_vec(),
-        // a NULL filename writes nothing and reports success
-        _ => return Zval::Bool(true),
-    };
-    if crate::builtins::fs::check_open_basedir(vm, &path) {
-        return Zval::Bool(false);
+    let path = path_arg(a);
+    if let Some(p) = &path {
+        if crate::builtins::fs::check_open_basedir(vm, p) {
+            return Zval::Bool(false);
+        }
     }
-    Zval::Bool(save_history(&path))
+    let c = path.as_ref().map(|p| cstr(p));
+    let ptr = c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    // SAFETY: libedit writes the named file (NULL: its default)
+    Zval::Bool(unsafe { write_history(ptr) } == 0)
 }
 
 fn readline_completion_function(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let cb = arg(a, 0);
     with(|s| s.completion = Some(cb));
+    // SAFETY: libedit calls this pointer from inside readline()
+    unsafe { rl_attempted_completion_function = Some(completion_cb) };
     Zval::Bool(true)
 }
 
-fn readline_callback_handler_install(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn readline_callback_handler_install(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let prompt = cstr(&vm.zval_to_bytes_silent(&arg(a, 0)));
     let cb = arg(a, 1);
-    with(|s| {
-        s.callback = Some(cb);
-        s.callback_primed = false;
-    });
+    if with(|s| s.callback.is_some()) {
+        // SAFETY: libedit installed the previous handler
+        unsafe { rl_callback_handler_remove() };
+    }
+    with(|s| s.callback = Some(cb));
+    // SAFETY: libedit owns the handler from here on
+    unsafe { rl_callback_handler_install(prompt.as_ptr(), callback_handler) };
     Zval::Bool(true)
+}
+
+/// `php_rl_callback_handler`: hand one completed line (NULL at end of input)
+/// to the PHP callback.
+extern "C" fn callback_handler(line: *mut c_char) {
+    let Some(cb) = with(|s| s.callback.clone()) else {
+        return;
+    };
+    let vm = CUR_VM.with(|c| c.get());
+    if vm.is_null() {
+        return;
+    }
+    let arg = if line.is_null() {
+        Zval::Null
+    } else {
+        Zval::Str(ZStr::new(cbytes(line)))
+    };
+    // SAFETY: the read publishes its caller's `&mut Vm` for exactly this call
+    unsafe { &mut *vm }.call_value(&cb, vec![arg]);
 }
 
 fn readline_callback_read_char(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let Some(cb) = with(|s| s.callback.clone()) else {
-        return Zval::Null;
-    };
-    if !with(|s| s.callback_primed) {
-        // the first line is consumed a byte per call and reaches the callback
-        // as "" (measured on the libedit build)
-        return match read_byte() {
-            None => callback_dispatch(vm, &cb, None),
-            Some(b'\n' | b'\r') => {
-                with(|s| s.callback_primed = true);
-                callback_dispatch(vm, &cb, Some(Vec::new()))
-            }
-            Some(_) => Zval::Null,
-        };
+    if with(|s| s.callback.is_some()) {
+        // the handler above re-enters the VM from inside libedit
+        CUR_VM.with(|c| c.set(vm as *mut Vm));
+        // SAFETY: libedit dispatches one ready line to `callback_handler`
+        unsafe { rl_callback_read_char() };
+        CUR_VM.with(|c| c.set(std::ptr::null_mut()));
     }
-    let mut line = Vec::new();
-    loop {
-        match read_byte() {
-            // a partial line at end of input is dropped; the next call
-            // reports end of input
-            None if line.is_empty() => return callback_dispatch(vm, &cb, None),
-            None => return Zval::Null,
-            Some(b'\n' | b'\r') => return callback_dispatch(vm, &cb, Some(line)),
-            Some(b) => line.push(b),
-        }
-    }
-}
-
-fn callback_dispatch(vm: &mut Vm, cb: &Zval, line: Option<Vec<u8>>) -> Zval {
-    let arg = match line {
-        Some(l) => Zval::Str(ZStr::new(l)),
-        None => Zval::Null,
-    };
-    vm.call_value(cb, vec![arg]);
     Zval::Null
 }
 
 fn readline_callback_handler_remove(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let had = with(|s| {
-        s.callback_primed = false;
-        s.callback.take().is_some()
-    });
-    Zval::Bool(had)
+    if with(|s| s.callback.take().is_some()) {
+        // SAFETY: only called for a handler libedit installed
+        unsafe { rl_callback_handler_remove() };
+        return Zval::Bool(true);
+    }
+    Zval::Bool(false)
 }
 
-/// libedit's `rl_redisplay` only repaints the terminal; there is no terminal
-/// editor running between calls, so both are no-ops off it.
 fn readline_redisplay(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    // libedit's rl_redisplay does not initialize the history list itself
+    // (bug #72538), which readline.c works around with using_history()
+    // SAFETY: libedit's own terminal repaint
+    unsafe {
+        using_history();
+        rl_redisplay();
+    }
     Zval::Null
 }
 
 fn readline_on_new_line(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    // SAFETY: libedit's own cursor bookkeeping
+    unsafe { rl_on_new_line() };
     Zval::Null
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("readline", readline as BuiltinFn),
+    ("readline", php_readline as BuiltinFn),
     ("readline_info", readline_info),
     ("readline_add_history", readline_add_history),
     ("readline_clear_history", readline_clear_history),
