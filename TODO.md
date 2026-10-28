@@ -118,9 +118,9 @@ kind of integration before; follow the existing code rather than inventing a new
 | # | ext | tests | today | what it needs |
 |---|---|---|---|---|
 | 1 | `pdo_sqlite` + PDO core | 89 + 125 pdo | 86 passed / 2 failed | merged over the existing sqlite handle; see P0.4 for the open divergences |
-| 2 | `calendar` | 54 | 0/48 | pure arithmetic, `ext/calendar/cal_*.c`; no new dependency |
+| 2 | `calendar` | 54 | 48 passed / 0 failed | merged; 6 skipped are 32-bit only |
 | 3 | `fileinfo` | 63 | 0/61 | vendor php-src `ext/fileinfo/libmagic` (it is statically linked into the reference, so there is no dylib to use) — same pattern as `third_party/xml` |
-| 4 | `sodium` | 31 | 1/30 | link `/opt/homebrew/opt/libsodium` (26/31.0.0 — same dylib the reference links) |
+| 4 | `sodium` | 31 | 27 passed / 4 failed | merged; links Homebrew libsodium 26/31.0.0; remaining 4: bug78516 needs password_hash, 3 are random_bytes in tests |
 | 5 | `phar` | 574 | — | no new C dependency; needs `hash`, `zlib`, `bz2`, `openssl` signatures, the stream wrapper from P0.6, and `include` through `phar://` |
 | 6 | `pgsql` + `pdo_pgsql` | 102 + n | — | link `libpq.5` (5.18). Blocked on P0.3 for measurement |
 | 7 | `dom` + `simplexml` + `xmlreader` + `xmlwriter` | 898 + 161 + n | 0/158 (simplexml) | P0.5 |
