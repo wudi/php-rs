@@ -82,10 +82,7 @@ impl rustyline::Helper for Helper {}
 
 /// `php_readline_completion_cb`: call the PHP callback with (text, start, end)
 /// and turn the array it returns into candidates.
-fn php_completion(
-    line: &str,
-    pos: usize,
-) -> Option<(usize, Vec<rustyline::completion::Pair>)> {
+fn php_completion(line: &str, pos: usize) -> Option<(usize, Vec<rustyline::completion::Pair>)> {
     let cb = with(|s| s.completion.clone())?;
     let vm = CUR_VM.with(|c| c.get());
     if vm.is_null() {
@@ -95,7 +92,9 @@ fn php_completion(
         .rfind(|c: char| {
             !(c.is_alphanumeric() || c == '_' || c == '$' || c == '\\' || c == '#' || c == ':')
         })
-        .map_or(0, |i| i + line[i..].chars().next().map_or(1, |c| c.len_utf8()));
+        .map_or(0, |i| {
+            i + line[i..].chars().next().map_or(1, |c| c.len_utf8())
+        });
     let text = &line[start..pos];
     // SAFETY: `read_line_tty` publishes its caller's `&mut Vm` for exactly the
     // editor call and does not touch it until the pointer is withdrawn.
@@ -189,20 +188,52 @@ fn read_line(vm: *mut Vm, prompt: &[u8]) -> Option<Vec<u8>> {
         return read_line_tty(vm, prompt);
     }
     let mut raw = Vec::new();
+    let mut term = None;
     loop {
-        match read_byte()? {
-            b'\n' => break,
-            b => raw.push(b),
+        match read_byte() {
+            // libedit ends a line at "\r" as well, and keeps it in the buffer
+            Some(b @ (b'\n' | b'\r')) => {
+                term = Some(b);
+                break;
+            }
+            Some(b) => raw.push(b),
+            None => {
+                // a last line with no terminator is still handed to the
+                // caller; only the next call reports NULL
+                if raw.is_empty() {
+                    return None;
+                }
+                break;
+            }
         }
+    }
+    // both the return value and rl_line_buffer are C strings: everything from
+    // a NUL on, terminator included, is invisible to PHP
+    let nul = raw.iter().position(|&b| b == 0);
+    if let Some(k) = nul {
+        raw.truncate(k);
     }
     // rl_line_buffer keeps the terminator readline() strips
     let mut buf = raw.clone();
-    buf.push(b'\n');
+    if nul.is_none() {
+        if let Some(t) = term {
+            buf.push(t);
+        }
+    }
     with(|s| {
         s.line_buffer = buf;
         s.point = 0;
         s.end = 0;
     });
+    // a line whose first byte is a NUL reads back as a NULL line (but the
+    // line is consumed, and line_buffer does get truncated to "")
+    if nul == Some(0) {
+        return None;
+    }
+    // readline() strips a trailing "\n" but not a "\r"
+    if nul.is_none() && term == Some(b'\r') {
+        raw.push(b'\r');
+    }
     Some(raw)
 }
 
@@ -600,8 +631,7 @@ fn is_valid_code(vm: &mut Vm, code: &[u8]) -> (bool, Vec<u8>) {
                 {
                     let next = at(i + 1);
                     // the label must end here: no identifier byte may follow
-                    if (next.is_ascii_alphanumeric() || next == b'_' || next >= 0x80)
-                        || i < tag_len
+                    if (next.is_ascii_alphanumeric() || next == b'_' || next >= 0x80) || i < tag_len
                     {
                         i += 1;
                         continue;
@@ -618,7 +648,8 @@ fn is_valid_code(vm: &mut Vm, code: &[u8]) -> (bool, Vec<u8>) {
             }
             CodeType::Outside => {
                 let short_tags = vm.ini.get(b"short_open_tag".as_slice()).is_none_or(|v| {
-                    !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
+                    !matches!(v.as_bytes(), b"" | b"0")
+                        && !v.as_bytes().eq_ignore_ascii_case(b"off")
                 });
                 if (short_tags && i > 0 && code[i - 1] == b'<' && code[i] == b'?')
                     || (i > 3 && &code[i - 4..=i] == b"<?php")
