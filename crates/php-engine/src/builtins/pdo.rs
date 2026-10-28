@@ -2138,9 +2138,16 @@ fn fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // a default fetch mode's flags/grouping apply to fetchAll (pdo_stmt.c:1296)
     let mut how = how;
     let mut flags = flags;
+    let mut mode = mode;
     if mode == fetch::USE_DEFAULT {
         flags |= st.default_fetch_type.get() & fetch::FLAGS;
-        how = (st.default_fetch_type.get() & !fetch::FLAGS) | flags;
+        mode = st.default_fetch_type.get() & !fetch::FLAGS;
+        how = mode | flags;
+    }
+    if mode == fetch::KEY_PAIR {
+        while key_pair_fetch(vm, &st, &mut out) {}
+        handle_stmt_err(vm, &st);
+        return Zval::arr(out);
     }
     let grouping = flags & (fetch::GROUP | fetch::UNIQUE) != 0;
     loop {
@@ -2216,7 +2223,9 @@ fn fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         Some(b"stdClass".to_vec())
     };
-    let ctor_args: Option<Zval> = if has_arg(args, 1) && !arg(args, 1).is_null() {
+    // the stub's defaults are filled in: ZEND_NUM_ARGS tells "passed"
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    let ctor_args: Option<Zval> = if nargs > 1 && !arg(args, 1).is_null() {
         Some(arg(args, 1))
     } else {
         None
@@ -3131,7 +3140,8 @@ pub fn isset_property(vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -> Option
         };
         match slot {
             Some(i) => row_slot(&st, i),
-            None => return Some(false),
+            // a missing column is "not set" and therefore "empty"
+            None => return Some(empty),
         }
     };
     let _ = vm;
@@ -3236,12 +3246,12 @@ pub fn dim_isset(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
         Some(i) => {
             let v = row_slot(&st, i);
             if empty {
-                crate::vm::ops::truthy(&v)
+                !crate::vm::ops::truthy(&v)
             } else {
                 !v.is_null()
             }
         }
-        None => false,
+        None => empty,
     })
 }
 

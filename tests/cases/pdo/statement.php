@@ -1,0 +1,38 @@
+<?php
+// requires: pdo pdo_sqlite
+$d = new PDO("sqlite::memory:");
+$d->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$d->exec("CREATE TABLE t(a INTEGER, b TEXT)");
+$s = $d->prepare("SELECT :x AS x, ? AS y");
+$x = 7;
+$s->bindValue(":x", $x, PDO::PARAM_INT);
+$s->bindValue(1, "hi");
+var_dump($s->execute());
+var_dump($s->fetch(PDO::FETCH_ASSOC));
+$x = 8;
+var_dump($s->execute());
+var_dump($s->fetch(PDO::FETCH_NUM));
+var_dump($s->rowCount());
+$s = $d->prepare("INSERT INTO t VALUES(:a, :b)");
+$v = 1;
+$s->bindParam(":a", $v);
+$s->bindParam(":b", $v);
+$v = "first";
+$s->execute();
+$v = "second";
+$s->execute();
+var_dump($d->query("SELECT * FROM t")->fetchAll(PDO::FETCH_ASSOC));
+var_dump($d->exec("UPDATE t SET b = 'x'"));
+var_dump($d->beginTransaction(), $d->inTransaction());
+var_dump($d->exec("INSERT INTO t VALUES(2, 'y')"));
+var_dump($d->rollBack(), $d->inTransaction());
+var_dump($d->query("SELECT count(*) FROM t")->fetchColumn());
+var_dump($d->beginTransaction(), $d->commit(), $d->inTransaction());
+ob_start();
+$s = $d->prepare("SELECT :a, ?");
+$s->bindValue(":a", 1);
+$s->debugDumpParams();
+$dump = ob_get_clean();
+echo str_replace("\n", "|", $dump), "\n";
+$s = $d->prepare("SELECT * FROM nope_tbl");
+var_dump($s->execute());
