@@ -172,9 +172,6 @@ pub struct Db {
     pub def_stmt_ctor_args: RefCell<Option<Zval>>,
     /// `dbh->query_stmt`: the statement whose error the db reports
     pub query_stmt: RefCell<Option<ZObj>>,
-    /// the PDO object itself; statements keep it alive like
-    /// `database_object_handle`
-    pub db_obj: RefCell<Option<ZObj>>,
 }
 
 impl Db {
@@ -192,7 +189,6 @@ impl Db {
             def_stmt: RefCell::new(None),
             def_stmt_ctor_args: RefCell::new(None),
             query_stmt: RefCell::new(None),
-            db_obj: RefCell::new(None),
         })
     }
 
@@ -252,6 +248,8 @@ pub struct Stmt {
     pub lazy_row: RefCell<Option<ZObj>>,
     /// the statement object itself (the PDORow's back pointer)
     pub stmt_obj: RefCell<Option<Weak<crate::object::ZObject>>>,
+    /// `stmt->database_object_handle`: keeps the PDO object alive
+    pub db_obj: RefCell<Option<ZObj>>,
     pub in_fetch: Cell<bool>,
 }
 
@@ -295,6 +293,7 @@ impl Stmt {
             current: RefCell::new(None),
             lazy_row: RefCell::new(None),
             stmt_obj: RefCell::new(None),
+            db_obj: RefCell::new(None),
             in_fetch: Cell::new(false),
         })
     }
@@ -602,9 +601,10 @@ fn new_stmt_object(
         current: RefCell::new(None),
         lazy_row: RefCell::new(None),
         stmt_obj: RefCell::new(None),
+        db_obj: RefCell::new(None),
         in_fetch: Cell::new(false),
     });
-    *db.db_obj.borrow_mut() = Some(db_obj.clone());
+    *s.db_obj.borrow_mut() = Some(db_obj.clone());
     *s.stmt_obj.borrow_mut() = Some(o.downgrade());
     o.native::<Option<StmtObj>, _>(|slot| *slot = Some(StmtObj { s }))?;
     Some(o)
@@ -774,7 +774,6 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
         this_obj(vm)?
     };
     let db = db_of(&obj)?;
-    *db.db_obj.borrow_mut() = Some(obj.clone());
     // constructor options
     let username = if has_arg(args, 1) && !arg(args, 1).is_null() {
         Some(vm.zval_to_bytes_silent(&arg(args, 1)))
@@ -1583,9 +1582,9 @@ fn describe_columns(vm: &mut Vm, st: &Rc<Stmt>) -> bool {
         match d.describe(i as usize) {
             Some(mut name) => {
                 match st.db.desired_case.get() {
-                    // sqlite's native case is natural
-                    1 => name = ZStr::from_slice(&name.as_bytes().to_ascii_lowercase()),
-                    2 => name = ZStr::from_slice(&name.as_bytes().to_ascii_uppercase()),
+                    // sqlite's native case is natural: PDO_CASE_UPPER is 1
+                    1 => name = ZStr::from_slice(&name.as_bytes().to_ascii_uppercase()),
+                    2 => name = ZStr::from_slice(&name.as_bytes().to_ascii_lowercase()),
                     _ => {}
                 }
                 cols.push(Column { name });
@@ -2366,6 +2365,7 @@ fn get_column_meta(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(d) = st.driver() else {
         return Zval::Bool(false);
     };
+    st.clear_err();
     let Some(mut meta) = d.column_meta(vm, &st, colno as usize) else {
         // the sqlite driver has the method: FAILURE is a plain false
         handle_stmt_err(vm, &st);
@@ -2437,10 +2437,7 @@ fn debug_dump_params(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             Zval::Ref(r) => r.get(),
             v => v,
         };
-        let bytes = match &val {
-            Zval::Str(s) => s.as_bytes().to_vec(),
-            _ => vm.zval_to_bytes_silent(&val),
-        };
+        let _ = &val;
         out.extend_from_slice(format!("paramno={}\n", p.paramno).as_bytes());
         let name = p.name.clone().unwrap_or_default();
         out.extend_from_slice(format!("name=[{}] \"", name.len()).as_bytes());
@@ -2448,10 +2445,9 @@ fn debug_dump_params(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         out.extend_from_slice(b"\"\n");
         out.extend_from_slice(format!("is_param={}\n", p.is_param as i64).as_bytes());
         out.extend_from_slice(format!("param_type={}\n", p.param_type).as_bytes());
-        let _ = bytes;
     }
     vm.echo_bytes(&out);
-    Zval::Bool(true)
+    Zval::Null
 }
 
 // ---- fetch mode setup ---------------------------------------------------------
@@ -3284,14 +3280,14 @@ impl Db {
         if let Some(v) = self.query_stmt.borrow().as_ref() {
             f(&Zval::Obj(v.clone()));
         }
-        if let Some(v) = self.db_obj.borrow().as_ref() {
-            f(&Zval::Obj(v.clone()));
-        }
     }
 }
 
 impl Stmt {
     pub fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        if let Some(v) = self.db_obj.borrow().as_ref() {
+            f(&Zval::Obj(v.clone()));
+        }
         for p in self.params.borrow().iter() {
             f(&p.value);
         }
