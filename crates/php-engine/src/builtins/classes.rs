@@ -119,6 +119,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::gmp::GMP,
     &super::session::SESSION_HANDLER,
     &super::zip::ZIP_ARCHIVE,
+    &super::xml::XML_PARSER,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
