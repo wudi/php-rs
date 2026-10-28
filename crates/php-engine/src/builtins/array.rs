@@ -1082,10 +1082,15 @@ fn sum_product(vm: &mut Vm, args: &[Zval], product: bool) -> Zval {
         // out to 0 (strings, resources) with a warning, for BC (array.c:6510)
         let v = match &v {
             Zval::Obj(o) => {
-                match crate::builtins::classes::object_do_operation_number(vm, o) {
-                    Some(crate::vm::ops::Num::Long(n)) => Zval::Long(n),
-                    Some(crate::vm::ops::Num::Double(n)) => Zval::Double(n),
-                    None => {
+                // Z_OBJ_HT cast_object(_IS_NUMBER), not the operator hook
+                match crate::builtins::classes::object_cast_number(
+                    vm,
+                    o,
+                    crate::builtins::classes::NumWant::Number,
+                ) {
+                    Some(Zval::Long(n)) => Zval::Long(n),
+                    Some(Zval::Double(n)) => Zval::Double(n),
+                    _ => {
                         // the cast raised a TypeError, which array_sum drops
                         vm.exception = None;
                         vm.warn(format!(
@@ -1904,10 +1909,9 @@ fn shuffle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(e) => e.into_iter().map(|(_, v)| v).collect(),
         None => return Zval::Bool(true),
     };
-    let n = vals.len();
-    for i in (1..n).rev() {
-        let j = vm.rand.next_range(0, i as i64) as usize;
-        vals.swap(i, j);
+    let mut src = super::random::GlobalEngine;
+    if !super::random::shuffle_values(vm, &mut src, &mut vals) {
+        return Zval::Null;
     }
     with_ref_array(&r, |a| *a = ZArray::from_list(vals));
     Zval::Bool(true)
@@ -1916,39 +1920,11 @@ fn shuffle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn array_rand(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 0);
     let n = l(args, 1, 1);
-    if a.is_empty() {
-        vm.arg_value_error(1, "must not be empty");
-        return Zval::Null;
+    let mut src = super::random::GlobalEngine;
+    match super::random::pick_keys(vm, &mut src, &a, n) {
+        Some(v) => v,
+        None => Zval::Null,
     }
-    if n < 1 || n as usize > a.len() {
-        vm.arg_value_error(
-            2,
-            "must be between 1 and the number of elements in argument #1 ($array)",
-        );
-        return Zval::Null;
-    }
-    let keys: Vec<Key> = a.keys().cloned().collect();
-    if n == 1 {
-        let i = vm.rand.next_range(0, keys.len() as i64 - 1) as usize;
-        return keys[i].to_zval();
-    }
-    // select n keys preserving order
-    let mut chosen = vec![false; keys.len()];
-    let mut left = n as usize;
-    while left > 0 {
-        let i = vm.rand.next_range(0, keys.len() as i64 - 1) as usize;
-        if !chosen[i] {
-            chosen[i] = true;
-            left -= 1;
-        }
-    }
-    Zval::arr(
-        keys.iter()
-            .zip(chosen)
-            .filter(|(_, c)| *c)
-            .map(|(k, _)| k.to_zval())
-            .collect(),
-    )
 }
 
 // ---- set operations ----------------------------------------------------------------------------------

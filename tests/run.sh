@@ -22,7 +22,9 @@ while IFS= read -r f; do
     skip=$((skip+1)); continue
   fi
   # compare stdout+stderr merged (php CLI writes fatals to stderr)
-  if diff -q <(timeout 10 "$BIN" --run "$f" 2>&1) <(timeout 10 "$REF" "${REF_ARGS[@]}" "$f" 2>&1) >/dev/null; then
+  # 30s, not 10s: recursion/var_dump_depth.php legitimately takes ~9s and
+  # turns into a false FAIL whenever parallel agents' builds load the machine.
+  if diff -q <(timeout 30 "$BIN" --run "$f" 2>&1) <(timeout 30 "$REF" "${REF_ARGS[@]}" "$f" 2>&1) >/dev/null; then
     pass=$((pass+1))
   else
     echo "FAIL $f"
