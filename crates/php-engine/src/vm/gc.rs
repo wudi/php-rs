@@ -197,15 +197,17 @@ fn strong_count(k: Key) -> isize {
     }
 }
 
+fn arr_key(a: &Rc<ZArray>, out: &mut Vec<Key>) {
+    let p = Rc::as_ptr(a);
+    if !IMMUTABLE.with(|s| s.borrow().contains(&(p as usize))) {
+        out.push(Key::Arr(p));
+    }
+}
+
 fn zval_key(v: &Zval, out: &mut Vec<Key>) {
     match v {
         Zval::Obj(o) => out.push(Key::Obj(o.as_ptr())),
-        Zval::Arr(a) => {
-            let p = Rc::as_ptr(a);
-            if !IMMUTABLE.with(|s| s.borrow().contains(&(p as usize))) {
-                out.push(Key::Arr(p));
-            }
-        }
+        Zval::Arr(a) => arr_key(a, out),
         Zval::Ref(r) => out.push(Key::Ref(Rc::as_ptr(&r.0))),
         _ => {}
     }
@@ -220,6 +222,36 @@ fn frame_children(f: &crate::vm::Frame, out: &mut Vec<Key>) {
     }
     if let Some(c) = &f.closure {
         out.push(Key::Obj(c.as_ptr()));
+    }
+    // a suspended frame can hold a half-built call (yield in an argument list)
+    for c in &f.calls {
+        if let Some(t) = &c.this {
+            out.push(Key::Obj(t.as_ptr()));
+        }
+        if let Some(cl) = &c.closure {
+            out.push(Key::Obj(cl.as_ptr()));
+        }
+        for v in &c.args {
+            zval_key(v, out);
+        }
+        if let Some(n) = &c.named {
+            for (_, v) in n.iter() {
+                zval_key(v, out);
+            }
+        }
+    }
+    // an in-progress foreach in a suspended frame
+    for (_, it) in &f.iters {
+        match it {
+            crate::vm::iter::FeIter::Arr { arr, .. } => arr_key(arr, out),
+            crate::vm::iter::FeIter::ArrRef { r, .. } => out.push(Key::Ref(Rc::as_ptr(&r.0))),
+            crate::vm::iter::FeIter::Props { obj, .. }
+            | crate::vm::iter::FeIter::Dll { obj, .. }
+            | crate::vm::iter::FeIter::SplArr { obj, .. }
+            | crate::vm::iter::FeIter::Fixed { obj, .. }
+            | crate::vm::iter::FeIter::Iter { obj, .. }
+            | crate::vm::iter::FeIter::Gen { obj, .. } => out.push(Key::Obj(obj.as_ptr())),
+        }
     }
     if let Some(s) = &f.sym {
         for (_, v) in s.iter() {
