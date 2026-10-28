@@ -67,6 +67,10 @@ pub mod fflags {
     /// `-a`'s persistent shell scope: the snippet frames' caller
     /// (`readline_cli.c:readline_shell_run`'s NULL scope)
     pub const SHELL: u32 = 1 << 16;
+    /// include/eval frame whose CVs are attached to the caller's variables
+    /// (`ZEND_CALL_HAS_SYMBOL_TABLE`): a CV aliased to an UNDEF cell is an
+    /// undefined variable, exactly like Zend's plain UNDEF CV slot
+    pub const ATTACHED: u32 = 1 << 17;
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.

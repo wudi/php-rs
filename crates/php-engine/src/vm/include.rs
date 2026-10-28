@@ -765,18 +765,13 @@ impl Vm {
         f.called_scope = self.frames[fi].called_scope.clone();
         f.this = self.frames[fi].this.clone();
         f.flags = fflags::NESTED
+            | fflags::ATTACHED
             | if is_eval {
                 fflags::EVAL
             } else {
                 fflags::INCLUDE
             };
-        for (i, name) in oa.vars.iter().enumerate() {
-            if name.as_bytes() == b"this" {
-                continue;
-            }
-            let r = self.var_ref(fi, name);
-            f.slots[i] = Zval::Ref(r);
-        }
+        f.slots = self.attach_slots(fi, &oa);
         let base = self.frames.len();
         self.frames.push(f);
         self.execute(base);
@@ -786,6 +781,7 @@ impl Vm {
         let r = std::mem::take(&mut self.nested_ret);
         // unwrap references whose only holder is the includer again
         self.unref_frame_vars(fi);
+        self.detach_undef(fi, &oa);
         Some(r)
     }
 
@@ -798,6 +794,57 @@ impl Vm {
                     let inner = r.get();
                     *v = inner;
                 }
+            }
+        }
+    }
+
+    /// `zend_attach_symbol_table`: the CVs of an include/eval frame alias the
+    /// caller's variables. Zend copies each value into the frame's CV slot and
+    /// points the symbol table entry at that slot (INDIRECT); a shared
+    /// reference cell is the equivalent, but the cell must keep UNDEF so that
+    /// reading an undefined variable still warns.
+    fn attach_slots(&mut self, caller: usize, oa: &OpArray) -> Vec<Zval> {
+        let mut slots = vec![Zval::Undef; oa.num_slots as usize];
+        for (i, name) in oa.vars.iter().enumerate() {
+            if name.as_bytes() == b"this" {
+                continue;
+            }
+            let entry = self.var_slot(caller, name.as_bytes());
+            let r = match entry {
+                Zval::Ref(r) => r.clone(),
+                v => {
+                    let r = crate::zval::ZRef::new(std::mem::take(v));
+                    *v = Zval::Ref(r.clone());
+                    r
+                }
+            };
+            slots[i] = Zval::Ref(r);
+        }
+        slots
+    }
+
+    /// `zend_detach_symbol_table`: a variable still UNDEF when the nested frame
+    /// ends leaves no symbol table entry behind (`zend_hash_del`).
+    fn detach_undef(&mut self, caller: usize, oa: &OpArray) {
+        for name in &oa.vars {
+            if name.as_bytes() == b"this" {
+                continue;
+            }
+            let (owner, slot) = self.var_owner(caller, name.as_bytes());
+            // a caller CV: unref_frame_vars() unwraps it
+            if slot.is_some() {
+                continue;
+            }
+            let Some(sym) = self.frames[owner].sym.as_mut() else {
+                continue;
+            };
+            let undef = match sym.get_str(name.as_bytes()) {
+                Some(Zval::Undef) => true,
+                Some(Zval::Ref(r)) => r.get().is_undef(),
+                _ => false,
+            };
+            if undef {
+                sym.remove(&crate::array::Key::Str(name.clone()));
             }
         }
     }
@@ -874,16 +921,10 @@ impl Vm {
             statics: Default::default(),
         });
         let mut f = Frame::new(main, Some(oa.clone()));
-        f.flags = fflags::NESTED | fflags::EVAL;
+        f.flags = fflags::NESTED | fflags::EVAL | fflags::ATTACHED;
         // a NULL scope shares the global symbol table: every CV of the
         // snippet is the same variable the previous snippets used
-        for (i, name) in oa.vars.iter().enumerate() {
-            if name.as_bytes() == b"this" {
-                continue;
-            }
-            let r = self.var_ref(0, name);
-            f.slots[i] = Zval::Ref(r);
-        }
+        f.slots = self.attach_slots(0, &oa);
         let base = self.frames.len();
         self.frames.push(f);
         self.execute(base);
@@ -898,5 +939,6 @@ impl Vm {
                 }
             }
         }
+        self.detach_undef(0, &oa);
     }
 }

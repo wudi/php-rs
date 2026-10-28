@@ -146,6 +146,9 @@ fn run_shell(cmd: &[u8]) -> Option<(i64, Vec<u8>)> {
     use std::io::Read;
 
     let mut c = std::process::Command::new("/bin/sh");
+    // popen() runs `execl("/bin/sh", "sh", "-c", ...)`: the shell's own
+    // diagnostics name it "sh"
+    c.arg0("sh");
     c.arg("-c").arg(std::ffi::OsStr::from_bytes(cmd));
     let Ok(mut child) = c.stdout(std::process::Stdio::piped()).spawn() else {
         return None;
@@ -652,6 +655,8 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(a) => std::process::Command::new(std::ffi::OsStr::from_bytes(&a[0])),
         None => {
             let mut c = std::process::Command::new("/bin/sh");
+            // popen(), like proc_open.c's fork path: argv[0] is "sh"
+            c.arg0("sh");
             c.arg("-c").arg(std::ffi::OsStr::from_bytes(&command));
             c
         }

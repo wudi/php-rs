@@ -188,7 +188,11 @@ impl Vm {
         };
         use std::io::Write;
         use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::CommandExt;
         let mut child = match std::process::Command::new("/bin/sh")
+            // popen() runs `execl("/bin/sh", "sh", "-c", ...)`: the shell's
+            // own diagnostics name it "sh"
+            .arg0("sh")
             .arg("-c")
             .arg(std::ffi::OsStr::from_bytes(pager.as_bytes()))
             .stdin(std::process::Stdio::piped())

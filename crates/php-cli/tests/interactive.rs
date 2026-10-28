@@ -1,0 +1,393 @@
+//! `php -a`: the interactive shell, byte-for-byte against `/opt/homebrew/bin/php -n`.
+//!
+//! stdin is a pipe, so no prompt reaches stdout: libedit hands the prompt to
+//! `CLIR_G(prompt_str)` in `readline_shell_ub_write` instead of writing it, and
+//! only a real terminal draws it. Every expected string below was measured from
+//! the reference with `-n`, so the tests need no reference binary; each run gets
+//! its own `$HOME` so the shell's `~/.php_history` never touches the real one.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_php-rs");
+
+/// A scratch directory unique to this process and test.
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("php-rs-repl-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Run with `HOME` pointed at the scratch directory and no `PHP_HISTFILE`.
+fn run_in(dir: &Path, args: &[&str], stdin: &[u8]) -> (String, String, i32) {
+    let out = Command::new(BIN)
+        .args(args)
+        .env("HOME", dir)
+        .env_remove("PHP_HISTFILE")
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin.as_mut().unwrap().write_all(stdin)?;
+            c.wait_with_output()
+        })
+        .expect("failed to run php-rs");
+    (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+/// The shell with `-n -a` and the given snippet stream.
+fn shell(name: &str, stdin: &[u8]) -> (String, String, i32) {
+    run_in(&scratch(name), &["-n", "-a"], stdin)
+}
+
+#[track_caller]
+fn check(got: (String, String, i32), out: &str, err: &str, code: i32) {
+    assert_eq!(got.0, out, "stdout");
+    assert_eq!(got.1, err, "stderr");
+    assert_eq!(got.2, code, "exit code");
+}
+
+const BANNER: &str = "Interactive shell\n\n";
+
+#[test]
+fn end_of_input_prints_only_the_banner() {
+    check(shell("eof", b""), BANNER, "", 0);
+}
+
+#[test]
+fn a_statement_runs_when_the_snippet_is_valid() {
+    check(
+        shell("one", b"echo 1;\n"),
+        "Interactive shell\n\n1\n",
+        "",
+        0,
+    );
+    check(
+        shell("two", b"echo 1;\necho 2;\n"),
+        "Interactive shell\n\n1\n2\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn a_snippet_without_a_semicolon_is_never_evaluated() {
+    // `cli_is_valid_code` keeps asking for more input, then EOF drops it.
+    check(shell("nosemi", b"echo 1\n"), BANNER, "", 0);
+}
+
+#[test]
+fn continuation_prompt_collects_a_function_body() {
+    check(
+        shell(
+            "func",
+            b"function f($x) {\n  return $x * 2;\n}\necho f(21);\n",
+        ),
+        "Interactive shell\n\n42\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn heredoc_and_nowdoc_span_lines() {
+    check(
+        shell(
+            "heredoc",
+            b"$a = <<<EOT\nhi\nEOT;\n$b = <<<'EOT'\n$x\nEOT;\necho $a, $b;\n",
+        ),
+        "Interactive shell\n\nhi$x\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn exit_and_quit_lines_leave_the_shell() {
+    check(
+        shell("exit", b"echo 1;\nexit\n"),
+        "Interactive shell\n\n1\n",
+        "",
+        0,
+    );
+    check(
+        shell("quit", b"echo 1;\nquit\n"),
+        "Interactive shell\n\n1\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn exit_sets_the_status_and_die_still_prints() {
+    check(shell("exit3", b"exit(3);\n"), BANNER, "", 3);
+    check(
+        shell("die", b"die('bye');\n"),
+        "Interactive shell\n\nbye\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn blank_and_comment_lines_produce_nothing() {
+    check(
+        shell("blank", b"\n\n// hi\n# there\n/* x */\necho 'b';\n"),
+        "Interactive shell\n\nb\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn a_parse_error_is_reported_and_the_shell_continues() {
+    check(
+        shell("parse", b"echo ;\necho 2;\n"),
+        "Interactive shell\n\n\nParse error: syntax error, unexpected token \";\" \
+         in php shell code on line 1\n2\n",
+        "",
+        255,
+    );
+}
+
+#[test]
+fn an_uncaught_exception_is_a_warning_and_the_shell_continues() {
+    check(
+        shell("uncaught", b"throw new Exception('boom');\necho 2;\n"),
+        "Interactive shell\n\n\nWarning: Uncaught Exception: boom in php shell code:1\n\
+         Stack trace:\n\
+         #0 {main}\n  \
+           thrown in php shell code on line 1\n2\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn an_undefined_variable_warns_like_any_other_snippet() {
+    // The shell scope is Zend's global symbol table, not a reference: an
+    // undefined CV still reports itself (`zend_attach_symbol_table`).
+    check(
+        shell("undef", b"echo $nope;\n"),
+        "Interactive shell\n\n\nWarning: Undefined variable $nope in php shell code on line 1\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn unset_inside_one_snippet_drops_the_variable() {
+    check(
+        shell("unset", b"$a = 1; unset($a); var_dump(isset($a));\n"),
+        "Interactive shell\n\nbool(false)\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn globals_aliases_a_snippet_variable() {
+    check(
+        shell("globals", b"$GLOBALS['h'] = 1; echo $h;\n"),
+        "Interactive shell\n\n1\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn readline_info_reports_the_line_and_library() {
+    check(
+        shell(
+            "info",
+            b"var_dump(READLINE_LIB, readline_info('library_version'));\n",
+        ),
+        "Interactive shell\n\n\
+         string(7) \"libedit\"\n\
+         string(16) \"EditLine wrapper\"\n",
+        "",
+        0,
+    );
+    // The no-argument form snapshots the variable state; line_buffer keeps the
+    // line and its terminator, point and end stay where libedit reset them.
+    check(
+        shell("info-all", b"var_dump(readline_info());\n"),
+        "Interactive shell\n\n\
+         array(6) {\n  \
+           [\"line_buffer\"]=>\n  \
+           string(27) \"var_dump(readline_info());\n\"\n  \
+           [\"point\"]=>\n  \
+           int(0)\n  \
+           [\"end\"]=>\n  \
+           int(0)\n  \
+           [\"library_version\"]=>\n  \
+           string(16) \"EditLine wrapper\"\n  \
+           [\"readline_name\"]=>\n  \
+           string(0) \"\"\n  \
+           [\"attempted_completion_over\"]=>\n  \
+           int(0)\n\
+         }\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn history_is_written_in_the_libedit_codec() {
+    let d = scratch("history");
+    let hist = d.join("hist");
+    let mut cmd = Command::new(BIN);
+    let out = cmd
+        .args(["-n", "-a"])
+        .env("HOME", &d)
+        .env("PHP_HISTFILE", &hist)
+        .current_dir(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin.as_mut().unwrap().write_all(b"echo 1;\necho 2;\n")?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "Interactive shell\n\n1\n2\n"
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read(&hist).unwrap(),
+        b"_HiStOrY_V2_\necho\\0401;\necho\\0402;\n"
+    );
+}
+
+#[test]
+fn a_hash_line_sets_an_ini_entry() {
+    // `#name=value` is the shell's ini line (readline_cli.c), not a comment.
+    check(
+        shell("ini", b"#error_reporting=0\necho $nope;\n"),
+        BANNER,
+        "",
+        0,
+    );
+}
+
+#[test]
+fn dash_d_applies_to_the_snippets() {
+    let d = scratch("dash-d");
+    check(
+        run_in(
+            &d,
+            &["-n", "-d", "error_reporting=0", "-a"],
+            b"echo $nope;\n",
+        ),
+        BANNER,
+        "",
+        0,
+    );
+}
+
+#[test]
+fn a_trailing_line_without_newline_still_runs() {
+    check(
+        shell("nonewline", b"echo 1;"),
+        "Interactive shell\n\n1\n",
+        "",
+        0,
+    );
+    // libedit also ends a line at "\r".
+    check(
+        shell("cr", b"echo 1;\recho 2;\r"),
+        "Interactive shell\n\n1\n2\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn a_script_argument_only_fills_the_superglobals() {
+    let d = scratch("script");
+    std::fs::write(d.join("x.php"), "<?php echo 'FILE';").unwrap();
+    check(
+        run_in(
+            &d,
+            &["-n", "-a", "x.php", "a", "b"],
+            b"var_dump($argv, $argc, $_SERVER['PHP_SELF']);\n",
+        ),
+        "Interactive shell\n\n\
+         array(3) {\n  \
+           [0]=>\n  \
+           string(5) \"x.php\"\n  \
+           [1]=>\n  \
+           string(1) \"a\"\n  \
+           [2]=>\n  \
+           string(1) \"b\"\n\
+         }\n\
+         int(3)\n\
+         string(5) \"x.php\"\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn a_missing_script_argument_is_an_error() {
+    let d = scratch("missing");
+    check(
+        run_in(&d, &["-n", "-a", "nope.php"], b""),
+        BANNER,
+        "Could not open input file: nope.php\n",
+        1,
+    );
+}
+
+#[test]
+fn the_pager_receives_the_snippet_output_too() {
+    // `cli_shell_write` sends bytes to `popen(cli.pager, "w")` as well.
+    check(
+        shell("pager-cat", b"#cli.pager=cat\necho 'pg';\n"),
+        "Interactive shell\n\npgpg",
+        "",
+        0,
+    );
+    check(
+        shell("pager-missing", b"#cli.pager=nonexistent-pager\necho 1;\n"),
+        "Interactive shell\n\n1",
+        "sh: nonexistent-pager: command not found\n",
+        0,
+    );
+}
+
+#[test]
+fn interactive_conflicts_with_direct_code() {
+    let d = scratch("conflict");
+    check(
+        run_in(&d, &["-n", "-a", "-r", "echo 1;"], b""),
+        "Either execute direct code, process stdin or use a file.\n",
+        "",
+        1,
+    );
+    // -f after -a is not a conflict: the file only names the program
+    std::fs::write(d.join("x.php"), "<?php echo 'FILE';").unwrap();
+    check(
+        run_in(&d, &["-n", "-a", "-f", "x.php", "a"], b"var_dump($argv);\n"),
+        "Interactive shell\n\n\
+         array(2) {\n  \
+           [0]=>\n  \
+           string(5) \"x.php\"\n  \
+           [1]=>\n  \
+           string(1) \"a\"\n\
+         }\n",
+        "",
+        0,
+    );
+}

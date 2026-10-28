@@ -333,6 +333,10 @@ impl Vm {
             return;
         };
         let r = self.var_ref(0, &name);
+        // ZEND_BIND_GLOBAL defines an UNDEF global as NULL (zend_vm_def.h:8725)
+        if r.get().is_undef() {
+            r.set(Zval::Null);
+        }
         match op.op1 {
             Operand::Cv(cv) => {
                 if fi == 0 {

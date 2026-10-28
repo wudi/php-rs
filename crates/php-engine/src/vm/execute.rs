@@ -25,14 +25,25 @@ impl Vm {
     pub(crate) fn rd(&mut self, fi: usize, o: Operand) -> Zval {
         match o {
             Operand::Const(i) => self.lit(fi, i),
-            Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
-                Zval::Undef => {
+            Operand::Cv(i) => {
+                let attached = self.frames[fi].flags & fflags::ATTACHED != 0;
+                let (v, undef) = match &self.frames[fi].slots[i as usize] {
+                    Zval::Undef => (Zval::Null, true),
+                    // an attached CV aliases the caller's storage; while that
+                    // cell is UNDEF the variable is still undefined
+                    Zval::Ref(r) => {
+                        let v = r.get();
+                        let undef = attached && v.is_undef();
+                        (v, undef)
+                    }
+                    v => (v.clone(), false),
+                };
+                if undef {
                     self.undefined_cv(fi, i);
-                    Zval::Null
+                    return Zval::Null;
                 }
-                Zval::Ref(r) => r.get(),
-                v => v.clone(),
-            },
+                v
+            }
             Operand::Tmp(i) => std::mem::take(&mut self.frames[fi].slots[i as usize]).unref(),
             Operand::Unused | Operand::Path => Zval::Null,
         }
@@ -832,6 +843,9 @@ impl Vm {
                             .cloned();
                         if let Some(n) = name {
                             self.var_unset(fi - 1, n.as_bytes());
+                            // the frame's own alias must go too, or a later
+                            // read in the same include still sees the value
+                            self.frames[fi].slots[i as usize] = Zval::Undef;
                         }
                     } else {
                         let old = std::mem::take(&mut self.frames[fi].slots[i as usize]);
