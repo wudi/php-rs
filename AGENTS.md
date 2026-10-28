@@ -119,6 +119,9 @@ reports those as `stale`, not `failed`. Known cases:
   `sqlite3_13_skip_all_cleanup.phpt`, `sqlite3_23_escape_string.phpt`) flip
   between pass and fail whenever the reference and php-rs runs straddle a
   second boundary.
+- `ext/standard/tests/file/005_basic.phpt` and `copy_variation4.phpt` — both pass on a
+  rerun; they flake under load. `touch_basic.phpt` compares a ctime that can cross a second
+  boundary between the two interpreters.
 - `ext/zip/tests/gh23747.phpt`, `ext/zip/tests/oo_extract_array_keys.phpt` —
   php-rs matches the test's own `--EXPECT--`; the Homebrew reference build
   differs (an extra libzip close warning, and an extractTo result), so they
