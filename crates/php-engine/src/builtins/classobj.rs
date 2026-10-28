@@ -9,7 +9,7 @@ use crate::func::{BuiltinFn, acc};
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::objects::unmangle;
-use crate::zval::{ZStr, Zval};
+use crate::zval::{ZRef, ZStr, Zval};
 
 fn sensitive_value_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = vm.this() else {
@@ -48,16 +48,44 @@ pub static STDCLASS: BuiltinClass = BuiltinClass::new("stdclass", &[]);
 /// A `Weak<ZObject>` in the object's native slot; `get()` upgrades it.
 struct WeakRefData(Weak<crate::object::ZObject>);
 
+thread_local! {
+    /// live WeakReferences (`EG(weakrefs)`), one per referent
+    static WEAKREFS: std::cell::RefCell<Vec<Weak<crate::object::ZObject>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn weakref_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Obj(o) = arg(args, 0).deref() else {
         return Zval::Null;
     };
     let weak = o.downgrade();
+    // zend_weakref_find: a referent has at most one WeakReference
+    let existing = WEAKREFS.with(|m| {
+        m.borrow()
+            .iter()
+            .filter_map(|x| x.upgrade())
+            .find(|rc| {
+                ZObj::from_rc(rc.clone())
+                    .native::<WeakRefData, bool>(|d| {
+                        d.0.strong_count() > 0 && Weak::ptr_eq(&d.0, &weak)
+                    })
+                    .unwrap_or(false)
+            })
+            .map(ZObj::from_rc)
+    });
+    if let Some(r) = existing {
+        return Zval::Obj(r);
+    }
     let Some(ce) = vm.find_class(b"WeakReference") else {
         return Zval::Null;
     };
     let r = vm.instantiate_raw(&ce);
     let _ = r.native::<WeakRefData, ()>(|d| d.0 = weak);
+    WEAKREFS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|x| x.strong_count() > 0);
+        m.push(r.downgrade());
+    });
     Zval::Obj(r)
 }
 
@@ -75,6 +103,19 @@ fn weakref_get(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         Some(rc) => Zval::Obj(crate::object::ZObj::from_rc(rc)),
         None => Zval::Null,
     }
+}
+
+/// `zend_weakref_get_properties_for(DEBUG)`: `["object" => $obj]` while the
+/// referent is alive.
+pub fn debug_props_weakref(o: &ZObj) -> ZArray {
+    let mut a = ZArray::new();
+    let w = o.native::<WeakRefData, Option<Weak<crate::object::ZObject>>>(|d| Some(d.0.clone()));
+    let v = match w.flatten().and_then(|w| w.upgrade()) {
+        Some(rc) => Zval::Obj(crate::object::ZObj::from_rc(rc)),
+        None => Zval::Null,
+    };
+    a.set(Key::Str(ZStr::from_slice(b"object")), v);
+    a
 }
 
 pub static WEAK_REFERENCE: BuiltinClass = BuiltinClass {
@@ -99,6 +140,349 @@ fn weakref_ctor(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     );
     Zval::Null
 }
+
+/// `zend_weakmap`: weak keys, strong values, insertion ordered.
+#[derive(Clone)]
+pub struct WeakMapData {
+    entries: Vec<(Weak<crate::object::ZObject>, Zval)>,
+}
+
+thread_local! {
+    /// live WeakMaps, so the collector can find the entries of a key
+    static WEAKMAPS: std::cell::RefCell<Vec<Weak<crate::object::ZObject>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn register_map(o: &ZObj) {
+    WEAKMAPS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|w| w.strong_count() > 0);
+        m.push(o.downgrade());
+    });
+}
+
+fn live_maps() -> Vec<ZObj> {
+    WEAKMAPS.with(|m| {
+        m.borrow()
+            .iter()
+            .filter_map(|w| w.upgrade().map(ZObj::from_rc))
+            .collect()
+    })
+}
+
+/// `zend_weakmap_get_object_key_entry_gc`: the values stored under a key.
+/// A key's entry is the key's own strong reference, so the collector must
+/// see it (`gc_mark_grey`/`gc_scan` walk the key's entries).
+pub fn values_for_key(p: *const crate::object::ZObject, out: &mut Vec<Zval>) {
+    for map in live_maps() {
+        with_map(&map, |d| {
+            purge(d);
+            for (k, v) in d.entries.iter() {
+                let Some(k) = k.upgrade() else { continue };
+                if Rc::as_ptr(&k) == p {
+                    out.push(v.clone());
+                }
+            }
+        });
+    }
+}
+
+/// `gc_collect_white`: an entry dies with its key.
+pub fn purge_collected_keys(dead: &std::collections::HashSet<usize>) {
+    if dead.is_empty() {
+        return;
+    }
+    for map in live_maps() {
+        with_map(&map, |d| {
+            d.entries.retain(|(k, _)| match k.upgrade() {
+                Some(k) => !dead.contains(&(Rc::as_ptr(&k) as usize)),
+                None => false,
+            });
+        });
+    }
+}
+
+pub fn is_weakmap(o: &ZObj) -> bool {
+    o.ce().lcname.as_bytes() == b"weakmap"
+}
+
+fn with_map<R>(o: &ZObj, f: impl FnOnce(&mut WeakMapData) -> R) -> Option<R> {
+    o.native::<WeakMapData, R>(f)
+}
+
+/// `zend_weakmap_clone_obj`: the entries are copied (same weak keys).
+pub fn clone_data(o: &ZObj) -> Option<Extra> {
+    if !is_weakmap(o) {
+        return None;
+    }
+    with_map(o, |d| Extra::Native(Box::new(d.clone())))
+}
+
+/// Drop entries whose key object was freed (`zend_weakrefs_notify`).
+fn purge(d: &mut WeakMapData) {
+    d.entries.retain(|(k, _)| k.strong_count() > 0);
+}
+
+fn find(d: &WeakMapData, o: &ZObj) -> Option<usize> {
+    d.entries.iter().position(|(k, _)| {
+        k.upgrade()
+            .is_some_and(|x| ZObj::ptr_eq(&ZObj::from_rc(x), o))
+    })
+}
+
+fn key_arg(vm: &mut Vm, v: &Zval) -> Option<ZObj> {
+    match v.deref() {
+        Zval::Obj(o) => Some(o),
+        _ => {
+            vm.type_error("WeakMap key must be an object");
+            None
+        }
+    }
+}
+
+fn not_contained(vm: &mut Vm, o: &ZObj) {
+    vm.plain_error(format!(
+        "Object {}#{} not contained in WeakMap",
+        o.class_name().c_str(),
+        o.handle()
+    ));
+}
+
+fn weakmap_offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(map) = vm.this() else {
+        return Zval::Null;
+    };
+    let Some(key) = key_arg(vm, &arg(args, 0)) else {
+        return Zval::Null;
+    };
+    let v = with_map(&map, |d| {
+        purge(d);
+        find(d, &key).map(|i| d.entries[i].1.clone())
+    })
+    .flatten();
+    match v {
+        Some(v) => v.deref(),
+        None => {
+            not_contained(vm, &key);
+            Zval::Null
+        }
+    }
+}
+
+fn weakmap_offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(map) = vm.this() else {
+        return Zval::Null;
+    };
+    let v = arg(args, 1);
+    set_dim(vm, &map, Some(arg(args, 0)), v);
+    Zval::Null
+}
+
+fn weakmap_offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(map) = vm.this() else {
+        return Zval::Bool(false);
+    };
+    let Some(key) = key_arg(vm, &arg(args, 0)) else {
+        return Zval::Bool(false);
+    };
+    let found = with_map(&map, |d| {
+        purge(d);
+        find(d, &key).is_some_and(|i| !matches!(d.entries[i].1.deref(), Zval::Null))
+    })
+    .unwrap_or(false);
+    Zval::Bool(found)
+}
+
+fn weakmap_offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(map) = vm.this() else {
+        return Zval::Null;
+    };
+    let Some(key) = key_arg(vm, &arg(args, 0)) else {
+        return Zval::Null;
+    };
+    // a key that is not in the map is not an error
+    with_map(&map, |d| {
+        purge(d);
+        if let Some(i) = find(d, &key) {
+            d.entries.remove(i);
+        }
+    });
+    Zval::Null
+}
+
+fn weakmap_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(map) = vm.this() else {
+        return Zval::Long(0);
+    };
+    let n = with_map(&map, |d| {
+        purge(d);
+        d.entries.len() as i64
+    })
+    .unwrap_or(0);
+    Zval::Long(n)
+}
+
+/// `zend_weakmap_write_dimension`: append is an error, keys must be objects,
+/// an existing key keeps its position.
+pub fn set_dim(vm: &mut Vm, map: &ZObj, key: Option<Zval>, v: Zval) {
+    let Some(key) = key else {
+        vm.plain_error("Cannot append to WeakMap");
+        return;
+    };
+    let Some(key) = key_arg(vm, &key) else {
+        return;
+    };
+    with_map(map, |d| {
+        purge(d);
+        match find(d, &key) {
+            Some(i) => d.entries[i].1 = v,
+            None => {
+                d.entries.push((key.downgrade(), v));
+            }
+        }
+    });
+}
+
+/// `zend_weakmap_read_dimension`: `None`-mode is a read; `want_ref` makes the
+/// stored value a reference (BP_VAR_W/RW).
+pub fn read_dim(vm: &mut Vm, map: &ZObj, key: Option<&Zval>, want_ref: bool, is: bool) -> Zval {
+    let Some(key) = key else {
+        vm.plain_error("Cannot append to WeakMap");
+        return Zval::Undef;
+    };
+    let Some(key) = key_arg(vm, key) else {
+        return Zval::Undef;
+    };
+    let v = with_map(map, |d| {
+        purge(d);
+        let Some(i) = find(d, &key) else {
+            return None;
+        };
+        let cur = d.entries[i].1.clone();
+        if want_ref {
+            return Some(match cur {
+                Zval::Ref(_) => cur,
+                v => {
+                    let r = ZRef::new(v);
+                    d.entries[i].1 = Zval::Ref(r.clone());
+                    Zval::Ref(r)
+                }
+            });
+        }
+        Some(cur)
+    })
+    .flatten();
+    match v {
+        Some(v) if want_ref => v,
+        Some(v) => v.deref(),
+        None if is => Zval::Undef,
+        None => {
+            not_contained(vm, &key);
+            Zval::Undef
+        }
+    }
+}
+
+pub fn has_dim(vm: &mut Vm, map: &ZObj, key: &Zval, empty: bool) -> bool {
+    let Some(key) = key_arg(vm, key) else {
+        return empty;
+    };
+    let v = with_map(map, |d| {
+        purge(d);
+        find(d, &key).map(|i| d.entries[i].1.clone())
+    })
+    .flatten();
+    match v {
+        // `read_dimension(BP_VAR_IS)` yields NULL, which empty() sees as empty
+        None => empty,
+        Some(v) if empty => !crate::vm::ops::truthy(&v.deref()),
+        Some(v) => !matches!(v.deref(), Zval::Null),
+    }
+}
+
+pub fn unset_dim(vm: &mut Vm, map: &ZObj, key: &Zval) {
+    let Some(key) = key_arg(vm, key) else {
+        return;
+    };
+    with_map(map, |d| {
+        purge(d);
+        if let Some(i) = find(d, &key) {
+            d.entries.remove(i);
+        }
+    });
+}
+
+/// One `foreach` step: `(key object, value)`. `pos` skips freed keys.
+pub fn iter_fetch(map: &ZObj, pos: &mut usize, by_ref: bool) -> Option<(Zval, Zval)> {
+    with_map(map, |d| {
+        purge(d);
+        let (k, v) = d.entries.get_mut(*pos)?;
+        let k = ZObj::from_rc(k.upgrade()?);
+        let v = if by_ref {
+            if let Zval::Ref(r) = v {
+                Zval::Ref(r.clone())
+            } else {
+                let r = ZRef::new(v.deref());
+                *v = Zval::Ref(r.clone());
+                Zval::Ref(r)
+            }
+        } else {
+            v.deref()
+        };
+        *pos += 1;
+        Some((Zval::Obj(k), v))
+    })
+    .flatten()
+}
+
+pub fn iter_len(map: &ZObj) -> usize {
+    with_map(map, |d| {
+        purge(d);
+        d.entries.len()
+    })
+    .unwrap_or(0)
+}
+
+/// `zend_weakmap_get_properties_for(DEBUG)`: a list of `["key", "value"]`
+/// pairs.
+pub fn debug_props(map: &ZObj) -> ZArray {
+    let mut out = ZArray::new();
+    with_map(map, |d| {
+        purge(d);
+        for (k, v) in d.entries.iter() {
+            let Some(k) = k.upgrade() else { continue };
+            let mut pair = ZArray::new();
+            pair.set(
+                Key::Str(ZStr::from_slice(b"key")),
+                Zval::Obj(ZObj::from_rc(k)),
+            );
+            pair.set(Key::Str(ZStr::from_slice(b"value")), v.clone());
+            out.push(Zval::arr(pair));
+        }
+    });
+    out
+}
+
+pub static WEAK_MAP: BuiltinClass = BuiltinClass {
+    name: "weakmap",
+    methods: &[
+        ("offsetget", weakmap_offset_get),
+        ("offsetset", weakmap_offset_set),
+        ("offsetexists", weakmap_offset_exists),
+        ("offsetunset", weakmap_offset_unset),
+        ("count", weakmap_count),
+    ],
+    create: Some(|_, _| {
+        Extra::Native(Box::new(WeakMapData {
+            entries: Vec::new(),
+        }))
+    }),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
 
 // ---- zend_attributes.c ---------------------------------------------------------------------
 

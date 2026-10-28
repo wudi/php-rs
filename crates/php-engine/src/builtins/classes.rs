@@ -29,6 +29,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::enums::BACKED_ENUM,
     &super::classobj::STDCLASS,
     &super::classobj::WEAK_REFERENCE,
+    &super::classobj::WEAK_MAP,
     &super::classobj::SENSITIVE_PARAMETER_VALUE,
     &super::classobj::ATTRIBUTE,
     &super::classobj::RETURN_TYPE_WILL_CHANGE,
@@ -618,6 +619,13 @@ pub fn has_string_cast(o: &ZObj) -> bool {
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if super::classobj::is_weakmap(o) && for_debug {
+        // zend_weakmap_get_properties_for: ["key" => obj, "value" => val] pairs
+        return Some(super::classobj::debug_props(o));
+    }
+    if o.ce().lcname.as_bytes() == b"weakreference" && for_debug {
+        return Some(super::classobj::debug_props_weakref(o));
+    }
     if o.ce().lcname.as_bytes() == b"gmp" && for_debug {
         // gmp_get_debug_info: zend_std_get_properties plus "num"
         let props = vm.object_std_props(o, true);
@@ -666,6 +674,11 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     if let Some(v) = super::pdo::dim_read(vm, o, d, is) {
         return Some(v);
     }
+    if super::classobj::is_weakmap(o) {
+        // `zend_weakmap_read_dimension`: a missing key in BP_VAR_IS is
+        // uninitialized, in BP_VAR_R an error
+        return Some(super::classobj::read_dim(vm, o, Some(d), false, is));
+    }
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetget") {
         // BP_VAR_IS on a missing index is uninitialized, not an exception
         if is {
@@ -693,6 +706,10 @@ pub fn dim_write_fetch_hook(
     d: Option<&Zval>,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<Zval> {
+    if super::classobj::is_weakmap(o) {
+        // W/RW keeps a reference into the table (`$map[$k][] = ...`)
+        return Some(super::classobj::read_dim(vm, o, d, true, false));
+    }
     if super::spl_array::is_spl_array(o) {
         return super::spl_array::read_dim_w(vm, o, d, mode);
     }
@@ -735,6 +752,10 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
     if super::pdo::dim_write(vm, o, d) {
         return true;
     }
+    if super::classobj::is_weakmap(o) {
+        super::classobj::set_dim(vm, o, d.cloned(), v.clone());
+        return true;
+    }
     if super::spl_multiple::is_mi(o) {
         if let Some(k) = d {
             return super::spl_multiple::write_dim(vm, o, k, v.clone());
@@ -759,6 +780,9 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
 pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
     if let Some(r) = super::pdo::dim_isset(vm, o, d, empty) {
         return Some(r);
+    }
+    if super::classobj::is_weakmap(o) {
+        return Some(super::classobj::has_dim(vm, o, d, empty));
     }
     if super::spl_fixed::is_fixed(o) {
         // the helper returns "truthy"; the VM negates it for empty()
@@ -788,6 +812,10 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
     if super::pdo::dim_unset(vm, o) {
         return true;
     }
+    if super::classobj::is_weakmap(o) {
+        super::classobj::unset_dim(vm, o, d);
+        return true;
+    }
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetunset") {
         super::spl_fixed::unset_at(vm, o, d);
         return true;
@@ -802,6 +830,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(e) = super::classobj::clone_data(o) {
+        return Some(e);
+    }
     if let Some(e) = super::gmp::gmp_clone(o) {
         return Some(e);
     }

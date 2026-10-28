@@ -894,7 +894,10 @@ fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &Rc<ZArray>, num: usize)
     }
     for k in [&b"class"[..], b"type", b"function"] {
         if let Some(v) = fr.get_str(k) {
-            s.extend_from_slice(&vm.zval_to_bytes_silent(v));
+            // TRACE_APPEND_KEY uses smart_str_appends (%s): it stops at a NUL,
+            // which is how "class@anonymous\0file:line$0" is displayed
+            let b = vm.zval_to_bytes_silent(v);
+            s.extend_from_slice(crate::zval::prefix_nul(&b));
         }
     }
     s.push(b'(');

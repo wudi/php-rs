@@ -1572,7 +1572,11 @@ impl Vm {
             Some(create) => create(self, ce),
             None => Extra::None,
         };
-        ZObj::new(ce.clone(), props, extra)
+        let o = ZObj::new(ce.clone(), props, extra);
+        if crate::builtins::classobj::is_weakmap(&o) {
+            crate::builtins::classobj::register_map(&o);
+        }
+        o
     }
 
     /// `object_init_ex` checks + allocation.
@@ -1695,6 +1699,9 @@ impl Vm {
         let props = o.props.borrow().clone();
         let extra = crate::builtins::classes::clone_extra(self, o)?;
         let n = ZObj::new(ce.clone(), props, extra);
+        if crate::builtins::classobj::is_weakmap(&n) {
+            crate::builtins::classobj::register_map(&n);
+        }
         *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
         *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
         // references with refcount 1 are separated (zend_objects_clone_members)

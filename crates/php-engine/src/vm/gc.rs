@@ -250,7 +250,8 @@ fn frame_children(f: &crate::vm::Frame, out: &mut Vec<Key>) {
             | crate::vm::iter::FeIter::SplArr { obj, .. }
             | crate::vm::iter::FeIter::Fixed { obj, .. }
             | crate::vm::iter::FeIter::Iter { obj, .. }
-            | crate::vm::iter::FeIter::Gen { obj, .. } => out.push(Key::Obj(obj.as_ptr())),
+            | crate::vm::iter::FeIter::Gen { obj, .. }
+            | crate::vm::iter::FeIter::WeakMap { obj, .. } => out.push(Key::Obj(obj.as_ptr())),
         }
     }
     if let Some(s) = &f.sym {
@@ -349,6 +350,15 @@ fn children(k: Key) -> Vec<Key> {
                     }
                     _ => {}
                 }
+                // `zend_weakmap_get_object_key_entry_gc`: a WeakMap entry's
+                // strong reference belongs to its key, so the entry becomes
+                // garbage with the key
+                let mut wv = Vec::new();
+                crate::builtins::classobj::values_for_key(p, &mut wv);
+                for v in &wv {
+                    zval_key(v, &mut out);
+                }
+                drop(wv);
             }
             Key::Arr(p) => {
                 for (_, v) in (*p).iter() {
@@ -635,6 +645,15 @@ impl Vm {
             zombies = Some(next);
             COLLECTING.with(|a| a.set(true));
         }
+        // a WeakMap entry dies with its key
+        let dead: std::collections::HashSet<usize> = garbage
+            .iter()
+            .filter_map(|k| match k {
+                Key::Obj(p) => Some(*p as usize),
+                _ => None,
+            })
+            .collect();
+        crate::builtins::classobj::purge_collected_keys(&dead);
         // destroy: release everything the garbage holds, then the garbage
         // itself in buffer order (handles go back to the free list in order)
         let mut trash: Vec<Zval> = Vec::new();

@@ -66,6 +66,14 @@ pub enum FeIter {
         first: bool,
         h: IterHandle,
     },
+    /// WeakMap's own iterator (`zend_weakmap_get_iterator`): a cursor over the
+    /// live table, keys are objects
+    WeakMap {
+        obj: ZObj,
+        pos: usize,
+        by_ref: bool,
+        h: IterHandle,
+    },
 }
 
 impl Vm {
@@ -157,6 +165,25 @@ impl Vm {
                         FeIter::Gen {
                             obj: o,
                             first: true,
+                            h: IterHandle::take(),
+                        },
+                    );
+                    return;
+                }
+                if crate::builtins::classobj::is_weakmap(&o) {
+                    // zend_weakmap_get_iterator: its own cursor, by-reference
+                    // iteration makes the stored values references
+                    if crate::builtins::classobj::iter_len(&o) == 0 {
+                        self.frames[fi].ip = op.jmp;
+                        return;
+                    }
+                    self.set_iter(
+                        fi,
+                        slot,
+                        FeIter::WeakMap {
+                            obj: o,
+                            pos: 0,
+                            by_ref,
                             h: IterHandle::take(),
                         },
                     );
@@ -649,6 +676,12 @@ impl Vm {
                 };
                 Some((k, v))
             }
+            FeIter::WeakMap {
+                obj,
+                pos,
+                by_ref,
+                h: _,
+            } => crate::builtins::classobj::iter_fetch(obj, pos, *by_ref),
             FeIter::Gen { obj, first, h: _ } => {
                 let o = obj.clone();
                 if !*first {

@@ -72,4 +72,32 @@ TypeError rather than return `false`.
 
 Cases: `Zend/tests/get_class_vars` (5).
 
-Running total: failed 1195 -> (measure after these commits).
+Running total: failed 1195 -> 1184 (measured after slices 3+4).
+
+## Slice 5 — WeakMap/WeakReference were unimplemented internals
+
+`Zend/tests/weakrefs` failed wholesale because WeakMap had no native data:
+offsetGet/Set/Exists/Unset/count fell through to stubs. Implemented in
+`builtins/classobj.rs` following `zend_weakrefs.c`:
+
+* native `WeakMapData` (weak keys, strong values, insertion order) with
+  offsetGet/Set/Exists/Unset/count, array dimension hooks (append is an
+  Error, non-object key a TypeError, missing key `Object %s#%d not contained
+  in WeakMap`, `BP_VAR_IS` yields NULL so `isset` is false after `unset`),
+  a native foreach cursor (with by-ref support), and
+  `get_properties_for(DEBUG)` pairs; clone copies the entries.
+* WeakMap GC: `zend_weakmap_get_object_key_entry_gc` — an entry's strong
+  reference belongs to its *key*, so `gc.rs` children() now walks the values
+  stored under a key, and `gc_collect_white` purges entries whose keys were
+  collected (`gh10043-001..015`).
+* WeakReference::create reuses the existing WeakReference for a referent
+  (`zend_weakref_find`), and `get_properties_for(DEBUG)` shows
+  `["object" => $obj]` (NULL after the referent dies).
+* `var_dump`-style traces: `TRACE_APPEND_KEY` uses `%s`, so a trace frame's
+  `class` is printed up to the NUL in `class@anonymous\0file:line$0`
+  (`gh17442_1`, `weakmap_dtor_exception` — this one is generic, not
+  weakref-specific).
+
+Cases: `Zend/tests/weakrefs` 24 -> 7 failures.
+
+Running total: failed 1184 -> 1158.
