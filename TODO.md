@@ -95,8 +95,10 @@ Scale: **21,997** `.phpt` files in php-src (27.8 MB, avg 1.3 KB), plus 507 plain
 files in `tests/cases/**` (513 KB).
 
 This is a **conversion**, not a new runner. The `.phpt` files are build-time input to a
-generator; the artefacts are `.rs` files containing ordinary `#[test]` functions. At test
-time there is no `.phpt` file and no PHPT parser in the test process.
+generator; the artefacts are checked-in `.rs` files containing ordinary `#[test]`
+functions. Afterwards nothing depends on the php-src `.phpt` corpus: there is no `.phpt`
+file and no PHPT parser at test time, and re-running the generator is only how newly
+passing cases get absorbed.
 
 Decisions, and why:
 
@@ -128,23 +130,28 @@ Decisions, and why:
   process (a C library that segfaults, `memory_limit` exhaustion, `max_execution_time`,
   stack overflow, `pcntl_fork`, sockets); those are marked at generation time and emitted
   as tests that call `run_bin` against the `php-rs` binary.
-- **Expectations are frozen at generation time**, so `cargo test` needs no `php` binary.
-  For `tests/cases/**` the files carry no expectation at all (today `tests/run.sh` diffs
-  them against the live reference), so the generator runs `REF_PHP -n` once and inlines
-  the merged output; a regeneration is one command, and the reference version that
-  produced a checked-in snapshot is recorded next to it. `tests/cases/**` snapshots are
-  checked in; the php-src corpus targets are gitignored and regenerated on demand.
+- **Only the currently-passing surface is converted** (`scripts/phpt.py` verdict `passed`,
+  i.e. php-rs output == reference output). `failed`, `skipped` and `stale` stay in the
+  corpus: for `stale` php-rs ≠ reference, so it is not passing under our criterion. Each
+  exclusion is data, counted per suite, never silently dropped.
+- **Expectations are frozen at generation time**, so `cargo test` needs neither a `php`
+  binary nor the php-src checkout. For `tests/cases/**` the files carry no expectation at
+  all (today `tests/run.sh` diffs them against the live reference), so the generator runs
+  `REF_PHP -n` once and inlines the merged output. The reference version that produced the
+  checked-in expectations is recorded, and the generator refuses to rewrite them against a
+  different reference binary without an explicit flag. Regenerating against the same corpus
+  and reference must be a byte-identical no-op.
 - **Cross-check the translator**: feed all 21,997 expectation blocks through both the
   Rust generator and `scripts/phpt.py` and assert byte-identical regexes. Two subtly
   different translators is the one failure mode this migration must not introduce.
 - **Nondeterminism becomes data**: `tests/phpt/nondeterministic.txt`, one `<path> <reason>`
   per line (`time()`, `uniqid()`, PID, rusage, ephemeral port), consumed by the generator
-  to emit `#[ignore]`. That list exists today only as prose in AGENTS.md.
-- **Layout**: `tests/cases/**` → checked-in generated `#[test]` targets, so `cargo test`
-  covers them with no php-src checkout. php-src corpus → one generated target per
-  top-level suite (`tests/gen/ext_sqlite3.rs`, `tests/gen/Zend.rs`, …), so suites compile
-  in parallel and touching one rebuilds only that target. Costs to watch and record:
-  rustc time per target and on-disk size of the generated corpus.
+  to exclude the case with its reason. That list exists today only as prose in AGENTS.md.
+- **Layout**: all generated targets are **checked into git and self-contained** —
+  `tests/cases/**` as one target, the php-src corpus as one target per top-level suite
+  (`tests/gen/ext_sqlite3.rs`, `tests/gen/Zend.rs`, …), so suites compile in parallel and
+  touching one rebuilds only that target. The converting run is the only time `PHP_SRC` is
+  read. Costs to watch and record: checked-in size, rustc time per target.
 - **Corpus location**: `PHP_SRC` (default `/Users/eagle/Sourcecode/php-src`), generator
   only. `--EXTENSIONS--` is checked against the reference's `php -n -m`, as phpt.py does.
 
