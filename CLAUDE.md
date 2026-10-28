@@ -47,6 +47,14 @@ a case when the reference PHP lacks that extension. To check one differential
 case, compare `target/release/php-rs --run x.php` with `php -n x.php` directly. Formatting uses
 `rustfmt.toml` (edition 2024).
 
+**Scratch files are per-agent.** Never use a fixed path like `/tmp/t.php` or `/tmp/p1.php` —
+parallel agents overwrite each other's probes and report invented results (seen: openssl and
+sqlite3 agents clobbering `/tmp/p1.php`). Use a directory unique to you:
+
+```bash
+S=$(mktemp -d /tmp/php-rs-XXXXXX)   # one per agent/session, reused for its probes
+```
+
 ## Architecture
 
 The pipeline is lexer → parser → AST → compiler → bytecode → VM. Each stage is its own
