@@ -51,6 +51,8 @@ pub struct FiberData {
     /// the resumer's frames (above main) while this fiber runs
     pub caller_frames: Vec<Frame>,
     result: Zval,
+    /// `EG(stack_limit)` while this fiber runs; 0 until it is first entered
+    stack_limit: usize,
     error_reporting: Option<i64>,
     threw: bool,
     bailout: bool,
@@ -80,6 +82,7 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         saved_frames: Vec::new(),
         caller_frames: Vec::new(),
         result: Zval::Null,
+        stack_limit: 0,
         error_reporting: None,
         threw: false,
         bailout: false,
@@ -170,10 +173,19 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
         fiber_er.unwrap_or_else(|| vm.ext.ini_error_reporting.unwrap_or(crate::vm::E::ALL));
 
     // the fiber runs on its own stack: its limit replaces EG(stack_limit)
-    // (zend_fibers.c:603), and the closure sets it on first entry
+    // (zend_fibers.c:603). The closure sets it on first entry; later entries
+    // restore the one saved when the fiber suspended, like
+    // zend_fiber_restore_vm_state (zend_fibers.c:152).
     let saved_limit = vm.stack_limit;
+    if let Some(lim) = with_fiber(o, |f| f.stack_limit) {
+        if lim != 0 {
+            vm.stack_limit = lim;
+        }
+    }
     let r = co.resume(input);
+    let fiber_limit = vm.stack_limit;
     vm.stack_limit = saved_limit;
+    with_fiber(o, |f| f.stack_limit = fiber_limit);
 
     let er = vm.error_reporting;
     with_fiber(o, |f| f.error_reporting = Some(er));
