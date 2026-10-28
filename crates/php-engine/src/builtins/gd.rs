@@ -118,7 +118,78 @@ unsafe extern "C" {
     fn gdImageAlphaBlending(im: *mut gdImage, alphaBlendingFlag: c_int);
     fn gdImageSaveAlpha(im: *mut gdImage, saveAlphaFlag: c_int);
     fn gdImageSetResolution(im: *mut gdImage, res_x: c_uint, res_y: c_uint);
+
+    fn gdImageSetPixel(im: *mut gdImage, x: c_int, y: c_int, color: c_int);
+    fn gdImageLine(im: *mut gdImage, x1: c_int, y1: c_int, x2: c_int, y2: c_int, color: c_int);
+    fn gdImageDashedLine(
+        im: *mut gdImage,
+        x1: c_int,
+        y1: c_int,
+        x2: c_int,
+        y2: c_int,
+        color: c_int,
+    );
+    fn gdImageRectangle(im: *mut gdImage, x1: c_int, y1: c_int, x2: c_int, y2: c_int, color: c_int);
+    fn gdImageFilledRectangle(
+        im: *mut gdImage,
+        x1: c_int,
+        y1: c_int,
+        x2: c_int,
+        y2: c_int,
+        color: c_int,
+    );
+    fn gdImageArc(
+        im: *mut gdImage,
+        cx: c_int,
+        cy: c_int,
+        w: c_int,
+        h: c_int,
+        s: c_int,
+        e: c_int,
+        color: c_int,
+    );
+    fn gdImageFilledArc(
+        im: *mut gdImage,
+        cx: c_int,
+        cy: c_int,
+        w: c_int,
+        h: c_int,
+        s: c_int,
+        e: c_int,
+        color: c_int,
+        style: c_int,
+    );
+    fn gdImageEllipse(im: *mut gdImage, cx: c_int, cy: c_int, w: c_int, h: c_int, color: c_int);
+    fn gdImageFilledEllipse(
+        im: *mut gdImage,
+        cx: c_int,
+        cy: c_int,
+        w: c_int,
+        h: c_int,
+        color: c_int,
+    );
+    fn gdImageFillToBorder(im: *mut gdImage, x: c_int, y: c_int, border: c_int, color: c_int);
+    fn gdImageFill(im: *mut gdImage, x: c_int, y: c_int, color: c_int);
+    fn gdImagePolygon(im: *mut gdImage, p: *mut gdPoint, n: c_int, c: c_int);
+    fn gdImageOpenPolygon(im: *mut gdImage, p: *mut gdPoint, n: c_int, c: c_int);
+    fn gdImageFilledPolygon(im: *mut gdImage, p: *mut gdPoint, n: c_int, c: c_int);
+    fn gdImageSetStyle(im: *mut gdImage, style: *mut c_int, styleLength: c_int);
+    fn gdImageSetThickness(im: *mut gdImage, thickness: c_int);
+    fn gdImageSetBrush(im: *mut gdImage, brush: *mut gdImage);
+    fn gdImageSetTile(im: *mut gdImage, tile: *mut gdImage);
+    fn gdImageSetAntiAliased(im: *mut gdImage, c: c_int);
+    fn gdImageSetClip(im: *mut gdImage, x1: c_int, y1: c_int, x2: c_int, y2: c_int);
+    fn gdImageGetClip(
+        im: *mut gdImage,
+        x1P: *mut c_int,
+        y1P: *mut c_int,
+        x2P: *mut c_int,
+        y2P: *mut c_int,
+    );
+    fn gdImageColorMatch(im1: *mut gdImage, im2: *mut gdImage) -> c_int;
 }
+
+const GD_ANTI_ALIASED: c_int = -7;
 
 pub struct GdImageData {
     pub ptr: *mut gdImage,
@@ -841,6 +912,376 @@ fn imagedestroy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+fn imagesetpixel(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let x = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let y = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let col = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    unsafe { gdImageSetPixel(im, x, y, col) };
+    Zval::Bool(true)
+}
+
+fn imageline(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let x1 = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let y1 = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let x2 = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let y2 = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let mut col = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    unsafe {
+        if (*im).aa != 0 {
+            gdImageSetAntiAliased(im, col);
+            col = GD_ANTI_ALIASED;
+        }
+        gdImageLine(im, x1, y1, x2, y2, col);
+    }
+    Zval::Bool(true)
+}
+
+fn imagedashedline(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let x1 = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let y1 = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let x2 = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let y2 = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let col = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    unsafe { gdImageDashedLine(im, x1, y1, x2, y2, col) };
+    Zval::Bool(true)
+}
+
+fn imagerectangle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let x1 = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let y1 = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let x2 = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let y2 = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let col = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    unsafe { gdImageRectangle(im, x1, y1, x2, y2, col) };
+    Zval::Bool(true)
+}
+
+fn imagefilledrectangle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let x1 = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let y1 = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let x2 = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let y2 = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let col = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    unsafe { gdImageFilledRectangle(im, x1, y1, x2, y2, col) };
+    Zval::Bool(true)
+}
+
+fn imagearc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let cx = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let cy = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let w = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let h = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let mut st = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    let mut e = crate::vm::ops::to_long(&arg(args, 6)) as c_int;
+    let col = crate::vm::ops::to_long(&arg(args, 7)) as c_int;
+    if e < 0 {
+        e %= 360;
+    }
+    if st < 0 {
+        st %= 360;
+    }
+    unsafe { gdImageArc(im, cx, cy, w, h, st, e, col) };
+    Zval::Bool(true)
+}
+
+fn imagefilledarc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let cx = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let cy = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let w = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let h = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let mut st = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    let mut e = crate::vm::ops::to_long(&arg(args, 6)) as c_int;
+    let col = crate::vm::ops::to_long(&arg(args, 7)) as c_int;
+    let style = crate::vm::ops::to_long(&arg(args, 8)) as c_int;
+    if e < 0 {
+        e %= 360;
+    }
+    if st < 0 {
+        st %= 360;
+    }
+    unsafe { gdImageFilledArc(im, cx, cy, w, h, st, e, col, style) };
+    Zval::Bool(true)
+}
+
+fn imageellipse(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let cx = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let cy = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let w = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let h = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let col = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    unsafe { gdImageEllipse(im, cx, cy, w, h, col) };
+    Zval::Bool(true)
+}
+
+fn imagefilledellipse(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let cx = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let cy = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let w = crate::vm::ops::to_long(&arg(args, 3));
+    let h = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let col = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    if w < 0 || w > i32::MAX as i64 {
+        vm.arg_value_error(4, &format!("must be between 0 and {}", i32::MAX));
+        return Zval::Null;
+    }
+    unsafe { gdImageFilledEllipse(im, cx, cy, w as c_int, h, col) };
+    Zval::Bool(true)
+}
+
+fn imagefilltoborder(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let x = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let y = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let border = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let col = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    unsafe { gdImageFillToBorder(im, x, y, border, col) };
+    Zval::Bool(true)
+}
+
+fn imagefill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let x = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let y = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let col = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    unsafe { gdImageFill(im, x, y, col) };
+    Zval::Bool(true)
+}
+
+fn helper_imagepolygon(vm: &mut Vm, args: &mut [Zval], fn_name: &str, filled: i32) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let points_zval = arg(args, 1);
+    let Zval::Arr(ref arr) = points_zval else {
+        vm.arg_type_error(2, "array");
+        return Zval::Null;
+    };
+    let col_is_null = !has_arg(args, 3) || arg(args, 3).is_null();
+    let (npoints, mut col) = if col_is_null {
+        let n = arr.len() as i64;
+        if n % 2 != 0 {
+            vm.arg_value_error(2, "must have an even number of elements");
+            return Zval::Null;
+        }
+        (n / 2, crate::vm::ops::to_long(&arg(args, 2)))
+    } else {
+        vm.deprecated(format!(
+            "{fn_name}(): Using the $num_points parameter is deprecated"
+        ));
+        (
+            crate::vm::ops::to_long(&arg(args, 2)),
+            crate::vm::ops::to_long(&arg(args, 3)),
+        )
+    };
+
+    let nelem = arr.len() as i64;
+    if npoints < 3 {
+        vm.arg_value_error(3, "must be greater than or equal to 3");
+        return Zval::Null;
+    }
+    if nelem < npoints * 2 {
+        vm.throw_error(
+            "ValueError",
+            format!(
+                "Trying to use {} points in array with only {} points",
+                npoints,
+                nelem / 2
+            ),
+        );
+        return Zval::Null;
+    }
+
+    let mut points: Vec<gdPoint> = Vec::with_capacity(npoints as usize);
+    for i in 0..npoints {
+        let x = match arr.get_int(i * 2) {
+            Some(z) => crate::vm::ops::to_long(z) as c_int,
+            None => 0,
+        };
+        let y = match arr.get_int(i * 2 + 1) {
+            Some(z) => crate::vm::ops::to_long(z) as c_int,
+            None => 0,
+        };
+        points.push(gdPoint { x, y });
+    }
+
+    unsafe {
+        if (*im).aa != 0 {
+            gdImageSetAntiAliased(im, col as c_int);
+            col = GD_ANTI_ALIASED as i64;
+        }
+        match filled {
+            -1 => gdImageOpenPolygon(im, points.as_mut_ptr(), npoints as c_int, col as c_int),
+            0 => gdImagePolygon(im, points.as_mut_ptr(), npoints as c_int, col as c_int),
+            1 => gdImageFilledPolygon(im, points.as_mut_ptr(), npoints as c_int, col as c_int),
+            _ => {}
+        }
+    }
+    Zval::Bool(true)
+}
+
+fn imagepolygon(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_imagepolygon(vm, args, "imagepolygon", 0)
+}
+
+fn imageopenpolygon(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_imagepolygon(vm, args, "imageopenpolygon", -1)
+}
+
+fn imagefilledpolygon(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_imagepolygon(vm, args, "imagefilledpolygon", 1)
+}
+
+fn imagesetstyle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let style_zval = arg(args, 1);
+    let Zval::Arr(ref arr) = style_zval else {
+        vm.arg_type_error(2, "array");
+        return Zval::Null;
+    };
+    if arr.is_empty() {
+        vm.arg_value_error(2, "must not be empty");
+        return Zval::Null;
+    }
+    let mut styles: Vec<c_int> = Vec::with_capacity(arr.len());
+    for (_, val) in arr.iter() {
+        styles.push(crate::vm::ops::to_long(val) as c_int);
+    }
+    unsafe {
+        gdImageSetStyle(im, styles.as_mut_ptr(), styles.len() as c_int);
+    }
+    Zval::Bool(true)
+}
+
+fn imagesetthickness(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let thick = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    unsafe { gdImageSetThickness(im, thick) };
+    Zval::Bool(true)
+}
+
+fn imagesetbrush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let Some(brush) = get_image(vm, &arg(args, 1), 2) else {
+        return Zval::Null;
+    };
+    unsafe { gdImageSetBrush(im, brush) };
+    Zval::Bool(true)
+}
+
+fn imagesettile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let Some(tile) = get_image(vm, &arg(args, 1), 2) else {
+        return Zval::Null;
+    };
+    unsafe { gdImageSetTile(im, tile) };
+    Zval::Bool(true)
+}
+
+fn imagesetclip(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let x1 = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let y1 = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let x2 = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let y2 = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    unsafe { gdImageSetClip(im, x1, y1, x2, y2) };
+    Zval::Bool(true)
+}
+
+fn imagegetclip(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let mut x1 = 0;
+    let mut y1 = 0;
+    let mut x2 = 0;
+    let mut y2 = 0;
+    unsafe { gdImageGetClip(im, &mut x1, &mut y1, &mut x2, &mut y2) };
+    let mut arr = ZArray::new();
+    arr.push(Zval::Long(x1 as i64));
+    arr.push(Zval::Long(y1 as i64));
+    arr.push(Zval::Long(x2 as i64));
+    arr.push(Zval::Long(y2 as i64));
+    Zval::arr(arr)
+}
+
+fn imagecolormatch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im1) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let Some(im2) = get_image(vm, &arg(args, 1), 2) else {
+        return Zval::Null;
+    };
+    let res = unsafe { gdImageColorMatch(im1, im2) };
+    match res {
+        -1 => {
+            vm.arg_value_error(1, "must be TrueColor");
+            Zval::Null
+        }
+        -2 => {
+            vm.arg_value_error(2, "must be Palette");
+            Zval::Null
+        }
+        -3 => {
+            vm.arg_value_error(2, "must be the same size as argument #1 ($im1)");
+            Zval::Null
+        }
+        -4 => {
+            vm.arg_value_error(2, "must have at least one color");
+            Zval::Null
+        }
+        _ => Zval::Bool(true),
+    }
+}
+
+fn imagelayereffect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let effect = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    unsafe { gdImageAlphaBlending(im, effect) };
+    Zval::Bool(true)
+}
+
 fn gd_info(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let mut arr = ZArray::new();
     arr.set("GD Version".into(), Zval::from("2.3.3"));
@@ -893,5 +1334,27 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("imagepalettetotruecolor", imagepalettetotruecolor),
     ("imagegammacorrect", imagegammacorrect),
     ("imagedestroy", imagedestroy),
+    ("imagesetpixel", imagesetpixel),
+    ("imageline", imageline),
+    ("imagedashedline", imagedashedline),
+    ("imagerectangle", imagerectangle),
+    ("imagefilledrectangle", imagefilledrectangle),
+    ("imagearc", imagearc),
+    ("imagefilledarc", imagefilledarc),
+    ("imageellipse", imageellipse),
+    ("imagefilledellipse", imagefilledellipse),
+    ("imagefilltoborder", imagefilltoborder),
+    ("imagefill", imagefill),
+    ("imagepolygon", imagepolygon),
+    ("imageopenpolygon", imageopenpolygon),
+    ("imagefilledpolygon", imagefilledpolygon),
+    ("imagesetstyle", imagesetstyle),
+    ("imagesetthickness", imagesetthickness),
+    ("imagesetbrush", imagesetbrush),
+    ("imagesettile", imagesettile),
+    ("imagesetclip", imagesetclip),
+    ("imagegetclip", imagegetclip),
+    ("imagecolormatch", imagecolormatch),
+    ("imagelayereffect", imagelayereffect),
     ("gd_info", gd_info),
 ];

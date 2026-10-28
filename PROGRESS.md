@@ -18,9 +18,9 @@
 - [x] Differential tests: `tests/cases/gd/creation_and_info.php`
 
 ## Slice 2: Drawing & Styles
-- [ ] Drawing functions: `imagesetpixel`, `imageline`, `imagerectangle`, `imagefilledrectangle`, `imagepolygon`, `imagefilledpolygon`, `imageopenpolygon`, `imageellipse`, `imagefilledellipse`, `imagearc`, `imagefilledarc`, `imagefill`, `imagefilltoborder`
-- [ ] Styles and brushes: `imagesetstyle`, `imagesetbrush`, `imagesettile`, `imagesetthickness`, `imagesetclip`, `imagegetclip`
-- [ ] Differential tests: `tests/cases/gd/drawing.php`
+- [x] Drawing functions: `imagesetpixel`, `imageline`, `imagedashedline`, `imagerectangle`, `imagefilledrectangle`, `imagepolygon`, `imagefilledpolygon`, `imageopenpolygon`, `imageellipse`, `imagefilledellipse`, `imagearc`, `imagefilledarc`, `imagefill`, `imagefilltoborder`
+- [x] Styles and brushes: `imagesetstyle`, `imagesetbrush`, `imagesettile`, `imagesetthickness`, `imagesetclip`, `imagegetclip`, `imagecolormatch`, `imagelayereffect`
+- [x] Differential tests: `tests/cases/gd/drawing.php`
 
 ## Slice 3: Codecs
 - [ ] Encoders & decoders: PNG, JPEG, GIF, WebP, AVIF, BMP, TGA, WBMP, XBM, GD, GD2
