@@ -107,6 +107,7 @@ fn sqlstate_desc(code: &[u8]) -> Option<&'static str> {
 
 /// A bound parameter (`struct pdo_bound_param_data`). `value` keeps the
 /// reference for `bindParam`, as Zend does with `ZVAL_COPY`.
+#[derive(Clone)]
 pub struct BoundParam {
     pub paramno: i64,
     pub name: Option<Vec<u8>>,
@@ -198,7 +199,7 @@ impl Db {
         })
     }
 
-    fn driver(&self) -> Option<Rc<dyn PdoDriver>> {
+    pub(crate) fn driver(&self) -> Option<Rc<dyn PdoDriver>> {
         self.driver.borrow().clone()
     }
 
@@ -345,7 +346,7 @@ fn stmt_of(o: &ZObj) -> Option<Rc<Stmt>> {
 // ---- error reporting (ext/pdo/pdo_dbh.c) --------------------------------------
 
 /// `pdo_throw_exception`: errorInfo `[sqlstate, errcode, msg]`, int code.
-fn throw_pdo_exception(vm: &mut Vm, sqlstate: &[u8], errcode: i64, msg: &[u8]) {
+pub(crate) fn throw_pdo_exception(vm: &mut Vm, sqlstate: &[u8], errcode: i64, msg: &[u8]) {
     let text = format!(
         "SQLSTATE[{}] [{}] {}",
         String::from_utf8_lossy(sqlstate),
@@ -357,7 +358,7 @@ fn throw_pdo_exception(vm: &mut Vm, sqlstate: &[u8], errcode: i64, msg: &[u8]) {
     info.push(Zval::Str(ZStr::from_slice(sqlstate)));
     info.push(Zval::Long(errcode));
     info.push(Zval::Str(ZStr::from_slice(msg)));
-    set_ex_prop(&ex, crate::vm::errors::EX_ERROR_INFO_PDO, Zval::arr(info));
+    set_error_info(&ex, Zval::arr(info));
     vm.throw(ex);
 }
 
@@ -365,9 +366,21 @@ fn new_pdo_exception(vm: &mut Vm, message: &str, code: Zval, info: Option<Zval>)
     let ex = vm.new_exception(b"PDOException", message.as_bytes(), 0);
     set_ex_prop(&ex, EX_CODE, code);
     if let Some(i) = info {
-        set_ex_prop(&ex, crate::vm::errors::EX_ERROR_INFO_PDO, i);
+        set_error_info(&ex, i);
     }
     ex
+}
+
+/// `PDOException::$errorInfo` slot: the declared property after Exception's.
+fn set_error_info(ex: &ZObj, v: Zval) {
+    let ce = ex.ce();
+    if let Some(slot) = ce
+        .props
+        .keys()
+        .position(|k| k.as_bytes().eq_ignore_ascii_case(b"errorInfo"))
+    {
+        set_ex_prop(ex, slot, v);
+    }
 }
 
 /// `pdo_raise_impl_error`.
@@ -484,12 +497,6 @@ pub fn handle_error(vm: &mut Vm, db: &Rc<Db>, st: Option<&Rc<Stmt>>) {
         );
         vm.throw(ex);
     }
-}
-
-/// The error_info slot of PDOException (`?array $errorInfo`), whose offset
-/// follows the Exception slots.
-fn pdo_error_info_slot() -> usize {
-    crate::vm::errors::EX_ERROR_INFO_PDO
 }
 
 fn handle_dbh_err(vm: &mut Vm, db: &Rc<Db>) {
@@ -674,14 +681,14 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
     let mut data_source = dsn;
     let mut alt = String::new();
     let colon = data_source.iter().position(|&b| b == b':');
-    let colon = match colon {
+    let mut colon = match colon {
         Some(c) => c,
         None => {
             let key = format!("pdo.dsn.{}", String::from_utf8_lossy(&data_source));
-            match vm.ini_get_str(&key) {
+            match vm.ini.get(key.as_bytes()).map(|s| s.as_bytes().to_vec()) {
                 Some(v) if !v.is_empty() => {
                     alt = key;
-                    data_source = v.into_bytes();
+                    data_source = v;
                     match data_source.iter().position(|&b| b == b':') {
                         Some(c) => c,
                         None => {
@@ -707,7 +714,12 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
             return None;
         }
         let uri = &data_source[4..];
-        match vm.file_get_first_line(uri) {
+        match std::fs::read(std::path::Path::new(&*String::from_utf8_lossy(uri)))
+            .ok()
+            .map(|d| {
+                let end = d.iter().position(|&b| b == b'\n').unwrap_or(d.len());
+                d[..end].to_vec()
+            }) {
             Some(line) => {
                 data_source = line;
                 match data_source.iter().position(|&b| b == b':') {
@@ -980,8 +992,8 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
                 vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be derived from PDOStatement");
                 return false;
             }
-            if let Some(ctor) = &pce.constructor {
-                if crate::func::acc::is_public(ctor.flags) {
+            if let Some(ctor) = &pce.magic.ctor {
+                if ctor.flags & crate::func::acc::PPP_MASK == crate::func::acc::PUBLIC {
                     vm.type_error("User-supplied statement class cannot have a public constructor");
                     return false;
                 }
@@ -1099,9 +1111,9 @@ fn stmt_construct(vm: &mut Vm, st: &ZObj, s: &Rc<Stmt>, ctor_args: Option<&Zval>
     let qs = Zval::Str(ZStr::from_slice(&s.query_string.borrow()));
     let ce = st.ce().clone();
     vm.write_property_scoped(st, &name, qs, Some(&ce), false);
-    if let Some(ctor) = &ce.constructor {
+    if let Some(ctor) = &ce.magic.ctor {
         let ctor = ctor.clone();
-        let Some(obj) = vm.instantiate(ce.clone()) else {
+        let Some(obj) = vm.instantiate(&ce) else {
             return;
         };
         let _ = obj;
@@ -1111,7 +1123,7 @@ fn stmt_construct(vm: &mut Vm, st: &ZObj, s: &Rc<Stmt>, ctor_args: Option<&Zval>
             Some(Zval::Arr(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
             _ => Vec::new(),
         };
-        vm.call_known_method(&ctor, st, args);
+        vm.call_method_func(st.clone(), ctor, args);
     }
 }
 
@@ -1165,8 +1177,8 @@ fn prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be derived from PDOStatement");
                 return Zval::Null;
             }
-            if let Some(ctor) = &pce.constructor {
-                if crate::func::acc::is_public(ctor.flags) {
+            if let Some(ctor) = &pce.magic.ctor {
+                if ctor.flags & crate::func::acc::PPP_MASK == crate::func::acc::PUBLIC {
                     vm.type_error("User-supplied statement class cannot have a public constructor");
                     return Zval::Null;
                 }
@@ -1192,7 +1204,7 @@ fn prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(dbstmt_ce) = dbstmt_ce else {
         return Zval::Null;
     };
-    if ctor_args.is_some() && dbstmt_ce.constructor.is_none() {
+    if ctor_args.is_some() && dbstmt_ce.magic.ctor.is_none() {
         vm.plain_error("User-supplied statement does not accept constructor arguments");
         return Zval::Null;
     }
@@ -1241,7 +1253,7 @@ fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             None
         }
     };
-    if ctor_args.is_some() && base.constructor.is_none() {
+    if ctor_args.is_some() && base.magic.ctor.is_none() {
         vm.plain_error("User-supplied statement does not accept constructor arguments");
         return Zval::Null;
     }
@@ -1265,13 +1277,17 @@ fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mode_is_null = !has_arg(args, 1) || arg(args, 1).is_null();
     if !mode_is_null {
         let mode = crate::vm::ops::to_long(&arg(args, 1).deref());
-        let rest = &args[2.min(args.len())..];
+        let idx = 2.min(args.len());
+        let rest = &mut args[idx..];
         if !setup_fetch_mode(vm, &st, mode, 2, rest) {
             return Zval::Null;
         }
     }
     st.clear_err();
-    let ok = driver.execute(vm, &st);
+    let Some(sd) = st.driver() else {
+        return Zval::Null;
+    };
+    let ok = sd.execute(vm, &st);
     if ok {
         let mut ret = true;
         if !st.executed.get() {
@@ -1585,7 +1601,7 @@ fn fetch_value(vm: &mut Vm, st: &Rc<Stmt>, colno: i64, type_override: Option<i64
     if let Some(t) = over {
         if !dest.is_null() {
             dest = match t {
-                param::INT => vm.to_long_zval(&dest),
+                param::INT => Zval::Long(vm.to_long_cast(&dest)),
                 param::BOOL => Zval::Bool(crate::vm::ops::truthy(&dest)),
                 param::STR => match dest {
                     Zval::Bool(false) => Zval::from("0"),
@@ -1755,13 +1771,13 @@ fn do_fetch(
                 st.in_fetch.set(false);
                 return None;
             };
-            if class.constructor.is_some() && flags & fetch::PROPS_LATE != 0 {
-                let ctor = class.constructor.clone().unwrap();
+            if class.magic.ctor.is_some() && flags & fetch::PROPS_LATE != 0 {
+                let ctor = class.magic.ctor.clone().unwrap();
                 let args: Vec<Zval> = match ctor_args.as_ref().map(|a| a.deref()) {
                     Some(Zval::Arr(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
                     _ => Vec::new(),
                 };
-                vm.call_known_method(&ctor, &o, args);
+                vm.call_method_func(o.clone(), ctor, args);
             }
             ret = Zval::Obj(o);
         }
@@ -1830,7 +1846,6 @@ fn do_fetch(
                             a.set(key, val);
                         }
                         Some(Zval::Arr(existing)) => {
-                            Rc::make_mut(&mut { existing.clone() }).push(val);
                             let mut cur = (*existing).clone();
                             cur.push(val);
                             a.set(key, Zval::arr(cur));
@@ -1867,7 +1882,7 @@ fn do_fetch(
             });
             let props_late = flags & (fetch::PROPS_LATE | fetch::SERIALIZE) != 0;
             if let Some(class) = class {
-                if let Some(ctor) = class.constructor.clone() {
+                if let Some(ctor) = class.magic.ctor.clone() {
                     if !props_late {
                         let o = match &ret {
                             Zval::Obj(o) => o.clone(),
@@ -1877,7 +1892,7 @@ fn do_fetch(
                             Some(Zval::Arr(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
                             _ => Vec::new(),
                         };
-                        vm.call_known_method(&ctor, &o, args);
+                        vm.call_method_func(o.clone(), ctor, args);
                     }
                 }
             }
@@ -2106,7 +2121,7 @@ fn fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(ce) = ce else {
         return Zval::Bool(false);
     };
-    if ctor_args.is_some() && ce.constructor.is_none() {
+    if ctor_args.is_some() && ce.magic.ctor.is_none() {
         vm.arg_value_error(
             2,
             "must be empty when class provided in argument #1 ($class) does not have a constructor",
@@ -2336,7 +2351,7 @@ fn debug_dump_params(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         out.extend_from_slice(format!("param_type={}\n", p.param_type).as_bytes());
         let _ = bytes;
     }
-    vm.write_stdout(&out);
+    vm.echo_bytes(&out);
     Zval::Bool(true)
 }
 
@@ -2498,7 +2513,7 @@ fn setup_fetch_mode_values(
                 );
                 return false;
             }
-            if !vm.is_callable(&rest[0]) {
+            if !vm.is_callable(&rest[0], None) {
                 vm.arg_type_error(argno, "must be a valid callback for the PDO::FETCH_FUNC fetch mode");
                 return false;
             }
@@ -3036,11 +3051,11 @@ pub fn object_properties(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArra
     }
     let stmt_obj = row_of(o)?;
     let st = stmt_of(&stmt_obj)?;
-    let mut out = stmt_obj.props.borrow().clone().into_iter().enumerate().fold(
+    let mut out = stmt_obj.props.borrow().iter().enumerate().fold(
         ZArray::new(),
         |mut acc, (i, v)| {
-            if let Some(info) = stmt_obj.ce().props.get(i) {
-                acc.set(Key::Str(info.name.clone()), v);
+            if let Some(info) = stmt_obj.ce().slots.get(i) {
+                acc.set(Key::Str(info.name.clone()), v.clone());
             }
             acc
         },
@@ -3313,13 +3328,10 @@ pub static PDO_ROW: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-impl PdoStmt for Rc<dyn PdoStmt> {}
-impl PdoDriver for Rc<dyn PdoDriver> {}
 
 fn _unused(vm: &mut Vm) {
     let _ = E::WARNING;
     let _ = vm;
-    let _ = pdo_error_info_slot();
     let _ = iter_data;
     let _ = iter_advance;
 }

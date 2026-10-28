@@ -174,10 +174,6 @@ fn db_this(vm: &mut Vm) -> Option<(crate::object::ZObj, Rc<Db>)> {
     Some((o, db))
 }
 
-fn sqlite_of(db: &Rc<Db>) -> Option<&SqliteDb> {
-    db.driver()?.as_any().downcast_ref::<SqliteDb>()
-}
-
 fn cstr_bytes(p: *const c_char) -> Vec<u8> {
     if p.is_null() {
         Vec::new()
@@ -317,24 +313,7 @@ pub fn open(
     if rc != ffi::SQLITE_OK {
         record_error(&sh, None);
         let (errcode, msg) = sh.err.borrow().clone();
-        let state = sqlstate(rc);
-        let text = format!(
-            "SQLSTATE[{}] [{}] {}",
-            String::from_utf8_lossy(state),
-            errcode,
-            String::from_utf8_lossy(&msg)
-        );
-        let ex = vm.new_exception(b"PDOException", text.as_bytes(), errcode);
-        let mut info = ZArray::new();
-        info.push(Zval::Str(ZStr::from_slice(state)));
-        info.push(Zval::Long(errcode));
-        info.push(Zval::Str(ZStr::new(msg)));
-        crate::vm::errors::set_ex_prop(
-            &ex,
-            crate::vm::errors::EX_ERROR_INFO_PDO,
-            Zval::arr(info),
-        );
-        vm.throw(ex);
+        pdo::throw_pdo_exception(vm, sqlstate(rc), errcode, &msg);
         unsafe { ffi::sqlite3_close_v2(handle) };
         sh.db.set(std::ptr::null_mut());
         return false;
@@ -560,7 +539,7 @@ fn long_attr(vm: &mut Vm, v: &Zval) -> Option<i64> {
         Zval::Long(l) => Some(l),
         Zval::Bool(b) => Some(b as i64),
         Zval::Str(s) => {
-            if crate::vm::ops::is_numeric_str(s, false).is_some() {
+            if crate::vm::ops::is_numeric_str(s.as_bytes(), false).is_some() {
                 Some(to_long(&v.deref()))
             } else {
                 vm.type_error(format!(
@@ -606,16 +585,18 @@ impl SqliteStmt {
             let ty = p.param_type & 0xff;
             let ok = match ty {
                 pdo::param::STMT => return false,
-                pdo::param::NULL => unsafe { ffi::sqlite3_bind_null(stmt, number) } == ffi::SQLITE_OK,
+                pdo::param::NULL => {
+                    (unsafe { ffi::sqlite3_bind_null(stmt, number) }) == ffi::SQLITE_OK
+                }
                 pdo::param::INT | pdo::param::BOOL => {
                     if target.is_null() {
-                        unsafe { ffi::sqlite3_bind_null(stmt, number) } == ffi::SQLITE_OK
+                        (unsafe { ffi::sqlite3_bind_null(stmt, number) }) == ffi::SQLITE_OK
                     } else {
                         let n = to_long(&target);
                         if let Zval::Ref(r) = &value {
                             r.set(Zval::Long(n));
                         }
-                        unsafe { ffi::sqlite3_bind_int64(stmt, number, n) } == ffi::SQLITE_OK
+                        (unsafe { ffi::sqlite3_bind_int64(stmt, number, n) }) == ffi::SQLITE_OK
                     }
                 }
                 pdo::param::LOB => {
@@ -632,7 +613,7 @@ impl SqliteStmt {
                                 if let Zval::Ref(r) = &value {
                                     r.set(Zval::Str(ZStr::new(data.clone())));
                                 }
-                                unsafe {
+                                (unsafe {
                                     ffi::sqlite3_bind_blob(
                                         stmt,
                                         number,
@@ -640,7 +621,7 @@ impl SqliteStmt {
                                         data.len() as c_int,
                                         ffi::SQLITE_TRANSIENT(),
                                     )
-                                } == ffi::SQLITE_OK
+                                }) == ffi::SQLITE_OK
                             }
                             None => {
                                 pdo::raise_impl_error(
@@ -653,7 +634,7 @@ impl SqliteStmt {
                             }
                         }
                     } else if target.is_null() {
-                        unsafe { ffi::sqlite3_bind_null(stmt, number) } == ffi::SQLITE_OK
+                        (unsafe { ffi::sqlite3_bind_null(stmt, number) }) == ffi::SQLITE_OK
                     } else {
                         let Some(s) = vm.to_zstr(&target) else {
                             return false;
@@ -661,7 +642,7 @@ impl SqliteStmt {
                         if let Zval::Ref(r) = &value {
                             r.set(Zval::Str(s.clone()));
                         }
-                        unsafe {
+                        (unsafe {
                             ffi::sqlite3_bind_blob(
                                 stmt,
                                 number,
@@ -669,12 +650,12 @@ impl SqliteStmt {
                                 s.as_bytes().len() as c_int,
                                 ffi::SQLITE_TRANSIENT(),
                             )
-                        } == ffi::SQLITE_OK
+                        }) == ffi::SQLITE_OK
                     }
                 }
                 _ => {
                     if target.is_null() {
-                        unsafe { ffi::sqlite3_bind_null(stmt, number) } == ffi::SQLITE_OK
+                        (unsafe { ffi::sqlite3_bind_null(stmt, number) }) == ffi::SQLITE_OK
                     } else {
                         let Some(s) = vm.to_zstr(&target) else {
                             return false;
@@ -682,7 +663,7 @@ impl SqliteStmt {
                         if let Zval::Ref(r) = &value {
                             r.set(Zval::Str(s.clone()));
                         }
-                        unsafe {
+                        (unsafe {
                             ffi::sqlite3_bind_text(
                                 stmt,
                                 number,
@@ -690,7 +671,7 @@ impl SqliteStmt {
                                 s.as_bytes().len() as c_int,
                                 ffi::SQLITE_TRANSIENT(),
                             )
-                        } == ffi::SQLITE_OK
+                        }) == ffi::SQLITE_OK
                     }
                 }
             };
@@ -817,7 +798,7 @@ impl PdoStmt for SqliteStmt {
     }
 
     fn column_count(&self) -> i64 {
-        unsafe { ffi::sqlite3_column_count(self.stmt.get()) } as i64
+        (unsafe { ffi::sqlite3_column_count(self.stmt.get()) }) as i64
     }
 
     fn row_count(&self) -> i64 {
@@ -925,7 +906,7 @@ impl PdoStmt for SqliteStmt {
             return false;
         }
         let h = self.stmt.get();
-        h.is_null() || unsafe { sqlite3_stmt_explain(h, mode as c_int) } == ffi::SQLITE_OK
+        h.is_null() || (unsafe { sqlite3_stmt_explain(h, mode as c_int) }) == ffi::SQLITE_OK
     }
 }
 
@@ -1124,11 +1105,10 @@ extern "C" fn authorizer_cb(
     a3: *const c_char,
     a4: *const c_char,
 ) -> c_int {
-    let sh = arg as *const SqliteDb;
-    if sh.is_null() {
+    if arg.is_null() {
         return ffi::SQLITE_OK;
     }
-    let _g = unsafe { &*sh };
+    let sh = unsafe { &*(arg as *const SqliteDb) };
     let cb = sh.authorizer.borrow().clone();
     let Some(cb) = cb else {
         return ffi::SQLITE_OK;
@@ -1196,30 +1176,28 @@ extern "C" fn authorizer_cb(
 }
 
 fn open_basedir_set_opt() -> bool {
-    with_vm(open_basedir_set).unwrap_or(false)
+    with_vm(|vm| open_basedir_set(vm)).unwrap_or(false)
 }
 
 // ---- Pdo\Sqlite and PDO::sqlite* methods -------------------------------------
 
 fn sqlite_this(vm: &mut Vm) -> Option<(Rc<Db>, Rc<SqliteDb>)> {
     let (o, db) = db_this(vm)?;
-    let Some(_) = db.driver.borrow().as_ref() else {
+    if db.driver.borrow().is_none() {
         vm.throw_error(
             "Error",
             format!("{} object is uninitialized", o.ce().name.to_string_lossy()),
         );
         return None;
-    };
+    }
     let sh = sqlite_handle(&db)?;
     Some((db, sh))
 }
 
 fn sqlite_handle(db: &Rc<Db>) -> Option<Rc<SqliteDb>> {
     let d = db.driver()?;
-    let start = d.as_any() as *const dyn Any as *const ();
-    let _ = start;
-    // `SqliteDb` is the driver's sole state: recover it through the driver's
-    // own weak self-reference so callers get an owned handle.
+    // the driver's sole state: recover an owned handle through its own weak
+    // self-reference (the UDF trampolines need the Rc)
     let sh = d.as_any().downcast_ref::<SqliteDb>()?;
     sh.self_ref.borrow().upgrade()
 }
