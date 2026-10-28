@@ -702,12 +702,11 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
         }
         ExprKind::Print(a) => prefix(s, a, "print ", 60, 61, prio, ind),
         ExprKind::Exit(a) => {
-            push(s, "exit");
+            push(s, "\\exit(");
             if let Some(a) = a {
-                s.push(b'(');
                 ex(s, a, 0, ind);
-                s.push(b')');
             }
+            s.push(b')');
         }
         ExprKind::Throw(a) => {
             push(s, "throw ");

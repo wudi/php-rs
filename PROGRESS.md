@@ -78,3 +78,15 @@
   - `gc/gc_009.phpt`
   - `gc/gc_041.phpt`
 
+## Fix 4: AST export of exit/die expressions
+- Root cause:
+  - In PHP 8.4+, `exit` and `die` are parsed as calls to fully-qualified `\exit()`. In AST export (`export_assert` / `zend_ast_export`), `exit` expressions must format as `\exit(...)` (or `\exit()` when parameterless) rather than `exit` or `exit(...)`.
+- Files changed:
+  - `crates/php-engine/src/compile/export.rs`: format `ExprKind::Exit` as `\exit(...)`.
+- Tests unblocked / fixed:
+  - `exit/ast_print_assert_die_const.phpt`
+  - `exit/ast_print_assert_die_function.phpt`
+  - `exit/ast_print_assert_exit_const.phpt`
+  - `exit/ast_print_assert_exit_function.phpt`
+
+
