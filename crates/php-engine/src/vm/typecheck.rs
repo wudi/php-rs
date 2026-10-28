@@ -448,7 +448,7 @@ impl Vm {
                 let need = self.type_display(t, func, fi);
                 self.type_error(format!(
                     "{}(): Return value must be of type {need}, {} returned",
-                    super::errors::func_display_name(func),
+                    super::errors::func_full_display_name(func),
                     v.value_name()
                 ));
                 None
@@ -486,14 +486,12 @@ impl Vm {
             Ok(v) => Some(v),
             Err(v) => {
                 if self.exception.is_none() {
-                    let sn = decl.name.to_vec();
-                    let pn = decl.parent.as_ref().map(|p| p.name.to_vec());
                     self.type_error(format!(
                         "Cannot assign {} to property {}::${} of type {}",
                         v.value_name(),
                         decl.name.c_str(),
                         info.name.to_string_lossy(),
-                        t.to_string_resolved(Some(&sn), pn.as_deref(), None, false)
+                        t.to_string_plain()
                     ));
                 }
                 None

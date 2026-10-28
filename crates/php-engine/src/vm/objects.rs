@@ -1589,7 +1589,7 @@ impl Vm {
 
     pub(crate) fn method_access_error(&mut self, f: &Func, scope: Option<&Rc<ClassEntry>>) {
         let from = match scope {
-            Some(s) => format!("scope {}", s.name.to_string_lossy()),
+            Some(s) => format!("scope {}", s.name.c_str()),
             None => "global scope".to_string(),
         };
         let vis = visibility_str(f.flags);

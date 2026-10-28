@@ -160,3 +160,27 @@
   - `attributes/constants/constant_redefined_removal.phpt`
   - `bug29890.phpt`
 
+## Fix 9: Anonymous class method and type display name formatting
+- Root cause:
+  - In Zend, `get_active_function_or_method_name()` concatenates raw `scope->name` with `"::"` and the method name. Because anonymous class names carry a NUL byte separating the display name from file path (`"class@anonymous\0file:line"`), C's `%s` printf formatting terminates at the NUL byte, resulting in `"class@anonymous"` for active method names in argument type errors.
+  - Return type errors in Zend use `"%s%s%s(): Return value..."` with separate scope name, separator, and function name operands, preserving `"class@anonymous::method()"`.
+  - Type declarations containing anonymous classes or `self`/`parent` in property type error messages use `zend_type_to_string` with `scope = NULL` (`t.to_string_plain()`), preserving declared `self` rather than resolving to the full class name.
+  - Class names in function declarations (`zend_get_function_declaration`) and inheritance/scope error messages truncate at NUL byte via `.c_str()`.
+- Files changed:
+  - `crates/php-engine/src/types.rs`: truncate class names in resolved and plain type strings at NUL byte.
+  - `crates/php-engine/src/builtins/signature.rs`: use `c_str()` in `zend_get_function_declaration`.
+  - `crates/php-engine/src/vm/errors.rs`: implement `func_display_name` stopping at NUL for active method names and `func_full_display_name` for return errors; use `c_str()` in `__toString()` handler error.
+  - `crates/php-engine/src/vm/typecheck.rs`: use `t.to_string_plain()` for property assign type error; use `func_full_display_name` for return type error.
+  - `crates/php-engine/src/vm/calls.rs`: use `c_str()` in deprecated callable and constructor call errors.
+  - `crates/php-engine/src/vm/classes.rs`: use `c_str()` in trait and method compatibility error diagnostics.
+  - `crates/php-engine/src/vm/mod.rs`: use `c_str()` in destructor scope error diagnostic.
+  - `crates/php-engine/src/vm/objects.rs`: use `c_str()` in method access error diagnostic.
+- Tests unblocked / fixed:
+  - `gh19304.phpt`
+  - `object_types/return_type_in_class.phpt`
+  - `object_types/return_type_inheritance_in_class.phpt`
+  - `object_types/return_type_inheritance_in_interface.phpt`
+  - `record_errors_001.phpt`
+  - `type_declarations/union_types/anonymous_class.phpt`
+
+

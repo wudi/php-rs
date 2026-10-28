@@ -226,7 +226,7 @@ fn type_text(t: &TypeDecl, scope: Option<u32>) -> String {
 pub fn declaration(_vm: &mut Vm, f: &Func) -> String {
     let mut s = String::new();
     if let Some(id) = f.scope {
-        s.push_str(&crate::class::class_by_id(id).name.to_string_lossy());
+        s.push_str(&crate::class::class_by_id(id).name.c_str());
         s.push_str("::");
     }
     s.push_str(&f.name.to_string_lossy());

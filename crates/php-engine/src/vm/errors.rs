@@ -805,7 +805,7 @@ impl Vm {
                     let msg = format!(
                         "Uncaught {} in exception handling during call to {}::__toString()",
                         inner.class_name().c_str(),
-                        ce.name.to_string_lossy()
+                        ce.name.c_str()
                     );
                     let mut out = b"\nFatal error: ".to_vec();
                     out.extend_from_slice(msg.as_bytes());
@@ -861,12 +861,27 @@ impl Vm {
     }
 }
 
-/// Display name for messages: "Class::method" or "func".
+/// Display name for messages: "Class::method" or "func", matching Zend's %s on get_active_function_or_method_name.
 pub fn func_display_name(f: &crate::func::Func) -> String {
+    match f.scope {
+        Some(id) => {
+            let decl = crate::class::class_by_id(id);
+            if decl.name.contains(&0) {
+                decl.name.c_str()
+            } else {
+                format!("{}::{}", decl.name.c_str(), f.name.to_string_lossy())
+            }
+        }
+        None => f.name.to_string_lossy(),
+    }
+}
+
+/// Full display name for return type errors ("%s%s%s(): Return value...").
+pub fn func_full_display_name(f: &crate::func::Func) -> String {
     match f.scope {
         Some(id) => format!(
             "{}::{}",
-            crate::class::class_by_id(id).name.to_string_lossy(),
+            crate::class::class_by_id(id).name.c_str(),
             f.name.to_string_lossy()
         ),
         None => f.name.to_string_lossy(),

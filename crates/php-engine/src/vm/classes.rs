@@ -1098,7 +1098,7 @@ impl Vm {
                 };
                 if !t.is_trait() {
                     self.link_error(
-                        format!("Class {} is not a trait, Only traits may be used in 'as' and 'insteadof' statements", t.name.to_string_lossy()),
+                        format!("Class {} is not a trait, Only traits may be used in 'as' and 'insteadof' statements", t.name.c_str()),
                         decl,
                     );
                     return None;
@@ -1107,8 +1107,8 @@ impl Vm {
                     self.link_error(
                         format!(
                             "Required Trait {} wasn't added to {}",
-                            t.name.to_string_lossy(),
-                            decl.name.to_string_lossy()
+                            t.name.c_str(),
+                            decl.name.c_str()
                         ),
                         decl,
                     );
@@ -1126,8 +1126,8 @@ impl Vm {
                         self.link_error(
                             format!(
                                 "Required Trait {} wasn't added to {}",
-                                x.name.to_string_lossy(),
-                                decl.name.to_string_lossy()
+                                x.name.c_str(),
+                                decl.name.c_str()
                             ),
                             decl,
                         );
@@ -1188,14 +1188,14 @@ impl Vm {
                                 if existing.trait_scope != Some(t.id) && !existing.is_abstract() {
                                     let et = existing
                                         .trait_scope
-                                        .map(|x| class_by_id(x).name.to_string_lossy())
+                                        .map(|x| class_by_id(x).name.c_str())
                                         .unwrap_or_default();
                                     self.link_error(
                                         format!(
                                             "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
-                                            t.name.to_string_lossy(),
+                                            t.name.c_str(),
                                             al.to_string_lossy(),
-                                            decl.name.to_string_lossy(),
+                                            decl.name.c_str(),
                                             al.to_string_lossy(),
                                             et,
                                             al.to_string_lossy()
@@ -1252,14 +1252,14 @@ impl Vm {
                     {
                         let et = existing
                             .trait_scope
-                            .map(|x| class_by_id(x).name.to_string_lossy())
+                            .map(|x| class_by_id(x).name.c_str())
                             .unwrap_or_default();
                         self.link_error(
                             format!(
                                 "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
-                                t.name.to_string_lossy(),
+                                t.name.c_str(),
                                 f.name.to_string_lossy(),
-                                decl.name.to_string_lossy(),
+                                decl.name.c_str(),
                                 f.name.to_string_lossy(),
                                 et,
                                 f.name.to_string_lossy()
@@ -1372,7 +1372,7 @@ impl Vm {
                         super::objects::visibility_str(parent.flags),
                         parent
                             .scope
-                            .map(|s| class_by_id(s).name.to_string_lossy())
+                            .map(|s| class_by_id(s).name.c_str())
                             .unwrap_or_default(),
                         if parent.flags & acc::PUBLIC != 0 {
                             ""
@@ -1509,7 +1509,7 @@ impl Vm {
                                         self.type_error(format!(
                                             "Cannot assign {} to property {}::${} of type {}",
                                             bad.value_name(),
-                                            scope.name.to_string_lossy(),
+                                            scope.name.c_str(),
                                             info.name.to_string_lossy(),
                                             t.to_string_plain()
                                         ));
@@ -1578,7 +1578,7 @@ impl Vm {
         };
         let mut msg = format!(
             "Constant {}::{} is deprecated",
-            class_by_id(c.ce).name.to_string_lossy(),
+            class_by_id(c.ce).name.c_str(),
             String::from_utf8_lossy(name)
         );
         if !since.is_empty() {

@@ -106,14 +106,16 @@ impl TypeDecl {
             let lc = n.to_ascii_lowercase();
             if lc.as_bytes() == b"self" {
                 if let Some(s) = self_name {
-                    return String::from_utf8_lossy(s).into_owned();
+                    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                    return String::from_utf8_lossy(&s[..end]).into_owned();
                 }
             } else if lc.as_bytes() == b"parent" {
                 if let Some(s) = parent_name {
-                    return String::from_utf8_lossy(s).into_owned();
+                    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                    return String::from_utf8_lossy(&s[..end]).into_owned();
                 }
             }
-            n.to_string_lossy()
+            n.c_str()
         };
         let mut parts: Vec<String> = Vec::new();
         for c in &self.classes {

@@ -1802,7 +1802,7 @@ impl Vm {
             };
             if !ok {
                 let from = match &scope {
-                    Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                    Some(s) => format!("scope {}", s.name.c_str()),
                     None => "global scope".into(),
                 };
                 self.plain_error(format!("Call to {vis} {name}::__destruct() from {from}"));

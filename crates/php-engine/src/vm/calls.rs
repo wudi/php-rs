@@ -247,7 +247,7 @@ impl Vm {
                                 crate::vm::E::DEPRECATED,
                                 format!(
                                     "Callables of the form [\"{}\", \"{}\"] are deprecated",
-                                    ce.name.to_string_lossy(),
+                                    ce.name.c_str(),
                                     mname.to_string_lossy()
                                 ),
                             );
@@ -607,7 +607,7 @@ impl Vm {
                     };
                     if !ok {
                         let from = match &scope {
-                            Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                            Some(s) => format!("scope {}", s.name.c_str()),
                             None => "global scope".into(),
                         };
                         self.plain_error(format!(
@@ -1985,7 +1985,7 @@ impl Vm {
                                         crate::vm::E::DEPRECATED,
                                         format!(
                                             "Callables of the form [\"{}\", \"{}\"] are deprecated",
-                                            ce.name.to_string_lossy(),
+                                            ce.name.c_str(),
                                             m.to_string_lossy()
                                         ),
                                     );
@@ -2096,7 +2096,7 @@ impl Vm {
                 crate::vm::E::DEPRECATED,
                 format!(
                     "Callables of the form [\"{}\", \"{}\"] are deprecated",
-                    ce.name.to_string_lossy(),
+                    ce.name.c_str(),
                     String::from_utf8_lossy(m)
                 ),
             );
