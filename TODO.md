@@ -83,91 +83,22 @@ for more than one extension.
 11. **Timeout policy for large suites**: the interpreter is ~20× slower than Zend, and
     `tests/run.sh` already needed 30 s. Recording a per-suite timeout in AGENTS.md beats
     rediscovering a false FAIL.
-12. **`cargo test` does not run the PHP corpus.** See "PHP corpus as Rust tests" below.
+12. **`cargo test` does not run the PHP corpus.** Conversion attempted and paused — see
+    "PHP corpus as Rust tests — paused" below; read it before restarting that work.
 
-## PHP corpus as Rust tests (design)
+## PHP corpus as Rust tests — paused (2026-10-28)
 
-Goal: `cargo test` becomes the single gate. Each PHP test case is a real Rust `#[test]`
-function you can filter (`cargo test -- sqlite3_01`), run in parallel, and read a failure
-from — instead of a Python runner that shells out to two interpreters per case.
+Attempted and stopped the same day: the conversion itself worked, but converting the rest
+of the corpus (21,997 `.phpt`) is more work than the payoff justifies right now. What was
+proven lives on branch `worktree-agent-phpt-harness` (17 commits, HEAD `cd94481`): a
+generator (`crates/phpt-gen`), a parser/EXPECTF translator (`crates/php-phpt`), an
+in-process runner (`crates/php-testkit`), 517 `tests/cases` and 3411 `Zend/tests` cases
+turned into checked-in `#[test]` fns, and a coverage manifest under `tests/gen/`. Resume:
 
-Scale: **21,997** `.phpt` files in php-src (27.8 MB, avg 1.3 KB), plus 507 plain `.php`
-files in `tests/cases/**` (513 KB).
+    git worktree add .claude/worktrees/phpt-gen worktree-agent-phpt-harness
 
-This is a **conversion**, not a new runner. The `.phpt` files are build-time input to a
-generator; the artefacts are checked-in `.rs` files containing ordinary `#[test]`
-functions. Afterwards nothing depends on the php-src `.phpt` corpus: there is no `.phpt`
-file and no PHPT parser at test time, and re-running the generator is only how newly
-passing cases get absorbed.
-
-Decisions, and why:
-
-- **No `libtest-mimic`, no data-driven runtime harness.** Generated `#[test]` fns get
-  filters, `--list`, `--test-threads` and nextest compatibility from the default harness
-  for free. Two smaller moving parts instead of one runtime interpreter.
-- **The generator owns all PHPT knowledge** (`cargo run -p xtask -- gen-phpt`): section
-  parsing, `--SKIPIF--`, `--INI--`, `--ENV--`, `--CLEAN--`, `--EXTENSIONS--`, and the
-  `--EXPECTF--`/`--EXPECTREGEX--` translation, all ported from `scripts/phpt.py` — that
-  parser already reproduces `run-tests.php` and must not be re-derived. **The EXPECTF
-  translation runs at generation time**, so the generated literal is already the final
-  matcher:
-
-  ```rust
-  #[test]
-  fn ext_sqlite3_tests_sqlite3_01() {
-      php_testkit::run("<?php $db = new SQLite3(':memory:'); …", php_testkit::Expect::Exact("…"));
-  }
-  ```
-
-- **Skips are resolved at generation time**, not at test time: an unavailable
-  `--EXTENSIONS--` or a `--SKIPIF--` returning "skip" is emitted as
-  `#[ignore = "<SKIPIF reason>"]`, so `cargo test` reports it honestly. A case is never
-  silently dropped.
-- **Execution is in-process** (`crates/php-testkit`): one `php_engine::Vm` per test,
-  merged stdout+stderr captured from the VM's own buffer (the `--run` path php-cli uses),
-  a fresh temp cwd per test, thread state reset between tests. This is the point: 5331
-  Zend cases currently cost 10,662 process spawns. A few cases must not share the test
-  process (a C library that segfaults, `memory_limit` exhaustion, `max_execution_time`,
-  stack overflow, `pcntl_fork`, sockets); those are marked at generation time and emitted
-  as tests that call `run_bin` against the `php-rs` binary.
-- **Only the currently-passing surface is converted** (`scripts/phpt.py` verdict `passed`,
-  i.e. php-rs output == reference output). `failed`, `skipped` and `stale` stay in the
-  corpus: for `stale` php-rs ≠ reference, so it is not passing under our criterion. Each
-  exclusion is data, counted per suite, never silently dropped.
-- **Expectations are frozen at generation time**, so `cargo test` needs neither a `php`
-  binary nor the php-src checkout. For `tests/cases/**` the files carry no expectation at
-  all (today `tests/run.sh` diffs them against the live reference), so the generator runs
-  `REF_PHP -n` once and inlines the merged output. The reference version that produced the
-  checked-in expectations is recorded, and the generator refuses to rewrite them against a
-  different reference binary without an explicit flag. Regenerating against the same corpus
-  and reference must be a byte-identical no-op.
-- **Cross-check the translator**: feed all 21,997 expectation blocks through both the
-  Rust generator and `scripts/phpt.py` and assert byte-identical regexes. Two subtly
-  different translators is the one failure mode this migration must not introduce.
-- **Nondeterminism becomes data**: `tests/phpt/nondeterministic.txt`, one `<path> <reason>`
-  per line (`time()`, `uniqid()`, PID, rusage, ephemeral port), consumed by the generator
-  to exclude the case with its reason. That list exists today only as prose in AGENTS.md.
-- **Layout**: all generated targets are **checked into git and self-contained** —
-  `tests/cases/**` as one target, the php-src corpus as one target per top-level suite
-  (`tests/gen/ext_sqlite3.rs`, `tests/gen/Zend.rs`, …), so suites compile in parallel and
-  touching one rebuilds only that target. The converting run is the only time `PHP_SRC` is
-  read. Costs to watch and record: checked-in size, rustc time per target.
-- **Corpus location**: `PHP_SRC` (default `/Users/eagle/Sourcecode/php-src`), generator
-  only. `--EXTENSIONS--` is checked against the reference's `php -n -m`, as phpt.py does.
-
-Phases:
-
-- **A.** Generator + `php_testkit` + the 507 `tests/cases` as checked-in real `#[test]`
-  targets. `cargo test` then covers them with no `php` binary present.
-- **B.** `Zend/tests` (5331) through the corpus path, ratcheted at the measured
-  3429 passed / 1232 failed / 120 skipped / 549 stale.
-- **C.** All 21,997, then measure wall time and compile time (target: test wall time under
-  a minute on a warm build).
-
-Non-goal: replacing `scripts/phpt.py`. It stays the authority for *live* differential
-runs (`tests/run.sh` included); the Rust tests compare against a frozen expectation, so a
-disagreement between the two is a signal to regenerate, and a `.phpt` whose expectation the
-reference itself contradicts stays `stale` in phpt.py's verdicts, not a Rust failure.
+Until then `.phpt` suites stay the coverage oracle (`scripts/phpt.py`) and the gate that
+would have required converting them is not in force.
 
 ## P1 — extensions whose library is installed and whose oracle runs locally
 
