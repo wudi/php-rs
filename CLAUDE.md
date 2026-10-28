@@ -120,6 +120,27 @@ a subagent — must fix any warning it introduces before the work is reported do
 - Prove no behavior change: `cargo test` and `REF_PHP=/opt/homebrew/bin/php tests/run.sh`
   must not regress (record the counts before your change; after, counts may only improve).
 
+## PHP corpus → `#[test]` gate (required)
+
+The php-src `.phpt` corpus is our **alignment baseline, not the deliverable**. A behavior is
+not done when its `.phpt` cases pass; it is done when those cases also exist as checked-in
+Rust `#[test]` functions and `cargo test` covers them with no `php` binary and no php-src
+checkout present.
+
+- Conversion is by generator, never by hand: it parses the `.phpt`, resolves
+  `--SKIPIF--`/`--EXTENSIONS--`/`--INI--`/`--ENV--`/`--CLEAN--`, translates `--EXPECTF--`
+  into the final matcher, and emits ordinary `#[test]` fns. Do not hand-edit generated test
+  files; fix the generator and regenerate. See "PHP corpus as Rust tests" in `TODO.md` for
+  the command and layout.
+- Coverage must be **at least** the `.phpt` coverage: every case of a suite is either
+  converted or listed, with a reason class, in the checked-in coverage manifest. Sampling a
+  suite is a regression. Excluded-for-now is fine and expected; silently dropped is not.
+- Regeneration against the same corpus and reference binary must be a byte-identical no-op,
+  so the checked-in manifest diff shows exactly which cases became covered.
+- `scripts/phpt.py` and `tests/run.sh` remain the *live* differential authority (they compare
+  against the real reference). The Rust tests compare against expectations frozen at
+  conversion time; when the two disagree, regenerate — do not edit the expectations.
+
 ## Generated tables (`mb_tables.rs`)
 
 `crates/php-engine/src/builtins/mb_tables.rs` is generated. **Do not hand-edit it**; edit
