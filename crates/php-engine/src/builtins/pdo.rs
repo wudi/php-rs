@@ -3274,10 +3274,12 @@ pub fn ctor_refusal(vm: &mut Vm, ce: &Rc<ClassEntry>) -> bool {
     true
 }
 
-/// `zend_objects_not_comparable` for PDOStatement.
+/// `zend_objects_not_comparable`: PDO, PDOStatement and PDORow all install it.
 pub fn not_comparable(o: &ZObj) -> bool {
     let lc = o.ce().lcname.as_bytes();
-    lc == b"pdostatement" || o.ce().is_subclass_of_name(b"pdostatement")
+    [b"pdo".as_slice(), b"pdostatement", b"pdorow"]
+        .iter()
+        .any(|n| lc == *n || o.ce().is_subclass_of_name(n))
 }
 
 // ---- GC ----------------------------------------------------------------------

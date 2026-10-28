@@ -549,8 +549,7 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
             if x.ce().lcname.as_bytes() == b"closure" {
                 return Some(if ZObj::ptr_eq(x, y) { 0 } else { 1 });
             }
-            // zend_objects_not_comparable: Socket / AddressInfo are never
-            // equal; PDOStatement has no compare handler
+            // zend_objects_not_comparable: Socket / AddressInfo / PDO objects
             let lc = x.ce().lcname.as_bytes();
             if lc == b"socket" || lc == b"addressinfo" || super::pdo::not_comparable(x) {
                 return Some(1);

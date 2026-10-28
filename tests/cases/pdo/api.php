@@ -27,3 +27,7 @@ var_dump($s->getColumnMeta(0)["name"]);
 $d->setAttribute(PDO::ATTR_CASE, PDO::CASE_LOWER);
 $s = $d->query("SELECT id AS IDENT FROM t");
 var_dump($s->fetch());
+var_dump($d == $d, $d == new PDO("sqlite::memory:"));
+$s1 = $d->prepare("SELECT 1");
+$s2 = $d->prepare("SELECT 1");
+var_dump($s1 == $s2, $s1 == $s1, $s1 <=> $s1);
