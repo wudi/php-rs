@@ -113,6 +113,7 @@ fn real_usage() -> usize {
 pub fn calibrate() {
     BASE.store(usage_raw(), Relaxed);
     BASE_REAL.store(real_raw(), Relaxed);
+    FREE_PAGES.store(CHUNK_PAGES.saturating_sub(pages_for(REF_BASE)), Relaxed);
     PEAK.store(usage(), Relaxed);
     REAL_PEAK.store(real_usage(), Relaxed);
 }
