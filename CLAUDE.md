@@ -47,6 +47,14 @@ a case when the reference PHP lacks that extension. To check one differential
 case, compare `target/release/php-rs --run x.php` with `php -n x.php` directly. Formatting uses
 `rustfmt.toml` (edition 2024).
 
+**Scratch files are per-agent.** Never use a fixed path like `/tmp/t.php` or `/tmp/p1.php` —
+parallel agents overwrite each other's probes and report invented results (seen: openssl and
+sqlite3 agents clobbering `/tmp/p1.php`). Use a directory unique to you:
+
+```bash
+S=$(mktemp -d /tmp/php-rs-XXXXXX)   # one per agent/session, reused for its probes
+```
+
 ## Architecture
 
 The pipeline is lexer → parser → AST → compiler → bytecode → VM. Each stage is its own
@@ -78,6 +86,23 @@ Cross-cutting details:
 - To add or correct behavior, add a focused `tests/cases/<area>/*.php` differential case. For
   php-src regressions, retain the extracted case under `tests/cases/php_src_lang/` and run the
   original `.phpt` against the local source tree as well.
+
+## Reuse before writing (required)
+
+Prefer, in this order: **standard library > an existing crate > hand-written code.** Take the
+first option that fully works:
+
+- Crypto, hashing, compression, encoding (base64/hex/percent), big integers, URL parsing, XML,
+  SQLite, ZIP — these **must** come from a standard-library facility or an established crate.
+  Never hand-write AES/RSA/SHA, BWT/Huffman, a DEFLATE codec, a TIFF parser, or an arithmetic
+  coder; a subtle divergence there is invisible and unfixable.
+- Reuse an in-repo helper/pattern (`builtins/*.rs` neighbours, `scripts/`) before adding a new
+  abstraction, wrapper, option, or config knob nobody asked for.
+- Add a dependency only when it replaces real work; never carry an unused one. If a crate cannot
+  reproduce the reference's behavior, prove that with evidence before writing your own — and note
+  the divergence in the report.
+- Library output still has to match `/opt/homebrew/bin/php` byte for byte: choosing the same
+  library build as the reference (e.g. OpenSSL, libzip, libxml2) is usually what buys parity.
 
 ## Zero-warning gate (required)
 

@@ -1835,7 +1835,10 @@ fn rp_default_available(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn no_parameter_default(vm: &mut Vm) -> bool {
     let f = get_func(&this(vm));
     let Some(f) = f else { return true };
-    let has = with_param(vm, |p| p.default.is_some()).unwrap_or(false);
+    let has = with_param(vm, |p| {
+        p.default.is_some() && !crate::builtins::zpp_unknown_default(p)
+    })
+    .unwrap_or(false);
     if f.is_user() {
         return !has;
     }

@@ -211,10 +211,62 @@ fn build_uriparser() {
     b.warnings(false).opt_level(2).compile("uriparser");
 }
 
+/// php-src's ext/xml/compat.c (the expat-compatible layer over libxml2),
+/// compiled verbatim against the system libxml2 the reference PHP links.
+fn build_xml() {
+    let dir = Path::new("third_party/xml");
+    let inc = xml_include_dir();
+    let mut b = cc::Build::new();
+    b.include(dir);
+    b.include(&inc);
+    b.flag_if_supported("-Wno-deprecated-declarations");
+    b.file(dir.join("compat.c"));
+    println!("cargo:rerun-if-changed={}", dir.join("compat.c").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("xml_compat.h").display()
+    );
+    b.warnings(false).opt_level(2).compile("php_xml");
+    println!("cargo:rustc-link-lib=xml2");
+}
+
+/// Where `<libxml/parser.h>` lives. macOS keeps libxml2 inside the SDK, so ask
+/// the compiler for its default search list; LINUX_LIBXML_INCLUDE overrides.
+fn xml_include_dir() -> String {
+    if let Ok(p) = std::env::var("LINUX_LIBXML_INCLUDE") {
+        return p;
+    }
+    // macOS: the SDK headers must win over a stale /usr/local/include/libxml2,
+    // because the binary links the system dylib they describe.
+    for p in ["/usr/include/libxml2", "/opt/homebrew/include/libxml2"] {
+        if Path::new(p).join("libxml/parser.h").exists() {
+            return p.to_string();
+        }
+    }
+    // macOS: the SDK path `cc` uses; the .tbd lives beside it.
+    let out = std::process::Command::new("xcrun")
+        .args(["--show-sdk-path"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    if let Some(sdk) = out {
+        let inc = format!("{sdk}/usr/include/libxml2");
+        if Path::new(&inc).join("libxml/parser.h").exists() {
+            // No `rustc-link-search` for the SDK lib dir: /usr/lib is a default
+            // search path, and adding it flips -lcurl/-lxml2 onto the older
+            // system dylibs instead of the Homebrew ones the rest of the build uses.
+            return inc;
+        }
+    }
+    "/usr/include/libxml2".into()
+}
+
 fn main() {
     build_timelib();
     build_lexbor();
     build_uriparser();
+    build_xml();
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
     if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
         println!("cargo:rustc-link-lib=resolv");

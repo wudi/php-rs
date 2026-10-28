@@ -17,11 +17,13 @@ pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
 pub mod exec;
+pub mod exif;
 pub mod fiber;
 pub mod filter;
 pub mod filters;
 pub mod fs;
 pub mod funcs;
+pub mod gmp;
 pub mod hash;
 pub mod hashext;
 pub mod highlight;
@@ -45,6 +47,7 @@ pub mod pcntl;
 pub mod pcre;
 pub mod phonetic;
 pub mod posix;
+pub mod random;
 pub mod reflection;
 pub mod scanf;
 pub mod serialize;
@@ -71,6 +74,7 @@ pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
+pub mod xml;
 pub mod zip;
 pub mod zlib;
 pub mod zlib_ob;
@@ -157,6 +161,9 @@ pub struct ExtState {
     pub unser_level: u32,
     pub unser_data: Option<Rc<std::cell::RefCell<serialize::UnserState>>>,
     pub mt_seeded: bool,
+    /// `RANDOM_G(combined_lcg)`: the two `int32_t` words behind `lcg_value()`
+    pub combined_lcg: [i32; 2],
+    pub combined_lcg_seeded: bool,
     /// running fibers, outermost first (`EG(active_fiber)` chain)
     pub fiber_chain: Vec<ZObj>,
     /// the error_reporting INI value (unaffected by `@`)
@@ -229,6 +236,8 @@ pub struct ExtState {
     /// `EG(modified_ini_directives)`: the directives a runtime ini_set changed,
     /// with the value it had before it
     pub ini_modified_runtime: Vec<(ZStr, ZStr)>,
+    /// `GMPG(random_state)`: ext/gmp's own MT19937 stream
+    pub gmp_rand: gmp::RandState,
 }
 
 impl Default for ExtState {
@@ -257,6 +266,8 @@ impl Default for ExtState {
             unser_level: 0,
             unser_data: None,
             mt_seeded: false,
+            combined_lcg: [0; 2],
+            combined_lcg_seeded: false,
             fiber_chain: Vec::new(),
             ini_error_reporting: None,
             umask: 0,
@@ -293,6 +304,7 @@ impl Default for ExtState {
             session_scanner: url_scanner::Scanner::default(),
             session: session::SessionState::default(),
             ini_modified_runtime: Vec::new(),
+            gmp_rand: Default::default(),
         }
     }
 }
@@ -313,6 +325,7 @@ pub fn register(vm: &mut Vm) {
     let tables: &[&[(&str, BuiltinFn)]] = &[
         string::FUNCS,
         bcmath::FUNCS,
+        gmp::FUNCS,
         highlight::FUNCS,
         hash::FUNCS,
         hashext::FUNCS,
@@ -327,6 +340,7 @@ pub fn register(vm: &mut Vm) {
         var::FUNCS,
         serialize::FUNCS,
         math::FUNCS,
+        random::FUNCS,
         datetime::FUNCS,
         locale::FUNCS,
         mbstring::FUNCS,
@@ -355,7 +369,9 @@ pub fn register(vm: &mut Vm) {
         session::FUNCS,
         posix::FUNCS,
         pcntl::FUNCS,
+        xml::FUNCS,
         zip::FUNCS,
+        exif::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -370,6 +386,8 @@ pub fn register(vm: &mut Vm) {
     mbregex::register(vm);
     zlib::register(vm);
     session::register(vm);
+    exif::register(vm);
+    xml::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.
@@ -413,6 +431,21 @@ pub fn zpp_arg_override(
         1 if eq(b"number_format") => mask::LONG | mask::DOUBLE,
         // Z_PARAM_ZVAL then its own `> IS_STRING` check (basic_functions.c:1996)
         2 if eq(b"ini_set") || eq(b"ini_alter") => mask::MIXED,
+        // ext/xml's handler setters parse "OF!"/"OS"/"Oz" themselves: the
+        // stub's callable|string|null would report the wrong TypeError
+        2 | 3
+            if eq(b"xml_set_element_handler")
+                || eq(b"xml_set_character_data_handler")
+                || eq(b"xml_set_processing_instruction_handler")
+                || eq(b"xml_set_default_handler")
+                || eq(b"xml_set_unparsed_entity_decl_handler")
+                || eq(b"xml_set_notation_decl_handler")
+                || eq(b"xml_set_external_entity_ref_handler")
+                || eq(b"xml_set_start_namespace_decl_handler")
+                || eq(b"xml_set_end_namespace_decl_handler") =>
+        {
+            mask::MIXED
+        }
         // Z_PARAM_STR_OR_NULL (file.c:1647): null is taken silently
         6 if eq(b"fputcsv") => mask::STRING | mask::NULL,
         // SplDoublyLinkedList's offset* params are typed by docblock only
@@ -480,9 +513,41 @@ pub fn zpp_arg_override(
         {
             return Some(TypeDecl::simple(mask::MIXED));
         }
+        n if gmp_mpz_arg(name, n) => return Some(TypeDecl::simple(mask::MIXED)),
         _ => return None,
     };
     Some(TypeDecl::simple(m))
+}
+
+/// ext/gmp's `GMP_Z_PARAM_INTO_MPZ_PTR` parses `GMP|string|int` itself
+/// (gmp.c:163), including the null-to-int deprecation it produces.
+fn gmp_mpz_arg(name: &[u8], argno: usize) -> bool {
+    let (lo, hi) = match name {
+        b"gmp_add" | b"gmp_sub" | b"gmp_mul" | b"gmp_div_qr" | b"gmp_div_q" | b"gmp_div_r"
+        | b"gmp_div" | b"gmp_mod" | b"gmp_divexact" | b"gmp_gcd" | b"gmp_gcdext" | b"gmp_lcm"
+        | b"gmp_invert" | b"gmp_jacobi" | b"gmp_legendre" | b"gmp_kronecker" | b"gmp_cmp"
+        | b"gmp_and" | b"gmp_or" | b"gmp_xor" | b"gmp_hamdist" | b"gmp_random_range" => (1, 2),
+        b"gmp_powm" => (1, 3),
+        b"gmp_neg"
+        | b"gmp_abs"
+        | b"gmp_fact"
+        | b"gmp_sqrt"
+        | b"gmp_sqrtrem"
+        | b"gmp_perfect_square"
+        | b"gmp_perfect_power"
+        | b"gmp_sign"
+        | b"gmp_random_seed"
+        | b"gmp_com"
+        | b"gmp_popcount"
+        | b"gmp_nextprime" => (1, 1),
+        b"gmp_root" | b"gmp_rootrem" | b"gmp_pow" | b"gmp_testbit" | b"gmp_scan0"
+        | b"gmp_scan1" | b"gmp_binomial" => (1, 1),
+        b"gmp_import" | b"gmp_export" => (1, 1),
+        b"gmp_intval" => (1, 1),
+        b"gmp_strval" | b"gmp_prob_prime" => (1, 1),
+        _ => return false,
+    };
+    (lo..=hi).contains(&argno)
 }
 
 /// Zend's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that
@@ -504,6 +569,28 @@ pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// Native ZPP arity when it differs from the stub's, because a stub parameter
+/// declared `= UNKNOWN` carries no `default_value` for Zend to count with.
+/// `mt_rand()`/`rand()` take no argument at all or otherwise exactly two
+/// (random.c:523 parses `ZEND_PARSE_PARAMETERS_START(2, 2)` after the argc==0
+/// shortcut).
+pub fn zpp_arity(func: &crate::func::Func, nargs: usize) -> Option<(usize, usize)> {
+    let name = func.name.as_bytes();
+    if func.scope.is_none()
+        && nargs > 0
+        && (name.eq_ignore_ascii_case(b"mt_rand") || name.eq_ignore_ascii_case(b"rand"))
+    {
+        return Some((2, 2));
+    }
+    None
+}
+
+/// A stub parameter declared `= UNKNOWN` has no arginfo `default_value`:
+/// `zend_verify_missing_args` cannot fill a named-arg gap for it.
+pub fn zpp_unknown_default(param: &crate::func::ParamInfo) -> bool {
+    param.default_text.as_deref() == Some("UNKNOWN")
 }
 
 /// `reflection_method_invoke` checks the abstract flag *before* its own ZPP,
