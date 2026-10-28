@@ -16,9 +16,9 @@ use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
-use crate::vm::errors::{EX_CODE, EX_MESSAGE, set_ex_prop};
-use crate::vm::{E, Vm};
-use crate::zval::{ZStr, ZRef, Zval};
+use crate::vm::errors::{EX_CODE, set_ex_prop};
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
 
 pub const FUNCS: &[(&str, BuiltinFn)] = &[("pdo_drivers", pdo_drivers)];
 
@@ -340,7 +340,8 @@ fn db_of(o: &ZObj) -> Option<Rc<Db>> {
 }
 
 fn stmt_of(o: &ZObj) -> Option<Rc<Stmt>> {
-    o.native::<StmtObj, _>(|s| s.s.clone())
+    o.native::<Option<StmtObj>, _>(|s| s.as_ref().map(|s| s.s.clone()))
+        .flatten()
 }
 
 // ---- error reporting (ext/pdo/pdo_dbh.c) --------------------------------------
@@ -679,15 +680,14 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
         .or_else(|| vm.find_class_noload(b"pdo"))?;
     let dsn = vm.zval_to_bytes_silent(&arg(args, 0));
     let mut data_source = dsn;
-    let mut alt = String::new();
     let colon = data_source.iter().position(|&b| b == b':');
     let mut colon = match colon {
         Some(c) => c,
         None => {
             let key = format!("pdo.dsn.{}", String::from_utf8_lossy(&data_source));
+            let alt = key.clone();
             match vm.ini.get(key.as_bytes()).map(|s| s.as_bytes().to_vec()) {
                 Some(v) if !v.is_empty() => {
-                    alt = key;
                     data_source = v;
                     match data_source.iter().position(|&b| b == b':') {
                         Some(c) => c,
@@ -840,7 +840,7 @@ fn long_param(vm: &mut Vm, v: &Zval, argno: usize) -> Option<i64> {
         Zval::Long(l) => Some(l),
         Zval::Bool(b) => Some(b as i64),
         Zval::Str(s) => match crate::vm::ops::is_numeric_str(&s, false) {
-            Some(info) => Some(crate::vm::ops::to_long(&Zval::Str(s))),
+            Some(_) => Some(crate::vm::ops::to_long(&Zval::Str(s))),
             None => {
                 vm.arg_type_error(
                     argno,
@@ -2746,34 +2746,6 @@ fn execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- iteration ---------------------------------------------------------------
 
-/// `pdo_stmt_iter_get` plus the first `do_fetch`.
-fn iter_advance(vm: &mut Vm, it: &Rc<RefCell<PdoIterData>>) -> bool {
-    let stmt_obj = it.borrow().stmt.clone();
-    let Some(st) = stmt_obj.as_ref().and_then(stmt_of) else {
-        it.borrow_mut().ahead = None;
-        return false;
-    };
-    match do_fetch(vm, &st, fetch::USE_DEFAULT, None) {
-        Some(v) => {
-            it.borrow_mut().ahead = Some(v);
-            true
-        }
-        None => {
-            handle_stmt_err(vm, &st);
-            it.borrow_mut().ahead = None;
-            it.borrow_mut().key = -1;
-            false
-        }
-    }
-}
-
-fn iter_data(o: &ZObj) -> Option<Rc<RefCell<PdoIterData>>> {
-    // the state lives in the object; expose it through a raw pointer-free
-    // accessor by owning the RefCell in a thread-local slot keyed by object
-    let _ = o;
-    None
-}
-
 /// `zend_create_internal_iterator_zval` for a PDOStatement.
 fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let _g = err_guard(vm);
@@ -3328,10 +3300,3 @@ pub static PDO_ROW: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-
-fn _unused(vm: &mut Vm) {
-    let _ = E::WARNING;
-    let _ = vm;
-    let _ = iter_data;
-    let _ = iter_advance;
-}

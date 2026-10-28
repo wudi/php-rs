@@ -16,10 +16,10 @@ use super::pdo::{self, Db, PdoDriver, PdoStmt, Stmt};
 use super::{arg, has_arg, this_obj};
 use crate::array::ZArray;
 use crate::vm::Vm;
-use crate::vm::ops::{to_long, truthy};
+use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
-/// libsqlite3-sys's bundled bindings predate 3.44, which added these.
+// libsqlite3-sys's bundled bindings predate 3.44, which added these.
 unsafe extern "C" {
     fn sqlite3_stmt_explain(stmt: *mut ffi::sqlite3_stmt, mode: c_int) -> c_int;
     fn sqlite3_stmt_isexplain(stmt: *mut ffi::sqlite3_stmt) -> c_int;
@@ -78,8 +78,6 @@ fn with_vm<R>(f: impl FnOnce(&mut Vm) -> R) -> Option<R> {
 // ---- shared state ------------------------------------------------------------
 
 struct FuncCb {
-    /// the connection (an `Rc<SqliteDb>`); the driver outlives its functions
-    db: *const SqliteDb,
     func: Option<Zval>,
     step: Option<Zval>,
     fini: Option<Zval>,
@@ -1221,7 +1219,6 @@ pub fn create_function(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let cname = CString::new(name).unwrap_or_default();
     let mut f = Box::new(FuncCb {
-        db: Rc::as_ptr(&sh),
         func: Some(cb),
         step: None,
         fini: None,
@@ -1263,7 +1260,6 @@ pub fn create_aggregate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let cname = CString::new(name).unwrap_or_default();
     let mut f = Box::new(FuncCb {
-        db: Rc::as_ptr(&sh),
         func: None,
         step: Some(step),
         fini: Some(fini),
