@@ -30,6 +30,8 @@ const NO_CTORLESS: &[&[u8]] = &[
     b"reflectiongenerator",
     b"reflectionreference",
     b"socket",
+    b"uri\\rfc3986\\uri",
+    b"uri\\whatwg\\url",
     b"weakmap",
     b"weakreference",
 ];

@@ -113,6 +113,10 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::bcmath::NUMBER,
     &super::session::SESSION_HANDLER,
     &super::zip::ZIP_ARCHIVE,
+    &super::uri::RFC3986_URI,
+    &super::uri::WHATWG_URL_CLASS,
+    &super::uri::INVALID_URL_EXCEPTION_CLASS,
+    &super::uri::VALIDATION_ERROR_CLASS,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -661,6 +665,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(e) = super::uri::clone_data(o) {
+        return Some(e);
+    }
     if let Some(e) = super::bcmath::number_clone(o) {
         return Some(e);
     }
