@@ -347,6 +347,9 @@ pub struct Vm {
     pub precision: i32,
     pub serialize_precision: i32,
     pub main_file: ZStr,
+    /// `script_filename` in sapi/cli: what `SCRIPT_FILENAME`/`PATH_TRANSLATED`
+    /// report. `None` means `$argv[0]`; `php -r` passes an empty string.
+    pub script_filename: Option<ZStr>,
     pub shutdown_functions: Vec<(Zval, Vec<Zval>)>,
     /// `BG(user_tick_functions)`: (callback, bound args, `calling`)
     pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
@@ -495,6 +498,7 @@ impl Vm {
             precision: 14,
             serialize_precision: -1,
             main_file: ZStr::empty(),
+            script_filename: None,
             shutdown_functions: Vec::new(),
             tick_functions: Vec::new(),
             ticks_count: 0,
@@ -995,6 +999,17 @@ impl Vm {
         self.exit_status
     }
 
+    /// `php -r`: `zend_eval_string_ex(exec_direct, NULL, "Command line code", 1)`
+    /// (sapi/cli/php_cli.c:990). The code is scanned as if it followed an open
+    /// tag, so a leading `<?php` is a syntax error and `?>` still works.
+    pub fn run_direct(&mut self, code: &str) -> i32 {
+        let mut src = b"<?php ".to_vec();
+        src.extend_from_slice(code.as_bytes());
+        self.execute_source(&src, "Command line code", false, true);
+        self.shutdown();
+        self.exit_status
+    }
+
     /// The cli-server's router script: a returned `false` declines the request
     /// (`php_cli_server_dispatch_router`). The request stays open: the caller
     /// runs the target script next and calls `shutdown` once at the end.
@@ -1034,6 +1049,18 @@ impl Vm {
     /// Request startup + execute + (no shutdown) for one main script. Returns
     /// the script's return value when `want_retval`.
     fn execute_main_source(&mut self, src: &[u8], abs: &str, want_retval: bool) -> Option<Zval> {
+        self.execute_source(src, abs, want_retval, false)
+    }
+
+    /// `direct` is `php -r`'s eval body: not a file, so it is absent from
+    /// `get_included_files()` and keeps its shebang-less source verbatim.
+    fn execute_source(
+        &mut self,
+        src: &[u8],
+        abs: &str,
+        want_retval: bool,
+        direct: bool,
+    ) -> Option<Zval> {
         // a second script in the same request (the cli-server router followed
         // by its target): the finished router frame leaves its symbol table
         // behind, and the target attaches to it by name
@@ -1048,11 +1075,17 @@ impl Vm {
         };
         self.main_finished = false;
         self.main_file = ZStr::from(abs.to_string());
-        self.included.insert(ZStr::from(abs.to_string()));
-        self.included_order.push(ZStr::from(abs.to_string()));
-        let src = strip_shebang(src.to_vec());
+        if !direct {
+            self.included.insert(ZStr::from(abs.to_string()));
+            self.included_order.push(ZStr::from(abs.to_string()));
+        }
+        let src = if direct {
+            src.to_vec()
+        } else {
+            strip_shebang(src.to_vec())
+        };
         let mut ret = None;
-        match self.compile_source(&src, abs.as_bytes(), false) {
+        match self.compile_source(&src, abs.as_bytes(), direct) {
             Some(oa) => {
                 let main = Rc::new(Func {
                     name: ZStr::empty(),
@@ -1200,11 +1233,21 @@ impl Vm {
             .unwrap_or_default();
         server.set(Key::from_bytes(b"PHP_SELF"), Zval::Str(script.clone()));
         server.set(Key::from_bytes(b"SCRIPT_NAME"), Zval::Str(script.clone()));
+        // `php_self` and `script_filename` are separate in the CLI SAPI:
+        // direct code has php_self = "Standard input code" but an empty
+        // script_filename (sapi/cli/php_cli.c:326)
+        let script_filename = self
+            .script_filename
+            .clone()
+            .unwrap_or_else(|| script.clone());
         server.set(
             Key::from_bytes(b"SCRIPT_FILENAME"),
-            Zval::Str(script.clone()),
+            Zval::Str(script_filename.clone()),
         );
-        server.set(Key::from_bytes(b"PATH_TRANSLATED"), Zval::Str(script));
+        server.set(
+            Key::from_bytes(b"PATH_TRANSLATED"),
+            Zval::Str(script_filename),
+        );
         server.set(Key::from_bytes(b"DOCUMENT_ROOT"), Zval::Str(ZStr::empty()));
         server.set(
             Key::from_bytes(b"REQUEST_TIME_FLOAT"),

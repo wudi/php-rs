@@ -22,6 +22,11 @@ fn escape(text: &[u8]) -> String {
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `php -r <code>`: the direct-code mode owns the option scan it needs
+    // (sapi/cli/php_cli.c:738, :990); everything else falls through unchanged.
+    if let Some(code) = php_cli::direct::try_run(&args) {
+        return code;
+    }
     // php-style leading options: -n (ignored), -d name=value, --workers N,
     // and the built-in server's -S addr:port / -t docroot
     let mut ini: Vec<(String, String)> = Vec::new();
@@ -68,35 +73,7 @@ fn main() -> ExitCode {
     if let Some(addr) = listen {
         return serve(&addr, docroot, args.first().cloned(), ini);
     }
-    let new_vm = || {
-        let mut vm = php_engine::Vm::new();
-        // Zend applies ini values in registration order, not in `-d` order:
-        // max_memory_limit is registered just before memory_limit and caps it,
-        // and the mbstring handlers run before internal_encoding
-        let rank = |k: &str| match k.trim() {
-            "max_memory_limit" => 0,
-            // core's handlers run before mbstring's, so error_reporting is
-            // already in effect when they warn
-            "error_reporting" => 1,
-            "mbstring.detect_order" | "mbstring.http_input" | "mbstring.http_output" => 2,
-            "mbstring.internal_encoding" => 4,
-            _ => 3,
-        };
-        let mut ordered: Vec<&(String, String)> = ini.iter().collect();
-        // ext/session's handlers run in registration order, which decides the
-        // order of its deprecations
-        ordered.sort_by_key(|(k, _)| {
-            (
-                rank(k),
-                php_engine::builtins::session::ini_rank(k.trim()).unwrap_or(0),
-            )
-        });
-        for (k, v) in ordered {
-            php_engine::builtins::errfuncs::startup_ini(&mut vm, k, v);
-        }
-        php_engine::builtins::errfuncs::startup_ini_finish(&mut vm);
-        vm
-    };
+    let new_vm = || php_cli::build_vm(&ini);
     match args.as_slice() {
         [flag, path] if flag == "--tokens" => match std::fs::read(path) {
             Ok(src) => {

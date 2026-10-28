@@ -689,7 +689,10 @@ impl<'e> Compiler<'e> {
                 let d = match f.iter().rposition(|&c| c == b'/') {
                     Some(0) => b"/".to_vec(),
                     Some(p) => f[..p].to_vec(),
-                    None => b".".to_vec(),
+                    // zend_try_ct_eval_magic_const: dirname "." becomes getcwd()
+                    None => std::env::current_dir()
+                        .map(|d| d.to_string_lossy().into_owned().into_bytes())
+                        .unwrap_or_else(|_| b".".to_vec()),
                 };
                 Zval::Str(ZStr::new(d))
             }
