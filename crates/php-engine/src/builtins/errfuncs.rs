@@ -2304,6 +2304,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"uri"
             | b"sqlite3"
             | b"openssl"
+            | b"calendar"
             | b"readline"
     ))
 }
@@ -2331,6 +2332,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "uri",
             "sqlite3",
             "openssl",
+            "calendar",
             "readline",
         ]
         .iter()
@@ -2366,11 +2368,16 @@ fn get_current_user(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 /// every extension we ship; upgrade if a test lists one module's functions.
 fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-    // the stub's function table is the module's whole surface, so readline
-    // needs no attribution guesswork
-    if n == b"readline" {
-        return Zval::arr(
+    // the stub's function table is the module's whole surface, so these
+    // need no attribution guesswork
+    if n == b"readline" || n == b"calendar" {
+        let funcs = if n == b"calendar" {
+            super::calendar::FUNCS
+        } else {
             super::readline::FUNCS
+        };
+        return Zval::arr(
+            funcs
                 .iter()
                 .map(|(name, _)| Zval::Str(ZStr::from(*name)))
                 .collect::<ZArray>(),

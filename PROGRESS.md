@@ -20,3 +20,8 @@ after the new differential cases.
 ## Slice 2: differential cases — done
 
 `tests/cases/calendar/{cal_info,cal_from_jd,cal_days_in_month,jewish,easter,jd_unix,jd_names}.php`.
+
+## Slice 3: module reporting — done
+
+`extension_loaded('calendar')`, `get_loaded_extensions()` and
+`get_extension_funcs('calendar')` (the stub's table, like readline).
