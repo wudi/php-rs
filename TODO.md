@@ -41,9 +41,19 @@ for more than one extension.
    `MYSQL_TEST_*` / `PG*` variables `run-tests.php` expects. Without this, the ~600
    mysqli/pgsql/pdo_mysql/pdo_pgsql tests are unmeasurable, and "port it" turns into
    "port it blind", which is the failure mode we keep paying for.
-4. **PDO driver trait**: `PDO`/`PDOStatement`/`PDOException` plus a `PdoDriver` boundary
-   that `pdo_sqlite` implements over the existing `sqlite3.rs`. Doing this first makes
-   pdo_mysql and pdo_pgsql thin instead of three unrelated ports.
+4. ~~**PDO driver trait**~~ — merged: `PDO`/`PDOStatement`/`PDOException`/`PDORow`/
+   `Pdo\Sqlite` over a `PdoDriver`+`PdoStmt` boundary that `pdo_sqlite` implements on the
+   existing sqlite handle, so pdo_mysql and pdo_pgsql are thin drivers, not new ports.
+   Measured on `ext/pdo/tests` + `ext/pdo_sqlite/tests`: 86 passed / 2 failed / 130
+   skipped / 3 stale. Open, in order of user-visible impact:
+   - `PDO::getAvailableDrivers()` is `["sqlite"]`; the reference lists
+     `dblib,mysql,odbc,pgsql,sqlite`, and the `DBLIB_ATTR_*`/`MYSQL_ATTR_*`/`ODBC_*`/
+     `PGSQL_ATTR_*` constants those drivers register on `PDO` are therefore absent. Do not
+     fake them: implement the driver (P1 `pgsql`, P2 `mysqli`) and the constants follow.
+   - `PDO::ATTR_PERSISTENT` is accepted and ignored — no connection pooling.
+   - no `Pdo\Pgsql` class, which is why `subclasses/gh_16131.phpt` and
+     `pdosqlite_005.phpt` fail rather than skip.
+   - both remaining `stale` verdicts are the reference's persistent-connection behaviour.
 5. **libxml2 tree layer**: `ext/xml` gave us the SAX path only. `dom`, `simplexml`,
    `xmlreader`, `xmlwriter` and `xsl` all need the node tree (create/append, xpath,
    namespaces, serialization, `libxml_disable_entity_loader`-era options). One layer,
@@ -107,7 +117,7 @@ kind of integration before; follow the existing code rather than inventing a new
 
 | # | ext | tests | today | what it needs |
 |---|---|---|---|---|
-| 1 | `pdo_sqlite` (after P0.4) | 89 + 125 pdo | 0/78 | reuses `sqlite3.rs`; PDO core classes |
+| 1 | `pdo_sqlite` + PDO core | 89 + 125 pdo | 86 passed / 2 failed | merged over the existing sqlite handle; see P0.4 for the open divergences |
 | 2 | `calendar` | 54 | 0/48 | pure arithmetic, `ext/calendar/cal_*.c`; no new dependency |
 | 3 | `fileinfo` | 63 | 0/61 | vendor php-src `ext/fileinfo/libmagic` (it is statically linked into the reference, so there is no dylib to use) — same pattern as `third_party/xml` |
 | 4 | `sodium` | 31 | 1/30 | link `/opt/homebrew/opt/libsodium` (26/31.0.0 — same dylib the reference links) |
