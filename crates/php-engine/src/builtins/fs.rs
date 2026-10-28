@@ -80,7 +80,11 @@ pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
     // basedir entry (fopen_wrappers.c:142)
     let resolved = expand_kept_tail(path, 0).unwrap_or_else(|| abs_path(vm, path));
     for base in bd.split(|&b| b == b':') {
-        let Some(expanded) = expand_kept_tail(base, 0) else {
+        // expand_filepath resolves a relative entry (and an empty one, which
+        // Zend's loop treats as one) against the cwd; without this a basedir
+        // like "." expanded to "/" and allowed everything
+        let base = abs_path(vm, base);
+        let Some(expanded) = expand_kept_tail(&base, 0) else {
             continue;
         };
         let mut prefix = expanded.clone();

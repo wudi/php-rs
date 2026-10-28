@@ -547,4 +547,22 @@ fn main() {
         println!("cargo:rustc-link-search=native={dir}");
     }
     println!("cargo:rustc-link-lib=zip");
+
+    // Homebrew's libsqlite3 first: pkg-config resolves an SDK copy whose
+    // version differs from the one the reference PHP links and reports.
+    // shortcut: only /opt/homebrew is checked; set SQLITE3_LIB_DIR for any
+    // other install.
+    let sqlite_lib = std::env::var("SQLITE3_LIB_DIR")
+        .ok()
+        .filter(|p| Path::new(p).join("libsqlite3.dylib").exists())
+        .or_else(|| {
+            let brew = "/opt/homebrew/opt/sqlite/lib";
+            Path::new(brew)
+                .join("libsqlite3.dylib")
+                .exists()
+                .then(|| brew.to_string())
+        });
+    if let Some(dir) = sqlite_lib {
+        println!("cargo:rustc-link-search=native={dir}");
+    }
 }

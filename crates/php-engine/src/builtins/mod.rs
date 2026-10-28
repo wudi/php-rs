@@ -63,6 +63,7 @@ pub mod spl_heap;
 pub mod spl_iterators;
 pub mod spl_multiple;
 pub mod spl_storage;
+pub mod sqlite3;
 pub mod streams;
 pub mod string;
 pub mod stub_consts;
@@ -372,6 +373,7 @@ pub fn register(vm: &mut Vm) {
         xml::FUNCS,
         zip::FUNCS,
         exif::FUNCS,
+        sqlite3::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

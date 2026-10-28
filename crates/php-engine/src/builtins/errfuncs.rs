@@ -320,6 +320,8 @@ fn ini_module(n: &[u8]) -> &'static str {
         "bcmath"
     } else if prefix(b"exif.") {
         "exif"
+    } else if prefix(b"sqlite3.") {
+        "sqlite3"
     } else {
         "standard"
     }
@@ -375,6 +377,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "syslog",
                 "zend opcache",
                 "bcmath",
+                "sqlite3",
             ];
             let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
             if !known.contains(&name.as_str()) {
@@ -395,8 +398,12 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 continue;
             }
         }
+        // sqlite3.extension_dir is declared with a NULL default, so it has no
+        // value to report even though ini_get() shows ""
+        let null_default = n.as_slice() == b"sqlite3.extension_dir";
         let value = match vm.ini.get(n.as_slice()) {
             Some(v) => Some(v.clone()),
+            None if null_default => None,
             None => ini_default(&n).map(ZStr::from),
         };
         let val = match &value {
@@ -411,6 +418,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 Some(Zval::Str(s)) => Zval::Str(s.clone()),
                 Some(Zval::Long(l)) => Zval::from(l.to_string()),
                 Some(Zval::Bool(b)) => Zval::from(if *b { "1" } else { "" }),
+                _ if null_default => val.clone(),
                 _ => match ini_default(&n) {
                     Some(d) => Zval::from(d),
                     None => val.clone(),
@@ -421,6 +429,10 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             // ext/session's own flags: the rest are PHP_INI_ALL
             let access = if n.starts_with(b"session.") {
                 crate::builtins::session::ini_access(&n)
+            } else if n.as_slice() == b"sqlite3.defensive" {
+                1 // PHP_INI_USER
+            } else if n.as_slice() == b"sqlite3.extension_dir" {
+                4 // PHP_INI_SYSTEM
             } else {
                 7
             };
@@ -537,6 +549,8 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("filter.default", "unsafe_raw"),
     ("filter.default_flags", ""),
     ("bcmath.scale", "0"),
+    ("sqlite3.defensive", "1"),
+    ("sqlite3.extension_dir", ""),
 ];
 
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
@@ -1783,6 +1797,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
             || ext == b"exif"
             || ext == b"xml"
             || ext == b"uri"
+            || ext == b"sqlite3"
         {
             return Zval::from(super::constants::PHP_VERSION);
         }
@@ -2258,6 +2273,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"exif"
             | b"xml"
             | b"uri"
+            | b"sqlite3"
     ))
 }
 
@@ -2282,6 +2298,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "exif",
             "xml",
             "uri",
+            "sqlite3",
         ]
         .iter()
         .map(|s| Zval::from(*s))

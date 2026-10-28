@@ -124,6 +124,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::uri::WHATWG_URL_CLASS,
     &super::uri::INVALID_URL_EXCEPTION_CLASS,
     &super::uri::VALIDATION_ERROR_CLASS,
+    &super::sqlite3::SQLITE3,
+    &super::sqlite3::SQLITE3_STMT,
+    &super::sqlite3::SQLITE3_RESULT,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
