@@ -364,6 +364,11 @@ pub struct Vm {
     pub autoloading: HashSet<ZStr>,
     /// return value handed back by a nested execute
     pub nested_ret: Zval,
+    /// last byte the SAPI wrote (`php_last_char` in the `-a` shell)
+    pub sapi_last_char: u8,
+    /// `CLIR_G(prompt_str)`: the SAPI write is appended here as well as to
+    /// stdout while a backtick expression in `cli.prompt` runs
+    pub sapi_capture: Option<Vec<u8>>,
     pub last_error: Option<(i64, String, ZStr, u32)>,
     /// `EG(last_fatal_error_backtrace)`: the trace `error_get_last()` reports
     pub last_fatal_trace: Option<ZArray>,
@@ -506,6 +511,8 @@ impl Vm {
             autoload_extensions: None,
             autoloading: HashSet::new(),
             nested_ret: Zval::Null,
+            sapi_last_char: 0,
+            sapi_capture: None,
             last_error: None,
             last_fatal_trace: None,
             error_throw: None,

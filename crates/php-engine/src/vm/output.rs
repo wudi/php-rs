@@ -143,6 +143,16 @@ impl Vm {
 
     /// The real SAPI write: records where output started, then writes.
     fn sapi_write(&mut self, b: &[u8]) {
+        if b.is_empty() {
+            return;
+        }
+        // sapi_cli_ub_write's two shell callbacks: `readline_shell_ub_write`
+        // remembers the last byte, `cli_shell_write` also appends to
+        // `CLIR_G(prompt_str)` (and the bytes still reach stdout)
+        self.sapi_last_char = b[b.len() - 1];
+        if let Some(cap) = &mut self.sapi_capture {
+            cap.extend_from_slice(b);
+        }
         if !self.output_activated {
             // main/output.c:230: before a request activates output, a write
             // goes straight to stdout and sends no headers
