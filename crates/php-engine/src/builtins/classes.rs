@@ -136,6 +136,8 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::openssl::CERT_CLASS,
     &super::openssl::CSR_CLASS,
     &super::fileinfo::FINFO,
+    &super::gd::GD_IMAGE,
+    &super::gd::GD_FONT,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {

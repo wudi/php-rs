@@ -668,4 +668,7 @@ fn main() {
         println!("cargo:rustc-link-search=native={dir}");
     }
     println!("cargo:rustc-link-lib=sodium");
+
+    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gd/lib");
+    println!("cargo:rustc-link-lib=gd");
 }

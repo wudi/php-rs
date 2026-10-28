@@ -26,6 +26,7 @@ pub mod filters;
 pub mod fs;
 pub mod funcs;
 pub mod gettext;
+pub mod gd;
 pub mod gmp;
 pub mod hash;
 pub mod hashext;
@@ -398,6 +399,7 @@ pub fn register(vm: &mut Vm) {
         readline::FUNCS,
         sodium::FUNCS,
         fileinfo::FUNCS,
+        gd::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

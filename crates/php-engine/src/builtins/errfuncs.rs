@@ -1826,6 +1826,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
             || ext == b"sqlite3"
             || ext == b"sodium"
             || ext == b"gettext"
+            || ext == b"gd"
         {
             return Zval::from(super::constants::PHP_VERSION);
         }
@@ -2311,6 +2312,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"sodium"
             | b"fileinfo"
             | b"gettext"
+            | b"gd"
     ))
 }
 
@@ -2342,6 +2344,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "sodium",
             "fileinfo",
             "gettext",
+            "gd",
         ]
         .iter()
         .map(|s| Zval::from(*s))
