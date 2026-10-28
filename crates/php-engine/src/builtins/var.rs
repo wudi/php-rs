@@ -115,7 +115,7 @@ fn var_dump_into(
     if amp && !matches!(v, Zval::Ref(_)) {
         let recursive = match v {
             Zval::Arr(a) => d.arrays.contains(&Rc::as_ptr(a)),
-            Zval::Obj(o) => !o.ce().is_enum() && d.objects.contains(&o.as_ptr()),
+            Zval::Obj(o) => !o.ce().is_enum() && vm.ext.dump_objects.contains(&o.as_ptr()),
             _ => false,
         };
         if !recursive {

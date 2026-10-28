@@ -62,3 +62,19 @@
   - `nullsafe_operator/019.phpt`
   - `varSyntax/static_prop_on_int_expr_class.phpt`
   - `isset/bug80030.phpt`
+
+## Fix 3: Suppress reference ampersand on recursive object dump
+- Root cause:
+  - In `var_dump_into`, recursive object detection for whether to suppress the `&` prefix checked `d.objects.contains(&o.as_ptr())` instead of `vm.ext.dump_objects.contains(&o.as_ptr())`. Since `var_dump_into` tracks active object frames in `vm.ext.dump_objects` (to survive userland `__debugInfo` reentrancy), `d.objects` was empty, causing `&*RECURSION*` to be output instead of `*RECURSION*`.
+- Files changed:
+  - `crates/php-engine/src/builtins/var.rs`: check `vm.ext.dump_objects` when checking recursive object references.
+- Tests unblocked / fixed:
+  - `bug35239.phpt`
+  - `closures/closure_020.phpt`
+  - `closures/closure_034.phpt`
+  - `closures/closure_035.phpt`
+  - `gc/bug72530.phpt`
+  - `gc/gc_006.phpt`
+  - `gc/gc_009.phpt`
+  - `gc/gc_041.phpt`
+
