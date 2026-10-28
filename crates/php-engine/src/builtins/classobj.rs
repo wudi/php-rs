@@ -293,30 +293,54 @@ fn get_mangled_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn get_class_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let n = vm.zval_to_bytes_silent(&arg(args, 0));
-    let Some(ce) = vm.find_class(&n) else {
-        return Zval::Bool(false);
+    let ce = match arg(args, 0).deref() {
+        Zval::Obj(o) => o.ce().clone(),
+        Zval::Str(s) => match vm.find_class(&s) {
+            Some(c) => c,
+            None => {
+                // Z_PARAM_CLASS
+                vm.type_error(format!(
+                    "get_class_vars(): Argument #1 ($class) must be a valid class name, {} given",
+                    s.to_string_lossy()
+                ));
+                return Zval::Null;
+            }
+        },
+        other => {
+            vm.type_error(format!(
+                "get_class_vars(): Argument #1 ($class) must be a valid class name, {} given",
+                other.value_name()
+            ));
+            return Zval::Null;
+        }
     };
     vm.init_class_defaults(&ce);
     vm.init_statics(&ce);
     let scope = caller_scope(vm);
     let mut out = ZArray::new();
     let defaults = ce.defaults.borrow().clone();
-    // `properties_info` order: the class's own properties first, then inherited
-    for info in ce.props.values() {
-        if !vm.prop_visible(info, &ce, scope.as_ref()) {
-            continue;
+    // `add_class_vars` runs twice: non-static properties, then statics. Within
+    // each pass `properties_info` order is the class's own properties first,
+    // then inherited ones.
+    for statics in [false, true] {
+        for info in ce.props.values() {
+            if info.is_static() != statics
+                || info.is_virtual()
+                || !vm.prop_visible(info, &ce, scope.as_ref())
+            {
+                continue;
+            }
+            // uninitialized typed properties come back as NULL
+            let v = if statics {
+                ce.statics[info.slot as usize].borrow().deref()
+            } else {
+                defaults[info.slot as usize].clone()
+            };
+            out.set(
+                Key::Str(info.name.clone()),
+                if v.is_undef() { Zval::Null } else { v },
+            );
         }
-        // uninitialized typed properties come back as NULL
-        let v = if info.is_static() {
-            ce.statics[info.slot as usize].borrow().deref()
-        } else {
-            defaults[info.slot as usize].clone()
-        };
-        out.set(
-            Key::Str(info.name.clone()),
-            if v.is_undef() { Zval::Null } else { v },
-        );
     }
     Zval::arr(out)
 }
