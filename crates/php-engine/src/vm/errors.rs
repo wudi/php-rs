@@ -411,7 +411,7 @@ impl Vm {
         }
     }
 
-    fn current_param_name(&self, argno: usize) -> String {
+    pub(crate) fn current_param_name(&self, argno: usize) -> String {
         let f = self.frames.last().unwrap();
         // variadic arguments have no individual arg_info, so no name
         match f.func.arg_name(argno) {

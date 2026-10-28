@@ -282,12 +282,9 @@ unsafe fn truthy_vm(v: &Zval, _vm: *mut Vm) -> bool {
         Zval::Str(s) => !(s.is_empty() || s.as_bytes() == b"0"),
         Zval::Arr(a) => a.len() > 0,
         Zval::Obj(o) => {
-            // zend_object_is_true -> cast_object(_IS_BOOL); the bcmath cast
-            // hook is pure (no vm access needed)
-            match crate::builtins::classes::object_cast_number(unsafe { &mut *_vm }, o, false) {
-                Some(Zval::Bool(b)) => b,
-                _ => true,
-            }
+            // zend_object_is_true -> cast_object(_IS_BOOL); the hook is pure
+            // (no vm access needed)
+            crate::builtins::classes::object_bool_cast(o)
         }
         Zval::Resource(_) => true,
         Zval::Ref(r) => unsafe { truthy_vm(&r.borrow(), _vm) },
@@ -536,10 +533,13 @@ impl Vm {
                 }) => dval_to_lval_cap(d),
             },
             Zval::Obj(o) => {
-                // cast_object(_IS_NUMBER): a _IS_BOOL-only hook (bcmath) means
-                // failure -> warning + 1
+                // cast_object(IS_LONG)
                 if let Some(v @ (Zval::Long(_) | Zval::Double(_))) =
-                    crate::builtins::classes::object_cast_number(self, o, false)
+                    crate::builtins::classes::object_cast_number(
+                        self,
+                        o,
+                        crate::builtins::classes::NumWant::Long,
+                    )
                 {
                     return to_long(&v);
                 }
@@ -561,7 +561,11 @@ impl Vm {
         match v {
             Zval::Obj(o) => {
                 if let Some(v @ (Zval::Long(_) | Zval::Double(_))) =
-                    crate::builtins::classes::object_cast_number(self, o, true)
+                    crate::builtins::classes::object_cast_number(
+                        self,
+                        o,
+                        crate::builtins::classes::NumWant::Double,
+                    )
                 {
                     return to_double(&v);
                 }
@@ -826,6 +830,13 @@ impl Vm {
             }
             Opcode::Sl | Opcode::Sr => {
                 let opname = if code == Opcode::Sl { "<<" } else { ">>" };
+                // GMP handles shifts itself (gmp_do_operation)
+                if let Some(v) = crate::builtins::classes::object_do_operation(self, code, a, b) {
+                    return v;
+                }
+                if self.exception.is_some() {
+                    return Undef;
+                }
                 let Some(x) = self.to_int_operand(a, opname, a, b) else {
                     return Undef;
                 };
@@ -866,6 +877,13 @@ impl Vm {
                         _ => short.iter().zip(long.iter()).map(|(p, q)| p ^ q).collect(),
                     };
                     return Str(ZStr::new(r));
+                }
+                // GMP handles & | ^ itself (gmp_do_operation)
+                if let Some(v) = crate::builtins::classes::object_do_operation(self, code, a, b) {
+                    return v;
+                }
+                if self.exception.is_some() {
+                    return Undef;
                 }
                 let opname = match code {
                     Opcode::BwOr => "|",
@@ -1039,6 +1057,10 @@ impl Vm {
     }
 
     pub fn bw_not(&mut self, a: &Zval) -> Zval {
+        // GMP handles ZEND_BW_NOT itself (gmp_do_operation_ex)
+        if let Some(v) = crate::builtins::classes::object_bw_not(self, a) {
+            return v;
+        }
         match a {
             Zval::Long(l) => Zval::Long(!l),
             Zval::Double(d) => {
@@ -1146,8 +1168,11 @@ impl Vm {
             if let Bool(_) = other {
                 // zend_compare: cast_object(_IS_BOOL) first; on failure object
                 // compares as true
-                if let Some(v) = crate::builtins::classes::object_cast_number(self, &object, false)
-                {
+                if let Some(v) = crate::builtins::classes::object_cast_number(
+                    self,
+                    &object,
+                    crate::builtins::classes::NumWant::Bool,
+                ) {
                     return if obj_lhs {
                         self.compare(&v, &other)
                     } else {
@@ -1177,9 +1202,11 @@ impl Vm {
                     }
                 }
                 Long(_) => {
-                    if let Some(v) =
-                        crate::builtins::classes::object_cast_number(self, &object, false)
-                    {
+                    if let Some(v) = crate::builtins::classes::object_cast_number(
+                        self,
+                        &object,
+                        crate::builtins::classes::NumWant::Number,
+                    ) {
                         v
                     } else {
                         self.notice(format!(
@@ -1190,9 +1217,11 @@ impl Vm {
                     }
                 }
                 Double(_) => {
-                    if let Some(v) =
-                        crate::builtins::classes::object_cast_number(self, &object, true)
-                    {
+                    if let Some(v) = crate::builtins::classes::object_cast_number(
+                        self,
+                        &object,
+                        crate::builtins::classes::NumWant::Double,
+                    ) {
                         v
                     } else {
                         self.notice(format!(

@@ -76,6 +76,11 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::spl_iterators::EMPTY_ITERATOR,
     &super::spl_iterators::RECURSIVE_ITERATOR_ITERATOR,
     &super::spl_iterators::RECURSIVE_TREE_ITERATOR,
+    &super::random::MT19937,
+    &super::random::PCG,
+    &super::random::XOSHIRO,
+    &super::random::SECURE,
+    &super::random::RANDOMIZER,
     &super::reflection::REFLECTION_CLASS,
     &super::reflection::REFLECTION_OBJECT,
     &super::reflection::REFLECTION_FUNCTION_ABSTRACT,
@@ -111,6 +116,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::zlib::INFLATE_CONTEXT,
     &super::zlib::DEFLATE_CONTEXT,
     &super::bcmath::NUMBER,
+    &super::gmp::GMP,
     &super::session::SESSION_HANDLER,
     &super::zip::ZIP_ARCHIVE,
     &super::xml::XML_PARSER,
@@ -415,32 +421,84 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
     None
 }
 
-pub fn object_cast_number(_vm: &mut Vm, _o: &ZObj, _double: bool) -> Option<Zval> {
-    // bcmath_number_cast_object: only _IS_BOOL succeeds
-    if _double {
-        return None;
+/// Which `cast_object` conversion is being asked for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum NumWant {
+    /// `IS_LONG` (a `(int)` cast)
+    Long,
+    /// `IS_DOUBLE` (a `(float)` cast)
+    Double,
+    /// `_IS_NUMBER` (arithmetic coercion)
+    Number,
+    /// `_IS_BOOL`
+    Bool,
+}
+
+pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> {
+    let lc = o.ce().lcname.as_bytes();
+    if lc == b"gmp" {
+        let g = match want {
+            NumWant::Long => super::gmp::CastWant::Long,
+            NumWant::Double => super::gmp::CastWant::Double,
+            NumWant::Number => super::gmp::CastWant::Number,
+            NumWant::Bool => super::gmp::CastWant::Bool,
+        };
+        return super::gmp::cast_object(o, g);
     }
-    if _o.ce().lcname.as_bytes() == b"bcmath\\number" {
-        return Some(Zval::Bool(super::bcmath::number_cast_bool(_o)));
+    // bcmath_number_cast_object: _IS_BOOL succeeds, otherwise std tostring
+    if lc == b"bcmath\\number" && want == NumWant::Bool {
+        return Some(Zval::Bool(super::bcmath::number_cast_bool(o)));
     }
+    let _ = vm;
     None
+}
+
+/// `cast_object(_IS_BOOL)` without a Vm, for `truthy_vm`.
+pub fn object_bool_cast(o: &ZObj) -> bool {
+    let lc = o.ce().lcname.as_bytes();
+    if lc == b"gmp" {
+        return super::gmp::cast_bool(o);
+    }
+    if lc == b"bcmath\\number" {
+        return super::bcmath::number_cast_bool(o);
+    }
+    true
 }
 
 pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
+    // gmp has no do_operation_number path: only the full operator hook
     None
 }
 
-/// BcMath\Number participates in `+ - * / % **` via bcmath's own rules.
+/// GMP and BcMath\Number participate in the arithmetic/bitwise operators
+/// through their own `do_operation` handlers.
 pub fn object_do_operation(
     vm: &mut Vm,
     code: crate::opcode::Opcode,
     a: &Zval,
     b: &Zval,
 ) -> Option<Zval> {
+    if let Some(v) = super::gmp::do_operation(vm, code, a, b) {
+        return Some(v);
+    }
+    if vm.exception.is_some() {
+        return None;
+    }
     super::bcmath::do_operation(vm, code, a, b)
 }
 
+/// `ZEND_BW_NOT` for GMP (the operand is always the GMP object).
+pub fn object_bw_not(vm: &mut Vm, a: &Zval) -> Option<Zval> {
+    super::gmp::bw_not(vm, a)
+}
+
 pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
+    if let Some(r) = super::gmp::compare(vm, a, b) {
+        return Some(r);
+    }
+    if vm.exception.is_some() {
+        return None;
+    }
     if let Some(r) = super::bcmath::number_compare(vm, a, b) {
         return Some(r);
     }
@@ -489,15 +547,47 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     }
 }
 
-pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
+/// `ce->serialize` for a native class (the C serialization format).
+pub fn c_serialize(vm: &mut Vm, o: &ZObj) -> Option<Vec<u8>> {
+    if o.ce().lcname.as_bytes() == b"gmp" {
+        return Some(super::gmp::c_serialize(vm, o));
+    }
     None
 }
 
-pub fn has_string_cast(_o: &ZObj) -> bool {
-    false
+pub fn has_c_serialize(ce: &ClassEntry) -> bool {
+    ce.lcname.as_bytes() == b"gmp"
+}
+
+/// `ce->unserialize`: false on failure (the exception is already set).
+pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> Option<bool> {
+    if o.ce().lcname.as_bytes() == b"gmp" {
+        return Some(super::gmp::c_unserialize(vm, o, buf));
+    }
+    None
+}
+
+pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
+    // gmp_cast_object(IS_STRING): the decimal value
+    if _o.ce().lcname.as_bytes() == b"gmp" {
+        return super::gmp::cast_object(_o, super::gmp::CastWant::String).map(|v| match v {
+            Zval::Str(s) => Some(s),
+            _ => None,
+        });
+    }
+    None
+}
+
+pub fn has_string_cast(o: &ZObj) -> bool {
+    o.ce().lcname.as_bytes() == b"gmp"
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if o.ce().lcname.as_bytes() == b"gmp" && for_debug {
+        // gmp_get_debug_info: zend_std_get_properties plus "num"
+        let props = vm.object_std_props(o, true);
+        return super::gmp::debug_info(o, props);
+    }
     if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {
         return Some(a);
     }
@@ -662,7 +752,13 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(e) = super::gmp::gmp_clone(o) {
+        return Some(e);
+    }
     if let Some(e) = super::bcmath::number_clone(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::random::clone_engine(o) {
         return Some(e);
     }
     if let Some(e) = super::hashext::clone_ctx(vm, o) {
