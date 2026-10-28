@@ -28,7 +28,6 @@ unsafe extern "C" {
 }
 
 const SQLITE_UTF8: c_int = 1;
-const SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION: c_int = 1013;
 
 /// `PDO_SQLITE_ATTR_*` (ext/pdo_sqlite/php_pdo_sqlite.h).
 pub mod attr {
@@ -573,7 +572,8 @@ fn long_attr(vm: &mut Vm, v: &Zval) -> Option<i64> {
 impl SqliteStmt {
     fn bind_params(&self, vm: &mut Vm, st: &Stmt) -> bool {
         let stmt = self.stmt.get();
-        let params = st.params.borrow();
+        // a param __toString() may rebind: iterate a copy, not the live list
+        let params = st.params.borrow().clone();
         for p in params.iter() {
             if !p.is_param {
                 continue;
@@ -1246,8 +1246,15 @@ fn scoped_callable(vm: &mut Vm, cb: Zval) -> Zval {
     }
     let fi = vm.caller_frame_idx();
     match vm.callable_to_call(fi, &cb, false) {
-        Some(c) => vm.closure_from_call(c).map(Zval::Obj).unwrap_or(cb),
-        None => cb,
+        // only a restricted method needs the frozen scope; a public one is
+        // callable as it stands (and a Closure object would use an object handle)
+        Some(c)
+            if c.func.visibility() & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED)
+                != 0 =>
+        {
+            vm.closure_from_call(c).map(Zval::Obj).unwrap_or(cb)
+        }
+        _ => cb,
     }
 }
 
@@ -1382,6 +1389,63 @@ pub fn set_authorizer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+/// `Pdo\Sqlite::openBlob`: a blob as a `PDOSQLite` stream.
+pub fn open_blob(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((_db, sh)) = sqlite_this(vm) else {
+        return Zval::Null;
+    };
+    let table = vm.zval_to_bytes_silent(&arg(args, 0));
+    let column = vm.zval_to_bytes_silent(&arg(args, 1));
+    let rowid = to_long(&arg(args, 2).deref());
+    let dbname = if has_arg(args, 3) {
+        vm.zval_to_bytes_silent(&arg(args, 3))
+    } else {
+        b"main".to_vec()
+    };
+    let flags = if has_arg(args, 4) {
+        to_long(&arg(args, 4).deref())
+    } else {
+        ffi::SQLITE_OPEN_READONLY as i64
+    };
+    let sqlite_flags = if flags & ffi::SQLITE_OPEN_READWRITE as i64 != 0 {
+        1
+    } else {
+        0
+    };
+    let ctable = CString::new(table).unwrap_or_default();
+    let ccolumn = CString::new(column).unwrap_or_default();
+    let cdb = CString::new(dbname).unwrap_or_default();
+    let mut blob: *mut ffi::sqlite3_blob = std::ptr::null_mut();
+    let rc = unsafe {
+        ffi::sqlite3_blob_open(
+            sh.db.get(),
+            cdb.as_ptr(),
+            ctable.as_ptr(),
+            ccolumn.as_ptr(),
+            rowid,
+            sqlite_flags,
+            &mut blob,
+        )
+    };
+    if rc != ffi::SQLITE_OK {
+        let msg = String::from_utf8_lossy(&errmsg(sh.db.get())).into_owned();
+        vm.warn(format!("Unable to open blob: {msg}"));
+        return Zval::Bool(false);
+    }
+    let mode: &[u8] = if sqlite_flags != 0 { b"r+b" } else { b"rb" };
+    let opened = super::streams::Opened::new(
+        crate::resource::StreamData::SqliteBlob(Box::new(super::sqlite3::BlobStream::new(
+            blob,
+            flags as c_int,
+        ))),
+        None,
+        "PDOSQLite",
+        mode,
+    );
+    let s = opened.into_stream(vm, b"", true, true, "Pdo\\Sqlite::openBlob");
+    crate::resource::make_resource(vm, crate::resource::ResourceKind::Stream(s))
+}
+
 pub fn load_extension(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_db, sh)) = sqlite_this(vm) else {
         return Zval::Null;
@@ -1406,12 +1470,9 @@ pub fn load_extension(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let cfull = CString::new(full).unwrap_or_default();
     let h = sh.db.get();
     unsafe {
-        ffi::sqlite3_db_config(
-            h,
-            SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
-            1,
-            std::ptr::null_mut::<c_int>(),
-        );
+        // SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION no longer sets the flag in
+        // current library builds; the older API does.
+        ffi::sqlite3_enable_load_extension(h, 1);
         let mut errtext: *mut c_char = std::ptr::null_mut();
         let rc = ffi::sqlite3_load_extension(h, cfull.as_ptr(), std::ptr::null(), &mut errtext);
         if rc != ffi::SQLITE_OK {
@@ -1420,22 +1481,12 @@ pub fn load_extension(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 String::from_utf8_lossy(&cstr_bytes(errtext))
             );
             ffi::sqlite3_free(errtext as *mut c_void);
-            ffi::sqlite3_db_config(
-                h,
-                SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
-                0,
-                std::ptr::null_mut::<c_int>(),
-            );
+            ffi::sqlite3_enable_load_extension(h, 0);
             let ex = vm.new_exception(b"PDOException", msg.as_bytes(), 0);
             vm.throw(ex);
             return Zval::Null;
         }
-        ffi::sqlite3_db_config(
-            h,
-            SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
-            0,
-            std::ptr::null_mut::<c_int>(),
-        );
+        ffi::sqlite3_enable_load_extension(h, 0);
     }
     Zval::Null
 }
@@ -1450,6 +1501,7 @@ pub static PDO_SQLITE: crate::builtins::BuiltinClass = crate::builtins::BuiltinC
         ("createcollation", create_collation),
         ("setauthorizer", set_authorizer),
         ("loadextension", load_extension),
+        ("openblob", open_blob),
     ],
     create: Some(pdo::create_db),
     no_new: false,

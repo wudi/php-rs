@@ -1676,15 +1676,9 @@ fn open_blob(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         );
         return Zval::Bool(false);
     }
-    let size = unsafe { ffi::sqlite3_blob_bytes(blob) }.max(0) as usize;
     let mode: &[u8] = if sqlite_flags != 0 { b"r+b" } else { b"rb" };
     let opened = super::streams::Opened::new(
-        StreamData::SqliteBlob(Box::new(BlobStream {
-            blob,
-            pos: 0,
-            size,
-            flags,
-        })),
+        StreamData::SqliteBlob(Box::new(BlobStream::new(blob, flags))),
         None,
         "SQLite3",
         mode,
@@ -2168,6 +2162,17 @@ impl Drop for BlobStream {
 }
 
 impl BlobStream {
+    /// A freshly opened blob handle as stream state.
+    pub fn new(blob: *mut ffi::sqlite3_blob, flags: c_int) -> BlobStream {
+        let size = unsafe { ffi::sqlite3_blob_bytes(blob) }.max(0) as usize;
+        BlobStream {
+            blob,
+            pos: 0,
+            size,
+            flags,
+        }
+    }
+
     /// `php_sqlite3_stream_write`: None is the op's -1.
     pub fn write(&mut self, data: &[u8], vm: &mut Vm) -> Option<usize> {
         if self.flags & ffi::SQLITE_OPEN_READONLY != 0 {
