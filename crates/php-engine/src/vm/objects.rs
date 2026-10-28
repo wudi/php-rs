@@ -1621,6 +1621,10 @@ impl Vm {
                 return None;
             }
         }
+        // `row_get_ctor`: looking up the constructor of PDORow throws
+        if crate::builtins::pdo::ctor_refusal(self, ce) {
+            return None;
+        }
         if !self.ensure_class_constants(ce) {
             return None;
         }

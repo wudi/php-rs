@@ -317,6 +317,10 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::f
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    // pdo_row_read_property: PDORow columns live in the statement
+    if let Some(v) = super::pdo::read_property(vm, o, _name, _is) {
+        return Some(v);
+    }
     if let Some(v) = super::bcmath::number_read_property(vm, o, _name, _is) {
         return Some(v);
     }
@@ -346,6 +350,10 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    // PDORow writes and PDOStatement::$queryString are both refused
+    if let Some(r) = super::pdo::write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
     if let Some(r) = super::bcmath::number_write_property(vm, o, _name, _v) {
         return Some(r);
     }
@@ -381,6 +389,9 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
 
 /// `spl_array_unset_property`: true when the store handled the unset.
 pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    if super::pdo::unset_property(vm, o, name) {
+        return true;
+    }
     if super::bcmath::number_unset_property(vm, o, name) {
         return true;
     }
@@ -393,6 +404,9 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
 /// `has_property` with `ZEND_PROPERTY_EXISTS` (property_exists): true even for
 /// a null value.
 pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    if let Some(r) = super::pdo::property_exists(vm, o, name) {
+        return Some(r);
+    }
     if let Some(r) = super::bcmath::number_property_exists(vm, o, name) {
         return Some(r);
     }
@@ -411,6 +425,9 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 }
 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    if let Some(r) = super::pdo::isset_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
     if let Some(r) = super::bcmath::number_isset_property(vm, o, _name, _empty) {
         return Some(r);
     }
@@ -532,9 +549,10 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
             if x.ce().lcname.as_bytes() == b"closure" {
                 return Some(if ZObj::ptr_eq(x, y) { 0 } else { 1 });
             }
-            // zend_objects_not_comparable: Socket / AddressInfo are never equal
+            // zend_objects_not_comparable: Socket / AddressInfo are never
+            // equal; PDOStatement has no compare handler
             let lc = x.ce().lcname.as_bytes();
-            if lc == b"socket" || lc == b"addressinfo" {
+            if lc == b"socket" || lc == b"addressinfo" || super::pdo::not_comparable(x) {
                 return Some(1);
             }
             // spl_object_storage_compare_objects: only the exact class
@@ -606,6 +624,9 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
         let props = vm.object_std_props(o, true);
         return super::gmp::debug_info(o, props);
     }
+    if let Some(a) = super::pdo::object_properties(vm, o, for_debug) {
+        return Some(a);
+    }
     if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {
         return Some(a);
     }
@@ -643,6 +664,9 @@ pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval
 }
 
 pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
+    if let Some(v) = super::pdo::dim_read(vm, o, d, is) {
+        return Some(v);
+    }
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetget") {
         // BP_VAR_IS on a missing index is uninitialized, not an exception
         if is {
@@ -709,6 +733,9 @@ pub fn dim_write_fetch_hook(
 }
 
 pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool {
+    if super::pdo::dim_write(vm, o, d) {
+        return true;
+    }
     if super::spl_multiple::is_mi(o) {
         if let Some(k) = d {
             return super::spl_multiple::write_dim(vm, o, k, v.clone());
@@ -731,6 +758,9 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
 }
 
 pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
+    if let Some(r) = super::pdo::dim_isset(vm, o, d, empty) {
+        return Some(r);
+    }
     if super::spl_fixed::is_fixed(o) {
         // the helper returns "truthy"; the VM negates it for empty()
         let r = if super::spl_fixed::overrides(o, b"offsetexists") {
@@ -756,6 +786,9 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
 }
 
 pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
+    if super::pdo::dim_unset(vm, o) {
+        return true;
+    }
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetunset") {
         super::spl_fixed::unset_at(vm, o, d);
         return true;

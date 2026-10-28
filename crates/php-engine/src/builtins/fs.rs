@@ -59,21 +59,29 @@ pub(crate) fn os_path(b: &[u8]) -> &std::ffi::OsStr {
 /// open_basedir is set, `path` must resolve inside one of the allowed
 /// prefixes; on violation warn and return true.
 pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
-    let Some(bd) = vm
+    match open_basedir_violation(vm, path) {
+        Some(msg) => {
+            vm.warn(msg);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The warning `check_open_basedir` would emit, without emitting it (PDO
+/// chains it as the previous exception of the driver's own error).
+pub(crate) fn open_basedir_violation(vm: &mut Vm, path: &[u8]) -> Option<String> {
+    let bd = vm
         .ini
         .get(ZStr::from("open_basedir").as_bytes())
         .map(|s| s.as_bytes().to_vec())
-        .filter(|v| !v.is_empty())
-    else {
-        return false;
-    };
+        .filter(|v| !v.is_empty())?;
     const MAXPATHLEN: usize = 1024;
     if path.len() > MAXPATHLEN - 1 {
-        vm.warn(format!(
+        return Some(format!(
             "File name is longer than the maximum allowed path length on this platform ({MAXPATHLEN}): {}",
             String::from_utf8_lossy(path)
         ));
-        return true;
     }
     // `php_check_specific_open_basedir`: expand the path (relative ones gain
     // the cwd first, missing components are kept), then require it to sit
@@ -93,16 +101,15 @@ pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
         }
         // a path equal to the basedir is inside it (fopen_wrappers.c:270)
         if resolved.starts_with(&prefix) || resolved == expanded {
-            return false;
+            return None;
         }
     }
     let f = vm.current_function_name();
-    vm.warn(format!(
+    Some(format!(
         "{f}(): open_basedir restriction in effect. File({}) is not within the allowed path(s): ({})",
         String::from_utf8_lossy(path),
         String::from_utf8_lossy(&bd)
-    ));
-    true
+    ))
 }
 
 /// PHP resolves relative paths against the VM cwd, not the process cwd.

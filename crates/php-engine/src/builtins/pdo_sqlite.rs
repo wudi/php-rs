@@ -17,12 +17,14 @@ use super::{arg, has_arg, this_obj};
 use crate::array::ZArray;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
-use crate::zval::{ZStr, Zval};
+use crate::zval::{ZRef, ZStr, Zval};
 
 // libsqlite3-sys's bundled bindings predate 3.44, which added these.
 unsafe extern "C" {
     fn sqlite3_stmt_explain(stmt: *mut ffi::sqlite3_stmt, mode: c_int) -> c_int;
     fn sqlite3_stmt_isexplain(stmt: *mut ffi::sqlite3_stmt) -> c_int;
+    // HAVE_SQLITE3_COLUMN_TABLE_NAME (the system library exports it)
+    fn sqlite3_column_table_name(stmt: *mut ffi::sqlite3_stmt, col: c_int) -> *const c_char;
 }
 
 const SQLITE_UTF8: c_int = 1;
@@ -246,23 +248,25 @@ fn open_basedir_set(vm: &Vm) -> bool {
         .is_some_and(|s| !s.as_bytes().is_empty())
 }
 
-/// `make_filename_safe`.
-fn make_filename_safe(vm: &mut Vm, filename: &[u8]) -> Option<Vec<u8>> {
-    if !filename.is_empty() && filename.len() >= 5 && filename[..5].eq_ignore_ascii_case(b"file:")
-    {
+/// `make_filename_safe`: `Err(Some(warning))` carries the open_basedir
+/// violation text the caller chains as the previous exception.
+fn make_filename_safe(vm: &mut Vm, filename: &[u8]) -> Result<Vec<u8>, Option<String>> {
+    if !filename.is_empty() && filename.len() >= 5 && filename[..5].eq_ignore_ascii_case(b"file:") {
         if open_basedir_set(vm) {
-            return None;
+            return Err(None);
         }
-        return Some(filename.to_vec());
+        return Ok(filename.to_vec());
     }
     if !filename.is_empty() && filename != b":memory:" {
-        let full = super::fs::expand_filepath(vm, filename, None)?;
-        if super::fs::check_open_basedir(vm, &full) {
-            return None;
+        let Some(full) = super::fs::expand_filepath(vm, filename, None) else {
+            return Err(None);
+        };
+        if let Some(msg) = super::fs::open_basedir_violation(vm, &full) {
+            return Err(Some(msg));
         }
-        return Some(full);
+        return Ok(full);
     }
-    Some(filename.to_vec())
+    Ok(filename.to_vec())
 }
 
 // ---- PDO connection ----------------------------------------------------------
@@ -276,14 +280,21 @@ pub fn open(
     _password: &Option<Vec<u8>>,
     options: Option<&ZArray>,
 ) -> bool {
-    let Some(path) = make_filename_safe(vm, filename) else {
-        let msg = format!(
-            "open_basedir prohibits opening {}",
-            String::from_utf8_lossy(filename)
-        );
-        let ex = vm.new_exception(b"PDOException", msg.as_bytes(), 0);
-        vm.throw(ex);
-        return false;
+    let path = match make_filename_safe(vm, filename) {
+        Ok(p) => p,
+        Err(prev) => {
+            let msg = format!(
+                "open_basedir prohibits opening {}",
+                String::from_utf8_lossy(filename)
+            );
+            let ex = vm.new_exception(b"PDOException", msg.as_bytes(), 0);
+            if let Some(p) = prev {
+                let prev_ex = vm.new_exception(b"PDOException", p.as_bytes(), 0);
+                crate::vm::errors::set_previous(&ex, &prev_ex);
+            }
+            vm.throw(ex);
+            return false;
+        }
     };
     let mut flags = opt_lval(
         options,
@@ -730,13 +741,11 @@ impl PdoStmt for SqliteStmt {
         match unsafe { ffi::sqlite3_step(handle) } {
             ffi::SQLITE_ROW => {
                 self.pre_fetched.set(true);
-                st.column_count
-                    .set(unsafe { ffi::sqlite3_data_count(handle) } as i64);
+                pdo::set_column_count(st, unsafe { ffi::sqlite3_data_count(handle) } as i64);
                 true
             }
             ffi::SQLITE_DONE => {
-                st.column_count
-                    .set(unsafe { ffi::sqlite3_column_count(handle) } as i64);
+                pdo::set_column_count(st, unsafe { ffi::sqlite3_column_count(handle) } as i64);
                 let n = unsafe { ffi::sqlite3_changes(self.db.db.get()) } as i64;
                 st.row_count.set(n);
                 self.row_count.set(n);
@@ -847,7 +856,10 @@ impl PdoStmt for SqliteStmt {
                 );
             }
             ffi::SQLITE_INTEGER => {
-                a.set(crate::array::Key::from("native_type"), Zval::from("integer"));
+                a.set(
+                    crate::array::Key::from("native_type"),
+                    Zval::from("integer"),
+                );
                 a.set(
                     crate::array::Key::from("pdo_type"),
                     Zval::Long(pdo::param::INT),
@@ -860,6 +872,13 @@ impl PdoStmt for SqliteStmt {
             a.set(
                 crate::array::Key::from("sqlite:decl_type"),
                 Zval::Str(ZStr::new(cstr_bytes(decl))),
+            );
+        }
+        let table = unsafe { sqlite3_column_table_name(handle, col as c_int) };
+        if !table.is_null() {
+            a.set(
+                crate::array::Key::from("table"),
+                Zval::Str(ZStr::new(cstr_bytes(table))),
             );
         }
         a.set(crate::array::Key::from("flags"), Zval::arr(flags));
@@ -916,7 +935,8 @@ unsafe fn value_to_zval(v: *mut ffi::sqlite3_value) -> Zval {
     }
     unsafe {
         match ffi::sqlite3_value_type(v) {
-            ffi::SQLITE_INTEGER => Zval::Long(ffi::sqlite3_value_int64(v)),
+            // do_callback uses the 32-bit accessor (sqlite_driver.c:406)
+            ffi::SQLITE_INTEGER => Zval::Long(ffi::sqlite3_value_int(v) as i64),
             ffi::SQLITE_FLOAT => Zval::Double(ffi::sqlite3_value_double(v)),
             ffi::SQLITE_NULL => Zval::Null,
             _ => {
@@ -965,16 +985,16 @@ unsafe fn do_callback(
             return;
         }
         if unsafe { *a }.is_null() {
-            unsafe {
-                *a = Box::into_raw(Box::new(AggState {
-                    ctx: None,
-                    row: 0,
-                }))
-            };
+            unsafe { *a = Box::into_raw(Box::new(AggState { ctx: None, row: 0 })) };
         }
         let st = unsafe { &mut **a };
         st.row += 1;
-        zargs.push(st.ctx.clone().unwrap_or(Zval::Null));
+        // the aggregate context is passed as a reference (ZVAL_NEW_REF)
+        let ctx_ref = st
+            .ctx
+            .get_or_insert_with(|| Zval::Ref(ZRef::new(Zval::Null)))
+            .clone();
+        zargs.push(ctx_ref);
         zargs.push(Zval::Long(st.row));
         Some(a)
     } else {
@@ -1019,7 +1039,15 @@ unsafe fn do_callback(
             drop(boxed);
         }
     } else if let Some(a) = agg {
-        unsafe { (**a).ctx = ret };
+        // step: the return value is stored into the shared context reference
+        if let Some(v) = ret {
+            match unsafe { &*(*a) }.ctx.as_ref() {
+                Some(Zval::Ref(r)) => {
+                    r.set(v);
+                }
+                _ => unsafe { (**a).ctx = Some(v) },
+            }
+        }
     }
 }
 
@@ -1107,24 +1135,31 @@ extern "C" fn authorizer_cb(
         return ffi::SQLITE_OK;
     }
     let sh = unsafe { &*(arg as *const SqliteDb) };
-    let cb = sh.authorizer.borrow().clone();
-    let Some(cb) = cb else {
-        return ffi::SQLITE_OK;
-    };
+    // the open_basedir ATTACH check runs before the user callback
+    // (sqlite_driver.c:839)
     if open_basedir_set_opt() && access_type == ffi::SQLITE_ATTACH {
-        let name = cstr_bytes(a1);
-        let ok = with_vm(|vm| {
-            if name.is_empty() || (name.len() >= 5 && name[..5].eq_ignore_ascii_case(b"file:")) {
+        let name = if a1.is_null() {
+            None
+        } else {
+            Some(cstr_bytes(a1))
+        };
+        let ok = with_vm(|vm| match &name {
+            // a NULL filename cannot be checked: deny (make_filename_safe)
+            None => false,
+            Some(n) if n.len() >= 5 && n[..5].eq_ignore_ascii_case(b"file:") => {
                 !open_basedir_set(vm)
-            } else {
-                make_filename_safe(vm, &name).is_some()
             }
+            Some(n) => make_filename_safe(vm, n).is_ok(),
         })
         .unwrap_or(false);
         if !ok {
             return ffi::SQLITE_DENY;
         }
     }
+    let cb = sh.authorizer.borrow().clone();
+    let Some(cb) = cb else {
+        return ffi::SQLITE_OK;
+    };
     let opt = |p: *const c_char| -> Zval {
         if p.is_null() {
             Zval::Null
@@ -1155,8 +1190,10 @@ extern "C" fn authorizer_cb(
         }
     });
     match ret.unwrap_or(None) {
-        Some(l) if l == ffi::SQLITE_OK as i64 || l == ffi::SQLITE_IGNORE as i64
-            || l == ffi::SQLITE_DENY as i64 =>
+        Some(l)
+            if l == ffi::SQLITE_OK as i64
+                || l == ffi::SQLITE_IGNORE as i64
+                || l == ffi::SQLITE_DENY as i64 =>
         {
             l as c_int
         }
@@ -1201,12 +1238,25 @@ fn sqlite_handle(db: &Rc<Db>) -> Option<Rc<SqliteDb>> {
 }
 
 /// `pdo_sqlite_create_function_internal`.
+/// Freeze a callable with the registering scope, as `zend_fcc` does, so a
+/// private method stays callable from sqlite.
+fn scoped_callable(vm: &mut Vm, cb: Zval) -> Zval {
+    if matches!(&cb, Zval::Obj(o) if o.ce().lcname.as_bytes() == b"closure") {
+        return cb;
+    }
+    let fi = vm.caller_frame_idx();
+    match vm.callable_to_call(fi, &cb, false) {
+        Some(c) => vm.closure_from_call(c).map(Zval::Obj).unwrap_or(cb),
+        None => cb,
+    }
+}
+
 pub fn create_function(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_db, sh)) = sqlite_this(vm) else {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let cb = arg(args, 1);
+    let cb = scoped_callable(vm, arg(args, 1));
     let argc = if has_arg(args, 2) {
         to_long(&arg(args, 2).deref())
     } else {
@@ -1251,8 +1301,8 @@ pub fn create_aggregate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let step = arg(args, 1);
-    let fini = arg(args, 2);
+    let step = scoped_callable(vm, arg(args, 1));
+    let fini = scoped_callable(vm, arg(args, 2));
     let argc = if has_arg(args, 3) {
         to_long(&arg(args, 3).deref())
     } else {
@@ -1292,7 +1342,7 @@ pub fn create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let cb = arg(args, 1);
+    let cb = scoped_callable(vm, arg(args, 1));
     let cname = CString::new(name).unwrap_or_default();
     let mut c = Box::new(CollCb {
         cmp: cb,
@@ -1322,7 +1372,7 @@ pub fn set_authorizer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let cb = match v.deref() {
         Zval::Null => None,
-        _ if vm.is_callable(&v, None) => Some(v),
+        _ if vm.is_callable(&v, None) => Some(scoped_callable(vm, v)),
         _ => {
             vm.arg_type_error(1, "must be a valid callback or null");
             return Zval::Null;
@@ -1341,8 +1391,7 @@ pub fn load_extension(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let full = match std::fs::canonicalize(std::path::Path::new(&*String::from_utf8_lossy(&name)))
-    {
+    let full = match std::fs::canonicalize(std::path::Path::new(&*String::from_utf8_lossy(&name))) {
         Ok(p) => p.to_string_lossy().into_owned().into_bytes(),
         Err(_) => {
             let msg = format!(

@@ -9,15 +9,15 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
-use crate::vm::errors::{EX_CODE, set_ex_prop};
 use crate::vm::Vm;
+use crate::vm::errors::{EX_CODE, set_ex_prop};
 use crate::zval::{ZStr, Zval};
 
 pub const FUNCS: &[(&str, BuiltinFn)] = &[("pdo_drivers", pdo_drivers)];
@@ -97,10 +97,7 @@ pub const ERR_NONE: &[u8] = b"00000";
 static SQLSTATE: &[(&[u8], &str)] = &include!("pdo_sqlstate.rs");
 
 fn sqlstate_desc(code: &[u8]) -> Option<&'static str> {
-    SQLSTATE
-        .iter()
-        .find(|(c, _)| *c == code)
-        .map(|(_, d)| *d)
+    SQLSTATE.iter().find(|(c, _)| *c == code).map(|(_, d)| *d)
 }
 
 // ---- driver boundary ---------------------------------------------------------
@@ -253,6 +250,8 @@ pub struct Stmt {
     pub current: RefCell<Option<Vec<Zval>>>,
     /// `stmt->lazy_object_ref`
     pub lazy_row: RefCell<Option<ZObj>>,
+    /// the statement object itself (the PDORow's back pointer)
+    pub stmt_obj: RefCell<Option<Weak<crate::object::ZObject>>>,
     pub in_fetch: Cell<bool>,
 }
 
@@ -295,6 +294,7 @@ impl Stmt {
             error_code: RefCell::new(Vec::new()),
             current: RefCell::new(None),
             lazy_row: RefCell::new(None),
+            stmt_obj: RefCell::new(None),
             in_fetch: Cell::new(false),
         })
     }
@@ -437,7 +437,8 @@ fn raise_impl_error_vm(
         None => format!("SQLSTATE[{state}]: {desc}"),
     };
     if db.error_mode.get() != errmode::EXCEPTION {
-        vm.warn(&message);
+        // `php_error_docref`: the active function name prefixes the message
+        vm.warn(format!("{}(): {message}", vm.current_function_name()));
         return;
     }
     let mut info = ZArray::new();
@@ -486,7 +487,7 @@ pub fn handle_error(vm: &mut Vm, db: &Rc<Db>, st: Option<&Rc<Stmt>>) {
         (None, _) => format!("SQLSTATE[{state}]: {desc}"),
     };
     if mode == errmode::WARNING {
-        vm.warn(&message);
+        vm.warn(format!("{}(): {message}", vm.current_function_name()));
         return;
     }
     if vm.exception.is_none() {
@@ -536,8 +537,14 @@ fn this_db(vm: &mut Vm) -> Option<(ZObj, Rc<Db>)> {
 
 fn this_stmt(vm: &mut Vm) -> Option<(ZObj, Rc<Stmt>)> {
     let o = this_obj(vm)?;
-    let s = stmt_of(&o)?;
-    Some((o, s))
+    match stmt_of(&o) {
+        Some(s) => Some((o, s)),
+        None => {
+            let name = o.ce().name.to_string_lossy();
+            vm.throw_error("Error", format!("{name} object is uninitialized"));
+            None
+        }
+    }
 }
 
 /// `PDO_CONSTRUCT_CHECK`.
@@ -548,6 +555,15 @@ fn construct_check(vm: &mut Vm, o: &ZObj, db: &Rc<Db>) -> bool {
     let name = o.ce().name.to_string_lossy();
     vm.throw_error("Error", format!("{name} object is uninitialized"));
     false
+}
+
+/// `php_pdo_stmt_set_column_count`: a changed count discards the description
+/// so the next fetch re-describes the columns.
+pub fn set_column_count(st: &Stmt, n: i64) {
+    if !st.columns.borrow().is_empty() && st.column_count.get() != n {
+        st.columns.borrow_mut().clear();
+    }
+    st.column_count.set(n);
 }
 
 /// `PHP_STMT_GET_OBJ`: an uninitialized statement object.
@@ -585,9 +601,11 @@ fn new_stmt_object(
         error_code: RefCell::new(Vec::new()),
         current: RefCell::new(None),
         lazy_row: RefCell::new(None),
+        stmt_obj: RefCell::new(None),
         in_fetch: Cell::new(false),
     });
     *db.db_obj.borrow_mut() = Some(db_obj.clone());
+    *s.stmt_obj.borrow_mut() = Some(o.downgrade());
     o.native::<Option<StmtObj>, _>(|slot| *slot = Some(StmtObj { s }))?;
     Some(o)
 }
@@ -779,8 +797,11 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
         }
     }
     db.default_fetch_type.set(fetch::BOTH);
-    db.error_mode
-        .set(attr_lval(options.as_ref(), attr::ERRMODE, errmode::EXCEPTION));
+    db.error_mode.set(attr_lval(
+        options.as_ref(),
+        attr::ERRMODE,
+        errmode::EXCEPTION,
+    ));
     let source = data_source[colon + 1..].to_vec();
     let old_mode = db.error_mode.get();
     // a constructor error is thrown even in ERRMODE_WARNING
@@ -795,8 +816,7 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
         for (k, v) in opts.iter() {
             if let Key::Int(_) = k {
                 if let Key::Int(i) = k {
-                    if let Zval::Long(_) = v.deref() {
-                    }
+                    if let Zval::Long(_) = v.deref() {}
                     let _ = i;
                 }
             }
@@ -890,7 +910,10 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
                 return false;
             };
             if !(errmode::SILENT..=errmode::EXCEPTION).contains(&l) {
-                vm.arg_value_error(argno, "Error mode must be one of the PDO::ERRMODE_* constants");
+                vm.arg_value_error(
+                    argno,
+                    "Error mode must be one of the PDO::ERRMODE_* constants",
+                );
                 return false;
             }
             db.error_mode.set(l);
@@ -901,7 +924,10 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
                 return false;
             };
             if !(0..=2).contains(&l) {
-                vm.arg_value_error(argno, "Case folding mode must be one of the PDO::CASE_* constants");
+                vm.arg_value_error(
+                    argno,
+                    "Case folding mode must be one of the PDO::CASE_* constants",
+                );
                 return false;
             }
             db.desired_case.set(l);
@@ -933,7 +959,10 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
                 },
             };
             if l == fetch::USE_DEFAULT {
-                vm.arg_value_error(argno, "Fetch mode must be a bitmask of PDO::FETCH_* constants");
+                vm.arg_value_error(
+                    argno,
+                    "Fetch mode must be a bitmask of PDO::FETCH_* constants",
+                );
                 return false;
             }
             db.default_fetch_type.set(l);
@@ -1147,7 +1176,10 @@ fn prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let default_ce = || vm.find_class_noload(b"pdostatement");
     let mut ctor_args: Option<Zval> = None;
-    let dbstmt_ce = match options.as_ref().and_then(|o| o.get_int(attr::STATEMENT_CLASS)) {
+    let dbstmt_ce = match options
+        .as_ref()
+        .and_then(|o| o.get_int(attr::STATEMENT_CLASS))
+    {
         Some(value) => {
             let Zval::Arr(a) = value.deref() else {
                 vm.type_error(format!(
@@ -1242,7 +1274,12 @@ fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     db.clear_err();
-    let Some(base) = db.def_stmt.borrow().clone().or_else(|| vm.find_class_noload(b"pdostatement")) else {
+    let Some(base) = db
+        .def_stmt
+        .borrow()
+        .clone()
+        .or_else(|| vm.find_class_noload(b"pdostatement"))
+    else {
         return Zval::Null;
     };
     let ctor_args = {
@@ -1866,7 +1903,11 @@ fn do_fetch(
             }
             fetch::CLASS | fetch::OBJ | fetch::INTO => {
                 if let Zval::Obj(o) = &ret {
-                    let scope = if into_scope { None } else { Some(o.ce().clone()) };
+                    let scope = if into_scope {
+                        None
+                    } else {
+                        Some(o.ce().clone())
+                    };
                     vm.write_property_scoped(o, &name, val, scope.as_ref(), false);
                 }
             }
@@ -1888,10 +1929,11 @@ fn do_fetch(
                             Zval::Obj(o) => o.clone(),
                             _ => unreachable!(),
                         };
-                        let args: Vec<Zval> = match st.fetch.borrow().ctor_args.clone().map(|a| a.deref()) {
-                            Some(Zval::Arr(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
-                            _ => Vec::new(),
-                        };
+                        let args: Vec<Zval> =
+                            match st.fetch.borrow().ctor_args.clone().map(|a| a.deref()) {
+                                Some(Zval::Arr(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
+                                _ => Vec::new(),
+                            };
                         vm.call_method_func(o.clone(), ctor, args);
                     }
                 }
@@ -1923,11 +1965,14 @@ fn lazy_row(vm: &mut Vm, st: &Rc<Stmt>) -> Zval {
         return Zval::Bool(false);
     };
     let o = vm.instantiate_raw(&ce);
-    let _ = o.native::<RowObj, _>(|r| r.stmt = None);
-    // find the statement object that owns this state
-    let stmt_obj = st.db.db_obj.borrow().clone();
-    let _ = stmt_obj;
-    o.native::<RowObj, _>(|r| r.stmt = None);
+    let stmt_obj = st
+        .stmt_obj
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+        .map(ZObj::from_rc);
+    o.native::<RowObj, _>(|r| r.stmt = stmt_obj);
+    *st.lazy_row.borrow_mut() = Some(o.clone());
     Zval::Obj(o)
 }
 
@@ -1971,7 +2016,9 @@ fn key_pair_fetch(vm: &mut Vm, st: &Rc<Stmt>, out: &mut ZArray) -> bool {
             &st.db,
             Some(st),
             b"HY000",
-            Some("PDO::FETCH_KEY_PAIR fetch mode requires the result set to contain exactly 2 columns."),
+            Some(
+                "PDO::FETCH_KEY_PAIR fetch mode requires the result set to contain exactly 2 columns.",
+            ),
         );
         return false;
     }
@@ -2015,15 +2062,20 @@ fn fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         fetch::USE_DEFAULT
     };
-    let rest: &mut [Zval] = if args.len() > 1 { &mut args[1..] } else { &mut [] };
+    let rest: &mut [Zval] = if args.len() > 1 {
+        &mut args[1..]
+    } else {
+        &mut []
+    };
     if !verify_fetch_mode(vm, st.default_fetch_type.get(), how, 1, true) {
         return Zval::Null;
     }
     let mode = how & !fetch::FLAGS;
     let flags = how & fetch::FLAGS;
-    // arguments of the fetch mode
+    // arguments of the fetch mode; `fetchAll(PDO::FETCH_COLUMN)` may omit the
+    // column (pdo_stmt.c:1260)
     let want = match mode {
-        fetch::COLUMN => (1, 1),
+        fetch::COLUMN => (0, 1),
         fetch::CLASS => (0, 2),
         fetch::INTO => (1, 1),
         fetch::FUNC => (1, 1),
@@ -2033,21 +2085,74 @@ fn fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if n < want.0 || n > want.1 {
         let fname = vm.current_function_name();
         let text = if want.0 == want.1 {
-            format!("{fname}() expects exactly {} argument{} for PDO::FETCH_{}, {n} given", want.0, if want.0 == 1 { "" } else { "s" }, mode_name(mode))
+            format!(
+                "{fname}() expects exactly {} argument{} for PDO::FETCH_{}, {n} given",
+                want.0,
+                if want.0 == 1 { "" } else { "s" },
+                mode_name(mode)
+            )
         } else {
-            format!("{fname}() expects at most {} argument{} for the fetch mode provided, {n} given", want.1, if want.1 == 1 { "" } else { "s" })
+            format!(
+                "{fname}() expects at most {} argument{} for the fetch mode provided, {n} given",
+                want.1,
+                if want.1 == 1 { "" } else { "s" }
+            )
         };
         vm.throw_error("ArgumentCountError", text);
         return Zval::Null;
     }
-    if !setup_fetch_mode_values(vm, &st, mode, rest, 1) {
-        return Zval::Null;
+    if mode == fetch::COLUMN {
+        match rest.first() {
+            Some(v) => {
+                let Zval::Long(l) = v.deref() else {
+                    vm.arg_type_error(2, "must be of type int for the fetch mode provided");
+                    return Zval::Null;
+                };
+                if l < 0 {
+                    vm.arg_value_error(2, "must be greater than or equal to 0");
+                    return Zval::Null;
+                }
+                st.fetch.borrow_mut().column = l;
+            }
+            None => {
+                st.fetch.borrow_mut().column = if flags & (fetch::GROUP | fetch::UNIQUE) != 0 {
+                    -1
+                } else {
+                    0
+                };
+            }
+        }
+    } else if mode == fetch::CLASS && rest.is_empty() {
+        // no class name: stdClass (pdo_stmt.c:1231)
+        let mut cfg = st.fetch.borrow_mut();
+        cfg.cls = vm.find_class_noload(b"stdclass");
+        cfg.ctor_args = None;
+    } else {
+        // fetchAll does not change the statement's default fetch mode
+        let saved = st.default_fetch_type.get();
+        if !setup_fetch_mode_values(vm, &st, mode, rest, 1) {
+            return Zval::Null;
+        }
+        st.default_fetch_type.set(saved);
     }
     let mut out = ZArray::new();
+    // a default fetch mode's flags/grouping apply to fetchAll (pdo_stmt.c:1296)
+    let mut how = how;
+    let mut flags = flags;
+    if mode == fetch::USE_DEFAULT {
+        flags |= st.default_fetch_type.get() & fetch::FLAGS;
+        how = (st.default_fetch_type.get() & !fetch::FLAGS) | flags;
+    }
     let grouping = flags & (fetch::GROUP | fetch::UNIQUE) != 0;
     loop {
         let mut group_key: Option<Zval> = None;
-        let row = do_fetch(vm, &st, how, Some(&mut group_key));
+        // only grouping fetches reserve a column for the key (pdo_stmt.c:1318)
+        let row = do_fetch(
+            vm,
+            &st,
+            how,
+            if grouping { Some(&mut group_key) } else { None },
+        );
         let Some(row) = row else {
             if st.error_code.borrow().as_slice() != ERR_NONE {
                 handle_stmt_err(vm, &st);
@@ -2142,8 +2247,7 @@ fn fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let r = r.unwrap();
-    if matches!(&r, Zval::Obj(o) if o.ce().lcname.as_bytes() == b"stdclass") && !r.is_null() {
-    }
+    if matches!(&r, Zval::Obj(o) if o.ce().lcname.as_bytes() == b"stdclass") && !r.is_null() {}
     r
 }
 
@@ -2263,12 +2367,7 @@ fn get_column_meta(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let Some(mut meta) = d.column_meta(vm, &st, colno as usize) else {
-        raise_impl_error(
-            &st.db,
-            Some(&st),
-            b"IM001",
-            Some("driver doesn't support meta data"),
-        );
+        // the sqlite driver has the method: FAILURE is a plain false
         handle_stmt_err(vm, &st);
         return Zval::Bool(false);
     };
@@ -2331,7 +2430,7 @@ fn debug_dump_params(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                 out.push(b'\n');
             }
             None => {
-                out.extend_from_slice(format!("Key: Position #{}\n", p.paramno).as_bytes());
+                out.extend_from_slice(format!("Key: Position #{}:\n", p.paramno).as_bytes());
             }
         }
         let val = match p.value.deref() {
@@ -2411,7 +2510,10 @@ fn verify_fetch_mode(
         }
     } else {
         if mode == fetch::LAZY {
-            vm.arg_value_error(argno, "PDO::FETCH_LAZY cannot be used with PDOStatement::fetchAll()");
+            vm.arg_value_error(
+                argno,
+                "PDO::FETCH_LAZY cannot be used with PDOStatement::fetchAll()",
+            );
             return false;
         }
         if mode == fetch::INTO {
@@ -2426,7 +2528,13 @@ fn verify_fetch_mode(
 }
 
 /// `setFetchMode`'s `pdo_stmt_setup_fetch_mode`, with the mode as a value.
-fn setup_fetch_mode(vm: &mut Vm, st: &Rc<Stmt>, mode: i64, argno: usize, rest: &mut [Zval]) -> bool {
+fn setup_fetch_mode(
+    vm: &mut Vm,
+    st: &Rc<Stmt>,
+    mode: i64,
+    argno: usize,
+    rest: &mut [Zval],
+) -> bool {
     if st.in_fetch.get() {
         vm.plain_error("Cannot change default fetch mode while fetching");
         return false;
@@ -2434,7 +2542,7 @@ fn setup_fetch_mode(vm: &mut Vm, st: &Rc<Stmt>, mode: i64, argno: usize, rest: &
     if !verify_fetch_mode(vm, st.default_fetch_type.get(), mode, argno, false) {
         return false;
     }
-    setup_fetch_mode_values(vm, st, mode & !fetch::FLAGS, rest, argno)
+    setup_fetch_mode_values(vm, st, mode, rest, argno)
 }
 
 /// Apply a verified fetch mode's arguments.
@@ -2445,7 +2553,7 @@ fn setup_fetch_mode_values(
     rest: &mut [Zval],
     argno: usize,
 ) -> bool {
-    match mode {
+    match mode & !fetch::FLAGS {
         fetch::COLUMN => {
             if rest.is_empty() {
                 vm.arg_value_error(
@@ -2474,7 +2582,10 @@ fn setup_fetch_mode_values(
                 return false;
             };
             if rest.len() > 2 {
-                vm.arg_value_error(argno, "The PDO::FETCH_CLASS fetch mode accepts at most 2 arguments");
+                vm.arg_value_error(
+                    argno,
+                    "The PDO::FETCH_CLASS fetch mode accepts at most 2 arguments",
+                );
                 return false;
             }
             let mut args = None;
@@ -2482,7 +2593,10 @@ fn setup_fetch_mode_values(
                 match rest[1].deref() {
                     Zval::Arr(_) => args = Some(rest[1].clone()),
                     _ => {
-                        vm.arg_type_error(argno, "must be of type ?array for the constructor arguments");
+                        vm.arg_type_error(
+                            argno,
+                            "must be of type ?array for the constructor arguments",
+                        );
                         return false;
                     }
                 }
@@ -2500,7 +2614,10 @@ fn setup_fetch_mode_values(
                 return false;
             }
             let Zval::Obj(o) = rest[0].deref() else {
-                vm.arg_type_error(argno, "must be of type object for the PDO::FETCH_INTO fetch mode");
+                vm.arg_type_error(
+                    argno,
+                    "must be of type object for the PDO::FETCH_INTO fetch mode",
+                );
                 return false;
             };
             st.fetch.borrow_mut().into = Some(o);
@@ -2514,7 +2631,10 @@ fn setup_fetch_mode_values(
                 return false;
             }
             if !vm.is_callable(&rest[0], None) {
-                vm.arg_type_error(argno, "must be a valid callback for the PDO::FETCH_FUNC fetch mode");
+                vm.arg_type_error(
+                    argno,
+                    "must be a valid callback for the PDO::FETCH_FUNC fetch mode",
+                );
                 return false;
             }
             st.fetch.borrow_mut().func = Some(rest[0].clone());
@@ -2531,7 +2651,11 @@ fn set_fetch_mode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let mode = crate::vm::ops::to_long(&arg(args, 0).deref());
-    let rest: &mut [Zval] = if args.len() > 1 { &mut args[1..] } else { &mut [] };
+    let rest: &mut [Zval] = if args.len() > 1 {
+        &mut args[1..]
+    } else {
+        &mut []
+    };
     if !setup_fetch_mode(vm, &st, mode, 1, rest) {
         return Zval::Null;
     }
@@ -2541,12 +2665,7 @@ fn set_fetch_mode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // ---- bindParam / bindValue / bindColumn ---------------------------------------
 
 /// `really_register_bound_param`.
-fn register_bound_param(
-    vm: &mut Vm,
-    st: &Rc<Stmt>,
-    mut p: BoundParam,
-    is_param: bool,
-) -> bool {
+fn register_bound_param(vm: &mut Vm, st: &Rc<Stmt>, mut p: BoundParam, is_param: bool) -> bool {
     // PARAM_STR coercion of a non-null value in place
     let mut value = p.value.clone();
     let target = match &value {
@@ -2622,7 +2741,10 @@ fn register_bound_param(
     let mut list = list.borrow_mut();
     match &p.name {
         Some(n) => {
-            if let Some(pos) = list.iter().position(|x| x.name.as_deref() == Some(n.as_slice())) {
+            if let Some(pos) = list
+                .iter()
+                .position(|x| x.name.as_deref() == Some(n.as_slice()))
+            {
                 list.remove(pos);
             }
             if p.paramno >= 0 {
@@ -2661,7 +2783,8 @@ fn register_bound_param_fn(vm: &mut Vm, args: &mut [Zval], is_param: bool) -> Zv
         }
         _ => (-1, None),
     };
-    let value = arg(args, 1);
+    // bindParam's variable stays a reference; bindValue's is a plain value
+    let value = args.get(1).cloned().unwrap_or(Zval::Null);
     let param_type = if has_arg(args, 2) {
         crate::vm::ops::to_long(&arg(args, 2).deref())
     } else {
@@ -2774,7 +2897,9 @@ fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn advance_iter_object(vm: &mut Vm, it: &ZObj) {
-    let Some(stmt_obj) = it.native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| d.stmt.clone()).flatten()
+    let Some(stmt_obj) = it
+        .native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| d.stmt.clone())
+        .flatten()
     else {
         return;
     };
@@ -2831,11 +2956,7 @@ pub fn iter_call(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
             let key = o
                 .native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| d.key)
                 .unwrap_or(-1);
-            Some(if key < 0 {
-                Zval::Null
-            } else {
-                Zval::Long(key)
-            })
+            Some(if key < 0 { Zval::Null } else { Zval::Long(key) })
         }
         b"next" => {
             let Some(stmt_obj) = o
@@ -2894,7 +3015,10 @@ fn row_read(o: &ZObj, name: &ZStr, is: bool) -> Option<Zval> {
         return Some(Zval::Null);
     }
     let cols = st.columns.borrow();
-    if let Some(i) = cols.iter().position(|c| c.name.as_bytes() == name.as_bytes()) {
+    if let Some(i) = cols
+        .iter()
+        .position(|c| c.name.as_bytes() == name.as_bytes())
+    {
         drop(cols);
         return Some(row_from_current(&st, i));
     }
@@ -2993,7 +3117,12 @@ pub fn isset_property(vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -> Option
     let stmt_obj = row_of(o)?;
     let st = stmt_of(&stmt_obj)?;
     let val = if name.as_bytes() == b"queryString" {
-        stmt_obj.props.borrow().first().cloned().unwrap_or(Zval::Null)
+        stmt_obj
+            .props
+            .borrow()
+            .first()
+            .cloned()
+            .unwrap_or(Zval::Null)
     } else {
         let slot = match crate::array::numeric_key(name.as_bytes()) {
             Some(i) if i >= 0 && i < st.column_count.get() => Some(i as usize),
@@ -3023,15 +3152,18 @@ pub fn object_properties(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArra
     }
     let stmt_obj = row_of(o)?;
     let st = stmt_of(&stmt_obj)?;
-    let mut out = stmt_obj.props.borrow().iter().enumerate().fold(
-        ZArray::new(),
-        |mut acc, (i, v)| {
-            if let Some(info) = stmt_obj.ce().slots.get(i) {
-                acc.set(Key::Str(info.name.clone()), v.clone());
-            }
-            acc
-        },
-    );
+    let mut out =
+        stmt_obj
+            .props
+            .borrow()
+            .iter()
+            .enumerate()
+            .fold(ZArray::new(), |mut acc, (i, v)| {
+                if let Some(info) = stmt_obj.ce().slots.get(i) {
+                    acc.set(Key::Str(info.name.clone()), v.clone());
+                }
+                acc
+            });
     let n = st.column_count.get().max(0) as usize;
     for i in 0..n {
         let name = column_name(&st, i);
@@ -3299,4 +3431,3 @@ pub static PDO_ROW: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
-
