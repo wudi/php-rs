@@ -1113,7 +1113,7 @@ impl Vm {
                     .unwrap_or_default();
                 if !self.define_constant_ex(name.clone(), v, false, attrs) {
                     self.warn(format!(
-                        "Constant {} already defined",
+                        "Constant {} already defined, this will be an error in PHP 9",
                         name.to_string_lossy()
                     ));
                 }

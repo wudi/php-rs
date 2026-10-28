@@ -148,3 +148,15 @@
   - `type_declarations/typed_properties_003.phpt`
   - `type_declarations/typed_properties_004.phpt`
   - `type_declarations/typed_properties_005.phpt`
+
+## Fix 8: Constant redefinition warning text
+- Root cause:
+  - In PHP 8.5+, `const` statement redefinitions emit `Warning: Constant %s already defined, this will be an error in PHP 9` (`zend_constants.c:547`). `execute.rs` was emitting `Constant %s already defined` without the `, this will be an error in PHP 9` suffix.
+- Files changed:
+  - `crates/php-engine/src/vm/execute.rs`: align constant redefinition warning text.
+- Tests unblocked / fixed:
+  - `attributes/constants/constant_redefined_addition.phpt`
+  - `attributes/constants/constant_redefined_change.phpt`
+  - `attributes/constants/constant_redefined_removal.phpt`
+  - `bug29890.phpt`
+
