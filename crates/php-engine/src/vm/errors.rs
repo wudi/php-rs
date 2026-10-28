@@ -360,8 +360,7 @@ impl Vm {
         // PHP_FUNCTION does it after a ZPP failure (libsodium.c:198).
         if class == b"SodiumException"
             || self.frames.last().is_some_and(|f| {
-                f.flags & fflags::INTERNAL != 0
-                    && f.func.name.as_bytes().starts_with(b"sodium_")
+                f.flags & fflags::INTERNAL != 0 && f.func.name.as_bytes().starts_with(b"sodium_")
             })
         {
             clear_trace_args(&o);
