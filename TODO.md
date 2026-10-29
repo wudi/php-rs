@@ -23,8 +23,35 @@ for more than one extension.
    - Batch 1 (weakrefs, get_class_vars, clone typecheck, gc frame scan, fibers limit): 3510 passed / 1159 failed.
    - Batch 2 (readonly & asymmetric visibility, typed property inc/dec & compound assign, anonymous class names/methods, float NAN coercion, AST exit format, const redefinition warning text): **3608 passed / 1061 failed / 120 skipped / 542 stale** (+179 passed / -171 failed overall).
    - Batch 3 (weakrefs, `tests/lang` root causes, PDO drivers, `phpinfo`, `max_execution_time`): **3648 passed / 1045 failed / 126 skipped / 593 stale** as of `8b3e905`. Treat this as the number to beat; a drop means a regression.
-   - Batch 4 (bison's `, expecting ...` clause on syntax errors): **3718 passed / 980 failed / 126 skipped / 587 stale** (+70 passed / -65 failed).
-   - Remaining major clusters: lazy objects (~140 tests), fibers/generators GC cycle teardown (~25 tests), heredoc indentation errors (~10 tests).
+   - Batch 4 (implicit non-void returns and their line, closure `__invoke`
+     callables, `ZEND_ATTRIBUTE_FLAGS`, `Generator::getReturn()` before the
+     first resume, assign-by-reference to overloaded/hooked properties,
+     `get_class()` deprecation, by-ref generator iteration and yield checks,
+     `callable_name` for closures, NaN vs an array, `#[\Deprecated]` traits,
+     magic-method visibility warning, `(void)` suppressing `#[\NoDiscard]`,
+     constant expressions reading a property of a non-object, trait abstract
+     requirements, `gc_enable()`/`gc_disable()` and `class_alias()` naming):
+     **3685 passed / 1015 failed / 126 skipped / 585 stale** at base `44808e8`,
+     then **3734 passed / 964 failed** at `0a72e9a` (−51 failures, +49 passed).
+   - Remaining major clusters: lazy objects (~225 tests), parser error lookahead
+     tokens (~69, owned by the parser agent), property hooks (~46),
+     `type_declarations` (~46), flexible heredoc indentation (~29),
+     fibers/generators GC cycle teardown (~28).
+   - Deferred from batch 4, with what blocks each:
+     - **flexible heredoc indentation errors** (~29): the scanner accepts bodies
+       the reference rejects with `Invalid body indentation level (expecting an
+       indentation level of at least N)` / `Invalid indentation - tabs and spaces
+       cannot be mixed`. Needs the scanner to track the closing marker's
+       indentation incrementally; it lives in `crates/php-lexer/`, which another
+       agent owns.
+     - **lazy objects** (~225): `ReflectionClass::newLazyGhost`/`newLazyProxy`/
+       `resetAsLazyGhost` — a whole subsystem (`zend_lazy_objects.c`:
+       initialization ordering, proxy forwarding, property hooks on lazy
+       objects), not a patch.
+     - **fibers/generators GC cycle teardown** (~28): the reference frees a
+       suspended generator's frame during cycle collection and runs its
+       `finally` blocks there; ours leaks or reorders them. Needs the cycle
+       collector to own generator frames.
    Two blockers found while measuring, both worth fixing before anyone re-runs it:
    - `Zend/tests/arginfo_zpp_mismatch.phpt` calls every internal function as
      `f(null, null)`, and our `chmod(null, null)` chmods the *cwd* to mode 000 —

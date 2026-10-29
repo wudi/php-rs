@@ -425,6 +425,11 @@ impl Vm {
                 if let Some(c) = self.magic_static_call(ce, name, this.as_ref()) {
                     return Some(c);
                 }
+                // a throwing deprecation inside the fallback ends the lookup
+                // (`zend_std_get_static_method` returns NULL, handler raises)
+                if self.exception.is_some() {
+                    return None;
+                }
                 let mut m = b"Call to undefined method ".to_vec();
                 m.extend_from_slice(&ce.name);
                 m.extend_from_slice(b"::");
@@ -434,6 +439,21 @@ impl Vm {
                 return None;
             }
         };
+        // `zend_std_get_static_method` (zend_object_handlers.c:2070) runs this
+        // check on whichever fbc it found, so the message names the trait's
+        // own method; a throwing error handler aborts the call
+        if ce.is_trait() {
+            self.deprecated(format!(
+                "Calling static trait method {}::{} is deprecated, it should only be called on a class using the trait",
+                f.scope
+                    .map(|s| crate::class::class_by_id(s).name.to_string_lossy())
+                    .unwrap_or_else(|| ce.name.to_string_lossy()),
+                f.name.to_string_lossy()
+            ));
+            if self.exception.is_some() {
+                return None;
+            }
+        }
         let mut c = Call::new(f.clone());
         if f.is_static() {
             c.called_scope = Some(ce.clone());
@@ -474,6 +494,19 @@ impl Vm {
             }
         }
         if let Some(cs) = ce.magic.callstatic.clone() {
+            // the check that names the trait runs on whatever fbc the fallback
+            // returns, so `Foo::bar()` through a trait's `__callStatic` still
+            // reports Foo::bar (zend_object_handlers.c:2070)
+            if ce.is_trait() {
+                self.deprecated(format!(
+                    "Calling static trait method {}::{} is deprecated, it should only be called on a class using the trait",
+                    ce.name.to_string_lossy(),
+                    String::from_utf8_lossy(name)
+                ));
+                if self.exception.is_some() {
+                    return None;
+                }
+            }
             let mut c = Call::new(cs);
             c.called_scope = Some(ce.clone());
             c.magic_name = Some(ZStr::from_slice(name));
@@ -538,7 +571,14 @@ impl Vm {
             self.plain_error("Method name must be a string");
             return;
         };
-        let Some(mut c) = self.static_call_for(fi, &ce, &name, None) else {
+        let looked_up = self.static_call_for(fi, &ce, &name, None);
+        // `zend_std_get_static_method` hands back NULL after a throwing
+        // deprecation, and INIT_STATIC_METHOD_CALL then stops without a
+        // second "undefined method" error
+        if self.exception.is_some() {
+            return;
+        }
+        let Some(mut c) = looked_up else {
             return;
         };
         // parent::/self::/static:: forward the late static binding scope
