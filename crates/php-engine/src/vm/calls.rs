@@ -486,6 +486,12 @@ impl Vm {
             },
             o => self.rd(fi, o),
         };
+        // ZEND_INIT_METHOD_CALL re-checks EG(exception) after reading an
+        // undefined CV: a throwing error handler wins over the null-deref
+        // message ("Undefined variable $foo", not "on null")
+        if self.exception.is_some() {
+            return;
+        }
         let n = self.rd(fi, op.op2);
         let Zval::Str(name) = n else {
             self.plain_error("Method name must be a string");

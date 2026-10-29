@@ -885,16 +885,19 @@ impl Vm {
             UnsetDim => self.op_unset_dim(fi, op),
             UnsetObj => self.op_unset_obj(fi, op),
             UnsetStaticProp => {
-                if let Some((_, info)) =
-                    self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, false)
-                {
-                    let cname = crate::class::class_by_id(info.ce).name.clone();
-                    self.plain_error(format!(
-                        "Attempt to unset static property {}::${}",
-                        cname.to_string_lossy(),
-                        info.name.to_string_lossy()
-                    ));
-                }
+                // `zend_std_unset_static_property` (zend_object_handlers.c:2187)
+                // never consults the property table: every static unset fails
+                // with the same message, visibility and declaration included
+                let Some(ce) = self.resolve_class_operand(fi, op.op1, op.ext & 0xff) else {
+                    return;
+                };
+                let n = self.rd(fi, op.op2);
+                let Some(name) = self.to_zstr(&n) else { return };
+                self.plain_error(format!(
+                    "Attempt to unset static property {}::${}",
+                    ce.name.c_str(),
+                    String::from_utf8_lossy(&name)
+                ));
             }
             IssetIsEmptyCv => {
                 let v = self.peek(fi, op.op1);
