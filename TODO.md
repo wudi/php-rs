@@ -139,9 +139,10 @@ kind of integration before; follow the existing code rather than inventing a new
 - `openssl` TLS half: `tls://`/`ssl://` stream wrappers, capture_peer_cert, SNI, ALPN,
   session resumption, and CMS/PKCS7. Now unblocked on the crypto half, but needs the
   server fixtures from P0.3 to test anything end to end.
-- `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ftp`, `gettext`, `shmop`, `sysvmsg`,
+- `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ftp`, `shmop`, `sysvmsg`,
   `sysvsem`, `sysvshm`, `readline`, `ffi`: each small-to-medium; all dylibs are present
   in `otool -L /opt/homebrew/bin/php`. Good fill-in work between large ports.
+  `gettext` is done (18/19; the last needs `phpinfo()`, item 9).
 - Sub-extensions of `intl` and `pdo_mysql`/`pdo_pgsql`/`pdo_dblib`/`PDO_ODBC` follow
   their parents.
 
