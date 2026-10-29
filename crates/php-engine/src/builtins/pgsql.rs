@@ -65,6 +65,29 @@ const INVALID_OID: c_uint = 0;
 
 // ---- module state --------------------------------------------------------------
 
+/// `pgsql.*` directives registered with `PHP_INI_SYSTEM`: `ini_set` refuses
+/// them, only `-d`/the ini file reaches them (pgsql.c:489).
+pub fn is_system_ini(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"pgsql.allow_persistent"
+            | b"pgsql.max_persistent"
+            | b"pgsql.max_links"
+            | b"pgsql.auto_reset_persistent"
+    )
+}
+
+/// The `(name, default)` pairs of ext/pgsql's `PHP_INI_BEGIN` block, in
+/// registration order.
+pub static INI_ENTRIES: &[(&str, &str)] = &[
+    ("pgsql.allow_persistent", "1"),
+    ("pgsql.max_persistent", "-1"),
+    ("pgsql.max_links", "-1"),
+    ("pgsql.auto_reset_persistent", "0"),
+    ("pgsql.ignore_notice", "0"),
+    ("pgsql.log_notice", "0"),
+];
+
 /// `PGG(...)`: the request-scoped state of `ext/pgsql`.
 #[derive(Default)]
 pub struct State {
@@ -77,8 +100,9 @@ pub struct State {
     /// caches `pg_field_type()` / `pg_field_table()` fill
     pub field_oids: HashMap<u32, Vec<u8>>,
     pub table_oids: HashMap<u32, Vec<u8>>,
-    /// `EG(persistent_list)`: hash -> the shared connection state
-    pub persistent: Vec<(Vec<u8>, Rc<LinkShared>)>,
+    /// `EG(persistent_list)`: hash -> the shared `PGconn`, outliving the
+    /// request the way Zend's persistent resources do
+    pub persistent: Vec<(Vec<u8>, Rc<Persistent>)>,
     /// `PGG(num_links)` / `PGG(num_persistent)`, for `phpinfo()`
     pub num_links: i64,
     pub num_persistent: i64,
@@ -111,7 +135,31 @@ impl State {
 
 // ---- native object state -------------------------------------------------------
 
-/// `pgsql_link_handle`: the connection state, shared with the notice callback.
+/// The `PGconn` behind a persistent link: `EG(persistent_list)` owns it, and
+/// every `pg_pconnect` for the same hash hands out a link handle over it.
+pub struct Persistent {
+    conn: Cell<*mut PGconn>,
+}
+
+impl Drop for Persistent {
+    fn drop(&mut self) {
+        let c = self.conn.get();
+        if c.is_null() {
+            return;
+        }
+        drain_pending(c);
+        unsafe {
+            libpq::PQuntrace(c);
+            libpq::PQfinish(c);
+        }
+        self.conn.set(std::ptr::null_mut());
+    }
+}
+
+/// `pgsql_link_handle`: one PHP object's view of a connection. A non-persistent
+/// link owns its `PGconn`; a persistent one shares the `Persistent` the
+/// persistent list registered, and closing this handle only detaches it
+/// (`pgsql_link_free` skips `PQfinish` for `persistent` links).
 pub struct LinkShared {
     conn: Cell<*mut PGconn>,
     /// `link->hash`: the key in `PGG(connections)` / `EG(persistent_list)`
@@ -119,9 +167,6 @@ pub struct LinkShared {
     /// `link->notices`: None until the first notice arrives
     notices: RefCell<Option<Vec<Vec<u8>>>>,
     persistent: Cell<bool>,
-    /// the VM a notice processor is allowed to report through; 0 outside a
-    /// libpq call, which is when the callback can actually run
-    vm: Cell<*mut Vm>,
 }
 
 impl LinkShared {
@@ -131,7 +176,6 @@ impl LinkShared {
             hash: RefCell::new(Vec::new()),
             notices: RefCell::new(None),
             persistent: Cell::new(false),
-            vm: Cell::new(std::ptr::null_mut()),
         }
     }
 
@@ -142,27 +186,32 @@ impl LinkShared {
 
 impl Drop for LinkShared {
     fn drop(&mut self) {
-        // a persistent link outlives its PHP object (`pgsql_link_free` skips
-        // PQfinish for one); the process exit closes it
+        // a persistent link outlives this handle: the persistent list closes
+        // the PGconn, as `pgsql_link_free`'s `if (!link->persistent)` does
         if self.persistent.get() {
             return;
         }
         let c = self.conn.get();
         if !c.is_null() {
-            // `pgsql_link_free`: libpq keeps handing out results until NULL
-            loop {
-                let r = unsafe { libpq::PQgetResult(c) };
-                if r.is_null() {
-                    break;
-                }
-                unsafe { libpq::PQclear(r) };
-            }
+            drain_pending(c);
             unsafe {
                 libpq::PQuntrace(c);
                 libpq::PQfinish(c);
             }
             self.conn.set(std::ptr::null_mut());
         }
+    }
+}
+
+/// `while ((res = PQgetResult(conn))) PQclear(res);` — libpq keeps handing out
+/// results until it returns NULL.
+fn drain_pending(c: *mut PGconn) {
+    loop {
+        let r = unsafe { libpq::PQgetResult(c) };
+        if r.is_null() {
+            break;
+        }
+        unsafe { libpq::PQclear(r) };
     }
 }
 
@@ -552,7 +601,6 @@ unsafe extern "C" fn notice_handler(arg: *mut c_void, message: *const c_char) {
         .borrow_mut()
         .get_or_insert_with(Vec::new)
         .push(text);
-    let _ = sh.vm.get();
 }
 
 // ---- connection management -----------------------------------------------------
@@ -640,22 +688,15 @@ fn do_connect(vm: &mut Vm, args: &[Zval], persistent: bool) -> Zval {
                 }
                 vm.ext.pgsql.num_links += 1;
                 vm.ext.pgsql.num_persistent += 1;
-                let sh = Rc::new(LinkShared::new());
-                sh.conn.set(conn);
-                *sh.hash.borrow_mut() = hash.clone();
-                sh.persistent.set(true);
+                let sh = Rc::new(Persistent {
+                    conn: Cell::new(conn),
+                });
                 vm.ext.pgsql.persistent.push((hash.clone(), sh));
             }
             Some(sh) => {
-                let c = sh.conn();
+                let c = sh.conn.get();
                 if flags & CONNECT_FORCE_NEW != 0 {
-                    loop {
-                        let r = unsafe { libpq::PQgetResult(c) };
-                        if r.is_null() {
-                            break;
-                        }
-                        unsafe { libpq::PQclear(r) };
-                    }
+                    drain_pending(c);
                     unsafe { libpq::PQreset(c) };
                 }
                 if ini_long(vm, b"pgsql.auto_reset_persistent", 0) & 1 != 0 {

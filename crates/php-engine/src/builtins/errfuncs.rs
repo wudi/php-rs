@@ -329,6 +329,8 @@ fn ini_module(n: &[u8]) -> &'static str {
         "exif"
     } else if prefix(b"sqlite3.") {
         "sqlite3"
+    } else if prefix(b"pgsql.") {
+        "pgsql"
     } else {
         "standard"
     }
@@ -439,7 +441,10 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 crate::builtins::session::ini_access(&n)
             } else if n.as_slice() == b"sqlite3.defensive" {
                 1 // PHP_INI_USER
-            } else if n.as_slice() == b"sqlite3.extension_dir" || n.as_slice() == b"hard_timeout" {
+            } else if n.as_slice() == b"sqlite3.extension_dir"
+                || n.as_slice() == b"hard_timeout"
+                || crate::builtins::pgsql::is_system_ini(&n)
+            {
                 4 // PHP_INI_SYSTEM
             } else {
                 7
@@ -1134,6 +1139,10 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
     };
     // PHP_INI_PERDIR: zend_alter_ini_entry_ex refuses PHP_INI_USER first
     if !startup && crate::builtins::session::is_perdir(&n) {
+        return Zval::Bool(false);
+    }
+    // PHP_INI_SYSTEM: only the ini file / -d at startup may set it
+    if !startup && crate::builtins::pgsql::is_system_ini(&n) {
         return Zval::Bool(false);
     }
     // ext/session's handlers run before the value is stored and may refuse it
