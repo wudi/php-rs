@@ -1382,8 +1382,29 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Op
         }
         b"mysqli_driver" => match name.as_bytes() {
             b"report_mode" => {
+                // `zend_verify_property_type`: a numeric string, float or
+                // bool coerces to int outside strict_types
+                let fi = vm.frames.len().saturating_sub(1);
+                let strict = vm.frame_strict(fi);
                 let n = match v.deref() {
                     Zval::Long(n) => n,
+                    Zval::Double(d) if !strict => d as i64,
+                    Zval::Bool(b) if !strict => b as i64,
+                    Zval::Str(ref s) if !strict => {
+                        match crate::vm::ops::strtod_prefix(s.as_bytes()) {
+                            (d, used) if used == s.as_bytes().len() && used > 0 => d as i64,
+                            _ => {
+                                let t = "string";
+                                let m = format!(
+                                    "Cannot assign {t} to property {}::${} of type int",
+                                    o.ce().name.c_str(),
+                                    name.to_string_lossy()
+                                );
+                                vm.type_error(m);
+                                return Some(None);
+                            }
+                        }
+                    }
                     other => {
                         let t = other.type_name();
                         let m = format!(
@@ -1862,6 +1883,9 @@ fn mysqli_connect_impl(vm: &mut Vm, args: &mut [Zval], in_ctor: bool) -> Zval {
                 vm.plain_error("Cannot call constructor twice");
                 return Zval::Null;
             }
+            // `php_mysqli_init()` allocates the handle (`mysqlnd_init`)
+            c.handle
+                .set(unsafe { ffi::mysql_init(std::ptr::null_mut()) });
             c.status.set(Status::Initialized);
             return Zval::Null;
         }
@@ -1890,6 +1914,28 @@ fn mysqli_connect_impl(vm: &mut Vm, args: &mut [Zval], in_ctor: bool) -> Zval {
 }
 
 fn mysqli_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // `mysqli::connect()` is the same as the constructor minus the "twice"
+    // check: it connects an already-initialized `$this` and returns bool
+    if vm.this().is_some() {
+        let Some(o) = this_obj(vm) else {
+            return Zval::Null;
+        };
+        let c = match link_of(&o) {
+            Some(c) => c,
+            None => {
+                let c = Conn::new();
+                *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Link(c.clone())));
+                c
+            }
+        };
+        if !c.h().is_null() {
+            unsafe { ffi::mysql_close(c.h()) };
+            c.handle.set(std::ptr::null_mut());
+        }
+        c.status.set(Status::Initialized);
+        let a = parse_conn_args(vm, args, 0, false);
+        return bool_z(do_connect(vm, &c, &a, false, true));
+    }
     mysqli_connect_impl(vm, args, false)
 }
 
