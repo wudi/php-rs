@@ -775,6 +775,12 @@ impl Vm {
         // inheritance checks + merge
         for (lc, f) in own {
             if let Some(pf) = b.methods.get(&lc).cloned() {
+                // a trait's abstract declaration is a requirement: when the
+                // inherited method satisfies it, the inherited one stays and
+                // the abstract never reaches the class (zend_inheritance.c:2384)
+                if f.is_abstract() && f.trait_scope.is_some() && !pf.is_abstract() {
+                    continue;
+                }
                 if !self.check_method_inheritance(&f, &pf, &name, decl) {
                     return None;
                 }
