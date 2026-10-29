@@ -3,7 +3,7 @@
 //! constructor's validation and the UTF-8 result conversion.
 
 use super::icu::{self, U_ZERO_ERROR};
-use super::{U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_code};
+use super::{error_reset, set_custom_msg, set_error_code};
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -118,6 +118,23 @@ fn utf16_of(b: &[u8]) -> Option<Vec<u16>> {
     }
     out.truncate(got.max(0) as usize);
     Some(out)
+}
+
+/// The `UErrorCode` a failed UTF-8 -> UTF-16 conversion leaves behind.
+fn utf16_err_code(b: &[u8]) -> i32 {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    status
 }
 
 fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
@@ -252,14 +269,19 @@ fn format(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         match utf16_of(s.as_bytes()) {
             Some(u) => items.push(u),
             None => {
+                // the failed conversion's code, not U_ILLEGAL_ARGUMENT_ERROR
+                let code = utf16_err_code(s.as_bytes());
                 set_obj(
                     &o,
-                    U_ILLEGAL_ARGUMENT_ERROR,
-                    Some("Failed to convert string to UTF-16".to_string()),
+                    code,
+                    Some(format!(
+                        "{}(): Failed to convert string to UTF-16",
+                        vm.current_function_name()
+                    )),
                 );
-                if !check(vm, &o, "Failed to convert string to UTF-16") {
-                    return Zval::Bool(false);
-                }
+                set_error_code(vm, code);
+                set_custom_msg(vm, "Failed to convert string to UTF-16");
+                return Zval::Bool(false);
             }
         }
     }

@@ -44,24 +44,46 @@ impl Drop for SpoofData {
     }
 }
 
+/// `Spoofchecker_object_create`: only the error starts out set; the checker
+/// itself is opened by `__construct` (spoofchecker_create.c:39).
 fn create(_vm: &mut Vm, _ce: &std::rc::Rc<crate::class::ClassEntry>) -> Extra {
+    Extra::Native(Box::new(SpoofData {
+        sc: std::ptr::null_mut(),
+        res: std::ptr::null_mut(),
+        error: Default::default(),
+    }))
+}
+
+/// `Spoofchecker::__construct` (spoofchecker_create.c:24).
+fn construct(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let Some(o) = vm.this() else {
+        return Zval::Null;
+    };
+    if data(&o).map(|(sc, _)| !sc.is_null()).unwrap_or(false) {
+        vm.throw_error("Error", "Spoofchecker object is already constructed");
+        return Zval::Null;
+    }
     let mut status: i32 = U_ZERO_ERROR;
     let sc = unsafe { icu::uspoof_open(&mut status) };
-    // the constructor's `uspoof_open` result; an error stays in the object
-    let res = if icu::u_success(status) {
-        let mut s2: i32 = U_ZERO_ERROR;
-        unsafe { icu::uspoof_openCheckResult(&mut s2) }
-    } else {
-        std::ptr::null_mut()
-    };
-    Extra::Native(Box::new(SpoofData {
-        sc,
-        res,
-        error: super::IntlError {
-            code: status,
-            message: None,
-        },
-    }))
+    set_obj(&o, status, None);
+    if icu::u_failure(status) {
+        vm.throw_error(
+            "IntlException",
+            "Spoofchecker::__construct(): unable to open ICU Spoof Checker",
+        );
+        return Zval::Null;
+    }
+    // ICU >= 58: default restriction level plus the check-result holder
+    unsafe {
+        icu::uspoof_setRestrictionLevel(sc, USPOOF_HIGHLY_RESTRICTIVE as i32);
+    }
+    let mut s2: i32 = U_ZERO_ERROR;
+    let res = unsafe { icu::uspoof_openCheckResult(&mut s2) };
+    o.native(|d: &mut SpoofData| {
+        d.sc = sc;
+        d.res = res;
+    });
+    Zval::Null
 }
 
 fn data(o: &ZObj) -> Option<(*mut icu::USpoofChecker, *mut icu::USpoofCheckResult)> {
@@ -345,7 +367,7 @@ fn set_allowed_chars(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 pub static SPOOFCHECKER: BuiltinClass = BuiltinClass {
     name: "spoofchecker",
     methods: &[
-        ("__construct", |_, _| Zval::Null as Zval),
+        ("__construct", construct),
         ("issuspicious", is_suspicious),
         ("areconfusable", are_confusable),
         ("setallowedlocales", set_allowed_locales),
