@@ -477,6 +477,8 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
                 vm.ext.pgsql.num_persistent.to_string()
             ],
             ["Active Links", vm.ext.pgsql.num_links.to_string()]
+        ]
+    );
     // PHP_MINFO_FUNCTION(mysqli): the sections interleave, mysqli before
     // mysqlnd, matching `module_registry` order
     section!(
