@@ -51,6 +51,7 @@ pub mod output;
 pub mod pack;
 pub mod parent_hook;
 pub mod parse_error;
+pub mod password;
 pub mod pcntl;
 pub mod pcre;
 pub mod pdo;
@@ -422,6 +423,7 @@ pub fn register(vm: &mut Vm) {
         sqlite3::FUNCS,
         pdo::FUNCS,
         openssl::FUNCS,
+        password::FUNCS,
         readline::FUNCS,
         sodium::FUNCS,
         fileinfo::FUNCS,
