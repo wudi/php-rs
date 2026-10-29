@@ -1679,7 +1679,10 @@ impl MysqlStmtState {
         // mysqlnd binds each value with its PHP type; EXEC_PRE runs before
         // this, which is why PDO_PARAM_LOB streams are already strings here
         let mut shim = Vec::with_capacity(params.len());
-        let mut owned: Vec<CString> = Vec::with_capacity(params.len());
+        // the payloads the bind takes pointers into; `Vec<u8>` rather than
+        // `CString`, because a bound string may contain NUL bytes and the
+        // shim passes a pointer plus an explicit length
+        let mut owned: Vec<Vec<u8>> = Vec::with_capacity(params.len());
         for p in params.iter() {
             if !p.is_param {
                 continue;
@@ -1697,7 +1700,7 @@ impl MysqlStmtState {
                     let Some(s) = vm.to_zstr(&v) else {
                         return false;
                     };
-                    owned.push(cstring(s.as_bytes()));
+                    owned.push(s.as_bytes().to_vec());
                     (ffi::SHIM_STRING, 0, 0.0, Some(owned.len() - 1))
                 }
             };
@@ -1729,8 +1732,8 @@ impl MysqlStmtState {
                 ty,
                 lval,
                 dval,
-                str_: sidx.map_or(std::ptr::null(), |i| owned[i].as_ptr()),
-                len: sidx.map_or(0, |i| owned[i].as_bytes().len() as c_ulong),
+                str_: sidx.map_or(std::ptr::null(), |i| owned[i].as_ptr() as *const c_char),
+                len: sidx.map_or(0, |i| owned[i].len() as c_ulong),
             })
             .collect();
         let rc = unsafe { ffi::pdo_mysql_shim_stmt_execute(h, raw.as_ptr(), raw.len() as c_uint) };
