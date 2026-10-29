@@ -1146,6 +1146,13 @@ impl Vm {
                     self.memory_overflow();
                     return None;
                 }
+                // `ZEND_VM_FCALL_INTERRUPT_CHECK`: the check runs before the
+                // call frame is freed, so a timeout raised here still shows
+                // the builtin in the trace
+                if self.timer.armed() && self.timer.expired() {
+                    self.execution_timeout();
+                    return None;
+                }
                 // an internal constructor that threw releases the object held
                 // only by the caller's NEW temp
                 if self.exception.is_some() {
