@@ -36,6 +36,7 @@ pub mod html;
 pub mod http;
 pub mod iconv;
 pub mod ini;
+pub mod intl;
 pub mod iptc;
 pub mod json;
 pub mod lazy;
@@ -262,6 +263,8 @@ pub struct ExtState {
     /// OPENSSL_G(errors): the 15-entry error ring `openssl_error_string()` pops
     /// from (php_openssl_store_errors, openssl.c:355)
     pub openssl_errors: std::collections::VecDeque<u64>,
+    /// INTL_G(...): ext/intl's global error, default locale and error knobs
+    pub intl: intl::IntlState,
     /// `PGG(...)`: ext/pgsql's request state
     pub pgsql: pgsql::State,
     /// ASSERTG(callback): what assert_options(ASSERT_CALLBACK) / the
@@ -345,6 +348,7 @@ impl Default for ExtState {
             ini_modified_runtime: Vec::new(),
             gmp_rand: Default::default(),
             openssl_errors: std::collections::VecDeque::new(),
+            intl: intl::IntlState::default(),
             pgsql: Default::default(),
             assert_callback: None,
             // active, bail, warning, exception (assert.c's ini defaults)
@@ -431,6 +435,16 @@ pub fn register(vm: &mut Vm) {
         sodium::FUNCS,
         fileinfo::FUNCS,
         gd::FUNCS,
+        intl::FUNCS,
+        intl::locale::FUNCS,
+        intl::collator::FUNCS,
+        intl::normalizer::FUNCS,
+        intl::grapheme::FUNCS,
+        intl::idn::FUNCS,
+        intl::formatter::FUNCS,
+        intl::timezone::FUNCS,
+        intl::dateformat::FUNCS,
+        intl::transliterator::FUNCS,
         pgsql::FUNCS,
     ];
     for t in tables {
@@ -452,6 +466,7 @@ pub fn register(vm: &mut Vm) {
     sodium::register(vm);
     gd::register(vm);
     dom::register(vm);
+    intl::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.

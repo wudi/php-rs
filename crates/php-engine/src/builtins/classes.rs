@@ -188,7 +188,12 @@ fn registry() -> &'static [&'static BuiltinClass] {
 }
 
 pub fn find_builtin(lc: &[u8]) -> Option<&'static BuiltinClass> {
-    registry().iter().copied().find(|b| b.name.as_bytes() == lc)
+    registry()
+        .iter()
+        .copied()
+        .find(|b| b.name.as_bytes() == lc)
+        // ext/intl keeps its own table (builtins/intl/classes.rs)
+        .or_else(|| super::intl::classes::find(lc))
 }
 
 pub fn is_builtin_class(lc: &[u8]) -> bool {
@@ -1014,6 +1019,21 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(e);
     }
     if let Some(e) = super::spl_directory::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::formatter::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::dateformat::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::spoofchecker::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::transliterator::clone_data(vm, o) {
         return Some(e);
     }
     Some(match &*o.extra.borrow() {

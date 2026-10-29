@@ -761,7 +761,7 @@ pub fn register(vm: &mut crate::vm::Vm) {
     libxml::register(vm);
 }
 
-fn dom_import_simplexml(vm: &mut crate::vm::Vm, a: &mut [Zval]) -> Zval {
+pub(crate) fn dom_import_simplexml(vm: &mut crate::vm::Vm, a: &mut [Zval]) -> Zval {
     use crate::builtins::arg;
     let v = arg(a, 0);
     if !matches!(v, Zval::Obj(_)) {
