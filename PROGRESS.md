@@ -26,6 +26,7 @@ Commits, one per root cause:
 9. `b3dbb5b` a trait's abstract requirement is satisfied by inheritance.
 10. `ac31277` `gc_enable()`/`gc_disable()` update `zend.enable_gc`.
 11. `6eb7ea7` `class_alias()` aliases internal classes; names the taken kind.
+12. `0226ee9` calling a static method on a trait itself is deprecated.
 
 ## Deferred (recorded in TODO.md "P0.1")
 
