@@ -70,7 +70,10 @@ reference in php-rs's CLI position).
         After: 131 passed / 25 failed / 10 skipped / 2 stale; mysqlnd runs init
         commands itself after connecting, so their failures carry the server's
         SQLSTATE (libmysql's `MYSQL_INIT_COMMAND` reports HY000).
-        After: 133 passed / 24 failed / 10 skipped / 2 stale.
+        After: 133 passed / 24 failed / 10 skipped / 2 stale; an unsupported
+        getAttribute reports once, fetchObject validates its class argument,
+        and FETCH_SERIALIZE hands the payload to the class's unserialize.
+        After: 137 passed / 20 failed / 10 skipped / 2 stale.
 
 Remaining failures are one of: `phpinfo()` is unimplemented (6 tests reach it
 through `MySQLPDOTest::isPDOMySQLnd()`), PHP-8.5 deprecation notices the

@@ -2131,6 +2131,51 @@ fn do_fetch(
                 st.in_fetch.set(false);
                 return None;
             };
+            // `PDO_FETCH_SERIALIZE`: the first column is the serialized
+            // payload, handed to `ce->unserialize` (which calls the object's
+            // own `unserialize` for a `Serializable` class), and no property
+            // is built up from it
+            if flags & fetch::SERIALIZE != 0 {
+                let payload = fetch_value(vm, st, column_index as i64, None);
+                column_index += 1;
+                let bytes = match &payload {
+                    Zval::Str(s) => s.as_bytes().to_vec(),
+                    _ => Vec::new(),
+                };
+                let obj = if super::serialize::is_serializable_impl(&class) {
+                    vm.instantiate(&class).and_then(|o| {
+                        let f = class.methods.get(b"unserialize".as_slice()).cloned()?;
+                        vm.call_method_func(o.clone(), f, vec![Zval::Str(ZStr::new(bytes))]);
+                        Some(o)
+                    })
+                } else {
+                    match super::serialize::unserialize_with_options(
+                        vm,
+                        &bytes,
+                        Some(&Rc::new({
+                            let mut a = ZArray::new();
+                            a.push(Zval::Str(class.name.clone()));
+                            a
+                        })),
+                        "PDOStatement::fetch",
+                    ) {
+                        Zval::Obj(o) => Some(o),
+                        _ => None,
+                    }
+                };
+                let Some(o) = obj else {
+                    raise_impl_error(&st.db, Some(st), b"HY000", Some("cannot unserialize class"));
+                    st.in_fetch.set(false);
+                    return None;
+                };
+                // the rest of the row is still consumed
+                while (column_index as i64) < st.column_count.get() {
+                    fetch_value(vm, st, column_index as i64, None);
+                    column_index += 1;
+                }
+                st.in_fetch.set(false);
+                return Some(Zval::Obj(o));
+            }
             let ctor_args = st.fetch.borrow().ctor_args.clone();
             let Some(o) = vm.instantiate(&class) else {
                 st.in_fetch.set(false);
@@ -2559,9 +2604,17 @@ fn fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         None
     };
-    let ce = class.and_then(|c| vm.find_class(&c));
-    let Some(ce) = ce else {
-        return Zval::Bool(false);
+    // `Z_PARAM_CLASS_OR_NULL`: a class name that does not exist is a TypeError
+    let ce = match class.and_then(|c| vm.find_class(&c)) {
+        Some(ce) => ce,
+        None => {
+            let given =
+                String::from_utf8_lossy(&vm.zval_to_bytes_silent(&arg(args, 0))).into_owned();
+            vm.type_error(format!(
+                "PDOStatement::fetchObject(): Argument #1 ($class) must be a valid class name, {given} given"
+            ));
+            return Zval::Null;
+        }
     };
     if ctor_args.is_some() && ce.magic.ctor.is_none() {
         vm.arg_value_error(
@@ -2853,9 +2906,11 @@ fn verify_fetch_mode(
             return false;
         }
         if flags & fetch::SERIALIZE != 0 && mode == fetch::CLASS {
-            vm.deprecated(
-                "The PDO::FETCH_SERIALIZE mode is deprecated, use PDO::FETCH_CLASS with the PDO::FETCH_PROPS_LATE flag instead",
-            );
+            // `php_error_docref`: the active function name prefixes the message
+            let name = vm.current_function_name();
+            vm.deprecated(format!(
+                "{name}(): The PDO::FETCH_SERIALIZE mode is deprecated"
+            ));
         }
         if flags & fetch::GROUP != 0 && fetch_all && mode == fetch::FUNC {
             vm.arg_value_error(

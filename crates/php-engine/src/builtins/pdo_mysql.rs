@@ -995,20 +995,19 @@ pub fn open(
     }
     sh.server.set(h);
     // the connection exists from here on, so every early return must close it
-    // `mysqlnd` reports a handshake failure with `UNKNOWN_SQLSTATE` ("HY000",
-    // mysqlnd_enum_n_def.h), while libmysql passes the server's own state (an
-    // access-denied error comes back as "28000"). An init command runs after
-    // the handshake, so it keeps the server's state.
     // mysqlnd reports a *handshake* failure with `UNKNOWN_SQLSTATE` ("HY000",
     // mysqlnd_enum_n_def.h), while libmysql passes the server's own state (an
     // access-denied error comes back as "28000"). Its init commands run after
     // the connection is up and keep the server's state.
-    let fail = |vm: &mut Vm, sh: &Rc<MysqlDb>| -> bool {
+    let fail = |vm: &mut Vm, sh: &Rc<MysqlDb>, handshake: bool| -> bool {
         record_error(sh, None);
-        let (code, msg, state) = {
+        let (code, msg, mut state) = {
             let e = sh.err.borrow();
             (e.code, e.msg.clone(), e.state.clone())
         };
+        if handshake {
+            state = b"HY000".to_vec();
+        }
         if code != 0 {
             pdo::throw_pdo_exception(vm, &state, code as i64, &msg);
         } else {
@@ -1131,9 +1130,7 @@ pub fn open(
         )
     };
     if r.is_null() {
-        // a handshake failure
-        sh.err.borrow_mut().state = b"HY000".to_vec();
-        return fail(vm, &sh);
+        return fail(vm, &sh, true);
     }
     // `mysqlnd_conn_data::execute_init_commands`: mysqlnd runs the command
     // itself *after* connecting, so a failure carries the server's own
@@ -1144,7 +1141,7 @@ pub fn open(
             ffi::mysql_real_query(h, cmd.as_ptr() as *const c_char, cmd.len() as c_ulong)
         };
         if rc != 0 {
-            return fail(vm, &sh);
+            return fail(vm, &sh, false);
         }
         // drain any result sets the command produced
         loop {
