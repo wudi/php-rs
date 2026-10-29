@@ -265,7 +265,12 @@ fn attach_filters(
             vm.warn(format!("{fname}(): Unable to create filter ({name})"));
             continue;
         };
+        // filter.c:257: a factory that exists but fails to build warns
+        // "Unable to create or locate"; the php:// wrapper then adds its own
         let Some(filter) = super::filters::create(vm, name, &factory, &Zval::Null, *chain) else {
+            vm.warn(format!(
+                "{fname}(): Unable to create or locate filter \"{name}\""
+            ));
             vm.warn(format!("{fname}(): Unable to create filter ({name})"));
             continue;
         };
