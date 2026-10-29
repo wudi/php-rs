@@ -52,6 +52,7 @@ pub const U_FILE_ACCESS_ERROR: UErrorCode = 4;
 pub const U_BUFFER_OVERFLOW_ERROR: UErrorCode = 15;
 pub const U_INVALID_STATE_ERROR: UErrorCode = 27;
 pub const U_INTERNAL_PROGRAM_ERROR: UErrorCode = 5;
+pub const U_UNSUPPORTED_ERROR: UErrorCode = 16;
 pub const U_STRING_NOT_TERMINATED_WARNING: UErrorCode = -124;
 pub const U_AMBIGUOUS_ALIAS_WARNING: UErrorCode = -122;
 
@@ -187,6 +188,7 @@ unsafe extern "C" {
     icu!(uloc_getCountry(localeID: *const c_char, country: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
     icu!(uloc_getVariant(localeID: *const c_char, variant: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
     icu!(uloc_getName(localeID: *const c_char, name: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
+    icu!(uloc_getISO3Language(localeID: *const c_char) -> *const c_char);
     icu!(uloc_canonicalize(localeID: *const c_char, name: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
     icu!(uloc_getDisplayLanguage(locale: *const c_char, displayLocale: *const c_char, language: *mut UChar, capacity: i32, status: *mut UErrorCode) -> i32);
     icu!(uloc_getDisplayScript(locale: *const c_char, displayLocale: *const c_char, script: *mut UChar, capacity: i32, status: *mut UErrorCode) -> i32);
@@ -287,4 +289,28 @@ unsafe extern "C" {
     icu!(ublock_getCode(c: UChar32) -> i32);
     icu_v!(u_enumCharTypes(enumRange: usize, context: *const c_void));
     icu_v!(u_enumCharNames(start: UChar32, limit: UChar32, f: usize, context: *mut c_void, nameChoice: i32, pErrorCode: *mut UErrorCode));
+
+    // ---- unum (unum.h) ----
+    icu!(unum_open(style: i32, pattern: *const UChar, patternLength: i32, locale: *const c_char, parseErr: *mut c_void, status: *mut UErrorCode) -> *mut UNumberFormat);
+    icu_v!(unum_close(fmt: *mut UNumberFormat));
+    icu!(unum_clone(fmt: *const UNumberFormat, status: *mut UErrorCode) -> *mut UNumberFormat);
+    icu!(unum_format(fmt: *const UNumberFormat, number: i32, result: *mut UChar, resultLength: i32, pos: *mut UFieldPosition, status: *mut UErrorCode) -> i32);
+    icu!(unum_formatInt64(fmt: *const UNumberFormat, number: i64, result: *mut UChar, resultLength: i32, pos: *mut UFieldPosition, status: *mut UErrorCode) -> i32);
+    icu!(unum_formatDouble(fmt: *const UNumberFormat, number: f64, result: *mut UChar, resultLength: i32, pos: *mut UFieldPosition, status: *mut UErrorCode) -> i32);
+    icu!(unum_formatDoubleCurrency(fmt: *const UNumberFormat, number: f64, currency: *mut UChar, result: *mut UChar, resultLength: i32, pos: *mut UFieldPosition, status: *mut UErrorCode) -> i32);
+    icu!(unum_parse(fmt: *const UNumberFormat, text: *const UChar, textLength: i32, parsePos: *mut i32, status: *mut UErrorCode) -> i32);
+    icu!(unum_parseInt64(fmt: *const UNumberFormat, text: *const UChar, textLength: i32, parsePos: *mut i32, status: *mut UErrorCode) -> i64);
+    icu!(unum_parseDouble(fmt: *const UNumberFormat, text: *const UChar, textLength: i32, parsePos: *mut i32, status: *mut UErrorCode) -> f64);
+    icu!(unum_parseDoubleCurrency(fmt: *const UNumberFormat, text: *const UChar, textLength: i32, parsePos: *mut i32, currency: *mut UChar, status: *mut UErrorCode) -> f64);
+    icu!(unum_getAttribute(fmt: *const UNumberFormat, attr: i32) -> i32);
+    icu_v!(unum_setAttribute(fmt: *mut UNumberFormat, attr: i32, newValue: i32));
+    icu!(unum_getDoubleAttribute(fmt: *const UNumberFormat, attr: i32) -> f64);
+    icu_v!(unum_setDoubleAttribute(fmt: *mut UNumberFormat, attr: i32, newValue: f64));
+    icu!(unum_getTextAttribute(fmt: *const UNumberFormat, tag: i32, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
+    icu_v!(unum_setTextAttribute(fmt: *mut UNumberFormat, tag: i32, newValue: *const UChar, newValueLength: i32, status: *mut UErrorCode));
+    icu!(unum_toPattern(fmt: *const UNumberFormat, isPatternLocalized: UBool, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
+    icu_v!(unum_applyPattern(format: *mut UNumberFormat, localized: UBool, pattern: *const UChar, patternLength: i32, parseError: *mut c_void, status: *mut UErrorCode));
+    icu!(unum_getSymbol(fmt: *const UNumberFormat, symbol: i32, buffer: *mut UChar, size: i32, status: *mut UErrorCode) -> i32);
+    icu_v!(unum_setSymbol(fmt: *mut UNumberFormat, symbol: i32, value: *const UChar, length: i32, status: *mut UErrorCode));
+    icu!(unum_getLocaleByType(fmt: *const UNumberFormat, type_: i32, status: *mut UErrorCode) -> *const c_char);
 }

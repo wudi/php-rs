@@ -10,12 +10,13 @@
 pub mod icu;
 
 use super::ExtState;
-use crate::zval::ZStr;
+use crate::zval::{ZStr, Zval};
 
 pub use icu::{
     U_AMBIGUOUS_ALIAS_WARNING, U_BUFFER_OVERFLOW_ERROR, U_FILE_ACCESS_ERROR,
     U_ILLEGAL_ARGUMENT_ERROR, U_INTERNAL_PROGRAM_ERROR, U_INVALID_STATE_ERROR,
-    U_STRING_NOT_TERMINATED_WARNING, U_ZERO_ERROR, UChar, UErrorCode, error_name, u_failure,
+    U_STRING_NOT_TERMINATED_WARNING, U_UNSUPPORTED_ERROR, U_ZERO_ERROR, UChar, UErrorCode,
+    error_name, u_failure,
 };
 
 /// `intl_error` (intl_error.h): the custom message plus ICU's code. `None`
@@ -181,6 +182,7 @@ pub fn register(vm: &mut crate::vm::Vm) {
 
 pub mod classes;
 pub mod collator;
+pub mod formatter;
 pub mod grapheme;
 pub mod idn;
 pub mod locale;
@@ -193,6 +195,23 @@ pub use common::FUNCS;
 /// The engine's class registry asks here for the intl entries (classes.rs).
 pub use classes::clone_data;
 
+/// `zend_parse_method_parameters`'s object slot: `$this` for a method, the
+/// first argument for the procedural alias.
+pub fn common_obj(vm: &crate::vm::Vm, a: &[Zval]) -> Option<crate::object::ZObj> {
+    match vm.this() {
+        Some(o) => Some(o),
+        None => match a.first()?.deref() {
+            Zval::Obj(o) => Some(o),
+            _ => None,
+        },
+    }
+}
+
+/// The index of the first real argument (see `common_obj`).
+pub fn common_base(vm: &crate::vm::Vm) -> usize {
+    if vm.this().is_some() { 0 } else { 1 }
+}
+
 /// `get_extension_funcs("intl")`: every procedural function the module
 /// registers. The stub file declares them grouped by sub-extension, and
 /// `ext_functions` lists them in that order.
@@ -204,6 +223,7 @@ pub fn all_funcs() -> Vec<(&'static str, crate::func::BuiltinFn)> {
         normalizer::FUNCS,
         grapheme::FUNCS,
         idn::FUNCS,
+        formatter::FUNCS,
     ];
     tables.iter().flat_map(|t| t.iter().copied()).collect()
 }
