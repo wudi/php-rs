@@ -135,7 +135,8 @@ function stub_constants(string $dir): array
                     for ($k--; $k >= 0 && $d > 0; $k--) {
                         if ($toks[$k]->text === ']') {
                             $d++;
-                        } elseif ($toks[$k]->text === '[') {
+                        } elseif ($toks[$k]->text === '[' || $toks[$k]->is(T_ATTRIBUTE)) {
+                            // `#[` is one T_ATTRIBUTE token, not `[`
                             $d--;
                         }
                     }
@@ -209,6 +210,26 @@ $globals = [];
 $classes = [];
 $skipped = [];
 $seen = [];
+
+/**
+ * Value of a `@cvalue` that names a PHP class constant (`Pdo\Mysql::ATTR_X`),
+ * or null when it is a C constant the reference build does not expose.
+ * The 8.5 deprecated aliases on `PDO` are declared this way.
+ */
+function cvalue_class_constant(?string $cvalue): mixed
+{
+    if ($cvalue === null || !str_contains($cvalue, '::')) {
+        return null;
+    }
+    [$cls, $name] = explode('::', $cvalue, 2);
+    try {
+        $rc = new ReflectionClass($cls);
+    } catch (Throwable $e) {
+        return null;
+    }
+    return $rc->hasConstant($name) ? $rc->getConstant($name) : null;
+}
+
 foreach (stub_constants($STUBS) as $row) {
     $full = $row['full'];
     if (str_contains($full, '::')) {
@@ -234,6 +255,19 @@ foreach (stub_constants($STUBS) as $row) {
                 $seen[$key] = [$full, 'class'];
                 $classes[] = $full;
                 $classesValue[$full] = $rc->getConstant($name);
+                continue;
+            }
+            // a `@cvalue` naming another class's constant (the deprecated
+            // `PDO::MYSQL_ATTR_*` aliases point at `Pdo\Mysql::ATTR_*`)
+            $via_cvalue = $rc === null ? cvalue_class_constant($row['cvalue']) : null;
+            if ($via_cvalue !== null) {
+                $key = "$full";
+                if (isset($seen[$key])) {
+                    continue;
+                }
+                $seen[$key] = [$full, 'class'];
+                $classes[] = $full;
+                $classesValue[$full] = $via_cvalue;
                 continue;
             }
         }

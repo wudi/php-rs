@@ -215,67 +215,67 @@ class PDO
     /** @tentative-return-type */
     public function setAttribute(int $attribute, mixed $value): bool {}
 
-    /** @cvalue PDO_MYSQL_ATTR_USE_BUFFERED_QUERY */
+    /** @cvalue Pdo\Mysql::ATTR_USE_BUFFERED_QUERY */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_USE_BUFFERED_QUERY instead')]
     public const int MYSQL_ATTR_USE_BUFFERED_QUERY = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_LOCAL_INFILE */
+    /** @cvalue Pdo\Mysql::ATTR_LOCAL_INFILE */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_LOCAL_INFILE instead')]
     public const int MYSQL_ATTR_LOCAL_INFILE = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_INIT_COMMAND */
+    /** @cvalue Pdo\Mysql::ATTR_INIT_COMMAND */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_INIT_COMMAND instead')]
     public const int MYSQL_ATTR_INIT_COMMAND = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_COMPRESS */
+    /** @cvalue Pdo\Mysql::ATTR_COMPRESS */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_COMPRESS instead')]
     public const int MYSQL_ATTR_COMPRESS = UNKNOWN;
 
-    /** @cvalue PDO_ATTR_EMULATE_PREPARES */
+    /** @cvalue Pdo\Mysql::ATTR_DIRECT_QUERY */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_DIRECT_QUERY instead')]
     public const int MYSQL_ATTR_DIRECT_QUERY = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_FOUND_ROWS */
+    /** @cvalue Pdo\Mysql::ATTR_FOUND_ROWS */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_FOUND_ROWS instead')]
     public const int MYSQL_ATTR_FOUND_ROWS = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_IGNORE_SPACE */
+    /** @cvalue Pdo\Mysql::ATTR_IGNORE_SPACE */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_IGNORE_SPACE instead')]
     public const int MYSQL_ATTR_IGNORE_SPACE = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_SSL_KEY */
+    /** @cvalue Pdo\Mysql::ATTR_SSL_KEY */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_SSL_KEY instead')]
     public const int MYSQL_ATTR_SSL_KEY = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_SSL_CERT */
+    /** @cvalue Pdo\Mysql::ATTR_SSL_CERT */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_SSL_CERT instead')]
     public const int MYSQL_ATTR_SSL_CERT = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_SSL_CA */
+    /** @cvalue Pdo\Mysql::ATTR_SSL_CA */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_SSL_CA instead')]
     public const int MYSQL_ATTR_SSL_CA = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_SSL_CAPATH */
+    /** @cvalue Pdo\Mysql::ATTR_SSL_CAPATH */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_SSL_CAPATH instead')]
     public const int MYSQL_ATTR_SSL_CAPATH = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_SSL_CIPHER */
+    /** @cvalue Pdo\Mysql::ATTR_SSL_CIPHER */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_SSL_CIPHER instead')]
     public const int MYSQL_ATTR_SSL_CIPHER = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_SERVER_PUBLIC_KEY */
+    /** @cvalue Pdo\Mysql::ATTR_SERVER_PUBLIC_KEY */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_SERVER_PUBLIC_KEY instead')]
     public const int MYSQL_ATTR_SERVER_PUBLIC_KEY = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_MULTI_STATEMENTS */
+    /** @cvalue Pdo\Mysql::ATTR_MULTI_STATEMENTS */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_MULTI_STATEMENTS instead')]
     public const int MYSQL_ATTR_MULTI_STATEMENTS = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_SSL_VERIFY_SERVER_CERT */
+    /** @cvalue Pdo\Mysql::ATTR_SSL_VERIFY_SERVER_CERT */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_SSL_VERIFY_SERVER_CERT instead')]
     public const int MYSQL_ATTR_SSL_VERIFY_SERVER_CERT = UNKNOWN;
 
-    /** @cvalue PDO_MYSQL_ATTR_LOCAL_INFILE_DIRECTORY */
+    /** @cvalue Pdo\Mysql::ATTR_LOCAL_INFILE_DIRECTORY */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Mysql::ATTR_LOCAL_INFILE_DIRECTORY instead')]
     public const int MYSQL_ATTR_LOCAL_INFILE_DIRECTORY = UNKNOWN;
 

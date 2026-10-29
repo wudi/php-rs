@@ -43,4 +43,14 @@ reference in php-rs's CLI position).
         per-statement vs per-connection error info, emulated-placeholder
         validation, LOB stream binding.
         After: 116 passed / 41 failed / 10 skipped / 2 stale.
-- [ ] 3. edge cases
+- [x] 3. mysqlnd's two escapers (backslash and NO_BACKSLASH_ESCAPES) with
+        per-charset multibyte validators, NULL bound parameters, per-statement
+        error info ownership; the deprecated `PDO::MYSQL_ATTR_*` aliases now
+        resolve through the generator's `#[` token fix.
+        After: 121 passed / 36 failed / 10 skipped / 2 stale.
+
+Remaining failures are one of: `phpinfo()` is unimplemented (6 tests reach it
+through `MySQLPDOTest::isPDOMySQLnd()`), PHP-8.5 deprecation notices the
+reference emits for methods (PDOStatement::setFetchMode FETCH_SERIALIZE etc.),
+persistent connections (no cache at all), and the `_client_name` connection
+attribute, which libmysql hardcodes to `libmysql`.

@@ -168,6 +168,11 @@ pub trait PdoStmt {
     fn fetch_err(&self) -> Option<(i64, Vec<u8>)> {
         None
     }
+    /// True when the driver's `fetch_err` answers from statement state even
+    /// with no error recorded, so the connection's error must not stand in.
+    fn owns_err(&self) -> bool {
+        false
+    }
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -496,10 +501,11 @@ pub fn handle_error(vm: &mut Vm, db: &Rc<Db>, st: Option<&Rc<Stmt>>) {
         None => db.error_code.borrow().clone(),
     };
     let desc = sqlstate_desc(&code).unwrap_or("<<Unknown error>>");
-    let fetched = st
-        .and_then(|s| s.driver())
-        .and_then(|d| d.fetch_err())
-        .or_else(|| db.driver().and_then(|d| d.fetch_err()));
+    let fetched = match st.and_then(|s| s.driver()) {
+        // a driver that keeps per-statement info answers from it alone
+        Some(d) if d.owns_err() => d.fetch_err(),
+        _ => db.driver().and_then(|d| d.fetch_err()),
+    };
     let mut info = ZArray::new();
     info.push(Zval::Str(ZStr::from_slice(&code)));
     let mut native_code = 0;
@@ -816,7 +822,14 @@ pub fn parse_params(
             Zval::Ref(r) => r.get(),
             v => v.clone(),
         };
-        match p.param_type & 0xff {
+        // "assume all types are nullable": a NULL value is always sent as the
+        // NULL keyword, whatever the bound type says
+        let ptype = if v.is_null() {
+            param::NULL
+        } else {
+            p.param_type & 0xff
+        };
+        match ptype {
             param::BOOL => out.extend_from_slice(if crate::vm::ops::truthy(&v) {
                 b"1"
             } else {
@@ -1832,11 +1845,10 @@ fn error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if code.as_slice() != ERR_NONE {
         // `fetch_err(dbh, dbh->query_stmt, ...)`: the query statement's own
         // info when there is one, else the connection's
-        let fetched = q
-            .as_ref()
-            .and_then(|q| q.driver())
-            .and_then(|d| d.fetch_err())
-            .or_else(|| db.driver().and_then(|d| d.fetch_err()));
+        let fetched = match q.as_ref().and_then(|q| q.driver()) {
+            Some(d) if d.owns_err() => d.fetch_err(),
+            _ => db.driver().and_then(|d| d.fetch_err()),
+        };
         if let Some((errcode, msg)) = fetched {
             a.push(Zval::Long(errcode));
             a.push(Zval::Str(ZStr::new(msg)));
@@ -2615,12 +2627,12 @@ fn stmt_error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let mut a = ZArray::new();
     a.push(Zval::Str(ZStr::from_slice(&code)));
     if code.as_slice() != ERR_NONE {
-        // `stmt->dbh->methods->fetch_err(dbh, stmt, ...)`: the statement's own
-        // error info when the driver keeps one
-        let fetched = st
-            .driver()
-            .and_then(|d| d.fetch_err())
-            .or_else(|| st.db.driver().and_then(|d| d.fetch_err()));
+        // `stmt->dbh->methods->fetch_err(dbh, stmt, ...)`: a driver that keeps
+        // per-statement info answers from it alone
+        let fetched = match st.driver() {
+            Some(d) if d.owns_err() => d.fetch_err(),
+            _ => st.db.driver().and_then(|d| d.fetch_err()),
+        };
         if let Some((errcode, msg)) = fetched {
             a.push(Zval::Long(errcode));
             a.push(Zval::Str(ZStr::new(msg)));

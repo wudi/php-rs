@@ -79,6 +79,7 @@ mod ffi {
     pub const MYSQL_OPT_LOAD_DATA_LOCAL_DIR: c_int = 43;
 
     pub const SERVER_STATUS_IN_TRANS: c_uint = 1;
+    pub const SERVER_STATUS_NO_BACKSLASH_ESCAPES: c_uint = 512;
 
     pub const MYSQL_NO_DATA: c_int = 100;
     pub const MYSQL_DATA_TRUNCATED: c_int = 101;
@@ -356,6 +357,8 @@ pub struct MysqlDb {
     local_infile_directory: RefCell<Option<Vec<u8>>>,
     assume_national_character_set_strings: Cell<bool>,
     autocommit: Cell<bool>,
+    /// the connection's character set name, for mysqlnd's escapers
+    charset: RefCell<Vec<u8>>,
     err: RefCell<ErrInfo>,
     owner: RefCell<Weak<Db>>,
 }
@@ -699,6 +702,141 @@ fn utf8_mb_len(b: &[u8]) -> Option<usize> {
     None
 }
 
+/// The charset family a connection's collation belongs to, as far as
+/// mysqlnd's escapers distinguish them.
+#[derive(Clone, Copy, PartialEq)]
+enum Cs {
+    Utf8,
+    Utf8mb4,
+    Gbk,
+    Sjis,
+    Big5,
+    Euckr,
+    Gb2312,
+    Other,
+}
+
+fn cs_of(name: &[u8]) -> Cs {
+    let n = name.to_ascii_lowercase();
+    let n = n.split(|&c| c == b'_').next().unwrap_or(&n);
+    match n {
+        b"utf8" | b"utf8mb3" => Cs::Utf8,
+        b"utf8mb4" => Cs::Utf8mb4,
+        b"gbk" => Cs::Gbk,
+        b"sjis" | b"cp932" => Cs::Sjis,
+        b"big5" => Cs::Big5,
+        b"euckr" => Cs::Euckr,
+        b"gb2312" => Cs::Gb2312,
+        _ => Cs::Other,
+    }
+}
+
+/// `mysqlnd_mbvalid_dispatch`: the length of a valid multibyte character at
+/// the start of `b`, or `None`. Only the families mysqlnd's escapers can see
+/// through a `charset=` DSN are modelled; everything else reports "no
+/// multibyte character", which is also what a single-byte charset does.
+fn mb_valid(cs: &Cs, b: &[u8]) -> Option<usize> {
+    // the callers only consult this for `c >= lowest_mb_byte`, and a
+    // single-byte character counts as "not multibyte" here
+    if b.first().is_none_or(|&c| c < mb_lowest(cs)) {
+        return None;
+    }
+    match cs {
+        Cs::Utf8 | Cs::Utf8mb4 => utf8_mb_len(b),
+        Cs::Gbk | Cs::Gb2312 => {
+            // `check_mb_gbk`: `valid_gbk_head` and `valid_gbk_tail`
+            let head = *b.first()?;
+            let tail = *b.get(1)?;
+            (valid_gbk_head(head) && valid_gbk_tail(tail)).then_some(2)
+        }
+        Cs::Sjis => {
+            let head = *b.first()?;
+            let tail = *b.get(1)?;
+            (valid_sjis_head(head) && valid_sjis_tail(tail)).then_some(2)
+        }
+        Cs::Big5 => {
+            let head = *b.first()?;
+            let tail = *b.get(1)?;
+            ((0xA1..=0xF9).contains(&head)
+                && ((0x40..=0x7E).contains(&tail) || (0xA1..=0xFE).contains(&tail)))
+            .then_some(2)
+        }
+        Cs::Euckr => {
+            let head = *b.first()?;
+            let tail = *b.get(1)?;
+            ((0x81..=0xFE).contains(&head) && (0x41..=0xFE).contains(&tail)).then_some(2)
+        }
+        Cs::Other => None,
+    }
+}
+
+/// `mysqlnd_mbcharlen_dispatch`: the declared width of a character starting
+/// with `c` (1 for a single-byte charset).
+fn mb_charlen(cs: &Cs, c: u8) -> usize {
+    match cs {
+        Cs::Utf8 | Cs::Utf8mb4 => {
+            if c < 0x80 {
+                1
+            } else if c < 0xC2 {
+                0
+            } else if c < 0xE0 {
+                2
+            } else if c < 0xF0 {
+                3
+            } else {
+                4
+            }
+        }
+        Cs::Gbk | Cs::Gb2312 => {
+            if valid_gbk_head(c) {
+                2
+            } else {
+                1
+            }
+        }
+        Cs::Sjis => {
+            if valid_sjis_head(c) {
+                2
+            } else {
+                1
+            }
+        }
+        Cs::Big5 | Cs::Euckr => {
+            if c >= 0x80 {
+                2
+            } else {
+                1
+            }
+        }
+        Cs::Other => 1,
+    }
+}
+
+/// `cset->lowest_mb_byte`.
+fn mb_lowest(cs: &Cs) -> u8 {
+    match cs {
+        Cs::Gb2312 | Cs::Big5 => 0xA1,
+        Cs::Other => 0x00,
+        _ => 0x80,
+    }
+}
+
+fn valid_gbk_head(c: u8) -> bool {
+    (0x81..=0xFE).contains(&c)
+}
+
+fn valid_gbk_tail(c: u8) -> bool {
+    (0x40..=0x7E).contains(&c) || (0x80..=0xFE).contains(&c)
+}
+
+fn valid_sjis_head(c: u8) -> bool {
+    (0x81..=0x9F).contains(&c) || (0xE0..=0xFC).contains(&c)
+}
+
+fn valid_sjis_tail(c: u8) -> bool {
+    (0x40..=0x7E).contains(&c) || (0x80..=0xFC).contains(&c)
+}
+
 /// C `atoll` on an ASCIIZ buffer: leading whitespace, optional sign, digits.
 fn atoi_prefix(raw: &[u8]) -> i64 {
     let mut i = 0;
@@ -829,6 +967,7 @@ pub fn open(
         local_infile_directory: RefCell::new(None),
         assume_national_character_set_strings: Cell::new(false),
         autocommit: Cell::new(true),
+        charset: RefCell::new(Vec::new()),
         err: RefCell::new(ErrInfo::default()),
         owner: RefCell::new(Rc::downgrade(db)),
     });
@@ -929,6 +1068,10 @@ pub fn open(
     if let Some(cs) = vars[0].clone() {
         let c = cstring(&cs);
         unsafe { ffi::mysql_options(h, ffi::MYSQL_SET_CHARSET_NAME, c.as_ptr() as *const c_void) };
+        *sh.charset.borrow_mut() = cs;
+    } else {
+        // libmysql's and mysqlnd's default both land on utf8mb4
+        *sh.charset.borrow_mut() = b"utf8mb4".to_vec();
     }
     let dbname = vars[1].clone().unwrap_or_default();
     let host = vars[2].clone().unwrap_or_else(|| b"localhost".to_vec());
@@ -1035,26 +1178,52 @@ impl MysqlDb {
         } else {
             b"'"
         };
-        // `mysqlnd_cset_escape_slashes` (mysqlnd_charset.c:905) with the
-        // utf8 validator: a *valid* multibyte sequence is copied verbatim, so
-        // only an ASCII `'`, `\`, NUL, `\n`, `\r` and `\x1a` are escaped.
-        // libmysql's `mysql_real_escape_string_quote` instead escapes any byte
-        // that is not part of a well-formed character, which differs for
-        // malformed input (`"\xC3\xA1\xC3"`).
-        //
-        // shortcut: the connection's charset is assumed to be utf8; a
-        // non-utf8 `charset=` DSN would need that charset's validator.
+        // `mysqlnd_conn_data::escape_string` (mysqlnd_connection.c:946) picks
+        // between two escapers on `SERVER_STATUS_NO_BACKSLASH_ESCAPES`, and
+        // both copy a valid multibyte character verbatim instead of escaping
+        // it. libmysql's `mysql_real_escape_string_quote` doubles the quote
+        // only in some modes and escapes different bytes, so both branches are
+        // reproduced here from mysqlnd_charset.c.
+        let no_backslash = self.server_status() & ffi::SERVER_STATUS_NO_BACKSLASH_ESCAPES != 0;
+        let cs = cs_of(&self.charset.borrow().clone());
         let mut out = prefix.to_vec();
         out.reserve(s.len() * 2 + 1);
         let mut i = 0;
         while i < s.len() {
             let c = s[i];
-            if c >= 0x80 {
-                if let Some(n) = utf8_mb_len(&s[i..]) {
-                    out.extend_from_slice(&s[i..i + n]);
-                    i += n;
-                    continue;
+            if no_backslash {
+                // `mysqlnd_cset_escape_quotes`: only `'` is special
+                match mb_valid(&cs, &s[i..]) {
+                    Some(n) => {
+                        out.extend_from_slice(&s[i..i + n]);
+                        i += n;
+                    }
+                    None => {
+                        if c == b'\'' {
+                            out.push(b'\'');
+                            out.push(b'\'');
+                        } else {
+                            out.push(c);
+                        }
+                        i += 1;
+                    }
                 }
+                continue;
+            }
+            // `mysqlnd_cset_escape_slashes`: a byte that only *could* start a
+            // multibyte character (the validator rejected it, but the length
+            // table says 2+) is escaped as well, so the output cannot be read
+            // back as one character
+            if let Some(n) = mb_valid(&cs, &s[i..]) {
+                out.extend_from_slice(&s[i..i + n]);
+                i += n;
+                continue;
+            }
+            if c >= mb_lowest(&cs) && mb_charlen(&cs, c) > 1 {
+                out.push(b'\\');
+                out.push(c);
+                i += 1;
+                continue;
             }
             let esc = match c {
                 0 => Some(b'0'),
@@ -1923,6 +2092,10 @@ impl PdoStmt for MysqlStmtState {
         } else {
             None
         }
+    }
+
+    fn owns_err(&self) -> bool {
+        true
     }
 
     fn as_any(&self) -> &dyn Any {
