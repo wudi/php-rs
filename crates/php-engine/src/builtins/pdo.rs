@@ -149,7 +149,9 @@ pub trait PdoStmt {
     fn describe(&self, col: usize) -> Option<ZStr>;
     fn column_count(&self) -> i64;
     fn row_count(&self) -> i64;
-    fn close_cursor(&self);
+    /// `cursor_closer`: false when draining the remaining rowsets failed (the
+    /// caller then reports the statement's error).
+    fn close_cursor(&self, _st: &Stmt) -> bool;
     fn column_meta(&self, vm: &mut Vm, st: &Stmt, col: usize) -> Option<ZArray>;
     fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
     fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
@@ -2763,8 +2765,14 @@ fn close_cursor(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
-    if let Some(d) = st.driver() {
-        d.close_cursor();
+    st.clear_err();
+    let ok = match st.driver() {
+        Some(d) => d.close_cursor(&st),
+        None => true,
+    };
+    if !ok {
+        handle_stmt_err(vm, &st);
+        return Zval::Bool(false);
     }
     st.executed.set(false);
     Zval::Bool(true)
@@ -3229,7 +3237,7 @@ fn execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     if st.executed.get() {
         if let Some(d) = st.driver() {
-            d.close_cursor();
+            d.close_cursor(&st);
         }
         st.executed.set(false);
     }

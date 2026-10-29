@@ -1610,14 +1610,12 @@ impl MysqlStmtState {
 impl Drop for MysqlStmtState {
     fn drop(&mut self) {
         self.free_result();
-        let s = self.stmt.get();
-        if !s.is_null() {
-            unsafe { ffi::mysql_stmt_close(s) };
-            self.stmt.set(std::ptr::null_mut());
-        }
         // `pdo_mysql_stmt_dtor`: an unfinished statement consumes the rest of
         // its result sets, so the *next* query on the connection is not
-        // rejected with 2014
+        // rejected with 2014. This must run *before* `mysql_stmt_close`,
+        // which libmysql uses to discard the pending sets (mysqlnd leaves
+        // them to the connection, and the reference therefore still sees
+        // them here).
         if !self.done.get() {
             let c = self.sh.server.get();
             if !c.is_null() {
@@ -1631,6 +1629,11 @@ impl Drop for MysqlStmtState {
                     }
                 }
             }
+        }
+        let s = self.stmt.get();
+        if !s.is_null() {
+            unsafe { ffi::mysql_stmt_close(s) };
+            self.stmt.set(std::ptr::null_mut());
         }
     }
 }
@@ -1998,8 +2001,9 @@ impl PdoStmt for MysqlStmtState {
         self.row_count.get()
     }
 
-    fn close_cursor(&self) {
-        // `pdo_mysql_stmt_cursor_closer`
+    fn close_cursor(&self, st: &Stmt) -> bool {
+        // `pdo_mysql_stmt_cursor_closer`: a *failed* `mysql_next_result` is
+        // reported, so the caller returns false with the statement's error
         self.done.set(true);
         self.free_result();
         let h = self.stmt.get();
@@ -2010,7 +2014,8 @@ impl PdoStmt for MysqlStmtState {
         if !c.is_null() {
             while unsafe { ffi::mysql_more_results(c) } != 0 {
                 if unsafe { ffi::mysql_next_result(c) } != 0 {
-                    break;
+                    record_error(&self.sh, Some(st));
+                    return false;
                 }
                 let res = unsafe { ffi::mysql_store_result(c) };
                 if !res.is_null() {
@@ -2018,6 +2023,7 @@ impl PdoStmt for MysqlStmtState {
                 }
             }
         }
+        true
     }
 
     fn column_meta(&self, _vm: &mut Vm, st: &Stmt, col: usize) -> Option<ZArray> {

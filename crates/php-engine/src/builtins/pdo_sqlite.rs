@@ -812,11 +812,12 @@ impl PdoStmt for SqliteStmt {
         self.row_count.get()
     }
 
-    fn close_cursor(&self) {
+    fn close_cursor(&self, _st: &Stmt) -> bool {
         let h = self.stmt.get();
         if !h.is_null() {
             unsafe { ffi::sqlite3_reset(h) };
         }
+        true
     }
 
     fn column_meta(&self, _vm: &mut Vm, st: &Stmt, col: usize) -> Option<ZArray> {
