@@ -247,7 +247,7 @@ kind of integration before; follow the existing code rather than inventing a new
 | 6 | `pgsql` + `pdo_pgsql` | 102 + n | pdo_pgsql 69/3 | pdo_pgsql merged over `libpq.5`; the `pgsql` (non-PDO) extension is still unported |
 | 7 | `dom` + `simplexml` + `xmlreader` + `xmlwriter` | 898 + 161 + n | 0/158 (simplexml) | P0.5 |
 | 8 | `gd` | 322 | 277 passed / 0 failed | merged; links `libgd.3` (4.11.0). 60 skips are libgd features the Homebrew dylib is not built with (bundled-GD-only, XPM, GD <= 2.3.2) |
-| 9 | `intl` | 439 | — | link ICU 78 (`icu4c@78`); huge class surface (Collator, NumberFormatter, IntlDateFormatter, Transliterator, …). Split into several agents |
+| 9 | `intl` | 439 | 242 failed / 205 passed | links ICU 78 (`icu4c@78`). Done: error model, INI, Locale, UConverter, Collator, Normalizer, grapheme_*, idn_to_*, IntlChar, NumberFormatter, IntlDateFormatter, IntlTimeZone, Spoofchecker, IntlListFormatter. Remaining: IntlCalendar, IntlGregorianCalendar, MessageFormatter, Transliterator, ResourceBundle, the IntlBreakIterator family, IntlIterator, IntlDatePatternGenerator, and UConverter's subclass callback protocol (needs an FFI trampoline). See `PROGRESS.md`. |
 | 10 | `xsl` | n | — | link `libxslt.1` + `libexslt.0`; needs P0.5 |
 | 11 | `openssl` (crypto half) | 89 of 222 | 137/85 | merged; the remainder is TLS stream wrappers, CMS and PKCS7 — treat as its own item below |
 | 12 | `zlib`, `hash`, `zip`, `bz2`, `exif`, `gmp`, `bcmath`, `random`, `posix`, `pcntl`, `xml`, `uri`, `sqlite3` | — | merged | keep green; these are the regression canaries |
