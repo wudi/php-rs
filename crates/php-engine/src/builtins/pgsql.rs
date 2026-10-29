@@ -2252,24 +2252,25 @@ pub fn pg_result_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 const DATA_LENGTH: u8 = 1;
 const DATA_ISNULL: u8 = 2;
 
-/// ZPP's "Passing null to parameter #2 ($row) of type int is deprecated", for
-/// the deprecated aliases whose `$row` is a plain `int`.
-fn null_to_int_row(vm: &mut Vm) {
+/// ZPP's "Passing null to parameter #N ($name) of type T is deprecated", using
+/// the running function's arginfo for the parameter name.
+fn null_to_typed(vm: &mut Vm, argno: usize, ty: &str) {
     let f = vm.current_function_name();
     let pname = vm
         .frames
         .last()
-        .and_then(|fr| fr.func.arg_name(2))
-        .map(|p| p.to_string_lossy())
+        .and_then(|fr| fr.func.arg_name(argno))
+        .map(|p| format!(" (${})", p.to_string_lossy()))
         .unwrap_or_default();
-    let pn = if pname.is_empty() {
-        String::new()
-    } else {
-        format!(" (${pname})")
-    };
     vm.deprecated(format!(
-        "{f}(): Passing null to parameter #2{pn} of type int is deprecated"
+        "{f}(): Passing null to parameter #{argno}{pname} of type {ty} is deprecated"
     ));
+}
+
+/// ZPP's "Passing null to parameter #2 ($row) of type int is deprecated", for
+/// the deprecated aliases whose `$row` is a plain `int`.
+fn null_to_int_row(vm: &mut Vm) {
+    null_to_typed(vm, 2, "int");
 }
 
 fn data_info(vm: &mut Vm, args: &mut [Zval], entry: u8, nullable_row: bool) -> Zval {
@@ -3589,41 +3590,109 @@ pub fn pg_lo_import(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 pub fn pg_lo_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let n = nargs(vm);
-    // the C parser tries "OlP", "OSP", "lP", "SP"
-    let parsed = if n == 3 && matches!(arg(args, 0).deref(), Zval::Obj(_)) {
-        match (arg(args, 1).deref(), arg(args, 2).deref()) {
-            (Zval::Long(l), Zval::Str(_)) if l > 0 => Some((true, l as c_uint, 2)),
-            (Zval::Str(s), Zval::Str(_)) => parse_oid_string(s.as_bytes()).map(|o| (true, o, 2)),
-            _ => None,
-        }
-    } else if n == 2 {
-        match (arg(args, 0).deref(), arg(args, 1).deref()) {
-            (Zval::Long(l), Zval::Str(_)) if l > 0 => Some((false, l as c_uint, 1)),
-            (Zval::Str(s), Zval::Str(_)) => parse_oid_string(s.as_bytes()).map(|o| (false, o, 1)),
-            _ => None,
-        }
-    } else {
-        None
+    // the C parser tries "OlP", "OSP", "lP", "SP" and only reports a count
+    // error when every one of them fails to *parse*. `$oid` accepts an int or
+    // a string; the file name is always a path string, so a non-string there
+    // makes all four specs fail.
+    // `Z_PARAM_PATH` takes a string but coerce-converts scalars, so only the
+    // array/object/resource kinds make the spec fail
+    let coercible =
+        |v: &Zval| !matches!(v.deref(), Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_));
+    let with_conn = n == 3 && matches!(arg(args, 0).deref(), Zval::Obj(_));
+    // `$oid` accepts `l` (a long, with null/float coerced by ZPP) or `S` (a
+    // string, with null coerced and its own deprecation); anything else falls
+    // through to the count error
+    let oid_ok = |v: &Zval| {
+        matches!(
+            v.deref(),
+            Zval::Long(_) | Zval::Str(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
+        )
     };
-    let Some((with_conn, oid, file_at)) = parsed else {
+    let ok = match n {
+        3 if with_conn => oid_ok(&arg(args, 1)) && coercible(&arg(args, 2)),
+        2 => oid_ok(&arg(args, 0)) && coercible(&arg(args, 1)),
+        _ => false,
+    };
+    if !ok {
         count_error(vm, 2, 3, n);
         return Zval::Null;
+    }
+    let (oid_at, file_at) = if with_conn { (1, 2) } else { (0, 1) };
+    let oid_v = arg(args, oid_at).deref();
+    // a null or float `$oid` goes through `l` first: ZPP's null-to-int and
+    // float-precision deprecations, then the string spec never runs
+    let oid: c_uint = match &oid_v {
+        Zval::Long(l) => {
+            if *l <= 0 {
+                vm.arg_value_error(oid_at + 1, "Invalid OID value passed");
+                return Zval::Null;
+            }
+            *l as c_uint
+        }
+        Zval::Str(s) => match parse_oid_string(s.as_bytes()) {
+            Some(o) => o,
+            None => {
+                vm.arg_value_error(oid_at + 1, "Invalid OID value passed");
+                return Zval::Null;
+            }
+        },
+        Zval::Double(d) => {
+            // `l` converts, warning when the value loses precision
+            if d.fract() != 0.0 {
+                // PHP's double-to-string (precision 14), not C's `%F`
+                let shown = vm
+                    .to_zstr(&Zval::Double(*d))
+                    .map(|s| String::from_utf8_lossy(s.as_bytes()).into_owned())
+                    .unwrap_or_default();
+                vm.deprecated(format!(
+                    "Implicit conversion from float {shown} to int loses precision"
+                ));
+            }
+            let l = *d as i64;
+            if l <= 0 {
+                vm.arg_value_error(oid_at + 1, "Invalid OID value passed");
+                return Zval::Null;
+            }
+            l as c_uint
+        }
+        Zval::Bool(b) => {
+            let l = i64::from(*b);
+            if l <= 0 {
+                vm.arg_value_error(oid_at + 1, "Invalid OID value passed");
+                return Zval::Null;
+            }
+            l as c_uint
+        }
+        Zval::Null => {
+            // the first spec that binds both arguments wins: `lP` for a
+            // two-argument call (null in `l`, so the int deprecation fires
+            // under the arginfo's `$connection` name) and `OlP` for a
+            // three-argument one (null in `l` at `$oid`)
+            null_to_typed(vm, oid_at + 1, "int");
+            if vm.exception.is_some() {
+                return Zval::Null;
+            }
+            vm.arg_value_error(oid_at + 1, "Invalid OID value passed");
+            return Zval::Null;
+        }
+        _ => {
+            count_error(vm, 2, 3, n);
+            return Zval::Null;
+        }
     };
-    // an explicit but unparsable numeric form still reports the OID error
-    if with_conn && n == 3 {
-        if let Zval::Str(s) = arg(args, 1).deref()
-            && parse_oid_string(s.as_bytes()).is_none()
-        {
-            vm.arg_value_error(2, "Invalid OID value passed");
+    // `$filename` is a `Z_PARAM_PATH`, so null earns its deprecation during
+    // the parse -- before FETCH_DEFAULT_LINK, and under the arginfo's `$oid`
+    // name for the two-argument form
+    if matches!(arg(args, file_at).deref(), Zval::Null) {
+        null_to_typed(vm, file_at + 1, "string");
+        if vm.exception.is_some() {
             return Zval::Null;
         }
-    } else if !with_conn && n == 2 {
-        if let Zval::Str(s) = arg(args, 0).deref()
-            && parse_oid_string(s.as_bytes()).is_none()
-        {
-            vm.arg_value_error(1, "Invalid OID value passed");
-            return Zval::Null;
-        }
+    }
+    let filename = vm.zval_to_bytes_silent(&arg(args, file_at));
+    if filename.contains(&0) {
+        vm.arg_value_error(file_at + 1, "must not contain any null bytes");
+        return Zval::Null;
     }
     let conn = if with_conn {
         let Some(o) = arg_conn(vm, &arg(args, 0), 1) else {
@@ -3639,11 +3708,6 @@ pub fn pg_lo_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             None => return Zval::Null,
         }
     };
-    let filename = vm.zval_to_bytes_silent(&arg(args, file_at));
-    if filename.contains(&0) {
-        vm.arg_value_error(file_at + 1, "must not contain any null bytes");
-        return Zval::Null;
-    }
     let cf = libpq::cstring(&filename);
     Zval::Bool(unsafe { libpq::lo_export(conn, oid, cf.as_ptr()) } != -1)
 }
