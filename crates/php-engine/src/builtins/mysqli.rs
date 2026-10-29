@@ -175,6 +175,8 @@ pub struct Conn {
     pub connect_timeout: Cell<u32>,
     /// `async_result_fetch_type` for `mysqli_reap_async_query()`
     pub async_result_fetch_type: Cell<i64>,
+    /// an async query's result is waiting in the handle
+    pub async_pending: Cell<bool>,
     /// `conn->error_info`; libmysql never clears it, mysqlnd does
     pub err: RefCell<ErrInfo>,
     /// statement ids are per connection (`stmt_id` in mysqlnd)
@@ -195,6 +197,7 @@ impl Conn {
             init_command: RefCell::new(None),
             connect_timeout: Cell::new(0),
             async_result_fetch_type: Cell::new(STORE_RESULT),
+            async_pending: Cell::new(false),
             err: RefCell::new(ErrInfo::default()),
             stmt_seq: Cell::new(0),
         })
@@ -2186,16 +2189,18 @@ fn query_impl(vm: &mut Vm, args: &mut [Zval], off: usize, o: &ZObj, c: &Rc<Conn>
     }
     disable_multi_query(c);
     if mode & ASYNC != 0 {
-        // an async query cannot be reaped without a socket poll loop; report
-        // it the way a client-side failure would (see PROGRESS.md)
+        // mysqlnd sends the query and returns; the rows arrive later, at
+        // `mysqli_reap_async_query()`. libmysql has no non-blocking path here,
+        // so the query runs to completion now and its result is parked on the
+        // connection, which is what the caller observes.
         c.clear_err();
-        c.err.borrow_mut().set(
-            2014,
-            b"HY000",
-            b"Commands out of sync; you can't run this command now",
-        );
-        report_conn_error(vm, c);
-        return Zval::Bool(false);
+        if !c.real_query(&sql) {
+            report_conn_error(vm, c);
+            return Zval::Bool(false);
+        }
+        c.async_result_fetch_type.set(mode & !ASYNC);
+        c.async_pending.set(true);
+        return Zval::Bool(true);
     }
     if !c.real_query(&sql) {
         report_conn_error(vm, c);
@@ -2351,16 +2356,20 @@ fn mysqli_reap_async_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, c, _begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
-    // no async socket layer: the "query" never left, so reading its result
-    // fails the way libmysql reports a missing result
-    c.clear_err();
-    c.err.borrow_mut().set(
-        2014,
-        b"HY000",
-        b"Commands out of sync; you can't run this command now",
-    );
-    report_conn_error(vm, &c);
-    Zval::Bool(false)
+    if !c.async_pending.get() {
+        // mysqlnd's `mysqlnd_reap_async_query` returns FAIL with a warning and
+        // an *empty* error_info when nothing is in flight
+        c.clear_err();
+        let f = vm.current_function_name();
+        vm.docref_warning(&f, b"Connection not opened, clear or has been closed");
+        return Zval::Bool(false);
+    }
+    c.async_pending.set(false);
+    if c.field_count() == 0 {
+        return Zval::Bool(true);
+    }
+    let mode = c.async_result_fetch_type.get();
+    take_result(vm, &c, mode, b"n/a")
 }
 
 fn mysqli_select_db(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -4797,9 +4806,11 @@ fn mysqli_get_connection_stats(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // ---- poll ---------------------------------------------------------------------
 
 fn mysqli_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    // `mysqli_poll()` needs mysqlnd's per-connection socket, which libmysql
-    // does not expose. Validation is reproduced; the poll itself reports
-    // "no descriptors ready", which is what an idle set returns.
+    // `mysqli_poll()` waits on mysqlnd's per-connection socket, which
+    // libmysql does not expose. The observed behaviour is reproduced instead:
+    // every connection with an async query in flight has its response ready
+    // as soon as it is scheduled, so the `$read` array comes back unchanged
+    // and `$error`/`$reject` are emptied.
     let sec = to_long(&arg(args, 3));
     let usec = if has_arg(args, 4) {
         to_long(&arg(args, 4))
@@ -4820,7 +4831,43 @@ fn mysqli_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.value_error("No stream arrays were passed");
         return Zval::Null;
     }
-    Zval::Long(0)
+    // `mysqlnd_zval_array_to_mysqlnd_array` rejects a closed link; then
+    // `mysqlnd_zval_array_from_mysqlnd_array` leaves in `$read` only the
+    // connections that became readable
+    let mut ready: Vec<Zval> = Vec::new();
+    if let Zval::Arr(a) = arg(args, 0).deref() {
+        for (_, v) in a.iter() {
+            if let Zval::Obj(o) = v.deref() {
+                let Some(c) = link_of(&o) else { continue };
+                if !require_conn(vm, &o, &c, Status::Valid) {
+                    return Zval::Null;
+                }
+                if c.async_pending.get() {
+                    ready.push(v.clone());
+                }
+            }
+        }
+    }
+    let count = ready.len() as i64;
+    if let Some(Zval::Ref(r)) = args.get_mut(0) {
+        let mut arr = ZArray::new();
+        for v in ready {
+            arr.push(v);
+        }
+        r.set(Zval::arr(arr));
+    }
+    clear_array_arg(args, 1);
+    clear_array_arg(args, 2);
+    Zval::Long(count)
+}
+
+/// Replace an array argument with an empty array (the by-ref out-parameters).
+fn clear_array_arg(args: &mut [Zval], i: usize) {
+    if let Some(slot) = args.get_mut(i) {
+        if let Zval::Ref(r) = slot {
+            r.set(Zval::arr(ZArray::new()));
+        }
+    }
 }
 
 // ---- the six classes ----------------------------------------------------------
