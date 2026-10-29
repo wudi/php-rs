@@ -1459,6 +1459,30 @@ impl<'e> Compiler<'e> {
                 );
             }
         }
+        // `zend_check_magic_method_public` is only a warning, and only for the
+        // magic methods whose Zend check list includes it (zend_API.c:2801)
+        if flags & acc::PUBLIC == 0
+            && matches!(
+                lc,
+                b"__get"
+                    | b"__set"
+                    | b"__isset"
+                    | b"__unset"
+                    | b"__call"
+                    | b"__callstatic"
+                    | b"__tostring"
+                    | b"__debuginfo"
+                    | b"__serialize"
+                    | b"__unserialize"
+                    | b"__set_state"
+                    | b"__invoke"
+                    | b"__sleep"
+                    | b"__wakeup"
+            )
+        {
+            let msg = format!("The magic method {disp}() must have public visibility");
+            self.compile_warning(2, msg, line); // E_WARNING
+        }
         Ok(())
     }
 
