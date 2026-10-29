@@ -410,6 +410,8 @@ pub struct Vm {
     pub assertions: i64,
     /// `BG(page_*)`: the main script's stat, computed once by php_statpage
     pub page_stat: Option<crate::builtins::fs::PageStat>,
+    /// `BG(realpath_cache)`: the requested paths realpath() resolved, in order
+    pub realpath_cache: Vec<Vec<u8>>,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -551,6 +553,7 @@ impl Vm {
             stack_limit: 0,
             assertions: 1,
             page_stat: None,
+            realpath_cache: Vec::new(),
             rand: Default::default(),
             ext: Default::default(),
             halt_offsets: HashMap::new(),

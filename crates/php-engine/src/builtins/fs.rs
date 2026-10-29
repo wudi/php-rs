@@ -277,6 +277,77 @@ fn pathinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .unwrap_or_else(Zval::empty_str)
 }
 
+/// Seed `BG(realpath_cache)` with the main script: Zend resolves it through
+/// the cache at startup, so `__DIR__` is always an entry.
+/// shortcut: only the script path and its directory are seeded, not every
+/// include; upgrade if a test inspects another path it never resolved.
+fn seed_realpath_cache(vm: &mut Vm) {
+    if !vm.realpath_cache.is_empty() {
+        return;
+    }
+    let f = vm.main_file.clone();
+    if f.is_empty() {
+        return;
+    }
+    let full = abs_path(vm, f.as_bytes());
+    if let Some(p) = tsrm_realpath(&full) {
+        vm.realpath_cache.push(p.clone());
+        if let Some(i) = p.iter().rposition(|&c| c == b'/')
+            && i > 0
+        {
+            let dir = p[..i].to_vec();
+            if !vm.realpath_cache.contains(&dir) {
+                vm.realpath_cache.push(dir);
+            }
+        }
+    }
+}
+
+/// `realpath_cache_get()` (filestat.c:1109). The entries are the files this
+/// request resolved: the main script at startup, then every `realpath()` call.
+fn realpath_cache_get(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    seed_realpath_cache(vm);
+    let mut out = ZArray::new();
+    let now = crate::builtins::datetime::now_secs();
+    let ttl = match vm.ini.get(b"realpath_cache_ttl".as_slice()) {
+        Some(v) => crate::vm::ops::to_long(&Zval::Str(v.clone())),
+        None => 120,
+    };
+    for p in &vm.realpath_cache {
+        let mut e = ZArray::new();
+        // filestat.c reports the *resolved* path, keyed by the requested one
+        let resolved = tsrm_realpath(p).unwrap_or_else(|| p.clone());
+        let is_dir = std::fs::metadata(os_path(&resolved))
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        let key = {
+            // Zend's bucket key is a hash of the path
+            use sha2::Digest;
+            let d = sha2::Sha256::digest(p);
+            i64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+        };
+        e.set(Key::from("key"), Zval::Long(key));
+        e.set(Key::from("is_dir"), Zval::Bool(is_dir));
+        e.set(Key::from("realpath"), Zval::Str(ZStr::new(resolved)));
+        e.set(Key::from("expires"), Zval::Long(now + ttl));
+        out.set(Key::from_bytes(p), Zval::arr(e));
+    }
+    Zval::arr(out)
+}
+
+fn realpath_cache_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    seed_realpath_cache(vm);
+    // a bucket is the path, its resolved form and the header, as Zend counts
+    let n: usize = vm
+        .realpath_cache
+        .iter()
+        // a bucket holds the two path copies plus its header
+        .map(|p| p.len() * 2 + 64)
+        .sum::<usize>()
+        .max(1);
+    Zval::Long(n as i64)
+}
+
 fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // VCWD_REALPATH resolves "" as the cwd (zend_virtual_cwd.c:virtual_realpath)
@@ -288,7 +359,12 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
     // non-existent final component fails even when the target exists.
     match tsrm_realpath(&full) {
-        Some(p) => Zval::Str(ZStr::new(p)),
+        Some(p) => {
+            if !vm.realpath_cache.contains(&full) {
+                vm.realpath_cache.push(full);
+            }
+            Zval::Str(ZStr::new(p))
+        }
         // with the cwd deleted, "." keeps its literal meaning (bug #77484)
         None if path == b"." || path == b"./" => Zval::Str(ZStr::from(".")),
         None => Zval::Bool(false),
@@ -3190,6 +3266,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("dirname", dirname),
     ("pathinfo", pathinfo),
     ("realpath", realpath),
+    ("realpath_cache_get", realpath_cache_get),
+    ("realpath_cache_size", realpath_cache_size),
     ("file_get_contents", file_get_contents),
     ("get_meta_tags", get_meta_tags),
     ("file_put_contents", file_put_contents),

@@ -1286,6 +1286,64 @@ fn clear_last_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+/// `get_headers` (ext/standard/url.c:690): the http wrapper's data set.
+fn get_headers(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let url = vm.zval_to_bytes_silent(&arg(a, 0));
+    if url.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Bool(false);
+    }
+    let format = has_arg(a, 1) && truthy(&arg(a, 1));
+    let ctx = a.get(2).map(|v| v.deref());
+    // STREAM_ONLY_GET_HEADERS is not modelled: the http wrapper issues its
+    // normal request and the headers are read off the last response
+    let Some(o) = super::streams::open_wrapper_as(vm, &url, b"r", true, false, "get_headers", &ctx)
+    else {
+        return Zval::Bool(false);
+    };
+    // the stream is only opened so the wrapper runs; its body is not needed
+    let s = o.into_stream(vm, &url, true, false, "get_headers");
+    let Some(Zval::Arr(hdrs)) = vm.ext.last_http_headers.clone() else {
+        return Zval::Bool(false);
+    };
+    let mut out = ZArray::new();
+    for h in hdrs.values() {
+        let Zval::Str(line) = h.deref() else { continue };
+        if !format {
+            out.push(Zval::Str(line));
+            continue;
+        }
+        let Some(p) = line.as_bytes().iter().position(|&c| c == b':') else {
+            out.push(Zval::Str(line));
+            continue;
+        };
+        let key = &line.as_bytes()[..p];
+        let mut v = &line.as_bytes()[p + 1..];
+        while v.first().is_some_and(|c| c.is_ascii_whitespace()) {
+            v = &v[1..];
+        }
+        let k = Key::from_bytes(key);
+        let val = Zval::from(String::from_utf8_lossy(v).into_owned());
+        match out.get(&k) {
+            None => {
+                out.set(k, val);
+            }
+            Some(existing) => {
+                // repeated headers become an array, appended in order
+                let list = match existing.clone() {
+                    Zval::Arr(x) => Rc::new((*x).clone()),
+                    other => Rc::new(ZArray::from_list(vec![other])),
+                };
+                let mut l = (*list).clone();
+                l.push(val);
+                out.set(k, Zval::arr(l));
+            }
+        }
+    }
+    let _ = s;
+    Zval::arr(out)
+}
+
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("http_build_query", http_build_query),
     ("http_get_last_response_headers", get_last_response_headers),
@@ -1293,4 +1351,5 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
         "http_clear_last_response_headers",
         clear_last_response_headers,
     ),
+    ("get_headers", get_headers),
 ];
