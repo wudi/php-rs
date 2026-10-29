@@ -172,8 +172,8 @@ impl ExecutionTimer {
     /// Where execution is, for a hard timeout reported while this thread is
     /// inside a builtin. The line is the op the loop dispatched last, which is
     /// what Zend's `zend_get_executed_lineno()` reports there. The file is
-    /// compared on its bytes, so an unchanged file (the common case) costs no
-    /// copy; only a file switch takes the lock.
+    /// compared on its bytes, so the copy happens only on a file switch; this
+    /// runs once per [`POLL_INTERVAL`] opcodes and only while a limit is armed.
     pub fn publish(&self, file: &crate::zval::ZStr, line: u32) {
         self.shared.line.store(line, Ordering::Relaxed);
         let mut f = self.shared.file.lock().unwrap();
