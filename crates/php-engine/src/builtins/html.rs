@@ -203,11 +203,23 @@ fn from_uni(cs: Charset, cp: u32) -> Option<u8> {
 }
 
 /// `php_escape_html_entities_ex` with `ENT_QUOTES | ENT_SUBSTITUTE` in the
-/// default charset, as `escape_html()` in main.c calls it.
+/// default charset.
 pub fn escape_html(vm: &Vm, st: &[u8]) -> Vec<u8> {
     escape(
         st,
         QUOTE_SINGLE | QUOTE_DOUBLE | SUBSTITUTE_ERRORS,
+        true,
+        false,
+        default_cs(vm),
+    )
+}
+
+/// main.c's `escape_html()`: `ENT_COMPAT` (double quotes only), so an error
+/// message's `'quoted'` fragments come out unchanged.
+pub fn escape_html_compat(vm: &Vm, st: &[u8]) -> Vec<u8> {
+    escape(
+        st,
+        QUOTE_DOUBLE | SUBSTITUTE_ERRORS,
         true,
         false,
         default_cs(vm),

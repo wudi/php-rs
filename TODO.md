@@ -138,6 +138,61 @@ turned into checked-in `#[test]` fns, and a coverage manifest under `tests/gen/`
 Until then `.phpt` suites stay the coverage oracle (`scripts/phpt.py`) and the gate that
 would have required converting them is not in force.
 
+## Deferred from tests/lang
+
+`tests/lang` is at 279 passed / 2 failed / 13 skipped (13 skips are platform gates).
+Two failures are deliberately not attempted; both need a subsystem, not a patch.
+
+### `tests/lang/045.phpt` — "Timeout again inside register_shutdown_function"
+
+php-rs has no execution-timeout mechanism at all: `set_time_limit()` and the
+`max_execution_time` INI entry are stored but nothing checks them, so a
+`while (true);` loop never stops. run-tests' `--set-timeout` only kills the
+wrapper it owns, which leaves the php-rs process spinning at ~70% CPU —
+**every suite run leaks one more orphan**. Never run `tests/lang` without
+`timeout N … run-tests.php --set-timeout 10`, and `pkill -f 'tests/lang/045.php'`
+afterwards.
+
+What the test needs (reference behavior):
+1. `set_time_limit(1)` / `max_execution_time=1` must arm a timer.
+2. On expiry, Zend raises `E_ERROR: Maximum execution time of 1 second exceeded`
+   and bails out — but shutdown functions still run, and they are still under
+   the same limit, so `register_shutdown_function("plop")` with `while (true);`
+   prints the fatal **twice** (`hard_timeout=1` in the test's `--INI--`).
+3. The second message comes from the shutdown phase, which must therefore keep
+   its own deadline rather than disarming the timer.
+
+Refactor it needs: a VM-level deadline (`zend_max_execution_timer`) checked in
+the interpreter loop and in internal loops, plus bailout plumbing that keeps
+running `register_shutdown_function` callbacks and destructors before exit,
+matching `zend_timeout`/`zend_max_execution_timer` in `Zend/zend_execute_API.c`
+and the shutdown half of `php_request_shutdown` in `main/main.c`. This is a
+new subsystem, not a fix — out of scope for a language-semantics pass.
+
+### `tests/lang/bug21820.phpt` — bison's `, expecting ...` clause
+
+The test's `--EXPECTF--` is `Parse error: %s error, %sidentifier%svariable%snumber%s…`.
+Our message is now the right *shape* (`syntax error, unexpected string content ""`,
+raised at the right token on the right line after the nesting error was moved into
+the scanner), but it lacks the trailing `, expecting "-" or identifier or variable
+or number` that bison emits from its state table.
+
+Why it was not done here: the clause needs bison's own `yypact`/`yycheck`/`yytable`
+expected-token scan over the same LALR automaton bison built. We generate the parser
+with lrpar, whose state table is built by a different generator (Pager) and whose
+state numbering and conflict resolutions do not line up. An attempt to derive the
+list from `StateTable::state_actions` produced the wrong list in 20 of 30 probes —
+it added clauses where the reference has none (states bison treats as default
+reductions) and missed them where it does (`foo(1 2)` → `expecting ")"`), so it was
+reverted rather than shipped.
+
+Refactor it needs: generate the expected-token sets at parser build time from the
+actual bison automaton — either check in bison's `zend_language_parser.output`, or
+add a build step that ports bison's `yypcontext_expected_tokens` table format — and
+emit them as a `(state, token) -> expected tokens` table the parser consults on
+error. That also fixes the ~19 `Zend/tests` parser-error-lookahead tests listed in
+P0 above.
+
 ## P1 — extensions whose library is installed and whose oracle runs locally
 
 Ordered by tests-per-unit-of-new-risk. "Pattern" means we have already done exactly this

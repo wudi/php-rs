@@ -517,6 +517,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("track_errors", "0"),
     ("xmlrpc_errors", "0"),
     ("docref_root", ""),
+    ("docref_ext", ""),
     ("error_prepend_string", ""),
     ("error_append_string", ""),
     ("auto_prepend_file", ""),
