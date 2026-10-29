@@ -2593,3 +2593,203 @@ pub fn element_get_elements_by_class_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let classes = arg_bytes(vm, a, 0);
     nodelist::new_query_list(vm, &o, n, ListKind::ClassName(classes))
 }
+// ---- Dom\HTMLCollection / Dom\TokenList / Dom\Implementation --------------------------------
+
+/// `Dom\HTMLCollection::namedItem(string $key)`: the element with that id or
+/// name attribute.
+pub fn collection_named_item(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some(o) = this_list(vm) else {
+        return Zval::Null;
+    };
+    let key = arg_bytes(vm, a, 0);
+    for item in nodelist::list_items(vm, &o) {
+        let Zval::Obj(n) = item else { continue };
+        let Some(np) = node_of(&n) else { continue };
+        if nodelist::element_attribute(np, b"id").as_deref() == Some(key.as_slice())
+            || nodelist::element_attribute(np, b"name").as_deref() == Some(key.as_slice())
+        {
+            return Zval::Obj(n);
+        }
+    }
+    Zval::Null
+}
+
+fn token_elem(vm: &mut Vm) -> Option<(ZObj, *mut ffi::xmlNode)> {
+    let o = this_obj(vm)?;
+    let elem = nodelist::list_data(&o, |d| d.base.get())?;
+    if elem.is_null() {
+        return None;
+    }
+    Some((o, elem))
+}
+
+fn token_list(vm: &mut Vm, elem: *mut ffi::xmlNode) -> Vec<Vec<u8>> {
+    let _ = vm;
+    nodelist::class_tokens(elem)
+}
+
+fn write_tokens(elem: *mut ffi::xmlNode, tokens: &[Vec<u8>]) {
+    let joined = tokens.join(&b" "[..]);
+    let name = cstr(b"class");
+    if tokens.is_empty() {
+        unsafe { ffi::xmlUnsetProp(elem, name.as_ptr()) };
+        return;
+    }
+    let value = cstr(&joined);
+    unsafe { ffi::xmlSetProp(elem, name.as_ptr(), value.as_ptr()) };
+}
+
+/// `Dom\TokenList::item(int $index)`.
+pub fn token_list_item(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some((_, elem)) = token_elem(vm) else {
+        return Zval::Null;
+    };
+    let index = arg_long(a, 0);
+    let tokens = token_list(vm, elem);
+    match tokens.get(index.max(0) as usize) {
+        Some(t) => Zval::Str(ZStr::from_slice(t)),
+        None => Zval::Null,
+    }
+}
+
+pub fn token_list_contains(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some((_, elem)) = token_elem(vm) else {
+        return Zval::Bool(false);
+    };
+    let tok = arg_bytes(vm, a, 0);
+    Zval::Bool(token_list(vm, elem).iter().any(|t| *t == tok))
+}
+
+fn each_token(vm: &mut Vm, a: &mut [Zval]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for v in a.iter() {
+        out.push(zstr_bytes(vm, &v.deref()));
+    }
+    out
+}
+
+/// `Dom\TokenList::add(string ...$tokens)`.
+pub fn token_list_add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some((_, elem)) = token_elem(vm) else {
+        return Zval::Null;
+    };
+    let want = each_token(vm, a);
+    let mut tokens = token_list(vm, elem);
+    for t in want {
+        if t.is_empty() {
+            let msg = format!(
+                "{}(): Argument #1 ($tokens) must not contain an empty string",
+                vm.current_function_name()
+            );
+            vm.value_error(msg);
+            return Zval::Null;
+        }
+        if !tokens.iter().any(|x| *x == t) {
+            tokens.push(t);
+        }
+    }
+    write_tokens(elem, &tokens);
+    Zval::Null
+}
+
+/// `Dom\TokenList::remove(string ...$tokens)`.
+pub fn token_list_remove(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some((_, elem)) = token_elem(vm) else {
+        return Zval::Null;
+    };
+    let want = each_token(vm, a);
+    let mut tokens = token_list(vm, elem);
+    for t in want {
+        tokens.retain(|x| *x != t);
+    }
+    write_tokens(elem, &tokens);
+    Zval::Null
+}
+
+/// `Dom\TokenList::toggle(string $token, ?bool $force = null)`.
+pub fn token_list_toggle(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some((_, elem)) = token_elem(vm) else {
+        return Zval::Bool(false);
+    };
+    let tok = arg_bytes(vm, a, 0);
+    let force = match arg(a, 1) {
+        Zval::Null => None,
+        v => Some(crate::vm::ops::truthy(&v)),
+    };
+    let mut tokens = token_list(vm, elem);
+    let has = tokens.iter().any(|t| *t == tok);
+    let want = force.unwrap_or(!has);
+    if want {
+        if !has {
+            tokens.push(tok);
+        }
+    } else {
+        tokens.retain(|t| *t != tok);
+    }
+    write_tokens(elem, &tokens);
+    Zval::Bool(want)
+}
+
+/// `Dom\TokenList::replace(string $token, string $newToken)`.
+pub fn token_list_replace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some((_, elem)) = token_elem(vm) else {
+        return Zval::Bool(false);
+    };
+    let old = arg_bytes(vm, a, 0);
+    let new = arg_bytes(vm, a, 1);
+    let mut tokens = token_list(vm, elem);
+    let Some(pos) = tokens.iter().position(|t| *t == old) else {
+        return Zval::Bool(false);
+    };
+    if new.is_empty() {
+        tokens.remove(pos);
+    } else if !tokens.iter().any(|t| *t == new) {
+        tokens[pos] = new;
+    } else {
+        tokens.remove(pos);
+    }
+    write_tokens(elem, &tokens);
+    Zval::Bool(true)
+}
+
+/// `Dom\TokenList::supports(string $token)`.
+pub fn token_list_supports(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let _ = (vm, a);
+    Zval::Bool(false)
+}
+
+/// `Dom\Implementation::createHTMLDocument(?string $title = null)`.
+pub fn impl_create_html_document(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let title = match arg(a, 0) {
+        Zval::Null => None,
+        v => Some(zstr_bytes(vm, &v)),
+    };
+    let mut html = b"<html><head>".to_vec();
+    if let Some(t) = &title {
+        html.extend_from_slice(b"<title>");
+        html.extend_from_slice(&crate::builtins::html::escape_html_compat(vm, t));
+        html.extend_from_slice(b"</title>");
+    }
+    html.extend_from_slice(b"</head><body></body></html>");
+    let props = DocProps::default();
+    let (parsed, errors) = document::parse(vm, &props, LoadMode::String, &html, 0, true, true);
+    document::emit_parse_errors(vm, "Dom\\Implementation::createHTMLDocument", &errors);
+    let Some(docp) = parsed else {
+        throw_dom_err(vm, DomErr::InvalidState, true);
+        return Zval::Null;
+    };
+    let docref = DocRef::new(docp, true);
+    let Some(ce) = vm.find_class(b"Dom\\HTMLDocument") else {
+        return Zval::Null;
+    };
+    match wrap_node(
+        vm,
+        docp as *mut ffi::xmlNode,
+        docref,
+        NodeKind::Modern(ModernKind::HTMLDocument),
+        &ce,
+    ) {
+        Some(o) => Zval::Obj(o),
+        None => Zval::Null,
+    }
+}

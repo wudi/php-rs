@@ -173,6 +173,14 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::dom::registry::DOM_HTML_DOCUMENT,
     &super::dom::registry::DOM_ELEMENT_MODERN,
     &super::dom::registry::DOM_HTMLELEMENT,
+    &super::dom::registry::DOM_NODELIST_MODERN,
+    &super::dom::registry::DOM_NAMEDNODEMAP_MODERN,
+    &super::dom::registry::DOM_DTD_NAMEDNODEMAP,
+    &super::dom::registry::DOM_HTML_COLLECTION,
+    &super::dom::registry::DOM_TOKEN_LIST,
+    &super::dom::registry::DOM_NAMESPACE_INFO,
+    &super::dom::registry::DOM_IMPLEMENTATION_MODERN,
+    &super::dom::registry::DOM_XPATH_MODERN,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {

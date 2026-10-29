@@ -100,7 +100,7 @@ fn create(_vm: &mut Vm, ce: &Rc<ClassEntry>) -> Extra {
             kind,
         }));
     }
-    if is_list_class(&lc) {
+    if is_list_class(&lc) || lc == b"dom\\tokenlist" {
         return super::nodelist::list_create_extra();
     }
     if lc == b"dom\\xpath" || lc == b"domxpath" {
@@ -581,6 +581,115 @@ pub static DOM_NODELIST: BuiltinClass = BuiltinClass {
         ("getiterator", methods::list_get_iterator),
     ],
     create: Some(list_create_hook),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+
+/// The modern list classes: same behaviour, different base names.
+macro_rules! list_class {
+    ($name:literal, $methods:expr) => {
+        BuiltinClass {
+            name: $name,
+            methods: $methods,
+            create: Some(list_create_hook),
+            no_new: false,
+            no_clone: false,
+            inherit_to_implementors: false,
+            on_inherit: None,
+            ctor_error: None,
+        }
+    };
+}
+
+pub static DOM_NODELIST_MODERN: BuiltinClass = list_class!(
+    "dom\\nodelist",
+    &[
+        ("item", methods::list_item),
+        ("count", methods::list_count),
+        ("getiterator", methods::list_get_iterator),
+    ]
+);
+
+pub static DOM_NAMEDNODEMAP_MODERN: BuiltinClass = list_class!(
+    "dom\\namednodemap",
+    &[
+        ("item", methods::list_item),
+        ("count", methods::list_count),
+        ("getiterator", methods::list_get_iterator),
+        ("getnameditem", methods::map_get_named_item),
+        ("getnameditemns", methods::map_get_named_item_ns),
+    ]
+);
+
+pub static DOM_DTD_NAMEDNODEMAP: BuiltinClass = list_class!(
+    "dom\\dtdnamednodemap",
+    &[
+        ("item", methods::list_item),
+        ("count", methods::list_count),
+        ("getiterator", methods::list_get_iterator),
+        ("getnameditem", methods::map_get_named_item),
+        ("getnameditemns", methods::map_get_named_item_ns),
+    ]
+);
+
+pub static DOM_HTML_COLLECTION: BuiltinClass = list_class!(
+    "dom\\htmlcollection",
+    &[
+        ("item", methods::list_item),
+        ("nameditem", methods::collection_named_item),
+        ("count", methods::list_count),
+        ("getiterator", methods::list_get_iterator),
+    ]
+);
+
+pub static DOM_TOKEN_LIST: BuiltinClass = list_class!(
+    "dom\\tokenlist",
+    &[
+        ("item", methods::token_list_item),
+        ("contains", methods::token_list_contains),
+        ("add", methods::token_list_add),
+        ("remove", methods::token_list_remove),
+        ("toggle", methods::token_list_toggle),
+        ("replace", methods::token_list_replace),
+        ("supports", methods::token_list_supports),
+        ("count", methods::list_count),
+        ("getiterator", methods::list_get_iterator),
+    ]
+);
+
+pub static DOM_NAMESPACE_INFO: BuiltinClass = BuiltinClass {
+    name: "dom\\namespaceinfo",
+    methods: &[],
+    create: None,
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+
+pub static DOM_IMPLEMENTATION_MODERN: BuiltinClass = BuiltinClass {
+    name: "dom\\implementation",
+    methods: &[
+        ("createdocumenttype", methods::impl_create_document_type),
+        ("createdocument", methods::impl_create_document),
+        ("createhtmldocument", methods::impl_create_html_document),
+    ],
+    create: None,
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+
+pub static DOM_XPATH_MODERN: BuiltinClass = BuiltinClass {
+    name: "dom\\xpath",
+    methods: DOM_XPATH.methods,
+    create: Some(create),
     no_new: false,
     no_clone: false,
     inherit_to_implementors: false,
