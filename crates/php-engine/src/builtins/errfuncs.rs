@@ -1308,6 +1308,14 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             }
             vm.timer.set_hard(nv);
         }
+        // OnUpdateGCEnabled (zend.c:122): zend_ini_parse_bool, so "off" and
+        // "false" are also off
+        b"zend.enable_gc" => {
+            let s = String::from_utf8_lossy(vs.as_bytes()).to_ascii_lowercase();
+            let on = matches!(s.as_str(), "true" | "yes" | "on")
+                || crate::builtins::ini::atoi(vs.as_bytes()) != 0;
+            crate::vm::gc::set_enabled(on);
+        }
         // OnUpdateScale (bcmath.c): zend_ini_parse_quantity_warn, 0..=INT_MAX
         b"bcmath.scale" => {
             let (nv, warn) = parse_quantity(vs.as_bytes());
@@ -1831,13 +1839,22 @@ fn gc_collect_cycles(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 fn gc_enabled(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(crate::vm::gc::enabled())
 }
-fn gc_enable(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    crate::vm::gc::set_enabled(true);
+fn gc_enable(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    // zend_builtin_functions.c:186: both go through the INI entry, so
+    // ini_get('zend.enable_gc') follows
+    set_gc_ini(vm, "1");
     Zval::Null
 }
-fn gc_disable(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    crate::vm::gc::set_enabled(false);
+fn gc_disable(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    set_gc_ini(vm, "0");
     Zval::Null
+}
+
+/// `zend_alter_ini_entry_chars("zend.enable_gc", ...)`: OnUpdateGCEnabled.
+fn set_gc_ini(vm: &mut Vm, value: &str) {
+    crate::vm::gc::set_enabled(value != "0");
+    vm.ini
+        .insert(ZStr::from("zend.enable_gc"), ZStr::from(value));
 }
 fn gc_mem_caches(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(0)
