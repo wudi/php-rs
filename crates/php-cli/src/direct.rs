@@ -245,7 +245,9 @@ pub fn run_shell(s: &Scan, args: &[String]) -> ExitCode {
 ///
 /// Lint runs the whole compile stage, not just the parser: Zend's compile-time
 /// checks (a jump out of a finally block, for one) reject the file here too.
-pub fn lint(path: Option<&str>) -> ExitCode {
+/// `ini` is the command line's `-d` set, so `display_errors=0` and
+/// `fatal_error_backtraces=0` change the output the way they do under `php -l`.
+pub fn lint(path: Option<&str>, ini: &[(String, String)]) -> ExitCode {
     let (src, name) = match path {
         Some(p) => match std::fs::read(p) {
             Ok(src) => (src, p.to_string()),
@@ -262,7 +264,7 @@ pub fn lint(path: Option<&str>) -> ExitCode {
             (src, "Standard input code".to_string())
         }
     };
-    let mut vm = crate::build_vm(&[]);
+    let mut vm = crate::build_vm(ini);
     let status = vm.lint_source(&src, name.as_bytes());
     vm.shutdown();
     if status == 0 {

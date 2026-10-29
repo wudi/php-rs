@@ -81,7 +81,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if let Some(path) = &cli.check {
-        return check(path);
+        return check(path, &scan.ini);
     }
     if let Some(path) = &cli.ast {
         return ast(path);
@@ -109,11 +109,11 @@ fn main() -> ExitCode {
             }
             files.extend(cli.args.iter().take_while(|a| *a != "--"));
             if files.is_empty() {
-                return direct::lint(None);
+                return direct::lint(None, &scan.ini);
             }
             let mut status = ExitCode::SUCCESS;
             for f in files {
-                let code = direct::lint(Some(f));
+                let code = direct::lint(Some(f), &scan.ini);
                 if code != ExitCode::SUCCESS {
                     status = code;
                 }
@@ -234,7 +234,7 @@ fn run_pool(n: usize, files: &[String], ini: &[(String, String)]) -> ExitCode {
 
 /// `php-rs --check <file>`: `php -l`'s accept/reject, one line of output.
 /// It runs the full compile stage, so compile-time checks reject a file too.
-fn check(path: &str) -> ExitCode {
+fn check(path: &str, ini: &[(String, String)]) -> ExitCode {
     match std::fs::read(path) {
         // a missing file is php-rs's own diagnostic, not lint's two lines
         Err(e) => {
@@ -242,7 +242,7 @@ fn check(path: &str) -> ExitCode {
             ExitCode::from(1)
         }
         Ok(_) => {
-            let mut vm = php_cli::build_vm(&[]);
+            let mut vm = php_cli::build_vm(ini);
             let status = vm.lint_file(path);
             vm.shutdown();
             if status == 0 {
