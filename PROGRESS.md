@@ -88,3 +88,22 @@ through `MySQLPDOTest::isPDOMySQLnd()`), PHP-8.5 deprecation notices the
 reference emits for methods (PDOStatement::setFetchMode FETCH_SERIALIZE etc.),
 persistent connections (no cache at all), and the `_client_name` connection
 attribute, which libmysql hardcodes to `libmysql`.
+
+## Remaining failures at handoff (141 passed / 16 failed / 10 skipped / 2 stale)
+
+Of the 16 failures, 9 are `phpinfo()` only (the harness's `isPDOMySQLnd()`
+reaches it). The rest:
+
+| test | reason |
+|---|---|
+| `persistent_liveness_evict` | no persistent-connection cache; libmysql's `mysql_ping` reconnects where mysqlnd closes. Test is `skip mysqlnd only` under the reference. |
+| `pdo_mysql_phpinfo` | `phpinfo()` unimplemented (TODO P0 item 9) |
+| `pdo_mysql_interface` | the reference hides `sqliteCreate*` from `PDO`'s method list (they live on `Pdo\Sqlite`); php-rs exposes them. Pre-existing sqlite-side behaviour. |
+| `bug68371` | prints the live `mysql_stat()` uptime/questions, which differ between two runs; both interpreters match the test's own EXPECTF. |
+| `pdo_mysql_connect_attr` | `_client_name` is `libmysql`, which `MYSQL_OPT_CONNECT_ATTR_ADD` cannot override. |
+| `pdo_mysql_stmt_nextrowset` | after `nextRowset()` on an *unbuffered native* statement, closing the statement makes libmysql cancel the still-pending sets (2050), while mysqlnd keeps them on the connection. Needs mysqlnd's per-statement result buffering to close. |
+| `pdo_mysql___construct_uri`, `pdo_mysql_class_constants`, `pdo_mysql_prepare_native`, `pdo_mysql_prepare_native_myisam_index`, `pdo_mysql_stmt_closecursor`, `pdo_mysql_stmt_fetch_non_select`, `pdo_mysql_stmt_variable_columncount`, `pdo_mysql_types`, `pdo_mysql_prepare_native_anonymous_placeholder` | `phpinfo()` |
+
+The two `stale` verdicts are the reference disagreeing with its own tests:
+`pdo_mysql___construct` (libmysql's socket error text vs mysqlnd's) and
+`pdo_mysql_stmt_nextrowset_columncount`.

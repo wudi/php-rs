@@ -359,6 +359,10 @@ pub struct MysqlDb {
     autocommit: Cell<bool>,
     /// the connection's character set name, for mysqlnd's escapers
     charset: RefCell<Vec<u8>>,
+    /// libmysql never clears `mysql_errno`, while mysqlnd resets its error
+    /// info per command. This holds the value last observed on a *successful*
+    /// command, so a stale one is not reported as a new failure.
+    stale_errno: Cell<u32>,
     err: RefCell<ErrInfo>,
     owner: RefCell<Weak<Db>>,
 }
@@ -426,7 +430,10 @@ fn record_error(sh: &MysqlDb, st: Option<&Stmt>) {
                     cstr_bytes(unsafe { ffi::mysql_stmt_error(s) }),
                     cstr_bytes(unsafe { ffi::mysql_stmt_sqlstate(s) }),
                 )
-            } else if !h.is_null() && unsafe { ffi::mysql_errno(h) } != 0 {
+            } else if !h.is_null()
+                && unsafe { ffi::mysql_errno(h) } != 0
+                && unsafe { ffi::mysql_errno(h) } != sh.stale_errno.get()
+            {
                 conn_error(h)
             } else {
                 (0, Vec::new(), Vec::new())
@@ -984,6 +991,7 @@ pub fn open(
         assume_national_character_set_strings: Cell::new(false),
         autocommit: Cell::new(true),
         charset: RefCell::new(Vec::new()),
+        stale_errno: Cell::new(0),
         err: RefCell::new(ErrInfo::default()),
         owner: RefCell::new(Rc::downgrade(db)),
     });
@@ -1636,24 +1644,42 @@ impl Drop for MysqlStmtState {
         // which libmysql uses to discard the pending sets (mysqlnd leaves
         // them to the connection, and the reference therefore still sees
         // them here).
+        let s = self.stmt.get();
         if !self.done.get() {
-            let c = self.sh.server.get();
-            if !c.is_null() {
-                while unsafe { ffi::mysql_more_results(c) } != 0 {
-                    if unsafe { ffi::mysql_next_result(c) } != 0 {
-                        break;
-                    }
-                    let res = unsafe { ffi::mysql_store_result(c) };
-                    if !res.is_null() {
-                        unsafe { ffi::mysql_free_result(res) };
+            if !s.is_null() {
+                // a prepared statement's extra rowsets advance on the
+                // *statement*; `mysql_next_result` on the connection would
+                // instead cancel them ("Row retrieval was canceled by
+                // mysql_stmt_close")
+                unsafe { ffi::mysql_stmt_free_result(s) };
+                while unsafe { ffi::mysql_stmt_next_result(s) } == 0 {
+                    unsafe { ffi::mysql_stmt_free_result(s) };
+                }
+            } else {
+                let c = self.sh.server.get();
+                if !c.is_null() {
+                    while unsafe { ffi::mysql_more_results(c) } != 0 {
+                        if unsafe { ffi::mysql_next_result(c) } != 0 {
+                            break;
+                        }
+                        let res = unsafe { ffi::mysql_store_result(c) };
+                        if !res.is_null() {
+                            unsafe { ffi::mysql_free_result(res) };
+                        }
                     }
                 }
             }
         }
-        let s = self.stmt.get();
         if !s.is_null() {
             unsafe { ffi::mysql_stmt_close(s) };
             self.stmt.set(std::ptr::null_mut());
+            // mysqlnd clears its error info per command; libmysql keeps
+            // whatever the close left behind (2050 for a canceled row), so
+            // record it as stale rather than let a later command report it
+            let c = self.sh.server.get();
+            if !c.is_null() {
+                self.sh.stale_errno.set(unsafe { ffi::mysql_errno(c) });
+            }
         }
     }
 }
@@ -1969,6 +1995,12 @@ impl PdoStmt for MysqlStmtState {
         // `pdo_mysql_stmt_execute`: free the previous row set first
         self.free_result();
         self.done.set(false);
+        // mysqlnd resets its error info per command; remember what libmysql is
+        // still carrying so a later probe does not read it as new
+        let c = self.sh.server.get();
+        if !c.is_null() {
+            self.sh.stale_errno.set(unsafe { ffi::mysql_errno(c) });
+        }
         if self.emulated.get() {
             return self.execute_emulated(vm, st);
         }
