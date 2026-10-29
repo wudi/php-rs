@@ -1570,6 +1570,21 @@ fn defaults(vm: &Vm) -> Defaults {
     }
 }
 
+/// Does mysqlnd know this charset name? It has a built-in table, so any name
+/// the server ships is accepted; this is a plain membership test over the
+/// names the engines we can talk to actually expose.
+fn charset_known(name: &[u8]) -> bool {
+    const KNOWN: &[&str] = &[
+        "armscii8", "ascii", "big5", "binary", "cp1250", "cp1251", "cp1256", "cp1257", "cp850",
+        "cp852", "cp866", "cp932", "dec8", "eucjpms", "euckr", "gb18030", "gb2312", "gbk",
+        "geostd8", "greek", "hebrew", "hp8", "keybcs2", "koi8r", "koi8u", "latin1", "latin2",
+        "latin5", "latin7", "macce", "macroman", "sjis", "swe7", "tis620", "ucs2", "ujis", "utf16",
+        "utf16le", "utf32", "utf8", "utf8mb3", "utf8mb4",
+    ];
+    let lower = name.to_ascii_lowercase();
+    KNOWN.iter().any(|k| k.as_bytes() == lower.as_slice())
+}
+
 /// `mysqli.allow_local_infile` / `mysqli.local_infile_directory`.
 fn local_infile_allowed(vm: &Vm) -> bool {
     crate::vm::ops::truthy(&Zval::Str(ZStr::from_slice(&ini_bytes(
@@ -2748,32 +2763,27 @@ fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let opt = to_long(&arg(args, begin));
-    let val = arg(args, begin);
+    let val = arg(args, begin + 1);
     match option_wants(opt) {
         0 => {
-            let s = match val.deref() {
-                Zval::Str(s) => s.to_vec(),
-                Zval::Long(l) => l.to_string().into_bytes(),
-                Zval::Double(d) => crate::vm::fmt::gcvt(d, -1, 'e').into_bytes(),
-                Zval::Bool(b) => {
-                    if b {
-                        b"1".to_vec()
-                    } else {
-                        b"0".to_vec()
-                    }
-                }
-                Zval::Null | Zval::Undef => Vec::new(),
-                Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_) => {
-                    let t = val.deref().type_name();
-                    vm.type_error(format!(
-                        "{}(): Argument #{} ($value) must be of type string|int, {t} given",
-                        vm.current_function_name(),
-                        if begin == 0 { 1 } else { 2 } + 1
-                    ));
-                    return Zval::Null;
-                }
-                Zval::Ref(r) => vm.zval_to_bytes_silent(&r.get()),
+            // ZPP parses `$value` as a raw zval and calls `try_convert_to_
+            // string` on it, so an array is stringified (with the warning)
+            // rather than rejected
+            let Some(zs) = vm.to_zstr(&val) else {
+                return Zval::Null;
             };
+            let s = zs.to_vec();
+            // mysqlnd looks the name up in its own charset table
+            // (`mysqlnd_set_character_set`) and fails with client error 2019
+            // "Unknown character set"; libmysql's `mysql_options` accepts any
+            // string here and only complains at connect time
+            if opt == 7 && !charset_known(&s) {
+                c.err
+                    .borrow_mut()
+                    .set(2019, b"HY000", b"Unknown character set");
+                report_conn_error(vm, &c);
+                return Zval::Bool(false);
+            }
             match opt {
                 3 => *c.init_command.borrow_mut() = Some(s.clone()),
                 7 => *c.charset.borrow_mut() = s.clone(),
@@ -4060,8 +4070,8 @@ fn mysqli_fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         None
     };
-    let ctor_args = if has_arg(args, begin) {
-        let a = arg(args, begin);
+    let ctor_args = if has_arg(args, begin + 1) {
+        let a = arg(args, begin + 1);
         if a.is_null() { None } else { Some(a) }
     } else {
         None
@@ -4481,8 +4491,8 @@ fn mysqli_execute_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let sql = vm.zval_to_bytes_silent(&arg(args, begin));
-    let params = if has_arg(args, begin) {
-        let p = arg(args, begin);
+    let params = if has_arg(args, begin + 1) {
+        let p = arg(args, begin + 1);
         if p.is_null() { None } else { Some(p) }
     } else {
         None
