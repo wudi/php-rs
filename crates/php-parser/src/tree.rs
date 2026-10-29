@@ -782,13 +782,13 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
         b"foreach" => {
             // T_FOREACH '(' expr T_AS foreach_variable [T_DOUBLE_ARROW foreach_variable] ')' foreach_statement
             let subject = expr_node(ctx, &c[2]);
-            let (key, value, by_ref) = if c.len() == 9 {
-                let (k, _) = foreach_variable(ctx, &c[4]);
+            let (key, key_by_ref, value, by_ref) = if c.len() == 9 {
+                let (k, kr) = foreach_variable(ctx, &c[4]);
                 let (v, vr) = foreach_variable(ctx, &c[6]);
-                (Some(k), v, vr)
+                (Some(k), kr, v, vr)
             } else {
                 let (v, vr) = foreach_variable(ctx, &c[4]);
-                (None, v, vr)
+                (None, false, v, vr)
             };
             let body = loop_body(
                 ctx,
@@ -799,6 +799,7 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
             StmtKind::Foreach {
                 subject,
                 key,
+                key_by_ref,
                 value,
                 by_ref,
                 body,

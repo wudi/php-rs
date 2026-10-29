@@ -306,6 +306,8 @@ pub enum StmtKind {
     Foreach {
         subject: Expr,
         key: Option<Expr>,
+        /// `foreach ($a as &$k => ...)`: a compile error (zend_compile.c:6118)
+        key_by_ref: bool,
         value: Expr,
         by_ref: bool,
         body: Vec<Stmt>,

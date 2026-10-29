@@ -398,6 +398,7 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
         StmtKind::Foreach {
             subject,
             key,
+            key_by_ref,
             value,
             by_ref,
             body,
@@ -406,6 +407,9 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
             ex(s, subject, 0, ind);
             push(s, " as ");
             if let Some(k) = key {
+                if *key_by_ref {
+                    s.push(b'&');
+                }
                 ex(s, k, 0, ind);
                 push(s, " => ");
             }

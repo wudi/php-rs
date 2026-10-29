@@ -1636,15 +1636,12 @@ impl Vm {
                 }
             }
             o => {
+                // a tmp/path that is not a reference is made one; the
+                // by-value call result case is handled by ASSIGN_REF
                 let v = self.rd_raw(fi, o);
                 let r = match v {
                     Zval::Ref(r) => r,
-                    v => {
-                        if op.ext & 1 != 0 {
-                            self.notice("Only variables should be assigned by reference");
-                        }
-                        crate::zval::ZRef::new(v)
-                    }
+                    v => crate::zval::ZRef::new(v),
                 };
                 self.set(fi, op.result, Zval::Ref(r));
             }

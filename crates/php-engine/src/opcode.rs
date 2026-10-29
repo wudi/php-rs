@@ -66,7 +66,9 @@ pub enum Opcode {
     Assign,
     /// op1 = target (cv/path), op2 = value; ext = BinOp
     AssignOp,
-    /// op1 = target, op2 = source (both cv/path); a reference bind
+    /// op1 = target, op2 = source (both cv/path); a reference bind.
+    /// ext = 1: the source is a call (`ZEND_RETURNS_FUNCTION`), so a
+    /// by-value result assigns through the target instead
     AssignRef,
     /// op1 = container path/cv, op2 = dim (Unused = append), value in `ext` slot via OpData
     AssignDim,

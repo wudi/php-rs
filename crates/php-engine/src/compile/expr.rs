@@ -1819,11 +1819,8 @@ impl<'e> Compiler<'e> {
         let mut d = Vec::new();
         let t = self.compile_write_target(target, &mut d)?;
         let src = if Self::is_call(source) {
-            let v = self.compile_expr(source)?;
-            // mark: from function call (notice if not a reference)
-            let t2 = self.new_tmp();
-            self.emit_ext(Opcode::MakeRef, v, Operand::Unused, t2, 1);
-            t2
+            // the call's own result: a by-ref return arrives as a reference
+            self.compile_expr(source)?
         } else {
             match &source.kind {
                 ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" && n != b"_SESSION" => {
@@ -1838,7 +1835,8 @@ impl<'e> Compiler<'e> {
         let p = self.target_to_path(t, &mut d);
         self.emit_delayed(d);
         let r = self.new_tmp();
-        self.emit(Opcode::AssignRef, p, src, r);
+        let ext = if Self::is_call(source) { 1 } else { 0 };
+        self.emit_ext(Opcode::AssignRef, p, src, r, ext);
         Ok(r)
     }
 
