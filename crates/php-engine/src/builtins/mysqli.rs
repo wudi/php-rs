@@ -2431,23 +2431,57 @@ fn mysqli_autocommit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn mysqli_commit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((_o, c, _begin)) = conn_this(vm, args, Status::Valid) else {
-        return Zval::Null;
-    };
-    c.clear_err();
-    if unsafe { ffi::mysql_commit(c.h()) } != 0 {
-        report_conn_error(vm, &c);
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    mysqli_commit_or_rollback(vm, args, true)
 }
 
 fn mysqli_rollback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((_o, c, _begin)) = conn_this(vm, args, Status::Valid) else {
+    mysqli_commit_or_rollback(vm, args, false)
+}
+
+/// `mysqlnd_conn_data::tx_commit_or_rollback`: `COMMIT /*name*\/ AND CHAIN
+/// NO RELEASE` built from the flags.
+fn mysqli_commit_or_rollback(vm: &mut Vm, args: &mut [Zval], commit: bool) -> Zval {
+    let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
-    c.clear_err();
-    if unsafe { ffi::mysql_rollback(c.h()) } != 0 {
+    let flags = if has_arg(args, begin) {
+        to_long(&arg(args, begin))
+    } else {
+        0
+    };
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    let name = if nargs > begin + 1 && !arg(args, begin + 1).is_null() {
+        Some(vm.zval_to_bytes_silent(&arg(args, begin + 1)))
+    } else {
+        None
+    };
+    let mut sql = if commit {
+        b"COMMIT".to_vec()
+    } else {
+        b"ROLLBACK".to_vec()
+    };
+    if let Some(n) = name.as_deref() {
+        if !n.is_empty() {
+            sql.extend_from_slice(&tx_name_comment(vm, n));
+        }
+    }
+    // TRANS_COR_AND_CHAIN 1, AND_NO_CHAIN 2, RELEASE 4, NO_RELEASE 8
+    let mut opts: Vec<&[u8]> = Vec::new();
+    if flags & 1 != 0 {
+        opts.push(b"AND CHAIN");
+    } else if flags & 2 != 0 {
+        opts.push(b"AND NO CHAIN");
+    }
+    if flags & 4 != 0 {
+        opts.push(b"RELEASE");
+    } else if flags & 8 != 0 {
+        opts.push(b"NO RELEASE");
+    }
+    if !opts.is_empty() {
+        sql.push(b' ');
+        sql.extend_from_slice(&opts.join(&b" "[..]));
+    }
+    if !c.real_query(&sql) {
         report_conn_error(vm, &c);
         return Zval::Bool(false);
     }
@@ -2471,7 +2505,10 @@ fn mysqli_begin_transaction(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         ));
         return Zval::Null;
     }
-    let name = if has_arg(args, begin + 1) {
+    // the stub fills `$name` in with NULL, so "was it passed" is the real
+    // argument count, not `has_arg`
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    let name = if nargs > begin + 1 && !arg(args, begin + 1).is_null() {
         let n = vm.zval_to_bytes_silent(&arg(args, begin + 1));
         if n.is_empty() {
             vm.arg_value_error(if begin == 0 { 2 } else { 3 }, "must not be empty");
@@ -2481,26 +2518,53 @@ fn mysqli_begin_transaction(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         None
     };
+    // `mysqlnd_conn_data::tx_begin`: "START TRANSACTION%s %s", the name in a
+    // sanitized comment, then the options
+    let esc = name.as_deref().map(|n| tx_name_comment(vm, n));
     let mut sql = b"START TRANSACTION".to_vec();
+    if let Some(n) = esc {
+        sql.extend_from_slice(&n);
+    }
+    let mut opts: Vec<&[u8]> = Vec::new();
     // TRANS_START_WITH_CONSISTENT_SNAPSHOT 1, READ_WRITE 2, READ_ONLY 4
     if flags & 1 != 0 {
-        sql.extend_from_slice(b" WITH CONSISTENT SNAPSHOT");
+        opts.push(b"WITH CONSISTENT SNAPSHOT");
     }
     match flags & 6 {
-        2 => sql.extend_from_slice(b" READ WRITE"),
-        4 => sql.extend_from_slice(b" READ ONLY"),
+        2 => opts.push(b"READ WRITE"),
+        4 => opts.push(b"READ ONLY"),
         _ => {}
     }
-    if let Some(n) = name {
-        sql.extend_from_slice(b" /*");
-        sql.extend_from_slice(&n);
-        sql.extend_from_slice(b"*/");
+    if !opts.is_empty() {
+        sql.push(b' ');
+        sql.extend_from_slice(&opts.join(&b", "[..]));
     }
     if !c.real_query(&sql) {
         report_conn_error(vm, &c);
         return Zval::Bool(false);
     }
     Zval::Bool(true)
+}
+
+/// `mysqlnd_escape_string_for_tx_name_in_comment`: ` /*name*\/` with every
+/// byte outside `A-Za-z0-9-_ =` dropped, plus the one-time warning.
+fn tx_name_comment(vm: &mut Vm, name: &[u8]) -> Vec<u8> {
+    let mut out = b" /*".to_vec();
+    let mut warned = false;
+    for &v in name {
+        if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'_' | b' ' | b'=') {
+            out.push(v);
+        } else if !warned {
+            let f = vm.current_function_name();
+            vm.docref_warning(
+                &f,
+                b"Transaction name has been truncated, since it can only contain the A-Z, a-z, 0-9, \"\\\", \"-\", \"_\", and \"=\" characters",
+            );
+            warned = true;
+        }
+    }
+    out.extend_from_slice(b"*/");
+    out
 }
 
 fn mysqli_savepoint_stmt(vm: &mut Vm, args: &mut [Zval], keyword: &[u8]) -> Zval {
