@@ -900,46 +900,54 @@ fn scan_placeholders(sql: &[u8], out: &mut Vec<(usize, usize)>) {
     while i < n {
         match sql[i] {
             b'\'' | b'"' => {
+                // re2c's longest match: an unterminated quote is not a string
+                // at all, so the scanner falls through to `SPECIALS` and skips
+                // the single byte (a `:name` after it is still a placeholder)
                 let q = sql[i];
-                i += 1;
-                while i < n {
-                    if sql[i] == b'\\' {
-                        i += 2;
+                let mut j = i + 1;
+                let mut end = None;
+                while j < n {
+                    if sql[j] == b'\\' {
+                        j += 2;
                         continue;
                     }
-                    if sql[i] == q {
-                        if i + 1 < n && sql[i + 1] == q {
-                            i += 2;
+                    if sql[j] == q {
+                        if j + 1 < n && sql[j + 1] == q {
+                            j += 2;
                             continue;
                         }
-                        i += 1;
+                        end = Some(j + 1);
                         break;
                     }
-                    i += 1;
+                    j += 1;
                 }
+                i = end.unwrap_or(i + 1);
             }
             b'`' => {
-                i += 1;
-                while i < n {
-                    if sql[i] == b'`' {
-                        if i + 1 < n && sql[i + 1] == b'`' {
-                            i += 2;
+                let mut j = i + 1;
+                let mut end = None;
+                while j < n {
+                    if sql[j] == b'`' {
+                        if j + 1 < n && sql[j + 1] == b'`' {
+                            j += 2;
                             continue;
                         }
-                        i += 1;
+                        end = Some(j + 1);
                         break;
                     }
-                    i += 1;
+                    j += 1;
                 }
+                i = end.unwrap_or(i + 1);
             }
             b'/' if sql.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i < n {
-                    if sql[i] == b'*' && sql.get(i + 1) == Some(&b'/') {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
+                match sql[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map(|p| i + 2 + p + 2)
+                {
+                    Some(end) => i = end,
+                    // unterminated: the `/` is a SPECIAL, the `*` is text
+                    None => i += 1,
                 }
             }
             b'-' if sql.get(i + 1) == Some(&b'-')

@@ -73,7 +73,10 @@ reference in php-rs's CLI position).
         After: 133 passed / 24 failed / 10 skipped / 2 stale; an unsupported
         getAttribute reports once, fetchObject validates its class argument,
         and FETCH_SERIALIZE hands the payload to the class's unserialize.
-        After: 137 passed / 20 failed / 10 skipped / 2 stale.
+        After: 137 passed / 20 failed / 10 skipped / 2 stale; bound parameters keep
+        embedded NULs, and the SQL scanner treats an unterminated quote or
+        comment the way re2c's longest-match fallback does.
+        After: 139 passed / 17 failed / 10 skipped / 3 stale.
 
 Remaining failures are one of: `phpinfo()` is unimplemented (6 tests reach it
 through `MySQLPDOTest::isPDOMySQLnd()`), PHP-8.5 deprecation notices the
