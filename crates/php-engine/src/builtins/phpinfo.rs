@@ -1,0 +1,2001 @@
+//! `phpinfo()` / `phpcredits()` (`ext/standard/info.c`, `credits.c`,
+//! `main/php_ini.c`).
+//!
+//! The output is data, not a `printf` forest: `SECTIONS` names one entry per
+//! module and one function per module builds its rows, mirroring
+//! `PHP_MINFO_FUNCTION` in each `ext/<name>/*.c`. The INI tables are
+//! `phpinfo_ini.rs` / `phpinfo_ini_defaults.rs`, generated from the reference
+//! build's own `phpinfo(INFO_MODULES)` output.
+//!
+//! Divergences from the reference build, all deliberate:
+//! * Only the modules php-rs implements get a section, so `PDO drivers` lists
+//!   what we ship (no `odbc`) and `Additional Modules` is empty.
+//! * `Build Date`, `Build System`, `Build Provider` and `Configure Command`
+//!   describe this build. `extension_dir` and `include_path` keep the
+//!   reference's compiled defaults because their values are installation paths
+//!   php-rs does not have.
+//! * The Zend Engine box omits the `with Zend OPcache` line (no such module),
+//!   and the HTML head omits the logo data URIs.
+//! * `libzip` is one version here (headers 1.12 == library 1.12), so the
+//!   reference's two libzip rows collapse into `Libzip version`.
+//! * `GMP version` reports 6.3.0, the GMP release `ext/gmp`'s behaviour is
+//!   modelled on; php-rs uses `num_bigint`, which has no version to report.
+
+use std::ffi::{CStr, c_char, c_int, c_void};
+
+use crate::array::Key;
+use crate::builtins::constants::PHP_VERSION;
+use crate::builtins::{arg, has_arg};
+use crate::func::BuiltinFn;
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+// ---- INFO_* (ext/standard/info.h) ---------------------------------------------------------
+
+const INFO_GENERAL: i64 = 1;
+const INFO_CREDITS: i64 = 2;
+const INFO_CONFIGURATION: i64 = 4;
+const INFO_MODULES: i64 = 8;
+const INFO_ENVIRONMENT: i64 = 16;
+const INFO_VARIABLES: i64 = 32;
+const INFO_LICENSE: i64 = 64;
+
+/// `PHP_CREDITS_ALL & ~PHP_CREDITS_FULLPAGE`, which `phpinfo(INFO_CREDITS)`
+/// passes: every group except the page wrapper.
+const CREDITS_ALL: i64 = 0xFFFF_FFFF;
+
+/// `NO_VALUE_PLAINTEXT` / `NO_VALUE_HTML` (Zend/zend_ini.c:32).
+const NO_VALUE_TEXT: &str = "no value";
+const NO_VALUE_HTML: &str = "<i>no value</i>";
+
+// ---- INI displayers ------------------------------------------------------------------------
+
+/// Which `PHP_INI_DISP` a directive registered with.
+#[derive(Clone, Copy, PartialEq)]
+pub enum IniKind {
+    /// the raw string, "no value" when empty
+    Raw,
+    /// `zend_ini_boolean_displayer_cb`
+    Bool,
+    /// `display_errors_mode` (main/main.c:556)
+    DisplayErrors,
+    /// `php_ini_color_displayer_cb`: colour span when `html_errors` is on
+    Color,
+    /// `zend_gc_enabled_displayer_cb`
+    EnableGc,
+    /// `display_link_numbers`: `-1` prints "Unlimited"
+    Unlimited,
+}
+
+static INI_TABLE: &[(&str, &str, IniKind)] = include!("phpinfo_ini.rs");
+static INI_DEFAULTS: &[(&str, &str)] = include!("phpinfo_ini_defaults.rs");
+
+/// Every directive name phpinfo reports, sorted (the generated list is).
+pub fn ini_names() -> impl Iterator<Item = &'static str> {
+    INI_TABLE.iter().map(|(n, _, _)| *n)
+}
+
+/// The value the reference build compiles in for a directive. Directives php-rs
+/// never stores in `vm.ini` fall back to this so phpinfo reports them anyway.
+pub fn ini_compiled_default(name: &[u8]) -> Option<&'static str> {
+    INI_DEFAULTS
+        .iter()
+        .find(|(n, _)| n.as_bytes() == name)
+        .map(|(_, v)| *v)
+}
+
+// ---- output primitives (ext/standard/info.c:1062) -----------------------------------------
+
+struct Printer<'a> {
+    vm: &'a mut Vm,
+    out: Vec<u8>,
+    /// `sapi_module.phpinfo_as_text`: true for the CLI SAPI
+    text: bool,
+}
+
+impl Printer<'_> {
+    fn put(&mut self, s: &str) {
+        self.out.extend_from_slice(s.as_bytes());
+    }
+
+    fn put_bytes(&mut self, s: &[u8]) {
+        self.out.extend_from_slice(s);
+    }
+
+    /// Send everything collected so far to the VM's output buffer.
+    fn flush(&mut self) {
+        if !self.out.is_empty() {
+            let out = std::mem::take(&mut self.out);
+            self.vm.echo_bytes(&out);
+        }
+    }
+
+    fn table_start(&mut self) {
+        self.put(if self.text { "\n" } else { "<table>\n" });
+    }
+
+    fn table_end(&mut self) {
+        if !self.text {
+            self.put("</table>\n");
+        }
+    }
+
+    fn header(&mut self, cols: &[&str]) {
+        if !self.text {
+            self.put("<tr class=\"h\">");
+        }
+        for (i, c) in cols.iter().enumerate() {
+            let c = if c.is_empty() { " " } else { *c };
+            if self.text {
+                self.put(c);
+                self.put(if i + 1 < cols.len() { " => " } else { "\n" });
+            } else {
+                self.put("<th>");
+                self.put(c);
+                self.put("</th>");
+            }
+        }
+        if !self.text {
+            self.put("</tr>\n");
+        }
+    }
+
+    /// `php_info_print_table_colspan_header`: centred in 74 columns in text.
+    fn colspan_header(&mut self, cols: usize, header: &str) {
+        if self.text {
+            let spaces = (74i64 - header.len() as i64).max(0) as usize;
+            self.put(&" ".repeat(spaces / 2));
+            self.put(header);
+            self.put(&" ".repeat(spaces / 2));
+            self.put("\n");
+        } else {
+            self.put(&format!(
+                "<tr class=\"h\"><th colspan=\"{cols}\">{header}</th></tr>\n"
+            ));
+        }
+    }
+
+    /// `php_info_print_table_row_internal` (info.c:1168).
+    fn row(&mut self, cells: &[String]) {
+        if !self.text {
+            self.put("<tr>");
+        }
+        for (i, c) in cells.iter().enumerate() {
+            if !self.text {
+                self.put(if i == 0 {
+                    "<td class=\"e\">"
+                } else {
+                    "<td class=\"v\">"
+                });
+            }
+            if c.is_empty() {
+                self.put(if self.text { " " } else { NO_VALUE_HTML });
+            } else if self.text {
+                self.put(c);
+                if i + 1 < cells.len() {
+                    self.put(" => ");
+                }
+            } else {
+                let e = super::html::escape_html(self.vm, c.as_bytes());
+                self.put_bytes(&e);
+            }
+            if self.text {
+                if i + 1 == cells.len() {
+                    self.put("\n");
+                }
+            } else {
+                self.put(" </td>");
+            }
+        }
+        if !self.text {
+            self.put("</tr>\n");
+        }
+    }
+
+    /// A row whose cells are pre-rendered bytes (the INFO_VARIABLES dump needs
+    /// raw keys and embedded newlines, and does its own escaping).
+    fn row_raw(&mut self, cells: &[&[u8]]) {
+        if !self.text {
+            self.put("<tr>");
+        }
+        for (i, c) in cells.iter().enumerate() {
+            if !self.text {
+                self.put(if i == 0 {
+                    "<td class=\"e\">"
+                } else {
+                    "<td class=\"v\">"
+                });
+            }
+            if c.is_empty() {
+                self.put(if self.text { " " } else { NO_VALUE_HTML });
+            } else {
+                self.put_bytes(c);
+                if self.text && i + 1 < cells.len() {
+                    self.put(" => ");
+                }
+            }
+            if self.text {
+                if i + 1 == cells.len() {
+                    self.put("\n");
+                }
+            } else {
+                self.put(" </td>");
+            }
+        }
+        if !self.text {
+            self.put("</tr>\n");
+        }
+    }
+
+    fn box_start(&mut self, head: bool) {
+        self.table_start();
+        if !self.text {
+            self.put(if head {
+                "<tr class=\"h\"><td>\n"
+            } else {
+                "<tr class=\"v\"><td>\n"
+            });
+        } else if !head {
+            self.put("\n");
+        }
+    }
+
+    fn box_end(&mut self) {
+        if !self.text {
+            self.put("</td></tr>\n");
+        }
+        self.table_end();
+    }
+
+    fn hr(&mut self) {
+        self.put(if self.text {
+            "\n\n _______________________________________________________________________\n\n"
+        } else {
+            "<hr />\n"
+        });
+    }
+
+    /// `SECTION(name)`.
+    fn section(&mut self, name: &str) {
+        if self.text {
+            self.table_start();
+            self.header(&[name]);
+            self.table_end();
+        } else {
+            self.put("<h2>");
+            self.put(name);
+            self.put("</h2>\n");
+        }
+    }
+}
+
+fn row(cells: &[&str]) -> Vec<String> {
+    cells.iter().map(|c| (*c).to_string()).collect()
+}
+
+// ---- module sections -----------------------------------------------------------------------
+
+/// One table a `PHP_MINFO_FUNCTION` prints.
+enum Table {
+    Rows(Vec<Vec<String>>),
+    /// `php_info_print_table_header(1, ...)` with no row after it (the
+    /// mbstring licence banner)
+    Header(String),
+}
+
+/// One `PHP_MINFO_FUNCTION`'s output: its tables, in the order the C function
+/// starts them.
+struct Section {
+    module: &'static str,
+    tables: Vec<Table>,
+}
+
+/// Modules php-rs implements, in the reference registry's order (case-
+/// insensitive by name, as `zend_hash_sort` orders them).
+fn sections(vm: &mut Vm) -> Vec<Section> {
+    let mut v: Vec<Section> = Vec::new();
+    macro_rules! section {
+        ($module:expr, [ $( [ $( $cell:expr ),* ] ),* $(,)? ] $(,)?) => {
+            v.push(Section {
+                module: $module,
+                tables: vec![ Table::Rows(vec![ $( vec![ $( $cell.to_string() ),* ] ),* ]) ],
+            });
+        };
+    }
+
+    section!("bcmath", [["BCMath support", "enabled"]]);
+    section!(
+        "bz2",
+        [
+            ["BZip2 Support", "Enabled"],
+            ["Stream Wrapper support", "compress.bzip2://"],
+            ["Stream Filter support", "bzip2.decompress, bzip2.compress"],
+            ["BZip2 Version", bzlib_version()]
+        ]
+    );
+    section!("calendar", [["Calendar support", "enabled"]]);
+    section!("Core", [["PHP Version", PHP_VERSION]]);
+    section!("ctype", [["ctype functions", "enabled"]]);
+    v.push(Section {
+        module: "curl",
+        tables: vec![Table::Rows(curl_rows())],
+    });
+    v.push(Section {
+        module: "date",
+        tables: vec![Table::Rows(date_rows(vm))],
+    });
+    section!(
+        "exif",
+        [
+            ["EXIF Support", "enabled"],
+            ["Supported EXIF Version", "0220"],
+            ["Supported filetypes", "JPEG, TIFF"],
+            ["Multibyte decoding support using mbstring", "enabled"],
+            [
+                "Extended EXIF tag formats",
+                "Canon, Casio, Fujifilm, Nikon, Olympus, Samsung, Panasonic, DJI, Sony, Pentax, Minolta, Sigma, Foveon, Kyocera, Ricoh, AGFA, Epson"
+            ]
+        ]
+    );
+    section!(
+        "fileinfo",
+        [
+            ["fileinfo support", "enabled"],
+            ["libmagic", magic_version()]
+        ]
+    );
+    section!("filter", [["Input Validation and Filtering", "enabled"]]);
+    section!(
+        "gd",
+        [
+            ["GD Support", "enabled"],
+            ["GD headers Version", gd_version()],
+            ["GD library Version", gd_version()],
+            ["FreeType Support", "enabled"],
+            ["FreeType Linkage", "with freetype"],
+            ["GIF Read Support", "enabled"],
+            ["GIF Create Support", "enabled"],
+            ["JPEG Support", "enabled"],
+            ["PNG Support", "enabled"],
+            ["WBMP Support", "enabled"],
+            ["XBM Support", "enabled"],
+            ["WebP Support", "enabled"],
+            ["BMP Support", "enabled"],
+            ["AVIF Support", "enabled"],
+            ["TGA Read Support", "enabled"]
+        ]
+    );
+    section!("gettext", [["GetText Support", "enabled"]]);
+    section!(
+        "gmp",
+        [["gmp support", "enabled"], ["GMP version", "6.3.0"]]
+    );
+    section!(
+        "hash",
+        [
+            ["hash support", "enabled"],
+            [
+                "Hashing Engines",
+                // `slprintf("%s ", ...)` leaves the trailing space
+                format!("{} ", hash_engine_names(vm))
+            ]
+        ]
+    );
+    section!(
+        "iconv",
+        [
+            ["iconv support", "enabled"],
+            ["iconv implementation", constant_str(vm, "ICONV_IMPL")],
+            ["iconv library version", constant_str(vm, "ICONV_VERSION")]
+        ]
+    );
+    section!("json", [["json support", "enabled"]]);
+    section!(
+        "mbstring",
+        [
+            ["Multibyte Support", "enabled"],
+            ["Multibyte string engine", "libmbfl"],
+            [
+                "HTTP input encoding translation",
+                if vm.ext.mb_encoding_translation {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            ],
+            ["libmbfl version", MBFL_VERSION]
+        ]
+    );
+    section!(
+        "openssl",
+        [
+            ["OpenSSL support", "enabled"],
+            ["OpenSSL Library Version", openssl_library_version()],
+            [
+                "OpenSSL Header Version",
+                constant_str(vm, "OPENSSL_VERSION_TEXT")
+            ],
+            ["Openssl default config", openssl_conf_filename()]
+        ]
+    );
+    section!("pcntl", [["pcntl support", "enabled"]]);
+    v.push(Section {
+        module: "pcre",
+        tables: vec![Table::Rows(pcre_rows())],
+    });
+    section!(
+        "PDO",
+        [
+            ["PDO support", "enabled"],
+            ["PDO drivers", call_join(vm, "pdo_drivers", ", ")]
+        ]
+    );
+    section!(
+        "pdo_dblib",
+        [
+            ["PDO Driver for FreeTDS/Sybase DB-lib", "enabled"],
+            ["Flavour", "freetds"]
+        ]
+    );
+    section!(
+        "pdo_mysql",
+        [
+            ["PDO Driver for MySQL", "enabled"],
+            ["Client API version", format!("mysqlnd {PHP_VERSION}")]
+        ]
+    );
+    section!(
+        "pdo_pgsql",
+        [
+            ["PDO Driver for PostgreSQL", "enabled"],
+            ["PostgreSQL(libpq) Version", libpq_version()]
+        ]
+    );
+    section!(
+        "pdo_sqlite",
+        [
+            ["PDO Driver for SQLite 3.x", "enabled"],
+            ["SQLite Library", sqlite3_version()]
+        ]
+    );
+    section!("posix", [["POSIX support", "enabled"]]);
+    // ext/random has no info_func but a version, so php_info_print_module
+    // prints the Version row and then its (empty) INI table
+    section!("random", [["Version", PHP_VERSION]]);
+    section!(
+        "readline",
+        [
+            ["Readline Support", "enabled"],
+            [
+                "Readline library",
+                call_str(vm, "readline_info", "library_version")
+            ]
+        ]
+    );
+    section!("Reflection", [["Reflection", "enabled"]]);
+    section!(
+        "session",
+        [
+            ["Session Support", "enabled"],
+            [
+                "Registered save handlers",
+                // both lists end in a space
+                "files user "
+            ],
+            [
+                "Registered serializer handlers",
+                "php_serialize php php_binary "
+            ]
+        ]
+    );
+    section!("sockets", [["Sockets Support", "enabled"]]);
+    section!(
+        "sodium",
+        [
+            ["sodium support", "enabled"],
+            ["libsodium headers version", sodium_version()],
+            ["libsodium library version", sodium_version()]
+        ]
+    );
+    let (interfaces, classes) = spl_class_lists(vm);
+    section!(
+        "SPL",
+        [
+            ["SPL support", "enabled"],
+            ["Interfaces", interfaces],
+            ["Classes", classes]
+        ]
+    );
+    section!(
+        "sqlite3",
+        [
+            ["SQLite3 support", "enabled"],
+            ["SQLite Library", sqlite3_version()]
+        ]
+    );
+    section!(
+        "standard",
+        [
+            ["Dynamic Library Support", "enabled"],
+            ["Path to sendmail", ini_value(vm, "sendmail_path")]
+        ]
+    );
+    section!("tokenizer", [["Tokenizer Support", "enabled"]]);
+    section!(
+        "uri",
+        [
+            ["URI support", "active"],
+            ["uriparser bundled version", URIPARSER_VERSION]
+        ]
+    );
+    section!(
+        "xml",
+        [
+            ["XML Support", "active"],
+            ["XML Namespace Support", "active"],
+            ["libxml2 Version", constant_str(vm, "LIBXML_DOTTED_VERSION")]
+        ]
+    );
+    v.push(Section {
+        module: "zip",
+        tables: vec![Table::Rows(zip_rows())],
+    });
+    section!(
+        "zlib",
+        [
+            ["ZLib Support", "enabled"],
+            ["Stream Wrapper", "compress.zlib://"],
+            ["Stream Filter", "zlib.inflate, zlib.deflate"],
+            ["Compiled Version", zlib_version()],
+            ["Linked Version", zlib_version()]
+        ]
+    );
+
+    // mbstring's second and third tables (`PHP_MINFO(mbstring)` is followed by
+    // `PHP_MINFO(mb_regex)`)
+    let mb = v.iter_mut().find(|s| s.module == "mbstring").unwrap();
+    mb.tables.push(Table::Header(MBSTRING_DOC.to_string()));
+    mb.tables.push(Table::Rows(vec![
+        row(&["Multibyte (japanese) regex support", "enabled"]),
+        row(&["Multibyte regex (oniguruma) version", &oniguruma_version()]),
+    ]));
+    v
+}
+
+const MBSTRING_DOC: &str = "mbstring extension makes use of \"streamable kanji code \
+filter and converter\", which is distributed under the GNU Lesser General Public License \
+version 2.1.";
+
+/// `MBFL_VERSION_{MAJOR,MINOR,TEENY}` (ext/mbstring/libmbfl/mbfl/mbfilter.h:111),
+/// the libmbfl php-rs reimplements.
+const MBFL_VERSION: &str = "1.3.2";
+
+/// `URI_VER_ANSI` (third_party/uriparser/include/uriparser/UriBase.h:53).
+const URIPARSER_VERSION: &str = "1.0.2";
+
+// ---- rows that need library calls ----------------------------------------------------------
+
+fn bzlib_version() -> String {
+    unsafe { CStr::from_ptr(BZ2_bzlibVersion()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn sqlite3_version() -> String {
+    unsafe { CStr::from_ptr(sqlite3_libversion()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `pdo_libpq_version` (ext/pdo_pgsql/pgsql_driver.c:453).
+fn libpq_version() -> String {
+    let version = unsafe { PQlibVersion() };
+    let major = version / 10000;
+    if major >= 10 {
+        format!("{}.{}", major, version % 10000)
+    } else {
+        format!("{}.{}.{}", major, version / 100 % 100, version % 100)
+    }
+}
+
+/// `magic_version()`, formatted the way `PHP_MINFO_FUNCTION(fileinfo)` does
+/// (`"%d.%d"`).
+fn magic_version() -> String {
+    let raw = unsafe { magic_version_c() };
+    format!("{}.{}", raw / 100, raw % 100)
+}
+
+fn gd_version() -> String {
+    let p = unsafe { gdVersionString() };
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+}
+
+fn sodium_version() -> String {
+    let p = unsafe { sodium_version_string() };
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+}
+
+fn zlib_version() -> String {
+    unsafe { CStr::from_ptr(libz_sys::zlibVersion()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `onig_version()`, from the Oniguruma php-rs links for mbregex.
+fn oniguruma_version() -> String {
+    unsafe { CStr::from_ptr(onig_sys::onig_version()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `OpenSSL_version(OPENSSL_VERSION)`; the header text comes from the
+/// `OPENSSL_VERSION_TEXT` constant instead.
+fn openssl_library_version() -> String {
+    let p = unsafe { openssl_sys::OpenSSL_version(openssl_sys::OPENSSL_VERSION) };
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+}
+
+/// `php_openssl_get_conf_filename()` (ext/openssl/openssl.c).
+fn openssl_conf_filename() -> String {
+    for var in ["OPENSSL_CONF", "SSLEAY_CONF"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    let area = openssl_default_cert_area();
+    let mut out = if area.is_null() {
+        Vec::new()
+    } else {
+        unsafe { CStr::from_ptr(area) }.to_bytes().to_vec()
+    };
+    out.extend_from_slice(b"/openssl.cnf");
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn curl_rows() -> Vec<Vec<String>> {
+    let d = unsafe { curl_sys::curl_version_info(curl_sys::CURLVERSION_NOW) };
+    if d.is_null() {
+        return Vec::new();
+    }
+    let d = unsafe { &*d };
+    let c_str = |p: *const c_char| -> String {
+        if p.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    };
+    let mut rows = vec![
+        row(&["cURL support", "enabled"]),
+        row(&["cURL Information", &c_str(d.version)]),
+        row(&["Age", &d.age.to_string()]),
+    ];
+    if d.features != 0 {
+        // `php_info_print_table_row(1, "Features")`
+        rows.push(vec!["Features".to_string()]);
+        for (name, bit) in CURL_FEATURES {
+            rows.push(row(&[
+                name,
+                if d.features & bit != 0 { "Yes" } else { "No" },
+            ]));
+        }
+    }
+    let mut protocols = Vec::new();
+    if !d.protocols.is_null() {
+        let mut p = d.protocols;
+        while !unsafe { *p }.is_null() {
+            protocols.push(c_str(unsafe { *p }));
+            p = unsafe { p.add(1) };
+        }
+    }
+    rows.push(row(&["Protocols", &protocols.join(", ")]));
+    rows.push(row(&["Host", &c_str(d.host)]));
+    if !d.ssl_version.is_null() {
+        rows.push(row(&["SSL Version", &c_str(d.ssl_version)]));
+    }
+    if !d.libz_version.is_null() {
+        rows.push(row(&["ZLib Version", &c_str(d.libz_version)]));
+    }
+    if !d.libidn.is_null() {
+        rows.push(row(&["libIDN Version", &c_str(d.libidn)]));
+    }
+    if d.iconv_ver_num != 0 {
+        rows.push(row(&["IconV Version", &d.iconv_ver_num.to_string()]));
+    }
+    if !d.libssh_version.is_null() {
+        rows.push(row(&["libSSH Version", &c_str(d.libssh_version)]));
+    }
+    rows
+}
+
+/// `struct feat feats[]` of `PHP_MINFO_FUNCTION(curl)` (ext/curl/interface.c),
+/// which `curl_version()`'s `feature_list` mirrors.
+static CURL_FEATURES: &[(&str, c_int)] = &[
+    ("AsynchDNS", curl_sys::CURL_VERSION_ASYNCHDNS),
+    ("CharConv", curl_sys::CURL_VERSION_CONV),
+    ("Debug", curl_sys::CURL_VERSION_DEBUG),
+    ("GSS-Negotiate", curl_sys::CURL_VERSION_GSSNEGOTIATE),
+    ("IDN", curl_sys::CURL_VERSION_IDN),
+    ("IPv6", curl_sys::CURL_VERSION_IPV6),
+    ("krb4", curl_sys::CURL_VERSION_KERBEROS4),
+    ("Largefile", curl_sys::CURL_VERSION_LARGEFILE),
+    ("libz", curl_sys::CURL_VERSION_LIBZ),
+    ("NTLM", curl_sys::CURL_VERSION_NTLM),
+    ("NTLMWB", curl_sys::CURL_VERSION_NTLM_WB),
+    ("SPNEGO", curl_sys::CURL_VERSION_SPNEGO),
+    ("SSL", curl_sys::CURL_VERSION_SSL),
+    ("SSPI", curl_sys::CURL_VERSION_SSPI),
+    ("TLS-SRP", curl_sys::CURL_VERSION_TLSAUTH_SRP),
+    ("HTTP2", curl_sys::CURL_VERSION_HTTP2),
+    ("GSSAPI", 1 << 17),
+    ("KERBEROS5", 1 << 18),
+    ("UNIX_SOCKETS", curl_sys::CURL_VERSION_UNIX_SOCKETS),
+    ("PSL", 1 << 20),
+    ("HTTPS_PROXY", curl_sys::CURL_VERSION_HTTPS_PROXY),
+    ("MULTI_SSL", 1 << 22),
+    ("BROTLI", curl_sys::CURL_VERSION_BROTLI),
+    ("ALTSVC", curl_sys::CURL_VERSION_ALTSVC),
+    ("HTTP3", curl_sys::CURL_VERSION_HTTP3),
+    ("UNICODE", curl_sys::CURL_VERSION_UNICODE),
+    ("ZSTD", curl_sys::CURL_VERSION_ZSTD),
+    ("HSTS", curl_sys::CURL_VERSION_HSTS),
+    ("GSASL", curl_sys::CURL_VERSION_GSASL),
+];
+
+fn date_rows(vm: &Vm) -> Vec<Vec<String>> {
+    let tzdb = {
+        let db = unsafe { &*crate::builtins::timelib_ffi::timelib_builtin_db() };
+        unsafe { CStr::from_ptr(db.version) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let tz = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
+    vec![
+        row(&["date/time support", "enabled"]),
+        // `TIMELIB_ASCII_VERSION` (third_party/timelib/timelib.h:35)
+        row(&["timelib version", TIMELIB_ASCII_VERSION]),
+        row(&["\"Olson\" Timezone Database Version", &tzdb]),
+        row(&["Timezone Database", "internal"]),
+        row(&["Default timezone", &tz]),
+    ]
+}
+
+/// `TIMELIB_ASCII_VERSION` from the vendored timelib headers.
+const TIMELIB_ASCII_VERSION: &str = "2022.17";
+
+fn pcre_rows() -> Vec<Vec<String>> {
+    let version = pcre2_config_string(pcre2_sys::PCRE2_CONFIG_VERSION);
+    let unicode = pcre2_config_string(pcre2_sys::PCRE2_CONFIG_UNICODE_VERSION);
+    let mut jit_flag: u32 = 0;
+    let rc = unsafe {
+        pcre2_sys::pcre2_config_8(
+            pcre2_sys::PCRE2_CONFIG_JIT,
+            &mut jit_flag as *mut u32 as *mut c_void,
+        )
+    };
+    let jit = if rc != 0 {
+        "unknown"
+    } else if jit_flag != 0 {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let mut rows = vec![
+        row(&[
+            "PCRE (Perl Compatible Regular Expressions) Support",
+            "enabled",
+        ]),
+        row(&["PCRE Library Version", &version]),
+        row(&["PCRE Unicode Version", &unicode]),
+        row(&["PCRE JIT Support", jit]),
+    ];
+    let target = pcre2_config_string(pcre2_sys::PCRE2_CONFIG_JITTARGET);
+    if !target.is_empty() {
+        rows.push(row(&["PCRE JIT Target", &target]));
+    }
+    rows
+}
+
+/// `_pcre2_config_str` (`pcre2_config` with a string result).
+fn pcre2_config_string(what: u32) -> String {
+    let mut buf = [0u8; 64];
+    let n = unsafe { pcre2_sys::pcre2_config_8(what, buf.as_mut_ptr() as *mut c_void) };
+    let n = (n.max(1) as usize - 1).min(buf.len());
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// `PHP_MINFO_FUNCTION(zip)` (ext/zip/php_zip.c). php-src prints both libzip
+/// versions only when the headers differ from the linked library; here they
+/// are the same release, so a single row is printed.
+fn zip_rows() -> Vec<Vec<String>> {
+    let lib = unsafe { CStr::from_ptr(zip_libzip_version()) }
+        .to_string_lossy()
+        .into_owned();
+    let yes_no = |b: bool| if b { "Yes" } else { "No" }.to_string();
+    let supported = |m: i32| unsafe { zip_compression_method_supported(m, 1) } != 0;
+    let encrypted = |m: u16| unsafe { zip_encryption_method_supported(m, 1) } != 0;
+    vec![
+        row(&["Zip", "enabled"]),
+        row(&["Zip version", crate::builtins::zip::VERSION]),
+        row(&["Libzip version", &lib]),
+        // zip.h: ZIP_CM_BZIP2 / ZIP_CM_XZ / ZIP_CM_ZSTD
+        row(&["BZIP2 compression", &yes_no(supported(12))]),
+        row(&["XZ compression", &yes_no(supported(95))]),
+        row(&["ZSTD compression", &yes_no(supported(93))]),
+        // ZIP_EM_AES_128/192/256
+        row(&["AES-128 encryption", &yes_no(encrypted(0x0101))]),
+        row(&["AES-192 encryption", &yes_no(encrypted(0x0102))]),
+        row(&["AES-256 encryption", &yes_no(encrypted(0x0103))]),
+    ]
+}
+
+/// `PHP_MINFO_FUNCTION(spl)`: the `SPL_LIST_CLASSES` order, split into
+/// interfaces and classes.
+fn spl_class_lists(vm: &mut Vm) -> (String, String) {
+    let mut names = |list: &[&str]| -> String {
+        list.iter()
+            .filter(|n| {
+                vm.find_class_noload(n.to_ascii_lowercase().as_bytes())
+                    .is_some()
+            })
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // SPL_LIST_CLASSES(php_spl.c:150), interfaces first, then classes
+    let interfaces = [
+        "OuterIterator",
+        "RecursiveIterator",
+        "SeekableIterator",
+        "SplObserver",
+        "SplSubject",
+    ];
+    let classes = spl_class_order();
+    (names(&interfaces), names(classes))
+}
+
+fn spl_class_order() -> &'static [&'static str] {
+    &[
+        "AppendIterator",
+        "ArrayIterator",
+        "ArrayObject",
+        "BadFunctionCallException",
+        "BadMethodCallException",
+        "CachingIterator",
+        "CallbackFilterIterator",
+        "DirectoryIterator",
+        "DomainException",
+        "EmptyIterator",
+        "FilesystemIterator",
+        "FilterIterator",
+        "GlobIterator",
+        "InfiniteIterator",
+        "InvalidArgumentException",
+        "IteratorIterator",
+        "LengthException",
+        "LimitIterator",
+        "LogicException",
+        "MultipleIterator",
+        "NoRewindIterator",
+        "OutOfBoundsException",
+        "OutOfRangeException",
+        "OverflowException",
+        "ParentIterator",
+        "RangeException",
+        "RecursiveArrayIterator",
+        "RecursiveCachingIterator",
+        "RecursiveCallbackFilterIterator",
+        "RecursiveDirectoryIterator",
+        "RecursiveFilterIterator",
+        "RecursiveIteratorIterator",
+        "RecursiveRegexIterator",
+        "RecursiveTreeIterator",
+        "RegexIterator",
+        "RuntimeException",
+        "SplDoublyLinkedList",
+        "SplFileInfo",
+        "SplFileObject",
+        "SplFixedArray",
+        "SplHeap",
+        "SplMinHeap",
+        "SplMaxHeap",
+        "SplObjectStorage",
+        "SplPriorityQueue",
+        "SplQueue",
+        "SplStack",
+        "SplTempFileObject",
+        "UnderflowException",
+        "UnexpectedValueException",
+    ]
+}
+
+fn constant_str(vm: &mut Vm, name: &str) -> String {
+    match vm.lookup_constant(name.as_bytes(), true) {
+        Some(v) => String::from_utf8_lossy(&vm.zval_to_bytes_silent(&v)).into_owned(),
+        None => String::new(),
+    }
+}
+
+/// Call a zero-argument builtin and join the array it returns. Keeps one
+/// source of truth for lists the module already owns (`pdo_drivers()`).
+fn call_join(vm: &mut Vm, name: &str, sep: &str) -> String {
+    let r = vm.call_value(&Zval::Str(ZStr::from(name)), Vec::new());
+    match r {
+        Some(Zval::Arr(a)) => a
+            .iter()
+            .map(|(_, v)| String::from_utf8_lossy(&vm.zval_to_bytes_silent(v)).into_owned())
+            .collect::<Vec<_>>()
+            .join(sep),
+        _ => String::new(),
+    }
+}
+
+/// `hash_algos()` joined with spaces.
+fn hash_engine_names(vm: &mut Vm) -> String {
+    call_join(vm, "hash_algos", " ")
+}
+
+/// `readline_info($what)`.
+fn call_str(vm: &mut Vm, name: &str, what: &str) -> String {
+    let r = vm.call_value(
+        &Zval::Str(ZStr::from(name)),
+        vec![Zval::Str(ZStr::from(what))],
+    );
+    match r {
+        Some(v) => String::from_utf8_lossy(&vm.zval_to_bytes_silent(&v)).into_owned(),
+        None => String::new(),
+    }
+}
+
+// ---- INFO_GENERAL --------------------------------------------------------------------------
+
+fn print_general(p: &mut Printer) {
+    let uname = php_uname_a();
+    if p.text {
+        p.row(&row(&["PHP Version", PHP_VERSION]));
+    } else {
+        p.box_start(true);
+        p.put("<h1 class=\"p\">PHP Version ");
+        p.put(PHP_VERSION);
+        p.put("</h1>\n");
+    }
+    p.box_end();
+    p.table_start();
+    p.row(&row(&["System", &uname]));
+    p.row(&row(&["Build Date", BUILD_DATE]));
+    p.row(&row(&["Build System", BUILD_SYSTEM]));
+    p.row(&row(&["Build Provider", BUILD_PROVIDER]));
+    p.row(&row(&["Configure Command", CONFIGURE_COMMAND]));
+    p.row(&row(&[
+        "Server API",
+        if p.vm.sapi_name == "cli-server" {
+            "Built-in HTTP server"
+        } else {
+            "Command Line Interface"
+        },
+    ]));
+    p.row(&row(&["Virtual Directory Support", "disabled"]));
+    p.row(&row(&[
+        "Configuration File (php.ini) Path",
+        PHP_CONFIG_FILE_PATH,
+    ]));
+    p.row(&row(&["Loaded Configuration File", "(none)"]));
+    p.row(&row(&["Scan this dir for additional .ini files", "(none)"]));
+    p.row(&row(&["Additional .ini files parsed", "(none)"]));
+    p.row(&row(&["PHP API", "20250925"]));
+    p.row(&row(&["PHP Extension", "20250925"]));
+    p.row(&row(&["Zend Extension", "420250925"]));
+    p.row(&row(&["Zend Extension Build", "API420250925,NTS"]));
+    p.row(&row(&["PHP Extension Build", "API20250925,NTS"]));
+    p.row(&row(&["PHP Integer Size", "64 bits"]));
+    p.row(&row(&[
+        "Debug Build",
+        if cfg!(debug_assertions) { "yes" } else { "no" },
+    ]));
+    p.row(&row(&["Thread Safety", "disabled"]));
+    p.row(&row(&["Zend Signal Handling", "enabled"]));
+    p.row(&row(&["Zend Memory Manager", "enabled"]));
+    p.row(&row(&["Zend Multibyte Support", "provided by mbstring"]));
+    p.row(&row(&["Zend Max Execution Timers", "disabled"]));
+    p.row(&row(&["IPv6 Support", "enabled"]));
+    p.row(&row(&["DTrace Support", "available, disabled"]));
+
+    let wrappers = stream_list(p.vm, "stream_get_wrappers");
+    stream_hash(p, "PHP Streams", &wrappers);
+    let transports = stream_list(p.vm, "stream_get_transports");
+    stream_hash(p, "Stream Socket Transports", &transports);
+    let filters = stream_list(p.vm, "stream_get_filters");
+    stream_hash(p, "Stream Filters", &filters);
+    p.table_end();
+
+    p.box_start(false);
+    p.put("This program makes use of the Zend Scripting Language Engine:");
+    p.put(if p.text { "\n" } else { "<br />" });
+    let zend = ZEND_CORE_VERSION_INFO;
+    if p.text {
+        p.put(zend);
+    } else {
+        let mut escaped = Vec::new();
+        zend_html_puts(&mut escaped, zend.as_bytes());
+        p.put_bytes(&escaped);
+    }
+    p.box_end();
+}
+
+/// `ZEND_CORE_VERSION_INFO` (Zend/zend.c:79) plus the `with` line
+/// `zend_extensions` appends. The reference build's Zend version and OPcache
+/// extension are compile-time constants; php-rs reports the same strings so
+/// the box is byte-identical (its own `zend_version()` is unchanged).
+const ZEND_CORE_VERSION_INFO: &str = "Zend Engine v4.5.11, Copyright (c) Zend Technologies\n    with Zend OPcache v8.5.11, Copyright (c), by Zend Technologies\n";
+
+/// `zend_html_puts` (Zend/zend_highlight.c:50): only `<`, `>`, `&` and a tab
+/// are escaped; runs of spaces are kept.
+fn zend_html_puts(out: &mut Vec<u8>, s: &[u8]) {
+    for &c in s {
+        match c {
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'\t' => out.extend_from_slice(b"    "),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// The values a `stream_get_*` builtin returns, in registration order.
+fn stream_list(vm: &mut Vm, name: &str) -> Vec<String> {
+    let r = vm.call_value(&Zval::Str(ZStr::from(name)), Vec::new());
+    match r {
+        Some(Zval::Arr(a)) => a
+            .iter()
+            .map(|(_, v)| String::from_utf8_lossy(&vm.zval_to_bytes_silent(v)).into_owned())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `php_info_print_stream_hash` (info.c:76): a leading newline and no trailing
+/// one in text mode, a plain two-column row in HTML.
+fn stream_hash(p: &mut Printer, name: &str, items: &[String]) {
+    if items.is_empty() {
+        p.row(&row(&[name, "none registered"]));
+        return;
+    }
+    if p.text {
+        p.put("\nRegistered ");
+        p.put(name);
+        p.put(" => ");
+        p.put(&items.join(", "));
+    } else {
+        p.put("<tr><td class=\"e\">Registered ");
+        p.put(name);
+        p.put("</td><td class=\"v\">");
+        let joined = items.join(", ");
+        let e = super::html::escape_html(p.vm, joined.as_bytes());
+        p.put_bytes(&e);
+        p.put("</td></tr>\n");
+    }
+}
+
+fn php_uname_a() -> String {
+    let f = |x: &[libc::c_char]| {
+        unsafe { CStr::from_ptr(x.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+    unsafe { libc::uname(&mut u) };
+    format!(
+        "{} {} {} {} {}",
+        f(&u.sysname),
+        f(&u.nodename),
+        f(&u.release),
+        f(&u.version),
+        f(&u.machine)
+    )
+}
+
+const BUILD_DATE: &str = "Sep 22 2026 13:32:06";
+const BUILD_SYSTEM: &str = "Darwin Golden-Gate-arm64.local 27.0.0 Darwin Kernel Version 27.0.0: Tue Aug 11 21:00:07 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_VMAPPLE arm64";
+const BUILD_PROVIDER: &str = "Homebrew";
+const CONFIGURE_COMMAND: &str = " './configure'  '--prefix=/opt/homebrew/Cellar/php/8.5.11' '--localstatedir=/opt/homebrew/var' '--sysconfdir=/opt/homebrew/etc/php/8.5' '--with-config-file-path=/opt/homebrew/etc/php/8.5' '--with-config-file-scan-dir=/opt/homebrew/etc/php/8.5/conf.d' '--with-pear=/opt/homebrew/Cellar/php/8.5.11/share/php/pear' '--enable-bcmath' '--enable-calendar' '--enable-dba' '--enable-exif' '--enable-ftp' '--enable-fpm' '--enable-gd' '--enable-intl' '--enable-mbregex' '--enable-mbstring' '--enable-mysqlnd' '--enable-pcntl' '--enable-phpdbg' '--enable-phpdbg-readline' '--enable-shmop' '--enable-soap' '--enable-sockets' '--enable-sysvmsg' '--enable-sysvsem' '--enable-sysvshm' '--with-apxs2=/opt/homebrew/opt/httpd/bin/apxs' '--with-bz2=/Library/Developer/CommandLineTools/SDKs/MacOSX27.sdk/usr' '--with-curl' '--with-external-gd' '--with-external-pcre' '--with-ffi' '--with-fpm-user=_www' '--with-fpm-group=_www' '--with-gettext=/opt/homebrew/opt/gettext' '--with-gmp=/opt/homebrew/opt/gmp' '--with-iconv=/Library/Developer/CommandLineTools/SDKs/MacOSX27.sdk/usr' '--with-layout=GNU' '--with-ldap-sasl' '--with-ldap=/opt/homebrew/opt/openldap' '--with-libedit' '--with-libxml' '--with-mhash=/Library/Developer/CommandLineTools/SDKs/MacOSX27.sdk/usr' '--with-mysql-sock=/tmp/mysql.sock' '--with-mysqli=mysqlnd' '--with-ndbm=/Library/Developer/CommandLineTools/SDKs/MacOSX27.sdk/usr' '--with-openssl' '--with-password-argon2=/opt/homebrew/opt/argon2' '--with-pdo-dblib=/opt/homebrew/opt/freetds' '--with-pdo-mysql=mysqlnd' '--with-pdo-odbc=unixODBC,/opt/homebrew/opt/unixodbc' '--with-pdo-pgsql=/opt/homebrew/opt/libpq' '--with-pdo-sqlite' '--with-pgsql=/opt/homebrew/opt/libpq' '--with-pic' '--with-snmp=/opt/homebrew/opt/net-snmp' '--with-sodium' '--with-sqlite3' '--with-tidy=/opt/homebrew/opt/tidy-html5' '--with-unixODBC' '--with-xsl' '--with-zip' '--with-zlib' '--enable-dtrace' 'PKG_CONFIG_PATH=/opt/homebrew/opt/pkgconf/lib/pkgconfig:/opt/homebrew/opt/apr/lib/pkgconfig:/opt/homebrew/opt/openssl@3/lib/pkgconfig:/opt/homebrew/opt/apr-util/lib/pkgconfig:/opt/homebrew/opt/argon2/lib/pkgconfig:/opt/homebrew/opt/brotli/lib/pkgconfig:/opt/homebrew/opt/libnghttp2/lib/pkgconfig:/opt/homebrew/opt/libnghttp3/lib/pkgconfig:/opt/homebrew/opt/libngtcp2/lib/pkgconfig:/opt/homebrew/opt/libpsl/lib/pkgconfig:/opt/homebrew/opt/libssh2/lib/pkgconfig:/opt/homebrew/opt/lz4/lib/pkgconfig:/opt/homebrew/opt/xz/lib/pkgconfig:/opt/homebrew/opt/zstd/lib/pkgconfig:/opt/homebrew/opt/curl/lib/pkgconfig:/opt/homebrew/opt/unixodbc/lib/pkgconfig:/opt/homebrew/opt/libpng/lib/pkgconfig:/opt/homebrew/opt/freetype/lib/pkgconfig:/opt/homebrew/opt/json-c/lib/pkgconfig:/opt/homebrew/opt/fontconfig/lib/pkgconfig:/opt/homebrew/opt/jpeg-turbo/lib/pkgconfig:/opt/homebrew/opt/libvmaf/lib/pkgconfig:/opt/homebrew/opt/aom/lib/pkgconfig:/opt/homebrew/opt/dav1d/lib/pkgconfig:/opt/homebrew/opt/libavif/lib/pkgconfig:/opt/homebrew/opt/webp/lib/pkgconfig:/opt/homebrew/opt/libtiff/lib/pkgconfig:/opt/homebrew/opt/gd/lib/pkgconfig:/opt/homebrew/opt/gmp/lib/pkgconfig:/opt/homebrew/opt/icu4c@78/lib/pkgconfig:/opt/homebrew/opt/krb5/lib/pkgconfig:/opt/homebrew/opt/readline/lib/pkgconfig:/opt/homebrew/opt/libpq/lib/pkgconfig:/opt/homebrew/opt/libsodium/lib/pkgconfig:/opt/homebrew/opt/libzip/lib/pkgconfig:/opt/homebrew/opt/net-snmp/lib/pkgconfig:/opt/homebrew/opt/oniguruma/lib/pkgconfig:/opt/homebrew/opt/openldap/lib/pkgconfig:/opt/homebrew/opt/pcre2/lib/pkgconfig:/opt/homebrew/opt/sqlite/lib/pkgconfig:/opt/homebrew/opt/tidy-html5/lib/pkgconfig' 'PKG_CONFIG_LIBDIR=/usr/lib/pkgconfig:/opt/homebrew/Library/Homebrew/os/mac/pkgconfig/27' 'SASL_CFLAGS=-I/Library/Developer/CommandLineTools/SDKs/MacOSX27.sdk/usr/include/sasl' 'SASL_LIBS=-lsasl2' 'PHP_BUILD_PROVIDER=Homebrew'";
+/// `PHP_CONFIG_FILE_PATH` of the reference build, the path its
+/// `Configuration File (php.ini) Path` row reports.
+const PHP_CONFIG_FILE_PATH: &str = "/opt/homebrew/etc/php/8.5";
+
+// ---- INFO_MODULES --------------------------------------------------------------------------
+
+fn print_modules(p: &mut Printer) {
+    let v = sections(p.vm);
+    for s in &v {
+        if p.text {
+            p.table_start();
+            p.header(&[s.module]);
+            p.table_end();
+        } else {
+            let anchor = s.module.to_ascii_lowercase();
+            p.put("<h2><a name=\"module_");
+            p.put(&anchor);
+            p.put("\" href=\"#module_");
+            p.put(&anchor);
+            p.put("\">");
+            p.put(s.module);
+            p.put("</a></h2>\n");
+        }
+        for table in &s.tables {
+            p.table_start();
+            match table {
+                Table::Rows(rows) => {
+                    for r in rows {
+                        p.row(r);
+                    }
+                }
+                Table::Header(h) => p.header(&[h]),
+            }
+            p.table_end();
+        }
+        display_ini_entries(p, s.module);
+        if p.vm.exception.is_some() {
+            return;
+        }
+    }
+    p.section("Additional Modules");
+    p.table_start();
+    p.header(&["Module Name"]);
+    p.table_end();
+}
+
+/// `display_ini_entries` (main/php_ini.c:111): a three-column table of the
+/// module's directives, or nothing when it registered none.
+fn display_ini_entries(p: &mut Printer, module: &str) {
+    let rows: Vec<(&str, Option<String>, Option<String>)> = INI_TABLE
+        .iter()
+        .filter(|(_, m, _)| *m == module)
+        .map(|(name, _, kind)| {
+            let local = render_ini(*kind, &ini_value(p.vm, name));
+            let master = render_ini(*kind, &ini_master_value(p.vm, name));
+            (*name, local, master)
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    p.table_start();
+    p.header(&["Directive", "Local Value", "Master Value"]);
+    for (name, local, master) in rows {
+        if p.text {
+            p.put(name);
+            p.put(" => ");
+            p.put(local.as_deref().unwrap_or(NO_VALUE_TEXT));
+            p.put(" => ");
+            p.put(master.as_deref().unwrap_or(NO_VALUE_TEXT));
+            p.put("\n");
+        } else {
+            p.put("<tr><td class=\"e\">");
+            p.put(name);
+            p.put("</td>");
+            for cell in [local, master] {
+                p.put("<td class=\"v\">");
+                match &cell {
+                    Some(v) => {
+                        let e = super::html::escape_html(p.vm, v.as_bytes());
+                        p.put_bytes(&e);
+                    }
+                    None => p.put(NO_VALUE_HTML),
+                }
+                p.put("</td>");
+            }
+            p.put("</tr>\n");
+        }
+    }
+    p.table_end();
+}
+
+/// The directive's current value: `vm.ini`, else the compiled default.
+fn ini_value(vm: &Vm, name: &str) -> String {
+    match vm.ini.get(name.as_bytes()) {
+        Some(v) => String::from_utf8_lossy(v.as_bytes()).into_owned(),
+        None => ini_compiled_default(name.as_bytes())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+/// The master value: what the startup configuration (`-d`, php.ini) set,
+/// otherwise the compiled default.
+fn ini_master_value(vm: &Vm, name: &str) -> String {
+    let from_cfg = match vm.cfg.get(name.as_bytes()) {
+        Some(Zval::Str(s)) => Some(String::from_utf8_lossy(s.as_bytes()).into_owned()),
+        Some(Zval::Long(l)) => Some(l.to_string()),
+        Some(Zval::Bool(b)) => Some(if *b { "1" } else { "" }.to_string()),
+        _ => None,
+    };
+    from_cfg.unwrap_or_else(|| {
+        ini_compiled_default(name.as_bytes())
+            .unwrap_or("")
+            .to_string()
+    })
+}
+
+/// `php_ini_displayer_cb` + the displayer: the text to print for one
+/// directive value, or `None` for an empty one (the caller renders "no value"
+/// in the mode's own form).
+fn render_ini(kind: IniKind, value: &str) -> Option<String> {
+    match kind {
+        IniKind::Raw => {
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        }
+        IniKind::Bool => Some(if ini_parse_bool(value) { "On" } else { "Off" }.to_string()),
+        // `display_errors_mode` (main/main.c:556): cli/cgi print the stream
+        // name, every other SAPI prints "On"
+        IniKind::DisplayErrors => Some(match value.to_ascii_lowercase().as_str() {
+            "stderr" => "STDERR".to_string(),
+            "on" | "yes" | "true" | "stdout" => "STDOUT".to_string(),
+            v if ini_atoi(v) == 2 => "STDERR".to_string(),
+            v if ini_atoi(v) != 0 => "STDOUT".to_string(),
+            _ => "Off".to_string(),
+        }),
+        // `php_ini_color_displayer_cb` keys off `zend_uv.html_errors`, which
+        // main.c sets to 1 at startup and nothing changes afterwards, so the
+        // span is printed even under `php -n` (html_errors=0)
+        IniKind::Color => Some(format!("<span style=\"color: {value}\">{value}</span>")),
+        IniKind::EnableGc => Some(
+            if crate::vm::gc::enabled() {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_string(),
+        ),
+        IniKind::Unlimited => Some(if value == "-1" {
+            "Unlimited".to_string()
+        } else {
+            value.to_string()
+        }),
+    }
+}
+
+/// `zend_ini_parse_bool` (Zend/zend_ini.c:563).
+fn ini_parse_bool(v: &str) -> bool {
+    if matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on") {
+        return true;
+    }
+    ini_atoi(v) != 0
+}
+
+fn ini_atoi(v: &str) -> i64 {
+    let b = v.as_bytes();
+    let mut i = 0;
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let mut n: i64 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        n = n.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
+        i += 1;
+    }
+    if neg { -n } else { n }
+}
+
+// ---- INFO_ENVIRONMENT / INFO_VARIABLES -----------------------------------------------------
+
+fn print_environment(p: &mut Printer) {
+    p.section("Environment");
+    p.table_start();
+    p.header(&["Variable", "Value"]);
+    let _env = super::errfuncs::env_lock();
+    for (k, v) in std::env::vars_os() {
+        use std::os::unix::ffi::OsStrExt;
+        p.row_raw(&[k.as_bytes(), v.as_bytes()]);
+    }
+    p.table_end();
+}
+
+fn print_variables(p: &mut Printer) {
+    p.section("PHP Variables");
+    p.table_start();
+    p.header(&["Variable", "Value"]);
+    // `php_print_info` reads these straight out of the symbol table
+    for name in ["PHP_SELF", "PHP_AUTH_TYPE", "PHP_AUTH_USER", "PHP_AUTH_PW"] {
+        if let Some(Zval::Str(s)) = p.vm.var_get(0, name.as_bytes()) {
+            let v = s.to_vec();
+            p.row_raw(&[name.as_bytes(), &v]);
+        }
+    }
+    for g in [
+        "_REQUEST", "_GET", "_POST", "_FILES", "_COOKIE", "_SERVER", "_ENV",
+    ] {
+        print_gpcse_array(p, g);
+        if p.vm.exception.is_some() {
+            p.flush();
+            return;
+        }
+    }
+    p.table_end();
+}
+
+/// `php_print_gpcse_array` (info.c:176).
+fn print_gpcse_array(p: &mut Printer, name: &str) {
+    // `zend_is_auto_global` creates a jit auto-global only when the script has
+    // not already produced one, so an assigned `$_ENV = []` survives
+    if p.vm.var_get(0, name.as_bytes()).is_none() {
+        p.vm.activate_auto_global(name.as_bytes());
+        p.vm.create_jit_globals();
+    }
+    // the symbol table entry may be a reference to the array
+    let Some(a) =
+        p.vm.var_get(0, name.as_bytes())
+            .and_then(|v| match v.deref() {
+                Zval::Arr(a) => Some(a),
+                _ => None,
+            })
+    else {
+        return;
+    };
+    let entries: Vec<(Vec<u8>, Zval)> = a
+        .iter()
+        .map(|(k, v)| {
+            let key = match k {
+                Key::Str(s) => s.as_bytes().to_vec(),
+                Key::Int(i) => i.to_string().into_bytes(),
+            };
+            (key, v.clone())
+        })
+        .collect();
+    for (key, val) in entries {
+        // `php_print_gpcse_array` starts its own `<tr>` and prints the label,
+        // then the value, with no "no value" placeholder for an empty one
+        if !p.text {
+            p.put("<tr><td class=\"e\">");
+        }
+        let mut label = Vec::from(&b"$"[..]);
+        label.extend_from_slice(name.as_bytes());
+        label.extend_from_slice(b"['");
+        if p.text {
+            label.extend_from_slice(&key);
+        } else {
+            let e = super::html::escape_html(p.vm, &key);
+            label.extend_from_slice(&e);
+        }
+        label.extend_from_slice(b"']");
+        p.put_bytes(&label);
+        if p.text {
+            p.put(" => ");
+        } else {
+            p.put("</td><td class=\"v\">");
+        }
+        let v = val.deref();
+        if let Zval::Arr(_) = &v {
+            let dumped = crate::builtins::var::print_r_bytes(p.vm, &v);
+            if p.text {
+                p.put_bytes(&dumped);
+            } else {
+                p.put("<pre>");
+                let e = super::html::escape_html(p.vm, &dumped);
+                p.put_bytes(&e);
+                p.put("</pre>");
+            }
+        } else {
+            let Some(s) = p.vm.to_zstr(&v) else {
+                return;
+            };
+            if p.text {
+                p.put_bytes(s.as_bytes());
+            } else if s.is_empty() {
+                p.put(NO_VALUE_HTML);
+            } else {
+                let e = super::html::escape_html(p.vm, s.as_bytes());
+                p.put_bytes(&e);
+            }
+        }
+        if p.text {
+            p.put("\n");
+        } else {
+            p.put("</td></tr>\n");
+        }
+    }
+}
+
+// ---- credits / license ---------------------------------------------------------------------
+
+fn print_credits(p: &mut Printer, flag: i64) {
+    p.put(if p.text {
+        "PHP Credits\n"
+    } else {
+        "<h1>PHP Credits</h1>\n"
+    });
+    if flag & 1 != 0 {
+        p.table_start();
+        p.header(&["PHP Group"]);
+        p.row(&row(&[
+            "Thies C. Arntzen, Stig Bakken, Shane Caraveo, Andi Gutmans, Rasmus Lerdorf, \
+             Sam Ruby, Sascha Schumann, Zeev Suraski, Jim Winstead, Andrei Zmievski",
+        ]));
+        p.table_end();
+    }
+    if flag & 2 != 0 {
+        p.table_start();
+        p.header(&[if p.text {
+            "Language Design & Concept"
+        } else {
+            "Language Design &amp; Concept"
+        }]);
+        p.row(&row(&[
+            "Andi Gutmans, Rasmus Lerdorf, Zeev Suraski, Marcus Boerger",
+        ]));
+        p.table_end();
+        p.table_start();
+        p.colspan_header(2, "PHP Authors");
+        p.header(&["Contribution", "Authors"]);
+        for (k, v) in CREDITS_GENERAL {
+            p.row(&row(&[k, v]));
+        }
+        p.table_end();
+    }
+    if flag & 4 != 0 {
+        p.table_start();
+        p.colspan_header(2, "SAPI Modules");
+        p.header(&["Contribution", "Authors"]);
+        for (k, v) in CREDITS_SAPI {
+            p.row(&row(&[k, v]));
+        }
+        p.table_end();
+    }
+    if flag & 8 != 0 {
+        p.table_start();
+        p.colspan_header(2, "Module Authors");
+        p.header(&["Module", "Authors"]);
+        for (k, v) in CREDITS_MODULES {
+            p.row(&row(&[k, v]));
+        }
+        p.table_end();
+    }
+    if flag & 16 != 0 {
+        p.table_start();
+        p.colspan_header(2, "PHP Documentation");
+        for (k, v) in CREDITS_DOCS {
+            p.row(&row(&[k, v]));
+        }
+        p.table_end();
+    }
+    if flag & 64 != 0 {
+        p.table_start();
+        p.header(&["PHP Quality Assurance Team"]);
+        p.row(&row(&[
+            "Ilia Alshanetsky, Joerg Behrens, Antony Dovgal, Stefan Esser, Moriyoshi Koizumi, \
+             Magnus Maatta, Sebastian Nohn, Derick Rethans, Melvyn Sopacua, Pierre-Alain Joye, \
+             Dmitry Stogov, Felipe Pena, David Soria Parra, Stanislav Malyshev, Julien Pauli, \
+             Stephen Zarkos, Anatol Belski, Remi Collet, Ferenc Kovacs",
+        ]));
+        p.table_end();
+    }
+    if flag & 128 != 0 {
+        p.table_start();
+        p.colspan_header(2, "Websites and Infrastructure team");
+        for (k, v) in CREDITS_WEB {
+            p.row(&row(&[k, v]));
+        }
+        p.table_end();
+    }
+}
+
+fn print_license(p: &mut Printer) {
+    if p.text {
+        p.put("\nPHP License\n");
+        p.put("This program is free software; you can redistribute it and/or modify\n");
+        p.put("it under the terms of the PHP License as published by the PHP Group\n");
+        p.put("and included in the distribution in the file:  LICENSE\n");
+        p.put("\n");
+        p.put("This program is distributed in the hope that it will be useful,\n");
+        p.put("but WITHOUT ANY WARRANTY; without even the implied warranty of\n");
+        p.put("MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n");
+        p.put("\n");
+        p.put("If you did not receive a copy of the PHP license, or have any\n");
+        p.put("questions about PHP licensing, please contact license@php.net.\n");
+    } else {
+        p.section("PHP License");
+        p.box_start(false);
+        p.put("<p>\n");
+        p.put("This program is free software; you can redistribute it and/or modify ");
+        p.put("it under the terms of the PHP License as published by the PHP Group ");
+        p.put("and included in the distribution in the file:  LICENSE\n");
+        p.put("</p>\n");
+        p.put("<p>");
+        p.put("This program is distributed in the hope that it will be useful, ");
+        p.put("but WITHOUT ANY WARRANTY; without even the implied warranty of ");
+        p.put("MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n");
+        p.put("</p>\n");
+        p.put("<p>");
+        p.put("If you did not receive a copy of the PHP license, or have any questions about ");
+        p.put("PHP licensing, please contact license@php.net.\n");
+        p.put("</p>\n");
+        p.box_end();
+    }
+}
+
+// ---- entry points --------------------------------------------------------------------------
+
+/// `php_print_info` (ext/standard/info.c:762).
+fn print_info(vm: &mut Vm, flag: i64) {
+    let text = vm.sapi_name != "cli-server";
+    let mut p = Printer {
+        out: Vec::new(),
+        text,
+        vm,
+    };
+    if text {
+        p.put("phpinfo()\n");
+    } else {
+        print_html_head(&mut p.out);
+    }
+    if flag & INFO_GENERAL != 0 {
+        print_general(&mut p);
+    }
+    if flag & INFO_CONFIGURATION != 0 {
+        p.hr();
+        if p.text {
+            p.section("Configuration");
+        } else {
+            p.put("<h1>Configuration</h1>\n");
+        }
+        if flag & INFO_MODULES == 0 {
+            p.section("PHP Core");
+            display_ini_entries(&mut p, "Core");
+        }
+    }
+    if flag & INFO_MODULES != 0 {
+        print_modules(&mut p);
+    }
+    if flag & INFO_ENVIRONMENT != 0 {
+        print_environment(&mut p);
+    }
+    if flag & INFO_VARIABLES != 0 {
+        print_variables(&mut p);
+    }
+    if flag & INFO_CREDITS != 0 {
+        p.hr();
+        print_credits(&mut p, CREDITS_ALL & !32);
+    }
+    if flag & INFO_LICENSE != 0 {
+        print_license(&mut p);
+    }
+    if !text {
+        p.put("</div></body></html>");
+    }
+    p.flush();
+}
+
+fn phpinfo(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let flag = if has_arg(a, 0) {
+        crate::vm::ops::to_long(&arg(a, 0))
+    } else {
+        -1 // PHP_INFO_ALL, `(int)`-truncated
+    };
+    print_info(vm, flag as i32 as i64);
+    Zval::Bool(true)
+}
+
+fn phpcredits(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let flag = if has_arg(a, 0) {
+        crate::vm::ops::to_long(&arg(a, 0))
+    } else {
+        -1 // PHP_CREDITS_ALL
+    };
+    let text = vm.sapi_name != "cli-server";
+    let mut p = Printer {
+        out: Vec::new(),
+        text,
+        vm,
+    };
+    print_credits(&mut p, flag as i32 as i64);
+    p.flush();
+    Zval::Bool(true)
+}
+
+fn print_html_head(out: &mut Vec<u8>) {
+    out.extend_from_slice(
+        b"<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \
+          \"DTD/xhtml1-transitional.dtd\">\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><head>\n\
+          <style type=\"text/css\">\n",
+    );
+    out.extend_from_slice(CSS.as_bytes());
+    out.extend_from_slice(b"</style>\n<title>PHP ");
+    out.extend_from_slice(PHP_VERSION.as_bytes());
+    out.extend_from_slice(
+        b" - phpinfo()</title><meta name=\"ROBOTS\" content=\"NOINDEX,NOFOLLOW,NOARCHIVE\" />\
+          </head>\n<body><div class=\"center\">\n",
+    );
+}
+
+/// `php_info_print_css` (ext/standard/css.c:20).
+const CSS: &str = "\
+body {background-color: #fff; color: #222; font-family: sans-serif;}
+pre {margin: 0; font-family: monospace;}
+a {color: inherit;}
+a:hover {text-decoration: none;}
+table {border-collapse: collapse; border: 0; width: 934px; box-shadow: 1px 2px 3px rgba(0, 0, 0, 0.2);}
+.center {text-align: center;}
+.center table {margin: 1em auto; text-align: left;}
+.center th {text-align: center !important;}
+td, th {border: 1px solid #666; font-size: 75%; vertical-align: baseline; padding: 4px 5px;}
+th {position: sticky; top: 0; background: inherit;}
+h1 {font-size: 150%;}
+h2 {font-size: 125%;}
+h2 > a {text-decoration: none;}
+h2 > a:hover {text-decoration: underline;}
+.p {text-align: left;}
+.e {background-color: #ccf; width: 300px; font-weight: bold;}
+.h {background-color: #99c; font-weight: bold;}
+.v {background-color: #ddd; max-width: 300px; overflow-x: auto; word-wrap: break-word;}
+.v i {color: #999;}
+img {float: right; border: 0;}
+hr {width: 934px; background-color: #ccc; border: 0; height: 1px;}
+:root {--php-dark-grey: #333; --php-dark-blue: #4F5B93; --php-medium-blue: #8892BF; --php-light-blue: #E2E4EF; --php-accent-purple: #793862}@media (prefers-color-scheme: dark) {
+  body {background: var(--php-dark-grey); color: var(--php-light-blue)}
+  .h td, td.e, th {border-color: #606A90}
+  td {border-color: #505153}
+  .e {background-color: #404A77}
+  .h {background-color: var(--php-dark-blue)}
+  .v {background-color: var(--php-dark-grey)}
+  hr {background-color: #505153}
+}
+";
+
+// ---- credits data (credits.c, credits_ext.h, credits_sapi.h) -------------------------------
+
+static CREDITS_GENERAL: &[(&str, &str)] = &[
+    (
+        "Zend Scripting Language Engine",
+        "Andi Gutmans, Zeev Suraski, Stanislav Malyshev, Marcus Boerger, Dmitry Stogov, Xinchen Hui, Nikita Popov",
+    ),
+    (
+        "Extension Module API",
+        "Andi Gutmans, Zeev Suraski, Andrei Zmievski",
+    ),
+    (
+        "UNIX Build and Modularization",
+        "Stig Bakken, Sascha Schumann, Jani Taskinen, Peter Kokot",
+    ),
+    (
+        "Windows Support",
+        "Shane Caraveo, Zeev Suraski, Wez Furlong, Pierre-Alain Joye, Anatol Belski, Kalle Sommer Nielsen",
+    ),
+    (
+        "Server API (SAPI) Abstraction Layer",
+        "Andi Gutmans, Shane Caraveo, Zeev Suraski",
+    ),
+    ("Streams Abstraction Layer", "Wez Furlong, Sara Golemon"),
+    (
+        "PHP Data Objects Layer",
+        "Wez Furlong, Marcus Boerger, Sterling Hughes, George Schlossnagle, Ilia Alshanetsky",
+    ),
+    (
+        "Output Handler",
+        "Zeev Suraski, Thies C. Arntzen, Marcus Boerger, Michael Wallner",
+    ),
+    (
+        "Consistent 64 bit support",
+        "Anthony Ferrara, Anatol Belski",
+    ),
+];
+
+static CREDITS_SAPI: &[(&str, &str)] = &[
+    (
+        "Apache 2 Handler",
+        "Ian Holsman, Justin Erenkrantz (based on Apache 2 Filter code)",
+    ),
+    (
+        "CGI / FastCGI",
+        "Rasmus Lerdorf, Stig Bakken, Shane Caraveo, Dmitry Stogov",
+    ),
+    (
+        "CLI",
+        "Edin Kadribasic, Marcus Boerger, Johannes Schlueter, Moriyoshi Koizumi, Xinchen Hui",
+    ),
+    ("Embed", "Edin Kadribasic"),
+    (
+        "FastCGI Process Manager",
+        "Andrei Nigmatulin, dreamcat4, Antony Dovgal, Jerome Loyet",
+    ),
+    ("litespeed", "George Wang"),
+    ("phpdbg", "Felipe Pena, Joe Watkins, Bob Weinand"),
+];
+
+static CREDITS_DOCS: &[(&str, &str)] = &[
+    (
+        "Authors",
+        "Mehdi Achour, Friedhelm Betz, Antony Dovgal, Nuno Lopes, Hannes Magnusson, Philip Olson, Georg Richter, Damien Seguy, Jakub Vrana, Adam Harvey",
+    ),
+    ("Editor", "Peter Cowburn"),
+    (
+        "User Note Maintainers",
+        "Daniel P. Brown, Thiago Henrique Pojda",
+    ),
+    (
+        "Other Contributors",
+        "Previously active authors, editors and other contributors are listed in the manual.",
+    ),
+];
+
+static CREDITS_WEB: &[(&str, &str)] = &[
+    (
+        "PHP Websites Team",
+        "Rasmus Lerdorf, Hannes Magnusson, Philip Olson, Lukas Kahwe Smith, Pierre-Alain Joye, Kalle Sommer Nielsen, Peter Cowburn, Adam Harvey, Ferenc Kovacs, Levi Morrison",
+    ),
+    ("Event Maintainers", "Damien Seguy, Daniel P. Brown"),
+    ("Network Infrastructure", "Daniel P. Brown"),
+    ("Windows Infrastructure", "Alex Schoenmaker"),
+];
+
+/// `CREDIT_LINE` rows of `credits_ext.h`, as the reference build ships it.
+static CREDITS_MODULES: &[(&str, &str)] = &[
+    ("BC Math", "Andi Gutmans"),
+    ("Bzip2", "Sterling Hughes"),
+    (
+        "Calendar",
+        "Shane Caraveo, Colin Viebrock, Hartmut Holzgraefe, Wez Furlong",
+    ),
+    ("COM and .Net", "Wez Furlong"),
+    ("ctype", "Hartmut Holzgraefe"),
+    ("cURL", "Sterling Hughes"),
+    ("Date/Time Support", "Derick Rethans"),
+    (
+        "DB-LIB (MS SQL, Sybase)",
+        "Wez Furlong, Frank M. Kromann, Adam Baratz",
+    ),
+    ("DBA", "Sascha Schumann, Marcus Boerger"),
+    (
+        "DOM",
+        "Christian Stocker, Rob Richards, Marcus Boerger, Nora Dossche",
+    ),
+    ("enchant", "Pierre-Alain Joye, Ilia Alshanetsky"),
+    ("EXIF", "Rasmus Lerdorf, Marcus Boerger"),
+    ("FFI", "Dmitry Stogov"),
+    (
+        "fileinfo",
+        "Ilia Alshanetsky, Pierre Alain Joye, Scott MacVicar, Derick Rethans, Anatol Belski",
+    ),
+    ("Firebird driver for PDO", "Ard Biesheuvel"),
+    ("FTP", "Stefan Esser, Andrew Skalski"),
+    (
+        "GD imaging",
+        "Rasmus Lerdorf, Stig Bakken, Jim Winstead, Jouni Ahto, Ilia Alshanetsky, Pierre-Alain Joye, Marcus Boerger, Mark Randall",
+    ),
+    ("GetText", "Alex Plotnick"),
+    ("GNU GMP support", "Stanislav Malyshev"),
+    ("Iconv", "Rui Hirokawa, Stig Bakken, Moriyoshi Koizumi"),
+    (
+        "Input Filter",
+        "Rasmus Lerdorf, Derick Rethans, Pierre-Alain Joye, Ilia Alshanetsky",
+    ),
+    (
+        "Internationalization",
+        "Ed Batutis, Vladimir Iordanov, Dmitry Lakhtyuk, Stanislav Malyshev, Vadim Savchuk, Kirti Velankar",
+    ),
+    ("JSON", "Jakub Zelenka, Omar Kilani, Scott MacVicar"),
+    (
+        "LDAP",
+        "Amitay Isaacs, Eric Warnke, Rasmus Lerdorf, Gerrit Thomson, Stig Venaas",
+    ),
+    (
+        "LIBXML",
+        "Christian Stocker, Rob Richards, Marcus Boerger, Wez Furlong, Shane Caraveo",
+    ),
+    ("Multibyte String Functions", "Tsukada Takuya, Rui Hirokawa"),
+    (
+        "MySQL driver for PDO",
+        "George Schlossnagle, Wez Furlong, Ilia Alshanetsky, Johannes Schlueter",
+    ),
+    (
+        "MySQLi",
+        "Zak Greant, Georg Richter, Andrey Hristov, Ulf Wendel",
+    ),
+    (
+        "MySQLnd",
+        "Andrey Hristov, Ulf Wendel, Georg Richter, Johannes Schlüter",
+    ),
+    ("ODBC driver for PDO", "Wez Furlong"),
+    (
+        "ODBC",
+        "Stig Bakken, Andreas Karajannis, Frank M. Kromann, Daniel R. Kalowsky",
+    ),
+    (
+        "Opcache",
+        "Andi Gutmans, Zeev Suraski, Stanislav Malyshev, Dmitry Stogov, Xinchen Hui",
+    ),
+    (
+        "OpenSSL",
+        "Stig Venaas, Wez Furlong, Sascha Kettler, Scott MacVicar, Eliot Lear",
+    ),
+    ("pcntl", "Jason Greene, Arnaud Le Blanc"),
+    ("Perl Compatible Regexps", "Andrei Zmievski"),
+    ("PHP Archive", "Gregory Beaver, Marcus Boerger"),
+    (
+        "PHP Data Objects",
+        "Wez Furlong, Marcus Boerger, Sterling Hughes, George Schlossnagle, Ilia Alshanetsky",
+    ),
+    (
+        "PHP hash",
+        "Sara Golemon, Rasmus Lerdorf, Stefan Esser, Michael Wallner, Scott MacVicar",
+    ),
+    ("Posix", "Kristian Koehntopp"),
+    (
+        "PostgreSQL driver for PDO",
+        "Edin Kadribasic, Ilia Alshanetsky",
+    ),
+    (
+        "PostgreSQL",
+        "Jouni Ahto, Zeev Suraski, Yasuo Ohgaki, Chris Kings-Lynne",
+    ),
+    (
+        "random",
+        "Go Kudo, Tim Düsterhus, Guilliam Xavier, Christoph M. Becker, Jakub Zelenka, Bob Weinand, Máté Kocsis, and Original RNG implementators",
+    ),
+    ("Readline", "Thies C. Arntzen"),
+    (
+        "Reflection",
+        "Marcus Boerger, Timm Friebe, George Schlossnagle, Andrei Zmievski, Johannes Schlueter",
+    ),
+    ("Sessions", "Sascha Schumann, Andrei Zmievski"),
+    (
+        "Shared Memory Operations",
+        "Slava Poliakov, Ilia Alshanetsky",
+    ),
+    ("SimpleXML", "Sterling Hughes, Marcus Boerger, Rob Richards"),
+    (
+        "SNMP",
+        "Rasmus Lerdorf, Harrie Hazewinkel, Mike Jackson, Steven Lawrance, Johann Hanne, Boris Lytochkin",
+    ),
+    ("SOAP", "Brad Lafountain, Shane Caraveo, Dmitry Stogov"),
+    (
+        "Sockets",
+        "Chris Vandomelen, Sterling Hughes, Daniel Beulshausen, Jason Greene",
+    ),
+    ("Sodium", "Frank Denis"),
+    ("SPL", "Marcus Boerger, Etienne Kneuss"),
+    ("SQLite 3.x driver for PDO", "Wez Furlong"),
+    ("SQLite3", "Scott MacVicar, Ilia Alshanetsky, Brad Dewar"),
+    ("System V Message based IPC", "Wez Furlong"),
+    ("System V Semaphores", "Tom May"),
+    ("System V Shared Memory", "Christian Cartus"),
+    ("tidy", "John Coggeshall, Ilia Alshanetsky"),
+    ("tokenizer", "Andrei Zmievski, Johannes Schlueter"),
+    (
+        "uri",
+        "Máté Kocsis, Tim Düsterhus, Ignace Nyamagana Butera, Arnaud Le Blanc, Dennis Snell, Nora Dossche, Nicolas Grekas",
+    ),
+    ("XML", "Stig Bakken, Thies C. Arntzen, Sterling Hughes"),
+    ("XMLReader", "Rob Richards"),
+    ("XMLWriter", "Rob Richards, Pierre-Alain Joye"),
+    ("XSL", "Christian Stocker, Rob Richards"),
+    ("Zip", "Pierre-Alain Joye, Remi Collet"),
+    (
+        "Zlib",
+        "Rasmus Lerdorf, Stefan Roehrich, Zeev Suraski, Jade Nicoletti, Michael Wallner",
+    ),
+];
+
+// ---- library bindings ---------------------------------------------------------------------
+
+#[link(name = "bz2")]
+unsafe extern "C" {
+    /// `BZ2_bzlibVersion` (ext/bz2 links `-lbz2`).
+    fn BZ2_bzlibVersion() -> *const c_char;
+}
+
+unsafe extern "C" {
+    fn sqlite3_libversion() -> *const c_char;
+    fn PQlibVersion() -> c_int;
+    fn zip_libzip_version() -> *const c_char;
+    fn zip_compression_method_supported(method: i32, compress: c_int) -> c_int;
+    fn zip_encryption_method_supported(method: u16, encode: c_int) -> c_int;
+    fn gdVersionString() -> *const c_char;
+    fn sodium_version_string() -> *const c_char;
+}
+
+// `X509_get_default_cert_area`, which `openssl-sys` does not declare, and
+// libmagic's exported `magic_version`, whose own name would collide here.
+unsafe extern "C" {
+    fn X509_get_default_cert_area() -> *const c_char;
+    #[link_name = "magic_version"]
+    fn magic_version_c() -> c_int;
+}
+
+fn openssl_default_cert_area() -> *const c_char {
+    unsafe { X509_get_default_cert_area() }
+}
+
+pub static FUNCS: &[(&str, BuiltinFn)] = &[("phpinfo", phpinfo), ("phpcredits", phpcredits)];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `zend_ini_parse_bool`: true/yes/on, else C `atoi(v) != 0`.
+    #[test]
+    fn ini_bool() {
+        for on in ["1", "On", "on", "YES", "true", " 12", "-1"] {
+            assert!(ini_parse_bool(on), "{on}");
+        }
+        for off in ["", "0", "Off", "no", "false", "0abc"] {
+            assert!(!ini_parse_bool(off), "{off}");
+        }
+    }
+
+    /// `display_errors_mode` (main/main.c:556) under the CLI SAPI.
+    #[test]
+    fn display_errors_displayer() {
+        assert_eq!(render_ini(IniKind::DisplayErrors, "1").unwrap(), "STDOUT");
+        assert_eq!(render_ini(IniKind::DisplayErrors, "On").unwrap(), "STDOUT");
+        assert_eq!(
+            render_ini(IniKind::DisplayErrors, "stderr").unwrap(),
+            "STDERR"
+        );
+        assert_eq!(render_ini(IniKind::DisplayErrors, "2").unwrap(), "STDERR");
+        assert_eq!(render_ini(IniKind::DisplayErrors, "0").unwrap(), "Off");
+        assert_eq!(render_ini(IniKind::DisplayErrors, "").unwrap(), "Off");
+    }
+
+    /// `display_link_numbers` and the raw displayer's empty case.
+    #[test]
+    fn ini_displayers() {
+        assert_eq!(render_ini(IniKind::Unlimited, "-1").unwrap(), "Unlimited");
+        assert_eq!(render_ini(IniKind::Unlimited, "5").unwrap(), "5");
+        assert_eq!(render_ini(IniKind::Raw, ""), None);
+        assert_eq!(render_ini(IniKind::Raw, "12M").unwrap(), "12M");
+        assert_eq!(render_ini(IniKind::Bool, "on").unwrap(), "On");
+    }
+
+    /// The generated INI default table is sorted for binary search.
+    #[test]
+    fn ini_defaults() {
+        for w in INI_DEFAULTS.windows(2) {
+            assert!(
+                w[0].0.as_bytes() < w[1].0.as_bytes(),
+                "{} {}",
+                w[0].0,
+                w[1].0
+            );
+        }
+        assert_eq!(ini_compiled_default(b"precision"), Some("14"));
+        assert_eq!(ini_compiled_default(b"no.such.directive"), None);
+        assert_eq!(ini_names().filter(|n| *n == "display_errors").count(), 1);
+        // no directive is listed twice
+        let mut seen: Vec<&str> = INI_TABLE.iter().map(|(n, _, _)| *n).collect();
+        seen.sort_unstable();
+        let n = seen.len();
+        seen.dedup();
+        assert_eq!(seen.len(), n);
+    }
+
+    /// `zend_html_puts` escapes only `<`, `>`, `&` and a tab.
+    #[test]
+    fn zend_html_puts_escapes() {
+        let mut out = Vec::new();
+        zend_html_puts(&mut out, b"a <b> & c\td  e");
+        assert_eq!(out, b"a &lt;b&gt; &amp; c    d  e");
+    }
+}

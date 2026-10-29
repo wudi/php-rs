@@ -56,6 +56,7 @@ pub mod pdo_mysql;
 pub mod pdo_pgsql;
 pub mod pdo_sqlite;
 pub mod phonetic;
+pub mod phpinfo;
 pub mod posix;
 pub mod random;
 pub mod readline;
@@ -373,6 +374,7 @@ pub fn register(vm: &mut Vm) {
         funcs::FUNCS,
         classobj::FUNCS,
         errfuncs::FUNCS,
+        phpinfo::FUNCS,
         ini::FUNCS,
         constants::FUNCS,
         json::FUNCS,
