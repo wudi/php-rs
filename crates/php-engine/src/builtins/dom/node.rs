@@ -732,8 +732,8 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
         )),
         Id => super::nodelist::element_string_attr(nodep, b"id"),
         WholeText => Zval::Str(ZStr::from_slice(&node_content_bytes(nodep))),
-        PublicId => opt_bstr(public_id(nodep)),
-        SystemId => opt_bstr(system_id(nodep)),
+        PublicId => public_id_zval(nodep),
+        SystemId => system_id_zval(nodep),
         InternalSubset => internal_subset(vm, o, nodep),
         Entities => super::nodelist::new_dtd_map(vm, o, nodep, true),
         Notations => super::nodelist::new_dtd_map(vm, o, nodep, false),
@@ -961,6 +961,25 @@ fn v_document_implementation(vm: &mut Vm, o: &ZObj) -> Zval {
         Some(i) => Zval::Obj(i),
         None => Zval::Null,
     }
+}
+
+/// `dom_documenttype_public_id_read` / `..._notation_...`: an absent
+/// identifier reads as the empty string, not null.
+fn public_id_zval(n: *mut ffi::xmlNode) -> Zval {
+    let t = node_type(n);
+    // entity/notation declarations answer null when they have no identifier
+    if t == XML_ENTITY_DECL || t == XML_NOTATION_NODE {
+        return opt_bstr(public_id(n));
+    }
+    Zval::Str(ZStr::from_slice(&public_id(n).unwrap_or_default()))
+}
+
+fn system_id_zval(n: *mut ffi::xmlNode) -> Zval {
+    let t = node_type(n);
+    if t == XML_ENTITY_DECL || t == XML_NOTATION_NODE {
+        return opt_bstr(system_id(n));
+    }
+    Zval::Str(ZStr::from_slice(&system_id(n).unwrap_or_default()))
 }
 
 fn public_id(n: *mut ffi::xmlNode) -> Option<Vec<u8>> {

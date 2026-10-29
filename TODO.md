@@ -339,6 +339,32 @@ kind of integration before; follow the existing code rather than inventing a new
 | 11 | `openssl` (crypto half) | 89 of 222 | 137/85 | merged; the remainder is TLS stream wrappers, CMS and PKCS7 — treat as its own item below |
 | 12 | `zlib`, `hash`, `zip`, `bz2`, `exif`, `gmp`, `bcmath`, `random`, `posix`, `pcntl`, `xml`, `uri`, `sqlite3` | — | merged | keep green; these are the regression canaries |
 
+### `dom` — what is left (2026-10-30)
+
+`ext/dom` measures **213 passed / 639 failed / 39 skipped / 16 stale** on the
+branch that ported the libxml2 tree layer (baseline 0/848). Merged so far:
+document load/save (XML and HTML), the node property tables and tree editing,
+node creation, DTD entity/notation maps, namespace-declaration attributes,
+`DOMXPath` evaluate/query/registerNamespace/quote, C14N, schema and RelaxNG
+validation, and the modern `Dom\*` factories.
+
+Open clusters, largest first:
+
+1. **`querySelector`/`querySelectorAll` (28 tests).** These need lexbor's CSS
+   selector engine (`ext/dom/lexbor/selectors-adapted/selectors.c` plus
+   `lexbor/css/{parser,selectors}`). Only `core`, `encoding`, `punycode`,
+   `unicode` and `url` are vendored today (for `Uri\WhatWg\Url`); adding the
+   CSS subtree is a `build.rs` source-list change plus the `lxb_selectors`
+   callback glue. Not attempted.
+2. **XPath registered PHP functions (11 tests).** `registerPhpFunctions` /
+   `registerPhpFunctionNS` record the restriction but `php:function()` is not
+   wired into libxml2's `xmlXPathRegisterFuncNS`; a callback needs to re-enter
+   the VM from a libxml2 evaluation.
+3. **The rest are per-behaviour diffs** (document order in
+   `compareDocumentPosition`, `DOMDocumentType` publicId on parsed documents,
+   `Dom\HTMLDocument` character-set detection, serializer details) — each a
+   few tests, none sharing a root cause.
+
 ## P2 — heavy or niche, do after P1 or on demand
 
 - `mysqli` / `mysqlnd` (490 tests): mysqlnd is PHP's own wire-protocol implementation,

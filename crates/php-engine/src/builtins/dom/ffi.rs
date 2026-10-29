@@ -464,6 +464,13 @@ unsafe extern "C" {
     pub fn php_dom_shim_is_html_doc(d: *const xmlDoc) -> c_int;
     pub fn php_dom_shim_init();
     pub fn php_dom_shim_ns_is_html(n: *const xmlNode) -> c_int;
+    pub fn php_dom_shim_schema_validate(
+        doc: xmlDocPtr,
+        source: *const c_char,
+        is_file: c_int,
+        flags: c_int,
+    ) -> c_int;
+    pub fn php_dom_shim_relaxng_validate(doc: xmlDocPtr, source: *const c_char) -> c_int;
     pub fn php_dom_shim_save_html(
         doc: xmlDocPtr,
         node: xmlNodePtr,

@@ -1239,25 +1239,89 @@ pub fn doc_normalize_document(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn schema_validate_impl(vm: &mut Vm) -> Zval {
-    vm.throw_error(
-        "Error",
-        "Schema validation is not implemented in php-rs (libxml2 xmlschemas is not linked)",
-    );
-    Zval::Bool(false)
+/// `DOMDocument::schemaValidate(string $filename, int $flags = 0)` /
+/// `schemaValidateSource(string $source, int $flags = 0)`.
+fn schema_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
+    let Some((o, docp)) = this_doc(vm) else {
+        return Zval::Bool(false);
+    };
+    let source = arg_bytes(vm, a, 0);
+    if source.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
+    let flags = arg_long(a, 1) as c_int;
+    let src = cstr(&source);
+    let r = unsafe {
+        ffi::php_dom_shim_schema_validate(
+            docp,
+            src.as_ptr() as *const std::os::raw::c_char,
+            is_file as c_int,
+            flags,
+        )
+    };
+    let _ = o;
+    if r < 0 {
+        let fname = vm.current_function_name();
+        vm.docref_warning(&fname, b"Invalid Schema");
+        return Zval::Bool(false);
+    }
+    Zval::Bool(r == 0)
 }
 
-pub fn doc_schema_validate(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    schema_validate_impl(vm)
+pub fn doc_schema_validate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    schema_validate(vm, a, true)
 }
-pub fn doc_schema_validate_source(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    schema_validate_impl(vm)
+
+pub fn doc_schema_validate_source(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    schema_validate(vm, a, false)
 }
-pub fn doc_relaxng_validate(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    schema_validate_impl(vm)
+
+/// `DOMDocument::relaxNGValidate(string $filename)` /
+/// `relaxNGValidateSource(string $source)`.
+fn relaxng_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
+    let Some((o, docp)) = this_doc(vm) else {
+        return Zval::Bool(false);
+    };
+    let source = arg_bytes(vm, a, 0);
+    if source.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
+    let _ = o;
+    // a file source is read into memory: `xmlRelaxNGNewMemParserCtxt` is the
+    // path php-src uses for `relaxNGValidateSource`
+    let content = if is_file {
+        let path = String::from_utf8_lossy(&source).into_owned();
+        match std::fs::read(&path) {
+            Ok(c) => c,
+            Err(_) => {
+                let fname = vm.current_function_name();
+                vm.docref_warning(&fname, b"Invalid RelaxNG file source");
+                return Zval::Bool(false);
+            }
+        }
+    } else {
+        source
+    };
+    let src = cstr(&content);
+    let r = unsafe {
+        ffi::php_dom_shim_relaxng_validate(docp, src.as_ptr() as *const std::os::raw::c_char)
+    };
+    if r < 0 {
+        let fname = vm.current_function_name();
+        vm.docref_warning(&fname, b"Invalid RelaxNG");
+        return Zval::Bool(false);
+    }
+    Zval::Bool(r == 0)
 }
-pub fn doc_relaxng_validate_source(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    schema_validate_impl(vm)
+
+pub fn doc_relaxng_validate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    relaxng_validate(vm, a, true)
+}
+
+pub fn doc_relaxng_validate_source(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    relaxng_validate(vm, a, false)
 }
 
 // parent-node helpers on a document

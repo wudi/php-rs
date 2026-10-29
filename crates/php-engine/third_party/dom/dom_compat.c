@@ -30,6 +30,8 @@
 #include <libxml/uri.h>
 #include <libxml/HTMLparser.h>
 #include <libxml/HTMLtree.h>
+#include <libxml/xmlschemas.h>
+#include <libxml/relaxng.h>
 
 /* ---- node field accessors ---------------------------------------------------------------- */
 
@@ -649,7 +651,15 @@ char *php_dom_shim_dtd_internal_subset(xmlDocPtr doc, xmlDtdPtr dtd, size_t *out
 		xmlBufferFree(buf);
 		return NULL;
 	}
-	xmlNodeDumpOutput(out, NULL, (xmlNodePtr) dtd, 0, 0, NULL);
+	/* `dom_documenttype_internal_subset_read`: every child of the DTD's
+	 * internal subset, concatenated */
+	{
+		xmlNodePtr cur = ((xmlNodePtr) dtd)->children;
+		while (cur != NULL) {
+			xmlNodeDumpOutput(out, NULL, cur, 0, 0, NULL);
+			cur = cur->next;
+		}
+	}
 	mem = xmlOutputBufferGetContent(out);
 	size = xmlOutputBufferGetSize(out);
 	if (mem != NULL && size != 0) {
@@ -804,6 +814,101 @@ void php_dom_shim_xml_free(void *p)
 xmlChar *php_dom_shim_xml_strdup(const xmlChar *s)
 {
 	return s != NULL ? xmlStrdup(s) : NULL;
+}
+
+/* ---- schema / RelaxNG validation ------------------------------------------------------ */
+
+static void php_dom_shim_schema_error(void *ctx, const char *msg, ...)
+{
+	va_list ap;
+	(void) ctx;
+	va_start(ap, msg);
+	{
+		php_dom_shim_error_state *st = (php_dom_shim_error_state *) php_dom_shim_global_state;
+		if (st != NULL) {
+			php_dom_shim_vreport(st, 0, 0, msg, ap);
+		}
+	}
+	va_end(ap);
+}
+
+/* `DOMDocument::schemaValidate[Source]`. */
+int php_dom_shim_schema_validate(xmlDocPtr doc, const char *source, int is_file, int flags)
+{
+	xmlSchemaParserCtxtPtr parser;
+	xmlSchemaPtr sptr;
+	xmlSchemaValidCtxtPtr vptr;
+	int is_valid;
+
+	if (is_file) {
+		parser = xmlSchemaNewParserCtxt(source);
+	} else {
+		parser = xmlSchemaNewMemParserCtxt(source, (int) strlen(source));
+	}
+	if (parser == NULL) {
+		return -1;
+	}
+	xmlSchemaSetParserErrors(parser,
+		(xmlSchemaValidityErrorFunc) php_dom_shim_schema_error,
+		(xmlSchemaValidityWarningFunc) php_dom_shim_schema_error,
+		parser);
+	sptr = xmlSchemaParse(parser);
+	xmlSchemaFreeParserCtxt(parser);
+	if (sptr == NULL) {
+		return -1;
+	}
+	vptr = xmlSchemaNewValidCtxt(sptr);
+	if (vptr == NULL) {
+		xmlSchemaFree(sptr);
+		return -1;
+	}
+	if (flags & XML_SCHEMA_VAL_VC_I_CREATE) {
+		xmlSchemaSetValidOptions(vptr, XML_SCHEMA_VAL_VC_I_CREATE);
+	}
+	xmlSchemaSetValidErrors(vptr,
+		(xmlSchemaValidityErrorFunc) php_dom_shim_schema_error,
+		(xmlSchemaValidityWarningFunc) php_dom_shim_schema_error,
+		vptr);
+	is_valid = xmlSchemaValidateDoc(vptr, doc);
+	xmlSchemaFree(sptr);
+	xmlSchemaFreeValidCtxt(vptr);
+	return is_valid;
+}
+
+/* `DOMDocument::relaxNGValidate[Source]`. */
+int php_dom_shim_relaxng_validate(xmlDocPtr doc, const char *source)
+{
+	xmlRelaxNGParserCtxtPtr parser;
+	xmlRelaxNGPtr sptr;
+	xmlRelaxNGValidCtxtPtr vptr;
+	int is_valid;
+
+	parser = xmlRelaxNGNewMemParserCtxt(source, (int) strlen(source));
+	if (parser == NULL) {
+		return -1;
+	}
+	xmlRelaxNGSetParserErrors(parser,
+		(xmlRelaxNGValidityErrorFunc) php_dom_shim_schema_error,
+		(xmlRelaxNGValidityWarningFunc) php_dom_shim_schema_error,
+		parser);
+	sptr = xmlRelaxNGParse(parser);
+	xmlRelaxNGFreeParserCtxt(parser);
+	if (sptr == NULL) {
+		return -1;
+	}
+	vptr = xmlRelaxNGNewValidCtxt(sptr);
+	if (vptr == NULL) {
+		xmlRelaxNGFree(sptr);
+		return -1;
+	}
+	xmlRelaxNGSetValidErrors(vptr,
+		(xmlRelaxNGValidityErrorFunc) php_dom_shim_schema_error,
+		(xmlRelaxNGValidityWarningFunc) php_dom_shim_schema_error,
+		vptr);
+	is_valid = xmlRelaxNGValidateDoc(vptr, doc);
+	xmlRelaxNGFree(sptr);
+	xmlRelaxNGFreeValidCtxt(vptr);
+	return is_valid;
 }
 
 /* ---- misc ----------------------------------------------------------------------------- */

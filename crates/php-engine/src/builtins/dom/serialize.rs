@@ -126,14 +126,7 @@ pub fn internal_subset(doc: *mut ffi::xmlDoc, dtd: *mut ffi::xmlNode) -> Option<
     let mut len = 0usize;
     let p =
         unsafe { ffi::php_dom_shim_dtd_internal_subset(doc, dtd as *mut ffi::xmlDtd, &mut len) };
-    let raw = take_buf(p, len)?;
-    // strip "<!DOCTYPE name" and the closing ">"
-    let start = raw.iter().position(|&b| b == b'[')?;
-    let end = raw.iter().rposition(|&b| b == b']')?;
-    if end <= start {
-        return Some(Vec::new());
-    }
-    Some(raw[start + 1..end].to_vec())
+    take_buf(p, len)
 }
 
 /// `DOMNode::C14N()`.
