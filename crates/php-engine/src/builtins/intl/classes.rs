@@ -18,7 +18,11 @@ pub static LOCALE: BuiltinClass = BuiltinClass {
 /// Every ext/intl class with a native body. Classes the stubs declare but no
 /// slice implements yet still load from their stub (the generic path), so this
 /// only lists what has real behaviour.
-pub static CLASSES: &[&BuiltinClass] = &[&LOCALE, &super::uconverter::CONVERTER];
+pub static CLASSES: &[&BuiltinClass] = &[
+    &LOCALE,
+    &super::uconverter::CONVERTER,
+    &super::collator::COLLATOR,
+];
 
 /// Add the intl classes to the engine registry. `classes::REGISTRY` is a
 /// static slice in the engine, so the intl entries live here and are looked up

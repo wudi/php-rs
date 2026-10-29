@@ -2,7 +2,7 @@
 //! (`/opt/homebrew/opt/icu4c@78`, `otool -L /opt/homebrew/bin/php`).
 //!
 //! ICU renames every entry point with the major-version suffix (`ucnv_open_78`),
-//! so each declaration goes through the `icu!`/`icu_void!` macros, which build
+//! so each declaration goes through the `icu!`/`icu_v!` macros, which build
 //! `link_name` from `PHPRS_ICU_SYMSUFFIX` (emitted by build.rs from
 //! `uvernum.h`). Only the functions `ext/intl` calls are declared.
 
@@ -44,7 +44,7 @@ opaque!(
     UFieldPosition,
 );
 
-/// `UZero` etc. — the codes the ported code compares against.
+/// The `U_*` codes the ported code compares against.
 pub const U_ZERO_ERROR: UErrorCode = 0;
 pub const U_ILLEGAL_ARGUMENT_ERROR: UErrorCode = 1;
 pub const U_FILE_ACCESS_ERROR: UErrorCode = 4;
@@ -76,7 +76,7 @@ pub fn cstring(b: &[u8]) -> std::ffi::CString {
     std::ffi::CString::new(cstr_bytes(b)).unwrap_or_default()
 }
 
-/// `u_errorName`
+/// `u_errorName`.
 pub fn error_name(code: UErrorCode) -> &'static str {
     let p = unsafe { u_errorName(code) };
     if p.is_null() {
@@ -88,48 +88,36 @@ pub fn error_name(code: UErrorCode) -> &'static str {
         .unwrap_or("U_UNKNOWN")
 }
 
+/// A declaration with a return type.
 macro_rules! icu {
     ($n:ident($($p:ident : $t:ty),* $(,)?) -> $r:ty) => {
         #[link_name = concat!(stringify!($n), env!("PHPRS_ICU_SYMSUFFIX"))]
         pub fn $n($($p: $t),*) -> $r;
     };
-    ($n:ident($($p:ident : $t:ty),* $(,)?) ;) => {
+}
+
+/// A declaration returning `void`.
+macro_rules! icu_v {
+    ($n:ident($($p:ident : $t:ty),* $(,)?)) => {
         #[link_name = concat!(stringify!($n), env!("PHPRS_ICU_SYMSUFFIX"))]
         pub fn $n($($p: $t),*);
-    };
-    ($n:ident() ;) => {
-        #[link_name = concat!(stringify!($n), env!("PHPRS_ICU_SYMSUFFIX"))]
-        pub fn $n();
-    };
-    ($n:ident()) => {
-        #[link_name = concat!(stringify!($n), env!("PHPRS_ICU_SYMSUFFIX"))]
-        pub fn $n();
     };
 }
 
 unsafe extern "C" {
+    // ---- uchar (uchar.h) ----
     icu!(u_errorName(code: UErrorCode) -> *const c_char);
     icu!(u_strlen(s: *const UChar) -> i32);
     icu!(u_countChar32(s: *const UChar, length: i32) -> i32);
-    icu!(u_strFromUTF8(dest: *mut UChar, destCapacity: i32, pDestLength: *mut i32,
-                       src: *const c_char, srcLength: i32, pErrorCode: *mut UErrorCode) -> *mut UChar);
-    icu!(u_strToUTF8(dest: *mut c_char, destCapacity: i32, pDestLength: *mut i32,
-                     src: *const UChar, srcLength: i32, pErrorCode: *mut UErrorCode) -> *mut c_char);
-    icu!(u_strFromUTF8WithSub(dest: *mut UChar, destCapacity: i32, pDestLength: *mut i32,
-                              src: *const c_char, srcLength: i32, subchar: UChar32,
-                              pNumSubstitutions: *mut i32, pErrorCode: *mut UErrorCode) -> *mut UChar);
-    icu!(u_strToUTF8WithSub(dest: *mut c_char, destCapacity: i32, pDestLength: *mut i32,
-                            src: *const UChar, srcLength: i32, subchar: UChar32,
-                            pNumSubstitutions: *mut i32, pErrorCode: *mut UErrorCode) -> *mut c_char);
-    icu!(u_strCompare(s1: *const UChar, length1: i32, s2: *const UChar, length2: i32,
-                      codepointOrder: UBool) -> i32);
+    icu!(u_strFromUTF8(dest: *mut UChar, destCapacity: i32, pDestLength: *mut i32, src: *const c_char, srcLength: i32, pErrorCode: *mut UErrorCode) -> *mut UChar);
+    icu!(u_strToUTF8(dest: *mut c_char, destCapacity: i32, pDestLength: *mut i32, src: *const UChar, srcLength: i32, pErrorCode: *mut UErrorCode) -> *mut c_char);
+    icu!(u_strFromUTF8WithSub(dest: *mut UChar, destCapacity: i32, pDestLength: *mut i32, src: *const c_char, srcLength: i32, subchar: UChar32, pNumSubstitutions: *mut i32, pErrorCode: *mut UErrorCode) -> *mut UChar);
+    icu!(u_strToUTF8WithSub(dest: *mut c_char, destCapacity: i32, pDestLength: *mut i32, src: *const UChar, srcLength: i32, subchar: UChar32, pNumSubstitutions: *mut i32, pErrorCode: *mut UErrorCode) -> *mut c_char);
+    icu!(u_strCompare(s1: *const UChar, length1: i32, s2: *const UChar, length2: i32, codepointOrder: UBool) -> i32);
     icu!(u_strchr(s: *const UChar, c: UChar) -> *mut UChar);
-    icu!(u_strToLower(dest: *mut UChar, destCapacity: i32, src: *const UChar, srcLength: i32,
-                      locale: *const c_char, pErrorCode: *mut UErrorCode) -> i32);
-    icu!(u_strToUpper(dest: *mut UChar, destCapacity: i32, src: *const UChar, srcLength: i32,
-                      locale: *const c_char, pErrorCode: *mut UErrorCode) -> i32);
-    icu!(u_strFoldCase(dest: *mut UChar, destCapacity: i32, src: *const UChar, srcLength: i32,
-                       options: u32, pErrorCode: *mut UErrorCode) -> i32);
+    icu!(u_strToLower(dest: *mut UChar, destCapacity: i32, src: *const UChar, srcLength: i32, locale: *const c_char, pErrorCode: *mut UErrorCode) -> i32);
+    icu!(u_strToUpper(dest: *mut UChar, destCapacity: i32, src: *const UChar, srcLength: i32, locale: *const c_char, pErrorCode: *mut UErrorCode) -> i32);
+    icu!(u_strFoldCase(dest: *mut UChar, destCapacity: i32, src: *const UChar, srcLength: i32, options: u32, pErrorCode: *mut UErrorCode) -> i32);
     icu!(u_foldCase(c: UChar32, options: u32) -> UChar32);
     icu!(u_tolower(c: UChar32) -> UChar32);
     icu!(u_toupper(c: UChar32) -> UChar32);
@@ -140,9 +128,8 @@ unsafe extern "C" {
     icu!(u_charDirection(c: UChar32) -> c_int);
     icu!(u_charType(c: UChar32) -> i8);
     icu!(u_charMirror(c: UChar32) -> UChar32);
-    icu!(u_charAge(c: UChar32, versionArray: *mut u8) ;);
-    icu!(u_charName(code: UChar32, nameChoice: c_int, buffer: *mut c_char, bufferLength: i32,
-                    pErrorCode: *mut UErrorCode) -> i32);
+    icu_v!(u_charAge(c: UChar32, versionArray: *mut u8));
+    icu!(u_charName(code: UChar32, nameChoice: c_int, buffer: *mut c_char, bufferLength: i32, pErrorCode: *mut UErrorCode) -> i32);
     icu!(u_charFromName(nameChoice: c_int, name: *const c_char, pErrorCode: *mut UErrorCode) -> UChar32);
     icu!(u_getIntPropertyValue(c: UChar32, which: c_int) -> i32);
     icu!(u_getIntPropertyMinValue(which: c_int) -> i32);
@@ -153,9 +140,8 @@ unsafe extern "C" {
     icu!(u_getPropertyName(property: c_int, nameChoice: c_int) -> *const c_char);
     icu!(u_getPropertyValueEnum(property: c_int, alias: *const c_char) -> c_int);
     icu!(u_getPropertyValueName(property: c_int, value: c_int, nameChoice: c_int) -> *const c_char);
-    icu!(u_getUnicodeVersion(versionInfo: *mut u8) ;);
-    icu!(u_getFC_NFKC_Closure(c: UChar32, dest: *mut UChar, destCapacity: i32,
-                              pErrorCode: *mut UErrorCode) -> i32);
+    icu_v!(u_getUnicodeVersion(versionInfo: *mut u8));
+    icu!(u_getFC_NFKC_Closure(c: UChar32, dest: *mut UChar, destCapacity: i32, pErrorCode: *mut UErrorCode) -> i32);
     icu!(u_isalnum(c: UChar32) -> UBool);
     icu!(u_isalpha(c: UChar32) -> UBool);
     icu!(u_isbase(c: UChar32) -> UBool);
@@ -186,93 +172,98 @@ unsafe extern "C" {
     icu!(u_isxdigit(c: UChar32) -> UBool);
 
     // ---- UEnumeration (uenum.h) ----
-    icu!(uenum_close(en: *mut UEnumeration) ;);
+    icu_v!(uenum_close(en: *mut UEnumeration));
     icu!(uenum_count(en: *mut UEnumeration, status: *mut UErrorCode) -> i32);
     icu!(uenum_next(en: *mut UEnumeration, pLength: *mut i32, status: *mut UErrorCode) -> *const c_char);
-    icu!(uenum_reset(en: *mut UEnumeration, status: *mut UErrorCode) ;);
+    icu_v!(uenum_reset(en: *mut UEnumeration, status: *mut UErrorCode));
 
     // ---- uloc (uloc.h) ----
     icu!(uloc_getDefault() -> *const c_char);
-    icu!(uloc_setDefault(localeID: *const c_char, status: *mut UErrorCode) ;);
-    icu!(uloc_getLanguage(localeID: *const c_char, language: *mut c_char, capacity: i32,
-                          err: *mut UErrorCode) -> i32);
-    icu!(uloc_getScript(localeID: *const c_char, script: *mut c_char, capacity: i32,
-                        err: *mut UErrorCode) -> i32);
-    icu!(uloc_getCountry(localeID: *const c_char, country: *mut c_char, capacity: i32,
-                         err: *mut UErrorCode) -> i32);
-    icu!(uloc_getVariant(localeID: *const c_char, variant: *mut c_char, capacity: i32,
-                         err: *mut UErrorCode) -> i32);
-    icu!(uloc_getName(localeID: *const c_char, name: *mut c_char, capacity: i32,
-                      err: *mut UErrorCode) -> i32);
-    icu!(uloc_canonicalize(localeID: *const c_char, name: *mut c_char, capacity: i32,
-                           err: *mut UErrorCode) -> i32);
-    icu!(uloc_getDisplayLanguage(locale: *const c_char, displayLocale: *const c_char,
-                                 language: *mut UChar, capacity: i32,
-                                 status: *mut UErrorCode) -> i32);
-    icu!(uloc_getDisplayScript(locale: *const c_char, displayLocale: *const c_char,
-                               script: *mut UChar, capacity: i32,
-                               status: *mut UErrorCode) -> i32);
-    icu!(uloc_getDisplayCountry(locale: *const c_char, displayLocale: *const c_char,
-                                country: *mut UChar, capacity: i32,
-                                status: *mut UErrorCode) -> i32);
-    icu!(uloc_getDisplayVariant(locale: *const c_char, displayLocale: *const c_char,
-                                variant: *mut UChar, capacity: i32,
-                                status: *mut UErrorCode) -> i32);
-    icu!(uloc_getDisplayName(localeID: *const c_char, inLocaleID: *const c_char,
-                             result: *mut UChar, maxResultSize: i32,
-                             err: *mut UErrorCode) -> i32);
+    icu_v!(uloc_setDefault(localeID: *const c_char, status: *mut UErrorCode));
+    icu!(uloc_getLanguage(localeID: *const c_char, language: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
+    icu!(uloc_getScript(localeID: *const c_char, script: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
+    icu!(uloc_getCountry(localeID: *const c_char, country: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
+    icu!(uloc_getVariant(localeID: *const c_char, variant: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
+    icu!(uloc_getName(localeID: *const c_char, name: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
+    icu!(uloc_canonicalize(localeID: *const c_char, name: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
+    icu!(uloc_getDisplayLanguage(locale: *const c_char, displayLocale: *const c_char, language: *mut UChar, capacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(uloc_getDisplayScript(locale: *const c_char, displayLocale: *const c_char, script: *mut UChar, capacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(uloc_getDisplayCountry(locale: *const c_char, displayLocale: *const c_char, country: *mut UChar, capacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(uloc_getDisplayVariant(locale: *const c_char, displayLocale: *const c_char, variant: *mut UChar, capacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(uloc_getDisplayName(localeID: *const c_char, inLocaleID: *const c_char, result: *mut UChar, maxResultSize: i32, err: *mut UErrorCode) -> i32);
     icu!(uloc_openKeywords(localeID: *const c_char, status: *mut UErrorCode) -> *mut UEnumeration);
-    icu!(uloc_getKeywordValue(localeID: *const c_char, keywordName: *const c_char,
-                              buffer: *mut c_char, bufferCapacity: i32,
-                              status: *mut UErrorCode) -> i32);
-    icu!(uloc_addLikelySubtags(localeID: *const c_char, maximizedLocaleID: *mut c_char,
-                               capacity: i32, err: *mut UErrorCode) -> i32);
-    icu!(uloc_minimizeSubtags(localeID: *const c_char, minimizedLocaleID: *mut c_char,
-                              capacity: i32, err: *mut UErrorCode) -> i32);
-    icu!(uloc_acceptLanguageFromHTTP(result: *mut c_char, resultAvailable: i32,
-                                     outResult: *mut c_int,
-                                     httpAcceptLanguage: *const c_char,
-                                     availableLocales: *mut UEnumeration,
-                                     status: *mut UErrorCode) -> i32);
+    icu!(uloc_getKeywordValue(localeID: *const c_char, keywordName: *const c_char, buffer: *mut c_char, bufferCapacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(uloc_addLikelySubtags(localeID: *const c_char, maximizedLocaleID: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
+    icu!(uloc_minimizeSubtags(localeID: *const c_char, minimizedLocaleID: *mut c_char, capacity: i32, err: *mut UErrorCode) -> i32);
+    icu!(uloc_acceptLanguageFromHTTP(result: *mut c_char, resultAvailable: i32, outResult: *mut c_int, httpAcceptLanguage: *const c_char, availableLocales: *mut UEnumeration, status: *mut UErrorCode) -> i32);
     icu!(uloc_isRightToLeft(locale: *const c_char) -> UBool);
-    icu!(uloc_forLanguageTag(langtag: *const c_char, localeID: *mut c_char,
-                             localeIDCapacity: i32, parsedLength: *mut i32,
-                             err: *mut UErrorCode) -> i32);
-    icu!(uloc_toLanguageTag(localeID: *const c_char, langtag: *mut c_char,
-                            langtagCapacity: i32, strict: UBool,
-                            err: *mut UErrorCode) -> i32);
+    icu!(uloc_forLanguageTag(langtag: *const c_char, localeID: *mut c_char, localeIDCapacity: i32, parsedLength: *mut i32, err: *mut UErrorCode) -> i32);
+    icu!(uloc_toLanguageTag(localeID: *const c_char, langtag: *mut c_char, langtagCapacity: i32, strict: UBool, err: *mut UErrorCode) -> i32);
 
     // ---- ures (ures.h) ----
-    icu!(ures_open(packageName: *const c_char, locale: *const c_char,
-                   status: *mut UErrorCode) -> *mut UResourceBundle);
-    icu!(ures_close(resourceBundle: *mut UResourceBundle) ;);
-    icu!(ures_openAvailableLocales(packageName: *const c_char,
-                                   status: *mut UErrorCode) -> *mut UEnumeration);
+    icu!(ures_open(packageName: *const c_char, locale: *const c_char, status: *mut UErrorCode) -> *mut UResourceBundle);
+    icu_v!(ures_close(resourceBundle: *mut UResourceBundle));
+    icu!(ures_openAvailableLocales(packageName: *const c_char, status: *mut UErrorCode) -> *mut UEnumeration);
 
     // ---- ucnv (ucnv.h) ----
     icu!(ucnv_open(converterName: *const c_char, err: *mut UErrorCode) -> *mut UConverter);
-    icu!(ucnv_close(converter: *mut UConverter) ;);
+    icu_v!(ucnv_close(converter: *mut UConverter));
     icu!(ucnv_clone(cnv: *const UConverter, status: *mut UErrorCode) -> *mut UConverter);
-    icu!(ucnv_toUChars(cnv: *mut UConverter, dest: *mut UChar, destCapacity: i32,
-                       src: *const c_char, srcLength: i32, pErrorCode: *mut UErrorCode) -> i32);
-    icu!(ucnv_fromUChars(cnv: *mut UConverter, dest: *mut c_char, destCapacity: i32,
-                         src: *const UChar, srcLength: i32, pErrorCode: *mut UErrorCode) -> i32);
+    icu!(ucnv_toUChars(cnv: *mut UConverter, dest: *mut UChar, destCapacity: i32, src: *const c_char, srcLength: i32, pErrorCode: *mut UErrorCode) -> i32);
+    icu!(ucnv_fromUChars(cnv: *mut UConverter, dest: *mut c_char, destCapacity: i32, src: *const UChar, srcLength: i32, pErrorCode: *mut UErrorCode) -> i32);
     icu!(ucnv_getName(converter: *const UConverter, err: *mut UErrorCode) -> *const c_char);
     icu!(ucnv_getType(converter: *const UConverter) -> i32);
-    icu!(ucnv_setSubstChars(converter: *mut UConverter, subChars: *const c_char, len: i8,
-                            err: *mut UErrorCode) ;);
-    icu!(ucnv_getSubstChars(converter: *const UConverter, subChars: *mut c_char, len: *mut i8,
-                            err: *mut UErrorCode) ;);
+    icu_v!(ucnv_setSubstChars(converter: *mut UConverter, subChars: *const c_char, len: i8, err: *mut UErrorCode));
+    icu_v!(ucnv_getSubstChars(converter: *const UConverter, subChars: *mut c_char, len: *mut i8, err: *mut UErrorCode));
     icu!(ucnv_countAvailable() -> i32);
     icu!(ucnv_getAvailableName(n: i32) -> *const c_char);
     icu!(ucnv_countAliases(alias: *const c_char, pErrorCode: *mut UErrorCode) -> u16);
     icu!(ucnv_getAlias(alias: *const c_char, n: u16, pErrorCode: *mut UErrorCode) -> *const c_char);
     icu!(ucnv_countStandards() -> u16);
     icu!(ucnv_getStandard(n: u16, pErrorCode: *mut UErrorCode) -> *const c_char);
-    icu!(ucnv_setToUCallBack(converter: *mut UConverter, newAction: usize, newContext: *const c_void,
-                             oldAction: *mut usize, oldContext: *mut *const c_void,
-                             err: *mut UErrorCode) ;);
-    icu!(ucnv_setFromUCallBack(converter: *mut UConverter, newAction: usize,
-                               newContext: *const c_void, oldAction: *mut usize,
-                               oldContext: *mut *const c_void, err: *mut UErrorCode) ;);
+    icu_v!(ucnv_setToUCallBack(converter: *mut UConverter, newAction: usize, newContext: *const c_void, oldAction: *mut usize, oldContext: *mut *const c_void, err: *mut UErrorCode));
+    icu_v!(ucnv_setFromUCallBack(converter: *mut UConverter, newAction: usize, newContext: *const c_void, oldAction: *mut usize, oldContext: *mut *const c_void, err: *mut UErrorCode));
+
+    // ---- ucol (ucol.h) ----
+    icu!(ucol_open(loc: *const c_char, status: *mut UErrorCode) -> *mut UCollator);
+    icu_v!(ucol_close(coll: *mut UCollator));
+    icu!(ucol_strcoll(coll: *const UCollator, source: *const UChar, sourceLength: i32, target: *const UChar, targetLength: i32) -> i32);
+    icu!(ucol_getSortKey(coll: *const UCollator, source: *const UChar, sourceLength: i32, result: *mut u8, resultLength: i32) -> i32);
+    icu!(ucol_getAttribute(coll: *const UCollator, attr: i32, status: *mut UErrorCode) -> i32);
+    icu_v!(ucol_setAttribute(coll: *mut UCollator, attr: i32, value: i32, status: *mut UErrorCode));
+    icu!(ucol_getStrength(coll: *const UCollator) -> i32);
+    icu_v!(ucol_setStrength(coll: *mut UCollator, strength: i32));
+    icu!(ucol_getLocaleByType(coll: *const UCollator, type_: i32, status: *mut UErrorCode) -> *const c_char);
+
+    // ---- unorm2 (unorm2.h) ----
+    icu!(unorm2_normalize(norm2: *const UNormalizer2, src: *const UChar, length: i32, dest: *mut UChar, capacity: i32, pErrorCode: *mut UErrorCode) -> i32);
+    icu!(unorm2_isNormalized(norm2: *const UNormalizer2, s: *const UChar, length: i32, pErrorCode: *mut UErrorCode) -> UBool);
+    icu!(unorm2_getRawDecomposition(norm2: *const UNormalizer2, c: UChar32, dest: *mut UChar, capacity: i32, pErrorCode: *mut UErrorCode) -> i32);
+    icu!(unorm2_getNFCInstance(pErrorCode: *mut UErrorCode) -> *const UNormalizer2);
+    icu!(unorm2_getNFDInstance(pErrorCode: *mut UErrorCode) -> *const UNormalizer2);
+    icu!(unorm2_getNFKCInstance(pErrorCode: *mut UErrorCode) -> *const UNormalizer2);
+    icu!(unorm2_getNFKDInstance(pErrorCode: *mut UErrorCode) -> *const UNormalizer2);
+    icu!(unorm2_getNFKCCasefoldInstance(pErrorCode: *mut UErrorCode) -> *const UNormalizer2);
+
+    // ---- ubrk (ubrk.h) ----
+    icu!(ubrk_open(type_: i32, locale: *const c_char, text: *const UChar, textLength: i32, status: *mut UErrorCode) -> *mut UBreakIterator);
+    icu!(ubrk_openRules(rules: *const UChar, rulesLength: i32, text: *const UChar, textLength: i32, parseErr: *mut c_void, status: *mut UErrorCode) -> *mut UBreakIterator);
+    icu_v!(ubrk_close(bi: *mut UBreakIterator));
+    icu!(ubrk_first(bi: *mut UBreakIterator) -> i32);
+    icu!(ubrk_last(bi: *mut UBreakIterator) -> i32);
+    icu!(ubrk_next(bi: *mut UBreakIterator) -> i32);
+    icu!(ubrk_previous(bi: *mut UBreakIterator) -> i32);
+    icu!(ubrk_current(bi: *const UBreakIterator) -> i32);
+    icu!(ubrk_following(bi: *mut UBreakIterator, offset: i32) -> i32);
+    icu!(ubrk_preceding(bi: *mut UBreakIterator, offset: i32) -> i32);
+    icu!(ubrk_isBoundary(bi: *mut UBreakIterator, offset: i32) -> UBool);
+    icu_v!(ubrk_setText(bi: *mut UBreakIterator, text: *const UChar, textLength: i32, status: *mut UErrorCode));
+    icu!(ubrk_getRuleStatus(bi: *mut UBreakIterator) -> i32);
+    icu!(ubrk_getLocaleByType(bi: *const UBreakIterator, type_: i32, status: *mut UErrorCode) -> *const c_char);
+
+    // ---- uidna (uidna.h) ----
+    icu!(uidna_openUTS46(options: u32, pErrorCode: *mut UErrorCode) -> *mut UIDNA);
+    icu_v!(uidna_close(idna: *mut UIDNA));
+    icu!(uidna_nameToASCII_UTF8(idna: *const UIDNA, name: *const c_char, length: i32, dest: *mut c_char, capacity: i32, pInfo: *mut c_void, pErrorCode: *mut UErrorCode) -> i32);
+    icu!(uidna_nameToUnicodeUTF8(idna: *const UIDNA, name: *const c_char, length: i32, dest: *mut c_char, capacity: i32, pInfo: *mut c_void, pErrorCode: *mut UErrorCode) -> i32);
 }

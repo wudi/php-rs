@@ -411,6 +411,7 @@ pub fn register(vm: &mut Vm) {
         gd::FUNCS,
         intl::FUNCS,
         intl::locale::FUNCS,
+        intl::collator::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

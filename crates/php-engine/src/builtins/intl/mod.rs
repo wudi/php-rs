@@ -180,6 +180,7 @@ pub fn register(vm: &mut crate::vm::Vm) {
 }
 
 pub mod classes;
+pub mod collator;
 pub mod locale;
 pub mod uconverter;
 
@@ -192,6 +193,6 @@ pub use classes::clone_data;
 /// registers. The stub file declares them grouped by sub-extension, and
 /// `ext_functions` lists them in that order.
 pub fn all_funcs() -> Vec<(&'static str, crate::func::BuiltinFn)> {
-    let tables: &[&[(&str, crate::func::BuiltinFn)]] = &[FUNCS, locale::FUNCS];
+    let tables: &[&[(&str, crate::func::BuiltinFn)]] = &[FUNCS, locale::FUNCS, collator::FUNCS];
     tables.iter().flat_map(|t| t.iter().copied()).collect()
 }
