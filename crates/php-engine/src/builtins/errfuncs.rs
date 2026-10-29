@@ -513,7 +513,9 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("open_basedir", ""),
     ("disable_functions", ""),
     ("max_input_time", "-1"),
-    ("register_argc_argv", "1"),
+    // main.c:842 registers "0"; the CLI still fills $_SERVER['argv'] from
+    // SG(request_info).argc, so only the query-string path depends on it
+    ("register_argc_argv", "0"),
     ("ignore_repeated_errors", "0"),
     ("track_errors", "0"),
     ("xmlrpc_errors", "0"),

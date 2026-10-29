@@ -1283,13 +1283,12 @@ impl Vm {
             Key::from_bytes(b"REQUEST_TIME"),
             Zval::Long(now.as_secs() as i64),
         );
-        // register_argc_argv adds argv/argc to $_SERVER
-        if has(b'S')
-            && self
-                .ini
-                .get(b"register_argc_argv".as_slice())
-                .map_or(true, |v| v.as_bytes() != b"0")
-        {
+        // `php_auto_globals_create_server` (main/php_variables.c:902): the CLI
+        // SAPI always has `SG(request_info).argc`, so argv/argc land in
+        // $_SERVER whatever `register_argc_argv` says. That directive only
+        // covers the query-string derivation, which belongs to the server
+        // SAPIs.
+        if has(b'S') && argc > 0 {
             server.set(Key::from_bytes(b"argv"), argv.clone());
             server.set(Key::from_bytes(b"argc"), Zval::Long(argc));
         }
