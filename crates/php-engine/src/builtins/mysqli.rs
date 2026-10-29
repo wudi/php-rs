@@ -746,9 +746,9 @@ pub struct ResState {
     pub last_lengths: RefCell<Vec<u64>>,
     /// `type`: STORE_RESULT or USE_RESULT
     pub result_type: Cell<i64>,
-    /// the statement whose buffered rows this result shows (`get_result()`),
-    /// or `None` for a MYSQL_RES-backed one
-    pub from_stmt: RefCell<Option<Rc<StmtState>>>,
+    /// the rows a `get_result()` result carries (already decoded); a
+    /// MYSQL_RES-backed result leaves this `None`
+    pub rows: RefCell<Option<Vec<Vec<Option<Vec<u8>>>>>>,
     /// the query that produced it, for MYSQLI_REPORT_INDEX
     pub query: RefCell<Vec<u8>>,
 }
@@ -766,7 +766,7 @@ impl ResState {
             fields: RefCell::new(Vec::new()),
             last_lengths: RefCell::new(Vec::new()),
             result_type: Cell::new(STORE_RESULT),
-            from_stmt: RefCell::new(None),
+            rows: RefCell::new(None),
             query: RefCell::new(Vec::new()),
         }
     }
@@ -774,7 +774,7 @@ impl ResState {
     pub fn is_valid(&self) -> bool {
         // a `get_result()` result has no MYSQL_RES: its rows live in the
         // statement, already materialised
-        self.alive.get() && (!self.res.get().is_null() || self.from_stmt.borrow().is_some())
+        self.alive.get() && (!self.res.get().is_null() || self.rows.borrow().is_some())
     }
 
     pub fn field_count(&self) -> usize {
@@ -797,9 +797,9 @@ impl Drop for ResState {
 pub fn fetch_row_into(vm: &mut Vm, r: &ResState, fetchtype: i64) -> Option<Zval> {
     // a `get_result()` result reads the statement's buffered binary rows,
     // which are already typed
-    if let Some(s) = r.from_stmt.borrow().clone() {
+    if r.rows.borrow().is_some() {
         let raw = {
-            let rows = s.rows.borrow();
+            let rows = r.rows.borrow();
             let rows = rows.as_ref()?;
             let i = r.fetched.get() as usize;
             if i >= rows.len() {
@@ -986,6 +986,8 @@ pub struct StmtState {
     pub closed: Cell<bool>,
     /// `reset()` cleared the result set: the next `fetch` re-executes
     pub needs_reexec: Cell<bool>,
+    /// `get_result()` moved the rows to the result
+    pub transferred: Cell<bool>,
 }
 
 impl StmtState {
@@ -1011,6 +1013,7 @@ impl StmtState {
             has_bind_result: Cell::new(false),
             closed: Cell::new(false),
             needs_reexec: Cell::new(false),
+            transferred: Cell::new(false),
         }
     }
 
@@ -1265,7 +1268,7 @@ fn result_prop(vm: &mut Vm, o: &ZObj, r: &ResState, name: &[u8], quiet: bool) ->
     // `MYSQLI_GET_RESULT`: a NULL `my_res->ptr` means the resource is gone;
     // the properties whose handler is the CHECK_STATUS-only form (`lengths`,
     // `type`) report "Property access is not allowed yet" instead
-    let closed = r.res.get().is_null() && r.from_stmt.borrow().is_none();
+    let closed = r.res.get().is_null() && r.rows.borrow().is_none();
     if closed && name != b"lengths" && name != b"type" {
         if !quiet {
             throw_closed(vm, o);
@@ -3530,14 +3533,15 @@ fn stmt_get_result(vm: &mut Vm, s: &Rc<StmtState>) -> Zval {
     r.result_type.set(STORE_RESULT);
     *r.conn.borrow_mut() = s.conn.borrow().clone();
     *r.fields.borrow_mut() = s.meta.borrow().clone();
-    *r.from_stmt.borrow_mut() = Some(s.clone());
-    r.num_rows.set(
-        s.rows
-            .borrow()
-            .as_ref()
-            .map(|v| v.len() as u64)
-            .unwrap_or(0),
-    );
+    // `mysqlnd_stmt_get_result` moves the rows to the result, so the
+    // statement itself has none left
+    let rows = s.rows.borrow_mut().take().unwrap_or_default();
+    r.num_rows.set(rows.len() as u64);
+    *r.rows.borrow_mut() = Some(rows);
+    s.fetched.set(0);
+    // mysqlnd moves the rows to the result; the statement's own count is gone
+    unsafe { ffi::mysql_stmt_free_result(h) };
+    s.transferred.set(true);
     match new_result_obj(vm, r) {
         Some(o) => Zval::Obj(o),
         None => Zval::Bool(false),
@@ -3605,6 +3609,17 @@ fn mysqli_stmt_fetch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     s.clear_err();
+    // `get_result()` moved the rows away, so the statement has no result set
+    // to fetch from: mysqlnd reports "Commands out of sync"
+    if s.rows.borrow().is_none() && s.fetched.get() == 0 && s.transferred.get() {
+        s.err.borrow_mut().set(
+            2014,
+            b"HY000",
+            b"Commands out of sync; you can't run this command now",
+        );
+        report_stmt_error(vm, &s);
+        return Zval::Bool(false);
+    }
     let buffered = s.rows.borrow().is_some();
     if buffered {
         let raw = {
@@ -3767,6 +3782,7 @@ fn mysqli_stmt_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     s.status.set(Status::Valid);
+    s.transferred.set(false);
     s.id.set((unsafe { ffi::pdo_mysql_shim_stmt_id(h) }) as u64);
     *s.query.borrow_mut() = sql;
     s.param_count
@@ -5154,7 +5170,7 @@ static RESULT_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("fetch_column", mysqli_fetch_column),
     ("field_seek", mysqli_field_seek),
     ("free_result", mysqli_free_result),
-    ("getIterator", result_get_iterator),
+    ("getiterator", result_get_iterator),
 ];
 
 /// `mysqli_stmt_methods`.
