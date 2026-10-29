@@ -1859,10 +1859,13 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
         );
         // mysqlnd reports a handshake failure with SQLSTATE "HY000"
         report_error(vm, b"HY000", code, &msg);
-        // `mysqli_common_connect`: the MYSQL is freed but the MY_MYSQL stays,
-        // so the link is still INITIALIZED with a NULL `mysql`
-        unsafe { ffi::mysql_close(h) };
-        c.handle.set(std::ptr::null_mut());
+        // `mysqli_common_connect`: only the non-`real_connect` paths free the
+        // MYSQL (`mysqli_close(...DISCONNECTED)`); `real_connect` keeps it, so
+        // a second `real_connect` on the same link still finds it INITIALIZED
+        if !is_real_connect {
+            unsafe { ffi::mysql_close(h) };
+            c.handle.set(std::ptr::null_mut());
+        }
         return false;
     }
     c.handle.set(h);
