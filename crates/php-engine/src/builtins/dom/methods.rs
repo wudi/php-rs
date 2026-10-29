@@ -1252,14 +1252,16 @@ fn schema_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     }
     let flags = arg_long(a, 1) as c_int;
     let src = cstr(&source);
-    let r = unsafe {
+    let (r, errors) = document::with_validation_errors(|| unsafe {
         ffi::php_dom_shim_schema_validate(
             docp,
             src.as_ptr() as *const std::os::raw::c_char,
             is_file as c_int,
             flags,
         )
-    };
+    });
+    let fname = vm.current_function_name();
+    document::emit_parse_errors(vm, &fname, &errors);
     let _ = o;
     if r < 0 {
         let fname = vm.current_function_name();
@@ -1305,9 +1307,11 @@ fn relaxng_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
         source
     };
     let src = cstr(&content);
-    let r = unsafe {
+    let (r, errors) = document::with_validation_errors(|| unsafe {
         ffi::php_dom_shim_relaxng_validate(docp, src.as_ptr() as *const std::os::raw::c_char)
-    };
+    });
+    let fname = vm.current_function_name();
+    document::emit_parse_errors(vm, &fname, &errors);
     if r < 0 {
         let fname = vm.current_function_name();
         vm.docref_warning(&fname, b"Invalid RelaxNG");
