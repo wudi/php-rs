@@ -1167,6 +1167,15 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 );
             }
         }
+        // OnSetExceptionStringParamMaxLen (zend.c:175): only 0..=1000000 is
+        // accepted, and the value is what trace arguments truncate at
+        b"zend.exception_string_param_max_len" => {
+            let i = ini_atoi(vs.as_bytes());
+            if !(0..=1000000).contains(&i) {
+                return Zval::Bool(false);
+            }
+            vm.exception_param_max_len = i;
+        }
         // OnUpdateAutoDetectLineEndings (file.c:144): a truthy value is
         // deprecated
         b"auto_detect_line_endings" => {

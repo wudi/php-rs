@@ -348,6 +348,8 @@ pub struct Vm {
     pub in_error_handler: u32,
     /// the next user call is `set_exception_handler`'s (a top-level frame)
     pub exc_handler_call: bool,
+    /// `EG(exception_string_param_max_len)`: trace arguments truncate here
+    pub exception_param_max_len: i64,
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
     pub ini: HashMap<ZStr, ZStr>,
@@ -514,6 +516,7 @@ impl Vm {
             exception_handlers: Vec::new(),
             in_error_handler: 0,
             exc_handler_call: false,
+            exception_param_max_len: 15,
             included: HashSet::new(),
             included_order: Vec::new(),
             ini: HashMap::new(),

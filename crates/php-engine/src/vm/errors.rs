@@ -1051,9 +1051,19 @@ fn func_trace_name(f: &crate::func::Func) -> ZStr {
 pub fn trace_to_string(vm: &mut Vm, trace: &ZArray) -> String {
     let mut s: Vec<u8> = Vec::new();
     let mut num = 0;
-    for (_, fr) in trace.iter() {
-        let Zval::Arr(fr) = fr.deref() else { continue };
-        build_trace_string(vm, &mut s, &fr, num);
+    for (k, fr) in trace.iter() {
+        match fr.deref() {
+            Zval::Arr(fr) => build_trace_string(vm, &mut s, &fr, num),
+            // zend_trace_to_string: a non-array frame is skipped with a warning
+            _ => {
+                let i = match k {
+                    Key::Int(i) => *i,
+                    _ => 0,
+                };
+                vm.warn(format!("Expected array for frame {i}"));
+                continue;
+            }
+        }
         num += 1;
     }
     s.extend_from_slice(format!("#{num} {{main}}").as_bytes());
@@ -1063,9 +1073,18 @@ pub fn trace_to_string(vm: &mut Vm, trace: &ZArray) -> String {
 pub fn trace_to_bytes(vm: &mut Vm, trace: &ZArray) -> Vec<u8> {
     let mut s: Vec<u8> = Vec::new();
     let mut num = 0;
-    for (_, fr) in trace.iter() {
-        let Zval::Arr(fr) = fr.deref() else { continue };
-        build_trace_string(vm, &mut s, &fr, num);
+    for (k, fr) in trace.iter() {
+        match fr.deref() {
+            Zval::Arr(fr) => build_trace_string(vm, &mut s, &fr, num),
+            _ => {
+                let i = match k {
+                    Key::Int(i) => *i,
+                    _ => 0,
+                };
+                vm.warn(format!("Expected array for frame {i}"));
+                continue;
+            }
+        }
         num += 1;
     }
     s.extend_from_slice(format!("#{num} {{main}}").as_bytes());
@@ -1078,7 +1097,12 @@ fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &Rc<ZArray>, num: usize)
         Some(Zval::Str(f)) => {
             let line = match fr.get_str(b"line") {
                 Some(Zval::Long(l)) => *l,
-                _ => 0,
+                Some(_) => {
+                    // _build_trace_string: a non-int line still renders as 0
+                    vm.warn("Line is not an int");
+                    0
+                }
+                None => 0,
             };
             s.extend_from_slice(f);
             s.extend_from_slice(format!("({line}): ").as_bytes());
@@ -1090,26 +1114,41 @@ fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &Rc<ZArray>, num: usize)
         None => s.extend_from_slice(b"[internal function]: "),
     }
     for k in [&b"class"[..], b"type", b"function"] {
-        if let Some(v) = fr.get_str(k) {
-            // TRACE_APPEND_KEY uses smart_str_appends (%s): it stops at a NUL,
-            // which is how "class@anonymous\0file:line$0" is displayed
-            let b = vm.zval_to_bytes_silent(v);
-            s.extend_from_slice(crate::zval::prefix_nul(&b));
+        match fr.get_str(k) {
+            Some(v) => match v.deref() {
+                // TRACE_APPEND_KEY: smart_str_appends (%s) stops at a NUL,
+                // which is how "class@anonymous\0file:line$0" is displayed
+                Zval::Str(st) => s.extend_from_slice(st.c_str().as_bytes()),
+                _ => {
+                    let msg = match k {
+                        b"class" => "Value for class is not a string",
+                        b"type" => "Value for type is not a string",
+                        _ => "Value for function is not a string",
+                    };
+                    vm.warn(msg);
+                    s.extend_from_slice(b"[unknown]");
+                }
+            },
+            None => {}
         }
     }
     s.push(b'(');
-    if let Some(Zval::Arr(args)) = fr.get_str(b"args") {
-        let start = s.len();
-        for (k, v) in args.iter() {
-            if let Key::Str(name) = k {
-                s.extend_from_slice(name);
-                s.extend_from_slice(b": ");
+    match fr.get_str(b"args") {
+        Some(Zval::Arr(args)) => {
+            let start = s.len();
+            for (k, v) in args.iter() {
+                if let Key::Str(name) = k {
+                    s.extend_from_slice(name);
+                    s.extend_from_slice(b": ");
+                }
+                build_trace_arg(vm, s, &v.deref());
             }
-            build_trace_arg(vm, s, &v.deref());
+            if s.len() != start {
+                s.truncate(s.len() - 2);
+            }
         }
-        if s.len() != start {
-            s.truncate(s.len() - 2);
-        }
+        Some(_) => vm.warn("args element is not an array"),
+        None => {}
     }
     s.extend_from_slice(b")\n");
 }
@@ -1135,7 +1174,7 @@ fn build_trace_arg(vm: &Vm, s: &mut Vec<u8>, v: &Zval) {
             s.extend_from_slice(b", ");
         }
         _ => {
-            append_scalar(vm, s, v, 15);
+            append_scalar(vm, s, v, vm.exception_param_max_len as usize);
             s.extend_from_slice(b", ");
         }
     }

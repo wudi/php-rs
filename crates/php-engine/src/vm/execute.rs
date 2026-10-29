@@ -998,6 +998,12 @@ impl Vm {
                 let v = self.rd(fi, op.op1);
                 match v {
                     Zval::Obj(o) if o.ce().is_subclass_of_name(b"throwable") => self.throw(o),
+                    // `zend_throw_exception_object` (zend_exceptions.c:1029):
+                    // an object that is not a Throwable gets its own message
+                    Zval::Obj(_) => self.throw_error(
+                        "Error",
+                        "Cannot throw objects that do not implement Throwable",
+                    ),
                     _ => self.plain_error("Can only throw objects"),
                 }
             }
