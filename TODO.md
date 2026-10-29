@@ -126,6 +126,11 @@ for more than one extension.
      `errfuncs::ini_default`, `VM::new` and `DEFAULT_INCLUDE_PATH` together is a separate
      change; until then `gettext_phpinfo.phpt` (which diffs the whole dump) compares two
      *correct* outputs and fails.
+   - `mbstring.substitute_character` is declared with a NULL default in php-src
+     (`PHP_INI_ENTRY(..., NULL, ...)`, mbstring.c:943) but `errfuncs::ini_default` lists
+     `"?"`, so phpinfo prints `?` where the reference prints `no value`, and
+     `ini_get()` differs. Fixing it changes what `mb_substitute_character()` reports at
+     startup, so it belongs with that function, not here.
    - The HTML head omits the PHP/Zend logo data URIs (they are 20 KB of base64 in
      `info.h`; no test reads them).
    - `zend_version()` still returns `4.5.0-dev`; `ZEND_CORE_VERSION_INFO` in phpinfo
