@@ -348,6 +348,28 @@ impl Vm {
                 );
                 return None;
             }
+            if tc.flags & cflags::DEPRECATED != 0 {
+                // `zend_use_of_deprecated_trait` (zend_inheritance.c:3545);
+                // the message names the class that uses the trait
+                if let Some((since, message)) = deprecation_suffix(&tc.attrs) {
+                    let mut msg = format!(
+                        "Trait {} used by {} is deprecated",
+                        tc.name.to_string_lossy(),
+                        name.to_string_lossy()
+                    );
+                    if !since.is_empty() {
+                        msg.push_str(&format!(" since {since}"));
+                    }
+                    if !message.is_empty() {
+                        msg.push_str(&format!(", {message}"));
+                    }
+                    let file = decl.filename.clone();
+                    self.error_at(E::USER_DEPRECATED, &msg, file, decl.line_start);
+                    if self.exception.is_some() {
+                        return None;
+                    }
+                }
+            }
             traits.push(tc);
         }
 

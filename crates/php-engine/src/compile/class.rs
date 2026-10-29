@@ -1797,6 +1797,13 @@ impl<'e> Compiler<'e> {
         {
             flags |= cflags::ATTRIBUTE;
         }
+        // `#[\Deprecated]` on the class itself: `use`ing it as a trait warns
+        if attrs
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
+        {
+            flags |= cflags::DEPRECATED;
+        }
 
         // members
         self.class_ctx.push(ClassCtx {
