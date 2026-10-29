@@ -128,12 +128,8 @@ impl ExecutionTimer {
         }
     }
 
-    /// `zend_unset_timeout`: no deadline, and a firing nobody answered yet is
-    /// forgotten.
-    pub fn unset(&mut self) {
-        self.clear();
-    }
-
+    /// Disarm (`zend_unset_timeout`): no deadline, and a firing nobody has
+    /// answered yet is forgotten.
     fn clear(&mut self) {
         self.shared.timed_out.store(false, Ordering::Relaxed);
         self.armed = false;
