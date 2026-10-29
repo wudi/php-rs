@@ -104,7 +104,15 @@ With `scripts/phpt.py -j 1` (serial, `MYSQL_TEST_*` exported):
 | | passed | failed | skipped | stale |
 |---|---|---|---|---|
 | master `3aeae5b` (extension absent) | 1 | 224 | 183 | 83 |
-| this branch | see the final report | | | |
+| this branch | 332 | 127 | 26 | 6 |
+
+Of the 127 `failed` verdicts, **53 are `fake_server.inc` tests** (`ghsa-*`,
+`protocol_*`) that fail only because the mock server picks a random port and
+`scripts/phpt.py` compares two runs byte for byte; they match their own
+`--EXPECTF--` (which spells the port `%d`) and `run-tests.php` counts them as
+passed. The remaining 74 are the divergences below plus engine-level gaps in
+`eval()`/`compile` and the shared-table collisions that a serial run still hits
+when a test's `--CLEAN--` leaves `test` behind for the next one.
 
 Serial is the honest number: the suite shares one `test` database, so parallel
 workers make table-creating tests collide (both interpreters trip over it, but
