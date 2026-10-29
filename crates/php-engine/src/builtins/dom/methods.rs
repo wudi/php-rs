@@ -1504,6 +1504,7 @@ fn child_node_insert(vm: &mut Vm, a: &mut [Zval], before: bool) -> Zval {
             }
         }
     }
+    let dp = doc_of(&o);
     for x in nodes {
         if x.is_null() {
             continue;
@@ -1512,6 +1513,9 @@ fn child_node_insert(vm: &mut Vm, a: &mut [Zval], before: bool) -> Zval {
             unsafe { ffi::xmlAddPrevSibling(n, x) };
         } else {
             unsafe { ffi::xmlAddNextSibling(n, x) };
+        }
+        if !dp.is_null() {
+            unsafe { ffi::php_dom_shim_reconcile_ns(dp, x) };
         }
     }
     Zval::Null
@@ -1540,6 +1544,7 @@ pub fn child_node_replace_with(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
         }
     }
+    let dp = doc_of(&o);
     let mut first = true;
     for x in nodes {
         if x.is_null() {
@@ -1550,6 +1555,9 @@ pub fn child_node_replace_with(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             first = false;
         } else {
             unsafe { ffi::xmlAddNextSibling(n, x) };
+        }
+        if !dp.is_null() {
+            unsafe { ffi::php_dom_shim_reconcile_ns(dp, x) };
         }
     }
     if first {

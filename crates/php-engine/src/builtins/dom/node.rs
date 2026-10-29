@@ -102,7 +102,15 @@ pub fn class_for_node(n: *mut ffi::xmlNode, modern: bool) -> (NodeKind, &'static
             XML_DTD_NODE | XML_DOCUMENT_TYPE_NODE => {
                 (ModernKind::DocumentType, "Dom\\DocumentType")
             }
-            XML_ELEMENT_NODE => (ModernKind::Element, "Dom\\Element"),
+            XML_ELEMENT_NODE => {
+                // `dom_get_element_ce`: an element in the XHTML namespace is a
+                // Dom\HTMLElement (the reference's `php_dom_ns_is_fast` check)
+                if unsafe { ffi::php_dom_shim_ns_is_html(n) } != 0 {
+                    (ModernKind::Element, "Dom\\HTMLElement")
+                } else {
+                    (ModernKind::Element, "Dom\\Element")
+                }
+            }
             XML_ATTRIBUTE_NODE => (ModernKind::Attr, "Dom\\Attr"),
             XML_TEXT_NODE => (ModernKind::Text, "Dom\\Text"),
             XML_COMMENT_NODE => (ModernKind::Comment, "Dom\\Comment"),
