@@ -1295,7 +1295,7 @@ fn render_ini(kind: IniKind, value: &str) -> Option<String> {
 }
 
 /// `zend_ini_parse_bool` (Zend/zend_ini.c:563).
-fn ini_parse_bool(v: &str) -> bool {
+pub(crate) fn ini_parse_bool(v: &str) -> bool {
     if matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on") {
         return true;
     }
