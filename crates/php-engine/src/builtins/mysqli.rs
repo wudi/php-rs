@@ -2235,14 +2235,7 @@ fn mysqli_real_escape_string_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn query_impl(vm: &mut Vm, args: &mut [Zval], off: usize, o: &ZObj, c: &Rc<Conn>) -> Zval {
     let sql = vm.zval_to_bytes_silent(&arg(args, off));
     if sql.is_empty() {
-        let f = vm.current_function_name();
-        vm.arg_value_error(
-            if off == 0 { 1 } else { 2 },
-            &format!(
-                "{f}(): Argument #{} ($query) must not be empty",
-                if off == 0 { 2 } else { 3 }
-            ),
-        );
+        vm.arg_value_error(if off == 0 { 1 } else { 2 }, "must not be empty");
         return Zval::Null;
     }
     let mode = if has_arg(args, off + 1) {
@@ -2252,9 +2245,11 @@ fn query_impl(vm: &mut Vm, args: &mut [Zval], off: usize, o: &ZObj, c: &Rc<Conn>
     };
     if (mode & !ASYNC) != USE_RESULT && (mode & !(ASYNC | 16)) != STORE_RESULT {
         let f = vm.current_function_name();
+        // argument numbers count the method's `$this`, so the function form's
+        // `$result_mode` is #3 and the method's is #2
         vm.value_error(format!(
             "{f}(): Argument #{} ($result_mode) must be either MYSQLI_USE_RESULT or MYSQLI_STORE_RESULT with MYSQLI_ASYNC as an optional bitmask flag",
-            if off == 0 { 3 } else { 4 }
+            if off == 0 { 2 } else { 3 }
         ));
         return Zval::Null;
     }
@@ -2641,14 +2636,7 @@ fn mysqli_savepoint_stmt(vm: &mut Vm, args: &mut [Zval], keyword: &[u8]) -> Zval
     };
     let name = vm.zval_to_bytes_silent(&arg(args, begin));
     if name.is_empty() {
-        let f = vm.current_function_name();
-        vm.arg_value_error(
-            if begin == 0 { 1 } else { 2 },
-            &format!(
-                "{f}(): Argument #{} ($name) must not be empty",
-                if begin == 0 { 2 } else { 3 }
-            ),
-        );
+        vm.arg_value_error(if begin == 0 { 1 } else { 2 }, "must not be empty");
         return Zval::Null;
     }
     let mut sql = keyword.to_vec();
