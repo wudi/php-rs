@@ -17,4 +17,5 @@ path = "src/lib.rs"
 php-lexer = { path = "../php-lexer" }
 php-parser = { path = "../php-parser" }
 php-engine = { path = "../php-engine" }
+clap = { version = "4.6.7", features = ["derive"] }
 libc = "0.2"

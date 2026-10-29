@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_php-rs");
-const USAGE: &str = include_str!("../src/usage.txt");
 
 const CONFLICT: &str = "Either execute direct code, process stdin or use a file.\n";
 
@@ -316,36 +315,65 @@ fn mode_conflicts_are_reported_on_stdout() {
 }
 
 #[test]
-fn missing_argument_reports_the_option_and_prints_usage() {
-    // The program name and argument numbering follow the reference CLI.
+fn missing_argument_is_reported_by_clap() {
+    // clap owns the option scan now, so its own message and exit code 2
+    // replace `Error in argument 1, char 2: ...` plus usage and exit 1.
     check(
         run(&["-r"]),
-        USAGE,
-        "Error in argument 1, char 2: no argument for option r\n",
-        1,
+        "",
+        "error: a value is required for '-r <code>' but none was supplied\n\
+         \n\
+         For more information, try '--help'.\n",
+        2,
     );
 }
 
 #[test]
-fn unknown_option_prints_usage() {
+fn unknown_option_is_reported_by_clap() {
     check(
         run(&["-n", "-z"]),
-        USAGE,
-        "Error in argument 2, char 2: option not found z\n",
-        1,
+        "",
+        "error: unexpected argument '-z' found\n\
+         \n  \
+           tip: to pass '-z' as a value, use '-- -z'\n\
+         \n\
+         Usage: php-rs [OPTIONS] [args]...\n\
+         \n\
+         For more information, try '--help'.\n",
+        2,
     );
+    // A `-:` flag is no longer php's special ": in flags" case either.
     check(
         run(&["-n", "-n:"]),
-        USAGE,
-        "Error in argument 2, char 3: : in flags\n",
-        1,
+        "",
+        "error: unexpected argument '-:' found\n\
+         \n  \
+           tip: to pass '-:' as a value, use '-- -:'\n\
+         \n\
+         Usage: php-rs [OPTIONS] [args]...\n\
+         \n\
+         For more information, try '--help'.\n",
+        2,
     );
 }
 
 #[test]
-fn help_prints_usage_and_exits_zero() {
-    check(run(&["-h"]), USAGE, "", 0);
-    check(run(&["-n", "-r", "echo 1;", "-h"]), USAGE, "", 0);
+fn help_prints_claps_usage_and_exits_zero() {
+    // The reference's php_cli_usage() text is gone: clap's --help lists every
+    // option php-rs accepts, php-rs's own long flags included.
+    let (out, err, code) = run(&["-h"]);
+    assert_eq!(err, "");
+    assert_eq!(code, 0);
+    assert!(out.starts_with("A PHP 8.5 interpreter\n\nUsage: php-rs"), "{out}");
+    for opt in ["-r <code>", "-a", "--run <file>", "--parse-all"] {
+        assert!(out.contains(opt), "help omits {opt}: {out}");
+    }
+    check(
+        run(&["-n", "-r", "echo 1;", "-h"]),
+        &run(&["-h"]).0,
+        "",
+        0,
+    );
 }
 
 #[test]

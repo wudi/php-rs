@@ -2,6 +2,8 @@ use std::process::ExitCode;
 
 use php_lexer::tokenize_with;
 
+use php_cli::cli;
+use php_cli::direct::{self, Mode};
 use php_cli::worker;
 
 /// Escape control characters so one token is exactly one line of output.
@@ -21,188 +23,273 @@ fn escape(text: &[u8]) -> String {
 }
 
 fn main() -> ExitCode {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // `php -r <code>`: the direct-code mode owns the option scan it needs
-    // (sapi/cli/php_cli.c:738, :990); everything else falls through unchanged.
-    if let Some(code) = php_cli::direct::try_run(&args) {
-        return code;
-    }
-    // php-style leading options: -n (ignored), -d name=value, --workers N,
-    // and the built-in server's -S addr:port / -t docroot
-    let mut ini: Vec<(String, String)> = Vec::new();
-    let mut workers = 0usize;
-    let mut listen: Option<String> = None;
-    let mut docroot: Option<String> = None;
-    loop {
-        match args.first().map(|s| s.as_str()) {
-            Some("-n") => {
-                args.remove(0);
-            }
-            Some("--workers") if args.len() > 1 => {
-                workers = args[1].parse().expect("--workers takes a thread count");
-                args.drain(..2);
-            }
-            Some("-d") if args.len() > 1 => {
-                let kv = args.remove(1);
-                args.remove(0);
-                let (k, v) = kv.split_once('=').unwrap_or((kv.as_str(), "1"));
-                ini.push((k.to_string(), v.to_string()));
-            }
-            Some(s) if s.starts_with("-d") && s.len() > 2 => {
-                let kv = args.remove(0)[2..].to_string();
-                let (k, v) = kv.split_once('=').unwrap_or((kv.as_str(), "1"));
-                ini.push((k.to_string(), v.to_string()));
-            }
-            Some("-S") if args.len() > 1 => {
-                listen = Some(args.remove(1));
-                args.remove(0);
-            }
-            Some(s) if s.starts_with("-S") && s.len() > 2 => {
-                listen = Some(args.remove(0)[2..].to_string());
-            }
-            Some("-t") if args.len() > 1 => {
-                docroot = Some(args.remove(1));
-                args.remove(0);
-            }
-            Some(s) if s.starts_with("-t") && s.len() > 2 => {
-                docroot = Some(args.remove(0)[2..].to_string());
-            }
-            _ => break,
+    let (cli, matches) = cli::parse();
+    let seq = cli::sequence(&matches);
+
+    // php_cli.c's main() pre-scans for `-i`/`-v`/`-m` and exits at the first
+    // one it meets: no script runs, and later options are never applied
+    for (c, _) in &seq {
+        match c {
+            'i' => return info(),
+            'm' => return modules(),
+            'v' => return version(),
+            _ => {}
         }
     }
-    if let Some(addr) = listen {
-        return serve(&addr, docroot, args.first().cloned(), ini);
+
+    // php_cli.c's do_cli() option table: mode conflicts keep their messages
+    let scan = direct::scan(&seq);
+    if let Some(msg) = scan.param_error {
+        println!("{msg}");
+        return ExitCode::from(1);
     }
-    let new_vm = || php_cli::build_vm(&ini);
-    match args.as_slice() {
-        [flag, path] if flag == "--tokens" => match std::fs::read(path) {
-            Ok(src) => {
-                // short_open_tag=1 is PHP's built-in default (what `php -n` uses)
-                for t in tokenize_with(&src, true) {
-                    println!("{}\t{}\t{}", t.line, t.kind.name(), escape(t.text(&src)));
-                }
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("Could not open input file: {path} ({e})");
-                ExitCode::from(1)
-            }
-        },
+
+    // the built-in server: -S addr:port, -t docroot, an optional router script
+    if let Some(addr) = &cli.server {
+        return serve(addr, cli.docroot.clone(), cli.args.first().cloned(), scan.ini);
+    }
+
+    // php-rs's own modes: they run one file and are not part of php's table
+    if let Some(path) = &cli.tokens {
+        return tokens(path);
+    }
+    if let Some(first) = &cli.run {
         // each path is one request on the pool; output is printed in order
-        [flag, paths @ ..] if flag == "--run" && workers > 0 => {
-            use std::io::Write;
-            let jobs: Vec<worker::Job> = paths
-                .iter()
-                .map(|p| worker::Job {
-                    path: p.clone(),
-                    argv: vec![p.clone()],
-                    ini: ini.clone(),
-                })
+        if let Some(n) = cli.workers {
+            let files: Vec<String> = std::iter::once(first.clone())
+                .chain(cli.args.iter().cloned())
                 .collect();
-            let outcomes = worker::Pool::new(workers.min(jobs.len().max(1))).run_all(&jobs);
-            let mut status = 0;
-            let mut stdout = std::io::stdout();
-            for o in outcomes {
-                let _ = stdout.write_all(&o.output);
-                let _ = std::io::stderr().write_all(&o.stderr);
-                if status == 0 {
-                    status = o.status;
+            return run_pool(n, &files, &scan.ini);
+        }
+        let mut vm = php_cli::build_vm(&scan.ini);
+        // php_cli.c:788 consumes the `--` that separated the script; clap
+        // already did, so every remaining argument belongs to the script
+        vm.argv = std::iter::once(first.clone())
+            .chain(cli.args.iter().cloned())
+            .map(|a| php_engine::zval::ZStr::from(a.as_str()))
+            .collect();
+        return ExitCode::from(vm.run_main(first) as u8);
+    }
+    if let Some(path) = &cli.opcodes {
+        let mut vm = php_engine::Vm::new();
+        print!("{}", vm.dump_file(path));
+        return ExitCode::SUCCESS;
+    }
+    if let Some(path) = &cli.check {
+        return check(path);
+    }
+    if let Some(path) = &cli.ast {
+        return ast(path);
+    }
+    if !cli.parse_all.is_empty() {
+        return parse_all(&cli.parse_all);
+    }
+
+    if scan.interactive {
+        // php_cli.c:869 prints the banner before do_repeat, so every mode that
+        // reaches it prints one
+        print!("Interactive shell\n\n");
+        if scan.mode == Mode::Standard {
+            return direct::run_shell(&scan, &cli.args);
+        }
+    }
+    match scan.mode {
+        Mode::Direct => direct::run_direct(&scan, &cli.args),
+        // php_cli.c:1204: `-l` lints `-f <file>` and then every operand until
+        // `--`, one line each; the first failure is the exit status
+        Mode::Lint => {
+            let mut files: Vec<&String> = Vec::new();
+            if let Some(f) = &scan.script_file {
+                files.push(f);
+            }
+            files.extend(cli.args.iter().take_while(|a| *a != "--"));
+            if files.is_empty() {
+                return direct::lint(None);
+            }
+            let mut status = ExitCode::SUCCESS;
+            for f in files {
+                let code = direct::lint(Some(f));
+                if code != ExitCode::SUCCESS {
+                    status = code;
                 }
             }
-            let _ = stdout.flush();
-            ExitCode::from(status as u8)
+            status
         }
-        [flag, path, ..] if flag == "--run" => {
-            let mut vm = new_vm();
-            // `-f file -- args` consumes the `--` (php_cli.c:788)
-            let mut rest = args.get(2..).unwrap_or_default();
-            if rest.first().is_some_and(|a| a == "--") {
-                rest = &rest[1..];
-            }
-            vm.argv = std::iter::once(path)
-                .chain(rest.iter())
-                .map(|a| php_engine::zval::ZStr::from(a.as_str()))
-                .collect();
-            let status = vm.run_main(path);
-            ExitCode::from(status as u8)
+        Mode::Stdin => direct::run_stdin(&scan, &cli.args),
+        Mode::Highlight | Mode::Strip => {
+            // php-rs has no source filters; php's modes would print the file
+            eprintln!("Source highlighting and stripping are not implemented in php-rs.");
+            ExitCode::from(1)
         }
-        [flag, path] if flag == "--opcodes" => {
-            let mut vm = php_engine::Vm::new();
-            print!("{}", vm.dump_file(path));
-            ExitCode::SUCCESS
-        }
-        [path, ..] if !path.starts_with("--") => {
-            let mut vm = new_vm();
-            vm.argv = args
-                .iter()
-                .map(|a| php_engine::zval::ZStr::from(a.as_str()))
-                .collect();
-            let status = vm.run_main(path);
-            ExitCode::from(status as u8)
-        }
-        [flag, path] if flag == "--check" => match std::fs::read(path) {
-            Ok(src) => match php_parser::check(&src) {
-                Ok(()) => {
-                    println!("No syntax errors detected in {path}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    println!("Parse error: {} in {path} on line {}", e.message, e.line);
-                    ExitCode::from(255)
+        Mode::Standard => match &scan.script_file {
+            // `-f <file> [args...]`: php_cli.c:1204's `script_file` branch
+            Some(path) => run_file(path, &cli.args, &scan.ini),
+            None => match cli.args.split_first() {
+                Some((path, rest)) => run_file(path, rest, &scan.ini),
+                None => {
+                    // php reads a script from stdin here; php-rs has none, so
+                    // show the options (clap's help, exit 1 as the old usage)
+                    let _ = cli::Cli::command().print_help();
+                    ExitCode::from(1)
                 }
             },
-            Err(e) => {
-                eprintln!("Could not open input file: {path} ({e})");
-                ExitCode::from(1)
-            }
         },
-        [flag, path] if flag == "--ast" => match std::fs::read(path) {
-            Ok(src) => match php_parser::parse(&src) {
-                Ok(prog) => {
-                    println!("{prog:#?}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    println!("Parse error: {} in {path} on line {}", e.message, e.line);
-                    ExitCode::from(255)
-                }
-            },
-            Err(e) => {
-                eprintln!("Could not open input file: {path} ({e})");
-                ExitCode::from(1)
+    }
+}
+
+/// `php-rs <file> [args...]`: the default execution form.
+fn run_file(path: &str, rest: &[String], ini: &[(String, String)]) -> ExitCode {
+    let mut vm = php_cli::build_vm(ini);
+    vm.argv = std::iter::once(path.to_string())
+        .chain(rest.iter().cloned())
+        .map(|a| php_engine::zval::ZStr::from(a.as_str()))
+        .collect();
+    ExitCode::from(vm.run_main(path) as u8)
+}
+
+/// `-v`: the version, as `php_print_version` reports the CLI.
+fn version() -> ExitCode {
+    println!(
+        "PHP {} (cli) (php-rs)",
+        php_engine::builtins::constants::PHP_VERSION
+    );
+    ExitCode::SUCCESS
+}
+
+/// `-m`: `[PHP Modules]` then `[Zend Modules]`, sorted like `print_modules`.
+fn modules() -> ExitCode {
+    println!("[PHP Modules]");
+    print_module_names();
+    // php-rs has no Zend extensions (the reference with -n has OPcache)
+    println!("\n[Zend Modules]\n");
+    ExitCode::SUCCESS
+}
+
+/// `-i`: `phpinfo()`. php-rs has no phpinfo(), so this is its opening block:
+/// the version, then the module list `-m` prints.
+fn info() -> ExitCode {
+    println!(
+        "phpinfo()\nPHP Version => {}\n\n[PHP Modules]",
+        php_engine::builtins::constants::PHP_VERSION
+    );
+    print_module_names();
+    println!("\n[Zend Modules]\n");
+    ExitCode::SUCCESS
+}
+
+fn print_module_names() {
+    let mut names = php_engine::builtins::stubs::module_names().to_vec();
+    // print_modules() sorts case-insensitively
+    names.sort_by_key(|n| n.to_ascii_lowercase());
+    for name in names {
+        println!("{name}");
+    }
+}
+
+/// `php-rs --tokens <file>`: one `line<TAB>name<TAB>text` line per token.
+fn tokens(path: &str) -> ExitCode {
+    match std::fs::read(path) {
+        Ok(src) => {
+            // short_open_tag=1 is PHP's built-in default (what `php -n` uses)
+            for t in tokenize_with(&src, true) {
+                println!("{}\t{}\t{}", t.line, t.kind.name(), escape(t.text(&src)));
             }
-        },
-        [flag, paths @ ..] if flag == "--parse-all" => {
-            // parse every file; report failures (used for corpus regression runs)
-            let mut ok = 0;
-            let mut bad = 0;
-            for path in paths {
-                let r = std::panic::catch_unwind(|| {
-                    let src = std::fs::read(path).ok()?;
-                    php_parser::parse(&src).ok()
-                });
-                match r {
-                    Ok(Some(_)) => ok += 1,
-                    Ok(None) => {
-                        bad += 1;
-                        println!("FAIL {path}");
-                    }
-                    Err(_) => {
-                        bad += 1;
-                        println!("PANIC {path}");
-                    }
-                }
-            }
-            println!("accepted {ok}, rejected {bad}");
             ExitCode::SUCCESS
         }
-        _ => {
-            eprintln!(
-                "Usage: php-rs --tokens <file> | php-rs --check <file> | php-rs --ast <file> | php-rs --parse-all <files...> | php-rs --workers N --run <files...>"
-            );
+        Err(e) => {
+            eprintln!("Could not open input file: {path} ({e})");
             ExitCode::from(1)
         }
     }
+}
+
+fn run_pool(n: usize, files: &[String], ini: &[(String, String)]) -> ExitCode {
+    use std::io::Write;
+    let jobs: Vec<worker::Job> = files
+        .iter()
+        .map(|p| worker::Job {
+            path: p.clone(),
+            argv: vec![p.clone()],
+            ini: ini.to_vec(),
+        })
+        .collect();
+    let outcomes = worker::Pool::new(n.min(jobs.len().max(1))).run_all(&jobs);
+    let mut status = 0;
+    let mut stdout = std::io::stdout();
+    for o in outcomes {
+        let _ = stdout.write_all(&o.output);
+        let _ = std::io::stderr().write_all(&o.stderr);
+        if status == 0 {
+            status = o.status;
+        }
+    }
+    let _ = stdout.flush();
+    ExitCode::from(status as u8)
+}
+
+/// `php-rs --check <file>`: `php -l`'s accept/reject, one line of output.
+fn check(path: &str) -> ExitCode {
+    match std::fs::read(path) {
+        Ok(src) => match php_parser::check(&src) {
+            Ok(()) => {
+                println!("No syntax errors detected in {path}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                println!("Parse error: {} in {path} on line {}", e.message, e.line);
+                ExitCode::from(255)
+            }
+        },
+        Err(e) => {
+            eprintln!("Could not open input file: {path} ({e})");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `php-rs --ast <file>`: the parser's debug dump.
+fn ast(path: &str) -> ExitCode {
+    match std::fs::read(path) {
+        Ok(src) => match php_parser::parse(&src) {
+            Ok(prog) => {
+                println!("{prog:#?}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                println!("Parse error: {} in {path} on line {}", e.message, e.line);
+                ExitCode::from(255)
+            }
+        },
+        Err(e) => {
+            eprintln!("Could not open input file: {path} ({e})");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `php-rs --parse-all <files...>`: parse every file and report the failures.
+fn parse_all(paths: &[String]) -> ExitCode {
+    let mut ok = 0;
+    let mut bad = 0;
+    for path in paths {
+        let r = std::panic::catch_unwind(|| {
+            let src = std::fs::read(path).ok()?;
+            php_parser::parse(&src).ok()
+        });
+        match r {
+            Ok(Some(_)) => ok += 1,
+            Ok(None) => {
+                bad += 1;
+                println!("FAIL {path}");
+            }
+            Err(_) => {
+                bad += 1;
+                println!("PANIC {path}");
+            }
+        }
+    }
+    println!("accepted {ok}, rejected {bad}");
+    ExitCode::SUCCESS
 }
 
 /// `do_cli_server` (sapi/cli/php_cli_server.c:2823): bind, print the startup
@@ -243,3 +330,5 @@ fn serve(
     server.run();
     ExitCode::SUCCESS
 }
+
+use clap::CommandFactory;

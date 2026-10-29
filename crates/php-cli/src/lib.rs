@@ -1,5 +1,6 @@
 //! The pieces of the `php-rs` front end that tests link against.
 
+pub mod cli;
 pub mod direct;
 pub mod mime_types;
 pub mod server;
