@@ -951,10 +951,21 @@ impl Vm {
         }
         // __toString of the exception (user overridable). Zend unwraps a
         // by-reference return here (`zend_unwrap_reference`), so `&__toString`
-        // reaches the same string path.
+        // reaches the same string path. `zend_exception_error` calls it as a
+        // top-level function (`zend_call_known_instance_method`), so the frame
+        // has no caller: the trace shows "[internal function]" and anything it
+        // creates inside the internal Exception::__toString has no active file.
+        self.exc_handler_call = true;
+        // zend_get_executed_filename walks to the first user frame; while
+        // `__toString` runs as a top-level call that frame is the internal
+        // method itself, so Zend finds none and reports "[no active file]"
+        let saved_main = self.main_finished;
+        self.main_finished = true;
         let s = self
             .call_method_by_name(&Zval::Obj(ex.clone()), b"__tostring", Vec::new())
             .map(|v| v.unref());
+        self.main_finished = saved_main;
+        self.exc_handler_call = false;
         // A __toString that throws leaves its exception pending where Zend's
         // `zend_exception_error` returned it to the request shutdown code,
         // which reports that one as the uncaught exception instead
