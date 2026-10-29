@@ -57,6 +57,11 @@ reference in php-rs's CLI position).
         the query does not use is rejected; a query with no placeholders
         rejects any bound parameter.
         After: 126 passed / 30 failed / 10 skipped / 3 stale.
+- [x] 6. multi-rowset: a DML rowset reports zero columns, a statement's
+        destructor drains the remaining rowsets, mysqlnd's `UNKNOWN_SQLSTATE`
+        ("HY000") for handshake failures, a NULL `ATTR_INIT_COMMAND`, and a
+        stringified FLOAT under native prepares renders the double.
+        After: 129 passed / 26 failed / 10 skipped / 4 stale.
 
 Remaining failures are one of: `phpinfo()` is unimplemented (6 tests reach it
 through `MySQLPDOTest::isPDOMySQLnd()`), PHP-8.5 deprecation notices the

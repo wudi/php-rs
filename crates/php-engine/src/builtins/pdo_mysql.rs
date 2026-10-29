@@ -344,7 +344,6 @@ pub static DEPRECATED_ALIASES: &[(&str, i64)] = &[
 struct ErrInfo {
     code: u32,
     msg: Vec<u8>,
-    state: Vec<u8>,
 }
 
 /// `pdo_mysql_db_handle`.
@@ -456,11 +455,7 @@ fn record_error(sh: &MysqlDb, st: Option<&Stmt>) {
     } else {
         state
     };
-    let info = ErrInfo {
-        code,
-        msg,
-        state: state.clone(),
-    };
+    let info = ErrInfo { code, msg };
     match state_ref {
         Some(s) => *s.err.borrow_mut() = info,
         None => *sh.err.borrow_mut() = info,
@@ -901,6 +896,13 @@ fn binary_value(raw: &[u8], f: &Field, native: bool) -> Zval {
         // stringify flag is applied later, in `fetch_value`
         return bit_value(raw, f);
     }
+    // `ps_fetch_float`/`ps_fetch_double` decode the binary payload into a
+    // double regardless of `INT_AND_FLOAT_NATIVE`, so a stringified FLOAT is
+    // PHP's rendering of the double ("2.6"), not the server's text form
+    // ("2.60") that libmysql would hand back for a string binding
+    if matches!(f.ty, ty::FLOAT | ty::DOUBLE) {
+        return Zval::Double(crate::vm::ops::strtod_prefix(raw).0);
+    }
     if !native || f.flags & ffi::ZEROFILL_FLAG != 0 {
         return Zval::Str(ZStr::from_slice(raw));
     }
@@ -908,7 +910,6 @@ fn binary_value(raw: &[u8], f: &Field, native: bool) -> Zval {
         ty::TINY | ty::SHORT | ty::LONG | ty::INT24 | ty::YEAR | ty::LONGLONG => {
             text_value(raw, f, true)
         }
-        ty::FLOAT | ty::DOUBLE => Zval::Double(crate::vm::ops::strtod_prefix(raw).0),
         _ => Zval::Str(ZStr::from_slice(raw)),
     }
 }
@@ -920,6 +921,13 @@ fn opt_lval(options: Option<&ZArray>, idx: i64, def: i64) -> i64 {
         Some(v) => to_long(&v.deref()),
         None => def,
     }
+}
+
+/// `pdo_attr_strval`: like `opt_bytes`, but a present-but-NULL key yields an
+/// empty string rather than nothing.
+fn opt_strval(options: Option<&ZArray>, idx: i64) -> Option<Vec<u8>> {
+    let v = options.and_then(|o| o.get_int(idx))?;
+    Some(zval_bytes(&v.deref()).unwrap_or_default())
 }
 
 fn opt_bytes(options: Option<&ZArray>, idx: i64) -> Option<Vec<u8>> {
@@ -989,10 +997,14 @@ pub fn open(
     // the connection exists from here on, so every early return must close it
     let fail = |vm: &mut Vm, sh: &Rc<MysqlDb>| -> bool {
         record_error(sh, None);
-        let (code, msg, state) = {
+        let (code, msg) = {
             let e = sh.err.borrow();
-            (e.code, e.msg.clone(), e.state.clone())
+            (e.code, e.msg.clone())
         };
+        // mysqlnd reports every handshake failure with `UNKNOWN_SQLSTATE`
+        // ("HY000", mysqlnd_enum_n_def.h), while libmysql passes the server's
+        // own state (an access-denied error comes back as "28000")
+        let state = b"HY000".to_vec();
         if code != 0 {
             pdo::throw_pdo_exception(vm, &state, code as i64, &msg);
         } else {
@@ -1041,7 +1053,10 @@ pub fn open(
                 *sh.local_infile_directory.borrow_mut() = Some(dir);
             }
         }
-        if let Some(cmd) = opt_bytes(Some(opts), attr::INIT_COMMAND) {
+        // `pdo_attr_strval`: a NULL value still yields `""`, and
+        // `mysql_options(MYSQL_INIT_COMMAND, "")` makes the client send an
+        // empty query, which the server rejects at connect time
+        if let Some(cmd) = opt_strval(Some(opts), attr::INIT_COMMAND) {
             let c = cstring(&cmd);
             unsafe { ffi::mysql_options(h, ffi::MYSQL_INIT_COMMAND, c.as_ptr() as *const c_void) };
         }
@@ -1600,6 +1615,23 @@ impl Drop for MysqlStmtState {
             unsafe { ffi::mysql_stmt_close(s) };
             self.stmt.set(std::ptr::null_mut());
         }
+        // `pdo_mysql_stmt_dtor`: an unfinished statement consumes the rest of
+        // its result sets, so the *next* query on the connection is not
+        // rejected with 2014
+        if !self.done.get() {
+            let c = self.sh.server.get();
+            if !c.is_null() {
+                while unsafe { ffi::mysql_more_results(c) } != 0 {
+                    if unsafe { ffi::mysql_next_result(c) } != 0 {
+                        break;
+                    }
+                    let res = unsafe { ffi::mysql_store_result(c) };
+                    if !res.is_null() {
+                        unsafe { ffi::mysql_free_result(res) };
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1693,6 +1725,11 @@ impl MysqlStmtState {
         crate::builtins::pdo::set_column_count(st, n as i64);
         let meta = unsafe { ffi::mysql_stmt_result_metadata(h) };
         if meta.is_null() {
+            // a rowset with no columns (INSERT/UPDATE): the previous result
+            // set's description must not survive, or `columnCount()` would
+            // still report it
+            self.fields.borrow_mut().clear();
+            crate::builtins::pdo::set_column_count(st, 0);
             let rc = unsafe { ffi::mysql_stmt_affected_rows(h) };
             if rc != u64::MAX {
                 self.row_count.set(rc as i64);
@@ -1765,6 +1802,8 @@ impl MysqlStmtState {
         let rc = unsafe { ffi::mysql_affected_rows(h) };
         if rc != u64::MAX {
             // DML/DDL: the row count is all there is
+            self.fields.borrow_mut().clear();
+            crate::builtins::pdo::set_column_count(st, 0);
             self.row_count.set(rc as i64);
             st.row_count.set(rc as i64);
             self.next_rowset
@@ -1945,9 +1984,16 @@ impl PdoStmt for MysqlStmtState {
     }
 
     fn column_count(&self) -> i64 {
-        self.fields.borrow().len() as i64
+        // `mysql_stmt_field_count` is the *pending* result set's count, which
+        // `S->fields` mirrors only after the metadata has been read; an
+        // INSERT/UPDATE rowset therefore reports 0 even while an earlier
+        // SELECT's fields are still described
+        let h = self.stmt.get();
+        if h.is_null() {
+            return self.fields.borrow().len() as i64;
+        }
+        (unsafe { ffi::mysql_stmt_field_count(h) }) as i64
     }
-
     fn row_count(&self) -> i64 {
         self.row_count.get()
     }
@@ -2082,16 +2128,27 @@ impl PdoStmt for MysqlStmtState {
         let h = self.stmt.get();
         if !h.is_null() {
             unsafe { ffi::mysql_stmt_free_result(h) };
+            // as above: a non-zero return is either the end of the chain or an
+            // error; only an error sets the error info
             if unsafe { ffi::mysql_stmt_next_result(h) } != 0 {
-                record_error(&self.sh, Some(st));
+                if unsafe { ffi::mysql_stmt_errno(h) } != 0
+                    || unsafe { ffi::mysql_errno(self.sh.server.get()) } != 0
+                {
+                    record_error(&self.sh, Some(st));
+                }
                 self.done.set(true);
                 return Some(false);
             }
             return Some(self.after_execute(st));
         }
         let c = self.sh.server.get();
-        if unsafe { ffi::mysql_next_result(c) } != 0 {
-            record_error(&self.sh, Some(st));
+        // `mysql_next_result` returns -1 at the end of the chain and >0 on
+        // error; only 0 means "another result set is ready"
+        let nr = unsafe { ffi::mysql_next_result(c) };
+        if nr != 0 {
+            if unsafe { ffi::mysql_errno(c) } != 0 {
+                record_error(&self.sh, Some(st));
+            }
             self.done.set(true);
             return Some(false);
         }
