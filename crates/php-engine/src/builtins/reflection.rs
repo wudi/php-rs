@@ -690,6 +690,12 @@ fn rc_new_instance_without_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     }
+    // object_init_ex: the class's create_object runs, but its constructor
+    // does not, so a builtin whose ctor_error is "Cannot directly construct"
+    // still yields an uninitialized object here
+    if ce.builtin.is_some_and(|b| b.ctor_error.is_some()) {
+        return Zval::Obj(vm.instantiate_raw(&ce));
+    }
     match vm.instantiate(&ce) {
         Some(o) => Zval::Obj(o),
         None => Zval::Null,

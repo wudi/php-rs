@@ -292,7 +292,25 @@ fn forward_static_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn forward_static_call_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    call_user_func_array(vm, args)
+    // the array form applies the same called-scope rule as the variadic one
+    let cb = arg(args, 0);
+    let Zval::Arr(params) = arg(args, 1) else {
+        return Zval::Null;
+    };
+    let fi = vm.caller_frame_idx();
+    let Some(mut call) = vm.callable_to_call(fi, &cb, false) else {
+        return Zval::Null;
+    };
+    if let Some(cs) = vm.frames[fi].called_scope.clone()
+        && call
+            .func
+            .scope
+            .map(|s| cs.instance_of(&crate::class::class_by_id(s)))
+            .unwrap_or(false)
+    {
+        call.called_scope = Some(cs);
+    }
+    vm.invoke_call_named(call, &params).unwrap_or(Zval::Null)
 }
 
 fn get_defined_functions(vm: &mut Vm, _args: &mut [Zval]) -> Zval {

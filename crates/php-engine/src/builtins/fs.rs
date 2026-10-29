@@ -2642,8 +2642,9 @@ pub static DIRECTORY: super::BuiltinClass = super::BuiltinClass {
         ("rewind", dir_rewind),
     ],
     create: None,
+    // `dir_handlers.clone_obj = NULL` (dir.c): Directory cannot be cloned
     no_new: false,
-    no_clone: false,
+    no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
     ctor_error: Some("Cannot directly construct Directory, use dir() instead"),
