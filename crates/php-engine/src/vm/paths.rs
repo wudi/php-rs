@@ -517,17 +517,52 @@ impl Vm {
     }
 
     pub(crate) fn op_assign_ref(&mut self, fi: usize, op: &Op) {
-        // source reference
-        let r: ZRef = match op.op2 {
-            Operand::Cv(i) => super::make_ref(&mut self.frames[fi].slots[i as usize]),
+        // source reference (`GET_OP2_ZVAL_PTR_PTR(BP_VAR_W)`). A call result is
+        // a VAR: only a by-ref return reaches here as a reference
+        let plain: Option<Zval> = match op.op2 {
+            Operand::Cv(i) => Some(Zval::Ref(super::make_ref(
+                &mut self.frames[fi].slots[i as usize],
+            ))),
             o => match self.rd_raw(fi, o) {
-                Zval::Ref(r) => r,
-                v => ZRef::new(v),
+                Zval::Ref(r) => Some(Zval::Ref(r)),
+                v if op.ext & 1 != 0 => {
+                    // ZEND_ASSIGN_REF's ZEND_RETURNS_FUNCTION case:
+                    // zend_wrong_assign_to_variable_reference assigns by value
+                    self.notice("Only variables should be assigned by reference");
+                    if self.exception.is_some() {
+                        return;
+                    }
+                    Some(v)
+                }
+                v => Some(Zval::Ref(ZRef::new(v))),
             },
         };
-        if self.exception.is_some() {
+        let Some(src) = plain else { return };
+        // a plain source (by-value call result) assigns through the target
+        let r: Option<ZRef> = match &src {
+            Zval::Ref(r) => Some(r.clone()),
+            _ => None,
+        };
+        let Some(r) = r else {
+            match op.op1 {
+                Operand::Cv(i) => {
+                    let slot: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                    self.assign_to_slot(slot, src.clone());
+                }
+                Operand::Path => {
+                    let w = self.resolve_path(fi, FetchMode::W);
+                    match w.loc {
+                        Loc::Ptr(p) => {
+                            self.assign_to_slot(p, src.clone());
+                        }
+                        _ => return,
+                    }
+                }
+                _ => {}
+            }
+            self.set(fi, op.result, src);
             return;
-        }
+        };
         match op.op1 {
             Operand::Cv(i) => {
                 let old =

@@ -631,6 +631,267 @@ fn parse_data_source(source: &[u8], names: &[&str]) -> Vec<Option<Vec<u8>>> {
     out
 }
 
+// ---- placeholder scanning and rewriting --------------------------------------
+
+/// The mysql scanner's result: `Ok(Some(q))` is the rewritten query,
+/// `Ok(None)` means the query is already in the server's native syntax, and
+/// `Err(())` means an error was reported on the statement.
+///
+/// `pdo_mysql_scanner` (ext/pdo_mysql/mysql_sql_parser.re) differs from PDO's
+/// default scanner: it also treats `#` as a comment and backticks as quoting,
+/// a quoted string may contain backslash escapes, and an unterminated quote
+/// or comment is not a token at all (re2c's longest match), so the single byte
+/// is skipped and a `:name` after it is still a placeholder.
+pub fn mysql_parse_params(
+    vm: &mut Vm,
+    st: &Stmt,
+    sql: &[u8],
+    native_positional: bool,
+) -> Result<Option<Vec<u8>>, ()> {
+    let mut placeholders: Vec<(usize, usize)> = Vec::new();
+    scan_placeholders(sql, &mut placeholders);
+    let has_named = placeholders.iter().any(|&(p, _)| sql[p] == b':');
+    let has_positional = placeholders.iter().any(|&(p, _)| sql[p] == b'?');
+    if has_named && has_positional {
+        pdo::raise_impl_error(
+            &st.db,
+            Some(st),
+            b"HY093",
+            Some("mixed named and positional parameters"),
+        );
+        return Err(());
+    }
+    let params = st.params.borrow().clone();
+    let bound: Vec<&pdo::BoundParam> = params.iter().filter(|p| p.is_param).collect();
+    if !native_positional && !bound.is_empty() && placeholders.len() != bound.len() {
+        let all_bound = has_named
+            && placeholders.len() > bound.len()
+            && placeholders.iter().all(|&(p, l)| {
+                let name = &sql[p..p + l];
+                bound.iter().any(|b| {
+                    b.name.as_deref() == Some(name)
+                        || b.name
+                            .as_deref()
+                            .is_some_and(|n| n.len() == name.len() + 1 && n[1..] == *name)
+                })
+            });
+        if !all_bound {
+            pdo::raise_impl_error(
+                &st.db,
+                Some(st),
+                b"HY093",
+                Some("number of bound variables does not match number of tokens"),
+            );
+            return Err(());
+        }
+    }
+    if placeholders.is_empty() {
+        return Ok(None);
+    }
+    if native_positional && !has_named {
+        return Ok(None);
+    }
+    if native_positional {
+        // rewrite `:name` to `?` and record the map `register_bound_param`
+        // needs to answer a later `bindValue(':name', ...)`
+        let map: Vec<(Vec<u8>, i64)> = placeholders
+            .iter()
+            .enumerate()
+            .map(|(i, &(p, l))| (sql[p..p + l].to_vec(), i as i64))
+            .collect();
+        // one `borrow_mut` for both arms: a second one would panic
+        let mut slot = st.bound_param_map.borrow_mut();
+        match slot.as_mut() {
+            Some(m) => m.extend(map),
+            None => *slot = Some(map),
+        }
+        drop(slot);
+        return Ok(Some(rewrite_to_positional(sql, &placeholders)));
+    }
+    let mut out = Vec::with_capacity(sql.len() + 16);
+    let mut ptr = 0usize;
+    for (bindno, &(pos, len)) in placeholders.iter().enumerate() {
+        out.extend_from_slice(&sql[ptr..pos]);
+        let name = &sql[pos..pos + len];
+        let Some(p) = param_index(&params, name, bindno) else {
+            pdo::raise_impl_error(
+                &st.db,
+                Some(st),
+                b"HY093",
+                Some("parameter was not defined"),
+            );
+            return Err(());
+        };
+        let v = match &p.value {
+            Zval::Ref(r) => r.get(),
+            v => v.clone(),
+        };
+        // "assume all types are nullable": a NULL value is always sent as the
+        // NULL keyword, whatever the bound type says
+        let ptype = if v.is_null() {
+            pdo::param::NULL
+        } else {
+            p.param_type & 0xff
+        };
+        match ptype {
+            pdo::param::BOOL => out.extend_from_slice(if crate::vm::ops::truthy(&v) {
+                b"1"
+            } else {
+                b"0"
+            }),
+            pdo::param::INT => {
+                out.extend_from_slice(crate::vm::ops::to_long(&v).to_string().as_bytes())
+            }
+            pdo::param::NULL => out.extend_from_slice(b"NULL"),
+            _ => {
+                let s = match &v {
+                    Zval::Str(s) => s.as_bytes().to_vec(),
+                    Zval::Null => Vec::new(),
+                    other => match vm.to_zstr(other) {
+                        Some(s) => s.as_bytes().to_vec(),
+                        None => return Err(()),
+                    },
+                };
+                let Some(d) = st.db.driver() else {
+                    return Err(());
+                };
+                let Some(q) = d.quote(vm, &s, p.param_type) else {
+                    return Err(());
+                };
+                out.extend_from_slice(&q);
+            }
+        }
+        ptr = pos + len;
+    }
+    out.extend_from_slice(&sql[ptr..]);
+    Ok(Some(out))
+}
+
+/// `zend_hash_str_find_ptr(params, name)` / `zend_hash_index_find_ptr`.
+fn param_index<'a>(
+    params: &'a [pdo::BoundParam],
+    name: &[u8],
+    bindno: usize,
+) -> Option<&'a pdo::BoundParam> {
+    if name[0] == b':' {
+        params.iter().find(|b| {
+            b.name.as_deref() == Some(name)
+                || b.name
+                    .as_deref()
+                    .is_some_and(|n| n.len() == name.len() + 1 && n[1..] == *name)
+        })
+    } else {
+        params.iter().find(|b| b.paramno == bindno as i64)
+    }
+}
+
+/// The `:name` → `?` rewrite (`pdo_parse_params`'s final branch).
+fn rewrite_to_positional(sql: &[u8], placeholders: &[(usize, usize)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sql.len());
+    let mut ptr = 0;
+    for &(pos, len) in placeholders {
+        out.extend_from_slice(&sql[ptr..pos]);
+        out.push(b'?');
+        ptr = pos + len;
+    }
+    out.extend_from_slice(&sql[ptr..]);
+    out
+}
+
+/// The mysql scanner's token rules, with re2c's longest match: an unterminated
+/// quote is not a string, so the byte is skipped and scanning resumes inside.
+fn scan_placeholders(sql: &[u8], out: &mut Vec<(usize, usize)>) {
+    let n = sql.len();
+    let mut i = 0;
+    while i < n {
+        match sql[i] {
+            b'\'' | b'"' => {
+                let q = sql[i];
+                let mut j = i + 1;
+                let mut end = None;
+                while j < n {
+                    if sql[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if sql[j] == q {
+                        if j + 1 < n && sql[j + 1] == q {
+                            j += 2;
+                            continue;
+                        }
+                        end = Some(j + 1);
+                        break;
+                    }
+                    j += 1;
+                }
+                i = end.unwrap_or(i + 1);
+            }
+            b'`' => {
+                let mut j = i + 1;
+                let mut end = None;
+                while j < n {
+                    if sql[j] == b'`' {
+                        if j + 1 < n && sql[j + 1] == b'`' {
+                            j += 2;
+                            continue;
+                        }
+                        end = Some(j + 1);
+                        break;
+                    }
+                    j += 1;
+                }
+                i = end.unwrap_or(i + 1);
+            }
+            b'/' if sql.get(i + 1) == Some(&b'*') => {
+                match sql[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map(|p| i + 2 + p + 2)
+                {
+                    Some(end) => i = end,
+                    None => i += 1,
+                }
+            }
+            b'-' if sql.get(i + 1) == Some(&b'-')
+                && matches!(sql.get(i + 2), Some(b' ' | b'\t' | 0x0b | 0x0c | b'\r')) =>
+            {
+                while i < n && sql[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                while i < n && sql[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b':' => {
+                let start = i;
+                i += 1;
+                if sql.get(i) == Some(&b':') {
+                    i += 1;
+                    continue;
+                }
+                while i < n && (sql[i].is_ascii_alphanumeric() || sql[i] == b'_') {
+                    i += 1;
+                }
+                if i > start + 1 {
+                    out.push((start, i - start));
+                }
+            }
+            b'?' => {
+                let start = i;
+                while i < n && sql[i] == b'?' {
+                    i += 1;
+                }
+                if i - start == 1 {
+                    out.push((start, 1));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
 // ---- text/binary protocol value conversion -----------------------------------
 
 /// `php_mysqlnd_rowp_read_text_protocol` (mysqlnd_wireprotocol.c:1637) with
@@ -1337,7 +1598,7 @@ impl PdoDriver for MysqlDriver {
             state.emulated.set(true);
             return true;
         }
-        let nsql = match super::pdo::parse_params(_vm, st, sql, true) {
+        let nsql = match mysql_parse_params(_vm, st, sql, true) {
             Ok(q) => q,
             Err(()) => {
                 // `mysql_handle_preparer`: the parse error already reported on
@@ -1575,6 +1836,24 @@ impl PdoDriver for MysqlDriver {
         } else {
             None
         }
+    }
+
+    fn fill_error_info(&self, st: Option<&Stmt>, info: &mut ZArray) -> bool {
+        // `pdo_mysql_fetch_error_func`: `S->einfo` when there is a statement,
+        // else `H->einfo` — the two are kept apart
+        let from_stmt = st
+            .and_then(stmt_state)
+            .filter(|s| s.err.borrow().code != 0)
+            .map(|s| {
+                let e = s.err.borrow();
+                (e.code as i64, e.msg.clone())
+            });
+        let Some((code, msg)) = from_stmt.or_else(|| self.fetch_err()) else {
+            return false;
+        };
+        info.push(Zval::Long(code));
+        info.push(Zval::Str(ZStr::new(msg)));
+        true
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1833,7 +2112,8 @@ impl MysqlStmtState {
     /// `pdo_mysql_stmt_execute`'s emulated (text-protocol) path: expand the
     /// placeholders, `mysql_real_query`, then take the result set.
     fn execute_emulated(&self, vm: &mut Vm, st: &Stmt) -> bool {
-        let sql = match super::pdo::parse_params(vm, st, &self.query.borrow(), false) {
+        let query = self.query.borrow().clone();
+        let sql = match mysql_parse_params(vm, st, &query, false) {
             Ok(Some(q)) => q,
             Ok(None) => self.query.borrow().clone(),
             Err(()) => {
@@ -2049,6 +2329,22 @@ impl PdoStmt for MysqlStmtState {
         Some(ZStr::new(f.name.clone()))
     }
 
+    fn describe_maxlen(&self, col: usize) -> i64 {
+        // `pdo_mysql_stmt_describe`: `cols[i].maxlen = S->fields[i].length`
+        self.fields
+            .borrow()
+            .get(col)
+            .map_or(-1, |f| f.length as i64)
+    }
+
+    fn describe_precision(&self, col: usize) -> i64 {
+        // `cols[i].precision = S->fields[i].decimals`
+        self.fields
+            .borrow()
+            .get(col)
+            .map_or(0, |f| f.decimals as i64)
+    }
+
     fn column_count(&self) -> i64 {
         // `mysql_stmt_field_count` is the *pending* result set's count, which
         // `S->fields` mirrors only after the metadata has been read; an
@@ -2064,31 +2360,35 @@ impl PdoStmt for MysqlStmtState {
         self.row_count.get()
     }
 
-    fn close_cursor(&self, st: &Stmt) -> bool {
-        // `pdo_mysql_stmt_cursor_closer`: a *failed* `mysql_next_result` is
-        // reported, so the caller returns false with the statement's error
-        self.done.set(true);
-        self.free_result();
-        let h = self.stmt.get();
-        if !h.is_null() {
-            unsafe { ffi::mysql_stmt_free_result(h) };
-        }
-        let c = self.sh.server.get();
-        if !c.is_null() {
-            while unsafe { ffi::mysql_more_results(c) } != 0 {
-                if unsafe { ffi::mysql_next_result(c) } != 0 {
-                    record_error(&self.sh, Some(st));
-                    return false;
-                }
-                let res = unsafe { ffi::mysql_store_result(c) };
-                if !res.is_null() {
-                    unsafe { ffi::mysql_free_result(res) };
-                }
-            }
-        }
+    fn close_cursor(&self) {
+        self.close_cursor_checked_inner(None);
+    }
+
+    fn close_cursor_checked(&self, st: &Stmt) -> bool {
+        self.close_cursor_checked_inner(Some(st))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn owns_err(&self) -> bool {
         true
     }
 
+    fn fetch_err(&self) -> Option<(i64, Vec<u8>)> {
+        // `S->einfo`: set by the last statement-level error, which survives a
+        // later connection-level one
+        let e = self.err.borrow();
+        if e.code != 0 {
+            Some((e.code as i64, e.msg.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// `pdo_mysql_stmt_cursor_closer`: a *failed* `mysql_next_result` is
+    /// reported, so the caller returns false with the statement's error.
     fn column_meta(&self, _vm: &mut Vm, st: &Stmt, col: usize) -> Option<ZArray> {
         let has_result = self.bind.borrow().is_some() || self.result.borrow().is_some();
         if !has_result || col >= self.fields.borrow().len() {
@@ -2191,7 +2491,11 @@ impl PdoStmt for MysqlStmtState {
         true
     }
 
-    fn next_rowset(&self, _vm: &mut Vm, st: &Stmt) -> Option<bool> {
+    fn has_next_rowset(&self) -> bool {
+        true
+    }
+
+    fn next_rowset(&self, _vm: &mut Vm, st: &Stmt) -> bool {
         // `pdo_mysql_stmt_next_rowset`
         self.free_result();
         let h = self.stmt.get();
@@ -2206,9 +2510,9 @@ impl PdoStmt for MysqlStmtState {
                     record_error(&self.sh, Some(st));
                 }
                 self.done.set(true);
-                return Some(false);
+                return false;
             }
-            return Some(self.after_execute(st));
+            return self.after_execute(st);
         }
         let c = self.sh.server.get();
         // `mysql_next_result` returns -1 at the end of the chain and >0 on
@@ -2219,28 +2523,36 @@ impl PdoStmt for MysqlStmtState {
                 record_error(&self.sh, Some(st));
             }
             self.done.set(true);
-            return Some(false);
+            return false;
         }
-        Some(self.fill_from_result(st))
+        self.fill_from_result(st)
     }
+}
 
-    fn fetch_err(&self) -> Option<(i64, Vec<u8>)> {
-        // `S->einfo`: set by the last statement-level error, which survives a
-        // later connection-level one
-        let e = self.err.borrow();
-        if e.code != 0 {
-            Some((e.code as i64, e.msg.clone()))
-        } else {
-            None
+impl MysqlStmtState {
+    fn close_cursor_checked_inner(&self, st: Option<&Stmt>) -> bool {
+        self.done.set(true);
+        self.free_result();
+        let h = self.stmt.get();
+        if !h.is_null() {
+            unsafe { ffi::mysql_stmt_free_result(h) };
         }
-    }
-
-    fn owns_err(&self) -> bool {
+        let c = self.sh.server.get();
+        if !c.is_null() {
+            while unsafe { ffi::mysql_more_results(c) } != 0 {
+                if unsafe { ffi::mysql_next_result(c) } != 0 {
+                    if let Some(st) = st {
+                        record_error(&self.sh, Some(st));
+                    }
+                    return false;
+                }
+                let res = unsafe { ffi::mysql_store_result(c) };
+                if !res.is_null() {
+                    unsafe { ffi::mysql_free_result(res) };
+                }
+            }
+        }
         true
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 

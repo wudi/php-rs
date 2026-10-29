@@ -107,3 +107,27 @@ reaches it). The rest:
 The two `stale` verdicts are the reference disagreeing with its own tests:
 `pdo_mysql___construct` (libmysql's socket error text vs mysqlnd's) and
 `pdo_mysql_stmt_nextrowset_columncount`.
+
+## Merge onto master (5710b62)
+
+Master's pdo.rs refactor landed dblib and pgsql, replacing the driver
+dispatch with one generic table and moving the emulated-prepare rewriter to
+`placeholder_mode()` + `parse_params`. The conflict resolution:
+
+- `pdo.rs` takes master's structure throughout. mysql is one extra arm in
+  `create_driver_specific`'s match, in the `called_specific` driver list, and
+  in `construct_driver`'s `OpenFn` table. `getAvailableDrivers()` lists dblib,
+  mysql, pgsql, sqlite.
+- `PdoStmt` gained `owns_err`/`fetch_err` (default off) and
+  `close_cursor_checked` (default forwards to `close_cursor`), so mysql's
+  per-statement `S->einfo` and closeCursor's failure report fit without
+  touching the other drivers.
+- mysql's scanner and `:name` rewrite live in `pdo_mysql.rs` as
+  `mysql_parse_params`, the same shape pgsql uses for its `build_plan`.
+- `stub_consts.rs` was regenerated, not merged: it now carries dblib, mysql,
+  pgsql and the sqlite entries (362 class constants).
+- `ext_pdo_pdo_dbh.stub.php` keeps master's DBLIB block and this branch's
+  MYSQL block.
+
+Measured after the merge: ext/pdo_mysql 138 passed / 16 failed / 10 skipped /
+5 stale; ext/pdo + ext/pdo_sqlite 88 / 0 / 133 / 3; tests/run.sh 554 / 0.

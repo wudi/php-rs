@@ -134,6 +134,24 @@ differing line of reference vs php-rs output):
 python3 -I scripts/phpt.py -j 1 -v the.phpt   # STALE = the test is wrong
 ```
 
+## Tests that never terminate
+
+`max_execution_time` is not implemented (TODO.md item 12), so any test that
+relies on it to stop an infinite loop runs forever. `tests/lang/045.phpt` is
+the known one: its shutdown function loops behind `hard_timeout=1`.
+
+This matters because **php-src's `run-tests.php` only kills the wrapper it
+thinks it owns**, leaving a `php-rs -f 045.php` burning a core. Twelve of them
+accumulated on 2026-10-29 and pushed load average past 250. Always:
+
+```bash
+timeout 300 php-rs run-tests.php --set-timeout 10 -P tests/lang/
+pkill -f 'tests/lang/045.php'      # afterwards, unconditionally
+```
+
+and never hand-run an extracted `.php` from such a test without `timeout 5`.
+`scripts/phpt.py` already kills its children on timeout, so it is safe.
+
 ## Adding behavior
 
 - One focused differential case per behavior under `tests/cases/<area>/`. No

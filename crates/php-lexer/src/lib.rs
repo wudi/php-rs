@@ -43,6 +43,9 @@ pub struct Lexer<'a> {
     line: u32,
     state: State,
     stack: Vec<State>,
+    /// `(opening char, line)` for `report_bad_nesting` (zend_language_scanner.l:1253)
+    nest: Vec<(u8, u32)>,
+    at_eof_checked: bool,
     heredocs: Vec<HeredocLabel>,
     short_tags: bool,
     pub errors: Vec<LexError>,
@@ -118,6 +121,8 @@ impl<'a> Lexer<'a> {
             line: 1,
             state: State::Initial,
             stack: Vec::new(),
+            nest: Vec::new(),
+            at_eof_checked: false,
             heredocs: Vec::new(),
             short_tags: false,
             errors: Vec::new(),
@@ -152,6 +157,51 @@ impl<'a> Lexer<'a> {
         });
     }
 
+    /// `report_bad_nesting` (zend_language_scanner.l:1253): `closing` is 0 at
+    /// end of file.
+    fn bad_nesting(&mut self, opening: u8, opening_line: u32, closing: u8) {
+        let mut m = format!("Unclosed '{opening_char}'", opening_char = opening as char);
+        if opening_line != self.line {
+            m.push_str(&format!(" on line {opening_line}"));
+        }
+        if closing != 0 {
+            m.push_str(&format!(" does not match '{}'", closing as char));
+        }
+        self.error(&m);
+    }
+
+    /// `enter_nesting`: only `(`, `[`, `{` and the `#[` attribute push.
+    fn enter_nesting(&mut self, opening: u8) {
+        self.nest.push((opening, self.line));
+    }
+
+    /// `exit_nesting`: an empty stack is "Unmatched", a mismatched top is a
+    /// nesting error; both make the token the parse fails on.
+    fn exit_nesting(&mut self, closing: u8) -> bool {
+        let Some(&(opening, line)) = self.nest.last() else {
+            let msg = format!("Unmatched '{}'", closing as char);
+            self.error(&msg);
+            return false;
+        };
+        let matches = matches!(
+            (opening, closing),
+            (b'{', b'}') | (b'[', b']') | (b'(', b')')
+        );
+        if !matches {
+            self.bad_nesting(opening, line, closing);
+            return false;
+        }
+        self.nest.pop();
+        true
+    }
+
+    /// `check_nesting_at_end`.
+    fn check_nesting_at_end(&mut self) {
+        if let Some(&(opening, line)) = self.nest.last() {
+            self.bad_nesting(opening, line, 0);
+        }
+    }
+
     fn push_state(&mut self, s: State) {
         self.stack.push(self.state);
         self.state = s;
@@ -175,6 +225,11 @@ impl<'a> Lexer<'a> {
 
     pub fn next_token(&mut self) -> Option<Token> {
         if self.pos >= self.src.len() {
+            // Zend's end token runs check_nesting_at_end (zend_language_scanner.l:1351)
+            if !self.at_eof_checked {
+                self.at_eof_checked = true;
+                self.check_nesting_at_end();
+            }
             return None;
         }
         let start = self.pos;
@@ -324,7 +379,11 @@ impl<'a> Lexer<'a> {
                 }
                 Some((T::Whitespace, p))
             }
-            b'#' if c1 == b'[' => ok(T::Attribute, 2),
+            b'#' if c1 == b'[' => {
+                // zend_language_scanner.l:1422: `#[` enters a nesting level
+                self.enter_nesting(b'[');
+                ok(T::Attribute, 2)
+            }
             b'#' => Some(self.line_comment(start)),
             b'/' if c1 == b'/' => Some(self.line_comment(start)),
             b'/' if c1 == b'*' => Some(self.block_comment(start)),
@@ -410,22 +469,33 @@ impl<'a> Lexer<'a> {
             }
             b'(' => match self.cast(start) {
                 Some(r) => Some(r),
-                None => ok(T::Char(b'('), 1),
+                None => {
+                    self.enter_nesting(b'(');
+                    ok(T::Char(b'('), 1)
+                }
             },
             b'{' => {
                 self.push_state(State::InScripting);
+                self.enter_nesting(b'{');
                 ok(T::Char(b'{'), 1)
             }
             b'}' => {
                 if !self.stack.is_empty() {
                     self.pop_state();
                 }
+                self.exit_nesting(b'}');
                 ok(T::Char(b'}'), 1)
             }
-            b';' | b':' | b',' | b'.' | b'|' | b'^' | b'+' | b'-' | b'/' | b'*' | b'=' | b'%'
-            | b'!' | b'~' | b'$' | b'<' | b'>' | b'?' | b'@' | b'[' | b']' | b')' => {
+            b'[' => {
+                self.enter_nesting(b'[');
+                ok(T::Char(b'['), 1)
+            }
+            b']' | b')' => {
+                self.exit_nesting(c);
                 ok(T::Char(c), 1)
             }
+            b';' | b':' | b',' | b'.' | b'|' | b'^' | b'+' | b'-' | b'/' | b'*' | b'=' | b'%'
+            | b'!' | b'~' | b'$' | b'<' | b'>' | b'?' | b'@' => ok(T::Char(c), 1),
             _ => ok(T::BadCharacter, 1),
         }
     }
@@ -726,10 +796,12 @@ impl<'a> Lexer<'a> {
         }
         if c == b'$' && self.at(start + 1) == b'{' {
             self.push_state(State::LookingForVarname);
+            self.enter_nesting(b'{');
             return Some((T::DollarOpenCurlyBraces, start + 2));
         }
         if c == b'{' && self.at(start + 1) == b'$' {
             self.push_state(State::InScripting);
+            self.enter_nesting(b'{');
             return Some((T::CurlyOpen, start + 1));
         }
         None

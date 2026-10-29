@@ -228,58 +228,6 @@ fn lexeme_span(l: &DefaultLexeme<u32>) -> lrpar::Span {
     l.span()
 }
 
-fn delimiter_error(src: &[u8], short_tags: bool) -> Option<ParseError> {
-    let mut opens: Vec<(u8, u32)> = Vec::new();
-    for t in php_lexer::tokenize_with(src, short_tags) {
-        let K::Char(c) = t.kind else { continue };
-        match c {
-            b'(' | b'[' | b'{' => opens.push((c, t.line)),
-            b')' | b']' | b'}' => {
-                let expected = match c {
-                    b')' => b'(',
-                    b']' => b'[',
-                    _ => b'{',
-                };
-                let Some(&(open, line)) = opens.last() else {
-                    return Some(ParseError {
-                        line: t.line,
-                        message: format!("Unmatched '{}'", c as char),
-                    });
-                };
-                if open == expected {
-                    opens.pop();
-                } else {
-                    let at = if line == t.line {
-                        String::new()
-                    } else {
-                        format!(" on line {line}")
-                    };
-                    return Some(ParseError {
-                        line: t.line,
-                        message: format!(
-                            "Unclosed '{}'{} does not match '{}'",
-                            open as char, at, c as char
-                        ),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    opens.last().map(|&(open, line)| {
-        let last_line = 1 + src.iter().filter(|&&b| b == b'\n').count() as u32;
-        let at = if line == last_line {
-            String::new()
-        } else {
-            format!(" on line {line}")
-        };
-        ParseError {
-            line: last_line,
-            message: format!("Unclosed '{}'{}", open as char, at),
-        }
-    })
-}
-
 fn parse_tree(
     src: &[u8],
     short_tags: bool,
@@ -296,16 +244,23 @@ fn parse_tree(
         LRNonStreamingLexer::new(&text, lexemes.into_iter().map(Ok).collect(), nl);
     let (tree, errs) = zend_y::parse(&lexer);
     // a scanner error raised before the token the parser gave up on is the
-    // error Zend reports (the scanner's T_ERROR token fails the parse there)
-    let fail_start = match errs.first() {
+    // error Zend reports (the scanner's T_ERROR token fails the parse there).
+    // A nesting error at end of input is raised while scanning past the last
+    // token, so it wins whenever the parser also failed at end of input.
+    let parse_fail = match errs.first() {
         None => None,
-        Some(lrpar::LexParseError::ParseError(p)) => Some(p.lexeme().span().start()),
-        Some(lrpar::LexParseError::LexError(_)) => Some(0),
+        Some(lrpar::LexParseError::ParseError(p)) => {
+            let l = p.lexeme();
+            let tok = l.tok_id();
+            let at_eof = l.span().start() >= src.len() || !ids.values().any(|v| *v == tok);
+            Some((l.span().start(), at_eof))
+        }
+        Some(lrpar::LexParseError::LexError(_)) => Some((0, false)),
     };
-    if let Some(e) = lex_errors
-        .iter()
-        .find(|e| fail_start.is_none_or(|s| e.offset <= s))
-    {
+    if let Some(e) = lex_errors.iter().find(|e| match parse_fail {
+        None => true,
+        Some((start, at_eof)) => e.offset <= start || at_eof,
+    }) {
         return Err(ParseError {
             line: e.line,
             message: e.message.clone(),
@@ -344,9 +299,6 @@ fn parse_tree(
             } else {
                 &src[start..(start + len).min(src.len())]
             };
-            if let Some(err) = delimiter_error(src, short_tags) {
-                return Err(err);
-            }
             let message = format!(
                 "syntax error, unexpected {}",
                 zend_err::unexpected(&name, text, at_eof)

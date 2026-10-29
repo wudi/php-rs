@@ -257,10 +257,11 @@ impl<'e> Compiler<'e> {
             StmtKind::Foreach {
                 subject,
                 key,
+                key_by_ref,
                 value,
                 by_ref,
                 body,
-            } => self.compile_foreach(subject, key.as_ref(), value, *by_ref, body),
+            } => self.compile_foreach(subject, key.as_ref(), *key_by_ref, value, *by_ref, body),
             StmtKind::Switch(subject, cases) => self.compile_switch(subject, cases, s.line),
             StmtKind::Break(n) => self.compile_break_continue(true, n.as_ref(), s.line),
             StmtKind::Continue(n) => self.compile_break_continue(false, n.as_ref(), s.line),
@@ -735,10 +736,14 @@ impl<'e> Compiler<'e> {
         &mut self,
         subject: &Expr,
         key: Option<&Expr>,
+        key_by_ref: bool,
         value: &Expr,
         by_ref: bool,
         body: &[Stmt],
     ) -> CResult<()> {
+        if key_by_ref {
+            return err("Key element cannot be a reference", self.line);
+        }
         if let Some(k) = key {
             if matches!(k.kind, ExprKind::Array(..)) {
                 return err("Cannot use list as key element", k.line);

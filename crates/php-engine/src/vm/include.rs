@@ -660,11 +660,17 @@ impl Vm {
             let path = match resolved {
                 Some(p) => p,
                 None => {
-                    let mut m = format!("{fname_str}(").into_bytes();
-                    m.extend_from_slice(&arg);
-                    m.extend_from_slice(b"): Failed to open stream: No such file or directory");
+                    // php_stream_display_wrapper_errors: the docref origin is
+                    // `include(<file>)` and the buffer is the caption alone
+                    let origin = format!("{fname_str}({})", String::from_utf8_lossy(&arg));
                     let (f, l) = self.current_location();
-                    self.error_at_bytes(E::WARNING, &m, f.clone(), l);
+                    self.docref_error_at(
+                        E::WARNING,
+                        &origin,
+                        b"Failed to open stream: No such file or directory",
+                        f.clone(),
+                        l,
+                    );
                     if kind >= 3 {
                         let mut m = b"Failed opening required '".to_vec();
                         m.extend_from_slice(&arg);
@@ -673,12 +679,13 @@ impl Vm {
                         m.extend_from_slice(b"')");
                         self.throw_error_bytes("Error", &m);
                     } else {
-                        let mut m = format!("{fname_str}(): Failed opening '").into_bytes();
+                        let mut m = format!("Failed opening '").into_bytes();
                         m.extend_from_slice(&arg);
                         m.extend_from_slice(b"' for inclusion (include_path='");
                         m.extend_from_slice(&self.include_path.clone());
                         m.extend_from_slice(b"')");
-                        self.error_at_bytes(E::WARNING, &m, f, l);
+                        let origin = format!("{fname_str}()");
+                        self.docref_error_at(E::WARNING, &origin, &m, f, l);
                         self.set(fi, op.result, Zval::Bool(false));
                     }
                     return;

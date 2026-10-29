@@ -782,13 +782,13 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
         b"foreach" => {
             // T_FOREACH '(' expr T_AS foreach_variable [T_DOUBLE_ARROW foreach_variable] ')' foreach_statement
             let subject = expr_node(ctx, &c[2]);
-            let (key, value, by_ref) = if c.len() == 9 {
-                let (k, _) = foreach_variable(ctx, &c[4]);
+            let (key, key_by_ref, value, by_ref) = if c.len() == 9 {
+                let (k, kr) = foreach_variable(ctx, &c[4]);
                 let (v, vr) = foreach_variable(ctx, &c[6]);
-                (Some(k), v, vr)
+                (Some(k), kr, v, vr)
             } else {
                 let (v, vr) = foreach_variable(ctx, &c[4]);
-                (None, v, vr)
+                (None, false, v, vr)
             };
             let body = loop_body(
                 ctx,
@@ -799,6 +799,7 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
             StmtKind::Foreach {
                 subject,
                 key,
+                key_by_ref,
                 value,
                 by_ref,
                 body,
@@ -3122,15 +3123,10 @@ fn function_call(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         let callee = expr(ExprKind::Name(name), line);
         return make_call(callee, args, line);
     }
-    // T_READONLY argument_list
+    // T_READONLY argument_list: Zend builds a *string* callee, so the lookup
+    // is global and never namespace-resolved (zend_language_parser.y:1448)
     if ctx.is_kw(&c[0], "readonly") && c.len() == 2 {
-        let callee = expr(
-            ExprKind::Const(Name {
-                kind: NameKind::Unqualified,
-                text: b"readonly".to_vec(),
-            }),
-            line,
-        );
+        let callee = expr(ExprKind::Str(b"readonly".to_vec()), line);
         return make_call(callee, args, line);
     }
     // class_name '::' member_name argument_list
@@ -3150,14 +3146,11 @@ fn function_call(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 }
 
 fn make_call(callee: Expr, args: Option<Vec<Arg>>, line: u32) -> Expr {
-    let kind = match callee.kind {
-        ExprKind::Prop(o, m) => ExprKind::MethodCall(o, m, args),
-        ExprKind::NullsafeProp(o, m) => ExprKind::NullsafeMethodCall(o, m, args),
-        ExprKind::ClassConst(c, m) => ExprKind::StaticCall(c, m, args),
-        ExprKind::StaticProp(c, p) => ExprKind::StaticCall(c, MemberName::Expr(p), args),
-        other => ExprKind::Call(Box::new(Expr { kind: other, line }), args),
-    };
-    expr(kind, line)
+    // `callable_expr argument_list` is always a dynamic call (ZEND_AST_CALL):
+    // `$o->m()` and `Foo::m()` have their own grammar rules, so a member access
+    // reaching here came from `(...)` or a variable and must not become one
+    // (zend_compile_call / zend_compile_dynamic_call).
+    expr(ExprKind::Call(Box::new(callee), args), line)
 }
 
 fn member_name(ctx: &Ctx, n: &PNode) -> MemberName {

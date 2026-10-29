@@ -47,6 +47,8 @@ fn module_of(path: &Path) -> String {
         Some("spl") => "SPL".into(),
         // ext/pdo_sqlite is its own module, not part of pdo
         _ if base.starts_with("ext_pdo_sqlite") => "pdo_sqlite".into(),
+        _ if base.starts_with("ext_pdo_dblib") => "pdo_dblib".into(),
+        _ if base.starts_with("ext_pdo_pgsql") => "pdo_pgsql".into(),
         Some("pdo") => "PDO".into(),
         Some(m) => m.to_string(),
         None => "Core".into(),
@@ -699,4 +701,28 @@ fn main() {
 
     println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gd/lib");
     println!("cargo:rustc-link-lib=gd");
+
+    // ext/pdo_dblib is FreeTDS's DB-lib, the same dylib the reference PHP links
+    // (`otool -L /opt/homebrew/bin/php | grep sybdb`). No crate wrapper exists,
+    // so the declarations live in builtins/pdo_dblib.rs.
+    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/freetds/lib");
+    println!("cargo:rustc-link-lib=sybdb");
+
+    // ext/pdo_pgsql: the same libpq the reference PHP links (5.18), not the
+    // SDK's. shortcut: only /opt/homebrew is checked; set PQ_LIB_DIR for any
+    // other install.
+    let pq_lib = std::env::var("PQ_LIB_DIR")
+        .ok()
+        .filter(|p| Path::new(p).join("libpq.5.dylib").exists())
+        .or_else(|| {
+            let brew = "/opt/homebrew/opt/libpq/lib";
+            Path::new(brew)
+                .join("libpq.5.dylib")
+                .exists()
+                .then(|| brew.to_string())
+        });
+    if let Some(dir) = pq_lib {
+        println!("cargo:rustc-link-search=native={dir}");
+    }
+    println!("cargo:rustc-link-lib=pq");
 }

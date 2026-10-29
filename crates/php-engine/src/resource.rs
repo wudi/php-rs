@@ -53,6 +53,9 @@ pub enum StreamData {
     /// `php_stream_sqlite3_ops` (ext/sqlite3/sqlite3.c): a blob handle from
     /// SQLite3::openBlob().
     SqliteBlob(Box<crate::builtins::sqlite3::BlobStream>),
+    /// `pdo_pgsql_lob_stream_ops` (ext/pdo_pgsql/pgsql_driver.c): a large
+    /// object handle from Pdo\Pgsql::lobOpen() or an OID-bound column.
+    PgsqlLob(Box<crate::builtins::pdo_pgsql::LobStream>),
 }
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
@@ -140,6 +143,7 @@ impl StreamData {
                 Ok(new)
             }
             StreamData::SqliteBlob(b) => b.seek(pos),
+            StreamData::PgsqlLob(b) => b.seek(pos),
             _ => Err(std::io::Error::from_raw_os_error(libc::ESPIPE)),
         }
     }
@@ -151,6 +155,7 @@ impl StreamData {
                 None => Ok(*pos as u64),
             },
             StreamData::SqliteBlob(b) => Ok(b.position().max(0) as u64),
+            StreamData::PgsqlLob(b) => Ok(b.position().max(0) as u64),
             _ => Err(std::io::Error::from_raw_os_error(libc::ESPIPE)),
         }
     }
@@ -351,6 +356,13 @@ impl Stream {
             // php_sqlite3_stream_read flags eof as soon as the request reaches
             // the end of the blob, even when it also returns bytes
             StreamData::SqliteBlob(b) => match b.read_into(&mut buf) {
+                Ok((k, at_end)) => {
+                    self.eof |= at_end;
+                    Ok(k)
+                }
+                Err(e) => Err(e),
+            },
+            StreamData::PgsqlLob(b) => match b.read_into(&mut buf) {
                 Ok((k, at_end)) => {
                     self.eof |= at_end;
                     Ok(k)
@@ -910,6 +922,7 @@ impl Stream {
         match &mut self.data {
             StreamData::Gz(g) => g.write(data),
             StreamData::SqliteBlob(b) => b.write(data, vm),
+            StreamData::PgsqlLob(b) => b.write(data),
             // a failed BZ2_bzwrite (-1) is a 0-byte write, not a notice: the
             // error surfaces through bzerror (SEQUENCE_ERROR after bzflush)
             StreamData::Bz(b) => b.write(data).or(Some(0)),
@@ -1166,6 +1179,13 @@ impl Stream {
                 self.eof = false;
             }
             return ok;
+        }
+        if let StreamData::PgsqlLob(b) = &mut self.data {
+            if b.seek(SeekFrom::Start(abs as u64)).is_err() {
+                return false;
+            }
+            self.eof = false;
+            return true;
         }
         // php_zip_ops_seek: zip_fseek + zip_ftell report the new offset. The
         // non-seekable ops set has seek == NULL, so _php_stream_seek fails

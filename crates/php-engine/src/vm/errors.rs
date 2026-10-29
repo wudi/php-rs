@@ -135,6 +135,69 @@ impl Vm {
         self.error(E::DEPRECATED, msg)
     }
 
+    /// `php_error_docref` with an explicit origin (`include(<file>)`), html
+    /// escaping applied per main.c's `php_verror`.
+    pub fn docref_error_at(&mut self, level: i64, origin: &str, msg: &[u8], file: ZStr, line: u32) {
+        let root = self
+            .ini
+            .get(b"docref_root".as_slice())
+            .map(|v| v.to_string_lossy())
+            .unwrap_or_default();
+        let mut m = Vec::new();
+        if self.ini_on(b"html_errors") && !root.is_empty() {
+            // docref is the function name with `_` -> `-`, lowercased
+            let func = origin.split('(').next().unwrap_or("");
+            let docref = format!("function.{}", func.to_ascii_lowercase().replace('_', "-"));
+            let ext = self
+                .ini
+                .get(b"docref_ext".as_slice())
+                .map(|v| v.to_string_lossy())
+                .unwrap_or_default();
+            m.extend_from_slice(
+                crate::builtins::html::escape_html_compat(self, origin.as_bytes()).as_slice(),
+            );
+            m.extend_from_slice(
+                format!(" [<a href='{root}{docref}{ext}'>{docref}{ext}</a>]: ").as_bytes(),
+            );
+            m.extend_from_slice(&crate::builtins::html::escape_html_compat(self, msg));
+        } else {
+            m.extend_from_slice(origin.as_bytes());
+            m.extend_from_slice(b": ");
+            m.extend_from_slice(msg);
+        }
+        self.error_at_bytes(level, &m, file, line);
+    }
+
+    /// `php_error_docref(NULL, ...)` for the running function: adds the
+    /// `name(): ` prefix and, under `html_errors` with `docref_root` set, the
+    /// documentation link (main.c's `php_verror`).
+    pub fn docref_warning(&mut self, func: &str, msg: &[u8]) {
+        let origin = format!("{func}()");
+        let mut m = origin.clone().into_bytes();
+        m.extend_from_slice(b": ");
+        m.extend_from_slice(msg);
+        let root = self
+            .ini
+            .get(b"docref_root".as_slice())
+            .map(|v| v.to_string_lossy())
+            .unwrap_or_default();
+        if self.ini_on(b"html_errors") && !root.is_empty() {
+            // "function.require_once" -> "function.require-once", lowercased
+            let docref = format!("function.{}", func.to_ascii_lowercase().replace('_', "-"));
+            let ext = self
+                .ini
+                .get(b"docref_ext".as_slice())
+                .map(|v| v.to_string_lossy())
+                .unwrap_or_default();
+            let mut linked =
+                format!("{origin} [<a href='{root}{docref}{ext}'>{docref}{ext}</a>]: ")
+                    .into_bytes();
+            linked.extend_from_slice(msg);
+            m = linked;
+        }
+        self.warn(String::from_utf8_lossy(&m).into_owned());
+    }
+
     pub fn error_at(&mut self, level: i64, msg: &str, file: ZStr, line: u32) {
         self.error_at_bytes(level, msg.as_bytes(), file, line)
     }
@@ -260,7 +323,7 @@ impl Vm {
                 s.extend_from_slice(error_type_str(level).as_bytes());
                 s.extend_from_slice(b"</b>:  ");
                 if level == E::ERROR || level == E::PARSE {
-                    s.extend_from_slice(&crate::builtins::html::escape_html(self, msg));
+                    s.extend_from_slice(&crate::builtins::html::escape_html_compat(self, msg));
                 } else {
                     s.extend_from_slice(msg);
                 }
@@ -567,6 +630,17 @@ impl Vm {
                 idx -= 1;
                 continue;
             }
+            // A failed include() raises its warning before the included frame
+            // exists, so the error handler's caller still sits on the
+            // INCLUDE_OR_EVAL op. Zend repeats the callback frame as an
+            // `include()` pseudo frame for it (fake_frame in
+            // zend_fetch_debug_backtrace).
+            let fake_kind = if call.flags & fflags::NESTED != 0 {
+                prev.and_then(Self::include_kind_at)
+            } else {
+                None
+            };
+            let mut fake_frame: Option<Zval> = None;
             let is_pseudo = call.flags & (fflags::INCLUDE | fflags::EVAL | fflags::MAIN) != 0;
             if !is_pseudo {
                 frame.set(Key::from("function"), Zval::Str(func_trace_name(func)));
@@ -637,7 +711,22 @@ impl Vm {
                     }
                 }
             }
+            if let Some(kind) = fake_kind {
+                // the duplicate frame has no args; it carries the same file/line
+                let mut fake = ZArray::new();
+                if let Some(Zval::Str(f)) = frame.get_str(b"file".as_slice()) {
+                    fake.set(Key::from("file"), Zval::Str(f.clone()));
+                }
+                if let Some(Zval::Long(l)) = frame.get_str(b"line".as_slice()) {
+                    fake.set(Key::from("line"), Zval::Long(*l));
+                }
+                fake.set(Key::from("function"), Zval::from(kind));
+                fake_frame = Some(Zval::arr(fake));
+            }
             out.push(Zval::arr(frame));
+            if let Some(f) = fake_frame {
+                out.push(f);
+            }
             include_filename = call.oa.as_ref().map(|o| o.filename.clone()).or(filename);
             if idx == 0 {
                 break;
@@ -645,6 +734,24 @@ impl Vm {
             idx -= 1;
         }
         out
+    }
+
+    /// The include pseudo-function name for a frame whose current op is
+    /// INCLUDE_OR_EVAL (`zend_fetch_debug_backtrace`'s include_kind switch).
+    fn include_kind_at(f: &crate::vm::Frame) -> Option<&'static str> {
+        let oa = f.oa.as_ref()?;
+        let op = oa.ops.get((f.ip as usize).saturating_sub(1))?;
+        if op.code != crate::opcode::Opcode::IncludeOrEval {
+            return None;
+        }
+        Some(match op.ext {
+            1 => "include",
+            2 => "include_once",
+            3 => "require",
+            4 => "require_once",
+            // ZEND_EVAL: the pseudo frame is not named
+            _ => return None,
+        })
     }
 
     /// Arguments passed to frame `idx` (`debug_backtrace_get_args`).
@@ -764,7 +871,7 @@ impl Vm {
             let level = if is_parse { E::PARSE } else { E::COMPILE_ERROR };
             let s = if self.ini_on(b"html_errors") {
                 let mut o = format!("<br />\n<b>{}</b>:  ", error_type_str(level)).into_bytes();
-                o.extend_from_slice(&crate::builtins::html::escape_html(self, &msg));
+                o.extend_from_slice(&crate::builtins::html::escape_html_compat(self, &msg));
                 o.extend_from_slice(b" in <b>");
                 o.extend_from_slice(&file);
                 o.extend_from_slice(format!("</b> on line <b>{line}</b><br />\n").as_bytes());
@@ -836,7 +943,7 @@ impl Vm {
             msg.extend_from_slice(&str_val);
             msg.extend_from_slice(b"\n  thrown");
             let mut o = format!("<br />\n<b>{level_str}</b>:  ").into_bytes();
-            o.extend_from_slice(&crate::builtins::html::escape_html(self, &msg));
+            o.extend_from_slice(&crate::builtins::html::escape_html_compat(self, &msg));
             o.extend_from_slice(b" in <b>");
             o.extend_from_slice(&file);
             o.extend_from_slice(format!("</b> on line <b>{line}</b><br />\n").as_bytes());
