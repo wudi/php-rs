@@ -293,7 +293,18 @@ impl Vm {
             Operand::Unused => Zval::Null,
             o => {
                 if by_ref {
-                    self.rd_raw(fi, o)
+                    match self.rd_raw(fi, o) {
+                        // constants, temponaries and by-value call results are
+                        // not yieldable by reference: notice, then plain copy
+                        v @ Zval::Ref(_) => v,
+                        v => {
+                            self.notice("Only variable references should be yielded by reference");
+                            if self.exception.is_some() {
+                                return;
+                            }
+                            v
+                        }
+                    }
                 } else {
                     self.rd(fi, o)
                 }

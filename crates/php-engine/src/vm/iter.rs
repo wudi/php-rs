@@ -136,7 +136,15 @@ impl Vm {
             }
             Zval::Obj(o) => {
                 if Self::is_generator(&o) {
-                    if by_ref && !o.ce().is_subclass_of_name(b"generator") {}
+                    // zend_generator_get_iterator: by-ref iteration needs the
+                    // generator function itself to yield by reference
+                    if by_ref && !Self::gen_func(&o).is_some_and(|f| f.returns_ref()) {
+                        self.throw_error(
+                            "Exception",
+                            "You can only iterate a generator by-reference if it declared that it yields by-reference",
+                        );
+                        return;
+                    }
                     if Self::gen_state(&o) != GenState::Created && Self::gen_mark_advanced(&o) {
                         if Self::gen_state(&o) == GenState::Finished {
                             self.throw_error(

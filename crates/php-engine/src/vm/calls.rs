@@ -2219,6 +2219,14 @@ pub fn callable_name(v: &Zval) -> ZStr {
             }
         }
         Zval::Obj(o) => {
+            // `zend_get_callable_name_ex`: a closure names its own function
+            // (the `{closure:...}` display name), anything else its __invoke
+            // (zend_API.c:4135)
+            if o.ce().lcname.as_bytes() == b"closure"
+                && let Some(n) = Vm::closure_func_name(o)
+            {
+                return n;
+            }
             let mut s = o.class_name().to_vec();
             s.extend_from_slice(b"::__invoke");
             ZStr::new(s)
