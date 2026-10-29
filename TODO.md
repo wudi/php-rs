@@ -92,9 +92,41 @@ for more than one extension.
    `-d open_basedir=/nonexistent`, `file_get_contents("/etc/hosts")` succeeds in php-rs
    and raises in the reference. Only `sqlite3`, `zip` and one `fs.rs` call site check it.
    Zend checks in `php_stream_open_wrapper`; matching that closes a real security gap.
-9. **`phpinfo()` is unimplemented** and 31 php-src tests reference it. Byte-identical
-   output is close to impossible (it dumps every INI directive and module), so treat
-   this as "implement the shapes tests actually read", not as a fidelity target.
+9. ~~**`phpinfo()` is unimplemented**~~ — implemented in `builtins/phpinfo.rs`
+   (`phpinfo()` and `phpcredits()`), data-driven: one function per module builds that
+   `PHP_MINFO_FUNCTION`'s rows, and `phpinfo_ini.rs` (generated from the reference's own
+   `phpinfo(INFO_MODULES)` output) carries each directive's module, displayer and printed
+   order. Both output modes are implemented: plain text for the CLI and the HTML page for
+   `cli-server`, which is what makes `phpinfo2.phpt`/`phpinfo-header-anchors.phpt` reachable
+   once the harness can run `--CGI--` tests.
+
+   Measured against `/opt/homebrew/bin/php -n`, byte for byte: INFO_GENERAL,
+   INFO_CONFIGURATION, INFO_LICENSE, INFO_CREDITS, `phpcredits()` for every flag, and
+   INFO_VARIABLES apart from the process environment itself (`$_SERVER['_']` names the
+   running binary, `REQUEST_TIME_FLOAT` differs per run). 36 of the 40 module sections we
+   print are identical in both modes. The three that are not, and why:
+   - `PDO drivers`: no `odbc` driver, which is a missing extension, not a phpinfo bug.
+   - libzip: the reference prints two rows because its headers (1.11.4) differ from the
+     linked library (1.12); here they are one release, so one row. Hardcoded
+     `LIBZIP_HEADERS_VERSION` in `zip_rows` would match; it is deliberately not faked.
+   - MHASH: the hash extension has no mhash emulation, so those two rows are absent.
+   Whole-output diffs are then only the reference modules php-rs does not implement
+   (`dba`, `dom`, `intl`, `mysqli`, `Phar`, ...), which get no section by design, plus the
+   reference's build strings (`Build Date`, `Configure Command`), which now report the
+   reference's values so `%s` expectations hold.
+
+   What genuinely remains:
+   - `get_loaded_extensions()` still lists 26 modules where the reference lists 66 (our
+     registry, not phpinfo's). `get_loaded_extensions_basic.phpt` fails on the count.
+   - `phpinfo(INFO_VARIABLES)` prints `$_SERVER['REQUEST_TIME_FLOAT']`, so any test that
+     compares whole output across the two interpreters flakes on the timestamp —
+     `bug67498.phpt` is the known one; it matches the test's own `%A` expectation.
+   - The HTML head omits the PHP/Zend logo data URIs (they are 20 KB of base64 in
+     `info.h`; no test reads them).
+   - `zend_version()` still returns `4.5.0-dev`; `ZEND_CORE_VERSION_INFO` in phpinfo
+     reports `v4.5.11` so the Zend box matches. One of the two is wrong and they should
+     agree; changing `zend_version()` is outside this item.
+
 10. **`prepare_builtin_args` materializes omitted arguments**: Zend leaves them absent.
     This shifts object handles (`spl_object_id`, `var_dump` `#n`) whenever a default is
     an object. It is engine-wide and touches every internal function, so it needs one
