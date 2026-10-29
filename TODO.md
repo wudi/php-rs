@@ -96,7 +96,30 @@ for more than one extension.
 11. **Timeout policy for large suites**: the interpreter is ~20× slower than Zend, and
     `tests/run.sh` already needed 30 s. Recording a per-suite timeout in AGENTS.md beats
     rediscovering a false FAIL.
-12. **`cargo test` does not run the PHP corpus.** Conversion attempted and paused — see
+12. **`max_execution_time` is not enforced at all** — nothing in the engine reads the INI
+    value (`errfuncs.rs:472` only declares the default `0`). Consequences today:
+    - `set_time_limit()` / `-d max_execution_time=N` are accepted and ignored, so a
+      runaway script never dies where Zend would raise
+      `Fatal error: Maximum execution time of N seconds exceeded in %s on line %d`.
+    - **It leaks processes.** `Zend/tests`' `045.phpt` is an infinite loop behind
+      `hard_timeout=1`; php-src's `run-tests.php` kills only the wrapper it owns, so each
+      suite run leaves a `php-rs -f 045.php` spinning at ~70 % CPU forever. Twelve of them
+      accumulated on 2026-10-29 and pushed load average past 250. Until this is
+      implemented, wrap any `run-tests.php` invocation in `timeout N` and follow it with
+      `pkill -f 'tests/lang/045.php'`.
+    What it needs, and why it is its own item rather than a drive-in fix:
+    - a monotonic deadline in the VM plus a check on the existing interrupt/ticks path
+      (`ZEND_VM_LOOP_INTERRUPT_CHECK` equivalents), so long-running userland loops, not
+      just builtins, observe it;
+    - `set_time_limit()` adjusting that deadline, and `max_execution_time=0` meaning
+      unlimited;
+    - the fatal error raised **once**, then `zend_bailout()` unwinding to the request
+      boundary — which must still run `register_shutdown_function` callbacks, and the
+      shutdown phase gets its own timeout budget (`hard_timeout` in Zend) so `045.phpt`
+      sees the message twice;
+    - `hard_timeout=1` selects the signal-based variant in Zend; on macOS we can use a
+      timer thread that sets the same interrupt flag, no signal handler needed.
+13. **`cargo test` does not run the PHP corpus.** Conversion attempted and paused — see
     "PHP corpus as Rust tests — paused" below; read it before restarting that work.
 
 ## PHP corpus as Rust tests — paused (2026-10-28)
