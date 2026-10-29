@@ -1760,10 +1760,9 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
         c.h()
     };
 
-    if let Some(cmd) = c.init_command.borrow().clone() {
-        let cs = cstring(&cmd);
-        unsafe { ffi::mysql_options(h, ffi::MYSQL_INIT_COMMAND, cs.as_ptr() as *const c_void) };
-    }
+    // `MYSQLI_INIT_COMMAND` is run by mysqlnd itself, after the connection is
+    // up, so a failure carries the server's own SQLSTATE; libmysql's
+    // `MYSQL_INIT_COMMAND` reports HY000 instead, so it is not used here.
     // mysqlnd advertises itself in the handshake's connection attributes
     // (`mysqlnd_auth.c`); libmysql sends its own `_client_name=libmysql`, so
     // the mysqlnd ones are added on top and the library's stay (see
@@ -1869,6 +1868,25 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
     set_connect_error(0, None);
     *c.charset.borrow_mut() = cstr_bytes(unsafe { ffi::mysql_character_set_name(h) });
     c.multi_query.set(false);
+    // `mysqlnd_conn_data::execute_init_commands`
+    if let Some(cmd) = c.init_command.borrow().clone() {
+        if !c.real_query(&cmd) {
+            let (code, state, msg) = c.err_tuple();
+            report_error(vm, &state, code as i64, &msg);
+            // a failed init command leaves the link connected but unusable
+            return false;
+        }
+        loop {
+            let res = unsafe { ffi::mysql_store_result(h) };
+            if !res.is_null() {
+                unsafe { ffi::mysql_free_result(res) };
+            }
+            if unsafe { ffi::mysql_next_result(h) } != 0 {
+                break;
+            }
+        }
+        c.clear_err();
+    }
     STATE.with(|s| s.borrow_mut().num_links += 1);
     true
 }
