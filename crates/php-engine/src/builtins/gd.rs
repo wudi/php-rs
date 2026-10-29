@@ -1,6 +1,6 @@
 //! PHP's `gd` extension over system libgd (`libgd.3.dylib`).
 
-use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::ZArray;
@@ -187,6 +187,42 @@ unsafe extern "C" {
         y2P: *mut c_int,
     );
     fn gdImageColorMatch(im1: *mut gdImage, im2: *mut gdImage) -> c_int;
+
+    fn gdNewDynamicCtx(size: c_int, data: *mut c_void) -> *mut gdIOCtx;
+    fn gdNewDynamicCtxEx(size: c_int, data: *mut c_void, freeFlag: c_int) -> *mut gdIOCtx;
+    fn gdDPExtractData(ctx: *mut gdIOCtx, size: *mut c_int) -> *mut c_void;
+
+    fn gdImageCreateFromPngCtx(in_ctx: *mut gdIOCtx) -> *mut gdImage;
+    fn gdImageCreateFromGifCtx(in_ctx: *mut gdIOCtx) -> *mut gdImage;
+    fn gdImageCreateFromJpegCtx(in_ctx: *mut gdIOCtx) -> *mut gdImage;
+    fn gdImageCreateFromWebpCtx(in_ctx: *mut gdIOCtx) -> *mut gdImage;
+    fn gdImageCreateFromAvifCtx(in_ctx: *mut gdIOCtx) -> *mut gdImage;
+    fn gdImageCreateFromBmpCtx(in_ctx: *mut gdIOCtx) -> *mut gdImage;
+    fn gdImageCreateFromTgaCtx(in_ctx: *mut gdIOCtx) -> *mut gdImage;
+    fn gdImageCreateFromWBMPCtx(in_ctx: *mut gdIOCtx) -> *mut gdImage;
+    fn gdImageCreateFromXbm(fd: *mut libc::FILE) -> *mut gdImage;
+    fn gdImageCreateFromGdCtx(in_ctx: *mut gdIOCtx) -> *mut gdImage;
+    fn gdImageCreateFromGd2Ctx(in_ctx: *mut gdIOCtx) -> *mut gdImage;
+    fn gdImageCreateFromGd2PartCtx(
+        in_ctx: *mut gdIOCtx,
+        srcx: c_int,
+        srcy: c_int,
+        w: c_int,
+        h: c_int,
+    ) -> *mut gdImage;
+
+    fn gdImagePngCtxEx(im: *mut gdImage, out: *mut gdIOCtx, level: c_int);
+    fn gdImageJpegCtx(im: *mut gdImage, out: *mut gdIOCtx, quality: c_int);
+    fn gdImageGifCtx(im: *mut gdImage, out: *mut gdIOCtx);
+    fn gdImageWebpCtx(im: *mut gdImage, out: *mut gdIOCtx, quantization: c_int);
+    fn gdImageAvifCtx(im: *mut gdImage, out: *mut gdIOCtx, quality: c_int, speed: c_int);
+    fn gdImageBmpCtx(im: *mut gdImage, out: *mut gdIOCtx, compression: c_int);
+    fn gdImageWBMPCtx(im: *mut gdImage, fg: c_int, out: *mut gdIOCtx);
+    fn gdImageXbmCtx(im: *mut gdImage, file_name: *const c_char, fg: c_int, out: *mut gdIOCtx);
+    fn gdImageGd(im: *mut gdImage, out: *mut libc::FILE);
+    fn gdImageGd2(im: *mut gdImage, out: *mut libc::FILE, cs: c_int, fmt: c_int);
+    fn gdImageGdPtr(im: *mut gdImage, size: *mut c_int) -> *mut c_void;
+    fn gdImageGd2Ptr(im: *mut gdImage, cs: c_int, fmt: c_int, size: *mut c_int) -> *mut c_void;
 }
 
 const GD_ANTI_ALIASED: c_int = -7;
@@ -1282,6 +1318,721 @@ fn imagelayereffect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+fn write_image_bytes(vm: &mut Vm, file_arg: Option<&Zval>, bytes: &[u8], fn_name: &str) -> Zval {
+    match file_arg {
+        None | Some(Zval::Null) => {
+            vm.output_write(bytes);
+            Zval::Bool(true)
+        }
+        Some(Zval::Str(s)) => {
+            if s.contains(&0) {
+                vm.arg_type_error(2, "must not contain null bytes");
+                return Zval::Null;
+            }
+            let path = crate::builtins::fs::os_path(s.as_bytes());
+            match std::fs::write(path, bytes) {
+                Ok(_) => Zval::Bool(true),
+                Err(_) => {
+                    let path_lossy = String::from_utf8_lossy(s.as_bytes());
+                    vm.warn(format!("{fn_name}(): Unable to open \"{path_lossy}\" for writing"));
+                    Zval::Bool(false)
+                }
+            }
+        }
+        Some(z @ Zval::Resource(_)) => {
+            if let Some(mut stream) = crate::resource::stream_of(vm, z) {
+                match crate::builtins::streams::write_stream(vm, &mut stream, bytes, fn_name) {
+                    Some(n) if n == bytes.len() => Zval::Bool(true),
+                    _ => Zval::Bool(false),
+                }
+            } else {
+                let type_name = z.gettype();
+                vm.arg_type_error(
+                    2,
+                    &format!("must be a file name or a stream resource, {type_name} given"),
+                );
+                Zval::Null
+            }
+        }
+        Some(other) => {
+            let type_name = other.gettype();
+            vm.arg_type_error(
+                2,
+                &format!("must be a file name or a stream resource, {type_name} given"),
+            );
+            Zval::Null
+        }
+    }
+}
+
+fn output_image_with_ctx<F>(
+    vm: &mut Vm,
+    im: *mut gdImage,
+    file_arg: Option<&Zval>,
+    fn_name: &str,
+    writer: F,
+) -> Zval
+where
+    F: FnOnce(*mut gdImage, *mut gdIOCtx),
+{
+    let ctx = unsafe { gdNewDynamicCtx(2048, std::ptr::null_mut()) };
+    if ctx.is_null() {
+        return Zval::Bool(false);
+    }
+    writer(im, ctx);
+    let mut size: c_int = 0;
+    let data = unsafe { gdDPExtractData(ctx, &mut size) };
+    unsafe {
+        if let Some(free_fn) = (*ctx).gd_free {
+            free_fn(ctx);
+        }
+    }
+    if data.is_null() || size <= 0 {
+        return Zval::Bool(false);
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
+    let res = write_image_bytes(vm, file_arg, slice, fn_name);
+    unsafe {
+        libc::free(data);
+    }
+    res
+}
+
+fn read_image_from_bytes<F>(
+    vm: &mut Vm,
+    bytes: &[u8],
+    source_desc: Option<&str>,
+    fn_name: &str,
+    format_name: &str,
+    reader: F,
+) -> Zval
+where
+    F: FnOnce(*mut gdIOCtx) -> *mut gdImage,
+{
+    let in_ctx = unsafe {
+        gdNewDynamicCtxEx(bytes.len() as c_int, bytes.as_ptr() as *mut c_void, 0)
+    };
+    if in_ctx.is_null() {
+        return Zval::Bool(false);
+    }
+    let im = reader(in_ctx);
+    unsafe {
+        if let Some(free_fn) = (*in_ctx).gd_free {
+            free_fn(in_ctx);
+        }
+    }
+    if im.is_null() {
+        if let Some(src) = source_desc {
+            vm.warn(format!("{fn_name}(): \"{src}\" is not a valid {format_name} file"));
+        } else {
+            vm.warn(format!("{fn_name}(): Passed data is not in \"{format_name}\" format"));
+        }
+        return Zval::Bool(false);
+    }
+    wrap_image(vm, im)
+}
+
+fn read_image_file<F>(
+    vm: &mut Vm,
+    args: &[Zval],
+    fn_name: &str,
+    format_name: &str,
+    reader: F,
+) -> Zval
+where
+    F: FnOnce(*mut gdIOCtx) -> *mut gdImage,
+{
+    let file_arg = arg(args, 0);
+    let Zval::Str(ref s) = file_arg else {
+        vm.arg_type_error(1, "string");
+        return Zval::Null;
+    };
+    if s.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
+    let path = crate::builtins::fs::os_path(s.as_bytes());
+    let filename_lossy = String::from_utf8_lossy(s.as_bytes());
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => {
+            vm.warn(format!(
+                "{fn_name}({filename_lossy}): Failed to open stream: No such file or directory"
+            ));
+            return Zval::Bool(false);
+        }
+    };
+    read_image_from_bytes(
+        vm,
+        &bytes,
+        Some(&filename_lossy),
+        fn_name,
+        format_name,
+        reader,
+    )
+}
+
+fn is_avif_data(data: &[u8]) -> bool {
+    if data.len() < 12 {
+        return false;
+    }
+    if &data[4..8] == b"ftyp" {
+        let brand = &data[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return true;
+        }
+        let mut i = 16;
+        while i + 4 <= data.len() && i < 64 {
+            if &data[i..i + 4] == b"avif" {
+                return true;
+            }
+            i += 4;
+        }
+    }
+    false
+}
+
+fn imagepng(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let file_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        Some(arg(args, 1))
+    } else {
+        None
+    };
+    let quality = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        let q = crate::vm::ops::to_long(&arg(args, 2));
+        if q < -1 || q > 9 {
+            vm.arg_value_error(3, "must be between -1 and 9");
+            return Zval::Null;
+        }
+        q as c_int
+    } else {
+        -1
+    };
+    output_image_with_ctx(vm, im, file_arg.as_ref(), "imagepng", |im, ctx| unsafe {
+        gdImagePngCtxEx(im, ctx, quality);
+    })
+}
+
+fn imagejpeg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let file_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        Some(arg(args, 1))
+    } else {
+        None
+    };
+    let quality = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        let q = crate::vm::ops::to_long(&arg(args, 2));
+        if q < -1 || q > 100 {
+            vm.arg_value_error(3, "must be at between -1 and 100");
+            return Zval::Null;
+        }
+        q as c_int
+    } else {
+        -1
+    };
+    output_image_with_ctx(vm, im, file_arg.as_ref(), "imagejpeg", |im, ctx| unsafe {
+        gdImageJpegCtx(im, ctx, quality);
+    })
+}
+
+fn imagegif(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let file_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        Some(arg(args, 1))
+    } else {
+        None
+    };
+    output_image_with_ctx(vm, im, file_arg.as_ref(), "imagegif", |im, ctx| unsafe {
+        gdImageGifCtx(im, ctx);
+    })
+}
+
+fn imagewebp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let file_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        Some(arg(args, 1))
+    } else {
+        None
+    };
+    let quality = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        let q = crate::vm::ops::to_long(&arg(args, 2));
+        if q < -1 {
+            vm.arg_value_error(3, "must be greater than or equal to -1");
+            return Zval::Null;
+        }
+        q as c_int
+    } else {
+        -1
+    };
+    output_image_with_ctx(vm, im, file_arg.as_ref(), "imagewebp", |im, ctx| unsafe {
+        gdImageWebpCtx(im, ctx, quality);
+    })
+}
+
+fn imageavif(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let file_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        Some(arg(args, 1))
+    } else {
+        None
+    };
+    let quality = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        let q = crate::vm::ops::to_long(&arg(args, 2));
+        if q < -1 || q > 100 {
+            vm.arg_value_error(3, "must be between -1 and 100");
+            return Zval::Null;
+        }
+        q as c_int
+    } else {
+        -1
+    };
+    let speed = if has_arg(args, 3) && !arg(args, 3).is_null() {
+        let s = crate::vm::ops::to_long(&arg(args, 3));
+        if s < -1 || s > 10 {
+            vm.arg_value_error(4, "must be between -1 and 10");
+            return Zval::Null;
+        }
+        if s == -1 { 6 } else { s as c_int }
+    } else {
+        6
+    };
+    output_image_with_ctx(vm, im, file_arg.as_ref(), "imageavif", |im, ctx| unsafe {
+        gdImageAvifCtx(im, ctx, quality, speed);
+    })
+}
+
+fn imagebmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let file_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        Some(arg(args, 1))
+    } else {
+        None
+    };
+    let compressed = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        if crate::vm::ops::truthy(&arg(args, 2)) { 1 } else { 0 }
+    } else {
+        1
+    };
+    output_image_with_ctx(vm, im, file_arg.as_ref(), "imagebmp", |im, ctx| unsafe {
+        gdImageBmpCtx(im, ctx, compressed);
+    })
+}
+
+fn imagewbmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let file_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        Some(arg(args, 1))
+    } else {
+        None
+    };
+    let fg = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        crate::vm::ops::to_long(&arg(args, 2)) as c_int
+    } else {
+        let colors_total = unsafe { (*im).colors_total };
+        let mut found = colors_total;
+        for i in 0..colors_total {
+            unsafe {
+                if (*im).red[i as usize] == 0
+                    && (*im).green[i as usize] == 0
+                    && (*im).blue[i as usize] == 0
+                {
+                    found = i;
+                    break;
+                }
+            }
+        }
+        found
+    };
+    output_image_with_ctx(vm, im, file_arg.as_ref(), "imagewbmp", |im, ctx| unsafe {
+        gdImageWBMPCtx(im, fg, ctx);
+    })
+}
+
+fn imagexbm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let file_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        let Zval::Str(ref s) = arg(args, 1) else {
+            vm.arg_type_error(2, "string");
+            return Zval::Null;
+        };
+        if s.contains(&0) {
+            vm.arg_value_error(2, "must not contain any null bytes");
+            return Zval::Null;
+        }
+        Some(s.clone())
+    } else {
+        None
+    };
+
+    let fg = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        crate::vm::ops::to_long(&arg(args, 2)) as c_int
+    } else {
+        let colors_total = unsafe { (*im).colors_total };
+        let mut found = colors_total;
+        for i in 0..colors_total {
+            unsafe {
+                if (*im).red[i as usize] == 0
+                    && (*im).green[i as usize] == 0
+                    && (*im).blue[i as usize] == 0
+                {
+                    found = i;
+                    break;
+                }
+            }
+        }
+        found
+    };
+
+    let ctx = unsafe { gdNewDynamicCtx(2048, std::ptr::null_mut()) };
+    if ctx.is_null() {
+        return Zval::Bool(false);
+    }
+
+    let file_c_str = match &file_arg {
+        Some(s) => CString::new(s.as_bytes()).unwrap_or_default(),
+        None => CString::new("").unwrap(),
+    };
+
+    unsafe {
+        gdImageXbmCtx(im, file_c_str.as_ptr() as *const c_char, fg, ctx);
+    }
+
+    let mut size: c_int = 0;
+    let data = unsafe { gdDPExtractData(ctx, &mut size) };
+    unsafe {
+        if let Some(free_fn) = (*ctx).gd_free {
+            free_fn(ctx);
+        }
+    }
+
+    if data.is_null() || size <= 0 {
+        return Zval::Bool(false);
+    }
+
+    let slice = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
+    let res = match &file_arg {
+        None => {
+            vm.output_write(slice);
+            Zval::Bool(true)
+        }
+        Some(s) => {
+            let path = crate::builtins::fs::os_path(s.as_bytes());
+            match std::fs::write(path, slice) {
+                Ok(_) => Zval::Bool(true),
+                Err(_) => {
+                    let path_lossy = String::from_utf8_lossy(s.as_bytes());
+                    vm.warn(format!("imagexbm(): Unable to open \"{path_lossy}\" for writing"));
+                    Zval::Bool(false)
+                }
+            }
+        }
+    };
+    unsafe {
+        libc::free(data);
+    }
+    res
+}
+
+fn imagegd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let file_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        let Zval::Str(ref s) = arg(args, 1) else {
+            vm.arg_type_error(2, "string");
+            return Zval::Null;
+        };
+        if s.contains(&0) {
+            vm.arg_value_error(2, "must not contain any null bytes");
+            return Zval::Null;
+        }
+        Some(s.clone())
+    } else {
+        None
+    };
+
+    if let Some(s) = file_arg {
+        let path_lossy = String::from_utf8_lossy(s.as_bytes());
+        let Ok(c_path) = CString::new(s.as_bytes()) else {
+            return Zval::Bool(false);
+        };
+        let fp = unsafe { libc::fopen(c_path.as_ptr(), b"wb\0".as_ptr() as *const c_char) };
+        if fp.is_null() {
+            vm.warn(format!("imagegd(): Unable to open \"{path_lossy}\" for writing"));
+            return Zval::Bool(false);
+        }
+        unsafe {
+            gdImageGd(im, fp);
+            libc::fclose(fp);
+        }
+        Zval::Bool(true)
+    } else {
+        let mut size: c_int = 0;
+        let ptr = unsafe { gdImageGdPtr(im, &mut size) };
+        if !ptr.is_null() && size > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) };
+            vm.output_write(slice);
+            unsafe {
+                libc::free(ptr);
+            }
+        }
+        Zval::Bool(true)
+    }
+}
+
+fn imagegd2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let file_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
+        let Zval::Str(ref s) = arg(args, 1) else {
+            vm.arg_type_error(2, "string");
+            return Zval::Null;
+        };
+        if s.contains(&0) {
+            vm.arg_value_error(2, "must not contain any null bytes");
+            return Zval::Null;
+        }
+        Some(s.clone())
+    } else {
+        None
+    };
+    let chunk_size = if has_arg(args, 2) && !arg(args, 2).is_null() {
+        let cs = crate::vm::ops::to_long(&arg(args, 2));
+        if cs < i32::MIN as i64 || cs > i32::MAX as i64 {
+            vm.warn(format!(
+                "imagegd2(): Argument #3 ($chunk_size) must be between {} and {}",
+                i32::MIN,
+                i32::MAX
+            ));
+            return Zval::Bool(false);
+        }
+        if cs == -1 {
+            128
+        } else {
+            cs as c_int
+        }
+    } else {
+        128
+    };
+    let mode = if has_arg(args, 3) && !arg(args, 3).is_null() {
+        crate::vm::ops::to_long(&arg(args, 3)) as c_int
+    } else {
+        1 // IMG_GD2_RAW
+    };
+
+    if let Some(s) = file_arg {
+        let path_lossy = String::from_utf8_lossy(s.as_bytes());
+        let Ok(c_path) = CString::new(s.as_bytes()) else {
+            return Zval::Bool(false);
+        };
+        let fp = unsafe { libc::fopen(c_path.as_ptr(), b"wb\0".as_ptr() as *const c_char) };
+        if fp.is_null() {
+            vm.warn(format!("imagegd2(): Unable to open \"{path_lossy}\" for writing"));
+            return Zval::Bool(false);
+        }
+        unsafe {
+            gdImageGd2(im, fp, chunk_size, mode);
+            libc::fclose(fp);
+        }
+        Zval::Bool(true)
+    } else {
+        let mut size: c_int = 0;
+        let ptr = unsafe { gdImageGd2Ptr(im, chunk_size, mode, &mut size) };
+        if !ptr.is_null() && size > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) };
+            vm.output_write(slice);
+            unsafe {
+                libc::free(ptr);
+            }
+        }
+        Zval::Bool(true)
+    }
+}
+
+fn imagecreatefromstring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let data_arg = arg(args, 0);
+    let Zval::Str(ref s) = data_arg else {
+        vm.arg_type_error(1, "string");
+        return Zval::Null;
+    };
+    let data = s.as_bytes();
+    if data.len() < 12 {
+        vm.warn("imagecreatefromstring(): Data is not in a recognized format");
+        return Zval::Bool(false);
+    }
+    let res = if data.starts_with(b"gd2") {
+        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "GD2", |ctx| unsafe {
+            gdImageCreateFromGd2Ctx(ctx)
+        })
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "JPEG", |ctx| unsafe {
+            gdImageCreateFromJpegCtx(ctx)
+        })
+    } else if data.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
+        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "PNG", |ctx| unsafe {
+            gdImageCreateFromPngCtx(ctx)
+        })
+    } else if data.starts_with(b"GIF") {
+        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "GIF", |ctx| unsafe {
+            gdImageCreateFromGifCtx(ctx)
+        })
+    } else if data.starts_with(b"BM") {
+        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "BMP", |ctx| unsafe {
+            gdImageCreateFromBmpCtx(ctx)
+        })
+    } else if data.starts_with(b"RIFF") && data.len() >= 12 && &data[8..12] == b"WEBP" {
+        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "WEBP", |ctx| unsafe {
+            gdImageCreateFromWebpCtx(ctx)
+        })
+    } else if is_avif_data(data) {
+        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "AVIF", |ctx| unsafe {
+            gdImageCreateFromAvifCtx(ctx)
+        })
+    } else if data[0] == 0 {
+        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "WBMP", |ctx| unsafe {
+            gdImageCreateFromWBMPCtx(ctx)
+        })
+    } else {
+        vm.warn("imagecreatefromstring(): Data is not in a recognized format");
+        return Zval::Bool(false);
+    };
+
+    if matches!(res, Zval::Bool(false)) {
+        vm.warn("imagecreatefromstring(): Couldn't create GD Image Stream out of Data");
+    }
+    res
+}
+
+fn imagecreatefrompng(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    read_image_file(vm, args, "imagecreatefrompng", "PNG", |ctx| unsafe {
+        gdImageCreateFromPngCtx(ctx)
+    })
+}
+
+fn imagecreatefromjpeg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    read_image_file(vm, args, "imagecreatefromjpeg", "JPEG", |ctx| unsafe {
+        gdImageCreateFromJpegCtx(ctx)
+    })
+}
+
+fn imagecreatefromgif(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    read_image_file(vm, args, "imagecreatefromgif", "GIF", |ctx| unsafe {
+        gdImageCreateFromGifCtx(ctx)
+    })
+}
+
+fn imagecreatefromwebp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    read_image_file(vm, args, "imagecreatefromwebp", "WEBP", |ctx| unsafe {
+        gdImageCreateFromWebpCtx(ctx)
+    })
+}
+
+fn imagecreatefromavif(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    read_image_file(vm, args, "imagecreatefromavif", "AVIF", |ctx| unsafe {
+        gdImageCreateFromAvifCtx(ctx)
+    })
+}
+
+fn imagecreatefrombmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    read_image_file(vm, args, "imagecreatefrombmp", "BMP", |ctx| unsafe {
+        gdImageCreateFromBmpCtx(ctx)
+    })
+}
+
+fn imagecreatefromtga(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    read_image_file(vm, args, "imagecreatefromtga", "TGA", |ctx| unsafe {
+        gdImageCreateFromTgaCtx(ctx)
+    })
+}
+
+fn imagecreatefromwbmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    read_image_file(vm, args, "imagecreatefromwbmp", "WBMP", |ctx| unsafe {
+        gdImageCreateFromWBMPCtx(ctx)
+    })
+}
+
+fn imagecreatefromxbm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let file_arg = arg(args, 0);
+    let Zval::Str(ref s) = file_arg else {
+        vm.arg_type_error(1, "string");
+        return Zval::Null;
+    };
+    if s.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
+    let filename_lossy = String::from_utf8_lossy(s.as_bytes());
+    let Ok(c_path) = CString::new(s.as_bytes()) else {
+        return Zval::Bool(false);
+    };
+    let fp = unsafe { libc::fopen(c_path.as_ptr(), b"rb\0".as_ptr() as *const c_char) };
+    if fp.is_null() {
+        vm.warn(format!(
+            "imagecreatefromxbm({filename_lossy}): Failed to open stream: No such file or directory"
+        ));
+        return Zval::Bool(false);
+    }
+    let im = unsafe { gdImageCreateFromXbm(fp) };
+    unsafe {
+        libc::fclose(fp);
+    }
+    if im.is_null() {
+        vm.warn(format!(
+            "imagecreatefromxbm(): \"{filename_lossy}\" is not a valid XBM file"
+        ));
+        return Zval::Bool(false);
+    }
+    wrap_image(vm, im)
+}
+
+fn imagecreatefromgd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    read_image_file(vm, args, "imagecreatefromgd", "GD", |ctx| unsafe {
+        gdImageCreateFromGdCtx(ctx)
+    })
+}
+
+fn imagecreatefromgd2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    read_image_file(vm, args, "imagecreatefromgd2", "GD2", |ctx| unsafe {
+        gdImageCreateFromGd2Ctx(ctx)
+    })
+}
+
+fn imagecreatefromgd2part(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let srcx = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
+    let srcy = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let width = crate::vm::ops::to_long(&arg(args, 3));
+    let height = crate::vm::ops::to_long(&arg(args, 4));
+    if width < 1 {
+        vm.arg_value_error(4, "must be greater than or equal to 1");
+        return Zval::Null;
+    }
+    if height < 1 {
+        vm.arg_value_error(5, "must be greater than or equal to 1");
+        return Zval::Null;
+    }
+    read_image_file(vm, args, "imagecreatefromgd2part", "GD2", |ctx| unsafe {
+        gdImageCreateFromGd2PartCtx(ctx, srcx, srcy, width as c_int, height as c_int)
+    })
+}
+
 fn gd_info(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let mut arr = ZArray::new();
     arr.set("GD Version".into(), Zval::from("2.3.3"));
@@ -1356,5 +2107,28 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("imagegetclip", imagegetclip),
     ("imagecolormatch", imagecolormatch),
     ("imagelayereffect", imagelayereffect),
+    ("imagecreatefromstring", imagecreatefromstring),
+    ("imagecreatefrompng", imagecreatefrompng),
+    ("imagecreatefromjpeg", imagecreatefromjpeg),
+    ("imagecreatefromgif", imagecreatefromgif),
+    ("imagecreatefromwebp", imagecreatefromwebp),
+    ("imagecreatefromavif", imagecreatefromavif),
+    ("imagecreatefrombmp", imagecreatefrombmp),
+    ("imagecreatefromtga", imagecreatefromtga),
+    ("imagecreatefromwbmp", imagecreatefromwbmp),
+    ("imagecreatefromxbm", imagecreatefromxbm),
+    ("imagecreatefromgd", imagecreatefromgd),
+    ("imagecreatefromgd2", imagecreatefromgd2),
+    ("imagecreatefromgd2part", imagecreatefromgd2part),
+    ("imagepng", imagepng),
+    ("imagejpeg", imagejpeg),
+    ("imagegif", imagegif),
+    ("imagewebp", imagewebp),
+    ("imageavif", imageavif),
+    ("imagebmp", imagebmp),
+    ("imagewbmp", imagewbmp),
+    ("imagexbm", imagexbm),
+    ("imagegd", imagegd),
+    ("imagegd2", imagegd2),
     ("gd_info", gd_info),
 ];
