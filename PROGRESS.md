@@ -33,8 +33,8 @@ Reference `/opt/homebrew/bin/php -n`, text mode:
 | INFO_MODULES | 36/40 sections identical |
 
 Not identical, on purpose: `PDO drivers` (no odbc), libzip version rows (one
-release here), MHASH rows (no mhash emulation), and Core's `include_path` /
-`register_argc_argv` (this build's compiled defaults, not Homebrew's).
+release here), MHASH rows (no mhash emulation), and Core's `include_path`
+(this build's compiled default, not Homebrew's).
 
 HTML mode (cli-server): the head, the tail, INFO_VARIABLES and 36 sections are
 byte-identical; the logo data URIs are omitted.
@@ -61,9 +61,9 @@ byte-identical; the logo data URIs are omitted.
 | pdo_mysql/tests suite | 141/17 | 148/10 |
 
 `gettext_phpinfo` compares the whole dump against the reference, and our
-compiled `include_path` is Debian's. Fixing that means changing
-`errfuncs::ini_default` and `VM::new`'s include_path, which changes
-`get_include_path()` for every script — out of scope for phpinfo.
+compiled `include_path` is Debian's. Matching it means changing
+`errfuncs::ini_default`, `VM::new`'s include_path and `DEFAULT_INCLUDE_PATH`,
+which changes `get_include_path()` for every script — out of scope.
 
 ## Open
 

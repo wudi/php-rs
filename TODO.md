@@ -121,6 +121,11 @@ for more than one extension.
    - `phpinfo(INFO_VARIABLES)` prints `$_SERVER['REQUEST_TIME_FLOAT']`, so any test that
      compares whole output across the two interpreters flakes on the timestamp —
      `bug67498.phpt` is the known one; it matches the test's own `%A` expectation.
+   - `include_path` still has this build's Debian default (`.:/usr/share/php`) where the
+     reference's is `.:/opt/homebrew/Cellar/php/8.5.11/share/php/pear`. Changing
+     `errfuncs::ini_default`, `VM::new` and `DEFAULT_INCLUDE_PATH` together is a separate
+     change; until then `gettext_phpinfo.phpt` (which diffs the whole dump) compares two
+     *correct* outputs and fails.
    - The HTML head omits the PHP/Zend logo data URIs (they are 20 KB of base64 in
      `info.h`; no test reads them).
    - `zend_version()` still returns `4.5.0-dev`; `ZEND_CORE_VERSION_INFO` in phpinfo
