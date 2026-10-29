@@ -433,7 +433,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 crate::builtins::session::ini_access(&n)
             } else if n.as_slice() == b"sqlite3.defensive" {
                 1 // PHP_INI_USER
-            } else if n.as_slice() == b"sqlite3.extension_dir" {
+            } else if n.as_slice() == b"sqlite3.extension_dir" || n.as_slice() == b"hard_timeout" {
                 4 // PHP_INI_SYSTEM
             } else {
                 7
@@ -470,6 +470,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("assert.active", "1"),
     ("assert.exception", "1"),
     ("max_execution_time", "0"),
+    ("hard_timeout", "2"),
     ("default_charset", "UTF-8"),
     ("include_path", ".:/usr/share/php"),
     ("enable_dl", "1"),
@@ -1232,6 +1233,23 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             vm.stack_limit = crate::vm::stack_limit(crate::vm::max_allowed_stack());
         }
         b"precision" => vm.precision = to_long(&Zval::Str(vs.clone())) as i32,
+        // OnUpdateTimeout (main.c:491): a runtime change re-arms from now, so
+        // set_time_limit() resets the clock and 0 stops it; the startup stage
+        // only records the value the request arms at its start
+        b"max_execution_time" => {
+            vm.timer.on_update_soft(ini_atoi(vs.as_bytes()), !startup);
+        }
+        // OnUpdateLong with PHP_INI_SYSTEM: only -d and the ini file reach it
+        b"hard_timeout" => {
+            if !startup {
+                return Zval::Bool(false);
+            }
+            let (nv, warn) = parse_quantity(vs.as_bytes());
+            if let Some(w) = warn {
+                vm.warn(format!("Invalid \"hard_timeout\" setting. {w}"));
+            }
+            vm.timer.set_hard(nv);
+        }
         // OnUpdateScale (bcmath.c): zend_ini_parse_quantity_warn, 0..=INT_MAX
         b"bcmath.scale" => {
             let (nv, warn) = parse_quantity(vs.as_bytes());
@@ -1602,21 +1620,23 @@ fn mb_encoding_changed_hook(vm: &mut Vm, n: &[u8]) {
 fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     vm.ini.remove(n.as_slice());
-    // zend_restore_ini_entry puts the startup value back, and a directive
-    // only `-d` defined reverts to its built-in default
-    if n == b"include_path" {
-        let d = vm.cfg.get(n.as_slice()).and_then(|v| match v {
-            Zval::Str(s) => Some(s.clone()),
-            _ => None,
-        });
-        let dflt = ini_default(&n).unwrap_or("");
-        vm.include_path = d.unwrap_or_else(|| ZStr::from(dflt));
-    }
-    if n == b"precision" {
-        vm.precision = 14;
-    }
-    if n == b"serialize_precision" {
-        vm.serialize_precision = -1;
+    // zend_restore_ini_entry puts the startup value back — what `-d` and the
+    // ini file set (`PG(configuration_hash)`) — and a directive nothing
+    // configured reverts to its built-in default. The handler then runs with
+    // that value (zend_restore_ini_entry_cb).
+    let startup = match vm.cfg.get(n.as_slice()) {
+        Some(Zval::Str(s)) => s.clone(),
+        _ => match ini_default(&n) {
+            Some(d) => ZStr::from(d),
+            None => return Zval::Null,
+        },
+    };
+    let mut args = [Zval::from(n.clone()), Zval::Str(startup.clone())];
+    ini_set_impl(vm, &mut args, true);
+    // restoring is a runtime-stage change, so OnUpdateTimeout re-arms the
+    // timer (zend_restore_ini_entry_cb passes ZEND_INI_STAGE_RUNTIME)
+    if n == b"max_execution_time" {
+        vm.timer.on_update_soft(ini_atoi(startup.as_bytes()), true);
     }
     Zval::Null
 }
@@ -1968,7 +1988,9 @@ fn usleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    std::thread::sleep(std::time::Duration::from_micros(us as u64));
+    if !vm.sleep_interruptible(std::time::Duration::from_micros(us as u64)) {
+        return Zval::Null;
+    }
     Zval::Null
 }
 
@@ -1990,7 +2012,9 @@ fn time_nanosleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     }
-    std::thread::sleep(std::time::Duration::new(sec as u64, nsec as u32));
+    if !vm.sleep_interruptible(std::time::Duration::new(sec as u64, nsec as u32)) {
+        return Zval::Null;
+    }
     Zval::Bool(true)
 }
 
@@ -2000,11 +2024,24 @@ fn sleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    std::thread::sleep(std::time::Duration::from_secs(s as u64));
+    // the reference's SIGALRM cuts the sleep short at the limit; PHP returns
+    // the seconds left instead (php_sleep's `ret`), 0 here being the same
+    if !vm.sleep_interruptible(std::time::Duration::from_secs(s as u64)) {
+        return Zval::Long(s);
+    }
     Zval::Long(0)
 }
 
-fn set_time_limit(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+/// `set_time_limit` (main.c:1663): it only alters the `max_execution_time`
+/// entry as PHP_INI_USER, so `OnUpdateTimeout` re-arms the timer. A negative
+/// value is accepted and, like 0, leaves no deadline.
+fn set_time_limit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let secs = to_long(&arg(a, 0));
+    let mut args = [
+        Zval::from("max_execution_time"),
+        Zval::from(secs.to_string()),
+    ];
+    ini_set_impl(vm, &mut args, false);
     Zval::Bool(true)
 }
 
