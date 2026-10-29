@@ -23,16 +23,25 @@
 - [x] Differential tests: `tests/cases/gd/drawing.php`
 
 ## Slice 3: Codecs
-- [ ] Encoders & decoders: PNG, JPEG, GIF, WebP, AVIF, BMP, TGA, WBMP, XBM, GD, GD2
-- [ ] Stream & file support
-- [ ] Differential tests: `tests/cases/gd/codecs.php`
+- [x] Encoders & decoders: PNG, JPEG, GIF, WebP, AVIF, BMP, TGA, WBMP, XBM, GD, GD2
+- [x] Stream & file support
+- [x] Differential tests: `tests/cases/gd/codecs.php`
 
 ## Slice 4: Transforms & Filters
-- [ ] Transforms: `imagecopy`, `imagecopyresized`, `imagecopyresampled`, `imagecopymerge`, `imagecopymergegray`, `imagecrop`, `imagecropauto`, `imagescale`, `imagerotate`, `imageflip`
-- [ ] Filters: `imagefilter`, `imageconvolution`, `imageaffine`, `imageaffinematrixget`, `imageaffinematrixconcat`
-- [ ] Differential tests: `tests/cases/gd/transforms_and_filters.php`
+- [x] Transforms: `imagecopy`, `imagecopyresized`, `imagecopyresampled`, `imagecopymerge`, `imagecopymergegray`, `imagecrop`, `imagecropauto`, `imagescale`, `imagerotate`, `imageflip`, `imagegetinterpolation`, `imagesetinterpolation`
+- [x] Filters: `imagefilter`, `imageconvolution`, `imageaffine`, `imageaffinematrixget`, `imageaffinematrixconcat`
+- [x] Differential tests: `tests/cases/gd/transforms_and_filters.php`
 
 ## Slice 5: Text, Font & Imagesize
-- [ ] Text & font: `imagestring`, `imagestringup`, `imagechar`, `imagecharup`, `imagefontwidth`, `imagefontheight`, `imageloadfont`, FreeType (`imagettftext`, `imagettfbbox`, `imagefttext`, `imageftbbox`)
-- [ ] Info: `getimagesize`, `getimagesizefromstring`, `image_type_to_mime_type`, `image_type_to_extension`
-- [ ] PHPT suite verification & edge cases
+- [x] Text & font: `imagestring`, `imagestringup`, `imagechar`, `imagecharup`, `imagefontwidth`, `imagefontheight`, `imageloadfont`, FreeType (`imagettftext`, `imagettfbbox`, `imagefttext`, `imageftbbox`)
+- [x] Info: `getimagesize`, `getimagesizefromstring`, `image_type_to_mime_type`, `image_type_to_extension`
+- [x] Differential tests: `tests/cases/gd/text_and_font.php`, `tests/cases/gd/getimagesize.php`
+- [x] PHPT suite: `ext/gd/tests` 277 passed / 0 failed / 59 skipped (skips are bundled-GD, XPM, and
+  GD<=2.3.2 only cases the linked system libgd cannot satisfy)
+
+## Post-slice fixes folded in
+- [x] libgd diagnostics routed through `gdSetErrorMethod` so they read
+  `Warning: <function>(): ...` instead of leaking `GD Warning:` to stderr
+- [x] Codec file/stream I/O goes through `streams::open_for_read`/`open_write`, so
+  user wrappers and `php://filter` work like the reference
+- [x] `imageloadfont` reproduces `overflow2` warnings and big-endian header retry

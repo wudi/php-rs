@@ -4444,6 +4444,828 @@ fn be32(v: &[u8]) -> u32 {
     u32::from_be_bytes([v[0], v[1], v[2], v[3]])
 }
 
+// =====================================================================================
+// getimagesize / image_type_to_* (ext/standard/image.c)
+// =====================================================================================
+
+struct GfxInfo {
+    width: u32,
+    height: u32,
+    bits: u32,
+    channels: u32,
+}
+
+fn image_type_to_mime_type_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let t = crate::vm::ops::to_long(&arg(args, 0)) as i32;
+    Zval::from(image_type_to_mime_type(t))
+}
+
+fn image_type_to_extension(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let t = crate::vm::ops::to_long(&arg(args, 0));
+    let inc_dot = if args.len() > 1 {
+        crate::vm::ops::truthy(&arg(args, 1))
+    } else {
+        true
+    };
+    let ext = match t {
+        1 => ".gif",
+        2 => ".jpeg",
+        3 => ".png",
+        4 | 13 => ".swf",
+        5 => ".psd",
+        6 | 15 => ".bmp",
+        7 | 8 => ".tiff",
+        14 => ".iff",
+        9 => ".jpc",
+        10 => ".jp2",
+        11 => ".jpx",
+        12 => ".jb2",
+        16 => ".xbm",
+        17 => ".ico",
+        18 => ".webp",
+        19 => ".avif",
+        20 => ".heif",
+        _ => return Zval::Bool(false),
+    };
+    Zval::from(if inc_dot { ext } else { &ext[1..] })
+}
+
+fn handle_gif(bytes: &[u8]) -> Option<GfxInfo> {
+    // php_getimagetype stopped after the 3-byte signature; php_handle_gif
+    // skips 3 more bytes and reads w/h/flags
+    let dim = bytes.get(6..11)?;
+    if dim.len() != 5 {
+        return None;
+    }
+    Some(GfxInfo {
+        width: u32::from(dim[0]) | (u32::from(dim[1]) << 8),
+        height: u32::from(dim[2]) | (u32::from(dim[3]) << 8),
+        bits: if dim[4] & 0x80 != 0 {
+            u32::from(dim[4] & 0x07) + 1
+        } else {
+            0
+        },
+        channels: 3,
+    })
+}
+
+fn handle_png(bytes: &[u8]) -> Option<GfxInfo> {
+    // 5 more signature bytes (8 total) then 9 bytes of IHDR
+    let dim = bytes.get(16..25)?;
+    if dim.len() != 9 {
+        return None;
+    }
+    Some(GfxInfo {
+        width: be32(&dim[0..4]),
+        height: be32(&dim[4..8]),
+        bits: u32::from(dim[8]),
+        channels: 0,
+    })
+}
+
+fn handle_psd(bytes: &[u8]) -> Option<GfxInfo> {
+    let dim = bytes.get(14..22)?;
+    if dim.len() != 8 {
+        return None;
+    }
+    Some(GfxInfo {
+        height: (u32::from(dim[0]) << 24)
+            + (u32::from(dim[1]) << 16)
+            + (u32::from(dim[2]) << 8)
+            + u32::from(dim[3]),
+        width: (u32::from(dim[4]) << 24)
+            + (u32::from(dim[5]) << 16)
+            + (u32::from(dim[6]) << 8)
+            + u32::from(dim[7]),
+        bits: 0,
+        channels: 0,
+    })
+}
+
+fn handle_bmp(bytes: &[u8]) -> Option<GfxInfo> {
+    let dim = bytes.get(14..30)?;
+    if dim.len() != 16 {
+        return None;
+    }
+    let size = (u32::from(dim[3]) << 24)
+        + (u32::from(dim[2]) << 16)
+        + (u32::from(dim[1]) << 8)
+        + u32::from(dim[0]);
+    if size == 12 {
+        Some(GfxInfo {
+            width: (u32::from(dim[5]) << 8) + u32::from(dim[4]),
+            height: (u32::from(dim[7]) << 8) + u32::from(dim[6]),
+            bits: u32::from(dim[11]),
+            channels: 0,
+        })
+    } else if size > 12 && (size <= 64 || size == 108 || size == 124) {
+        let h = (u32::from(dim[11]) << 24)
+            + (u32::from(dim[10]) << 16)
+            + (u32::from(dim[9]) << 8)
+            + u32::from(dim[8]);
+        Some(GfxInfo {
+            width: (u32::from(dim[7]) << 24)
+                + (u32::from(dim[6]) << 16)
+                + (u32::from(dim[5]) << 8)
+                + u32::from(dim[4]),
+            height: (h as i32).unsigned_abs(),
+            bits: (u32::from(dim[15]) << 8) + u32::from(dim[14]),
+            channels: 0,
+        })
+    } else {
+        None
+    }
+}
+
+fn handle_iff(bytes: &[u8]) -> Option<GfxInfo> {
+    // php_getimagetype stopped after the 4-byte signature; php_handle_iff
+    // reads the form type from there.
+    if bytes.len() < 12 {
+        return None;
+    }
+    if &bytes[8..12] != b"ILBM" && &bytes[8..12] != b"PBM " {
+        return None;
+    }
+    let mut i = 12usize;
+    loop {
+        let a = bytes.get(i..i + 8)?;
+        i += 8;
+        let chunk_id = be32(&a[0..4]);
+        let size = be32(&a[4..8]) as i32;
+        if size < 0 {
+            return None;
+        }
+        let mut size = size as usize;
+        if size & 1 == 1 {
+            if size == i32::MAX as usize {
+                return None;
+            }
+            size += 1;
+        }
+        if chunk_id == 0x424d_4844 {
+            if size < 9 {
+                return None;
+            }
+            let hdr = bytes.get(i..i + 9)?;
+            let width = ((u16::from(hdr[0]) << 8) + u16::from(hdr[1])) as i16;
+            let height = ((u16::from(hdr[2]) << 8) + u16::from(hdr[3])) as i16;
+            let bits = hdr[8];
+            if width > 0 && height > 0 && bits > 0 && bits < 33 {
+                return Some(GfxInfo {
+                    width: u32::from(width as u16),
+                    height: u32::from(height as u16),
+                    bits: u32::from(bits),
+                    channels: 0,
+                });
+            }
+            return None;
+        }
+        i = i.checked_add(size)?;
+    }
+}
+
+/// `php_handle_avif` over the in-memory buffer: the `ispe` box gives the
+/// dimensions, `pixi`/`av1C` the bit depth and channel count.
+fn handle_avif(bytes: &[u8]) -> Option<GfxInfo> {
+    let ispe = bytes.windows(4).position(|w| w == b"ispe")?;
+    let d = bytes.get(ispe + 8..ispe + 16)?;
+    let width = be32(&d[0..4]);
+    let height = be32(&d[4..8]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut bits = 0u32;
+    let mut channels = 0u32;
+    if let Some(p) = bytes.windows(4).position(|w| w == b"pixi") {
+        if let Some(px) = bytes.get(p + 8..p + 12) {
+            channels = u32::from(px[0]);
+            bits = u32::from(px[1]);
+        }
+    }
+    Some(GfxInfo {
+        width,
+        height,
+        bits,
+        channels,
+    })
+}
+
+fn handle_ico(bytes: &[u8]) -> Option<GfxInfo> {
+    let dim0 = bytes.get(0..2)?;
+    let num_icons = (u32::from(dim0[1]) << 8) + u32::from(dim0[0]);
+    if !(1..=255).contains(&num_icons) {
+        return None;
+    }
+    let mut info = GfxInfo {
+        width: 0,
+        height: 0,
+        bits: 0,
+        channels: 0,
+    };
+    let mut i = 2usize;
+    for _ in 0..num_icons {
+        let Some(dim) = bytes.get(i..i + 16) else {
+            break;
+        };
+        i += 16;
+        let bits = (u32::from(dim[7]) << 8) + u32::from(dim[6]);
+        if bits >= info.bits {
+            info.width = u32::from(dim[0]);
+            info.height = u32::from(dim[1]);
+            info.bits = bits;
+        }
+    }
+    if info.width == 0 {
+        info.width = 256;
+    }
+    if info.height == 0 {
+        info.height = 256;
+    }
+    Some(info)
+}
+
+fn handle_webp(bytes: &[u8]) -> Option<GfxInfo> {
+    // php_getimagetype leaves the stream at offset 12 (past "RIFF" + size +
+    // "WEBP"); php_handle_webp reads 18 bytes from there.
+    let buf = bytes.get(12..30)?;
+    if &buf[0..3] != b"VP8" {
+        return None;
+    }
+    let format = buf[3];
+    if format != b' ' && format != b'L' && format != b'X' {
+        return None;
+    }
+    let (width, height) = match format {
+        b' ' => (
+            u32::from(buf[14]) + (u32::from(buf[15] & 0x3F) << 8),
+            u32::from(buf[16]) + (u32::from(buf[17] & 0x3F) << 8),
+        ),
+        b'L' => (
+            u32::from(buf[9]) + (u32::from(buf[10] & 0x3F) << 8) + 1,
+            u32::from(buf[10] >> 6)
+                + (u32::from(buf[11]) << 2)
+                + (u32::from(buf[12] & 0xF) << 10)
+                + 1,
+        ),
+        _ => (
+            u32::from(buf[12]) + (u32::from(buf[13]) << 8) + (u32::from(buf[14]) << 16) + 1,
+            u32::from(buf[15]) + (u32::from(buf[16]) << 8) + (u32::from(buf[17]) << 16) + 1,
+        ),
+    };
+    Some(GfxInfo {
+        width,
+        height,
+        bits: 8,
+        channels: 0,
+    })
+}
+
+fn handle_wbmp(bytes: &[u8]) -> Option<GfxInfo> {
+    let mut i = 0usize;
+    if bytes.first() != Some(&0) {
+        return None;
+    }
+    i += 1;
+    // skip the extended header
+    loop {
+        let Some(&b) = bytes.get(i) else { return None };
+        i += 1;
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut width = 0u32;
+    loop {
+        let Some(&b) = bytes.get(i) else { return None };
+        i += 1;
+        width = (width << 7) | u32::from(b & 0x7f);
+        if width > 2048 {
+            return None;
+        }
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut height = 0u32;
+    loop {
+        let Some(&b) = bytes.get(i) else { return None };
+        i += 1;
+        height = (height << 7) | u32::from(b & 0x7f);
+        if height > 2048 {
+            return None;
+        }
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(GfxInfo {
+        width,
+        height,
+        bits: 0,
+        channels: 0,
+    })
+}
+
+fn handle_xbm(bytes: &[u8]) -> Option<GfxInfo> {
+    let mut rest = bytes;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    while !rest.is_empty() {
+        let (line, next) = match rest.iter().position(|&b| b == b'\n') {
+            Some(p) => (&rest[..=p], &rest[p + 1..]),
+            None => (rest, &rest[rest.len()..]),
+        };
+        rest = next;
+        let Some((name, value)) = sscanf_define(line) else {
+            continue;
+        };
+        let typ = name.rsplit(|&b| b == b'_').next().unwrap_or(name);
+        if typ == b"width" {
+            width = value as u32;
+            if height != 0 {
+                break;
+            }
+        }
+        if typ == b"height" {
+            height = value as u32;
+            if width != 0 {
+                break;
+            }
+        }
+    }
+    if width != 0 && height != 0 {
+        Some(GfxInfo {
+            width,
+            height,
+            bits: 0,
+            channels: 0,
+        })
+    } else {
+        None
+    }
+}
+
+/// `php_handle_jpeg`'s SOF scan. `info` collects the APPn payloads when the
+/// caller passed the by-ref array. `php_getimagetype` stopped after the three
+/// signature bytes, so the scan starts at offset 3.
+fn handle_jpeg(bytes: &[u8], mut info: Option<&mut crate::array::ZArray>) -> Option<GfxInfo> {
+    let mut i = 3usize;
+    let mut result: Option<GfxInfo> = None;
+    let mut ff_read = true;
+    loop {
+        // php_next_marker
+        if !ff_read {
+            while i < bytes.len() && bytes[i] != 0xff {
+                i += 1;
+            }
+        }
+        ff_read = false;
+        let mut marker;
+        loop {
+            if i >= bytes.len() {
+                return result;
+            }
+            marker = bytes[i];
+            i += 1;
+            if marker != 0xff {
+                break;
+            }
+        }
+        let read2 = |p: usize| -> u16 {
+            if p + 1 < bytes.len() {
+                (u16::from(bytes[p]) << 8) + u16::from(bytes[p + 1])
+            } else {
+                0
+            }
+        };
+        match marker {
+            0xc0 | 0xc1 | 0xc2 | 0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce
+            | 0xcf => {
+                if result.is_none() {
+                    let length = read2(i);
+                    i += 2;
+                    let bits = *bytes.get(i)?;
+                    i += 1;
+                    let height = read2(i);
+                    i += 2;
+                    let width = read2(i);
+                    i += 2;
+                    let channels = *bytes.get(i)?;
+                    let r = GfxInfo {
+                        width: u32::from(width),
+                        height: u32::from(height),
+                        bits: u32::from(bits),
+                        channels: u32::from(channels),
+                    };
+                    if info.is_none() || length < 8 {
+                        return Some(r);
+                    }
+                    result = Some(r);
+                    i = i.saturating_add(1 + usize::from(length.saturating_sub(8)));
+                } else {
+                    let length = read2(i);
+                    if length < 2 {
+                        return result;
+                    }
+                    i = i.saturating_add(usize::from(length));
+                }
+            }
+            0xe0..=0xef => {
+                let length = read2(i);
+                if length < 2 {
+                    return result;
+                }
+                let payload_len = usize::from(length) - 2;
+                let start = i + 2;
+                if start + payload_len > bytes.len() {
+                    return result;
+                }
+                if let Some(arr) = info.as_deref_mut() {
+                    let key = format!("APP{}", marker - 0xe0);
+                    if arr.get_str(key.as_bytes()).is_none() {
+                        arr.set(
+                            crate::array::Key::from(key.as_str()),
+                            Zval::Str(crate::zval::ZStr::from_slice(
+                                &bytes[start..start + payload_len],
+                            )),
+                        );
+                    }
+                }
+                i = start + payload_len;
+            }
+            // SOI restarts the scan; EOI and SOS end it
+            0xd8 => i = 0,
+            0xd9 | 0xda => return result,
+            _ => {
+                let length = read2(i);
+                if length < 2 {
+                    return result;
+                }
+                i = i.saturating_add(usize::from(length));
+            }
+        }
+    }
+}
+
+fn handle_tiff(bytes: &[u8], motorola_intel: bool) -> Option<GfxInfo> {
+    let get16 = |v: &[u8]| -> u32 {
+        if motorola_intel {
+            (u32::from(v[0]) << 8) + u32::from(v[1])
+        } else {
+            (u32::from(v[1]) << 8) + u32::from(v[0])
+        }
+    };
+    let get32 = |v: &[u8]| -> u32 {
+        if motorola_intel {
+            (u32::from(v[0]) << 24)
+                + (u32::from(v[1]) << 16)
+                + (u32::from(v[2]) << 8)
+                + u32::from(v[3])
+        } else {
+            (u32::from(v[3]) << 24)
+                + (u32::from(v[2]) << 16)
+                + (u32::from(v[1]) << 8)
+                + u32::from(v[0])
+        }
+    };
+    let ifd_addr = get32(bytes.get(4..8)?) as usize;
+    // the stream is already 8 bytes in
+    let start = ifd_addr.checked_sub(8)?;
+    let num_entries = get16(bytes.get(start..start + 2)?) as usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    for e in 0..num_entries {
+        let off = start + 2 + e * 12;
+        let Some(entry) = bytes.get(off..off + 12) else {
+            return None;
+        };
+        let tag = get16(&entry[0..2]);
+        let typ = get16(&entry[2..4]);
+        let value = match typ {
+            1 | 6 => u32::from(entry[8]),
+            3 => get16(&entry[8..10]),
+            4 => get32(&entry[8..12]),
+            8 => get16(&entry[8..10]) as i16 as i32 as u32,
+            9 => get32(&entry[8..12]) as i32 as u32,
+            _ => continue,
+        };
+        match tag {
+            256 | 0x8040 => width = value,
+            257 | 0x8041 => height = value,
+            _ => {}
+        }
+    }
+    if width != 0 && height != 0 {
+        Some(GfxInfo {
+            width,
+            height,
+            bits: 0,
+            channels: 0,
+        })
+    } else {
+        None
+    }
+}
+
+/// `php_getimagetype`: the type code, with the warnings/notices it raises.
+fn getimagesize_type(bytes: &[u8], input: Option<&[u8]>, vm: &mut Vm) -> i32 {
+    let short = |vm: &mut Vm| {
+        vm.notice(format!(
+            "Error reading from {}!",
+            input
+                .map(|i| String::from_utf8_lossy(i).into_owned())
+                .unwrap_or_default()
+        ));
+        IMAGE_FILETYPE_UNKNOWN
+    };
+    if bytes.len() < 3 {
+        return short(vm);
+    }
+    if &bytes[..3] == b"GIF" {
+        return 1;
+    }
+    if &bytes[..3] == b"\xFF\xD8\xFF" {
+        return 2;
+    }
+    if &bytes[..3] == b"\x89PN" {
+        if bytes.len() < 8 {
+            return short(vm);
+        }
+        if &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+            return 3;
+        }
+        vm.warn("PNG file corrupted by ASCII conversion");
+        return IMAGE_FILETYPE_UNKNOWN;
+    }
+    if &bytes[..3] == b"FWS" {
+        return 4;
+    }
+    if &bytes[..3] == b"CWS" {
+        return 13;
+    }
+    if &bytes[..3] == b"8BP" {
+        return 5;
+    }
+    if &bytes[..2] == b"BM" {
+        return 6;
+    }
+    if &bytes[..3] == b"\xFF\x4F\xFF" {
+        return 9;
+    }
+    if &bytes[..3] == b"RIF" {
+        if bytes.len() < 12 {
+            return short(vm);
+        }
+        return if &bytes[8..12] == b"WEBP" {
+            18
+        } else {
+            IMAGE_FILETYPE_UNKNOWN
+        };
+    }
+    if bytes.len() < 4 {
+        return short(vm);
+    }
+    if &bytes[..4] == b"II\x2A\x00" {
+        return 7;
+    }
+    if &bytes[..4] == b"MM\x00\x2A" {
+        return 8;
+    }
+    if &bytes[..4] == b"FORM" {
+        return 14;
+    }
+    if &bytes[..4] == b"\x00\x00\x01\x00" {
+        return 17;
+    }
+    let twelve = bytes.len() >= 12;
+    if twelve && &bytes[..12] == b"\x00\x00\x00\x0CjP  \r\n\x87\n" {
+        return 10;
+    }
+    if avif_identify_bytes(bytes) {
+        return 19;
+    }
+    if twelve
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"mif1" || &bytes[8..12] == b"heic" || &bytes[8..12] == b"heix")
+    {
+        return 20;
+    }
+    if wbmp_identify_bytes(bytes) {
+        return 15;
+    }
+    if !twelve {
+        return short(vm);
+    }
+    if xbm_identify_bytes(bytes) {
+        return 16;
+    }
+    IMAGE_FILETYPE_UNKNOWN
+}
+
+fn avif_identify_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 {
+        return false;
+    }
+    let typ = &bytes[4..8];
+    let mut size = be32(&bytes[0..4]);
+    let mut header = 8u32;
+    if size == 1 {
+        if bytes.len() < 16 || be32(&bytes[8..12]) != 0 {
+            return false;
+        }
+        size = be32(&bytes[12..16]);
+        header = 16;
+    } else if size == 0 {
+        size = u32::MAX;
+    }
+    if size < header || typ != b"ftyp" {
+        return false;
+    }
+    let compatible = if bytes.len() >= header as usize + 8 {
+        Some(&bytes[header as usize..header as usize + 8])
+    } else {
+        None
+    };
+    while let Some(c) = compatible {
+        if &c[0..4] == b"avif" || &c[4..8] == b"avif" || &c[0..4] == b"avis" {
+            return true;
+        }
+        break;
+    }
+    false
+}
+
+fn wbmp_identify_bytes(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    if bytes.first() != Some(&0) {
+        return false;
+    }
+    i += 1;
+    loop {
+        let Some(&b) = bytes.get(i) else { return false };
+        i += 1;
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut width = 0u32;
+    loop {
+        let Some(&b) = bytes.get(i) else { return false };
+        i += 1;
+        width = (width << 7) | u32::from(b & 0x7f);
+        if width > 2048 {
+            return false;
+        }
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut height = 0u32;
+    loop {
+        let Some(&b) = bytes.get(i) else { return false };
+        i += 1;
+        height = (height << 7) | u32::from(b & 0x7f);
+        if height > 2048 {
+            return false;
+        }
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    width != 0 && height != 0
+}
+
+fn xbm_identify_bytes(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    while !rest.is_empty() {
+        let (line, next) = match rest.iter().position(|&b| b == b'\n') {
+            Some(p) => (&rest[..=p], &rest[p + 1..]),
+            None => (rest, &rest[rest.len()..]),
+        };
+        rest = next;
+        let Some((name, value)) = sscanf_define(line) else {
+            continue;
+        };
+        let typ = name.rsplit(|&b| b == b'_').next().unwrap_or(name);
+        if typ == b"width" {
+            width = value as u32;
+            if height != 0 {
+                break;
+            }
+        }
+        if typ == b"height" {
+            height = value as u32;
+            if width != 0 {
+                break;
+            }
+        }
+    }
+    width != 0 && height != 0
+}
+
+fn emit_getimagesize(
+    vm: &mut Vm,
+    bytes: &[u8],
+    input: Option<&[u8]>,
+    mut info: Option<&mut crate::array::ZArray>,
+) -> Zval {
+    let itype = getimagesize_type(bytes, input, vm);
+    let (result, mime_override) = match itype {
+        1 => (handle_gif(bytes), None),
+        2 => (handle_jpeg(bytes, info.take()), None),
+        3 => (handle_png(bytes), None),
+        5 => (handle_psd(bytes), None),
+        6 => (handle_bmp(bytes), None),
+        7 => (handle_tiff(bytes, false), None),
+        8 => (handle_tiff(bytes, true), None),
+        14 => (handle_iff(bytes), None),
+        15 => (handle_wbmp(bytes), None),
+        16 => (handle_xbm(bytes), None),
+        17 => (handle_ico(bytes), None),
+        18 => (handle_webp(bytes), None),
+        19 => (handle_avif(bytes), None),
+        _ => (None, None),
+    };
+    let Some(r) = result else {
+        return Zval::Bool(false);
+    };
+    let mime = mime_override.unwrap_or_else(|| image_type_to_mime_type(itype));
+    let mut arr = crate::array::ZArray::new();
+    arr.push(Zval::Long(r.width as i64));
+    arr.push(Zval::Long(r.height as i64));
+    arr.push(Zval::Long(itype as i64));
+    arr.push(Zval::from(format!(
+        "width=\"{}\" height=\"{}\"",
+        r.width, r.height
+    )));
+    if r.bits != 0 {
+        arr.set("bits".into(), Zval::Long(r.bits as i64));
+    }
+    if r.channels != 0 {
+        arr.set("channels".into(), Zval::Long(r.channels as i64));
+    }
+    arr.set("mime".into(), Zval::from(mime));
+    arr.set("width_unit".into(), Zval::from("px"));
+    arr.set("height_unit".into(), Zval::from("px"));
+    Zval::arr(arr)
+}
+
+fn getimagesize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let name = vm.to_zstr(&arg(args, 0));
+    let Some(name) = name else {
+        return Zval::Null;
+    };
+    if name.as_bytes().contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
+    let mut info_arr = crate::array::ZArray::new();
+    let use_info = args.len() > 1;
+    let Some(bytes) = super::streams::open_for_read(vm, name.as_bytes(), "getimagesize") else {
+        return Zval::Bool(false);
+    };
+    let shown = name.as_bytes().to_vec();
+    if use_info {
+        let r = emit_getimagesize(vm, &bytes, Some(&shown), Some(&mut info_arr));
+        write_output_arg(args, 1, Zval::arr(info_arr));
+        r
+    } else {
+        emit_getimagesize(vm, &bytes, Some(&shown), None)
+    }
+}
+
+fn getimagesizefromstring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let data = vm.to_zstr(&arg(args, 0));
+    let Some(data) = data else {
+        return Zval::Null;
+    };
+    let mut info_arr = crate::array::ZArray::new();
+    let use_info = args.len() > 1;
+    let bytes = data.as_bytes().to_vec();
+    if use_info {
+        let r = emit_getimagesize(vm, &bytes, None, Some(&mut info_arr));
+        write_output_arg(args, 1, Zval::arr(info_arr));
+        r
+    } else {
+        emit_getimagesize(vm, &bytes, None, None)
+    }
+}
+
+/// `ZEND_TRY_ASSIGN_REF`: write through the caller's reference when the
+/// argument is by-ref, otherwise just update the local slot.
+fn write_output_arg(args: &mut [Zval], idx: usize, v: Zval) {
+    if let Some(Zval::Ref(r)) = args.get(idx) {
+        *r.0.val.borrow_mut() = v;
+    } else if let Some(slot) = args.get_mut(idx) {
+        *slot = v;
+    }
+}
+
 /// One byte through the stream: `php_stream_getc` (None at EOF/error).
 /// `php_is_image_avif` -> `AvifInfoIdentifyStream` -> `ParseFtyp`
 /// (ext/standard/libavifinfo/avifinfo.c:796): only the first box is read.
@@ -4761,4 +5583,8 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("exif_read_data", exif_read_data),
     ("exif_thumbnail", exif_thumbnail),
     ("exif_imagetype", exif_imagetype),
+    ("getimagesize", getimagesize),
+    ("getimagesizefromstring", getimagesizefromstring),
+    ("image_type_to_mime_type", image_type_to_mime_type_fn),
+    ("image_type_to_extension", image_type_to_extension),
 ];

@@ -1,5 +1,5 @@
 <?php
-// requires: extension gd
+// requires: gd
 
 $im = imagecreatetruecolor(50, 50);
 $red = imagecolorallocate($im, 255, 0, 0);

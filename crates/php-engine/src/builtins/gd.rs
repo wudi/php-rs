@@ -1,5 +1,6 @@
 //! PHP's `gd` extension over system libgd (`libgd.3.dylib`).
 
+use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 
 use super::{BuiltinClass, arg, has_arg};
@@ -46,6 +47,10 @@ pub struct gdImage {
     pub cy2: c_int,
     pub res_x: c_uint,
     pub res_y: c_uint,
+    pub palette_quantization_method: c_int,
+    pub palette_quantization_speed: c_int,
+    pub palette_quantization_min_quality: c_int,
+    pub palette_quantization_max_quality: c_int,
     pub interpolation_id: c_int,
     pub interpolation: *mut c_void,
 }
@@ -223,6 +228,225 @@ unsafe extern "C" {
     fn gdImageGd2(im: *mut gdImage, out: *mut libc::FILE, cs: c_int, fmt: c_int);
     fn gdImageGdPtr(im: *mut gdImage, size: *mut c_int) -> *mut c_void;
     fn gdImageGd2Ptr(im: *mut gdImage, cs: c_int, fmt: c_int, size: *mut c_int) -> *mut c_void;
+
+    fn gdImageCopy(
+        dst: *mut gdImage,
+        src: *mut gdImage,
+        dstX: c_int,
+        dstY: c_int,
+        srcX: c_int,
+        srcY: c_int,
+        w: c_int,
+        h: c_int,
+    );
+    fn gdImageCopyMerge(
+        dst: *mut gdImage,
+        src: *mut gdImage,
+        dstX: c_int,
+        dstY: c_int,
+        srcX: c_int,
+        srcY: c_int,
+        w: c_int,
+        h: c_int,
+        pct: c_int,
+    );
+    fn gdImageCopyMergeGray(
+        dst: *mut gdImage,
+        src: *mut gdImage,
+        dstX: c_int,
+        dstY: c_int,
+        srcX: c_int,
+        srcY: c_int,
+        w: c_int,
+        h: c_int,
+        pct: c_int,
+    );
+    fn gdImageCopyResized(
+        dst: *mut gdImage,
+        src: *mut gdImage,
+        dstX: c_int,
+        dstY: c_int,
+        srcX: c_int,
+        srcY: c_int,
+        dstW: c_int,
+        dstH: c_int,
+        srcW: c_int,
+        srcH: c_int,
+    );
+    fn gdImageCopyResampled(
+        dst: *mut gdImage,
+        src: *mut gdImage,
+        dstX: c_int,
+        dstY: c_int,
+        srcX: c_int,
+        srcY: c_int,
+        dstW: c_int,
+        dstH: c_int,
+        srcW: c_int,
+        srcH: c_int,
+    );
+    fn gdImageCrop(src: *mut gdImage, crop: *const gdRect) -> *mut gdImage;
+    fn gdImageCropAuto(im: *mut gdImage, mode: c_uint) -> *mut gdImage;
+    fn gdImageCropThreshold(im: *mut gdImage, color: c_uint, threshold: f32) -> *mut gdImage;
+    fn gdImageScale(src: *const gdImage, new_width: c_uint, new_height: c_uint) -> *mut gdImage;
+    fn gdImageRotateInterpolated(src: *const gdImage, angle: f32, bgcolor: c_int) -> *mut gdImage;
+    fn gdImageSetInterpolationMethod(im: *mut gdImage, id: c_int) -> c_int;
+
+    fn gdImageFlipVertical(im: *mut gdImage);
+    fn gdImageFlipHorizontal(im: *mut gdImage);
+    fn gdImageFlipBoth(im: *mut gdImage);
+
+    fn gdImageNegate(src: *mut gdImage) -> c_int;
+    fn gdImageGrayScale(src: *mut gdImage) -> c_int;
+    fn gdImageBrightness(src: *mut gdImage, brightness: c_int) -> c_int;
+    fn gdImageContrast(src: *mut gdImage, contrast: f64) -> c_int;
+    fn gdImageColor(
+        src: *mut gdImage,
+        red: c_int,
+        green: c_int,
+        blue: c_int,
+        alpha: c_int,
+    ) -> c_int;
+    fn gdImageEdgeDetectQuick(src: *mut gdImage) -> c_int;
+    fn gdImageEmboss(src: *mut gdImage) -> c_int;
+    fn gdImageGaussianBlur(src: *mut gdImage) -> c_int;
+    fn gdImageSelectiveBlur(src: *mut gdImage) -> c_int;
+    fn gdImageMeanRemoval(src: *mut gdImage) -> c_int;
+    fn gdImageSmooth(src: *mut gdImage, weight: f32) -> c_int;
+    fn gdImagePixelate(im: *mut gdImage, block_size: c_int, mode: c_uint) -> c_int;
+    fn gdImageScatter(im: *mut gdImage, sub: c_int, plus: c_int) -> c_int;
+    fn gdImageScatterColor(
+        im: *mut gdImage,
+        sub: c_int,
+        plus: c_int,
+        colors: *mut c_int,
+        num_colors: c_int,
+    ) -> c_int;
+    fn gdImageConvolution(
+        src: *mut gdImage,
+        filter: *const [f32; 3],
+        div: f32,
+        offset: f32,
+    ) -> c_int;
+    fn gdTransformAffineGetImage(
+        dst: *mut *mut gdImage,
+        src: *const gdImage,
+        src_area: *mut gdRect,
+        affine: *const f64,
+    ) -> c_int;
+    fn gdAffineTranslate(dst: *mut f64, offset_x: f64, offset_y: f64) -> c_int;
+    fn gdAffineScale(dst: *mut f64, scale_x: f64, scale_y: f64) -> c_int;
+    fn gdAffineRotate(dst: *mut f64, angle: f64) -> c_int;
+    fn gdAffineShearHorizontal(dst: *mut f64, angle: f64) -> c_int;
+    fn gdAffineShearVertical(dst: *mut f64, angle: f64) -> c_int;
+    fn gdAffineConcat(dst: *mut f64, m1: *const f64, m2: *const f64) -> c_int;
+
+    fn gdSetErrorMethod(method: Option<GdErrorMethod>);
+
+    fn gdImageChar(im: *mut gdImage, f: *mut gdFont, x: c_int, y: c_int, c: c_int, color: c_int);
+    fn gdImageCharUp(im: *mut gdImage, f: *mut gdFont, x: c_int, y: c_int, c: c_int, color: c_int);
+
+    static gdFontTiny: *mut gdFont;
+    static gdFontSmall: *mut gdFont;
+    static gdFontMediumBold: *mut gdFont;
+    static gdFontLarge: *mut gdFont;
+    static gdFontGiant: *mut gdFont;
+
+    fn gdImageStringFT(
+        im: *mut gdImage,
+        brect: *mut c_int,
+        fg: c_int,
+        fontlist: *const c_char,
+        ptsize: f64,
+        angle: f64,
+        x: c_int,
+        y: c_int,
+        string: *const c_char,
+    ) -> *mut c_char;
+    fn gdImageStringFTEx(
+        im: *mut gdImage,
+        brect: *mut c_int,
+        fg: c_int,
+        fontlist: *const c_char,
+        ptsize: f64,
+        angle: f64,
+        x: c_int,
+        y: c_int,
+        string: *const c_char,
+        strex: *mut gdFTStringExtra,
+    ) -> *mut c_char;
+}
+
+#[repr(C)]
+pub struct gdFTStringExtra {
+    pub flags: c_int,
+    pub linespacing: f64,
+    pub charmap: c_int,
+    pub hdpi: c_int,
+    pub vdpi: c_int,
+    pub xshow: *mut c_char,
+    pub fontpath: *mut c_char,
+}
+
+const GD_FTEX_LINESPACE: c_int = 1;
+
+// `php_gd_error_method`: libgd reports through this callback, and PHP turns
+// each message into a diagnostic prefixed with the running function name.
+type GdErrorMethod = unsafe extern "C" fn(c_int, *const c_char, *mut c_void);
+
+thread_local! {
+    static GD_ERRORS: RefCell<Vec<(c_int, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `gdSetErrorMethod` hands us a `va_list`; on Apple arm64 that is a plain
+/// pointer, so passing it through as `*mut c_void` is ABI-correct.
+unsafe extern "C" fn gd_error_method(level: c_int, fmt: *const c_char, ap: *mut c_void) {
+    unsafe extern "C" {
+        fn vsnprintf(s: *mut c_char, n: usize, fmt: *const c_char, ap: *mut c_void) -> c_int;
+    }
+    if fmt.is_null() {
+        return;
+    }
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { vsnprintf(buf.as_mut_ptr() as *mut c_char, buf.len(), fmt, ap) };
+    if n <= 0 {
+        return;
+    }
+    let len = (n as usize).min(buf.len() - 1);
+    let msg = String::from_utf8_lossy(&buf[..len]).into_owned();
+    GD_ERRORS.with(|c| c.borrow_mut().push((level, msg)));
+}
+
+fn flush_gd_errors(vm: &mut Vm) {
+    let errors = GD_ERRORS.with(|c| c.borrow_mut().split_off(0));
+    if errors.is_empty() {
+        return;
+    }
+    let mut fname = vm.current_function_name();
+    if fname.is_empty() {
+        fname = "Unknown".into();
+    }
+    for (level, msg) in errors {
+        // LOG_NOTICE (5), LOG_INFO (6) and LOG_DEBUG (7) become notices;
+        // LOG_WARNING (4) a warning; everything else an error (gd.c:309).
+        match level {
+            4 => vm.warn(format!("{fname}(): {msg}")),
+            5..=7 => vm.notice(format!("{fname}(): {msg}")),
+            _ => vm.error(crate::vm::errors::E::WARNING, format!("{fname}(): {msg}")),
+        }
+    }
+}
+
+/// Wrap every gd builtin so libgd's own diagnostics are attributed to it.
+macro_rules! gd_fn {
+    ($f:ident) => {{
+        fn wrapper(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+            let r = $f(vm, args);
+            flush_gd_errors(vm);
+            r
+        }
+        wrapper as BuiltinFn
+    }};
 }
 
 const GD_ANTI_ALIASED: c_int = -7;
@@ -294,6 +518,56 @@ pub fn wrap_image(vm: &mut Vm, im: *mut gdImage) -> Zval {
     let obj = vm.instantiate_raw(&ce);
     *obj.extra.borrow_mut() = Extra::Native(Box::new(GdImageData { ptr: im }));
     Zval::Obj(obj)
+}
+
+pub fn wrap_font(vm: &mut Vm, font: *mut gdFont) -> Zval {
+    let Some(ce) = vm.find_class(b"GdFont") else {
+        return Zval::Bool(false);
+    };
+    let obj = vm.instantiate_raw(&ce);
+    *obj.extra.borrow_mut() = Extra::Native(Box::new(GdFontData {
+        ptr: font,
+        custom: true,
+    }));
+    Zval::Obj(obj)
+}
+
+/// `php_find_gd_font`: a GdFont object wins over the integer selector; values
+/// outside 1..=5 clamp to tiny/giant.
+fn find_font(vm: &mut Vm, val: &Zval, arg_idx: usize) -> Option<*mut gdFont> {
+    match val.deref() {
+        Zval::Obj(obj) => {
+            let extra = obj.extra.borrow();
+            if let Extra::Native(b) = &*extra {
+                if let Some(d) = b.downcast_ref::<GdFontData>() {
+                    return Some(d.ptr);
+                }
+            }
+            vm.arg_type_error(
+                arg_idx,
+                &format!("must be of type GdFont|int, {} given", val.value_name()),
+            );
+            None
+        }
+        Zval::Long(n) => Some(unsafe {
+            match n {
+                1 => gdFontTiny,
+                2 => gdFontSmall,
+                3 => gdFontMediumBold,
+                4 => gdFontLarge,
+                5 => gdFontGiant,
+                n if n < 1 => gdFontTiny,
+                _ => gdFontGiant,
+            }
+        }),
+        _ => {
+            vm.arg_type_error(
+                arg_idx,
+                &format!("must be of type GdFont|int, {} given", val.value_name()),
+            );
+            None
+        }
+    }
 }
 
 pub fn get_image(vm: &mut Vm, val: &Zval, arg_idx: usize) -> Option<*mut gdImage> {
@@ -1318,6 +1592,29 @@ fn imagelayereffect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+/// `create_output_context`: validate the target before any encoding happens,
+/// so a bad path wins over GD's own warnings.
+fn check_output_target(vm: &mut Vm, file_arg: Option<&Zval>) -> bool {
+    match file_arg {
+        None | Some(Zval::Null) | Some(Zval::Str(_)) | Some(Zval::Resource(_)) => {}
+        Some(other) => {
+            let type_name = other.type_name();
+            vm.arg_type_error(
+                2,
+                &format!("must be a file name or a stream resource, {type_name} given"),
+            );
+            return false;
+        }
+    }
+    if let Some(Zval::Str(s)) = file_arg {
+        if s.contains(&0) {
+            vm.arg_type_error(2, "must not contain null bytes");
+            return false;
+        }
+    }
+    true
+}
+
 fn write_image_bytes(vm: &mut Vm, file_arg: Option<&Zval>, bytes: &[u8], fn_name: &str) -> Zval {
     match file_arg {
         None | Some(Zval::Null) => {
@@ -1325,18 +1622,14 @@ fn write_image_bytes(vm: &mut Vm, file_arg: Option<&Zval>, bytes: &[u8], fn_name
             Zval::Bool(true)
         }
         Some(Zval::Str(s)) => {
-            if s.contains(&0) {
-                vm.arg_type_error(2, "must not contain null bytes");
-                return Zval::Null;
-            }
-            let path = crate::builtins::fs::os_path(s.as_bytes());
-            match std::fs::write(path, bytes) {
-                Ok(_) => Zval::Bool(true),
-                Err(_) => {
-                    let path_lossy = String::from_utf8_lossy(s.as_bytes());
-                    vm.warn(format!("{fn_name}(): Unable to open \"{path_lossy}\" for writing"));
-                    Zval::Bool(false)
-                }
+            let Some(mut stream) =
+                crate::builtins::streams::open_write(vm, s.as_bytes(), b"wb", fn_name, &None)
+            else {
+                return Zval::Bool(false);
+            };
+            match crate::builtins::streams::write_stream(vm, &mut stream, bytes, fn_name) {
+                Some(n) if n == bytes.len() => Zval::Bool(true),
+                _ => Zval::Bool(false),
             }
         }
         Some(z @ Zval::Resource(_)) => {
@@ -1346,7 +1639,7 @@ fn write_image_bytes(vm: &mut Vm, file_arg: Option<&Zval>, bytes: &[u8], fn_name
                     _ => Zval::Bool(false),
                 }
             } else {
-                let type_name = z.gettype();
+                let type_name = z.type_name();
                 vm.arg_type_error(
                     2,
                     &format!("must be a file name or a stream resource, {type_name} given"),
@@ -1355,7 +1648,7 @@ fn write_image_bytes(vm: &mut Vm, file_arg: Option<&Zval>, bytes: &[u8], fn_name
             }
         }
         Some(other) => {
-            let type_name = other.gettype();
+            let type_name = other.type_name();
             vm.arg_type_error(
                 2,
                 &format!("must be a file name or a stream resource, {type_name} given"),
@@ -1375,6 +1668,9 @@ fn output_image_with_ctx<F>(
 where
     F: FnOnce(*mut gdImage, *mut gdIOCtx),
 {
+    if !check_output_target(vm, file_arg) {
+        return Zval::Null;
+    }
     let ctx = unsafe { gdNewDynamicCtx(2048, std::ptr::null_mut()) };
     if ctx.is_null() {
         return Zval::Bool(false);
@@ -1409,9 +1705,8 @@ fn read_image_from_bytes<F>(
 where
     F: FnOnce(*mut gdIOCtx) -> *mut gdImage,
 {
-    let in_ctx = unsafe {
-        gdNewDynamicCtxEx(bytes.len() as c_int, bytes.as_ptr() as *mut c_void, 0)
-    };
+    let in_ctx =
+        unsafe { gdNewDynamicCtxEx(bytes.len() as c_int, bytes.as_ptr() as *mut c_void, 0) };
     if in_ctx.is_null() {
         return Zval::Bool(false);
     }
@@ -1421,11 +1716,17 @@ where
             free_fn(in_ctx);
         }
     }
+    // libgd's own diagnostics come before PHP's "not a valid ... file"
+    flush_gd_errors(vm);
     if im.is_null() {
         if let Some(src) = source_desc {
-            vm.warn(format!("{fn_name}(): \"{src}\" is not a valid {format_name} file"));
+            vm.warn(format!(
+                "{fn_name}(): \"{src}\" is not a valid {format_name} file"
+            ));
         } else {
-            vm.warn(format!("{fn_name}(): Passed data is not in \"{format_name}\" format"));
+            vm.warn(format!(
+                "{fn_name}(): Passed data is not in \"{format_name}\" format"
+            ));
         }
         return Zval::Bool(false);
     }
@@ -1451,16 +1752,9 @@ where
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Null;
     }
-    let path = crate::builtins::fs::os_path(s.as_bytes());
     let filename_lossy = String::from_utf8_lossy(s.as_bytes());
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(_) => {
-            vm.warn(format!(
-                "{fn_name}({filename_lossy}): Failed to open stream: No such file or directory"
-            ));
-            return Zval::Bool(false);
-        }
+    let Some(bytes) = crate::builtins::streams::open_for_read(vm, s.as_bytes(), fn_name) else {
+        return Zval::Bool(false);
     };
     read_image_from_bytes(
         vm,
@@ -1622,7 +1916,11 @@ fn imagebmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None
     };
     let compressed = if has_arg(args, 2) && !arg(args, 2).is_null() {
-        if crate::vm::ops::truthy(&arg(args, 2)) { 1 } else { 0 }
+        if crate::vm::ops::truthy(&arg(args, 2)) {
+            1
+        } else {
+            0
+        }
     } else {
         1
     };
@@ -1738,7 +2036,9 @@ fn imagexbm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 Ok(_) => Zval::Bool(true),
                 Err(_) => {
                     let path_lossy = String::from_utf8_lossy(s.as_bytes());
-                    vm.warn(format!("imagexbm(): Unable to open \"{path_lossy}\" for writing"));
+                    vm.warn(format!(
+                        "imagexbm(): Unable to open \"{path_lossy}\" for writing"
+                    ));
                     Zval::Bool(false)
                 }
             }
@@ -1748,6 +2048,20 @@ fn imagexbm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         libc::free(data);
     }
     res
+}
+
+/// libc `open` bypasses the wrapper layer, so a relative name has to be
+/// resolved against the script's cwd first.
+fn absolute_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
+    if path.starts_with(b"/") {
+        return path.to_vec();
+    }
+    let mut full = vm.cwd.as_bytes().to_vec();
+    if !full.ends_with(b"/") {
+        full.push(b'/');
+    }
+    full.extend_from_slice(path);
+    full
 }
 
 fn imagegd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1770,12 +2084,15 @@ fn imagegd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
     if let Some(s) = file_arg {
         let path_lossy = String::from_utf8_lossy(s.as_bytes());
-        let Ok(c_path) = CString::new(s.as_bytes()) else {
+        let full = absolute_path(vm, s.as_bytes());
+        let Ok(c_path) = CString::new(full) else {
             return Zval::Bool(false);
         };
         let fp = unsafe { libc::fopen(c_path.as_ptr(), b"wb\0".as_ptr() as *const c_char) };
         if fp.is_null() {
-            vm.warn(format!("imagegd(): Unable to open \"{path_lossy}\" for writing"));
+            vm.warn(format!(
+                "imagegd(): Unable to open \"{path_lossy}\" for writing"
+            ));
             return Zval::Bool(false);
         }
         unsafe {
@@ -1824,11 +2141,7 @@ fn imagegd2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             ));
             return Zval::Bool(false);
         }
-        if cs == -1 {
-            128
-        } else {
-            cs as c_int
-        }
+        if cs == -1 { 128 } else { cs as c_int }
     } else {
         128
     };
@@ -1840,12 +2153,15 @@ fn imagegd2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
     if let Some(s) = file_arg {
         let path_lossy = String::from_utf8_lossy(s.as_bytes());
-        let Ok(c_path) = CString::new(s.as_bytes()) else {
+        let full = absolute_path(vm, s.as_bytes());
+        let Ok(c_path) = CString::new(full) else {
             return Zval::Bool(false);
         };
         let fp = unsafe { libc::fopen(c_path.as_ptr(), b"wb\0".as_ptr() as *const c_char) };
         if fp.is_null() {
-            vm.warn(format!("imagegd2(): Unable to open \"{path_lossy}\" for writing"));
+            vm.warn(format!(
+                "imagegd2(): Unable to open \"{path_lossy}\" for writing"
+            ));
             return Zval::Bool(false);
         }
         unsafe {
@@ -1879,37 +2195,77 @@ fn imagecreatefromstring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let res = if data.starts_with(b"gd2") {
-        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "GD2", |ctx| unsafe {
-            gdImageCreateFromGd2Ctx(ctx)
-        })
+        read_image_from_bytes(
+            vm,
+            data,
+            None,
+            "imagecreatefromstring",
+            "GD2",
+            |ctx| unsafe { gdImageCreateFromGd2Ctx(ctx) },
+        )
     } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
-        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "JPEG", |ctx| unsafe {
-            gdImageCreateFromJpegCtx(ctx)
-        })
+        read_image_from_bytes(
+            vm,
+            data,
+            None,
+            "imagecreatefromstring",
+            "JPEG",
+            |ctx| unsafe { gdImageCreateFromJpegCtx(ctx) },
+        )
     } else if data.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
-        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "PNG", |ctx| unsafe {
-            gdImageCreateFromPngCtx(ctx)
-        })
+        read_image_from_bytes(
+            vm,
+            data,
+            None,
+            "imagecreatefromstring",
+            "PNG",
+            |ctx| unsafe { gdImageCreateFromPngCtx(ctx) },
+        )
     } else if data.starts_with(b"GIF") {
-        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "GIF", |ctx| unsafe {
-            gdImageCreateFromGifCtx(ctx)
-        })
+        read_image_from_bytes(
+            vm,
+            data,
+            None,
+            "imagecreatefromstring",
+            "GIF",
+            |ctx| unsafe { gdImageCreateFromGifCtx(ctx) },
+        )
     } else if data.starts_with(b"BM") {
-        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "BMP", |ctx| unsafe {
-            gdImageCreateFromBmpCtx(ctx)
-        })
+        read_image_from_bytes(
+            vm,
+            data,
+            None,
+            "imagecreatefromstring",
+            "BMP",
+            |ctx| unsafe { gdImageCreateFromBmpCtx(ctx) },
+        )
     } else if data.starts_with(b"RIFF") && data.len() >= 12 && &data[8..12] == b"WEBP" {
-        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "WEBP", |ctx| unsafe {
-            gdImageCreateFromWebpCtx(ctx)
-        })
+        read_image_from_bytes(
+            vm,
+            data,
+            None,
+            "imagecreatefromstring",
+            "WEBP",
+            |ctx| unsafe { gdImageCreateFromWebpCtx(ctx) },
+        )
     } else if is_avif_data(data) {
-        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "AVIF", |ctx| unsafe {
-            gdImageCreateFromAvifCtx(ctx)
-        })
+        read_image_from_bytes(
+            vm,
+            data,
+            None,
+            "imagecreatefromstring",
+            "AVIF",
+            |ctx| unsafe { gdImageCreateFromAvifCtx(ctx) },
+        )
     } else if data[0] == 0 {
-        read_image_from_bytes(vm, data, None, "imagecreatefromstring", "WBMP", |ctx| unsafe {
-            gdImageCreateFromWBMPCtx(ctx)
-        })
+        read_image_from_bytes(
+            vm,
+            data,
+            None,
+            "imagecreatefromstring",
+            "WBMP",
+            |ctx| unsafe { gdImageCreateFromWBMPCtx(ctx) },
+        )
     } else {
         vm.warn("imagecreatefromstring(): Data is not in a recognized format");
         return Zval::Bool(false);
@@ -1994,6 +2350,7 @@ fn imagecreatefromxbm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     unsafe {
         libc::fclose(fp);
     }
+    flush_gd_errors(vm);
     if im.is_null() {
         vm.warn(format!(
             "imagecreatefromxbm(): \"{filename_lossy}\" is not a valid XBM file"
@@ -2033,6 +2390,1049 @@ fn imagecreatefromgd2part(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
+fn imagecopy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let Some(src) = get_image(vm, &arg(args, 1), 2) else {
+        return Zval::Null;
+    };
+    let dx = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let dy = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let sx = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let sy = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    let sw = crate::vm::ops::to_long(&arg(args, 6)) as c_int;
+    let sh = crate::vm::ops::to_long(&arg(args, 7)) as c_int;
+    unsafe { gdImageCopy(dst, src, dx, dy, sx, sy, sw, sh) };
+    Zval::Bool(true)
+}
+
+fn imagecopymerge(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let Some(src) = get_image(vm, &arg(args, 1), 2) else {
+        return Zval::Null;
+    };
+    let dx = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let dy = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let sx = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let sy = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    let sw = crate::vm::ops::to_long(&arg(args, 6)) as c_int;
+    let sh = crate::vm::ops::to_long(&arg(args, 7)) as c_int;
+    let pct = crate::vm::ops::to_long(&arg(args, 8)) as c_int;
+    unsafe { gdImageCopyMerge(dst, src, dx, dy, sx, sy, sw, sh, pct) };
+    Zval::Bool(true)
+}
+
+fn imagecopymergegray(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let Some(src) = get_image(vm, &arg(args, 1), 2) else {
+        return Zval::Null;
+    };
+    let dx = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let dy = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let sx = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let sy = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    let sw = crate::vm::ops::to_long(&arg(args, 6)) as c_int;
+    let sh = crate::vm::ops::to_long(&arg(args, 7)) as c_int;
+    let pct = crate::vm::ops::to_long(&arg(args, 8)) as c_int;
+    unsafe { gdImageCopyMergeGray(dst, src, dx, dy, sx, sy, sw, sh, pct) };
+    Zval::Bool(true)
+}
+
+fn imagecopyresized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let Some(src) = get_image(vm, &arg(args, 1), 2) else {
+        return Zval::Null;
+    };
+    let dx = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let dy = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let sx = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let sy = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    let dw = crate::vm::ops::to_long(&arg(args, 6)) as c_int;
+    let dh = crate::vm::ops::to_long(&arg(args, 7)) as c_int;
+    let sw = crate::vm::ops::to_long(&arg(args, 8)) as c_int;
+    let sh = crate::vm::ops::to_long(&arg(args, 9)) as c_int;
+    if dw <= 0 {
+        vm.arg_value_error(7, "must be greater than 0");
+        return Zval::Null;
+    }
+    if dh <= 0 {
+        vm.arg_value_error(8, "must be greater than 0");
+        return Zval::Null;
+    }
+    if sw <= 0 {
+        vm.arg_value_error(9, "must be greater than 0");
+        return Zval::Null;
+    }
+    if sh <= 0 {
+        vm.arg_value_error(10, "must be greater than 0");
+        return Zval::Null;
+    }
+    unsafe { gdImageCopyResized(dst, src, dx, dy, sx, sy, dw, dh, sw, sh) };
+    Zval::Bool(true)
+}
+
+fn imagecopyresampled(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let Some(src) = get_image(vm, &arg(args, 1), 2) else {
+        return Zval::Null;
+    };
+    let dx = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let dy = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let sx = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+    let sy = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    let dw = crate::vm::ops::to_long(&arg(args, 6)) as c_int;
+    let dh = crate::vm::ops::to_long(&arg(args, 7)) as c_int;
+    let sw = crate::vm::ops::to_long(&arg(args, 8)) as c_int;
+    let sh = crate::vm::ops::to_long(&arg(args, 9)) as c_int;
+    unsafe { gdImageCopyResampled(dst, src, dx, dy, sx, sy, dw, dh, sw, sh) };
+    Zval::Bool(true)
+}
+
+fn imagerotate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(src) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let degrees = crate::vm::ops::to_double(&arg(args, 1));
+    let color = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let lo = (i32::MIN / 100) as f64;
+    let hi = (i32::MAX / 100) as f64;
+    if degrees < lo || degrees > hi {
+        vm.arg_value_error(
+            2,
+            &format!("must be between {} and {}", i32::MIN / 100, i32::MAX / 100),
+        );
+        return Zval::Null;
+    }
+    let dst = unsafe { gdImageRotateInterpolated(src, degrees as f32, color) };
+    if dst.is_null() {
+        return Zval::Bool(false);
+    }
+    wrap_image(vm, dst)
+}
+
+fn rect_from_array(vm: &mut Vm, val: &Zval, argno: usize) -> Option<gdRect> {
+    let Zval::Arr(arr) = val else {
+        vm.arg_type_error(argno, "array");
+        return None;
+    };
+    let mut get = |key: &str, item: &str| -> Option<c_int> {
+        match arr.get_str(key.as_bytes()) {
+            Some(z) => Some(crate::vm::ops::to_long(z) as c_int),
+            None => {
+                vm.arg_value_error(argno, &format!("must have a \"{item}\" key"));
+                None
+            }
+        }
+    };
+    let x = get("x", "x")?;
+    let y = get("y", "y")?;
+    let width = get("width", "width")?;
+    let height = get("height", "height")?;
+    Some(gdRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+fn imagecrop(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let rect_zval = arg(args, 1);
+    let Some(rect) = rect_from_array(vm, &rect_zval, 2) else {
+        return Zval::Null;
+    };
+    if rect.width > 0 && rect.x > i32::MAX - rect.width {
+        vm.arg_value_error(2, "overflow with \"x\" and \"width\" keys");
+        return Zval::Null;
+    }
+    if rect.width < 0 && rect.x < i32::MIN - rect.width {
+        vm.arg_value_error(2, "underflow with \"x\" and \"width\" keys");
+        return Zval::Null;
+    }
+    if rect.height > 0 && rect.y > i32::MAX - rect.height {
+        vm.arg_value_error(2, "overflow with \"y\" and \"height\" keys");
+        return Zval::Null;
+    }
+    if rect.height < 0 && rect.y < i32::MIN - rect.height {
+        vm.arg_value_error(2, "underflow with \"y\" and \"height\" keys");
+        return Zval::Null;
+    }
+    let dst = unsafe { gdImageCrop(im, &rect) };
+    if dst.is_null() {
+        return Zval::Bool(false);
+    }
+    wrap_image(vm, dst)
+}
+
+fn imagecropauto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let mode = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        0
+    };
+    let threshold = if has_arg(args, 2) {
+        crate::vm::ops::to_double(&arg(args, 2))
+    } else {
+        0.5
+    };
+    let color = if has_arg(args, 3) {
+        crate::vm::ops::to_long(&arg(args, 3))
+    } else {
+        -1
+    };
+    let dst = match mode {
+        0..=4 => unsafe { gdImageCropAuto(im, mode as c_uint) },
+        5 => {
+            let colors_total = unsafe { (*im).colors_total } as i64;
+            let is_tc = unsafe { (*im).true_color != 0 };
+            if color < 0 || (!is_tc && color >= colors_total) {
+                vm.arg_value_error(
+                    4,
+                    "must be greater than or equal to 0 when using the threshold mode",
+                );
+                return Zval::Null;
+            }
+            unsafe { gdImageCropThreshold(im, color as c_uint, threshold as f32) }
+        }
+        _ => {
+            vm.arg_value_error(2, "must be a valid mode");
+            return Zval::Null;
+        }
+    };
+    if dst.is_null() {
+        return Zval::Bool(false);
+    }
+    wrap_image(vm, dst)
+}
+
+fn imagescale(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let mut w = crate::vm::ops::to_long(&arg(args, 1));
+    let mut h = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2))
+    } else {
+        -1
+    };
+    let method = if has_arg(args, 3) {
+        crate::vm::ops::to_long(&arg(args, 3))
+    } else {
+        3 // IMG_BILINEAR_FIXED
+    };
+    if !(0..30).contains(&method) {
+        vm.arg_value_error(4, "must be one of the GD_* constants");
+        return Zval::Null;
+    }
+    if h < 0 && w < 0 {
+        vm.throw_error(
+            "ValueError",
+            "Argument #2 ($width) and argument #3 ($height) cannot be both negative",
+        );
+        return Zval::Null;
+    }
+    let (sx, sy) = unsafe { ((*im).sx as i64, (*im).sy as i64) };
+    if h < 0 || w < 0 {
+        if sx != 0 && h < 0 {
+            if w > i64::MAX / sy {
+                vm.arg_value_error(
+                    2,
+                    &format!("must be less than or equal to {}", i64::MAX / sy),
+                );
+                return Zval::Null;
+            }
+            h = w * sy / sx;
+        }
+        if sy != 0 && w < 0 {
+            if h > i64::MAX / sx {
+                vm.arg_value_error(
+                    3,
+                    &format!("must be less than or equal to {}", i64::MAX / sx),
+                );
+                return Zval::Null;
+            }
+            w = h * sx / sy;
+        }
+    }
+    if w <= 0 || w > i32::MAX as i64 {
+        vm.arg_value_error(2, &format!("must be between 1 and {}", i32::MAX));
+        return Zval::Null;
+    }
+    if h <= 0 || h > i32::MAX as i64 {
+        vm.arg_value_error(3, &format!("must be between 1 and {}", i32::MAX));
+        return Zval::Null;
+    }
+    let old_method = unsafe { (*im).interpolation_id };
+    let dst = unsafe {
+        if gdImageSetInterpolationMethod(im, method as c_int) != 0 {
+            gdImageScale(im, w as c_uint, h as c_uint)
+        } else {
+            std::ptr::null_mut()
+        }
+    };
+    unsafe { gdImageSetInterpolationMethod(im, old_method) };
+    if dst.is_null() {
+        return Zval::Bool(false);
+    }
+    wrap_image(vm, dst)
+}
+
+fn imageflip(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let mode = crate::vm::ops::to_long(&arg(args, 1));
+    unsafe {
+        match mode {
+            2 => gdImageFlipVertical(im),
+            1 => gdImageFlipHorizontal(im),
+            3 => gdImageFlipBoth(im),
+            _ => {
+                vm.arg_value_error(
+                    2,
+                    "must be one of IMG_FLIP_VERTICAL, IMG_FLIP_HORIZONTAL, or IMG_FLIP_BOTH",
+                );
+                return Zval::Null;
+            }
+        }
+    }
+    Zval::Bool(true)
+}
+
+fn imagefilter(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // WRONG_PARAM_COUNT rather than ZPP's arity message (gd.c:3637)
+    if args.len() < 2 || args.len() > 6 {
+        vm.throw_error(
+            "ArgumentCountError",
+            format!(
+                "Wrong parameter count for {0}()",
+                vm.current_function_name()
+            ),
+        );
+        return Zval::Null;
+    }
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let filter = crate::vm::ops::to_long(&arg(args, 1));
+    if !(0..=12).contains(&filter) {
+        vm.arg_value_error(2, "must be one of the IMG_FILTER_* filter constants");
+        return Zval::Null;
+    }
+    macro_rules! need {
+        ($n:expr) => {
+            if args.len() < $n {
+                vm.throw_error(
+                    "ArgumentCountError",
+                    format!(
+                        "imagefilter() expects exactly {} arguments, {} given",
+                        $n,
+                        args.len().saturating_sub(1) + 1
+                    ),
+                );
+                return Zval::Null;
+            }
+        };
+    }
+    let res = unsafe {
+        match filter {
+            0 => gdImageNegate(im),
+            1 => gdImageGrayScale(im),
+            2 => {
+                need!(3);
+                gdImageBrightness(im, crate::vm::ops::to_long(&arg(args, 2)) as c_int)
+            }
+            3 => {
+                need!(3);
+                gdImageContrast(im, crate::vm::ops::to_long(&arg(args, 2)) as f64)
+            }
+            4 => {
+                need!(5);
+                let r = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+                let g = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+                let b = crate::vm::ops::to_long(&arg(args, 4)) as c_int;
+                let a = if has_arg(args, 5) {
+                    crate::vm::ops::to_long(&arg(args, 5)) as c_int
+                } else {
+                    0
+                };
+                gdImageColor(im, r, g, b, a)
+            }
+            5 => gdImageEdgeDetectQuick(im),
+            6 => gdImageEmboss(im),
+            7 => gdImageGaussianBlur(im),
+            8 => gdImageSelectiveBlur(im),
+            9 => gdImageMeanRemoval(im),
+            10 => {
+                need!(3);
+                gdImageSmooth(im, crate::vm::ops::to_double(&arg(args, 2)) as f32)
+            }
+            11 => {
+                need!(3);
+                let block = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+                let mode = if has_arg(args, 3) {
+                    if crate::vm::ops::truthy(&arg(args, 3)) {
+                        1
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                gdImagePixelate(im, block, mode)
+            }
+            _ => {
+                need!(4);
+                let sub = crate::vm::ops::to_long(&arg(args, 2));
+                let plus = crate::vm::ops::to_long(&arg(args, 3));
+                if sub < 0 || sub > i32::MAX as i64 {
+                    vm.arg_value_error(3, &format!("must be between 0 and {}", i32::MAX));
+                    return Zval::Null;
+                }
+                if plus < 0 || plus > i32::MAX as i64 {
+                    vm.arg_value_error(4, &format!("must be between 0 and {}", i32::MAX));
+                    return Zval::Null;
+                }
+                if has_arg(args, 4) {
+                    if let Zval::Arr(ref colors) = arg(args, 4) {
+                        if colors.is_empty() {
+                            gdImageScatter(im, sub as c_int, plus as c_int)
+                        } else {
+                            let mut vals: Vec<c_int> = Vec::with_capacity(colors.len());
+                            for (_, z) in colors.iter() {
+                                vals.push(crate::vm::ops::to_long(z) as c_int);
+                            }
+                            gdImageScatterColor(
+                                im,
+                                sub as c_int,
+                                plus as c_int,
+                                vals.as_mut_ptr(),
+                                vals.len() as c_int,
+                            )
+                        }
+                    } else {
+                        gdImageScatter(im, sub as c_int, plus as c_int)
+                    }
+                } else {
+                    gdImageScatter(im, sub as c_int, plus as c_int)
+                }
+            }
+        }
+    };
+    Zval::Bool(res == 1)
+}
+
+fn imageconvolution(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let matrix_zval = arg(args, 1);
+    let Zval::Arr(ref m) = matrix_zval else {
+        vm.arg_type_error(2, "array");
+        return Zval::Null;
+    };
+    let div = crate::vm::ops::to_double(&arg(args, 2));
+    let offset = crate::vm::ops::to_double(&arg(args, 3));
+    if m.len() != 3 {
+        vm.arg_value_error(2, "must be a 3x3 array");
+        return Zval::Null;
+    }
+    let mut matrix = [[0f32; 3]; 3];
+    for i in 0..3usize {
+        // a row that is not an array is skipped silently (gd.c:3675)
+        match m.get_int(i as i64).map(|z| z.deref().clone()) {
+            Some(Zval::Arr(row)) => {
+                if row.len() != 3 {
+                    vm.arg_value_error(
+                        2,
+                        &format!(
+                            "must be a 3x3 array, matrix[{}] only has {} elements",
+                            i,
+                            row.len()
+                        ),
+                    );
+                    return Zval::Null;
+                }
+                for j in 0..3usize {
+                    match row.get_int(j as i64) {
+                        Some(v) => matrix[i][j] = crate::vm::ops::to_double(v) as f32,
+                        None => {
+                            vm.arg_value_error(
+                                2,
+                                &format!(
+                                    "must be a 3x3 array, matrix[{}][{}] cannot be found (missing integer key)",
+                                    i, j
+                                ),
+                            );
+                            return Zval::Null;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !div.is_finite() {
+        vm.arg_value_error(3, "must be finite");
+        return Zval::Null;
+    }
+    if div as f32 == 0.0 {
+        vm.arg_value_error(3, "must not be 0");
+        return Zval::Null;
+    }
+    if !offset.is_finite() {
+        vm.arg_value_error(4, "must be finite");
+        return Zval::Null;
+    }
+    let res = unsafe { gdImageConvolution(im, matrix.as_ptr(), div as f32, offset as f32) };
+    Zval::Bool(res == 1)
+}
+
+fn imageaffine(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(src) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let affine_zval = arg(args, 1);
+    let Zval::Arr(ref aff) = affine_zval else {
+        vm.arg_type_error(2, "array");
+        return Zval::Null;
+    };
+    if aff.len() != 6 {
+        vm.arg_value_error(2, "must have 6 elements");
+        return Zval::Null;
+    }
+    let mut affine = [0f64; 6];
+    for i in 0..6usize {
+        match aff.get_int(i as i64).map(|z| z.deref().clone()) {
+            Some(z @ (Zval::Long(_) | Zval::Double(_) | Zval::Str(_))) => {
+                let v = crate::vm::ops::to_double(&z);
+                if v < i32::MIN as f64 || v > i32::MAX as f64 {
+                    vm.arg_value_error(
+                        2,
+                        &format!(
+                            "element {} must be between {} and {}",
+                            i,
+                            i32::MIN,
+                            i32::MAX
+                        ),
+                    );
+                    return Zval::Null;
+                }
+                affine[i] = v;
+            }
+            _ => {
+                vm.arg_type_error(3, &format!("contains invalid type for element {}", i));
+                return Zval::Null;
+            }
+        }
+    }
+    let mut rect;
+    let mut rect_ptr: *mut gdRect = std::ptr::null_mut();
+    if has_arg(args, 2) && !arg(args, 2).is_null() {
+        let clip = arg(args, 2);
+        let Some(r) = rect_from_array(vm, &clip, 3) else {
+            return Zval::Null;
+        };
+        rect = r;
+        rect_ptr = &mut rect;
+    }
+    let mut dst: *mut gdImage = std::ptr::null_mut();
+    let ok = unsafe { gdTransformAffineGetImage(&mut dst, src, rect_ptr, affine.as_ptr()) };
+    if ok != 1 || dst.is_null() {
+        return Zval::Bool(false);
+    }
+    wrap_image(vm, dst)
+}
+
+fn imageaffinematrixget(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let ty = crate::vm::ops::to_long(&arg(args, 0));
+    let options = arg(args, 1);
+    let mut affine = [0f64; 6];
+    let res;
+    match ty {
+        0 | 1 => {
+            let Zval::Arr(ref o) = options else {
+                vm.arg_type_error(2, "must be of type array when using translate or scale");
+                return Zval::Null;
+            };
+            let x = match o.get_str(b"x").map(|z| z.deref().clone()) {
+                Some(z) => vm.to_double_cast(&z),
+                None => {
+                    vm.arg_value_error(2, "must have an \"x\" key");
+                    return Zval::Null;
+                }
+            };
+            let y = match o.get_str(b"y").map(|z| z.deref().clone()) {
+                Some(z) => vm.to_double_cast(&z),
+                None => {
+                    vm.arg_value_error(2, "must have a \"y\" key");
+                    return Zval::Null;
+                }
+            };
+            res = unsafe {
+                if ty == 0 {
+                    gdAffineTranslate(affine.as_mut_ptr(), x, y)
+                } else {
+                    gdAffineScale(affine.as_mut_ptr(), x, y)
+                }
+            };
+        }
+        2 | 3 | 4 => {
+            let angle = vm.to_double_cast(&options.deref().clone());
+            res = unsafe {
+                match ty {
+                    3 => gdAffineShearHorizontal(affine.as_mut_ptr(), angle),
+                    4 => gdAffineShearVertical(affine.as_mut_ptr(), angle),
+                    _ => gdAffineRotate(affine.as_mut_ptr(), angle),
+                }
+            };
+        }
+        _ => {
+            vm.arg_value_error(1, "must be a valid element type");
+            return Zval::Null;
+        }
+    }
+    if res == 0 {
+        return Zval::Bool(false);
+    }
+    let mut arr = ZArray::new();
+    for v in affine {
+        arr.push(Zval::Double(v));
+    }
+    Zval::arr(arr)
+}
+
+fn matrix_from_array(vm: &mut Vm, val: &Zval, argno: usize) -> Option<[f64; 6]> {
+    let Zval::Arr(a) = val else {
+        vm.arg_type_error(argno, "array");
+        return None;
+    };
+    if a.len() != 6 {
+        vm.arg_value_error(argno, "must have 6 elements");
+        return None;
+    }
+    let mut m = [0f64; 6];
+    for i in 0..6usize {
+        // zend_hash_index_find_deref: a reference element resolves to its value
+        match a.get_int(i as i64).map(|z| z.deref().clone()) {
+            Some(z @ (Zval::Long(_) | Zval::Double(_) | Zval::Str(_))) => {
+                m[i] = crate::vm::ops::to_double(&z)
+            }
+            _ => {
+                vm.arg_type_error(argno, &format!("contains invalid type for element {}", i));
+                return None;
+            }
+        }
+    }
+    Some(m)
+}
+
+fn imageaffinematrixconcat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let m1_zval = arg(args, 0);
+    let m2_zval = arg(args, 1);
+    let Some(m1) = matrix_from_array(vm, &m1_zval, 1) else {
+        return Zval::Null;
+    };
+    let Some(m2) = matrix_from_array(vm, &m2_zval, 2) else {
+        return Zval::Null;
+    };
+    let mut mr = [0f64; 6];
+    let ok = unsafe { gdAffineConcat(mr.as_mut_ptr(), m1.as_ptr(), m2.as_ptr()) };
+    if ok == 0 {
+        return Zval::Bool(false);
+    }
+    let mut arr = ZArray::new();
+    for v in mr {
+        arr.push(Zval::Double(v));
+    }
+    Zval::arr(arr)
+}
+
+fn imagegetinterpolation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    Zval::Long(unsafe { (*im).interpolation_id as i64 })
+}
+
+fn imagesetinterpolation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let mut method = if has_arg(args, 1) {
+        crate::vm::ops::to_long(&arg(args, 1))
+    } else {
+        3
+    };
+    if method == -1 {
+        method = 3;
+    }
+    Zval::Bool(unsafe { gdImageSetInterpolationMethod(im, method as c_int) != 0 })
+}
+
+/// `php_gdimagecharup`: gd 1.2 bug workaround for rotated characters.
+unsafe fn gdimagecharup(
+    im: *mut gdImage,
+    f: *mut gdFont,
+    x: c_int,
+    y: c_int,
+    c: c_int,
+    color: c_int,
+) {
+    unsafe {
+        if c < (*f).offset || c >= (*f).offset + (*f).nchars {
+            return;
+        }
+        let fline = (c - (*f).offset) * (*f).h * (*f).w;
+        let mut cx = 0;
+        let mut py = y;
+        while py > y - (*f).w {
+            let mut cy = 0;
+            let mut px = x;
+            while px < x + (*f).h {
+                if *(*f).data.add((fline + cy * (*f).w + cx) as usize) != 0 {
+                    gdImageSetPixel(im, px, py, color);
+                }
+                cy += 1;
+                px += 1;
+            }
+            cx += 1;
+            py -= 1;
+        }
+    }
+}
+
+fn imagefontwidth(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let font_arg = arg(args, 0);
+    let Some(f) = find_font(vm, &font_arg, 1) else {
+        return Zval::Null;
+    };
+    Zval::Long(unsafe { (*f).w as i64 })
+}
+
+fn imagefontheight(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let font_arg = arg(args, 0);
+    let Some(f) = find_font(vm, &font_arg, 1) else {
+        return Zval::Null;
+    };
+    Zval::Long(unsafe { (*f).h as i64 })
+}
+
+fn helper_imagechar(vm: &mut Vm, args: &mut [Zval], mode: i32) -> Zval {
+    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+        return Zval::Null;
+    };
+    let font_arg = arg(args, 1);
+    let Some(font) = find_font(vm, &font_arg, 2) else {
+        return Zval::Null;
+    };
+    let x = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
+    let y = crate::vm::ops::to_long(&arg(args, 3)) as c_int;
+    let c_arg = arg(args, 4);
+    let Zval::Str(ref s) = c_arg else {
+        vm.arg_type_error(5, "string");
+        return Zval::Null;
+    };
+    let col = crate::vm::ops::to_long(&arg(args, 5)) as c_int;
+    let bytes = s.as_bytes();
+
+    unsafe {
+        match mode {
+            0 => gdImageChar(
+                im,
+                font,
+                x,
+                y,
+                bytes.first().copied().unwrap_or(0) as c_int,
+                col,
+            ),
+            1 => gdimagecharup(
+                im,
+                font,
+                x,
+                y,
+                bytes.first().copied().unwrap_or(0) as c_int,
+                col,
+            ),
+            2 => {
+                // php_imagechar runs gdImageChar per byte through the C string
+                let mut cur_x = x;
+                for &b in bytes {
+                    if b == 0 {
+                        break;
+                    }
+                    gdImageChar(im, font, cur_x, y, b as c_int, col);
+                    cur_x += (*font).w;
+                }
+            }
+            _ => {
+                let mut cur_y = y;
+                for &b in bytes {
+                    if b == 0 {
+                        break;
+                    }
+                    gdImageCharUp(im, font, x, cur_y, b as c_int, col);
+                    cur_y -= (*font).w;
+                }
+            }
+        }
+    }
+    Zval::Bool(true)
+}
+
+fn imagechar(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_imagechar(vm, args, 0)
+}
+
+fn imagecharup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_imagechar(vm, args, 1)
+}
+
+fn imagestring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_imagechar(vm, args, 2)
+}
+
+fn imagestringup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_imagechar(vm, args, 3)
+}
+
+fn imageloadfont(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let file_arg = arg(args, 0);
+    let Zval::Str(ref s) = file_arg else {
+        vm.arg_type_error(1, "string");
+        return Zval::Null;
+    };
+    if s.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
+    let Some(bytes) = crate::builtins::streams::open_for_read(vm, s.as_bytes(), "imageloadfont")
+    else {
+        return Zval::Bool(false);
+    };
+    // header is nchars/offset/w/h as native ints; gd reads body after it
+    const HDR: usize = 16;
+    if bytes.len() < HDR {
+        vm.warn("imageloadfont(): End of file while reading header");
+        return Zval::Bool(false);
+    }
+    let rd = |o: usize| i32::from_ne_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    let mut nchars = rd(0);
+    let offset = rd(4);
+    let mut w = rd(8);
+    let mut h = rd(12);
+    let body_check = bytes.len() as i64 - HDR as i64;
+    // `overflow2` (gd_compat.c:10): a non-positive factor or a product past
+    // INT_MAX warns and reports failure
+    let overflow2 = |vm: &mut Vm, a: i64, b: i64| -> bool {
+        if a <= 0 || b <= 0 {
+            vm.warn(
+                "imageloadfont(): One parameter to a memory allocation multiplication is negative or zero, failing operation gracefully\n",
+            );
+            return true;
+        }
+        if a > i32::MAX as i64 / b {
+            vm.warn(
+                "imageloadfont(): Product of memory allocation multiplication would exceed INT_MAX, failing operation gracefully\n",
+            );
+            return true;
+        }
+        false
+    };
+    let mut invalid =
+        overflow2(vm, nchars as i64, h as i64) || overflow2(vm, nchars as i64 * h as i64, w as i64);
+    if !invalid && w as i64 * h as i64 * nchars as i64 != body_check {
+        // the header may be big-endian; flipping it must make the sizes agree
+        w = w.swap_bytes();
+        h = h.swap_bytes();
+        nchars = nchars.swap_bytes();
+        invalid = overflow2(vm, nchars as i64, h as i64)
+            || overflow2(vm, nchars as i64 * h as i64, w as i64);
+        if !invalid && w as i64 * h as i64 * nchars as i64 != body_check {
+            vm.warn("imageloadfont(): Error reading font");
+            return Zval::Bool(false);
+        }
+    }
+    if invalid {
+        vm.warn("imageloadfont(): Error reading font, invalid font header");
+        return Zval::Bool(false);
+    }
+    let n = (w as i64 * h as i64 * nchars as i64) as usize;
+    if n == 0 || n > bytes.len() - HDR {
+        vm.warn("imageloadfont(): Error reading font");
+        return Zval::Bool(false);
+    }
+    let font = unsafe { libc::malloc(std::mem::size_of::<gdFont>()) as *mut gdFont };
+    let data = unsafe { libc::malloc(n) as *mut c_char };
+    if font.is_null() || data.is_null() {
+        unsafe {
+            libc::free(font as *mut c_void);
+            libc::free(data as *mut c_void);
+        }
+        return Zval::Bool(false);
+    }
+    unsafe {
+        (*font).nchars = nchars;
+        (*font).offset = offset;
+        (*font).w = w;
+        (*font).h = h;
+        (*font).data = data;
+        std::ptr::copy_nonoverlapping(bytes[HDR..].as_ptr(), data as *mut u8, n);
+    }
+    wrap_font(vm, font)
+}
+
+fn helper_fttext(vm: &mut Vm, args: &mut [Zval], bbox: bool) -> Zval {
+    let (im, base) = if bbox {
+        (std::ptr::null_mut(), 0usize)
+    } else {
+        let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+            return Zval::Null;
+        };
+        (im, 1usize)
+    };
+    let size = crate::vm::ops::to_double(&arg(args, base));
+    let angle_deg = crate::vm::ops::to_double(&arg(args, base + 1));
+    let (x, y, col, font_idx, text_idx) = if bbox {
+        (0, 0, -1, base + 2, base + 3)
+    } else {
+        (
+            crate::vm::ops::to_long(&arg(args, base + 2)) as c_int,
+            crate::vm::ops::to_long(&arg(args, base + 3)) as c_int,
+            crate::vm::ops::to_long(&arg(args, base + 4)) as c_int,
+            base + 5,
+            base + 6,
+        )
+    };
+    // FT_F26Dot6 is a signed long alias
+    let lo = i64::MIN as f64 / 64.0;
+    let hi = i64::MAX as f64 / 64.0;
+    if size < lo || size > hi {
+        vm.arg_value_error(
+            2,
+            &format!("must be between {} and {}", lo as i64, hi as i64),
+        );
+        return Zval::Null;
+    }
+    if !size.is_finite() {
+        vm.arg_value_error(2, "must be finite");
+        return Zval::Null;
+    }
+    let angle = angle_deg * (std::f64::consts::PI / 180.0);
+
+    let font_arg = arg(args, font_idx);
+    let Zval::Str(ref fontname) = font_arg else {
+        vm.arg_type_error(font_idx + 1, "string");
+        return Zval::Null;
+    };
+    let text_arg = arg(args, text_idx);
+    let Zval::Str(ref text) = text_arg else {
+        vm.arg_type_error(text_idx + 1, "string");
+        return Zval::Null;
+    };
+
+    let font_c = CString::new(fontname.as_bytes()).unwrap_or_default();
+    // gd's text argument is NUL-terminated: PHP passes the raw buffer too
+    let text_bytes = &text.as_bytes()[..text
+        .as_bytes()
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(text.as_bytes().len())];
+    let text_c = CString::new(text_bytes).unwrap_or_default();
+
+    let mut brect = [0 as c_int; 8];
+    let ext_arg = args.len() > text_idx + 1;
+    let mut strex = gdFTStringExtra {
+        flags: 0,
+        linespacing: 0.0,
+        charmap: 0,
+        hdpi: 0,
+        vdpi: 0,
+        xshow: std::ptr::null_mut(),
+        fontpath: std::ptr::null_mut(),
+    };
+    if ext_arg {
+        if let Zval::Arr(ref opts) = arg(args, text_idx + 1) {
+            if let Some(v) = opts.get_str(b"linespacing") {
+                strex.flags |= GD_FTEX_LINESPACE;
+                strex.linespacing = crate::vm::ops::to_double(v);
+            }
+        }
+    }
+
+    let error = unsafe {
+        if ext_arg {
+            gdImageStringFTEx(
+                im,
+                brect.as_mut_ptr(),
+                col,
+                font_c.as_ptr(),
+                size,
+                angle,
+                x,
+                y,
+                text_c.as_ptr(),
+                &mut strex,
+            )
+        } else {
+            gdImageStringFT(
+                im,
+                brect.as_mut_ptr(),
+                col,
+                font_c.as_ptr(),
+                size,
+                angle,
+                x,
+                y,
+                text_c.as_ptr(),
+            )
+        }
+    };
+    if !error.is_null() {
+        let msg = unsafe { std::ffi::CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned();
+        vm.warn(msg);
+        return Zval::Bool(false);
+    }
+    let mut arr = ZArray::new();
+    for v in brect {
+        arr.push(Zval::Long(v as i64));
+    }
+    Zval::arr(arr)
+}
+
+fn imagettftext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_fttext(vm, args, false)
+}
+
+fn imagettfbbox(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_fttext(vm, args, true)
+}
+
+fn imagefttext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_fttext(vm, args, false)
+}
+
+fn imageftbbox(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    helper_fttext(vm, args, true)
+}
+
 fn gd_info(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let mut arr = ZArray::new();
     arr.set("GD Version".into(), Zval::from("2.3.3"));
@@ -2053,82 +3453,115 @@ fn gd_info(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(arr)
 }
 
+/// `PHP_MINIT_FUNCTION(gd)`: route libgd diagnostics through the VM.
+pub fn register(_vm: &mut Vm) {
+    unsafe { gdSetErrorMethod(Some(gd_error_method)) };
+}
+
 pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("imagecreate", imagecreate),
-    ("imagecreatetruecolor", imagecreatetruecolor),
-    ("imagesx", imagesx),
-    ("imagesy", imagesy),
-    ("imageistruecolor", imageistruecolor),
-    ("imagetypes", imagetypes),
-    ("imagecolorallocate", imagecolorallocate),
-    ("imagecolorallocatealpha", imagecolorallocatealpha),
-    ("imagecolordeallocate", imagecolordeallocate),
-    ("imagecolorresolve", imagecolorresolve),
-    ("imagecolorresolvealpha", imagecolorresolvealpha),
-    ("imagecolorclosest", imagecolorclosest),
-    ("imagecolorclosestalpha", imagecolorclosestalpha),
-    ("imagecolorclosesthwb", imagecolorclosesthwb),
-    ("imagecolorexact", imagecolorexact),
-    ("imagecolorexactalpha", imagecolorexactalpha),
-    ("imagecolorat", imagecolorat),
-    ("imagecolorsforindex", imagecolorsforindex),
-    ("imagecolorset", imagecolorset),
-    ("imagecolorstotal", imagecolorstotal),
-    ("imagecolortransparent", imagecolortransparent),
-    ("imageinterlace", imageinterlace),
-    ("imagealphablending", imagealphablending),
-    ("imagesavealpha", imagesavealpha),
-    ("imageantialias", imageantialias),
-    ("imageresolution", imageresolution),
-    ("imagepalettecopy", imagepalettecopy),
-    ("imagetruecolortopalette", imagetruecolortopalette),
-    ("imagepalettetotruecolor", imagepalettetotruecolor),
-    ("imagegammacorrect", imagegammacorrect),
-    ("imagedestroy", imagedestroy),
-    ("imagesetpixel", imagesetpixel),
-    ("imageline", imageline),
-    ("imagedashedline", imagedashedline),
-    ("imagerectangle", imagerectangle),
-    ("imagefilledrectangle", imagefilledrectangle),
-    ("imagearc", imagearc),
-    ("imagefilledarc", imagefilledarc),
-    ("imageellipse", imageellipse),
-    ("imagefilledellipse", imagefilledellipse),
-    ("imagefilltoborder", imagefilltoborder),
-    ("imagefill", imagefill),
-    ("imagepolygon", imagepolygon),
-    ("imageopenpolygon", imageopenpolygon),
-    ("imagefilledpolygon", imagefilledpolygon),
-    ("imagesetstyle", imagesetstyle),
-    ("imagesetthickness", imagesetthickness),
-    ("imagesetbrush", imagesetbrush),
-    ("imagesettile", imagesettile),
-    ("imagesetclip", imagesetclip),
-    ("imagegetclip", imagegetclip),
-    ("imagecolormatch", imagecolormatch),
-    ("imagelayereffect", imagelayereffect),
-    ("imagecreatefromstring", imagecreatefromstring),
-    ("imagecreatefrompng", imagecreatefrompng),
-    ("imagecreatefromjpeg", imagecreatefromjpeg),
-    ("imagecreatefromgif", imagecreatefromgif),
-    ("imagecreatefromwebp", imagecreatefromwebp),
-    ("imagecreatefromavif", imagecreatefromavif),
-    ("imagecreatefrombmp", imagecreatefrombmp),
-    ("imagecreatefromtga", imagecreatefromtga),
-    ("imagecreatefromwbmp", imagecreatefromwbmp),
-    ("imagecreatefromxbm", imagecreatefromxbm),
-    ("imagecreatefromgd", imagecreatefromgd),
-    ("imagecreatefromgd2", imagecreatefromgd2),
-    ("imagecreatefromgd2part", imagecreatefromgd2part),
-    ("imagepng", imagepng),
-    ("imagejpeg", imagejpeg),
-    ("imagegif", imagegif),
-    ("imagewebp", imagewebp),
-    ("imageavif", imageavif),
-    ("imagebmp", imagebmp),
-    ("imagewbmp", imagewbmp),
-    ("imagexbm", imagexbm),
-    ("imagegd", imagegd),
-    ("imagegd2", imagegd2),
-    ("gd_info", gd_info),
+    ("imagecreate", gd_fn!(imagecreate)),
+    ("imagecreatetruecolor", gd_fn!(imagecreatetruecolor)),
+    ("imagesx", gd_fn!(imagesx)),
+    ("imagesy", gd_fn!(imagesy)),
+    ("imageistruecolor", gd_fn!(imageistruecolor)),
+    ("imagetypes", gd_fn!(imagetypes)),
+    ("imagecolorallocate", gd_fn!(imagecolorallocate)),
+    ("imagecolorallocatealpha", gd_fn!(imagecolorallocatealpha)),
+    ("imagecolordeallocate", gd_fn!(imagecolordeallocate)),
+    ("imagecolorresolve", gd_fn!(imagecolorresolve)),
+    ("imagecolorresolvealpha", gd_fn!(imagecolorresolvealpha)),
+    ("imagecolorclosest", gd_fn!(imagecolorclosest)),
+    ("imagecolorclosestalpha", gd_fn!(imagecolorclosestalpha)),
+    ("imagecolorclosesthwb", gd_fn!(imagecolorclosesthwb)),
+    ("imagecolorexact", gd_fn!(imagecolorexact)),
+    ("imagecolorexactalpha", gd_fn!(imagecolorexactalpha)),
+    ("imagecolorat", gd_fn!(imagecolorat)),
+    ("imagecolorsforindex", gd_fn!(imagecolorsforindex)),
+    ("imagecolorset", gd_fn!(imagecolorset)),
+    ("imagecolorstotal", gd_fn!(imagecolorstotal)),
+    ("imagecolortransparent", gd_fn!(imagecolortransparent)),
+    ("imageinterlace", gd_fn!(imageinterlace)),
+    ("imagealphablending", gd_fn!(imagealphablending)),
+    ("imagesavealpha", gd_fn!(imagesavealpha)),
+    ("imageantialias", gd_fn!(imageantialias)),
+    ("imageresolution", gd_fn!(imageresolution)),
+    ("imagepalettecopy", gd_fn!(imagepalettecopy)),
+    ("imagetruecolortopalette", gd_fn!(imagetruecolortopalette)),
+    ("imagepalettetotruecolor", gd_fn!(imagepalettetotruecolor)),
+    ("imagegammacorrect", gd_fn!(imagegammacorrect)),
+    ("imagedestroy", gd_fn!(imagedestroy)),
+    ("imagesetpixel", gd_fn!(imagesetpixel)),
+    ("imageline", gd_fn!(imageline)),
+    ("imagedashedline", gd_fn!(imagedashedline)),
+    ("imagerectangle", gd_fn!(imagerectangle)),
+    ("imagefilledrectangle", gd_fn!(imagefilledrectangle)),
+    ("imagearc", gd_fn!(imagearc)),
+    ("imagefilledarc", gd_fn!(imagefilledarc)),
+    ("imageellipse", gd_fn!(imageellipse)),
+    ("imagefilledellipse", gd_fn!(imagefilledellipse)),
+    ("imagefilltoborder", gd_fn!(imagefilltoborder)),
+    ("imagefill", gd_fn!(imagefill)),
+    ("imagepolygon", gd_fn!(imagepolygon)),
+    ("imageopenpolygon", gd_fn!(imageopenpolygon)),
+    ("imagefilledpolygon", gd_fn!(imagefilledpolygon)),
+    ("imagesetstyle", gd_fn!(imagesetstyle)),
+    ("imagesetthickness", gd_fn!(imagesetthickness)),
+    ("imagesetbrush", gd_fn!(imagesetbrush)),
+    ("imagesettile", gd_fn!(imagesettile)),
+    ("imagesetclip", gd_fn!(imagesetclip)),
+    ("imagegetclip", gd_fn!(imagegetclip)),
+    ("imagecolormatch", gd_fn!(imagecolormatch)),
+    ("imagelayereffect", gd_fn!(imagelayereffect)),
+    ("imagecreatefromstring", gd_fn!(imagecreatefromstring)),
+    ("imagecreatefrompng", gd_fn!(imagecreatefrompng)),
+    ("imagecreatefromjpeg", gd_fn!(imagecreatefromjpeg)),
+    ("imagecreatefromgif", gd_fn!(imagecreatefromgif)),
+    ("imagecreatefromwebp", gd_fn!(imagecreatefromwebp)),
+    ("imagecreatefromavif", gd_fn!(imagecreatefromavif)),
+    ("imagecreatefrombmp", gd_fn!(imagecreatefrombmp)),
+    ("imagecreatefromtga", gd_fn!(imagecreatefromtga)),
+    ("imagecreatefromwbmp", gd_fn!(imagecreatefromwbmp)),
+    ("imagecreatefromxbm", gd_fn!(imagecreatefromxbm)),
+    ("imagecreatefromgd", gd_fn!(imagecreatefromgd)),
+    ("imagecreatefromgd2", gd_fn!(imagecreatefromgd2)),
+    ("imagecreatefromgd2part", gd_fn!(imagecreatefromgd2part)),
+    ("imagepng", gd_fn!(imagepng)),
+    ("imagejpeg", gd_fn!(imagejpeg)),
+    ("imagegif", gd_fn!(imagegif)),
+    ("imagewebp", gd_fn!(imagewebp)),
+    ("imageavif", gd_fn!(imageavif)),
+    ("imagebmp", gd_fn!(imagebmp)),
+    ("imagewbmp", gd_fn!(imagewbmp)),
+    ("imagexbm", gd_fn!(imagexbm)),
+    ("imagegd", gd_fn!(imagegd)),
+    ("imagegd2", gd_fn!(imagegd2)),
+    ("imagecopy", gd_fn!(imagecopy)),
+    ("imagecopymerge", gd_fn!(imagecopymerge)),
+    ("imagecopymergegray", gd_fn!(imagecopymergegray)),
+    ("imagecopyresized", gd_fn!(imagecopyresized)),
+    ("imagecopyresampled", gd_fn!(imagecopyresampled)),
+    ("imagerotate", gd_fn!(imagerotate)),
+    ("imagecrop", gd_fn!(imagecrop)),
+    ("imagecropauto", gd_fn!(imagecropauto)),
+    ("imagescale", gd_fn!(imagescale)),
+    ("imageflip", gd_fn!(imageflip)),
+    ("imagefilter", gd_fn!(imagefilter)),
+    ("imageconvolution", gd_fn!(imageconvolution)),
+    ("imageaffine", gd_fn!(imageaffine)),
+    ("imageaffinematrixget", gd_fn!(imageaffinematrixget)),
+    ("imageaffinematrixconcat", gd_fn!(imageaffinematrixconcat)),
+    ("imagegetinterpolation", gd_fn!(imagegetinterpolation)),
+    ("imagesetinterpolation", gd_fn!(imagesetinterpolation)),
+    ("imagefontwidth", gd_fn!(imagefontwidth)),
+    ("imagefontheight", gd_fn!(imagefontheight)),
+    ("imagechar", gd_fn!(imagechar)),
+    ("imagecharup", gd_fn!(imagecharup)),
+    ("imagestring", gd_fn!(imagestring)),
+    ("imagestringup", gd_fn!(imagestringup)),
+    ("imageloadfont", gd_fn!(imageloadfont)),
+    ("imagettftext", gd_fn!(imagettftext)),
+    ("imagettfbbox", gd_fn!(imagettfbbox)),
+    ("imagefttext", gd_fn!(imagefttext)),
+    ("imageftbbox", gd_fn!(imageftbbox)),
+    ("gd_info", gd_fn!(gd_info)),
 ];

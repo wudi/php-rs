@@ -418,6 +418,7 @@ pub fn register(vm: &mut Vm) {
     xml::register(vm);
     openssl::register(vm);
     sodium::register(vm);
+    gd::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.
@@ -662,6 +663,10 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
                 .name
                 .as_bytes()
                 .eq_ignore_ascii_case(b"session_set_save_handler"))
+        // imagefilter checks the count itself and reports WRONG_PARAM_COUNT
+        // ("Wrong parameter count for imagefilter()") instead of ZPP's arity
+        // message (gd.c:3637)
+        || (func.scope.is_none() && func.name.as_bytes().eq_ignore_ascii_case(b"imagefilter"))
 }
 
 /// Helper: argument `i` or Null if absent.
