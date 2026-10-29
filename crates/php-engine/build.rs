@@ -235,6 +235,24 @@ fn build_xml() {
     println!("cargo:rustc-link-lib=xml2");
 }
 
+/// ext/dom's libxml2 struct accessors and error bridge (`third_party/dom`).
+/// Same include path and dylib as `build_xml`; only the field accessors and
+/// php's error accumulator live in C, everything else calls libxml2 directly.
+fn build_dom() {
+    let dir = Path::new("third_party/dom");
+    let inc = xml_include_dir();
+    let mut b = cc::Build::new();
+    b.include(dir);
+    b.include(&inc);
+    b.flag_if_supported("-Wno-deprecated-declarations");
+    b.file(dir.join("dom_compat.c"));
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("dom_compat.c").display()
+    );
+    b.warnings(false).opt_level(2).compile("php_dom");
+}
+
 /// Where `<libxml/parser.h>` lives. macOS keeps libxml2 inside the SDK, so ask
 /// the compiler for its default search list; LINUX_LIBXML_INCLUDE overrides.
 fn xml_include_dir() -> String {
@@ -375,6 +393,7 @@ fn main() {
     build_lexbor();
     build_uriparser();
     build_xml();
+    build_dom();
     build_fileinfo();
     build_pdo_mysql();
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c

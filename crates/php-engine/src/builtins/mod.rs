@@ -14,6 +14,7 @@ pub mod crypt;
 pub mod csv;
 pub mod curl;
 pub mod datetime;
+pub mod dom;
 pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
@@ -450,6 +451,7 @@ pub fn register(vm: &mut Vm) {
     openssl::register(vm);
     sodium::register(vm);
     gd::register(vm);
+    dom::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.

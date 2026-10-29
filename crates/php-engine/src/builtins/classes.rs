@@ -150,6 +150,25 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::pgsql::PG_SQL_CONNECTION,
     &super::pgsql::PG_SQL_RESULT,
     &super::pgsql::PG_SQL_LOB,
+    &super::dom::registry::DOM_NODE,
+    &super::dom::registry::DOM_DOCUMENT,
+    &super::dom::registry::DOM_ELEMENT,
+    &super::dom::registry::DOM_ATTR,
+    &super::dom::registry::DOM_TEXT,
+    &super::dom::registry::DOM_COMMENT,
+    &super::dom::registry::DOM_CDATA,
+    &super::dom::registry::DOM_CHARACTERDATA,
+    &super::dom::registry::DOM_FRAGMENT,
+    &super::dom::registry::DOM_DOCUMENT_TYPE,
+    &super::dom::registry::DOM_ENTITY,
+    &super::dom::registry::DOM_NOTATION,
+    &super::dom::registry::DOM_ENTITY_REF,
+    &super::dom::registry::DOM_PI,
+    &super::dom::registry::DOM_NAMESPACE_NODE,
+    &super::dom::registry::DOM_NODELIST,
+    &super::dom::registry::DOM_NAMEDNODEMAP,
+    &super::dom::registry::DOM_XPATH,
+    &super::dom::registry::DOM_IMPLEMENTATION,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -340,6 +359,10 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::f
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    // dom_read_property: the dom_prop_handler tables
+    if let Some(v) = super::dom::registry::read_property(vm, o, _name) {
+        return Some(v);
+    }
     // pdo_row_read_property: PDORow columns live in the statement
     if let Some(v) = super::pdo::read_property(vm, o, _name, _is) {
         return Some(v);
@@ -369,6 +392,11 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
 
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
 pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+    // dom_get_property_ptr_ptr: a handler property has no ptr
+    if super::dom::registry::prop_ptr_has_no_slot(o, name) {
+        let _ = vm;
+        return None;
+    }
     super::datetime::period_write_error(vm, o, name);
     // php_zip_get_property_ptr_ptr: a handler property has no ptr, so a
     // compound/by-ref write reaches the read-only error before the typed slot
@@ -377,6 +405,9 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    if let Some(r) = super::dom::registry::write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
     // PDORow writes and PDOStatement::$queryString are both refused
     if let Some(r) = super::pdo::write_property(vm, o, _name, _v) {
         return Some(r);
@@ -421,6 +452,9 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
 
 /// `spl_array_unset_property`: true when the store handled the unset.
 pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    if super::dom::registry::unset_property(vm, o, name) {
+        return true;
+    }
     if super::pdo::unset_property(vm, o, name) {
         return true;
     }
@@ -436,6 +470,9 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
 /// `has_property` with `ZEND_PROPERTY_EXISTS` (property_exists): true even for
 /// a null value.
 pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    if let Some(r) = super::dom::registry::property_exists(o, name) {
+        return Some(r);
+    }
     if let Some(r) = super::pdo::property_exists(vm, o, name) {
         return Some(r);
     }
@@ -457,6 +494,9 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 }
 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    if let Some(r) = super::dom::registry::has_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
     if let Some(r) = super::pdo::isset_property(vm, o, _name, _empty) {
         return Some(r);
     }
@@ -655,6 +695,13 @@ pub fn has_string_cast(o: &ZObj) -> bool {
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if for_debug && let Some(v) = super::dom::registry::debug_props(vm, o) {
+        let mut a = ZArray::new();
+        for (k, val, _) in v {
+            a.set(k, val);
+        }
+        return Some(a);
+    }
     if super::classobj::is_weakmap(o) && for_debug {
         // zend_weakmap_get_properties_for: ["key" => obj, "value" => val] pairs
         return Some(super::classobj::debug_props(o));
