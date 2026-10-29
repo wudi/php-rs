@@ -516,10 +516,12 @@ fn set_sqlstate(ex: &ZObj, state: &[u8]) {
 
 /// `MYSQLI_REPORT_MYSQL_ERROR(mysql)`.
 fn report_conn_error(vm: &mut Vm, c: &Conn) {
-    if report_mode() & REPORT_ERROR == 0 {
+    // mysqlnd records the error in `error_info` whether or not the report
+    // mode is on; only the warning/exception is gated
+    if !c.fetch_err() {
         return;
     }
-    if !c.fetch_err() {
+    if report_mode() & REPORT_ERROR == 0 {
         return;
     }
     let (code, state, msg) = c.err_tuple();
@@ -548,14 +550,13 @@ fn maybe_report_index(vm: &mut Vm, query: &[u8], status: c_uint) {
 
 /// `MYSQLI_REPORT_STMT_ERROR(stmt)`.
 fn report_stmt_error(vm: &mut Vm, s: &StmtState) {
-    if report_mode() & REPORT_ERROR == 0 {
-        return;
-    }
+    // the statement's error_info is filled either way; only the report is gated
     s.refresh_err();
     let (code, state, msg) = s.err_tuple();
-    if code != 0 {
-        report_error(vm, &state, code as i64, &msg);
+    if code == 0 || report_mode() & REPORT_ERROR == 0 {
+        return;
     }
+    report_error(vm, &state, code as i64, &msg);
 }
 
 /// `MYSQLI_FETCH_RESOURCE_CONN` / `_STMT` / result checks: throw the
@@ -1112,7 +1113,37 @@ fn handled() -> Option<Zval> {
     Some(Zval::Null)
 }
 
+/// Names with a handler in `mysqli_link_property_entries`.
+fn link_prop_name(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"affected_rows"
+            | b"client_info"
+            | b"client_version"
+            | b"connect_errno"
+            | b"connect_error"
+            | b"errno"
+            | b"error"
+            | b"error_list"
+            | b"field_count"
+            | b"host_info"
+            | b"info"
+            | b"insert_id"
+            | b"server_info"
+            | b"server_version"
+            | b"sqlstate"
+            | b"protocol_version"
+            | b"thread_id"
+            | b"warning_count"
+    )
+}
+
 fn link_prop(vm: &mut Vm, o: &ZObj, c: &Conn, name: &[u8], quiet: bool) -> Option<Zval> {
+    // a name with no handler falls through to `zend_std_read_property`, so a
+    // subclass's own properties stay reachable
+    if !link_prop_name(name) {
+        return None;
+    }
     match name {
         // link_client_version_read / link_client_info_read ignore the handle
         b"client_version" => return Some(Zval::Long(client_version())),
@@ -1207,6 +1238,13 @@ fn link_prop(vm: &mut Vm, o: &ZObj, c: &Conn, name: &[u8], quiet: bool) -> Optio
 }
 
 fn result_prop(vm: &mut Vm, o: &ZObj, r: &ResState, name: &[u8], quiet: bool) -> Option<Zval> {
+    // no handler: fall through to the standard property lookup
+    if !matches!(
+        name,
+        b"current_field" | b"field_count" | b"lengths" | b"num_rows" | b"type"
+    ) {
+        return None;
+    }
     // `MYSQLI_GET_RESULT`: a NULL `my_res->ptr` means the resource is gone;
     // the properties whose handler is the CHECK_STATUS-only form (`lengths`,
     // `type`) report "Property access is not allowed yet" instead
@@ -1245,6 +1283,9 @@ fn result_prop(vm: &mut Vm, o: &ZObj, r: &ResState, name: &[u8], quiet: bool) ->
 }
 
 fn stmt_prop(vm: &mut Vm, o: &ZObj, s: &StmtState, name: &[u8], quiet: bool) -> Option<Zval> {
+    if !handler_prop_name(b"mysqli_stmt", name) {
+        return None;
+    }
     if s.h().is_null() {
         if !quiet {
             throw_closed(vm, o);
@@ -1304,6 +1345,9 @@ fn stmt_prop(vm: &mut Vm, o: &ZObj, s: &StmtState, name: &[u8], quiet: bool) -> 
 }
 
 fn warning_prop(vm: &mut Vm, o: &ZObj, name: &[u8], quiet: bool) -> Option<Zval> {
+    if !matches!(name, b"message" | b"sqlstate" | b"errno") {
+        return None;
+    }
     let (list, index) = warning_of(o)?;
     let Some(w) = list.get(index) else {
         if !quiet {
@@ -1320,6 +1364,12 @@ fn warning_prop(vm: &mut Vm, o: &ZObj, name: &[u8], quiet: bool) -> Option<Zval>
 }
 
 fn driver_prop(vm: &mut Vm, name: &[u8], quiet: bool) -> Option<Zval> {
+    if !matches!(
+        name,
+        b"client_info" | b"client_version" | b"report_mode" | b"driver_version"
+    ) {
+        return None;
+    }
     match name {
         b"client_info" => Some(zstr(&client_info())),
         b"client_version" => Some(Zval::Long(client_version())),
@@ -1456,27 +1506,7 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Op
 /// The names `mysqli_prop.c` installs a handler for, per class.
 fn handler_prop_name(lc: &[u8], name: &[u8]) -> bool {
     match lc {
-        b"mysqli" => matches!(
-            name,
-            b"affected_rows"
-                | b"client_info"
-                | b"client_version"
-                | b"connect_errno"
-                | b"connect_error"
-                | b"errno"
-                | b"error"
-                | b"error_list"
-                | b"field_count"
-                | b"host_info"
-                | b"info"
-                | b"insert_id"
-                | b"server_info"
-                | b"server_version"
-                | b"sqlstate"
-                | b"protocol_version"
-                | b"thread_id"
-                | b"warning_count"
-        ),
+        b"mysqli" => link_prop_name(name),
         b"mysqli_result" => matches!(
             name,
             b"current_field" | b"field_count" | b"lengths" | b"num_rows" | b"type"
