@@ -136,20 +136,22 @@ python3 -I scripts/phpt.py -j 1 -v the.phpt   # STALE = the test is wrong
 
 ## Tests that never terminate
 
-`max_execution_time` is not implemented (TODO.md item 12), so any test that
-relies on it to stop an infinite loop runs forever. `tests/lang/045.phpt` is
-the known one: its shutdown function loops behind `hard_timeout=1`.
+`max_execution_time`, `set_time_limit()` and `hard_timeout` are implemented
+(`crates/php-engine/src/timer.rs`), so a test that loops forever behind a limit
+now stops on its own — `tests/lang/045.phpt` prints its two messages and exits
+255. The timer only polls from the opcode loop and the sleeping builtins, so a
+script stuck inside one very long builtin still answers through the hard
+timer's `(terminated)` message after `max_execution_time + hard_timeout`
+seconds (default `hard_timeout` is 2).
 
-This matters because **php-src's `run-tests.php` only kills the wrapper it
-thinks it owns**, leaving a `php-rs -f 045.php` burning a core. Twelve of them
-accumulated on 2026-10-29 and pushed load average past 250. Always:
+php-src's `run-tests.php` still only kills the wrapper it thinks it owns, so a
+genuinely hung php-rs (a bug, not a limit) leaves an orphan. Keep:
 
 ```bash
 timeout 300 php-rs run-tests.php --set-timeout 10 -P tests/lang/
 pkill -f 'tests/lang/045.php'      # afterwards, unconditionally
 ```
 
-and never hand-run an extracted `.php` from such a test without `timeout 5`.
 `scripts/phpt.py` already kills its children on timeout, so it is safe.
 
 ## Adding behavior

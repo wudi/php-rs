@@ -102,29 +102,21 @@ for more than one extension.
 11. **Timeout policy for large suites**: the interpreter is ~20× slower than Zend, and
     `tests/run.sh` already needed 30 s. Recording a per-suite timeout in AGENTS.md beats
     rediscovering a false FAIL.
-12. **`max_execution_time` is not enforced at all** — nothing in the engine reads the INI
-    value (`errfuncs.rs:472` only declares the default `0`). Consequences today:
-    - `set_time_limit()` / `-d max_execution_time=N` are accepted and ignored, so a
-      runaway script never dies where Zend would raise
-      `Fatal error: Maximum execution time of N seconds exceeded in %s on line %d`.
-    - **It leaks processes.** `Zend/tests`' `045.phpt` is an infinite loop behind
-      `hard_timeout=1`; php-src's `run-tests.php` kills only the wrapper it owns, so each
-      suite run leaves a `php-rs -f 045.php` spinning at ~70 % CPU forever. Twelve of them
-      accumulated on 2026-10-29 and pushed load average past 250. Until this is
-      implemented, wrap any `run-tests.php` invocation in `timeout N` and follow it with
-      `pkill -f 'tests/lang/045.php'`.
-    What it needs, and why it is its own item rather than a drive-in fix:
-    - a monotonic deadline in the VM plus a check on the existing interrupt/ticks path
-      (`ZEND_VM_LOOP_INTERRUPT_CHECK` equivalents), so long-running userland loops, not
-      just builtins, observe it;
-    - `set_time_limit()` adjusting that deadline, and `max_execution_time=0` meaning
-      unlimited;
-    - the fatal error raised **once**, then `zend_bailout()` unwinding to the request
-      boundary — which must still run `register_shutdown_function` callbacks, and the
-      shutdown phase gets its own timeout budget (`hard_timeout` in Zend) so `045.phpt`
-      sees the message twice;
-    - `hard_timeout=1` selects the signal-based variant in Zend; on macOS we can use a
-      timer thread that sets the same interrupt flag, no signal handler needed.
+12. **`max_execution_time` only covers the opcode loop**: the timer itself is
+    implemented (`crates/php-engine/src/timer.rs`), so `set_time_limit()`,
+    `-d max_execution_time=N` and `hard_timeout` behave as in Zend — including
+    the second message from the shutdown phase and `_exit(124)` on the hard
+    timeout. `tests/lang/045.phpt` passes and no longer leaks a process.
+    What remains:
+    - Only the dispatch loop and `sleep()`/`usleep()`/`time_nanosleep()` poll the
+      deadline (`timer.rs`'s `shortcut:` note). A script blocked inside one long
+      builtin (`array_intersect` over millions of entries) answers a soft timeout
+      through the hard timer's `(terminated)` message instead of Zend's plain
+      one. Fix by polling from the hot loops of the builtins that can run longer
+      than a second.
+    - `ini_restore('max_execution_time')`, `-d`-less defaults, and the
+      `hard_timeout` PHP_INI_SYSTEM refusal are covered; the remaining directives
+      still have no `OnUpdate*` handler replay.
 13. **`cargo test` does not run the PHP corpus.** Conversion attempted and paused — see
     "PHP corpus as Rust tests — paused" below; read it before restarting that work.
 
@@ -144,34 +136,9 @@ would have required converting them is not in force.
 
 ## Deferred from tests/lang
 
-`tests/lang` is at 279 passed / 2 failed / 13 skipped (13 skips are platform gates).
-Two failures are deliberately not attempted; both need a subsystem, not a patch.
-
-### `tests/lang/045.phpt` — "Timeout again inside register_shutdown_function"
-
-php-rs has no execution-timeout mechanism at all: `set_time_limit()` and the
-`max_execution_time` INI entry are stored but nothing checks them, so a
-`while (true);` loop never stops. run-tests' `--set-timeout` only kills the
-wrapper it owns, which leaves the php-rs process spinning at ~70% CPU —
-**every suite run leaks one more orphan**. Never run `tests/lang` without
-`timeout N … run-tests.php --set-timeout 10`, and `pkill -f 'tests/lang/045.php'`
-afterwards.
-
-What the test needs (reference behavior):
-1. `set_time_limit(1)` / `max_execution_time=1` must arm a timer.
-2. On expiry, Zend raises `E_ERROR: Maximum execution time of 1 second exceeded`
-   and bails out — but shutdown functions still run, and they are still under
-   the same limit, so `register_shutdown_function("plop")` with `while (true);`
-   prints the fatal **twice** (`hard_timeout=1` in the test's `--INI--`).
-3. The second message comes from the shutdown phase, which must therefore keep
-   its own deadline rather than disarming the timer.
-
-Refactor it needs: a VM-level deadline (`zend_max_execution_timer`) checked in
-the interpreter loop and in internal loops, plus bailout plumbing that keeps
-running `register_shutdown_function` callbacks and destructors before exit,
-matching `zend_timeout`/`zend_max_execution_timer` in `Zend/zend_execute_API.c`
-and the shutdown half of `php_request_shutdown` in `main/main.c`. This is a
-new subsystem, not a fix — out of scope for a language-semantics pass.
+`tests/lang` is at 277 passed / 4 failed / 13 skipped (13 skips are platform gates);
+`045.phpt` passes now that the execution timer exists. One failure is deliberately
+not attempted; it needs a subsystem, not a patch.
 
 ### `tests/lang/bug21820.phpt` — bison's `, expecting ...` clause
 
