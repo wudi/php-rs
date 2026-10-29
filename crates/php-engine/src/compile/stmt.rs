@@ -2,7 +2,7 @@
 
 use php_ast::{Expr, ExprKind, Name, NameKind, Stmt, StmtKind, UseKind};
 
-use super::{CResult, Compiler, FnKind, LoopJumps, LoopVar, err};
+use super::{BrkCont, CResult, Compiler, FnKind, JumpCheck, LabelInfo, LoopJumps, LoopVar, err};
 use crate::opcode::{Opcode, Operand, TryCatch, path_base};
 use crate::zval::{ZStr, Zval};
 
@@ -284,22 +284,25 @@ impl<'e> Compiler<'e> {
                 self.compile_declare(items, body.as_deref(), s.line, first)
             }
             StmtKind::Goto(label) => {
+                // zend_compile_goto: emit the unwind ops, then the JMP. Both
+                // the jump target and which unwind ops it needs are decided in
+                // pass two (zend_resolve_goto_label).
+                let unwind_start = self.next_op();
+                let n = self.cur().loop_vars.len() + 1;
+                self.handle_loops_and_finally(n, None);
                 let at = self.emit(
                     Opcode::Jmp,
                     Operand::Unused,
                     Operand::Unused,
                     Operand::Unused,
                 );
-                // free loop vars between here and the label: approximated by
-                // leaving them (labels inside the same loop level are common)
-                let depth = self.cur().loop_vars.len();
-                let line = s.line;
-                if self.cur().in_finally > 0 {
-                    // checked when the label is resolved
-                }
-                self.cur()
-                    .gotos
-                    .push((at, ZStr::from_slice(label), line, depth));
+                let brk_cont = self.cur().cur_brk;
+                self.cur().jumps.push(JumpCheck::Goto {
+                    op: at,
+                    label: ZStr::from_slice(label),
+                    brk_cont,
+                    unwind_start,
+                });
                 Ok(())
             }
             StmtKind::Label(label) => {
@@ -311,8 +314,10 @@ impl<'e> Compiler<'e> {
                     );
                 }
                 let at = self.next_op();
-                let depth = self.cur().loop_vars.len();
-                self.cur().labels.insert(z, (at, depth));
+                let brk_cont = self.cur().cur_brk;
+                let info = LabelInfo { op: at, brk_cont };
+                self.cur().last_label = Some(info);
+                self.cur().labels.insert(z, info);
                 Ok(())
             }
             StmtKind::Function(f) => {
@@ -642,8 +647,21 @@ impl<'e> Compiler<'e> {
 
     pub(crate) fn begin_loop(&mut self, var: LoopVar) {
         let f = self.cur();
+        // zend_begin_loop: only a loop with a freeable var records a start op
+        let start = if matches!(var, LoopVar::Plain) {
+            -1
+        } else {
+            f.ops.len() as i64
+        };
+        let index = f.brk_cont.len() as i64;
+        let parent = f.cur_brk;
+        f.brk_cont.push(BrkCont { parent, start });
+        f.cur_brk = index;
         f.loop_vars.push(var);
-        f.loops.push(LoopJumps::default());
+        f.loops.push(LoopJumps {
+            parent,
+            ..Default::default()
+        });
     }
 
     /// Close a loop: patch breaks to `brk_target` and continues to `cont_target`.
@@ -651,6 +669,7 @@ impl<'e> Compiler<'e> {
         let f = self.cur();
         f.loop_vars.pop();
         let l = f.loops.pop().unwrap();
+        f.cur_brk = l.parent;
         for j in l.brk {
             f.ops[j].jmp = brk_target as u32;
         }
@@ -1033,10 +1052,10 @@ impl<'e> Compiler<'e> {
             is_break = true;
         }
         // unwind: free loop vars of inner loops (and run finally blocks)
-        let vars_before = self.cur().loop_vars.len();
-        let _ = vars_before;
         self.emit_unwind_for_depth(depth as usize, is_break);
         let j = self.emit_jmp(Opcode::Jmp, Operand::Unused);
+        // the target is patched by `end_loop`; the finally check runs in pass two
+        self.cur().jumps.push(JumpCheck::BrkCont { op: j });
         let l = &mut self.cur().loops[target_idx];
         if is_break {
             l.brk.push(j)
@@ -1287,6 +1306,20 @@ impl<'e> Compiler<'e> {
     ) -> CResult<()> {
         if catches.is_empty() && finally.is_none() {
             return err("Cannot use try without catch or finally", line);
+        }
+        // `label: try { }` must not put the label inside the try: Zend emits a
+        // NOP so the label and the try's first op differ (zend_compile_try)
+        if self
+            .cur()
+            .last_label
+            .is_some_and(|l| l.op == self.next_op())
+        {
+            self.emit(
+                Opcode::Nop,
+                Operand::Unused,
+                Operand::Unused,
+                Operand::Unused,
+            );
         }
         let try_idx = self.cur().try_catch.len() as u32;
         let start = self.next_op() as u32;

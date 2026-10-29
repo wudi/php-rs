@@ -166,10 +166,6 @@ pub(crate) struct LoopJumps {
     pub is_switch: bool,
     /// `zend_brk_cont_element.parent`: index of the enclosing entry (-1 is none)
     pub parent: i64,
-    /// op index of the loop's free op (`ZEND_NOP`, i.e. none, is -1)
-    pub start: i64,
-    /// index of this entry in `FnCtx::brk_cont` (Zend's array offset)
-    pub index: i64,
 }
 
 /// A label's position (`zend_label`): the op number and the loop/switch
@@ -177,22 +173,10 @@ pub(crate) struct LoopJumps {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LabelInfo {
     pub op: usize,
-    pub brk: i64,
+    pub brk_cont: i64,
 }
 
-/// One unwind op a `goto` emitted (`zend_handle_loops_and_finally(NULL)`),
-/// kept so resolution can NOP the ones the jump does not need.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Unwind {
-    /// `FAST_CALL` of the try with this index
-    Finally(u32),
-    /// `DISCARD_EXCEPTION` while inside a finally
-    Discard,
-    /// free of the loop whose `brk_cont` index this is
-    Loop(i64),
-}
-
-/// A jump whose target is only known once the enclosing block closes
+/// A jump whose target is only checked once the enclosing block closes
 /// (`zend_resolve_goto_label` / `zend_check_finally_breakout` in pass two).
 #[derive(Debug)]
 pub(crate) enum JumpCheck {
@@ -200,31 +184,23 @@ pub(crate) enum JumpCheck {
         op: usize,
         label: ZStr,
         /// `opline->extended_value`: the loop/switch nesting at the goto
-        brk: i64,
-        unwind: Vec<(usize, Unwind)>,
+        brk_cont: i64,
+        /// first op of the unwind block `zend_handle_loops_and_finally` emitted
+        unwind_start: usize,
     },
     /// A `break`/`continue`, already patched to its target op
-    BrkCont { op: usize, target: usize },
+    BrkCont { op: usize },
 }
 
-impl JumpCheck {
-    fn op(&self) -> usize {
-        match self {
-            JumpCheck::Goto { op, .. } | JumpCheck::BrkCont { op, .. } => *op,
-        }
-    }
-}
-
-/// `zend_brk_cont_element`: one loop/switch nesting level.
+/// `zend_brk_cont_element`: one loop/switch nesting level. It outlives the
+/// loop because a label or goto may be nested in it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BrkCont {
     /// enclosing level's index (-1 at the outermost)
     pub parent: i64,
-    pub is_switch: bool,
-    /// op index of the level's free op, or -1 when it has none
+    /// op index of the loop's free op, or -1 when the loop has no freeable var
+    /// (only its sign is read, as in Zend)
     pub start: i64,
-    pub cont: usize,
-    pub brk: usize,
 }
 
 pub(crate) struct ClassCtx {
@@ -254,6 +230,8 @@ pub(crate) struct FnCtx {
     pub cur_brk: i64,
     /// label name -> position (`CG(context).labels`)
     pub labels: HashMap<ZStr, LabelInfo>,
+    /// most recently declared label: `label: try` compares against it
+    pub last_label: Option<LabelInfo>,
     /// gotos and break/continues awaiting pass-two checks, in emission order
     pub jumps: Vec<JumpCheck>,
     pub statics: Vec<crate::opcode::StaticVarDecl>,
@@ -303,6 +281,7 @@ impl FnCtx {
             brk_cont: Vec::new(),
             cur_brk: -1,
             labels: HashMap::new(),
+            last_label: None,
             jumps: Vec::new(),
             statics: Vec::new(),
             cexprs: Vec::new(),
@@ -637,25 +616,98 @@ impl<'e> Compiler<'e> {
         );
     }
 
-    /// Resolve TMP numbering into slots and goto targets; build the OpArray.
-    pub(crate) fn finish_op_array(&mut self, mut f: FnCtx) -> CResult<OpArray> {
-        // gotos
-        for (at, label, line, depth) in std::mem::take(&mut f.gotos) {
-            match f.labels.get(&label) {
-                Some(&(target, label_depth)) => {
-                    if label_depth > depth {
-                        return err("'goto' into loop or switch statement is disallowed", line);
-                    }
-                    f.ops[at].jmp = target as u32;
+    /// Pass two's jump resolution: `zend_resolve_goto_label` for each goto,
+    /// then `zend_check_finally_breakout` for every goto and break/continue.
+    fn resolve_jumps(f: &mut FnCtx) -> CResult<()> {
+        for j in std::mem::take(&mut f.jumps) {
+            let (op, target) = match j {
+                JumpCheck::BrkCont { op } => (op, f.ops[op].jmp as usize),
+                JumpCheck::Goto {
+                    op,
+                    label,
+                    brk_cont,
+                    unwind_start,
+                } => {
+                    let Some(dest) = f.labels.get(&label).copied() else {
+                        return err(
+                            format!("'goto' to undefined label '{}'", label.to_string_lossy()),
+                            f.ops[op].line,
+                        );
+                    };
+                    Self::resolve_goto_label(f, op, dest, brk_cont, unwind_start)?;
+                    (op, dest.op)
                 }
-                None => {
-                    return err(
-                        format!("'goto' to undefined label '{}'", label.to_string_lossy()),
-                        line,
-                    );
-                }
+            };
+            Self::check_finally_breakout(f, op, target)?;
+        }
+        Ok(())
+    }
+
+    /// `zend_resolve_goto_label`: reject a jump into a loop/switch, drop the
+    /// unwind ops the jump does not need, and point the JMP at the label.
+    fn resolve_goto_label(
+        f: &mut FnCtx,
+        op: usize,
+        dest: LabelInfo,
+        brk_cont: i64,
+        unwind_start: usize,
+    ) -> CResult<()> {
+        let line = f.ops[op].line;
+        let mut remove_oplines = op - unwind_start;
+        let mut current = brk_cont;
+        while current != dest.brk_cont {
+            if current == -1 {
+                return err("'goto' into loop or switch statement is disallowed", line);
+            }
+            if f.brk_cont[current as usize].start >= 0 {
+                remove_oplines -= 1;
+            }
+            current = f.brk_cont[current as usize].parent;
+        }
+        // a goto from inside a try (before its finally) to a label outside the
+        // try still has to run the finally: keep that FAST_CALL
+        for elem in &f.try_catch {
+            if elem.try_op as usize > op {
+                break;
+            }
+            if elem.finally_op != 0
+                && op < elem.finally_op as usize - 1
+                && (dest.op > elem.finally_end as usize || dest.op < elem.try_op as usize)
+            {
+                remove_oplines -= 1;
             }
         }
+        f.ops[op].jmp = dest.op as u32;
+        // Zend NOPs *downward* from the JMP, so it drops the outermost unwind
+        // ops (emitted last) and keeps the ones nearest the jump.
+        for i in 0..remove_oplines {
+            f.ops[op - 1 - i].code = Opcode::Nop;
+        }
+        Ok(())
+    }
+
+    /// `zend_check_finally_breakout`: a jump may not enter or leave a finally
+    /// block. `op` is the jumping instruction, `dst` its target.
+    fn check_finally_breakout(f: &FnCtx, op: usize, dst: usize) -> CResult<()> {
+        let line = f.ops[op].line;
+        for tc in &f.try_catch {
+            if tc.finally_op == 0 {
+                continue;
+            }
+            let (fo, fe) = (tc.finally_op as usize, tc.finally_end as usize);
+            if (op < fo || op >= fe) && (fo..=fe).contains(&dst) {
+                return err("jump into a finally block is disallowed", line);
+            }
+            if (fo..=fe).contains(&op) && (dst > fe || dst < fo) {
+                return err("jump out of a finally block is disallowed", line);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve TMP numbering into slots and goto targets; build the OpArray.
+    pub(crate) fn finish_op_array(&mut self, mut f: FnCtx) -> CResult<OpArray> {
+        Self::resolve_jumps(&mut f)?;
         let ncv = f.vars.len() as u32;
         let fix = |o: &mut Operand| {
             if let Operand::Tmp(t) = o {
