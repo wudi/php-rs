@@ -22,6 +22,7 @@ for more than one extension.
    - First measurement (2026-10-28): 3429 passed / 1232 failed / 120 skipped / 549 stale.
    - Batch 1 (weakrefs, get_class_vars, clone typecheck, gc frame scan, fibers limit): 3510 passed / 1159 failed.
    - Batch 2 (readonly & asymmetric visibility, typed property inc/dec & compound assign, anonymous class names/methods, float NAN coercion, AST exit format, const redefinition warning text): **3608 passed / 1061 failed / 120 skipped / 542 stale** (+179 passed / -171 failed overall).
+   - Batch 3 (weakrefs, `tests/lang` root causes, PDO drivers, `phpinfo`, `max_execution_time`): **3648 passed / 1045 failed / 126 skipped / 593 stale** as of `8b3e905`. Treat this as the number to beat; a drop means a regression.
    - Remaining major clusters: lazy objects (~140 tests), fibers/generators GC cycle teardown (~25 tests), parser error lookahead tokens (~19 tests).
    Two blockers found while measuring, both worth fixing before anyone re-runs it:
    - `Zend/tests/arginfo_zpp_mismatch.phpt` calls every internal function as
@@ -44,25 +45,35 @@ for more than one extension.
    `caching_sha2_password` over TCP needs a real account, so it creates `phpt`.
    Baselines with the servers up, reference in parentheses: `pdo_mysql` 2 (154),
    `pdo_pgsql` 1 (71), `pdo_dblib` 0 (30), `pdo` 7.
-4. ~~**PDO driver trait**~~ — merged: `PDO`/`PDOStatement`/`PDOException`/`PDORow`/
-   `Pdo\Sqlite` over a `PdoDriver`+`PdoStmt` boundary that `pdo_sqlite` implements on the
-   existing sqlite handle, so pdo_mysql and pdo_pgsql are thin drivers, not new ports.
-   Measured on `ext/pdo/tests` + `ext/pdo_sqlite/tests`: 86 passed / 2 failed / 130
-   skipped / 3 stale. `ext/pdo_dblib/tests`: 31 passed / 0 failed / 2 skipped / 0
-   stale. Open, in order of user-visible impact:
-   - `PDO::getAvailableDrivers()` is `["dblib","sqlite"]`; the reference lists
-     `dblib,mysql,odbc,pgsql,sqlite`, and the `MYSQL_ATTR_*`/`ODBC_*`/
-     `PGSQL_ATTR_*` constants those drivers register on `PDO` are therefore absent
-     (`DBLIB_ATTR_*` landed with pdo_dblib). Do not fake them: implement the
-     driver (P1 `pgsql`, P2 `mysqli`) and the constants follow.
-   - `PDO::ATTR_PERSISTENT` is accepted and ignored — no connection pooling.
+4. ~~**PDO driver trait**~~ — merged, and four drivers now sit on it: `sqlite`, `dblib`,
+   `pgsql`, `mysql`. Measured (`scripts/test_servers.sh up` first):
+
+   | suite | passed | failed | skipped | stale | reference passes |
+   |---|---|---|---|---|---|
+   | `ext/pdo` + `ext/pdo_sqlite` | 88 | 0 | 133 | 3 | — |
+   | `ext/pdo_dblib` | 31 | 0 | 2 | 0 | 30 |
+   | `ext/pdo_pgsql` | 69 | 3 | 5 | 0 | 71 |
+   | `ext/pdo_mysql` | 148 | 10 | 11 | 1 | 154 |
+
+   Open, in order of user-visible impact:
+   - **`odbc` is the only missing driver** (`getAvailableDrivers()` now returns
+     `dblib,mysql,pgsql,sqlite`), so `PDO_ODBC` is absent and `phpinfo()`'s `PDO drivers`
+     row differs. Not attempted: this machine's `unixodbc` has no data sources configured
+     (`odbcinst -q -d` is empty), so it could not be measured. Do not fake the driver.
+   - `PDO::ATTR_PERSISTENT` is accepted and ignored — no connection pooling. This is the
+     reason for several `stale` verdicts and `pdo_mysql`'s `persistent_liveness_evict`.
+   - `pdo_mysql` is a **libmysqlclient shim, not mysqlnd**: `ATTR_CLIENT_VERSION` is
+     presented as `mysqlnd 8.5.11`, but `_client_name` cannot be overridden
+     (`pdo_mysql_connect_attr` fails on it, unfixable without porting mysqlnd), and
+     statement rowsets are cancelled on close where mysqlnd keeps them on the connection.
+   - `PDO::pgsql*` and `PDO::sqliteCreate*` are declared on `PDO` for every connection
+     where the reference exposes them only on the matching driver (`pdo_mysql_interface`).
    - user stream wrappers do not emit `Deprecated: Creation of dynamic property
-     <Wrapper>::$context is deprecated` when the engine sets the wrapper's
-     `$context` property, so `ext/pdo_pgsql/tests/bug70861.phpt` fails on that
-     line before it ever reaches PDO (engine gap, not a driver bug).
-   - no `Pdo\Pgsql` class, which is why `subclasses/gh_16131.phpt` and
-     `pdosqlite_005.phpt` fail rather than skip.
-   - both remaining `stale` verdicts are the reference's persistent-connection behaviour.
+     <Wrapper>::$context is deprecated` when the engine sets the wrapper's `$context`
+     property, so `ext/pdo_pgsql/tests/bug70861.phpt` fails on that line before it ever
+     reaches PDO (engine gap, not a driver bug).
+   - two `pdo_pgsql` tests (`bug62498`, `bug68371`) compare server-generated values — a
+     table OID and a backend PID — across two connections, so they cannot match.
 5. **libxml2 tree layer**: `ext/xml` gave us the SAX path only. `dom`, `simplexml`,
    `xmlreader`, `xmlwriter` and `xsl` all need the node tree (create/append, xpath,
    namespaces, serialization, `libxml_disable_entity_loader`-era options). One layer,
@@ -213,14 +224,14 @@ kind of integration before; follow the existing code rather than inventing a new
 
 | # | ext | tests | today | what it needs |
 |---|---|---|---|---|
-| 1 | `pdo_sqlite` + PDO core | 89 + 125 pdo | 86 passed / 2 failed | merged over the existing sqlite handle; see P0.4 for the open divergences |
+| 1 | `pdo_sqlite` + PDO core | 89 + 125 pdo | 88 passed / 0 failed | merged; four drivers now on the same boundary — see P0.4 for counts and the one missing driver (`odbc`) |
 | 2 | `calendar` | 54 | 48 passed / 0 failed | merged; 6 skipped are 32-bit only |
-| 3 | `fileinfo` | 63 | 60 passed / 1 failed | merged; vendored libmagic + embedded data_file.c (static archive, linkage OK); only 1 failed is unported phpinfo() |
+| 3 | `fileinfo` | 63 | 63 passed / 0 failed | merged; vendored libmagic + embedded data_file.c (static archive, linkage OK). Full green once `phpinfo()` landed |
 | 4 | `sodium` | 31 | 27 passed / 4 failed | merged; links Homebrew libsodium 26/31.0.0; remaining 4: bug78516 needs password_hash, 3 are random_bytes in tests |
 | 5 | `phar` | 574 | — | no new C dependency; needs `hash`, `zlib`, `bz2`, `openssl` signatures, the stream wrapper from P0.6, and `include` through `phar://` |
-| 6 | `pgsql` + `pdo_pgsql` | 102 + n | — | link `libpq.5` (5.18). Blocked on P0.3 for measurement |
+| 6 | `pgsql` + `pdo_pgsql` | 102 + n | pdo_pgsql 69/3 | pdo_pgsql merged over `libpq.5`; the `pgsql` (non-PDO) extension is still unported |
 | 7 | `dom` + `simplexml` + `xmlreader` + `xmlwriter` | 898 + 161 + n | 0/158 (simplexml) | P0.5 |
-| 8 | `gd` | 261 | — | link `libgd.3` (4.11.0); image ops are a wide surface — do not hand-roll codecs |
+| 8 | `gd` | 322 | 277 passed / 0 failed | merged; links `libgd.3` (4.11.0). 60 skips are libgd features the Homebrew dylib is not built with (bundled-GD-only, XPM, GD <= 2.3.2) |
 | 9 | `intl` | 439 | — | link ICU 78 (`icu4c@78`); huge class surface (Collator, NumberFormatter, IntlDateFormatter, Transliterator, …). Split into several agents |
 | 10 | `xsl` | n | — | link `libxslt.1` + `libexslt.0`; needs P0.5 |
 | 11 | `openssl` (crypto half) | 89 of 222 | 137/85 | merged; the remainder is TLS stream wrappers, CMS and PKCS7 — treat as its own item below |
