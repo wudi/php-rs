@@ -2573,60 +2573,60 @@ pub fn pg_cancel_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `pg_send_query($conn, $query)`.
+/// Which `PQsend*` entry point a `send_common` call drives.
+#[derive(Clone, Copy, PartialEq)]
+enum SendKind {
+    /// `PQsendQuery($conn, $query)`
+    Query,
+    /// `PQsendQueryParams($conn, $query, $params)`
+    QueryParams,
+    /// `PQsendPrepare($conn, $stmtname, $query)`
+    Prepare,
+    /// `PQsendQueryPrepared($conn, $stmtname, $params)`
+    Execute,
+}
+
 pub fn pg_send_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
-    send_common(vm, args, conn, None, false)
+    send_common(vm, args, conn, SendKind::Query)
 }
 
-/// `pg_send_query_params($conn, $query, $params)`.
 pub fn pg_send_query_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
-    send_common(vm, args, conn, Some(2), false)
+    send_common(vm, args, conn, SendKind::QueryParams)
 }
 
-/// `pg_send_prepare($conn, $stmtname, $query)`.
 pub fn pg_send_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
-    send_common(vm, args, conn, None, true)
+    send_common(vm, args, conn, SendKind::Prepare)
 }
 
-/// `pg_send_execute($conn, $stmtname, $params)`.
 pub fn pg_send_execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
-    send_common(vm, args, conn, Some(2), false)
+    send_common(vm, args, conn, SendKind::Execute)
 }
 
-/// The shared body of the `pg_send_*` family: `prepared` selects
-/// `PQsendQueryPrepared` (pg_send_execute) or `PQsendPrepare`
-/// (pg_send_prepare); `params_at` selects the parameter-array form.
-fn send_common(
-    vm: &mut Vm,
-    args: &mut [Zval],
-    conn: *mut PGconn,
-    params_at: Option<usize>,
-    prepared: bool,
-) -> Zval {
-    // `prepared` with no params array means PQsendPrepare: ($conn, $name, $query)
-    let name = if prepared {
-        Some(vm.zval_to_bytes_silent(&arg(args, 1)))
-    } else if params_at == Some(2) && is_string_value(&arg(args, 1)) {
-        // pg_send_execute carries the statement name here
-        Some(vm.zval_to_bytes_silent(&arg(args, 1)))
-    } else {
-        None
+/// The shared body of the `pg_send_*` family.
+fn send_common(vm: &mut Vm, args: &mut [Zval], conn: *mut PGconn, kind: SendKind) -> Zval {
+    let name = match kind {
+        SendKind::Prepare | SendKind::Execute => Some(vm.zval_to_bytes_silent(&arg(args, 1))),
+        _ => None,
     };
-    let query = if prepared {
-        vm.zval_to_bytes_silent(&arg(args, 2))
-    } else {
-        vm.zval_to_bytes_silent(&arg(args, 1))
+    let query = match kind {
+        SendKind::Prepare => vm.zval_to_bytes_silent(&arg(args, 2)),
+        _ => vm.zval_to_bytes_silent(&arg(args, 1)),
+    };
+    let params_at = match kind {
+        SendKind::QueryParams | SendKind::Execute => Some(2),
+        _ => None,
     };
     let mut ps = Params::new();
     if let Some(at) = params_at
@@ -2651,13 +2651,13 @@ fn send_common(
     }
     let send = |conn: *mut PGconn| -> c_int {
         let cq = libpq::cstring(&query);
-        match (&name, params_at) {
-            (Some(n), _) if prepared => {
-                let cn = libpq::cstring(n);
+        match kind {
+            SendKind::Prepare => {
+                let cn = libpq::cstring(name.as_deref().unwrap_or(b""));
                 unsafe { libpq::PQsendPrepare(conn, cn.as_ptr(), cq.as_ptr(), 0, std::ptr::null()) }
             }
-            (Some(n), Some(_)) => {
-                let cn = libpq::cstring(n);
+            SendKind::Execute => {
+                let cn = libpq::cstring(name.as_deref().unwrap_or(b""));
                 unsafe {
                     libpq::PQsendQueryPrepared(
                         conn,
@@ -2670,7 +2670,7 @@ fn send_common(
                     )
                 }
             }
-            (None, Some(_)) => unsafe {
+            SendKind::QueryParams => unsafe {
                 libpq::PQsendQueryParams(
                     conn,
                     cq.as_ptr(),
@@ -2682,12 +2682,14 @@ fn send_common(
                     0,
                 )
             },
-            _ => unsafe { libpq::PQsendQuery(conn, cq.as_ptr()) },
+            SendKind::Query => unsafe { libpq::PQsendQuery(conn, cq.as_ptr()) },
         }
     };
     let mut sent = send(conn);
     if sent == 0 {
-        if is_non_blocking != 0 || prepared {
+        // `pg_send_prepare`/`pg_send_execute` give up; the plain forms retry
+        // once on a blocking connection
+        if is_non_blocking != 0 || matches!(kind, SendKind::Prepare | SendKind::Execute) {
             return Zval::Bool(false);
         }
         retry_after_reset(vm, conn);
@@ -2701,10 +2703,6 @@ fn send_common(
         -1 => Zval::Bool(false),
         _ => Zval::Long(0),
     }
-}
-
-fn is_string_value(v: &Zval) -> bool {
-    matches!(v.deref(), Zval::Str(_))
 }
 
 /// The `(PGG(auto_reset_persistent) & 2)` reconnect: reset a bad connection and
@@ -2995,8 +2993,16 @@ pub fn pg_trace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let Some((conn, _)) = conn_and_value(vm, args) else {
-        return Zval::Null;
+    // `pg_trace($filename, $mode = "w", ?PgSql\Connection $connection = null, ...)`
+    let conn = match arg(args, 2).deref() {
+        Zval::Obj(o) => match checked_conn(vm, &o) {
+            Ok((c, _)) => c,
+            Err(()) => return Zval::Null,
+        },
+        _ => match default_link_checked(vm) {
+            Some(sh) => sh.conn(),
+            None => return Zval::Null,
+        },
     };
     let Some(fp) = open_trace_file(vm, &filename, &mode) else {
         return Zval::Bool(false);
@@ -3056,41 +3062,36 @@ fn make_lob(vm: &mut Vm, conn: *mut PGconn, lofd: c_int) -> Option<Zval> {
     Some(Zval::Obj(o))
 }
 
-/// The `pg_lo_create`/`pg_lo_unlink`/`pg_lo_open`/`pg_lo_export` overloads:
-/// `($conn, $oid)` or `($oid)` against the default link. `with_oid` records
-/// whether the argument list carried an explicit connection.
-fn lo_conn_and_oid(
-    vm: &mut Vm,
-    args: &[Zval],
-    want_oid: bool,
-) -> Result<(*mut PGconn, Option<c_uint>), ()> {
-    let n = nargs(vm);
-    // one argument that is not a connection means the OID, with the default link
-    if n == 1 && !matches!(arg(args, 0).deref(), Zval::Obj(_)) {
-        let oid = oid_from_zval(vm, &arg(args, 0))?;
-        let sh = default_link_checked(vm).ok_or(())?;
-        return Ok((sh.conn(), Some(oid)));
-    }
-    let Some(o) = arg_conn(vm, &arg(args, 0), 1) else {
-        return Err(());
-    };
-    let (conn, _) = checked_conn(vm, &o)?;
-    let oid = if want_oid && n >= 2 {
-        Some(oid_from_zval(vm, &arg(args, 1))?)
-    } else {
-        None
-    };
-    Ok((conn, oid))
-}
-
 pub fn pg_lo_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let (conn, oid) = match lo_conn_and_oid(vm, args, true) {
-        Ok(v) => v,
-        Err(()) => return Zval::Null,
+    // the C code resolves the link first (emitting the default-link
+    // deprecation), then validates an explicit OID
+    let n = nargs(vm);
+    let mut oid_arg: Option<&Zval> = None;
+    let mut explicit_conn = false;
+    if n == 1 && !matches!(arg(args, 0).deref(), Zval::Obj(_)) {
+        oid_arg = Some(&args[0]);
+    } else if n >= 2 {
+        explicit_conn = true;
+        oid_arg = Some(&args[1]);
+    }
+    let conn = if explicit_conn {
+        match arg_conn(vm, &arg(args, 0), 1) {
+            Some(o) => match checked_conn(vm, &o) {
+                Ok((c, _)) => c,
+                Err(()) => return Zval::Null,
+            },
+            None => return Zval::Null,
+        }
+    } else {
+        match default_link_checked(vm) {
+            Some(sh) => sh.conn(),
+            None => return Zval::Null,
+        }
     };
-    let created = match oid {
-        Some(o) => unsafe { libpq::lo_create(conn, o) },
-        None => unsafe { libpq::lo_creat(conn, libpq::INV_READ | libpq::INV_WRITE) },
+    let created = match oid_arg.map(|v| oid_from_zval(vm, v)).transpose() {
+        Ok(Some(o)) => unsafe { libpq::lo_create(conn, o) },
+        Ok(None) => unsafe { libpq::lo_creat(conn, libpq::INV_READ | libpq::INV_WRITE) },
+        Err(()) => return Zval::Null,
     };
     if created == INVALID_OID {
         docref_warn(vm, b"Unable to create PostgreSQL large object");
@@ -3584,21 +3585,25 @@ pub fn pg_set_chunked_rows_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 pub fn pg_socket_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // `php_stream_cast(PHP_STREAM_AS_SOCKETD)`: only the socket ops (and
+    // pg_socket's own) answer that cast, so a plain file is "invalid resource
+    // socket" rather than a descriptor
     let fd = match arg(args, 0).deref() {
         Zval::Resource(r) => {
-            let k = r.kind.borrow();
-            match &*k {
-                crate::resource::ResourceKind::Stream(s) => match s.as_raw_fd() {
-                    Some(fd) if fd >= 0 => fd,
-                    _ => {
-                        vm.arg_type_error(1, "invalid resource socket");
-                        return Zval::Null;
+            let mut k = r.kind.borrow_mut();
+            match &mut *k {
+                crate::resource::ResourceKind::Stream(s) => match &mut s.data {
+                    crate::resource::StreamData::Net(n) => {
+                        let fd = n.raw_fd();
+                        if fd >= 0 { Some(fd) } else { None }
                     }
+                    crate::resource::StreamData::PgsqlLink(l) => {
+                        let fd = l.fd();
+                        if fd >= 0 { Some(fd) } else { None }
+                    }
+                    _ => None,
                 },
-                _ => {
-                    vm.arg_type_error(1, "invalid resource socket");
-                    return Zval::Null;
-                }
+                _ => None,
             }
         }
         other => {
@@ -3608,6 +3613,10 @@ pub fn pg_socket_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             );
             return Zval::Null;
         }
+    };
+    let Some(fd) = fd else {
+        vm.arg_type_error(1, "invalid resource socket");
+        return Zval::Null;
     };
     let read = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
     let write = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
@@ -3628,10 +3637,26 @@ fn meta_data(
     table_name: &[u8],
     extended: bool,
 ) -> Result<ZArray, ()> {
-    // `php_pgsql_meta_data` splits "schema.table", defaulting to `public`
-    let (schema, table) = match table_name.iter().position(|&b| b == b'.') {
-        Some(i) if i + 1 < table_name.len() => (&table_name[..i], &table_name[i + 1..]),
-        _ => (&b"public"[..], table_name),
+    // `php_pgsql_meta_data` splits "schema.table" with `php_strtok_r`, which
+    // folds a leading/trailing/doubled "." away; a name with nothing but dots
+    // yields no token at all and is rejected.
+    let mut parts = table_name.split(|&b| b == b'.');
+    let first = parts.next().unwrap_or(b"");
+    let second = parts.next().unwrap_or(b"");
+    if first.is_empty() && second.is_empty() {
+        vm.arg_value_error(
+            2,
+            &format!(
+                "must be specified ({})",
+                String::from_utf8_lossy(table_name)
+            ),
+        );
+        return Err(());
+    }
+    let (schema, table): (&[u8], &[u8]) = if second.is_empty() {
+        (b"public", first)
+    } else {
+        (first, second)
     };
     let mut q: Vec<u8> = if extended {
         b"SELECT a.attname, a.attnum, t.typname, a.attlen, a.attnotNULL, a.atthasdef, a.attndims, t.typtype, d.description FROM pg_class as c  JOIN pg_attribute a ON (a.attrelid = c.oid)  JOIN pg_type t ON (a.atttypid = t.oid)  JOIN pg_namespace n ON (c.relnamespace = n.oid)  LEFT JOIN pg_description d ON (d.objoid=a.attrelid AND d.objsubid=a.attnum AND c.oid=d.objoid) WHERE a.attnum > 0  AND c.relname = '".to_vec()
@@ -3845,10 +3870,10 @@ fn convert_match(vm: &mut Vm, s: &[u8], index: usize) -> bool {
     }
 }
 
-/// One `PGSQL_CONV_CHECK_IGNORE` outcome.
+/// One `PGSQL_CONV_CHECK_IGNORE` outcome. A SQL NULL is the four-byte string
+/// `"NULL"`, which `build_assignment_string` turns into `IS NULL`.
 enum Conv {
     Value(Vec<u8>),
-    Null,
     Skip,
     Fail,
 }
@@ -3933,13 +3958,13 @@ fn convert_values(
                 );
                 Conv::Fail
             } else {
-                Conv::Null
+                Conv::Value(b"NULL".to_vec())
             }
         };
         let func = vm.current_function_name();
         let type_err = |vm: &mut Vm, need: &str| {
             vm.type_error(format!(
-                "{func}: Field \"{}\" must be of type {need}, {} given",
+                "{func}(): Field \"{}\" must be of type {need}, {} given",
                 String::from_utf8_lossy(&field),
                 String::from_utf8_lossy(&type_name)
             ));
@@ -4249,7 +4274,7 @@ fn convert_values(
                 return Err(());
             }
             Conv::Skip => continue,
-            Conv::Null | Conv::Value(_) => {
+            Conv::Value(_) => {
                 // the C code stores the *escaped* identifier as the result key
                 // unless the caller already quoted it
                 let key = if identifier_is_escaped(&field) {
@@ -4279,7 +4304,7 @@ fn convert_values(
                 };
                 let v = match conv {
                     Conv::Value(v) => Zval::Str(ZStr::new(v)),
-                    _ => Zval::Null,
+                    _ => unreachable!(),
                 };
                 out.set(Key::from_bytes(&key), v);
             }
