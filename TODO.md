@@ -173,6 +173,21 @@ for more than one extension.
 13. **`cargo test` does not run the PHP corpus.** Conversion attempted and paused — see
     "PHP corpus as Rust tests — paused" below; read it before restarting that work.
 
+### The PHPT runner has no output cap (found 2026-10-29, investigated, not fixed)
+
+`run-tests.php`'s `system_with_timeout` appends every `fread` chunk to one PHP
+string, so an interpreter that prints without bound kills the *runner* before its
+timer fires — that is how a `goto` loop printing 39 MB in 5 s turned into
+`Allowed memory size of 134217728 bytes exhausted`. The reference is no safer:
+`memory_limit=128M` in `$ini_overwrites` is passed to the *tested* process with
+`-d`, and the runner never calls `ini_set('memory_limit', …)` on itself, so its
+own string is bounded only by the CLI default. php-rs has no output cap either,
+and `memory_limit` (`crates/php-engine/src/mem.rs`) only bounds the script's own
+heap, so a runaway `echo` loop is unbounded on both sides. The cheapest guard is
+a byte budget in `system_with_timeout`: stop reading and fail the test once
+`strlen($data)` passes ~16 MB. Left alone here — output buffering and
+`memory_limit` are their own subsystem.
+
 ## PHP corpus as Rust tests — paused (2026-10-28)
 
 Attempted and stopped the same day: the conversion itself worked, but converting the rest
