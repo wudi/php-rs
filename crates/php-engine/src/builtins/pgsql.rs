@@ -1152,26 +1152,31 @@ pub fn pg_parameter_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         (conn, vm.zval_to_bytes_silent(&arg(args, 1)))
     } else {
+        // the quiet `"Os"` parse failed, so the fallback is the 1-argument
+        // `Z_PARAM_STRING`, which reads argument #1 -- a connection object
+        // there is a TypeError, raised before the default link (and its
+        // deprecation) is ever fetched
+        if nargs > 1 {
+            vm.throw_error(
+                "ArgumentCountError",
+                format!("pg_parameter_status() expects exactly 1 argument, {nargs} given"),
+            );
+            return Zval::Null;
+        }
+        let v = arg(args, 0).deref();
+        if !matches!(
+            v,
+            Zval::Str(_) | Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
+        ) {
+            vm.arg_type_error(
+                1,
+                &format!("must be of type string, {} given", v.value_name()),
+            );
+            return Zval::Null;
+        }
+        let name = vm.zval_to_bytes_silent(&v);
         let Ok(sh) = conn_or_default(vm, args, 1) else {
             return Zval::Null;
-        };
-        // a one-argument call names the parameter; a two-argument one whose
-        // first value is not a connection is a type error
-        let name = if nargs == 2 {
-            let v = arg(args, 0).deref();
-            if !matches!(
-                v,
-                Zval::Str(_) | Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
-            ) {
-                vm.arg_type_error(
-                    1,
-                    &format!("must be of type string, {} given", v.value_name()),
-                );
-                return Zval::Null;
-            }
-            vm.zval_to_bytes_silent(&v)
-        } else {
-            vm.zval_to_bytes_silent(&arg(args, 0))
         };
         (sh.conn(), name)
     };
