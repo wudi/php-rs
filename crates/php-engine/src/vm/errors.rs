@@ -955,26 +955,16 @@ impl Vm {
         let s = self
             .call_method_by_name(&Zval::Obj(ex.clone()), b"__tostring", Vec::new())
             .map(|v| v.unref());
-        let mut str_val = match (&s, &self.exception) {
-            (Some(Zval::Str(s)), None) => s.to_vec(),
-            _ => {
-                if let Some(inner) = self.exception.take() {
-                    let file = self.zval_to_bytes_silent(&ex_prop(&inner, EX_FILE));
-                    let line = crate::vm::ops::to_long(&ex_prop(&inner, EX_LINE));
-                    let msg = format!(
-                        "Uncaught {} in exception handling during call to {}::__toString()",
-                        inner.class_name().c_str(),
-                        ce.name.c_str()
-                    );
-                    let mut out = b"\nFatal error: ".to_vec();
-                    out.extend_from_slice(msg.as_bytes());
-                    out.extend_from_slice(b" in ");
-                    out.extend_from_slice(&file);
-                    out.extend_from_slice(format!(" on line {line}\n").as_bytes());
-                    self.echo_bytes(&out);
-                }
-                self.zval_to_bytes_silent(&ex_prop(&ex, EX_STRING))
-            }
+        // A __toString that throws leaves its exception pending where Zend's
+        // `zend_exception_error` returned it to the request shutdown code,
+        // which reports that one as the uncaught exception instead
+        if self.exception.is_some() {
+            self.uncaught_exception_with(severity);
+            return;
+        }
+        let mut str_val = match &s {
+            Some(Zval::Str(s)) => s.to_vec(),
+            _ => self.zval_to_bytes_silent(&ex_prop(&ex, EX_STRING)),
         };
         if let Some(Zval::Str(s)) = &s {
             set_ex_prop(&ex, EX_STRING, Zval::Str(s.clone()));
