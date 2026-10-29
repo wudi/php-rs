@@ -66,15 +66,21 @@ pub mod attr {
     pub const ERRMODE: i64 = 3;
     pub const SERVER_VERSION: i64 = 4;
     pub const CLIENT_VERSION: i64 = 5;
+    pub const SERVER_INFO: i64 = 6;
+    pub const CONNECTION_STATUS: i64 = 7;
     pub const CASE: i64 = 8;
     pub const CURSOR: i64 = 10;
     pub const ORACLE_NULLS: i64 = 11;
     pub const PERSISTENT: i64 = 12;
     pub const STATEMENT_CLASS: i64 = 13;
+    pub const FETCH_TABLE_NAMES: i64 = 14;
+    pub const FETCH_CATALOG_NAMES: i64 = 15;
     pub const DRIVER_NAME: i64 = 16;
     pub const STRINGIFY_FETCHES: i64 = 17;
+    pub const MAX_COLUMN_LEN: i64 = 18;
     pub const DEFAULT_FETCH_MODE: i64 = 19;
     pub const EMULATE_PREPARES: i64 = 20;
+    pub const DEFAULT_STR_PARAM: i64 = 21;
     pub const DRIVER_SPECIFIC: i64 = 1000;
 }
 
@@ -147,6 +153,7 @@ pub trait PdoStmt {
     fn column_meta(&self, vm: &mut Vm, st: &Stmt, col: usize) -> Option<ZArray>;
     fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
     fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
+    fn as_any(&self) -> &dyn Any;
 }
 
 // ---- per-connection state ----------------------------------------------------
@@ -167,6 +174,8 @@ pub struct Db {
     pub stringify: Cell<bool>,
     pub is_persistent: Cell<bool>,
     pub in_txn: Cell<bool>,
+    /// `dbh->auto_commit`, written by `PDO::ATTR_AUTOCOMMIT`
+    pub auto_commit: Cell<bool>,
     /// `dbh->def_stmt_ce` and `def_stmt_ctor_args`
     pub def_stmt: RefCell<Option<Rc<ClassEntry>>>,
     pub def_stmt_ctor_args: RefCell<Option<Zval>>,
@@ -186,6 +195,7 @@ impl Db {
             stringify: Cell::new(false),
             is_persistent: Cell::new(false),
             in_txn: Cell::new(false),
+            auto_commit: Cell::new(true),
             def_stmt: RefCell::new(None),
             def_stmt_ctor_args: RefCell::new(None),
             query_stmt: RefCell::new(None),
@@ -628,10 +638,10 @@ fn create_driver_specific(
     creating: bool,
 ) -> Option<Rc<ClassEntry>> {
     let pdo = vm.find_class_noload(b"pdo")?;
-    let specific: Option<Rc<ClassEntry>> = if driver_name == "sqlite" {
-        vm.find_class_noload(b"pdo\\sqlite")
-    } else {
-        None
+    let specific: Option<Rc<ClassEntry>> = match driver_name {
+        "sqlite" => vm.find_class_noload(b"pdo\\sqlite"),
+        "mysql" => vm.find_class_noload(b"pdo\\mysql"),
+        _ => None,
     };
     // a driver-specific class in the called scope chain
     let from_called = specific
@@ -686,6 +696,230 @@ fn create_driver_specific(
         }
     }
     Some(called.clone())
+}
+
+/// `pdo_parse_params` (ext/pdo/pdo_sql_parser.re) for a driver with
+/// positional-only native placeholders (pdo_mysql, pdo_pgsql): returns the
+/// rewritten query, or `None` when the query is already in native syntax.
+/// `Ok(None)`-style "nothing to do" and failure both land outside this type,
+/// so errors are reported through the shared `Db`/`Stmt` and signalled with
+/// `Some(Err)`:
+///   - `Ok(None)`   no rewrite needed
+///   - `Ok(Some(q))` rewritten query
+///   - `Err(())`    reported error (HY093 etc.)
+pub fn parse_params(
+    vm: &mut Vm,
+    st: &Stmt,
+    sql: &[u8],
+    native_positional: bool,
+) -> Result<Option<Vec<u8>>, ()> {
+    let mut placeholders: Vec<(usize, usize)> = Vec::new();
+    scan_placeholders(sql, &mut placeholders);
+    let has_named = placeholders.iter().any(|&(p, _)| sql[p] == b':');
+    if placeholders.is_empty() {
+        return Ok(None);
+    }
+    if has_named && placeholders.iter().any(|&(p, _)| sql[p] == b'?') {
+        raise_impl_error(
+            &st.db,
+            Some(st),
+            b"HY093",
+            Some("mixed named and positional parameters"),
+        );
+        return Err(());
+    }
+    let params = st.params.borrow().clone();
+    // extra validation for emulated prepares: a named query may repeat a
+    // placeholder, so the token count can exceed the bound-parameter count
+    if !native_positional && placeholders.len() != params.len() {
+        if has_named && placeholders.len() > params.len() {
+            let all_found = placeholders.iter().all(|&(p, l)| {
+                let name = &sql[p..p + l];
+                params.iter().any(|b| {
+                    b.name.as_deref() == Some(name)
+                        || b.name
+                            .as_deref()
+                            .is_some_and(|n| n.len() == name.len() + 1 && n[1..] == *name)
+                })
+            });
+            if !all_found {
+                raise_impl_error(
+                    &st.db,
+                    Some(st),
+                    b"HY093",
+                    Some("number of bound variables does not match number of tokens"),
+                );
+                return Err(());
+            }
+        } else {
+            raise_impl_error(
+                &st.db,
+                Some(st),
+                b"HY093",
+                Some("number of bound variables does not match number of tokens"),
+            );
+            return Err(());
+        }
+    }
+    // a query already in the driver's native syntax needs no rewrite
+    if native_positional && !has_named {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(sql.len() + 16);
+    let mut ptr = 0usize;
+    let mut bindno = 0usize;
+    for &(pos, len) in &placeholders {
+        out.extend_from_slice(&sql[ptr..pos]);
+        let name = &sql[pos..pos + len];
+        let p = if name[0] == b':' {
+            params.iter().find(|b| {
+                b.name.as_deref() == Some(name)
+                    || b.name
+                        .as_deref()
+                        .is_some_and(|n| n.len() == name.len() + 1 && n[1..] == *name)
+            })
+        } else {
+            params.iter().find(|b| b.paramno == bindno as i64)
+        };
+        bindno += 1;
+        let Some(p) = p else {
+            raise_impl_error(
+                &st.db,
+                Some(st),
+                b"HY093",
+                Some("parameter was not defined"),
+            );
+            return Err(());
+        };
+        let v = match &p.value {
+            Zval::Ref(r) => r.get(),
+            v => v.clone(),
+        };
+        match p.param_type & 0xff {
+            param::BOOL => out.extend_from_slice(if crate::vm::ops::truthy(&v) {
+                b"1"
+            } else {
+                b"0"
+            }),
+            param::INT => out.extend_from_slice(crate::vm::ops::to_long(&v).to_string().as_bytes()),
+            param::NULL => out.extend_from_slice(b"NULL"),
+            _ => {
+                let s = match &v {
+                    Zval::Str(s) => s.as_bytes().to_vec(),
+                    Zval::Null => Vec::new(),
+                    other => match vm.to_zstr(other) {
+                        Some(s) => s.as_bytes().to_vec(),
+                        None => return Err(()),
+                    },
+                };
+                let Some(d) = st.db.driver() else {
+                    return Err(());
+                };
+                let Some(q) = d.quote(vm, &s, p.param_type) else {
+                    return Err(());
+                };
+                out.extend_from_slice(&q);
+            }
+        }
+        ptr = pos + len;
+    }
+    out.extend_from_slice(&sql[ptr..]);
+    Ok(Some(out))
+}
+
+/// `pdo_mysql_scanner` (ext/pdo_mysql/mysql_sql_parser.re): a `:` name or a
+/// `?` outside quotes and comments is a placeholder. Unlike the generic
+/// scanner it also honours `#` comments and backtick quoting, and a quoted
+/// string may contain backslash escapes.
+fn scan_placeholders(sql: &[u8], out: &mut Vec<(usize, usize)>) {
+    let n = sql.len();
+    let mut i = 0;
+    while i < n {
+        match sql[i] {
+            b'\'' | b'"' => {
+                let q = sql[i];
+                i += 1;
+                while i < n {
+                    if sql[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if sql[i] == q {
+                        if i + 1 < n && sql[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < n {
+                    if sql[i] == b'`' {
+                        if i + 1 < n && sql[i + 1] == b'`' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if sql.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < n {
+                    if sql[i] == b'*' && sql.get(i + 1) == Some(&b'/') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if sql.get(i + 1) == Some(&b'-')
+                && matches!(sql.get(i + 2), Some(b' ' | b'\t' | 0x0b | 0x0c | b'\r')) =>
+            {
+                while i < n && sql[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                while i < n && sql[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b':' => {
+                let start = i;
+                i += 1;
+                if sql.get(i) == Some(&b':') {
+                    // `::` is text
+                    i += 1;
+                    continue;
+                }
+                while i < n && (sql[i].is_ascii_alphanumeric() || sql[i] == b'_') {
+                    i += 1;
+                }
+                // `[:][a-zA-Z0-9_]+`: a bare `:` is text
+                if i > start + 1 {
+                    out.push((start, i - start));
+                }
+            }
+            b'?' => {
+                // `??` (and longer runs) are text
+                let start = i;
+                while i < n && sql[i] == b'?' {
+                    i += 1;
+                }
+                if i - start == 1 {
+                    out.push((start, 1));
+                }
+            }
+            _ => i += 1,
+        }
+    }
 }
 
 /// `php_pdo_internal_construct_driver`.
@@ -759,7 +993,7 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
         }
     }
     let driver_name = String::from_utf8_lossy(&data_source[..colon]).to_string();
-    if driver_name != "sqlite" {
+    if driver_name != "sqlite" && driver_name != "mysql" {
         let ex = vm.new_exception(b"PDOException", b"could not find driver", 0);
         vm.throw(ex);
         return None;
@@ -805,7 +1039,11 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
     let old_mode = db.error_mode.get();
     // a constructor error is thrown even in ERRMODE_WARNING
     db.error_mode.set(errmode::EXCEPTION);
-    let ok = super::pdo_sqlite::open(vm, &db, &source, &username, &password, options.as_ref());
+    let ok = if driver_name == "mysql" {
+        super::pdo_mysql::open(vm, &db, &source, &username, &password, options.as_ref())
+    } else {
+        super::pdo_sqlite::open(vm, &db, &source, &username, &password, options.as_ref())
+    };
     db.error_mode.set(old_mode);
     if !ok {
         return None;
@@ -1560,6 +1798,9 @@ fn error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 fn get_available_drivers(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let _ = vm;
     let mut a = ZArray::new();
+    // sorted, as Zend hashes the registered driver names into an array and
+    // the reference's build yields dblib, mysql, odbc, pgsql, sqlite
+    a.push(Zval::from("mysql"));
     a.push(Zval::from("sqlite"));
     Zval::arr(a)
 }
@@ -2403,9 +2644,17 @@ fn get_column_meta(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let name = column_name(&st, colno as usize);
-    meta.set(Key::from("name"), Zval::Str(name));
-    meta.set(Key::from("len"), Zval::Long(-1));
-    meta.set(Key::from("precision"), Zval::Long(0));
+    // "stock items": a driver that filled them from its own `describe` (mysql
+    // puts the field width in `len`) keeps its values
+    if meta.get_str(b"name").is_none() {
+        meta.set(Key::from("name"), Zval::Str(name));
+    }
+    if meta.get_str(b"len").is_none() {
+        meta.set(Key::from("len"), Zval::Long(-1));
+    }
+    if meta.get_str(b"precision").is_none() {
+        meta.set(Key::from("precision"), Zval::Long(0));
+    }
     Zval::arr(meta)
 }
 

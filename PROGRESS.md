@@ -1,0 +1,43 @@
+# pdo_mysql driver — progress
+
+## Decision: (a) link Homebrew libmysqlclient
+
+`/opt/homebrew/opt/mysql-client/lib/libmysqlclient.24.dylib` (client library
+9.5.0) connects to the fixture server (MySQL 8.0.33 on 53306) and authenticates
+over `caching_sha2_password`; verified with a standalone C probe before writing
+any Rust (`mysql_real_connect` → `select 1, 1.5, 'x'`, field metadata, text
+row values, `mysql_stat`).
+
+The reference binary statically links mysqlnd instead, so the driver has to
+*present* mysqlnd's observable behaviour on top of libmysqlclient. Everything
+in `crates/php-engine/third_party/pdo_mysql/mysql_shim.c` exists only because
+of that: struct layouts (`MYSQL`, `MYSQL_STMT`, `MYSQL_BIND`, `MYSQL_FIELD`)
+that would be fragile to mirror in Rust, plus the binary-protocol row reader.
+
+## Client-library divergences (measured against `/opt/homebrew/bin/php -n`)
+
+| observable | reference (mysqlnd) | libmysqlclient | handling |
+|---|---|---|---|
+| `PDO::ATTR_CLIENT_VERSION` | `mysqlnd 8.5.11` | `9.5.0` | **presented as mysqlnd's string** |
+| `_client_name` connect attribute | `mysqlnd` | `libmysql`, and `MYSQL_OPT_CONNECT_ATTR_ADD` cannot override it | unfixable; `pdo_mysql_connect_attr.phpt` self-skips via `isPDOMySQLnd()`? no — it is a `skipNotMySQLnd` test |
+| `mysql_get_client_info()` | `mysqlnd 8.5.11` | n/a | function is not exposed by `-n` (no mysqli/mysqlnd ext) |
+| persistent-handle liveness | closes and reconnects | `mysql_ping` reconnects silently | unfixable without a persistent cache; `persistent_liveness_evict.phpt` skips libmysql |
+| `Pdo\Mysql::getWarningCount` | `mysql_warning_count` | same API | matched |
+
+Presenting mysqlnd's client-version string is what keeps `isPDOMySQLnd()` (a
+phpinfo grep of `Client API version.*mysqlnd`) and therefore ~14 tests on the
+reference's code path.
+
+## Baseline
+
+`ext/pdo_mysql/tests` before: **2 passed / 154 failed / 10 skipped / 3 stale**.
+The reference itself passes 158 (measured with a wrapper that runs the
+reference in php-rs's CLI position).
+
+## Slices
+
+- [x] 1. linkage, module/class/constants, connect, attributes, quote,
+        transactions, plain query/prepare/execute/fetch.
+        After: 94 passed / 63 failed / 10 skipped / 2 stale.
+- [ ] 2. statement surface fixes from the remaining failures
+- [ ] 3. edge cases

@@ -925,6 +925,10 @@ impl PdoStmt for SqliteStmt {
         let h = self.stmt.get();
         h.is_null() || (unsafe { sqlite3_stmt_explain(h, mode as c_int) }) == ffi::SQLITE_OK
     }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
 // ---- UDF / collation / authorizer callbacks ----------------------------------

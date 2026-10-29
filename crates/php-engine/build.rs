@@ -341,12 +341,40 @@ fn build_fileinfo() {
     b.opt_level(2).compile("magic");
 }
 
+/// ext/pdo_mysql's client library. The reference PHP statically links mysqlnd
+/// instead, so `third_party/pdo_mysql/mysql_shim.c` reproduces the mysqlnd
+/// behaviour libmysql cannot express (binary-protocol rows as native zvals,
+/// server status words) and hands the wire formats back to Rust.
+fn build_pdo_mysql() {
+    let dir = Path::new("third_party/pdo_mysql");
+    let inc = Path::new("/opt/homebrew/opt/mysql-client/include/mysql");
+    let lib = Path::new("/opt/homebrew/opt/mysql-client/lib");
+    if !inc.join("mysql.h").exists() || !lib.join("libmysqlclient.dylib").exists() {
+        return;
+    }
+    let mut b = cc::Build::new();
+    b.include(&dir).include(inc);
+    b.file(dir.join("mysql_shim.c"));
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("mysql_shim.c").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("mysql_shim.h").display()
+    );
+    b.warnings(false).opt_level(2).compile("pdo_mysql_shim");
+    println!("cargo:rustc-link-search=native={}", lib.display());
+    println!("cargo:rustc-link-lib=mysqlclient");
+}
+
 fn main() {
     build_timelib();
     build_lexbor();
     build_uriparser();
     build_xml();
     build_fileinfo();
+    build_pdo_mysql();
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
     if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
         println!("cargo:rustc-link-lib=resolv");

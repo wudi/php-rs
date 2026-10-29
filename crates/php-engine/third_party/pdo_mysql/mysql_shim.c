@@ -1,0 +1,201 @@
+/* Thin C bridge over libmysqlclient for ext/pdo_mysql. See mysql_shim.h. */
+#include "mysql_shim.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+void pdo_mysql_shim_fields(MYSQL_RES *res, pdo_mysql_shim_field *out) {
+  unsigned int n = mysql_num_fields(res);
+  MYSQL_FIELD *f = mysql_fetch_fields(res);
+  for (unsigned int i = 0; i < n; i++) {
+    out[i].name = f[i].name;
+    out[i].name_length = f[i].name_length;
+    out[i].org_name = f[i].org_name;
+    out[i].org_name_length = f[i].org_name_length;
+    out[i].table = f[i].table;
+    out[i].table_length = f[i].table_length;
+    out[i].org_table = f[i].org_table;
+    out[i].org_table_length = f[i].org_table_length;
+    out[i].db = f[i].db;
+    out[i].db_length = f[i].db_length;
+    out[i].def = f[i].def;
+    out[i].def_length = f[i].def_length;
+    out[i].length = f[i].length;
+    out[i].max_length = f[i].max_length;
+    out[i].flags = f[i].flags;
+    out[i].decimals = f[i].decimals;
+    out[i].charsetnr = f[i].charsetnr;
+    out[i].type = (unsigned int)f[i].type;
+  }
+}
+
+unsigned int pdo_mysql_shim_field_count(MYSQL_RES *res) {
+  return mysql_num_fields(res);
+}
+
+unsigned long long pdo_mysql_shim_num_rows(MYSQL_RES *res) {
+  return mysql_num_rows(res);
+}
+
+unsigned int pdo_mysql_shim_server_status(MYSQL *m) { return m->server_status; }
+unsigned int pdo_mysql_shim_warning_count(MYSQL *m) { return m->warning_count; }
+unsigned int pdo_mysql_shim_proto_info(MYSQL *m) {
+  return mysql_get_proto_info(m);
+}
+
+struct pdo_mysql_shim_result {
+  MYSQL_STMT *stmt;
+  unsigned int nfields;
+  MYSQL_BIND *bind;
+  bool *is_null;
+  unsigned long *length;
+  char **buf;
+  unsigned long *cap;
+};
+
+pdo_mysql_shim_result *pdo_mysql_shim_result_new(MYSQL_STMT *stmt,
+                                                 unsigned int nfields) {
+  pdo_mysql_shim_result *r = calloc(1, sizeof(*r));
+  if (!r) return NULL;
+  r->stmt = stmt;
+  r->nfields = nfields;
+  if (!nfields) return r;
+  r->bind = calloc(nfields, sizeof(MYSQL_BIND));
+  r->is_null = calloc(nfields, sizeof(bool));
+  r->length = calloc(nfields, sizeof(unsigned long));
+  r->buf = calloc(nfields, sizeof(char *));
+  r->cap = calloc(nfields, sizeof(unsigned long));
+  if (!r->bind || !r->is_null || !r->length || !r->buf || !r->cap) {
+    pdo_mysql_shim_result_free(r);
+    return NULL;
+  }
+  for (unsigned int i = 0; i < nfields; i++) {
+    /* zero-length string bindings: everything is read back with
+     * mysql_stmt_fetch_column, which reports the true length regardless of
+     * the buffer (mysqlnd binds one zval per column and has no width limit) */
+    r->bind[i].buffer_type = MYSQL_TYPE_STRING;
+    r->bind[i].buffer = NULL;
+    r->bind[i].buffer_length = 0;
+    r->bind[i].length = &r->length[i];
+    r->bind[i].is_null = &r->is_null[i];
+  }
+  if (mysql_stmt_bind_result(stmt, r->bind)) {
+    pdo_mysql_shim_result_free(r);
+    return NULL;
+  }
+  return r;
+}
+
+int pdo_mysql_shim_result_fetch(pdo_mysql_shim_result *r) {
+  int rc = mysql_stmt_fetch(r->stmt);
+  if (rc == MYSQL_NO_DATA) return 1;
+  if (rc != 0 && rc != MYSQL_DATA_TRUNCATED) return -1;
+  return 0;
+}
+
+int pdo_mysql_shim_result_column(pdo_mysql_shim_result *r, unsigned int i,
+                                 const char **buf, unsigned long *len,
+                                 int *is_null) {
+  if (i >= r->nfields) return -1;
+  *is_null = r->is_null[i] ? 1 : 0;
+  *len = 0;
+  *buf = NULL;
+  if (r->is_null[i]) return 0;
+  /* `length` is the server's length prefix, which the binary protocol omits
+   * for fixed-width numeric columns (a FLOAT reports 0), so start with a
+   * working buffer and grow it when the value does not fit. 64 covers every
+   * numeric and temporal text form. */
+  unsigned long need = r->length[i] > 63 ? r->length[i] : 63;
+  for (;;) {
+    if (need + 1 > r->cap[i]) {
+      char *nb = realloc(r->buf[i], need + 1);
+      if (!nb) return -1;
+      r->buf[i] = nb;
+      r->cap[i] = need + 1;
+    }
+    MYSQL_BIND cb;
+    memset(&cb, 0, sizeof cb);
+    unsigned long outlen = 0;
+    bool outnull = 0;
+    cb.buffer_type = MYSQL_TYPE_STRING;
+    cb.buffer = r->buf[i];
+    cb.buffer_length = need + 1;
+    cb.length = &outlen;
+    cb.is_null = &outnull;
+    if (mysql_stmt_fetch_column(r->stmt, &cb, i, 0)) return -1;
+    if (outnull) {
+      *is_null = 1;
+      return 0;
+    }
+    if (outlen > need) {
+      need = outlen;
+      continue;
+    }
+    r->buf[i][outlen] = '\0';
+    *buf = r->buf[i];
+    *len = outlen;
+    return 0;
+  }
+}
+
+void pdo_mysql_shim_result_free(pdo_mysql_shim_result *r) {
+  if (!r) return;
+  if (r->buf) {
+    for (unsigned int i = 0; i < r->nfields; i++) free(r->buf[i]);
+  }
+  free(r->bind);
+  free(r->is_null);
+  free(r->length);
+  free(r->buf);
+  free(r->cap);
+  free(r);
+}
+
+int pdo_mysql_shim_stmt_execute(MYSQL_STMT *stmt,
+                                const pdo_mysql_shim_param *params,
+                                unsigned int nparams) {
+  MYSQL_BIND *bind = NULL;
+  unsigned long *lens = NULL;
+  if (nparams) {
+    bind = calloc(nparams, sizeof(MYSQL_BIND));
+    lens = calloc(nparams, sizeof(unsigned long));
+    if (!bind || !lens) {
+      free(bind);
+      free(lens);
+      return -1;
+    }
+    for (unsigned int i = 0; i < nparams; i++) {
+      switch (params[i].type) {
+        case PDO_MYSQL_SHIM_NULL:
+          bind[i].buffer_type = MYSQL_TYPE_NULL;
+          break;
+        case PDO_MYSQL_SHIM_LONG:
+          bind[i].buffer_type = MYSQL_TYPE_LONGLONG;
+          bind[i].buffer = (void *)&params[i].lval;
+          bind[i].is_unsigned = 0;
+          break;
+        case PDO_MYSQL_SHIM_DOUBLE:
+          bind[i].buffer_type = MYSQL_TYPE_DOUBLE;
+          bind[i].buffer = (void *)&params[i].dval;
+          break;
+        default:
+          lens[i] = params[i].len;
+          bind[i].buffer_type = MYSQL_TYPE_STRING;
+          bind[i].buffer = (void *)params[i].str;
+          bind[i].buffer_length = params[i].len;
+          bind[i].length = &lens[i];
+          break;
+      }
+      bind[i].param_number = i;
+    }
+    if (mysql_stmt_bind_param(stmt, bind)) {
+      free(bind);
+      free(lens);
+      return -1;
+    }
+  }
+  int rc = mysql_stmt_execute(stmt);
+  free(bind);
+  free(lens);
+  return rc ? -1 : 0;
+}
