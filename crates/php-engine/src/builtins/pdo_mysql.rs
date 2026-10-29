@@ -344,6 +344,7 @@ pub static DEPRECATED_ALIASES: &[(&str, i64)] = &[
 struct ErrInfo {
     code: u32,
     msg: Vec<u8>,
+    state: Vec<u8>,
 }
 
 /// `pdo_mysql_db_handle`.
@@ -455,7 +456,11 @@ fn record_error(sh: &MysqlDb, st: Option<&Stmt>) {
     } else {
         state
     };
-    let info = ErrInfo { code, msg };
+    let info = ErrInfo {
+        code,
+        msg,
+        state: state.clone(),
+    };
     match state_ref {
         Some(s) => *s.err.borrow_mut() = info,
         None => *sh.err.borrow_mut() = info,
@@ -965,6 +970,7 @@ pub fn open(
         ],
     );
     let mut connect_opts: c_ulong = ffi::CLIENT_MULTI_RESULTS;
+    let mut init_command: Option<Vec<u8>> = None;
     if opt_lval(options, attr::MULTI_STATEMENTS, 1) != 0 {
         connect_opts |= ffi::CLIENT_MULTI_STATEMENTS;
     }
@@ -989,16 +995,20 @@ pub fn open(
     }
     sh.server.set(h);
     // the connection exists from here on, so every early return must close it
+    // `mysqlnd` reports a handshake failure with `UNKNOWN_SQLSTATE` ("HY000",
+    // mysqlnd_enum_n_def.h), while libmysql passes the server's own state (an
+    // access-denied error comes back as "28000"). An init command runs after
+    // the handshake, so it keeps the server's state.
+    // mysqlnd reports a *handshake* failure with `UNKNOWN_SQLSTATE` ("HY000",
+    // mysqlnd_enum_n_def.h), while libmysql passes the server's own state (an
+    // access-denied error comes back as "28000"). Its init commands run after
+    // the connection is up and keep the server's state.
     let fail = |vm: &mut Vm, sh: &Rc<MysqlDb>| -> bool {
         record_error(sh, None);
-        let (code, msg) = {
+        let (code, msg, state) = {
             let e = sh.err.borrow();
-            (e.code, e.msg.clone())
+            (e.code, e.msg.clone(), e.state.clone())
         };
-        // mysqlnd reports every handshake failure with `UNKNOWN_SQLSTATE`
-        // ("HY000", mysqlnd_enum_n_def.h), while libmysql passes the server's
-        // own state (an access-denied error comes back as "28000")
-        let state = b"HY000".to_vec();
         if code != 0 {
             pdo::throw_pdo_exception(vm, &state, code as i64, &msg);
         } else {
@@ -1047,13 +1057,8 @@ pub fn open(
                 *sh.local_infile_directory.borrow_mut() = Some(dir);
             }
         }
-        // `pdo_attr_strval`: a NULL value still yields `""`, and
-        // `mysql_options(MYSQL_INIT_COMMAND, "")` makes the client send an
-        // empty query, which the server rejects at connect time
-        if let Some(cmd) = opt_strval(Some(opts), attr::INIT_COMMAND) {
-            let c = cstring(&cmd);
-            unsafe { ffi::mysql_options(h, ffi::MYSQL_INIT_COMMAND, c.as_ptr() as *const c_void) };
-        }
+        // `pdo_attr_strval`: a NULL value still yields `""`
+        init_command = opt_strval(Some(opts), attr::INIT_COMMAND);
         if opt_lval(Some(opts), attr::COMPRESS, 0) != 0 {
             unsafe { ffi::mysql_options(h, ffi::MYSQL_OPT_COMPRESS, std::ptr::null()) };
         }
@@ -1126,7 +1131,31 @@ pub fn open(
         )
     };
     if r.is_null() {
+        // a handshake failure
+        sh.err.borrow_mut().state = b"HY000".to_vec();
         return fail(vm, &sh);
+    }
+    // `mysqlnd_conn_data::execute_init_commands`: mysqlnd runs the command
+    // itself *after* connecting, so a failure carries the server's own
+    // SQLSTATE. libmysql's `MYSQL_INIT_COMMAND` reports the same error as
+    // HY000, which is why this is not left to the client library.
+    if let Some(cmd) = init_command {
+        let rc = unsafe {
+            ffi::mysql_real_query(h, cmd.as_ptr() as *const c_char, cmd.len() as c_ulong)
+        };
+        if rc != 0 {
+            return fail(vm, &sh);
+        }
+        // drain any result sets the command produced
+        loop {
+            let res = unsafe { ffi::mysql_store_result(h) };
+            if !res.is_null() {
+                unsafe { ffi::mysql_free_result(res) };
+            }
+            if unsafe { ffi::mysql_next_result(h) } != 0 {
+                break;
+            }
+        }
     }
     *db.driver.borrow_mut() = Some(Rc::new(MysqlDriver { sh: sh.clone() }) as Rc<dyn PdoDriver>);
     true
