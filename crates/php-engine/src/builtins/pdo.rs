@@ -1421,10 +1421,9 @@ fn get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 b"IM001",
                 Some("driver does not support that attribute"),
             );
-            // PDO_HANDLE_DBH_ERR then `RETURN_FALSE`: the driver's own error
-            // (mysql's 2014 text, for instance) is reported, and the return is
-            // a plain false rather than null
-            handle_dbh_err(vm, &db);
+            // `RETURN_FALSE`: the raise already set the code and, in warning
+            // mode, emitted the warning; a further `PDO_HANDLE_DBH_ERR` would
+            // report it a second time
             Zval::Bool(false)
         }
     }
