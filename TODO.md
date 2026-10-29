@@ -36,11 +36,14 @@ for more than one extension.
    shipped two bugs of this class: a hardcoded `PCRE_VERSION` that beat the live 10.49
    query, and a macOS SDK link path that silently swapped Homebrew libcurl 8.22 for the
    system 8.7.1. Both were invisible until a byte diff did not match.
-3. **Server-backed fixtures** (`scripts/test_servers.sh`): start MySQL and PostgreSQL
-   (docker is installed; `postgresql@14` and `mysql-client` are present) and export the
-   `MYSQL_TEST_*` / `PG*` variables `run-tests.php` expects. Without this, the ~600
-   mysqli/pgsql/pdo_mysql/pdo_pgsql tests are unmeasurable, and "port it" turns into
-   "port it blind", which is the failure mode we keep paying for.
+3. ~~**Server-backed fixtures**~~ — `scripts/test_servers.sh up` starts MySQL 8.0,
+   PostgreSQL 16 and SQL Server (Azure SQL Edge, the arm64 build) on ports 53306,
+   55432, 51433 and exports `PDO_{MYSQL,PGSQL,DBLIB}_TEST_*` plus `PG*`. Source it,
+   don't execute it, when you need the variables in the shell. Two traps it handles:
+   SQL Edge ships no `test` database (dblib reports a *login* failure without it) and
+   `caching_sha2_password` over TCP needs a real account, so it creates `phpt`.
+   Baselines with the servers up, reference in parentheses: `pdo_mysql` 2 (154),
+   `pdo_pgsql` 1 (71), `pdo_dblib` 0 (30), `pdo` 7.
 4. ~~**PDO driver trait**~~ — merged: `PDO`/`PDOStatement`/`PDOException`/`PDORow`/
    `Pdo\Sqlite` over a `PdoDriver`+`PdoStmt` boundary that `pdo_sqlite` implements on the
    existing sqlite handle, so pdo_mysql and pdo_pgsql are thin drivers, not new ports.
