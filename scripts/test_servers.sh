@@ -77,6 +77,9 @@ up() {
     export PDO_PGSQL_TEST_DSN="pgsql:host=127.0.0.1;port=$PG_PORT;dbname=test"
     export PDO_PGSQL_TEST_USER=postgres
     export PDO_PGSQL_TEST_PASS=$PG_PASS
+    # ext/pgsql reads a libpq connection string of its own
+    # (tests/inc/config.inc), defaulting to port 5432.
+    export PGSQL_TEST_CONNSTR="host=127.0.0.1 port=$PG_PORT dbname=test user=postgres password=$PG_PASS"
     export PGHOST=127.0.0.1
     export PGPORT=$PG_PORT
     export PGUSER=postgres
