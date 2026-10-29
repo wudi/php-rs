@@ -984,6 +984,8 @@ pub struct StmtState {
     pub has_bind_result: Cell<bool>,
     /// the connection the statement was made on is gone
     pub closed: Cell<bool>,
+    /// `reset()` cleared the result set: the next `fetch` re-executes
+    pub needs_reexec: Cell<bool>,
 }
 
 impl StmtState {
@@ -1008,6 +1010,7 @@ impl StmtState {
             long_data: RefCell::new(Vec::new()),
             has_bind_result: Cell::new(false),
             closed: Cell::new(false),
+            needs_reexec: Cell::new(false),
         }
     }
 
@@ -3471,6 +3474,15 @@ fn mysqli_stmt_fetch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
+    // `reset()` left the statement without a result set; mysqlnd re-executes
+    // on the next fetch
+    if s.needs_reexec.get() {
+        s.needs_reexec.set(false);
+        if !execute_stmt(vm, &s, None, 1) {
+            report_stmt_error(vm, &s);
+            return Zval::Bool(false);
+        }
+    }
     s.clear_err();
     let buffered = s.rows.borrow().is_some();
     if buffered {
@@ -3611,6 +3623,9 @@ fn mysqli_stmt_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     *s.rows.borrow_mut() = None;
     *s.long_data.borrow_mut() = vec![Vec::new(); s.param_count.get()];
     s.fetched.set(0);
+    // mysqlnd's `reset` puts the statement back in EXECUTE_DONE with no
+    // result set, so the next `fetch` re-executes implicitly
+    s.needs_reexec.set(true);
     Zval::Bool(true)
 }
 
@@ -4210,6 +4225,10 @@ fn mysqli_num_rows(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if r.unbuffered.get() && !r.eof.get() {
         vm.plain_error("mysqli_num_rows() cannot be used in MYSQLI_USE_RESULT mode");
         return Zval::Null;
+    }
+    // an unbuffered result that reached EOF reports the rows it handed out
+    if r.unbuffered.get() {
+        return long_or_str(r.fetched.get());
     }
     long_or_str(r.num_rows.get())
 }
@@ -4830,6 +4849,13 @@ fn mysqli_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if r_empty && e_empty {
         vm.value_error("No stream arrays were passed");
         return Zval::Null;
+    }
+    // one array and one null: `mysqlnd_poll` cannot do anything with the set
+    // and reports it as a warning (the ValueError above is the both-null case)
+    if r_empty || e_empty {
+        let f = vm.current_function_name();
+        vm.docref_warning(&f, b"No stream arrays were passed");
+        return Zval::Long(0);
     }
     // `mysqlnd_zval_array_to_mysqlnd_array` rejects a closed link; then
     // `mysqlnd_zval_array_from_mysqlnd_array` leaves in `$read` only the
