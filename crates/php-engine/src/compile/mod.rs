@@ -164,6 +164,67 @@ pub(crate) struct LoopJumps {
     pub cont: Vec<usize>,
     /// loop depth this entry corresponds to in `loop_vars`
     pub is_switch: bool,
+    /// `zend_brk_cont_element.parent`: index of the enclosing entry (-1 is none)
+    pub parent: i64,
+    /// op index of the loop's free op (`ZEND_NOP`, i.e. none, is -1)
+    pub start: i64,
+    /// index of this entry in `FnCtx::brk_cont` (Zend's array offset)
+    pub index: i64,
+}
+
+/// A label's position (`zend_label`): the op number and the loop/switch
+/// nesting (`brk_cont`) it was declared in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LabelInfo {
+    pub op: usize,
+    pub brk: i64,
+}
+
+/// One unwind op a `goto` emitted (`zend_handle_loops_and_finally(NULL)`),
+/// kept so resolution can NOP the ones the jump does not need.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Unwind {
+    /// `FAST_CALL` of the try with this index
+    Finally(u32),
+    /// `DISCARD_EXCEPTION` while inside a finally
+    Discard,
+    /// free of the loop whose `brk_cont` index this is
+    Loop(i64),
+}
+
+/// A jump whose target is only known once the enclosing block closes
+/// (`zend_resolve_goto_label` / `zend_check_finally_breakout` in pass two).
+#[derive(Debug)]
+pub(crate) enum JumpCheck {
+    Goto {
+        op: usize,
+        label: ZStr,
+        /// `opline->extended_value`: the loop/switch nesting at the goto
+        brk: i64,
+        unwind: Vec<(usize, Unwind)>,
+    },
+    /// A `break`/`continue`, already patched to its target op
+    BrkCont { op: usize, target: usize },
+}
+
+impl JumpCheck {
+    fn op(&self) -> usize {
+        match self {
+            JumpCheck::Goto { op, .. } | JumpCheck::BrkCont { op, .. } => *op,
+        }
+    }
+}
+
+/// `zend_brk_cont_element`: one loop/switch nesting level.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BrkCont {
+    /// enclosing level's index (-1 at the outermost)
+    pub parent: i64,
+    pub is_switch: bool,
+    /// op index of the level's free op, or -1 when it has none
+    pub start: i64,
+    pub cont: usize,
+    pub brk: usize,
 }
 
 pub(crate) struct ClassCtx {
@@ -186,10 +247,15 @@ pub(crate) struct FnCtx {
     pub try_catch: Vec<TryCatch>,
     pub loop_vars: Vec<LoopVar>,
     pub loops: Vec<LoopJumps>,
-    /// (label, op index)
-    pub labels: HashMap<ZStr, (usize, usize)>,
-    /// unresolved gotos: (op index, label, line, loop depth at goto)
-    pub gotos: Vec<(usize, ZStr, u32, usize)>,
+    /// `CG(context).brk_cont_array`: every loop/switch ever closed, indexed by
+    /// `LoopJumps::index` (a label and a goto may both be nested in one)
+    pub brk_cont: Vec<BrkCont>,
+    /// `CG(context).current_brk_cont`: innermost open loop's entry index
+    pub cur_brk: i64,
+    /// label name -> position (`CG(context).labels`)
+    pub labels: HashMap<ZStr, LabelInfo>,
+    /// gotos and break/continues awaiting pass-two checks, in emission order
+    pub jumps: Vec<JumpCheck>,
     pub statics: Vec<crate::opcode::StaticVarDecl>,
     pub cexprs: Vec<CExpr>,
     /// `#[...]` of top-level `const` declarations, indexed by the same `ext`
@@ -234,8 +300,10 @@ impl FnCtx {
             try_catch: Vec::new(),
             loop_vars: Vec::new(),
             loops: Vec::new(),
+            brk_cont: Vec::new(),
+            cur_brk: -1,
             labels: HashMap::new(),
-            gotos: Vec::new(),
+            jumps: Vec::new(),
             statics: Vec::new(),
             cexprs: Vec::new(),
             const_attrs: Vec::new(),
