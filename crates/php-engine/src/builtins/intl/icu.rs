@@ -41,6 +41,7 @@ opaque!(
     UIDNA,
     UEnumeration,
     UStringSearch,
+    USet,
     UText,
     UFieldPosition,
 );
@@ -366,4 +367,65 @@ unsafe extern "C" {
     icu!(ucal_openTimeZones(ec: *mut UErrorCode) -> *mut UEnumeration);
     icu!(ucal_openCountryTimeZones(country: *const c_char, ec: *mut UErrorCode) -> *mut UEnumeration);
     icu!(ucal_getTimeZoneTransitionDate(cal: *const UCalendar, type_: i32, transition: *mut f64, status: *mut UErrorCode) -> UBool);
+
+    // ---- uspoof (uspoof.h) + uset ----
+    icu!(uspoof_open(status: *mut UErrorCode) -> *mut USpoofChecker);
+    icu_v!(uspoof_close(sc: *mut USpoofChecker));
+    icu!(uspoof_clone(sc: *const USpoofChecker, status: *mut UErrorCode) -> *mut USpoofChecker);
+    icu!(uspoof_check2UTF8(sc: *const USpoofChecker, id: *const c_char, length: i32, checkResult: *mut USpoofCheckResult, status: *mut UErrorCode) -> i32);
+    icu!(uspoof_areConfusableUTF8(sc: *const USpoofChecker, id1: *const c_char, length1: i32, id2: *const c_char, length2: i32, status: *mut UErrorCode) -> i32);
+    icu_v!(uspoof_setChecks(sc: *mut USpoofChecker, checks: i32, status: *mut UErrorCode));
+    icu_v!(uspoof_setAllowedLocales(sc: *mut USpoofChecker, localesList: *const c_char, status: *mut UErrorCode));
+    icu_v!(uspoof_setAllowedChars(sc: *mut USpoofChecker, chars: *const USet, status: *mut UErrorCode));
+    icu_v!(uspoof_setRestrictionLevel(sc: *mut USpoofChecker, level: i32));
+    icu!(uspoof_openCheckResult(status: *mut UErrorCode) -> *mut USpoofCheckResult);
+    icu_v!(uspoof_closeCheckResult(checkResult: *mut USpoofCheckResult));
+    icu!(uspoof_getCheckResultChecks(checkResult: *const USpoofCheckResult, status: *mut UErrorCode) -> i32);
+    icu!(uspoof_getChecks(sc: *const USpoofChecker, status: *mut UErrorCode) -> i32);
+    icu!(uset_openEmpty() -> *mut USet);
+    icu_v!(uset_close(set: *mut USet));
+    icu_v!(uset_applyPattern(set: *mut USet, pattern: *const UChar, length: i32, options: u32, status: *mut UErrorCode));
+    icu_v!(uset_compact(set: *mut USet));
+
+    // ---- ulistfmt (ulistfmt.h) ----
+    icu!(ulistfmt_open(locale: *const c_char, status: *mut UErrorCode) -> *mut UListFormatter);
+    icu!(ulistfmt_openForType(locale: *const c_char, type_: i32, width: i32, status: *mut UErrorCode) -> *mut UListFormatter);
+    icu_v!(ulistfmt_close(listfmt: *mut UListFormatter));
+    icu!(ulistfmt_format(listfmt: *const UListFormatter, strings: *const *const UChar, stringLengths: *const i32, stringCount: i32, result: *mut UChar, resultCapacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(ulistfmt_formatStringsToResult(listfmt: *const UListFormatter, strings: *const *const UChar, stringLengths: *const i32, stringCount: i32, uresult: *mut c_void, status: *mut UErrorCode) -> i32);
+
+    // ---- utrans (utrans.h) ----
+    icu!(utrans_openU(id: *const UChar, idLength: i32, dir: i32, rules: *const UChar, rulesLength: i32, parseError: *mut c_void, status: *mut UErrorCode) -> *mut UTransliterator);
+    icu_v!(utrans_close(trans: *mut UTransliterator));
+    icu!(utrans_transUChars(trans: *const UTransliterator, text: *mut UChar, textLength: *mut i32, textCapacity: i32, start: i32, limit: *mut i32, status: *mut UErrorCode) -> i32);
+    icu!(utrans_openInverse(trans: *const UTransliterator, status: *mut UErrorCode) -> *mut UTransliterator);
+    icu!(utrans_getUnicodeID(trans: *const UTransliterator, resultLength: *mut i32) -> *const UChar);
+    icu!(utrans_openIDs(status: *mut UErrorCode) -> *mut UEnumeration);
+    icu!(utrans_clone(trans: *const UTransliterator, status: *mut UErrorCode) -> *mut UTransliterator);
+
+    // ---- ures extended (resource bundles) ----
+    icu!(ures_openDirect(packageName: *const c_char, locale: *const c_char, status: *mut UErrorCode) -> *mut UResourceBundle);
+    icu!(ures_openU(packageName: *const UChar, localeID: *const c_char, status: *mut UErrorCode) -> *mut UResourceBundle);
+    icu!(ures_getByKey(resB: *const UResourceBundle, key: *const c_char, fillIn: *mut UResourceBundle, status: *mut UErrorCode) -> *mut UResourceBundle);
+    icu!(ures_getByIndex(resB: *const UResourceBundle, indexR: i32, fillIn: *mut UResourceBundle, status: *mut UErrorCode) -> *mut UResourceBundle);
+    icu!(ures_getString(resB: *const UResourceBundle, len: *mut i32, status: *mut UErrorCode) -> *const UChar);
+    icu!(ures_getUTF8String(resB: *const UResourceBundle, dest: *mut c_char, pLength: *mut i32, forceCopy: UBool, status: *mut UErrorCode) -> i32);
+    icu!(ures_getInt(resB: *const UResourceBundle, status: *mut UErrorCode) -> i32);
+    icu!(ures_getUInt(resB: *const UResourceBundle, status: *mut UErrorCode) -> u32);
+    icu!(ures_getIntVector(resB: *const UResourceBundle, len: *mut i32, status: *mut UErrorCode) -> *const i32);
+    icu!(ures_getBinary(resB: *const UResourceBundle, len: *mut i32, status: *mut UErrorCode) -> *const u8);
+    icu!(ures_getSize(resB: *const UResourceBundle) -> i32);
+    icu!(ures_getType(resB: *const UResourceBundle) -> i32);
+    icu!(ures_getKey(resB: *const UResourceBundle) -> *const c_char);
+    icu!(ures_getLocaleByType(resB: *const UResourceBundle, type_: i32, status: *mut UErrorCode) -> *const c_char);
+
+    // ---- umsg (umsg.h) ----
+    icu!(umsg_open(pattern: *const UChar, patternLength: i32, locale: *const c_char, parseError: *mut c_void, status: *mut UErrorCode) -> *mut UMessageFormat);
+    icu_v!(umsg_close(fmt: *mut UMessageFormat));
+    icu!(umsg_clone(fmt: *const UMessageFormat) -> *mut UMessageFormat);
+    icu!(umsg_format(ap: *const c_void, fmt: *const UMessageFormat, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
+    icu!(umsg_vformat(fmt: *const UMessageFormat, arguments: *const c_void, argumentNames: *const *const c_char, argumentCount: i32, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
+    icu_v!(umsg_applyPattern(fmt: *mut UMessageFormat, pattern: *const UChar, patternLength: i32, parseError: *mut c_void, status: *mut UErrorCode));
+    icu!(umsg_toPattern(fmt: *const UMessageFormat, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
+    icu!(umsg_getLocale(fmt: *const UMessageFormat) -> *const c_char);
 }

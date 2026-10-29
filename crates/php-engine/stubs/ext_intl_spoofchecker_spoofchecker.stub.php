@@ -33,10 +33,8 @@ class Spoofchecker
     public const int SINGLE_SCRIPT_RESTRICTIVE = UNKNOWN;
     /** @cvalue USPOOF_MIXED_NUMBERS */
     public const int MIXED_NUMBERS = UNKNOWN;
-#if U_ICU_VERSION_MAJOR_NUM >= 62
     /** @cvalue USPOOF_HIDDEN_OVERLAY */
     public const int HIDDEN_OVERLAY = UNKNOWN;
-#endif
 
     /** @cvalue USET_IGNORE_SPACE */
     public const int IGNORE_SPACE = UNKNOWN;
@@ -44,10 +42,8 @@ class Spoofchecker
     public const int CASE_INSENSITIVE = UNKNOWN;
     /** @cvalue USET_ADD_CASE_MAPPINGS */
     public const int ADD_CASE_MAPPINGS = UNKNOWN;
-#if U_ICU_VERSION_MAJOR_NUM >= 73
     /** @cvalue USET_SIMPLE_CASE_INSENSITIVE */
     public const int SIMPLE_CASE_INSENSITIVE = UNKNOWN;
-#endif
 
     public function __construct() {}
 

@@ -12,13 +12,11 @@ const INTL_MAX_LOCALE_LEN = UNKNOWN;
  * @cvalue U_ICU_VERSION
  */
 const INTL_ICU_VERSION = UNKNOWN;
-#ifdef U_ICU_DATA_VERSION
 /**
  * @var string
  * @cvalue U_ICU_DATA_VERSION
  */
 const INTL_ICU_DATA_VERSION = UNKNOWN;
-#endif
 
 /**
  * @var int
@@ -616,9 +614,7 @@ function intltz_to_date_time_zone(IntlTimeZone $timezone): DateTimeZone|false {}
 
 function intltz_use_daylight_time(IntlTimeZone $timezone): bool {}
 
-#if U_ICU_VERSION_MAJOR_NUM >= 74
 function intltz_get_iana_id(string $timezoneId): string|false {}
-#endif
 
 /* transliterator */
 
