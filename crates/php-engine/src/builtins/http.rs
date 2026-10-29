@@ -17,8 +17,9 @@ use crate::zval::{ZStr, Zval};
 
 const REDIRECT_MAX: i64 = 20;
 const MAX_LOCATION: usize = 8182;
-/// `sizeof(tmp_line) - 1` for the status line
-const STATUS_MAX: usize = 127;
+/// `sizeof(tmp_line) - 1` is the get_line maxlen (127); php_stream_get_line
+/// then keeps at most `maxlen - 1` bytes, so a status line is 126 bytes.
+const STATUS_MAX: usize = 126;
 /// `(double) PHP_TIMEOUT_ULL_MAX / 1000000.0`
 const TIMEOUT_MAX: f64 = u64::MAX as f64 / 1000000.0;
 
