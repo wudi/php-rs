@@ -2481,7 +2481,13 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
-    if n == b"readline" || n == b"calendar" || n == b"sodium" || n == b"gettext" || n == b"pgsql" {
+    if n == b"readline"
+        || n == b"calendar"
+        || n == b"sodium"
+        || n == b"gettext"
+        || n == b"pgsql"
+        || n == b"mysqli"
+    {
         let funcs = if n == b"calendar" {
             super::calendar::FUNCS
         } else if n == b"sodium" {
@@ -2490,6 +2496,8 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             super::gettext::FUNCS
         } else if n == b"pgsql" {
             super::pgsql::FUNCS
+        } else if n == b"mysqli" {
+            super::mysqli::FUNCS
         } else {
             super::readline::FUNCS
         };
