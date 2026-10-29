@@ -68,20 +68,25 @@ pub enum IniKind {
 }
 
 static INI_TABLE: &[(&str, &str, IniKind)] = include!("phpinfo_ini.rs");
-static INI_DEFAULTS: &[(&str, &str)] = include!("phpinfo_ini_defaults.rs");
+/// Directives the engine's own default tables do not declare; see the file's
+/// header for why the rest are not repeated here.
+static INI_EXTRA_DEFAULTS: &[(&str, &str)] = include!("phpinfo_ini_defaults.rs");
 
-/// Every directive name phpinfo reports, sorted (the generated list is).
+/// Every directive name phpinfo reports.
 pub fn ini_names() -> impl Iterator<Item = &'static str> {
     INI_TABLE.iter().map(|(n, _, _)| *n)
 }
 
-/// The value the reference build compiles in for a directive. Directives php-rs
-/// never stores in `vm.ini` fall back to this so phpinfo reports them anyway.
+/// The compiled default of a directive phpinfo prints. One source of truth:
+/// `errfuncs::ini_default` (which also consults ext/session's and ext/exif's
+/// tables) first, then the directives only phpinfo knows about.
 pub fn ini_compiled_default(name: &[u8]) -> Option<&'static str> {
-    INI_DEFAULTS
-        .iter()
-        .find(|(n, _)| n.as_bytes() == name)
-        .map(|(_, v)| *v)
+    crate::builtins::errfuncs::ini_default(name).or_else(|| {
+        INI_EXTRA_DEFAULTS
+            .iter()
+            .find(|(n, _)| n.as_bytes() == name)
+            .map(|(_, v)| *v)
+    })
 }
 
 // ---- output primitives (ext/standard/info.c:1062) -----------------------------------------
@@ -1969,10 +1974,12 @@ mod tests {
         assert_eq!(render_ini(IniKind::Bool, "on").unwrap(), "On");
     }
 
-    /// The generated INI default table is sorted for binary search.
+    /// The extra default table is sorted, and every directive phpinfo prints
+    /// resolves to a default, so the Master Value column is never blank for a
+    /// directive this build simply does not store.
     #[test]
     fn ini_defaults() {
-        for w in INI_DEFAULTS.windows(2) {
+        for w in INI_EXTRA_DEFAULTS.windows(2) {
             assert!(
                 w[0].0.as_bytes() < w[1].0.as_bytes(),
                 "{} {}",
@@ -1981,6 +1988,7 @@ mod tests {
             );
         }
         assert_eq!(ini_compiled_default(b"precision"), Some("14"));
+        assert_eq!(ini_compiled_default(b"SMTP"), Some("localhost"));
         assert_eq!(ini_compiled_default(b"no.such.directive"), None);
         assert_eq!(ini_names().filter(|n| *n == "display_errors").count(), 1);
         // no directive is listed twice
