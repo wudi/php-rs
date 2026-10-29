@@ -196,6 +196,11 @@ impl Vm {
     /// `name(): ` prefix and, under `html_errors` with `docref_root` set, the
     /// documentation link (main.c's `php_verror`).
     pub fn docref_warning(&mut self, func: &str, msg: &[u8]) {
+        self.docref_message(E::WARNING, func, msg)
+    }
+
+    /// The same, at another level (`php_error_docref(NULL, E_DEPRECATED, ...)`).
+    pub fn docref_message(&mut self, level: i64, func: &str, msg: &[u8]) {
         let origin = format!("{func}()");
         let mut m = origin.clone().into_bytes();
         m.extend_from_slice(b": ");
@@ -219,7 +224,7 @@ impl Vm {
             linked.extend_from_slice(msg);
             m = linked;
         }
-        self.warn(String::from_utf8_lossy(&m).into_owned());
+        self.error(level, String::from_utf8_lossy(&m).into_owned());
     }
 
     pub fn error_at(&mut self, level: i64, msg: &str, file: ZStr, line: u32) {

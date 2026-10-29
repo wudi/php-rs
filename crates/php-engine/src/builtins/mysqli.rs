@@ -1969,8 +1969,14 @@ fn mysqli_report_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn mysqli_get_client_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // `php_error_docref(NULL, E_DEPRECATED, ...)` names the function
     if vm.this().is_none() && has_arg(args, 0) {
-        vm.deprecated("Passing connection object as an argument is deprecated");
+        let f = vm.current_function_name();
+        vm.docref_message(
+            crate::vm::errors::E::DEPRECATED,
+            &f,
+            b"Passing connection object as an argument is deprecated",
+        );
     }
     zstr(&client_info())
 }
@@ -2822,9 +2828,11 @@ fn prepare_on(vm: &mut Vm, c: &Rc<Conn>, sql: &[u8]) -> Zval {
         let code = unsafe { ffi::mysql_stmt_errno(h) };
         let msg = cstr_bytes(unsafe { ffi::mysql_stmt_error(h) });
         let state = cstr_bytes(unsafe { ffi::mysql_stmt_sqlstate(h) });
+        // `mysqli_prepare` saves the connection's error_info, closes the
+        // statement (which would clear the statement's own), and restores the
+        // connection's — so the connection's error info is unchanged
         unsafe { ffi::mysql_stmt_close(h) };
-        // `mysqli_prepare` copies the statement error onto the connection
-        c.err.borrow_mut().set(code, &state, &msg);
+        let _ = (code, state.clone(), msg.clone());
         report_error(vm, &state, code as i64, &msg);
         return Zval::Bool(false);
     }
@@ -3040,7 +3048,11 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
         *s.long_data.borrow_mut() = vec![Vec::new(); param_count];
     }
 
+    // `mysqlnd_stmt::fetch`/`execute` clear both error infos
     s.clear_err();
+    if let Some(c) = s.conn.borrow().as_ref() {
+        c.clear_err();
+    }
     s.rows.borrow_mut().take();
     s.fetched.set(0);
     let h = s.h();
