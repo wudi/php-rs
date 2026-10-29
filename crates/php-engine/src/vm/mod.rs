@@ -1047,6 +1047,37 @@ impl Vm {
         self.exit_status
     }
 
+    /// `php_lint_script`: parse and compile `path` without running it, so
+    /// compile-time checks (not just the parser's) reject the file like
+    /// `php -l`. Returns the exit status: 0 or 255.
+    pub fn lint_file(&mut self, path: &str) -> i32 {
+        let src = match std::fs::read(path) {
+            Ok(s) => s,
+            Err(_) => {
+                self.stderr_write(format!("Could not open input file: {path}\n").as_bytes());
+                self.exit_status = 1;
+                return self.exit_status;
+            }
+        };
+        let abs = std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string());
+        self.lint_source(&src, abs.as_bytes())
+    }
+
+    /// `php_lint_script` over an in-memory source (`-l` from stdin).
+    pub fn lint_source(&mut self, src: &[u8], filename: &[u8]) -> i32 {
+        // `zend_compile_file` reports a compile error through zend_error_cb;
+        // a parse error arrives as a ParseError the lint path reports with
+        // `zend_exception_error(EG(exception), E_ERROR)` (main.c:2838)
+        self.output_activated = true;
+        let _ = self.compile_source(src, filename, false);
+        if self.exception.is_some() && !self.bailout {
+            self.uncaught_exception_with(E::PARSE);
+        }
+        self.exit_status
+    }
+
     fn run_script(&mut self, path: &str, want_retval: bool) -> Option<Zval> {
         let ret = self.run_script_in_request(path, want_retval);
         self.shutdown();

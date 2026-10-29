@@ -233,21 +233,25 @@ fn run_pool(n: usize, files: &[String], ini: &[(String, String)]) -> ExitCode {
 }
 
 /// `php-rs --check <file>`: `php -l`'s accept/reject, one line of output.
+/// It runs the full compile stage, so compile-time checks reject a file too.
 fn check(path: &str) -> ExitCode {
     match std::fs::read(path) {
-        Ok(src) => match php_parser::check(&src) {
-            Ok(()) => {
-                println!("No syntax errors detected in {path}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                println!("Parse error: {} in {path} on line {}", e.message, e.line);
-                ExitCode::from(255)
-            }
-        },
+        // a missing file is php-rs's own diagnostic, not lint's two lines
         Err(e) => {
             eprintln!("Could not open input file: {path} ({e})");
             ExitCode::from(1)
+        }
+        Ok(_) => {
+            let mut vm = php_cli::build_vm(&[]);
+            let status = vm.lint_file(path);
+            vm.shutdown();
+            if status == 0 {
+                println!("No syntax errors detected in {path}");
+                ExitCode::SUCCESS
+            } else {
+                println!("Errors parsing {path}");
+                ExitCode::from(255)
+            }
         }
     }
 }

@@ -242,6 +242,9 @@ pub fn run_shell(s: &Scan, args: &[String]) -> ExitCode {
 
 /// `-l <file>`: `php_lint_script` (php_cli.c:952), including its two lines on
 /// a failure. `path` is `None` when the script comes from stdin.
+///
+/// Lint runs the whole compile stage, not just the parser: Zend's compile-time
+/// checks (a jump out of a finally block, for one) reject the file here too.
 pub fn lint(path: Option<&str>) -> ExitCode {
     let (src, name) = match path {
         Some(p) => match std::fs::read(p) {
@@ -259,17 +262,15 @@ pub fn lint(path: Option<&str>) -> ExitCode {
             (src, "Standard input code".to_string())
         }
     };
-    match php_parser::check(&src) {
-        Ok(()) => {
-            println!("No syntax errors detected in {name}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            println!();
-            println!("Parse error: {} in {name} on line {}", e.message, e.line);
-            println!("Errors parsing {name}");
-            ExitCode::from(255)
-        }
+    let mut vm = crate::build_vm(&[]);
+    let status = vm.lint_source(&src, name.as_bytes());
+    vm.shutdown();
+    if status == 0 {
+        println!("No syntax errors detected in {name}");
+        ExitCode::SUCCESS
+    } else {
+        println!("Errors parsing {name}");
+        ExitCode::from(255)
     }
 }
 
