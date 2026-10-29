@@ -2025,25 +2025,11 @@ fn imagexbm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 
     let slice = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
-    let res = match &file_arg {
-        None => {
-            vm.output_write(slice);
-            Zval::Bool(true)
-        }
-        Some(s) => {
-            let path = crate::builtins::fs::os_path(s.as_bytes());
-            match std::fs::write(path, slice) {
-                Ok(_) => Zval::Bool(true),
-                Err(_) => {
-                    let path_lossy = String::from_utf8_lossy(s.as_bytes());
-                    vm.warn(format!(
-                        "imagexbm(): Unable to open \"{path_lossy}\" for writing"
-                    ));
-                    Zval::Bool(false)
-                }
-            }
-        }
-    };
+    // gdImageXbmCtx only formats the bytes here; the write goes through the
+    // stream layer like every other encoder, so a relative name follows the
+    // script's cwd and `chdir()` (php_stream_open_wrapper in gd.c:1847).
+    let target = file_arg.as_ref().map(|s| Zval::Str(s.clone()));
+    let res = write_image_bytes(vm, target.as_ref(), slice, "imagexbm");
     unsafe {
         libc::free(data);
     }
@@ -2336,7 +2322,11 @@ fn imagecreatefromxbm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let filename_lossy = String::from_utf8_lossy(s.as_bytes());
-    let Ok(c_path) = CString::new(s.as_bytes()) else {
+    // libc's fopen ignores the VM's cwd, so a relative name must be resolved
+    // against it first (`absolute_path`); every other decoder already read
+    // through the stream layer.
+    let full = absolute_path(vm, s.as_bytes());
+    let Ok(c_path) = CString::new(full) else {
         return Zval::Bool(false);
     };
     let fp = unsafe { libc::fopen(c_path.as_ptr(), b"rb\0".as_ptr() as *const c_char) };
