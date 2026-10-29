@@ -341,7 +341,7 @@ kind of integration before; follow the existing code rather than inventing a new
 
 ### `dom` — what is left (2026-10-30)
 
-`ext/dom` measures **213 passed / 639 failed / 39 skipped / 16 stale** on the
+`ext/dom` measures **241 passed / 611 failed / 39 skipped / 16 stale** on the
 branch that ported the libxml2 tree layer (baseline 0/848). Merged so far:
 document load/save (XML and HTML), the node property tables and tree editing,
 node creation, DTD entity/notation maps, namespace-declaration attributes,
@@ -350,7 +350,7 @@ validation, and the modern `Dom\*` factories.
 
 Open clusters, largest first:
 
-1. **`querySelector`/`querySelectorAll` (28 tests).** These need lexbor's CSS
+1. **`querySelector`/`querySelectorAll` (32 tests).** These need lexbor's CSS
    selector engine (`ext/dom/lexbor/selectors-adapted/selectors.c` plus
    `lexbor/css/{parser,selectors}`). Only `core`, `encoding`, `punycode`,
    `unicode` and `url` are vendored today (for `Uri\WhatWg\Url`); adding the
@@ -360,10 +360,19 @@ Open clusters, largest first:
    `registerPhpFunctionNS` record the restriction but `php:function()` is not
    wired into libxml2's `xmlXPathRegisterFuncNS`; a callback needs to re-enter
    the VM from a libxml2 evaluation.
-3. **The rest are per-behaviour diffs** (document order in
-   `compareDocumentPosition`, `DOMDocumentType` publicId on parsed documents,
-   `Dom\HTMLDocument` character-set detection, serializer details) — each a
-   few tests, none sharing a root cause.
+3. **`Dom\HTMLDocument` is libxml2's HTML parser, not the reference's
+   parse5-style builder.** The reference's builder puts the XHTML namespace on
+   `<html>`/`<body>` and normalises the tree (implied elements, template
+   contents); libxml2's `htmlReadMemory` does neither, so
+   `Dom\HTMLElement` classification, `$body`/`$head` and the HTML serializer
+   differ. `ext/dom/html5_parser.c` is the reference port; porting it needs
+   libxml2's HTML SAX2 builder plus `xml_serializer.c`.
+4. **Modern `Dom\` serialisation** uses libxml2's dumper rather than
+   `xml_serializer.c`'s spec algorithm (namespace fixup, comment placement).
+5. **The rest are per-behaviour diffs** (document order in
+   `compareDocumentPosition`, `.phpt` files that compare `time()`/`uniqid()`
+   across the two interpreters, `getElementById` needing `xml:id`, serializer
+   details) — each a few tests, none sharing a root cause.
 
 ## P2 — heavy or niche, do after P1 or on demand
 
