@@ -21,10 +21,15 @@ cargo fmt                             # apply rustfmt.toml formatting
 
 target/release/php-rs --run f.php     # execute
 target/release/php-rs f.php args...   # default execution form; remaining args become $argv
+target/release/php-rs -r 'echo 1;'    # code without tags; -a shell; -l lint; -m/-i/-v
 target/release/php-rs --tokens f.php  # token dump (like PhpToken::tokenize)
 target/release/php-rs --ast f.php     # debug-print the AST
 target/release/php-rs --check f.php   # syntax check (like php -l)
 target/release/php-rs --parse-all *.php
+
+# The option table lives in crates/php-cli/src/cli.rs (clap derive); the
+# order-dependent mode conflicts stay in direct.rs. clap's help and exit code 2
+# for a bad option are deliberate divergences from php_cli.c.
 
 # Differential suite: every tests/cases/**/*.php is run through php-rs and `$REF_PHP -n`;
 # merged stdout+stderr must match. No expected-output files are stored.
