@@ -260,6 +260,14 @@ pub struct ExtState {
     pub openssl_errors: std::collections::VecDeque<u64>,
     /// `PGG(...)`: ext/pgsql's request state
     pub pgsql: pgsql::State,
+    /// ASSERTG(callback): what assert_options(ASSERT_CALLBACK) / the
+    /// assert.callback ini entry set, None = unset
+    pub assert_callback: Option<Zval>,
+    /// ASSERTG(active/bail/warning/exception) booleans
+    pub assert_flags: [bool; 4],
+    /// assert_options() runs the INI handler at ZEND_INI_STAGE_ASSERT_OPTIONS,
+    /// which suppresses its deprecation
+    pub assert_no_deprecate: u32,
 }
 
 impl Default for ExtState {
@@ -334,6 +342,10 @@ impl Default for ExtState {
             gmp_rand: Default::default(),
             openssl_errors: std::collections::VecDeque::new(),
             pgsql: Default::default(),
+            assert_callback: None,
+            // active, bail, warning, exception (assert.c's ini defaults)
+            assert_flags: [true, false, true, true],
+            assert_no_deprecate: 0,
         }
     }
 }

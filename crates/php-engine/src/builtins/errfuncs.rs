@@ -479,7 +479,10 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("max_memory_limit", "-1"),
     ("zend.assertions", "1"),
     ("assert.active", "1"),
+    ("assert.bail", "0"),
+    ("assert.callback", ""),
     ("assert.exception", "1"),
+    ("assert.warning", "1"),
     ("max_execution_time", "0"),
     ("hard_timeout", "2"),
     ("default_charset", "UTF-8"),
@@ -1556,6 +1559,39 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 }
                 return Zval::Bool(false);
             }
+        }
+        // OnUpdateActiveBool / OnUpdateBailBool / OnUpdateWarningBool /
+        // OnUpdateExceptionBool (assert.c): the deprecated value is the
+        // non-default one, and assert_options() passes its own stage so only
+        // the ini entry reports
+        b"assert.active" | b"assert.bail" | b"assert.warning" | b"assert.exception" => {
+            let idx = match n.as_slice() {
+                b"assert.active" => 0,
+                b"assert.bail" => 1,
+                b"assert.warning" => 2,
+                _ => 3,
+            };
+            let on = ini_parse_bool(vs.as_bytes());
+            vm.ext.assert_flags[idx] = on;
+            if on == (idx == 1) && vm.ext.assert_no_deprecate == 0 {
+                ini_deprecated_name(
+                    vm,
+                    startup,
+                    &format!("{} INI setting is deprecated", String::from_utf8_lossy(&n)),
+                );
+            }
+        }
+        // OnChangeCallback: the old zval is dropped first, so only a non-empty
+        // new value reports; the string is kept as the callback
+        b"assert.callback" => {
+            if !vs.is_empty() {
+                ini_deprecated_name(vm, startup, "assert.callback INI setting is deprecated");
+            }
+            vm.ext.assert_callback = if vs.is_empty() {
+                None
+            } else {
+                Some(Zval::Str(vs.clone()))
+            };
         }
         _ => {}
     }
@@ -2796,25 +2832,130 @@ fn http_response_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+/// `php_assert` state indices into `ExtState::assert_flags`.
+const ASSERT_ACTIVE: usize = 0;
+const ASSERT_BAIL: usize = 1;
+const ASSERT_WARNING: usize = 2;
+const ASSERT_EXCEPTION: usize = 3;
+
+/// `assert()` (assert.c:175). A call the compiler recognizes skips this when
+/// `zend.assertions <= 0`; a dynamic one reaches it and returns true then.
 fn assert_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if !vm.ext.assert_flags[ASSERT_ACTIVE] || vm.assertions <= 0 {
+        return Zval::Bool(true);
+    }
     let v = arg(a, 0);
     if crate::vm::ops::truthy(&v) {
         return Zval::Bool(true);
     }
     let desc = if has_arg(a, 1) { arg(a, 1) } else { Zval::Null };
-    match desc {
-        Zval::Obj(o) if o.ce().is_subclass_of_name(b"throwable") => {
-            vm.throw(o);
+    if let Zval::Obj(o) = &desc
+        && o.ce().is_subclass_of_name(b"throwable")
+    {
+        vm.throw(o.clone());
+        return Zval::Null;
+    }
+    let desc_str = match &desc {
+        Zval::Null => None,
+        d => Some(vm.zval_to_bytes_silent(d)),
+    };
+    if let Some(cb) = vm.ext.assert_callback.clone() {
+        let (file, line) = vm.executed_location();
+        let mut args = vec![Zval::Str(file), Zval::Long(line as i64), Zval::Null];
+        if let Some(d) = &desc_str {
+            args.push(Zval::Str(ZStr::new(d.clone())));
         }
-        Zval::Null => {
-            vm.throw_error("AssertionError", "assert(false)");
-        }
-        d => {
-            let m = vm.zval_to_bytes_silent(&d);
-            vm.throw_error_bytes("AssertionError", &m);
+        // call_user_function's own check: a bad callback throws "Invalid
+        // callback ..." instead of the call failing later
+        let mut cname = ZStr::empty();
+        if vm.is_callable(&cb, Some(&mut cname)) {
+            vm.call_value(&cb, args);
+        } else if vm.exception.is_none() {
+            vm.plain_error(format!(
+                "Invalid callback {}, function \"{}\" not found or invalid function name",
+                cname.to_string_lossy(),
+                cname.to_string_lossy()
+            ));
         }
     }
-    Zval::Null
+    if vm.ext.assert_flags[ASSERT_EXCEPTION] {
+        // the message is the description; a null one (assert($x, null)) leaves
+        // the AssertionError empty
+        let m = desc_str.unwrap_or_default();
+        vm.throw_error_bytes("AssertionError", &m);
+        if vm.ext.assert_flags[ASSERT_BAIL] {
+            // bail reports the AssertionError uncaught and stops the request
+            vm.uncaught_exception();
+            vm.fatal_bailout();
+            return Zval::Null;
+        }
+    } else if vm.ext.assert_flags[ASSERT_WARNING] {
+        let m = match &desc_str {
+            Some(d) => d.clone(),
+            None => b"Assertion".to_vec(),
+        };
+        let mut full = m;
+        full.extend_from_slice(b" failed");
+        vm.docref_warning("assert", &full);
+    }
+    if vm.ext.assert_flags[ASSERT_BAIL] {
+        if vm.exception.is_some() {
+            vm.exception = None;
+        }
+        vm.exiting = true;
+        return Zval::Null;
+    }
+    Zval::Bool(false)
+}
+
+fn assert_options(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let what = to_long(&arg(a, 0));
+    let set = has_arg(a, 1);
+    match what {
+        1..=5 => {}
+        _ => {
+            vm.arg_value_error(1, "must be an ASSERT_* constant");
+            return Zval::Null;
+        }
+    }
+    if what == 2 {
+        let old = match vm.ext.assert_callback.clone() {
+            Some(v) => v,
+            None => Zval::Null,
+        };
+        if set {
+            let v = arg(a, 1);
+            vm.ext.assert_callback = if matches!(v, Zval::Null) {
+                None
+            } else {
+                Some(v)
+            };
+        }
+        return old;
+    }
+    let idx = match what {
+        1 => ASSERT_ACTIVE,
+        3 => ASSERT_BAIL,
+        4 => ASSERT_WARNING,
+        _ => ASSERT_EXCEPTION,
+    };
+    let old = vm.ext.assert_flags[idx];
+    if set {
+        // the string goes through the INI handler, so ini_get() agrees, but
+        // ZEND_INI_STAGE_ASSERT_OPTIONS suppresses the deprecation
+        let s = vm.zval_to_bytes_silent(&arg(a, 1));
+        vm.ext.assert_no_deprecate += 1;
+        let name = match idx {
+            ASSERT_ACTIVE => "assert.active",
+            ASSERT_BAIL => "assert.bail",
+            ASSERT_WARNING => "assert.warning",
+            _ => "assert.exception",
+        };
+        let mut args = [Zval::from(name), Zval::Str(ZStr::new(s))];
+        ini_set_impl(vm, &mut args, false);
+        vm.ext.assert_no_deprecate -= 1;
+    }
+    Zval::Long(old as i64)
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
@@ -2889,6 +3030,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("connection_status", connection_status),
     ("ob_implicit_flush_dummy", noop_true),
     ("assert", assert_fn),
+    ("assert_options", assert_options),
 ];
 
 #[cfg(test)]
