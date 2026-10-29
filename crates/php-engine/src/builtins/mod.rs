@@ -35,6 +35,7 @@ pub mod html;
 pub mod http;
 pub mod iconv;
 pub mod ini;
+pub mod intl;
 pub mod json;
 pub mod lazy;
 pub mod locale;
@@ -255,6 +256,8 @@ pub struct ExtState {
     /// OPENSSL_G(errors): the 15-entry error ring `openssl_error_string()` pops
     /// from (php_openssl_store_errors, openssl.c:355)
     pub openssl_errors: std::collections::VecDeque<u64>,
+    /// INTL_G(...): ext/intl's global error, default locale and error knobs
+    pub intl: intl::IntlState,
 }
 
 impl Default for ExtState {
@@ -328,6 +331,7 @@ impl Default for ExtState {
             ini_modified_runtime: Vec::new(),
             gmp_rand: Default::default(),
             openssl_errors: std::collections::VecDeque::new(),
+            intl: intl::IntlState::default(),
         }
     }
 }
@@ -405,6 +409,8 @@ pub fn register(vm: &mut Vm) {
         sodium::FUNCS,
         fileinfo::FUNCS,
         gd::FUNCS,
+        intl::FUNCS,
+        intl::locale::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -424,6 +430,7 @@ pub fn register(vm: &mut Vm) {
     openssl::register(vm);
     sodium::register(vm);
     gd::register(vm);
+    intl::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.

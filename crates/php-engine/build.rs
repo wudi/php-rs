@@ -50,6 +50,8 @@ fn module_of(path: &Path) -> String {
         _ if base.starts_with("ext_pdo_dblib") => "pdo_dblib".into(),
         _ if base.starts_with("ext_pdo_pgsql") => "pdo_pgsql".into(),
         Some("pdo") => "PDO".into(),
+        // ext/intl's stubs are split per sub-directory, all one module
+        Some("intl") => "intl".into(),
         Some(m) => m.to_string(),
         None => "Core".into(),
     }
@@ -386,6 +388,24 @@ fn main() {
     // libintl, so Homebrew's copy is the only one that can match.
     println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gettext/lib");
     println!("cargo:rustc-link-lib=intl");
+    // ext/intl is ICU itself; `otool -L /opt/homebrew/bin/php | grep icu` points
+    // at Homebrew's icu4c@78, so link that same build (78 == uvernum.h major).
+    // ICU renames every symbol with a `_<major>` suffix; builtins/intl/icu.rs
+    // builds its `link_name`s from this.
+    let icu_dir = "/opt/homebrew/opt/icu4c@78";
+    println!("cargo:rustc-link-search=native={icu_dir}/lib");
+    println!("cargo:rustc-link-lib=icui18n");
+    println!("cargo:rustc-link-lib=icuuc");
+    let icu_major = fs::read_to_string(format!("{icu_dir}/include/unicode/uvernum.h"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("#define U_ICU_VERSION_MAJOR_NUM "))
+                .map(|v| v.trim().to_string())
+        })
+        .unwrap_or_else(|| "78".into());
+    println!("cargo:rustc-env=PHPRS_ICU_SYMSUFFIX=_{icu_major}");
+    println!("cargo:rerun-if-changed={icu_dir}/include/unicode/uvernum.h");
     let dir = Path::new("stubs");
     println!("cargo:rerun-if-changed=stubs");
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();

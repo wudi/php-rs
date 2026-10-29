@@ -307,6 +307,8 @@ fn ini_module(n: &[u8]) -> &'static str {
         "mbstring"
     } else if prefix(b"zlib.") {
         "zlib"
+    } else if prefix(b"intl.") {
+        "intl"
     } else if prefix(b"syslog.") {
         "syslog"
     } else if prefix(b"opcache.") {
@@ -344,6 +346,7 @@ fn ini_names(vm: &Vm) -> Vec<Vec<u8>> {
     // ext/session and ext/exif register their own tables
     let extra: Vec<Vec<u8>> = crate::builtins::session::ini_names()
         .chain(crate::builtins::exif::ini_names())
+        .chain(crate::builtins::intl::common::ini_names())
         .map(|n| n.as_bytes().to_vec())
         .filter(|n| !names.contains(n))
         .collect();
@@ -380,6 +383,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "zend opcache",
                 "bcmath",
                 "sqlite3",
+                "intl",
             ];
             let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
             if !known.contains(&name.as_str()) {
@@ -569,6 +573,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
     // session's own table holds the directives this one only lists a few of
     hit.or_else(|| crate::builtins::session::ini_default(n))
         .or_else(|| crate::builtins::exif::ini_default(n))
+        .or_else(|| crate::builtins::intl::common::ini_default(n))
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
@@ -1027,7 +1032,7 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
                 vm.ini.insert(ZStr::from(name), ZStr::from(value));
             }
             // main.c:2396: a set allow_url_include is deprecated
-            if name == "allow_url_include" && ini_on_value(value) {
+            if name == "allow_url_include" && ini_on_value_pub(value) {
                 vm.error_at(
                     crate::vm::E::DEPRECATED,
                     "Directive 'allow_url_include' is deprecated",
@@ -1087,7 +1092,7 @@ fn ini_strtol(s: &str) -> Option<i64> {
     Some(if neg { -v } else { v })
 }
 
-fn ini_on_value(v: &str) -> bool {
+pub fn ini_on_value_pub(v: &str) -> bool {
     !matches!(
         v,
         "" | "0" | "off" | "Off" | "false" | "no" | "None" | "none"
@@ -1138,6 +1143,12 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
     if n.starts_with(b"exif.") && !crate::builtins::exif::ini_handler(vm, &n, vs.as_bytes()) {
         return Zval::Bool(false);
     }
+    // ext/intl's OnUpdateStringUnempty refuses an empty default locale
+    if n.starts_with(b"intl.")
+        && !crate::builtins::intl::common::ini_handler(vm, &n, vs.as_bytes(), startup)
+    {
+        return Zval::Bool(false);
+    }
     match n.as_slice() {
         // OnUpdateSessionTags/OnUpdateSessionHosts (url_scanner_ex.re:102-161):
         // ext/standard's, so the session state checks do not apply
@@ -1165,7 +1176,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         // OnUpdateAutoDetectLineEndings (file.c:144): a truthy value is
         // deprecated
         b"auto_detect_line_endings" => {
-            if ini_on_value(&String::from_utf8_lossy(vs.as_bytes())) {
+            if ini_on_value_pub(&String::from_utf8_lossy(vs.as_bytes())) {
                 if startup {
                     vm.error_at(
                         crate::vm::E::DEPRECATED,
@@ -1411,7 +1422,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         }
         // OnUpdate_mbstring_encoding_translation
         b"mbstring.encoding_translation" => {
-            vm.ext.mb_encoding_translation = ini_on_value(&vs.to_string_lossy());
+            vm.ext.mb_encoding_translation = ini_on_value_pub(&vs.to_string_lossy());
         }
         b"mbstring.language" => {
             match crate::builtins::mbstring::language_name(vs.as_bytes()) {
@@ -1850,6 +1861,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
             || ext == b"sodium"
             || ext == b"gettext"
             || ext == b"gd"
+            || ext == b"intl"
         {
             return Zval::from(super::constants::PHP_VERSION);
         }
@@ -2355,6 +2367,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"gd"
             | b"pdo_dblib"
             | b"pdo_pgsql"
+            | b"intl"
     ))
 }
 
@@ -2387,6 +2400,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "fileinfo",
             "gettext",
             "gd",
+            "intl",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2423,15 +2437,17 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
-    if n == b"readline" || n == b"calendar" || n == b"sodium" || n == b"gettext" {
-        let funcs = if n == b"calendar" {
-            super::calendar::FUNCS
+    if n == b"readline" || n == b"calendar" || n == b"sodium" || n == b"gettext" || n == b"intl" {
+        let funcs: Vec<(&str, crate::func::BuiltinFn)> = if n == b"calendar" {
+            super::calendar::FUNCS.to_vec()
         } else if n == b"sodium" {
-            super::sodium::FUNCS
+            super::sodium::FUNCS.to_vec()
         } else if n == b"gettext" {
-            super::gettext::FUNCS
+            super::gettext::FUNCS.to_vec()
+        } else if n == b"intl" {
+            super::intl::all_funcs()
         } else {
-            super::readline::FUNCS
+            super::readline::FUNCS.to_vec()
         };
         return Zval::arr(
             funcs
