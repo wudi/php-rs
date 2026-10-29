@@ -82,9 +82,11 @@ Known gaps, all inherited from the reference or accepted:
 - `pg_version()` on a `PGSQL_CONNECT_ASYNC` connection that has not finished
   connecting *segfaults the reference* (`PQparameterStatus` on a half-built
   conn, rc=139). php-rs reports the empty/NULL parameters instead.
-- `pgsql.log_notice`: the notice handler reports through the VM of the call that
-  produced it. Zend's handler can fire from `pg_close`'s drain as well, where a
-  lazily-created connection has no pending result left to report.
+- `pgsql.log_notice` / `pgsql.ignore_notice`: verified byte-identical for
+  recording, `PGSQL_NOTICE_ALL`/`CLEAR`, and the E_NOTICE echo. The handler
+  needs the running VM, so it publishes one for the duration of each libpq
+  call and records nothing when none is published (outside a call it cannot
+  run anyway).
 - `pg_trace` leaks its `FILE*` on purpose (libpq keeps writing to it until
   `PQuntrace`), exactly as `pgsql.c` does.
 
