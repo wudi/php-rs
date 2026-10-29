@@ -108,15 +108,15 @@ for more than one extension.
     the second message from the shutdown phase and `_exit(124)` on the hard
     timeout. `tests/lang/045.phpt` passes and no longer leaks a process.
     What remains:
-    - Only the dispatch loop and `sleep()`/`usleep()`/`time_nanosleep()` poll the
-      deadline (`timer.rs`'s `shortcut:` note). A script blocked inside one long
-      builtin (`array_intersect` over millions of entries) answers a soft timeout
+    - Only the dispatch loop, the return from an internal call, and
+      `sleep()`/`usleep()`/`time_nanosleep()` poll the deadline (`timer.rs`'s
+      `shortcut:` note). A script blocked inside one long builtin
+      (`array_intersect` over millions of entries) answers a soft timeout
       through the hard timer's `(terminated)` message instead of Zend's plain
       one. Fix by polling from the hot loops of the builtins that can run longer
       than a second.
-    - `ini_restore('max_execution_time')`, `-d`-less defaults, and the
-      `hard_timeout` PHP_INI_SYSTEM refusal are covered; the remaining directives
-      still have no `OnUpdate*` handler replay.
+    - `ini_restore()` now replays the handler, which the timer needed; the other
+      directives' `OnUpdate*` handlers still are not replayed.
 13. **`cargo test` does not run the PHP corpus.** Conversion attempted and paused — see
     "PHP corpus as Rust tests — paused" below; read it before restarting that work.
 

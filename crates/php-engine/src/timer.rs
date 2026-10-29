@@ -14,11 +14,12 @@
 //! and a published location, so no PHP code ever runs re-entrantly. The
 //! dispatch loop polls the flag every [`POLL_INTERVAL`] opcodes.
 //!
-//! shortcut: only the opcode loop and the sleeping builtins poll, so a script
-//! blocked inside another long builtin (a huge `array_intersect()`) answers a
-//! soft timeout late. The hard timeout still ends the process from the timer
-//! thread, using the last location the loop published. Upgrade if a test needs
-//! the soft message to land mid-builtin.
+//! shortcut: only the opcode loop, the return from an internal call and the
+//! sleeping builtins poll, so a script blocked inside another long builtin (a
+//! huge `array_intersect()`) answers a soft timeout late. The hard timeout
+//! still ends the process from the timer thread, using the last location the
+//! loop published. Upgrade if a test needs the soft message to land
+//! mid-builtin.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};

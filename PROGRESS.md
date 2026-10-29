@@ -22,6 +22,7 @@ Status: implemented and verified against `/opt/homebrew/bin/php -n`.
 - Suites: `cargo test` 107 passed / 1 ignored; `tests/run.sh` 554 -> 558
   passed / 0 failed (four new cases); `Zend/tests` 3648 / 1045 unchanged.
 
-Remaining (`TODO.md` P0.12): only the opcode loop and the sleeping builtins
-poll the deadline, so a script blocked inside another long builtin answers a
-soft timeout through the hard timer's `(terminated)` message.
+Remaining (`TODO.md` P0.12): only the opcode loop, the return from an internal
+call and the sleeping builtins poll the deadline, so a script blocked inside
+another long builtin answers a soft timeout through the hard timer's
+`(terminated)` message.
