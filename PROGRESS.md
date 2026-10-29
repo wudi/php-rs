@@ -66,9 +66,10 @@ The 5 skips are `--SKIPIF--` seeing no PostgreSQL *server* on their own terms
 Nothing is stubbed silently: every function table entry has an implementation.
 Known gaps, all inherited from the reference or accepted:
 
-- `pg_lo_read_all`/`pg_lo_*` do not track open descriptors per connection, so a
-  connection closed while an LO is open behaves as in `pgsql.c` (libpq's
-  `lo_close` then fails).
+- `PgSql\Lob` keeps the `PGconn` pointer `pg_lo_open()` saw, exactly as
+  `pgLofp` does. Closing the connection while the handle is open then reads a
+  freed `PGconn`: the reference segfaults (rc 139) and php-rs segfaults at the
+  same place. That is inherited behavior, not a regression, but note it.
 - `pg_result_error_field` returns NULL for a code libpq has no value for, as the
   C code does. The whitelist is pgsql.c's bitwise OR of the `PG_DIAG_*` codes,
   not a membership test, so the `#ifdef`-guarded codes (schema/table/column/
