@@ -1644,13 +1644,19 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
         flags &= !ffi::CLIENT_MULTI_STATEMENTS;
     }
 
-    let h = unsafe { ffi::mysql_init(std::ptr::null_mut()) };
-    if h.is_null() {
-        set_connect_error(0, None);
-        return false;
-    }
-    // the reconnect feature was removed in PHP 8.2, and libmysql prints a
-    // deprecation on stderr for MYSQL_OPT_RECONNECT, which mysqlnd never does
+    // `php_mysqli_init` already allocated the handle (`mysqlnd_init`), so
+    // `mysqli_init(); mysqli_real_connect($l, ...)` reuses it, options and all
+    let h = if c.h().is_null() {
+        let h = unsafe { ffi::mysql_init(std::ptr::null_mut()) };
+        if h.is_null() {
+            set_connect_error(0, None);
+            return false;
+        }
+        c.handle.set(h);
+        h
+    } else {
+        c.h()
+    };
 
     if let Some(cmd) = c.init_command.borrow().clone() {
         let cs = cstring(&cmd);
@@ -1740,6 +1746,10 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
 /// `php_mysqli_init`: allocate the connection state (no network).
 fn php_mysqli_init(vm: &mut Vm) -> Zval {
     let c = Conn::new();
+    // `mysqlnd_init(MYSQLND_CLIENT_NO_FLAG, true)`: a handle exists from here
+    // on, so `mysqli_options()` before `real_connect()` can reach it
+    c.handle
+        .set(unsafe { ffi::mysql_init(std::ptr::null_mut()) });
     c.status.set(Status::Initialized);
     match new_link_obj(vm, c) {
         Some(o) => Zval::Obj(o),
@@ -1914,6 +1924,8 @@ fn mysqli_init_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let c = Conn::new();
+    c.handle
+        .set(unsafe { ffi::mysql_init(std::ptr::null_mut()) });
     c.status.set(Status::Initialized);
     *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Link(c)));
     Zval::Null

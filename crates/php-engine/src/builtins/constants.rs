@@ -531,33 +531,46 @@ fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn get_defined_constants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let categorize = has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0));
     let mut all = crate::array::ZArray::new();
-    let mut core = crate::array::ZArray::new();
     let mut user = crate::array::ZArray::new();
-    let mut session = crate::array::ZArray::new();
-    let mut pcntl = crate::array::ZArray::new();
+    // zend_constant.module_number: an internal constant belongs to the module
+    // that registered it, which for ours is the stub file's module. The
+    // categories come out in registration order, "Core" first.
+    let mut modules: Vec<(&'static str, crate::array::ZArray)> =
+        vec![("Core", crate::array::ZArray::new())];
     for k in &vm.constant_order {
         if let Some(c) = vm.constants.get(k) {
             all.set(crate::array::Key::Str(k.clone()), c.value.clone());
             if !c.internal {
                 user.set(crate::array::Key::Str(k.clone()), c.value.clone());
-            } else if k.as_bytes() == b"SID" {
-                // zend_constant.module_number: SID belongs to ext/session, not Core
-                session.set(crate::array::Key::Str(k.clone()), c.value.clone());
-            } else if super::stubs::const_module(k.as_bytes()) == Some("pcntl") {
-                pcntl.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                continue;
+            }
+            // SID is registered by ext/session even though its stub is Core's
+            let module = if k.as_bytes() == b"SID" {
+                "session"
             } else {
-                core.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                super::stubs::const_module(k.as_bytes()).unwrap_or("Core")
+            };
+            match modules.iter_mut().find(|(m, _)| *m == module) {
+                Some((_, arr)) => {
+                    arr.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                }
+                None => {
+                    let mut arr = crate::array::ZArray::new();
+                    arr.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                    modules.push((module, arr));
+                }
             }
         }
     }
     if categorize {
         let mut out = crate::array::ZArray::new();
-        out.set(crate::array::Key::from("Core"), Zval::arr(core));
-        if !session.is_empty() {
-            out.set(crate::array::Key::from("session"), Zval::arr(session));
-        }
-        if !pcntl.is_empty() {
-            out.set(crate::array::Key::from("pcntl"), Zval::arr(pcntl));
+        // a module with no constants is left out (zend_hash_copy over the
+        // module registry skips an empty table)
+        for (m, arr) in modules {
+            if m != "Core" && arr.is_empty() {
+                continue;
+            }
+            out.set(crate::array::Key::from(m), Zval::arr(arr));
         }
         if !user.is_empty() {
             out.set(crate::array::Key::from("user"), Zval::arr(user));
