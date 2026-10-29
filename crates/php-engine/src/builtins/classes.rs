@@ -281,6 +281,13 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
                     .unwrap_or(not_implemented);
                 f.body = crate::func::FuncBody::Builtin(h);
             }
+            // a variadic by-reference parameter is always ZPP's `*`/`+`
+            // packing, which does not warn about a literal
+            for p in &mut f.params {
+                if p.variadic && p.by_ref {
+                    p.prefer_ref = true;
+                }
+            }
             f.line_start = 0;
             f.line_end = 0;
             Rc::new(f)
