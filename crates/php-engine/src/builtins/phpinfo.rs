@@ -477,6 +477,42 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
                 vm.ext.pgsql.num_persistent.to_string()
             ],
             ["Active Links", vm.ext.pgsql.num_links.to_string()]
+    // PHP_MINFO_FUNCTION(mysqli): the sections interleave, mysqli before
+    // mysqlnd, matching `module_registry` order
+    section!(
+        "mysqli",
+        [
+            ["MysqlI Support", "enabled"],
+            [
+                "Client API library version",
+                format!("mysqlnd {PHP_VERSION}")
+            ],
+            ["Active Persistent Links", "0"],
+            ["Inactive Persistent Links", "0"],
+            ["Active Links", "0"]
+        ]
+    );
+    section!(
+        "mysqlnd",
+        [
+            ["mysqlnd", "enabled"],
+            ["Version", format!("mysqlnd {PHP_VERSION}")],
+            ["Compression", "supported"],
+            ["core SSL", "supported"],
+            ["extended SSL", "supported"],
+            ["Command buffer size", "4096"],
+            ["Read buffer size", "32768"],
+            ["Read timeout", "86400"],
+            ["Collecting statistics", "Yes"],
+            ["Collecting memory statistics", "No"],
+            ["Tracing", "n/a"],
+            [
+                "Loaded plugins",
+                "mysqlnd,debug_trace,auth_plugin_mysql_native_password,\
+auth_plugin_mysql_clear_password,auth_plugin_caching_sha2_password,\
+auth_plugin_sha256_password"
+            ],
+            ["API Extensions", "mysqli,pdo_mysql"]
         ]
     );
     section!("posix", [["POSIX support", "enabled"]]);

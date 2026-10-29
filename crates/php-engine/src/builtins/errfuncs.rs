@@ -2403,6 +2403,9 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"pdo_dblib"
             | b"pdo_pgsql"
             | b"pgsql"
+            | b"pdo_mysql"
+            | b"mysqli"
+            | b"mysqlnd"
     ))
 }
 
@@ -2436,6 +2439,12 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "gettext",
             "gd",
             "pgsql",
+            "pdo_dblib",
+            "pdo_mysql",
+            "pdo_pgsql",
+            "pdo_sqlite",
+            "mysqli",
+            "mysqlnd",
         ]
         .iter()
         .map(|s| Zval::from(*s))
