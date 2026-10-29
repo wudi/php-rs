@@ -351,6 +351,11 @@ fn main() {
     if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
         println!("cargo:rustc-link-lib=resolv");
     }
+    // ext/gettext is libintl itself, the same dylib the reference PHP links
+    // (`otool -L /opt/homebrew/bin/php | grep intl`). macOS has no system
+    // libintl, so Homebrew's copy is the only one that can match.
+    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gettext/lib");
+    println!("cargo:rustc-link-lib=intl");
     let dir = Path::new("stubs");
     println!("cargo:rerun-if-changed=stubs");
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();

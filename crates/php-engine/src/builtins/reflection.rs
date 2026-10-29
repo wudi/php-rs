@@ -5278,7 +5278,7 @@ fn module_version(m: &str) -> Option<&'static str> {
     match m {
         "Core" | "standard" | "Reflection" | "SPL" | "date" | "pcre" | "json" | "mbstring"
         | "iconv" | "hash" | "random" | "curl" | "sockets" | "filter" | "ctype" | "tokenizer"
-        | "uri" | "session" | "bz2" | "pcntl" | "sqlite3" | "fileinfo" => {
+        | "uri" | "session" | "bz2" | "pcntl" | "sqlite3" | "fileinfo" | "gettext" => {
             Some(super::constants::PHP_VERSION)
         }
         "zip" => Some(super::zip::VERSION),

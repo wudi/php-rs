@@ -25,6 +25,7 @@ pub mod filter;
 pub mod filters;
 pub mod fs;
 pub mod funcs;
+pub mod gettext;
 pub mod gmp;
 pub mod hash;
 pub mod hashext;
@@ -380,6 +381,7 @@ pub fn register(vm: &mut Vm) {
         sockext::FUNCS,
         csv::FUNCS,
         fs::FUNCS,
+        gettext::FUNCS,
         http::FUNCS,
         curl::FUNCS,
         zlib::FUNCS,
@@ -606,6 +608,9 @@ pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
         {
             true
         }
+        // ext/gettext's bindtextdomain parses both arguments with
+        // Z_PARAM_PATH_STR(_OR_NULL) (gettext.c:169, GH-17400)
+        1 | 2 if name.eq_ignore_ascii_case(b"bindtextdomain") => true,
         _ => false,
     }
 }
