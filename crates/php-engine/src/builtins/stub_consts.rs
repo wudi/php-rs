@@ -2226,6 +2226,17 @@ pub static CLASS_CONSTANTS: &[(&str, &str, ConstVal)] = &[
     ("pdo", "PARAM_INPUT_OUTPUT", ConstVal::Int(2147483648)),
     ("pdo", "PARAM_STR_CHAR", ConstVal::Int(536870912)),
     ("pdo", "PARAM_STR_NATL", ConstVal::Int(1073741824)),
+    ("pdo\\dblib", "ATTR_CONNECTION_TIMEOUT", ConstVal::Int(1000)),
+    ("pdo\\dblib", "ATTR_DATETIME_CONVERT", ConstVal::Int(1006)),
+    ("pdo\\dblib", "ATTR_QUERY_TIMEOUT", ConstVal::Int(1001)),
+    ("pdo\\dblib", "ATTR_SKIP_EMPTY_ROWSETS", ConstVal::Int(1005)),
+    (
+        "pdo\\dblib",
+        "ATTR_STRINGIFY_UNIQUEIDENTIFIER",
+        ConstVal::Int(1002),
+    ),
+    ("pdo\\dblib", "ATTR_TDS_VERSION", ConstVal::Int(1004)),
+    ("pdo\\dblib", "ATTR_VERSION", ConstVal::Int(1003)),
     ("pdo\\sqlite", "ATTR_BUSY_STATEMENT", ConstVal::Int(1003)),
     ("pdo\\sqlite", "ATTR_EXPLAIN_STATEMENT", ConstVal::Int(1004)),
     (

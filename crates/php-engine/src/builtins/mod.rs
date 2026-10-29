@@ -51,6 +51,7 @@ pub mod parse_error;
 pub mod pcntl;
 pub mod pcre;
 pub mod pdo;
+pub mod pdo_dblib;
 pub mod pdo_sqlite;
 pub mod phonetic;
 pub mod posix;

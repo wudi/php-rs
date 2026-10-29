@@ -215,6 +215,27 @@ class PDO
     /** @tentative-return-type */
     public function setAttribute(int $attribute, mixed $value): bool {}
 
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Dblib::ATTR_CONNECTION_TIMEOUT instead')]
+    public const int DBLIB_ATTR_CONNECTION_TIMEOUT = 1000;
+
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Dblib::ATTR_QUERY_TIMEOUT instead')]
+    public const int DBLIB_ATTR_QUERY_TIMEOUT = 1001;
+
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Dblib::ATTR_STRINGIFY_UNIQUEIDENTIFIER instead')]
+    public const int DBLIB_ATTR_STRINGIFY_UNIQUEIDENTIFIER = 1002;
+
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Dblib::ATTR_VERSION instead')]
+    public const int DBLIB_ATTR_VERSION = 1003;
+
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Dblib::ATTR_TDS_VERSION instead')]
+    public const int DBLIB_ATTR_TDS_VERSION = 1004;
+
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Dblib::ATTR_SKIP_EMPTY_ROWSETS instead')]
+    public const int DBLIB_ATTR_SKIP_EMPTY_ROWSETS = 1005;
+
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Dblib::ATTR_DATETIME_CONVERT instead')]
+    public const int DBLIB_ATTR_DATETIME_CONVERT = 1006;
+
     #[\Deprecated(since: '8.5', message: 'use Pdo\Sqlite::ATTR_OPEN_FLAGS instead')]
     public const int SQLITE_ATTR_OPEN_FLAGS = 1000;
 

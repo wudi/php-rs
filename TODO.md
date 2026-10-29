@@ -48,11 +48,13 @@ for more than one extension.
    `Pdo\Sqlite` over a `PdoDriver`+`PdoStmt` boundary that `pdo_sqlite` implements on the
    existing sqlite handle, so pdo_mysql and pdo_pgsql are thin drivers, not new ports.
    Measured on `ext/pdo/tests` + `ext/pdo_sqlite/tests`: 86 passed / 2 failed / 130
-   skipped / 3 stale. Open, in order of user-visible impact:
-   - `PDO::getAvailableDrivers()` is `["sqlite"]`; the reference lists
-     `dblib,mysql,odbc,pgsql,sqlite`, and the `DBLIB_ATTR_*`/`MYSQL_ATTR_*`/`ODBC_*`/
-     `PGSQL_ATTR_*` constants those drivers register on `PDO` are therefore absent. Do not
-     fake them: implement the driver (P1 `pgsql`, P2 `mysqli`) and the constants follow.
+   skipped / 3 stale. `ext/pdo_dblib/tests`: 31 passed / 0 failed / 2 skipped / 0
+   stale. Open, in order of user-visible impact:
+   - `PDO::getAvailableDrivers()` is `["dblib","sqlite"]`; the reference lists
+     `dblib,mysql,odbc,pgsql,sqlite`, and the `MYSQL_ATTR_*`/`ODBC_*`/
+     `PGSQL_ATTR_*` constants those drivers register on `PDO` are therefore absent
+     (`DBLIB_ATTR_*` landed with pdo_dblib). Do not fake them: implement the
+     driver (P1 `pgsql`, P2 `mysqli`) and the constants follow.
    - `PDO::ATTR_PERSISTENT` is accepted and ignored — no connection pooling.
    - no `Pdo\Pgsql` class, which is why `subclasses/gh_16131.phpt` and
      `pdosqlite_005.phpt` fail rather than skip.

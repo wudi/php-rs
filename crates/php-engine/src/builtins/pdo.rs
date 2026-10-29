@@ -75,6 +75,7 @@ pub mod attr {
     pub const STRINGIFY_FETCHES: i64 = 17;
     pub const DEFAULT_FETCH_MODE: i64 = 19;
     pub const EMULATE_PREPARES: i64 = 20;
+    pub const DEFAULT_STR_PARAM: i64 = 21;
     pub const DRIVER_SPECIFIC: i64 = 1000;
 }
 
@@ -131,7 +132,31 @@ pub trait PdoDriver {
     fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
     /// `fetch_err`: (native code, message) when the last operation failed.
     fn fetch_err(&self) -> Option<(i64, Vec<u8>)>;
+    /// `supports_placeholders`: drivers that leave it NONE have their query
+    /// rewritten here (`pdo_parse_params`), which is what `ATTR_EMULATE_PREPARES`
+    /// reports.
+    fn placeholder_mode(&self) -> i64 {
+        placeholder::BOTH
+    }
+    /// `fetch_err`'s array form (`dblib_fetch_error` appends up to five items).
+    /// Returns false when there is nothing to report.
+    fn fill_error_info(&self, _st: Option<&Stmt>, info: &mut ZArray) -> bool {
+        let Some((code, msg)) = self.fetch_err() else {
+            return false;
+        };
+        info.push(Zval::Long(code));
+        info.push(Zval::Str(ZStr::new(msg)));
+        true
+    }
     fn as_any(&self) -> &dyn Any;
+}
+
+/// `PDO_PLACEHOLDER_*` (php_pdo_driver.h).
+pub mod placeholder {
+    pub const NONE: i64 = 0;
+    pub const NAMED: i64 = 1;
+    pub const POSITIONAL: i64 = 2;
+    pub const BOTH: i64 = NAMED | POSITIONAL;
 }
 
 /// `pdo_stmt_methods`: one prepared statement.
@@ -141,12 +166,33 @@ pub trait PdoStmt {
     fn fetch(&self, vm: &mut Vm, st: &Stmt) -> Option<Vec<Zval>>;
     /// `describer` for column `col`: its name.
     fn describe(&self, col: usize) -> Option<ZStr>;
+    /// `pdo_column_data.maxlen`, reported as `getColumnMeta()["len"]`.
+    fn describe_maxlen(&self, _col: usize) -> i64 {
+        -1
+    }
     fn column_count(&self) -> i64;
     fn row_count(&self) -> i64;
     fn close_cursor(&self);
     fn column_meta(&self, vm: &mut Vm, st: &Stmt, col: usize) -> Option<ZArray>;
+    /// `next_rowset` is registered: `nextRowset()` is supported.
+    fn has_next_rowset(&self) -> bool {
+        false
+    }
+    /// `pdo_stmt_do_next_rowset`: advance to the next result set.
+    fn next_rowset(&self, _vm: &mut Vm, _st: &Stmt) -> bool {
+        false
+    }
     fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
     fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
+    /// `methods->get_attribute`/`set_attribute`: a driver with neither answers
+    /// only the generic attributes, and reports its own message.
+    fn has_attribute_methods(&self) -> bool {
+        true
+    }
+    /// Downcast hook for per-driver state (used by multi-statement drivers).
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
 }
 
 // ---- per-connection state ----------------------------------------------------
@@ -304,7 +350,7 @@ impl Stmt {
         c.extend_from_slice(ERR_NONE);
     }
 
-    fn driver(&self) -> Option<Rc<dyn PdoStmt>> {
+    pub(crate) fn driver(&self) -> Option<Rc<dyn PdoStmt>> {
         self.driver.borrow().clone()
     }
 }
@@ -463,18 +509,26 @@ pub fn handle_error(vm: &mut Vm, db: &Rc<Db>, st: Option<&Rc<Stmt>>) {
         None => db.error_code.borrow().clone(),
     };
     let desc = sqlstate_desc(&code).unwrap_or("<<Unknown error>>");
-    let fetched = db.driver().and_then(|d| d.fetch_err());
+    let fetched = db.driver();
     let mut info = ZArray::new();
     info.push(Zval::Str(ZStr::from_slice(&code)));
     let mut native_code = 0;
     let mut supp: Option<Vec<u8>> = None;
-    if let Some((errcode, msg)) = fetched {
-        native_code = errcode;
-        supp = Some(msg);
-    }
-    if native_code != 0 || supp.is_some() {
-        info.push(Zval::Long(native_code));
-        info.push(Zval::Str(ZStr::from_slice(supp.as_deref().unwrap_or(b""))));
+    if let Some(d) = &fetched {
+        let mut extra = ZArray::new();
+        if d.fill_error_info(st.as_deref().map(|s| &**s), &mut extra) {
+            // `add_next_index_*` from fetch_err: the native code and message
+            // come first, then whatever else the driver appends
+            if let Some(v) = extra.get_int(0) {
+                native_code = crate::vm::ops::to_long(&v.deref());
+            }
+            if let Some(Zval::Str(s)) = extra.get_int(1) {
+                supp = Some(s.as_bytes().to_vec());
+            }
+            for (_, v) in extra.iter() {
+                info.push(v.clone());
+            }
+        }
     }
     let state = String::from_utf8_lossy(&code);
     let message = match (&supp, native_code) {
@@ -620,7 +674,8 @@ fn attr_lval(options: Option<&ZArray>, idx: i64, def: i64) -> i64 {
     }
 }
 
-/// `create_driver_specific_pdo_object` for the sqlite-only build.
+/// `create_driver_specific_pdo_object`. `driver_name` is one the registry in
+/// `construct_driver` accepted, so its specific class always resolves.
 fn create_driver_specific(
     vm: &mut Vm,
     driver_name: &str,
@@ -628,61 +683,61 @@ fn create_driver_specific(
     creating: bool,
 ) -> Option<Rc<ClassEntry>> {
     let pdo = vm.find_class_noload(b"pdo")?;
-    let specific: Option<Rc<ClassEntry>> = if driver_name == "sqlite" {
-        vm.find_class_noload(b"pdo\\sqlite")
+    let specific: Option<Rc<ClassEntry>> = match driver_name {
+        "sqlite" => vm.find_class_noload(b"pdo\\sqlite"),
+        "dblib" => vm.find_class_noload(b"pdo\\dblib"),
+        _ => None,
+    };
+    // `ce_based_on_called_object`: the called scope, when it is one of the
+    // driver-specific classes (any driver, not just the DSN's).
+    let called_specific = if Rc::ptr_eq(called, &pdo) {
+        None
     } else {
+        [b"pdo\\sqlite".as_slice(), b"pdo\\dblib".as_slice()]
+            .iter()
+            .filter_map(|lc| vm.find_class_noload(lc))
+            .find(|ce| called.instance_of(ce))
+            .map(|_| called.clone())
+    };
+    let method = if creating { "connect" } else { "__construct" };
+    let is_pdo = Rc::ptr_eq(called, &pdo);
+    let wrong_driver = |vm: &mut Vm| -> Option<Rc<ClassEntry>> {
+        let msg = format!(
+            "{}::{method}() cannot be used for connecting to the \"{driver_name}\" driver, either call {}::{method}() or PDO::{method}() instead",
+            called.name.to_string_lossy(),
+            specific
+                .as_ref()
+                .map(|s| s.name.to_string_lossy())
+                .unwrap_or_default()
+        );
+        let ex = vm.new_exception(b"PDOException", msg.as_bytes(), 0);
+        vm.throw(ex);
         None
     };
-    // a driver-specific class in the called scope chain
-    let from_called = specific
-        .as_ref()
-        .filter(|ce| called.instance_of(ce))
-        .map(|_| called.clone());
-    let method = if creating { "connect" } else { "__construct" };
-    let is_pdo = Rc::ptr_eq(called, &pdo) || called.lcname.as_bytes() == b"pdo";
-    if let Some(cc) = from_called {
-        match &specific {
-            Some(sp) if sp.instance_of(sp) => {
-                let _ = sp;
-                return Some(cc);
-            }
-            _ => {
-                let msg = if specific.is_none() {
-                    format!(
-                        "{}::{method}() cannot be used for connecting to an unknown driver, call PDO::{method}() instead",
-                        cc.name.to_string_lossy()
-                    )
-                } else {
-                    let sp = specific.as_ref().unwrap();
-                    format!(
-                        "{}::{method}() cannot be used for connecting to the \"{driver_name}\" driver, either call {}::{method}() or PDO::{method}() instead",
-                        cc.name.to_string_lossy(),
-                        sp.name.to_string_lossy()
-                    )
-                };
-                let ex = vm.new_exception(b"PDOException", msg.as_bytes(), 0);
-                vm.throw(ex);
-                return None;
-            }
+    if let Some(cc) = called_specific {
+        let Some(sp) = specific.as_ref() else {
+            return wrong_driver(vm);
+        };
+        if !cc.instance_of(sp) {
+            return wrong_driver(vm);
         }
+        // a driver-specific implementation is instantiated as the called class
+        return if creating {
+            Some(cc)
+        } else {
+            Some(called.clone())
+        };
     }
-    // non-driver-specific PDO subclass: legacy behaviour for the constructor
+    // a non-driver-specific PDO subclass: legacy constructor behaviour
     if !is_pdo && !creating {
         return Some(called.clone());
     }
-    if let Some(sp) = specific {
+    if let Some(sp) = specific.as_ref() {
         if !is_pdo {
-            let msg = format!(
-                "{}::{method}() cannot be used for connecting to the \"{driver_name}\" driver, either call {}::{method}() or PDO::{method}() instead",
-                called.name.to_string_lossy(),
-                sp.name.to_string_lossy()
-            );
-            let ex = vm.new_exception(b"PDOException", msg.as_bytes(), 0);
-            vm.throw(ex);
-            return None;
+            return wrong_driver(vm);
         }
         if creating {
-            return Some(sp);
+            return Some(sp.clone());
         }
     }
     Some(called.clone())
@@ -759,11 +814,17 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
         }
     }
     let driver_name = String::from_utf8_lossy(&data_source[..colon]).to_string();
-    if driver_name != "sqlite" {
-        let ex = vm.new_exception(b"PDOException", b"could not find driver", 0);
-        vm.throw(ex);
-        return None;
-    }
+    type OpenFn =
+        fn(&mut Vm, &Rc<Db>, &[u8], &Option<Vec<u8>>, &Option<Vec<u8>>, Option<&ZArray>) -> bool;
+    let open: OpenFn = match driver_name.as_str() {
+        "sqlite" => super::pdo_sqlite::open,
+        "dblib" => super::pdo_dblib::open,
+        _ => {
+            let ex = vm.new_exception(b"PDOException", b"could not find driver", 0);
+            vm.throw(ex);
+            return None;
+        }
+    };
     let ce = create_driver_specific(vm, &driver_name, &called, creating)?;
     if vm.exception.is_some() {
         return None;
@@ -805,7 +866,7 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
     let old_mode = db.error_mode.get();
     // a constructor error is thrown even in ERRMODE_WARNING
     db.error_mode.set(errmode::EXCEPTION);
-    let ok = super::pdo_sqlite::open(vm, &db, &source, &username, &password, options.as_ref());
+    let ok = open(vm, &db, &source, &username, &password, options.as_ref());
     db.error_mode.set(old_mode);
     if !ok {
         return None;
@@ -936,6 +997,13 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
             let Some(l) = long_param(vm, value, argno) else {
                 return false;
             };
+            if !(nulls::NATURAL..=nulls::TO_STRING).contains(&l) {
+                vm.arg_value_error(
+                    argno,
+                    "PDO::ATTR_ORACLE_NULLS must be one of the PDO::NULL_* constants",
+                );
+                return false;
+            }
             db.oracle_nulls.set(l);
             true
         }
@@ -1545,9 +1613,11 @@ fn error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     a.push(Zval::Str(ZStr::from_slice(&code)));
     if code.as_slice() != ERR_NONE {
         if let Some(d) = db.driver() {
-            if let Some((errcode, msg)) = d.fetch_err() {
-                a.push(Zval::Long(errcode));
-                a.push(Zval::Str(ZStr::new(msg)));
+            let mut info = ZArray::new();
+            if d.fill_error_info(query_stmt.as_ref().and_then(stmt_of).as_deref(), &mut info) {
+                for (_, v) in info.iter() {
+                    a.push(v.clone());
+                }
             }
         }
     }
@@ -1560,6 +1630,8 @@ fn error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 fn get_available_drivers(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let _ = vm;
     let mut a = ZArray::new();
+    // registration order: the modules are loaded dblib, mysql, odbc, pgsql, sqlite
+    a.push(Zval::from("dblib"));
     a.push(Zval::from("sqlite"));
     Zval::arr(a)
 }
@@ -1570,8 +1642,278 @@ fn pdo_drivers(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- PDOStatement -------------------------------------------------------------
 
-/// `pdo_stmt_describe_columns`: fill names, apply ATTR_CASE, map named bound
-/// columns to their index.
+// ---- emulated prepares (ext/pdo/pdo_sql_parser.re) ---------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScanTok {
+    Text,
+    Bind,
+    BindPos,
+}
+
+/// One placeholder found by `default_scanner`.
+struct Placeholder {
+    pos: usize,
+    len: usize,
+    bindno: i64,
+    quoted: Option<Vec<u8>>,
+}
+
+fn is_alnum_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+/// `SPECIALS = [:?"'/-]`
+fn is_special(b: u8) -> bool {
+    matches!(b, b':' | b'?' | b'"' | b'\'' | b'/' | b'-')
+}
+
+/// The re2c rules of `default_scanner`, applying longest-match with the
+/// declaration order breaking ties.
+fn next_token(s: &[u8], i: usize) -> (usize, ScanTok) {
+    let n = s.len();
+    let mut best = (0usize, 0u8, ScanTok::Text);
+    let mut offer = |len: usize, prio: u8, tok: ScanTok| {
+        if len > 0 && (len > best.0 || (len == best.0 && prio < best.1)) {
+            best = (len, prio, tok);
+        }
+    };
+    // 1/2: quoted strings, where a doubled quote escapes itself
+    if s[i] == b'"' || s[i] == b'\'' {
+        let q = s[i];
+        let prio = if q == b'"' { 1 } else { 2 };
+        let mut j = i + 1;
+        while j < n {
+            if s[j] == q {
+                if j + 1 < n && s[j + 1] == q {
+                    j += 2;
+                    continue;
+                }
+                offer(j + 1 - i, prio, ScanTok::Text);
+                break;
+            }
+            j += 1;
+        }
+    }
+    // 3: MULTICHAR
+    if s[i] == b':' || s[i] == b'?' {
+        let mut j = i;
+        while j < n && s[j] == s[i] {
+            j += 1;
+        }
+        if j - i >= 2 {
+            offer(j - i, 3, ScanTok::Text);
+        }
+    }
+    // 4: BINDCHR
+    if s[i] == b':' && i + 1 < n && (is_alnum_byte(s[i + 1]) || s[i + 1] == b'_') {
+        let mut j = i + 1;
+        while j < n && (is_alnum_byte(s[j]) || s[j] == b'_') {
+            j += 1;
+        }
+        offer(j - i, 4, ScanTok::Bind);
+    }
+    // 5: QUESTION
+    if s[i] == b'?' {
+        offer(1, 5, ScanTok::BindPos);
+    }
+    // 6: SPECIALS (`.`, as in the re2c rule, also skips a lone special)
+    if is_special(s[i]) {
+        offer(1, 6, ScanTok::Text);
+    }
+    // 7: COMMENTS
+    if s[i] == b'/' && i + 1 < n && s[i + 1] == b'*' {
+        if let Some(off) = s[i + 2..].windows(2).position(|w| w == b"*/") {
+            offer(i + 2 + off + 2 - i, 7, ScanTok::Text);
+        }
+    }
+    if s[i] == b'-' && i + 1 < n && s[i + 1] == b'-' {
+        let j = s[i..].iter().position(|&c| c == b'\n').map_or(n, |p| i + p);
+        offer(j - i, 7, ScanTok::Text);
+    }
+    // 8: (ANYNOEOF\SPECIALS)+
+    if !is_special(s[i]) {
+        let mut j = i;
+        while j < n && !is_special(s[j]) {
+            j += 1;
+        }
+        offer(j - i, 8, ScanTok::Text);
+    }
+    (best.0.max(1), best.2)
+}
+
+/// Phase 1 of `pdo_parse_params`: the placeholders in `query` and the
+/// `PDO_PLACEHOLDER_*` kinds they use.
+fn scan_placeholders(query: &[u8]) -> (Vec<Placeholder>, i64) {
+    let mut placeholders: Vec<Placeholder> = Vec::new();
+    let mut query_type = 0i64;
+    let mut i = 0;
+    while i < query.len() {
+        let start = i;
+        let (len, tok) = next_token(query, i);
+        i += len;
+        match tok {
+            ScanTok::Bind => {
+                // `foo:bar` in a `::`-style construct is not a parameter
+                if start > 0 && is_alnum_byte(query[start - 1]) {
+                    continue;
+                }
+                query_type |= placeholder::NAMED;
+            }
+            ScanTok::BindPos => query_type |= placeholder::POSITIONAL,
+            ScanTok::Text => continue,
+        }
+        placeholders.push(Placeholder {
+            pos: start,
+            len,
+            bindno: placeholders.len() as i64,
+            quoted: None,
+        });
+    }
+    (placeholders, query_type)
+}
+
+/// `pdo_parse_params` for a driver with `PDO_PLACEHOLDER_NONE` and a quoter.
+/// `Ok(None)` means nothing changed (`active_query_string` stays a copy of the
+/// query); `Err(())` means the error was already reported.
+fn parse_params(
+    vm: &mut Vm,
+    st: &Rc<Stmt>,
+    d: &Rc<dyn PdoDriver>,
+    query: &[u8],
+) -> Result<Option<Vec<u8>>, ()> {
+    let (mut placeholders, query_type) = scan_placeholders(query);
+    let bindno = placeholders.len() as i64;
+    if query_type == placeholder::NAMED | placeholder::POSITIONAL {
+        raise_impl_error(
+            &st.db,
+            Some(st),
+            b"HY093",
+            Some("mixed named and positional parameters"),
+        );
+        return Err(());
+    }
+    let params = st.params.borrow().clone();
+    if bindno != params.len() as i64 {
+        // a named parameter bound once and used several times is fine as long
+        // as every occurrence has a binding
+        let all_bound = query_type != placeholder::POSITIONAL
+            && bindno > params.len() as i64
+            && placeholders.iter().all(|p| {
+                params
+                    .iter()
+                    .any(|b| b.name.as_deref() == Some(&query[p.pos..p.pos + p.len]))
+            });
+        if !all_bound {
+            raise_impl_error(
+                &st.db,
+                Some(st),
+                b"HY093",
+                Some("number of bound variables does not match number of tokens"),
+            );
+            return Err(());
+        }
+    }
+    if placeholders.is_empty() {
+        return Ok(None);
+    }
+    let mut total = query.len();
+    for p in placeholders.iter_mut() {
+        let param = if query_type == placeholder::POSITIONAL {
+            params.iter().find(|b| b.paramno == p.bindno)
+        } else {
+            params
+                .iter()
+                .find(|b| b.name.as_deref() == Some(&query[p.pos..p.pos + p.len]))
+        };
+        let Some(param) = param else {
+            raise_impl_error(
+                &st.db,
+                Some(st),
+                b"HY093",
+                Some("parameter was not defined"),
+            );
+            return Err(());
+        };
+        let value = match &param.value {
+            Zval::Ref(r) => r.get(),
+            v => v.clone(),
+        };
+        let is_lob_stream =
+            param.param_type & 0xff == param::LOB && matches!(value, Zval::Resource(_));
+        let quoted = if is_lob_stream {
+            let Zval::Resource(res) = &value else {
+                unreachable!()
+            };
+            let Some(mut stream) = crate::resource::stream_of_resource(vm, res) else {
+                raise_impl_error(
+                    &st.db,
+                    Some(st),
+                    b"HY105",
+                    Some("Expected a stream resource"),
+                );
+                return Err(());
+            };
+            let mut buf = Vec::new();
+            while let Some(chunk) = stream.read_some(8192, vm) {
+                if chunk.is_empty() {
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            drop(stream);
+            d.quote(vm, &buf, param.param_type)
+        } else {
+            let ty = if value.is_null() {
+                param::NULL
+            } else {
+                param.param_type
+            };
+            match ty {
+                param::BOOL => Some(if crate::vm::ops::truthy(&value) {
+                    b"1".to_vec()
+                } else {
+                    b"0".to_vec()
+                }),
+                param::INT => Some(crate::vm::ops::long_to_bytes(crate::vm::ops::to_long(
+                    &value,
+                ))),
+                param::NULL => Some(b"NULL".to_vec()),
+                _ => {
+                    let Some(buf) = vm.to_zstr(&value) else {
+                        return Err(());
+                    };
+                    d.quote(vm, buf.as_bytes(), param.param_type)
+                }
+            }
+        };
+        let Some(q) = quoted else {
+            // the quoter reported through the connection's error code
+            let code = st.db.error_code.borrow().clone();
+            let mut c = st.error_code.borrow_mut();
+            c.clear();
+            c.extend_from_slice(&code);
+            return Err(());
+        };
+        total += q.len();
+        p.quoted = Some(q);
+    }
+    let mut out = Vec::with_capacity(total);
+    let mut ptr = 0;
+    for p in &placeholders {
+        out.extend_from_slice(&query[ptr..p.pos]);
+        match &p.quoted {
+            Some(q) => out.extend_from_slice(q),
+            None => out.extend_from_slice(&query[p.pos..p.pos + p.len]),
+        }
+        ptr = p.pos + p.len;
+    }
+    out.extend_from_slice(&query[ptr..]);
+    Ok(Some(out))
+}
+
+/// `describe_columns` succeeds even for a statement whose result set has no
+/// columns (0 iterations).
 fn describe_columns(vm: &mut Vm, st: &Rc<Stmt>) -> bool {
     let Some(d) = st.driver() else {
         return false;
@@ -2322,9 +2664,11 @@ fn stmt_error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     a.push(Zval::Str(ZStr::from_slice(&code)));
     if code.as_slice() != ERR_NONE {
         if let Some(d) = st.db.driver() {
-            if let Some((errcode, msg)) = d.fetch_err() {
-                a.push(Zval::Long(errcode));
-                a.push(Zval::Str(ZStr::new(msg)));
+            let mut info = ZArray::new();
+            if d.fill_error_info(Some(&st), &mut info) {
+                for (_, v) in info.iter() {
+                    a.push(v.clone());
+                }
             }
         }
     }
@@ -2341,10 +2685,19 @@ fn stmt_set_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let attrno = crate::vm::ops::to_long(&arg(args, 0).deref());
     let value = arg(args, 1);
-    st.clear_err();
     let Some(d) = st.driver() else {
         return Zval::Bool(false);
     };
+    if !d.has_attribute_methods() {
+        raise_impl_error(
+            &st.db,
+            Some(&st),
+            b"IM001",
+            Some("This driver doesn't support setting attributes"),
+        );
+        return Zval::Bool(false);
+    }
+    st.clear_err();
     if d.set_attribute(vm, attrno, &value) {
         return Zval::Bool(true);
     }
@@ -2364,13 +2717,37 @@ fn stmt_get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let attrno = crate::vm::ops::to_long(&arg(args, 0).deref());
-    if attrno == attr::EMULATE_PREPARES {
-        return Zval::Bool(false);
-    }
     let Some(d) = st.driver() else {
         return Zval::Null;
     };
+    // `generic_stmt_attr_get`
+    let generic = |attrno: i64| -> Option<Zval> {
+        if attrno == attr::EMULATE_PREPARES {
+            return Some(Zval::Bool(
+                st.db
+                    .driver()
+                    .is_some_and(|d| d.placeholder_mode() == placeholder::NONE),
+            ));
+        }
+        None
+    };
+    if !d.has_attribute_methods() {
+        if let Some(v) = generic(attrno) {
+            return v;
+        }
+        raise_impl_error(
+            &st.db,
+            Some(&st),
+            b"IM001",
+            Some("This driver doesn't support getting attributes"),
+        );
+        return Zval::Bool(false);
+    }
+    st.clear_err();
     if let Some(v) = d.get_attribute(vm, attrno) {
+        return v;
+    }
+    if let Some(v) = generic(attrno) {
         return v;
     }
     raise_impl_error(
@@ -2398,13 +2775,19 @@ fn get_column_meta(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     st.clear_err();
     let Some(mut meta) = d.column_meta(vm, &st, colno as usize) else {
-        // the sqlite driver has the method: FAILURE is a plain false
+        // the driver's get_column_meta returns FAILURE: a plain false
         handle_stmt_err(vm, &st);
         return Zval::Bool(false);
     };
+    if st.columns.borrow().is_empty() || colno >= st.column_count.get() {
+        raise_impl_error(&st.db, Some(&st), b"07009", Some("invalid column index"));
+        handle_stmt_err(vm, &st);
+        return Zval::Bool(false);
+    }
     let name = column_name(&st, colno as usize);
+    let len = d.describe_maxlen(colno as usize);
     meta.set(Key::from("name"), Zval::Str(name));
-    meta.set(Key::from("len"), Zval::Long(-1));
+    meta.set(Key::from("len"), Zval::Long(len));
     meta.set(Key::from("precision"), Zval::Long(0));
     Zval::arr(meta)
 }
@@ -2414,14 +2797,32 @@ fn next_rowset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
-    raise_impl_error(
-        &st.db,
-        Some(&st),
-        b"IM001",
-        Some("driver does not support multiple rowsets"),
-    );
-    handle_stmt_err(vm, &st);
-    Zval::Bool(false)
+    let Some(d) = st.driver() else {
+        return Zval::Bool(false);
+    };
+    if !d.has_next_rowset() {
+        raise_impl_error(
+            &st.db,
+            Some(&st),
+            b"IM001",
+            Some("driver does not support multiple rowsets"),
+        );
+        handle_stmt_err(vm, &st);
+        return Zval::Bool(false);
+    }
+    st.clear_err();
+    // `pdo_stmt_do_next_rowset`: reset the description, then advance
+    if !d.next_rowset(vm, &st) {
+        st.executed.set(false);
+        handle_stmt_err(vm, &st);
+        return Zval::Bool(false);
+    }
+    st.columns.borrow_mut().clear();
+    if !describe_columns(vm, &st) {
+        handle_stmt_err(vm, &st);
+        return Zval::Bool(false);
+    }
+    Zval::Bool(true)
 }
 
 fn close_cursor(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -2446,7 +2847,9 @@ fn debug_dump_params(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     out.extend_from_slice(format!("SQL: [{}] ", q.len()).as_bytes());
     out.extend_from_slice(&q);
     out.push(b'\n');
-    if let Some(a) = st.active_query.borrow().clone() {
+    if let Some(a) = st.active_query.borrow().clone()
+        && a != q
+    {
         out.extend_from_slice(format!("Sent SQL: [{}] ", a.len()).as_bytes());
         out.extend_from_slice(&a);
         out.push(b'\n');
@@ -2879,6 +3282,24 @@ fn execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(d) = st.driver() else {
         return Zval::Null;
     };
+    let driver = st.db.driver();
+    if driver
+        .as_ref()
+        .is_some_and(|d| d.placeholder_mode() == placeholder::NONE)
+    {
+        // `PDO_PLACEHOLDER_NONE`: expand and quote the bound values here.
+        // `active_query_string` is left set for debugDumpParams().
+        let query = st.query_string.borrow().clone();
+        st.active_query.borrow_mut().take();
+        match parse_params(vm, &st, driver.as_ref().unwrap(), &query) {
+            Ok(Some(q)) => *st.active_query.borrow_mut() = Some(q),
+            Ok(None) => *st.active_query.borrow_mut() = Some(query),
+            Err(()) => {
+                handle_stmt_err(vm, &st);
+                return Zval::Bool(false);
+            }
+        }
+    }
     let ok = d.execute(vm, &st);
     if ok {
         let mut ret = true;
@@ -3461,3 +3882,58 @@ pub static PDO_ROW: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bind tokens `default_scanner` finds, and the kinds they imply.
+    fn binds(q: &str) -> (Vec<String>, i64) {
+        let bytes = q.as_bytes();
+        let (mut out, mut kind) = (Vec::new(), 0i64);
+        let mut i = 0;
+        while i < bytes.len() {
+            let start = i;
+            let (len, tok) = next_token(bytes, i);
+            i += len;
+            match tok {
+                ScanTok::Bind if start > 0 && is_alnum_byte(bytes[start - 1]) => {}
+                ScanTok::Bind => {
+                    kind |= placeholder::NAMED;
+                    out.push(q[start..i].to_string());
+                }
+                ScanTok::BindPos => {
+                    kind |= placeholder::POSITIONAL;
+                    out.push(q[start..i].to_string());
+                }
+                ScanTok::Text => {}
+            }
+        }
+        (out, kind)
+    }
+
+    fn names(q: &str) -> Vec<String> {
+        binds(q).0
+    }
+
+    #[test]
+    fn scanner_finds_binds() {
+        assert_eq!(names("SELECT :value"), [":value"]);
+        assert_eq!(binds("SELECT :a, :b").1, placeholder::NAMED);
+        assert_eq!(binds("SELECT ?, ?").1, placeholder::POSITIONAL);
+        // quoted text, comments and doubled quotes hide a placeholder
+        assert!(names("SELECT ':no'").is_empty());
+        assert!(names("SELECT 'it''s :no'").is_empty());
+        assert!(names("SELECT /* :no */ 1").is_empty());
+        assert!(names("SELECT 1 -- ? trailing").is_empty());
+        // `::` and `??` are multichar text, not placeholders
+        assert!(names("a::b").is_empty());
+        assert!(names("a??b").is_empty());
+        // a colon inside a word keeps it text, as the `isalnum` lookback does
+        assert!(names("x1:a ").is_empty());
+        // a `/` starting no comment is one skipped special
+        assert_eq!(names("a / :b"), [":b"]);
+        // an unterminated block comment is two specials, so the bind survives
+        assert_eq!(names("/* :x"), [":x"]);
+    }
+}

@@ -47,6 +47,7 @@ fn module_of(path: &Path) -> String {
         Some("spl") => "SPL".into(),
         // ext/pdo_sqlite is its own module, not part of pdo
         _ if base.starts_with("ext_pdo_sqlite") => "pdo_sqlite".into(),
+        _ if base.starts_with("ext_pdo_dblib") => "pdo_dblib".into(),
         Some("pdo") => "PDO".into(),
         Some(m) => m.to_string(),
         None => "Core".into(),
@@ -671,4 +672,10 @@ fn main() {
 
     println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gd/lib");
     println!("cargo:rustc-link-lib=gd");
+
+    // ext/pdo_dblib is FreeTDS's DB-lib, the same dylib the reference PHP links
+    // (`otool -L /opt/homebrew/bin/php | grep sybdb`). No crate wrapper exists,
+    // so the declarations live in builtins/pdo_dblib.rs.
+    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/freetds/lib");
+    println!("cargo:rustc-link-lib=sybdb");
 }
