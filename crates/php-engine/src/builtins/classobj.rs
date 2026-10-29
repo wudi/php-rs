@@ -569,7 +569,14 @@ fn caller_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
 fn get_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if !has_arg(args, 0) {
         match caller_scope(vm) {
-            Some(s) => return Zval::Str(s.name.clone()),
+            Some(s) => {
+                // zend_builtin_functions.c:637: still allowed, but deprecated
+                vm.deprecated("Calling get_class() without arguments is deprecated");
+                if vm.exception.is_some() {
+                    return Zval::Null;
+                }
+                return Zval::Str(s.name.clone());
+            }
             None => {
                 vm.plain_error("get_class() without arguments must be called from within a class");
                 return Zval::Null;

@@ -669,7 +669,21 @@ impl Vm {
                 let loc = std::mem::replace(&mut w.loc, Loc::Stop);
                 let loc = match seg {
                     Seg::Dim(k) => self.step_dim_noref(loc, k, &mut w.keep),
-                    Seg::Obj(name) => self.step_obj_ref_target(fi, loc, &name, mode, &mut w.keep),
+                    Seg::Obj(name) => {
+                        // an `$a->p =& $r` target holds the property in the
+                        // path alone, so property_slot_for_ref's refusal never
+                        // runs; the assign stores into a value, not a slot
+                        let loc2 = self.step_obj_ref_target(fi, loc, &name, mode, &mut w.keep);
+                        if mode == FetchMode::RefAssign
+                            && self.exception.is_none()
+                            && !matches!(loc2, Loc::Ptr(_) | Loc::Err)
+                        {
+                            self.plain_error("Cannot assign by reference to overloaded object");
+                            Loc::Err
+                        } else {
+                            loc2
+                        }
+                    }
                 };
                 w.loc = loc;
                 w
