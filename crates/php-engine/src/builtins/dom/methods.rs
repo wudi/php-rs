@@ -2253,7 +2253,14 @@ pub fn list_get_iterator(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let it = vm.instantiate_raw(&ce);
-    it.native(|d: &mut nodelist::ListIterData| d.list = Some(o));
+    // the create hook installs the datetime state; replace it with the list's
+    it.extra.replace(crate::object::Extra::Native(Box::new(
+        nodelist::ListIterData {
+            list: Some(o),
+            index: 0,
+            _wrapper: Some(crate::object::IterHandle::take()),
+        },
+    )));
     Zval::Obj(it)
 }
 
