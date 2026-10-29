@@ -1106,6 +1106,12 @@ fn status_ok(need: Status, have: Status, quiet: bool, vm: &mut Vm) -> bool {
     false
 }
 
+/// The value a handler returns once it has thrown: the property is handled,
+/// so the engine must not fall through to its own typed-slot check.
+fn handled() -> Option<Zval> {
+    Some(Zval::Null)
+}
+
 fn link_prop(vm: &mut Vm, o: &ZObj, c: &Conn, name: &[u8], quiet: bool) -> Option<Zval> {
     match name {
         // link_client_version_read / link_client_info_read ignore the handle
@@ -1120,15 +1126,29 @@ fn link_prop(vm: &mut Vm, o: &ZObj, c: &Conn, name: &[u8], quiet: bool) -> Optio
         }
         _ => {}
     }
-    // MYSQLI_GET_MYSQL: every remaining property needs a live handle
+    // `MYSQLI_GET_MYSQL` expands to `CHECK_STATUS(statusval)` first, then the
+    // `MY_MYSQL->ptr` NULL check. `affected_rows` and friends need VALID, so
+    // an INITIALIZED-but-failed link reports "not allowed yet"; `errno` and
+    // `error` only need INITIALIZED and so reach the NULL-pointer branch.
+    let needs_valid = !matches!(name, b"errno" | b"error" | b"sqlstate");
+    if needs_valid && !status_ok(Status::Valid, c.status.get(), quiet, vm) {
+        return handled();
+    }
+    if c.status.get() == Status::Unknown {
+        if !quiet {
+            throw_closed(vm, o);
+        }
+        return handled();
+    }
+    if !status_ok(Status::Initialized, c.status.get(), quiet, vm) {
+        return handled();
+    }
+    // the MYSQL pointer is NULL: `mysqli_common_connect` failed
     if c.h().is_null() {
         if !quiet {
             throw_closed(vm, o);
         }
-        return None;
-    }
-    if !status_ok(Status::Initialized, c.status.get(), quiet, vm) {
-        return None;
+        return handled();
     }
     match name {
         b"errno" => Some(Zval::Long(c.err.borrow().code as i64)),
@@ -1137,69 +1157,68 @@ fn link_prop(vm: &mut Vm, o: &ZObj, c: &Conn, name: &[u8], quiet: bool) -> Optio
             let s = c.err.borrow().state.clone();
             if s.is_empty() { b"00000".to_vec() } else { s }
         })),
-        _ => {
-            if !status_ok(Status::Valid, c.status.get(), quiet, vm) {
-                return None;
+        _ => match name {
+            b"affected_rows" => Some(match c.affected_rows() {
+                -1 => Zval::Long(-1),
+                n => Zval::Long(n),
+            }),
+            b"error_list" => {
+                let mut a = ZArray::new();
+                for (code, state, msg) in &c.err.borrow().list {
+                    let mut e = ZArray::new();
+                    e.set(Key::from("errno"), Zval::Long(*code as i64));
+                    e.set(Key::from("sqlstate"), zstr(state));
+                    e.set(Key::from("error"), zstr(msg));
+                    a.push(Zval::arr(e));
+                }
+                Some(Zval::arr(a))
             }
-            match name {
-                b"affected_rows" => Some(match c.affected_rows() {
-                    -1 => Zval::Long(-1),
-                    n => Zval::Long(n),
-                }),
-                b"error_list" => {
-                    let mut a = ZArray::new();
-                    for (code, state, msg) in &c.err.borrow().list {
-                        let mut e = ZArray::new();
-                        e.set(Key::from("errno"), Zval::Long(*code as i64));
-                        e.set(Key::from("sqlstate"), zstr(state));
-                        e.set(Key::from("error"), zstr(msg));
-                        a.push(Zval::arr(e));
-                    }
-                    Some(Zval::arr(a))
-                }
-                b"field_count" => Some(Zval::Long(c.field_count())),
-                b"host_info" => Some(zstr(&c.host_info())),
-                b"info" => Some(match c.info_string() {
-                    Some(s) => zstr(&s),
-                    None => Zval::Null,
-                }),
-                b"insert_id" => Some(long_or_str(c.insert_id() as u64)),
-                b"server_info" => {
-                    let h = c.h();
-                    Some(zstr(&cstr_bytes(unsafe { ffi::mysql_get_server_info(h) })))
-                }
-                b"server_version" => {
-                    let h = c.h();
-                    Some(Zval::Long(
-                        (unsafe { ffi::mysql_get_server_version(h) }) as i64,
-                    ))
-                }
-                b"protocol_version" => {
-                    let h = c.h();
-                    Some(Zval::Long(
-                        (unsafe { ffi::pdo_mysql_shim_proto_info(h) }) as i64,
-                    ))
-                }
-                b"thread_id" => {
-                    let h = c.h();
-                    Some(Zval::Long((unsafe { ffi::mysql_thread_id(h) }) as i64))
-                }
-                b"warning_count" => Some(Zval::Long(c.warning_count())),
-                _ => None,
+            b"field_count" => Some(Zval::Long(c.field_count())),
+            b"host_info" => Some(zstr(&c.host_info())),
+            b"info" => Some(match c.info_string() {
+                Some(s) => zstr(&s),
+                None => Zval::Null,
+            }),
+            b"insert_id" => Some(long_or_str(c.insert_id() as u64)),
+            b"server_info" => {
+                let h = c.h();
+                Some(zstr(&cstr_bytes(unsafe { ffi::mysql_get_server_info(h) })))
             }
-        }
+            b"server_version" => {
+                let h = c.h();
+                Some(Zval::Long(
+                    (unsafe { ffi::mysql_get_server_version(h) }) as i64,
+                ))
+            }
+            b"protocol_version" => {
+                let h = c.h();
+                Some(Zval::Long(
+                    (unsafe { ffi::pdo_mysql_shim_proto_info(h) }) as i64,
+                ))
+            }
+            b"thread_id" => {
+                let h = c.h();
+                Some(Zval::Long((unsafe { ffi::mysql_thread_id(h) }) as i64))
+            }
+            b"warning_count" => Some(Zval::Long(c.warning_count())),
+            _ => None,
+        },
     }
 }
 
 fn result_prop(vm: &mut Vm, o: &ZObj, r: &ResState, name: &[u8], quiet: bool) -> Option<Zval> {
-    if r.res.get().is_null() {
+    // `MYSQLI_GET_RESULT`: a NULL `my_res->ptr` means the resource is gone;
+    // the properties whose handler is the CHECK_STATUS-only form (`lengths`,
+    // `type`) report "Property access is not allowed yet" instead
+    let closed = r.res.get().is_null() && r.from_stmt.borrow().is_none();
+    if closed && name != b"lengths" && name != b"type" {
         if !quiet {
             throw_closed(vm, o);
         }
-        return None;
+        return handled();
     }
     if !status_ok(Status::Valid, Status::Valid, quiet, vm) {
-        return None;
+        return handled();
     }
     match name {
         b"current_field" => {
@@ -1230,10 +1249,10 @@ fn stmt_prop(vm: &mut Vm, o: &ZObj, s: &StmtState, name: &[u8], quiet: bool) -> 
         if !quiet {
             throw_closed(vm, o);
         }
-        return None;
+        return handled();
     }
     if !status_ok(Status::Initialized, s.status.get(), quiet, vm) {
-        return None;
+        return handled();
     }
     match name {
         b"errno" => Some(Zval::Long(s.err.borrow().code as i64)),
@@ -1259,7 +1278,7 @@ fn stmt_prop(vm: &mut Vm, o: &ZObj, s: &StmtState, name: &[u8], quiet: bool) -> 
         }
         _ => {
             if !status_ok(Status::Valid, s.status.get(), quiet, vm) {
-                return None;
+                return handled();
             }
             let h = s.h();
             match name {
@@ -1290,7 +1309,7 @@ fn warning_prop(vm: &mut Vm, o: &ZObj, name: &[u8], quiet: bool) -> Option<Zval>
         if !quiet {
             throw_closed(vm, o);
         }
-        return None;
+        return handled();
     };
     match name {
         b"message" => Some(zstr(&w.message)),
@@ -1307,7 +1326,7 @@ fn driver_prop(vm: &mut Vm, name: &[u8], quiet: bool) -> Option<Zval> {
         b"report_mode" => Some(Zval::Long(report_mode())),
         b"driver_version" => {
             if quiet {
-                return None;
+                return handled();
             }
             vm.deprecated("The driver_version property is deprecated");
             Some(Zval::Long(MYSQLI_VERSION_ID))
@@ -1750,6 +1769,8 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
         );
         // mysqlnd reports a handshake failure with SQLSTATE "HY000"
         report_error(vm, b"HY000", code, &msg);
+        // `mysqli_common_connect`: the MYSQL is freed but the MY_MYSQL stays,
+        // so the link is still INITIALIZED with a NULL `mysql`
         unsafe { ffi::mysql_close(h) };
         c.handle.set(std::ptr::null_mut());
         return false;
@@ -2014,9 +2035,12 @@ fn mysqli_report_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_get_client_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    // `php_error_docref(NULL, E_DEPRECATED, ...)` names the function
-    if vm.this().is_none() && has_arg(args, 0) {
+fn mysqli_get_client_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    // `php_error_docref(NULL, E_DEPRECATED, ...)` names the function. The
+    // stub's optional parameter is always filled in, so the real count is
+    // what distinguishes "no argument" from "NULL passed".
+    let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    if vm.this().is_none() && nargs >= 1 {
         let f = vm.current_function_name();
         vm.docref_message(
             crate::vm::errors::E::DEPRECATED,
