@@ -399,11 +399,21 @@ fn set_db_code(db: &Rc<Db>, state: &[u8]) {
     c.extend_from_slice(state);
 }
 
-/// `_pdo_mysql_error`: record `(errcode, errmsg, sqlstate)` on the statement
-/// when it has one, else on the connection, and clear the code on success.
+/// `_pdo_mysql_error`: record `(errcode, errmsg, sqlstate)` in the
+/// statement's own `S->einfo` when there is a statement, else in the
+/// connection's `H->einfo`, and clear the code on success. The two are kept
+/// apart: `PDO::errorInfo()` reads `H->einfo` (because `query_stmt` is NULL by
+/// then) while `PDOStatement::errorInfo()` reads `S->einfo`.
 fn record_error(sh: &MysqlDb, st: Option<&Stmt>) {
     let h = sh.server.get();
-    let handle = st.and_then(stmt_handle);
+    let state_ref = st.and_then(stmt_state);
+    let handle = state_ref.as_ref().and_then(|s| {
+        let p = s.stmt.get();
+        if p.is_null() { None } else { Some(p) }
+    });
+    // `_pdo_mysql_error` reads the MYSQL_STMT when there is one, the MYSQL
+    // otherwise — even for an emulated statement, whose *destination* is still
+    // the statement's `S->einfo`.
     let (code, msg, state) = match handle {
         Some(s) => {
             let c = unsafe { ffi::mysql_stmt_errno(s) };
@@ -439,11 +449,15 @@ fn record_error(sh: &MysqlDb, st: Option<&Stmt>) {
     } else {
         state
     };
-    *sh.err.borrow_mut() = ErrInfo {
+    let info = ErrInfo {
         code,
         msg,
         state: state.clone(),
     };
+    match state_ref {
+        Some(s) => *s.err.borrow_mut() = info,
+        None => *sh.err.borrow_mut() = info,
+    }
     match st {
         Some(s) => set_code(&s.error_code, &state),
         None => {
@@ -478,10 +492,15 @@ This is not supported by libmysql"
     }
 }
 
-fn stmt_handle(st: &Stmt) -> Option<*mut ffi::MysqlStmt> {
+fn stmt_state(st: &Stmt) -> Option<Rc<MysqlStmtState>> {
     let d = st.driver.borrow().clone()?;
-    let h = d.as_any().downcast_ref::<MysqlStmtState>()?.stmt.get();
-    if h.is_null() { None } else { Some(h) }
+    // the state keeps a weak self-reference for the helpers that only have the
+    // trait object (the same trick pdo_sqlite uses for its callbacks)
+    d.as_any()
+        .downcast_ref::<MysqlStmtState>()?
+        .self_ref
+        .borrow()
+        .upgrade()
 }
 
 // ---- field metadata ----------------------------------------------------------
@@ -643,6 +662,41 @@ fn text_value(raw: &[u8], f: &Field, native: bool) -> Zval {
         ty::FLOAT | ty::DOUBLE => Zval::Double(crate::vm::ops::strtod_prefix(raw).0),
         _ => Zval::Str(ZStr::from_slice(raw)),
     }
+}
+
+/// `check_mb_utf8_sequence` (mysqlnd_charset.c:120): the length of a valid
+/// UTF-8 character at the start of `b`, or `None`.
+fn utf8_mb_len(b: &[u8]) -> Option<usize> {
+    let c = *b.first()?;
+    if c < 0x80 {
+        return Some(1);
+    }
+    let cont = |i: usize| b.get(i).is_some_and(|&x| (x ^ 0x80) < 0x40);
+    if c < 0xC2 {
+        return None;
+    }
+    if c < 0xE0 {
+        return (cont(1)).then_some(2);
+    }
+    if c < 0xF0 {
+        if b.len() < 3 {
+            return None;
+        }
+        let ok = cont(1) && cont(2) && (c >= 0xE1 || b[1] >= 0xA0);
+        return ok.then_some(3);
+    }
+    if c < 0xF5 {
+        if b.len() < 4 {
+            return None;
+        }
+        let ok = cont(1)
+            && cont(2)
+            && cont(3)
+            && (c >= 0xF1 || b[1] >= 0x90)
+            && (c <= 0xF3 || b[1] <= 0x8F);
+        return ok.then_some(4);
+    }
+    None
 }
 
 /// C `atoll` on an ASCIIZ buffer: leading whitespace, optional sign, digits.
@@ -981,26 +1035,44 @@ impl MysqlDb {
         } else {
             b"'"
         };
-        let mut out = vec![0u8; prefix.len() + s.len() * 2 + 3];
-        let h = self.server.get();
-        if h.is_null() {
-            return None;
+        // `mysqlnd_cset_escape_slashes` (mysqlnd_charset.c:905) with the
+        // utf8 validator: a *valid* multibyte sequence is copied verbatim, so
+        // only an ASCII `'`, `\`, NUL, `\n`, `\r` and `\x1a` are escaped.
+        // libmysql's `mysql_real_escape_string_quote` instead escapes any byte
+        // that is not part of a well-formed character, which differs for
+        // malformed input (`"\xC3\xA1\xC3"`).
+        //
+        // shortcut: the connection's charset is assumed to be utf8; a
+        // non-utf8 `charset=` DSN would need that charset's validator.
+        let mut out = prefix.to_vec();
+        out.reserve(s.len() * 2 + 1);
+        let mut i = 0;
+        while i < s.len() {
+            let c = s[i];
+            if c >= 0x80 {
+                if let Some(n) = utf8_mb_len(&s[i..]) {
+                    out.extend_from_slice(&s[i..i + n]);
+                    i += n;
+                    continue;
+                }
+            }
+            let esc = match c {
+                0 => Some(b'0'),
+                b'\n' => Some(b'n'),
+                b'\r' => Some(b'r'),
+                b'\\' | b'\'' | b'"' => Some(c),
+                0x1a => Some(b'Z'),
+                _ => None,
+            };
+            match esc {
+                Some(e) => {
+                    out.push(b'\\');
+                    out.push(e);
+                }
+                None => out.push(c),
+            }
+            i += 1;
         }
-        let n = unsafe {
-            ffi::mysql_real_escape_string_quote(
-                h,
-                out.as_mut_ptr().add(prefix.len()) as *mut c_char,
-                s.as_ptr() as *const c_char,
-                s.len() as c_ulong,
-                b'\'' as c_char,
-            )
-        };
-        if n == u64::MAX {
-            record_error(self, None);
-            return None;
-        }
-        out.truncate(prefix.len() + n as usize);
-        out[..prefix.len()].copy_from_slice(prefix);
         out.push(b'\'');
         let _ = vm;
         Some(out)
@@ -1034,6 +1106,7 @@ impl PdoDriver for MysqlDriver {
         // `mysql_handle_preparer`: an emulated statement has no MYSQL_STMT at
         // all, and the server's native placeholders are positional only
         let state = Rc::new(MysqlStmtState::new(self.sh.clone()));
+        *state.self_ref.borrow_mut() = Rc::downgrade(&state);
         *st.driver.borrow_mut() = Some(state.clone() as Rc<dyn PdoStmt>);
         *state.query.borrow_mut() = sql.to_vec();
         if self.sh.emulate_prepare.get() {
@@ -1046,7 +1119,18 @@ impl PdoDriver for MysqlDriver {
         }
         let nsql = match super::pdo::parse_params(_vm, st, sql, true) {
             Ok(q) => q,
-            Err(()) => return false,
+            Err(()) => {
+                // `mysql_handle_preparer`: the parse error already reported on
+                // the statement becomes the connection's, with no native code
+                // of its own, so PDO::prepare() reports it a second time in
+                // the bare `SQLSTATE[HY093]: ...` form
+                self.sh.err.borrow_mut().code = 0;
+                if let Some(db) = self.sh.owner.borrow().upgrade() {
+                    let code = st.error_code.borrow().clone();
+                    set_db_code(&db, &code);
+                }
+                return false;
+            }
         };
         let h = unsafe { ffi::mysql_stmt_init(self.sh.server.get()) };
         if h.is_null() {
@@ -1066,7 +1150,9 @@ impl PdoDriver for MysqlDriver {
                 state.emulated.set(true);
                 return true;
             }
-            record_error(&self.sh, Some(st));
+            // a failed prepare is a *connection* error: `mysql_handle_preparer`
+            // calls `pdo_mysql_error(dbh)`, not the statement variant
+            record_error(&self.sh, None);
             return false;
         }
         state
@@ -1303,6 +1389,9 @@ pub struct MysqlStmtState {
     row: RefCell<Vec<Zval>>,
     row_count: Cell<i64>,
     next_rowset: Cell<bool>,
+    /// `S->einfo`
+    err: RefCell<ErrInfo>,
+    self_ref: RefCell<Weak<MysqlStmtState>>,
 }
 
 impl MysqlStmtState {
@@ -1320,6 +1409,8 @@ impl MysqlStmtState {
             row: RefCell::new(Vec::new()),
             row_count: Cell::new(0),
             next_rowset: Cell::new(false),
+            err: RefCell::new(ErrInfo::default()),
+            self_ref: RefCell::new(Weak::new()),
         }
     }
 }
@@ -1417,8 +1508,11 @@ impl MysqlStmtState {
         crate::builtins::pdo::set_column_count(st, n as i64);
         let meta = unsafe { ffi::mysql_stmt_result_metadata(h) };
         if meta.is_null() {
-            self.row_count
-                .set(unsafe { ffi::mysql_stmt_affected_rows(h) } as i64);
+            let rc = unsafe { ffi::mysql_stmt_affected_rows(h) };
+            if rc != u64::MAX {
+                self.row_count.set(rc as i64);
+                st.row_count.set(rc as i64);
+            }
             return true;
         }
         *self.fields.borrow_mut() = read_fields(meta);
@@ -1439,12 +1533,19 @@ impl MysqlStmtState {
             return false;
         }
         // `pdo_mysql_stmt_set_row_count`
-        let rc = unsafe { ffi::mysql_stmt_affected_rows(h) };
-        if rc != u64::MAX {
-            self.row_count.set(rc as i64);
-        }
+        self.set_row_count(st);
         *self.bind.borrow_mut() = Some(BinResult { result: Some(r) });
         true
+    }
+
+    /// `pdo_mysql_stmt_set_row_count`: the affected-row count, which after a
+    /// buffered `mysql_stmt_store_result` is the result set's row count.
+    fn set_row_count(&self, st: &Stmt) {
+        let rc = unsafe { ffi::mysql_stmt_affected_rows(self.stmt.get()) };
+        if rc != u64::MAX {
+            self.row_count.set(rc as i64);
+            st.row_count.set(rc as i64);
+        }
     }
 
     /// `pdo_mysql_stmt_execute`'s emulated (text-protocol) path: expand the
@@ -1453,7 +1554,10 @@ impl MysqlStmtState {
         let sql = match super::pdo::parse_params(vm, st, &self.query.borrow(), false) {
             Ok(Some(q)) => q,
             Ok(None) => self.query.borrow().clone(),
-            Err(()) => return false,
+            Err(()) => {
+                st.parse_failed.set(true);
+                return false;
+            }
         };
         if vm.exception.is_some() {
             return false;
@@ -1477,6 +1581,7 @@ impl MysqlStmtState {
         if rc != u64::MAX {
             // DML/DDL: the row count is all there is
             self.row_count.set(rc as i64);
+            st.row_count.set(rc as i64);
             self.next_rowset
                 .set(unsafe { ffi::mysql_more_results(h) } != 0);
             return true;
@@ -1492,8 +1597,9 @@ impl MysqlStmtState {
             return false;
         }
         let n = unsafe { ffi::pdo_mysql_shim_field_count(res) } as usize;
-        self.row_count
-            .set(unsafe { ffi::pdo_mysql_shim_num_rows(res) } as i64);
+        let rows = unsafe { ffi::pdo_mysql_shim_num_rows(res) } as i64;
+        self.row_count.set(rows);
+        st.row_count.set(rows);
         *self.fields.borrow_mut() = read_fields(res);
         crate::builtins::pdo::set_column_count(st, n as i64);
         *self.result.borrow_mut() = Some(TextResult {
@@ -1742,6 +1848,81 @@ impl PdoStmt for MysqlStmtState {
     fn set_attribute(&self, _vm: &mut Vm, _attr: i64, _v: &Zval) -> bool {
         // `mysql_stmt_methods` has no set_attr
         false
+    }
+
+    /// `pdo_mysql_stmt_param_hook`'s `PDO_PARAM_EVT_EXEC_PRE` for
+    /// `PDO::PARAM_LOB`: a stream becomes its whole contents, in place.
+    fn exec_pre(&self, vm: &mut Vm, st: &Stmt) -> bool {
+        let params = st.params.borrow().clone();
+        for p in params.iter() {
+            if !p.is_param {
+                continue;
+            }
+            let v = match &p.value {
+                Zval::Ref(r) => r.get(),
+                v => v.clone(),
+            };
+            // a NULL value takes the NULL branch before the type switch
+            if v.is_null() || p.param_type & 0xff != pdo::param::LOB {
+                continue;
+            }
+            let Zval::Resource(res) = &v else {
+                continue;
+            };
+            let Some(mut s) = crate::resource::stream_of_resource(vm, res) else {
+                pdo::raise_impl_error(
+                    &st.db,
+                    Some(st),
+                    b"HY105",
+                    Some("Expected a stream resource"),
+                );
+                return false;
+            };
+            let mut data = Vec::new();
+            while let Some(b) = s.read_some(8192, vm) {
+                if b.is_empty() {
+                    break;
+                }
+                data.extend_from_slice(&b);
+            }
+            if let Zval::Ref(r) = &p.value {
+                r.set(Zval::Str(ZStr::new(data)));
+            }
+        }
+        true
+    }
+
+    fn next_rowset(&self, _vm: &mut Vm, st: &Stmt) -> Option<bool> {
+        // `pdo_mysql_stmt_next_rowset`
+        self.free_result();
+        let h = self.stmt.get();
+        if !h.is_null() {
+            unsafe { ffi::mysql_stmt_free_result(h) };
+            if unsafe { ffi::mysql_stmt_next_result(h) } != 0 {
+                record_error(&self.sh, Some(st));
+                self.done.set(true);
+                return Some(false);
+            }
+            return Some(self.after_execute(st));
+        }
+        let c = self.sh.server.get();
+        if unsafe { ffi::mysql_next_result(c) } != 0 {
+            record_error(&self.sh, Some(st));
+            self.done.set(true);
+            return Some(false);
+        }
+        Some(self.fill_from_result(st))
+    }
+
+    fn fetch_err(&self) -> Option<(i64, Vec<u8>)> {
+        // `S->einfo`: set by the last statement-level error, which survives a
+        // later connection-level one
+        let e = self.err.borrow();
+        if e.code != 0 {
+            Some((e.code as i64, e.msg.clone()))
+        } else {
+            None
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

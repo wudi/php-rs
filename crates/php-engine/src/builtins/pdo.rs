@@ -153,6 +153,21 @@ pub trait PdoStmt {
     fn column_meta(&self, vm: &mut Vm, st: &Stmt, col: usize) -> Option<ZArray>;
     fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
     fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
+    /// `next_rowset`: `None` when the driver has no such method (the caller
+    /// then reports IM001).
+    fn next_rowset(&self, _vm: &mut Vm, _st: &Stmt) -> Option<bool> {
+        None
+    }
+    /// `PDO_PARAM_EVT_EXEC_PRE`: a chance to rewrite bound values before the
+    /// driver binds them (pdo_mysql's PDO::PARAM_LOB stream conversion).
+    fn exec_pre(&self, _vm: &mut Vm, _st: &Stmt) -> bool {
+        true
+    }
+    /// The statement's own `(native code, message)`, which pdo_mysql keeps
+    /// separately from the connection's (`S->einfo` vs `H->einfo`).
+    fn fetch_err(&self) -> Option<(i64, Vec<u8>)> {
+        None
+    }
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -261,6 +276,12 @@ pub struct Stmt {
     /// `stmt->database_object_handle`: keeps the PDO object alive
     pub db_obj: RefCell<Option<ZObj>>,
     pub in_fetch: Cell<bool>,
+    /// `stmt->bound_param_map`: `:name` -> position, filled by
+    /// `pdo_parse_params`. Present means the query uses the `?` style.
+    pub bound_param_map: RefCell<Option<Vec<(Vec<u8>, i64)>>>,
+    /// `pdo_parse_params` failed and already reported: `execute` returns false
+    /// without raising the error a second time, as Zend's early return does
+    pub parse_failed: Cell<bool>,
 }
 
 /// `stmt->fetch` (the `pdo_fetch` union plus the column).
@@ -305,6 +326,8 @@ impl Stmt {
             stmt_obj: RefCell::new(None),
             db_obj: RefCell::new(None),
             in_fetch: Cell::new(false),
+            bound_param_map: RefCell::new(None),
+            parse_failed: Cell::new(false),
         })
     }
 
@@ -473,7 +496,10 @@ pub fn handle_error(vm: &mut Vm, db: &Rc<Db>, st: Option<&Rc<Stmt>>) {
         None => db.error_code.borrow().clone(),
     };
     let desc = sqlstate_desc(&code).unwrap_or("<<Unknown error>>");
-    let fetched = db.driver().and_then(|d| d.fetch_err());
+    let fetched = st
+        .and_then(|s| s.driver())
+        .and_then(|d| d.fetch_err())
+        .or_else(|| db.driver().and_then(|d| d.fetch_err()));
     let mut info = ZArray::new();
     info.push(Zval::Str(ZStr::from_slice(&code)));
     let mut native_code = 0;
@@ -613,6 +639,8 @@ fn new_stmt_object(
         stmt_obj: RefCell::new(None),
         db_obj: RefCell::new(None),
         in_fetch: Cell::new(false),
+        bound_param_map: RefCell::new(None),
+        parse_failed: Cell::new(false),
     });
     *s.db_obj.borrow_mut() = Some(db_obj.clone());
     *s.stmt_obj.borrow_mut() = Some(o.downgrade());
@@ -698,15 +726,14 @@ fn create_driver_specific(
     Some(called.clone())
 }
 
-/// `pdo_parse_params` (ext/pdo/pdo_sql_parser.re) for a driver with
-/// positional-only native placeholders (pdo_mysql, pdo_pgsql): returns the
-/// rewritten query, or `None` when the query is already in native syntax.
-/// `Ok(None)`-style "nothing to do" and failure both land outside this type,
-/// so errors are reported through the shared `Db`/`Stmt` and signalled with
-/// `Some(Err)`:
-///   - `Ok(None)`   no rewrite needed
-///   - `Ok(Some(q))` rewritten query
-///   - `Err(())`    reported error (HY093 etc.)
+/// `pdo_parse_params` (ext/pdo/pdo_sql_parser.re) for a driver whose native
+/// placeholders are positional or absent. `native_positional` is
+/// `supports_placeholders == PDO_PLACEHOLDER_POSITIONAL`, which is what
+/// pdo_mysql reports once its server supports them.
+///
+///   - `Ok(None)`    the query is already in the driver's native syntax
+///   - `Ok(Some(q))` the rewritten query
+///   - `Err(())`     an error was reported on the statement
 pub fn parse_params(
     vm: &mut Vm,
     st: &Stmt,
@@ -716,10 +743,9 @@ pub fn parse_params(
     let mut placeholders: Vec<(usize, usize)> = Vec::new();
     scan_placeholders(sql, &mut placeholders);
     let has_named = placeholders.iter().any(|&(p, _)| sql[p] == b':');
-    if placeholders.is_empty() {
-        return Ok(None);
-    }
-    if has_named && placeholders.iter().any(|&(p, _)| sql[p] == b'?') {
+    let has_positional = placeholders.iter().any(|&(p, _)| sql[p] == b'?');
+    // did the query make sense to me?
+    if has_named && has_positional {
         raise_impl_error(
             &st.db,
             Some(st),
@@ -729,29 +755,18 @@ pub fn parse_params(
         return Err(());
     }
     let params = st.params.borrow().clone();
-    // extra validation for emulated prepares: a named query may repeat a
-    // placeholder, so the token count can exceed the bound-parameter count
-    if !native_positional && placeholders.len() != params.len() {
-        if has_named && placeholders.len() > params.len() {
-            let all_found = placeholders.iter().all(|&(p, l)| {
-                let name = &sql[p..p + l];
-                params.iter().any(|b| {
-                    b.name.as_deref() == Some(name)
-                        || b.name
-                            .as_deref()
-                            .is_some_and(|n| n.len() == name.len() + 1 && n[1..] == *name)
-                })
-            });
-            if !all_found {
-                raise_impl_error(
-                    &st.db,
-                    Some(st),
-                    b"HY093",
-                    Some("number of bound variables does not match number of tokens"),
-                );
-                return Err(());
-            }
-        } else {
+    let bound: Vec<&BoundParam> = params.iter().filter(|p| p.is_param).collect();
+    // Extra validation for emulated prepares (supports_placeholders is
+    // PDO_PLACEHOLDER_NONE there): the same `:name` may appear more than once,
+    // so the token count can exceed the bound-parameter count. This runs even
+    // with no placeholders at all, where any bound parameter is one too many.
+    if !native_positional && !bound.is_empty() && placeholders.len() != bound.len() {
+        let all_bound = has_named
+            && placeholders.len() > bound.len()
+            && placeholders
+                .iter()
+                .all(|&(p, l)| param_index(&params, &sql[p..p + l], 0).is_some());
+        if !all_bound {
             raise_impl_error(
                 &st.db,
                 Some(st),
@@ -761,28 +776,34 @@ pub fn parse_params(
             return Err(());
         }
     }
+    if placeholders.is_empty() {
+        return Ok(None);
+    }
     // a query already in the driver's native syntax needs no rewrite
     if native_positional && !has_named {
         return Ok(None);
     }
+    if native_positional {
+        // rewrite `:name` to `?`; the driver binds by position, and a repeated
+        // name is caught there when fewer parameters are bound than the query
+        // has placeholders
+        let mut map = Vec::with_capacity(placeholders.len());
+        for (i, &(p, l)) in placeholders.iter().enumerate() {
+            map.push((sql[p..p + l].to_vec(), i as i64));
+        }
+        if let Some(m) = st.bound_param_map.borrow_mut().as_mut() {
+            m.extend(map);
+        } else {
+            *st.bound_param_map.borrow_mut() = Some(map);
+        }
+        return Ok(Some(rewrite_to_positional(sql, &placeholders)));
+    }
     let mut out = Vec::with_capacity(sql.len() + 16);
     let mut ptr = 0usize;
-    let mut bindno = 0usize;
-    for &(pos, len) in &placeholders {
+    for (bindno, &(pos, len)) in placeholders.iter().enumerate() {
         out.extend_from_slice(&sql[ptr..pos]);
         let name = &sql[pos..pos + len];
-        let p = if name[0] == b':' {
-            params.iter().find(|b| {
-                b.name.as_deref() == Some(name)
-                    || b.name
-                        .as_deref()
-                        .is_some_and(|n| n.len() == name.len() + 1 && n[1..] == *name)
-            })
-        } else {
-            params.iter().find(|b| b.paramno == bindno as i64)
-        };
-        bindno += 1;
-        let Some(p) = p else {
+        let Some(p) = param_index(&params, name, bindno) else {
             raise_impl_error(
                 &st.db,
                 Some(st),
@@ -825,6 +846,33 @@ pub fn parse_params(
     }
     out.extend_from_slice(&sql[ptr..]);
     Ok(Some(out))
+}
+
+/// `zend_hash_str_find_ptr(params, name)` / `zend_hash_index_find_ptr`.
+fn param_index<'a>(params: &'a [BoundParam], name: &[u8], bindno: usize) -> Option<&'a BoundParam> {
+    if name[0] == b':' {
+        params.iter().find(|b| {
+            b.name.as_deref() == Some(name)
+                || b.name
+                    .as_deref()
+                    .is_some_and(|n| n.len() == name.len() + 1 && n[1..] == *name)
+        })
+    } else {
+        params.iter().find(|b| b.paramno == bindno as i64)
+    }
+}
+
+/// The `:name` → `?` rewrite (`pdo_parse_params`'s final branch).
+fn rewrite_to_positional(sql: &[u8], placeholders: &[(usize, usize)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sql.len());
+    let mut ptr = 0;
+    for &(pos, len) in placeholders {
+        out.extend_from_slice(&sql[ptr..pos]);
+        out.push(b'?');
+        ptr = pos + len;
+    }
+    out.extend_from_slice(&sql[ptr..]);
+    out
 }
 
 /// `pdo_mysql_scanner` (ext/pdo_mysql/mysql_sql_parser.re): a `:` name or a
@@ -1099,24 +1147,22 @@ fn long_param(vm: &mut Vm, v: &Zval, argno: usize) -> Option<i64> {
         Zval::Str(s) => match crate::vm::ops::is_numeric_str(&s, false) {
             Some(_) => Some(crate::vm::ops::to_long(&Zval::Str(s))),
             None => {
-                vm.arg_type_error(
-                    argno,
-                    &format!(
-                        "Attribute value must be of type int for selected attribute, {} given",
-                        v.deref().value_name()
-                    ),
-                );
+                // `pdo_get_long_param` uses `zend_type_error`, not the
+                // argument-prefixed helper
+                let _ = argno;
+                vm.type_error(format!(
+                    "Attribute value must be of type int for selected attribute, {} given",
+                    v.deref().value_name()
+                ));
                 None
             }
         },
         _ => {
-            vm.arg_type_error(
-                argno,
-                &format!(
-                    "Attribute value must be of type int for selected attribute, {} given",
-                    v.deref().value_name()
-                ),
-            );
+            let _ = argno;
+            vm.type_error(format!(
+                "Attribute value must be of type int for selected attribute, {} given",
+                v.deref().value_name()
+            ));
             None
         }
     }
@@ -1127,13 +1173,11 @@ fn bool_param(vm: &mut Vm, v: &Zval, argno: usize) -> Option<bool> {
         Zval::Bool(b) => Some(b),
         Zval::Long(l) => Some(l != 0),
         other => {
-            vm.arg_type_error(
-                argno,
-                &format!(
-                    "Attribute value must be of type bool for selected attribute, {} given",
-                    other.value_name()
-                ),
-            );
+            let _ = argno;
+            vm.type_error(format!(
+                "Attribute value must be of type bool for selected attribute, {} given",
+                other.value_name()
+            ));
             None
         }
     }
@@ -1362,8 +1406,11 @@ fn get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 b"IM001",
                 Some("driver does not support that attribute"),
             );
+            // PDO_HANDLE_DBH_ERR then `RETURN_FALSE`: the driver's own error
+            // (mysql's 2014 text, for instance) is reported, and the return is
+            // a plain false rather than null
             handle_dbh_err(vm, &db);
-            Zval::Null
+            Zval::Bool(false)
         }
     }
 }
@@ -1775,18 +1822,24 @@ fn error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let query_stmt = db.query_stmt.borrow().clone();
-    let code = match query_stmt.as_ref().and_then(stmt_of) {
+    let q = query_stmt.as_ref().and_then(stmt_of);
+    let code = match &q {
         Some(q) => q.error_code.borrow().clone(),
         None => db.error_code.borrow().clone(),
     };
     let mut a = ZArray::new();
     a.push(Zval::Str(ZStr::from_slice(&code)));
     if code.as_slice() != ERR_NONE {
-        if let Some(d) = db.driver() {
-            if let Some((errcode, msg)) = d.fetch_err() {
-                a.push(Zval::Long(errcode));
-                a.push(Zval::Str(ZStr::new(msg)));
-            }
+        // `fetch_err(dbh, dbh->query_stmt, ...)`: the query statement's own
+        // info when there is one, else the connection's
+        let fetched = q
+            .as_ref()
+            .and_then(|q| q.driver())
+            .and_then(|d| d.fetch_err())
+            .or_else(|| db.driver().and_then(|d| d.fetch_err()));
+        if let Some((errcode, msg)) = fetched {
+            a.push(Zval::Long(errcode));
+            a.push(Zval::Str(ZStr::new(msg)));
         }
     }
     while a.len() < 3 {
@@ -2562,11 +2615,15 @@ fn stmt_error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let mut a = ZArray::new();
     a.push(Zval::Str(ZStr::from_slice(&code)));
     if code.as_slice() != ERR_NONE {
-        if let Some(d) = st.db.driver() {
-            if let Some((errcode, msg)) = d.fetch_err() {
-                a.push(Zval::Long(errcode));
-                a.push(Zval::Str(ZStr::new(msg)));
-            }
+        // `stmt->dbh->methods->fetch_err(dbh, stmt, ...)`: the statement's own
+        // error info when the driver keeps one
+        let fetched = st
+            .driver()
+            .and_then(|d| d.fetch_err())
+            .or_else(|| st.db.driver().and_then(|d| d.fetch_err()));
+        if let Some((errcode, msg)) = fetched {
+            a.push(Zval::Long(errcode));
+            a.push(Zval::Str(ZStr::new(msg)));
         }
     }
     while a.len() < 3 {
@@ -2663,14 +2720,29 @@ fn next_rowset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
-    raise_impl_error(
-        &st.db,
-        Some(&st),
-        b"IM001",
-        Some("driver does not support multiple rowsets"),
-    );
-    handle_stmt_err(vm, &st);
-    Zval::Bool(false)
+    let Some(d) = st.driver() else {
+        return Zval::Null;
+    };
+    let Some(ok) = d.next_rowset(vm, &st) else {
+        raise_impl_error(
+            &st.db,
+            Some(&st),
+            b"IM001",
+            Some("driver does not support multiple rowsets"),
+        );
+        handle_stmt_err(vm, &st);
+        return Zval::Bool(false);
+    };
+    if !ok {
+        st.executed.set(false);
+        handle_stmt_err(vm, &st);
+        return Zval::Bool(false);
+    }
+    st.executed.set(false);
+    if !describe_columns(vm, &st) {
+        return Zval::Bool(false);
+    }
+    Zval::Bool(true)
 }
 
 fn close_cursor(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -3128,7 +3200,15 @@ fn execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(d) = st.driver() else {
         return Zval::Null;
     };
-    let ok = d.execute(vm, &st);
+    st.parse_failed.set(false);
+    let ok = if d.exec_pre(vm, &st) {
+        d.execute(vm, &st)
+    } else {
+        false
+    };
+    if st.parse_failed.get() {
+        return Zval::Bool(false);
+    }
     if ok {
         let mut ret = true;
         if !st.executed.get() {

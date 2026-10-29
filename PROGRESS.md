@@ -39,5 +39,8 @@ reference in php-rs's CLI position).
 - [x] 1. linkage, module/class/constants, connect, attributes, quote,
         transactions, plain query/prepare/execute/fetch.
         After: 94 passed / 63 failed / 10 skipped / 2 stale.
-- [ ] 2. statement surface fixes from the remaining failures
+- [x] 2. statement surface: rowCount, nextRowset, mysqlnd's escaping rules,
+        per-statement vs per-connection error info, emulated-placeholder
+        validation, LOB stream binding.
+        After: 116 passed / 41 failed / 10 skipped / 2 stale.
 - [ ] 3. edge cases
