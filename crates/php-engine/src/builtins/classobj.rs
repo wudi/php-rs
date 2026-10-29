@@ -1432,6 +1432,19 @@ fn iterator_apply(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(n)
 }
 
+/// `zend_get_object_type`: the lower-case kind word for a class entry.
+fn class_kind_name(ce: &crate::class::ClassEntry) -> &'static str {
+    if ce.is_trait() {
+        "trait"
+    } else if ce.is_interface() {
+        "interface"
+    } else if ce.is_enum() {
+        "enum"
+    } else {
+        "class"
+    }
+}
+
 fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let orig = vm.zval_to_bytes_silent(&arg(a, 0));
     let alias = vm.zval_to_bytes_silent(&arg(a, 1));
@@ -1448,19 +1461,35 @@ fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         ));
         return Zval::Bool(false);
     };
-    if ce.is_internal() {
-        vm.arg_value_error(
-            1,
-            "must be a user-defined class name, internal class name given",
-        );
-        return Zval::Null;
-    }
+    // `zend_hash_add(CG(class_table), ...)` fails only for a name already
+    // declared, so an internal class that has not been loaded yet is free
+    // (zend_API.c:3654)
     let lc = ZStr::new(alias.to_ascii_lowercase());
-    if vm.classes.contains_key(&lc) || crate::builtins::classes::is_builtin_class(&lc) {
-        vm.warn(format!(
-            "Cannot declare class {}, because the name is already in use",
-            String::from_utf8_lossy(&alias)
-        ));
+    if vm.classes.contains_key(&lc)
+        || crate::builtins::classes::is_builtin_class(&lc) && vm.find_class_noload(&lc).is_some()
+    {
+        // `zend_class_redeclaration_error_ex` names the kind and origin of the
+        // class that already owns the name (zend_API.c:455)
+        let taken = vm.find_class_noload(&lc);
+        let msg = match taken {
+            Some(t) if t.is_internal() => format!(
+                "Cannot redeclare {} {}",
+                class_kind_name(&t),
+                String::from_utf8_lossy(&alias)
+            ),
+            Some(t) => format!(
+                "Cannot redeclare {} {} (previously declared in {}:{})",
+                class_kind_name(&t),
+                String::from_utf8_lossy(&alias),
+                t.filename
+                    .as_ref()
+                    .map(|f| f.to_string_lossy())
+                    .unwrap_or_default(),
+                t.line_start
+            ),
+            None => format!("Cannot redeclare class {}", String::from_utf8_lossy(&alias)),
+        };
+        vm.warn(msg);
         return Zval::Bool(false);
     }
     vm.classes.insert(lc.clone(), ce);
