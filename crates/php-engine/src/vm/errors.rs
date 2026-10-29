@@ -84,17 +84,30 @@ fn clear_trace_args(o: &ZObj) {
     }
 }
 
-/// `zend_exception_set_previous`: append `prev` at the end of `ex`'s chain.
+/// `zend_exception_set_previous`: append `prev` at the end of `ex`'s chain,
+/// unless that would close a cycle (`ex` already reachable from `prev`), in
+/// which case `prev` is dropped. A cycle here is what made a `finally` that
+/// rethrows the in-flight exception render forever (bug70944).
 pub fn set_previous(ex: &ZObj, prev: &ZObj) {
-    if ZObj::ptr_eq(ex, prev) || prev.flags() & crate::object::oflags::GRACEFUL_EXIT != 0 {
+    if ZObj::ptr_eq(ex, prev)
+        || prev.flags() & crate::object::oflags::GRACEFUL_EXIT != 0
+        || ex.flags() & crate::object::oflags::GRACEFUL_EXIT != 0
+    {
         return;
     }
     let mut cur = ex.clone();
-    let mut guard = 0;
-    loop {
-        guard += 1;
-        if guard > 10000 {
-            return;
+    // Zend's do-while has no bound; a chain a user built by hand (reflection
+    // on `previous`) can still be cyclic, so keep a guard.
+    for _ in 0..10000 {
+        // walk prev's ancestors: finding `cur` there means appending would
+        // close a cycle, and Zend drops the whole added chain
+        let mut ancestor = ex_prop(prev, EX_PREVIOUS);
+        for _ in 0..10000 {
+            let Zval::Obj(a) = ancestor else { break };
+            if ZObj::ptr_eq(&a, &cur) {
+                return;
+            }
+            ancestor = ex_prop(&a, EX_PREVIOUS);
         }
         match ex_prop(&cur, EX_PREVIOUS) {
             Zval::Obj(p) => {
