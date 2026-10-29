@@ -1753,6 +1753,32 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
         let cs = cstring(&cmd);
         unsafe { ffi::mysql_options(h, ffi::MYSQL_INIT_COMMAND, cs.as_ptr() as *const c_void) };
     }
+    // mysqlnd advertises itself in the handshake's connection attributes
+    // (`mysqlnd_auth.c`); libmysql sends its own `_client_name=libmysql`, so
+    // the mysqlnd ones are added on top and the library's stay (see
+    // PROGRESS.md)
+    {
+        let k = cstring(b"_client_name");
+        let v = cstring(&client_info());
+        unsafe {
+            ffi::mysql_options4(
+                h,
+                ffi::MYSQL_OPT_CONNECT_ATTR_ADD,
+                k.as_ptr() as *const c_void,
+                v.as_ptr() as *const c_void,
+            )
+        };
+        let k = cstring(b"_server_host");
+        let v = cstring(&host);
+        unsafe {
+            ffi::mysql_options4(
+                h,
+                ffi::MYSQL_OPT_CONNECT_ATTR_ADD,
+                k.as_ptr() as *const c_void,
+                v.as_ptr() as *const c_void,
+            )
+        };
+    }
     let li: c_uint = if local_infile_allowed(vm) { 1 } else { 0 };
     c.local_infile.set(li != 0);
     unsafe {

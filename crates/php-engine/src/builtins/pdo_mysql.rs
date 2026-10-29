@@ -77,6 +77,8 @@ pub(crate) mod ffi {
     pub const MYSQL_OPT_SSL_CIPHER: c_int = 23;
     pub const MYSQL_SERVER_PUBLIC_KEY: c_int = 28;
     pub const MYSQL_OPT_LOAD_DATA_LOCAL_DIR: c_int = 43;
+    /// `MYSQL_OPT_CONNECT_ATTR_ADD` (enum mysql_option position 27)
+    pub const MYSQL_OPT_CONNECT_ATTR_ADD: c_int = 27;
 
     pub const SERVER_STATUS_IN_TRANS: c_uint = 1;
     pub const SERVER_STATUS_NO_BACKSLASH_ESCAPES: c_uint = 512;
@@ -225,6 +227,12 @@ pub(crate) mod ffi {
     unsafe extern "C" {
         pub fn mysql_init(m: *mut Mysql) -> *mut Mysql;
         pub fn mysql_options(m: *mut Mysql, opt: c_int, arg: *const c_void) -> c_int;
+        pub fn mysql_options4(
+            m: *mut Mysql,
+            opt: c_int,
+            k: *const c_void,
+            v: *const c_void,
+        ) -> c_int;
         pub fn mysql_real_connect(
             m: *mut Mysql,
             host: *const c_char,
