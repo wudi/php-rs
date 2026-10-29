@@ -1036,7 +1036,7 @@ pub fn doc_create_entity_reference(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let name = arg_bytes(vm, a, 0);
-    if name.is_empty() {
+    if !valid_name(&name) {
         throw_err(vm, &o, DomErr::InvalidCharacter);
         return Zval::Bool(false);
     }
@@ -1350,9 +1350,9 @@ pub fn child_node_remove(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     if node_parent(n).is_null() {
+        throw_err(vm, &o, DomErr::NotFound);
         return Zval::Null;
     }
-    let _ = o;
     unsafe { ffi::xmlUnlinkNode(n) };
     Zval::Null
 }
@@ -1482,12 +1482,47 @@ fn install_standalone_node(_vm: &mut Vm, o: &ZObj, node: *mut ffi::xmlNode) {
     remember_object(node, o);
 }
 
+/// `dom_get_attribute_or_nsdecl`: a `xmlns`/`xmlns:prefix` name resolves to
+/// the element's namespace declaration, which libxml2 does not expose as an
+/// attribute. Returns the `xmlNsPtr` when the name is a declaration.
+pub(crate) fn ns_decl_for(elem: *mut ffi::xmlNode, name: &[u8]) -> *mut ffi::xmlNs {
+    let mut ns = unsafe { ffi::php_dom_shim_node_ns_def(elem) };
+    if name == b"xmlns" {
+        while !ns.is_null() {
+            if ns_prefix(ns).is_none() {
+                return ns;
+            }
+            ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
+        }
+        return std::ptr::null_mut();
+    }
+    let Some(rest) = name.strip_prefix(b"xmlns:") else {
+        return std::ptr::null_mut();
+    };
+    while !ns.is_null() {
+        if ns_prefix(ns).as_deref() == Some(rest) {
+            return ns;
+        }
+        ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
+    }
+    std::ptr::null_mut()
+}
+
 pub fn element_get_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Str(ZStr::empty());
     };
     let name = arg_bytes(vm, a, 0);
-    let _ = o;
+    // legacy: a `xmlns*` name reads the namespace declaration's href
+    if !follows_spec(&o) {
+        let ns = ns_decl_for(n, &name);
+        if !ns.is_null() {
+            return match ns_href(ns) {
+                Some(h) => Zval::Str(ZStr::from_slice(&h)),
+                None => Zval::Str(ZStr::empty()),
+            };
+        }
+    }
     match nodelist::element_attribute(n, &name) {
         Some(v) => Zval::Str(ZStr::from_slice(&v)),
         None => Zval::Str(ZStr::empty()),
@@ -1535,6 +1570,9 @@ pub fn element_has_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let name = arg_bytes(vm, a, 0);
+    if !follows_spec(&_o) && !ns_decl_for(n, &name).is_null() {
+        return Zval::Bool(true);
+    }
     let cname = cstr(&name);
     Zval::Bool(!unsafe { ffi::xmlHasProp(n, cname.as_ptr()) }.is_null())
 }
@@ -1651,6 +1689,19 @@ pub fn element_get_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let name = arg_bytes(vm, a, 0);
+    // a `xmlns*` name yields a DOMNameSpaceNode (`php_dom_create_fake_namespace_decl`)
+    if !follows_spec(&o) {
+        let ns = ns_decl_for(n, &name);
+        if !ns.is_null() {
+            let Some(d) = docref_of(&o) else {
+                return Zval::Null;
+            };
+            let fake = unsafe { ffi::php_dom_shim_fake_ns_decl_owner(ns, n) };
+            if !fake.is_null() {
+                return create_object_in(vm, fake, d);
+            }
+        }
+    }
     let cname = cstr(&name);
     let attr = unsafe { ffi::xmlHasProp(n, cname.as_ptr()) };
     if attr.is_null() {

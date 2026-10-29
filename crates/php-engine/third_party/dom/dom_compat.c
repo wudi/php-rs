@@ -100,7 +100,14 @@ xmlDocPtr php_dom_shim_ns_context(const xmlNs *ns) { return ns ? ns->context : N
 /* `php_dom_create_fake_namespace_decl`: a namespace declaration that libxml2
  * does not keep on the element (an `xmlns:*` created via setAttributeNS) is
  * materialised as a stand-alone XML_NAMESPACE_DECL node whose `ns` is a copy. */
+xmlNodePtr php_dom_shim_fake_ns_decl_owner(xmlNsPtr orig, xmlNodePtr owner);
+
 xmlNodePtr php_dom_shim_fake_ns_decl(xmlNsPtr orig)
+{
+	return php_dom_shim_fake_ns_decl_owner(orig, NULL);
+}
+
+xmlNodePtr php_dom_shim_fake_ns_decl_owner(xmlNsPtr orig, xmlNodePtr owner)
 {
 	xmlNodePtr node = xmlNewNode(NULL, orig->prefix != NULL ? orig->prefix : BAD_CAST "xmlns");
 	if (node == NULL) {
@@ -113,7 +120,10 @@ xmlNodePtr php_dom_shim_fake_ns_decl(xmlNsPtr orig)
 	}
 	node->type = XML_NAMESPACE_DECL;
 	node->ns = ns;
-	node->doc = NULL;
+	node->doc = orig->context;
+	/* the declaration stands in for a child of the element that owns it, so
+	 * `parentNode` and `isConnected` answer from that element */
+	node->parent = owner;
 	return node;
 }
 

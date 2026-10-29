@@ -377,6 +377,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_ns_set_next(ns: xmlNsPtr, next: xmlNsPtr);
     pub fn php_dom_shim_ns_context(ns: *const xmlNs) -> xmlDocPtr;
     pub fn php_dom_shim_fake_ns_decl(orig: xmlNsPtr) -> xmlNodePtr;
+    pub fn php_dom_shim_fake_ns_decl_owner(orig: xmlNsPtr, owner: xmlNodePtr) -> xmlNodePtr;
     pub fn php_dom_shim_ns_decl_node(ns: xmlNsPtr) -> xmlNodePtr;
 
     pub fn php_dom_shim_attr_next(a: *const xmlAttr) -> xmlAttrPtr;

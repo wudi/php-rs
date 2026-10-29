@@ -627,7 +627,13 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
         }
         IsConnected => Zval::Bool(is_connected(nodep)),
         OwnerDocument => owner_document(vm, o, nodep, kind),
-        NamespaceUri => opt_bstr(node_ns_href(nodep)),
+        NamespaceUri => {
+            if node_type(nodep) == XML_NAMESPACE_DECL {
+                opt_bstr(ns_href(node_ns(nodep)))
+            } else {
+                opt_bstr(node_ns_href(nodep))
+            }
+        }
         Prefix => opt_bstr(node_prefix(nodep)).empty_to_str(),
         LocalName => node_local_name(nodep),
         BaseUri => base_uri(vm, o, nodep),
@@ -826,7 +832,10 @@ fn node_value(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode, kind: NodeKind) -
                 text_content(vm, o, nodep)
             }
         }
-        XML_NOTATION_NODE if kind.is_modern() => Zval::Null,
+        XML_NAMESPACE_DECL => match ns_href(node_ns(nodep)) {
+            Some(h) => bstr(&h),
+            None => Zval::Null,
+        },
         _ => Zval::Null,
     }
 }
@@ -1066,76 +1075,248 @@ pub fn descendants(base: *mut ffi::xmlNode) -> Vec<*mut ffi::xmlNode> {
 }
 
 /// The property names a wrapper answers, in the registration order the C
-/// `dom_prop_handler` table merge produces (class table first, then the base
-/// node table), for `var_dump`'s debug dump.
+/// `dom_prop_handler` tables produce: the class-specific table first, then the
+/// base node table (`zend_hash_merge` appends it), for `var_dump`.
 pub fn handler_names(kind: NodeKind) -> Vec<&'static [u8]> {
+    use LegacyKind as L;
+    use ModernKind as M;
+    // `DOMNameSpaceNode` registers its own table with no class-specific merge
+    if matches!(kind, NodeKind::Legacy(L::NamespaceNode)) {
+        return vec![
+            b"nodeName",
+            b"nodeValue",
+            b"nodeType",
+            b"prefix",
+            b"localName",
+            b"namespaceURI",
+            b"isConnected",
+            b"ownerDocument",
+            b"parentNode",
+            b"parentElement",
+        ];
+    }
+    let spec: &[&'static [u8]] = match kind {
+        NodeKind::Unset => &[],
+        NodeKind::Legacy(l) => match l {
+            L::Document => &[
+                b"doctype",
+                b"implementation",
+                b"documentElement",
+                b"actualEncoding",
+                b"encoding",
+                b"xmlEncoding",
+                b"standalone",
+                b"xmlStandalone",
+                b"version",
+                b"xmlVersion",
+                b"strictErrorChecking",
+                b"documentURI",
+                b"config",
+                b"formatOutput",
+                b"validateOnParse",
+                b"resolveExternals",
+                b"preserveWhiteSpace",
+                b"recover",
+                b"substituteEntities",
+                b"firstElementChild",
+                b"lastElementChild",
+                b"childElementCount",
+            ],
+            L::DocumentFragment => &[
+                b"firstElementChild",
+                b"lastElementChild",
+                b"childElementCount",
+            ],
+            L::Element => &[
+                b"tagName",
+                b"className",
+                b"id",
+                b"schemaTypeInfo",
+                b"firstElementChild",
+                b"lastElementChild",
+                b"childElementCount",
+                b"previousElementSibling",
+                b"nextElementSibling",
+            ],
+            L::Attr => &[
+                b"name",
+                b"specified",
+                b"value",
+                b"ownerElement",
+                b"schemaTypeInfo",
+            ],
+            L::CharacterData | L::Comment => &[
+                b"data",
+                b"length",
+                b"previousElementSibling",
+                b"nextElementSibling",
+            ],
+            L::Text | L::Cdata => &[
+                b"wholeText",
+                b"data",
+                b"length",
+                b"previousElementSibling",
+                b"nextElementSibling",
+            ],
+            L::DocumentType => &[
+                b"name",
+                b"entities",
+                b"notations",
+                b"publicId",
+                b"systemId",
+                b"internalSubset",
+            ],
+            L::Notation => &[b"publicId", b"systemId"],
+            L::Entity => &[
+                b"publicId",
+                b"systemId",
+                b"notationName",
+                b"actualEncoding",
+                b"encoding",
+                b"version",
+            ],
+            L::PI => &[b"target", b"data"],
+            L::Node | L::EntityRef | L::NamespaceNode => &[],
+        },
+        NodeKind::Modern(m) => match m {
+            M::XMLDocument => &[
+                b"doctype",
+                b"implementation",
+                b"documentElement",
+                b"URL",
+                b"documentURI",
+                b"characterSet",
+                b"charset",
+                b"inputEncoding",
+                b"firstElementChild",
+                b"lastElementChild",
+                b"childElementCount",
+                b"children",
+                b"xmlEncoding",
+                b"xmlStandalone",
+                b"xmlVersion",
+                b"formatOutput",
+            ],
+            M::HTMLDocument => &[
+                b"doctype",
+                b"implementation",
+                b"documentElement",
+                b"URL",
+                b"documentURI",
+                b"characterSet",
+                b"charset",
+                b"inputEncoding",
+                b"children",
+                b"body",
+                b"head",
+                b"title",
+                b"firstElementChild",
+                b"lastElementChild",
+                b"childElementCount",
+            ],
+            M::DocumentFragment => &[
+                b"children",
+                b"firstElementChild",
+                b"lastElementChild",
+                b"childElementCount",
+            ],
+            M::Element => &[
+                b"namespaceURI",
+                b"prefix",
+                b"localName",
+                b"tagName",
+                b"id",
+                b"className",
+                b"classList",
+                b"attributes",
+                b"children",
+                b"firstElementChild",
+                b"lastElementChild",
+                b"childElementCount",
+                b"previousElementSibling",
+                b"nextElementSibling",
+                b"innerHTML",
+                b"outerHTML",
+            ],
+            M::Attr => &[
+                b"namespaceURI",
+                b"prefix",
+                b"localName",
+                b"name",
+                b"value",
+                b"ownerElement",
+                b"specified",
+            ],
+            M::CharacterData | M::Comment => &[
+                b"data",
+                b"length",
+                b"previousElementSibling",
+                b"nextElementSibling",
+            ],
+            M::Text | M::Cdata => &[
+                b"wholeText",
+                b"data",
+                b"length",
+                b"previousElementSibling",
+                b"nextElementSibling",
+            ],
+            M::DocumentType => &[
+                b"name",
+                b"entities",
+                b"notations",
+                b"publicId",
+                b"systemId",
+                b"internalSubset",
+            ],
+            M::Notation => &[b"publicId", b"systemId"],
+            M::Entity => &[b"publicId", b"systemId", b"notationName"],
+            M::PI => &[b"target", b"data"],
+            M::Node | M::EntityRef => &[],
+            M::Document => &[],
+        },
+    };
+    let base: &[&'static [u8]] = if kind.is_modern() {
+        &[
+            b"nodeType",
+            b"nodeName",
+            b"baseURI",
+            b"isConnected",
+            b"ownerDocument",
+            b"parentNode",
+            b"parentElement",
+            b"childNodes",
+            b"firstChild",
+            b"lastChild",
+            b"previousSibling",
+            b"nextSibling",
+            b"nodeValue",
+            b"textContent",
+        ]
+    } else {
+        &[
+            b"nodeName",
+            b"nodeValue",
+            b"nodeType",
+            b"parentNode",
+            b"parentElement",
+            b"childNodes",
+            b"firstChild",
+            b"lastChild",
+            b"previousSibling",
+            b"nextSibling",
+            b"attributes",
+            b"isConnected",
+            b"ownerDocument",
+            b"namespaceURI",
+            b"prefix",
+            b"localName",
+            b"baseURI",
+            b"textContent",
+        ]
+    };
     let mut out: Vec<&'static [u8]> = Vec::new();
-    // every name `prop_handler` knows, in the order the tables register them
-    let all: &[&'static [u8]] = &[
-        b"doctype",
-        b"implementation",
-        b"documentElement",
-        b"actualEncoding",
-        b"encoding",
-        b"xmlEncoding",
-        b"standalone",
-        b"xmlStandalone",
-        b"version",
-        b"xmlVersion",
-        b"strictErrorChecking",
-        b"documentURI",
-        b"config",
-        b"formatOutput",
-        b"validateOnParse",
-        b"resolveExternals",
-        b"preserveWhiteSpace",
-        b"recover",
-        b"substituteEntities",
-        b"firstElementChild",
-        b"lastElementChild",
-        b"childElementCount",
-        b"children",
-        b"tagName",
-        b"className",
-        b"id",
-        b"schemaTypeInfo",
-        b"previousElementSibling",
-        b"nextElementSibling",
-        b"name",
-        b"specified",
-        b"value",
-        b"ownerElement",
-        b"data",
-        b"length",
-        b"entities",
-        b"notations",
-        b"publicId",
-        b"systemId",
-        b"internalSubset",
-        b"notationName",
-        b"target",
-        b"wholeText",
-        b"namespaceURI",
-        b"prefix",
-        b"localName",
-        b"attributes",
-        b"nodeName",
-        b"nodeValue",
-        b"nodeType",
-        b"parentNode",
-        b"parentElement",
-        b"childNodes",
-        b"firstChild",
-        b"lastChild",
-        b"previousSibling",
-        b"nextSibling",
-        b"isConnected",
-        b"ownerDocument",
-        b"baseURI",
-        b"textContent",
-    ];
-    for n in all {
-        if prop_handler(kind, n).is_some() && !out.iter().any(|x| *x == *n) {
+    for n in spec.iter().chain(base.iter()) {
+        if !out.iter().any(|x| *x == *n) {
             out.push(n);
         }
     }
