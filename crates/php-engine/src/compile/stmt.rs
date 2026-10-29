@@ -1136,7 +1136,8 @@ impl<'e> Compiler<'e> {
                     return err("A never-returning function must not return", line);
                 }
                 if e.is_none() && !rt.is_void() {
-                    if rt.allows_null() && !rt.is_mixed() {
+                    // mixed allows null, so it takes the "did you mean" form
+                    if rt.allows_null() {
                         return err(
                             "A function with return type must return a value (did you mean \"return null;\" instead of \"return;\"?)",
                             line,

@@ -1749,9 +1749,10 @@ impl Vm {
                         "function"
                     }
                 ));
-            } else if !t.is_void() && !t.allows_null()
-                || (t.mask & crate::types::mask::NULL == 0 && !t.is_void())
-            {
+            // VERIFY_RETURN_TYPE is not emitted for void functions, so any
+            // other implicit return is an error -- nullable and mixed included,
+            // since "none returned" is not null (zend_execute.c:1501)
+            } else if !t.is_void() {
                 self.type_error(format!(
                     "{}(): Return value must be of type {}, none returned",
                     super::errors::func_display_name(&func),
@@ -2166,8 +2167,12 @@ impl Vm {
                 }
             }
             None => match obj {
+                // the object handlers answer before `__call` does
+                // (`fcc->object->handlers->get_method`, zend_API.c:4013)
                 Some(o) => {
-                    crate::builtins::spl_iterators::forward(self, o, m).is_some()
+                    crate::builtins::classes::get_method_hook(self, o, &ZStr::from_slice(m))
+                        .is_some()
+                        || crate::builtins::spl_iterators::forward(self, o, m).is_some()
                         || ce.magic.call.is_some()
                 }
                 None => ce.magic.callstatic.is_some(),

@@ -6323,7 +6323,8 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => 127,
         Some(e) => match vm.eval_const_expr(e, Some(&ce), None) {
             Some(Zval::Long(l)) => {
-                if l & !127 != 0 {
+                // ZEND_ATTRIBUTE_FLAGS is (1<<8)-1: the repeatable bit counts
+                if l & !255 != 0 {
                     vm.plain_error("Invalid attribute flags specified");
                     return Zval::Null;
                 }

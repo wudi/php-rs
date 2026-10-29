@@ -782,15 +782,18 @@ fn gen_throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn gen_get_return(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let g = gen_this(vm);
+    // getReturn() starts the generator (zend_generators.c:1090)
+    vm.gen_ensure_initialized(&g);
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
     match Vm::gen_retval(&g) {
         Some(v) => v,
         None => {
-            let msg = if Vm::gen_state(&g) == GenState::Finished {
-                "Cannot get return value of a generator that hasn't returned"
-            } else {
-                "Cannot get return value of a generator that hasn't returned"
-            };
-            vm.throw_error("Exception", msg);
+            vm.throw_error(
+                "Exception",
+                "Cannot get return value of a generator that hasn't returned",
+            );
             Zval::Null
         }
     }
