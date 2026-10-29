@@ -949,8 +949,12 @@ impl Vm {
             }
             return;
         }
-        // __toString of the exception (user overridable)
-        let s = self.call_method_by_name(&Zval::Obj(ex.clone()), b"__tostring", Vec::new());
+        // __toString of the exception (user overridable). Zend unwraps a
+        // by-reference return here (`zend_unwrap_reference`), so `&__toString`
+        // reaches the same string path.
+        let s = self
+            .call_method_by_name(&Zval::Obj(ex.clone()), b"__tostring", Vec::new())
+            .map(|v| v.unref());
         let mut str_val = match (&s, &self.exception) {
             (Some(Zval::Str(s)), None) => s.to_vec(),
             _ => {
