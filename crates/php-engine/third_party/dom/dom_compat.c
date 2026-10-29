@@ -14,6 +14,7 @@
  * reports when a complete message has arrived.
  */
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -909,6 +910,153 @@ int php_dom_shim_relaxng_validate(xmlDocPtr doc, const char *source)
 	xmlRelaxNGFree(sptr);
 	xmlRelaxNGFreeValidCtxt(vptr);
 	return is_valid;
+}
+
+/* `dom_reconcile_ns_internal` (php_dom.c): drop a namespace declaration the
+ * new node carries when an ancestor already declares it, so
+ * `createElementNS` on a detached node does not re-declare it at append time.
+ * The removed declaration moves to the document's oldNs list, which is why
+ * `xmlFreeNs` is not called here. */
+static void php_dom_shim_reconcile_ns_internal(xmlDocPtr doc, xmlNodePtr node, xmlNodePtr search_parent)
+{
+	xmlNsPtr cur, next, prev = NULL;
+
+	if (node->nsDef == NULL || search_parent == NULL) {
+		return;
+	}
+	for (cur = node->nsDef; cur != NULL; cur = next) {
+		next = cur->next;
+		if (cur->href != NULL) {
+			xmlNsPtr found = xmlSearchNsByHref(doc, search_parent, cur->href);
+			if (found != NULL
+				&& (cur->prefix == NULL || xmlStrEqual(found->prefix, cur->prefix))) {
+				cur->next = NULL;
+				if (prev == NULL) {
+					node->nsDef = next;
+				} else {
+					prev->next = next;
+				}
+				/* keep the declaration alive: it may still be referenced */
+				cur->next = doc->oldNs;
+				doc->oldNs = cur;
+				cur = prev;
+			}
+		}
+		prev = cur;
+	}
+}
+
+/* `dom_reconcile_ns`: reconcile one element's declarations, then libxml2's
+ * own fixup for the subtree. */
+void php_dom_shim_reconcile_ns(xmlDocPtr doc, xmlNodePtr node)
+{
+	if (doc == NULL || node == NULL) {
+		return;
+	}
+	if (node->type == XML_ELEMENT_NODE) {
+		php_dom_shim_reconcile_ns_internal(doc, node, node->parent);
+		xmlReconciliateNs(doc, node);
+	}
+}
+
+/* `dom_reconcile_ns_list`: walk a just-inserted range. */
+void php_dom_shim_reconcile_ns_list(xmlDocPtr doc, xmlNodePtr node, xmlNodePtr last)
+{
+	xmlNodePtr search_parent;
+
+	if (doc == NULL || node == NULL) {
+		return;
+	}
+	search_parent = node->parent;
+	for (;;) {
+		if (node->type == XML_ELEMENT_NODE) {
+			php_dom_shim_reconcile_ns_internal(doc, node, search_parent);
+			if (node->children != NULL) {
+				xmlNodePtr c = node->children;
+				xmlNodePtr stop = node->last;
+				for (;;) {
+					if (c->type == XML_ELEMENT_NODE) {
+						php_dom_shim_reconcile_ns_internal(doc, c, search_parent);
+					}
+					if (c == stop) {
+						break;
+					}
+					c = c->next;
+				}
+			}
+		}
+		if (node == last) {
+			break;
+		}
+		node = node->next;
+	}
+	xmlReconciliateNs(doc, node == NULL ? last : node);
+}
+
+/* `dom_get_nsdecl` (php_dom.c): the element's `xmlns` declaration with this
+ * prefix (NULL/empty = the default one). */
+xmlNsPtr php_dom_shim_get_nsdecl(xmlNodePtr node, const xmlChar *local_name)
+{
+	xmlNsPtr cur;
+	if (node == NULL) {
+		return NULL;
+	}
+	for (cur = node->nsDef; cur != NULL; cur = cur->next) {
+		if (local_name == NULL || local_name[0] == '\0') {
+			if (cur->prefix == NULL && cur->href != NULL) {
+				return cur;
+			}
+		} else if (cur->prefix != NULL && xmlStrEqual(local_name, cur->prefix)) {
+			return cur;
+		}
+	}
+	return NULL;
+}
+
+/* `setAttributeNS` for the legacy API: a `xmlns`/`xmlns:*` name with the
+ * xmlns namespace URI declares a namespace, not an attribute. Returns 0 on
+ * success, NAMESPACE_ERR (14) when the declaration cannot be made. */
+int php_dom_shim_set_attribute_ns_legacy(
+	xmlNodePtr elem, const xmlChar *uri, const xmlChar *prefix,
+	const xmlChar *local_name, const xmlChar *value)
+{
+	int is_xmlns = 0;
+	xmlNsPtr nsptr;
+
+	if (xmlStrEqual(prefix, BAD_CAST "xmlns")
+		|| (prefix == NULL && xmlStrEqual(local_name, BAD_CAST "xmlns"))) {
+		if (!xmlStrEqual(uri, BAD_CAST "http://www.w3.org/2000/xmlns/")) {
+			return 14;
+		}
+		is_xmlns = 1;
+	}
+	if (is_xmlns) {
+		nsptr = php_dom_shim_get_nsdecl(elem, prefix == NULL ? NULL : local_name);
+		if (nsptr == NULL) {
+			xmlNewNs(elem, value, prefix == NULL ? NULL : local_name);
+		} else if (nsptr->href != NULL) {
+			xmlFree(BAD_CAST nsptr->href);
+			nsptr->href = xmlStrdup(value);
+		}
+		if (elem->doc != NULL) {
+			xmlReconciliateNs(elem->doc, elem);
+		}
+		return 0;
+	}
+	nsptr = xmlSearchNsByHref(elem->doc, elem, uri);
+	if (nsptr == NULL) {
+		nsptr = xmlNewNs(elem, uri, prefix);
+	}
+	if (nsptr == NULL) {
+		return 14;
+	}
+	if (xmlSetNsProp(elem, nsptr, local_name, value) == NULL) {
+		return 14;
+	}
+	if (elem->doc != NULL) {
+		xmlReconciliateNs(elem->doc, elem);
+	}
+	return 0;
 }
 
 /* ---- misc ----------------------------------------------------------------------------- */

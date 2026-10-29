@@ -371,42 +371,29 @@ pub fn valid_name(name: &[u8]) -> bool {
     unsafe { ffi::xmlValidateNCName(c.as_ptr(), 0) == 0 }
 }
 
-/// `dom_check_qname`: split a qualified name and validate it against a
-/// namespace URI. Returns `(prefix, local)` or an error code.
+/// `dom_check_qname` (php_dom.c): split the qualified name and reject the two
+/// namespace errors Zend checks. The other rules (the `xml`/`xmlns` prefixes,
+/// a reserved URI) live in `dom_get_ns`'s caller.
 pub fn check_qname(qname: &[u8], uri: Option<&[u8]>) -> Result<(Option<Vec<u8>>, Vec<u8>), DomErr> {
+    let uri_len = uri.map(|u| u.len()).unwrap_or(0);
+    if qname.is_empty() {
+        return Err(DomErr::Namespace);
+    }
     let colon = qname.iter().position(|&b| b == b':');
     let (prefix, local) = match colon {
-        Some(i) => {
-            let p = &qname[..i];
-            let l = &qname[i + 1..];
-            if l.contains(&b':') {
-                return Err(DomErr::Namespace);
-            }
-            (Some(p.to_vec()), l.to_vec())
-        }
+        Some(i) => (Some(qname[..i].to_vec()), qname[i + 1..].to_vec()),
         None => (None, qname.to_vec()),
     };
+    // `xmlSplitQName2` failed: no prefix and no namespace is always usable
+    if colon.is_none() && prefix.is_none() && uri_len == 0 {
+        return Ok((prefix, local));
+    }
     let q = cstr(qname);
     if unsafe { ffi::xmlValidateQName(q.as_ptr(), 0) } != 0 {
         return Err(DomErr::Namespace);
     }
-    match (&prefix, uri) {
-        // xml prefix requires the xml namespace
-        (Some(p), u) if p == b"xml" => {
-            if u != Some(b"http://www.w3.org/XML/1998/namespace".as_slice()) {
-                return Err(DomErr::Namespace);
-            }
-        }
-        (Some(p), Some(u)) if p == b"xmlns" || u.is_empty() => {
-            let _ = p;
-            return Err(DomErr::Namespace);
-        }
-        (None, Some(u)) if u == b"http://www.w3.org/XML/1998/namespace" => {
-            return Err(DomErr::Namespace);
-        }
-        _ => {}
-    }
-    if uri.is_some() && local.is_empty() {
+    // a prefix without a namespace
+    if prefix.is_some() && uri_len == 0 {
         return Err(DomErr::Namespace);
     }
     Ok((prefix, local))

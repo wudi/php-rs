@@ -373,6 +373,10 @@ pub fn m_append_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         throw_err(vm, &o, DomErr::HierarchyRequest);
         return Zval::Bool(false);
     }
+    let dp = doc_of(&o);
+    if !dp.is_null() {
+        unsafe { ffi::php_dom_shim_reconcile_ns(dp, child) };
+    }
     if let Some(d) = docref_of(&o) {
         d.bump();
     }
@@ -1385,6 +1389,7 @@ pub fn parent_node_op(vm: &mut Vm, a: &mut [Zval], op: ParentOp) -> Zval {
     } else {
         std::ptr::null_mut()
     };
+    let dp = doc_of(&o);
     for n in nodes {
         if n.is_null() {
             continue;
@@ -1393,6 +1398,9 @@ pub fn parent_node_op(vm: &mut Vm, a: &mut [Zval], op: ParentOp) -> Zval {
             unsafe { ffi::xmlAddChild(parent, n) };
         } else {
             unsafe { ffi::xmlAddPrevSibling(insert_at, n) };
+        }
+        if !dp.is_null() {
+            unsafe { ffi::php_dom_shim_reconcile_ns(dp, n) };
         }
     }
     if let Some(d) = docref_of(&o) {
@@ -1692,12 +1700,21 @@ pub fn element_set_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let cval = cstr(&value);
     match &uri {
         Some(uri) => {
-            let ns = document::get_ns(n, uri, prefix.as_deref());
-            if ns.is_null() {
+            let curi = cstr(uri);
+            let cprefix = prefix.as_ref().map(|p| cstr(p));
+            let r = unsafe {
+                ffi::php_dom_shim_set_attribute_ns_legacy(
+                    n,
+                    curi.as_ptr(),
+                    cprefix.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                    lname.as_ptr(),
+                    cval.as_ptr(),
+                )
+            };
+            if r != 0 {
                 throw_err(vm, &o, DomErr::Namespace);
                 return Zval::Null;
             }
-            unsafe { ffi::xmlSetNsProp(n, ns, lname.as_ptr(), cval.as_ptr()) };
         }
         None => {
             unsafe { ffi::xmlSetProp(n, lname.as_ptr(), cval.as_ptr()) };
