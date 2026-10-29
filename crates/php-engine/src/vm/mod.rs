@@ -408,6 +408,8 @@ pub struct Vm {
     /// `EG(stack_limit)`: address below which the stack counts as exhausted
     pub stack_limit: usize,
     pub assertions: i64,
+    /// `BG(page_*)`: the main script's stat, computed once by php_statpage
+    pub page_stat: Option<crate::builtins::fs::PageStat>,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -548,6 +550,7 @@ impl Vm {
             depth: 0,
             stack_limit: 0,
             assertions: 1,
+            page_stat: None,
             rand: Default::default(),
             ext: Default::default(),
             halt_offsets: HashMap::new(),

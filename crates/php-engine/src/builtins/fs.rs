@@ -987,6 +987,15 @@ pub(crate) fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- Group C: stat family (filestat.c) ----
 
+/// `php_statpage`'s cached result (pageinfo.c: BG(page_uid) and friends).
+#[derive(Clone, Copy)]
+pub struct PageStat {
+    pub uid: i64,
+    pub gid: i64,
+    pub inode: i64,
+    pub mtime: i64,
+}
+
 /// Cached `stat` result. Keyed by the path string PHP was given.
 #[derive(Clone, Copy)]
 pub struct StatBuf {

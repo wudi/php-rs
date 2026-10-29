@@ -4650,8 +4650,60 @@ fn handle_avif(bytes: &[u8]) -> Option<GfxInfo> {
     })
 }
 
+/// `php_swf_get_bits`: `count` bits starting at bit `pos`, MSB first.
+fn swf_get_bits(buf: &[u8], pos: usize, count: usize) -> u32 {
+    let mut result = 0u32;
+    for i in pos..pos + count {
+        let bit = (buf[i / 8] >> (7 - (i % 8))) & 1;
+        result += (bit as u32) << (count - (i - pos) - 1);
+    }
+    result
+}
+
+/// `php_handle_swf`: the frame size lives in the RECT after the 8-byte header.
+fn handle_swf(bytes: &[u8]) -> Option<GfxInfo> {
+    // php_getimagetype read 3 bytes, then php_stream_seek(5) lands on 8,
+    // where the RECT begins
+    let a = bytes.get(8..40)?;
+    let bits = swf_get_bits(a, 0, 5) as usize;
+    let width = (swf_get_bits(a, 5 + bits, bits) - swf_get_bits(a, 5, bits)) / 20;
+    let height = (swf_get_bits(a, 5 + 3 * bits, bits) - swf_get_bits(a, 5 + 2 * bits, bits)) / 20;
+    Some(GfxInfo {
+        width,
+        height,
+        bits: 0,
+        channels: 0,
+    })
+}
+
+/// `php_handle_swc`: the body after the 8-byte header is zlib-compressed.
+fn handle_swc(bytes: &[u8]) -> Option<GfxInfo> {
+    use std::io::Read;
+    // the C version tries the next 64 bytes first (they are not a valid
+    // zlib stream here), then the rest of the file from offset 8
+    let decode = |src: &[u8]| -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut d = flate2::read::ZlibDecoder::new(src);
+        d.read_to_end(&mut buf).ok()?;
+        Some(buf)
+    };
+    let decoded = decode(bytes.get(8..72).unwrap_or(&[])).or_else(|| decode(bytes.get(8..)?));
+    let buf = decoded?;
+    let a = buf.get(..32)?;
+    let bits = swf_get_bits(a, 0, 5) as usize;
+    let width = (swf_get_bits(a, 5 + bits, bits) - swf_get_bits(a, 5, bits)) / 20;
+    let height = (swf_get_bits(a, 5 + 3 * bits, bits) - swf_get_bits(a, 5 + 2 * bits, bits)) / 20;
+    Some(GfxInfo {
+        width,
+        height,
+        bits: 0,
+        channels: 0,
+    })
+}
+
 fn handle_ico(bytes: &[u8]) -> Option<GfxInfo> {
-    let dim0 = bytes.get(0..2)?;
+    // php_getimagetype read 4 bytes before matching the ICO signature
+    let dim0 = bytes.get(4..6)?;
     let num_icons = (u32::from(dim0[1]) << 8) + u32::from(dim0[0]);
     if !(1..=255).contains(&num_icons) {
         return None;
@@ -4662,7 +4714,7 @@ fn handle_ico(bytes: &[u8]) -> Option<GfxInfo> {
         bits: 0,
         channels: 0,
     };
-    let mut i = 2usize;
+    let mut i = 6usize;
     for _ in 0..num_icons {
         let Some(dim) = bytes.get(i..i + 16) else {
             break;
@@ -4931,9 +4983,8 @@ fn handle_tiff(bytes: &[u8], motorola_intel: bool) -> Option<GfxInfo> {
                 + u32::from(v[0])
         }
     };
-    let ifd_addr = get32(bytes.get(4..8)?) as usize;
-    // the stream is already 8 bytes in
-    let start = ifd_addr.checked_sub(8)?;
+    // the IFD offset is absolute from the file start
+    let start = get32(bytes.get(4..8)?) as usize;
     let num_entries = get16(bytes.get(start..start + 2)?) as usize;
     let mut width = 0u32;
     let mut height = 0u32;
@@ -5179,6 +5230,8 @@ fn emit_getimagesize(
         1 => (handle_gif(bytes), None),
         2 => (handle_jpeg(bytes, info.take()), None),
         3 => (handle_png(bytes), None),
+        4 => (handle_swf(bytes), None),
+        13 => (handle_swc(bytes), None),
         5 => (handle_psd(bytes), None),
         6 => (handle_bmp(bytes), None),
         7 => (handle_tiff(bytes, false), None),

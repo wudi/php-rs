@@ -35,6 +35,7 @@ pub mod html;
 pub mod http;
 pub mod iconv;
 pub mod ini;
+pub mod iptc;
 pub mod json;
 pub mod lazy;
 pub mod libpq;
@@ -420,6 +421,7 @@ pub fn register(vm: &mut Vm) {
         xml::FUNCS,
         zip::FUNCS,
         exif::FUNCS,
+        iptc::FUNCS,
         sqlite3::FUNCS,
         pdo::FUNCS,
         openssl::FUNCS,

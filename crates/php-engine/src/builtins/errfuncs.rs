@@ -1941,27 +1941,26 @@ pub(crate) fn apache_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
-        // the zlib and exif modules register PHP_VERSION as their version
+        // every bundled module registers PHP_VERSION as its version except
+        // zip and openssl; libxml's own version is not exposed by phpversion()
         let ext = _vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-        if ext == b"zlib"
-            || ext == b"bz2"
-            || ext == b"pcntl"
-            || ext == b"exif"
-            || ext == b"xml"
-            || ext == b"uri"
-            || ext == b"sqlite3"
-            || ext == b"sodium"
-            || ext == b"gettext"
-            || ext == b"gd"
-            || ext == b"pgsql"
-        {
+        let listed = get_loaded_extensions(_vm, &mut [])
+            .as_arr()
+            .map(|a| {
+                a.values().any(|v| match v.deref() {
+                    Zval::Str(s) => s.as_bytes().eq_ignore_ascii_case(&ext),
+                    _ => false,
+                })
+            })
+            .unwrap_or(false);
+        if ext == b"core" || ext == b"standard" || listed {
+            if ext == b"zip" {
+                return Zval::from(super::zip::VERSION);
+            }
+            if ext == b"openssl" {
+                return Zval::from(super::openssl::VERSION);
+            }
             return Zval::from(super::constants::PHP_VERSION);
-        }
-        if ext == b"zip" {
-            return Zval::from(super::zip::VERSION);
-        }
-        if ext == b"openssl" {
-            return Zval::from(super::openssl::VERSION);
         }
         return Zval::Bool(false);
     }
@@ -2086,6 +2085,33 @@ fn hrtime(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Zval::Long(ts.tv_sec),
         Zval::Long(ts.tv_nsec),
     ]))
+}
+
+/// `time_sleep_until` (basic_functions.c:1214): sleep until an absolute
+/// Unix timestamp.
+fn time_sleep_until(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let target = crate::vm::ops::to_double(&arg(a, 0));
+    // UINT64_MAX / 1e9
+    const TOP: f64 = (u64::MAX / 1_000_000_000) as f64;
+    if !(target >= 0.0 && target <= TOP) {
+        vm.arg_value_error(1, &format!("must be between 0 and {}", TOP as u64));
+        return Zval::Null;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    if target < now {
+        vm.warn(
+            "time_sleep_until(): Argument #1 ($timestamp) must be greater than or equal to the current time",
+        );
+        return Zval::Bool(false);
+    }
+    let dur = std::time::Duration::from_secs_f64(target - now);
+    if !vm.sleep_interruptible(dur) {
+        return Zval::Bool(false);
+    }
+    Zval::Bool(true)
 }
 
 fn usleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2513,8 +2539,70 @@ fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(std::process::id() as i64)
 }
 
-/// `php_get_current_user()` (ext/standard/pageinfo.c:21): the passwd name of
-/// the effective uid, then $USER/$LOGNAME, then "".
+/// `php_statpage` (pageinfo.c:45): the main script's stat, or the process
+/// ids when there is no source file (`php -r`).
+fn statpage(vm: &mut Vm) -> crate::builtins::fs::PageStat {
+    if let Some(p) = &vm.page_stat {
+        return *p;
+    }
+    let f = vm.main_file.clone();
+    let st = crate::builtins::fs::do_stat(vm, f.as_bytes(), 0);
+    let p = match st {
+        Some(s) => crate::builtins::fs::PageStat {
+            uid: s.uid,
+            gid: s.gid,
+            inode: s.ino,
+            mtime: s.mtime,
+        },
+        None => crate::builtins::fs::PageStat {
+            uid: unsafe { libc::getuid() } as i64,
+            gid: unsafe { libc::getgid() } as i64,
+            inode: -1,
+            mtime: -1,
+        },
+    };
+    vm.page_stat = Some(p);
+    p
+}
+
+fn getmyuid(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let uid = statpage(vm).uid;
+    if uid < 0 {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(uid)
+    }
+}
+
+fn getmygid(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let gid = statpage(vm).gid;
+    if gid < 0 {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(gid)
+    }
+}
+
+fn getmyinode(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let i = statpage(vm).inode;
+    if i < 0 {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(i)
+    }
+}
+
+fn getlastmod(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let m = statpage(vm).mtime;
+    if m < 0 {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(m)
+    }
+}
+
+/// `php_get_current_user()` (pageinfo.c:21): the passwd name of the
+/// effective uid, then $USER/$LOGNAME, then "".
 fn get_current_user(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let pw = unsafe { libc::getpwuid(libc::geteuid()) };
     if !pw.is_null() {
@@ -3025,6 +3113,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("time", time),
     ("hrtime", hrtime),
     ("usleep", usleep),
+    ("time_sleep_until", time_sleep_until),
     ("time_nanosleep", time_nanosleep),
     ("sleep", sleep),
     ("getopt", getopt),
@@ -3032,6 +3121,10 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("extension_loaded", extension_loaded),
     ("get_loaded_extensions", get_loaded_extensions),
     ("getmypid", getmypid),
+    ("getmyuid", getmyuid),
+    ("getmygid", getmygid),
+    ("getmyinode", getmyinode),
+    ("getlastmod", getlastmod),
     ("get_current_user", get_current_user),
     ("getrusage", getrusage),
     ("sys_getloadavg", sys_getloadavg),
