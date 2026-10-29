@@ -608,15 +608,21 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
             }
             create_related(vm, p, o)
         }
-        ChildNodes => {
-            if node_type(nodep) == XML_ATTRIBUTE_NODE {
-                // an attribute's "children" are its text value
-                return super::nodelist::new_child_list(vm, o, nodep);
+        ChildNodes => super::nodelist::new_child_list(vm, o, nodep),
+        FirstChild => {
+            if !children_valid(nodep) {
+                Zval::Null
+            } else {
+                create_related_opt(vm, node_children(nodep), o)
             }
-            super::nodelist::new_child_list(vm, o, nodep)
         }
-        FirstChild => create_related_opt(vm, node_children(nodep), o),
-        LastChild => create_related_opt(vm, node_last(nodep), o),
+        LastChild => {
+            if !children_valid(nodep) {
+                Zval::Null
+            } else {
+                create_related_opt(vm, node_last(nodep), o)
+            }
+        }
         PrevSibling => create_related_opt(vm, node_prev(nodep), o),
         NextSibling => create_related_opt(vm, node_next(nodep), o),
         Attributes => {
@@ -1020,6 +1026,38 @@ fn internal_subset(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
     };
     let _ = vm;
     bstr(&out)
+}
+
+/// `dom_node_is_read_only`: a node with no document, or one of the
+/// declaration types, cannot be modified.
+pub fn is_read_only(n: *mut ffi::xmlNode) -> bool {
+    match node_type(n) {
+        XML_ENTITY_REF_NODE
+        | XML_ENTITY_NODE
+        | XML_DOCUMENT_TYPE_NODE
+        | XML_NOTATION_NODE
+        | XML_DTD_NODE
+        | XML_ELEMENT_DECL
+        | XML_ATTRIBUTE_DECL
+        | XML_ENTITY_DECL
+        | XML_NAMESPACE_DECL => true,
+        _ => unsafe { ffi::php_dom_shim_node_doc(n) }.is_null(),
+    }
+}
+
+/// `dom_node_children_valid`: text, comment, PI, CDATA, notation and DTD
+/// nodes have no children to read.
+pub fn children_valid(n: *mut ffi::xmlNode) -> bool {
+    !matches!(
+        node_type(n),
+        XML_DOCUMENT_TYPE_NODE
+            | XML_DTD_NODE
+            | XML_PI_NODE
+            | XML_COMMENT_NODE
+            | XML_TEXT_NODE
+            | XML_CDATA_SECTION_NODE
+            | XML_NOTATION_NODE
+    )
 }
 
 // ---- tree helpers ---------------------------------------------------------------------------

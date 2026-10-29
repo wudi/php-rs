@@ -278,6 +278,15 @@ fn new_list_object(
 
 /// `dom_node_child_nodes_read`.
 pub fn new_child_list(vm: &mut Vm, owner: &ZObj, base: *mut ffi::xmlNode) -> Zval {
+    if !super::node::children_valid(base) {
+        // an empty list, as `dom_node_child_nodes_read`'s NULL base gives
+        let class = if follows_spec(owner) {
+            b"Dom\\NodeList".as_slice()
+        } else {
+            b"DOMNodeList".as_slice()
+        };
+        return new_list_object(vm, class, owner, std::ptr::null_mut(), ListKind::Children);
+    }
     let class = if follows_spec(owner) {
         b"Dom\\NodeList".as_slice()
     } else {

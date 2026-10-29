@@ -1344,6 +1344,43 @@ pub fn doc_replace_children(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     parent_node_op(vm, a, ParentOp::Replace)
 }
 
+/// `dom_sanity_check_node_list_types`: each argument must be a node of the
+/// document's node class or a string; the error names the class
+/// (`DOMNode|string` for the legacy API, `Dom\Node|string` for the modern one)
+/// and carries no parameter name because the parameter is variadic.
+fn check_node_list_types(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
+    let class = if follows_spec(o) {
+        "Dom\\Node"
+    } else {
+        "DOMNode"
+    };
+    for (i, v) in a.iter().enumerate() {
+        let d = v.deref();
+        let ok = match &d {
+            Zval::Str(_) => true,
+            Zval::Obj(n) => {
+                let want = if follows_spec(o) {
+                    b"dom\\node".as_slice()
+                } else {
+                    b"domnode".as_slice()
+                };
+                n.ce().lcname.as_bytes() == want || n.ce().is_subclass_of_name(want)
+            }
+            _ => false,
+        };
+        if !ok {
+            let fname = vm.current_function_name();
+            vm.type_error(format!(
+                "{fname}(): Argument #{} must be of type {class}|string, {} given",
+                i + 1,
+                d.value_name()
+            ));
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ParentOp {
     Append,
@@ -1356,6 +1393,9 @@ pub fn parent_node_op(vm: &mut Vm, a: &mut [Zval], op: ParentOp) -> Zval {
     let Some((o, parent)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
+    if !check_node_list_types(vm, &o, a) {
+        return Zval::Null;
+    }
     if op == ParentOp::Replace {
         let mut c = node_children(parent);
         while !c.is_null() {
@@ -1445,6 +1485,9 @@ fn child_node_insert(vm: &mut Vm, a: &mut [Zval], before: bool) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
+    if !check_node_list_types(vm, &o, a) {
+        return Zval::Null;
+    }
     let docp = doc_of(&o);
     let mut nodes = Vec::new();
     for v in a.iter() {
@@ -1478,6 +1521,9 @@ pub fn child_node_replace_with(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
+    if !check_node_list_types(vm, &o, a) {
+        return Zval::Null;
+    }
     let docp = doc_of(&o);
     let mut nodes = Vec::new();
     for v in a.iter() {
@@ -2289,6 +2335,10 @@ pub fn fragment_append_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
+    if is_read_only(n) {
+        throw_err(vm, &o, DomErr::NoModificationAllowed);
+        return Zval::Bool(false);
+    }
     let data = arg_bytes(vm, a, 0);
     // parse as a fragment: wrap in a container, move the children over
     let mut wrapped = b"<php-rs-fragment>".to_vec();
