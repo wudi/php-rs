@@ -179,6 +179,7 @@ unsafe extern "C" {
     icu_v!(uenum_close(en: *mut UEnumeration));
     icu!(uenum_count(en: *mut UEnumeration, status: *mut UErrorCode) -> i32);
     icu!(uenum_next(en: *mut UEnumeration, pLength: *mut i32, status: *mut UErrorCode) -> *const c_char);
+    icu!(uenum_unext(en: *mut UEnumeration, pLength: *mut i32, status: *mut UErrorCode) -> *const UChar);
     icu_v!(uenum_reset(en: *mut UEnumeration, status: *mut UErrorCode));
 
     // ---- uloc (uloc.h) ----

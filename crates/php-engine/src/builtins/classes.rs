@@ -895,6 +895,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::intl::spoofchecker::clone_data(vm, o) {
         return Some(e);
     }
+    if let Some(e) = super::intl::transliterator::clone_data(vm, o) {
+        return Some(e);
+    }
     Some(match &*o.extra.borrow() {
         Extra::Closure(c) => Extra::Closure(Box::new(crate::vm::closure::ClosureData {
             func: c.func.clone(),

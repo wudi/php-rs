@@ -191,6 +191,7 @@ pub mod locale;
 pub mod normalizer;
 pub mod spoofchecker;
 pub mod timezone;
+pub mod transliterator;
 pub mod uchar;
 pub mod uconverter;
 
@@ -230,6 +231,7 @@ pub fn all_funcs() -> Vec<(&'static str, crate::func::BuiltinFn)> {
         formatter::FUNCS,
         timezone::FUNCS,
         dateformat::FUNCS,
+        transliterator::FUNCS,
     ];
     tables.iter().flat_map(|t| t.iter().copied()).collect()
 }
