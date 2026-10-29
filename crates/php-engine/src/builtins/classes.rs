@@ -133,6 +133,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::pdo::PDO_ROW,
     &super::pdo_sqlite::PDO_SQLITE,
     &super::pdo_dblib::PDO_DBLIB,
+    &super::pdo_pgsql::PDO_PGSQL,
     &super::openssl::PKEY_CLASS,
     &super::openssl::CERT_CLASS,
     &super::openssl::CSR_CLASS,

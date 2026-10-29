@@ -56,6 +56,10 @@ for more than one extension.
      (`DBLIB_ATTR_*` landed with pdo_dblib). Do not fake them: implement the
      driver (P1 `pgsql`, P2 `mysqli`) and the constants follow.
    - `PDO::ATTR_PERSISTENT` is accepted and ignored — no connection pooling.
+   - user stream wrappers do not emit `Deprecated: Creation of dynamic property
+     <Wrapper>::$context is deprecated` when the engine sets the wrapper's
+     `$context` property, so `ext/pdo_pgsql/tests/bug70861.phpt` fails on that
+     line before it ever reaches PDO (engine gap, not a driver bug).
    - no `Pdo\Pgsql` class, which is why `subclasses/gh_16131.phpt` and
      `pdosqlite_005.phpt` fail rather than skip.
    - both remaining `stale` verdicts are the reference's persistent-connection behaviour.

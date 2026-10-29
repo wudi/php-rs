@@ -2315,6 +2315,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"gettext"
             | b"gd"
             | b"pdo_dblib"
+            | b"pdo_pgsql"
     ))
 }
 

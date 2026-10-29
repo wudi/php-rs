@@ -132,10 +132,11 @@ function stub_constants(string $dir): array
                 }
                 if ($tk->text === ']') {
                     $d = 1;
+                    // `#[` is a single T_ATTRIBUTE token whose text is "#["
                     for ($k--; $k >= 0 && $d > 0; $k--) {
                         if ($toks[$k]->text === ']') {
                             $d++;
-                        } elseif ($toks[$k]->text === '[') {
+                        } elseif ($toks[$k]->text === '[' || $toks[$k]->is(T_ATTRIBUTE)) {
                             $d--;
                         }
                     }

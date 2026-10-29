@@ -257,6 +257,26 @@ class PDO
     #[\Deprecated(since: '8.5', message: 'use Pdo\Sqlite::OPEN_CREATE instead')]
     public const int SQLITE_OPEN_CREATE = 4;
 
+    // Registered at MINIT by ext/pdo_pgsql (php_pdo.h
+    // REGISTER_PDO_*_DEPRECATED_*), not declared in pdo_dbh.stub.php.
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::ATTR_DISABLE_PREPARES instead')]
+    public const int PGSQL_ATTR_DISABLE_PREPARES = 1000;
+
+    #[\Deprecated(since: '8.5')]
+    public const int PGSQL_TRANSACTION_IDLE = 0;
+
+    #[\Deprecated(since: '8.5')]
+    public const int PGSQL_TRANSACTION_ACTIVE = 1;
+
+    #[\Deprecated(since: '8.5')]
+    public const int PGSQL_TRANSACTION_INTRANS = 2;
+
+    #[\Deprecated(since: '8.5')]
+    public const int PGSQL_TRANSACTION_INERROR = 3;
+
+    #[\Deprecated(since: '8.5')]
+    public const int PGSQL_TRANSACTION_UNKNOWN = 4;
+
     /** @tentative-return-type */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Sqlite::createFunction() instead')]
     public function sqliteCreateFunction(string $name, callable $callback, int $numArgs = -1, int $flags = 0): bool {}
@@ -268,4 +288,43 @@ class PDO
     /** @tentative-return-type */
     #[\Deprecated(since: '8.5', message: 'use Pdo\Sqlite::createCollation() instead')]
     public function sqliteCreateCollation(string $name, callable $callback): bool {}
+
+    // `pdo_hash_methods` injects the pgsql driver's methods (pgsql_driver.stub.php)
+    // on a pgsql connection; declaring them here is how php-rs models that.
+
+    /** @tentative-return-type */
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::copyFromArray() instead')]
+    public function pgsqlCopyFromArray(string $tableName, array|Traversable $rows, string $separator = "\t", string $nullAs = "\\\\N", ?string $fields = null): bool {}
+
+    /** @tentative-return-type */
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::copyFromFile() instead')]
+    public function pgsqlCopyFromFile(string $tableName, string $filename, string $separator = "\t", string $nullAs = "\\\\N", ?string $fields = null): bool {}
+
+    /** @tentative-return-type */
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::copyToArray() instead')]
+    public function pgsqlCopyToArray(string $tableName, string $separator = "\t", string $nullAs = "\\\\N", ?string $fields = null): array|false {}
+
+    /** @tentative-return-type */
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::copyToFile() instead')]
+    public function pgsqlCopyToFile(string $tableName, string $filename, string $separator = "\t", string $nullAs = "\\\\N", ?string $fields = null): bool {}
+
+    /** @tentative-return-type */
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::lobCreate() instead')]
+    public function pgsqlLOBCreate(): string|false {}
+
+    /** @return resource|false */
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::lobOpen() instead')]
+    public function pgsqlLOBOpen(string $oid, string $mode = "rb") {}
+
+    /** @tentative-return-type */
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::lobUnlink() instead')]
+    public function pgsqlLOBUnlink(string $oid): bool {}
+
+    /** @tentative-return-type */
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::getNotify() instead')]
+    public function pgsqlGetNotify(int $fetchMode = PDO::FETCH_DEFAULT, int $timeoutMilliseconds = 0): array|false {}
+
+    /** @tentative-return-type */
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::getPid() instead')]
+    public function pgsqlGetPid(): int {}
 }

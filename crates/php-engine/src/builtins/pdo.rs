@@ -57,6 +57,7 @@ pub mod param {
     pub const LOB: i64 = 3;
     pub const STMT: i64 = 4;
     pub const BOOL: i64 = 5;
+    pub const INPUT_OUTPUT: i64 = 1 << 31;
 }
 
 pub mod attr {
@@ -66,6 +67,8 @@ pub mod attr {
     pub const ERRMODE: i64 = 3;
     pub const SERVER_VERSION: i64 = 4;
     pub const CLIENT_VERSION: i64 = 5;
+    pub const SERVER_INFO: i64 = 6;
+    pub const CONNECTION_STATUS: i64 = 7;
     pub const CASE: i64 = 8;
     pub const CURSOR: i64 = 10;
     pub const ORACLE_NULLS: i64 = 11;
@@ -138,6 +141,13 @@ pub trait PdoDriver {
     fn placeholder_mode(&self) -> i64 {
         placeholder::BOTH
     }
+    /// `ATTR_EMULATE_PREPARES` on a statement. Normally this follows
+    /// `placeholder_mode`, but pgsql emulates with its own scanner, so it
+    /// reports its per-connection flag while leaving `placeholder_mode` at BOTH
+    /// to keep the generic rewriter out of the query.
+    fn emulates_prepares(&self) -> bool {
+        self.placeholder_mode() == placeholder::NONE
+    }
     /// `fetch_err`'s array form (`dblib_fetch_error` appends up to five items).
     /// Returns false when there is nothing to report.
     fn fill_error_info(&self, _st: Option<&Stmt>, info: &mut ZArray) -> bool {
@@ -170,6 +180,10 @@ pub trait PdoStmt {
     fn describe_maxlen(&self, _col: usize) -> i64 {
         -1
     }
+    /// `pdo_column_data.precision`, reported as `getColumnMeta()["precision"]`.
+    fn describe_precision(&self, _col: usize) -> i64 {
+        0
+    }
     fn column_count(&self) -> i64;
     fn row_count(&self) -> i64;
     fn close_cursor(&self);
@@ -184,6 +198,12 @@ pub trait PdoStmt {
     }
     fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
     fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
+    /// `get_attribute` with the statement in hand: a driver that must report
+    /// an error (pgsql's `ATTR_RESULT_MEMORY_SIZE` on an unexecuted statement)
+    /// overrides this. The default forwards to `get_attribute`.
+    fn stmt_get_attribute(&self, vm: &mut Vm, attr: i64, _st: &Stmt) -> Option<Zval> {
+        self.get_attribute(vm, attr)
+    }
     /// `methods->get_attribute`/`set_attribute`: a driver with neither answers
     /// only the generic attributes, and reports its own message.
     fn has_attribute_methods(&self) -> bool {
@@ -191,6 +211,23 @@ pub trait PdoStmt {
     }
     /// Downcast hook for per-driver state (used by multi-statement drivers).
     fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
+    /// `get_col`'s OID-as-large-object branch: a LOB stream for column `col`.
+    fn fetch_lob(&self, _vm: &mut Vm, _st: &Stmt, _col: usize) -> Option<Zval> {
+        None
+    }
+    /// `PDO_PARAM_EVT_NORMALIZE`: map a parameter name onto its position and
+    /// reject one the query does not define. Called as the parameter is
+    /// registered, which is when the reference dispatches it.
+    fn normalize_param(&self, _vm: &mut Vm, _st: &Stmt, _p: &mut BoundParam) -> bool {
+        true
+    }
+    /// Per-statement `ATTR_EMULATE_PREPARES` answer. `stmt->supports_placeholders`
+    /// lives on the statement, so a driver whose emulation is chosen per
+    /// prepare (pgsql's options, scroll cursors) answers here; None defers to
+    /// the connection driver's `emulates_prepares`.
+    fn emulate_override(&self) -> Option<bool> {
         None
     }
 }
@@ -297,6 +334,9 @@ pub struct Stmt {
     /// `stmt->database_object_handle`: keeps the PDO object alive
     pub db_obj: RefCell<Option<ZObj>>,
     pub in_fetch: Cell<bool>,
+    /// the `driver_options` array `prepare()` was given (pgsql reads its
+    /// cursor/prefetch/emulation options from it)
+    pub driver_options: RefCell<Option<ZArray>>,
 }
 
 /// `stmt->fetch` (the `pdo_fetch` union plus the column).
@@ -310,8 +350,9 @@ pub struct FetchCfg {
 
 impl Default for FetchCfg {
     fn default() -> Self {
+        // `stmt->fetch` is ecalloc'd, so `column` starts at 0
         FetchCfg {
-            column: -1,
+            column: 0,
             cls: None,
             ctor_args: None,
             into: None,
@@ -341,6 +382,7 @@ impl Stmt {
             stmt_obj: RefCell::new(None),
             db_obj: RefCell::new(None),
             in_fetch: Cell::new(false),
+            driver_options: RefCell::new(None),
         })
     }
 
@@ -500,14 +542,24 @@ fn raise_impl_error_vm(
 
 /// `pdo_handle_error`: the driver-reported failure, from the dbh or a stmt.
 pub fn handle_error(vm: &mut Vm, db: &Rc<Db>, st: Option<&Rc<Stmt>>) {
-    let mode = db.error_mode.get();
-    if mode == errmode::SILENT {
-        return;
-    }
     let code = match st {
         Some(s) => s.error_code.borrow().clone(),
         None => db.error_code.borrow().clone(),
     };
+    handle_error_with(vm, db, code, st.as_deref().map(|s| &**s));
+}
+
+/// `PDO_HANDLE_STMT_ERR` for a driver that holds only the inner `Stmt`.
+pub fn handle_error_stmt(vm: &mut Vm, db: &Rc<Db>, st: &Stmt) {
+    let code = st.error_code.borrow().clone();
+    handle_error_with(vm, db, code, Some(st));
+}
+
+fn handle_error_with(vm: &mut Vm, db: &Rc<Db>, code: Vec<u8>, st: Option<&Stmt>) {
+    let mode = db.error_mode.get();
+    if mode == errmode::SILENT {
+        return;
+    }
     let desc = sqlstate_desc(&code).unwrap_or("<<Unknown error>>");
     let fetched = db.driver();
     let mut info = ZArray::new();
@@ -516,7 +568,7 @@ pub fn handle_error(vm: &mut Vm, db: &Rc<Db>, st: Option<&Rc<Stmt>>) {
     let mut supp: Option<Vec<u8>> = None;
     if let Some(d) = &fetched {
         let mut extra = ZArray::new();
-        if d.fill_error_info(st.as_deref().map(|s| &**s), &mut extra) {
+        if d.fill_error_info(st, &mut extra) {
             // `add_next_index_*` from fetch_err: the native code and message
             // come first, then whatever else the driver appends
             if let Some(v) = extra.get_int(0) {
@@ -636,6 +688,7 @@ fn new_stmt_object(
     db: &Rc<Db>,
     db_obj: &ZObj,
     query: &[u8],
+    driver_options: Option<ZArray>,
 ) -> Option<ZObj> {
     let o = vm.instantiate(ce)?;
     let s = Rc::new(Stmt {
@@ -657,6 +710,7 @@ fn new_stmt_object(
         stmt_obj: RefCell::new(None),
         db_obj: RefCell::new(None),
         in_fetch: Cell::new(false),
+        driver_options: RefCell::new(driver_options),
     });
     *s.db_obj.borrow_mut() = Some(db_obj.clone());
     *s.stmt_obj.borrow_mut() = Some(o.downgrade());
@@ -686,6 +740,7 @@ fn create_driver_specific(
     let specific: Option<Rc<ClassEntry>> = match driver_name {
         "sqlite" => vm.find_class_noload(b"pdo\\sqlite"),
         "dblib" => vm.find_class_noload(b"pdo\\dblib"),
+        "pgsql" => vm.find_class_noload(b"pdo\\pgsql"),
         _ => None,
     };
     // `ce_based_on_called_object`: the called scope, when it is one of the
@@ -693,11 +748,15 @@ fn create_driver_specific(
     let called_specific = if Rc::ptr_eq(called, &pdo) {
         None
     } else {
-        [b"pdo\\sqlite".as_slice(), b"pdo\\dblib".as_slice()]
-            .iter()
-            .filter_map(|lc| vm.find_class_noload(lc))
-            .find(|ce| called.instance_of(ce))
-            .map(|_| called.clone())
+        [
+            b"pdo\\sqlite".as_slice(),
+            b"pdo\\dblib".as_slice(),
+            b"pdo\\pgsql".as_slice(),
+        ]
+        .iter()
+        .filter_map(|lc| vm.find_class_noload(lc))
+        .find(|ce| called.instance_of(ce))
+        .map(|_| called.clone())
     };
     let method = if creating { "connect" } else { "__construct" };
     let is_pdo = Rc::ptr_eq(called, &pdo);
@@ -819,6 +878,7 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
     let open: OpenFn = match driver_name.as_str() {
         "sqlite" => super::pdo_sqlite::open,
         "dblib" => super::pdo_dblib::open,
+        "pgsql" => super::pdo_pgsql::open,
         _ => {
             let ex = vm.new_exception(b"PDOException", b"could not find driver", 0);
             vm.throw(ex);
@@ -1169,8 +1229,15 @@ fn get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         },
         attr::STATEMENT_CLASS => {
             let mut a = ZArray::new();
-            if let Some(ce) = db.def_stmt.borrow().clone() {
-                a.push(Zval::Str(ce.name.clone()));
+            // pdo_dbh.c:1030 uses `dbh->def_stmt_ce`, which defaults to
+            // PDOStatement even when ATTR_STATEMENT_CLASS was never set
+            match db.def_stmt.borrow().clone() {
+                Some(ce) => {
+                    a.push(Zval::Str(ce.name.clone()));
+                }
+                None => {
+                    a.push(Zval::Str(ZStr::from("PDOStatement")));
+                }
             }
             if let Some(args) = db.def_stmt_ctor_args.borrow().clone() {
                 a.push(args);
@@ -1307,7 +1374,7 @@ fn prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.plain_error("User-supplied statement does not accept constructor arguments");
         return Zval::Null;
     }
-    let Some(stmt_obj) = new_stmt_object(vm, &dbstmt_ce, &db, &db_obj, &statement) else {
+    let Some(stmt_obj) = new_stmt_object(vm, &dbstmt_ce, &db, &db_obj, &statement, options) else {
         if vm.exception.is_none() {
             vm.plain_error("Cannot instantiate user-supplied statement class");
         }
@@ -1361,7 +1428,7 @@ fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.plain_error("User-supplied statement does not accept constructor arguments");
         return Zval::Null;
     }
-    let Some(stmt_obj) = new_stmt_object(vm, &base, &db, &db_obj, &statement) else {
+    let Some(stmt_obj) = new_stmt_object(vm, &base, &db, &db_obj, &statement, None) else {
         if vm.exception.is_none() {
             vm.plain_error("Cannot instantiate user-supplied statement class");
         }
@@ -1632,6 +1699,7 @@ fn get_available_drivers(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let mut a = ZArray::new();
     // registration order: the modules are loaded dblib, mysql, odbc, pgsql, sqlite
     a.push(Zval::from("dblib"));
+    a.push(Zval::from("pgsql"));
     a.push(Zval::from("sqlite"));
     Zval::arr(a)
 }
@@ -1967,6 +2035,15 @@ fn fetch_value(vm: &mut Vm, st: &Rc<Stmt>, colno: i64, type_override: Option<i64
         .and_then(|r| r.get(colno as usize).cloned())
         .unwrap_or(Zval::Null);
     let mut dest = raw;
+    // `get_col`: an OID column of a pgsql result becomes a LOB stream when the
+    // column was bound as one
+    if type_override == Some(param::LOB)
+        && let Some(v) = st
+            .driver()
+            .and_then(|d| d.fetch_lob(vm, st, colno as usize))
+    {
+        dest = v;
+    }
     if let Zval::Str(s) = &dest {
         if s.as_bytes().is_empty() && st.db.oracle_nulls.get() == nulls::EMPTY_STRING {
             dest = Zval::Null;
@@ -1990,6 +2067,22 @@ fn fetch_value(vm: &mut Vm, st: &Rc<Stmt>, colno: i64, type_override: Option<i64
                     },
                     Zval::Str(s) => Zval::Str(s),
                     Zval::Null => Zval::Null,
+                    // a LOB stream turns back into a string when
+                    // stringify_fetches is on
+                    Zval::Resource(r) => {
+                        if let Some(mut s) = crate::resource::stream_of_resource(vm, &r) {
+                            let mut data = Vec::new();
+                            while let Some(chunk) = s.read_some(8192, vm) {
+                                if chunk.is_empty() {
+                                    break;
+                                }
+                                data.extend_from_slice(&chunk);
+                            }
+                            Zval::Str(ZStr::new(data))
+                        } else {
+                            Zval::empty_str()
+                        }
+                    }
                     _ => match vm.to_zstr(&dest) {
                         Some(s) => Zval::Str(s),
                         None => Zval::empty_str(),
@@ -2723,11 +2816,10 @@ fn stmt_get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // `generic_stmt_attr_get`
     let generic = |attrno: i64| -> Option<Zval> {
         if attrno == attr::EMULATE_PREPARES {
-            return Some(Zval::Bool(
-                st.db
-                    .driver()
-                    .is_some_and(|d| d.placeholder_mode() == placeholder::NONE),
-            ));
+            let v = d
+                .emulate_override()
+                .unwrap_or_else(|| st.db.driver().is_some_and(|c| c.emulates_prepares()));
+            return Some(Zval::Bool(v));
         }
         None
     };
@@ -2744,7 +2836,7 @@ fn stmt_get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     st.clear_err();
-    if let Some(v) = d.get_attribute(vm, attrno) {
+    if let Some(v) = d.stmt_get_attribute(vm, attrno, &st) {
         return v;
     }
     if let Some(v) = generic(attrno) {
@@ -2788,7 +2880,10 @@ fn get_column_meta(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let len = d.describe_maxlen(colno as usize);
     meta.set(Key::from("name"), Zval::Str(name));
     meta.set(Key::from("len"), Zval::Long(len));
-    meta.set(Key::from("precision"), Zval::Long(0));
+    meta.set(
+        Key::from("precision"),
+        Zval::Long(d.describe_precision(colno as usize)),
+    );
     Zval::arr(meta)
 }
 
@@ -3161,6 +3256,13 @@ fn register_bound_param(vm: &mut Vm, st: &Rc<Stmt>, mut p: BoundParam, is_param:
                 v.extend_from_slice(n);
                 *n = v;
             }
+        }
+        // `rewrite_name_to_position` + PDO_PARAM_EVT_NORMALIZE/ALLOC: a driver
+        // maps the name onto its placeholder number and may reject it.
+        if let Some(d) = st.driver()
+            && !d.normalize_param(vm, st, &mut p)
+        {
+            return false;
         }
     }
     let list = if is_param {
@@ -3807,6 +3909,48 @@ fn sqlite_create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_sqlite::create_collation(vm, args)
 }
 
+// ---- deprecated PDO::pgsql* aliases -----------------------------------------
+//
+// Same shape as the sqlite ones: `pdo_hash_methods` injects the pgsql
+// driver's `PDO_PGSql_Ext` methods on a pgsql connection only; here they are
+// declared on PDO's stub and reuse Pdo\Pgsql's implementations.
+
+fn pgsql_copy_from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_pgsql::copy_from_array(vm, args)
+}
+
+fn pgsql_copy_from_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_pgsql::copy_from_file(vm, args)
+}
+
+fn pgsql_copy_to_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_pgsql::copy_to_array(vm, args)
+}
+
+fn pgsql_copy_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_pgsql::copy_to_file(vm, args)
+}
+
+fn pgsql_lob_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_pgsql::lob_create(vm, args)
+}
+
+fn pgsql_lob_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_pgsql::lob_open(vm, args)
+}
+
+fn pgsql_lob_unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_pgsql::lob_unlink(vm, args)
+}
+
+fn pgsql_get_notify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_pgsql::get_notify(vm, args)
+}
+
+fn pgsql_get_pid(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    super::pdo_pgsql::get_pid(vm, args)
+}
+
 // ---- class registration -------------------------------------------------------
 
 pub static PDO: BuiltinClass = BuiltinClass {
@@ -3831,6 +3975,15 @@ pub static PDO: BuiltinClass = BuiltinClass {
         ("sqlitecreatefunction", sqlite_create_function),
         ("sqlitecreateaggregate", sqlite_create_aggregate),
         ("sqlitecreatecollation", sqlite_create_collation),
+        ("pgsqlcopyfromarray", pgsql_copy_from_array),
+        ("pgsqlcopyfromfile", pgsql_copy_from_file),
+        ("pgsqlcopytoarray", pgsql_copy_to_array),
+        ("pgsqlcopytofile", pgsql_copy_to_file),
+        ("pgsqllobcreate", pgsql_lob_create),
+        ("pgsqllobopen", pgsql_lob_open),
+        ("pgsqllobunlink", pgsql_lob_unlink),
+        ("pgsqlgetnotify", pgsql_get_notify),
+        ("pgsqlgetpid", pgsql_get_pid),
     ],
     create: Some(create_db),
     no_new: false,
