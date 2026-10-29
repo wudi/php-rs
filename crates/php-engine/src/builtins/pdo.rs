@@ -2746,11 +2746,12 @@ fn next_rowset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     if !ok {
+        // `pdo_stmt_do_next_rowset`: only a failure resets `executed`
         st.executed.set(false);
         handle_stmt_err(vm, &st);
         return Zval::Bool(false);
     }
-    st.executed.set(false);
+    st.columns.borrow_mut().clear();
     if !describe_columns(vm, &st) {
         return Zval::Bool(false);
     }

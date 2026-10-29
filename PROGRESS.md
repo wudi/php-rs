@@ -48,6 +48,10 @@ reference in php-rs's CLI position).
         error info ownership; the deprecated `PDO::MYSQL_ATTR_*` aliases now
         resolve through the generator's `#[` token fix.
         After: 121 passed / 36 failed / 10 skipped / 2 stale.
+- [x] 4. multi-rowset advance keeps the column description
+        (`pdo_stmt_do_next_rowset` only resets `executed` on failure), 2014's
+        two message forms chosen by `mysql_more_results`.
+        After: 124 passed / 33 failed / 10 skipped / 2 stale.
 
 Remaining failures are one of: `phpinfo()` is unimplemented (6 tests reach it
 through `MySQLPDOTest::isPDOMySQLnd()`), PHP-8.5 deprecation notices the

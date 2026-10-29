@@ -446,7 +446,11 @@ fn record_error(sh: &MysqlDb, st: Option<&Stmt>) {
         }
         return;
     }
-    let msg = driver_error_text(code, msg);
+    let msg = driver_error_text(
+        code,
+        msg,
+        !h.is_null() && unsafe { ffi::mysql_more_results(h) } != 0,
+    );
     let state = if state.is_empty() || state == b"00000" {
         b"HY000".to_vec()
     } else {
@@ -479,10 +483,14 @@ fn conn_error(h: *mut ffi::Mysql) -> (u32, Vec<u8>, Vec<u8>) {
     )
 }
 
-/// `_pdo_mysql_error` rewrites two client error numbers; everything else keeps
-/// the server's text.
-fn driver_error_text(code: u32, msg: Vec<u8>) -> Vec<u8> {
+/// `_pdo_mysql_error` rewrites two client error numbers; everything else
+/// keeps the server's text. 2014 splits on whether more result sets are
+/// waiting (`mysql_more_results`), which is why it needs the connection.
+fn driver_error_text(code: u32, msg: Vec<u8>, more_results: bool) -> Vec<u8> {
     match code {
+        2014 if more_results => b"Cannot execute queries while there are pending result sets. \
+Consider unsetting the previous PDOStatement or calling PDOStatement::closeCursor()"
+            .to_vec(),
         2014 => b"Cannot execute queries while other unbuffered queries are active.  \
 Consider using PDOStatement::fetchAll().  Alternatively, if your code is only \
 ever going to run against mysql, you may enable query buffering by setting the \
@@ -1910,10 +1918,9 @@ impl PdoStmt for MysqlStmtState {
         } else {
             None
         };
-        if ok.is_none() {
-            self.done.set(true);
-            return None;
-        }
+        // `S->done` is *not* set at EOF: only `cursor_closer`, a failed
+        // `next_rowset` or destruction consume the remaining rowsets
+        ok?;
         Some(self.row.borrow().clone())
     }
 
