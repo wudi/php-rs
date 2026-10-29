@@ -63,9 +63,15 @@ The 5 skips are `--SKIPIF--` seeing no PostgreSQL *server* on their own terms
 
 ## Deliberately partial
 
-Nothing is stubbed silently: every function table entry has an implementation.
-Known gaps, all inherited from the reference or accepted:
+Nothing is stubbed silently: every function table entry has an implementation,
+and all 123 stub functions are registered (name and signature byte-identical to
+the reference). Known gaps, all inherited from the reference or accepted:
 
+- `pg_insert` with `PGSQL_DML_ASYNC` sends the statement (C's `do_exec` calls
+  `PQsendQuery` and returns without flushing) and reports true. Whether a
+  following `pg_get_result()` sees it depends on whether libpq flushed in the
+  meantime, and the reference itself flips; the outcome is not observable in
+  any repeatable way.
 - `PgSql\Lob` keeps the `PGconn` pointer `pg_lo_open()` saw, exactly as
   `pgLofp` does. Closing the connection while the handle is open then reads a
   freed `PGconn`: the reference segfaults (rc 139) and php-rs segfaults at the

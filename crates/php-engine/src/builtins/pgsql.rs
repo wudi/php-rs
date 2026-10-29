@@ -5013,12 +5013,15 @@ pub fn pg_insert(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if return_sql {
         return Zval::Str(ZStr::new(sql));
     }
-    // neither EXEC nor STRING: `php_pgsql_insert` never set SUCCESS, so the C
-    // code's `ret == FAILURE` path makes the function return false. ASYNC on
-    // its own still sends the built statement.
+    // Neither EXEC nor STRING: the C `php_pgsql_insert` helper set SUCCESS only
+    // if its own `(opt & (EXEC|ASYNC)) && do_exec(...)` branch ran, so ASYNC
+    // alone *does* send the statement (and returns true), while neither flag
+    // returns false without touching the connection.
     if option & DML_ASYNC != 0 {
         let cs = libpq::cstring(&sql);
-        return Zval::Bool(unsafe { libpq::PQsendQuery(conn, cs.as_ptr()) != 0 });
+        // `do_exec` sends and returns; it never flushes, so the bytes may still
+        // sit in libpq's buffer when the caller asks for a result
+        return Zval::Bool(unsafe { libpq::PQsendQuery(conn, cs.as_ptr()) } != 0);
     }
     Zval::Bool(false)
 }
