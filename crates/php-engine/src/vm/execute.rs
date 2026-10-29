@@ -176,6 +176,9 @@ impl Vm {
 
     fn run_ops(&mut self, fi: usize, oa: &Rc<OpArray>) {
         let ops = &oa.ops;
+        // `ZEND_VM_LOOP_INTERRUPT_CHECK` for the execution timer: counting
+        // down a local keeps the per-op cost to one predictable branch
+        let mut timeout_countdown = crate::timer::POLL_INTERVAL;
         loop {
             let ip = self.frames[fi].ip as usize;
             let op = &ops[ip];
@@ -233,6 +236,14 @@ impl Vm {
             if crate::mem::overflow_pending() {
                 self.memory_overflow();
                 return;
+            }
+            // a fired deadline is reported here, at the op about to run
+            timeout_countdown -= 1;
+            if timeout_countdown == 0 {
+                timeout_countdown = crate::timer::POLL_INTERVAL;
+                if !self.timer_tick() {
+                    return;
+                }
             }
         }
     }

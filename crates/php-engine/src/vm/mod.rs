@@ -353,6 +353,8 @@ pub struct Vm {
     pub cfg: HashMap<ZStr, Zval>,
     pub precision: i32,
     pub serialize_precision: i32,
+    /// `EG(timeout_seconds)`/`EG(hard_timeout)` and the running deadline
+    pub timer: crate::timer::ExecutionTimer,
     pub main_file: ZStr,
     /// `script_filename` in sapi/cli: what `SCRIPT_FILENAME`/`PATH_TRANSLATED`
     /// report. `None` means `$argv[0]`; `php -r` passes an empty string.
@@ -513,6 +515,7 @@ impl Vm {
             cfg: HashMap::new(),
             precision: 14,
             serialize_precision: -1,
+            timer: Default::default(),
             main_file: ZStr::empty(),
             script_filename: None,
             shutdown_functions: Vec::new(),
@@ -1095,6 +1098,9 @@ impl Vm {
         };
         self.main_finished = false;
         self.main_file = ZStr::from(abs.to_string());
+        // main.c:1946: request startup arms `max_execution_time` before the
+        // script runs, so a slow compile counts against it too
+        self.start_timeout();
         if !direct {
             self.included.insert(ZStr::from(abs.to_string()));
             self.included_order.push(ZStr::from(abs.to_string()));
@@ -1556,6 +1562,10 @@ impl Vm {
             self.call_global_destructors();
         }
         self.ob_end_all();
+        // main.c:2031: no PHP code runs after the output buffers are gone, so
+        // the timer stops there — shutdown functions and destructors above
+        // were still under it
+        self.timer.shutdown();
         // main.c:1999: extension RSHUTDOWN runs after the output buffers are gone
         crate::builtins::session::rshutdown(self);
         crate::builtins::pcntl::rshutdown(self);

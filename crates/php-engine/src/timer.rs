@@ -1,0 +1,350 @@
+//! Execution-time limits: `max_execution_time`, `set_time_limit()` and
+//! `hard_timeout` (`Zend/zend_execute_API.c`).
+//!
+//! Zend arms a one-shot interval timer (`zend_set_timeout_ex`). Its signal
+//! handler sets `EG(timed_out)` and `EG(vm_interrupt)`, re-arms the timer for
+//! `EG(hard_timeout)` seconds, and — when the VM has still not answered the
+//! previous expiry — prints the `N+M seconds exceeded (terminated)` line and
+//! `_exit(124)`. The VM's interrupt check in the running thread calls
+//! `zend_timeout()`, which raises the `E_ERROR` and bails out. Because the
+//! handler re-armed the timer, the shutdown phase can expire again, which is
+//! why `tests/lang/045.phpt` prints the message twice.
+//!
+//! Here a background thread plays the handler's part: it only writes atomics
+//! and a published location, so no PHP code ever runs re-entrantly. The
+//! dispatch loop polls the flag every [`POLL_INTERVAL`] opcodes.
+//!
+//! shortcut: only the opcode loop and the sleeping builtins poll, so a script
+//! blocked inside another long builtin (a huge `array_intersect()`) answers a
+//! soft timeout late. The hard timeout still ends the process from the timer
+//! thread, using the last location the loop published. Upgrade if a test needs
+//! the soft message to land mid-builtin.
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Opcodes between polls of the timeout flag. A limit is armed for a minority
+/// of requests, so the fast path stays one test of `armed`.
+pub const POLL_INTERVAL: u32 = 1024;
+
+/// `zend_set_timeout_ex` and `zend_max_execution_timer_settime` clamp anything
+/// larger (or negative) to 0 to keep the kernel from rejecting the interval.
+const MAX_SECONDS: i64 = 999_999_999;
+
+/// What the timer thread needs from the VM.
+struct Shared {
+    /// `EG(timeout_seconds)`, the value the message prints.
+    soft: AtomicI64,
+    /// `EG(hard_timeout)`
+    hard: AtomicI64,
+    /// `None` = disarmed; the timer thread waits on `wake`.
+    deadline: Mutex<Option<Instant>>,
+    /// the executing file, for a hard timeout reported while the VM thread is
+    /// stuck in a builtin; written only when it changes
+    file: Mutex<Vec<u8>>,
+    /// the line of the op the dispatch loop last ran
+    line: AtomicU32,
+    wake: Condvar,
+    stop: AtomicBool,
+    /// `EG(timed_out)`: the timer fired and the VM has not answered it yet
+    timed_out: AtomicBool,
+}
+
+pub struct ExecutionTimer {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+    /// set by this thread only: the dispatch loop checks it per opcode
+    armed: bool,
+}
+
+impl Default for ExecutionTimer {
+    fn default() -> ExecutionTimer {
+        ExecutionTimer::new()
+    }
+}
+
+impl ExecutionTimer {
+    pub fn new() -> ExecutionTimer {
+        ExecutionTimer {
+            shared: Arc::new(Shared {
+                soft: AtomicI64::new(0),
+                hard: AtomicI64::new(0),
+                deadline: Mutex::new(None),
+                file: Mutex::new(Vec::new()),
+                line: AtomicU32::new(0),
+                wake: Condvar::new(),
+                stop: AtomicBool::new(false),
+                timed_out: AtomicBool::new(false),
+            }),
+            thread: None,
+            armed: false,
+        }
+    }
+
+    /// `EG(timeout_seconds)`.
+    pub fn soft_seconds(&self) -> i64 {
+        self.shared.soft.load(Ordering::Relaxed)
+    }
+
+    /// `EG(hard_timeout)`.
+    pub fn hard_seconds(&self) -> i64 {
+        self.shared.hard.load(Ordering::Relaxed)
+    }
+
+    /// `OnUpdateTimeout` during startup (main.c:491) only records the value;
+    /// request startup arms it once the script is about to run.
+    pub fn set_soft(&self, secs: i64) {
+        self.shared.soft.store(secs, Ordering::Relaxed);
+    }
+
+    /// `OnUpdateTimeout` (main.c:491): any change to `max_execution_time`
+    /// disarms and re-arms from now, so `set_time_limit()` resets the clock
+    /// and `set_time_limit(0)` stops it. The startup stage only records it.
+    pub fn on_update_soft(&mut self, secs: i64, runtime: bool) {
+        if !runtime {
+            self.set_soft(secs);
+            return;
+        }
+        self.set_timeout(secs);
+    }
+
+    pub fn set_hard(&self, secs: i64) {
+        self.shared.hard.store(secs, Ordering::Relaxed);
+    }
+
+    /// True once a request armed a limit (`zend_set_timeout` ran).
+    pub fn started(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    /// `zend_set_timeout`: record the new limit and arm it from now.
+    pub fn set_timeout(&mut self, secs: i64) {
+        self.set_soft(secs);
+        self.clear();
+        if secs > 0 {
+            self.arm(secs);
+        }
+    }
+
+    /// `zend_unset_timeout`: no deadline, and a firing nobody answered yet is
+    /// forgotten.
+    pub fn unset(&mut self) {
+        self.clear();
+    }
+
+    fn clear(&mut self) {
+        self.shared.timed_out.store(false, Ordering::Relaxed);
+        self.armed = false;
+        if let Ok(mut d) = self.shared.deadline.lock() {
+            *d = None;
+        }
+        self.shared.wake.notify_all();
+    }
+
+    fn arm(&mut self, secs: i64) {
+        if self.thread.is_none() {
+            let shared = self.shared.clone();
+            match std::thread::Builder::new()
+                .name("php-rs-timeout".into())
+                .spawn(move || run(shared))
+            {
+                Ok(t) => self.thread = Some(t),
+                // no thread, no limit: better than failing the request
+                Err(_) => return,
+            }
+        }
+        self.arm_after(Duration::from_secs(secs.clamp(1, MAX_SECONDS) as u64));
+    }
+
+    fn arm_after(&mut self, after: Duration) {
+        if let Ok(mut d) = self.shared.deadline.lock() {
+            *d = Some(Instant::now() + after);
+        }
+        self.armed = true;
+        self.shared.wake.notify_all();
+    }
+
+    /// True while a deadline is armed; the dispatch loop only looks at the
+    /// flag then.
+    #[inline]
+    pub fn armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Where execution is, for a hard timeout reported while this thread is
+    /// inside a builtin. The line is the op the loop dispatched last, which is
+    /// what Zend's `zend_get_executed_lineno()` reports there. The file is
+    /// compared on its bytes, so an unchanged file (the common case) costs no
+    /// copy; only a file switch takes the lock.
+    pub fn publish(&self, file: &crate::zval::ZStr, line: u32) {
+        self.shared.line.store(line, Ordering::Relaxed);
+        let mut f = self.shared.file.lock().unwrap();
+        if f.as_slice() != file.as_bytes() {
+            f.clear();
+            f.extend_from_slice(file.as_bytes());
+        }
+    }
+
+    /// `EG(timed_out)`.
+    #[inline]
+    pub fn expired(&self) -> bool {
+        self.shared.timed_out.load(Ordering::Relaxed)
+    }
+
+    /// `zend_timeout()` clears the flag before it reports. Polling continues
+    /// only while the hard timer the handler armed is still running; without
+    /// one nothing can fire again, so the loop stops looking.
+    pub fn answered(&mut self) {
+        self.shared.timed_out.store(false, Ordering::Relaxed);
+        self.armed = self.hard_seconds() > 0;
+    }
+
+    /// Request end (`zend_unset_timeout`, main.c:2031) and teardown, so no
+    /// timer thread outlives the request.
+    pub fn shutdown(&mut self) {
+        self.clear();
+        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.wake.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.shared.stop.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ExecutionTimer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run(shared: Arc<Shared>) {
+    let mut deadline = shared.deadline.lock().unwrap();
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(at) = *deadline else {
+            deadline = shared.wake.wait(deadline).unwrap();
+            continue;
+        };
+        let now = Instant::now();
+        if now < at {
+            deadline = shared.wake.wait_timeout(deadline, at - now).unwrap().0;
+            continue;
+        }
+        if shared.timed_out.swap(true, Ordering::AcqRel) {
+            // the VM never answered the previous expiry: the hard timeout
+            hard_exit(&shared);
+        }
+        let hard = shared.hard.load(Ordering::Relaxed);
+        *deadline = if hard > 0 {
+            Some(now + Duration::from_secs(hard as u64))
+        } else {
+            None
+        };
+    }
+}
+
+/// A directive's integer value, resolved through the registered default the
+/// way `ini_get()` does.
+fn directive(vm: &crate::vm::Vm, name: &[u8]) -> i64 {
+    let value = match vm.ini.get(name) {
+        Some(v) => Some(v.clone()),
+        None => crate::builtins::errfuncs::ini_default(name).map(crate::zval::ZStr::from),
+    };
+    value.map_or(0, |v| {
+        crate::builtins::errfuncs::parse_quantity(v.as_bytes()).0
+    })
+}
+
+/// `zend_timeout_handler`'s hard branch (zend_execute_API.c:1518): report on
+/// fd 2 and `_exit(124)`, skipping every buffer.
+fn hard_exit(shared: &Shared) -> ! {
+    let file = String::from_utf8_lossy(&shared.file.lock().unwrap()).into_owned();
+    let file = if file.is_empty() || file.starts_with('[') {
+        "Unknown".to_string()
+    } else {
+        file
+    };
+    let line = shared.line.load(Ordering::Relaxed);
+    let msg = format!(
+        "\nFatal error: Maximum execution time of {}+{} seconds exceeded (terminated) in {file} on line {line}\n",
+        shared.soft.load(Ordering::Relaxed),
+        shared.hard.load(Ordering::Relaxed),
+    );
+    unsafe {
+        libc::write(2, msg.as_ptr().cast(), msg.len());
+        libc::_exit(124);
+    }
+}
+
+impl crate::vm::Vm {
+    /// The dispatch loop's `ZEND_VM_LOOP_INTERRUPT_CHECK` for the timer: a
+    /// fired deadline is reported at the op about to run. Returns false when
+    /// the caller must stop running ops.
+    #[inline]
+    pub fn timer_tick(&mut self) -> bool {
+        if !self.timer.armed() {
+            return true;
+        }
+        if self.timer.expired() {
+            self.execution_timeout();
+            return false;
+        }
+        let (file, line) = self.current_location();
+        self.timer.publish(&file, line);
+        true
+    }
+
+    /// Request start (main.c:1946): arm the limit the INI entries define. A
+    /// request runs at most one deadline even when it runs two scripts (the
+    /// cli-server router, then the target).
+    pub fn start_timeout(&mut self) {
+        if self.timer.started() {
+            return;
+        }
+        // the registered defaults count even when no `-d` set them
+        let soft = directive(self, b"max_execution_time");
+        let hard = directive(self, b"hard_timeout");
+        self.timer.set_hard(hard);
+        self.timer.set_timeout(soft);
+    }
+
+    /// `sleep()`/`usleep()`/`time_nanosleep()`: the reference's `SIGALRM`
+    /// interrupts the system call, so the process answers a soft timeout
+    /// instead of sleeping through it. Returns false when the limit expired
+    /// and the fatal was raised.
+    pub fn sleep_interruptible(&mut self, dur: Duration) -> bool {
+        let slice = Duration::from_millis(50);
+        let start = Instant::now();
+        loop {
+            if self.timer.expired() {
+                self.execution_timeout();
+                return false;
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= dur {
+                return true;
+            }
+            std::thread::sleep(slice.min(dur - elapsed));
+        }
+    }
+
+    /// `zend_timeout()` (zend_execute_API.c:1457): the limit expired. Zend
+    /// disarms the soft timer first and leaves the one the handler re-armed
+    /// for `hard_timeout`, so shutdown functions and destructors still run —
+    /// under the hard limit, which is why `045.phpt` sees the message twice.
+    pub fn execution_timeout(&mut self) {
+        self.timer.answered();
+        let secs = self.timer.soft_seconds();
+        let (file, line) = self.current_location();
+        let msg = format!(
+            "Maximum execution time of {secs} second{} exceeded",
+            if secs == 1 { "" } else { "s" }
+        );
+        self.error_at(crate::vm::E::ERROR, &msg, file, line);
+    }
+}

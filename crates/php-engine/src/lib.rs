@@ -15,6 +15,7 @@ pub mod net;
 pub mod object;
 pub mod opcode;
 pub mod resource;
+pub mod timer;
 pub mod types;
 pub mod vm;
 pub mod zval;
