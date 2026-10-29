@@ -66,6 +66,13 @@ up() {
     export PDO_MYSQL_TEST_HOST=127.0.0.1
     export PDO_MYSQL_TEST_PORT=$MYSQL_PORT
     export PDO_MYSQL_TEST_DB=test
+    # ext/mysqli reads its own names (tests/connect.inc), not the PDO ones
+    export MYSQL_TEST_HOST=127.0.0.1
+    export MYSQL_TEST_PORT=$MYSQL_PORT
+    export MYSQL_TEST_USER=phpt
+    export MYSQL_TEST_PASSWD=phpt
+    export MYSQL_TEST_DB=test
+    export MYSQL_TEST_ENGINE=InnoDB
 
     export PDO_PGSQL_TEST_DSN="pgsql:host=127.0.0.1;port=$PG_PORT;dbname=test"
     export PDO_PGSQL_TEST_USER=postgres
