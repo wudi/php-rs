@@ -56,6 +56,9 @@ pub enum StreamData {
     /// `pdo_pgsql_lob_stream_ops` (ext/pdo_pgsql/pgsql_driver.c): a large
     /// object handle from Pdo\Pgsql::lobOpen() or an OID-bound column.
     PgsqlLob(Box<crate::builtins::pdo_pgsql::LobStream>),
+    /// `php_stream_pgsql_fd_ops` (ext/pgsql/pgsql.c): pg_socket()'s read-only
+    /// handle. Only the descriptor and the blocking flag do anything.
+    PgsqlLink(Box<crate::builtins::pgsql::PgsqlLinkStream>),
 }
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
@@ -1249,6 +1252,8 @@ impl Stream {
             StreamData::Stdin => Some(0),
             StreamData::Stdout => Some(1),
             StreamData::Stderr => Some(2),
+            // php_pgsql_fd_cast: the connection's socket, for stream_select
+            StreamData::PgsqlLink(l) => Some(l.fd()),
             _ => None,
         }
     }

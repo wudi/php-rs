@@ -23,7 +23,35 @@ for more than one extension.
    - Batch 1 (weakrefs, get_class_vars, clone typecheck, gc frame scan, fibers limit): 3510 passed / 1159 failed.
    - Batch 2 (readonly & asymmetric visibility, typed property inc/dec & compound assign, anonymous class names/methods, float NAN coercion, AST exit format, const redefinition warning text): **3608 passed / 1061 failed / 120 skipped / 542 stale** (+179 passed / -171 failed overall).
    - Batch 3 (weakrefs, `tests/lang` root causes, PDO drivers, `phpinfo`, `max_execution_time`): **3648 passed / 1045 failed / 126 skipped / 593 stale** as of `8b3e905`. Treat this as the number to beat; a drop means a regression.
-   - Remaining major clusters: lazy objects (~140 tests), fibers/generators GC cycle teardown (~25 tests), parser error lookahead tokens (~19 tests).
+   - Batch 4 (implicit non-void returns and their line, closure `__invoke`
+     callables, `ZEND_ATTRIBUTE_FLAGS`, `Generator::getReturn()` before the
+     first resume, assign-by-reference to overloaded/hooked properties,
+     `get_class()` deprecation, by-ref generator iteration and yield checks,
+     `callable_name` for closures, NaN vs an array, `#[\Deprecated]` traits,
+     magic-method visibility warning, `(void)` suppressing `#[\NoDiscard]`,
+     constant expressions reading a property of a non-object, trait abstract
+     requirements, `gc_enable()`/`gc_disable()` and `class_alias()` naming):
+     **3685 passed / 1015 failed / 126 skipped / 585 stale** at base `44808e8`,
+     then **3734 passed / 964 failed** at `0a72e9a` (−51 failures, +49 passed).
+   - Remaining major clusters: lazy objects (~225 tests), parser error lookahead
+     tokens (~69, owned by the parser agent), property hooks (~46),
+     `type_declarations` (~46), flexible heredoc indentation (~29),
+     fibers/generators GC cycle teardown (~28).
+   - Deferred from batch 4, with what blocks each:
+     - **flexible heredoc indentation errors** (~29): the scanner accepts bodies
+       the reference rejects with `Invalid body indentation level (expecting an
+       indentation level of at least N)` / `Invalid indentation - tabs and spaces
+       cannot be mixed`. Needs the scanner to track the closing marker's
+       indentation incrementally; it lives in `crates/php-lexer/`, which another
+       agent owns.
+     - **lazy objects** (~225): `ReflectionClass::newLazyGhost`/`newLazyProxy`/
+       `resetAsLazyGhost` — a whole subsystem (`zend_lazy_objects.c`:
+       initialization ordering, proxy forwarding, property hooks on lazy
+       objects), not a patch.
+     - **fibers/generators GC cycle teardown** (~28): the reference frees a
+       suspended generator's frame during cycle collection and runs its
+       `finally` blocks there; ours leaks or reorders them. Needs the cycle
+       collector to own generator frames.
    Two blockers found while measuring, both worth fixing before anyone re-runs it:
    - `Zend/tests/arginfo_zpp_mismatch.phpt` calls every internal function as
      `f(null, null)`, and our `chmod(null, null)` chmods the *cwd* to mode 000 —
@@ -204,33 +232,92 @@ would have required converting them is not in force.
 
 ## Deferred from tests/lang
 
-`tests/lang` is at 277 passed / 4 failed / 13 skipped (13 skips are platform gates);
-`045.phpt` passes now that the execution timer exists. One failure is deliberately
-not attempted; it needs a subsystem, not a patch.
+`tests/lang` is at 281 passed / 0 failed / 13 skipped (13 skips are platform gates),
+`045.phpt` passes now that the execution timer exists, and `bug21820.phpt` passes now
+that syntax errors carry bison's `, expecting ...` clause.
 
-### `tests/lang/bug21820.phpt` — bison's `, expecting ...` clause
+### `tests/lang/bug21820.phpt` — bison's `, expecting ...` clause (done)
 
-The test's `--EXPECTF--` is `Parse error: %s error, %sidentifier%svariable%snumber%s…`.
-Our message is now the right *shape* (`syntax error, unexpected string content ""`,
-raised at the right token on the right line after the nesting error was moved into
-the scanner), but it lacks the trailing `, expecting "-" or identifier or variable
-or number` that bison emits from its state table.
+Fixed in the parser crate. The earlier conclusion ("this needs bison's own state table,
+lrpar's states do not line up") was **wrong in its premise**: Zend's grammar declares
+`%expect 0`, so bison and lrpar build the same canonical LALR(1) automaton. State
+*numbering* differs, but the expected-token set is a purely local function of a state,
+so it can be recomputed over lrpar's table.
 
-Why it was not done here: the clause needs bison's own `yypact`/`yycheck`/`yytable`
-expected-token scan over the same LALR automaton bison built. We generate the parser
-with lrpar, whose state table is built by a different generator (Pager) and whose
-state numbering and conflict resolutions do not line up. An attempt to derive the
-list from `StateTable::state_actions` produced the wrong list in 20 of 30 probes —
-it added clauses where the reference has none (states bison treats as default
-reductions) and missed them where it does (`foo(1 2)` → `expecting ")"`), so it was
-reverted rather than shipped.
+What bison actually does (`yypcontext_expected_tokens` / `yy_syntax_error_arguments`):
 
-Refactor it needs: generate the expected-token sets at parser build time from the
-actual bison automaton — either check in bison's `zend_language_parser.output`, or
-add a build step that ports bison's `yypcontext_expected_tokens` table format — and
-emit them as a `(state, token) -> expected tokens` table the parser consults on
-error. That also fixes the ~19 `Zend/tests` parser-error-lookahead tests listed in
-P0 above.
+- a state with no shift actions reduces **without reading a lookahead**, so the error is
+  reported from a later state than lrpar's first `Action::Error`; and a token missing
+  from the table takes the state's default reduction rather than erroring;
+- the default reduction is the state's modal reduce action (a reduction matching it is
+  never listed);
+- the list is capped at four (`YYARGS_MAX` is 5, one slot going to the unexpected
+  token); with more than four bison prints **no** clause;
+- terminals are ordered by `%token`/precedence declaration order, and `zend_yytnamerr`
+  quotes a literal spelling but not a bare name.
+
+`build.rs` now emits the parse table in bison's shape (`err_table.rs`: explicit actions
+only, per-state default rule, bison's terminal ranks), and the error path replays the
+token stream over it to reach the state bison would have reported from.
+
+Measured: 0 → 52 of the 68 `Zend/tests` phpt files whose `--EXPECTF--` mentions
+`expecting`; all 103 `syntax error` tests went 33 → 83 passed, and the whole
+`Zend/tests` suite 3648 → 3718 passed (1045 → 980 failed), with no regressions.
+
+Known remaining divergences, all traced to the grammar rather than the new code:
+mid-rule actions (`$@1`) that php-src's grammar has and ours does not, so the two
+automata really do differ around `namespace <name> {`. `namespace A\` reports
+`expecting ";" or "{"` where Zend says `expecting "{"` (`Zend/tests/namespaces/
+namespace_name_namespace_start.phpt`), and one interpolation-in-heredoc case differs
+for the same reason. Restoring the `$@` markers in `zend.y` would remove the
+divergence; that is a grammar change and was not attempted here.
+
+## Whole-corpus baseline (2026-10-30)
+
+The full php-src corpus, measured on master `b11af92` with
+
+```bash
+REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 6 -t 30 \
+    -o failures.txt /Users/eagle/Sourcecode/php-src     # 26 min
+```
+
+is **22,424 tests: 13,112 passed / 5,111 failed / 3,091 skipped / 1,110 stale**.
+After the pgsql/mysqli/standard/parser/exceptions round (`e396024`) a re-measure gave
+**13,645 passed / 4,687 failed / 2,993 skipped / 1,099 stale** — the numbers in the
+tables below are the *original* baseline; re-measure before planning off them.
+
+Of the 5,111 failures, **the overwhelming majority are extensions we do not
+implement at all** — a missing extension is a failure, not a skip, because the
+reference has it:
+
+| suite | failures | note |
+|---|---|---|
+| `ext/dom` + `ext/simplexml` + `ext/xmlreader` + `ext/xmlwriter` + `ext/xsl` | 1,138 | all one prerequisite: the libxml2 tree layer (P0.5) |
+| `ext/soap` | 584 | needs the same tree layer + WSDL |
+| `ext/intl` | 444 | ICU 78 |
+| `ext/phar` | 404 | needs the stream-wrapper registry (P0.6) |
+| `ext/mysqli` | 342 | **in flight** |
+| `ext/ffi`, `ext/ldap`, `ext/ftp`, `ext/tidy`, `ext/dba` | 303 | P2, one dylib each |
+| `sapi/fpm`, `sapi/phpdbg`, `sapi/cgi` | ~240 | different SAPIs; out of scope by construction |
+
+**The 639 failures inside extensions we DO implement** are the real bug list,
+in priority order:
+
+| suite | failures |
+|---|---|
+| `ext/standard` | 285 |
+| `ext/openssl` | 86 |
+| `ext/curl` | 72 |
+| `ext/tokenizer` | 52 |
+| `ext/session` | 41 |
+| `ext/spl` | 14 |
+| `ext/ctype` | 13 |
+| `ext/date` | 12 |
+| `ext/sockets`, `ext/reflection`, `ext/mbstring` | 10 each |
+| `ext/hash` 8, `ext/pcntl` 5, `ext/iconv` 5, `ext/sodium` 4, `ext/posix` 3, `ext/pcre` 3, `ext/random` 2, `ext/zip`/`sqlite3`/`gettext`/`filter` 1 each |
+
+Plus **1,039 in `Zend/tests`** — the core language, where every fix also lifts
+the rest of the corpus. That is the highest-leverage number on this page.
 
 ## P1 — extensions whose library is installed and whose oracle runs locally
 

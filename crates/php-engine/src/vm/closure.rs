@@ -156,6 +156,26 @@ impl Vm {
         }))
     }
 
+    /// `zend_get_callable_name_ex` for a Closure object: the function's own
+    /// name, or `Scope::method` for a closure created from a method
+    /// (ZEND_ACC_FAKE_CLOSURE with a scope, zend_API.c:4135).
+    pub fn closure_func_name(o: &ZObj) -> Option<ZStr> {
+        let (fake, scope, name) = Self::closure_data(o, |c| {
+            (
+                c.func.flags & acc::FAKE_CLOSURE != 0,
+                c.func.scope.map(crate::class::class_by_id),
+                c.func.name.clone(),
+            )
+        })?;
+        if fake && let Some(s) = scope {
+            let mut out = s.name.to_vec();
+            out.extend_from_slice(b"::");
+            out.extend_from_slice(name.as_bytes());
+            return Some(ZStr::new(out));
+        }
+        Some(name)
+    }
+
     /// The call a Closure object represents.
     pub(crate) fn closure_call(&mut self, o: &ZObj) -> Option<Call> {
         let e = o.extra.borrow();

@@ -1,5 +1,10 @@
 //! Zend-style "syntax error, unexpected ..." messages (`zend_yytnamerr`).
 
+use crate::{
+    ERR_ACTION_LEN, ERR_ACTION_OFF, ERR_ACTIONS, ERR_DEFAULT_RULE, ERR_EOF, ERR_GOTO_LEN,
+    ERR_GOTO_OFF, ERR_GOTOS, ERR_PROD_LEN, ERR_PROD_RULE, ERR_RANK,
+};
+
 /// Bison token descriptions from zend_language_parser.y (`%token` names).
 fn describe(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -210,4 +215,130 @@ pub fn unexpected(name: &str, text: &[u8], at_eof: bool) -> String {
         );
     }
     format!("{toktype} \"{}\"", String::from_utf8_lossy(content))
+}
+
+/// Render an *expected* terminal the way `zend_yytnamerr` does: a fixed-form
+/// token keeps its spelling inside double quotes, everything else is printed as
+/// declared in the grammar (`identifier`, `end of file`, ...).
+pub fn expected(name: &str) -> String {
+    // the second `&` token carries the dummy name "amp" in the grammar; Zend
+    // rewrites it to the operator it stands for
+    if name == "T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG" {
+        return "token \"&\"".into();
+    }
+    if let Some(l) = literal(name) {
+        return format!("\"{l}\"");
+    }
+    if name.chars().count() == 1 && !name.starts_with('T') {
+        return format!("\"{name}\"");
+    }
+    describe(name).unwrap_or(name).to_string()
+}
+
+/// Look up the action for `(state, token)` in the emitted bison-shaped table.
+/// `None` means the table has no entry, which bison treats as "take the
+/// default reduction" (or report an error when there is none).
+fn action(state: usize, token: usize) -> Option<u32> {
+    let off = ERR_ACTION_OFF[state] as usize;
+    let len = ERR_ACTION_LEN[state] as usize;
+    let row = &ERR_ACTIONS[off..off + len];
+    row.binary_search_by_key(&(token as u8), |&(t, _)| t)
+        .ok()
+        .map(|i| row[i].1)
+}
+
+/// Whether the state reads a lookahead before acting. Bison gives such states a
+/// real `yypact` row; states with only reductions reduce without one. lrpar
+/// encodes bison's final `shift end-of-file` as an `Accept` action, so accept
+/// counts as reading the lookahead too.
+fn reads_lookahead(state: usize) -> bool {
+    let off = ERR_ACTION_OFF[state] as usize;
+    let len = ERR_ACTION_LEN[state] as usize;
+    ERR_ACTIONS[off..off + len]
+        .iter()
+        .any(|&(_, c)| c != 0 && (c & 0xc000_0000 == 0 || c & 0x4000_0000 != 0))
+}
+
+fn goto_state(state: usize, rule: usize) -> Option<usize> {
+    let off = ERR_GOTO_OFF[state] as usize;
+    let len = ERR_GOTO_LEN[state] as usize;
+    let row = &ERR_GOTOS[off..off + len];
+    row.binary_search_by_key(&(rule as u8), |&(r, _)| r)
+        .ok()
+        .map(|i| row[i].1 as usize)
+}
+
+/// Reduce `rule` on `stack` (bison's yyreduce + goto).
+fn reduce(stack: &mut Vec<usize>, rule: usize) {
+    let len = ERR_PROD_LEN[rule] as usize;
+    stack.truncate(stack.len() - len);
+    let lhs = ERR_PROD_RULE[rule] as usize;
+    let prior = *stack.last().unwrap();
+    let next = goto_state(prior, lhs).expect("goto entry for a reduced rule");
+    stack.push(next);
+}
+
+/// The `, expecting A or B or C` clause bison would emit for this token
+/// stream, or `""` when bison prints none.
+///
+/// Bison's parser reduces without reading a lookahead whenever a state has no
+/// shift actions, and otherwise takes the state's default reduction for any
+/// token missing from its table; only what survives both is an error, and its
+/// message lists the state's non-error, non-default table entries. Replaying
+/// the token stream over the emitted table reproduces that state exactly.
+pub fn expecting_clause(token_ids: &[u32], token_names: &[&str]) -> String {
+    let mut stack: Vec<usize> = vec![0];
+    let mut i = 0;
+    loop {
+        let state = *stack.last().unwrap();
+        if !reads_lookahead(state) {
+            match ERR_DEFAULT_RULE[state] {
+                0 => return String::new(),
+                d => {
+                    reduce(&mut stack, d as usize - 1);
+                    continue;
+                }
+            }
+        }
+        let token = token_ids.get(i).copied().unwrap_or(ERR_EOF) as usize;
+        match action(state, token) {
+            Some(c) if c & 0xc000_0000 == 0 => {
+                stack.push((c - 1) as usize);
+                i += 1;
+            }
+            Some(c) if c & 0x4000_0000 != 0 => return String::new(),
+            Some(c) => reduce(&mut stack, (c & 0x3fff_ffff) as usize - 1),
+            None => match ERR_DEFAULT_RULE[state] {
+                0 => return render_expected(state, token_names),
+                d => reduce(&mut stack, d as usize - 1),
+            },
+        }
+        if i > token_ids.len() + 1 {
+            return String::new();
+        }
+    }
+}
+
+fn render_expected(state: usize, token_names: &[&str]) -> String {
+    let off = ERR_ACTION_OFF[state] as usize;
+    let len = ERR_ACTION_LEN[state] as usize;
+    let mut toks: Vec<u8> = ERR_ACTIONS[off..off + len]
+        .iter()
+        .map(|&(t, _)| t)
+        .collect();
+    toks.sort_by_key(|&t| ERR_RANK[t as usize]);
+    // bison keeps at most four (YYARGS_MAX minus the unexpected token) and
+    // prints no clause at all when there are more.
+    if toks.len() > 4 || toks.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = toks
+        .iter()
+        .map(|&t| match token_names.get(t as usize) {
+            Some(&name) if !name.is_empty() => expected(name),
+            // the table keeps no name for end of file
+            _ => "end of file".to_string(),
+        })
+        .collect();
+    format!(", expecting {}", names.join(" or "))
 }

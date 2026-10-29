@@ -828,6 +828,9 @@ fn stream_set_blocking(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     if let StreamData::Net(n) = &mut s.data {
         n.blocked = block;
+    } else if let StreamData::PgsqlLink(l) = &mut s.data {
+        // php_pgsql_fd_set_option: libpq's non-blocking flag
+        return Zval::Bool(l.set_blocking(block));
     } else if let Some(fd) = s.as_raw_fd() {
         // plain_wrapper.c:730 flips O_NONBLOCK on the descriptor
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };

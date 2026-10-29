@@ -690,6 +690,12 @@ fn rc_new_instance_without_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     }
+    // object_init_ex: the class's create_object runs, but its constructor
+    // does not, so a builtin whose ctor_error is "Cannot directly construct"
+    // still yields an uninitialized object here
+    if ce.builtin.is_some_and(|b| b.ctor_error.is_some()) {
+        return Zval::Obj(vm.instantiate_raw(&ce));
+    }
     match vm.instantiate(&ce) {
         Some(o) => Zval::Obj(o),
         None => Zval::Null,
@@ -5278,7 +5284,7 @@ fn module_version(m: &str) -> Option<&'static str> {
     match m {
         "Core" | "standard" | "Reflection" | "SPL" | "date" | "pcre" | "json" | "mbstring"
         | "iconv" | "hash" | "random" | "curl" | "sockets" | "filter" | "ctype" | "tokenizer"
-        | "uri" | "session" | "bz2" | "pcntl" | "sqlite3" | "fileinfo" | "gettext" => {
+        | "uri" | "session" | "bz2" | "pcntl" | "sqlite3" | "fileinfo" | "gettext" | "pgsql" => {
             Some(super::constants::PHP_VERSION)
         }
         "zip" => Some(super::zip::VERSION),
@@ -5484,6 +5490,48 @@ fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             }
             t
         }
+        // ext/pgsql's PHP_MINFO_FUNCTION, live counters included
+        "pgsql" => {
+            let mut t = format!(
+                "\n{m}\n\nPostgreSQL Support => enabled\n\
+                 PostgreSQL (libpq) Version => {}\n\
+                 Multibyte character support => enabled\n\
+                 Active Persistent Links => {}\nActive Links => {}\n\
+                 \nDirective => Local Value => Master Value\n",
+                super::libpq::libpq_version_string(),
+                vm.ext.pgsql.num_persistent,
+                vm.ext.pgsql.num_links
+            );
+            for d in [
+                "pgsql.allow_persistent",
+                "pgsql.max_persistent",
+                "pgsql.max_links",
+                "pgsql.auto_reset_persistent",
+                "pgsql.ignore_notice",
+                "pgsql.log_notice",
+            ] {
+                let raw = vm
+                    .ini
+                    .get(d.as_bytes())
+                    .map(|v| v.to_string_lossy().to_string())
+                    .or_else(|| super::errfuncs::ini_default(d.as_bytes()).map(String::from))
+                    .unwrap_or_default();
+                // the On/Off and Unlimited displayers, as phpinfo renders them
+                let shown = if d.ends_with("max_links") || d.ends_with("max_persistent") {
+                    if raw == "-1" {
+                        "Unlimited".to_string()
+                    } else {
+                        raw.clone()
+                    }
+                } else if super::phpinfo::ini_parse_bool(&raw) {
+                    "On".to_string()
+                } else {
+                    "Off".to_string()
+                };
+                t.push_str(&format!("{d} => {shown} => {shown}\n"));
+            }
+            t
+        }
         _ => return Zval::Null,
     };
     vm.output_write(text.as_bytes());
@@ -5524,7 +5572,10 @@ fn extension_string(vm: &mut Vm, m: &'static str, indent: &str) -> String {
             Some(v) => Some(v.clone()),
             None => super::errfuncs::ini_default(name.as_bytes()).map(ZStr::from),
         };
-        ini.push_str(&format!("    {indent}Entry [ {name} <ALL> ]\n"));
+        ini.push_str(&format!(
+            "    {indent}Entry [ {name} <{}> ]\n",
+            ini_modifier(name)
+        ));
         match &cur {
             Some(v) => {
                 ini.push_str(&format!("    {indent}  Current = '"));
@@ -5557,7 +5608,12 @@ fn extension_string(vm: &mut Vm, m: &'static str, indent: &str) -> String {
         let Some(v) = vm.lookup_constant(name.as_bytes(), true) else {
             continue;
         };
-        cs.push_str(&const_string(name, &v, "    "));
+        cs.push_str(&const_string(
+            name,
+            &v,
+            "    ",
+            super::stubs::deprecated_const(name.as_bytes()).is_some(),
+        ));
         n += 1;
     }
     if n > 0 {
@@ -5606,17 +5662,37 @@ fn module_number(m: &str) -> i64 {
         "SPL" => 30,
         "Reflection" => 47,
         "gettext" => 22,
+        "pgsql" => 42,
         _ => 0,
     }
 }
+/// `zend_ini_entry->modifiable` as `_extension_string` spells it: the
+/// `PHP_INI_*` access level, not the display name.
+fn ini_modifier(name: &str) -> &'static str {
+    match name {
+        // ext/pgsql's first four are PHP_INI_SYSTEM; the notice pair is ALL
+        "pgsql.allow_persistent"
+        | "pgsql.max_persistent"
+        | "pgsql.max_links"
+        | "pgsql.auto_reset_persistent" => "SYSTEM",
+        _ => "ALL",
+    }
+}
 /// `_const_string`.
-fn const_string(name: &str, v: &Zval, indent: &str) -> String {
+fn const_string(name: &str, v: &Zval, indent: &str, deprecated: bool) -> String {
     let ty = zval_type_name(v);
     let text = match v {
         Zval::Arr(_) => "Array".to_string(),
         _ => zval_text(v),
     };
-    format!("{indent}Constant [ <persistent> {ty} {name} ] {{ {text} }}\n")
+    // `_const_string`: `ZEND_CONSTANT_DEPRECATED` adds ", deprecated" to the
+    // flags, which is how a stub `#[\Deprecated]` constant prints
+    let flags = if deprecated {
+        "<persistent, deprecated>"
+    } else {
+        "<persistent>"
+    };
+    format!("{indent}Constant [ {flags} {ty} {name} ] {{ {text} }}\n")
 }
 /// `module->deps` (`zend_module_dep`) of the extensions we provide.
 static DEP_RELS: &[(&str, &str, &str)] = &[
@@ -5625,6 +5701,8 @@ static DEP_RELS: &[(&str, &str, &str)] = &[
     ("SPL", "json", "Required"),
     ("mbstring", "pcre", "Required"),
     ("session", "spl", "Optional"),
+    // ext/pgsql's module_deps asks for pcre
+    ("pgsql", "pcre", "Required"),
 ];
 /// `(ini directive, module)` in `EG(ini_directives)` order.
 static INI_MODULES: &[(&str, &str)] = &[
@@ -5727,6 +5805,14 @@ static INI_MODULES: &[(&str, &str)] = &[
     ("bcmath.scale", "bcmath"),
     ("sqlite3.defensive", "sqlite3"),
     ("sqlite3.extension_dir", "sqlite3"),
+    // ext/pgsql registers in PHP_INI_BEGIN order, which is what
+    // `getIniEntries` reports (phpinfo sorts its own copy)
+    ("pgsql.allow_persistent", "pgsql"),
+    ("pgsql.max_persistent", "pgsql"),
+    ("pgsql.max_links", "pgsql"),
+    ("pgsql.auto_reset_persistent", "pgsql"),
+    ("pgsql.ignore_notice", "pgsql"),
+    ("pgsql.log_notice", "pgsql"),
 ];
 
 // ---- ReflectionGenerator / ReflectionFiber / ReflectionConstant -------------------------------
@@ -6237,7 +6323,8 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => 127,
         Some(e) => match vm.eval_const_expr(e, Some(&ce), None) {
             Some(Zval::Long(l)) => {
-                if l & !127 != 0 {
+                // ZEND_ATTRIBUTE_FLAGS is (1<<8)-1: the repeatable bit counts
+                if l & !255 != 0 {
                     vm.plain_error("Invalid attribute flags specified");
                     return Zval::Null;
                 }

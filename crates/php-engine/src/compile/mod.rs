@@ -708,6 +708,46 @@ impl<'e> Compiler<'e> {
     /// Resolve TMP numbering into slots and goto targets; build the OpArray.
     pub(crate) fn finish_op_array(&mut self, mut f: FnCtx) -> CResult<OpArray> {
         Self::resolve_jumps(&mut f)?;
+        // `pass_two`'s ZEND_FREE_ON_RETURN tail (zend_opcode.c:1009): an
+        // exception from a loop var freed on return is logically thrown at the
+        // loop's own FE_FREE, so record that distance for HANDLE_EXCEPTION
+        let mut last_use: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for i in 0..f.ops.len() {
+            let op = &f.ops[i];
+            if !matches!(
+                op.code,
+                crate::opcode::Opcode::Free | crate::opcode::Opcode::FeFree
+            ) {
+                continue;
+            }
+            let crate::opcode::Operand::Tmp(t) = op.op1 else {
+                continue;
+            };
+            last_use.insert(t, i);
+        }
+        for i in 0..f.ops.len() {
+            let op = &f.ops[i];
+            let crate::opcode::Operand::Tmp(t) = op.op1 else {
+                continue;
+            };
+            if op.ext & 1 == 0
+                || !matches!(
+                    op.code,
+                    crate::opcode::Opcode::Free | crate::opcode::Opcode::FeFree
+                )
+            {
+                continue;
+            }
+            let Some(&last) = last_use.get(&t) else {
+                continue;
+            };
+            if last > i {
+                // a nested loop's own free-on-return chains on top of this one
+                let tail = f.ops[last].ext & 1;
+                let extra = f.ops[last].jmp as usize;
+                f.ops[i].jmp = (last - i + if tail != 0 { extra } else { 0 }) as u32;
+            }
+        }
         let ncv = f.vars.len() as u32;
         let fix = |o: &mut Operand| {
             if let Operand::Tmp(t) = o {

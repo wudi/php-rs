@@ -326,9 +326,24 @@ impl Vm {
                         }
                         r
                     }
-                    _ => {
-                        self.plain_error("Fetching properties on non-enums in constant expressions is not allowed");
+                    Zval::Obj(_) => {
+                        self.plain_error(
+                            "Fetching properties on non-enums in constant expressions is not allowed",
+                        );
                         return None;
+                    }
+                    // a non-object container warns and yields null; only a
+                    // non-enum object is a hard error (zend_ast.c:1202)
+                    other => {
+                        let t = match other {
+                            Zval::Undef | Zval::Null => "null".to_string(),
+                            v => v.value_name(),
+                        };
+                        self.warn(format!(
+                            "Attempt to read property \"{}\" on {t}",
+                            n.to_string_lossy()
+                        ));
+                        Zval::Null
                     }
                 }
             }

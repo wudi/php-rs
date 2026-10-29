@@ -4306,6 +4306,59 @@ fn mktime_impl(vm: &mut Vm, args: &mut [Zval], gmt: bool) -> Zval {
     Zval::Long(ts)
 }
 
+/// `strptime` (ext/standard/datetime.c:33): libc's strptime, with the tm
+/// fields and the unparsed tail.
+fn strptime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let ts = vm
+        .to_zstr(&arg(args, 0))
+        .map(|s| s.as_bytes().to_vec())
+        .unwrap_or_default();
+    let fmt = vm
+        .to_zstr(&arg(args, 1))
+        .map(|s| s.as_bytes().to_vec())
+        .unwrap_or_default();
+    // the C strings stop at the first NUL; offsets index the original bytes
+    let ts_c = match CString::new(ts.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            let n = e.nul_position();
+            CString::new(&ts[..n]).unwrap_or_default()
+        }
+    };
+    let fmt_c = match CString::new(fmt.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            let n = e.nul_position();
+            CString::new(&fmt[..n]).unwrap_or_default()
+        }
+    };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ret = unsafe { libc::strptime(ts_c.as_ptr(), fmt_c.as_ptr(), &mut tm) };
+    if ret.is_null() {
+        return Zval::Bool(false);
+    }
+    let start = ts_c.as_bytes().as_ptr() as usize;
+    let consumed = ret as usize - start;
+    let mut out = ZArray::new();
+    for (k, v) in [
+        ("tm_sec", tm.tm_sec),
+        ("tm_min", tm.tm_min),
+        ("tm_hour", tm.tm_hour),
+        ("tm_mday", tm.tm_mday),
+        ("tm_mon", tm.tm_mon),
+        ("tm_year", tm.tm_year),
+        ("tm_wday", tm.tm_wday),
+        ("tm_yday", tm.tm_yday),
+    ] {
+        out.set(Key::from(k), Zval::Long(v as i64));
+    }
+    out.set(
+        Key::from("unparsed"),
+        Zval::Str(ZStr::new(ts.get(consumed..).unwrap_or(&[]).to_vec())),
+    );
+    Zval::arr(out)
+}
+
 fn checkdate_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let m = crate::vm::ops::to_long(&arg(args, 0));
     let d = crate::vm::ops::to_long(&arg(args, 1));
@@ -5348,6 +5401,7 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mktime", mktime_fn),
     ("gmmktime", gmmktime_fn),
     ("checkdate", checkdate_fn),
+    ("strptime", strptime_fn),
     ("date_default_timezone_set", date_default_timezone_set_fn),
     ("date_default_timezone_get", date_default_timezone_get_fn),
     ("idate", idate_fn),

@@ -1207,6 +1207,7 @@ dependencies = [
  "cfgrammar",
  "lrlex",
  "lrpar",
+ "lrtable",
  "php-ast",
  "php-lexer",
 ]

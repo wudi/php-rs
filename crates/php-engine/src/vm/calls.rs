@@ -76,6 +76,10 @@ impl Vm {
             }
             o => {
                 let v = self.rd(fi, o);
+                // the operand read may have run a throwing error handler
+                if self.exception.is_some() {
+                    return None;
+                }
                 match v {
                     Zval::Obj(ob) => Some(ob.ce().clone()),
                     Zval::Str(s) => self.lookup_class_or_error(&s),
@@ -146,6 +150,11 @@ impl Vm {
 
     pub(crate) fn op_init_dynamic_call(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op2);
+        // ZEND_INIT_DYNAMIC_CALL checks EG(exception) right after resolving an
+        // undefined CV: a throwing __get/error handler wins over "not callable"
+        if self.exception.is_some() {
+            return;
+        }
         if let Some(mut call) = self.callable_to_call(fi, &v, true) {
             // ZEND_INIT_DYNAMIC_CALL: every kind, not only a plain name
             call.dynamic = true;
@@ -416,6 +425,11 @@ impl Vm {
                 if let Some(c) = self.magic_static_call(ce, name, this.as_ref()) {
                     return Some(c);
                 }
+                // a throwing deprecation inside the fallback ends the lookup
+                // (`zend_std_get_static_method` returns NULL, handler raises)
+                if self.exception.is_some() {
+                    return None;
+                }
                 let mut m = b"Call to undefined method ".to_vec();
                 m.extend_from_slice(&ce.name);
                 m.extend_from_slice(b"::");
@@ -425,6 +439,21 @@ impl Vm {
                 return None;
             }
         };
+        // `zend_std_get_static_method` (zend_object_handlers.c:2070) runs this
+        // check on whichever fbc it found, so the message names the trait's
+        // own method; a throwing error handler aborts the call
+        if ce.is_trait() {
+            self.deprecated(format!(
+                "Calling static trait method {}::{} is deprecated, it should only be called on a class using the trait",
+                f.scope
+                    .map(|s| crate::class::class_by_id(s).name.to_string_lossy())
+                    .unwrap_or_else(|| ce.name.to_string_lossy()),
+                f.name.to_string_lossy()
+            ));
+            if self.exception.is_some() {
+                return None;
+            }
+        }
         let mut c = Call::new(f.clone());
         if f.is_static() {
             c.called_scope = Some(ce.clone());
@@ -465,6 +494,19 @@ impl Vm {
             }
         }
         if let Some(cs) = ce.magic.callstatic.clone() {
+            // the check that names the trait runs on whatever fbc the fallback
+            // returns, so `Foo::bar()` through a trait's `__callStatic` still
+            // reports Foo::bar (zend_object_handlers.c:2070)
+            if ce.is_trait() {
+                self.deprecated(format!(
+                    "Calling static trait method {}::{} is deprecated, it should only be called on a class using the trait",
+                    ce.name.to_string_lossy(),
+                    String::from_utf8_lossy(name)
+                ));
+                if self.exception.is_some() {
+                    return None;
+                }
+            }
             let mut c = Call::new(cs);
             c.called_scope = Some(ce.clone());
             c.magic_name = Some(ZStr::from_slice(name));
@@ -481,6 +523,12 @@ impl Vm {
             },
             o => self.rd(fi, o),
         };
+        // ZEND_INIT_METHOD_CALL re-checks EG(exception) after reading an
+        // undefined CV: a throwing error handler wins over the null-deref
+        // message ("Undefined variable $foo", not "on null")
+        if self.exception.is_some() {
+            return;
+        }
         let n = self.rd(fi, op.op2);
         let Zval::Str(name) = n else {
             self.plain_error("Method name must be a string");
@@ -514,11 +562,23 @@ impl Vm {
             return;
         };
         let n = self.rd(fi, op.op2);
+        // ZEND_INIT_STATIC_METHOD_CALL checks EG(exception) after reading the
+        // method name (an undefined CV whose error handler threw wins)
+        if self.exception.is_some() {
+            return;
+        }
         let Zval::Str(name) = n else {
             self.plain_error("Method name must be a string");
             return;
         };
-        let Some(mut c) = self.static_call_for(fi, &ce, &name, None) else {
+        let looked_up = self.static_call_for(fi, &ce, &name, None);
+        // `zend_std_get_static_method` hands back NULL after a throwing
+        // deprecation, and INIT_STATIC_METHOD_CALL then stops without a
+        // second "undefined method" error
+        if self.exception.is_some() {
+            return;
+        }
+        let Some(mut c) = looked_up else {
             return;
         };
         // parent::/self::/static:: forward the late static binding scope
@@ -1729,9 +1789,10 @@ impl Vm {
                         "function"
                     }
                 ));
-            } else if !t.is_void() && !t.allows_null()
-                || (t.mask & crate::types::mask::NULL == 0 && !t.is_void())
-            {
+            // VERIFY_RETURN_TYPE is not emitted for void functions, so any
+            // other implicit return is an error -- nullable and mixed included,
+            // since "none returned" is not null (zend_execute.c:1501)
+            } else if !t.is_void() {
                 self.type_error(format!(
                     "{}(): Return value must be of type {}, none returned",
                     super::errors::func_display_name(&func),
@@ -2146,8 +2207,12 @@ impl Vm {
                 }
             }
             None => match obj {
+                // the object handlers answer before `__call` does
+                // (`fcc->object->handlers->get_method`, zend_API.c:4013)
                 Some(o) => {
-                    crate::builtins::spl_iterators::forward(self, o, m).is_some()
+                    crate::builtins::classes::get_method_hook(self, o, &ZStr::from_slice(m))
+                        .is_some()
+                        || crate::builtins::spl_iterators::forward(self, o, m).is_some()
                         || ce.magic.call.is_some()
                 }
                 None => ce.magic.callstatic.is_some(),
@@ -2194,6 +2259,14 @@ pub fn callable_name(v: &Zval) -> ZStr {
             }
         }
         Zval::Obj(o) => {
+            // `zend_get_callable_name_ex`: a closure names its own function
+            // (the `{closure:...}` display name), anything else its __invoke
+            // (zend_API.c:4135)
+            if o.ce().lcname.as_bytes() == b"closure"
+                && let Some(n) = Vm::closure_func_name(o)
+            {
+                return n;
+            }
             let mut s = o.class_name().to_vec();
             s.extend_from_slice(b"::__invoke");
             ZStr::new(s)

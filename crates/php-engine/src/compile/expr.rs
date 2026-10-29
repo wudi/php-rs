@@ -349,8 +349,16 @@ impl<'e> Compiler<'e> {
                 if !discard {
                     return err("(void) can only be used as a standalone statement", line);
                 }
-                let v = self.compile_expr_ex(a, true)?;
-                self.free_result(v);
+                // the inner expression keeps its result (RETURN_VALUE_USED), so
+                // a #[\NoDiscard] call is not reported; the value is freed by an
+                // explicit FREE carrying ZEND_FREE_VOID_CAST
+                // (zend_compile.c:5771)
+                let v = self.compile_expr(a)?;
+                if matches!(v, Operand::Tmp(_) | Operand::Path) {
+                    self.emit_ext(Opcode::Free, v, Operand::Unused, Operand::Unused, 4);
+                } else {
+                    self.free_result(v);
+                }
                 Ok(Operand::Unused)
             }
             ExprKind::Silence(a) => {

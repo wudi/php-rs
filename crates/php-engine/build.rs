@@ -719,6 +719,11 @@ fn main() {
     }
     println!("cargo:rustc-link-lib=sodium");
 
+    // libargon2 backs password_hash()'s Argon2i/Argon2id, the same dylib the
+    // reference PHP links (`otool -L /opt/homebrew/bin/php | grep argon2`).
+    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/argon2/lib");
+    println!("cargo:rustc-link-lib=argon2");
+
     println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gd/lib");
     println!("cargo:rustc-link-lib=gd");
 

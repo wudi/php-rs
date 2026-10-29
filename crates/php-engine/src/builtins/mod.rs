@@ -36,19 +36,24 @@ pub mod http;
 pub mod iconv;
 pub mod ini;
 pub mod intl;
+pub mod iptc;
 pub mod json;
 pub mod lazy;
+pub mod libpq;
 pub mod locale;
+pub mod mail;
 pub mod math;
 pub mod mb_tables;
 pub mod mbregex;
 pub mod mbstring;
+pub mod mysqli;
 pub mod netfuncs;
 pub mod openssl;
 pub mod output;
 pub mod pack;
 pub mod parent_hook;
 pub mod parse_error;
+pub mod password;
 pub mod pcntl;
 pub mod pcre;
 pub mod pdo;
@@ -56,6 +61,7 @@ pub mod pdo_dblib;
 pub mod pdo_mysql;
 pub mod pdo_pgsql;
 pub mod pdo_sqlite;
+pub mod pgsql;
 pub mod phonetic;
 pub mod phpinfo;
 pub mod posix;
@@ -258,6 +264,16 @@ pub struct ExtState {
     pub openssl_errors: std::collections::VecDeque<u64>,
     /// INTL_G(...): ext/intl's global error, default locale and error knobs
     pub intl: intl::IntlState,
+    /// `PGG(...)`: ext/pgsql's request state
+    pub pgsql: pgsql::State,
+    /// ASSERTG(callback): what assert_options(ASSERT_CALLBACK) / the
+    /// assert.callback ini entry set, None = unset
+    pub assert_callback: Option<Zval>,
+    /// ASSERTG(active/bail/warning/exception) booleans
+    pub assert_flags: [bool; 4],
+    /// assert_options() runs the INI handler at ZEND_INI_STAGE_ASSERT_OPTIONS,
+    /// which suppresses its deprecation
+    pub assert_no_deprecate: u32,
 }
 
 impl Default for ExtState {
@@ -332,6 +348,11 @@ impl Default for ExtState {
             gmp_rand: Default::default(),
             openssl_errors: std::collections::VecDeque::new(),
             intl: intl::IntlState::default(),
+            pgsql: Default::default(),
+            assert_callback: None,
+            // active, bail, warning, exception (assert.c's ini defaults)
+            assert_flags: [true, false, true, true],
+            assert_no_deprecate: 0,
         }
     }
 }
@@ -372,6 +393,7 @@ pub fn register(vm: &mut Vm) {
         datetime::FUNCS,
         locale::FUNCS,
         mbstring::FUNCS,
+        mysqli::FUNCS,
         iconv::FUNCS,
         mbregex::FUNCS,
         output::FUNCS,
@@ -387,6 +409,7 @@ pub fn register(vm: &mut Vm) {
         context::FUNCS,
         streams::FUNCS,
         netfuncs::FUNCS,
+        mail::FUNCS,
         sockets::FUNCS,
         sockext::FUNCS,
         csv::FUNCS,
@@ -402,9 +425,11 @@ pub fn register(vm: &mut Vm) {
         xml::FUNCS,
         zip::FUNCS,
         exif::FUNCS,
+        iptc::FUNCS,
         sqlite3::FUNCS,
         pdo::FUNCS,
         openssl::FUNCS,
+        password::FUNCS,
         readline::FUNCS,
         sodium::FUNCS,
         fileinfo::FUNCS,
@@ -419,6 +444,7 @@ pub fn register(vm: &mut Vm) {
         intl::timezone::FUNCS,
         intl::dateformat::FUNCS,
         intl::transliterator::FUNCS,
+        pgsql::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -477,6 +503,10 @@ pub fn zpp_arg_override(
         2 | 3 if eq(b"strtr") => mask::STRING,
         // only its own strict check may report the type
         1 | 2 if eq(b"hash_equals") => mask::MIXED,
+        // Z_PARAM_OBJ_OR_CLASS_NAME (zend_API.h:2615) rejects int/float/bool
+        // with its own message ("an object or a valid class name"); the stub's
+        // object|string would coerce an int and report "string given"
+        1 if eq(b"get_class_methods") || eq(b"get_parent_class") => mask::MIXED,
         // Z_PARAM_NUMBER (math.c:1354): an int stays an int, and the message
         // names "int|float"
         1 if eq(b"number_format") => mask::LONG | mask::DOUBLE,

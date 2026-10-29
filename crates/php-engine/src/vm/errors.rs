@@ -84,17 +84,30 @@ fn clear_trace_args(o: &ZObj) {
     }
 }
 
-/// `zend_exception_set_previous`: append `prev` at the end of `ex`'s chain.
+/// `zend_exception_set_previous`: append `prev` at the end of `ex`'s chain,
+/// unless that would close a cycle (`ex` already reachable from `prev`), in
+/// which case `prev` is dropped. A cycle here is what made a `finally` that
+/// rethrows the in-flight exception render forever (bug70944).
 pub fn set_previous(ex: &ZObj, prev: &ZObj) {
-    if ZObj::ptr_eq(ex, prev) || prev.flags() & crate::object::oflags::GRACEFUL_EXIT != 0 {
+    if ZObj::ptr_eq(ex, prev)
+        || prev.flags() & crate::object::oflags::GRACEFUL_EXIT != 0
+        || ex.flags() & crate::object::oflags::GRACEFUL_EXIT != 0
+    {
         return;
     }
     let mut cur = ex.clone();
-    let mut guard = 0;
-    loop {
-        guard += 1;
-        if guard > 10000 {
-            return;
+    // Zend's do-while has no bound; a chain a user built by hand (reflection
+    // on `previous`) can still be cyclic, so keep a guard.
+    for _ in 0..10000 {
+        // walk prev's ancestors: finding `cur` there means appending would
+        // close a cycle, and Zend drops the whole added chain
+        let mut ancestor = ex_prop(prev, EX_PREVIOUS);
+        for _ in 0..10000 {
+            let Zval::Obj(a) = ancestor else { break };
+            if ZObj::ptr_eq(&a, &cur) {
+                return;
+            }
+            ancestor = ex_prop(&a, EX_PREVIOUS);
         }
         match ex_prop(&cur, EX_PREVIOUS) {
             Zval::Obj(p) => {
@@ -127,6 +140,17 @@ impl Vm {
 
     pub fn warn(&mut self, msg: impl AsRef<str>) {
         self.error(E::WARNING, msg)
+    }
+    /// `zend_error` with a message that is not valid UTF-8 (a filename or
+    /// table name echoed back from the caller).
+    pub fn error_bytes(&mut self, level: i64, msg: &[u8]) {
+        let (file, line) = self.current_location();
+        let file = if file.as_bytes() == b"[no active file]" {
+            ZStr::from("Unknown")
+        } else {
+            file
+        };
+        self.error_at_bytes(level, msg, file, line);
     }
     pub fn notice(&mut self, msg: impl AsRef<str>) {
         self.error(E::NOTICE, msg)
@@ -172,6 +196,11 @@ impl Vm {
     /// `name(): ` prefix and, under `html_errors` with `docref_root` set, the
     /// documentation link (main.c's `php_verror`).
     pub fn docref_warning(&mut self, func: &str, msg: &[u8]) {
+        self.docref_message(E::WARNING, func, msg)
+    }
+
+    /// The same, at another level (`php_error_docref(NULL, E_DEPRECATED, ...)`).
+    pub fn docref_message(&mut self, level: i64, func: &str, msg: &[u8]) {
         let origin = format!("{func}()");
         let mut m = origin.clone().into_bytes();
         m.extend_from_slice(b": ");
@@ -195,7 +224,7 @@ impl Vm {
             linked.extend_from_slice(msg);
             m = linked;
         }
-        self.warn(String::from_utf8_lossy(&m).into_owned());
+        self.error(level, String::from_utf8_lossy(&m).into_owned());
     }
 
     pub fn error_at(&mut self, level: i64, msg: &str, file: ZStr, line: u32) {
@@ -472,6 +501,14 @@ impl Vm {
     }
     pub fn value_error(&mut self, msg: impl AsRef<str>) {
         self.throw_error("ValueError", msg)
+    }
+    /// `zend_type_error` for a message that is not valid UTF-8.
+    pub fn type_error_bytes(&mut self, msg: &[u8]) {
+        self.throw_error_bytes("TypeError", msg)
+    }
+    /// `zend_value_error` for a message that is not valid UTF-8.
+    pub fn value_error_bytes(&mut self, msg: &[u8]) {
+        self.throw_error_bytes("ValueError", msg)
     }
     pub fn plain_error(&mut self, msg: impl AsRef<str>) {
         self.throw_error("Error", msg)
@@ -831,6 +868,54 @@ impl Vm {
         self.uncaught_exception_with(E::ERROR);
     }
 
+    /// Run the installed `set_exception_handler` callback for `ex`, if any.
+    /// Returns the exception still to report, or `None` when a handler
+    /// consumed it (`zend_user_exception_handler` + the recursion in
+    /// `zend_call_function`'s tail).
+    fn exception_handler_round(&mut self, mut ex: ZObj, severity: i64) -> Option<ZObj> {
+        if severity != E::ERROR {
+            return Some(ex);
+        }
+        loop {
+            // zend_is_unwind_exit: an exit skips the handler entirely
+            if ex.flags() & crate::object::oflags::GRACEFUL_EXIT != 0 {
+                return None;
+            }
+            if self.exception_handler.is_undef() {
+                return Some(ex);
+            }
+            let h = self.exception_handler.clone();
+            // the running handler is pushed and unset for the call, so a
+            // handler that installs its own keeps it (GH-13446)
+            self.exception_handlers.push(h.clone());
+            self.exception_handler = Zval::Undef;
+            // the handler runs from a fresh top-level frame, which the trace
+            // shows without a caller location
+            self.exc_handler_call = true;
+            let _ = self.call_value(&h, vec![Zval::Obj(ex.clone())]);
+            self.exc_handler_call = false;
+            match self.exception.take() {
+                None => {
+                    // Zend's restore step: the saved handler comes back only
+                    // when the call left no handler installed
+                    if self.exception_handler.is_undef() {
+                        self.exception_handler =
+                            self.exception_handlers.pop().unwrap_or(Zval::Undef);
+                    }
+                    return None;
+                }
+                Some(next) if self.exception_handler.is_undef() => {
+                    // the handler threw without installing a replacement; the
+                    // recursion finds no handler and reports it right away
+                    // (zend_throw_exception_internal's !execute_data branch)
+                    return Some(next);
+                }
+                // a replacement was installed: it takes the handler's exception
+                Some(next) => ex = next,
+            }
+        }
+    }
+
     /// `zend_exception_error` / user exception handler.
     pub fn uncaught_exception_with(&mut self, severity: i64) {
         let Some(ex) = self.exception.take() else {
@@ -839,28 +924,15 @@ impl Vm {
         if self.exiting && self.bailout {
             return;
         }
-        // set_exception_handler
-        if severity == E::ERROR {
-            if let Some(h) = self.exception_handlers.last().cloned() {
-                if !h.is_null() {
-                    self.exception_handlers.pop();
-                    // `zend_user_exception_handler` calls the handler from a
-                    // fresh top-level frame, which the trace shows without a
-                    // caller location
-                    self.exc_handler_call = true;
-                    let _ = self.call_value(&h, vec![Zval::Obj(ex.clone())]);
-                    self.exc_handler_call = false;
-                    self.exception_handlers.push(h);
-                    if self.exception.is_some() {
-                        // exception thrown in the handler: report it instead
-                        self.exception_handlers.clear();
-                        self.uncaught_exception_with(E::ERROR);
-                    }
-                    self.exit_status = 255;
-                    return;
-                }
-            }
-        }
+        // set_exception_handler: `zend_user_exception_handler` (zend.c:1944),
+        // with the recursion its callee performs. The running handler is
+        // pushed and unset for the call, so one a handler installs itself
+        // stays current (GH-13446). An exception the handler throws is handed
+        // to that newly installed handler, or reported uncaught when none is
+        // left (GH-10695); it is never chained onto the original.
+        let Some(ex) = self.exception_handler_round(ex, severity) else {
+            return;
+        };
         let ce = ex.ce().clone();
         let is_parse = ce.name.eq_ignore_ascii_case(b"ParseError");
         let is_compile = ce.name.eq_ignore_ascii_case(b"CompileError");
@@ -901,28 +973,33 @@ impl Vm {
             }
             return;
         }
-        // __toString of the exception (user overridable)
-        let s = self.call_method_by_name(&Zval::Obj(ex.clone()), b"__tostring", Vec::new());
-        let mut str_val = match (&s, &self.exception) {
-            (Some(Zval::Str(s)), None) => s.to_vec(),
-            _ => {
-                if let Some(inner) = self.exception.take() {
-                    let file = self.zval_to_bytes_silent(&ex_prop(&inner, EX_FILE));
-                    let line = crate::vm::ops::to_long(&ex_prop(&inner, EX_LINE));
-                    let msg = format!(
-                        "Uncaught {} in exception handling during call to {}::__toString()",
-                        inner.class_name().c_str(),
-                        ce.name.c_str()
-                    );
-                    let mut out = b"\nFatal error: ".to_vec();
-                    out.extend_from_slice(msg.as_bytes());
-                    out.extend_from_slice(b" in ");
-                    out.extend_from_slice(&file);
-                    out.extend_from_slice(format!(" on line {line}\n").as_bytes());
-                    self.echo_bytes(&out);
-                }
-                self.zval_to_bytes_silent(&ex_prop(&ex, EX_STRING))
-            }
+        // __toString of the exception (user overridable). Zend unwraps a
+        // by-reference return here (`zend_unwrap_reference`), so `&__toString`
+        // reaches the same string path. `zend_exception_error` calls it as a
+        // top-level function (`zend_call_known_instance_method`), so the frame
+        // has no caller: the trace shows "[internal function]" and anything it
+        // creates inside the internal Exception::__toString has no active file.
+        self.exc_handler_call = true;
+        // zend_get_executed_filename walks to the first user frame; while
+        // `__toString` runs as a top-level call that frame is the internal
+        // method itself, so Zend finds none and reports "[no active file]"
+        let saved_main = self.main_finished;
+        self.main_finished = true;
+        let s = self
+            .call_method_by_name(&Zval::Obj(ex.clone()), b"__tostring", Vec::new())
+            .map(|v| v.unref());
+        self.main_finished = saved_main;
+        self.exc_handler_call = false;
+        // A __toString that throws leaves its exception pending where Zend's
+        // `zend_exception_error` returned it to the request shutdown code,
+        // which reports that one as the uncaught exception instead
+        if self.exception.is_some() {
+            self.uncaught_exception_with(severity);
+            return;
+        }
+        let mut str_val = match &s {
+            Some(Zval::Str(s)) => s.to_vec(),
+            _ => self.zval_to_bytes_silent(&ex_prop(&ex, EX_STRING)),
         };
         if let Some(Zval::Str(s)) = &s {
             set_ex_prop(&ex, EX_STRING, Zval::Str(s.clone()));
@@ -1003,9 +1080,19 @@ fn func_trace_name(f: &crate::func::Func) -> ZStr {
 pub fn trace_to_string(vm: &mut Vm, trace: &ZArray) -> String {
     let mut s: Vec<u8> = Vec::new();
     let mut num = 0;
-    for (_, fr) in trace.iter() {
-        let Zval::Arr(fr) = fr.deref() else { continue };
-        build_trace_string(vm, &mut s, &fr, num);
+    for (k, fr) in trace.iter() {
+        match fr.deref() {
+            Zval::Arr(fr) => build_trace_string(vm, &mut s, &fr, num),
+            // zend_trace_to_string: a non-array frame is skipped with a warning
+            _ => {
+                let i = match k {
+                    Key::Int(i) => *i,
+                    _ => 0,
+                };
+                vm.warn(format!("Expected array for frame {i}"));
+                continue;
+            }
+        }
         num += 1;
     }
     s.extend_from_slice(format!("#{num} {{main}}").as_bytes());
@@ -1015,9 +1102,18 @@ pub fn trace_to_string(vm: &mut Vm, trace: &ZArray) -> String {
 pub fn trace_to_bytes(vm: &mut Vm, trace: &ZArray) -> Vec<u8> {
     let mut s: Vec<u8> = Vec::new();
     let mut num = 0;
-    for (_, fr) in trace.iter() {
-        let Zval::Arr(fr) = fr.deref() else { continue };
-        build_trace_string(vm, &mut s, &fr, num);
+    for (k, fr) in trace.iter() {
+        match fr.deref() {
+            Zval::Arr(fr) => build_trace_string(vm, &mut s, &fr, num),
+            _ => {
+                let i = match k {
+                    Key::Int(i) => *i,
+                    _ => 0,
+                };
+                vm.warn(format!("Expected array for frame {i}"));
+                continue;
+            }
+        }
         num += 1;
     }
     s.extend_from_slice(format!("#{num} {{main}}").as_bytes());
@@ -1030,7 +1126,12 @@ fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &Rc<ZArray>, num: usize)
         Some(Zval::Str(f)) => {
             let line = match fr.get_str(b"line") {
                 Some(Zval::Long(l)) => *l,
-                _ => 0,
+                Some(_) => {
+                    // _build_trace_string: a non-int line still renders as 0
+                    vm.warn("Line is not an int");
+                    0
+                }
+                None => 0,
             };
             s.extend_from_slice(f);
             s.extend_from_slice(format!("({line}): ").as_bytes());
@@ -1042,26 +1143,41 @@ fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &Rc<ZArray>, num: usize)
         None => s.extend_from_slice(b"[internal function]: "),
     }
     for k in [&b"class"[..], b"type", b"function"] {
-        if let Some(v) = fr.get_str(k) {
-            // TRACE_APPEND_KEY uses smart_str_appends (%s): it stops at a NUL,
-            // which is how "class@anonymous\0file:line$0" is displayed
-            let b = vm.zval_to_bytes_silent(v);
-            s.extend_from_slice(crate::zval::prefix_nul(&b));
+        match fr.get_str(k) {
+            Some(v) => match v.deref() {
+                // TRACE_APPEND_KEY: smart_str_appends (%s) stops at a NUL,
+                // which is how "class@anonymous\0file:line$0" is displayed
+                Zval::Str(st) => s.extend_from_slice(st.c_str().as_bytes()),
+                _ => {
+                    let msg = match k {
+                        b"class" => "Value for class is not a string",
+                        b"type" => "Value for type is not a string",
+                        _ => "Value for function is not a string",
+                    };
+                    vm.warn(msg);
+                    s.extend_from_slice(b"[unknown]");
+                }
+            },
+            None => {}
         }
     }
     s.push(b'(');
-    if let Some(Zval::Arr(args)) = fr.get_str(b"args") {
-        let start = s.len();
-        for (k, v) in args.iter() {
-            if let Key::Str(name) = k {
-                s.extend_from_slice(name);
-                s.extend_from_slice(b": ");
+    match fr.get_str(b"args") {
+        Some(Zval::Arr(args)) => {
+            let start = s.len();
+            for (k, v) in args.iter() {
+                if let Key::Str(name) = k {
+                    s.extend_from_slice(name);
+                    s.extend_from_slice(b": ");
+                }
+                build_trace_arg(vm, s, &v.deref());
             }
-            build_trace_arg(vm, s, &v.deref());
+            if s.len() != start {
+                s.truncate(s.len() - 2);
+            }
         }
-        if s.len() != start {
-            s.truncate(s.len() - 2);
-        }
+        Some(_) => vm.warn("args element is not an array"),
+        None => {}
     }
     s.extend_from_slice(b")\n");
 }
@@ -1087,7 +1203,7 @@ fn build_trace_arg(vm: &Vm, s: &mut Vec<u8>, v: &Zval) {
             s.extend_from_slice(b", ");
         }
         _ => {
-            append_scalar(vm, s, v, 15);
+            append_scalar(vm, s, v, vm.exception_param_max_len as usize);
             s.extend_from_slice(b", ");
         }
     }

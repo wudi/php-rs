@@ -569,7 +569,14 @@ fn caller_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
 fn get_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if !has_arg(args, 0) {
         match caller_scope(vm) {
-            Some(s) => return Zval::Str(s.name.clone()),
+            Some(s) => {
+                // zend_builtin_functions.c:637: still allowed, but deprecated
+                vm.deprecated("Calling get_class() without arguments is deprecated");
+                if vm.exception.is_some() {
+                    return Zval::Null;
+                }
+                return Zval::Str(s.name.clone());
+            }
             None => {
                 vm.plain_error("get_class() without arguments must be called from within a class");
                 return Zval::Null;
@@ -590,12 +597,27 @@ fn get_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn get_parent_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let ce = if !has_arg(args, 0) {
+        vm.deprecated("Calling get_parent_class() without arguments is deprecated");
         caller_scope(vm)
     } else {
         match arg(args, 0) {
             Zval::Obj(o) => Some(o.ce().clone()),
-            Zval::Str(s) => vm.find_class(&s),
-            _ => None,
+            Zval::Str(s) => match vm.find_class(&s) {
+                Some(c) => Some(c),
+                None => {
+                    vm.type_error(
+                        "get_parent_class(): Argument #1 ($object_or_class) must be an object or a valid class name, string given",
+                    );
+                    return Zval::Null;
+                }
+            },
+            other => {
+                vm.type_error(format!(
+                    "get_parent_class(): Argument #1 ($object_or_class) must be an object or a valid class name, {} given",
+                    other.value_name()
+                ));
+                return Zval::Null;
+            }
         }
     };
     match ce.and_then(|c| c.parent.clone()) {
@@ -730,14 +752,16 @@ fn get_class_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn get_class_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let ce = match arg(args, 0) {
+    // Z_PARAM_OBJ_OR_CLASS_NAME: the message names the given value's type
+    let given = arg(args, 0);
+    let ce = match &given {
         Zval::Obj(o) => o.ce().clone(),
-        Zval::Str(s) => match vm.find_class(&s) {
+        Zval::Str(s) => match vm.find_class(s) {
             Some(c) => c,
             None => {
-                vm.type_error(format!(
-                    "get_class_methods(): Argument #1 ($object_or_class) must be an object or a valid class name, string given"
-                ));
+                vm.type_error(
+                    "get_class_methods(): Argument #1 ($object_or_class) must be an object or a valid class name, string given",
+                );
                 return Zval::Null;
             }
         },
@@ -784,8 +808,13 @@ fn method_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
-    if ce.methods.contains_key(m.as_slice()) {
-        return Zval::Bool(true);
+    if let Some(f) = ce.methods.get(m.as_slice()) {
+        // a private method of an ancestor is a "shadow" for a class-name
+        // lookup, but an object lookup ignores visibility
+        use crate::func::acc;
+        let private = f.flags & acc::PRIVATE != 0;
+        let own = f.scope == Some(ce.id);
+        return Zval::Bool(matches!(arg(args, 0), Zval::Obj(_)) || !private || own);
     }
     if let Zval::Obj(o) = arg(args, 0) {
         if o.ce().lcname.as_bytes() == b"closure" && m == b"__invoke" {
@@ -1403,6 +1432,19 @@ fn iterator_apply(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(n)
 }
 
+/// `zend_get_object_type`: the lower-case kind word for a class entry.
+fn class_kind_name(ce: &crate::class::ClassEntry) -> &'static str {
+    if ce.is_trait() {
+        "trait"
+    } else if ce.is_interface() {
+        "interface"
+    } else if ce.is_enum() {
+        "enum"
+    } else {
+        "class"
+    }
+}
+
 fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let orig = vm.zval_to_bytes_silent(&arg(a, 0));
     let alias = vm.zval_to_bytes_silent(&arg(a, 1));
@@ -1419,19 +1461,35 @@ fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         ));
         return Zval::Bool(false);
     };
-    if ce.is_internal() {
-        vm.arg_value_error(
-            1,
-            "must be a user-defined class name, internal class name given",
-        );
-        return Zval::Null;
-    }
+    // `zend_hash_add(CG(class_table), ...)` fails only for a name already
+    // declared, so an internal class that has not been loaded yet is free
+    // (zend_API.c:3654)
     let lc = ZStr::new(alias.to_ascii_lowercase());
-    if vm.classes.contains_key(&lc) || crate::builtins::classes::is_builtin_class(&lc) {
-        vm.warn(format!(
-            "Cannot declare class {}, because the name is already in use",
-            String::from_utf8_lossy(&alias)
-        ));
+    if vm.classes.contains_key(&lc)
+        || crate::builtins::classes::is_builtin_class(&lc) && vm.find_class_noload(&lc).is_some()
+    {
+        // `zend_class_redeclaration_error_ex` names the kind and origin of the
+        // class that already owns the name (zend_API.c:455)
+        let taken = vm.find_class_noload(&lc);
+        let msg = match taken {
+            Some(t) if t.is_internal() => format!(
+                "Cannot redeclare {} {}",
+                class_kind_name(&t),
+                String::from_utf8_lossy(&alias)
+            ),
+            Some(t) => format!(
+                "Cannot redeclare {} {} (previously declared in {}:{})",
+                class_kind_name(&t),
+                String::from_utf8_lossy(&alias),
+                t.filename
+                    .as_ref()
+                    .map(|f| f.to_string_lossy())
+                    .unwrap_or_default(),
+                t.line_start
+            ),
+            None => format!("Cannot redeclare class {}", String::from_utf8_lossy(&alias)),
+        };
+        vm.warn(msg);
         return Zval::Bool(false);
     }
     vm.classes.insert(lc.clone(), ce);
