@@ -3955,7 +3955,9 @@ fn convert_regex(index: usize) -> &'static [u8] {
         6 => b"#^([0-9]{4}[/-][0-9]{1,2}[/-][0-9]{1,2})(([ \\t]+|T)(([0-9]{1,2}:[0-9]{1,2}){1}(:[0-9]{1,2}){0,1}(\\.[0-9]+){0,1}([ \\t]*([+-][0-9]{1,4}(:[0-9]{1,2}){0,1}|[-a-zA-Z_/+]{1,50})){0,1})){0,1}$#ni",
         7 => b"#^([0-9]{4}[/-][0-9]{1,2}[/-][0-9]{1,2})$#ni",
         8 => b"#^(([0-9]{1,2}:[0-9]{1,2}){1}(:[0-9]{1,2}){0,1}){0,1}$#ni",
-        9 => b"#^([0-9a-f]{2,2}:){5,5}[0-9a-f]{2,2}$#ni",
+        // the interval grammar: "[@] quantity unit ... [ago]"
+        9 => b"#^(@?[ \t]+)?((([-+]?[ \t]+)?[0-9]+(\\.[0-9]*)?[ \t]*(millenniums|millennia|millennium|mil|mils|centuries|century|cent|c|decades|decade|dec|decs|years|year|y|months|month|mon|weeks|week|w|days|day|d|hours|hour|hr|hrs|h|minutes|minute|mins|min|m|seconds|second|secs|sec|s))+|((([-+]?[ \t]+)?[0-9]+(\\.[0-9]*)?[ \t]*(millenniums|millennia|millennium|mil|mils|centuries|century|cent|c|decades|decade|dec|decs|years|year|y|months|month|mon|weeks|week|w|days|day|d))+([-+]?[ \t]+([0-9]+[ \t]+)+(([0-9]{1,2}:){0,2}[0-9]{0,2}))?))([ \t]+ago)?$#ni",
+        10 => b"#^([0-9a-f]{2,2}:){5,5}[0-9a-f]{2,2}$#ni",
         _ => b"#^([0-9a-f]{2,2}:){5,5}[0-9a-f]{2,2}$#ni",
     }
 }
@@ -4052,6 +4054,9 @@ fn convert_values(
             }
         };
         let func = vm.current_function_name();
+        // the per-type `zend_type_error(...)` at the end of each case; the
+        // "must be of type" text differs per family, exactly as pgsql.c writes
+        // each one (8.5.11)
         let type_err = |vm: &mut Vm, need: &str| {
             vm.type_error_bytes(&bmsg!(
                 func,
@@ -4060,6 +4065,24 @@ fn convert_values(
                 b"\" must be of type ",
                 need,
                 b", ",
+                type_name,
+                b" given"
+            ));
+        };
+        // the float family's message puts the field name where the type goes
+        // ("Field \"float\" must be of type n|int|null, numeric given")
+        let float_type_err = |vm: &mut Vm| {
+            vm.type_error_bytes(&bmsg!(
+                func,
+                b"(): Field \"",
+                if dt == DataType::Money {
+                    "money"
+                } else {
+                    "float"
+                },
+                b"\" must be of type ",
+                field.as_slice(),
+                b"|int|null, ",
                 type_name,
                 b" given"
             ));
@@ -4205,7 +4228,14 @@ fn convert_values(
                         }
                     }
                     Zval::Long(l) => nv = Some(l.to_string().into_bytes()),
-                    Zval::Double(d) => nv = Some(format_double(*d).into_bytes()),
+                    Zval::Double(d) => {
+                        nv = Some(
+                            vm.to_zstr(&Zval::Double(*d))
+                                .unwrap_or_default()
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    }
                     Zval::Null => nv = Some(b"NULL".to_vec()),
                     _ => bad = true,
                 }
@@ -4300,7 +4330,7 @@ fn convert_values(
                     DataType::Date => 7,
                     DataType::Time => 8,
                     DataType::Interval => 9,
-                    _ => 9,
+                    _ => 10, // macaddr
                 };
                 let mut nv: Option<Vec<u8>> = None;
                 let mut bad = false;
@@ -4361,7 +4391,14 @@ fn convert_values(
                         }
                     }
                     Zval::Long(l) => nv = Some(l.to_string().into_bytes()),
-                    Zval::Double(d) => nv = Some(format_double(*d).into_bytes()),
+                    Zval::Double(d) => {
+                        nv = Some(
+                            vm.to_zstr(&Zval::Double(*d))
+                                .unwrap_or_default()
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    }
                     Zval::Null => nv = Some(b"NULL".to_vec()),
                     _ => bad = true,
                 }
@@ -4377,8 +4414,31 @@ fn convert_values(
                 // an escaping failure already reported its notice; only a
                 // genuine type mismatch adds the TypeError (pgsql.c's
                 // `if (escape_err) notice; else zend_type_error(...)`)
-                if !escape_failed && vm.exception.is_none() {
-                    type_err(vm, "string|null");
+                if !escape_failed {
+                    // a case may have thrown its own ValueError first (the
+                    // bool string check); Zend then raises the TypeError over
+                    // it, keeping the first as `previous`
+                    match dt {
+                        DataType::Bool => type_err(vm, "string|null|int|bool"),
+                        DataType::Oid | DataType::Int | DataType::UnixTime => {
+                            type_err(vm, "int|null")
+                        }
+                        DataType::Float | DataType::Money => float_type_err(vm),
+                        DataType::Cidr | DataType::Inet => {
+                            // the unparsable-address case already threw a
+                            // ValueError naming the address
+                            if vm.exception.is_none() {
+                                vm.type_error_bytes(&bmsg!(
+                                    func,
+                                    b"(): Field \"",
+                                    field,
+                                    b"\" must be of type string|null, given ",
+                                    val.value_name()
+                                ));
+                            }
+                        }
+                        _ => type_err(vm, "string|null"),
+                    }
                 }
                 return Err(());
             }
@@ -4765,7 +4825,14 @@ pub fn pg_insert(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if return_sql {
         return Zval::Str(ZStr::new(sql));
     }
-    Zval::Bool(true)
+    // neither EXEC nor STRING: `php_pgsql_insert` never set SUCCESS, so the C
+    // code's `ret == FAILURE` path makes the function return false. ASYNC on
+    // its own still sends the built statement.
+    if option & DML_ASYNC != 0 {
+        let cs = libpq::cstring(&sql);
+        return Zval::Bool(unsafe { libpq::PQsendQuery(conn, cs.as_ptr()) != 0 });
+    }
+    Zval::Bool(false)
 }
 
 pub fn pg_update(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -4798,14 +4865,11 @@ pub fn pg_update(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     match build_update(vm, conn, &table, &values, &ids, option) {
-        Some(sql) => {
-            if option & DML_STRING != 0 {
-                Zval::Str(ZStr::new(sql))
-            } else {
-                Zval::Bool(true)
-            }
-        }
-        None => Zval::Bool(false),
+        // neither EXEC nor STRING leaves `ret` at FAILURE, so the C code
+        // returns false even though the query was built
+        Some(sql) if option & DML_STRING != 0 => Zval::Str(ZStr::new(sql)),
+        Some(_) if option & DML_EXEC != 0 => Zval::Bool(true),
+        _ => Zval::Bool(false),
     }
 }
 
@@ -4878,14 +4942,9 @@ pub fn pg_delete(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     match build_delete(vm, conn, &table, &ids, option) {
-        Some(sql) => {
-            if option & DML_STRING != 0 {
-                Zval::Str(ZStr::new(sql))
-            } else {
-                Zval::Bool(true)
-            }
-        }
-        None => Zval::Bool(false),
+        Some(sql) if option & DML_STRING != 0 => Zval::Str(ZStr::new(sql)),
+        Some(_) if option & DML_EXEC != 0 => Zval::Bool(true),
+        _ => Zval::Bool(false),
     }
 }
 
