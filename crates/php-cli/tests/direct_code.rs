@@ -364,16 +364,14 @@ fn help_prints_claps_usage_and_exits_zero() {
     let (out, err, code) = run(&["-h"]);
     assert_eq!(err, "");
     assert_eq!(code, 0);
-    assert!(out.starts_with("A PHP 8.5 interpreter\n\nUsage: php-rs"), "{out}");
+    assert!(
+        out.starts_with("A PHP 8.5 interpreter\n\nUsage: php-rs"),
+        "{out}"
+    );
     for opt in ["-r <code>", "-a", "--run <file>", "--parse-all"] {
         assert!(out.contains(opt), "help omits {opt}: {out}");
     }
-    check(
-        run(&["-n", "-r", "echo 1;", "-h"]),
-        &run(&["-h"]).0,
-        "",
-        0,
-    );
+    check(run(&["-n", "-r", "echo 1;", "-h"]), &run(&["-h"]).0, "", 0);
 }
 
 #[test]

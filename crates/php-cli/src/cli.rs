@@ -9,6 +9,7 @@
 //! argument is reported by clap and exits 2 (php prints usage and exits 1),
 //! and `-h`/`--help` prints clap's help.
 
+use clap::builder::BoolishValueParser;
 use clap::{ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser};
 
 /// A PHP 8.5 interpreter.
@@ -16,40 +17,49 @@ use clap::{ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser};
 #[command(name = "php-rs", disable_version_flag = true)]
 pub struct Cli {
     /// Run as interactive shell
-    #[arg(short = 'a', overrides_with = "interactive")]
-    pub interactive: bool,
+    #[arg(short = 'a', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub interactive: Vec<bool>,
 
     /// No configuration (ini) files will be used
-    #[arg(short = 'n', overrides_with = "no_ini")]
-    pub no_ini: bool,
+    #[arg(short = 'n', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub no_ini: Vec<bool>,
 
     /// Syntax check only (lint)
-    #[arg(short = 'l', overrides_with = "lint")]
-    pub lint: bool,
+    #[arg(short = 'l', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub lint: Vec<bool>,
 
     /// Output HTML syntax highlighted source
-    #[arg(short = 's', overrides_with = "highlight")]
-    pub highlight: bool,
+    #[arg(short = 's', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub highlight: Vec<bool>,
 
     /// Output source with stripped comments and whitespace
-    #[arg(short = 'w', overrides_with = "strip")]
-    pub strip: bool,
+    #[arg(short = 'w', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub strip: Vec<bool>,
 
     /// Hide any passed arguments from external tools
-    #[arg(short = 'H', overrides_with = "hide")]
-    pub hide: bool,
+    #[arg(short = 'H', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub hide: Vec<bool>,
 
     /// PHP information
-    #[arg(short = 'i', overrides_with = "info")]
-    pub info: bool,
+    #[arg(short = 'i', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub info: Vec<bool>,
 
     /// Show compiled in modules
-    #[arg(short = 'm', overrides_with = "modules")]
-    pub modules: bool,
+    #[arg(short = 'm', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub modules: Vec<bool>,
 
     /// Version number
-    #[arg(short = 'v', overrides_with = "version")]
-    pub version: bool,
+    #[arg(short = 'v', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub version: Vec<bool>,
 
     /// Define INI entry <name> with value <value> (value defaults to 1)
     #[arg(
@@ -127,16 +137,19 @@ pub struct Cli {
     pub docroot: Option<String>,
 
     /// Accepted and ignored, as in php
-    #[arg(short = 'C', hide = true)]
-    pub no_chdir: bool,
+    #[arg(short = 'C', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub no_chdir: Vec<bool>,
 
     /// Accepted and ignored, as in php
-    #[arg(short = 'q', hide = true)]
-    pub no_headers: bool,
+    #[arg(short = 'q', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub no_headers: Vec<bool>,
 
     /// Accepted and ignored, as in php
-    #[arg(short = 'e', hide = true)]
-    pub extended_info: bool,
+    #[arg(short = 'e', action = ArgAction::Append, num_args = 0,
+          value_parser = BoolishValueParser::new(), default_missing_value = "true")]
+    pub extended_info: Vec<bool>,
 
     /// Execute <file> (php-rs's runner)
     #[arg(long = "run", value_name = "file")]
@@ -166,6 +179,10 @@ pub struct Cli {
     #[arg(long = "parse-all", value_name = "files", num_args = 1..)]
     pub parse_all: Vec<String>,
 
+    /// Print help
+    #[arg(short = '?', hide = true, action = ArgAction::Help)]
+    pub question: Option<bool>,
+
     /// Script file and the arguments passed to it
     #[arg(value_name = "args", trailing_var_arg = true)]
     pub args: Vec<String>,
@@ -179,29 +196,30 @@ pub fn parse() -> (Cli, ArgMatches) {
     (cli, m)
 }
 
-/// The options that decide a mode, in the order they appeared, as
-/// `(option, value)` pairs. clap records a position for every occurrence,
-/// including an attached value (`-dname=value`) and a bundled flag (`-nr`), so
-/// sorting by it reproduces the sequence `php_getopt` would have walked.
+/// The mode-deciding options in the order they appeared, as `(option, value)`
+/// pairs. clap records one position per occurrence, an attached value
+/// (`-dname=value`) and a bundled switch (`-nr`) included, so sorting by it
+/// reproduces the sequence `php_getopt` would have walked.
 pub fn sequence(m: &ArgMatches) -> Vec<(char, Option<String>)> {
     let mut ev: Vec<(usize, char, Option<String>)> = Vec::new();
-    let flag = |id: &str, c: char, ev: &mut Vec<_>| {
-        if m.get_flag(id) {
-            ev.push((first_index(m, id), c, None));
+    for (id, c) in [
+        ("interactive", 'a'),
+        ("no_ini", 'n'),
+        ("lint", 'l'),
+        ("highlight", 's'),
+        ("strip", 'w'),
+        ("hide", 'H'),
+        ("info", 'i'),
+        ("modules", 'm'),
+        ("version", 'v'),
+        ("no_chdir", 'C'),
+        ("no_headers", 'q'),
+        ("extended_info", 'e'),
+    ] {
+        for i in m.indices_of(id).into_iter().flatten() {
+            ev.push((i, c, None));
         }
-    };
-    flag("interactive", 'a', &mut ev);
-    flag("no_ini", 'n', &mut ev);
-    flag("lint", 'l', &mut ev);
-    flag("highlight", 's', &mut ev);
-    flag("strip", 'w', &mut ev);
-    flag("hide", 'H', &mut ev);
-    flag("info", 'i', &mut ev);
-    flag("modules", 'm', &mut ev);
-    flag("version", 'v', &mut ev);
-    flag("no_chdir", 'C', &mut ev);
-    flag("no_headers", 'q', &mut ev);
-    flag("extended_info", 'e', &mut ev);
+    }
 
     for (id, c) in [
         ("define", 'd'),

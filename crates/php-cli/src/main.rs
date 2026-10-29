@@ -46,7 +46,12 @@ fn main() -> ExitCode {
 
     // the built-in server: -S addr:port, -t docroot, an optional router script
     if let Some(addr) = &cli.server {
-        return serve(addr, cli.docroot.clone(), cli.args.first().cloned(), scan.ini);
+        return serve(
+            addr,
+            cli.docroot.clone(),
+            cli.args.first().cloned(),
+            scan.ini,
+        );
     }
 
     // php-rs's own modes: they run one file and are not part of php's table

@@ -47,15 +47,11 @@ pub struct Scan {
 }
 
 impl Scan {
-    fn mode(&self) -> Mode {
-        self.mode
-    }
-
     fn opt(&mut self, c: char, arg: Option<String>) {
         match c {
             'a' => {
                 if !self.interactive {
-                    if self.mode() != Mode::Standard {
+                    if self.mode != Mode::Standard {
                         self.param_error = Some(CONFLICT);
                         return;
                     }
@@ -69,12 +65,12 @@ impl Scan {
                 }
             }
             'F' => {
-                if self.mode() == Mode::Stdin {
+                if self.mode == Mode::Stdin {
                     if self.exec_run.is_some() || self.script_file.is_some() {
                         self.param_error = Some(RF_ONCE);
                         return;
                     }
-                } else if self.mode() != Mode::Standard {
+                } else if self.mode != Mode::Standard {
                     self.param_error = Some(CONFLICT);
                     return;
                 }
@@ -82,7 +78,7 @@ impl Scan {
                 self.script_file = arg;
             }
             'f' => {
-                if matches!(self.mode(), Mode::Direct | Mode::Stdin) {
+                if matches!(self.mode, Mode::Direct | Mode::Stdin) {
                     self.param_error = Some(CONFLICT);
                     return;
                 }
@@ -93,17 +89,17 @@ impl Scan {
                 self.script_file = arg;
             }
             'l' => {
-                if self.mode() == Mode::Standard {
+                if self.mode == Mode::Standard {
                     self.mode = Mode::Lint;
                 }
             }
             'r' => {
-                if self.mode() == Mode::Direct {
+                if self.mode == Mode::Direct {
                     if self.direct.is_some() || self.script_file.is_some() {
                         self.param_error = Some(R_ONCE);
                         return;
                     }
-                } else if self.mode() != Mode::Standard || self.interactive {
+                } else if self.mode != Mode::Standard || self.interactive {
                     self.param_error = Some(CONFLICT);
                     return;
                 }
@@ -111,12 +107,12 @@ impl Scan {
                 self.direct = arg;
             }
             'R' => {
-                if self.mode() == Mode::Stdin {
+                if self.mode == Mode::Stdin {
                     if self.exec_run.is_some() || self.script_file.is_some() {
                         self.param_error = Some(RF_ONCE);
                         return;
                     }
-                } else if self.mode() != Mode::Standard {
+                } else if self.mode != Mode::Standard {
                     self.param_error = Some(CONFLICT);
                     return;
                 }
@@ -124,12 +120,12 @@ impl Scan {
                 self.exec_run = arg;
             }
             'B' => {
-                if self.mode() == Mode::Stdin {
+                if self.mode == Mode::Stdin {
                     if self.exec_begin.is_some() {
                         self.param_error = Some(B_ONCE);
                         return;
                     }
-                } else if self.mode() != Mode::Standard || self.interactive {
+                } else if self.mode != Mode::Standard || self.interactive {
                     self.param_error = Some(CONFLICT);
                     return;
                 }
@@ -137,12 +133,12 @@ impl Scan {
                 self.exec_begin = arg;
             }
             'E' => {
-                if self.mode() == Mode::Stdin {
+                if self.mode == Mode::Stdin {
                     if self.exec_end.is_some() {
                         self.param_error = Some(E_ONCE);
                         return;
                     }
-                } else if self.mode() != Mode::Standard || self.interactive {
+                } else if self.mode != Mode::Standard || self.interactive {
                     self.param_error = Some(CONFLICT);
                     return;
                 }
@@ -150,14 +146,14 @@ impl Scan {
                 self.exec_end = arg;
             }
             's' => {
-                if matches!(self.mode(), Mode::Direct | Mode::Stdin) {
+                if matches!(self.mode, Mode::Direct | Mode::Stdin) {
                     self.param_error = Some(HIGHLIGHT_FILES);
                     return;
                 }
                 self.mode = Mode::Highlight;
             }
             'w' => {
-                if matches!(self.mode(), Mode::Direct | Mode::Stdin) {
+                if matches!(self.mode, Mode::Direct | Mode::Stdin) {
                     self.param_error = Some(STRIP_FILES);
                     return;
                 }
@@ -170,14 +166,12 @@ impl Scan {
     }
 }
 
-/// Replay the options clap recorded, in the order they appeared.
+/// Replay the options clap recorded, in the order they appeared. php_cli.c
+/// keeps scanning after a conflict, so a later one replaces the message.
 pub fn scan(seq: &[(char, Option<String>)]) -> Scan {
     let mut s = Scan::default();
     for (c, arg) in seq {
-        // the first conflict wins, as in php_cli.c's single pass
-        if s.param_error.is_none() {
-            s.opt(*c, arg.clone());
-        }
+        s.opt(*c, arg.clone());
     }
     s
 }
@@ -252,8 +246,9 @@ pub fn lint(path: Option<&str>) -> ExitCode {
     let (src, name) = match path {
         Some(p) => match std::fs::read(p) {
             Ok(src) => (src, p.to_string()),
-            Err(e) => {
-                eprintln!("Could not open input file: {p} ({e})");
+            Err(_) => {
+                // cli_seek_file_begin: the reference prints no errno detail
+                eprintln!("Could not open input file: {p}");
                 return ExitCode::from(1);
             }
         },
