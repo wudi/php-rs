@@ -3094,6 +3094,52 @@ fn register_bound_param(vm: &mut Vm, st: &Rc<Stmt>, mut p: BoundParam, is_param:
             }
         }
     }
+    // `rewrite_name_to_position`: once the query has a bound-param map (it was
+    // rewritten from `:name` to `?`), a named parameter takes its position
+    // from the map, and a `:name` that does not occur in the query is rejected
+    // here rather than at execute time
+    if is_param && st.bound_param_map.borrow().is_some() {
+        let map = st.bound_param_map.borrow().clone().unwrap_or_default();
+        match &p.name {
+            Some(n) => match map.iter().find(|(m, _)| m == n) {
+                Some((_, pos)) => {
+                    if p.paramno >= 0 && map.iter().filter(|(m, _)| m == n).count() > 1 {
+                        raise_impl_error(
+                            &st.db,
+                            Some(st),
+                            b"IM001",
+                            Some(
+                                "PDO refuses to handle repeating the same :named parameter for multiple positions with this driver, as it might be unsafe to do so.  Consider using a separate name for each parameter instead",
+                            ),
+                        );
+                        return false;
+                    }
+                    p.paramno = *pos;
+                }
+                None => {
+                    raise_impl_error(
+                        &st.db,
+                        Some(st),
+                        b"HY093",
+                        Some("parameter was not defined"),
+                    );
+                    return false;
+                }
+            },
+            None => match map.iter().find(|(_, pos)| *pos == p.paramno) {
+                Some((name, _)) => p.name = Some(name.clone()),
+                None => {
+                    raise_impl_error(
+                        &st.db,
+                        Some(st),
+                        b"HY093",
+                        Some("parameter was not defined"),
+                    );
+                    return false;
+                }
+            },
+        }
+    }
     let list = if is_param {
         &st.params
     } else {

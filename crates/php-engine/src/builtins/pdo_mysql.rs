@@ -1656,6 +1656,14 @@ impl MysqlStmtState {
                 return false;
             }
         }
+        // a query with no placeholders rejects any bound parameter: the caller
+        // gets `HY093` without a supplementary message, as mysqlnd's
+        // `bind_one_parameter` reports an out-of-range `param_no`
+        if params.iter().any(|p| p.is_param) && self.num_params.get() == 0 {
+            set_code(&st.error_code, b"HY093");
+            self.err.borrow_mut().code = 0;
+            return false;
+        }
         if shim.len() < self.num_params.get() {
             set_code(&st.error_code, b"HY093");
             return false;

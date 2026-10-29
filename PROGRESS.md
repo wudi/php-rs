@@ -52,6 +52,11 @@ reference in php-rs's CLI position).
         (`pdo_stmt_do_next_rowset` only resets `executed` on failure), 2014's
         two message forms chosen by `mysql_more_results`.
         After: 124 passed / 33 failed / 10 skipped / 2 stale.
+- [x] 5. `rewrite_name_to_position`: a named parameter bound after the query
+        was rewritten takes its position from `bound_param_map`, and a name
+        the query does not use is rejected; a query with no placeholders
+        rejects any bound parameter.
+        After: 126 passed / 30 failed / 10 skipped / 3 stale.
 
 Remaining failures are one of: `phpinfo()` is unimplemented (6 tests reach it
 through `MySQLPDOTest::isPDOMySQLnd()`), PHP-8.5 deprecation notices the
