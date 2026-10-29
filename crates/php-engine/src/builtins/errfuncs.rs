@@ -385,6 +385,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "zend opcache",
                 "bcmath",
                 "sqlite3",
+                "pgsql",
             ];
             let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
             if !known.contains(&name.as_str()) {
@@ -564,6 +565,13 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("bcmath.scale", "0"),
     ("sqlite3.defensive", "1"),
     ("sqlite3.extension_dir", ""),
+    // ext/pgsql (ext/pgsql/pgsql.c:489)
+    ("pgsql.allow_persistent", "1"),
+    ("pgsql.auto_reset_persistent", "0"),
+    ("pgsql.ignore_notice", "0"),
+    ("pgsql.log_notice", "0"),
+    ("pgsql.max_links", "-1"),
+    ("pgsql.max_persistent", "-1"),
 ];
 
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
@@ -1864,6 +1872,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
             || ext == b"sodium"
             || ext == b"gettext"
             || ext == b"gd"
+            || ext == b"pgsql"
         {
             return Zval::from(super::constants::PHP_VERSION);
         }
@@ -2369,6 +2378,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"gd"
             | b"pdo_dblib"
             | b"pdo_pgsql"
+            | b"pgsql"
     ))
 }
 
@@ -2401,6 +2411,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "fileinfo",
             "gettext",
             "gd",
+            "pgsql",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2437,16 +2448,34 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
-    if n == b"readline" || n == b"calendar" || n == b"sodium" || n == b"gettext" {
+    if n == b"readline" || n == b"calendar" || n == b"sodium" || n == b"gettext" || n == b"pgsql" {
         let funcs = if n == b"calendar" {
             super::calendar::FUNCS
         } else if n == b"sodium" {
             super::sodium::FUNCS
         } else if n == b"gettext" {
             super::gettext::FUNCS
+        } else if n == b"pgsql" {
+            super::pgsql::FUNCS
         } else {
             super::readline::FUNCS
         };
+        // `get_extension_funcs` reports declaration order, which for ext/pgsql
+        // is the stub's, not this table's
+        if n == b"pgsql" {
+            let mut names: Vec<&str> = super::stubs::func_order()
+                .iter()
+                .copied()
+                .filter(|f| super::stubs::module_name(f.as_bytes()) == Some("pgsql"))
+                .collect();
+            names.dedup();
+            return Zval::arr(
+                names
+                    .into_iter()
+                    .map(|name| Zval::Str(ZStr::from(name)))
+                    .collect::<ZArray>(),
+            );
+        }
         return Zval::arr(
             funcs
                 .iter()
@@ -2475,6 +2504,8 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             // uri and sqlite3 expose classes only; the reference returns false
             // for them, so they must stay out of this list
             "openssl",
+            // exposed through get_extension_funcs only; keep the arrays in step
+            "pgsql",
         ]
         .iter()
         .any(|e| e.as_bytes() == n);

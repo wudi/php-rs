@@ -463,6 +463,22 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["SQLite Library", sqlite3_version()]
         ]
     );
+    section!(
+        "pgsql",
+        [
+            ["PostgreSQL Support", "enabled"],
+            [
+                "PostgreSQL (libpq) Version",
+                super::libpq::libpq_version_string()
+            ],
+            ["Multibyte character support", "enabled"],
+            [
+                "Active Persistent Links",
+                vm.ext.pgsql.num_persistent.to_string()
+            ],
+            ["Active Links", vm.ext.pgsql.num_links.to_string()]
+        ]
+    );
     section!("posix", [["POSIX support", "enabled"]]);
     // ext/random has no info_func but a version, so php_info_print_module
     // prints the Version row and then its (empty) INI table

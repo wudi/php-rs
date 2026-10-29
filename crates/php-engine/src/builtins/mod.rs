@@ -37,6 +37,7 @@ pub mod iconv;
 pub mod ini;
 pub mod json;
 pub mod lazy;
+pub mod libpq;
 pub mod locale;
 pub mod math;
 pub mod mb_tables;
@@ -55,6 +56,7 @@ pub mod pdo_dblib;
 pub mod pdo_mysql;
 pub mod pdo_pgsql;
 pub mod pdo_sqlite;
+pub mod pgsql;
 pub mod phonetic;
 pub mod phpinfo;
 pub mod posix;
@@ -255,6 +257,8 @@ pub struct ExtState {
     /// OPENSSL_G(errors): the 15-entry error ring `openssl_error_string()` pops
     /// from (php_openssl_store_errors, openssl.c:355)
     pub openssl_errors: std::collections::VecDeque<u64>,
+    /// `PGG(...)`: ext/pgsql's request state
+    pub pgsql: pgsql::State,
 }
 
 impl Default for ExtState {
@@ -328,6 +332,7 @@ impl Default for ExtState {
             ini_modified_runtime: Vec::new(),
             gmp_rand: Default::default(),
             openssl_errors: std::collections::VecDeque::new(),
+            pgsql: Default::default(),
         }
     }
 }
@@ -405,6 +410,7 @@ pub fn register(vm: &mut Vm) {
         sodium::FUNCS,
         fileinfo::FUNCS,
         gd::FUNCS,
+        pgsql::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

@@ -5278,7 +5278,7 @@ fn module_version(m: &str) -> Option<&'static str> {
     match m {
         "Core" | "standard" | "Reflection" | "SPL" | "date" | "pcre" | "json" | "mbstring"
         | "iconv" | "hash" | "random" | "curl" | "sockets" | "filter" | "ctype" | "tokenizer"
-        | "uri" | "session" | "bz2" | "pcntl" | "sqlite3" | "fileinfo" | "gettext" => {
+        | "uri" | "session" | "bz2" | "pcntl" | "sqlite3" | "fileinfo" | "gettext" | "pgsql" => {
             Some(super::constants::PHP_VERSION)
         }
         "zip" => Some(super::zip::VERSION),
@@ -5727,6 +5727,12 @@ static INI_MODULES: &[(&str, &str)] = &[
     ("bcmath.scale", "bcmath"),
     ("sqlite3.defensive", "sqlite3"),
     ("sqlite3.extension_dir", "sqlite3"),
+    ("pgsql.allow_persistent", "pgsql"),
+    ("pgsql.auto_reset_persistent", "pgsql"),
+    ("pgsql.ignore_notice", "pgsql"),
+    ("pgsql.log_notice", "pgsql"),
+    ("pgsql.max_links", "pgsql"),
+    ("pgsql.max_persistent", "pgsql"),
 ];
 
 // ---- ReflectionGenerator / ReflectionFiber / ReflectionConstant -------------------------------
