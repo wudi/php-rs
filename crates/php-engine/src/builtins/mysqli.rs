@@ -188,7 +188,9 @@ impl Conn {
             status: Cell::new(Status::Unknown),
             multi_query: Cell::new(false),
             charset: RefCell::new(b"utf8mb4".to_vec()),
-            int_and_float_native: Cell::new(true),
+            // mysqli leaves mysqlnd's `MYSQLND_OPT_INT_AND_FLOAT_NATIVE` off:
+            // a text-protocol row is all strings unless the user sets it
+            int_and_float_native: Cell::new(false),
             local_infile: Cell::new(false),
             init_command: RefCell::new(None),
             connect_timeout: Cell::new(0),
@@ -412,7 +414,25 @@ fn create_driver(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(ObjState::Driver))
 }
 
+/// `mysqli_objects_new` installs the base class's handlers on the object it
+/// allocates. A user subclass gets its own object, whose `create` hook is the
+/// subclass's (there is none), so the state is installed here on first use.
+fn ensure_state(o: &ZObj, make: fn() -> ObjState) -> bool {
+    if o.native::<ObjState, _>(|_| ()).is_some() {
+        return true;
+    }
+    let mut e = o.extra.borrow_mut();
+    if matches!(&*e, Extra::Native(_)) {
+        return false;
+    }
+    *e = Extra::Native(Box::new(make()));
+    true
+}
+
 fn link_of(o: &ZObj) -> Option<Rc<Conn>> {
+    if !ensure_state(o, || ObjState::Link(Conn::new())) {
+        return None;
+    }
     o.native::<ObjState, _>(|s| match s {
         ObjState::Link(c) => Some(c.clone()),
         _ => None,
@@ -421,6 +441,9 @@ fn link_of(o: &ZObj) -> Option<Rc<Conn>> {
 }
 
 fn res_of(o: &ZObj) -> Option<Rc<ResState>> {
+    if !ensure_state(o, || ObjState::Empty) {
+        return None;
+    }
     o.native::<ObjState, _>(|s| match s {
         ObjState::Result(r) => Some(r.clone()),
         _ => None,
@@ -429,6 +452,9 @@ fn res_of(o: &ZObj) -> Option<Rc<ResState>> {
 }
 
 fn stmt_of(o: &ZObj) -> Option<Rc<StmtState>> {
+    if !ensure_state(o, || ObjState::Empty) {
+        return None;
+    }
     o.native::<ObjState, _>(|s| match s {
         ObjState::Stmt(r) => Some(r.clone()),
         _ => None,
@@ -437,6 +463,12 @@ fn stmt_of(o: &ZObj) -> Option<Rc<StmtState>> {
 }
 
 fn warning_of(o: &ZObj) -> Option<(Rc<Vec<Warning>>, usize)> {
+    if !ensure_state(o, || ObjState::Warning {
+        list: Rc::new(Vec::new()),
+        index: Cell::new(0),
+    }) {
+        return None;
+    }
     o.native::<ObjState, _>(|s| match s {
         ObjState::Warning { list, index } => Some((list.clone(), index.get())),
         _ => None,
@@ -528,12 +560,15 @@ fn report_stmt_error(vm: &mut Vm, s: &StmtState) {
 
 /// `MYSQLI_FETCH_RESOURCE_CONN` / `_STMT` / result checks: throw the
 /// "already closed" / "not fully initialized" errors.
+/// `MYSQLI_FETCH_RESOURCE` + `MYSQLI_FETCH_RESOURCE_CONN`: the resource must
+/// exist (else "already closed"), its status must reach `check`, and the
+/// `MYSQL` pointer must not be NULL (both else "not fully initialized").
 fn require_conn(vm: &mut Vm, o: &ZObj, c: &Conn, check: Status) -> bool {
-    if c.h().is_null() {
+    if c.status.get() == Status::Unknown {
         throw_closed(vm, o);
         return false;
     }
-    if c.status.get() < check {
+    if c.status.get() < check || c.h().is_null() {
         throw_uninitialized(vm, o);
         return false;
     }
@@ -1281,10 +1316,30 @@ fn driver_prop(vm: &mut Vm, name: &[u8], quiet: bool) -> Option<Zval> {
     }
 }
 
+/// `mysqli_objects_new`'s `prop_handler` lookup walks up to the internal base
+/// class, so a user subclass gets the parent's handlers. This is that lookup:
+/// `while type != ZEND_INTERNAL_CLASS && parent != NULL`.
+fn base_kind(o: &ZObj) -> Option<&'static [u8]> {
+    let mut ce = o.ce().clone();
+    loop {
+        if ce.flags & crate::class::cflags::INTERNAL != 0 {
+            return match ce.lcname.as_bytes() {
+                b"mysqli" => Some(b"mysqli"),
+                b"mysqli_result" => Some(b"mysqli_result"),
+                b"mysqli_stmt" => Some(b"mysqli_stmt"),
+                b"mysqli_driver" => Some(b"mysqli_driver"),
+                b"mysqli_warning" => Some(b"mysqli_warning"),
+                _ => None,
+            };
+        }
+        ce = ce.parent.clone()?;
+    }
+}
+
 /// The dispatcher `builtins/classes.rs` calls for a property read.
 pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, quiet: bool) -> Option<Zval> {
     let name = name.as_bytes();
-    match o.ce().lcname.as_bytes() {
+    match base_kind(o)? {
         b"mysqli" => {
             let c = link_of(o)?;
             link_prop(vm, o, &c, name, quiet)
@@ -1597,7 +1652,6 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
     // the reconnect feature was removed in PHP 8.2, and libmysql prints a
     // deprecation on stderr for MYSQL_OPT_RECONNECT, which mysqlnd never does
 
-    c.int_and_float_native.set(true);
     if let Some(cmd) = c.init_command.borrow().clone() {
         let cs = cstring(&cmd);
         unsafe { ffi::mysql_options(h, ffi::MYSQL_INIT_COMMAND, cs.as_ptr() as *const c_void) };
@@ -1878,8 +1932,11 @@ fn mysqli_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if was_valid {
         STATE.with(|s| s.borrow_mut().num_links -= 1);
     }
+    // the object keeps its connection state so later calls report "already
+    // closed" (`MYSQLI_STATUS_UNKNOWN` with a cleared `ptr`)
     c.status.set(Status::Unknown);
-    *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Empty));
+    c.clear_err();
+    let _ = o;
     Zval::Bool(true)
 }
 
@@ -2603,7 +2660,7 @@ fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let opt = to_long(&arg(args, begin));
-    let val = arg(args, begin + 1);
+    let val = arg(args, begin);
     match option_wants(opt) {
         0 => {
             let s = match val.deref() {
@@ -3418,7 +3475,7 @@ fn mysqli_stmt_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Initialized) else {
         return Zval::Null;
     };
-    let sql = vm.zval_to_bytes_silent(&arg(args, begin + 1));
+    let sql = vm.zval_to_bytes_silent(&arg(args, begin));
     let h = s.h();
     if unsafe { ffi::mysql_stmt_prepare(h, sql.as_ptr() as *const c_char, sql.len() as c_ulong) }
         != 0
@@ -3441,8 +3498,8 @@ fn mysqli_stmt_attr_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
-    let attr = to_long(&arg(args, begin + 1));
-    let mode = to_long(&arg(args, begin + 2));
+    let attr = to_long(&arg(args, begin));
+    let mode = to_long(&arg(args, begin + 1));
     let argno = if begin == 0 { 2 } else { 3 };
     let h = s.h();
     match attr {
@@ -3495,7 +3552,7 @@ fn mysqli_stmt_attr_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
-    let attr = to_long(&arg(args, begin + 1));
+    let attr = to_long(&arg(args, begin));
     match attr {
         0 => Zval::Long(s.update_max_length.get() as i64),
         1 => Zval::Long(s.cursor_type.get()),
@@ -3513,7 +3570,7 @@ fn mysqli_stmt_data_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
-    let offset = to_long(&arg(args, begin + 1));
+    let offset = to_long(&arg(args, begin));
     if offset < 0 {
         vm.arg_value_error(
             if begin == 0 { 1 } else { 2 },
@@ -3533,7 +3590,7 @@ fn mysqli_stmt_send_long_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
-    let param = to_long(&arg(args, begin + 1));
+    let param = to_long(&arg(args, begin));
     if param < 0 {
         vm.arg_value_error(
             if begin == 0 { 1 } else { 2 },
@@ -3541,7 +3598,7 @@ fn mysqli_stmt_send_long_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     }
-    let data = vm.zval_to_bytes_silent(&arg(args, begin + 2));
+    let data = vm.zval_to_bytes_silent(&arg(args, begin + 1));
     // mysqlnd's `send_long_data` needs the parameter to be bound as a blob
     let is_blob = s
         .params
@@ -3800,8 +3857,8 @@ fn fetch_common(vm: &mut Vm, args: &mut [Zval], mode: Option<i64>) -> Zval {
     let fetchtype = match mode {
         Some(m) => m,
         None => {
-            if has_arg(args, begin + 1) {
-                to_long(&arg(args, begin + 1))
+            if has_arg(args, begin) {
+                to_long(&arg(args, begin))
             } else {
                 3
             }
@@ -3834,8 +3891,8 @@ fn mysqli_fetch_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn mysqli_fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
-    let mode = if has_arg(args, begin + 1) {
-        to_long(&arg(args, begin + 1))
+    let mode = if has_arg(args, begin) {
+        to_long(&arg(args, begin))
     } else {
         FETCH_NUM
     };
@@ -3863,8 +3920,8 @@ fn mysqli_fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn mysqli_fetch_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
-    let col = if has_arg(args, begin + 1) {
-        to_long(&arg(args, begin + 1))
+    let col = if has_arg(args, begin) {
+        to_long(&arg(args, begin))
     } else {
         0
     };
@@ -3896,9 +3953,11 @@ fn mysqli_fetch_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn mysqli_fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let begin: usize = if vm.this().is_some() { 0 } else { 1 };
-    let class = if has_arg(args, begin + 1) {
-        let c = arg(args, begin + 1);
+    let Some((_o, r, begin)) = result_this(vm, args) else {
+        return Zval::Null;
+    };
+    let class = if has_arg(args, begin) {
+        let c = arg(args, begin);
         if c.is_null() {
             None
         } else {
@@ -3907,21 +3966,18 @@ fn mysqli_fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         None
     };
-    let ctor_args = if has_arg(args, begin + 2) {
-        let a = arg(args, begin + 2);
+    let ctor_args = if has_arg(args, begin) {
+        let a = arg(args, begin);
         if a.is_null() { None } else { Some(a) }
     } else {
         None
-    };
-    let Some((_o, r, _begin)) = result_this(vm, args) else {
-        return Zval::Null;
     };
     fetch_object_into(vm, &r, class.as_deref(), ctor_args)
 }
 
 fn mysqli_fetch_field_direct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
-    let idx = to_long(&arg(args, begin + 1));
+    let idx = to_long(&arg(args, begin));
     if idx < 0 {
         vm.arg_value_error(
             if begin == 0 { 1 } else { 2 },
@@ -4026,7 +4082,7 @@ fn mysqli_field_tell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn mysqli_field_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
-    let idx = to_long(&arg(args, begin + 1));
+    let idx = to_long(&arg(args, begin));
     if idx < 0 {
         vm.arg_value_error(
             if begin == 0 { 1 } else { 2 },
@@ -4050,7 +4106,7 @@ fn mysqli_field_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn mysqli_data_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
-    let offset = to_long(&arg(args, begin + 1));
+    let offset = to_long(&arg(args, begin));
     if offset < 0 {
         vm.arg_value_error(
             if begin == 0 { 1 } else { 2 },
@@ -4331,8 +4387,8 @@ fn mysqli_execute_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let sql = vm.zval_to_bytes_silent(&arg(args, begin));
-    let params = if has_arg(args, begin + 1) {
-        let p = arg(args, begin + 1);
+    let params = if has_arg(args, begin) {
+        let p = arg(args, begin);
         if p.is_null() { None } else { Some(p) }
     } else {
         None
