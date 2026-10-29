@@ -4,11 +4,15 @@ use std::rc::Rc;
 
 use super::context::get_option;
 use super::streams::Opened;
-use crate::array::ZArray;
+use super::{arg, has_arg};
+use crate::array::{Key, ZArray};
+use crate::builtins::string::url_encode;
 use crate::func::BuiltinFn;
 use crate::net;
+use crate::object::ZObj;
 use crate::resource::StreamData;
 use crate::vm::Vm;
+use crate::vm::objects::check_protected;
 use crate::zval::{ZStr, Zval};
 
 const REDIRECT_MAX: i64 = 20;
@@ -1049,6 +1053,225 @@ fn b64(data: &[u8]) -> Vec<u8> {
         .into_bytes()
 }
 
+// ---- http_build_query (ext/standard/http.c) ----
+
+/// `php_url_encode_hash_ex`'s state. `seen` holds the tables currently being
+/// encoded (GC_PROTECT_RECURSION): a table that is already there is skipped.
+struct QueryEnc<'a> {
+    arg_sep: &'a [u8],
+    /// PHP_QUERY_RFC3986
+    raw: bool,
+    seen: Vec<usize>,
+    out: Vec<u8>,
+}
+
+impl QueryEnc<'_> {
+    /// `php_url_encode_scalar`.
+    fn scalar(
+        &mut self,
+        vm: &mut Vm,
+        v: &Zval,
+        idx: i64,
+        key: Option<&[u8]>,
+        num_prefix: &[u8],
+        key_prefix: Option<&[u8]>,
+    ) {
+        if !self.out.is_empty() {
+            self.out.extend_from_slice(self.arg_sep);
+        }
+        if let Some(kp) = key_prefix {
+            self.out.extend_from_slice(kp);
+        }
+        match key {
+            Some(k) => self.out.extend(url_encode(k, self.raw)),
+            None => {
+                self.out.extend_from_slice(num_prefix);
+                self.out.extend_from_slice(idx.to_string().as_bytes());
+            }
+        }
+        if key_prefix.is_some() {
+            self.out.extend_from_slice(b"%5D");
+        }
+        self.out.push(b'=');
+        let mut v = v.clone();
+        loop {
+            let s = match v {
+                Zval::Str(s) => s.as_bytes().to_vec(),
+                Zval::Long(l) => l.to_string().into_bytes(),
+                Zval::Double(d) => crate::vm::fmt::format_double_prec(d, vm.precision).into_bytes(),
+                Zval::Bool(false) => b"0".to_vec(),
+                Zval::Bool(true) => b"1".to_vec(),
+                // only an enum gets here: arrays and objects recurse
+                Zval::Obj(o) => {
+                    if o.ce().enum_backing == 0 {
+                        vm.value_error(format!(
+                            "Unbacked enum {} cannot be converted to a string",
+                            o.class_name().c_str()
+                        ));
+                        return;
+                    }
+                    v = crate::builtins::enums::case_value(&o);
+                    continue;
+                }
+                _ => return,
+            };
+            self.out.extend(url_encode(&s, self.raw));
+            return;
+        }
+    }
+
+    /// `php_url_encode_hash_ex`: encode one table. `ty` is the object whose
+    /// property table this is (only then is the property key mangled), and
+    /// `ident` the object or array the recursion guard tracks.
+    fn hash(
+        &mut self,
+        vm: &mut Vm,
+        a: &ZArray,
+        num_prefix: &[u8],
+        key_prefix: Option<&[u8]>,
+        ty: Option<&ZObj>,
+        scope: Option<&Rc<crate::class::ClassEntry>>,
+    ) {
+        let ident = ty.map_or(a as *const ZArray as usize, |o| o.as_ptr() as usize);
+        if self.seen.contains(&ident) {
+            return;
+        }
+        if vm.stack_overflowed() {
+            vm.plain_error("Maximum call stack size reached.");
+            return;
+        }
+        self.seen.push(ident);
+        for (k, v) in a.iter() {
+            let (key, idx) = match k {
+                Key::Str(s) => (Some(s.as_bytes()), 0),
+                Key::Int(i) => (None, *i),
+            };
+            let prop_name = match (key, ty) {
+                (Some(k), Some(o)) => {
+                    if !visible(o, k, scope) {
+                        continue;
+                    }
+                    match k.first() {
+                        Some(&0) => Some(crate::vm::objects::unmangle(k).1),
+                        _ => Some(k),
+                    }
+                }
+                (Some(k), None) => Some(k),
+                (None, _) => None,
+            };
+            let v = v.deref();
+            let nested = match &v {
+                Zval::Arr(_) => true,
+                Zval::Obj(o) => !o.ce().is_enum(),
+                _ => false,
+            };
+            if nested {
+                // the child's key prefix is this key, the parent's prefix, "]"
+                let mut pre = key_prefix.map(|k| k.to_vec()).unwrap_or_default();
+                match prop_name {
+                    Some(p) => pre.extend(url_encode(p, self.raw)),
+                    None => {
+                        pre.extend_from_slice(num_prefix);
+                        pre.extend_from_slice(idx.to_string().as_bytes());
+                    }
+                }
+                pre.extend_from_slice(if key_prefix.is_some() {
+                    b"%5D%5B"
+                } else {
+                    b"%5B"
+                });
+                match &v {
+                    Zval::Arr(sub) => self.hash(vm, sub, b"", Some(&pre), None, scope),
+                    Zval::Obj(o) => {
+                        let props = vm.object_std_props(o, false);
+                        let o = o.clone();
+                        self.hash(vm, &props, b"", Some(&pre), Some(&o), scope);
+                    }
+                    _ => {}
+                }
+                if vm.exception.is_some() {
+                    break;
+                }
+            } else if matches!(v, Zval::Null | Zval::Resource(_) | Zval::Undef) {
+                continue;
+            } else {
+                self.scalar(vm, &v, idx, prop_name, num_prefix, key_prefix);
+            }
+        }
+        self.seen.pop();
+    }
+}
+
+/// `zend_check_property_access` for a mangled property key. A dynamic name
+/// (no leading NUL) is always visible.
+fn visible(o: &ZObj, key: &[u8], scope: Option<&Rc<crate::class::ClassEntry>>) -> bool {
+    use crate::func::acc;
+    if key.first() != Some(&0) {
+        return true;
+    }
+    let (Some(class), name) = crate::vm::objects::unmangle(key) else {
+        return true;
+    };
+    let ce = o.ce();
+    let Some(info) = ce.props.get(name) else {
+        return false;
+    };
+    if class != b"*" {
+        // private: the mangled class must be the declaring one, and the
+        // executing scope must be that class (zend_get_property_info -> wrong)
+        return info.flags & acc::PRIVATE != 0
+            && crate::class::class_by_id(info.ce).name.as_bytes() == class
+            && scope.is_some_and(|s| s.id == info.ce);
+    }
+    // protected: the scope must be in the declaring class's hierarchy
+    if info.flags & acc::PRIVATE != 0 {
+        return false;
+    }
+    let decl = crate::class::class_by_id(info.ce);
+    check_protected(&decl, scope)
+}
+
+fn http_build_query(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let data = arg(a, 0);
+    let (table, ty) = match &data {
+        Zval::Arr(x) => (x.clone(), None),
+        Zval::Obj(o) => {
+            if o.ce().is_enum() {
+                let m = format!("must not be an enum, {} given", data.value_name());
+                vm.arg_type_error(1, &m);
+                return Zval::Null;
+            }
+            (Rc::new(vm.object_std_props(o, false)), Some(o.clone()))
+        }
+        _ => return Zval::Null,
+    };
+    let prefix = if has_arg(a, 1) {
+        vm.zval_to_bytes_silent(&arg(a, 1))
+    } else {
+        Vec::new()
+    };
+    let sep = match if has_arg(a, 2) { arg(a, 2) } else { Zval::Null } {
+        Zval::Null | Zval::Undef => match vm.ini.get(b"arg_separator.output".as_slice()) {
+            Some(v) if !v.is_empty() => v.as_bytes().to_vec(),
+            _ => b"&".to_vec(),
+        },
+        v => vm.zval_to_bytes_silent(&v),
+    };
+    let raw = crate::vm::ops::to_long(&arg(a, 3)) == 2;
+    let scope = vm.frames[vm.caller_frame_idx()].scope.clone();
+    let mut q = QueryEnc {
+        arg_sep: &sep,
+        raw,
+        seen: Vec::new(),
+        out: Vec::new(),
+    };
+    q.hash(vm, &table, &prefix, None, ty.as_ref(), scope.as_ref());
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    Zval::Str(ZStr::new(q.out))
+}
+
 // ---- http_get_last_response_headers / http_clear_last_response_headers ----
 
 fn get_last_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -1064,6 +1287,7 @@ fn clear_last_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("http_build_query", http_build_query),
     ("http_get_last_response_headers", get_last_response_headers),
     (
         "http_clear_last_response_headers",
