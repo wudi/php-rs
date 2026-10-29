@@ -6,7 +6,7 @@ Working tree: worktree-agent-a1f595a745ab2a9a1, branched from master `090f33d`.
 
 | suite | baseline | now |
 |---|---|---|
-| `ext/pgsql/tests` (102 tests) | 0 passed / 3 failed / 99 skipped / 0 stale | **93 passed / 2 failed / 5 skipped / 1 stale** |
+| `ext/pgsql/tests` (102 tests) | 0 passed / 3 failed / 99 skipped / 0 stale | **92 passed / 3 failed / 5 skipped / 1 stale** |
 | `ext/pdo_pgsql/tests` | 69 passed / 3 failed | 69 passed / 3 failed (unchanged) |
 | `cargo test` | 112 passed / 1 ignored | 114 passed / 1 ignored |
 | `tests/run.sh` | 562 passed / 0 failed | 563 passed / 0 failed (+ `tests/cases/ext_pgsql/registration.php`) |
@@ -17,7 +17,7 @@ The 5 skips are `--SKIPIF--` seeing no PostgreSQL *server* on their own terms
 (`SKIP_REPEAT`, the drop/create tests). The 1 stale is a test whose own
 `--EXPECT--` disagrees with the reference.
 
-## The 2 remaining failures — both environmental, not pgsql bugs
+## The 3 remaining failures — all environmental, not pgsql bugs
 
 - `80_bug42783.phpt` compares a `DEFAULT now()` timestamp. The reference and
   php-rs run the same test seconds apart, so the microseconds always differ.
@@ -69,13 +69,28 @@ Known gaps, all inherited from the reference or accepted:
 - `pg_lo_read_all`/`pg_lo_*` do not track open descriptors per connection, so a
   connection closed while an LO is open behaves as in `pgsql.c` (libpq's
   `lo_close` then fails).
-- `pg_result_error_field` returns NULL for a field libpq has no value for, as
-  the C code does; `PGSQL_DIAG_SCHEMA_NAME`/`TABLE_NAME`/... are absent because
-  the stub's `#ifdef` blocks are not compiled into the reference build either.
+- `pg_result_error_field` returns NULL for a code libpq has no value for, as the
+  C code does. The whitelist is pgsql.c's bitwise OR of the `PG_DIAG_*` codes,
+  not a membership test, so the `#ifdef`-guarded codes (schema/table/column/
+  datatype/constraint name, nonlocalized severity) are reachable too.
 - `pg_socket_poll` accepts only true socket streams (`PHP_STREAM_AS_SOCKETD`),
   matching `pg_socket_poll.phpt`.
-- The C code's `"Unable to jump to row N on PostgreSQL result index M"` prints
-  an uninitialised pointer; php-rs prints the object handle. The reference's
-  own value changes every run, so no test can pin it.
+- The C code's `"Unable to jump to row N on PostgreSQL result index M"` derefs
+  `Z_LVAL_P(result)`, uninitialised memory; php-rs prints the object handle. The
+  reference's own value differs on every run, so no test can pin it.
+- `pg_version()` on a `PGSQL_CONNECT_ASYNC` connection that has not finished
+  connecting *segfaults the reference* (`PQparameterStatus` on a half-built
+  conn, rc=139). php-rs reports the empty/NULL parameters instead.
+- `pgsql.log_notice`: the notice handler reports through the VM of the call that
+  produced it. Zend's handler can fire from `pg_close`'s drain as well, where a
+  lazily-created connection has no pending result left to report.
 - `pg_trace` leaks its `FILE*` on purpose (libpq keeps writing to it until
   `PQuntrace`), exactly as `pgsql.c` does.
+
+## Oracle note
+
+`ext/pgsql/tests` comes from a php-src checkout at **8.5.13-dev**, but the
+reference binary is **8.5.11**. Where they differ the binary wins: `pg_convert`'s
+per-type "must be of type ..." texts and the ValueError-then-TypeError chain in
+the bool family were both read from `php-8.5.11:ext/pgsql/pgsql.c`, not from the
+working tree.
