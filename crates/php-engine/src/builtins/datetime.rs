@@ -502,6 +502,19 @@ fn tz_object_zone(o: &ZObj) -> Option<TzRef> {
     o.native(|d: &mut TzData| d.zone.clone()).flatten()
 }
 
+/// The zone name a `DateTimeZone` object carries (`getName()`'s value),
+/// for ext/intl's timezone arguments.
+pub(crate) fn zone_name(o: &ZObj) -> Option<Vec<u8>> {
+    tz_object_zone(o).map(|z| z.name())
+}
+
+/// A DateTime/DateTimeImmutable's microseconds part, for ext/intl's
+/// `intl_datetime_decompose`.
+pub(crate) fn datetime_micros(o: &ZObj) -> Option<i64> {
+    o.native(|d: &mut DateData| d.time.as_ref().map(|t| unsafe { (*t.0).us }))
+        .flatten()
+}
+
 impl Clone for TzRef {
     fn clone(&self) -> TzRef {
         TzRef {

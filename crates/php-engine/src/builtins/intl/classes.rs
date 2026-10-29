@@ -25,6 +25,8 @@ pub static CLASSES: &[&BuiltinClass] = &[
     &super::normalizer::NORMALIZER,
     &super::uchar::INTL_CHAR,
     &super::formatter::NUMBER_FORMATTER,
+    &super::dateformat::DATE_FORMATTER,
+    &super::timezone::TIMEZONE,
 ];
 
 /// Add the intl classes to the engine registry. `classes::REGISTRY` is a

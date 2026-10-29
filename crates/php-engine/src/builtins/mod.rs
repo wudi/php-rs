@@ -416,6 +416,8 @@ pub fn register(vm: &mut Vm) {
         intl::grapheme::FUNCS,
         intl::idn::FUNCS,
         intl::formatter::FUNCS,
+        intl::timezone::FUNCS,
+        intl::dateformat::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

@@ -889,6 +889,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::intl::formatter::clone_data(vm, o) {
         return Some(e);
     }
+    if let Some(e) = super::intl::dateformat::clone_data(vm, o) {
+        return Some(e);
+    }
     Some(match &*o.extra.borrow() {
         Extra::Closure(c) => Extra::Closure(Box::new(crate::vm::closure::ClosureData {
             func: c.func.clone(),

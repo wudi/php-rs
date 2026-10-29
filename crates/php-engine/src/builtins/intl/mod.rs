@@ -182,11 +182,13 @@ pub fn register(vm: &mut crate::vm::Vm) {
 
 pub mod classes;
 pub mod collator;
+pub mod dateformat;
 pub mod formatter;
 pub mod grapheme;
 pub mod idn;
 pub mod locale;
 pub mod normalizer;
+pub mod timezone;
 pub mod uchar;
 pub mod uconverter;
 
@@ -224,6 +226,8 @@ pub fn all_funcs() -> Vec<(&'static str, crate::func::BuiltinFn)> {
         grapheme::FUNCS,
         idn::FUNCS,
         formatter::FUNCS,
+        timezone::FUNCS,
+        dateformat::FUNCS,
     ];
     tables.iter().flat_map(|t| t.iter().copied()).collect()
 }

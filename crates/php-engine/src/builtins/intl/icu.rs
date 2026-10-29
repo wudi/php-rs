@@ -313,4 +313,57 @@ unsafe extern "C" {
     icu!(unum_getSymbol(fmt: *const UNumberFormat, symbol: i32, buffer: *mut UChar, size: i32, status: *mut UErrorCode) -> i32);
     icu_v!(unum_setSymbol(fmt: *mut UNumberFormat, symbol: i32, value: *const UChar, length: i32, status: *mut UErrorCode));
     icu!(unum_getLocaleByType(fmt: *const UNumberFormat, type_: i32, status: *mut UErrorCode) -> *const c_char);
+
+    // ---- udat (udat.h) ----
+    icu!(udat_open(timeStyle: i32, dateStyle: i32, locale: *const c_char, tzID: *const UChar, tzIDLength: i32, pattern: *const UChar, patternLength: i32, status: *mut UErrorCode) -> *mut UDateFormat);
+    icu_v!(udat_close(format: *mut UDateFormat));
+    icu!(udat_clone(fmt: *const UDateFormat, status: *mut UErrorCode) -> *mut UDateFormat);
+    icu!(udat_format(format: *const UDateFormat, dateToFormat: f64, result: *mut UChar, resultLength: i32, position: *mut UFieldPosition, status: *mut UErrorCode) -> i32);
+    icu!(udat_parse(format: *const UDateFormat, text: *const UChar, textLength: i32, parsePos: *mut i32, status: *mut UErrorCode) -> f64);
+    icu_v!(udat_parseCalendar(format: *const UDateFormat, calendar: *mut UCalendar, text: *const UChar, textLength: i32, parsePos: *mut i32, status: *mut UErrorCode));
+    icu!(udat_isLenient(fmt: *const UDateFormat) -> UBool);
+    icu_v!(udat_setLenient(fmt: *mut UDateFormat, isLenient: UBool));
+    icu!(udat_getCalendar(fmt: *const UDateFormat) -> *const UCalendar);
+    icu_v!(udat_setCalendar(fmt: *mut UDateFormat, calendarToSet: *const UCalendar));
+    icu!(udat_getLocaleByType(fmt: *const UDateFormat, type_: i32, status: *mut UErrorCode) -> *const c_char);
+    icu!(udat_toPattern(fmt: *const UDateFormat, localized: UBool, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
+    icu_v!(udat_applyPattern(format: *mut UDateFormat, localized: UBool, pattern: *const UChar, patternLength: i32));
+
+    // ---- ucal (ucal.h) ----
+    icu!(ucal_clone(cal: *const UCalendar, status: *mut UErrorCode) -> *mut UCalendar);
+    icu_v!(ucal_close(cal: *mut UCalendar));
+    icu!(ucal_getMillis(cal: *const UCalendar, status: *mut UErrorCode) -> f64);
+    icu_v!(ucal_setDateTime(cal: *mut UCalendar, year: i32, month: i32, date: i32, hour: i32, minute: i32, second: i32, status: *mut UErrorCode));
+    icu!(ucal_get(cal: *const UCalendar, field: i32, status: *mut UErrorCode) -> i32);
+    icu!(ucal_inDaylightTime(cal: *const UCalendar, status: *mut UErrorCode) -> UBool);
+    icu!(ucal_getTimeZoneID(cal: *const UCalendar, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
+
+    // ---- ucal extended (calendar + timezone) ----
+    icu!(ucal_open(zoneID: *const UChar, len: i32, locale: *const c_char, type_: i32, status: *mut UErrorCode) -> *mut UCalendar);
+    icu_v!(ucal_setTimeZone(cal: *mut UCalendar, zoneID: *const UChar, len: i32, status: *mut UErrorCode));
+    icu!(ucal_getLimit(cal: *const UCalendar, field: i32, type_: i32, status: *mut UErrorCode) -> i32);
+    icu!(ucal_getAttribute(cal: *const UCalendar, attr: i32) -> i32);
+    icu_v!(ucal_setAttribute(cal: *mut UCalendar, attr: i32, newValue: i32));
+    icu!(ucal_getLocaleByType(cal: *const UCalendar, type_: i32, status: *mut UErrorCode) -> *const c_char);
+    icu!(ucal_getType(cal: *const UCalendar, status: *mut UErrorCode) -> *const c_char);
+    icu!(ucal_getNow() -> f64);
+    icu!(ucal_isSet(cal: *const UCalendar, field: i32) -> UBool);
+    icu_v!(ucal_set(cal: *mut UCalendar, field: i32, value: i32));
+    icu_v!(ucal_add(cal: *mut UCalendar, field: i32, amount: i32, status: *mut UErrorCode));
+    icu_v!(ucal_roll(cal: *mut UCalendar, field: i32, amount: i32, status: *mut UErrorCode));
+    icu_v!(ucal_clear(cal: *mut UCalendar));
+    icu!(ucal_getDayOfWeekType(cal: *const UCalendar, dayOfWeek: i32, status: *mut UErrorCode) -> i32);
+    icu!(ucal_getWeekendTransition(cal: *const UCalendar, dayOfWeek: i32, status: *mut UErrorCode) -> i32);
+    icu_v!(ucal_setMillis(cal: *mut UCalendar, dateTime: f64, status: *mut UErrorCode));
+    icu!(ucal_getDSTSavings(zoneID: *const UChar, ec: *mut UErrorCode) -> i32);
+    icu!(ucal_getTZDataVersion(status: *mut UErrorCode) -> *const c_char);
+    icu!(ucal_getCanonicalTimeZoneID(id: *const UChar, len: i32, result: *mut UChar, resultCapacity: i32, isSystemID: *mut UBool, status: *mut UErrorCode) -> i32);
+    icu!(ucal_getWindowsTimeZoneID(id: *const UChar, len: i32, winid: *mut UChar, winidCapacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(ucal_getTimeZoneIDForWindowsID(winid: *const UChar, len: i32, region: *const c_char, id: *mut UChar, idCapacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(ucal_getTimeZoneDisplayName(cal: *const UCalendar, type_: i32, locale: *const c_char, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
+    icu_v!(ucal_getTimeZoneOffsetFromLocal(cal: *const UCalendar, nonExistingTimeOpt: i32, duplicatedTimeOpt: i32, rawOffset: *mut i32, dstOffset: *mut i32, status: *mut UErrorCode));
+    icu!(ucal_openTimeZoneIDEnumeration(zoneType: i32, region: *const c_char, rawOffset: *const i32, ec: *mut UErrorCode) -> *mut UEnumeration);
+    icu!(ucal_openTimeZones(ec: *mut UErrorCode) -> *mut UEnumeration);
+    icu!(ucal_openCountryTimeZones(country: *const c_char, ec: *mut UErrorCode) -> *mut UEnumeration);
+    icu!(ucal_getTimeZoneTransitionDate(cal: *const UCalendar, type_: i32, transition: *mut f64, status: *mut UErrorCode) -> UBool);
 }
