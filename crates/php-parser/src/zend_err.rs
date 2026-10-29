@@ -221,6 +221,11 @@ pub fn unexpected(name: &str, text: &[u8], at_eof: bool) -> String {
 /// token keeps its spelling inside double quotes, everything else is printed as
 /// declared in the grammar (`identifier`, `end of file`, ...).
 pub fn expected(name: &str) -> String {
+    // the second `&` token carries the dummy name "amp" in the grammar; Zend
+    // rewrites it to the operator it stands for
+    if name == "T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG" {
+        return "token \"&\"".into();
+    }
     if let Some(l) = literal(name) {
         return format!("\"{l}\"");
     }
