@@ -647,7 +647,11 @@ impl Vm {
             i += 1;
             self.call_autoloader(&l, name);
             if self.exception.is_some() {
-                break;
+                // spl_perform_autoload returns NULL as soon as a loader throws,
+                // even if that loader went on to declare the class: the fetch
+                // fails with the loader's exception still pending
+                self.autoloading.remove(&lc);
+                return None;
             }
             if let Some(c) = self.classes.get(&lc) {
                 let c = c.clone();

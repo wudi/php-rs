@@ -146,6 +146,11 @@ impl Vm {
 
     pub(crate) fn op_init_dynamic_call(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op2);
+        // ZEND_INIT_DYNAMIC_CALL checks EG(exception) right after resolving an
+        // undefined CV: a throwing __get/error handler wins over "not callable"
+        if self.exception.is_some() {
+            return;
+        }
         if let Some(mut call) = self.callable_to_call(fi, &v, true) {
             // ZEND_INIT_DYNAMIC_CALL: every kind, not only a plain name
             call.dynamic = true;
