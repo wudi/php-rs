@@ -5459,6 +5459,7 @@ fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     // `php_info_print_module`: the module name, then its MINFO table
     let text = match m {
         "Reflection" => format!("\n{m}\n\nReflection => enabled\n"),
+        "gettext" => format!("\n{m}\n\nGetText Support => enabled\n"),
         "date" => {
             let tz = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
             let mut t = format!(
@@ -5604,6 +5605,7 @@ fn module_number(m: &str) -> i64 {
         "standard" => 29,
         "SPL" => 30,
         "Reflection" => 47,
+        "gettext" => 22,
         _ => 0,
     }
 }

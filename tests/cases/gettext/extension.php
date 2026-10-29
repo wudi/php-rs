@@ -12,6 +12,10 @@ var_dump(in_array('gettext', get_loaded_extensions(), true));
 var_dump(get_extension_funcs('gettext'));
 var_dump(array_keys((new ReflectionExtension('gettext'))->getFunctions()));
 var_dump((new ReflectionExtension('gettext'))->getVersion());
+var_dump((new ReflectionExtension('gettext'))->info());
+
+// the extension record: module number, function list and MINFO table
+echo new ReflectionExtension('gettext'), "\n";
 
 // ---- every function carries the module name and its stub signature
 foreach (get_extension_funcs('gettext') as $name) {
