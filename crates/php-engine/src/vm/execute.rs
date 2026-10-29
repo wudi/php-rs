@@ -1007,6 +1007,11 @@ impl Vm {
 
             Throw => {
                 let v = self.rd(fi, op.op1);
+                // ZEND_THROW re-checks after the operand read (an undefined CV
+                // whose error handler threw is reported instead)
+                if self.exception.is_some() {
+                    return;
+                }
                 match v {
                     Zval::Obj(o) if o.ce().is_subclass_of_name(b"throwable") => self.throw(o),
                     // `zend_throw_exception_object` (zend_exceptions.c:1029):
@@ -1085,6 +1090,10 @@ impl Vm {
             }
             Clone => {
                 let v = self.rd(fi, op.op1);
+                // ZEND_CLONE checks EG(exception) after reading OP1
+                if self.exception.is_some() {
+                    return;
+                }
                 match v {
                     Zval::Obj(o) => {
                         if let Some(c) = self.clone_object(&o) {
@@ -1640,6 +1649,13 @@ impl Vm {
             }
             (o, _) => {
                 let v = self.rd(fi, o);
+                // ZEND_NEW / ZEND_INIT_STATIC_METHOD_CALL / ZEND_FETCH_CLASS
+                // all re-check EG(exception) after reading the operand: an
+                // undefined CV whose error handler threw wins over "Class name
+                // must be a valid object or a string"
+                if self.exception.is_some() {
+                    return None;
+                }
                 match v {
                     Zval::Obj(ob) => Some(ob.ce().clone()),
                     Zval::Str(s) => self.find_class_noload(&s),

@@ -76,6 +76,10 @@ impl Vm {
             }
             o => {
                 let v = self.rd(fi, o);
+                // the operand read may have run a throwing error handler
+                if self.exception.is_some() {
+                    return None;
+                }
                 match v {
                     Zval::Obj(ob) => Some(ob.ce().clone()),
                     Zval::Str(s) => self.lookup_class_or_error(&s),
@@ -525,6 +529,11 @@ impl Vm {
             return;
         };
         let n = self.rd(fi, op.op2);
+        // ZEND_INIT_STATIC_METHOD_CALL checks EG(exception) after reading the
+        // method name (an undefined CV whose error handler threw wins)
+        if self.exception.is_some() {
+            return;
+        }
         let Zval::Str(name) = n else {
             self.plain_error("Method name must be a string");
             return;
