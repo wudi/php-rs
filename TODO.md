@@ -255,6 +255,9 @@ REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 6 -t 30 \
 ```
 
 is **22,424 tests: 13,112 passed / 5,111 failed / 3,091 skipped / 1,110 stale**.
+After the pgsql/mysqli/standard/parser/exceptions round (`e396024`) a re-measure gave
+**13,645 passed / 4,687 failed / 2,993 skipped / 1,099 stale** — the numbers in the
+tables below are the *original* baseline; re-measure before planning off them.
 
 Of the 5,111 failures, **the overwhelming majority are extensions we do not
 implement at all** — a missing extension is a failure, not a skip, because the
