@@ -271,8 +271,16 @@ impl Vm {
             if self.frames[fi].oa.is_none() {
                 return false;
             }
-            let throw_op = self.frames[fi].ip.saturating_sub(1);
+            let mut throw_op = self.frames[fi].ip.saturating_sub(1);
             let oa = self.frames[fi].oa.clone().unwrap();
+            // ZEND_HANDLE_EXCEPTION: a loop var freed on return carries the
+            // distance to the loop's own FE_FREE, because an exception from
+            // destroying it is logically thrown at the end of the loop
+            if let Some(op) = oa.ops.get(throw_op as usize) {
+                if (op.code == Opcode::Free || op.code == Opcode::FeFree) && op.ext & 1 != 0 {
+                    throw_op += op.jmp;
+                }
+            }
             let mut current: Option<usize> = None;
             for (i, tc) in oa.try_catch.iter().enumerate() {
                 if tc.try_op > throw_op {
