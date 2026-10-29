@@ -995,6 +995,10 @@ pub struct StmtState {
     pub needs_reexec: Cell<bool>,
     /// `get_result()` moved the rows to the result
     pub transferred: Cell<bool>,
+    /// rows handed out by an unbuffered `fetch()`, for mysqlnd's `num_rows`
+    pub unbuffered_rows: Cell<u64>,
+    /// an unbuffered fetch reached MYSQL_NO_DATA
+    pub stmt_eof: Cell<bool>,
 }
 
 impl StmtState {
@@ -1021,6 +1025,8 @@ impl StmtState {
             closed: Cell::new(false),
             needs_reexec: Cell::new(false),
             transferred: Cell::new(false),
+            unbuffered_rows: Cell::new(0),
+            stmt_eof: Cell::new(false),
         }
     }
 
@@ -1273,12 +1279,16 @@ fn result_prop(vm: &mut Vm, o: &ZObj, r: &ResState, name: &[u8], quiet: bool) ->
         return None;
     }
     // `MYSQLI_GET_RESULT`: a NULL `my_res->ptr` means the resource is gone;
-    // the properties whose handler is the CHECK_STATUS-only form (`lengths`,
-    // `type`) report "Property access is not allowed yet" instead
+    // `lengths`/`type` use the CHECK_STATUS-only form, which reports
+    // "Property access is not allowed yet" for the freed result
     let closed = r.res.get().is_null() && r.rows.borrow().is_none();
-    if closed && name != b"lengths" && name != b"type" {
+    if closed {
         if !quiet {
-            throw_closed(vm, o);
+            if name == b"lengths" || name == b"type" {
+                vm.plain_error("Property access is not allowed yet");
+            } else {
+                throw_closed(vm, o);
+            }
         }
         return handled();
     }
@@ -1355,7 +1365,17 @@ fn stmt_prop(vm: &mut Vm, o: &ZObj, s: &StmtState, name: &[u8], quiet: bool) -> 
                     n => Zval::Long(n as i64),
                 }),
                 b"insert_id" => Some(long_or_str(unsafe { ffi::mysql_stmt_insert_id(h) })),
-                b"num_rows" => Some(long_or_str(unsafe { ffi::mysql_stmt_num_rows(h) })),
+                // mysqlnd's unbuffered `num_rows` counts the rows fetched so
+                // far (its `stmt_num_rows` reports the result set's row count,
+                // which an unbuffered one accumulates); libmysql stays at 0
+                b"num_rows" => Some(
+                    if s.rows.borrow().is_none() && s.unbuffered_rows.get() > 0 && s.stmt_eof.get()
+                    {
+                        long_or_str(s.unbuffered_rows.get())
+                    } else {
+                        long_or_str(unsafe { ffi::mysql_stmt_num_rows(h) })
+                    },
+                ),
                 b"param_count" => Some(Zval::Long(
                     (unsafe { ffi::mysql_stmt_param_count(h) }) as i64,
                 )),
@@ -1934,7 +1954,10 @@ fn take_result(vm: &mut Vm, c: &Rc<Conn>, mode: i64, query: &[u8]) -> Zval {
         }
     };
     if res.is_null() {
-        report_conn_error(vm, c);
+        // no result set: `store_result`/`use_result` report false with an
+        // *empty* error info. libmysql leaves CR_COMMANDS_OUT_OF_SYNC behind,
+        // which mysqlnd never raises here.
+        c.clear_err();
         return Zval::Bool(false);
     }
     let r = Rc::new(ResState::new());
@@ -2401,7 +2424,8 @@ fn mysqli_use_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let res = unsafe { ffi::mysql_use_result(c.h()) };
     if res.is_null() {
-        report_conn_error(vm, &c);
+        // mysqlnd reports false with an empty error info here too
+        c.clear_err();
         return Zval::Bool(false);
     }
     let r = Rc::new(ResState::new());
@@ -3305,6 +3329,9 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
     }
     s.rows.borrow_mut().take();
     s.fetched.set(0);
+    s.unbuffered_rows.set(0);
+    s.stmt_eof.set(false);
+    s.transferred.set(false);
     let h = s.h();
 
     // Bind every parameter the way mysqlnd's `mysqlnd_stmt_execute` does.
@@ -3661,6 +3688,7 @@ fn mysqli_stmt_fetch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             report_stmt_error(vm, &s);
             return Zval::Bool(false);
         }
+        s.stmt_eof.set(true);
         return Zval::Null;
     }
     let mut raw = Vec::with_capacity(n);
@@ -3683,6 +3711,7 @@ fn mysqli_stmt_fetch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     unsafe { ffi::pdo_mysql_shim_result_free(r) };
     s.fetched.set(s.fetched.get() + 1);
+    s.unbuffered_rows.set(s.unbuffered_rows.get() + 1);
     let meta = s.meta.borrow().clone();
     write_bound_results(vm, &s, &meta, &raw);
     if vm.exception.is_some() {
@@ -3942,6 +3971,11 @@ fn stmt_num_prop(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
+    // mysqlnd's unbuffered `num_rows` only reports a count once the result
+    // set has been exhausted; while rows remain it is 0
+    if s.rows.borrow().is_none() && s.unbuffered_rows.get() > 0 && s.stmt_eof.get() {
+        return long_or_str(s.unbuffered_rows.get());
+    }
     let h = s.h();
     long_or_str(unsafe { ffi::mysql_stmt_num_rows(h) })
 }
