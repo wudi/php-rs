@@ -313,6 +313,8 @@ impl Vm {
                         crate::builtins::datetime::period_iter_call(self, &it, b"rewind");
                     } else if crate::builtins::pdo::is_pdo_iter(&it) {
                         crate::builtins::pdo::iter_call(self, &it, b"rewind");
+                    } else if crate::builtins::mysqli::is_result_iter(&it) {
+                        crate::builtins::mysqli::iter_call(self, &it, b"rewind");
                     } else {
                         crate::builtins::spl_iterators::fe_call(self, &it, b"rewind");
                     }
@@ -673,6 +675,9 @@ impl Vm {
                     }
                     if crate::builtins::pdo::is_pdo_iter(obj) {
                         return crate::builtins::pdo::iter_call(vm, obj, name);
+                    }
+                    if crate::builtins::mysqli::is_result_iter(obj) {
+                        return crate::builtins::mysqli::iter_call(vm, obj, name);
                     }
                     crate::builtins::spl_iterators::fe_call(vm, obj, name)
                 };

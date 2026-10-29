@@ -43,6 +43,7 @@ pub mod math;
 pub mod mb_tables;
 pub mod mbregex;
 pub mod mbstring;
+pub mod mysqli;
 pub mod netfuncs;
 pub mod openssl;
 pub mod output;
@@ -373,6 +374,7 @@ pub fn register(vm: &mut Vm) {
         datetime::FUNCS,
         locale::FUNCS,
         mbstring::FUNCS,
+        mysqli::FUNCS,
         iconv::FUNCS,
         mbregex::FUNCS,
         output::FUNCS,

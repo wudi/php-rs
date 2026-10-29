@@ -135,6 +135,12 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::pdo_mysql::PDO_MYSQL,
     &super::pdo_dblib::PDO_DBLIB,
     &super::pdo_pgsql::PDO_PGSQL,
+    &super::mysqli::MYSQLI,
+    &super::mysqli::MYSQLI_RESULT,
+    &super::mysqli::MYSQLI_STMT,
+    &super::mysqli::MYSQLI_DRIVER,
+    &super::mysqli::MYSQLI_WARNING,
+    &super::mysqli::MYSQLI_SQL_EXCEPTION,
     &super::openssl::PKEY_CLASS,
     &super::openssl::CERT_CLASS,
     &super::openssl::CSR_CLASS,
@@ -331,6 +337,10 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     if let Some(v) = super::pdo::read_property(vm, o, _name, _is) {
         return Some(v);
     }
+    // mysqli's property handlers (mysqli_read_property); `$is` is BP_VAR_IS
+    if let Some(v) = super::mysqli::read_property(vm, o, _name, _is) {
+        return Some(v);
+    }
     if let Some(v) = super::bcmath::number_read_property(vm, o, _name, _is) {
         return Some(v);
     }
@@ -362,6 +372,11 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
     // PDORow writes and PDOStatement::$queryString are both refused
     if let Some(r) = super::pdo::write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
+    // mysqli: every handler property but mysqli_driver::$report_mode is
+    // read-only
+    if let Some(r) = super::mysqli::write_property(vm, o, _name, _v) {
         return Some(r);
     }
     if let Some(r) = super::bcmath::number_write_property(vm, o, _name, _v) {
@@ -436,6 +451,11 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
     if let Some(r) = super::pdo::isset_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
+    // mysqli_object_has_property: a handler property exists even when its
+    // read fails (a closed link, an unfetched result)
+    if let Some(r) = super::mysqli::has_property(vm, o, _name, _empty) {
         return Some(r);
     }
     if let Some(r) = super::bcmath::number_isset_property(vm, o, _name, _empty) {
@@ -641,6 +661,9 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
         return super::gmp::debug_info(o, props);
     }
     if let Some(a) = super::pdo::object_properties(vm, o, for_debug) {
+        return Some(a);
+    }
+    if let Some(a) = super::mysqli::object_properties(vm, o) {
         return Some(a);
     }
     if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {

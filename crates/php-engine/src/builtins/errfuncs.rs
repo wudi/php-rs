@@ -577,6 +577,21 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("pgsql.log_notice", "0"),
     ("pgsql.max_links", "-1"),
     ("pgsql.max_persistent", "-1"),
+    // ext/mysqli (mysqli.c's PHP_INI_BEGIN)
+    ("mysqli.max_links", "-1"),
+    ("mysqli.max_persistent", "-1"),
+    ("mysqli.allow_persistent", "1"),
+    ("mysqli.rollback_on_cached_plink", "0"),
+    ("mysqli.default_host", ""),
+    ("mysqli.default_user", ""),
+    ("mysqli.default_pw", ""),
+    ("mysqli.default_port", "3306"),
+    ("mysqli.default_socket", "/tmp/mysql.sock"),
+    ("mysqli.allow_local_infile", "0"),
+    ("mysqli.local_infile_directory", ""),
+    // mysqlnd's statistics switches (both off unless enabled)
+    ("mysqlnd.collect_statistics", "0"),
+    ("mysqlnd.collect_memory_statistics", "0"),
 ];
 
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
