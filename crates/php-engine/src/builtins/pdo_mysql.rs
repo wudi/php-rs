@@ -1726,6 +1726,14 @@ impl MysqlStmtState {
             set_code(&st.error_code, b"HY093");
             return false;
         }
+        // `mysqlnd_stmt_bind_one_param` rejects an index at or past the
+        // statement's parameter count (CR_INVALID_PARAMETER_NO), which surfaces
+        // as HY093 with no supplementary text
+        if shim.len() > self.num_params.get() {
+            set_code(&st.error_code, b"HY093");
+            self.err.borrow_mut().code = 0;
+            return false;
+        }
         let raw: Vec<ffi::ShimParam> = shim
             .iter()
             .map(|&(ty, lval, dval, sidx)| ffi::ShimParam {

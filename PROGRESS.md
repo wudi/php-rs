@@ -76,7 +76,9 @@ reference in php-rs's CLI position).
         After: 137 passed / 20 failed / 10 skipped / 2 stale; bound parameters keep
         embedded NULs, and the SQL scanner treats an unterminated quote or
         comment the way re2c's longest-match fallback does.
-        After: 139 passed / 17 failed / 10 skipped / 3 stale.
+        After: 139 passed / 17 failed / 10 skipped / 3 stale; binding more parameters
+        than the statement has placeholders is HY093.
+        After: 140 passed / 16 failed / 10 skipped / 3 stale.
 
 Remaining failures are one of: `phpinfo()` is unimplemented (6 tests reach it
 through `MySQLPDOTest::isPDOMySQLnd()`), PHP-8.5 deprecation notices the
