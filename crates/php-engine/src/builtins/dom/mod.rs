@@ -616,6 +616,109 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
                 }
             }
         }
+        InnerHtml => {
+            // `dom_element_inner_html_write`: replace the children with the
+            // parsed fragment (a simple reparse of the wrapper element)
+            let bytes = zstr_bytes(vm, v);
+            let mut wrapped = b"<php-rs-inner>".to_vec();
+            wrapped.extend_from_slice(&bytes);
+            wrapped.extend_from_slice(b"</php-rs-inner>");
+            let (parsed, errors) = document::parse(
+                vm,
+                &DocProps::default(),
+                document::LoadMode::String,
+                &wrapped,
+                0,
+                false,
+                false,
+            );
+            document::emit_parse_errors(vm, "", &errors);
+            if let Some(docp) = parsed {
+                let root = unsafe { ffi::xmlDocGetRootElement(docp) };
+                let mut c = node_children(nodep);
+                while !c.is_null() {
+                    let next = node_next(c);
+                    unsafe { ffi::xmlUnlinkNode(c) };
+                    c = next;
+                }
+                if !root.is_null() {
+                    let mut src = node_children(root);
+                    while !src.is_null() {
+                        let next = node_next(src);
+                        unsafe { ffi::xmlUnlinkNode(src) };
+                        unsafe { ffi::xmlAddChild(nodep, src) };
+                        src = next;
+                    }
+                }
+                unsafe { ffi::xmlFreeDoc(docp) };
+            }
+        }
+        OuterHtml => {
+            // `dom_element_outer_html_write`: parse and replace the element
+            let bytes = zstr_bytes(vm, v);
+            let mut wrapped = b"<php-rs-outer>".to_vec();
+            wrapped.extend_from_slice(&bytes);
+            wrapped.extend_from_slice(b"</php-rs-outer>");
+            let (parsed, errors) = document::parse(
+                vm,
+                &DocProps::default(),
+                document::LoadMode::String,
+                &wrapped,
+                0,
+                false,
+                false,
+            );
+            document::emit_parse_errors(vm, "", &errors);
+            if let Some(docp) = parsed {
+                let root = unsafe { ffi::xmlDocGetRootElement(docp) };
+                if !root.is_null() {
+                    let first = node_children(root);
+                    if !first.is_null() {
+                        let copy = unsafe { ffi::xmlDocCopyNode(first, doc_of(o), 1) };
+                        if !copy.is_null() {
+                            unsafe { ffi::xmlReplaceNode(nodep, copy) };
+                        }
+                    }
+                }
+                unsafe { ffi::xmlFreeDoc(docp) };
+            }
+        }
+        Title => {
+            // `Dom\HTMLDocument::$title` setter: replace the `<title>` text
+            let bytes = zstr_bytes(vm, v);
+            let docp = doc_of(o);
+            if !docp.is_null() {
+                let root = unsafe { ffi::xmlDocGetRootElement(docp) };
+                let head = nodelist::find_child_element(root, b"head");
+                if !head.is_null() {
+                    let title = nodelist::find_child_element(head, b"title");
+                    if !title.is_null() {
+                        let c = cstr(&bytes);
+                        unsafe { ffi::xmlNodeSetContent(title, c.as_ptr()) };
+                    }
+                }
+            }
+        }
+        Body => {
+            // `Dom\HTMLDocument::$body` setter: replace the `<body>` element
+            let Zval::Obj(newbody) = v.deref() else {
+                return;
+            };
+            let Some(nb) = node_of(&newbody) else {
+                return;
+            };
+            let docp = doc_of(o);
+            if docp.is_null() {
+                return;
+            }
+            let root = unsafe { ffi::xmlDocGetRootElement(docp) };
+            let body = nodelist::find_child_element(root, b"body");
+            if body.is_null() {
+                unsafe { ffi::xmlAddChild(root, nb) };
+            } else {
+                unsafe { ffi::xmlReplaceNode(body, nb) };
+            }
+        }
         ClassName | Id => {
             // `className` / `id` write the class / id attribute
             let bytes = zstr_bytes(vm, v);

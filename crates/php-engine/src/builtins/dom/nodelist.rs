@@ -611,7 +611,7 @@ pub fn outer_html(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
     }
 }
 
-fn find_child_element(n: *mut ffi::xmlNode, name: &[u8]) -> *mut ffi::xmlNode {
+pub fn find_child_element(n: *mut ffi::xmlNode, name: &[u8]) -> *mut ffi::xmlNode {
     let mut c = node_children(n);
     while !c.is_null() {
         if node_type(c) == XML_ELEMENT_NODE && node_name_bytes(c).eq_ignore_ascii_case(name) {

@@ -566,6 +566,10 @@ pub fn prop_writable(h: Handler) -> bool {
             | Recover
             | SubstituteEntities
             | StrictErrorChecking
+            | InnerHtml
+            | OuterHtml
+            | Title
+            | Body
     )
 }
 
