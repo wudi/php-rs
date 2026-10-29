@@ -84,7 +84,7 @@ pub fn m_get_node_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let p = unsafe { ffi::xmlGetNodePath(n) };
     let bytes = xmlbytes(p);
     if !p.is_null() {
-        unsafe { ffi::xmlFree(p as *mut _) };
+        unsafe { ffi::php_dom_shim_xml_free(p as *mut _) };
     }
     opt_bstr(bytes)
 }
@@ -666,7 +666,12 @@ pub fn doc_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     if !encoding.is_empty() {
         let e = cstr(&encoding);
-        unsafe { ffi::php_dom_shim_doc_set_encoding(docp, ffi::xmlStrdup(e.as_ptr() as *const _)) };
+        unsafe {
+            ffi::php_dom_shim_doc_set_encoding(
+                docp,
+                ffi::php_dom_shim_xml_strdup(e.as_ptr() as *const _),
+            )
+        };
     }
     document::install_doc(&o, docp);
     remember_object(docp as *mut ffi::xmlNode, &o);
@@ -1501,11 +1506,15 @@ pub fn element_set_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let cname = cstr(&name);
     let cval = cstr(&value);
-    unsafe { ffi::xmlSetProp(n, cname.as_ptr(), cval.as_ptr()) };
+    let attr = unsafe { ffi::xmlSetProp(n, cname.as_ptr(), cval.as_ptr()) };
     if let Some(d) = docref_of(&o) {
         d.bump();
     }
-    Zval::Null
+    // `DOM_RET_OBJ(attr, intern)`: setAttribute hands back the attribute node
+    if attr.is_null() {
+        return Zval::Bool(false);
+    }
+    create_related(vm, attr as *mut ffi::xmlNode, &o)
 }
 
 pub fn element_remove_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1551,7 +1560,7 @@ pub fn element_get_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let v = xmlbytes(p);
     if !p.is_null() {
-        unsafe { ffi::xmlFree(p as *mut _) };
+        unsafe { ffi::php_dom_shim_xml_free(p as *mut _) };
     }
     match v {
         Some(b) => Zval::Str(ZStr::from_slice(&b)),
@@ -1716,7 +1725,7 @@ pub fn element_set_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             ffi::xmlSetNsProp(n, ns, cname.as_ptr(), cval.as_ptr());
         }
         if free != 0 {
-            ffi::xmlFree(val as *mut _);
+            ffi::php_dom_shim_xml_free(val as *mut _);
         }
     }
     if let Some(d) = docref_of(&o) {
@@ -1826,7 +1835,7 @@ fn set_id_impl(vm: &mut Vm, attr_name: &[u8], ns: Option<&[u8]>) -> Zval {
     let v = unsafe { ffi::php_dom_shim_attr_value(attr, &mut free) };
     let value = xmlbytes(v as *const ffi::xmlChar).unwrap_or_default();
     if free != 0 {
-        unsafe { ffi::xmlFree(v as *mut _) };
+        unsafe { ffi::php_dom_shim_xml_free(v as *mut _) };
     }
     let docp = doc_of(&o);
     let cval = cstr(&value);
@@ -1859,7 +1868,7 @@ pub fn element_set_id_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let v = unsafe { ffi::php_dom_shim_attr_value(attr as *mut ffi::xmlAttr, &mut free) };
     let value = xmlbytes(v as *const ffi::xmlChar).unwrap_or_default();
     if free != 0 {
-        unsafe { ffi::xmlFree(v as *mut _) };
+        unsafe { ffi::php_dom_shim_xml_free(v as *mut _) };
     }
     let docp = doc_of(&o);
     let cval = cstr(&value);
@@ -2395,4 +2404,192 @@ pub fn new_dom_exception(vm: &mut Vm, msg: &str, code: i64) -> Option<ZObj> {
     );
     crate::vm::errors::set_ex_prop(&o, crate::vm::errors::EX_CODE, Zval::Long(code));
     Some(o)
+}
+// ---- modern Dom\XMLDocument / Dom\HTMLDocument ------------------------------------------------
+
+/// `Dom\XMLDocument::createEmpty(string $version = "1.0", string $encoding = "UTF-8")`.
+pub fn xml_document_create_empty(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let version = if has_arg(a, 0) {
+        arg_bytes(vm, a, 0)
+    } else {
+        b"1.0".to_vec()
+    };
+    let encoding = if has_arg(a, 1) {
+        arg_bytes(vm, a, 1)
+    } else {
+        b"UTF-8".to_vec()
+    };
+    create_modern_document(vm, &version, &encoding, false)
+}
+
+pub fn xml_document_create_from_string(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    modern_parse(vm, a, LoadMode::String, false)
+}
+
+pub fn xml_document_create_from_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    modern_parse(vm, a, LoadMode::File, false)
+}
+
+/// `Dom\HTMLDocument::createEmpty(string $encoding = "UTF-8")`.
+pub fn html_document_create_empty(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let encoding = if has_arg(a, 0) {
+        arg_bytes(vm, a, 0)
+    } else {
+        b"UTF-8".to_vec()
+    };
+    create_modern_document(vm, b"1.0", &encoding, true)
+}
+
+pub fn html_document_create_from_string(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    modern_parse(vm, a, LoadMode::String, true)
+}
+
+pub fn html_document_create_from_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    modern_parse(vm, a, LoadMode::File, true)
+}
+
+fn create_modern_document(vm: &mut Vm, version: &[u8], encoding: &[u8], html: bool) -> Zval {
+    let v = cstr(version);
+    let docp = unsafe { ffi::xmlNewDoc(v.as_ptr()) };
+    if docp.is_null() {
+        return Zval::Null;
+    }
+    if !encoding.is_empty() {
+        let e = cstr(encoding);
+        unsafe {
+            ffi::php_dom_shim_doc_set_encoding(
+                docp,
+                ffi::php_dom_shim_xml_strdup(e.as_ptr() as *const _),
+            )
+        };
+    }
+    if html {
+        unsafe { ffi::php_dom_shim_doc_set_type(docp, XML_HTML_DOCUMENT_NODE) };
+    }
+    let docref = DocRef::new(docp, true);
+    let class = if html {
+        b"Dom\\HTMLDocument".as_slice()
+    } else {
+        b"Dom\\XMLDocument".as_slice()
+    };
+    let Some(ce) = vm.find_class(class) else {
+        return Zval::Null;
+    };
+    let kind = if html {
+        ModernKind::HTMLDocument
+    } else {
+        ModernKind::XMLDocument
+    };
+    match wrap_node(
+        vm,
+        docp as *mut ffi::xmlNode,
+        docref,
+        NodeKind::Modern(kind),
+        &ce,
+    ) {
+        Some(o) => Zval::Obj(o),
+        None => Zval::Null,
+    }
+}
+
+fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval {
+    let source = arg_bytes(vm, a, 0);
+    if source.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
+    let options = arg_long(a, 1);
+    let override_enc = arg_opt_bytes(vm, a, 2);
+    let props = DocProps::default();
+    let func = vm.current_function_name();
+    let (parsed, errors) = if mode == LoadMode::File {
+        document::parse_file(vm, &props, &source, options)
+    } else {
+        document::parse(vm, &props, mode, &source, options, true, html)
+    };
+    document::emit_parse_errors(vm, &func, &errors);
+    let Some(docp) = parsed else {
+        if vm.exception.is_none() {
+            if mode == LoadMode::File {
+                let msg = format!("Cannot open file '{}'", String::from_utf8_lossy(&source));
+                vm.throw_error("Error", msg);
+            } else {
+                throw_dom_err(vm, DomErr::InvalidState, true);
+            }
+        }
+        return Zval::Null;
+    };
+    // an unspecified encoding defaults to UTF-8 for the modern API
+    unsafe {
+        if ffi::php_dom_shim_doc_encoding(docp).is_null() {
+            let enc: &[u8] = match &override_enc {
+                Some(e) => e,
+                None => b"UTF-8",
+            };
+            let c = cstr(enc);
+            ffi::php_dom_shim_doc_set_encoding(
+                docp,
+                ffi::php_dom_shim_xml_strdup(c.as_ptr() as *const _),
+            );
+        }
+    }
+    let docref = DocRef::new(docp, true);
+    let class = if html {
+        b"Dom\\HTMLDocument".as_slice()
+    } else {
+        b"Dom\\XMLDocument".as_slice()
+    };
+    let Some(ce) = vm.find_class(class) else {
+        return Zval::Null;
+    };
+    let kind = if html {
+        ModernKind::HTMLDocument
+    } else {
+        ModernKind::XMLDocument
+    };
+    match wrap_node(
+        vm,
+        docp as *mut ffi::xmlNode,
+        docref,
+        NodeKind::Modern(kind),
+        &ce,
+    ) {
+        Some(o) => Zval::Obj(o),
+        None => Zval::Null,
+    }
+}
+
+/// `Dom\Document::importLegacyNode(DOMNode $node, bool $deep = false)`.
+pub fn doc_import_legacy_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some(o) = this_obj(vm) else {
+        return Zval::Null;
+    };
+    let docp = doc_of(&o);
+    if docp.is_null() {
+        return Zval::Null;
+    }
+    let Zval::Obj(src) = arg(a, 0) else {
+        return Zval::Null;
+    };
+    let Some(srcnode) = node_of(&src) else {
+        return Zval::Null;
+    };
+    let deep = crate::vm::ops::truthy(&arg(a, 1));
+    let cloned = unsafe { ffi::xmlDocCopyNode(srcnode, docp, deep as c_int) };
+    if cloned.is_null() {
+        return Zval::Null;
+    }
+    let Some(d) = docref_of(&o) else {
+        return Zval::Null;
+    };
+    create_object_in(vm, cloned, d)
+}
+
+/// `Dom\Element::getElementsByClassName(string $classNames)`.
+pub fn element_get_elements_by_class_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some((o, n)) = this_element(vm) else {
+        return Zval::Null;
+    };
+    let classes = arg_bytes(vm, a, 0);
+    nodelist::new_query_list(vm, &o, n, ListKind::ClassName(classes))
 }

@@ -9,7 +9,7 @@
 //! appending to the tree *during* `foreach` is not observed; upgrade if a test
 //! depends on that (Zend re-walks when `cache_tag` changes).
 
-use super::node::create_related;
+use super::node::create_object_in;
 use super::*;
 use crate::object::Extra;
 use crate::vm::Vm;
@@ -35,6 +35,8 @@ pub enum ListKind {
     DtdNotations,
     /// an explicit node list (an XPath result)
     Nodes(Vec<*mut ffi::xmlNode>),
+    /// `Dom\TokenList`: the element's class attribute split on whitespace
+    ClassTokens,
 }
 
 pub struct ListData {
@@ -46,9 +48,10 @@ pub struct ListData {
 }
 
 impl ListData {
-    pub fn items(&self, vm: &mut Vm, owner: &ZObj) -> Vec<Zval> {
+    pub fn items(&self, vm: &mut Vm, _owner: &ZObj) -> Vec<Zval> {
         let base = self.base.get();
-        if base.is_null() {
+        // an explicit node list (an XPath result) has no base node
+        if base.is_null() && !matches!(self.kind, ListKind::Nodes(_)) {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -56,7 +59,7 @@ impl ListData {
             ListKind::Children => {
                 let mut c = node_children(base);
                 while !c.is_null() {
-                    out.push(create_related(vm, c, owner));
+                    out.push(create_object_in(vm, c, self.doc.clone()));
                     c = node_next(c);
                 }
             }
@@ -64,7 +67,7 @@ impl ListData {
                 let mut c = node_children(base);
                 while !c.is_null() {
                     if node_type(c) == XML_ELEMENT_NODE {
-                        out.push(create_related(vm, c, owner));
+                        out.push(create_object_in(vm, c, self.doc.clone()));
                     }
                     c = node_next(c);
                 }
@@ -72,14 +75,14 @@ impl ListData {
             ListKind::TagName(want) => {
                 for c in node::descendants(base) {
                     if qname_eq(c, want) {
-                        out.push(create_related(vm, c, owner));
+                        out.push(create_object_in(vm, c, self.doc.clone()));
                     }
                 }
             }
             ListKind::TagNameNs(ns, local) => {
                 for c in node::descendants(base) {
                     if local_name_eq(c, local) && ns_eq(c, ns.as_deref()) {
-                        out.push(create_related(vm, c, owner));
+                        out.push(create_object_in(vm, c, self.doc.clone()));
                     }
                 }
             }
@@ -87,14 +90,18 @@ impl ListData {
                 let classes = split_classes(want);
                 for c in node::descendants(base) {
                     if !classes.is_empty() && element_has_classes(c, &classes) {
-                        out.push(create_related(vm, c, owner));
+                        out.push(create_object_in(vm, c, self.doc.clone()));
                     }
                 }
             }
             ListKind::Attributes => {
                 let mut a = unsafe { ffi::php_dom_shim_node_properties(base) } as *mut ffi::xmlAttr;
                 while !a.is_null() {
-                    out.push(create_related(vm, a as *mut ffi::xmlNode, owner));
+                    out.push(create_object_in(
+                        vm,
+                        a as *mut ffi::xmlNode,
+                        self.doc.clone(),
+                    ));
                     a = unsafe { ffi::php_dom_shim_attr_next(a) };
                 }
             }
@@ -102,19 +109,35 @@ impl ListData {
                 let dtd = base as *mut ffi::xmlDtd;
                 let ht = unsafe { ffi::php_dom_shim_dtd_entities(dtd) };
                 for n in hash_nodes(ht) {
-                    out.push(create_related(vm, n, owner));
+                    out.push(create_object_in(vm, n, self.doc.clone()));
                 }
             }
             ListKind::DtdNotations => {
+                // `dom_map_get_notation_item`: each entry is materialised as a
+                // stand-alone XML_NOTATION_DECL node (`create_notation`)
                 let dtd = base as *mut ffi::xmlDtd;
                 let ht = unsafe { ffi::php_dom_shim_dtd_notations(dtd) };
                 for n in hash_nodes(ht) {
-                    out.push(create_related(vm, n, owner));
+                    let notation = unsafe {
+                        ffi::php_dom_shim_create_notation(
+                            ffi::php_dom_shim_notation_name(n as *const _),
+                            ffi::php_dom_shim_notation_public_id(n as *const _),
+                            ffi::php_dom_shim_notation_system_id(n as *const _),
+                        )
+                    };
+                    if !notation.is_null() {
+                        out.push(create_object_in(vm, notation, self.doc.clone()));
+                    }
+                }
+            }
+            ListKind::ClassTokens => {
+                for t in class_tokens(base) {
+                    out.push(Zval::Str(crate::zval::ZStr::from_slice(&t)));
                 }
             }
             ListKind::Nodes(nodes) => {
                 for n in nodes {
-                    out.push(create_related(vm, *n, owner));
+                    out.push(create_object_in(vm, *n, self.doc.clone()));
                 }
             }
         }
@@ -171,6 +194,23 @@ fn ns_eq(n: *mut ffi::xmlNode, ns: Option<&[u8]>) -> bool {
     }
 }
 
+/// An attribute read as a string (`dom_element_class_name_read` /
+/// `dom_element_id_read`): "" when absent.
+pub fn element_string_attr(n: *mut ffi::xmlNode, name: &[u8]) -> crate::zval::Zval {
+    match element_attribute(n, name) {
+        Some(v) => crate::zval::Zval::Str(crate::zval::ZStr::from_slice(&v)),
+        None => crate::zval::Zval::Str(crate::zval::ZStr::empty()),
+    }
+}
+
+/// The element's class attribute, split on ASCII whitespace.
+pub fn class_tokens(n: *mut ffi::xmlNode) -> Vec<Vec<u8>> {
+    match element_attribute(n, b"class") {
+        Some(v) => split_classes(&v),
+        None => Vec::new(),
+    }
+}
+
 fn split_classes(v: &[u8]) -> Vec<Vec<u8>> {
     v.split(|&c| c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b'\x0c')
         .filter(|s| !s.is_empty())
@@ -187,11 +227,17 @@ fn element_has_classes(n: *mut ffi::xmlNode, want: &[Vec<u8>]) -> bool {
 }
 
 pub fn element_attribute(n: *mut ffi::xmlNode, name: &[u8]) -> Option<Vec<u8>> {
+    // `php_libxml_attr_value`'s fast path over `xmlHasProp`
     let c = cstr(name);
-    let p = unsafe { ffi::xmlGetProp(n, c.as_ptr()) };
-    let v = xmlbytes(p);
-    if !p.is_null() {
-        unsafe { ffi::xmlFree(p as *mut _) };
+    let attr = unsafe { ffi::xmlHasProp(n, c.as_ptr()) };
+    if attr.is_null() {
+        return None;
+    }
+    let mut free = 0;
+    let p = unsafe { ffi::php_dom_shim_attr_value(attr, &mut free) };
+    let v = xmlbytes(p as *const ffi::xmlChar);
+    if free != 0 {
+        unsafe { ffi::php_dom_shim_xml_free(p as *mut _) };
     }
     v
 }
@@ -498,4 +544,122 @@ pub fn iter_current(vm: &mut Vm, o: &ZObj) -> Zval {
 /// Human-readable list for `var_dump` (the `(object value omitted)` entries).
 pub fn debug_length(vm: &mut Vm, o: &ZObj) -> i64 {
     list_length(vm, o)
+}
+// ---- the modern Dom\* element extras ---------------------------------------------------------
+
+/// `Dom\Element::$classList`: a live `Dom\TokenList` over the class attribute.
+pub fn new_token_list(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
+    let Some(doc) = docref_of(owner) else {
+        return Zval::Null;
+    };
+    let Some(ce) = vm.find_class(b"Dom\\TokenList") else {
+        return Zval::Null;
+    };
+    // the token list is cached per element ([[SameObject]]); the cache would
+    // need a slot on the wrapper, so a fresh list is returned each read
+    // (shortcut: `$el->classList === $el->classList` is false; upgrade if a
+    // test asserts the identity)
+    let o = vm.instantiate_raw(&ce);
+    o.native(|d: &mut ListData| {
+        d.base.set(elem);
+        d.doc = doc.clone();
+        d.kind = ListKind::ClassTokens;
+    });
+    Zval::Obj(o)
+}
+
+/// `Dom\Element::$innerHTML`: the serialised children.
+pub fn inner_html(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
+    let docp = doc_of(owner);
+    if docp.is_null() {
+        return Zval::Str(crate::zval::ZStr::empty());
+    }
+    let mut out = Vec::new();
+    let mut c = node_children(elem);
+    while !c.is_null() {
+        if let Some(b) = super::serialize::dump_node(docp, c, false, None) {
+            out.extend_from_slice(&b);
+        }
+        c = node_next(c);
+    }
+    let _ = vm;
+    Zval::Str(crate::zval::ZStr::from_slice(&out))
+}
+
+/// `Dom\Element::$outerHTML`: the element itself.
+pub fn outer_html(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
+    if node_type(elem) == XML_DOCUMENT_NODE || node_type(elem) == XML_HTML_DOCUMENT_NODE {
+        return Zval::Null;
+    }
+    let docp = doc_of(owner);
+    if docp.is_null() {
+        return Zval::Str(crate::zval::ZStr::empty());
+    }
+    let _ = vm;
+    match super::serialize::dump_node(docp, elem, false, None) {
+        Some(b) => Zval::Str(crate::zval::ZStr::from_slice(&b)),
+        None => Zval::Null,
+    }
+}
+
+fn find_child_element(n: *mut ffi::xmlNode, name: &[u8]) -> *mut ffi::xmlNode {
+    let mut c = node_children(n);
+    while !c.is_null() {
+        if node_type(c) == XML_ELEMENT_NODE && node_name_bytes(c).eq_ignore_ascii_case(name) {
+            return c;
+        }
+        c = node_next(c);
+    }
+    std::ptr::null_mut()
+}
+
+/// `Dom\HTMLDocument::$body` / `$head`.
+pub fn html_body_head(vm: &mut Vm, owner: &ZObj, doc_node: *mut ffi::xmlNode, body: bool) -> Zval {
+    let docp = doc_of(owner);
+    if docp.is_null() {
+        return Zval::Null;
+    }
+    let root = unsafe { ffi::xmlDocGetRootElement(docp) };
+    if root.is_null() {
+        return Zval::Null;
+    }
+    let want: &[u8] = if body { b"body" } else { b"head" };
+    let mut found = find_child_element(root, want);
+    if found.is_null() {
+        // a document element that *is* html/body
+        let name = node_name_bytes(root);
+        if name.eq_ignore_ascii_case(want) {
+            found = root;
+        }
+    }
+    let _ = doc_node;
+    create_object_in(
+        vm,
+        found,
+        docref_of(owner).unwrap_or_else(|| DocRef::new(std::ptr::null_mut(), true)),
+    )
+}
+
+/// `Dom\HTMLDocument::$title`: the text of the first `<title>` under `<head>`.
+pub fn html_title(vm: &mut Vm, owner: &ZObj, doc_node: *mut ffi::xmlNode) -> Zval {
+    let _ = (vm, doc_node);
+    let docp = doc_of(owner);
+    if docp.is_null() {
+        return Zval::Str(crate::zval::ZStr::empty());
+    }
+    let root = unsafe { ffi::xmlDocGetRootElement(docp) };
+    if root.is_null() {
+        return Zval::Str(crate::zval::ZStr::empty());
+    }
+    let head = find_child_element(root, b"head");
+    if head.is_null() {
+        return Zval::Str(crate::zval::ZStr::empty());
+    }
+    let title = find_child_element(head, b"title");
+    if title.is_null() {
+        return Zval::Str(crate::zval::ZStr::empty());
+    }
+    Zval::Str(crate::zval::ZStr::from_slice(&node::node_content_bytes(
+        title,
+    )))
 }

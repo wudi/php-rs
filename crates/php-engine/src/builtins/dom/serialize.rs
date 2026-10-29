@@ -186,7 +186,7 @@ pub fn c14n(
         return None;
     }
     let bytes = xmlbytes(out).unwrap_or_default();
-    unsafe { ffi::xmlFree(out as *mut _) };
+    unsafe { ffi::php_dom_shim_xml_free(out as *mut _) };
     Some(bytes)
 }
 

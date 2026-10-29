@@ -342,6 +342,7 @@ pub const DOCUMENT_METHODS: &[(&str, BuiltinFn)] = &[
     ("loadhtml", methods::doc_load_html),
     ("loadhtmlfile", methods::doc_load_html_file),
     ("normalizedocument", methods::doc_normalize_document),
+    ("importlegacynode", methods::doc_import_legacy_node),
     ("schemavalidate", methods::doc_schema_validate),
     ("schemavalidatesource", methods::doc_schema_validate_source),
     ("relaxngvalidate", methods::doc_relaxng_validate),
@@ -397,6 +398,105 @@ pub const ELEMENT_METHODS: &[(&str, BuiltinFn)] = &[
     ),
     ("insertadjacenttext", methods::element_insert_adjacent_text),
 ];
+
+/// The modern `Dom\XMLDocument` / `Dom\HTMLDocument` factories and helpers.
+pub static DOM_XML_DOCUMENT: BuiltinClass = BuiltinClass {
+    name: "dom\\xmldocument",
+    methods: &[
+        ("createempty", methods::xml_document_create_empty),
+        ("createfromstring", methods::xml_document_create_from_string),
+        ("createfromfile", methods::xml_document_create_from_file),
+    ],
+    create: Some(create),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+
+pub static DOM_HTML_DOCUMENT: BuiltinClass = BuiltinClass {
+    name: "dom\\htmldocument",
+    methods: &[
+        ("createempty", methods::html_document_create_empty),
+        (
+            "createfromstring",
+            methods::html_document_create_from_string,
+        ),
+        ("createfromfile", methods::html_document_create_from_file),
+    ],
+    create: Some(create),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+
+pub static DOM_ELEMENT_MODERN: BuiltinClass = BuiltinClass {
+    name: "dom\\element",
+    methods: &[
+        ("getattribute", methods::element_get_attribute),
+        ("setattribute", methods::element_set_attribute),
+        ("removeattribute", methods::element_remove_attribute),
+        ("hasattribute", methods::element_has_attribute),
+        ("getattributens", methods::element_get_attribute_ns),
+        ("setattributens", methods::element_set_attribute_ns),
+        ("removeattributens", methods::element_remove_attribute_ns),
+        ("hasattributens", methods::element_has_attribute_ns),
+        ("getattributenode", methods::element_get_attribute_node),
+        ("setattributenode", methods::element_set_attribute_node),
+        (
+            "removeattributenode",
+            methods::element_remove_attribute_node,
+        ),
+        ("setattributenodens", methods::element_set_attribute_node),
+        ("getattributenodens", methods::element_get_attribute_node_ns),
+        ("getattributenames", methods::element_get_attribute_names),
+        (
+            "getelementsbytagname",
+            methods::element_get_elements_by_tag_name,
+        ),
+        (
+            "getelementsbytagnamens",
+            methods::element_get_elements_by_tag_name_ns,
+        ),
+        (
+            "getelementsbyclassname",
+            methods::element_get_elements_by_class_name,
+        ),
+        ("toggleattribute", methods::element_toggle_attribute),
+        ("remove", methods::child_node_remove),
+        ("before", methods::child_node_before),
+        ("after", methods::child_node_after),
+        ("replacewith", methods::child_node_replace_with),
+        ("append", methods::parent_node_append),
+        ("prepend", methods::parent_node_prepend),
+        ("replacechildren", methods::parent_node_replace_children),
+        (
+            "insertadjacentelement",
+            methods::element_insert_adjacent_element,
+        ),
+        ("insertadjacenttext", methods::element_insert_adjacent_text),
+    ],
+    create: Some(create),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
+
+pub static DOM_HTMLELEMENT: BuiltinClass = BuiltinClass {
+    name: "dom\\htmlelement",
+    methods: DOM_ELEMENT_MODERN.methods,
+    create: Some(create),
+    no_new: false,
+    no_clone: false,
+    inherit_to_implementors: false,
+    on_inherit: None,
+    ctor_error: None,
+};
 
 pub static DOM_ATTR: BuiltinClass = node_class!(
     "domattr",

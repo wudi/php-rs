@@ -277,6 +277,12 @@ pub enum Handler {
     Notations,
     NotationName,
     Target,
+    ClassList,
+    InnerHtml,
+    OuterHtml,
+    Body,
+    Head,
+    Title,
 }
 
 /// Resolve a property name to its handler for a wrapper kind.
@@ -384,6 +390,9 @@ pub fn prop_handler(kind: NodeKind, name: &[u8]) -> Option<Handler> {
                 (Standalone, b"xmlStandalone"),
                 (Version, b"xmlVersion"),
                 (FormatOutput, b"formatOutput"),
+                (Body, b"body"),
+                (Head, b"head"),
+                (Title, b"title"),
             ],
             ModernKind::HTMLDocument => &[
                 (Doctype, b"doctype"),
@@ -398,6 +407,9 @@ pub fn prop_handler(kind: NodeKind, name: &[u8]) -> Option<Handler> {
                 (LastElementChild, b"lastElementChild"),
                 (ChildElementCount, b"childElementCount"),
                 (Children, b"children"),
+                (Body, b"body"),
+                (Head, b"head"),
+                (Title, b"title"),
             ],
             ModernKind::DocumentFragment => &[
                 (Children, b"children"),
@@ -419,6 +431,9 @@ pub fn prop_handler(kind: NodeKind, name: &[u8]) -> Option<Handler> {
                 (PrevElementSibling, b"previousElementSibling"),
                 (NextElementSibling, b"nextElementSibling"),
                 (Attributes, b"attributes"),
+                (ClassList, b"classList"),
+                (InnerHtml, b"innerHTML"),
+                (OuterHtml, b"outerHTML"),
             ],
             ModernKind::Attr => &[
                 (NamespaceUri, b"namespaceURI"),
@@ -553,6 +568,15 @@ pub fn prop_writable(h: Handler) -> bool {
 pub fn read_property(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
     let kind = kind_of(o);
     let h = prop_handler(kind, name)?;
+    // `dom_read_property`: a handler on an object with no node returns
+    // SUCCESS with an uninitialized zval, which Zend reports as a read of an
+    // uninitialised typed property. The reference instead throws
+    // INVALID_STATE_ERR for every DOMNode subclass, which is what the tests
+    // assert.
+    if node_of(o).is_none() {
+        throw_err(vm, o, DomErr::InvalidState);
+        return Some(Zval::Null);
+    }
     Some(read_handler(vm, o, kind, h, name))
 }
 
@@ -687,7 +711,7 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
             let v = unsafe { ffi::php_dom_shim_attr_value(attr, &mut free) };
             let bytes = xmlbytes(v as *const ffi::xmlChar).unwrap_or_default();
             if free != 0 {
-                unsafe { ffi::xmlFree(v as *mut _) };
+                unsafe { ffi::php_dom_shim_xml_free(v as *mut _) };
             }
             bstr(&bytes)
         }
@@ -697,8 +721,10 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
             o,
         ),
         SchemaTypeInfo => Zval::Null,
-        ClassName => Zval::Str(ZStr::empty()),
-        Id => Zval::Str(ZStr::empty()),
+        ClassName => Zval::Str(ZStr::from_slice(
+            &super::nodelist::element_attribute(nodep, b"class").unwrap_or_default(),
+        )),
+        Id => super::nodelist::element_string_attr(nodep, b"id"),
         WholeText => Zval::Str(ZStr::from_slice(&node_content_bytes(nodep))),
         PublicId => opt_bstr(public_id(nodep)),
         SystemId => opt_bstr(system_id(nodep)),
@@ -706,6 +732,12 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
         Entities => super::nodelist::new_dtd_map(vm, o, nodep, true),
         Notations => super::nodelist::new_dtd_map(vm, o, nodep, false),
         NotationName => Zval::Null,
+        ClassList => super::nodelist::new_token_list(vm, o, nodep),
+        InnerHtml => super::nodelist::inner_html(vm, o, nodep),
+        OuterHtml => super::nodelist::outer_html(vm, o, nodep),
+        Body => super::nodelist::html_body_head(vm, o, nodep, true),
+        Head => super::nodelist::html_body_head(vm, o, nodep, false),
+        Title => super::nodelist::html_title(vm, o, nodep),
         Target => {
             if node_type(nodep) == XML_PI_NODE {
                 bstr(&node_name_bytes(nodep))
@@ -778,7 +810,7 @@ fn node_value(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode, kind: NodeKind) -
             let v = unsafe { ffi::php_dom_shim_attr_value(nodep as *mut ffi::xmlAttr, &mut free) };
             let bytes = xmlbytes(v as *const ffi::xmlChar).unwrap_or_default();
             if free != 0 {
-                unsafe { ffi::xmlFree(v as *mut _) };
+                unsafe { ffi::php_dom_shim_xml_free(v as *mut _) };
             }
             bstr(&bytes)
         }
@@ -815,7 +847,7 @@ fn text_content(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
         let p = unsafe { ffi::xmlNodeGetContent(nodep) };
         let bytes = xmlbytes(p as *const ffi::xmlChar).unwrap_or_default();
         if !p.is_null() {
-            unsafe { ffi::xmlFree(p as *mut _) };
+            unsafe { ffi::php_dom_shim_xml_free(p as *mut _) };
         }
         return bstr(&bytes);
     }

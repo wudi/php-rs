@@ -169,6 +169,10 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::dom::registry::DOM_NAMEDNODEMAP,
     &super::dom::registry::DOM_XPATH,
     &super::dom::registry::DOM_IMPLEMENTATION,
+    &super::dom::registry::DOM_XML_DOCUMENT,
+    &super::dom::registry::DOM_HTML_DOCUMENT,
+    &super::dom::registry::DOM_ELEMENT_MODERN,
+    &super::dom::registry::DOM_HTMLELEMENT,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -227,6 +231,38 @@ fn exposed_doc(d: &ZStr) -> bool {
     d.as_bytes()
         .windows(31)
         .any(|w| w == b"@genstubs-expose-comment-block")
+}
+
+/// The `Target::method` of a stub docblock's `@implementation-alias`.
+fn alias_target(doc: &ZStr) -> Option<ZStr> {
+    const TAG: &[u8] = b"@implementation-alias ";
+    let d = doc.as_bytes();
+    let i = d.windows(TAG.len()).position(|w| w == TAG)? + TAG.len();
+    let end = d[i..]
+        .iter()
+        .position(|&c| c == b'\n' || c == b' ')
+        .map(|e| i + e)
+        .unwrap_or(d.len());
+    let target = &d[i..end];
+    let method = target.rsplit(|&c| c == b':').next()?;
+    Some(ZStr::from_slice(method).to_ascii_lowercase())
+}
+
+/// The handler a method name maps to: this class's table, then the class its
+/// stub aliases point at.
+fn resolve_handler(lc: &[u8], builtin: Option<&'static BuiltinClass>) -> Option<BuiltinFn> {
+    if let Some(b) = builtin
+        && let Some((_, h)) = b.methods.iter().find(|(n, _)| n.as_bytes() == lc)
+    {
+        return Some(*h);
+    }
+    // an alias onto another dom / reflection class: look that class's table up
+    for b in registry() {
+        if let Some((_, h)) = b.methods.iter().find(|(n, _)| n.as_bytes() == lc) {
+            return Some(*h);
+        }
+    }
+    None
 }
 
 /// Compile and declare a builtin class from its stub.
@@ -290,14 +326,15 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             }
             if !matches!(f.body, crate::func::FuncBody::None) {
                 let lcm = f.name.to_ascii_lowercase();
-                let h: BuiltinFn = builtin
-                    .and_then(|b| {
-                        b.methods
-                            .iter()
-                            .find(|(n, _)| n.as_bytes() == lcm.as_bytes())
-                            .map(|(_, h)| *h)
-                    })
-                    .unwrap_or(not_implemented);
+                // `@implementation-alias Target::method`: the stub declares the
+                // method under its own name but the body is the target's
+                let alias = f
+                    .doc
+                    .as_ref()
+                    .and_then(|d| alias_target(d))
+                    .unwrap_or_else(|| lcm.clone());
+                let h: BuiltinFn =
+                    resolve_handler(alias.as_bytes(), builtin).unwrap_or(not_implemented);
                 f.body = crate::func::FuncBody::Builtin(h);
             }
             // a variadic by-reference parameter is always ZPP's `*`/`+`
@@ -757,6 +794,19 @@ pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval
 }
 
 pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
+    // dom_nodelist / dom_namednodemap read_dimension: `$list[0]`
+    if super::dom::nodelist::is_list(o) {
+        let Some(index) = crate::vm::ops::zval_to_key_silent(d) else {
+            if !is {
+                vm.type_error("Cannot access offset of type array on DOMNodeList");
+            }
+            return Some(Zval::Null);
+        };
+        let crate::array::Key::Int(i) = index else {
+            return Some(Zval::Null);
+        };
+        return Some(super::dom::nodelist::list_item(vm, o, i));
+    }
     if let Some(v) = super::pdo::dim_read(vm, o, d, is) {
         return Some(v);
     }

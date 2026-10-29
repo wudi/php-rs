@@ -41,6 +41,7 @@ use node::class_for_node_in_doc;
 
 pub mod document;
 pub mod ffi;
+pub mod libxml;
 pub mod methods;
 pub mod node;
 pub mod nodelist;
@@ -547,12 +548,12 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
                 unsafe {
                     let old = ffi::php_dom_shim_doc_encoding(docp);
                     if !old.is_null() {
-                        ffi::xmlFree(old as *mut _);
+                        ffi::php_dom_shim_xml_free(old as *mut _);
                     }
                     let c = cstr(&bytes);
                     ffi::php_dom_shim_doc_set_encoding(
                         docp,
-                        ffi::xmlStrdup(c.as_ptr() as *const _),
+                        ffi::php_dom_shim_xml_strdup(c.as_ptr() as *const _),
                     );
                 }
             }
@@ -571,10 +572,13 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
                 unsafe {
                     let old = ffi::php_dom_shim_doc_version(docp);
                     if !old.is_null() {
-                        ffi::xmlFree(old as *mut _);
+                        ffi::php_dom_shim_xml_free(old as *mut _);
                     }
                     let c = cstr(&bytes);
-                    ffi::php_dom_shim_doc_set_version(docp, ffi::xmlStrdup(c.as_ptr() as *const _));
+                    ffi::php_dom_shim_doc_set_version(
+                        docp,
+                        ffi::php_dom_shim_xml_strdup(c.as_ptr() as *const _),
+                    );
                 }
             }
         }
@@ -585,10 +589,13 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
                 unsafe {
                     let old = ffi::php_dom_shim_doc_url(docp);
                     if !old.is_null() {
-                        ffi::xmlFree(old as *mut _);
+                        ffi::php_dom_shim_xml_free(old as *mut _);
                     }
                     let c = cstr(&bytes);
-                    ffi::php_dom_shim_doc_set_url(docp, ffi::xmlStrdup(c.as_ptr() as *const _));
+                    ffi::php_dom_shim_doc_set_url(
+                        docp,
+                        ffi::php_dom_shim_xml_strdup(c.as_ptr() as *const _),
+                    );
                 }
             }
         }
@@ -645,6 +652,10 @@ pub fn register(vm: &mut crate::vm::Vm) {
         .insert(b"dom_import_simplexml", dom_import_simplexml);
     vm.builtin_fns
         .insert(b"dom\\import_simplexml", dom_import_simplexml);
+    for (name, f) in libxml::FUNCS {
+        vm.builtin_fns.insert(name.as_bytes(), *f);
+    }
+    libxml::register(vm);
 }
 
 fn dom_import_simplexml(vm: &mut crate::vm::Vm, a: &mut [Zval]) -> Zval {

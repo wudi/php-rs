@@ -142,6 +142,10 @@ void *php_dom_shim_dtd_entities(const xmlDtd *d) { return d ? d->entities : NULL
 void *php_dom_shim_dtd_pentities(const xmlDtd *d) { return d ? d->pentities : NULL; }
 void *php_dom_shim_dtd_notations(const xmlDtd *d) { return d ? d->notations : NULL; }
 
+const xmlChar *php_dom_shim_entity_name(const xmlEntity *e) { return e ? e->name : NULL; }
+const xmlChar *php_dom_shim_notation_name(const xmlNotation *n) { return n ? n->name : NULL; }
+const xmlChar *php_dom_shim_notation_public_id(const xmlNotation *n) { return n ? n->PublicID : NULL; }
+const xmlChar *php_dom_shim_notation_system_id(const xmlNotation *n) { return n ? n->SystemID : NULL; }
 const xmlChar *php_dom_shim_entity_orig(const xmlEntity *e) { return e ? e->orig : NULL; }
 const xmlChar *php_dom_shim_entity_content(const xmlEntity *e) { return e ? e->content : NULL; }
 const xmlChar *php_dom_shim_entity_external_id(const xmlEntity *e) { return e ? e->ExternalID : NULL; }
@@ -774,6 +778,22 @@ void php_dom_shim_free_notation(xmlNodePtr node)
 		xmlFree((char *) entity->SystemID);
 	}
 	xmlFree(node);
+}
+
+/* `/usr/include/libxml2/libxml/globals.h` defines xmlFree, xmlMalloc and
+ * xmlRealloc as macros over function-pointer globals. Binding those names from
+ * Rust gives the *address of the pointer*, so every allocation helper goes
+ * through these wrappers instead. */
+void php_dom_shim_xml_free(void *p)
+{
+	if (p != NULL) {
+		xmlFree(p);
+	}
+}
+
+xmlChar *php_dom_shim_xml_strdup(const xmlChar *s)
+{
+	return s != NULL ? xmlStrdup(s) : NULL;
 }
 
 /* ---- misc ----------------------------------------------------------------------------- */

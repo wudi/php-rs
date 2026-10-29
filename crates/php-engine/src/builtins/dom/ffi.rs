@@ -223,8 +223,6 @@ unsafe extern "C" {
     pub fn xmlBufferFree(buf: *mut xmlBuffer);
     pub fn xmlBufferContent(buf: *const xmlBuffer) -> *const xmlChar;
     pub fn xmlBufferLength(buf: *const xmlBuffer) -> c_int;
-    pub fn xmlFree(p: *mut c_void);
-    pub fn xmlStrdup(s: *const xmlChar) -> *mut xmlChar;
     pub fn xmlStrEqual(a: *const xmlChar, b: *const xmlChar) -> c_int;
     pub fn xmlSaveNoEmptyTagsSet(v: c_int);
     pub fn xmlDocDumpMemory(doc: xmlDocPtr, mem: *mut *mut xmlChar, size: *mut c_int);
@@ -388,6 +386,8 @@ unsafe extern "C" {
     pub fn php_dom_shim_attr_ns(a: *const xmlAttr) -> xmlNsPtr;
     pub fn php_dom_shim_attr_parent(a: *const xmlAttr) -> xmlNodePtr;
     pub fn php_dom_shim_attr_atype(a: *const xmlAttr) -> c_int;
+    pub fn php_dom_shim_xml_free(p: *mut c_void);
+    pub fn php_dom_shim_xml_strdup(s: *const xmlChar) -> *mut xmlChar;
     pub fn php_dom_shim_attr_value(a: *const xmlAttr, should_free: *mut c_int) -> *mut xmlChar;
     pub fn php_dom_shim_attr_set_ns(a: xmlAttrPtr, ns: xmlNsPtr);
 
@@ -398,6 +398,10 @@ unsafe extern "C" {
     pub fn php_dom_shim_dtd_pentities(d: *const xmlDtd) -> *mut c_void;
     pub fn php_dom_shim_dtd_notations(d: *const xmlDtd) -> *mut c_void;
 
+    pub fn php_dom_shim_entity_name(e: *const xmlEntity) -> *const xmlChar;
+    pub fn php_dom_shim_notation_name(n: *const c_void) -> *const xmlChar;
+    pub fn php_dom_shim_notation_public_id(n: *const c_void) -> *const xmlChar;
+    pub fn php_dom_shim_notation_system_id(n: *const c_void) -> *const xmlChar;
     pub fn php_dom_shim_entity_orig(e: *const xmlEntity) -> *const xmlChar;
     pub fn php_dom_shim_entity_content(e: *const xmlEntity) -> *const xmlChar;
     pub fn php_dom_shim_entity_external_id(e: *const xmlEntity) -> *const xmlChar;
