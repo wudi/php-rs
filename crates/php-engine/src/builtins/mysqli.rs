@@ -2975,7 +2975,15 @@ fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         1 => {
             let n = to_long(&val.deref()) as u32;
             match opt {
-                201 => c.int_and_float_native.set(n != 0),
+                // MYSQLND_OPT_INT_AND_FLOAT_NATIVE / NET_CMD_BUFFER_SIZE /
+                // NET_READ_BUFFER_SIZE are mysqlnd's own options; libmysql
+                // rejects the numbers outright, so they are only remembered
+                201 | 202 | 203 => {
+                    if opt == 201 {
+                        c.int_and_float_native.set(n != 0);
+                    }
+                    return Zval::Bool(true);
+                }
                 8 => c.local_infile.set(n != 0),
                 0 => c.connect_timeout.set(n),
                 _ => {}
@@ -3431,9 +3439,10 @@ fn mysqli_stmt_execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
-    let pb = begin + 1;
-    let params = if has_arg(args, pb) {
-        let p = arg(args, pb);
+    // `$params` is the argument right after the receiver: `$this->execute(
+    // $params)` puts it at 0, `mysqli_stmt_execute($stmt, $params)` at 1
+    let params = if has_arg(args, begin) {
+        let p = arg(args, begin);
         if p.is_null() { None } else { Some(p) }
     } else {
         None
