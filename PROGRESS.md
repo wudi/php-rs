@@ -6,15 +6,31 @@ Working tree: worktree-agent-a1f595a745ab2a9a1, branched from master `090f33d`.
 
 | suite | baseline | now |
 |---|---|---|
-| `ext/pgsql/tests` (102 tests) | 0 passed / 3 failed / 99 skipped / 0 stale | **77 passed / 19 failed / 5 skipped / 1 stale** |
+| `ext/pgsql/tests` (102 tests) | 0 passed / 3 failed / 99 skipped / 0 stale | **93 passed / 2 failed / 5 skipped / 1 stale** |
+| `ext/pdo_pgsql/tests` | 69 passed / 3 failed | 69 passed / 3 failed (unchanged) |
 | `cargo test` | 112 passed / 1 ignored | 114 passed / 1 ignored |
-| `tests/run.sh` | 562 passed / 0 failed | 562 passed / 0 failed |
+| `tests/run.sh` | 562 passed / 0 failed | 563 passed / 0 failed (+ `tests/cases/ext_pgsql/registration.php`) |
 | `cargo build --release` warnings | 0 | 0 |
-| `scripts/check_linkage.sh` | OK | OK (libpq.5 already in the reference set) |
+| `scripts/check_linkage.sh` | OK | OK (libpq.5 was already in the reference set) |
 
 The 5 skips are `--SKIPIF--` seeing no PostgreSQL *server* on their own terms
 (`SKIP_REPEAT`, the drop/create tests). The 1 stale is a test whose own
 `--EXPECT--` disagrees with the reference.
+
+## The 2 remaining failures — both environmental, not pgsql bugs
+
+- `80_bug42783.phpt` compares a `DEFAULT now()` timestamp. The reference and
+  php-rs run the same test seconds apart, so the microseconds always differ.
+  Re-run the reference against itself and it disagrees with itself too.
+- `bug72197.phpt` prints two LOIDs from a *shared* server sequence; the
+  reference run and the php-rs run consume different numbers because the
+  `pg_lo_create` calls happen in different processes. The two values are two
+  apart because the reference creates two LOs per run: `pg_lo_create($conn)`
+  and `pg_lo_create()`. Likewise self-inconsistent when the reference is run
+  twice against itself.
+- `80_bug14383.phpt` needs the `dba` extension, which php-rs has not ported
+  (`dba_handlers()` is undefined). It carries `--EXTENSIONS-- dba`, so it is
+  out of scope for this task.
 
 ## Files
 
@@ -33,16 +49,33 @@ The 5 skips are `--SKIPIF--` seeing no PostgreSQL *server* on their own terms
 - `crates/php-engine/src/builtins/phpinfo_ini.rs`, `reflection.rs`,
   `errfuncs.rs` — the six `pgsql.*` directives in the phpinfo/`ini_get_all`/
   `ReflectionExtension` tables; `extension_loaded`/`get_loaded_extensions`/
-  `get_extension_funcs`/`phpversion` know the module.
+  `get_extension_funcs`/`phpversion`/`getDependencies` know the module.
 - `crates/php-engine/src/resource.rs`, `builtins/sockets.rs` — the
   `StreamData::PgsqlLink` variant behind `pg_socket()` (descriptor cast + the
   blocking flag), mirroring `php_stream_pgsql_fd_ops`.
+- `crates/php-engine/src/vm/errors.rs` — `error_bytes` / `type_error_bytes` /
+  `value_error_bytes`, for diagnostics that echo caller bytes (a table or field
+  name need not be valid UTF-8; the `format!`/`lossy` path mangled them).
+- `tests/cases/ext_pgsql/registration.php` — **new**. Byte-identical against the
+  reference: `extension_loaded`, `phpversion`, the 123 `get_extension_funcs`
+  names, the three final classes and their constructor errors, the six INI
+  defaults, and every `PGSQL_*` constant.
 
 ## Deliberately partial
 
-Nothing is stubbed silently: every function tbl entry has an implementation.
-The known behaviour gaps are listed under "Open" below.
+Nothing is stubbed silently: every function table entry has an implementation.
+Known gaps, all inherited from the reference or accepted:
 
-## Open
-
-- 19 phpt failures, under investigation group by group.
+- `pg_lo_read_all`/`pg_lo_*` do not track open descriptors per connection, so a
+  connection closed while an LO is open behaves as in `pgsql.c` (libpq's
+  `lo_close` then fails).
+- `pg_result_error_field` returns NULL for a field libpq has no value for, as
+  the C code does; `PGSQL_DIAG_SCHEMA_NAME`/`TABLE_NAME`/... are absent because
+  the stub's `#ifdef` blocks are not compiled into the reference build either.
+- `pg_socket_poll` accepts only true socket streams (`PHP_STREAM_AS_SOCKETD`),
+  matching `pg_socket_poll.phpt`.
+- The C code's `"Unable to jump to row N on PostgreSQL result index M"` prints
+  an uninitialised pointer; php-rs prints the object handle. The reference's
+  own value changes every run, so no test can pin it.
+- `pg_trace` leaks its `FILE*` on purpose (libpq keeps writing to it until
+  `PQuntrace`), exactly as `pgsql.c` does.

@@ -249,13 +249,23 @@ fn lob_of(o: &ZObj) -> Option<(Cell<*mut PGconn>, c_int)> {
 
 // ---- error reporting -----------------------------------------------------------
 
+/// Concatenate byte parts into a diagnostic message. `format!` would have to
+/// round-trip through UTF-8, and these messages echo caller-supplied table and
+/// field names, which need not be valid UTF-8.
+macro_rules! bmsg {
+    ($($e:expr),* $(,)?) => {{
+        let mut v: Vec<u8> = Vec::new();
+        $( v.extend_from_slice(::std::convert::AsRef::<[u8]>::as_ref(&$e)); )*
+        v
+    }};
+}
+
 /// `PHP_PQ_ERROR(text, pgsql)`: warn with the connection's (trimmed) message.
 fn pq_error(vm: &mut Vm, conn: *mut PGconn, text: &str) {
     let msg = libpq::conn_error(conn);
     let f = vm.current_function_name();
-    let mut m = format!("{f}(): {text}: ").into_bytes();
-    m.extend_from_slice(&msg);
-    vm.warn(String::from_utf8_lossy(&m).into_owned());
+    let m = bmsg!(f, "(): ", text, ": ", msg);
+    vm.error_bytes(crate::vm::E::WARNING, &m);
 }
 
 /// `php_error_docref(NULL, level, format, ...)` for the running function.
@@ -263,7 +273,9 @@ fn docref(vm: &mut Vm, level: i64, msg: &[u8]) {
     let f = vm.current_function_name();
     let mut m = format!("{f}(): ").into_bytes();
     m.extend_from_slice(msg);
-    vm.error(level, String::from_utf8_lossy(&m).into_owned());
+    // the message can carry arbitrary bytes (a table name from the caller), so
+    // this must not go through a lossy UTF-8 round-trip
+    vm.error_bytes(level, &m);
 }
 
 fn docref_warn(vm: &mut Vm, msg: &[u8]) {
@@ -301,10 +313,7 @@ fn arg_conn(vm: &mut Vm, v: &Zval, argno: usize) -> Option<ZObj> {
     }
     vm.arg_type_error(
         argno,
-        &format!(
-            "must be of type PgSql\\Connection, {} given",
-            v.value_name()
-        ),
+        "must be of type PgSql\\Connection when the connection is provided",
     );
     None
 }
@@ -1852,10 +1861,17 @@ fn field_arg(v: &Zval) -> (Option<Vec<u8>>, i64) {
 
 pub fn pg_fetch_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
+    let lc = vm.current_function_name().to_ascii_lowercase();
     if nargs == 2 {
-        vm.deprecated(
-            "Calling pg_fetch_result() with 2 arguments is deprecated, use the 3-parameter signature with a null $row parameter instead",
-        );
+        // `pg_fetch_result` itself deprecates the 2-argument form; the
+        // `pg_result` alias has no such notice (its row is typed `int`)
+        if lc == "pg_fetch_result" {
+            vm.deprecated(
+                "Calling pg_fetch_result() with 2 arguments is deprecated, use the 3-parameter signature with a null $row parameter instead",
+            );
+        } else {
+            null_to_int_row(vm);
+        }
         if vm.exception.is_some() {
             return Zval::Null;
         }
@@ -1868,7 +1884,15 @@ pub fn pg_fetch_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         (0i64, true, arg(args, 1))
     } else {
         let r = arg(args, 1);
-        let is_null = r.deref().is_null();
+        // `pg_fetch_result`'s `$row` is `?int`; the deprecated `pg_result`
+        // alias parses a plain `int`, so null raises ZPP's deprecation
+        let is_null = r.deref().is_null() && lc == "pg_fetch_result";
+        if !is_null && matches!(r.deref(), Zval::Null) {
+            null_to_int_row(vm);
+            if vm.exception.is_some() {
+                return Zval::Null;
+            }
+        }
         (crate::vm::ops::to_long(&r), is_null, arg(args, 2))
     };
     let row_index;
@@ -1888,7 +1912,7 @@ pub fn pg_fetch_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
         if row >= unsafe { libpq::PQntuples(res) } as i64 {
-            row_out_of_range(vm, row, args, 0);
+            row_out_of_range(vm, row, args);
             return Zval::Bool(false);
         }
         row_index = row as i32;
@@ -1912,8 +1936,14 @@ pub fn pg_fetch_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `"Unable to jump to row N on PostgreSQL result index M"` — the index is the
 /// result *resource id* in C, which for an object is its handle, so the test
 /// only ever matches the message prefix.
-fn row_out_of_range(vm: &mut Vm, row: i64, _args: &[Zval], _i: usize) {
-    let msg = format!("Unable to jump to row {row} on PostgreSQL result index 0");
+/// `"Unable to jump to row N on PostgreSQL result index M"`. The C code prints
+/// `Z_LVAL_P(result)` on the object zval, which is the object handle.
+fn row_out_of_range(vm: &mut Vm, row: i64, args: &[Zval]) {
+    let index = match arg(args, 0) {
+        Zval::Obj(o) => o.handle(),
+        _ => 0,
+    };
+    let msg = format!("Unable to jump to row {row} on PostgreSQL result index {index}");
     docref_warn(vm, msg.as_bytes());
 }
 
@@ -1971,7 +2001,7 @@ fn fetch_hash(vm: &mut Vm, args: &mut [Zval], result_type: i64, into_object: boo
     let pg_row;
     if !row_is_null {
         if row >= unsafe { libpq::PQntuples(res) } as i64 {
-            row_out_of_range(vm, row, args, 0);
+            row_out_of_range(vm, row, args);
             return Zval::Bool(false);
         }
         pg_row = row as i32;
@@ -2176,6 +2206,26 @@ pub fn pg_result_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 const DATA_LENGTH: u8 = 1;
 const DATA_ISNULL: u8 = 2;
 
+/// ZPP's "Passing null to parameter #2 ($row) of type int is deprecated", for
+/// the deprecated aliases whose `$row` is a plain `int`.
+fn null_to_int_row(vm: &mut Vm) {
+    let f = vm.current_function_name();
+    let pname = vm
+        .frames
+        .last()
+        .and_then(|fr| fr.func.arg_name(2))
+        .map(|p| p.to_string_lossy())
+        .unwrap_or_default();
+    let pn = if pname.is_empty() {
+        String::new()
+    } else {
+        format!(" (${pname})")
+    };
+    vm.deprecated(format!(
+        "{f}(): Passing null to parameter #2{pn} of type int is deprecated"
+    ));
+}
+
 fn data_info(vm: &mut Vm, args: &mut [Zval], entry: u8, nullable_row: bool) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs == 2 && nullable_row {
@@ -2195,7 +2245,25 @@ fn data_info(vm: &mut Vm, args: &mut [Zval], entry: u8, nullable_row: bool) -> Z
         (0i64, true, arg(args, 1))
     } else {
         let r = arg(args, 1);
+        // `nullable_row` selects the original function (whose `$row` is
+        // `?int`); the deprecated aliases parse a plain `int`, so null is a
+        // ZPP deprecation there instead of "the current row"
         let is_null = nullable_row && r.deref().is_null();
+        if !nullable_row {
+            match r.deref() {
+                Zval::Null => {
+                    null_to_int_row(vm);
+                    if vm.exception.is_some() {
+                        return Zval::Null;
+                    }
+                }
+                Zval::Str(_) => {
+                    vm.arg_type_error(2, "must be of type int, string given");
+                    return Zval::Null;
+                }
+                _ => {}
+            }
+        }
         (crate::vm::ops::to_long(&r), is_null, arg(args, 2))
     };
     let row_index;
@@ -2214,7 +2282,7 @@ fn data_info(vm: &mut Vm, args: &mut [Zval], entry: u8, nullable_row: bool) -> Z
             return Zval::Null;
         }
         if row >= unsafe { libpq::PQntuples(res) } as i64 {
-            row_out_of_range(vm, row, args, 0);
+            row_out_of_range(vm, row, args);
             return Zval::Bool(false);
         }
         row_index = row as i32;
@@ -2429,8 +2497,12 @@ pub fn pg_escape_bytea(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 pub fn pg_unescape_bytea(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = vm.zval_to_bytes_silent(&arg(args, 0));
+    // `PQunescapeBytea` takes a C string; a PHP string is not NUL-terminated
+    // (the C code passes `ZSTR_VAL`, which is). Without this the scan runs off
+    // the end of the value.
+    let cs = libpq::cstring(&from);
     let mut to_len: usize = 0;
-    let p = unsafe { libpq::PQunescapeBytea(from.as_ptr(), &mut to_len) };
+    let p = unsafe { libpq::PQunescapeBytea(cs.as_ptr() as *const u8, &mut to_len) };
     if p.is_null() {
         vm.plain_error("Out of memory");
         return Zval::Null;
@@ -3070,9 +3142,11 @@ pub fn pg_lo_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut explicit_conn = false;
     if n == 1 && !matches!(arg(args, 0).deref(), Zval::Obj(_)) {
         oid_arg = Some(&args[0]);
-    } else if n >= 2 {
+    } else if n >= 1 {
         explicit_conn = true;
-        oid_arg = Some(&args[1]);
+        if n >= 2 {
+            oid_arg = Some(&args[1]);
+        }
     }
     let conn = if explicit_conn {
         match arg_conn(vm, &arg(args, 0), 1) {
@@ -3646,10 +3720,7 @@ fn meta_data(
     if first.is_empty() && second.is_empty() {
         vm.arg_value_error(
             2,
-            &format!(
-                "must be specified ({})",
-                String::from_utf8_lossy(table_name)
-            ),
+            &String::from_utf8_lossy(&bmsg!(b"must be specified (", table_name, b")")).into_owned(),
         );
         return Err(());
     }
@@ -3679,11 +3750,7 @@ fn meta_data(
         if err != 0 {
             docref_warn(
                 vm,
-                format!(
-                    "Escaping {what} '{}' failed",
-                    String::from_utf8_lossy(table_name)
-                )
-                .as_bytes(),
+                &bmsg!(b"Escaping ", what, b" '", table_name, b"' failed"),
             );
             return Err(());
         }
@@ -3705,14 +3772,7 @@ fn meta_data(
         if !res.is_null() {
             unsafe { libpq::PQclear(res) };
         }
-        docref_warn(
-            vm,
-            format!(
-                "Table '{}' doesn't exists",
-                String::from_utf8_lossy(table_name)
-            )
-            .as_bytes(),
-        );
+        docref_warn(vm, &bmsg!(b"Table '", table_name, b"' doesn't exists"));
         return Err(());
     }
     let get = |r: c_int, c: c_int| libpq::cstr(unsafe { libpq::PQgetvalue(res, r, c) });
@@ -3902,14 +3962,7 @@ fn convert_values(
         };
         let field = key.as_bytes().to_vec();
         let Some(Zval::Arr(def)) = meta.get_str(&field).map(|v| v.deref()) else {
-            docref_notice(
-                vm,
-                format!(
-                    "Invalid field name ({}) in values",
-                    String::from_utf8_lossy(&field)
-                )
-                .as_bytes(),
-            );
+            docref_notice(vm, &bmsg!(b"Invalid field name (", field, b") in values"));
             return Err(());
         };
         let Some(Zval::Str(type_name)) = def.get_str(b"type").map(|v| v.deref()) else {
@@ -3950,11 +4003,7 @@ fn convert_values(
             } else if opt & CONV_IGNORE_NOT_NULL == 0 && not_null {
                 docref_notice(
                     vm,
-                    format!(
-                        "Detected NULL for 'NOT NULL' field '{}'",
-                        String::from_utf8_lossy(&field)
-                    )
-                    .as_bytes(),
+                    &bmsg!(b"Detected NULL for 'NOT NULL' field '", field, b"'"),
                 );
                 Conv::Fail
             } else {
@@ -3963,12 +4012,18 @@ fn convert_values(
         };
         let func = vm.current_function_name();
         let type_err = |vm: &mut Vm, need: &str| {
-            vm.type_error(format!(
-                "{func}(): Field \"{}\" must be of type {need}, {} given",
-                String::from_utf8_lossy(&field),
-                String::from_utf8_lossy(&type_name)
+            vm.type_error_bytes(&bmsg!(
+                func,
+                b"(): Field \"",
+                field,
+                b"\" must be of type ",
+                need,
+                b", ",
+                type_name,
+                b" given"
             ));
         };
+        let mut escape_failed = false;
         let conv = match dt {
             DataType::Bool => {
                 let mut nv: Option<Vec<u8>> = None;
@@ -3989,10 +4044,13 @@ fn convert_values(
                         ) {
                             nv = Some(b"'f'".to_vec());
                         } else {
-                            vm.value_error(format!(
-                                "{func}(): Field \"{}\" must be of type bool, invalid PostgreSQL string boolean value \"{}\" given",
-                                String::from_utf8_lossy(&field),
-                                String::from_utf8_lossy(s)
+                            vm.value_error_bytes(&bmsg!(
+                                func,
+                                b"(): Field \"",
+                                field,
+                                b"\" must be of type bool, invalid PostgreSQL string boolean value \"",
+                                s,
+                                b"\" given"
                             ));
                             bad = true;
                         }
@@ -4089,13 +4147,15 @@ fn convert_values(
                             if err != 0 {
                                 docref_notice(
                                     vm,
-                                    format!(
-                                        "String value escaping failed for PostgreSQL '{}' ({})",
-                                        String::from_utf8_lossy(&type_name),
-                                        String::from_utf8_lossy(&field)
-                                    )
-                                    .as_bytes(),
+                                    &bmsg!(
+                                        b"String value escaping failed for PostgreSQL '",
+                                        type_name,
+                                        b"' (",
+                                        field,
+                                        b")"
+                                    ),
                                 );
+                                escape_failed = true;
                                 bad = true;
                             } else {
                                 buf.truncate(n);
@@ -4149,10 +4209,13 @@ fn convert_values(
                         } else if convert_match(vm, s, 4) || convert_match(vm, s, 5) {
                             nv = Some(add_quotes(s));
                         } else {
-                            vm.value_error(format!(
-                                "{func}(): Field \"{}\" must be a valid IPv4 or IPv6 address string, \"{}\" given",
-                                String::from_utf8_lossy(&field),
-                                String::from_utf8_lossy(s)
+                            vm.value_error_bytes(&bmsg!(
+                                func,
+                                b"(): Field \"",
+                                field,
+                                b"\" must be a valid IPv4 or IPv6 address string, \"",
+                                s,
+                                b"\" given"
                             ));
                             bad = true;
                         }
@@ -4236,13 +4299,15 @@ fn convert_values(
                             if p.is_null() {
                                 docref_notice(
                                     vm,
-                                    format!(
-                                        "Escaping value failed for {} field ({})",
-                                        String::from_utf8_lossy(&type_name),
-                                        String::from_utf8_lossy(&field)
-                                    )
-                                    .as_bytes(),
+                                    &bmsg!(
+                                        b"Escaping value failed for ",
+                                        type_name,
+                                        b" field (",
+                                        field,
+                                        b")"
+                                    ),
                                 );
+                                escape_failed = true;
                                 bad = true;
                             } else {
                                 let esc = unsafe {
@@ -4268,7 +4333,10 @@ fn convert_values(
         };
         match conv {
             Conv::Fail => {
-                if vm.exception.is_none() {
+                // an escaping failure already reported its notice; only a
+                // genuine type mismatch adds the TypeError (pgsql.c's
+                // `if (escape_err) notice; else zend_type_error(...)`)
+                if !escape_failed && vm.exception.is_none() {
                     type_err(vm, "string|null");
                 }
                 return Err(());
@@ -4288,14 +4356,7 @@ fn convert_values(
                         )
                     };
                     if p.is_null() {
-                        docref_notice(
-                            vm,
-                            format!(
-                                "Escaping field '{}' failed",
-                                String::from_utf8_lossy(&field)
-                            )
-                            .as_bytes(),
-                        );
+                        docref_notice(vm, &bmsg!(b"Escaping field '", field, b"' failed"));
                         return Err(());
                     }
                     let k = libpq::cstr(p);
@@ -4384,14 +4445,7 @@ fn build_tablename(vm: &mut Vm, conn: *mut PGconn, table: &[u8], q: &mut Vec<u8>
         let p =
             unsafe { libpq::PQescapeIdentifier(conn, part.as_ptr() as *const c_char, part.len()) };
         if p.is_null() {
-            docref_notice(
-                vm,
-                format!(
-                    "Failed to escape table name '{}'",
-                    String::from_utf8_lossy(table)
-                )
-                .as_bytes(),
-            );
+            docref_notice(vm, &bmsg!(b"Failed to escape table name '", table, b"'"));
             return false;
         }
         q.extend_from_slice(&libpq::cstr(p));
@@ -4432,10 +4486,7 @@ fn build_assignment(
                 libpq::PQescapeIdentifier(conn, fld.as_ptr() as *const c_char, fld.len())
             };
             if p.is_null() {
-                docref_notice(
-                    vm,
-                    format!("Failed to escape field '{}'", String::from_utf8_lossy(fld)).as_bytes(),
-                );
+                docref_notice(vm, &bmsg!(b"Failed to escape field '", fld, b"'"));
                 return false;
             }
             q.extend_from_slice(&libpq::cstr(p));
@@ -4466,14 +4517,7 @@ fn build_assignment(
                         )
                     };
                     if err != 0 {
-                        docref_notice(
-                            vm,
-                            format!(
-                                "Failed to escape field '{}' value",
-                                String::from_utf8_lossy(fld)
-                            )
-                            .as_bytes(),
-                        );
+                        docref_notice(vm, &bmsg!(b"Failed to escape field '", fld, b"' value"));
                         return false;
                     }
                     q.push(b'\'');
@@ -4571,10 +4615,7 @@ fn build_insert(
                 libpq::PQescapeIdentifier(conn, fld.as_ptr() as *const c_char, fld.len())
             };
             if p.is_null() {
-                docref_notice(
-                    vm,
-                    format!("Failed to escape field '{}'", String::from_utf8_lossy(fld)).as_bytes(),
-                );
+                docref_notice(vm, &bmsg!(b"Failed to escape field '", fld, b"'"));
                 return None;
             }
             q.extend_from_slice(&libpq::cstr(p));
@@ -4588,6 +4629,7 @@ fn build_insert(
     q.extend_from_slice(b") VALUES (");
     for (k, v) in values.iter() {
         let Key::Str(fld) = k else { continue };
+        let fld = fld.as_bytes();
         let v = v.deref();
         match &v {
             Zval::Str(s) => {
@@ -4604,14 +4646,7 @@ fn build_insert(
                         )
                     };
                     if err != 0 {
-                        docref_notice(
-                            vm,
-                            format!(
-                                "Failed to escape field '{}' value",
-                                String::from_utf8_lossy(fld.as_bytes())
-                            )
-                            .as_bytes(),
-                        );
+                        docref_notice(vm, &bmsg!(b"Failed to escape field '", fld, b"' value"));
                         return None;
                     }
                     q.push(b'\'');
@@ -4922,10 +4957,7 @@ pub fn pg_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if status == libpq::PGRES_TUPLES_OK {
         out = result_to_array(res, result_type);
     } else {
-        docref_notice(
-            vm,
-            format!("Failed to execute '{}'", String::from_utf8_lossy(&q)).as_bytes(),
-        );
+        docref_notice(vm, &bmsg!(b"Failed to execute '", q.as_slice(), b"'"));
     }
     if !res.is_null() {
         unsafe { libpq::PQclear(res) };

@@ -141,6 +141,17 @@ impl Vm {
     pub fn warn(&mut self, msg: impl AsRef<str>) {
         self.error(E::WARNING, msg)
     }
+    /// `zend_error` with a message that is not valid UTF-8 (a filename or
+    /// table name echoed back from the caller).
+    pub fn error_bytes(&mut self, level: i64, msg: &[u8]) {
+        let (file, line) = self.current_location();
+        let file = if file.as_bytes() == b"[no active file]" {
+            ZStr::from("Unknown")
+        } else {
+            file
+        };
+        self.error_at_bytes(level, msg, file, line);
+    }
     pub fn notice(&mut self, msg: impl AsRef<str>) {
         self.error(E::NOTICE, msg)
     }
@@ -485,6 +496,14 @@ impl Vm {
     }
     pub fn value_error(&mut self, msg: impl AsRef<str>) {
         self.throw_error("ValueError", msg)
+    }
+    /// `zend_type_error` for a message that is not valid UTF-8.
+    pub fn type_error_bytes(&mut self, msg: &[u8]) {
+        self.throw_error_bytes("TypeError", msg)
+    }
+    /// `zend_value_error` for a message that is not valid UTF-8.
+    pub fn value_error_bytes(&mut self, msg: &[u8]) {
+        self.throw_error_bytes("ValueError", msg)
     }
     pub fn plain_error(&mut self, msg: impl AsRef<str>) {
         self.throw_error("Error", msg)

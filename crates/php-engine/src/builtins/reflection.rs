@@ -5625,6 +5625,8 @@ static DEP_RELS: &[(&str, &str, &str)] = &[
     ("SPL", "json", "Required"),
     ("mbstring", "pcre", "Required"),
     ("session", "spl", "Optional"),
+    // ext/pgsql's module_deps asks for pcre
+    ("pgsql", "pcre", "Required"),
 ];
 /// `(ini directive, module)` in `EG(ini_directives)` order.
 static INI_MODULES: &[(&str, &str)] = &[
