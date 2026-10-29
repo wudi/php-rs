@@ -340,6 +340,10 @@ pub struct Vm {
     pub error_reporting: i64,
     /// stack of (handler, mask)
     pub error_handlers: Vec<(Zval, i64)>,
+    /// `EG(user_exception_handler)`: the handler in force, Undef when none
+    pub exception_handler: Zval,
+    /// `EG(user_exception_handlers)`: the handlers `set_exception_handler`
+    /// saved, newest last (an Undef entry is a saved "no handler")
     pub exception_handlers: Vec<Zval>,
     pub in_error_handler: u32,
     /// the next user call is `set_exception_handler`'s (a top-level frame)
@@ -506,6 +510,7 @@ impl Vm {
             server_request: None,
             error_reporting: E::ALL,
             error_handlers: Vec::new(),
+            exception_handler: Zval::Undef,
             exception_handlers: Vec::new(),
             in_error_handler: 0,
             exc_handler_call: false,

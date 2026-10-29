@@ -844,6 +844,54 @@ impl Vm {
         self.uncaught_exception_with(E::ERROR);
     }
 
+    /// Run the installed `set_exception_handler` callback for `ex`, if any.
+    /// Returns the exception still to report, or `None` when a handler
+    /// consumed it (`zend_user_exception_handler` + the recursion in
+    /// `zend_call_function`'s tail).
+    fn exception_handler_round(&mut self, mut ex: ZObj, severity: i64) -> Option<ZObj> {
+        if severity != E::ERROR {
+            return Some(ex);
+        }
+        loop {
+            // zend_is_unwind_exit: an exit skips the handler entirely
+            if ex.flags() & crate::object::oflags::GRACEFUL_EXIT != 0 {
+                return None;
+            }
+            if self.exception_handler.is_undef() {
+                return Some(ex);
+            }
+            let h = self.exception_handler.clone();
+            // the running handler is pushed and unset for the call, so a
+            // handler that installs its own keeps it (GH-13446)
+            self.exception_handlers.push(h.clone());
+            self.exception_handler = Zval::Undef;
+            // the handler runs from a fresh top-level frame, which the trace
+            // shows without a caller location
+            self.exc_handler_call = true;
+            let _ = self.call_value(&h, vec![Zval::Obj(ex.clone())]);
+            self.exc_handler_call = false;
+            match self.exception.take() {
+                None => {
+                    // Zend's restore step: the saved handler comes back only
+                    // when the call left no handler installed
+                    if self.exception_handler.is_undef() {
+                        self.exception_handler =
+                            self.exception_handlers.pop().unwrap_or(Zval::Undef);
+                    }
+                    return None;
+                }
+                Some(next) if self.exception_handler.is_undef() => {
+                    // the handler threw without installing a replacement; the
+                    // recursion finds no handler and reports it right away
+                    // (zend_throw_exception_internal's !execute_data branch)
+                    return Some(next);
+                }
+                // a replacement was installed: it takes the handler's exception
+                Some(next) => ex = next,
+            }
+        }
+    }
+
     /// `zend_exception_error` / user exception handler.
     pub fn uncaught_exception_with(&mut self, severity: i64) {
         let Some(ex) = self.exception.take() else {
@@ -852,28 +900,15 @@ impl Vm {
         if self.exiting && self.bailout {
             return;
         }
-        // set_exception_handler
-        if severity == E::ERROR {
-            if let Some(h) = self.exception_handlers.last().cloned() {
-                if !h.is_null() {
-                    self.exception_handlers.pop();
-                    // `zend_user_exception_handler` calls the handler from a
-                    // fresh top-level frame, which the trace shows without a
-                    // caller location
-                    self.exc_handler_call = true;
-                    let _ = self.call_value(&h, vec![Zval::Obj(ex.clone())]);
-                    self.exc_handler_call = false;
-                    self.exception_handlers.push(h);
-                    if self.exception.is_some() {
-                        // exception thrown in the handler: report it instead
-                        self.exception_handlers.clear();
-                        self.uncaught_exception_with(E::ERROR);
-                    }
-                    self.exit_status = 255;
-                    return;
-                }
-            }
-        }
+        // set_exception_handler: `zend_user_exception_handler` (zend.c:1944),
+        // with the recursion its callee performs. The running handler is
+        // pushed and unset for the call, so one a handler installs itself
+        // stays current (GH-13446). An exception the handler throws is handed
+        // to that newly installed handler, or reported uncaught when none is
+        // left (GH-10695); it is never chained onto the original.
+        let Some(ex) = self.exception_handler_round(ex, severity) else {
+            return;
+        };
         let ce = ex.ce().clone();
         let is_parse = ce.name.eq_ignore_ascii_case(b"ParseError");
         let is_compile = ce.name.eq_ignore_ascii_case(b"CompileError");

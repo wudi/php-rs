@@ -74,18 +74,23 @@ fn set_exception_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         ));
         return Zval::Null;
     }
-    let old = vm.exception_handlers.last().cloned().unwrap_or(Zval::Null);
-    vm.exception_handlers.push(cb);
-    old
+    // the current handler is returned and saved on the stack either way
+    let old = vm.exception_handler.clone();
+    vm.exception_handlers.push(old.clone());
+    vm.exception_handler = if cb.is_null() { Zval::Undef } else { cb };
+    if old.is_undef() { Zval::Null } else { old }
 }
 
 fn restore_exception_handler(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    vm.exception_handlers.pop();
+    vm.exception_handler = vm.exception_handlers.pop().unwrap_or(Zval::Undef);
     Zval::Bool(true)
 }
 
 fn get_exception_handler(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    vm.exception_handlers.last().cloned().unwrap_or(Zval::Null)
+    match &vm.exception_handler {
+        Zval::Undef => Zval::Null,
+        h => h.clone(),
+    }
 }
 
 fn trigger_error(vm: &mut Vm, a: &mut [Zval]) -> Zval {
