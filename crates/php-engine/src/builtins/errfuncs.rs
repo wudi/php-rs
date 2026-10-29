@@ -483,6 +483,13 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("assert.callback", ""),
     ("assert.exception", "1"),
     ("assert.warning", "1"),
+    ("mail.add_x_header", "0"),
+    ("mail.cr_lf_mode", "crlf"),
+    ("mail.force_extra_parameters", ""),
+    ("mail.log", ""),
+    ("mail.mixed_lf_and_crlf", "0"),
+    ("sendmail_from", ""),
+    ("sendmail_path", "/usr/sbin/sendmail -t -i"),
     ("max_execution_time", "0"),
     ("hard_timeout", "2"),
     ("default_charset", "UTF-8"),
@@ -1561,6 +1568,20 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             }
         }
         // OnUpdateActiveBool / OnUpdateBailBool / OnUpdateWarningBool /
+        // OnUpdateMailCrLfMode (main.c:752): PHP_INI_SYSTEM|PERDIR, so only
+        // the ini file and -d reach it; another value is refused
+        b"mail.cr_lf_mode" => {
+            if !startup {
+                return Zval::Bool(false);
+            }
+            if !vs.is_empty() && !matches!(vs.as_bytes(), b"crlf" | b"lf" | b"mixed" | b"os") {
+                vm.warn(format!(
+                    "Invalid value \"{}\" for mail.cr_lf_mode. Must be one of: \"crlf\", \"lf\", \"mixed\", \"os\"",
+                    vs.to_string_lossy()
+                ));
+                return Zval::Bool(false);
+            }
+        }
         // OnUpdateExceptionBool (assert.c): the deprecated value is the
         // non-default one, and assert_options() passes its own stage so only
         // the ini entry reports

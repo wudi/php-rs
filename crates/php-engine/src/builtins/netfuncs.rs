@@ -247,6 +247,12 @@ fn syslog_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+/// `php_mail_log_to_syslog`: LOG_NOTICE through the same filter as syslog().
+pub(crate) fn syslog_log_notice(vm: &mut Vm, msg: &str) {
+    let mut a = [Zval::Long(libc::LOG_NOTICE as i64), Zval::from(msg)];
+    let _ = syslog_fn(vm, &mut a);
+}
+
 /// An ini entry's string value, falling back to the registered default.
 fn ini_get_str(vm: &Vm, name: &str) -> String {
     match vm.ini.get(name.as_bytes()) {

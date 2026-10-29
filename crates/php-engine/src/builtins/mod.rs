@@ -39,6 +39,7 @@ pub mod json;
 pub mod lazy;
 pub mod libpq;
 pub mod locale;
+pub mod mail;
 pub mod math;
 pub mod mb_tables;
 pub mod mbregex;
@@ -402,6 +403,7 @@ pub fn register(vm: &mut Vm) {
         context::FUNCS,
         streams::FUNCS,
         netfuncs::FUNCS,
+        mail::FUNCS,
         sockets::FUNCS,
         sockext::FUNCS,
         csv::FUNCS,
