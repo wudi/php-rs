@@ -1042,6 +1042,17 @@ impl StmtState {
         self.err.borrow_mut().set(code, &state, &msg);
     }
 
+    /// The statement's failure is also visible on its connection
+    /// (`$link->error` after a failed `$stmt->execute()`).
+    pub fn copy_err_to_conn(&self) {
+        let (code, state, msg) = self.err_tuple();
+        if code != 0 {
+            if let Some(c) = self.conn.borrow().as_ref() {
+                c.err.borrow_mut().set(code, &state, &msg);
+            }
+        }
+    }
+
     /// `mysql_stmt_field_count` as the class property reports it.
     pub fn field_count_now(&self) -> usize {
         if self.field_count.get() != 0 {
@@ -3355,10 +3366,12 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
         };
         if rc != 0 {
             s.refresh_err();
+            s.copy_err_to_conn();
             return false;
         }
     } else if unsafe { ffi::mysql_stmt_execute(h) } != 0 {
         s.refresh_err();
+        s.copy_err_to_conn();
         return false;
     }
     *s.long_data.borrow_mut() = vec![Vec::new(); owned.len()];
@@ -3681,11 +3694,13 @@ fn mysqli_stmt_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         unsafe { ffi::mysql_stmt_close(h) };
         s.stmt.set(std::ptr::null_mut());
     }
+    // the object keeps its state so later calls report "already closed"
+    // (`MYSQLI_STATUS_UNKNOWN` with a cleared `ptr`), not "uninitialized"
     s.status.set(Status::Unknown);
     *s.bind_result.borrow_mut() = None;
     *s.params.borrow_mut() = None;
     *s.rows.borrow_mut() = None;
-    *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Empty));
+    let _ = o;
     Zval::Bool(true)
 }
 
@@ -3725,6 +3740,8 @@ fn mysqli_stmt_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let sql = vm.zval_to_bytes_silent(&arg(args, begin));
     let h = s.h();
+    // a successful prepare clears the statement's error info
+    s.clear_err();
     if unsafe { ffi::mysql_stmt_prepare(h, sql.as_ptr() as *const c_char, sql.len() as c_ulong) }
         != 0
     {
