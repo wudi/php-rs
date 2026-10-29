@@ -590,12 +590,27 @@ fn get_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn get_parent_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let ce = if !has_arg(args, 0) {
+        vm.deprecated("Calling get_parent_class() without arguments is deprecated");
         caller_scope(vm)
     } else {
         match arg(args, 0) {
             Zval::Obj(o) => Some(o.ce().clone()),
-            Zval::Str(s) => vm.find_class(&s),
-            _ => None,
+            Zval::Str(s) => match vm.find_class(&s) {
+                Some(c) => Some(c),
+                None => {
+                    vm.type_error(
+                        "get_parent_class(): Argument #1 ($object_or_class) must be an object or a valid class name, string given",
+                    );
+                    return Zval::Null;
+                }
+            },
+            other => {
+                vm.type_error(format!(
+                    "get_parent_class(): Argument #1 ($object_or_class) must be an object or a valid class name, {} given",
+                    other.value_name()
+                ));
+                return Zval::Null;
+            }
         }
     };
     match ce.and_then(|c| c.parent.clone()) {
@@ -730,14 +745,16 @@ fn get_class_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn get_class_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let ce = match arg(args, 0) {
+    // Z_PARAM_OBJ_OR_CLASS_NAME: the message names the given value's type
+    let given = arg(args, 0);
+    let ce = match &given {
         Zval::Obj(o) => o.ce().clone(),
-        Zval::Str(s) => match vm.find_class(&s) {
+        Zval::Str(s) => match vm.find_class(s) {
             Some(c) => c,
             None => {
-                vm.type_error(format!(
-                    "get_class_methods(): Argument #1 ($object_or_class) must be an object or a valid class name, string given"
-                ));
+                vm.type_error(
+                    "get_class_methods(): Argument #1 ($object_or_class) must be an object or a valid class name, string given",
+                );
                 return Zval::Null;
             }
         },
@@ -784,8 +801,13 @@ fn method_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
-    if ce.methods.contains_key(m.as_slice()) {
-        return Zval::Bool(true);
+    if let Some(f) = ce.methods.get(m.as_slice()) {
+        // a private method of an ancestor is a "shadow" for a class-name
+        // lookup, but an object lookup ignores visibility
+        use crate::func::acc;
+        let private = f.flags & acc::PRIVATE != 0;
+        let own = f.scope == Some(ce.id);
+        return Zval::Bool(matches!(arg(args, 0), Zval::Obj(_)) || !private || own);
     }
     if let Zval::Obj(o) = arg(args, 0) {
         if o.ce().lcname.as_bytes() == b"closure" && m == b"__invoke" {

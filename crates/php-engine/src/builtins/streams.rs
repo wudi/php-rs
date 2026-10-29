@@ -1683,8 +1683,11 @@ pub(crate) fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 pub(crate) fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    // PHP_Z_PARAM_STREAM: anything that is not a resource fails ZPP itself
+    // with the generic message; a wrong resource is "not an open stream"
     let Zval::Resource(r) = &v else {
-        vm.arg_type_error(1, "must be an open stream resource");
+        let m = format!("must be of type resource, {} given", v.value_name());
+        vm.arg_type_error(1, &m);
         return Zval::Bool(false);
     };
     // userspace.c:569: a wrapper method that closes its own stream only warns;

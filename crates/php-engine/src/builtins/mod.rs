@@ -488,6 +488,10 @@ pub fn zpp_arg_override(
         2 | 3 if eq(b"strtr") => mask::STRING,
         // only its own strict check may report the type
         1 | 2 if eq(b"hash_equals") => mask::MIXED,
+        // Z_PARAM_OBJ_OR_CLASS_NAME (zend_API.h:2615) rejects int/float/bool
+        // with its own message ("an object or a valid class name"); the stub's
+        // object|string would coerce an int and report "string given"
+        1 if eq(b"get_class_methods") || eq(b"get_parent_class") => mask::MIXED,
         // Z_PARAM_NUMBER (math.c:1354): an int stays an int, and the message
         // names "int|float"
         1 if eq(b"number_format") => mask::LONG | mask::DOUBLE,
