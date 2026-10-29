@@ -232,6 +232,50 @@ emit them as a `(state, token) -> expected tokens` table the parser consults on
 error. That also fixes the ~19 `Zend/tests` parser-error-lookahead tests listed in
 P0 above.
 
+## Whole-corpus baseline (2026-10-30)
+
+The full php-src corpus, measured on master `b11af92` with
+
+```bash
+REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 6 -t 30 \
+    -o failures.txt /Users/eagle/Sourcecode/php-src     # 26 min
+```
+
+is **22,424 tests: 13,112 passed / 5,111 failed / 3,091 skipped / 1,110 stale**.
+
+Of the 5,111 failures, **the overwhelming majority are extensions we do not
+implement at all** — a missing extension is a failure, not a skip, because the
+reference has it:
+
+| suite | failures | note |
+|---|---|---|
+| `ext/dom` + `ext/simplexml` + `ext/xmlreader` + `ext/xmlwriter` + `ext/xsl` | 1,138 | all one prerequisite: the libxml2 tree layer (P0.5) |
+| `ext/soap` | 584 | needs the same tree layer + WSDL |
+| `ext/intl` | 444 | ICU 78 |
+| `ext/phar` | 404 | needs the stream-wrapper registry (P0.6) |
+| `ext/mysqli` | 342 | **in flight** |
+| `ext/ffi`, `ext/ldap`, `ext/ftp`, `ext/tidy`, `ext/dba` | 303 | P2, one dylib each |
+| `sapi/fpm`, `sapi/phpdbg`, `sapi/cgi` | ~240 | different SAPIs; out of scope by construction |
+
+**The 639 failures inside extensions we DO implement** are the real bug list,
+in priority order:
+
+| suite | failures |
+|---|---|
+| `ext/standard` | 285 |
+| `ext/openssl` | 86 |
+| `ext/curl` | 72 |
+| `ext/tokenizer` | 52 |
+| `ext/session` | 41 |
+| `ext/spl` | 14 |
+| `ext/ctype` | 13 |
+| `ext/date` | 12 |
+| `ext/sockets`, `ext/reflection`, `ext/mbstring` | 10 each |
+| `ext/hash` 8, `ext/pcntl` 5, `ext/iconv` 5, `ext/sodium` 4, `ext/posix` 3, `ext/pcre` 3, `ext/random` 2, `ext/zip`/`sqlite3`/`gettext`/`filter` 1 each |
+
+Plus **1,039 in `Zend/tests`** — the core language, where every fix also lifts
+the rest of the corpus. That is the highest-leverage number on this page.
+
 ## P1 — extensions whose library is installed and whose oracle runs locally
 
 Ordered by tests-per-unit-of-new-risk. "Pattern" means we have already done exactly this
