@@ -409,32 +409,29 @@ fn oid_from_zval(vm: &mut Vm, v: &Zval) -> Result<c_uint, ()> {
     }
 }
 
-/// `is_valid_oid_string`: `strtoul` over the whole string.
+/// `is_valid_oid_string`: `strtoul` over the whole string. C's `strtoul("")`
+/// leaves `end_ptr` at the start, which *equals* `ZSTR_VAL(oid) + 0`, so the
+/// empty string is a valid OID of 0.
 fn parse_oid_string(s: &[u8]) -> Option<c_uint> {
-    if s.is_empty() {
-        // `strtoul("")` leaves end_ptr at the start, so the check fails
-        return None;
-    }
     let mut i = 0;
     while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
         i += 1;
     }
+    // `strtoul` accepts a sign and negates the unsigned magnitude, so "-1"
+    // becomes 4294967295; the C code's `<= InvalidOid` check cannot catch it
     let neg = s.get(i) == Some(&b'-');
     if neg || s.get(i) == Some(&b'+') {
         i += 1;
     }
-    if neg || i >= s.len() {
-        return None;
-    }
     let mut v: u64 = 0;
-    let start = i;
     while i < s.len() && s[i].is_ascii_digit() {
         v = v.saturating_mul(10).saturating_add((s[i] - b'0') as u64);
         i += 1;
     }
-    if i == start || i != s.len() {
+    if i != s.len() {
         return None;
     }
+    let v = if neg { v.wrapping_neg() } else { v };
     // strtoul saturates at ULONG_MAX; Oid is 32 bits, so the cast truncates
     Some(v as c_uint)
 }
@@ -1389,7 +1386,10 @@ pub fn pg_set_error_verbosity(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         (sh.conn(), 0)
     };
     let verbosity = crate::vm::ops::to_long(&arg(args, value_at)) as c_int;
-    if verbosity != 0 && verbosity & !0b1111 == 0 {
+    // pgsql.c: `verbosity & (PQERRORS_TERSE|PQERRORS_DEFAULT|PQERRORS_VERBOSE|PQERRORS_SQLSTATE)`
+    // is a bitwise OR of 0|1|2|3, so any non-zero value with a low bit passes
+    let mask = 0 | 1 | 2 | 3;
+    if verbosity & mask != 0 {
         Zval::Long(unsafe { libpq::PQsetErrorVerbosity(conn, verbosity) } as i64)
     } else {
         Zval::Bool(false)
@@ -1401,7 +1401,11 @@ pub fn pg_set_error_context_visibility(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let visibility = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
-    if visibility == 0 || visibility & !0b11 == 0 {
+    // pgsql.c: `visibility == PQSHOW_CONTEXT_NEVER || visibility &
+    // (PQSHOW_CONTEXT_ERRORS|PQSHOW_CONTEXT_ALWAYS)` -- an OR of 1|2, so any
+    // value with bit 0 or bit 1 set passes
+    let mask = 1 | 2;
+    if visibility == 0 || visibility & mask != 0 {
         Zval::Long(unsafe { libpq::PQsetErrorContextVisibility(conn, visibility) } as i64)
     } else {
         vm.arg_value_error(
@@ -2477,9 +2481,24 @@ pub fn pg_result_memory_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn conn_and_value_optional(vm: &mut Vm, args: &[Zval]) -> Option<(Option<*mut PGconn>, usize)> {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs >= 2 {
+        // `Z_PARAM_OBJECT_OF_CLASS(pgsql_link, pgsql_link_ce)`: a non-object
+        // first argument is a TypeError, even with no connection open
+        let v = arg(args, 0).deref();
+        if !matches!(&v, Zval::Obj(_)) {
+            vm.arg_type_error(
+                1,
+                &format!(
+                    "must be of type PgSql\\Connection, {} given",
+                    v.value_name()
+                ),
+            );
+            return None;
+        }
         let (conn, _) = conn_arg(vm, args, 0).ok()?;
         Some((Some(conn), 1))
     } else {
+        // the one-argument form falls back to the default link, and with none
+        // open libpq's connection-free escaper runs (after the deprecation)
         let l = fetch_default_link(vm);
         let conn = match l {
             Some(o) => Some(link_of(&o)?.conn()),
@@ -3223,68 +3242,145 @@ pub fn pg_lo_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     oid_value(created)
 }
 
+/// One accepted `zend_parse_parameters_ex(..., QUIET, spec, ...)` attempt for
+/// the large-object overloads: the connection (if the spec names one) and the
+/// coerced OID or string payload.
+enum LoSpec {
+    /// `"l"` / `"Ol"` bound an integer; a non-positive one is rejected later
+    Long(i64),
+    /// `"S"` / `"OS"` bound a string, to be parsed by `is_valid_oid_string`
+    Str(Vec<u8>),
+}
+
+/// `zend_parse_parameters_ex(ZEND_PARSE_PARAMS_QUIET, ...)` for an `"O?"`
+/// spec: does argument 0 bind as a `PgSql\Connection`? Returns the handle and
+/// the index the payload starts at.
+fn lo_try_conn(vm: &mut Vm, args: &[Zval], n: usize) -> Option<(ZObj, usize)> {
+    if n != 2 {
+        return None;
+    }
+    let v = arg(args, 0).deref();
+    match &v {
+        Zval::Obj(o)
+            if o.ce()
+                .name
+                .as_bytes()
+                .eq_ignore_ascii_case(b"pgsql\\connection") =>
+        {
+            Some((o.clone(), 1))
+        }
+        _ => {
+            let _ = vm;
+            None
+        }
+    }
+}
+
+/// `zend_parse_parameters_ex(QUIET, "l")`: bind argument `at` as a long,
+/// applying ZPP's coercions (and their deprecations) without throwing.
+fn lo_try_long(vm: &mut Vm, args: &[Zval], at: usize) -> Option<i64> {
+    let v = arg(args, at).deref();
+    match &v {
+        Zval::Long(l) => Some(*l),
+        // null binds this spec too, but the *string* spec is tried first for
+        // a one-argument call, so the caller decides which deprecation wins
+        Zval::Null => None,
+        Zval::Double(d) => {
+            if d.fract() != 0.0 {
+                let shown = vm
+                    .to_zstr(&Zval::Double(*d))
+                    .map(|s| String::from_utf8_lossy(s.as_bytes()).into_owned())
+                    .unwrap_or_default();
+                vm.deprecated(format!(
+                    "Implicit conversion from float {shown} to int loses precision"
+                ));
+            }
+            Some(*d as i64)
+        }
+        _ => None,
+    }
+}
+
+/// `zend_parse_parameters_ex(QUIET, "S")`: bind argument `at` as a string,
+/// applying the null-to-string deprecation. `S` (unlike `s`) converts numbers,
+/// so `pg_lo_unlink($conn, -1)` reaches `is_valid_oid_string("-1")`.
+fn lo_try_string(vm: &mut Vm, args: &[Zval], at: usize) -> Option<Vec<u8>> {
+    let v = arg(args, at).deref();
+    match &v {
+        Zval::Str(s) => Some(s.as_bytes().to_vec()),
+        Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null => {
+            if matches!(v, Zval::Null) {
+                let pname = vm
+                    .frames
+                    .last()
+                    .and_then(|fr| fr.func.arg_name(at + 1))
+                    .map(|p| format!(" (${})", p.to_string_lossy()))
+                    .unwrap_or_default();
+                let f = vm.current_function_name();
+                vm.deprecated(format!(
+                    "{f}(): Passing null to parameter #{}{pname} of type string is deprecated",
+                    at + 1
+                ));
+            }
+            Some(vm.zval_to_bytes_silent(&v))
+        }
+        _ => None,
+    }
+}
+
 pub fn pg_lo_unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let n = nargs(vm);
-    if n == 0 || n > 2 {
-        vm.throw_error(
-            "ArgumentCountError",
-            format!("Requires 1 or 2 arguments, {n} given"),
-        );
-        return Zval::Null;
-    }
-    // the C parser only accepts "OS"/"Ol"/"S"/"l": anything else is a count error
-    let mut explicit_conn = false;
-    let mut oid: Option<c_uint> = None;
-    let mut invalid_oid = false;
-    if n == 1 {
-        match arg(args, 0).deref() {
-            Zval::Str(s) => match parse_oid_string(s.as_bytes()) {
-                Some(o) => oid = Some(o),
-                None => invalid_oid = true,
-            },
-            Zval::Long(l) if l > 0 => oid = Some(l as c_uint),
-            Zval::Long(_) => invalid_oid = true,
-            _ => {}
-        }
-    } else {
-        let Some(o) = arg_conn(vm, &arg(args, 0), 1) else {
-            return Zval::Null;
-        };
-        let Ok((_, _)) = checked_conn(vm, &o) else {
-            return Zval::Null;
-        };
-        explicit_conn = true;
-        match arg(args, 1).deref() {
-            Zval::Str(s) => match parse_oid_string(s.as_bytes()) {
-                Some(o) => oid = Some(o),
-                None => invalid_oid = true,
-            },
-            Zval::Long(l) if l > 0 => oid = Some(l as c_uint),
-            Zval::Long(_) => invalid_oid = true,
-            _ => {}
+    // the C parser tries "OS", "Ol", "S", "l" quietly, in that order
+    let mut conn_obj: Option<ZObj> = None;
+    let mut spec: Option<LoSpec> = None;
+    if let Some((o, at)) = lo_try_conn(vm, args, n) {
+        if let Some(s) = lo_try_string(vm, args, at) {
+            conn_obj = Some(o);
+            spec = Some(LoSpec::Str(s));
+        } else if let Some(l) = lo_try_long(vm, args, at) {
+            conn_obj = Some(o);
+            spec = Some(LoSpec::Long(l));
         }
     }
-    let Some(oid) = oid else {
-        if invalid_oid {
-            vm.value_error("Invalid OID value passed");
-        } else {
-            count_error(vm, 1, 2, n);
+    if spec.is_none() {
+        if let Some(s) = lo_try_string(vm, args, 0) {
+            spec = Some(LoSpec::Str(s));
+        } else if let Some(l) = lo_try_long(vm, args, 0) {
+            spec = Some(LoSpec::Long(l));
         }
+    }
+    let Some(spec) = spec else {
+        count_error(vm, 1, 2, n);
         return Zval::Null;
     };
-    let conn = if explicit_conn {
-        match arg_conn(vm, &arg(args, 0), 1) {
-            Some(o) => match checked_conn(vm, &o) {
-                Ok((c, _)) => c,
-                Err(()) => return Zval::Null,
-            },
-            None => return Zval::Null,
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    let oid = match spec {
+        LoSpec::Str(s) => match parse_oid_string(&s) {
+            Some(o) => o,
+            None => {
+                vm.value_error("Invalid OID value passed");
+                return Zval::Null;
+            }
+        },
+        LoSpec::Long(l) => {
+            if l <= 0 {
+                vm.value_error("Invalid OID value passed");
+                return Zval::Null;
+            }
+            l as c_uint
         }
-    } else {
-        match default_link_checked(vm) {
+    };
+    let conn = match conn_obj {
+        Some(o) => match checked_conn(vm, &o) {
+            Ok((c, _)) => c,
+            Err(()) => return Zval::Null,
+        },
+        None => match default_link_checked(vm) {
             Some(sh) => sh.conn(),
             None => return Zval::Null,
-        }
+        },
     };
     if unsafe { libpq::lo_unlink(conn, oid) } == -1 {
         docref_warn(
@@ -3310,63 +3406,69 @@ pub fn pg_lo_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         count_error(vm, 1, 2, n);
         return Zval::Null;
     }
-    // the C parser tries "OSS", "OlS", "SS", "lS"; an accepted form with an
-    // unparsable OID reports the OID ValueError, anything else is a count error
-    let mut with_conn = false;
-    let mut oid: Option<c_uint> = None;
-    let mut invalid_oid = false;
-    if n == 2 {
-        match (arg(args, 0).deref(), arg(args, 1).deref()) {
-            (Zval::Str(s), Zval::Str(_)) => match parse_oid_string(s.as_bytes()) {
-                Some(o) => oid = Some(o),
-                None => invalid_oid = true,
-            },
-            (Zval::Long(l), Zval::Str(_)) if l > 0 => oid = Some(l as c_uint),
-            _ => {}
-        }
-    } else {
-        match (
-            arg(args, 0).deref(),
-            arg(args, 1).deref(),
-            arg(args, 2).deref(),
-        ) {
-            (Zval::Obj(_), Zval::Str(s), Zval::Str(_)) => {
-                with_conn = true;
-                match parse_oid_string(s.as_bytes()) {
-                    Some(o) => oid = Some(o),
-                    None => invalid_oid = true,
-                }
+    // the C parser tries "OSS", "OlS", "SS", "lS" quietly; the trailing "S"
+    // is the mode, so a non-string mode makes every spec fail
+    let mut conn_obj: Option<ZObj> = None;
+    let mut spec: Option<LoSpec> = None;
+    let mut mode_at = 1;
+    if let Some((o, at)) = lo_try_conn(vm, args, 2.min(n)) {
+        mode_at = at + 1;
+        if lo_try_string(vm, args, mode_at).is_some() {
+            if let Some(s) = lo_try_string(vm, args, at) {
+                conn_obj = Some(o);
+                spec = Some(LoSpec::Str(s));
+            } else if let Some(l) = lo_try_long(vm, args, at) {
+                conn_obj = Some(o);
+                spec = Some(LoSpec::Long(l));
             }
-            (Zval::Obj(_), Zval::Long(l), Zval::Str(_)) if l > 0 => {
-                with_conn = true;
-                oid = Some(l as c_uint);
-            }
-            _ => {}
         }
     }
-    let Some(oid) = oid else {
-        if invalid_oid {
-            vm.value_error("Invalid OID value passed");
-        } else {
-            count_error(vm, 1, 2, n);
+    if spec.is_none() {
+        let mode_at0 = if n == 3 { 2 } else { 1 };
+        if n >= 2 && lo_try_string(vm, args, mode_at0).is_some() {
+            if let Some(s) = lo_try_string(vm, args, 0) {
+                spec = Some(LoSpec::Str(s));
+                mode_at = mode_at0;
+            } else if let Some(l) = lo_try_long(vm, args, 0) {
+                spec = Some(LoSpec::Long(l));
+                mode_at = mode_at0;
+            }
         }
+    }
+    let Some(spec) = spec else {
+        count_error(vm, 1, 2, n);
         return Zval::Null;
     };
-    let conn = if with_conn {
-        let Some(o) = arg_conn(vm, &arg(args, 0), 1) else {
-            return Zval::Null;
-        };
-        let Ok((conn, _)) = checked_conn(vm, &o) else {
-            return Zval::Null;
-        };
-        conn
-    } else {
-        match default_link_checked(vm) {
-            Some(sh) => sh.conn(),
-            None => return Zval::Null,
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    let oid = match spec {
+        LoSpec::Str(s) => match parse_oid_string(&s) {
+            Some(o) => o,
+            None => {
+                vm.value_error("Invalid OID value passed");
+                return Zval::Null;
+            }
+        },
+        LoSpec::Long(l) => {
+            if l <= 0 {
+                vm.value_error("Invalid OID value passed");
+                return Zval::Null;
+            }
+            l as c_uint
         }
     };
-    let mode = vm.zval_to_bytes_silent(&arg(args, if with_conn { 2 } else { 1 }));
+    let conn = match &conn_obj {
+        Some(o) => match checked_conn(vm, o) {
+            Ok((c, _)) => c,
+            Err(()) => return Zval::Null,
+        },
+        None => match default_link_checked(vm) {
+            Some(sh) => sh.conn(),
+            None => return Zval::Null,
+        },
+    };
+    let mode = vm.zval_to_bytes_silent(&arg(args, mode_at));
     let (pgsql_mode, create) = match mode.as_slice() {
         b"r" => (libpq::INV_READ, false),
         b"w" => (libpq::INV_WRITE, true),
@@ -3545,32 +3647,53 @@ pub fn pg_lo_truncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 pub fn pg_lo_import(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let n = nargs(vm);
-    // the C parser accepts "OP|z" or "P|z" only
-    let (conn, file_at, oid_at) = if n >= 2 && matches!(arg(args, 0).deref(), Zval::Obj(_)) {
-        let Some(o) = arg_conn(vm, &arg(args, 0), 1) else {
-            return Zval::Null;
-        };
-        let Ok((conn, _)) = checked_conn(vm, &o) else {
-            return Zval::Null;
-        };
-        (conn, 1, if n >= 3 { Some(2) } else { None })
-    } else if n >= 1 && matches!(arg(args, 0).deref(), Zval::Str(_)) {
-        match default_link_checked(vm) {
-            Some(sh) => (sh.conn(), 0, if n >= 2 { Some(1) } else { None }),
-            None => return Zval::Null,
+    // the C parser accepts "OP|z" or "P|z" quietly; `P` is a path, so a null
+    // gets the string deprecation and scalars coerce
+    let mut conn_obj: Option<ZObj> = None;
+    let mut file_at = 0;
+    let mut matched = false;
+    if n >= 2 {
+        if let Some((o, at)) = lo_try_conn(vm, args, 2) {
+            if lo_try_string(vm, args, at).is_some() {
+                conn_obj = Some(o);
+                file_at = at;
+                matched = true;
+            }
         }
-    } else {
+    }
+    if !matched && n >= 1 && lo_try_string(vm, args, 0).is_some() {
+        matched = true;
+    }
+    if !matched {
         vm.throw_error(
             "ArgumentCountError",
             "Wrong parameter count for pg_lo_import()",
         );
         return Zval::Null;
+    }
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    let oid_at = if n > file_at + 1 {
+        Some(file_at + 1)
+    } else {
+        None
     };
     let filename = vm.zval_to_bytes_silent(&arg(args, file_at));
     if filename.contains(&0) {
         vm.arg_value_error(file_at + 1, "must not contain any null bytes");
         return Zval::Null;
     }
+    let conn = match &conn_obj {
+        Some(o) => match checked_conn(vm, o) {
+            Ok((c, _)) => c,
+            Err(()) => return Zval::Null,
+        },
+        None => match default_link_checked(vm) {
+            Some(sh) => sh.conn(),
+            None => return Zval::Null,
+        },
+    };
     let cf = libpq::cstring(&filename);
     let oid = match oid_at {
         Some(at) => {
@@ -4047,7 +4170,7 @@ fn convert_match(vm: &mut Vm, s: &[u8], index: usize) -> bool {
 /// One `PGSQL_CONV_CHECK_IGNORE` outcome. A SQL NULL is the four-byte string
 /// `"NULL"`, which `build_assignment_string` turns into `IS NULL`.
 enum Conv {
-    Value(Vec<u8>),
+    Value(Zval),
     Skip,
     Fail,
 }
@@ -4107,9 +4230,9 @@ fn convert_values(
             data_type_of(&type_name)
         };
         // the four copy-paste `PGSQL_CONV_CHECK_IGNORE` outcomes
-        let check_ignore = |vm: &mut Vm, new_val: Option<Vec<u8>>| -> Conv {
+        let check_ignore = |vm: &mut Vm, new_val: Option<Zval>| -> Conv {
             let Some(v) = new_val else { return Conv::Fail };
-            if v != b"NULL" {
+            if !matches!(&v, Zval::Str(s) if s.as_bytes() == b"NULL") {
                 return Conv::Value(v);
             }
             if opt & CONV_IGNORE_DEFAULT == 0 && has_default {
@@ -4121,7 +4244,7 @@ fn convert_values(
                 );
                 Conv::Fail
             } else {
-                Conv::Value(b"NULL".to_vec())
+                Conv::Value(Zval::Str(ZStr::from("NULL")))
             }
         };
         let func = vm.current_function_name();
@@ -4161,23 +4284,23 @@ fn convert_values(
         let mut escape_failed = false;
         let conv = match dt {
             DataType::Bool => {
-                let mut nv: Option<Vec<u8>> = None;
+                let mut nv: Option<Zval> = None;
                 let mut bad = false;
                 match &val {
                     Zval::Str(s) => {
                         let s = s.as_bytes();
                         if s.is_empty() {
-                            nv = Some(b"NULL".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("NULL")));
                         } else if matches!(
                             s,
                             b"t" | b"T" | b"y" | b"Y" | b"true" | b"True" | b"yes" | b"Yes" | b"1"
                         ) {
-                            nv = Some(b"'t'".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("'t'")));
                         } else if matches!(
                             s,
                             b"f" | b"F" | b"n" | b"N" | b"false" | b"False" | b"no" | b"No" | b"0"
                         ) {
-                            nv = Some(b"'f'".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("'f'")));
                         } else {
                             vm.value_error_bytes(&bmsg!(
                                 func,
@@ -4191,10 +4314,12 @@ fn convert_values(
                         }
                     }
                     Zval::Long(l) => {
-                        nv = Some(if *l != 0 { b"'t'" } else { b"'f'" }.to_vec());
+                        nv = Some(Zval::Str(ZStr::from(if *l != 0 { "'t'" } else { "'f'" })));
                     }
-                    Zval::Bool(b) => nv = Some(if *b { b"'t'" } else { b"'f'" }.to_vec()),
-                    Zval::Null => nv = Some(b"NULL".to_vec()),
+                    Zval::Bool(b) => {
+                        nv = Some(Zval::Str(ZStr::from(if *b { "'t'" } else { "'f'" })))
+                    }
+                    Zval::Null => nv = Some(Zval::Str(ZStr::from("NULL"))),
                     _ => bad = true,
                 }
                 if bad {
@@ -4204,22 +4329,22 @@ fn convert_values(
                 }
             }
             DataType::Oid | DataType::Int => {
-                let mut nv: Option<Vec<u8>> = None;
+                let mut nv: Option<Zval> = None;
                 let mut bad = false;
                 match &val {
                     Zval::Str(s) => {
                         let s = s.as_bytes();
                         if s.is_empty() {
-                            nv = Some(b"NULL".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("NULL")));
                         } else if convert_match(vm, s, 0) {
-                            nv = Some(s.to_vec());
+                            nv = Some(Zval::Str(ZStr::new(s.to_vec())));
                         } else {
                             bad = true;
                         }
                     }
-                    Zval::Double(d) => nv = Some((*d as i64).to_string().into_bytes()),
-                    Zval::Long(l) => nv = Some(l.to_string().into_bytes()),
-                    Zval::Null => nv = Some(b"NULL".to_vec()),
+                    Zval::Double(d) => nv = Some(Zval::Long(*d as i64)),
+                    Zval::Long(l) => nv = Some(Zval::Long(*l)),
+                    Zval::Null => nv = Some(Zval::Str(ZStr::from("NULL"))),
                     _ => bad = true,
                 }
                 if bad {
@@ -4229,24 +4354,24 @@ fn convert_values(
                 }
             }
             DataType::Float | DataType::Money => {
-                let mut nv: Option<Vec<u8>> = None;
+                let mut nv: Option<Zval> = None;
                 let mut bad = false;
                 match &val {
                     Zval::Str(s) => {
                         let s = s.as_bytes();
                         if s.is_empty() {
-                            nv = Some(b"NULL".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("NULL")));
                         } else if convert_match(vm, s, 1) {
-                            nv = Some(s.to_vec());
+                            nv = Some(Zval::Str(ZStr::new(s.to_vec())));
                         } else if convert_match(vm, s, 2) {
-                            nv = Some(add_quotes(s));
+                            nv = Some(Zval::Str(ZStr::new(add_quotes(s))));
                         } else {
                             bad = true;
                         }
                     }
-                    Zval::Long(l) => nv = Some(l.to_string().into_bytes()),
-                    Zval::Double(d) => nv = Some(format_double(*d).into_bytes()),
-                    Zval::Null => nv = Some(b"NULL".to_vec()),
+                    Zval::Long(l) => nv = Some(Zval::Long(*l)),
+                    Zval::Double(d) => nv = Some(Zval::Double(*d)),
+                    Zval::Null => nv = Some(Zval::Str(ZStr::from("NULL"))),
                     _ => bad = true,
                 }
                 if bad {
@@ -4256,16 +4381,16 @@ fn convert_values(
                 }
             }
             DataType::Text | DataType::Bit | DataType::Line | DataType::Unknown => {
-                let mut nv: Option<Vec<u8>> = None;
+                let mut nv: Option<Zval> = None;
                 let mut bad = false;
                 match &val {
                     Zval::Str(s) => {
                         let s = s.as_bytes();
                         if s.is_empty() {
                             if opt & CONV_FORCE_NULL != 0 {
-                                nv = Some(b"NULL".to_vec());
+                                nv = Some(Zval::Str(ZStr::from("NULL")));
                             } else {
-                                nv = Some(b"''".to_vec());
+                                nv = Some(Zval::Str(ZStr::from("''")));
                             }
                         } else {
                             let mut buf = vec![0u8; s.len() * 2 + 1];
@@ -4294,20 +4419,16 @@ fn convert_values(
                                 bad = true;
                             } else {
                                 buf.truncate(n);
-                                nv = Some(add_quotes(&buf));
+                                nv = Some(Zval::Str(ZStr::new(add_quotes(&buf))));
                             }
                         }
                     }
-                    Zval::Long(l) => nv = Some(l.to_string().into_bytes()),
+                    Zval::Long(l) => nv = Some(Zval::Long(*l)),
                     Zval::Double(d) => {
-                        nv = Some(
-                            vm.to_zstr(&Zval::Double(*d))
-                                .unwrap_or_default()
-                                .as_bytes()
-                                .to_vec(),
-                        )
+                        // `convert_to_string`: PHP's precision-14 formatting
+                        nv = Some(Zval::Str(vm.to_zstr(&Zval::Double(*d)).unwrap_or_default()))
                     }
-                    Zval::Null => nv = Some(b"NULL".to_vec()),
+                    Zval::Null => nv = Some(Zval::Str(ZStr::from("NULL"))),
                     _ => bad = true,
                 }
                 if bad {
@@ -4317,21 +4438,21 @@ fn convert_values(
                 }
             }
             DataType::UnixTime => {
-                let mut nv: Option<Vec<u8>> = None;
+                let mut nv: Option<Zval> = None;
                 let mut bad = false;
                 match &val {
                     Zval::Str(s) => {
                         if s.is_empty() {
-                            nv = Some(b"NULL".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("NULL")));
                         } else if convert_match(vm, s.as_bytes(), 3) {
-                            nv = Some(s.as_bytes().to_vec());
+                            nv = Some(Zval::Str(s.clone()));
                         } else {
                             bad = true;
                         }
                     }
-                    Zval::Double(d) => nv = Some((*d as i64).to_string().into_bytes()),
-                    Zval::Long(l) => nv = Some(l.to_string().into_bytes()),
-                    Zval::Null => nv = Some(b"NULL".to_vec()),
+                    Zval::Double(d) => nv = Some(Zval::Long(*d as i64)),
+                    Zval::Long(l) => nv = Some(Zval::Long(*l)),
+                    Zval::Null => nv = Some(Zval::Str(ZStr::from("NULL"))),
                     _ => bad = true,
                 }
                 if bad {
@@ -4341,15 +4462,15 @@ fn convert_values(
                 }
             }
             DataType::Cidr | DataType::Inet => {
-                let mut nv: Option<Vec<u8>> = None;
+                let mut nv: Option<Zval> = None;
                 let mut bad = false;
                 match &val {
                     Zval::Str(s) => {
                         let s = s.as_bytes();
                         if s.is_empty() {
-                            nv = Some(b"NULL".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("NULL")));
                         } else if convert_match(vm, s, 4) || convert_match(vm, s, 5) {
-                            nv = Some(add_quotes(s));
+                            nv = Some(Zval::Str(ZStr::new(add_quotes(s))));
                         } else {
                             vm.value_error_bytes(&bmsg!(
                                 func,
@@ -4362,7 +4483,7 @@ fn convert_values(
                             bad = true;
                         }
                     }
-                    Zval::Null => nv = Some(b"NULL".to_vec()),
+                    Zval::Null => nv = Some(Zval::Str(ZStr::from("NULL"))),
                     _ => bad = true,
                 }
                 if bad {
@@ -4372,22 +4493,22 @@ fn convert_values(
                 }
             }
             DataType::Timestamp | DataType::TimeWithTz | DataType::TimestampWithTz => {
-                let mut nv: Option<Vec<u8>> = None;
+                let mut nv: Option<Zval> = None;
                 let mut bad = false;
                 match &val {
                     Zval::Str(s) => {
                         let s = s.as_bytes();
                         if s.is_empty() {
-                            nv = Some(b"NULL".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("NULL")));
                         } else if s.eq_ignore_ascii_case(b"now()") {
-                            nv = Some(b"NOW()".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("NOW()")));
                         } else if convert_match(vm, s, 6) {
-                            nv = Some(add_quotes(s));
+                            nv = Some(Zval::Str(ZStr::new(add_quotes(s))));
                         } else {
                             bad = true;
                         }
                     }
-                    Zval::Null => nv = Some(b"NULL".to_vec()),
+                    Zval::Null => nv = Some(Zval::Str(ZStr::from("NULL"))),
                     _ => bad = true,
                 }
                 if bad {
@@ -4403,20 +4524,20 @@ fn convert_values(
                     DataType::Interval => 9,
                     _ => 10, // macaddr
                 };
-                let mut nv: Option<Vec<u8>> = None;
+                let mut nv: Option<Zval> = None;
                 let mut bad = false;
                 match &val {
                     Zval::Str(s) => {
                         let s = s.as_bytes();
                         if s.is_empty() {
-                            nv = Some(b"NULL".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("NULL")));
                         } else if convert_match(vm, s, idx) {
-                            nv = Some(add_quotes(s));
+                            nv = Some(Zval::Str(ZStr::new(add_quotes(s))));
                         } else {
                             bad = true;
                         }
                     }
-                    Zval::Null => nv = Some(b"NULL".to_vec()),
+                    Zval::Null => nv = Some(Zval::Str(ZStr::from("NULL"))),
                     _ => bad = true,
                 }
                 if bad {
@@ -4426,13 +4547,13 @@ fn convert_values(
                 }
             }
             DataType::Bytea => {
-                let mut nv: Option<Vec<u8>> = None;
+                let mut nv: Option<Zval> = None;
                 let mut bad = false;
                 match &val {
                     Zval::Str(s) => {
                         let s = s.as_bytes();
                         if s.is_empty() {
-                            nv = Some(b"NULL".to_vec());
+                            nv = Some(Zval::Str(ZStr::from("NULL")));
                         } else {
                             let mut to_len: usize = 0;
                             let p = unsafe {
@@ -4457,20 +4578,16 @@ fn convert_values(
                                 }
                                 .to_vec();
                                 unsafe { libpq::PQfreemem(p as *mut c_void) };
-                                nv = Some(add_quotes(&esc));
+                                nv = Some(Zval::Str(ZStr::new(add_quotes(&esc))));
                             }
                         }
                     }
-                    Zval::Long(l) => nv = Some(l.to_string().into_bytes()),
+                    Zval::Long(l) => nv = Some(Zval::Long(*l)),
                     Zval::Double(d) => {
-                        nv = Some(
-                            vm.to_zstr(&Zval::Double(*d))
-                                .unwrap_or_default()
-                                .as_bytes()
-                                .to_vec(),
-                        )
+                        // `convert_to_string`: PHP's precision-14 formatting
+                        nv = Some(Zval::Str(vm.to_zstr(&Zval::Double(*d)).unwrap_or_default()))
                     }
-                    Zval::Null => nv = Some(b"NULL".to_vec()),
+                    Zval::Null => nv = Some(Zval::Str(ZStr::from("NULL"))),
                     _ => bad = true,
                 }
                 if bad {
@@ -4536,7 +4653,7 @@ fn convert_values(
                     k
                 };
                 let v = match conv {
-                    Conv::Value(v) => Zval::Str(ZStr::new(v)),
+                    Conv::Value(v) => v,
                     _ => unreachable!(),
                 };
                 out.set(Key::from_bytes(&key), v);
