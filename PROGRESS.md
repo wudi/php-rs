@@ -64,7 +64,10 @@ reference in php-rs's CLI position).
         After: 129 passed / 26 failed / 10 skipped / 4 stale; a failed `cursor_closer`
         now returns false with the statement's error (closeCursor over a broken
         rowset).
-        After: 130 passed / 27 failed / 10 skipped / 2 stale.
+        After: 130 passed / 27 failed / 10 skipped / 2 stale; `mysqlnd_mbcharlen_utf8`
+        receives a signed `char`, so a lone UTF-8 lead byte is never escaped
+        (a GBK lead byte is).
+        After: 131 passed / 25 failed / 10 skipped / 2 stale.
 
 Remaining failures are one of: `phpinfo()` is unimplemented (6 tests reach it
 through `MySQLPDOTest::isPDOMySQLnd()`), PHP-8.5 deprecation notices the

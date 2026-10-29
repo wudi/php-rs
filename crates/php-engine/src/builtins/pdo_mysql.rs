@@ -775,21 +775,15 @@ fn mb_valid(cs: &Cs, b: &[u8]) -> Option<usize> {
 
 /// `mysqlnd_mbcharlen_dispatch`: the declared width of a character starting
 /// with `c` (1 for a single-byte charset).
+///
+/// `mysqlnd_mbcharlen_utf8` takes an `unsigned int` but is handed a plain
+/// `char`, which is signed here, so a lead byte arrives sign-extended
+/// (`0xC3` -> `0xFFFFFFC3`) and misses every range: it returns 0, never "more
+/// than one". That is why mysqlnd's escaper leaves a lone UTF-8 lead byte
+/// alone while it escapes the equivalent GBK byte. Modelled by returning 1.
 fn mb_charlen(cs: &Cs, c: u8) -> usize {
     match cs {
-        Cs::Utf8 | Cs::Utf8mb4 => {
-            if c < 0x80 {
-                1
-            } else if c < 0xC2 {
-                0
-            } else if c < 0xE0 {
-                2
-            } else if c < 0xF0 {
-                3
-            } else {
-                4
-            }
-        }
+        Cs::Utf8 | Cs::Utf8mb4 => 1,
         Cs::Gbk | Cs::Gb2312 => {
             if valid_gbk_head(c) {
                 2
