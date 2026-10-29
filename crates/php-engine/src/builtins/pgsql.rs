@@ -2428,21 +2428,23 @@ pub fn pg_result_error_field(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let code = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
-    let known = [
-        libpq::PG_DIAG_SEVERITY,
-        libpq::PG_DIAG_SQLSTATE,
-        libpq::PG_DIAG_MESSAGE_PRIMARY,
-        libpq::PG_DIAG_MESSAGE_DETAIL,
-        libpq::PG_DIAG_MESSAGE_HINT,
-        libpq::PG_DIAG_STATEMENT_POSITION,
-        libpq::PG_DIAG_INTERNAL_POSITION,
-        libpq::PG_DIAG_INTERNAL_QUERY,
-        libpq::PG_DIAG_CONTEXT,
-        libpq::PG_DIAG_SOURCE_FILE,
-        libpq::PG_DIAG_SOURCE_LINE,
-        libpq::PG_DIAG_SOURCE_FUNCTION,
-    ];
-    if known.contains(&code) {
+    // pgsql.c tests `fieldcode & (PG_DIAG_SEVERITY|...|PG_DIAG_SOURCE_FUNCTION)`,
+    // a bitwise OR of the single-byte codes -- not list membership, so codes
+    // like 's'/'t'/'c' (schema/table/column name) also pass, and return NULL
+    // when libpq has no value for them
+    let known_mask = libpq::PG_DIAG_SEVERITY
+        | libpq::PG_DIAG_SQLSTATE
+        | libpq::PG_DIAG_MESSAGE_PRIMARY
+        | libpq::PG_DIAG_MESSAGE_DETAIL
+        | libpq::PG_DIAG_MESSAGE_HINT
+        | libpq::PG_DIAG_STATEMENT_POSITION
+        | libpq::PG_DIAG_INTERNAL_POSITION
+        | libpq::PG_DIAG_INTERNAL_QUERY
+        | libpq::PG_DIAG_CONTEXT
+        | libpq::PG_DIAG_SOURCE_FILE
+        | libpq::PG_DIAG_SOURCE_LINE
+        | libpq::PG_DIAG_SOURCE_FUNCTION;
+    if code & known_mask != 0 {
         let p = unsafe { libpq::PQresultErrorField(res, code) };
         if p.is_null() {
             Zval::Null
