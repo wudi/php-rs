@@ -78,7 +78,10 @@ reference in php-rs's CLI position).
         comment the way re2c's longest-match fallback does.
         After: 139 passed / 17 failed / 10 skipped / 3 stale; binding more parameters
         than the statement has placeholders is HY093.
-        After: 140 passed / 16 failed / 10 skipped / 3 stale.
+        After: 140 passed / 16 failed / 10 skipped / 3 stale; ATTR_STATEMENT_CLASS
+        reports PDOStatement as the default and its TypeError carries the
+        argument prefix.
+        After: 141 passed / 16 failed / 10 skipped / 2 stale.
 
 Remaining failures are one of: `phpinfo()` is unimplemented (6 tests reach it
 through `MySQLPDOTest::isPDOMySQLnd()`), PHP-8.5 deprecation notices the

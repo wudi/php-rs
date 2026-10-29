@@ -1310,24 +1310,35 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
                 );
                 return false;
             };
+            // `zend_argument_type_error(value_arg_num, ...)`: the message
+            // carries the argument prefix
+            let type_err = |vm: &mut Vm, msg: &str| {
+                vm.arg_type_error(argno, msg);
+            };
             let Zval::Str(name) = item.deref() else {
-                vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be a valid class");
+                type_err(vm, "PDO::ATTR_STATEMENT_CLASS class must be a valid class");
                 return false;
             };
             let Some(pce) = vm.find_class(&name.as_bytes().to_vec()) else {
-                vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be a valid class");
+                type_err(vm, "PDO::ATTR_STATEMENT_CLASS class must be a valid class");
                 return false;
             };
             let Some(base) = vm.find_class_noload(b"pdostatement") else {
                 return false;
             };
             if !pce.instance_of(&base) {
-                vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be derived from PDOStatement");
+                type_err(
+                    vm,
+                    "PDO::ATTR_STATEMENT_CLASS class must be derived from PDOStatement",
+                );
                 return false;
             }
             if let Some(ctor) = &pce.magic.ctor {
                 if ctor.flags & crate::func::acc::PPP_MASK == crate::func::acc::PUBLIC {
-                    vm.type_error("User-supplied statement class cannot have a public constructor");
+                    type_err(
+                        vm,
+                        "User-supplied statement class cannot have a public constructor",
+                    );
                     return false;
                 }
             }
@@ -1406,8 +1417,14 @@ fn get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         },
         attr::STATEMENT_CLASS => {
             let mut a = ZArray::new();
-            if let Some(ce) = db.def_stmt.borrow().clone() {
-                a.push(Zval::Str(ce.name.clone()));
+            // `dbh->def_stmt_ce` is never NULL: PDOStatement is the default
+            match db.def_stmt.borrow().clone() {
+                Some(ce) => {
+                    a.push(Zval::Str(ce.name.clone()));
+                }
+                None => {
+                    a.push(Zval::from("PDOStatement"));
+                }
             }
             if let Some(args) = db.def_stmt_ctor_args.borrow().clone() {
                 a.push(args);
