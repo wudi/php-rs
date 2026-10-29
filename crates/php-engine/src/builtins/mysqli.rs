@@ -631,7 +631,10 @@ fn field_object(vm: &mut Vm, f: &ffi::ShimField) -> Zval {
     d.set(Key::from("db"), s(f.db, f.db_length));
     // libmysql does not initialize `catalog`, and it is always "def"
     d.set(Key::from("catalog"), zstr(b"def"));
-    d.set(Key::from("max_length"), Zval::Long(f.max_length as i64));
+    // `php_add_field_properties` hardcodes 0 here: mysqlnd never fills
+    // `max_length` (STMT_ATTR_UPDATE_MAX_LENGTH is off), and libmysql would
+    // leave it at whatever the last row happened to be
+    d.set(Key::from("max_length"), Zval::Long(0));
     d.set(Key::from("length"), Zval::Long(f.length as i64));
     d.set(Key::from("charsetnr"), Zval::Long(f.charsetnr as i64));
     d.set(Key::from("flags"), Zval::Long(f.flags as i64));
@@ -819,6 +822,8 @@ pub fn fetch_row_into(vm: &mut Vm, r: &ResState, fetchtype: i64) -> Option<Zval>
     let row = unsafe { ffi::mysql_fetch_row(res) };
     if row.is_null() {
         r.eof.set(true);
+        // mysqlnd's row buffer is gone, so `fetch_lengths` reports false
+        r.last_lengths.borrow_mut().clear();
         if let Some(c) = r.conn.borrow().as_ref() {
             if c.fetch_err() && report_mode() & REPORT_ERROR != 0 {
                 let (code, state, msg) = c.err_tuple();
@@ -864,9 +869,11 @@ fn fetch_object_into(
     class: Option<&[u8]>,
     ctor_args: Option<Zval>,
 ) -> Zval {
+    // `php_mysqli_fetch_into_hash_aux` leaves NULL when there is no row, and
+    // the into-object path only builds an object from an array
     let row = match fetch_row_into(vm, r, FETCH_ASSOC) {
         Some(v) => v,
-        None => return Zval::Bool(false),
+        None => return Zval::Null,
     };
     let ce = match class {
         None => vm.find_class_noload(b"stdclass").unwrap(),
@@ -4264,9 +4271,9 @@ fn mysqli_fetch_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn mysqli_fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((_o, r, begin)) = result_this(vm, args) else {
-        return Zval::Null;
-    };
+    // `Z_PARAM_CLASS` resolves the class name before `MYSQLI_FETCH_RESOURCE`,
+    // so an unclosed-but-invalid-vs-closed ordering follows the C
+    let begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let class = if has_arg(args, begin) {
         let c = arg(args, begin);
         if c.is_null() {
@@ -4276,6 +4283,19 @@ fn mysqli_fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     } else {
         None
+    };
+    if let Some(c) = &class {
+        if vm.find_class(c).is_none() {
+            let given = String::from_utf8_lossy(c).into_owned();
+            let f = vm.current_function_name();
+            vm.type_error(format!(
+                "{f}(): Argument #2 ($class) must be a valid class name, {given} given"
+            ));
+            return Zval::Null;
+        }
+    }
+    let Some((_o, r, _begin)) = result_this(vm, args) else {
+        return Zval::Null;
     };
     let ctor_args = if has_arg(args, begin + 1) {
         let a = arg(args, begin + 1);
