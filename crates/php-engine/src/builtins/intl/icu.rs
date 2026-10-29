@@ -40,6 +40,7 @@ opaque!(
     UNormalizer2,
     UIDNA,
     UEnumeration,
+    UStringSearch,
     UText,
     UFieldPosition,
 );
@@ -50,6 +51,7 @@ pub const U_ILLEGAL_ARGUMENT_ERROR: UErrorCode = 1;
 pub const U_FILE_ACCESS_ERROR: UErrorCode = 4;
 pub const U_BUFFER_OVERFLOW_ERROR: UErrorCode = 15;
 pub const U_INVALID_STATE_ERROR: UErrorCode = 27;
+pub const U_INTERNAL_PROGRAM_ERROR: UErrorCode = 5;
 pub const U_STRING_NOT_TERMINATED_WARNING: UErrorCode = -124;
 pub const U_AMBIGUOUS_ALIAS_WARNING: UErrorCode = -122;
 
@@ -266,4 +268,23 @@ unsafe extern "C" {
     icu_v!(uidna_close(idna: *mut UIDNA));
     icu!(uidna_nameToASCII_UTF8(idna: *const UIDNA, name: *const c_char, length: i32, dest: *mut c_char, capacity: i32, pInfo: *mut c_void, pErrorCode: *mut UErrorCode) -> i32);
     icu!(uidna_nameToUnicodeUTF8(idna: *const UIDNA, name: *const c_char, length: i32, dest: *mut c_char, capacity: i32, pInfo: *mut c_void, pErrorCode: *mut UErrorCode) -> i32);
+
+    // ---- ubrk extras / utext / usearch ----
+    icu!(ubrk_clone(bi: *const UBreakIterator, status: *mut UErrorCode) -> *mut UBreakIterator);
+    icu_v!(ubrk_setUText(bi: *mut UBreakIterator, text: *mut UText, status: *mut UErrorCode));
+    icu!(utext_openUTF8(ut: *mut UText, s: *const c_char, length: i64, status: *mut UErrorCode) -> *mut UText);
+    icu_v!(utext_close(ut: *mut UText));
+    icu!(usearch_open(pattern: *const UChar, patternlength: i32, text: *const UChar, textlength: i32, locale: *const c_char, breakiter: *mut UBreakIterator, status: *mut UErrorCode) -> *mut UStringSearch);
+    icu_v!(usearch_close(searchiter: *mut UStringSearch));
+    icu_v!(usearch_setOffset(strsrch: *mut UStringSearch, position: i32, status: *mut UErrorCode));
+    icu!(usearch_next(strsrch: *mut UStringSearch, status: *mut UErrorCode) -> i32);
+    icu!(usearch_last(strsrch: *mut UStringSearch, status: *mut UErrorCode) -> i32);
+    icu!(usearch_getCollator(strsrch: *const UStringSearch) -> *mut UCollator);
+    icu_v!(usearch_reset(strsrch: *mut UStringSearch));
+
+    // ---- remaining uchar entry points ----
+    icu!(u_getCombiningClass(c: UChar32) -> u8);
+    icu!(ublock_getCode(c: UChar32) -> i32);
+    icu_v!(u_enumCharTypes(enumRange: usize, context: *const c_void));
+    icu_v!(u_enumCharNames(start: UChar32, limit: UChar32, f: usize, context: *mut c_void, nameChoice: i32, pErrorCode: *mut UErrorCode));
 }

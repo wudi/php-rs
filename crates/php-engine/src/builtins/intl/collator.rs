@@ -68,13 +68,26 @@ fn set_obj_error(o: &ZObj, code: i32, msg: Option<String>) {
     });
 }
 
-/// `COLLATOR_METHOD_INIT_VARS` + `INTL_METHOD_FETCH_OBJECT`: reset the global
-/// error, then (once the object is known) its own.
-fn fetch(vm: &mut Vm) -> Option<ZObj> {
+/// `zend_parse_method_parameters(..., "O", &object, Collator_ce_ptr)`: a
+/// method gets `$this`, a procedural call its first argument (which the
+/// wrapper functions pass through the same slot).
+fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
     error_reset(vm);
-    let o = vm.this()?;
+    let o = match vm.this() {
+        Some(o) => o,
+        None => match arg(a, 0).deref() {
+            Zval::Obj(o) => o,
+            _ => return None,
+        },
+    };
     set_obj_error(&o, U_ZERO_ERROR, None);
     Some(o)
+}
+
+/// The index of the first real argument: a procedural call passes the object
+/// in slot 0, a method call has no such slot.
+fn args_after_object(vm: &Vm) -> usize {
+    if vm.this().is_some() { 0 } else { 1 }
 }
 
 /// `COLLATOR_CHECK_STATUS`: publish the object's code globally and, on
@@ -490,15 +503,16 @@ fn compare_with(vm: &mut Vm, coll: *mut icu::UCollator, flags: i64, a: &Zval, b:
 /// `collator_sort_internal` (collator_sort.c:281): the values are compared in
 /// their UTF-16 form, then written back as UTF-8. `renumber` drops the keys.
 fn sort_internal(vm: &mut Vm, a: &mut [Zval], renumber: bool) -> Zval {
-    let Some(r) = a.first().and_then(array_ref) else {
+    let base = args_after_object(vm);
+    let Some(r) = a.get(base).and_then(array_ref) else {
         return Zval::Bool(false);
     };
-    let flags = if has_arg(a, 1) {
-        to_long(&arg(a, 1))
+    let flags = if has_arg(a, base + 1) {
+        to_long(&arg(a, base + 1))
     } else {
         SORT_REGULAR
     };
-    let Some(o) = fetch(vm) else {
+    let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
     let Some(coll) = coll_ptr(&o) else {
@@ -594,10 +608,11 @@ fn asort(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// `collator_sort_with_sort_keys` (collator_sort.c:361): one ICU sort key per
 /// value, compared with `strcmp`; the result is a fresh packed array.
 fn sort_with_sort_keys(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some(r) = a.first().and_then(array_ref) else {
+    let base = args_after_object(vm);
+    let Some(r) = a.get(base).and_then(array_ref) else {
         return Zval::Bool(false);
     };
-    let Some(o) = fetch(vm) else {
+    let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
     let Some(coll) = coll_ptr(&o) else {
@@ -743,9 +758,10 @@ fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn compare(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let s1 = vm.zval_to_bytes_silent(&arg(a, 0));
-    let s2 = vm.zval_to_bytes_silent(&arg(a, 1));
-    let Some(o) = fetch(vm) else {
+    let base = args_after_object(vm);
+    let s1 = vm.zval_to_bytes_silent(&arg(a, base));
+    let s2 = vm.zval_to_bytes_silent(&arg(a, base + 1));
+    let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
     if !check_initialized(vm, &o) {
@@ -758,8 +774,8 @@ fn compare(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn get_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let attr = to_long(&arg(a, 0));
-    let Some(o) = fetch(vm) else {
+    let attr = to_long(&arg(a, args_after_object(vm)));
+    let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
     if !check_initialized(vm, &o) {
@@ -776,9 +792,10 @@ fn get_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn set_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let attr = to_long(&arg(a, 0));
-    let value = to_long(&arg(a, 1));
-    let Some(o) = fetch(vm) else {
+    let base = args_after_object(vm);
+    let attr = to_long(&arg(a, base));
+    let value = to_long(&arg(a, base + 1));
+    let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
     if !check_initialized(vm, &o) {
@@ -794,8 +811,8 @@ fn set_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_strength(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let Some(o) = fetch(vm) else {
+fn get_strength(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
     if !check_initialized(vm, &o) {
@@ -806,8 +823,8 @@ fn get_strength(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn set_strength(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let strength = to_long(&arg(a, 0));
-    let Some(o) = fetch(vm) else {
+    let strength = to_long(&arg(a, args_after_object(vm)));
+    let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
     if !check_initialized(vm, &o) {
@@ -819,8 +836,8 @@ fn set_strength(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let type_ = to_long(&arg(a, 0));
-    let Some(o) = fetch(vm) else {
+    let type_ = to_long(&arg(a, args_after_object(vm)));
+    let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
     if !check_initialized(vm, &o) {
@@ -838,18 +855,26 @@ fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ))
 }
 
-fn get_error_code(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     error_reset(vm);
-    let Some(o) = vm.this() else {
-        return Zval::Bool(false);
+    let o = match vm.this() {
+        Some(o) => o,
+        None => match arg(a, 0).deref() {
+            Zval::Obj(o) => o,
+            _ => return Zval::Bool(false),
+        },
     };
     Zval::Long(obj_code(&o) as i64)
 }
 
-fn get_error_message(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     error_reset(vm);
-    let Some(o) = vm.this() else {
-        return Zval::Bool(false);
+    let o = match vm.this() {
+        Some(o) => o,
+        None => match arg(a, 0).deref() {
+            Zval::Obj(o) => o,
+            _ => return Zval::Bool(false),
+        },
     };
     let (code, msg) = o
         .native(|d: &mut CollData| (d.error.code, d.error.message.clone()))
@@ -862,8 +887,8 @@ fn get_error_message(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn get_sort_key(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let s = vm.zval_to_bytes_silent(&arg(a, 0));
-    let Some(o) = fetch(vm) else {
+    let s = vm.zval_to_bytes_silent(&arg(a, args_after_object(vm)));
+    let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
     if !check_initialized(vm, &o) {

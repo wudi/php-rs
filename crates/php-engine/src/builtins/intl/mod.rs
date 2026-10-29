@@ -14,8 +14,8 @@ use crate::zval::ZStr;
 
 pub use icu::{
     U_AMBIGUOUS_ALIAS_WARNING, U_BUFFER_OVERFLOW_ERROR, U_FILE_ACCESS_ERROR,
-    U_ILLEGAL_ARGUMENT_ERROR, U_INVALID_STATE_ERROR, U_STRING_NOT_TERMINATED_WARNING, U_ZERO_ERROR,
-    UChar, UErrorCode, error_name, u_failure,
+    U_ILLEGAL_ARGUMENT_ERROR, U_INTERNAL_PROGRAM_ERROR, U_INVALID_STATE_ERROR,
+    U_STRING_NOT_TERMINATED_WARNING, U_ZERO_ERROR, UChar, UErrorCode, error_name, u_failure,
 };
 
 /// `intl_error` (intl_error.h): the custom message plus ICU's code. `None`
@@ -181,7 +181,11 @@ pub fn register(vm: &mut crate::vm::Vm) {
 
 pub mod classes;
 pub mod collator;
+pub mod grapheme;
+pub mod idn;
 pub mod locale;
+pub mod normalizer;
+pub mod uchar;
 pub mod uconverter;
 
 pub use common::FUNCS;
@@ -193,6 +197,13 @@ pub use classes::clone_data;
 /// registers. The stub file declares them grouped by sub-extension, and
 /// `ext_functions` lists them in that order.
 pub fn all_funcs() -> Vec<(&'static str, crate::func::BuiltinFn)> {
-    let tables: &[&[(&str, crate::func::BuiltinFn)]] = &[FUNCS, locale::FUNCS, collator::FUNCS];
+    let tables: &[&[(&str, crate::func::BuiltinFn)]] = &[
+        FUNCS,
+        locale::FUNCS,
+        collator::FUNCS,
+        normalizer::FUNCS,
+        grapheme::FUNCS,
+        idn::FUNCS,
+    ];
     tables.iter().flat_map(|t| t.iter().copied()).collect()
 }
