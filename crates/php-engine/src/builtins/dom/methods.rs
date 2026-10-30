@@ -1355,24 +1355,16 @@ fn relaxng_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
         return Zval::Null;
     }
     let _ = o;
-    // a file source is read into memory: `xmlRelaxNGNewMemParserCtxt` is the
-    // path php-src uses for `relaxNGValidateSource`
-    let content = if is_file {
-        let path = String::from_utf8_lossy(&source).into_owned();
-        match std::fs::read(&path) {
-            Ok(c) => c,
-            Err(_) => {
-                let fname = vm.current_function_name();
-                vm.docref_warning(&fname, b"Invalid RelaxNG file source");
-                return Zval::Bool(false);
-            }
-        }
-    } else {
-        source
-    };
-    let src = cstr(&content);
+    // a file source reaches libxml2 as a filename, so its own "failed to load
+    // external entity" error (and any resolver) applies; only a source
+    // string goes through the memory parser
+    let src = cstr(&source);
     let (r, errors) = document::with_validation_errors(vm, || unsafe {
-        ffi::php_dom_shim_relaxng_validate(docp, src.as_ptr() as *const std::os::raw::c_char)
+        ffi::php_dom_shim_relaxng_validate(
+            docp,
+            src.as_ptr() as *const std::os::raw::c_char,
+            is_file as c_int,
+        )
     });
     let fname = vm.current_function_name();
     document::emit_parse_errors(vm, &fname, &errors);

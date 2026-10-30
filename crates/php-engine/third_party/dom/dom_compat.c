@@ -319,6 +319,10 @@ static xmlParserInputBufferPtr php_dom_shim_ib_create(const char *URI, xmlCharEn
 		return php_dom_shim_orig_ib_create(URI, enc);
 	}
 	if (rc < 0) {
+		/* ext/libxml returns NULL here too; xmlNewInputFromFile then raises
+		 * the "failed to load external entity" error. Falling back to
+		 * libxml2's loader would read the file without PHP's streams, which
+		 * is exactly the open_basedir and entity-loader bypass PHP blocks. */
 		return NULL;
 	}
 	in = malloc(sizeof(*in));
@@ -1262,10 +1266,28 @@ char *php_dom_shim_valid_file_path(const char *source)
 	if (uri->scheme == NULL || isFileUri) {
 		char resolved[4096];
 		if (realpath(src, resolved) == NULL) {
-			xmlFreeURI(uri);
-			return NULL;
+			/* document.c:1350 falls back to expand_filepath, so a missing
+			 * file still reaches libxml2 and raises error 1549 */
+			char cwd[4096];
+			if (src[0] == '/') {
+				file_dest = strdup(src);
+			} else if (getcwd(cwd, sizeof(cwd)) == NULL) {
+				xmlFreeURI(uri);
+				return NULL;
+			} else {
+				size_t n = strlen(cwd) + 1 + strlen(src) + 1;
+				file_dest = malloc(n);
+				if (file_dest != NULL) {
+					snprintf(file_dest, n, "%s/%s", cwd, src);
+				}
+			}
+			if (file_dest == NULL) {
+				xmlFreeURI(uri);
+				return NULL;
+			}
+		} else {
+			file_dest = strdup(resolved);
 		}
-		file_dest = strdup(resolved);
 	} else {
 		file_dest = strdup(src);
 	}
@@ -1453,14 +1475,18 @@ int php_dom_shim_schema_validate(xmlDocPtr doc, const char *source, int is_file,
 }
 
 /* `DOMDocument::relaxNGValidate[Source]`. */
-int php_dom_shim_relaxng_validate(xmlDocPtr doc, const char *source)
+int php_dom_shim_relaxng_validate(xmlDocPtr doc, const char *source, int is_file)
 {
 	xmlRelaxNGParserCtxtPtr parser;
 	xmlRelaxNGPtr sptr;
 	xmlRelaxNGValidCtxtPtr vptr;
 	int is_valid;
 
-	parser = xmlRelaxNGNewMemParserCtxt(source, (int) strlen(source));
+	if (is_file) {
+		parser = xmlRelaxNGNewParserCtxt(source);
+	} else {
+		parser = xmlRelaxNGNewMemParserCtxt(source, (int) strlen(source));
+	}
 	if (parser == NULL) {
 		return -1;
 	}
