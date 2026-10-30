@@ -330,7 +330,7 @@ kind of integration before; follow the existing code rather than inventing a new
 | 2 | `calendar` | 54 | 48 passed / 0 failed | merged; 6 skipped are 32-bit only |
 | 3 | `fileinfo` | 63 | 63 passed / 0 failed | merged; vendored libmagic + embedded data_file.c (static archive, linkage OK). Full green once `phpinfo()` landed |
 | 4 | `sodium` | 31 | 27 passed / 4 failed | merged; links Homebrew libsodium 26/31.0.0; remaining 4: bug78516 needs password_hash, 3 are random_bytes in tests |
-| 5 | `phar` | 574 | 201 passed / 201 failed | merged; no new C dependency; remaining work in "`phar` — what is left" below |
+| 5 | `phar` | 574 | 203 passed / 199 failed | merged; no new C dependency; remaining work in "`phar` — what is left" below |
 | 6 | `pgsql` + `pdo_pgsql` | 102 + n | pdo_pgsql 69/3 | pdo_pgsql merged over `libpq.5`; the `pgsql` (non-PDO) extension is still unported |
 | 7 | `dom` + `simplexml` + `xmlreader` + `xmlwriter` | 898 + 161 + n | 0/158 (simplexml) | P0.5 |
 | 8 | `gd` | 322 | 277 passed / 0 failed | merged; links `libgd.3` (4.11.0). 60 skips are libgd features the Homebrew dylib is not built with (bundled-GD-only, XPM, GD <= 2.3.2) |
@@ -376,7 +376,7 @@ Open clusters, largest first:
 
 ### `phar` — what is left (2026-10-30)
 
-`ext/phar` measures **201 passed / 201 failed / 157 skipped / 16 stale** with
+`ext/phar` measures **203 passed / 199 failed / 157 skipped / 16 stale** with
 `scripts/phpt.py`. php-src's own `run-tests.php` on the same binary counts
 **223 passed / 235 failed / 117 skipped**: it does not separate stale tests and
 its SKIPIF/EXPECTF handling differs, so use `scripts/phpt.py` for the bug list.
@@ -410,7 +410,11 @@ Open clusters, largest first:
    `addFile`; a few need SplFileInfo behaviour we do not have.
 5. **Copy-on-write / `phar.cache_list` (7)** — persistent cached archives and the
    copy-on-write split that Zend does on first write.
-6. **`PharFileInfo` extras (`pharfileinfo_compression`, `getcrc32`,
+6. **The zip flush never writes `.phar/alias.txt`** (nor the tar flush checks
+   for it), so a copied zip-based phar loses its alias (`zip/alias_acrobatics`,
+   `zip/getalias`); `phar_zip_flush` writes it when the alias differs from the
+   archive name. Related: `phar_zip_flush` also writes `.phar/stub.php`.
+7. **`PharFileInfo` extras (`pharfileinfo_compression`, `getcrc32`,
    `setmetadata`, `construct`) and the `dir`/`rename`/`rmdir`/`unlink` wrapper
    edge cases** — per-behaviour diffs, no shared root cause.
 
