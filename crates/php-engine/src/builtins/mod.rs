@@ -456,9 +456,12 @@ pub fn register(vm: &mut Vm) {
         intl::grapheme::FUNCS,
         intl::idn::FUNCS,
         intl::formatter::FUNCS,
+        intl::calendar::FUNCS,
         intl::timezone::FUNCS,
         intl::dateformat::FUNCS,
+        intl::msgformat::FUNCS,
         intl::transliterator::FUNCS,
+        intl::resourcebundle::FUNCS,
         pgsql::FUNCS,
         phar::objects::FUNCS,
     ];
@@ -525,6 +528,18 @@ pub fn zpp_arg_override(
         2 | 3 if eq(b"strtr") => mask::STRING,
         // only its own strict check may report the type
         1 | 2 if eq(b"hash_equals") => mask::MIXED,
+        // Z_PARAM_OBJ_OR_STR_OR_NULL takes any object and casts it to string
+        // afterwards; the stub's IntlTimeZone|DateTimeZone|string|null would
+        // reject a plain object with a TypeError instead
+        1 if (eq(b"createinstance") || eq(b"settimezone"))
+            && func.scope.is_some_and(|s| {
+                crate::class::class_by_id(s).lcname.as_bytes() == b"intlcalendar"
+            }) =>
+        {
+            mask::OBJECT | mask::STRING | mask::NULL
+        }
+        1 if eq(b"intlcal_create_instance") => mask::OBJECT | mask::STRING | mask::NULL,
+        2 if eq(b"intlcal_set_time_zone") => mask::OBJECT | mask::STRING | mask::NULL,
         // Z_PARAM_OBJ_OR_CLASS_NAME (zend_API.h:2615) rejects int/float/bool
         // with its own message ("an object or a valid class name"); the stub's
         // object|string would coerce an int and report "string given"
@@ -703,7 +718,39 @@ pub fn zpp_arity(func: &crate::func::Func, nargs: usize) -> Option<(usize, usize
     {
         return Some((2, 2));
     }
+    // IntlGregorianCalendar's two entry points parse `lll|lll` themselves and
+    // report "Too many arguments" past 6 (gregoriancalendar_methods.cpp:100)
+    if (func.scope.is_none() && name.eq_ignore_ascii_case(b"intlgregcal_create_instance"))
+        || (name.eq_ignore_ascii_case(b"__construct")
+            && func.scope.is_some_and(|s| {
+                crate::class::class_by_id(s).lcname.as_bytes() == b"intlgregoriancalendar"
+            }))
+    {
+        return Some((0, usize::MAX));
+    }
     None
+}
+
+/// Deprecations php-src raises *before* its own ZPP (`zend_error` calls placed
+/// above `ZEND_PARSE_PARAMETERS`), so the notice precedes any arity error.
+pub fn pre_zpp_deprecation(vm: &mut crate::vm::Vm, func: &crate::func::Func, num_args: usize) {
+    if num_args <= 2 {
+        return;
+    }
+    let scope = func
+        .scope
+        .map(|s| crate::class::class_by_id(s).lcname.clone());
+    let name = func.name.as_bytes();
+    let in_class = |lc: &[u8]| scope.as_ref().is_some_and(|s| s.as_bytes() == lc);
+    if name.eq_ignore_ascii_case(b"set") && in_class(b"intlcalendar") {
+        vm.deprecated(
+            "Calling IntlCalendar::set() with more than 2 arguments is deprecated, use either IntlCalendar::setDate() or IntlCalendar::setDateTime() instead",
+        );
+    } else if name.eq_ignore_ascii_case(b"__construct") && in_class(b"intlgregoriancalendar") {
+        vm.deprecated(
+            "Calling IntlGregorianCalendar::__construct() with more than 2 arguments is deprecated, use either IntlGregorianCalendar::createFromDate() or IntlGregorianCalendar::createFromDateTime() instead",
+        );
+    }
 }
 
 /// A stub parameter declared `= UNKNOWN` has no arginfo `default_value`:

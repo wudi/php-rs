@@ -1194,6 +1194,16 @@ impl Vm {
                 // Coerce in place: a trace only reads the args after ZPP fails,
                 // and that path has already replaced them with the coerced ones.
                 let named = self.frames[idx].named_extra.take();
+                // a deprecation php-src raises above its ZPP (IntlCalendar::set
+                // past 2 args) must come before the arity/type errors
+                crate::builtins::pre_zpp_deprecation(self, &func, self.frames[idx].args.len());
+                if self.exception.is_some() || self.bailout {
+                    if let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this.clone()) {
+                        self.release_failed_ctor(&o, fi);
+                    }
+                    self.frames.pop();
+                    return None;
+                }
                 let ok = self.prepare_builtin_args(&func, idx, named.as_deref(), strict);
                 self.frames[idx].named_extra = named;
                 if !ok {
@@ -1379,6 +1389,7 @@ impl Vm {
         if func.flags & acc::USER_ARG_INFO == 0 && !own_zpp {
             if n < min_args {
                 let exact = !variadic && min_args == max_args;
+                crate::builtins::intl::zpp_failed(self, func);
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
@@ -1392,6 +1403,7 @@ impl Vm {
             }
             if !variadic && n > max_args {
                 let exact = min_args == max_args;
+                crate::builtins::intl::zpp_failed(self, func);
                 self.throw_error(
                     "ArgumentCountError",
                     format!(

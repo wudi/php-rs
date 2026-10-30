@@ -502,10 +502,20 @@ fn tz_object_zone(o: &ZObj) -> Option<TzRef> {
     o.native(|d: &mut TzData| d.zone.clone()).flatten()
 }
 
-/// The zone name a `DateTimeZone` object carries (`getName()`'s value),
-/// for ext/intl's timezone arguments.
-pub(crate) fn zone_name(o: &ZObj) -> Option<Vec<u8>> {
-    tz_object_zone(o).map(|z| z.name())
+/// ext/intl's view of a `DateTimeZone`: (zone_type, name, utc offset seconds).
+pub(crate) fn zone_parts(o: &ZObj) -> Option<(c_int, Vec<u8>, i64)> {
+    tz_object_zone(o).map(|z| (z.kind, z.name(), z.offset))
+}
+
+/// ext/intl's view of a DateTime's own zone: `None` when the object is
+/// unconstructed, else (is_localtime, zone_type, name/abbreviation, offset).
+pub(crate) fn datetime_zone_parts(o: &ZObj) -> Option<(bool, c_int, Vec<u8>, i64)> {
+    o.native(|d: &mut DateData| {
+        let t = unsafe { &*d.time.as_ref()?.0 };
+        let z = TzRef::from_time(t);
+        Some((t.is_localtime != 0, z.kind, z.name(), z.offset))
+    })
+    .flatten()
 }
 
 /// A DateTime/DateTimeImmutable's microseconds part, for ext/intl's

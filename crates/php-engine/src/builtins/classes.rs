@@ -748,8 +748,15 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     if let Some(r) = super::datetime::compare(vm, a, b) {
         return Some(r);
     }
+    if let Some(r) = super::intl::timezone::compare(vm, a, b) {
+        return Some(r);
+    }
     if let (Zval::Obj(x), Zval::Obj(y)) = (a, b) {
         if let Some(r) = super::simplexml::properties::compare(x, y) {
+            return Some(r);
+        }
+        // BreakIterator objects compare by text, not by (absent) properties
+        if let Some(r) = super::intl::breakiter::compare(x, y) {
             return Some(r);
         }
     }
@@ -841,6 +848,9 @@ pub fn has_string_cast(o: &ZObj) -> bool {
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if for_debug && let Some(a) = super::intl::debug_props(o) {
+        return Some(a);
+    }
     // sxe_get_properties / sxe_get_debug_info
     if super::simplexml::is_sxe(o) {
         return super::simplexml::properties::properties_for(vm, o);
@@ -931,6 +941,10 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     if let Some(v) = super::pdo::dim_read(vm, o, d, is) {
         return Some(v);
     }
+    // resourcebundle_array_get: read_dimension on a plain (non-ArrayAccess) object
+    if let Some(v) = super::intl::resourcebundle::dim_read(vm, o, d, is) {
+        return Some(v);
+    }
     if super::classobj::is_weakmap(o) {
         // `zend_weakmap_read_dimension`: a missing key in BP_VAR_IS is
         // uninitialized, in BP_VAR_R an error
@@ -963,6 +977,11 @@ pub fn dim_write_fetch_hook(
     d: Option<&Zval>,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<Zval> {
+    if d.is_none() {
+        if let Some(v) = super::intl::resourcebundle::dim_write_none(vm, o) {
+            return Some(v);
+        }
+    }
     // sxe_dimension_read in a write context
     if let Some(v) = super::simplexml::properties::dim_write_fetch(vm, o, d, mode) {
         return Some(v);
@@ -1154,16 +1173,28 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::intl::clone_data(o) {
         return Some(e);
     }
+    if let Some(e) = super::intl::calendar::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::timezone::clone_data(vm, o) {
+        return Some(e);
+    }
     if let Some(e) = super::intl::formatter::clone_data(vm, o) {
         return Some(e);
     }
     if let Some(e) = super::intl::dateformat::clone_data(vm, o) {
         return Some(e);
     }
+    if let Some(e) = super::intl::msgformat::clone_data(vm, o) {
+        return Some(e);
+    }
     if let Some(e) = super::intl::spoofchecker::clone_data(vm, o) {
         return Some(e);
     }
     if let Some(e) = super::intl::transliterator::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::breakiter::clone_data(vm, o) {
         return Some(e);
     }
     Some(match &*o.extra.borrow() {

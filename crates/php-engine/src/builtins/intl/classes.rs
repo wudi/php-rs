@@ -29,7 +29,16 @@ pub static CLASSES: &[&BuiltinClass] = &[
     &super::timezone::TIMEZONE,
     &super::spoofchecker::SPOOFCHECKER,
     &super::listformatter::LIST_FORMATTER,
+    &super::msgformat::MESSAGE_FORMATTER,
     &super::transliterator::TRANSLITERATOR,
+    &super::calendar::CALENDAR,
+    &super::calendar::GREGORIAN_CALENDAR,
+    &super::iterator::INT_ITER,
+    &super::iterator::PARTS_ITER,
+    &super::breakiter::BREAK_ITERATOR,
+    &super::breakiter::RULE_BASED,
+    &super::breakiter::CODE_POINT,
+    &super::resourcebundle::RESOURCE_BUNDLE,
 ];
 
 /// Add the intl classes to the engine registry. `classes::REGISTRY` is a

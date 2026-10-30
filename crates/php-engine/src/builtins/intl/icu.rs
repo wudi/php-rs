@@ -49,12 +49,25 @@ opaque!(
 /// The `U_*` codes the ported code compares against.
 pub const U_ZERO_ERROR: UErrorCode = 0;
 pub const U_ILLEGAL_ARGUMENT_ERROR: UErrorCode = 1;
+pub const U_INVALID_FORMAT_ERROR: UErrorCode = 3;
 pub const U_FILE_ACCESS_ERROR: UErrorCode = 4;
+/// `U_PARSE_ERROR` (utypes.h:554)
+pub const U_PARSE_ERROR: UErrorCode = 9;
+/// `U_INVALID_CHAR_FOUND` (utypes.h:555)
+pub const U_INVALID_CHAR_FOUND: UErrorCode = 10;
+/// `U_PATTERN_SYNTAX_ERROR` (utypes.h:653; the formatting range starts at 0x10100)
+pub const U_PATTERN_SYNTAX_ERROR: UErrorCode = 0x10107;
+/// `U_ARGUMENT_TYPE_MISMATCH` (utypes.h:658), the last formatting-range code
+pub const U_ARGUMENT_TYPE_MISMATCH: UErrorCode = 0x1010C;
 pub const U_BUFFER_OVERFLOW_ERROR: UErrorCode = 15;
 pub const U_INVALID_STATE_ERROR: UErrorCode = 27;
 pub const U_INTERNAL_PROGRAM_ERROR: UErrorCode = 5;
 pub const U_UNSUPPORTED_ERROR: UErrorCode = 16;
 pub const U_STRING_NOT_TERMINATED_WARNING: UErrorCode = -124;
+/// `U_USING_FALLBACK_WARNING` / `U_USING_DEFAULT_WARNING` (utypes.h): the two
+/// codes ResourceBundle treats as failures when `$fallback` is false.
+pub const U_USING_FALLBACK_WARNING: UErrorCode = -128;
+pub const U_USING_DEFAULT_WARNING: UErrorCode = -127;
 pub const U_AMBIGUOUS_ALIAS_WARNING: UErrorCode = -122;
 
 #[inline]
@@ -266,6 +279,9 @@ unsafe extern "C" {
     icu_v!(ubrk_setText(bi: *mut UBreakIterator, text: *const UChar, textLength: i32, status: *mut UErrorCode));
     icu!(ubrk_getRuleStatus(bi: *mut UBreakIterator) -> i32);
     icu!(ubrk_getLocaleByType(bi: *const UBreakIterator, type_: i32, status: *mut UErrorCode) -> *const c_char);
+    icu!(ubrk_getRuleStatusVec(bi: *mut UBreakIterator, fillInVec: *mut i32, capacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(ubrk_getBinaryRules(bi: *mut UBreakIterator, binaryRules: *mut u8, rulesCapacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(ubrk_openBinaryRules(binaryRules: *const u8, rulesLength: i32, text: *const UChar, textLength: i32, status: *mut UErrorCode) -> *mut UBreakIterator);
 
     // ---- uidna (uidna.h) ----
     icu!(uidna_openUTS46(options: u32, pErrorCode: *mut UErrorCode) -> *mut UIDNA);
@@ -339,6 +355,7 @@ unsafe extern "C" {
     icu!(ucal_get(cal: *const UCalendar, field: i32, status: *mut UErrorCode) -> i32);
     icu!(ucal_inDaylightTime(cal: *const UCalendar, status: *mut UErrorCode) -> UBool);
     icu!(ucal_getTimeZoneID(cal: *const UCalendar, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
+    icu!(ucal_getDefaultTimeZone(result: *mut UChar, resultCapacity: i32, ec: *mut UErrorCode) -> i32);
 
     // ---- ucal extended (calendar + timezone) ----
     icu!(ucal_open(zoneID: *const UChar, len: i32, locale: *const c_char, type_: i32, status: *mut UErrorCode) -> *mut UCalendar);
@@ -368,6 +385,15 @@ unsafe extern "C" {
     icu!(ucal_openTimeZones(ec: *mut UErrorCode) -> *mut UEnumeration);
     icu!(ucal_openCountryTimeZones(country: *const c_char, ec: *mut UErrorCode) -> *mut UEnumeration);
     icu!(ucal_getTimeZoneTransitionDate(cal: *const UCalendar, type_: i32, transition: *mut f64, status: *mut UErrorCode) -> UBool);
+    icu_v!(ucal_clearField(cal: *mut UCalendar, field: i32));
+    icu!(ucal_getFieldDifference(cal: *mut UCalendar, target: f64, field: i32, status: *mut UErrorCode) -> i32);
+    icu!(ucal_equivalentTo(cal1: *const UCalendar, cal2: *const UCalendar) -> UBool);
+    icu!(ucal_isWeekend(cal: *const UCalendar, date: f64, status: *mut UErrorCode) -> UBool);
+    icu!(ucal_getGregorianChange(cal: *const UCalendar, status: *mut UErrorCode) -> f64);
+    icu_v!(ucal_setGregorianChange(cal: *mut UCalendar, date: f64, status: *mut UErrorCode));
+    icu!(ucal_getAvailable(localeIndex: i32) -> *const c_char);
+    icu!(ucal_countAvailable() -> i32);
+    icu!(ucal_getKeywordValuesForLocale(key: *const c_char, locale: *const c_char, commonlyUsed: UBool, status: *mut UErrorCode) -> *mut UEnumeration);
 
     // ---- uspoof (uspoof.h) + uset ----
     icu!(uspoof_open(status: *mut UErrorCode) -> *mut USpoofChecker);
@@ -396,7 +422,7 @@ unsafe extern "C" {
     icu!(ulistfmt_formatStringsToResult(listfmt: *const UListFormatter, strings: *const *const UChar, stringLengths: *const i32, stringCount: i32, uresult: *mut c_void, status: *mut UErrorCode) -> i32);
 
     // ---- utrans (utrans.h) ----
-    icu!(utrans_openU(id: *const UChar, idLength: i32, dir: i32, rules: *const UChar, rulesLength: i32, parseError: *mut c_void, status: *mut UErrorCode) -> *mut UTransliterator);
+    icu!(utrans_openU(id: *const UChar, idLength: i32, dir: i32, rules: *const UChar, rulesLength: i32, parseError: *mut UParseError, status: *mut UErrorCode) -> *mut UTransliterator);
     icu_v!(utrans_close(trans: *mut UTransliterator));
     icu!(utrans_transUChars(trans: *const UTransliterator, text: *mut UChar, textLength: *mut i32, textCapacity: i32, start: i32, limit: *mut i32, status: *mut UErrorCode) -> i32);
     icu!(utrans_openInverse(trans: *const UTransliterator, status: *mut UErrorCode) -> *mut UTransliterator);
@@ -421,12 +447,118 @@ unsafe extern "C" {
     icu!(ures_getLocaleByType(resB: *const UResourceBundle, type_: i32, status: *mut UErrorCode) -> *const c_char);
 
     // ---- umsg (umsg.h) ----
-    icu!(umsg_open(pattern: *const UChar, patternLength: i32, locale: *const c_char, parseError: *mut c_void, status: *mut UErrorCode) -> *mut UMessageFormat);
+    icu!(umsg_open(pattern: *const UChar, patternLength: i32, locale: *const c_char, parseError: *mut UParseError, status: *mut UErrorCode) -> *mut UMessageFormat);
     icu_v!(umsg_close(fmt: *mut UMessageFormat));
-    icu!(umsg_clone(fmt: *const UMessageFormat) -> *mut UMessageFormat);
+    icu!(umsg_clone(fmt: *const UMessageFormat, status: *mut UErrorCode) -> *mut UMessageFormat);
     icu!(umsg_format(ap: *const c_void, fmt: *const UMessageFormat, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
     icu!(umsg_vformat(fmt: *const UMessageFormat, arguments: *const c_void, argumentNames: *const *const c_char, argumentCount: i32, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
-    icu_v!(umsg_applyPattern(fmt: *mut UMessageFormat, pattern: *const UChar, patternLength: i32, parseError: *mut c_void, status: *mut UErrorCode));
+    icu_v!(umsg_applyPattern(fmt: *mut UMessageFormat, pattern: *const UChar, patternLength: i32, parseError: *mut UParseError, status: *mut UErrorCode));
     icu!(umsg_toPattern(fmt: *const UMessageFormat, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
     icu!(umsg_getLocale(fmt: *const UMessageFormat) -> *const c_char);
+}
+
+// `shim/intl_shim.cpp`: the C++-only TimeZone entry points, called through
+// our own C trampolines (their symbols carry no ICU version suffix).
+unsafe extern "C" {
+    pub fn phprs_tz_region(
+        id: *const UChar,
+        len: i32,
+        out: *mut c_char,
+        cap: i32,
+        status: *mut UErrorCode,
+    ) -> i32;
+    pub fn phprs_tz_count_equivalent_ids(id: *const UChar, len: i32) -> i32;
+    pub fn phprs_tz_equivalent_id(
+        id: *const UChar,
+        len: i32,
+        index: i32,
+        out: *mut UChar,
+        cap: i32,
+    ) -> i32;
+    pub fn phprs_tz_display_name(
+        id: *const UChar,
+        len: i32,
+        daylight: i32,
+        type_: i32,
+        locale: *const c_char,
+        out: *mut UChar,
+        cap: i32,
+    ) -> i32;
+    pub fn phprs_tz_use_daylight_time(id: *const UChar, len: i32) -> i32;
+    pub fn phprs_tz_has_same_rules(a: *const UChar, alen: i32, b: *const UChar, blen: i32) -> i32;
+    pub fn phprs_tz_equals(a: *const UChar, alen: i32, b: *const UChar, blen: i32) -> i32;
+    pub fn phprs_udat_set_time_zone(fmt: *mut UDateFormat, id: *const UChar, len: i32);
+    pub fn phprs_tz_iana_id(
+        id: *const UChar,
+        len: i32,
+        out: *mut UChar,
+        cap: i32,
+        status: *mut UErrorCode,
+    ) -> i32;
+    // ---- RuleBasedBreakIterator (shim/intl_shim.cpp) ----
+    pub fn phprs_rbbi_get_rules(bi: *const UBreakIterator, out: *mut UChar, cap: i32) -> i32;
+    pub fn phprs_biter_get_locale(
+        bi: *const UBreakIterator,
+        kind: i32,
+        out: *mut c_char,
+        cap: i32,
+        status: *mut UErrorCode,
+    ) -> i32;
+    // ---- MessageFormatter (shim/intl_shim.cpp) ----
+    pub fn phprs_msgfmt_types(
+        mf: *mut c_void,
+        errbuf: *mut c_char,
+        errcap: i32,
+        status: *mut UErrorCode,
+    ) -> *mut c_void;
+    pub fn phprs_msgfmt_type_index(types: *mut c_void, index: i32) -> i32;
+    pub fn phprs_msgfmt_type_name(types: *mut c_void, name: *const UChar, len: i32) -> i32;
+    pub fn phprs_msgfmt_types_free(types: *mut c_void);
+    pub fn phprs_msgfmt_set_timezone(
+        mf: *mut c_void,
+        id: *const UChar,
+        len: i32,
+        status: *mut UErrorCode,
+    );
+    pub fn phprs_msgfmt_format(
+        mf: *mut c_void,
+        args: *const super::msgformat::MsgArg,
+        n: i32,
+        out: *mut UChar,
+        cap: i32,
+        status: *mut UErrorCode,
+    ) -> i32;
+    pub fn phprs_msgfmt_parse(
+        mf: *mut c_void,
+        src: *const UChar,
+        len: i32,
+        count: *mut i32,
+        status: *mut UErrorCode,
+    ) -> *mut c_void;
+    pub fn phprs_msgfmt_val_kind(handle: *mut c_void, i: i32) -> i32;
+    pub fn phprs_msgfmt_val_double(handle: *mut c_void, i: i32) -> f64;
+    pub fn phprs_msgfmt_val_i64(handle: *mut c_void, i: i32) -> i64;
+    pub fn phprs_msgfmt_val_str(handle: *mut c_void, i: i32, out: *mut UChar, cap: i32) -> i32;
+    pub fn phprs_msgfmt_parse_free(handle: *mut c_void);
+}
+
+/// `UParseError` (parseerr.h): line, offset and two 16-UChar contexts.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UParseError {
+    pub line: i32,
+    pub offset: i32,
+    pub pre_context: [UChar; 16],
+    pub post_context: [UChar; 16],
+}
+
+impl Default for UParseError {
+    fn default() -> Self {
+        UParseError {
+            line: 0,
+            offset: 0,
+            pre_context: [0; 16],
+            post_context: [0; 16],
+        }
+    }
 }

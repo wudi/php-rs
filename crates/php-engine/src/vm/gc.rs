@@ -347,6 +347,18 @@ fn children(k: Key) -> Vec<Key> {
                         {
                             d.for_each_zval(&mut |v| zval_key(v, &mut out));
                         }
+                        // IntlIterator holds its own object (zoi_with_current)
+                        if let Some(d) =
+                            b.downcast_ref::<crate::builtins::intl::iterator::IterData>()
+                        {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
+                        // ResourceBundle's InternalIterator holds the bundle
+                        if let Some(d) =
+                            b.downcast_ref::<crate::builtins::intl::resourcebundle::RbIterData>()
+                        {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
                     }
                     _ => {}
                 }

@@ -10,6 +10,8 @@
 pub mod icu;
 
 use super::ExtState;
+use crate::array::ZArray;
+use crate::object::ZObj;
 use crate::zval::{ZStr, Zval};
 
 pub use icu::{
@@ -87,6 +89,29 @@ pub fn error_reset(vm: &mut crate::vm::Vm) {
     e.message = None;
 }
 
+/// The `intl_error_reset(NULL)` that opens every ext/intl C function runs
+/// before its argument parsing, so a ZPP failure still clears the last error.
+/// php-rs parses arguments before the body, so repeat it at the error site.
+pub fn zpp_failed(vm: &mut crate::vm::Vm, func: &crate::func::Func) {
+    let in_intl = match func.scope {
+        Some(s) => classes::find(crate::class::class_by_id(s).lcname.as_bytes()).is_some(),
+        // intl_get_error_* and intl_error_name/intl_is_failure read the error
+        None => {
+            !matches!(
+                func.name.as_bytes(),
+                b"intl_get_error_code"
+                    | b"intl_get_error_message"
+                    | b"intl_error_name"
+                    | b"intl_is_failure"
+            ) && crate::builtins::stubs::module_name(func.name.to_ascii_lowercase().as_bytes())
+                == Some("intl")
+        }
+    };
+    if in_intl {
+        error_reset(vm);
+    }
+}
+
 /// `intl_error_set_code(NULL, code)`.
 pub fn set_error_code(vm: &mut crate::vm::Vm, code: UErrorCode) {
     vm.ext.intl.error.code = code;
@@ -122,7 +147,7 @@ pub fn set_custom_msg(vm: &mut crate::vm::Vm, msg: &str) {
         } else {
             file
         };
-        vm.error_at(level, msg, file, line);
+        vm.error_at(level, &prefixed, file, line);
     }
     if vm.ext.intl.use_exceptions && vm.exception.is_none() {
         vm.throw_error("IntlException", &prefixed);
@@ -180,15 +205,20 @@ pub fn register(vm: &mut crate::vm::Vm) {
     classes::register(vm);
 }
 
+pub mod breakiter;
+pub mod calendar;
 pub mod classes;
 pub mod collator;
 pub mod dateformat;
 pub mod formatter;
 pub mod grapheme;
 pub mod idn;
+pub mod iterator;
 pub mod listformatter;
 pub mod locale;
+pub mod msgformat;
 pub mod normalizer;
+pub mod resourcebundle;
 pub mod spoofchecker;
 pub mod timezone;
 pub mod transliterator;
@@ -217,6 +247,22 @@ pub fn common_base(vm: &crate::vm::Vm) -> usize {
     if vm.this().is_some() { 0 } else { 1 }
 }
 
+/// The `get_debug_info` object handlers intl installs (`var_dump` only).
+pub fn debug_props(o: &ZObj) -> Option<ZArray> {
+    // the handler is inherited: `class A extends IntlTimeZone` keeps the
+    // native debug shape (valid => false when not constructed)
+    if o.ce().is_subclass_of_name(b"intltimezone") {
+        return Some(timezone::debug_info(o));
+    }
+    if o.ce().is_subclass_of_name(b"intlbreakiterator") {
+        return Some(breakiter::debug_info(o));
+    }
+    if o.ce().is_subclass_of_name(b"intlcalendar") {
+        return Some(calendar::debug_info(o));
+    }
+    None
+}
+
 /// `get_extension_funcs("intl")`: every procedural function the module
 /// registers. The stub file declares them grouped by sub-extension, and
 /// `ext_functions` lists them in that order.
@@ -229,9 +275,12 @@ pub fn all_funcs() -> Vec<(&'static str, crate::func::BuiltinFn)> {
         grapheme::FUNCS,
         idn::FUNCS,
         formatter::FUNCS,
+        calendar::FUNCS,
         timezone::FUNCS,
         dateformat::FUNCS,
+        msgformat::FUNCS,
         transliterator::FUNCS,
+        resourcebundle::FUNCS,
     ];
     tables.iter().flat_map(|t| t.iter().copied()).collect()
 }
