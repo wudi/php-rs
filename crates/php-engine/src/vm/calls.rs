@@ -1293,6 +1293,13 @@ impl Vm {
 
     /// #[\Deprecated] and #[\NoDiscard] handling at call time.
     fn function_attribute_diagnostics(&mut self, func: &Rc<Func>, unused: bool) {
+        // a callback runs without a caller (`zend_deprecated_function` reports
+        // "in Unknown on line 0" when the execute_data has no opline)
+        let bare = self.exc_handler_call
+            || self
+                .frames
+                .last()
+                .is_some_and(|f| f.flags & fflags::EXC_HANDLER != 0);
         if func.flags & acc::DEPRECATED != 0 {
             let (kind, name) = match func.scope {
                 Some(_) => ("Method", super::errors::func_display_name(func)),
@@ -1328,7 +1335,7 @@ impl Vm {
             } else {
                 super::E::DEPRECATED
             };
-            self.error(level, msg);
+            self.report_at(level, msg, bare);
         }
         if func.flags & acc::NODISCARD != 0 && unused {
             let attr = func
@@ -1358,6 +1365,16 @@ impl Vm {
             } else {
                 super::E::WARNING
             };
+            self.report_at(level, msg, bare);
+        }
+    }
+
+    /// A diagnostic from an internal callback has no caller location:
+    /// `php_error_docref` then reports "Unknown on line 0".
+    fn report_at(&mut self, level: i64, msg: String, bare: bool) {
+        if bare {
+            self.error_at(level, &msg, ZStr::from("Unknown"), 0);
+        } else {
             self.error(level, msg);
         }
     }
