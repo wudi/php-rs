@@ -1153,7 +1153,6 @@ pub fn flush_phar_stub(
     arch.flags = global_flags;
     arch.version = format!("{}.{}.{}", ver >> 12, (ver >> 8) & 0xF, (ver >> 4) & 0xF);
     arch.is_brandnew = false;
-    arch.is_modified = false;
     Ok(out)
 }
 
@@ -1590,9 +1589,10 @@ pub fn flush(vm: &mut Vm, a: &Rc<RefCell<Archive>>) -> Result<(), String> {
     if a.borrow().donotflush {
         return Ok(());
     }
+    // `phar->is_modified` is never cleared by `phar_flush`, so `getModified()`
+    // keeps reporting true for the rest of the request
     write_file(&fname, &out)
         .map_err(|e| format!("unable to open new phar \"{}\" for writing", e))?;
-    a.borrow_mut().is_modified = false;
     let _ = vm;
     Ok(())
 }
