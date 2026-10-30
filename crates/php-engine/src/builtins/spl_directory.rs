@@ -39,7 +39,7 @@ const SPL_FILE_DIR_UNIXPATHS: i64 = 0x2000;
 const SPL_FILE_DIR_FOLLOW_SYMLINKS: i64 = 0x4000;
 const SPL_FILE_DIR_OTHERS_MASK: i64 = 0x7000;
 
-const DIT_CTOR_FLAGS: i64 = 0x1;
+pub(crate) const DIT_CTOR_FLAGS: i64 = 0x1;
 const DIT_CTOR_GLOB: i64 = 0x2;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -58,7 +58,7 @@ pub(crate) struct FsData {
     /// `intern->orig_path` (SplFileObject only)
     orig_path: Option<ZStr>,
     flags: i64,
-    info_class: Rc<str>,
+    pub(crate) info_class: Rc<str>,
     file_class: Rc<str>,
     // directory state
     dir_names: Vec<Vec<u8>>,
@@ -89,12 +89,20 @@ pub(crate) struct FsData {
     is_escape_default: bool,
     /// the `getCurrentLine` override was looked up (cached like `func_getCurr`)
     user_get_current_line: bool,
+    /// ext/phar's `phar_archive_object.archive`: set on a Phar/PharData and on
+    /// the iterator RecursiveDirectoryIterator they build.
+    pub phar: Option<Rc<std::cell::RefCell<crate::builtins::phar::Archive>>>,
 }
 
 /// `php_csv_handle_escape_argument`: -1 is "no escape" (PHP_CSV_NO_ESCAPE).
 const NO_ESCAPE: i32 = -1;
 
 impl FsData {
+    /// An `SplFileInfo`-shaped state, for classes that reuse this storage.
+    pub(crate) fn new_info() -> FsData {
+        FsData::new(FsType::Info)
+    }
+
     fn new(ty: FsType) -> FsData {
         FsData {
             ty,
@@ -123,6 +131,7 @@ impl FsData {
             escape: b'\\' as i32,
             is_escape_default: true,
             user_get_current_line: false,
+            phar: None,
         }
     }
 
@@ -141,7 +150,7 @@ impl FsData {
     /// entry. Like the C function it caches the computed name in
     /// `intern->file_name`, which is what makes `fileName` appear in the
     /// object dump after any method computed it.
-    fn file_name(&mut self) -> Option<ZStr> {
+    pub(crate) fn file_name(&mut self) -> Option<ZStr> {
         if let Some(n) = &self.file_name {
             return Some(n.clone());
         }
@@ -321,6 +330,7 @@ pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
         escape: d.escape,
         is_escape_default: d.is_escape_default,
         user_get_current_line: d.user_get_current_line,
+        phar: d.phar.clone(),
     })?;
     Some(Extra::Native(Box::new(d)))
 }
@@ -357,6 +367,9 @@ fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
     let pattern = path.strip_prefix(b"glob://").unwrap_or(path);
     let names = if d.glob {
         glob_entries(vm, pattern).ok_or(0)
+    } else if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        // the phar wrapper's dir_opendir
+        super::phar::stream::read_dir(vm, path).ok_or(0)
     } else {
         fs::dir_entries_burning(vm, path).map_err(|e| e.raw_os_error().unwrap_or(0))
     };
@@ -458,15 +471,33 @@ fn fs_construct(vm: &mut Vm, args: &mut [Zval], ctor_flags: i64) -> Zval {
         return Zval::Null;
     };
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
+    let flags = if has_arg(args, 1) {
+        Some(crate::vm::ops::to_long(&arg(args, 1)))
+    } else {
+        None
+    };
+    fs_construct_on(vm, &o, &path, flags, ctor_flags);
+    Zval::Null
+}
+
+/// `spl_filesystem_object_construct` for an explicit object: ext/phar's
+/// constructor drives the parent's setup with its own path and flags.
+pub(crate) fn fs_construct_on(
+    vm: &mut Vm,
+    o: &ZObj,
+    path: &[u8],
+    arg_flags: Option<i64>,
+    ctor_flags: i64,
+) -> Zval {
     // spl_filesystem_object_construct: the defaults come first, then the
     // caller's $flags override only the masked bits
     let mut flags = ctor_flags & !DIT_CTOR_FLAGS;
     if ctor_flags & DIT_CTOR_FLAGS != 0 {
         flags |= SPL_FILE_DIR_KEY_AS_PATHNAME | SPL_FILE_DIR_CURRENT_AS_FILEINFO;
-        if has_arg(args, 1) {
+        if let Some(f) = arg_flags {
             // ZPP writes $flags straight into the variable: the defaults are
             // gone, SKIPDOTS included
-            flags = crate::vm::ops::to_long(&arg(args, 1));
+            flags = f;
         }
     } else {
         flags |= SPL_FILE_DIR_KEY_AS_PATHNAME | SPL_FILE_DIR_CURRENT_AS_SELF;
@@ -480,23 +511,23 @@ fn fs_construct(vm: &mut Vm, args: &mut [Zval], ctor_flags: i64) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let already = with_fs(&o, |d| d.path.is_some()).unwrap_or(false);
+    let already = with_fs(o, |d| d.path.is_some()).unwrap_or(false);
     if already {
         vm.plain_error("Directory object is already initialized");
         return Zval::Null;
     }
-    with_fs(&o, |d| d.flags = flags);
-    let mut full = path.clone();
+    with_fs(o, |d| d.flags = flags);
+    let mut full = path.to_vec();
     if ctor_flags & DIT_CTOR_GLOB != 0 && !path.starts_with(b"glob://") {
         full = b"glob://".to_vec();
-        full.extend_from_slice(&path);
+        full.extend_from_slice(path);
     }
-    with_fs(&o, |d| {
+    with_fs(o, |d| {
         d.glob = full.starts_with(b"glob://");
     });
     // dir_open can warn: EH_THROW(UnexpectedValueException) around it
     let saved = vm.error_throw.replace(b"UnexpectedValueException");
-    with_fs(&o, |d| dir_open(vm, d, &full));
+    with_fs(o, |d| dir_open(vm, d, &full));
     vm.error_throw = saved;
     Zval::Null
 }
@@ -533,6 +564,10 @@ fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
     }
     // IS_ABLE_CHECK: access(2) on the plain-files path, never a stat warning
     if let Some(amode) = kind.access_mode() {
+        // the phar wrapper answers url_stat: its mode bits decide
+        if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+            return Zval::Bool(fs::able_check(vm, path, amode));
+        }
         let full = fs::abs_path(vm, path);
         let c = std::ffi::CString::new(full).unwrap_or_default();
         return Zval::Bool(unsafe { libc::access(c.as_ptr(), amode) } == 0);
@@ -641,6 +676,12 @@ fn info_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     with_fs(&o, |d| set_info_filename(d, &path));
     Zval::Null
+}
+
+/// `spl_filesystem_info_construct` on an explicit object (PharFileInfo).
+pub(crate) fn info_construct_on(vm: &mut Vm, o: &ZObj, path: &[u8]) {
+    let _ = vm;
+    with_fs(o, |d| set_info_filename(d, path));
 }
 
 /// The basename of the current file name, after stripping `path`.

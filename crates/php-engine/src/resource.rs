@@ -59,6 +59,8 @@ pub enum StreamData {
     /// `php_stream_pgsql_fd_ops` (ext/pgsql/pgsql.c): pg_socket()'s read-only
     /// handle. Only the descriptor and the blocking flag do anything.
     PgsqlLink(Box<crate::builtins::pgsql::PgsqlLinkStream>),
+    /// `phar_ops` (ext/phar/stream.c): one entry of a phar archive
+    Phar(Box<crate::builtins::phar::stream::PharStream>),
 }
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
@@ -372,6 +374,17 @@ impl Stream {
                 }
                 Err(e) => Err(e),
             },
+            // phar_stream_read: stop at the entry's end and set eof there
+            StreamData::Phar(p) => {
+                let bytes = p.read(n);
+                let k = bytes.len();
+                buf[..k].copy_from_slice(&bytes);
+                let len = p.len();
+                if k == 0 || p.pos >= len {
+                    self.eof = true;
+                }
+                Ok(k)
+            }
             // the stdio ops read through a real read(2): a plain file opened
             // "w" gives EBADF
             _ => Err(std::io::Error::from_raw_os_error(libc::EBADF)),
@@ -926,6 +939,7 @@ impl Stream {
             StreamData::Gz(g) => g.write(data),
             StreamData::SqliteBlob(b) => b.write(data, vm),
             StreamData::PgsqlLob(b) => b.write(data),
+            StreamData::Phar(p) => p.write(data),
             // a failed BZ2_bzwrite (-1) is a 0-byte write, not a notice: the
             // error surfaces through bzerror (SEQUENCE_ERROR after bzflush)
             StreamData::Bz(b) => b.write(data).or(Some(0)),
@@ -1190,6 +1204,25 @@ impl Stream {
             self.eof = false;
             return true;
         }
+        // phar_stream_seek: the entry's own position, bounded by its size
+        if let StreamData::Phar(p) = &mut self.data {
+            // the read buffer was cleared above, so the op sees the absolute
+            // target (SEEK_END arrives as a relative offset)
+            let target = if whence == 2 {
+                p.len() as i64 + abs
+            } else {
+                abs
+            };
+            let ok = p.seek(target, 0).is_some();
+            self.position = p.pos as i64;
+            if ok {
+                self.eof = false;
+                self.rbuf.clear();
+                self.readpos = 0;
+                self.writepos = 0;
+            }
+            return ok;
+        }
         // php_zip_ops_seek: zip_fseek + zip_ftell report the new offset. The
         // non-seekable ops set has seek == NULL, so _php_stream_seek fails
         // before ever touching the zip_file_t (a failed zip_fseek would poison
@@ -1314,6 +1347,13 @@ impl Stream {
             StreamData::Zip(_) => true,
             // php_bz2iop_flush: BZ2_bzflush is a stub that just returns 0
             StreamData::Bz(_) => true,
+            // phar_stream_flush: writes the archive back when it changed
+            StreamData::Phar(p) => {
+                let had = p.dirty;
+                p.flush(vm);
+                let _ = had;
+                true
+            }
             _ => false,
         }
     }
@@ -1379,13 +1419,18 @@ fn suppress_read_notice(d: &StreamData) -> bool {
             | StreamData::User(_)
             // php_zip_ops_read warns "Zip stream error:" itself
             | StreamData::Zip(_)
+            | StreamData::Phar(_)
     )
 }
 
 fn suppress_write_notice(d: &StreamData) -> bool {
     matches!(
         d,
-        StreamData::Memory { .. } | StreamData::User(_) | StreamData::Gz(_) | StreamData::Bz(_)
+        StreamData::Memory { .. }
+            | StreamData::User(_)
+            | StreamData::Gz(_)
+            | StreamData::Bz(_)
+            | StreamData::Phar(_)
     )
 }
 

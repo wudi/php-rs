@@ -707,6 +707,9 @@ impl Vm {
     fn url_stat_ok(&mut self, url: &[u8], _fi: usize) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let Some(class) = crate::builtins::streams::user_wrapper_class(self, url) else {
+            if url.len() >= 7 && url[..7].eq_ignore_ascii_case(b"phar://") {
+                return crate::builtins::phar::stream::stat_url(self, url).is_some();
+            }
             if crate::builtins::streams::path_scheme(url).is_some_and(|s| s != b"file") {
                 return false;
             }
@@ -744,7 +747,17 @@ impl Vm {
                 ));
                 return;
             }
-            let resolved = self.resolve_include_path(fi, &arg);
+            // a wrapper URL is opened through the wrapper directly: its own
+            // opener logs the diagnostics, and include_path only searches
+            // plain paths (php_resolve_path stats a URL first, then falls
+            // through to the wrapper)
+            let wrapper_url = crate::builtins::streams::path_scheme(&arg)
+                .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
+            let resolved = if wrapper_url {
+                Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&arg)))
+            } else {
+                self.resolve_include_path(fi, &arg)
+            };
             // `php_stream_display_wrapper_errors` reports nothing when the
             // lookup already threw (a wrapper's url_stat, say): the exception
             // is what the caller sees
@@ -785,21 +798,33 @@ impl Vm {
                     return;
                 }
             };
-            let canon = std::fs::canonicalize(&path).unwrap_or(path.clone());
+            // a wrapper URL names itself; only a plain path has a realpath
+            let path_bytes = path.as_os_str().as_bytes();
+            let is_url = crate::builtins::streams::path_scheme(path_bytes)
+                .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
+            let canon = if is_url {
+                path.clone()
+            } else {
+                std::fs::canonicalize(&path).unwrap_or(path.clone())
+            };
             use std::os::unix::ffi::OsStrExt;
             let canon_z = ZStr::from_slice(canon.as_os_str().as_bytes());
             if (kind == 2 || kind == 4) && self.included.contains(&canon_z) {
                 self.set(fi, op.result, Zval::Bool(true));
                 return;
             }
-            let src = match std::fs::read(&path) {
-                Ok(s) => {
+            let src = match if is_url {
+                // through the wrapper: phar:// hands back the entry
+                crate::builtins::streams::open_for_read(self, path_bytes, fname_str)
+            } else {
+                std::fs::read(&path).ok().inspect(|_| {
                     // zend_stream_open registers a stream the include then
                     // drops: its id stays spent (zend_list.c:36)
                     crate::resource::burn_resource_id(self);
-                    s
-                }
-                Err(_) => {
+                })
+            } {
+                Some(s) => s,
+                None => {
                     self.set(fi, op.result, Zval::Bool(false));
                     return;
                 }
