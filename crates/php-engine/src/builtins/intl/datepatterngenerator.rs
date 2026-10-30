@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::icu::{self, U_ZERO_ERROR};
 use super::{error_reset, set_custom_msg, set_error_code};
 use crate::builtins::{BuiltinClass, arg, has_arg};
-use crate::func::BuiltinFn;
+
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::zval::Zval;
@@ -346,5 +346,3 @@ pub static DATE_PATTERN_GENERATOR: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
-
-pub static FUNCS: &[(&str, BuiltinFn)] = &[];
