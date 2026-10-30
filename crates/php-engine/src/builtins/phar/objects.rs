@@ -487,9 +487,18 @@ fn set_stub(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // a resource argument is deprecated and reads the stream
     let stub = match arg(args, 0).deref() {
         Zval::Resource(_) => {
-            vm.warn("Calling Phar::setStub(resource $stub, int $length) is deprecated");
+            vm.deprecated("Calling Phar::setStub(resource $stub, int $length) is deprecated");
+            if vm.exception.is_some() {
+                return Zval::Null;
+            }
+            // a length <= 0 means read to EOF
+            let len = if has_arg(args, 1) {
+                crate::vm::ops::to_long(&arg(args, 1))
+            } else {
+                -1
+            };
             let v = arg(args, 0);
-            match crate::builtins::streams::read_stream_to_end(vm, &v) {
+            match crate::builtins::streams::read_stream(vm, &v, (len > 0).then_some(len as usize)) {
                 Some(s) => s,
                 None => {
                     throw_unexpected(vm, "Cannot change stub, unable to read from input stream");
@@ -994,7 +1003,7 @@ fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let content = match arg(args, 1).deref() {
         Zval::Resource(_) => {
             let v = arg(args, 1);
-            match crate::builtins::streams::read_stream_to_end(vm, &v) {
+            match crate::builtins::streams::read_stream(vm, &v, None) {
                 Some(c) => c,
                 None => {
                     throw_bad(vm, format!("Entry {} could not be written to", e(&name)));

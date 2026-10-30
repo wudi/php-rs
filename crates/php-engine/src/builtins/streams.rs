@@ -441,12 +441,14 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8
     open_for_read(vm, path, fname)
 }
 
-/// Read a stream resource to EOF (`php_stream_copy_to_mem(PHP_STREAM_COPY_ALL)`).
-pub(crate) fn read_stream_to_end(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
+/// Read a stream resource to EOF (`php_stream_copy_to_mem(PHP_STREAM_COPY_ALL)`),
+/// or at most `limit` bytes.
+pub(crate) fn read_stream(vm: &mut Vm, v: &Zval, limit: Option<usize>) -> Option<Vec<u8>> {
     let mut s = crate::resource::stream_of(vm, v)?;
+    let max = limit.unwrap_or(usize::MAX);
     let mut out = Vec::new();
-    loop {
-        match s.read_exact_up_to(8192, vm) {
+    while out.len() < max {
+        match s.read_exact_up_to((max - out.len()).min(8192), vm) {
             Some(b) if b.is_empty() => break,
             Some(b) => out.extend_from_slice(&b),
             None => return None,
