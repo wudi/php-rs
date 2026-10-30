@@ -660,6 +660,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_node_ns(n: *const xmlNode) -> xmlNsPtr;
     pub fn php_dom_shim_node_ns_def(n: *const xmlNode) -> xmlNsPtr;
     pub fn php_dom_shim_node_set_ns_def(n: xmlNodePtr, ns: xmlNsPtr);
+    pub fn php_dom_shim_set_node_type(n: xmlNodePtr, t: c_int);
     pub fn php_dom_shim_node_set_ns(n: xmlNodePtr, ns: xmlNsPtr);
     pub fn php_dom_shim_node_set_name(n: xmlNodePtr, name: *const xmlChar);
     pub fn php_dom_shim_node_set_content(n: xmlNodePtr, content: *mut xmlChar);
@@ -698,6 +699,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_attr_children(a: *const xmlAttr) -> xmlNodePtr;
     pub fn php_dom_shim_attr_ns(a: *const xmlAttr) -> xmlNsPtr;
     pub fn php_dom_shim_attr_parent(a: *const xmlAttr) -> xmlNodePtr;
+    pub fn php_dom_shim_attr_value_eq(a: *const xmlAttr, value: *const xmlChar) -> c_int;
     pub fn php_dom_shim_attr_atype(a: *const xmlAttr) -> c_int;
     pub fn php_dom_shim_xml_free(p: *mut c_void);
     pub fn php_dom_shim_xml_strdup(s: *const xmlChar) -> *mut xmlChar;
@@ -848,6 +850,12 @@ unsafe extern "C" {
     pub fn php_dom_shim_ns_is_html(n: *const xmlNode) -> c_int;
     pub fn php_dom_shim_reconcile_ns(doc: xmlDocPtr, node: xmlNodePtr);
     pub fn php_dom_shim_reconcile_ns_list(doc: xmlDocPtr, node: xmlNodePtr, last: xmlNodePtr);
+    pub fn php_dom_shim_pre_insert(
+        parent: xmlNodePtr,
+        node: xmlNodePtr,
+        insertion_point: xmlNodePtr,
+    );
+    pub fn php_dom_shim_free_temp_fragment(node: xmlNodePtr);
     pub fn php_dom_shim_get_nsdecl(node: xmlNodePtr, local_name: *const xmlChar) -> xmlNsPtr;
     pub fn php_dom_shim_set_attribute_ns_legacy(
         elem: xmlNodePtr,

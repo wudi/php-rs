@@ -90,6 +90,12 @@ pub fn throw_err(vm: &mut Vm, o: &ZObj, err: DomErr) {
     throw_dom_err(vm, err, s)
 }
 
+/// `php_dom_throw_error_with_message`.
+pub fn throw_err_msg(vm: &mut Vm, o: &ZObj, err: DomErr, msg: &str) {
+    let s = strict(vm, o);
+    throw_dom_err_msg(vm, err, msg, s)
+}
+
 // ---- wrapper construction ------------------------------------------------------------------
 
 /// The `class` for a node type, matching `php_dom_create_object`'s switch.

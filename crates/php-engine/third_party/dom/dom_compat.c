@@ -39,6 +39,7 @@
 /* ---- node field accessors ---------------------------------------------------------------- */
 
 int php_dom_shim_node_type(const xmlNode *n) { return n ? (int) n->type : 0; }
+void php_dom_shim_set_node_type(xmlNodePtr n, int t) { if (n) n->type = (xmlElementType) t; }
 const xmlChar *php_dom_shim_node_name(const xmlNode *n) { return n ? n->name : NULL; }
 xmlNodePtr php_dom_shim_node_children(const xmlNode *n) { return n ? n->children : NULL; }
 xmlNodePtr php_dom_shim_node_last(const xmlNode *n) { return n ? n->last : NULL; }
@@ -149,6 +150,24 @@ xmlNodePtr php_dom_shim_attr_children(const xmlAttr *a) { return a ? a->children
 xmlNsPtr php_dom_shim_attr_ns(const xmlAttr *a) { return a ? a->ns : NULL; }
 xmlNodePtr php_dom_shim_attr_parent(const xmlAttr *a) { return a ? a->parent : NULL; }
 int php_dom_shim_attr_atype(const xmlAttr *a) { return a ? (int) a->atype : 0; }
+
+/* `dom_compare_value` (ext/dom/attr.c): the attribute's value equals `value`. */
+int php_dom_shim_attr_value_eq(const xmlAttr *a, const xmlChar *value)
+{
+	int should_free = 0;
+	xmlChar *attr_value;
+	int same;
+
+	if (a == NULL) {
+		return 0;
+	}
+	attr_value = php_dom_shim_attr_value(a, &should_free);
+	same = xmlStrEqual(attr_value, value);
+	if (should_free) {
+		xmlFree(attr_value);
+	}
+	return same;
+}
 
 /* ---- DTD / entity ---------------------------------------------------------------------- */
 
@@ -1602,6 +1621,98 @@ void php_dom_shim_reconcile_ns_list(xmlDocPtr doc, xmlNodePtr node, xmlNodePtr l
 		node = node->next;
 	}
 	xmlReconciliateNs(doc, node == NULL ? last : node);
+}
+
+/* `php_dom_pre_insert_helper` (ext/dom/parentnode/tree.c): splice `newchild`
+ * .. `last` into `parent` before `insertion_point` (NULL = append) without
+ * libxml2's adjacent-text merging. The merging helpers free the absorbed
+ * node, which would leave a live PHP wrapper pointing at freed storage. */
+static void php_dom_shim_splice(xmlNodePtr insertion_point, xmlNodePtr parent,
+	xmlNodePtr newchild, xmlNodePtr last)
+{
+	if (insertion_point == NULL) {
+		if (parent->children != NULL) {
+			newchild->prev = parent->last;
+			parent->last->next = newchild;
+		} else {
+			parent->children = newchild;
+		}
+		parent->last = last;
+	} else {
+		last->next = insertion_point;
+		if (insertion_point->prev != NULL) {
+			insertion_point->prev->next = newchild;
+			newchild->prev = insertion_point->prev;
+		}
+		insertion_point->prev = last;
+		if (parent->children == insertion_point) {
+			parent->children = newchild;
+		}
+	}
+}
+
+/* `dom_insert_node_list_unchecked` (ext/dom/parentnode/tree.c): insert
+ * `node` into `parent` before `insertion_point` (NULL = append), unpacking a
+ * fragment and reconciling namespaces. libxml2's own add/insert helpers merge
+ * adjacent text nodes and free the absorbed one, which leaves a live PHP
+ * wrapper pointing at freed storage, so the links are made by hand here.
+ * The caller has already run the validity checks. */
+void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr insertion_point)
+{
+	bool reconcile = parent->doc != NULL;
+
+	if (node->type == XML_DOCUMENT_FRAG_NODE) {
+		xmlNodePtr newchild = node->children;
+
+		if (newchild != NULL) {
+			xmlNodePtr last = node->last;
+			xmlNodePtr cur;
+
+			php_dom_shim_splice(insertion_point, parent, newchild, last);
+			for (cur = newchild; ; cur = cur->next) {
+				cur->parent = parent;
+				if (cur == last) {
+					break;
+				}
+			}
+			if (reconcile) {
+				php_dom_shim_reconcile_ns_list(parent->doc, newchild, last);
+			}
+			if (reconcile && newchild->type == XML_DTD_NODE) {
+				parent->doc->intSubset = (xmlDtdPtr) newchild;
+				newchild->parent = (xmlNodePtr) parent->doc;
+			}
+		}
+		/* the fragment shell stays allocated: a PHP wrapper may hold it */
+		node->children = NULL;
+		node->last = NULL;
+	} else {
+		if (insertion_point == node) {
+			insertion_point = node->next;
+		}
+		xmlUnlinkNode(node);
+		php_dom_shim_splice(insertion_point, parent, node, node);
+		node->parent = parent;
+		if (reconcile && node->type == XML_DTD_NODE) {
+			parent->doc->intSubset = (xmlDtdPtr) node;
+			node->parent = (xmlNodePtr) parent->doc;
+		} else if (reconcile) {
+			php_dom_shim_reconcile_ns(parent->doc, node);
+		}
+	}
+}
+
+/* `dom_insert_node_list_cleanup` (ext/dom/parentnode/tree.c): a temporary
+ * document fragment built by `dom_zvals_to_single_node` is freed once its
+ * children have been spliced elsewhere. A caller-provided node is left alone. */
+void php_dom_shim_free_temp_fragment(xmlNodePtr node)
+{
+	if (node == NULL || node->type != XML_DOCUMENT_FRAG_NODE || node->_private != NULL) {
+		return;
+	}
+	node->children = NULL;
+	node->last = NULL;
+	xmlFreeNode(node);
 }
 
 /* `dom_get_nsdecl` (php_dom.c): the element's `xmlns` declaration with this
