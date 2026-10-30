@@ -1295,7 +1295,7 @@ impl Vm {
     }
 
     /// #[\Deprecated] and #[\NoDiscard] handling at call time.
-    fn function_attribute_diagnostics(
+    pub(crate) fn function_attribute_diagnostics(
         &mut self,
         func: &Rc<Func>,
         unused: bool,
@@ -1387,6 +1387,21 @@ impl Vm {
                 super::E::WARNING
             };
             self.report_at(level, msg, bare);
+        }
+    }
+
+    /// `ZEND_INIT_USER_CALL` reports the resolved function's #\NoDiscard when
+    /// the caller discards the result (`builtin_flags` is the running
+    /// call_user_func frame, which records exactly that). Only a literal
+    /// callee name compiles to that opcode; a dynamic call skips the check.
+    pub(crate) fn nodiscard_at_init_call(&mut self, call: &Call, builtin_flags: Option<u32>) {
+        let Some(flags) = builtin_flags else { return };
+        if flags & fflags::RESULT_UNUSED == 0 || flags & fflags::DYNAMIC != 0 {
+            return;
+        }
+        let func = call.func.clone();
+        if func.flags & acc::NODISCARD != 0 {
+            self.function_attribute_diagnostics(&func, true, None);
         }
     }
 
