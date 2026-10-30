@@ -239,6 +239,8 @@ typedef struct {
 	size_t buffer_cap;
 	int line;
 	xmlParserCtxtPtr ctxt;
+	/* report every fragment immediately (a NULL libxml2 callback ctx) */
+	int bare;
 } php_dom_shim_error_state;
 
 #define PHP_DOM_SHIM_MAX_DEPTH 16
@@ -258,7 +260,7 @@ static php_dom_shim_error_state *php_dom_shim_for_ctx(void *ctx)
 	}
 	/* compare only: the callback's ctx is the parser context when libxml
 	 * passes `userData`, and NULL for document-level errors */
-	if (ctx != NULL && (xmlParserCtxtPtr) ctx != st->ctxt) {
+	if (ctx != NULL && st->ctxt != NULL && (xmlParserCtxtPtr) ctx != st->ctxt) {
 		int i;
 		for (i = php_dom_shim_depth - 1; i >= 0; i--) {
 			if (php_dom_shim_stack[i]->ctxt == (xmlParserCtxtPtr) ctx) {
@@ -277,6 +279,7 @@ static void php_dom_shim_emit(php_dom_shim_error_state *st, int is_warning, cons
 	if (st == NULL) {
 		return;
 	}
+
 	/* remove any trailing '\n'; a complete message ends with one */
 	while (len > 0 && frag[len - 1] == '\n') {
 		len--;
@@ -327,6 +330,7 @@ static void php_dom_shim_vreport(php_dom_shim_error_state *st, int is_warning, i
 }
 
 static void *php_dom_shim_global_state = NULL;
+static void *php_dom_shim_saved_global = NULL;
 
 /* `php_libxml_ctx_error` / `php_libxml_ctx_warning`. Outside a parse context
  * (a document-level error), fall back to the global state installed by
@@ -391,8 +395,14 @@ void php_dom_shim_clear_global_error_handler(void)
 }
 
 /* Push a parse context's error state on the stack; pop with
- * `php_dom_shim_pop_errors`. */
-void php_dom_shim_push_errors(xmlParserCtxtPtr ctxt, php_dom_shim_error_cb cb, void *user)
+ * `php_dom_shim_pop_errors`.
+ *
+ * `bare` reproduces a NULL callback ctx, which is what ext/libxml installs for
+ * `xmlReadMemory`/`xmlReadFile` (SimpleXML): libxml2 then calls the handler
+ * once per fragment, so `php_libxml_internal_error_handler_ex` reports each
+ * piece separately instead of waiting for the trailing newline. A *parser*
+ * context (ext/dom) buffers as before. */
+void php_dom_shim_push_errors_ex(xmlParserCtxtPtr ctxt, php_dom_shim_error_cb cb, void *user, int bare)
 {
 	php_dom_shim_error_state *st;
 	if (ctxt == NULL || php_dom_shim_depth >= PHP_DOM_SHIM_MAX_DEPTH) {
@@ -405,9 +415,23 @@ void php_dom_shim_push_errors(xmlParserCtxtPtr ctxt, php_dom_shim_error_cb cb, v
 	memset(st, 0, sizeof(*st));
 	st->cb = cb;
 	st->user = user;
-	st->ctxt = ctxt;
+	st->ctxt = bare ? NULL : ctxt;
+	st->bare = bare;
+	if (bare) {
+		/* A NULL callback context means libxml2's *global* error function is
+		 * what reports the message fragments (ext/libxml installs one). Point
+		 * it at this state so every fragment lands in the same buffer. */
+		php_dom_shim_saved_global = php_dom_shim_global_state;
+		php_dom_shim_global_state = st;
+		xmlSetGenericErrorFunc(NULL, php_dom_shim_global_error);
+	}
 	php_dom_shim_stack[php_dom_shim_depth++] = st;
 
+	/* A bare context reports through the global handler only (see above), so
+	 * the SAX handlers keep their defaults. */
+	if (bare) {
+		return;
+	}
 	/* ctxt->vctxt.error/warning carry a separate userData (the validation
 	 * context), which libxml2 passes as the callback ctx. */
 	ctxt->vctxt.userData = ctxt;
@@ -426,6 +450,10 @@ void php_dom_shim_pop_errors(xmlParserCtxtPtr ctxt)
 	if (php_dom_shim_depth > 0) {
 		php_dom_shim_error_state *st = php_dom_shim_stack[--php_dom_shim_depth];
 		(void) ctxt;
+		if (st->bare) {
+			php_dom_shim_global_state = php_dom_shim_saved_global;
+			xmlSetGenericErrorFunc(NULL, php_dom_shim_global_state != NULL ? php_dom_shim_global_error : NULL);
+		}
 		free(st->buffer);
 		free(st);
 	}
@@ -1072,6 +1100,11 @@ int php_dom_shim_ns_is_html(const xmlNode *n)
 {
 	return n != NULL && n->ns != NULL && n->ns->href != NULL
 		&& xmlStrEqual(n->ns->href, BAD_CAST "http://www.w3.org/1999/xhtml");
+}
+
+void php_dom_shim_push_errors(xmlParserCtxtPtr ctxt, php_dom_shim_error_cb cb, void *user)
+{
+	php_dom_shim_push_errors_ex(ctxt, cb, user, 0);
 }
 
 /* `php_libxml_attr_value`: the fast path for a single text child. */

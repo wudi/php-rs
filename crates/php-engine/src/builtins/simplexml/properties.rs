@@ -970,14 +970,16 @@ fn properties_add(arr: &mut crate::array::ZArray, key: &[u8], value: Zval) {
     }
 }
 
-/// `sxe_get_prop_hash`.
-pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> crate::array::ZArray {
+/// `sxe_get_prop_hash`. `None` is the reference's `GET_NODE` failure: every
+/// caller except `__debugInfo` and the internal debug view reads the node
+/// before calling, so only those two report "not properly initialized".
+pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> Option<crate::array::ZArray> {
     let mut rv = crate::array::ZArray::new();
     let Some(mut node) = with(o, |d| d.node.get()) else {
-        return rv;
+        return Some(rv);
     };
     if node.is_null() {
-        return rv;
+        return Some(rv);
     }
     let it = with(o, |d| d.iter_type.get()).unwrap_or(IterType::None);
     let (ns, is_prefix) = iter_ns(o);
@@ -1026,14 +1028,14 @@ pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> crate::array::ZArray 
         with(o, |d| d.node.get()).unwrap_or(std::ptr::null_mut()),
     );
     if node.is_null() || it == IterType::AttrList {
-        return rv;
+        return Some(rv);
     }
     let mut use_iter = false;
     if dom::node_type(node) == dom::XML_ATTRIBUTE_NODE {
         let c = dom::node_children(node);
         let s = node_list_string(doc, c);
         rv.push(Zval::Str(ZStr::from_slice(&s)));
-        return rv;
+        return Some(rv);
     }
     if it != IterType::Child {
         let single = it == IterType::None
@@ -1094,7 +1096,7 @@ pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> crate::array::ZArray 
         }
         node = next_in_hash(o, node, use_iter);
     }
-    rv
+    Some(rv)
 }
 
 fn next_in_hash(o: &ZObj, node: *mut ffi::xmlNode, use_iter: bool) -> *mut ffi::xmlNode {
@@ -1428,14 +1430,16 @@ pub fn debug_props(vm: &mut Vm, o: &ZObj) -> Option<crate::array::ZArray> {
     if !is_sxe(o) {
         return None;
     }
-    Some(prop_hash(vm, o, true))
+    prop_hash(vm, o, true)
 }
 
+/// `sxe_get_properties`: reached only after the node was read (`GET_NODE`
+/// already reported), so a null node yields an empty table.
 pub fn properties_for(vm: &mut Vm, o: &ZObj) -> Option<crate::array::ZArray> {
     if !is_sxe(o) {
         return None;
     }
-    Some(prop_hash(vm, o, false))
+    Some(prop_hash(vm, o, false).unwrap_or_default())
 }
 
 /// `sxe_object_cast_ex` for the numeric/bool casts.

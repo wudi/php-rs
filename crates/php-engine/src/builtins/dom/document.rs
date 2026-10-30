@@ -95,6 +95,22 @@ pub fn parse(
     modern: bool,
     as_html: bool,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
+    parse_ex(vm, props, mode, source, options, modern, as_html, false)
+}
+
+/// `parse` with the error-callback shape selected. `bare` mirrors a NULL
+/// context, which reports every libxml2 fragment separately (SimpleXML).
+#[allow(clippy::too_many_arguments)]
+pub fn parse_ex(
+    vm: &mut Vm,
+    props: &DocProps,
+    mode: LoadMode,
+    source: &[u8],
+    options: i64,
+    modern: bool,
+    as_html: bool,
+    bare: bool,
+) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
     let _ = modern;
     let mut errors = ParseErrors::default();
     let validate = props.validateonparse;
@@ -153,10 +169,11 @@ pub fn parse(
         return (None, errors);
     }
     unsafe {
-        ffi::php_dom_shim_push_errors(
+        ffi::php_dom_shim_push_errors_ex(
             ctxt,
             Some(parse_error_cb),
             &mut errors as *mut _ as *mut c_void,
+            bare as std::os::raw::c_int,
         );
         // the memory parser's base directory, as dom_document_parser sets it
         if mode == LoadMode::String {

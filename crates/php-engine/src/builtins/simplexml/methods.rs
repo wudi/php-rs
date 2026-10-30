@@ -108,13 +108,18 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let (docp, errors) = if is_url {
         dom::document::parse_file(vm, &dom::DocProps::default(), &data, options)
     } else {
-        // `xmlReadMemory` directly: no DOMDocument parser options
-        let mut errs = dom::document::ParseErrors::default();
-        let p = super::read_memory(&data, options);
-        if p.is_null() {
-            errs.entries.push((false, Vec::new()));
-        }
-        (Some(p).filter(|p| !p.is_null()), errs)
+        // `xmlReadMemory` directly: no DOMDocument parser options, and a NULL
+        // error context, so the messages come from the global handler
+        dom::document::parse_ex(
+            vm,
+            &dom::DocProps::default(),
+            dom::document::LoadMode::String,
+            &data,
+            options,
+            false,
+            false,
+            true,
+        )
     };
     super::emit_parse_errors(vm, "SimpleXMLElement::__construct", &errors);
     let Some(docp) = docp else {
@@ -232,7 +237,10 @@ fn debug_info(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     if !is_sxe(&o) {
         return Zval::Null;
     }
-    Zval::arr(properties::prop_hash(vm, &o, true))
+    match properties::prop_hash(vm, &o, true) {
+        Some(a) => Zval::arr(a),
+        None => Zval::Null,
+    }
 }
 
 // ---- namespaces -----------------------------------------------------------------------------
@@ -789,6 +797,12 @@ fn count(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
+    // `php_sxe_count_elements_helper` reaches `php_sxe_reset_iterator_*`,
+    // whose `GET_NODE` reports the uninitialised object.
+    if !has_node(&o) {
+        get_node(vm, &o);
+        return Zval::Null;
+    }
     Zval::Long(count_helper(vm, &o))
 }
 
@@ -797,6 +811,9 @@ fn rewind(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
+    if get_node(vm, &o).is_none() {
+        return Zval::Null;
+    }
     with(&o, |d| *d.iter_data.borrow_mut() = Zval::Undef);
     reset_iter_no_clear(vm, &o, true);
     Zval::Null
@@ -866,6 +883,9 @@ fn next(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
+    if get_node(vm, &o).is_none() {
+        return Zval::Null;
+    }
     move_forward(vm, &o);
     Zval::Null
 }
@@ -875,6 +895,12 @@ fn has_children(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
+    // `hasChildren()` reads the iterator's current child, whose GET_NODE
+    // reports an uninitialised view
+    if !has_node(&o) {
+        get_node(vm, &o);
+        return Zval::Null;
+    }
     let data = with(&o, |d| d.iter_data.borrow().clone()).unwrap_or(Zval::Undef);
     if matches!(data, Zval::Undef) || with(&o, |d| d.iter_type.get()) == Some(IterType::AttrList) {
         return Zval::Bool(false);

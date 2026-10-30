@@ -94,6 +94,46 @@ pub fn create_extra(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(SxeData::new()))
 }
 
+thread_local! {
+    /// Views `var_dump()` materialised, held until the outermost dump returns.
+    /// Zend keeps these alive in `sxe->properties`, and the engine prints the
+    /// object handle (`#3`), so the views must not be freed while the dump
+    /// runs or the next object would reuse their handle.
+    static DUMP_VIEWS: RefCell<Vec<Zval>> = const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// Non-zero while a `var_dump()` is running.
+    static DUMP_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Every view built while a `var_dump()` runs is held: Zend stores them in
+/// `sxe->properties` and the dump prints object handles, so a view that died
+/// early would let the next one reuse its `#n`.
+pub fn dump_begin() {
+    DUMP_DEPTH.with(|d| d.set(d.get() + 1));
+}
+
+pub fn dump_end() {
+    DUMP_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    if DUMP_DEPTH.with(|d| d.get()) == 0 {
+        // Drop in creation order so `zend_objects_store_put`'s LIFO free list
+        // ends up handing the oldest handle back first, as the reference's
+        // second `var_dump()` of the same tree shows.
+        DUMP_VIEWS.with(|v| {
+            let mut views = std::mem::take(&mut *v.borrow_mut());
+            views.reverse();
+            drop(views);
+        });
+    }
+}
+
+fn keep_if_dumping(o: &ZObj) {
+    if DUMP_DEPTH.with(|d| d.get()) > 0 {
+        DUMP_VIEWS.with(|v| v.borrow_mut().push(Zval::Obj(o.clone())));
+    }
+}
+
 pub fn is_sxe(o: &ZObj) -> bool {
     o.native(|_d: &mut SxeData| ()).is_some()
 }
@@ -116,6 +156,11 @@ pub fn get_node(vm: &mut Vm, o: &ZObj) -> Option<*mut ffi::xmlNode> {
 /// `GET_NODE` without the error (internal uses that only need the pointer).
 pub fn node_of(o: &ZObj) -> *mut ffi::xmlNode {
     with(o, |d| d.node.get()).unwrap_or(std::ptr::null_mut())
+}
+
+/// `GET_NODE` without the error message: does the view hold a node?
+pub fn has_node(o: &ZObj) -> bool {
+    with(o, |d| !d.node.get().is_null()).unwrap_or(false)
 }
 
 pub fn docref_of(o: &ZObj) -> Option<Rc<DocRef>> {
@@ -174,11 +219,24 @@ pub fn read_file(name: &[u8], options: i64) -> *mut ffi::xmlDoc {
     }
 }
 
-/// The parse warnings `php_libxml_ctx_error` reports for a failed parse. The
-/// reference's message is `<func>(): <libxml text>`, which the shim's
-/// accumulator already formats as a complete message.
+/// The parse warnings a failed parse reports. SimpleXML parses outside a
+/// `DOMDocument` context, so libxml2's callback is the global one and the
+/// reference's `php_libxml_internal_error_handler_ex` falls to its `default`
+/// arm: `php_error_docref(NULL, E_WARNING, "%s", msg)`, i.e. the message with
+/// no `in Entity, line: N` suffix (see `ext/simplexml/tests/gh14638.phpt`).
 pub fn emit_parse_errors(vm: &mut Vm, func: &str, errors: &dom::document::ParseErrors) {
-    dom::document::emit_parse_errors(vm, func, errors);
+    use crate::vm::errors::E;
+    for (is_warning, msg) in &errors.entries {
+        if msg.is_empty() {
+            continue;
+        }
+        let level = if *is_warning { E::NOTICE } else { E::WARNING };
+        let mut m = func.as_bytes().to_vec();
+        m.extend_from_slice(b"(): ");
+        m.extend_from_slice(msg);
+        let (file, line) = vm.current_location();
+        vm.error_at_bytes(level, &m, file, line);
+    }
 }
 
 /// Parse `src` (string or file) the way `simplexml_load_*` does and wrap the
@@ -197,7 +255,9 @@ pub fn load_and_wrap(
         let (d, e) = dom::document::parse_file(vm, &DocProps::default(), src, options);
         (d, e)
     } else {
-        let (d, e) = dom::document::parse(
+        // SimpleXML parses with a NULL error context: libxml2 reports each
+        // message fragment separately, as the reference does
+        let (d, e) = dom::document::parse_ex(
             vm,
             &DocProps::default(),
             dom::document::LoadMode::String,
@@ -205,6 +265,7 @@ pub fn load_and_wrap(
             options,
             false,
             false,
+            true,
         );
         (d, e)
     };
@@ -410,6 +471,7 @@ pub fn node_as_view(
     let ce = parent.ce().clone();
     let doc = docref_of(parent);
     let o = vm.instantiate_raw(&ce);
+    keep_if_dumping(&o);
     with(&o, |d| {
         d.node.set(node);
         *d.doc.borrow_mut() = doc;
@@ -539,15 +601,17 @@ pub fn is_modern_doc(o: &ZObj) -> bool {
     docref_of(o).is_some_and(|d| d.modern.get())
 }
 
-/// Text content of a node via `xmlNodeListGetString` (`sxe_xmlNodeListGetString`).
+/// `sxe_xmlNodeListGetString`: the sibling run's text, no element descent.
 pub fn node_list_string(doc: *mut ffi::xmlDoc, list: *mut ffi::xmlNode) -> Vec<u8> {
-    let p = unsafe { ffi::xmlNodeGetContent(list) };
+    if list.is_null() {
+        return Vec::new();
+    }
+    let p = unsafe { ffi::xmlNodeListGetString(doc, list, 1) };
     if p.is_null() {
         return Vec::new();
     }
     let out = dom::xmlbytes(p).unwrap_or_default();
     unsafe { ffi::php_dom_shim_xml_free(p as *mut _) };
-    let _ = doc;
     out
 }
 

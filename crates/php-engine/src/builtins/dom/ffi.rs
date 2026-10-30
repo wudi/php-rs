@@ -202,6 +202,13 @@ unsafe extern "C" {
     pub fn xmlDocSetRootElement(doc: xmlDocPtr, root: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlDocGetRootElement(doc: *const xmlDoc) -> xmlNodePtr;
     pub fn xmlNodeGetContent(cur: *const xmlNode) -> *mut xmlChar;
+    /// `sxe_xmlNodeListGetString`: the text/CDATA/entity run of a sibling
+    /// list, without descending into element children.
+    pub fn xmlNodeListGetString(
+        doc: *const xmlDoc,
+        list: *const xmlNode,
+        in_line: c_int,
+    ) -> *mut xmlChar;
     pub fn xmlNodeSetContent(cur: xmlNodePtr, content: *const xmlChar);
     pub fn xmlNodeSetName(cur: xmlNodePtr, name: *const xmlChar);
     pub fn xmlNodeGetLang(cur: *const xmlNode) -> *mut xmlChar;
@@ -429,6 +436,14 @@ unsafe extern "C" {
     pub fn php_dom_shim_set_global_error_handler(cb: Option<ErrorCb>, user: *mut c_void);
     pub fn php_dom_shim_clear_global_error_handler();
     pub fn php_dom_shim_push_errors(ctxt: xmlParserCtxtPtr, cb: Option<ErrorCb>, user: *mut c_void);
+    /// The same, with a NULL callback context (libxml2 calls back per
+    /// fragment, as ext/libxml's `xmlReadMemory` path sees it).
+    pub fn php_dom_shim_push_errors_ex(
+        ctxt: xmlParserCtxtPtr,
+        cb: Option<ErrorCb>,
+        user: *mut c_void,
+        bare: c_int,
+    );
     pub fn php_dom_shim_pop_errors(ctxt: xmlParserCtxtPtr);
 
     pub fn php_dom_shim_dump_node(
