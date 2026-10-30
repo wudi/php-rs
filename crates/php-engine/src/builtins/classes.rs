@@ -446,9 +446,20 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     None
 }
 
+/// `get_property_ptr_ptr` for handlers that hand back the location themselves
+/// (`None` = fall through to the default slot/dynamic lookup).
+pub(crate) fn property_location_hook(
+    vm: &mut Vm,
+    o: &ZObj,
+    name: &ZStr,
+    mode: crate::vm::paths::FetchMode,
+) -> Option<crate::vm::paths::Loc> {
+    super::simplexml::properties::property_location(vm, o, name, mode)
+}
+
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
 pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
-    // sxe_property_get_adr
+    // sxe_property_get_adr is handled by `property_location_hook`
     if super::simplexml::is_sxe(o) {
         let _ = (vm, name);
         return None;

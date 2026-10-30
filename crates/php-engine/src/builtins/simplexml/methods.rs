@@ -665,7 +665,7 @@ fn add_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             } else {
                 let chref = cstr(uri);
                 let p = prefix.as_deref().map(cstr);
-                let mut found = ffi::xmlSearchNsByHref(dom::doc_of(&o), node, chref.as_ptr());
+                let mut found = ffi::xmlSearchNsByHref(doc_of(&o), node, chref.as_ptr());
                 if found.is_null() {
                     found = ffi::xmlNewNs(
                         newnode,
@@ -758,8 +758,7 @@ fn add_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let nsptr = match &nsuri {
         Some(uri) => {
             let chref = cstr(uri);
-            let mut found =
-                unsafe { ffi::xmlSearchNsByHref(dom::doc_of(&o), node, chref.as_ptr()) };
+            let mut found = unsafe { ffi::xmlSearchNsByHref(doc_of(&o), node, chref.as_ptr()) };
             if found.is_null() {
                 let p = prefix.as_deref().map(cstr);
                 found = unsafe {

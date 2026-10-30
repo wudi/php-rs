@@ -667,6 +667,10 @@ impl Vm {
             crate::builtins::serialize::incomplete_throw(self, o, "modify a property");
             return Loc::Err;
         }
+        // handlers that implement get_property_ptr_ptr themselves
+        if let Some(loc) = crate::builtins::classes::property_location_hook(self, o, name, mode) {
+            return loc;
+        }
         crate::builtins::classes::property_ptr_hook(self, o, name);
         if self.exception.is_some() || self.bailout {
             return Loc::Err;

@@ -37,6 +37,12 @@ fn is_long(v: &Zval) -> bool {
     matches!(v.deref(), Zval::Long(_))
 }
 
+/// `php_error_docref(NULL, E_WARNING, ...)`: names the running function.
+fn docref_warn(vm: &mut Vm, msg: String) {
+    let who = crate::builtins::serialize::active_function_name(vm);
+    vm.warn(format!("{who}(): {msg}"));
+}
+
 fn node_name_eq(node: *const ffi::xmlNode, name: &[u8]) -> bool {
     dom::node_name_bytes(node) == name
 }
@@ -324,10 +330,13 @@ pub fn prop_dim_read(
         if mode == ReadMode::W || mode == ReadMode::Rw {
             if off < 0 || cnt < off {
                 let nm = dom::node_name_bytes(mynode);
-                vm.warn(format!(
-                    "Cannot add element {} number {off} when only {cnt} such elements exist",
-                    String::from_utf8_lossy(&nm)
-                ));
+                docref_warn(
+                    vm,
+                    format!(
+                        "Cannot add element {} number {off} when only {cnt} such elements exist",
+                        String::from_utf8_lossy(&nm)
+                    ),
+                );
             }
             if appendable && off >= 0 {
                 let parent = dom::node_parent(mynode);
@@ -541,9 +550,12 @@ pub fn prop_dim_write(
                 }
                 attr = attr_next(attr);
             }
-            vm.warn(format!(
-                "Cannot change attribute number {off} when only {nodendx} attributes exist"
-            ));
+            docref_warn(
+                vm,
+                format!(
+                    "Cannot change attribute number {off} when only {nodendx} attributes exist"
+                ),
+            );
             return Some(std::ptr::null_mut());
         }
         let n = match member_name.as_deref() {
@@ -605,10 +617,13 @@ pub fn prop_dim_write(
             if it == IterType::None {
                 if off != 0 {
                     let nm = dom::node_name_bytes(mynode);
-                    vm.warn(format!(
-                        "Cannot add element {} number {off} when only 0 such elements exist",
-                        String::from_utf8_lossy(&nm)
-                    ));
+                    docref_warn(
+                        vm,
+                        format!(
+                            "Cannot add element {} number {off} when only 0 such elements exist",
+                            String::from_utf8_lossy(&nm)
+                        ),
+                    );
                     return None;
                 }
                 if let Some(vs) = &value_str {
@@ -625,10 +640,13 @@ pub fn prop_dim_write(
             }
             if off < 0 || cnt < off {
                 let nm = dom::node_name_bytes(mynode);
-                vm.warn(format!(
-                    "Cannot add element {} number {off} when only {cnt} such elements exist",
-                    String::from_utf8_lossy(&nm)
-                ));
+                docref_warn(
+                    vm,
+                    format!(
+                        "Cannot add element {} number {off} when only {cnt} such elements exist",
+                        String::from_utf8_lossy(&nm)
+                    ),
+                );
             }
             if off < 0 {
                 return None;
@@ -665,7 +683,11 @@ pub fn prop_dim_write(
                 }
                 Some(newnode)
             } else if counter > 1 {
-                vm.warn("Cannot assign to an array of nodes (duplicate subnodes or attr detected)");
+                docref_warn(
+                    vm,
+                    "Cannot assign to an array of nodes (duplicate subnodes or attr detected)"
+                        .into(),
+                );
                 None
             } else {
                 // `xmlNewTextChild(mynode, NULL, name, value)`: mynode is the
@@ -978,7 +1000,7 @@ fn base_node_value(o: &ZObj, vm: &mut Vm, node: *mut ffi::xmlNode) -> Zval {
         && dom::node_type(c) == dom::XML_TEXT_NODE
         && unsafe { ffi::xmlIsBlankNode(c) } == 0
     {
-        return Zval::Str(ZStr::from_slice(&node_list_string(dom::doc_of(o), c)));
+        return Zval::Str(ZStr::from_slice(&node_list_string(doc_of(o), c)));
     }
     let (ns, is_prefix) = iter_ns(o);
     node_as_view(vm, o, node, IterType::None, None, ns.as_deref(), is_prefix)
@@ -1022,7 +1044,7 @@ pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> Option<crate::array::
     let it = with(o, |d| d.iter_type.get()).unwrap_or(IterType::None);
     let (ns, is_prefix) = iter_ns(o);
     let filter = iter_name(o);
-    let doc = dom::doc_of(o);
+    let doc = doc_of(o);
 
     if is_debug || it != IterType::Child {
         if it == IterType::Element {
@@ -1274,10 +1296,10 @@ pub fn cast_string(vm: &mut Vm, o: &ZObj) -> Option<Vec<u8>> {
         if c.is_null() {
             return Some(Vec::new());
         }
-        return Some(node_list_string(dom::doc_of(o), c));
+        return Some(node_list_string(doc_of(o), c));
     }
     if node.is_null() {
-        let d = dom::doc_of(o);
+        let d = doc_of(o);
         if !d.is_null() {
             node = unsafe { ffi::xmlDocGetRootElement(d) };
         }
@@ -1287,7 +1309,7 @@ pub fn cast_string(vm: &mut Vm, o: &ZObj) -> Option<Vec<u8>> {
     }
     let c = dom::node_children(node);
     if !c.is_null() {
-        return Some(node_list_string(dom::doc_of(o), c));
+        return Some(node_list_string(doc_of(o), c));
     }
     let t = dom::node_type(node);
     if t == dom::XML_COMMENT_NODE || t == dom::XML_PI_NODE {
@@ -1569,8 +1591,8 @@ pub fn compare(a: &ZObj, b: &ZObj) -> Option<i32> {
         return Some(if na == nb { 0 } else { 1 });
     }
     if na.is_null() && nb.is_null() {
-        let da = dom::doc_of(a);
-        let db = dom::doc_of(b);
+        let da = doc_of(a);
+        let db = doc_of(b);
         if !da.is_null() && da == db {
             return Some(0);
         }
