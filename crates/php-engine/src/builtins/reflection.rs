@@ -101,6 +101,8 @@ struct Data {
     /// `attribute_reference.scope`: the declaring class an attribute
     /// argument's `self::`/`parent::` resolves against
     attr_scope: Option<Rc<ClassEntry>>,
+    /// `zend_attribute.flags & ZEND_ATTRIBUTE_STRICT_TYPES`
+    attr_strict: bool,
     /// `zend_attribute.validation_error`: an internal validator's error held
     /// back by `#[\DelayedTargetValidation]`, thrown by `newInstance()`
     attr_validation_error: Option<ZStr>,
@@ -442,6 +444,7 @@ fn attrs(
             d.attr_target = tgt;
             d.attr_list = Some(list.clone());
             d.attr_scope = scope.cloned();
+            d.attr_strict = a.strict_types;
             d.attr_validation_error = a.validation_error.clone();
         });
         out.push(Zval::Obj(o));
@@ -6356,6 +6359,7 @@ fn rconst_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             name: ZStr::from("Deprecated"),
             args: Vec::new(),
             line: 0,
+            strict_types: false,
             validation_error: None,
         });
     }
@@ -6483,9 +6487,11 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             call.named = Some(Box::new(named));
         }
         // `zend_get_attribute_object` pushes a dummy user frame for the
-        // declaration site, so traces show where the attribute occurs
+        // declaration site, so traces show where the attribute occurs; its
+        // fn_flags carry ZEND_ATTRIBUTE_STRICT_TYPES
+        let strict = data(&this(vm), |d| d.attr_strict);
         let pushed = match file {
-            Some(f) => vm.push_trampoline_frame(f, line),
+            Some(f) => vm.push_trampoline_frame_strict(f, line, strict),
             None => false,
         };
         let _ = vm.invoke_call(call, vals);

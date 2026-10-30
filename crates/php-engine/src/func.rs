@@ -64,6 +64,9 @@ pub struct AttrDecl {
     pub name: ZStr,
     pub args: Vec<(Option<ZStr>, CExpr)>,
     pub line: u32,
+    /// `ZEND_ATTRIBUTE_STRICT_TYPES`: the attribute was written in a
+    /// strict_types file, so `newInstance()` calls its constructor strictly
+    pub strict_types: bool,
     /// `zend_attribute.validation_error`: an internal validator's error held
     /// back by `#[\DelayedTargetValidation]`, thrown by `newInstance()`
     pub validation_error: Option<ZStr>,

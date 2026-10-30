@@ -564,6 +564,7 @@ impl<'e> Compiler<'e> {
     }
 
     fn compile_attr_list(&mut self, attrs: &[Attribute]) -> CResult<Vec<AttrDecl>> {
+        let strict = self.strict_types;
         let mut out = Vec::new();
         for a in attrs {
             let name = self.resolve_class_name(&a.name, self.line)?;
@@ -608,6 +609,7 @@ impl<'e> Compiler<'e> {
                 name,
                 args,
                 line: a.line,
+                strict_types: strict,
                 validation_error: None,
             });
         }
