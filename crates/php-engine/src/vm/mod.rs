@@ -289,6 +289,9 @@ pub struct Vm {
     pub constant_order: Vec<ZStr>,
     /// evaluating a builtin class's constant AST: constant fetches are silent
     pub const_eval_silent: bool,
+    /// constants whose deprecation is being reported: the message's own
+    /// fetch of that constant must not report it again
+    pub deprecating: Vec<ZStr>,
     /// `EG(filename_override)`/`EG(lineno_override)` while a class constant or
     /// property default is evaluated (zend_ast.c:569): exceptions raised there
     /// report the declaring file and the AST's own line
@@ -490,6 +493,7 @@ impl Vm {
             constants: HashMap::new(),
             constant_order: Vec::new(),
             const_eval_silent: false,
+            deprecating: Vec::new(),
             const_expr_loc: None,
             exception: None,
             exiting: false,
@@ -698,6 +702,14 @@ impl Vm {
                 })
             })
             .cloned();
+        // the message may read this very constant: Zend builds the suffix once,
+        // so a re-entrant report of the same constant is skipped
+        let id = ZStr::from_slice(name);
+        if self.deprecating.contains(&id) {
+            return;
+        }
+        let marker = ZStr::from_slice(id.as_bytes());
+        self.deprecating.push(marker);
         let (since, message, user) = match &entry {
             // stub constants are registered eagerly, so their attributes come
             // from the stub table rather than the entry
@@ -720,6 +732,7 @@ impl Vm {
                 (since.to_string(), message.to_string(), false)
             }
         };
+        self.deprecating.pop();
         let mut msg = b"Constant ".to_vec();
         msg.extend_from_slice(name);
         msg.extend_from_slice(b" is deprecated");

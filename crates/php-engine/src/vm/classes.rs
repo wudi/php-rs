@@ -1713,11 +1713,18 @@ impl Vm {
 
     /// `zend_deprecated_class_constant` for a `#[\Deprecated]` constant.
     fn deprecated_class_constant(&mut self, c: &ClassConst, name: &[u8]) {
-        // `zend_deprecated_class_constant` passes c->ce as its scope
+        // `zend_deprecated_class_constant` passes c->ce as its scope; the
+        // message may read this very constant, so skip a re-entrant report
+        let id: ZStr = [c.ce.to_string().as_bytes(), b"::", &c.name]
+            .concat()
+            .into();
+        if self.deprecating.contains(&id) {
+            return;
+        }
         let ce = class_by_id(c.ce);
-        let quiet = std::mem::replace(&mut self.const_eval_silent, true);
+        self.deprecating.push(id);
         let since_message = deprecation_suffix(self, &c.attrs, Some(&ce));
-        self.const_eval_silent = quiet;
+        self.deprecating.pop();
         let Some((since, message)) = since_message else {
             return;
         };
@@ -1737,7 +1744,13 @@ impl Vm {
         if !message.is_empty() {
             msg.push_str(&format!(", {message}"));
         }
-        self.deprecated(msg);
+        // a user class constant reports E_USER_DEPRECATED (zend_execute.c)
+        let level = if ce.flags & cflags::INTERNAL != 0 {
+            E::DEPRECATED
+        } else {
+            E::USER_DEPRECATED
+        };
+        self.error(level, msg);
     }
 
     /// Class constant fetch with visibility (`zend_get_class_constant_ex`).
