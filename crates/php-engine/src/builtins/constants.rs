@@ -375,7 +375,11 @@ pub fn register(vm: &mut Vm) {
         ("PHP_SHLIB_SUFFIX", "so"),
         ("PHP_SAPI", vm.sapi_name),
         ("PHP_BINARY", php_binary()),
-        ("DEFAULT_INCLUDE_PATH", ".:/usr/share/php"),
+        // the reference build's --with-pear path (see CONFIGURE_COMMAND)
+        (
+            "DEFAULT_INCLUDE_PATH",
+            ".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+        ),
         ("PEAR_INSTALL_DIR", "/usr/share/php"),
         ("PEAR_EXTENSION_DIR", "/usr/lib/php/20250925"),
         ("PHP_EXTENSION_DIR", "/usr/lib/php/20250925"),

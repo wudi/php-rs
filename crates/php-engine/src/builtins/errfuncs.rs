@@ -502,7 +502,11 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("max_execution_time", "0"),
     ("hard_timeout", "2"),
     ("default_charset", "UTF-8"),
-    ("include_path", ".:/usr/share/php"),
+    // DEFAULT_INCLUDE_PATH of the reference build (--with-pear)
+    (
+        "include_path",
+        ".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+    ),
     ("enable_dl", "1"),
     ("date.timezone", "UTC"),
     ("date.default_latitude", "31.7667"),

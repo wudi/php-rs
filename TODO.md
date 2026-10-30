@@ -414,7 +414,8 @@ Open clusters:
    instantiate-without-constructor path for stream wrappers, not a simplexml
    change.
 
-4. **`gh17153`** needs `XSLTProcessor` (`ext/xsl`, not ported).
+4. ~~**`gh17153`** needs `XSLTProcessor` (`ext/xsl`)~~ — `ext/xsl` is ported,
+   see below.
 
 5. **`oom_array_cast` / `oom_json_encode`** time out at 60 s: 750k elements
    under a 64M limit, so per-element Rust cost dwarfs the reference's. A
@@ -424,6 +425,49 @@ Open clusters:
    (trailing newline) — the dom modern-serialiser shortcut above, item 4 of
    the dom list. The interop itself (mutation through SimpleXML visible in the
    DOM tree) is byte-identical.
+### `xsl` — what is left (2026-10-30)
+
+`ext/xsl` measures **75 passed / 4 failed / 2 skipped / 4 stale** (baseline
+0/79/2/4). Merged: `XSLTProcessor` over libxslt — importStylesheet (clone,
+`__clone()` retention check, `cloneDocument`/`xsl:key` copy, modern-DOM nsDef
+lifting), the three transforms, the clark-notation parameter table, security
+prefs, profiling, `registerPHPFunctions`/`registerPHPFunctionNS` through the
+shared ext/dom XPath callback bridge, the libxslt error handler wired to PHP
+warnings, the extension registration, stubs and `XSL_*`/`LIBXSLT_*`
+constants. The binary links `/usr/lib/libxslt.1.dylib` and
+`/usr/lib/libexslt.0.dylib` from the SDK tbd stubs, not Homebrew's libxslt.
+
+Open:
+
+1. **`xslt008` / `xslt008-mb`**: `<xsl:include href="compress.zlib://...">`
+   needs libxml2's input callbacks bridged to PHP streams — ext/libxml
+   registers `xmlRegisterInputCallbacks` whose callbacks open the URI through
+   `php_stream_open_wrapper`. Shape: a C shim registers callbacks that call
+   `extern "C"` Rust functions; those reach the VM through the same
+   thread-local `ACTIVE_VM` the error handler uses and read the stream with
+   the existing stream layer. The output side is the same bridge
+   (`xmlRegisterOutputCallbacks`), which would also let `transformToURI`
+   revert to `xsltSaveResultToFilename` instead of the
+   `file_put_contents` shortcut it uses today.
+
+2. **`gh21357_2`**: a `Dom\XMLDocument` stylesheet keeps its `xmlns`
+   declarations as *attributes* (namespace `http://www.w3.org/2000/xmlns/`),
+   and `xsl_add_ns_defs` lifts them back into `nsDef` before
+   `xsltParseStylesheetDoc`. php-rs's modern DOM does not synthesise those
+   attributes at all (`attributes->length` is 0 where the reference has 1),
+   so there is nothing to lift. Needs the modern-DOM namespace-declaration
+   attribute model in `ext/dom`, not an xsl change.
+
+3. **`xsl-phpinfo`**: the xsl rows are byte-identical to the reference, but
+   the test runs `phpinfo()` and the full module list still lacks sections
+   for unported modules (`dba`) and for `dom` itself.
+
+Shortcuts, on purpose: `transformToURI` serialises and writes through
+`file_put_contents` (above); `setProfiling()` does not run the reference's
+`php_check_open_basedir`; `importStylesheet` accepts a DOM/SimpleXML node
+but not an `XMLReader`; `phpversion()`/`get_extension_funcs()` match the
+reference (the latter is `false` for xsl).
+
 ### `phar` — what is left (2026-10-30)
 
 `ext/phar` measures **203 passed / 199 failed / 157 skipped / 16 stale** with
