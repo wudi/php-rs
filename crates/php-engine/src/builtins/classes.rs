@@ -784,8 +784,12 @@ pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> Option<bool> {
 }
 
 pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
-    // sxe_object_cast_ex(IS_STRING)
+    // sxe_object_cast: `zend_std_cast_object_tostring` first, so a subclass's
+    // own `__toString` wins over the element text
     if super::simplexml::is_sxe(_o) {
+        if _o.ce().magic.tostring.as_ref().is_some_and(|f| f.is_user()) {
+            return None;
+        }
         return super::simplexml::properties::cast_string(_vm, _o)
             .map(|b| Some(ZStr::from_slice(&b)));
     }

@@ -102,7 +102,16 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let ns = dom::zstr_bytes(vm, &arg(a, 3));
     let is_prefix = crate::vm::ops::truthy(&arg(a, 4));
     if options > std::os::raw::c_int::MAX as i64 {
-        vm.arg_type_error(2, "is invalid");
+        vm.arg_error("Exception", 2, "is invalid");
+        return Zval::Null;
+    }
+    if is_url && super::has_percent_nul(&data) {
+        vm.docref_warning(
+            "SimpleXMLElement::__construct",
+            b"URI must not contain percent-encoded NUL bytes",
+        );
+        super::io_warning(vm, "SimpleXMLElement::__construct", &data);
+        vm.throw_error("Exception", "String could not be parsed as XML");
         return Zval::Null;
     }
     let (docp, errors) = if is_url {
@@ -122,6 +131,9 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         )
     };
     super::emit_parse_errors(vm, "SimpleXMLElement::__construct", &errors);
+    if docp.is_none() && is_url && errors.entries.is_empty() {
+        super::io_warning(vm, "SimpleXMLElement::__construct", &data);
+    }
     let Some(docp) = docp else {
         vm.throw_error("Exception", "String could not be parsed as XML");
         return Zval::Null;
@@ -177,6 +189,11 @@ fn as_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         _ => None,
     };
     if let Some(name) = filename {
+        if super::has_percent_nul(&name) {
+            let who = crate::builtins::serialize::active_function_name(vm);
+            vm.docref_warning(&who, b"URI must not contain percent-encoded NUL bytes");
+            return Zval::Bool(false);
+        }
         let cname = cstr(&name);
         let cenc = encoding.as_deref().map(cstr);
         let bytes = unsafe {
@@ -457,7 +474,18 @@ fn xpath(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     // `sxe->xpath->namespaces` / `nsNr` are the leading members after `node`
     unsafe { dom::ffi::php_dom_shim_xpath_set_namespaces(ctx, ns, nsnbr as std::os::raw::c_int) };
     let q = cstr(&query);
-    let retval = unsafe { ffi::xmlXPathEvalExpression(q.as_ptr(), ctx) };
+    // ext/libxml's global handler reports libxml2's fragments as warnings;
+    // without it they would go to stderr in libxml2's own format
+    let (retval, errors) = dom::document::with_validation_errors(|| unsafe {
+        ffi::xmlXPathEvalExpression(q.as_ptr(), ctx)
+    });
+    for (_, msg) in &errors.entries {
+        let m = String::from_utf8_lossy(msg);
+        vm.docref_warning(
+            "SimpleXMLElement::xpath",
+            m.trim_end_matches('\n').as_bytes(),
+        );
+    }
     unsafe { dom::ffi::php_dom_shim_xpath_set_namespaces(ctx, std::ptr::null_mut(), 0) };
     if !ns.is_null() {
         unsafe { libc::free(ns as *mut _) };

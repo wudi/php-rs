@@ -163,6 +163,14 @@ pub fn has_node(o: &ZObj) -> bool {
     with(o, |d| !d.node.get().is_null()).unwrap_or(false)
 }
 
+/// `sxe->iter.data`: the node view the iterator is positioned on.
+pub fn iter_view(o: &ZObj) -> Option<ZObj> {
+    match with(o, |d| d.iter_data.borrow().clone()) {
+        Some(Zval::Obj(cur)) => Some(cur),
+        _ => None,
+    }
+}
+
 pub fn docref_of(o: &ZObj) -> Option<Rc<DocRef>> {
     with(o, |d| d.doc.borrow().clone()).flatten()
 }
@@ -239,6 +247,21 @@ pub fn emit_parse_errors(vm: &mut Vm, func: &str, errors: &dom::document::ParseE
     }
 }
 
+/// `php_libxml_streams_IO_open_wrapper`: PHP's file loader refuses a
+/// percent-encoded NUL before opening anything.
+pub fn has_percent_nul(src: &[u8]) -> bool {
+    src.windows(3).any(|w| w == b"%00")
+}
+
+/// libxml2's report when PHP's IO callback could not open the document.
+pub fn io_warning(vm: &mut Vm, func: &str, src: &[u8]) {
+    let name = String::from_utf8_lossy(src);
+    vm.docref_warning(
+        func,
+        format!("I/O warning : failed to load external entity \"{name}\"").as_bytes(),
+    );
+}
+
 /// Parse `src` (string or file) the way `simplexml_load_*` does and wrap the
 /// root element. `None` when the parse failed (the errors are already emitted).
 pub fn load_and_wrap(
@@ -270,6 +293,10 @@ pub fn load_and_wrap(
         (d, e)
     };
     emit_parse_errors(vm, func, &errors);
+    if docp.is_none() && is_file && errors.entries.is_empty() {
+        // nothing was parsed and libxml2 never got as far as reporting why
+        io_warning(vm, func, src);
+    }
     let docp = docp?;
     let root = unsafe { ffi::xmlDocGetRootElement(docp) };
     let o = wrap_doc(vm, docp, root, ce, ns, is_prefix);
@@ -373,6 +400,14 @@ pub fn load_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(ce) = arg_class(vm, a) else {
         return Zval::Null;
     };
+    if has_percent_nul(&name) {
+        vm.docref_warning(
+            "simplexml_load_file",
+            b"URI must not contain percent-encoded NUL bytes",
+        );
+        io_warning(vm, "simplexml_load_file", &name);
+        return Zval::Bool(false);
+    }
     match load_and_wrap(
         vm,
         "simplexml_load_file",

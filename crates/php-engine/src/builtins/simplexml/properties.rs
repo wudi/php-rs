@@ -1344,17 +1344,11 @@ pub(crate) fn property_location(
     if !is_sxe(o) {
         return None;
     }
-    if with(o, |d| d.node.get())
-        .map(|n| n.is_null())
-        .unwrap_or(true)
-    {
+    // `GET_NODE`: an uninitialized object reports through the error zval
+    if get_node(vm, o).is_none() {
         return Some(Loc::Err);
     }
     match mode {
-        FetchMode::Ref | FetchMode::RefAssign => {
-            vm.plain_error("Cannot assign by reference to overloaded object");
-            Some(Loc::Err)
-        }
         // `ZEND_FETCH_OBJ_UNSET` on an intermediate segment: only the final
         // unset goes through `sxe_property_delete`, so read without creating.
         FetchMode::Unset => {

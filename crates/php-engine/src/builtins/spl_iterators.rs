@@ -2250,8 +2250,22 @@ fn rii_valid_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(rii_valid(vm, &o))
 }
 
+/// `php_sxe_iterator_current_data`/`_key` hand back NULL when the element's
+/// cached node is unset, where `SimpleXMLElement::current()` would throw. A
+/// subclass that overrides the Iterator methods is wrapped as a user iterator
+/// instead, and those overrides do run.
+fn sub_sxe_idle(o: &ZObj) -> bool {
+    with_rii(o, |r| sub_at(r, r.level))
+        .flatten()
+        .is_some_and(|it| {
+            crate::builtins::simplexml::is_sxe(&it)
+                && !user_iterator(&it.ce())
+                && crate::builtins::simplexml::iter_view(&it).is_none()
+        })
+}
+
 fn rii_key_at(vm: &mut Vm, o: &ZObj) -> Zval {
-    if !sub_ready(vm, o) {
+    if !sub_ready(vm, o) || sub_sxe_idle(o) {
         return Zval::Null;
     }
     call_sub(vm, o, b"key")
@@ -2260,7 +2274,7 @@ fn rii_key_at(vm: &mut Vm, o: &ZObj) -> Zval {
 }
 
 fn rii_current_at(vm: &mut Vm, o: &ZObj) -> Zval {
-    if !sub_ready(vm, o) {
+    if !sub_ready(vm, o) || sub_sxe_idle(o) {
         return Zval::Null;
     }
     call_sub(vm, o, b"current")
