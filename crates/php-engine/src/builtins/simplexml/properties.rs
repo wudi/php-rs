@@ -1037,12 +1037,11 @@ fn properties_add(arr: &mut crate::array::ZArray, key: &[u8], value: Zval) {
 /// caller except `__debugInfo` and the internal debug view reads the node
 /// before calling, so only those two report "not properly initialized".
 pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> Option<crate::array::ZArray> {
-    // `sxe->properties`: the reference reuses (and cleans) one table per
-    // object, so its views stay put until the object goes away. Only the
-    // array/json/serialize view caches; `__debugInfo` allocates a fresh one.
-    if !is_debug && let Some(Some(cached)) = with(o, |d| d.properties.borrow().clone()) {
-        return Some(cached);
-    }
+    // `sxe->properties`: the reference keeps one table per object and
+    // `zend_hash_clean`s it at the start of every non-debug build, so the
+    // views it held are released then, not when the object dies. Allocate it
+    // on the first call and reuse it after that. `__debugInfo` gets its own.
+    let cached = !is_debug && with(o, |d| d.properties.borrow().is_some()).unwrap_or(false);
     let mut rv = crate::array::ZArray::new();
     let Some(mut node) = with(o, |d| d.node.get()) else {
         return Some(rv);
@@ -1177,6 +1176,10 @@ pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> Option<crate::array::
             // one, the reference's `oom:` label cleans `rv` first
             return Some(crate::array::ZArray::new());
         }
+    }
+    if cached {
+        let old = with(o, |d| d.properties.borrow_mut().take());
+        drop(old);
     }
     if !is_debug {
         with(o, |d| *d.properties.borrow_mut() = Some(rv.clone()));
