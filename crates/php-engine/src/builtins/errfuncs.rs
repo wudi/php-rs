@@ -507,6 +507,11 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
         "include_path",
         ".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
     ),
+    // the reference build's extension_dir (PHP_EXTENSION_DIR)
+    (
+        "extension_dir",
+        "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925",
+    ),
     ("enable_dl", "1"),
     ("date.timezone", "UTC"),
     ("date.default_latitude", "31.7667"),
