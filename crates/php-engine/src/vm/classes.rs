@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use indexmap::IndexMap;
 
+use super::errors::set_ex_prop;
 use super::{E, Vm};
 use crate::class::{
     ClassConst, ClassEntry, Magic, PropInfo, cflags, class_by_id, register_class, reserve_class_id,
@@ -338,14 +339,31 @@ impl Vm {
                 }
             };
             if !tc.is_trait() {
-                self.link_error(
+                // `zend_do_traits_method_binding` throws this, so the class
+                // link aborts with an uncaught Error instead of a compile fatal
+                self.throw_error_bytes(
+                    "Error",
                     format!(
                         "{} cannot use {} - it is not a trait",
                         name.to_string_lossy(),
                         tc.name.to_string_lossy()
-                    ),
-                    decl,
+                    )
+                    .as_bytes(),
                 );
+                // the error carries the declaration's location
+                if let Some(ex) = self.exception.take() {
+                    set_ex_prop(
+                        &ex,
+                        crate::vm::errors::EX_FILE,
+                        Zval::Str(decl.filename.clone()),
+                    );
+                    set_ex_prop(
+                        &ex,
+                        crate::vm::errors::EX_LINE,
+                        Zval::Long(decl.line_start as i64),
+                    );
+                    self.exception = Some(ex);
+                }
                 return None;
             }
             if tc.flags & cflags::DEPRECATED != 0 {
