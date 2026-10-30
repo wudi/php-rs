@@ -2200,11 +2200,22 @@ pub fn element_remove_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 pub fn element_has_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((_o, n)) = this_element(vm) else {
+    let Some((o, n)) = this_element(vm) else {
         return Zval::Bool(false);
     };
     let name = arg_bytes(vm, a, 0);
-    if !follows_spec(&_o) && !ns_decl_for(n, &name).is_null() {
+    if follows_spec(&o) {
+        // `dom_get_attribute_or_nsdecl`'s spec branch
+        let attr = unsafe {
+            ffi::php_dom_shim_get_attribute_node(
+                n,
+                cstr(&name).as_ptr(),
+                matches!(ffi::php_dom_shim_ns_is_html(n), 1) as c_int,
+            )
+        };
+        return Zval::Bool(!attr.is_null());
+    }
+    if !ns_decl_for(n, &name).is_null() {
         return Zval::Bool(true);
     }
     let cname = cstr(&name);
