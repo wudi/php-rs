@@ -1863,6 +1863,20 @@ impl<'e> Compiler<'e> {
         let name: ZStr = match &c.name {
             Some(n) => {
                 let lc = n.to_ascii_lowercase();
+                // `zend_assert_valid_class_name`: "_" is only deprecated
+                if n.as_slice() == b"_" {
+                    let what = match c.kind {
+                        ClassKind::Interface => "an interface name",
+                        ClassKind::Trait => "a trait name",
+                        ClassKind::Enum => "an enum name",
+                        _ => "a class name",
+                    };
+                    self.compile_warning(
+                        crate::vm::E::DEPRECATED,
+                        format!("Using \"_\" as {what} is deprecated since 8.4"),
+                        line,
+                    );
+                }
                 let reserved = [
                     "bool", "false", "float", "int", "null", "parent", "self", "static", "string",
                     "true", "void", "never", "iterable", "object", "mixed", "array", "callable",

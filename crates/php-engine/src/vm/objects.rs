@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::Vm;
 use super::paths::{FetchMode, Keep, Loc, follow};
 use crate::array::{Key, ZArray};
-use crate::class::{ClassEntry, PropInfo};
+use crate::class::{ClassEntry, PropInfo, cflags};
 use crate::func::{Func, acc};
 use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -1591,6 +1591,15 @@ impl Vm {
                 }
                 return None;
             }
+        }
+        if ce.flags & cflags::TRAIT != 0 && !self.const_eval_silent {
+            // zend_std_read_static_property: a trait has no class storage of
+            // its own to read
+            self.deprecated(format!(
+                "Accessing static trait property {}::${} is deprecated, it should only be accessed on a class using the trait",
+                ce.name.c_str(),
+                String::from_utf8_lossy(name)
+            ));
         }
         let cell = ce.statics[info.slot as usize].clone();
         if cell.borrow().is_undef() && info.ty.is_some() && !silent {
