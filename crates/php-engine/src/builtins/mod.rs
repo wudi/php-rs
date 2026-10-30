@@ -447,6 +447,7 @@ pub fn register(vm: &mut Vm) {
         intl::grapheme::FUNCS,
         intl::idn::FUNCS,
         intl::formatter::FUNCS,
+        intl::calendar::FUNCS,
         intl::timezone::FUNCS,
         intl::dateformat::FUNCS,
         intl::transliterator::FUNCS,

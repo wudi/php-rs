@@ -32,11 +32,11 @@ const FIELD_HOUR_OF_DAY: i32 = 11;
 const FIELD_MINUTE: i32 = 12;
 const FIELD_SECOND: i32 = 13;
 const FIELD_ZONE_OFFSET: i32 = 15;
-/// `UCAL_MINIMUM` … `UCAL_ACTUAL_MAXIMUM`.
+/// `UCalendarLimitType` in ucal.h's order (MAXIMUM second, not second-last).
 const LIMIT_MINIMUM: i32 = 0;
-const LIMIT_GREATEST_MINIMUM: i32 = 1;
-const LIMIT_LEAST_MAXIMUM: i32 = 2;
-const LIMIT_MAXIMUM: i32 = 3;
+const LIMIT_MAXIMUM: i32 = 1;
+const LIMIT_GREATEST_MINIMUM: i32 = 2;
+const LIMIT_LEAST_MAXIMUM: i32 = 3;
 const LIMIT_ACTUAL_MINIMUM: i32 = 4;
 const LIMIT_ACTUAL_MAXIMUM: i32 = 5;
 /// `UCalendarAttribute`.
@@ -310,7 +310,7 @@ fn process_tz(vm: &mut Vm, v: &Zval, outside: Option<&ZObj>) -> Option<Vec<u8>> 
         Zval::Str(s) => (s.to_vec(), false),
         Zval::Obj(ob) => {
             if ob.ce().is_subclass_of_name(b"intltimezone") {
-                if !is_constructed(&ob) {
+                if !super::timezone::is_constructed(&ob) {
                     let name = vm.current_function_name();
                     vm.throw_error(
                         "IntlException",
@@ -987,9 +987,10 @@ fn equals(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let mut status: i32 = U_ZERO_ERROR;
     let m1 = unsafe { icu::ucal_getMillis(c1, &mut status) };
     let m2 = unsafe { icu::ucal_getMillis(c2, &mut status) };
-    let eq = !icu::u_failure(status)
-        && m1 == m2
-        && unsafe { icu::ucal_equivalentTo(c1, c2) } != 0;
+    // `Calendar::equals` is millis equality: different calendar systems and
+    // time zones still compare equal at the same instant (verified against
+    // the reference: gregorian vs japanese vs buddhist all equal)
+    let eq = !icu::u_failure(status) && m1 == m2;
     set_obj(&o, status, None);
     if !check(vm, &o, "error calling ICU Calendar::equals") {
         return Zval::Bool(false);
@@ -1755,7 +1756,7 @@ pub static CALENDAR: BuiltinClass = BuiltinClass {
         ("isweekend", is_weekend),
         ("roll", roll),
         ("isset", is_set),
-        ("set", set),
+        ("intlcal_set", set),
         ("setdate", set_date),
         ("setdatetime", set_date_time),
         ("setfirstdayofweek", set_first_day_of_week),

@@ -80,6 +80,11 @@ fn cal_of(o: &ZObj) -> Option<*mut icu::UCalendar> {
     o.native(|d: &mut TzData| d.cal)
 }
 
+/// `to->utimezone != NULL`.
+pub(crate) fn is_constructed(o: &ZObj) -> bool {
+    cal_of(o).is_some_and(|c| !c.is_null())
+}
+
 fn obj_code(o: &ZObj) -> i32 {
     o.native(|d: &mut TzData| d.error.code).unwrap_or(0)
 }
