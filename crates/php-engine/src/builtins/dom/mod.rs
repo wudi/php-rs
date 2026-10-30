@@ -109,6 +109,12 @@ impl DocRef {
     pub fn bump(&self) {
         self.modification_nr.set(self.modification_nr.get() + 1);
     }
+    /// `php_libxml_node_object->document->ptr = NULL`: the document now belongs
+    /// to someone else (libxslt, after `importStylesheet()`), so this reference
+    /// must not free it.
+    pub fn detach(&self) {
+        self.doc.set(std::ptr::null_mut());
+    }
 }
 
 impl Drop for DocRef {

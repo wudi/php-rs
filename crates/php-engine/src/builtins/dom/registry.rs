@@ -4,7 +4,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use super::node::*;
 use super::*;
 use crate::builtins::{BuiltinClass, this_obj};
 use crate::class::ClassEntry;
@@ -91,9 +90,21 @@ fn is_list_class(lc: &[u8]) -> bool {
     )
 }
 
+/// The `NodeKind` for a class, walking up: a userland subclass of `DOMDocument`
+/// is a document too.
+pub fn kind_for_ce(ce: &ClassEntry) -> Option<NodeKind> {
+    let mut cur = ce;
+    loop {
+        if let Some(kind) = node_kind_for_class(cur.lcname.as_bytes()) {
+            return Some(kind);
+        }
+        cur = cur.parent.as_deref()?;
+    }
+}
+
 fn create(_vm: &mut Vm, ce: &Rc<ClassEntry>) -> Extra {
     let lc = ce.lcname.as_bytes().to_vec();
-    if let Some(kind) = node_kind_for_class(&lc) {
+    if let Some(kind) = kind_for_ce(ce) {
         return Extra::Native(Box::new(NodeData {
             node: Cell::new(std::ptr::null_mut()),
             doc: DocRef::new(std::ptr::null_mut(), kind.is_modern()),
@@ -225,12 +236,14 @@ pub fn debug_props(
     None
 }
 
-/// `dom_objects_store_clone_obj`.
-pub fn clone_object(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
+/// `dom_objects_store_clone_obj`, as the engine's `clone_extra` hook: the
+/// clone keeps the source's class, so the node kind comes from the class.
+pub fn clone_data(o: &ZObj) -> Option<Extra> {
     if !is_dom_node(o) {
         return None;
     }
     let nodep = node_of(o)?;
+    let kind = kind_for_ce(o.ce())?;
     let doc = docref_of(o)?;
     let t = node_type(nodep);
     let is_doc = t == XML_DOCUMENT_NODE || t == XML_HTML_DOCUMENT_NODE;
@@ -247,8 +260,11 @@ pub fn clone_object(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     } else {
         doc.clone()
     };
-    let (kind, ce) = class_for_node_in_doc(vm, cloned, &newdoc)?;
-    wrap_node(vm, cloned, newdoc, kind, &ce)
+    Some(Extra::Native(Box::new(NodeData {
+        node: Cell::new(cloned),
+        doc: newdoc,
+        kind,
+    })))
 }
 
 // ---- the classes -----------------------------------------------------------------------------

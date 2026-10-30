@@ -124,16 +124,48 @@ pub fn evaluate(vm: &mut Vm, a: &mut [Zval], query_only: bool) -> Zval {
         vm.value_error(msg);
         return Zval::Null;
     }
-    // context node
-    if let Zval::Obj(cn) = arg(a, 1) {
-        if let Some(np) = node_of(&cn) {
-            unsafe { (*ctx).node = np };
+    // context node, defaulting to the document element
+    let mut nodep = std::ptr::null_mut();
+    if let Zval::Obj(cn) = arg(a, 1)
+        && let Some(np) = node_of(&cn)
+    {
+        nodep = np;
+    }
+    if nodep.is_null() {
+        nodep = unsafe { ffi::xmlDocGetRootElement((*ctx).doc) };
+    }
+    unsafe { (*ctx).node = nodep };
+    // register_node_ns: the in-scope declarations override the registered ones
+    let mut register_ns = o
+        .native(|d: &mut XPathData| d.register_node_ns.get())
+        .unwrap_or(true);
+    if crate::builtins::has_arg(a, 2) {
+        let v = arg(a, 2);
+        register_ns = vm.is_true(&v);
+    }
+    let mut ns_list = std::ptr::null_mut();
+    let mut ns_nr = 0;
+    if register_ns && !nodep.is_null() {
+        ns_list = unsafe { ffi::xmlGetNsList((*ctx).doc, nodep) };
+        if !ns_list.is_null() {
+            while !unsafe { *ns_list.add(ns_nr) }.is_null() {
+                ns_nr += 1;
+            }
         }
+        unsafe {
+            ffi::php_dom_shim_xpath_set_namespaces(ctx, ns_list, ns_nr as std::os::raw::c_int)
+        };
     }
     let cexpr = cstr(&expr);
     let obj = unsafe { ffi::xmlXPathEvalExpression(cexpr.as_ptr(), ctx) };
-    // restore the context node
-    unsafe { (*ctx).node = std::ptr::null_mut() };
+    // restore the context node and its namespace list
+    unsafe {
+        (*ctx).node = std::ptr::null_mut();
+        if !ns_list.is_null() {
+            ffi::php_dom_shim_xpath_set_namespaces(ctx, std::ptr::null_mut(), 0);
+            ffi::php_dom_shim_xml_free(ns_list as *mut std::os::raw::c_void);
+        }
+    }
     if obj.is_null() {
         return Zval::Bool(false);
     }
