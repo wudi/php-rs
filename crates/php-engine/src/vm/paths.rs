@@ -138,10 +138,21 @@ impl Vm {
         let n = path.segs.len();
         for (i, seg) in path.segs.into_iter().enumerate() {
             let last = i + 1 == n;
+            // Zend frees an IS_VAR temporary as soon as the next fetch consumed
+            // it (FREE_OP1), not at the end of the whole chain. The difference
+            // is visible in SimpleXML's object handles: a view kept alive until
+            // the end of the path gives back its store slot in the opposite
+            // order. `Loc::Temp` is the only value here that the next step can
+            // stop needing, and a `Ptr` result may point inside it.
+            let was_temp = matches!(loc, Loc::Temp(_));
+            let mark = keep.len();
             loc = match seg {
                 Seg::Dim(k) => self.step_dim(loc, k, mode, &mut keep, last),
                 Seg::Obj(name) => self.step_obj(fi, loc, name, mode, &mut keep),
             };
+            if was_temp && !matches!(loc, Loc::Ptr(_)) {
+                drop(keep.drain(mark..).collect::<Vec<_>>());
+            }
             match loc {
                 Loc::Err | Loc::Stop => break,
                 _ => {}
