@@ -1502,6 +1502,16 @@ pub fn ini_handler(vm: &mut Vm, readonly: bool, startup: bool) -> bool {
     true
 }
 
+/// `alias "%s" is already used for archive "%s" cannot be overloaded with "%s"`
+fn alias_taken(alias: &[u8], existing: &[u8], fname: &[u8]) -> String {
+    format!(
+        "alias \"{}\" is already used for archive \"{}\" cannot be overloaded with \"{}\"",
+        String::from_utf8_lossy(alias),
+        String::from_utf8_lossy(existing),
+        String::from_utf8_lossy(fname)
+    )
+}
+
 /// `phar_open_from_filename`: reuse a cached archive, otherwise parse the file.
 pub fn open_from_filename(
     vm: &mut Vm,
@@ -1555,7 +1565,22 @@ pub fn open_or_create(
         create
     };
     let _ = info;
+    // `phar_get_archive`'s alias branch: an alias that names a different
+    // archive cannot be overloaded (util.c:1071)
+    let explicit = alias.filter(|a| !a.is_empty());
+    if let Some(ex) = explicit.and_then(|al| vm.ext.phar.lookup_alias(al))
+        && ex.borrow().fname != fname
+    {
+        return Err(alias_taken(explicit.unwrap(), &ex.borrow().fname, fname));
+    }
     if let Some(a) = vm.ext.phar.get(fname) {
+        // the same archive already open under a different stored alias
+        if let Some(al) = explicit {
+            let ar = a.borrow();
+            if !ar.is_temporary_alias && ar.alias != al {
+                return Err(alias_taken(al, &ar.fname, fname));
+            }
+        }
         let is_data = a.borrow().is_data;
         if is_data && !a.borrow().is_tar && !a.borrow().is_zip {
             return Err(format!(
@@ -1580,6 +1605,30 @@ pub fn open_or_create(
     if let Some(all) = read_file(fname) {
         return match parse(&all, fname, alias) {
             Ok(a) => {
+                // `phar_open_from_fp` cannot take an alias another live archive
+                // already answers to (phar.c:1292)
+                if let Some(ex) = vm.ext.phar.lookup_alias(&a.alias)
+                    && ex.borrow().fname != fname
+                    && Rc::strong_count(&ex) > 1
+                {
+                    let f = String::from_utf8_lossy(fname);
+                    return Err(match (a.is_tar, a.is_zip) {
+                        (true, _) => format!(
+                            "phar error: Unable to add tar-based phar \"{f}\", alias is already in use"
+                        ),
+                        (_, true) => format!(
+                            "phar error: Unable to add zip-based phar \"{f}\" with {} alias, alias is already in use",
+                            if alias.is_some() {
+                                "explicit"
+                            } else {
+                                "implicit"
+                            }
+                        ),
+                        _ => format!(
+                            "Cannot open archive \"{f}\", alias is already in use by existing archive"
+                        ),
+                    });
+                }
                 let rc = Rc::new(RefCell::new(a));
                 vm.ext.phar.insert(rc.clone());
                 if rc.borrow().is_data || !readonly(vm) {
@@ -1606,17 +1655,19 @@ pub fn open_or_create(
     a.is_writeable = true;
     a.is_brandnew = true;
     a.ext_len = ext_len_of(&full);
+    // the extension picks the container, as phar_open_or_create_filename does
+    let ext = &fname[info.ext_start..info.ext_start + info.ext_len.max(0) as usize];
+    let ext_has = |c: u8, tail: &[u8]| {
+        ext.iter()
+            .position(|&x| x == c)
+            .is_some_and(|i| ext.len() - i >= 3 && &ext[i + 1..i + 3] == tail)
+    };
+    a.is_zip = ext_has(b'z', b"ip");
+    a.is_tar = !a.is_zip && ext_has(b't', b"ar");
     if is_data {
         a.is_data = true;
-        // the extension picks the container, as phar_open_or_create_filename
-        // does before falling back to "assume tar format"
-        let ext = &fname[info.ext_start..info.ext_start + info.ext_len.max(0) as usize];
-        a.is_zip = ext.len() > 3
-            && ext
-                .iter()
-                .position(|&c| c == b'z')
-                .is_some_and(|z| ext.len() - z >= 3 && &ext[z + 1..z + 3] == b"ip");
-        a.is_tar = !a.is_zip;
+        // no extension match still means tar, not the phar format
+        a.is_tar |= !a.is_zip;
         a.alias = Vec::new();
         a.is_temporary_alias = true;
     } else {
@@ -1624,13 +1675,10 @@ pub fn open_or_create(
         a.is_temporary_alias = alias.is_none();
         a.alias_explicit = alias.is_some();
         if let Some(al) = alias.filter(|a| !a.is_empty())
-            && vm.ext.phar.lookup_alias(al).is_some()
+            && let Some(ex) = vm.ext.phar.lookup_alias(al)
         {
-            return Err(format!(
-                "phar error: phar \"{}\" cannot set alias \"{}\", already in use by another phar archive",
-                String::from_utf8_lossy(&full),
-                String::from_utf8_lossy(al)
-            ));
+            let ex_fname = ex.borrow().fname.clone();
+            return Err(alias_taken(al, &ex_fname, &full));
         }
     }
     let rc = Rc::new(RefCell::new(a));
