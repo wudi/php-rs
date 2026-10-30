@@ -849,7 +849,7 @@ pub fn doc_save_html_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Zval::Str(bytes) = v else {
         return Zval::Bool(false);
     };
-    write_file(&filename, bytes.as_bytes())
+    write_file(vm, &filename, bytes.as_bytes())
 }
 
 pub fn doc_save(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -868,14 +868,25 @@ pub fn doc_save(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(bytes) = super::serialize::save_xml(docp, &props, None, options) else {
         return Zval::Bool(false);
     };
-    write_file(&filename, &bytes)
+    write_file(vm, &filename, &bytes)
 }
 
-fn write_file(filename: &[u8], bytes: &[u8]) -> Zval {
-    let path = String::from_utf8_lossy(filename).into_owned();
-    match std::fs::write(&path, bytes) {
-        Ok(()) => Zval::Long(bytes.len() as i64),
-        Err(_) => Zval::Bool(false),
+/// `dump_doc_to_file`: the bytes go out through PHP's streams (so wrappers,
+/// the libxml stream context and open_basedir apply), not raw stdio.
+fn write_file(vm: &mut Vm, filename: &[u8], bytes: &[u8]) -> Zval {
+    let ctx = match vm.ext.libxml.streams_context.clone() {
+        Some(c) => Some(c),
+        None => Some(crate::builtins::context::default_context(vm)),
+    };
+    let fname = vm.current_function_name();
+    let Some(mut stream) =
+        crate::builtins::streams::open_write(vm, filename, b"wb", &fname, &ctx)
+    else {
+        return Zval::Bool(false);
+    };
+    match stream.write(bytes, vm) {
+        Some(n) => Zval::Long(n as i64),
+        None => Zval::Bool(false),
     }
 }
 
@@ -1261,11 +1272,14 @@ pub fn doc_validate(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     if docp.is_null() {
         return Zval::Bool(false);
     }
-    let dtd = unsafe { ffi::php_dom_shim_doc_int_subset(docp) };
-    if dtd.is_null() {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(unsafe { ffi::xmlValidateDtd(std::ptr::null_mut(), docp, dtd) } == 1)
+    // the validity context's errors go through the global accumulator, like
+    // schema/RelaxNG validation
+    let (ok, errors) = document::with_validation_errors(vm, || unsafe {
+        ffi::php_dom_shim_validate_document(docp)
+    });
+    let fname = vm.current_function_name();
+    document::emit_parse_errors(vm, &fname, &errors);
+    Zval::Bool(ok == 1)
 }
 
 pub fn doc_xinclude(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1310,6 +1324,10 @@ fn schema_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     let fname = vm.current_function_name();
     document::emit_parse_errors(vm, &fname, &errors);
     let _ = o;
+    // a resolver that called die() ends the script here
+    if vm.exiting || vm.bailout {
+        return Zval::Bool(false);
+    }
     if r < 0 {
         let fname = vm.current_function_name();
         vm.docref_warning(&fname, b"Invalid Schema");
@@ -1359,6 +1377,9 @@ fn relaxng_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     });
     let fname = vm.current_function_name();
     document::emit_parse_errors(vm, &fname, &errors);
+    if vm.exiting || vm.bailout {
+        return Zval::Bool(false);
+    }
     if r < 0 {
         let fname = vm.current_function_name();
         vm.docref_warning(&fname, b"Invalid RelaxNG");

@@ -210,7 +210,308 @@ void php_dom_shim_html_free_ctxt(xmlParserCtxtPtr ctxt)
 	}
 }
 
+/* `DOMDocument::validate`: a fresh validity context whose error callbacks are
+ * `php_libxml_error_handler`, so the messages reach PHP's accumulators (and
+ * the external subset is loaded through the entity loader). */
+static void php_dom_shim_schema_error(void *ctx, const char *msg, ...);
+
+int php_dom_shim_validate_document(xmlDocPtr doc)
+{
+	xmlValidCtxtPtr cvp;
+	int ok;
+
+	if (doc == NULL) {
+		return 0;
+	}
+	cvp = xmlNewValidCtxt();
+	if (cvp == NULL) {
+		return 0;
+	}
+	cvp->userData = NULL;
+	cvp->error = (xmlValidityErrorFunc) php_dom_shim_schema_error;
+	cvp->warning = (xmlValidityErrorFunc) php_dom_shim_schema_error;
+	ok = xmlValidateDocument(cvp, doc);
+	xmlFreeValidCtxt(cvp);
+	return ok;
+}
+
 /* `php_libxml_sanitize_parse_ctxt_options` (ext/libxml/php_libxml.h). */
+/* ---- external entity loader ------------------------------------------------------------- */
+
+/* ext/libxml installs `php_libxml_pre_ext_ent_loader` and dispatches to PHP's
+ * callback when one is set; everything else falls through to libxml2's own
+ * loader. The Rust side owns the callback (it needs the VM), so the default
+ * loader is captured once here. */
+typedef void *(*php_dom_shim_entity_loader_cb)(const char *url, const char *id,
+	xmlParserCtxtPtr ctxt);
+
+static php_dom_shim_entity_loader_cb php_dom_shim_entity_handler = NULL;
+static xmlExternalEntityLoader php_dom_shim_default_entity_loader = NULL;
+
+static xmlParserInputPtr php_dom_shim_entity_loader(const char *URL, const char *ID,
+	xmlParserCtxtPtr ctxt)
+{
+	if (php_dom_shim_entity_handler != NULL) {
+		return (xmlParserInputPtr) php_dom_shim_entity_handler(URL, ID, ctxt);
+	}
+	return php_dom_shim_default_entity_loader(URL, ID, ctxt);
+}
+
+void php_dom_shim_set_entity_loader(php_dom_shim_entity_loader_cb cb)
+{
+	if (php_dom_shim_default_entity_loader == NULL) {
+		php_dom_shim_default_entity_loader = xmlGetExternalEntityLoader();
+		xmlSetExternalEntityLoader(php_dom_shim_entity_loader);
+	}
+	php_dom_shim_entity_handler = cb;
+}
+
+/* `php_libxml_default_entity_loader`: the trampoline stays installed after
+ * `libxml_set_external_entity_loader(NULL)`, so the Rust side delegates. */
+xmlParserInputPtr php_dom_shim_call_default_entity_loader(const char *url, const char *id,
+	xmlParserCtxtPtr ctxt)
+{
+	if (php_dom_shim_default_entity_loader == NULL) {
+		return NULL;
+	}
+	return php_dom_shim_default_entity_loader(url, id, ctxt);
+}
+
+/* `php_libxml_streams_IO_read`: a resolver's stream is served from memory.
+ * libxml2 2.9 has no xmlNewInputFromMemory, and a memory buffer would alias
+ * the caller's bytes, so the copy is owned by the input and freed on close. */
+typedef struct {
+	char *data;
+	size_t len;
+	size_t pos;
+} php_dom_shim_mem_input;
+
+static int php_dom_shim_mem_read(void *context, char *buffer, int len);
+static int php_dom_shim_mem_close(void *context);
+
+/* ---- PHP streams behind libxml's file I/O ------------------------------------------------ */
+
+/* `php_libxml_input_buffer_create_filename` (ext/libxml/libxml.c): every file
+ * libxml2 opens -- documents, DTDs, entities -- goes through PHP's streams,
+ * which is what makes stream wrappers, the stream context and open_basedir
+ * apply. The Rust side reads the whole resource and hands back an owned copy;
+ * returning 0 means "not handled", -1 means "failed". */
+typedef int (*php_dom_shim_io_read_cb)(const char *url, char **data, int *len);
+
+static php_dom_shim_io_read_cb php_dom_shim_io_reader = NULL;
+static xmlParserInputBufferPtr (*php_dom_shim_orig_ib_create)(const char *,
+	xmlCharEncoding) = NULL;
+
+static xmlParserInputBufferPtr php_dom_shim_ib_create(const char *URI, xmlCharEncoding enc)
+{
+	php_dom_shim_mem_input *in;
+	xmlParserInputBufferPtr pib;
+	char *data = NULL;
+	int len = 0;
+	int rc;
+
+	if (php_dom_shim_io_reader == NULL) {
+		return php_dom_shim_orig_ib_create(URI, enc);
+	}
+	rc = php_dom_shim_io_reader(URI, &data, &len);
+	if (rc == 0) {
+		/* not a URL PHP should serve: libxml2's own file loader */
+		return php_dom_shim_orig_ib_create(URI, enc);
+	}
+	if (rc < 0) {
+		return NULL;
+	}
+	in = malloc(sizeof(*in));
+	if (in == NULL) {
+		free(data);
+		return NULL;
+	}
+	in->data = data;
+	in->len = (size_t) len;
+	in->pos = 0;
+	pib = xmlParserInputBufferCreateIO(php_dom_shim_mem_read, php_dom_shim_mem_close,
+		in, enc);
+	if (pib == NULL) {
+		php_dom_shim_mem_close(in);
+	}
+	return pib;
+}
+
+void php_dom_shim_set_io_reader(php_dom_shim_io_read_cb cb)
+{
+	if (php_dom_shim_orig_ib_create == NULL) {
+		php_dom_shim_orig_ib_create = xmlParserInputBufferCreateFilenameDefault(
+			php_dom_shim_ib_create);
+	}
+	php_dom_shim_io_reader = cb;
+}
+
+/* `php_libxml_output_buffer_create_filename`: the write side of the same
+ * hook. Returns 0 when PHP should not serve the URL, -1 on failure. */
+typedef int (*php_dom_shim_io_write_cb)(const char *url, const char *data, int len);
+
+static php_dom_shim_io_write_cb php_dom_shim_io_writer = NULL;
+static xmlOutputBufferPtr (*php_dom_shim_orig_ob_create)(const char *,
+	xmlCharEncodingHandlerPtr, int) = NULL;
+
+typedef struct {
+	char *data;
+	size_t len;
+	char *url;
+} php_dom_shim_mem_output;
+
+static int php_dom_shim_out_write(void *context, const char *buffer, int len)
+{
+	php_dom_shim_mem_output *out = (php_dom_shim_mem_output *) context;
+	char *nb;
+
+	if (out == NULL || len < 0) {
+		return -1;
+	}
+	nb = realloc(out->data, out->len + (size_t) len + 1);
+	if (nb == NULL) {
+		return -1;
+	}
+	out->data = nb;
+	memcpy(out->data + out->len, buffer, (size_t) len);
+	out->len += (size_t) len;
+	out->data[out->len] = '\0';
+	return len;
+}
+
+static int php_dom_shim_out_close(void *context)
+{
+	php_dom_shim_mem_output *out = (php_dom_shim_mem_output *) context;
+	int rc = 0;
+
+	if (out == NULL) {
+		return 0;
+	}
+	/* `php_libxml_streams_IO_close`: the collected bytes go to PHP's streams */
+	if (php_dom_shim_io_writer != NULL) {
+		rc = php_dom_shim_io_writer(out->url, out->data != NULL ? out->data : "",
+			(int) out->len) < 0 ? -1 : 0;
+	}
+	free(out->data);
+	free(out->url);
+	free(out);
+	return rc;
+}
+
+static xmlOutputBufferPtr php_dom_shim_ob_create(const char *URI,
+	xmlCharEncodingHandlerPtr encoder, int compression)
+{
+	php_dom_shim_mem_output *out;
+
+	if (php_dom_shim_io_writer == NULL) {
+		return php_dom_shim_orig_ob_create(URI, encoder, compression);
+	}
+	out = malloc(sizeof(*out));
+	if (out == NULL) {
+		return NULL;
+	}
+	out->data = NULL;
+	out->len = 0;
+	out->url = URI != NULL ? strdup(URI) : strdup("");
+	if (out->url == NULL) {
+		free(out);
+		return NULL;
+	}
+	return xmlOutputBufferCreateIO(php_dom_shim_out_write, php_dom_shim_out_close,
+		out, encoder);
+}
+
+void php_dom_shim_set_io_writer(php_dom_shim_io_write_cb cb)
+{
+	if (php_dom_shim_orig_ob_create == NULL) {
+		php_dom_shim_orig_ob_create = xmlOutputBufferCreateFilenameDefault(
+			php_dom_shim_ob_create);
+	}
+	php_dom_shim_io_writer = cb;
+}
+
+/* `xmlURIUnescapeString` for a `file:` URL, which php_libxml_streams_IO_open_wrapper
+ * resolves before opening. Owned result; free with `php_dom_shim_free`. */
+char *php_dom_shim_unescape_uri(const char *uri)
+{
+	return (char *) xmlURIUnescapeString(uri, 0, NULL);
+}
+
+/* `xmlFree` is a global function pointer, not a function: Rust cannot call it
+ * through `extern "C"`. */
+void php_dom_shim_free(void *p)
+{
+	xmlFree(p);
+}
+
+static int php_dom_shim_mem_read(void *context, char *buffer, int len)
+{
+	php_dom_shim_mem_input *in = (php_dom_shim_mem_input *) context;
+	size_t n;
+	if (in == NULL || len <= 0 || in->pos >= in->len) {
+		return 0;
+	}
+	n = in->len - in->pos;
+	if (n > (size_t) len) {
+		n = (size_t) len;
+	}
+	memcpy(buffer, in->data + in->pos, n);
+	in->pos += n;
+	return (int) n;
+}
+
+static int php_dom_shim_mem_close(void *context)
+{
+	php_dom_shim_mem_input *in = (php_dom_shim_mem_input *) context;
+	if (in != NULL) {
+		free(in->data);
+		free(in);
+	}
+	return 0;
+}
+
+/* Takes ownership of `data` (a malloc'd copy) on success. */
+void *php_dom_shim_new_input_from_bytes(xmlParserCtxtPtr ctxt, char *data, int size){
+	php_dom_shim_mem_input *in;
+	xmlParserInputBufferPtr pib;
+	xmlParserInputPtr ret;
+
+	if (size < 0 || (data == NULL && size > 0)) {
+		free(data);
+		return NULL;
+	}
+	in = malloc(sizeof(*in));
+	if (in == NULL) {
+		free(data);
+		return NULL;
+	}
+	in->data = data;
+	in->len = (size_t) size;
+	in->pos = 0;
+	pib = xmlParserInputBufferCreateIO(php_dom_shim_mem_read, php_dom_shim_mem_close,
+		in, XML_CHAR_ENCODING_NONE);
+	if (pib == NULL) {
+		php_dom_shim_mem_close(in);
+		return NULL;
+	}
+	ret = xmlNewIOInputStream(ctxt, pib, XML_CHAR_ENCODING_NONE);
+	if (ret == NULL) {
+		xmlFreeParserInputBuffer(pib);
+	}
+	return ret;
+}
+
+/* `xmlParserCtxt`'s subset names, which the resolver callback receives
+ * (`ADD_NULL_OR_STRING_KEY` in php_libxml_external_entity_loader). */
+void php_dom_shim_ctxt_subset_names(xmlParserCtxtPtr ctxt, const char **directory,
+	const char **intSubName, const char **extSubURI, const char **extSubSystem)
+{
+	*directory = ctxt != NULL ? ctxt->directory : NULL;
+	*intSubName = ctxt != NULL ? ctxt->intSubName : NULL;
+	*extSubURI = ctxt != NULL ? ctxt->extSubURI : NULL;
+	*extSubSystem = ctxt != NULL ? ctxt->extSubSystem : NULL;
+}
+
 void php_dom_shim_sanitize_parse_ctxt(xmlParserCtxtPtr ctxt)
 {
 	ctxt->loadsubset = 0;
@@ -285,6 +586,33 @@ const char *php_dom_shim_ctxt_input_filename(const xmlParserCtxtPtr ctxt)
 }
 
 int php_dom_shim_ctxt_well_formed(const xmlParserCtxtPtr ctxt) { return ctxt ? ctxt->wellFormed : 0; }
+
+/* `php_libxml_ctx_error_level`: append " in <file>, line: N" when the context
+ * has an input, else " in Entity, line: N"; no context at all means the bare
+ * message. The caller owns the returned buffer. */
+char *php_dom_shim_ctx_suffix(xmlParserCtxtPtr ctxt, const char *msg, int line)
+{
+	char *out;
+	int len;
+	const char *filename;
+
+	if (ctxt == NULL || ctxt->input == NULL) {
+		return strdup(msg);
+	}
+	filename = ctxt->input->filename;
+	len = snprintf(NULL, 0, "%s in %s, line: %d", msg,
+		filename != NULL ? filename : "Entity", line);
+	if (len < 0) {
+		return NULL;
+	}
+	out = malloc((size_t) len + 1);
+	if (out == NULL) {
+		return NULL;
+	}
+	snprintf(out, (size_t) len + 1, "%s in %s, line: %d", msg,
+		filename != NULL ? filename : "Entity", line);
+	return out;
+}
 xmlDocPtr php_dom_shim_ctxt_my_doc(const xmlParserCtxtPtr ctxt) { return ctxt ? ctxt->myDoc : NULL; }
 void php_dom_shim_ctxt_set_my_doc(xmlParserCtxtPtr ctxt, xmlDocPtr doc) { if (ctxt) ctxt->myDoc = doc; }
 
@@ -421,6 +749,8 @@ static void php_dom_shim_vreport(php_dom_shim_error_state *st, int is_warning, i
 
 static void *php_dom_shim_global_state = NULL;
 static void *php_dom_shim_saved_global = NULL;
+static void php_dom_shim_install_global_error(void);
+static void php_dom_shim_global_error(void *ctx, const char *msg, ...);
 
 /* `php_libxml_ctx_error` / `php_libxml_ctx_warning`. Outside a parse context
  * (a document-level error), fall back to the global state installed by
@@ -455,17 +785,46 @@ static void php_dom_shim_ctx_warning(void *ctx, const char *msg, ...)
 	va_end(ap);
 }
 
+/* ext/libxml keeps `php_libxml_error_handler` installed for the whole request,
+ * so a message libxml2 raises outside any parse context still reaches PHP.
+ * libxml2 reports in fragments; the shared state buffers until the newline,
+ * exactly as `php_libxml_internal_error_handler_ex` does. */
+static php_dom_shim_error_cb php_dom_shim_fallback_cb = NULL;
+static void *php_dom_shim_fallback_user = NULL;
+static php_dom_shim_error_state php_dom_shim_fallback_state;
+
+static void php_dom_shim_install_global_error(void)
+{
+	if (php_dom_shim_global_state != NULL || php_dom_shim_fallback_cb != NULL) {
+		xmlSetGenericErrorFunc(NULL, php_dom_shim_global_error);
+	} else {
+		xmlSetGenericErrorFunc(NULL, NULL);
+	}
+}
+
 static void php_dom_shim_global_error(void *ctx, const char *msg, ...)
 {
 	php_dom_shim_error_state *st = (php_dom_shim_error_state *) php_dom_shim_global_state;
 	va_list ap;
 	(void) ctx;
 	if (st == NULL) {
-		return;
+		if (php_dom_shim_fallback_cb == NULL) {
+			return;
+		}
+		st = &php_dom_shim_fallback_state;
+		st->cb = php_dom_shim_fallback_cb;
+		st->user = php_dom_shim_fallback_user;
 	}
 	va_start(ap, msg);
 	php_dom_shim_vreport(st, 0, 0, msg, ap);
 	va_end(ap);
+}
+
+void php_dom_shim_set_fallback_error(php_dom_shim_error_cb cb, void *user)
+{
+	php_dom_shim_fallback_cb = cb;
+	php_dom_shim_fallback_user = user;
+	php_dom_shim_install_global_error();
 }
 
 void php_dom_shim_set_global_error_handler(php_dom_shim_error_cb cb, void *user)
@@ -481,7 +840,7 @@ void php_dom_shim_set_global_error_handler(php_dom_shim_error_cb cb, void *user)
 void php_dom_shim_clear_global_error_handler(void)
 {
 	php_dom_shim_global_state = NULL;
-	xmlSetGenericErrorFunc(NULL, NULL);
+	php_dom_shim_install_global_error();
 }
 
 static void php_xmlrw_quiet(void *ctx, const char *msg, ...)
@@ -499,7 +858,7 @@ void php_xmlrw_quiet_errors(int quiet)
 	if (quiet) {
 		xmlSetGenericErrorFunc(NULL, php_xmlrw_quiet);
 	} else {
-		xmlSetGenericErrorFunc(NULL, php_dom_shim_global_state != NULL ? php_dom_shim_global_error : NULL);
+		php_dom_shim_install_global_error();
 	}
 }
 
@@ -565,7 +924,7 @@ void php_dom_shim_pop_errors(xmlParserCtxtPtr ctxt)
 		(void) ctxt;
 		if (st->bare) {
 			php_dom_shim_global_state = php_dom_shim_saved_global;
-			xmlSetGenericErrorFunc(NULL, php_dom_shim_global_state != NULL ? php_dom_shim_global_error : NULL);
+			php_dom_shim_install_global_error();
 		}
 		free(st->buffer);
 		free(st);

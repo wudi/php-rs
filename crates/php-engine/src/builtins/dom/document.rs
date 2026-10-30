@@ -353,6 +353,12 @@ pub fn parse_html_file(
 /// Report the accumulated parse errors as warnings, as `php_libxml_ctx_error`
 /// does: `<func>(): <msg> in Entity, line: N`.
 pub fn emit_parse_errors(vm: &mut Vm, func: &str, errors: &ParseErrors) {
+    // `php_libxml_internal_error_handler_ex`: no warning when an exception is
+    // already pending (the resolver's failure has been thrown); `die()` in a
+    // resolver bails out of the parse entirely
+    if vm.exception.is_some() || vm.exiting || vm.bailout {
+        return;
+    }
     for (is_warning, msg) in &errors.entries {
         let level = if *is_warning {
             crate::vm::errors::E::NOTICE

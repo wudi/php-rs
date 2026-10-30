@@ -233,11 +233,263 @@ pub fn set_external_entity_loader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     } else {
         vm.ext.libxml.entity_loader = None;
     }
+    // `php_libxml_initialize` installs the pre-loader; the trampoline must be
+    // in place before the first parse needs it
+    unsafe { ffi::php_dom_shim_set_entity_loader(Some(entity_loader)) };
     Zval::Bool(true)
 }
 
 pub fn get_external_entity_loader(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     vm.ext.libxml.entity_loader.clone().unwrap_or(Zval::Null)
+}
+
+/// `php_libxml_ctx_error`: a message from the entity loader belongs to a
+/// parser context, so it carries ` in <file>, line: N` (or `Entity`) and goes
+/// through `php_error_docref`, not the bare generic warning.
+fn ctx_error(vm: &mut Vm, ctxt: ffi::xmlParserCtxtPtr, msg: &[u8]) {
+    let mut message = msg.to_vec();
+    while message.last() == Some(&b'\n') {
+        message.pop();
+    }
+    let line = unsafe { ffi::php_dom_shim_ctxt_line(ctxt) };
+    if vm.ext.libxml.internal {
+        // `php_list_set_error_structure(NULL, ...)`: XML_ERR_INTERNAL_ERROR
+        let column = unsafe { ffi::php_dom_shim_ctxt_col(ctxt) };
+        vm.ext.libxml.errors.push(XmlError {
+            level: 2,
+            code: 1,
+            column: column as i64,
+            message,
+            file: Vec::new(),
+            line: line as i64,
+        });
+        return;
+    }
+    // `!EG(exception)`: the resolver's own failure already threw
+    if vm.exception.is_some() {
+        return;
+    }
+    let c = std::ffi::CString::new(message).unwrap_or_default();
+    let suffixed = unsafe { ffi::php_dom_shim_ctx_suffix(ctxt, c.as_ptr(), line) };
+    if suffixed.is_null() {
+        return;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(suffixed) }.to_bytes().to_vec();
+    unsafe { libc::free(suffixed as *mut _) };
+    let fname = vm.current_function_name();
+    vm.docref_warning(&fname, &text);
+}
+
+/// Hand a resolver's bytes to libxml2; the shim takes ownership of the copy.
+fn bytes_input(ctxt: ffi::xmlParserCtxtPtr, bytes: &[u8]) -> *mut c_void {
+    unsafe {
+        let buf = libc::malloc(bytes.len().max(1)) as *mut u8;
+        if buf.is_null() {
+            return std::ptr::null_mut();
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+        ffi::php_dom_shim_new_input_from_bytes(ctxt, buf as *mut c_char, bytes.len() as c_int)
+    }
+}
+
+/// `php_libxml_external_entity_loader`: hand the request to the user callback
+/// and turn its return value into a parser input.
+unsafe extern "C" fn entity_loader(
+    url: *const c_char,
+    id: *const c_char,
+    ctxt: ffi::xmlParserCtxtPtr,
+) -> *mut c_void {
+    let Some(p) = crate::builtins::xmlrw::cb_vm() else {
+        return std::ptr::null_mut();
+    };
+    let vm = unsafe { &mut *p };
+    // `php_libxml_external_entity_loader`: no user callback installed means
+    // the trampoline delegates to the loader libxml2 had before ext/libxml
+    let Some(cb) = vm.ext.libxml.entity_loader.clone() else {
+        return unsafe { ffi::php_dom_shim_call_default_entity_loader(url, id, ctxt) };
+    };
+    let string = |p: *const c_char| {
+        if p.is_null() {
+            Zval::Null
+        } else {
+            Zval::Str(ZStr::from_slice(
+                unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes(),
+            ))
+        }
+    };
+    let (mut directory, mut int_sub_name, mut ext_sub_uri, mut ext_sub_system) = (
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+    );
+    unsafe {
+        ffi::php_dom_shim_ctxt_subset_names(
+            ctxt,
+            &mut directory,
+            &mut int_sub_name,
+            &mut ext_sub_uri,
+            &mut ext_sub_system,
+        )
+    };
+    let mut context = ZArray::new();
+    for (k, v) in [
+        ("directory", directory),
+        ("intSubName", int_sub_name),
+        ("extSubURI", ext_sub_uri),
+        ("extSubSystem", ext_sub_system),
+    ] {
+        context.set(
+            crate::array::Key::from(k),
+            if v.is_null() {
+                Zval::Null
+            } else {
+                Zval::Str(ZStr::from_slice(
+                    unsafe { std::ffi::CStr::from_ptr(v) }.to_bytes(),
+                ))
+            },
+        );
+    }
+    let retval = vm.call_value(
+        &cb,
+        vec![string(id), string(url), Zval::arr(context)],
+    );
+    // the resolver exited (`die`) or bailed out: nothing more is reported
+    if vm.exiting || vm.bailout {
+        return std::ptr::null_mut();
+    }
+    match retval {
+        // a string names a file; libxml2's own loader opens it
+        Some(Zval::Str(path)) => {
+            let path = super::cstr(&path);
+            unsafe { ffi::xmlNewInputFromFile(ctxt, path.as_ptr() as *const c_char) }
+        }
+        // a stream is read to the end and handed over as memory
+        Some(v @ Zval::Resource(_)) => {
+            let is_stream = matches!(v.deref(), Zval::Resource(r)
+                if matches!(*r.kind.borrow(), ResourceKind::Stream(_)));
+            if !is_stream {
+                if vm.exception.is_none() {
+                    let name = crate::vm::calls::callable_name(&cb);
+                    let fname = vm.current_function_name();
+                    let msg = format!(
+                        "{fname}(): The user entity loader callback \"{}\" has returned a resource, but it is not a stream",
+                        name.to_string_lossy()
+                    );
+                    vm.throw_error("TypeError", msg);
+                }
+                return std::ptr::null_mut();
+            }
+            let Some(bytes) = crate::builtins::streams::read_stream(vm, &v, None) else {
+                return std::ptr::null_mut();
+            };
+            bytes_input(ctxt, &bytes)
+        }
+        // not string/resource/null: convert to string, as `try_convert_to_string`
+        Some(v) if !v.is_null() => {
+            let bytes = vm.zval_to_bytes_silent(&v);
+            bytes_input(ctxt, &bytes)
+        }
+        // null: the resolver gave up
+        Some(_) => {
+            let msg = if id.is_null() {
+                b"Failed to load external entity because the resolver function returned null\n"
+                    .to_vec()
+            } else {
+                let mut m = b"Failed to load external entity \"".to_vec();
+                m.extend_from_slice(unsafe { std::ffi::CStr::from_ptr(id) }.to_bytes());
+                m.extend_from_slice(b"\"\n");
+                m
+            };
+            ctx_error(vm, ctxt, &msg);
+            std::ptr::null_mut()
+        }
+        // `Z_ISUNDEF(retval)`: the call itself failed
+        None => {
+            if vm.exception.is_none() {
+                let name = crate::vm::calls::callable_name(&cb);
+                let msg = format!(
+                    "Call to user entity loader callback '{}' has failed",
+                    name.to_string_lossy()
+                );
+                ctx_error(vm, ctxt, msg.as_bytes());
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Returns 0 when PHP should not serve the URL (libxml2's own loader takes
+/// it), -1 when the open failed, and 1 with an owned `malloc` copy on success.
+unsafe extern "C" fn streams_io_read(
+    url: *const c_char,
+    out_data: *mut *mut c_char,
+    out_len: *mut c_int,
+) -> c_int {
+    let Some(p) = crate::builtins::xmlrw::cb_vm() else {
+        return 0;
+    };
+    let vm = unsafe { &mut *p };
+    if url.is_null() {
+        return -1;
+    }
+    // `php_libxml_input_buffer_create_filename`: a disabled loader refuses
+    // every read, so libxml2 reports "failed to load external entity"
+    if vm.ext.libxml.entity_loader_disabled {
+        return -1;
+    }
+    let mut path = unsafe { std::ffi::CStr::from_ptr(url) }.to_bytes().to_vec();
+    if path.windows(3).any(|w| w == b"%00") {
+        let fname = vm.current_function_name();
+        vm.docref_warning(&fname, b"URI must not contain percent-encoded NUL bytes");
+        return -1;
+    }
+    // `php_libxml_streams_IO_open_wrapper`: a `file:` URL is unescaped first
+    if path.starts_with(b"file:") {
+        let c = std::ffi::CString::new(path).unwrap_or_default();
+        let unescaped = unsafe { ffi::php_dom_shim_unescape_uri(c.as_ptr()) };
+        if unescaped.is_null() {
+            return -1;
+        }
+        path = unsafe { std::ffi::CStr::from_ptr(unescaped) }.to_bytes().to_vec();
+        unsafe { ffi::php_dom_shim_free(unescaped as *mut c_void) };
+    }
+    // `php_libxml_get_stream_context`: the set context, else the default one
+    let ctx = match vm.ext.libxml.streams_context.clone() {
+        Some(c) => Some(c),
+        None => Some(crate::builtins::context::default_context(vm)),
+    };
+    // `php_libxml_streams_IO_open_wrapper` stats read-only URLs first and gives
+    // up quietly, then opens with REPORT_ERRORS
+    let fname = vm.current_function_name();
+    if crate::builtins::fs::stat_path_quiet(vm, &fname, &path, &ctx).is_none() {
+        return -1;
+    }
+    // the wrapper's own warnings carry the running function's name
+    let Some(o) = crate::builtins::streams::open_wrapper_as(vm, &path, b"rb", true, false, &fname, &ctx)
+    else {
+        return -1;
+    };
+    let mut stream = o.into_stream(vm, &path, true, false, &fname);
+    crate::resource::burn_resource_id(vm);
+    let mut bytes = Vec::new();
+    loop {
+        match stream.read_exact_up_to(8192, vm) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => bytes.extend_from_slice(&b),
+            None => return -1,
+        }
+    }
+    let buf = unsafe { libc::malloc(bytes.len().max(1)) } as *mut c_char;
+    if buf.is_null() {
+        return -1;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
+        *out_data = buf;
+        *out_len = bytes.len() as c_int;
+    }
+    1
 }
 
 pub fn set_streams_context(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -280,6 +532,79 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ),
 ];
 
+/// `php_libxml_streams_IO_open_write_wrapper`: the bytes libxml2 serialised
+/// go out through PHP's streams, so wrappers and open_basedir apply.
+unsafe extern "C" fn streams_io_write(
+    url: *const c_char,
+    data: *const c_char,
+    len: c_int,
+) -> c_int {
+    let Some(p) = crate::builtins::xmlrw::cb_vm() else {
+        return -1;
+    };
+    let vm = unsafe { &mut *p };
+    if url.is_null() {
+        return -1;
+    }
+    let mut path = unsafe { std::ffi::CStr::from_ptr(url) }.to_bytes().to_vec();
+    if path.starts_with(b"file:") {
+        let c = std::ffi::CString::new(path).unwrap_or_default();
+        let unescaped = unsafe { ffi::php_dom_shim_unescape_uri(c.as_ptr()) };
+        if unescaped.is_null() {
+            return -1;
+        }
+        path = unsafe { std::ffi::CStr::from_ptr(unescaped) }.to_bytes().to_vec();
+        unsafe { ffi::php_dom_shim_free(unescaped as *mut c_void) };
+    }
+    let bytes = if data.is_null() || len <= 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) }
+    };
+    let ctx = match vm.ext.libxml.streams_context.clone() {
+        Some(c) => Some(c),
+        None => Some(crate::builtins::context::default_context(vm)),
+    };
+    let fname = vm.current_function_name();
+    let Some(mut stream) = crate::builtins::streams::open_write(vm, &path, b"wb", &fname, &ctx)
+    else {
+        return -1;
+    };
+    match stream.write(bytes, vm) {
+        Some(_) => 0,
+        None => -1,
+    }
+}
+
+/// `php_libxml_error_handler` (`PHP_LIBXML_ERROR`): a message libxml2 raises
+/// outside a parse context. `php_error_docref(NULL, E_WARNING, "%s", msg)`.
+extern "C" fn generic_error(_is_warning: c_int, msg: *const c_char, _line: c_int, _user: *mut c_void) {
+    let Some(p) = crate::builtins::xmlrw::cb_vm() else {
+        return;
+    };
+    let vm = unsafe { &mut *p };
+    if msg.is_null() || vm.bailout || vm.exiting {
+        return;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes().to_vec();
+    if vm.ext.libxml.internal {
+        issue_generic_error(vm, &bytes);
+        return;
+    }
+    if vm.exception.is_some() {
+        return;
+    }
+    let fname = vm.current_function_name();
+    vm.docref_warning(&fname, &bytes);
+}
+
 /// `LIBXML_VERSION`/`LIBXML_DOTTED_VERSION`/`LIBXML_LOADED_VERSION` are
 /// registered by `ext/xml`'s `register()`, which shares the same dylib.
-pub fn register(_vm: &mut Vm) {}
+pub fn register(_vm: &mut Vm) {
+    // `php_libxml_initialize` + RINIT: libxml2 opens files through PHP streams
+    // and reports its generic errors through PHP's warning machinery
+    unsafe { ffi::php_dom_shim_set_entity_loader(Some(entity_loader)) };
+    unsafe { ffi::php_dom_shim_set_io_reader(Some(streams_io_read)) };
+    unsafe { ffi::php_dom_shim_set_io_writer(Some(streams_io_write)) };
+    unsafe { ffi::php_dom_shim_set_fallback_error(Some(generic_error), std::ptr::null_mut()) };
+}
