@@ -1376,17 +1376,29 @@ pub fn doc_create_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     if let Some(uri) = &uri {
-        let h = cstr(uri);
-        let p = prefix.as_ref().map(|p| cstr(p));
-        let ns = unsafe {
-            ffi::xmlNewNs(
-                attr as *mut ffi::xmlNode,
-                h.as_ptr(),
-                p.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-            )
-        };
-        if !ns.is_null() {
-            unsafe { ffi::php_dom_shim_attr_set_ns(attr, ns) };
+        if !uri.is_empty() {
+            let h = cstr(uri);
+            let p = prefix.as_ref().map(|p| cstr(p));
+            // `createAttributeNS` puts the declaration on the document's
+            // `oldNs` list rather than on the attribute itself: libxml2 drops
+            // an `nsDef` set on an attribute node, and the attribute needs a
+            // real prefix so serialisation writes `p:local`
+            let ns = unsafe {
+                ffi::xmlNewNs(
+                    std::ptr::null_mut(),
+                    h.as_ptr(),
+                    p.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                )
+            };
+            if !ns.is_null() {
+                unsafe {
+                    // chain it: the document owns the oldNs list
+                    let head = ffi::php_dom_shim_doc_old_ns(docp);
+                    ffi::php_dom_shim_ns_set_next(ns, head);
+                    ffi::php_dom_shim_doc_set_old_ns(docp, ns);
+                    ffi::php_dom_shim_attr_set_ns(attr, ns);
+                }
+            }
         }
     }
     ret_obj(vm, &o, attr as *mut ffi::xmlNode)

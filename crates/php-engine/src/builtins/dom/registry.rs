@@ -588,8 +588,10 @@ pub static DOM_NAMESPACE_NODE: BuiltinClass = node_class!(
 // and every property read reports an uninitialised typed property.
 pub static DOM_NODE_MODERN: BuiltinClass = node_class!("dom\\node", NODE_METHODS);
 
-pub static DOM_DOCUMENT_MODERN: BuiltinClass =
-    node_class!("dom\\document", &[("createattribute", methods::doc_create_attribute)]);
+pub static DOM_DOCUMENT_MODERN: BuiltinClass = node_class!(
+    "dom\\document",
+    &[("createattribute", methods::doc_create_attribute)]
+);
 
 pub static DOM_FRAGMENT_MODERN: BuiltinClass = node_class!(
     "dom\\documentfragment",
@@ -600,8 +602,7 @@ pub static DOM_FRAGMENT_MODERN: BuiltinClass = node_class!(
     ]
 );
 
-pub static DOM_CHARACTERDATA_MODERN: BuiltinClass =
-    node_class!("dom\\characterdata", CD_METHODS);
+pub static DOM_CHARACTERDATA_MODERN: BuiltinClass = node_class!("dom\\characterdata", CD_METHODS);
 
 pub static DOM_TEXT_MODERN: BuiltinClass = node_class!("dom\\text", TEXT_METHODS);
 

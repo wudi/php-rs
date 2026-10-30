@@ -469,14 +469,15 @@ pub fn ret_obj(vm: &mut Vm, o: &ZObj, node: *mut ffi::xmlNode) -> Zval {
     create_related(vm, node, o)
 }
 
-/// `xmlValidateName`: an NCName (no colon), which is what `createElement`
-/// checks.
+/// `xmlValidateName`: the production `Name`, which (unlike an NCName) permits
+/// colons — that is what `createElement`/`setAttribute` check, so `foo:bar` is
+/// accepted and resolved later through the namespace logic.
 pub fn valid_name(name: &[u8]) -> bool {
     if name.is_empty() {
         return false;
     }
     let c = cstr(name);
-    unsafe { ffi::xmlValidateNCName(c.as_ptr(), 0) == 0 }
+    unsafe { ffi::xmlValidateName(c.as_ptr(), 0) == 0 }
 }
 
 /// `dom_check_qname` (php_dom.c): split the qualified name and reject the two
