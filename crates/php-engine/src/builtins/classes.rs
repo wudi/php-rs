@@ -812,6 +812,9 @@ pub fn has_string_cast(o: &ZObj) -> bool {
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if for_debug && let Some(a) = super::intl::debug_props(o) {
+        return Some(a);
+    }
     // sxe_get_properties / sxe_get_debug_info
     if super::simplexml::is_sxe(o) {
         return super::simplexml::properties::properties_for(vm, o);

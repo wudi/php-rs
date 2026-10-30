@@ -5,7 +5,7 @@
 
 use super::icu::{self, U_ZERO_ERROR};
 use super::{U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_code};
-use crate::array::ZArray;
+use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
@@ -840,6 +840,38 @@ fn get_id_for_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Some(v) => Zval::Str(ZStr::new(v)),
         None => Zval::Bool(false),
     }
+}
+
+/// `TimeZone_get_debug_info` (timezone_class.cpp:258).
+pub fn debug_info(o: &ZObj) -> ZArray {
+    let mut out = ZArray::new();
+    let cal = cal_of(o).unwrap_or(std::ptr::null_mut());
+    let valid = !cal.is_null();
+    out.set(Key::from("valid"), Zval::Bool(valid));
+    if !valid {
+        return out;
+    }
+    out.set(Key::from("id"), Zval::Str(ZStr::from(zone_id(o).unwrap_or_default())));
+    // getOffset(now, false, ...) on a clone so the object's calendar keeps its state
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut raw = 0i32;
+    let mut dst = 0i32;
+    unsafe {
+        let c = icu::ucal_clone(cal, &mut status);
+        if !c.is_null() {
+            icu::ucal_setMillis(c, icu::ucal_getNow(), &mut status);
+            if !icu::u_failure(status) {
+                raw = icu::ucal_get(c, 15, &mut status);
+                dst = icu::ucal_get(c, 16, &mut status);
+            }
+            icu::ucal_close(c);
+        }
+    }
+    if !icu::u_failure(status) {
+        out.set(Key::from("rawOffset"), Zval::Long(raw as i64));
+        out.set(Key::from("currentOffset"), Zval::Long((raw + dst) as i64));
+    }
+    out
 }
 
 pub static TIMEZONE: BuiltinClass = BuiltinClass {

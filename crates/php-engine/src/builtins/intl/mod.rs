@@ -10,6 +10,8 @@
 pub mod icu;
 
 use super::ExtState;
+use crate::array::ZArray;
+use crate::object::ZObj;
 use crate::zval::{ZStr, Zval};
 
 pub use icu::{
@@ -215,6 +217,14 @@ pub fn common_obj(vm: &crate::vm::Vm, a: &[Zval]) -> Option<crate::object::ZObj>
 /// The index of the first real argument (see `common_obj`).
 pub fn common_base(vm: &crate::vm::Vm) -> usize {
     if vm.this().is_some() { 0 } else { 1 }
+}
+
+/// The `get_debug_info` object handlers intl installs (`var_dump` only).
+pub fn debug_props(o: &ZObj) -> Option<ZArray> {
+    match o.ce().lcname.as_bytes() {
+        b"intltimezone" => Some(timezone::debug_info(o)),
+        _ => None,
+    }
 }
 
 /// `get_extension_funcs("intl")`: every procedural function the module
