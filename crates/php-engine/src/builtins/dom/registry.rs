@@ -172,8 +172,10 @@ pub fn has_property(vm: &mut Vm, o: &ZObj, name: &ZStr, check_empty: bool) -> Op
         return None;
     }
     let v = read_property(vm, o, name)?;
+    // `dom_property_exists`: the handler returns the final isset()/empty()
+    // answer, so `empty($list->length)` is "the value is falsy"
     Some(if check_empty {
-        crate::vm::ops::truthy(&v)
+        !crate::vm::ops::truthy(&v)
     } else {
         !v.is_null()
     })

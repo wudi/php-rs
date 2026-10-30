@@ -1433,7 +1433,7 @@ pub fn doc_get_elements_by_tag_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let name = arg_bytes(vm, a, 0);
     let base = node_of(&o).unwrap_or(std::ptr::null_mut());
-    nodelist::new_query_list(vm, &o, base, ListKind::TagName(name))
+    nodelist::new_collection_list(vm, &o, base, ListKind::TagName(name))
 }
 
 pub fn doc_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1446,7 +1446,7 @@ pub fn doc_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let ns = arg_opt_bytes(vm, a, 0);
     let local = arg_bytes(vm, a, 1);
     let base = node_of(&o).unwrap_or(std::ptr::null_mut());
-    nodelist::new_query_list(vm, &o, base, ListKind::TagNameNs(ns, local))
+    nodelist::new_collection_list(vm, &o, base, ListKind::TagNameNs(ns, local))
 }
 
 pub fn doc_get_element_by_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2501,7 +2501,8 @@ pub fn element_get_elements_by_tag_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let name = arg_bytes(vm, a, 0);
-    nodelist::new_query_list(vm, &o, n, ListKind::TagName(name))
+    // `Dom\Element::getElementsByTagName` also returns an HTMLCollection
+    nodelist::new_collection_list(vm, &o, n, ListKind::TagName(name))
 }
 
 pub fn element_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2510,7 +2511,7 @@ pub fn element_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval 
     };
     let ns = arg_opt_bytes(vm, a, 0);
     let local = arg_bytes(vm, a, 1);
-    nodelist::new_query_list(vm, &o, n, ListKind::TagNameNs(ns, local))
+    nodelist::new_collection_list(vm, &o, n, ListKind::TagNameNs(ns, local))
 }
 
 pub fn element_toggle_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -3325,7 +3326,8 @@ pub fn element_get_elements_by_class_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let classes = arg_bytes(vm, a, 0);
-    nodelist::new_query_list(vm, &o, n, ListKind::ClassName(classes))
+    // the live collection is an HTMLCollection, so it also offers namedItem()
+    nodelist::new_collection_list(vm, &o, n, ListKind::ClassName(classes))
 }
 // ---- Dom\HTMLCollection / Dom\TokenList / Dom\Implementation --------------------------------
 
@@ -3335,12 +3337,36 @@ pub fn collection_named_item(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = this_list(vm) else {
         return Zval::Null;
     };
-    let key = arg_bytes(vm, a, 0);
-    for item in nodelist::list_items(vm, &o) {
+    let key = zstr_bytes(vm, &arg(a, 0));
+    named_item_value(vm, &o, &key)
+}
+
+/// `dom_html_collection_named_item`: the collection's element with this `id`,
+/// or with this `name` when it is in the HTML namespace.
+pub fn collection_named_item_value(vm: &mut Vm, o: &ZObj, key: &Zval) -> Zval {
+    let key = crate::builtins::dom::zstr_bytes(vm, key);
+    named_item_value(vm, o, &key)
+}
+
+/// The element for a name, for `isset`/`empty` on a collection dimension.
+pub fn collection_named_item_exists(vm: &mut Vm, o: &ZObj, key: &Zval) -> bool {
+    !collection_named_item_value(vm, o, key).is_null()
+}
+
+fn named_item_value(vm: &mut Vm, o: &ZObj, key: &[u8]) -> Zval {
+    // step 1: the empty key never matches
+    if key.is_empty() {
+        return Zval::Null;
+    }
+    for item in nodelist::list_items(vm, o) {
         let Zval::Obj(n) = item else { continue };
         let Some(np) = node_of(&n) else { continue };
-        if nodelist::element_attribute(np, b"id").as_deref() == Some(key.as_slice())
-            || nodelist::element_attribute(np, b"name").as_deref() == Some(key.as_slice())
+        if nodelist::element_attribute_no_ns(np, b"id").as_deref() == Some(key) {
+            return Zval::Obj(n);
+        }
+        // the `name` attribute only counts on an element in the HTML namespace
+        if unsafe { ffi::php_dom_shim_ns_is_html(np) } != 0
+            && nodelist::element_attribute_no_ns(np, b"name").as_deref() == Some(key)
         {
             return Zval::Obj(n);
         }
