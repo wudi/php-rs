@@ -1824,6 +1824,18 @@ impl Vm {
                 return None;
             }
         }
+        if ce.flags & cflags::TRAIT != 0 && !silent {
+            // `zend_get_constant_ex`: a trait constant has no direct access
+            self.throw_error(
+                "Error",
+                format!(
+                    "Cannot access trait constant {}::{} directly",
+                    String::from_utf8_lossy(shown),
+                    String::from_utf8_lossy(name)
+                ),
+            );
+            return None;
+        }
         if !silent && !self.const_eval_silent {
             self.deprecated_class_constant(&c, name);
         }
