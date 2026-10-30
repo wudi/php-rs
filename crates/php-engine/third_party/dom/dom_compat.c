@@ -20,6 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <strings.h>
+#include <sys/param.h>
 
 #include <libxml/parser.h>
 #include <libxml/parserInternals.h>
@@ -1269,6 +1270,14 @@ char *php_dom_shim_valid_file_path(const char *source)
 			/* document.c:1350 falls back to expand_filepath, so a missing
 			 * file still reaches libxml2 and raises error 1549 */
 			char cwd[4096];
+			size_t slen = strlen(src);
+			/* virtual_file_ex rejects a path that would not fit MAXPATHLEN-1 */
+			if (slen >= MAXPATHLEN - 1
+				|| (src[0] != '/' && getcwd(cwd, sizeof(cwd)) != NULL
+					&& slen + strlen(cwd) + 1 >= MAXPATHLEN - 1)) {
+				xmlFreeURI(uri);
+				return NULL;
+			}
 			if (src[0] == '/') {
 				file_dest = strdup(src);
 			} else if (getcwd(cwd, sizeof(cwd)) == NULL) {

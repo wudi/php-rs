@@ -178,6 +178,14 @@ pub fn parse_ex(
         if ctxt.is_null() {
             return (None, errors);
         }
+        if modern {
+            // Dom\HTMLDocument (lexbor) decodes UTF-8 by default; the legacy
+            // libxml2 HTML parser would guess Latin-1
+            unsafe {
+                let h = ffi::xmlFindCharEncodingHandler(c"UTF-8".as_ptr());
+                ffi::xmlSwitchToEncoding(ctxt, h);
+            }
+        }
         unsafe {
             ffi::php_dom_shim_push_errors_ex(
                 ctxt,
