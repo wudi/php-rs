@@ -466,8 +466,18 @@ pub fn verify_signature(
 
 // ---- parsing ------------------------------------------------------------------------------
 
+/// `MAPPHAR_FAIL`'s shape: `phar "<fname>" <msg>`.
 fn err(fname: &[u8], msg: &str) -> String {
     format!("phar \"{}\" {msg}", String::from_utf8_lossy(fname))
+}
+
+/// `phar_postprocess_file`'s shape:
+/// `phar error: internal corruption of phar "<fname>" (<why>)`.
+fn corrupt(fname: &[u8], why: &str) -> String {
+    format!(
+        "phar error: internal corruption of phar \"{}\" ({why})",
+        String::from_utf8_lossy(fname)
+    )
 }
 
 /// `phar_open_from_fp`'s scan for `__HALT_COMPILER();`, then
@@ -871,51 +881,64 @@ pub fn entry_content(all: &[u8], e: &Entry, fname: &[u8]) -> Result<Vec<u8>, Str
         return Ok(Vec::new());
     }
     let start = e.offset as usize;
-    let end = start + e.compressed_filesize as usize;
-    if end > all.len() {
-        return Err(err(fname, "(truncated entry)"));
-    }
-    let raw = &all[start..end];
-    let out = match e.compression() {
-        PHAR_ENT_COMPRESSED_GZ => crate::builtins::zlib::inflate_raw(raw).ok_or_else(|| {
-            err(
-                fname,
-                &format!(
-                    "(actual filesize mismatch on file \"{}\")",
-                    String::from_utf8_lossy(&e.filename)
-                ),
-            )
-        })?,
-        PHAR_ENT_COMPRESSED_BZ2 => crate::builtins::bz2::bunzip_bytes(raw).ok_or_else(|| {
-            err(
-                fname,
-                &format!(
-                    "(actual filesize mismatch on file \"{}\")",
-                    String::from_utf8_lossy(&e.filename)
-                ),
-            )
-        })?,
-        _ => raw.to_vec(),
+    let ulen = e.uncompressed_filesize as usize;
+    // `phar_open_entry_fp` decompresses first and compares the length; the
+    // crc32 check (`phar_postprocess_file`) reads `uncompressed_filesize`
+    // bytes back out of the entry's stream, so a short archive surfaces as a
+    // crc32 mismatch rather than a truncation
+    let (out, compressed) = match e.compression() {
+        PHAR_ENT_COMPRESSED_GZ | PHAR_ENT_COMPRESSED_BZ2 => {
+            let end = start + e.compressed_filesize as usize;
+            if end > all.len() {
+                return Err(size_mismatch(fname, &e.filename));
+            }
+            let raw = &all[start..end];
+            let out = if e.compression() == PHAR_ENT_COMPRESSED_GZ {
+                crate::builtins::zlib::inflate_raw(raw)
+            } else {
+                crate::builtins::bz2::bunzip_bytes(raw)
+            };
+            let out = out.ok_or_else(|| size_mismatch(fname, &e.filename))?;
+            if out.len() != ulen {
+                return Err(size_mismatch(fname, &e.filename));
+            }
+            (out, true)
+        }
+        _ => {
+            if all.len() < start + ulen {
+                return Err(crc_mismatch(fname, &e.filename));
+            }
+            (all[start..start + ulen].to_vec(), false)
+        }
     };
-    if out.len() != e.uncompressed_filesize as usize {
-        return Err(err(
-            fname,
-            &format!(
-                "(actual filesize mismatch on file \"{}\")",
-                String::from_utf8_lossy(&e.filename)
-            ),
-        ));
-    }
-    if !e.is_crc_checked && (crc32fast::hash(&out) != e.crc32) {
-        return Err(err(
-            fname,
-            &format!(
-                "(crc32 mismatch on file \"{}\")",
-                String::from_utf8_lossy(&e.filename)
-            ),
-        ));
+    // a decompressed entry is always checked; a stored one only when the
+    // archive has no signature
+    if (compressed || !e.is_crc_checked) && (crc32fast::hash(&out) != e.crc32) {
+        return Err(crc_mismatch(fname, &e.filename));
     }
     Ok(out)
+}
+
+/// `phar_postprocess_file`'s decompressed-length diagnostic.
+fn size_mismatch(fname: &[u8], name: &[u8]) -> String {
+    corrupt(
+        fname,
+        &format!(
+            "actual filesize mismatch on file \"{}\"",
+            String::from_utf8_lossy(name)
+        ),
+    )
+}
+
+/// `phar_postprocess_file`'s checksum diagnostic.
+fn crc_mismatch(fname: &[u8], name: &[u8]) -> String {
+    corrupt(
+        fname,
+        &format!(
+            "crc32 mismatch on file \"{}\"",
+            String::from_utf8_lossy(name)
+        ),
+    )
 }
 
 /// Compress `data` for the entry's flags; returns the stored bytes.
