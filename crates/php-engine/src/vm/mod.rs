@@ -351,13 +351,6 @@ pub struct Vm {
     pub in_error_handler: u32,
     /// the next user call is `set_exception_handler`'s (a top-level frame)
     pub exc_handler_call: bool,
-    /// a `#[\Deprecated]` attribute's arguments are being evaluated while
-    /// reporting its deprecation (`zend_get_attribute_object`); a TypeError
-    /// there escapes instead of the message being built
-    pub deprecating_attr: bool,
-    /// a nested diagnostic fired while the attribute suffix was built, i.e.
-    /// the Deprecated constructor threw
-    pub attr_suffix_error: bool,
     /// `EG(exception_string_param_max_len)`: trace arguments truncate here
     pub exception_param_max_len: i64,
     pub included: HashSet<ZStr>,
@@ -531,8 +524,6 @@ impl Vm {
             exception_handlers: Vec::new(),
             in_error_handler: 0,
             exc_handler_call: false,
-            deprecating_attr: false,
-            attr_suffix_error: false,
             exception_param_max_len: 15,
             included: HashSet::new(),
             included_order: Vec::new(),
@@ -719,8 +710,6 @@ impl Vm {
         }
         let marker = ZStr::from_slice(id.as_bytes());
         self.deprecating.push(marker);
-        let was_attr = std::mem::replace(&mut self.deprecating_attr, true);
-        self.attr_suffix_error = false;
         let suffix: Option<(String, String, bool)> = match &entry {
             // stub constants are registered eagerly, so their attributes come
             // from the stub table rather than the entry
@@ -734,11 +723,9 @@ impl Vm {
             None => crate::builtins::stubs::deprecated_const(name)
                 .map(|(since, message)| (since.to_string(), message.to_string(), false)),
         };
-        self.deprecating_attr = was_attr;
-        let threw = std::mem::replace(&mut self.attr_suffix_error, false);
         self.deprecating.pop();
         // the Deprecated constructor threw while the suffix was built
-        if threw {
+        if self.exception.is_some() {
             return;
         }
         let Some((since, message, user)) = suffix else {

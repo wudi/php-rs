@@ -1324,13 +1324,8 @@ impl Vm {
             };
             // the suffix goes through the Deprecated constructor
             let scope = func.scope.map(crate::class::class_by_id);
-            let was_attr = std::mem::replace(&mut self.deprecating_attr, true);
-            self.attr_suffix_error = false;
             let suffix = crate::vm::classes::deprecation_suffix(self, &func.attrs, scope.as_ref());
-            self.deprecating_attr = was_attr;
-            let threw = std::mem::replace(&mut self.attr_suffix_error, false);
-            if threw {
-                self.attr_suffix_error = true;
+            if self.exception.is_some() {
                 return;
             }
             let (since, message) = suffix.unwrap_or_default();
@@ -1340,12 +1335,6 @@ impl Vm {
             }
             if !message.is_empty() {
                 msg.push_str(&format!(", {message}"));
-            }
-            if self.deprecating_attr {
-                // the suffix is built by the Deprecated constructor; if that
-                // threw, the exception stands and no deprecation is reported
-                self.attr_suffix_error = true;
-                return;
             }
             let level = if func.is_user() {
                 super::E::USER_DEPRECATED
@@ -1362,11 +1351,8 @@ impl Vm {
             let mut message = String::new();
             if let Some(a) = attr {
                 let scope = func.scope.map(crate::class::class_by_id);
-                let was_attr = std::mem::replace(&mut self.deprecating_attr, true);
-                self.attr_suffix_error = false;
                 let o = crate::builtins::reflection::nodiscard_object(self, a, scope.as_ref());
-                self.deprecating_attr = was_attr;
-                if std::mem::replace(&mut self.attr_suffix_error, false) || o.is_none() {
+                if self.exception.is_some() {
                     return;
                 }
                 if let Some(o) = o
