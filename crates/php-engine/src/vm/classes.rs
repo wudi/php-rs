@@ -1339,6 +1339,16 @@ impl Vm {
                             if flags & acc::FINAL != 0 {
                                 nf.flags |= acc::FINAL;
                             }
+                            // `zend_traits_check_private_final_inheritance`
+                            if nf.flags & acc::FINAL != 0
+                                && nf.flags & acc::PPP_MASK == acc::PRIVATE
+                                && f.flags & acc::FINAL == 0
+                                && !al.eq_ignore_ascii_case(b"__construct")
+                            {
+                                let msg = "Private methods cannot be final as they are never overridden by other classes";
+                                let file = decl.filename.clone();
+                                self.error_at(E::COMPILE_WARNING, msg, file, decl.line_start);
+                            }
                             if let Some(existing) = out.get(&alc) {
                                 if existing.trait_scope != Some(t.id) && !existing.is_abstract() {
                                     let et = existing
@@ -1390,11 +1400,26 @@ impl Vm {
                                 None => true,
                             };
                         if applies {
+                            let before = nf.flags;
                             if flags & acc::PPP_MASK != 0 {
                                 nf.flags = (nf.flags & !acc::PPP_MASK) | (flags & acc::PPP_MASK);
                             }
                             if flags & acc::FINAL != 0 {
                                 nf.flags |= acc::FINAL;
+                            }
+                            // `zend_traits_check_private_final_inheritance`
+                            // `zend_traits_check_private_final_inheritance`: the
+                            // copy is private+final but the trait's method was
+                            // not already final
+                            let _ = before;
+                            if nf.flags & acc::FINAL != 0
+                                && nf.flags & acc::PPP_MASK == acc::PRIVATE
+                                && f.flags & acc::FINAL == 0
+                                && !f.name.eq_ignore_ascii_case(b"__construct")
+                            {
+                                let msg = "Private methods cannot be final as they are never overridden by other classes";
+                                let file = decl.filename.clone();
+                                self.error_at(E::COMPILE_WARNING, msg, file, decl.line_start);
                             }
                         }
                     }
