@@ -339,34 +339,67 @@ kind of integration before; follow the existing code rather than inventing a new
 | 11 | `openssl` (crypto half) | 89 of 222 | 137/85 | merged; the remainder is TLS stream wrappers, CMS and PKCS7 — treat as its own item below |
 | 12 | `zlib`, `hash`, `zip`, `bz2`, `exif`, `gmp`, `bcmath`, `random`, `posix`, `pcntl`, `xml`, `uri`, `sqlite3` | — | merged | keep green; these are the regression canaries |
 
-### `dom` — what is left (2026-10-30)
+### `dom` — what is left (2026-10-31)
 
-`ext/dom` measures **241 passed / 611 failed / 39 skipped / 16 stale** on the
-branch that ported the libxml2 tree layer (baseline 0/848). Merged so far:
+`ext/dom` measures **331 passed / 523 failed / 39 skipped / 14 stale** on the
+branch that ported the libxml2 tree layer (baseline 0/848; 269/584 when this
+round started). Merged so far:
 document load/save (XML and HTML), the node property tables and tree editing,
 node creation, DTD entity/notation maps, namespace-declaration attributes,
 `DOMXPath` evaluate/query/registerNamespace/quote, C14N, schema and RelaxNG
 validation, and the modern `Dom\*` factories.
 
+Fixed in this round (each with its root cause):
+
+- **The exit-133/134 crash.** Every `append`/`before`/`replaceWith` went
+  through `xmlAddChild`/`xmlAdd*Sibling`, which merge adjacent text nodes and
+  **free** the absorbed one; a live PHP wrapper then pointed at freed storage.
+  `php_dom_shim_pre_insert` now splices by hand (no merging), and the Zend-side
+  `pre_insert_valid`/`dom_hierarchy`/empty-fragment warning were ported.
+- **The modern `Dom\` node classes had no native registration**, so a
+  `Dom\Attr`/`Dom\Text`/`Dom\Node` wrapper carried no node at all and every
+  property read raised "must not be accessed before initialization".
+- **Attribute names**: `valid_name` checked `xmlValidateNCName`, so `foo:bar`
+  was an Invalid Character Error; the reference checks `xmlValidateName`.
+- **`getElementById`** trusted libxml2's ID cache after the tree was edited
+  (also `ext/libxml/tests/bug42112`).
+- **Write fetches on a NodeList** (`$list[0]->textContent = ...`) raised
+  "Cannot use object of type DOMNodeList as array".
+- **`isset`/`empty` on lists** went to the SPL ArrayAccess hook, which claims
+  any object; `empty($list->length)` also returned the value's truthiness
+  instead of its negation (`dom_property_exists`).
+- **Live collections**: the modern `getElementsByTagName`/
+  `getElementsByClassName`/`children` are `Dom\HTMLCollection` (they have
+  `namedItem`, named dimension reads, and the HTML-namespace rules).
+- **Modern `Dom\XMLDocument`** property order/`baseURI`/`documentURI`.
+
 Open clusters, largest first:
 
-1. **`querySelector`/`querySelectorAll` (32 tests).** These need lexbor's CSS
-   selector engine (`ext/dom/lexbor/selectors-adapted/selectors.c` plus
-   `lexbor/css/{parser,selectors}`). Only `core`, `encoding`, `punycode`,
-   `unicode` and `url` are vendored today (for `Uri\WhatWg\Url`); adding the
-   CSS subtree is a `build.rs` source-list change plus the `lxb_selectors`
-   callback glue. Not attempted.
-2. **XPath registered PHP functions (11 tests).** `registerPhpFunctions` /
+1. **`Dom\HTMLDocument` is libxml2's HTML parser, not the reference's
+   parse5-style builder (~105 tests).** The reference's builder puts the XHTML
+   namespace on `<html>`/`<body>`, implies `<head>`, and normalises the tree;
+   libxml2's `htmlReadMemory` does none of that, so `Dom\HTMLElement`
+   classification, `$body`/`$head`, the DOM-4 placement rules and the HTML
+   serializer differ. `ext/dom/html5_parser.c` is the reference port.
+   **`modern/html/gh23887.phpt` hangs under the reference too** (exit 124 at
+   15 s) — upstream's bug, not ours; treat its timeout as expected.
+2. **`querySelector`/`querySelectorAll`/`matches`/`closest` (~40 tests).**
+   Needs lexbor's CSS selector engine. **lexbor cannot be linked as a system
+   library**: `otool -L /opt/homebrew/bin/php` shows libxml2/libxslt/libexslt
+   as dylibs but no lexbor, and there is no `liblexbor*` in Homebrew — the
+   reference statically links its own vendored copy (`ext/lexbor/lexbor`).
+   Porting therefore means vendoring `lexbor/css/{parser,selectors,syntax}`
+   (~31 sources from `ext/lexbor/config.m4`) plus `ext/dom/lexbor/
+   selectors-adapted/selectors.c`, which includes `Zend/*`, `php.h` and
+   `php_dom.h` and needs those calls re-pointed at our shim layer. The adapted
+   file is only 57 KB and its php-src dependencies are few
+   (`php_dom_ns_is_html_and_document_is_html`, `php_dom_throw_error_with_
+   message`, `php_libxml_attr_value`, `dom_compare_value`), but the CSS subtree
+   does not exist in this tree yet. Not attempted.
+3. **XPath registered PHP functions (14 tests).** `registerPhpFunctions` /
    `registerPhpFunctionNS` record the restriction but `php:function()` is not
    wired into libxml2's `xmlXPathRegisterFuncNS`; a callback needs to re-enter
    the VM from a libxml2 evaluation.
-3. **`Dom\HTMLDocument` is libxml2's HTML parser, not the reference's
-   parse5-style builder.** The reference's builder puts the XHTML namespace on
-   `<html>`/`<body>` and normalises the tree (implied elements, template
-   contents); libxml2's `htmlReadMemory` does neither, so
-   `Dom\HTMLElement` classification, `$body`/`$head` and the HTML serializer
-   differ. `ext/dom/html5_parser.c` is the reference port; porting it needs
-   libxml2's HTML SAX2 builder plus `xml_serializer.c`.
 4. **Modern `Dom\` serialisation** uses libxml2's dumper rather than
    `xml_serializer.c`'s spec algorithm (namespace fixup, comment placement).
 5. **The rest are per-behaviour diffs** (document order in
