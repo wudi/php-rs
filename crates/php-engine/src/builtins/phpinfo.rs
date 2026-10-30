@@ -547,6 +547,13 @@ auth_plugin_sha256_password"
             ]
         ]
     );
+    section!(
+        "SimpleXML",
+        [
+            ["SimpleXML support", "enabled"],
+            ["Schema support", "enabled"]
+        ]
+    );
     section!("sockets", [["Sockets Support", "enabled"]]);
     section!(
         "sodium",
