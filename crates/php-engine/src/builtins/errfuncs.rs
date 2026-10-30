@@ -502,7 +502,16 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("max_execution_time", "0"),
     ("hard_timeout", "2"),
     ("default_charset", "UTF-8"),
-    ("include_path", ".:/usr/share/php"),
+    // DEFAULT_INCLUDE_PATH of the reference build (--with-pear)
+    (
+        "include_path",
+        ".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+    ),
+    // the reference build's extension_dir (PHP_EXTENSION_DIR)
+    (
+        "extension_dir",
+        "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925",
+    ),
     ("enable_dl", "1"),
     ("date.timezone", "UTC"),
     ("date.default_latitude", "31.7667"),
@@ -2546,6 +2555,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"simplexml"
             | b"xmlreader"
             | b"xmlwriter"
+            | b"xsl"
             | b"phar"
     ))
 }
@@ -2592,6 +2602,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "SimpleXML",
             "xmlreader",
             "xmlwriter",
+            "xsl",
         ]
         .iter()
         .map(|s| Zval::from(*s))

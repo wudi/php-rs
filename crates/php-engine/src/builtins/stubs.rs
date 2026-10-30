@@ -81,10 +81,12 @@ pub fn is_strict_properties(lcname: &[u8]) -> bool {
 }
 
 /// Is `prop` of class `lcname` marked `@virtual` in the stub (no backing slot)?
+/// The generated table is lowercased; stub property names are not.
 pub fn is_virtual_prop(lcname: &[u8], prop: &[u8]) -> bool {
+    let prop = prop.to_ascii_lowercase();
     std::str::from_utf8(lcname).is_ok_and(|k| {
         VIRTUAL_PROPS
-            .binary_search_by(|(c, p)| (c.as_bytes(), p.as_bytes()).cmp(&(k.as_bytes(), prop)))
+            .binary_search_by(|(c, p)| (c.as_bytes(), p.as_bytes()).cmp(&(k.as_bytes(), &prop)))
             .is_ok()
     })
 }

@@ -368,6 +368,9 @@ pub fn m_append_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         throw_err(vm, &o, DomErr::HierarchyRequest);
         return Zval::Bool(false);
     }
+    // dom_node_append_child_legacy: a node from outside any tree takes the
+    // destination's document (its wrapper keeps that document alive)
+    let orphan = unsafe { ffi::php_dom_shim_node_doc(child) }.is_null();
     let res = unsafe { ffi::xmlAddChild(n, child) };
     if res.is_null() {
         throw_err(vm, &o, DomErr::HierarchyRequest);
@@ -379,6 +382,10 @@ pub fn m_append_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     if let Some(d) = docref_of(&o) {
         d.bump();
+        if orphan && !dp.is_null() {
+            unsafe { ffi::xmlSetTreeDoc(child, dp) };
+            adopt_docref(child, &d);
+        }
     }
     Zval::Obj(child_obj)
 }
@@ -401,6 +408,7 @@ pub fn m_insert_before(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         },
         _ => std::ptr::null_mut(),
     };
+    let orphan = unsafe { ffi::php_dom_shim_node_doc(child) }.is_null();
     if !check_hierarchy(&o, n, child) {
         throw_err(vm, &o, DomErr::HierarchyRequest);
         return Zval::Bool(false);
@@ -422,6 +430,11 @@ pub fn m_insert_before(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     if let Some(d) = docref_of(&o) {
         d.bump();
+        let dp = doc_of(&o);
+        if orphan && !dp.is_null() {
+            unsafe { ffi::xmlSetTreeDoc(child, dp) };
+            adopt_docref(child, &d);
+        }
     }
     Zval::Obj(child_obj)
 }
@@ -468,9 +481,15 @@ pub fn m_replace_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         throw_err(vm, &o, DomErr::HierarchyRequest);
         return Zval::Bool(false);
     }
+    let orphan = unsafe { ffi::php_dom_shim_node_doc(new) }.is_null();
     unsafe { ffi::xmlReplaceNode(old, new) };
     if let Some(d) = docref_of(&o) {
         d.bump();
+        let dp = doc_of(&o);
+        if orphan && !dp.is_null() {
+            unsafe { ffi::xmlSetTreeDoc(new, dp) };
+            adopt_docref(new, &d);
+        }
     }
     Zval::Obj(old_obj)
 }

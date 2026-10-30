@@ -109,6 +109,12 @@ impl DocRef {
     pub fn bump(&self) {
         self.modification_nr.set(self.modification_nr.get() + 1);
     }
+    /// `php_libxml_node_object->document->ptr = NULL`: the document now belongs
+    /// to someone else (libxslt, after `importStylesheet()`), so this reference
+    /// must not free it.
+    pub fn detach(&self) {
+        self.doc.set(std::ptr::null_mut());
+    }
 }
 
 impl Drop for DocRef {
@@ -463,6 +469,27 @@ pub fn node_of(o: &ZObj) -> Option<*mut ffi::xmlNode> {
 
 pub fn docref_of(o: &ZObj) -> Option<Rc<DocRef>> {
     o.native(|d: &mut NodeData| d.doc.clone())
+}
+
+/// `dom_set_document_ref_pointers`: a subtree moved in from outside a tree
+/// adopts the destination document, so the wrappers keep it alive after the
+/// wrapper they came from dies. (Attribute children are not walked: a wrapper
+/// on one only exists after it was reached through an owning element.)
+pub fn adopt_docref(node: *mut ffi::xmlNode, doc: &Rc<DocRef>) {
+    if node.is_null() {
+        return;
+    }
+    if let Some(o) = cached_object(node)
+        // only a wrapper that had no document adopts one
+        && docref_of(&o).is_some_and(|cur| cur.ptr().is_null())
+    {
+        o.native(|d: &mut NodeData| d.doc = doc.clone());
+    }
+    let mut c = node_children(node);
+    while !c.is_null() {
+        adopt_docref(c, doc);
+        c = node_next(c);
+    }
 }
 
 pub fn kind_of(o: &ZObj) -> NodeKind {

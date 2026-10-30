@@ -631,6 +631,10 @@ auth_plugin_sha256_password"
     section!("xmlreader", [["XMLReader", "enabled"]]);
     section!("xmlwriter", [["XMLWriter", "enabled"]]);
     v.push(Section {
+        module: "xsl",
+        tables: vec![Table::Rows(xsl_rows())],
+    });
+    v.push(Section {
         module: "zip",
         tables: vec![Table::Rows(zip_rows())],
     });
@@ -910,6 +914,22 @@ fn pcre2_config_string(what: u32) -> String {
     let n = unsafe { pcre2_sys::pcre2_config_8(what, buf.as_mut_ptr() as *mut c_void) };
     let n = (n.max(1) as usize - 1).min(buf.len());
     String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// `PHP_MINFO_FUNCTION(xsl)` (ext/xsl/php_xsl.c): libxslt reports its own and
+/// the libxml2 it was built against as `MMmmpp`.
+fn xsl_rows() -> Vec<Vec<String>> {
+    let dotted = |v: i32| format!("{}.{}.{}", v / 10000, v % 10000 / 100, v % 100);
+    let libxslt = unsafe { crate::builtins::xsl::ffi::php_xsl_shim_libxslt_version() };
+    let libxml = unsafe { crate::builtins::xsl::ffi::php_xsl_shim_libxml_version() };
+    vec![
+        row(&["XSL", "enabled"]),
+        row(&["libxslt Version", &dotted(libxslt)]),
+        row(&["libxslt compiled against libxml Version", &dotted(libxml)]),
+        row(&["EXSLT", "enabled"]),
+        // HAVE_XSL_EXSLT: LIBEXSLT_DOTTED_VERSION from the headers
+        row(&["libexslt Version", "0.8.20"]),
+    ]
 }
 
 /// `PHP_MINFO_FUNCTION(zip)` (ext/zip/php_zip.c). php-src prints both libzip

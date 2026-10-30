@@ -256,6 +256,33 @@ fn build_dom() {
     b.warnings(false).opt_level(2).compile("php_dom");
 }
 
+/// ext/xsl's libxslt/libexslt struct accessors and error bridge
+/// (`third_party/xsl`). The reference PHP links the SYSTEM libxslt
+/// (`otool -L /opt/homebrew/bin/php` → /usr/lib/libxslt.1.dylib, 3.26.0), not
+/// the Homebrew one, so link that same dylib via the SDK's .tbd stubs and use
+/// the SDK headers that describe it.
+fn build_xsl() {
+    let dir = Path::new("third_party/xsl");
+    let inc = xml_include_dir();
+    let Some(sys_inc) = inc.strip_suffix("/libxml2") else {
+        panic!("cannot derive the libxslt include directory from {inc}");
+    };
+    if !Path::new(sys_inc).join("libxslt/xslt.h").exists() {
+        panic!("libxslt headers not found under {sys_inc}");
+    }
+    let mut b = cc::Build::new();
+    b.include(dir).include(sys_inc).include(&inc);
+    b.flag_if_supported("-Wno-deprecated-declarations");
+    b.file(dir.join("xsl_compat.c"));
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("xsl_compat.c").display()
+    );
+    b.warnings(false).opt_level(2).compile("php_xsl");
+    println!("cargo:rustc-link-lib=xslt");
+    println!("cargo:rustc-link-lib=exslt");
+}
+
 /// Where `<libxml/parser.h>` lives. macOS keeps libxml2 inside the SDK, so ask
 /// the compiler for its default search list; LINUX_LIBXML_INCLUDE overrides.
 fn xml_include_dir() -> String {
@@ -397,6 +424,7 @@ fn main() {
     build_uriparser();
     build_xml();
     build_dom();
+    build_xsl();
     build_fileinfo();
     build_pdo_mysql();
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
@@ -564,14 +592,24 @@ fn main() {
                     if pname.is_empty() {
                         continue;
                     }
-                    // docblock on this line or directly above (skip attribute lines)
+                    // docblock on this line or above (skip attribute lines;
+                    // the docblock may span several lines)
                     let docbed = lines[i + off].contains("@virtual")
                         || (off > 0 && {
                             let mut k = off;
                             while k > 0 && lines[i + k - 1].trim().starts_with("#[") {
                                 k -= 1;
                             }
-                            k > 0 && lines[i + k - 1].contains("@virtual")
+                            let mut found = k > 0 && lines[i + k - 1].contains("@virtual");
+                            if k > 0 && lines[i + k - 1].trim_end().ends_with("*/") {
+                                let mut a = k;
+                                while a > 0 && !lines[i + a - 1].trim_start().starts_with("/**") {
+                                    found |= lines[i + a - 1].contains("@virtual");
+                                    a -= 1;
+                                }
+                                found |= a > 0 && lines[i + a - 1].contains("@virtual");
+                            }
+                            found
                         });
                     if docbed {
                         virtual_props.push((full.to_ascii_lowercase(), pname.to_ascii_lowercase()));

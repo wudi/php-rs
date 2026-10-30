@@ -180,17 +180,39 @@ void php_dom_shim_sanitize_parse_ctxt(xmlParserCtxtPtr ctxt)
 	ctxt->options = 0;
 }
 
+/* dom_document_parser: a memory parse's base directory keeps its trailing
+ * slash, so libxslt reports `file <dir>/ line N`. */
 void php_dom_shim_ctxt_set_directory(xmlParserCtxtPtr ctxt, const char *dir)
 {
+	size_t n = strlen(dir);
+	char *with_slash = xmlMalloc(n + 2);
+	if (with_slash == NULL) {
+		return;
+	}
+	memcpy(with_slash, dir, n);
+	if (n == 0 || dir[n - 1] != '/') {
+		with_slash[n++] = '/';
+	}
+	with_slash[n] = '\0';
 	if (ctxt->directory != NULL) {
 		xmlFree((char *) ctxt->directory);
 	}
-	ctxt->directory = (char *) xmlCanonicPath((const xmlChar *) dir);
+	ctxt->directory = (char *) xmlCanonicPath((const xmlChar *) with_slash);
+	xmlFree(with_slash);
 }
 
 const char *php_dom_shim_ctxt_directory(const xmlParserCtxtPtr ctxt)
 {
 	return ctxt ? ctxt->directory : NULL;
+}
+
+/* dom_document_parser: a memory-parsed document takes the parser's
+ * directory as its base URI, which is what libxslt reports as the file. */
+void php_dom_shim_doc_inherit_url(xmlDocPtr doc, const xmlParserCtxtPtr ctxt)
+{
+	if (doc != NULL && doc->URL == NULL && ctxt != NULL && ctxt->directory != NULL) {
+		doc->URL = xmlStrdup((const xmlChar *) ctxt->directory);
+	}
 }
 
 void php_dom_shim_ctxt_set_filename(xmlParserCtxtPtr ctxt, const char *filename)
