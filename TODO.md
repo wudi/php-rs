@@ -374,6 +374,57 @@ Open clusters, largest first:
    across the two interpreters, `getElementById` needing `xml:id`, serializer
    details) — each a few tests, none sharing a root cause.
 
+### `simplexml` — what is left (2026-10-30)
+
+`ext/simplexml` measures **145 passed / 17 failed / 2 skipped / 2 stale**
+(baseline 0/159). The whole extension is a view over the dom tree:
+`simplexml_import_dom` / `dom_import_simplexml` share the `DocRef` and the
+`xmlNodePtr`, so a change on either side is seen by the other.
+
+Open clusters:
+
+1. **Object handles in `var_dump` output (11 tests: `000`, `007`, `014a`,
+   `014b`, `016`, `022`, `033`, `bug12170`, `bug52751`, `bug62639`,
+   `bug66084_0`).** The dumps are otherwise identical; only the `#N` of the
+   temporary SimpleXMLElement views differs, and not by a constant offset
+   (some are one lower than the reference, others one higher). Zend's numbers
+   come from the order `sxe_property_get_adr` creates views during
+   `get_properties` plus the object store's LIFO free list; reproducing them
+   means matching that allocation sequence exactly. Not attempted.
+
+2. **Parse warnings carry `in Entity, line: N` in ext/dom but not here
+   (`bug81325`).** `php_libxml_ctx_error_level` appends the suffix only when
+   the callback gets a parser context; `dom::document::parse_error_cb` already
+   receives `line` but drops it, and `emit_parse_errors` never appends it, so
+   every dom parse warning is missing the suffix. Validation errors
+   (`validation_error_cb`) must stay suffix-free, so the entries need a
+   per-entry "had a parser context" flag (plus the filename for file loads,
+   which is `in <path>, line: N`). Not done: it changes every dom parse
+   warning, so it needs the ext/dom suite re-measured.
+   Related, same layer: `simplexml_load_file` should print libxml2's three
+   bare fragments (`<file>:1: parser error :`, the source line, the caret)
+   the way `xmlReadFile` does with a NULL context; our file path uses dom's
+   buffered parser context and prints one message.
+
+3. **`gh12929`**: `stream_wrapper_register` with a `SimpleXMLElement` class
+   name. The reference instantiates the class *without* its constructor and
+   fails assigning the stream resource ("It's not possible to assign a complex
+   type to properties, resource given"); php-rs calls the constructor, so the
+   error is "expects at least 1 argument". Needs the engine's
+   instantiate-without-constructor path for stream wrappers, not a simplexml
+   change.
+
+4. **`gh17153`** needs `XSLTProcessor` (`ext/xsl`, not ported).
+
+5. **`oom_array_cast` / `oom_json_encode`** time out at 60 s: 750k elements
+   under a 64M limit, so per-element Rust cost dwarfs the reference's. A
+   performance/memory-layout matter, not a semantic one.
+
+6. **`simplexml_import_new_dom`** differs only in `Dom\XMLDocument::saveXML()`
+   (trailing newline) — the dom modern-serialiser shortcut above, item 4 of
+   the dom list. The interop itself (mutation through SimpleXML visible in the
+   DOM tree) is byte-identical.
+
 ## P2 — heavy or niche, do after P1 or on demand
 
 - `mysqli` / `mysqlnd` (490 tests): mysqlnd is PHP's own wire-protocol implementation,
