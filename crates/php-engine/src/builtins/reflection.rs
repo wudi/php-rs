@@ -372,7 +372,9 @@ fn attrs(
     scope: Option<&Rc<ClassEntry>>,
 ) -> Zval {
     let mut name = match arg(args, 0) {
-        Zval::Str(s) => Some(s.to_ascii_lowercase()),
+        // the filter compares lowercased, but the lookup and the error message
+        // keep the spelling the caller passed
+        Zval::Str(s) => Some(s),
         Zval::Null => None,
         v => {
             vm.arg_error(
@@ -416,7 +418,7 @@ fn attrs(
     let mut out = ZArray::new();
     for a in xs {
         if let Some(n) = &name
-            && a.name.to_ascii_lowercase().as_bytes() != n.as_bytes()
+            && a.name.to_ascii_lowercase().as_bytes() != n.to_ascii_lowercase().as_bytes()
         {
             continue;
         }
@@ -6411,7 +6413,7 @@ pub(crate) fn build_attribute_object(
             v,
         );
     }
-    attribute_object(vm, name, Zval::arr(a), file, line, tgt, decl)
+    attribute_object(vm, name, Zval::arr(a), file, line, tgt, decl, scope)
 }
 
 /// `zend_get_attribute_object` for a `#[\Deprecated]` already validated at
@@ -6439,6 +6441,7 @@ pub(crate) fn nodiscard_object(
         0,
         target::METHOD | target::FUNCTION,
         decl,
+        scope,
         false,
     )
 }
@@ -6466,6 +6469,7 @@ pub(crate) fn deprecated_object(
         0,
         127,
         decl,
+        scope,
         false,
     )
 }
@@ -6478,8 +6482,9 @@ fn attribute_object(
     line: u32,
     tgt: u32,
     decl: &AttrDecl,
+    scope: Option<&Rc<ClassEntry>>,
 ) -> Option<ZObj> {
-    attribute_object_ex(vm, name, args, file, line, tgt, decl, true)
+    attribute_object_ex(vm, name, args, file, line, tgt, decl, scope, true)
 }
 
 /// `check_decl`: validation_error and repetition apply only to a real
@@ -6493,6 +6498,7 @@ fn attribute_object_ex(
     line: u32,
     tgt: u32,
     decl: &AttrDecl,
+    scope: Option<&Rc<ClassEntry>>,
     check_decl: bool,
 ) -> Option<ZObj> {
     let Zval::Arr(args) = args else {
@@ -6570,6 +6576,23 @@ fn attribute_object_ex(
         return None;
     }
     let o = vm.instantiate(&ce)?;
+    // `zend_std_get_constructor`: a non-public constructor is not callable
+    // from the attribute's declaration site, so it throws here and the object
+    // is discarded
+    if let Some(f) = ce.magic.ctor.clone()
+        && f.flags & crate::func::acc::PUBLIC == 0
+    {
+        vm.plain_error(format!(
+            "Call to {} {}::__construct() from {}",
+            crate::vm::objects::visibility_str(f.flags),
+            ce.name.to_string_lossy(),
+            match scope {
+                Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                None => "global scope".to_string(),
+            }
+        ));
+        return None;
+    }
     if let Some(f) = ce.magic.ctor.clone() {
         // named attribute arguments keep their names (`zend_get_attribute_object`
         // passes them through as named_params)
@@ -6618,12 +6641,23 @@ fn attribute_object_ex(
         if pushed {
             vm.pop_frame_silent();
         }
+    } else {
+        // `object_init_with_constructor`: no constructor, but a named argument
+        // is still an unknown-parameter Error
+        if let Some(Key::Str(s)) = args
+            .iter()
+            .map(|(k, _)| k)
+            .find(|k| matches!(k, Key::Str(_)))
+        {
+            vm.throw_error(
+                "Error",
+                format!("Unknown named parameter ${}", s.to_string_lossy()),
+            );
+            return None;
+        }
     }
     Some(o)
 }
-
-/// `format_default_value` over the unevaluated argument expression: an
-/// object literal prints `object(Class)`, everything else `zend_ast_export`.
 fn attr_arg_text(vm: &mut Vm, e: &crate::constexpr::CExpr) -> String {
     use crate::constexpr::CExpr;
     match e {
