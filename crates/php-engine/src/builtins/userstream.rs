@@ -519,10 +519,10 @@ pub fn is_true(v: &Zval) -> bool {
 /// (userspace.c:222) writes the context resource into it, and a typed
 /// property that rejects a resource throws from there.
 pub fn set_context(vm: &mut Vm, obj: &ZObj, ctx: &Option<Zval>) -> bool {
+    // `add_property_resource(object, "context", ...)`: the property is added
+    // even when the class never declared it, so `$this->context` works in
+    // wrappers that only read it
     let name = ZStr::from("context");
-    if !obj.ce().props.contains_key(&name) {
-        return true;
-    }
     let v = match ctx {
         Some(c) => c.clone(),
         None => Zval::Null,

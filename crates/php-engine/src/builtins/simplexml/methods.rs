@@ -476,7 +476,7 @@ fn xpath(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let q = cstr(&query);
     // ext/libxml's global handler reports libxml2's fragments as warnings;
     // without it they would go to stderr in libxml2's own format
-    let (retval, errors) = dom::document::with_validation_errors(|| unsafe {
+    let (retval, errors) = dom::document::with_validation_errors(vm, || unsafe {
         ffi::xmlXPathEvalExpression(q.as_ptr(), ctx)
     });
     for (_, msg) in &errors.entries {

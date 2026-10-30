@@ -189,6 +189,25 @@ pub const XML_INTERNAL_PREDEFINED_ENTITY: c_int = 6;
 
 pub type ErrorCb = unsafe extern "C" fn(c_int, *const c_char, c_int, *mut c_void);
 
+/// `php_libxml_structured_error_handler`: the fields of one `xmlError`.
+pub type StructuredErrorCb =
+    unsafe extern "C" fn(c_int, c_int, c_int, *const c_char, *const c_char, c_int, *mut c_void);
+
+/// `xmlExternalEntityLoader`: returns an `xmlParserInputPtr` (NULL = failure).
+pub type EntityLoaderCb = unsafe extern "C" fn(
+    url: *const c_char,
+    id: *const c_char,
+    ctxt: xmlParserCtxtPtr,
+) -> *mut c_void;
+
+/// `php_dom_shim_io_read_cb`: 0 = not handled, -1 = failed, 1 = filled in.
+pub type IoReadCb =
+    unsafe extern "C" fn(url: *const c_char, data: *mut *mut c_char, len: *mut c_int) -> c_int;
+
+/// `php_dom_shim_io_write_cb`: 0 = done, -1 = failed.
+pub type IoWriteCb =
+    unsafe extern "C" fn(url: *const c_char, data: *const c_char, len: c_int) -> c_int;
+
 unsafe extern "C" {
     // ---- tree ----
     pub fn xmlInitParser();
@@ -710,11 +729,19 @@ unsafe extern "C" {
     pub fn php_dom_shim_ctxt_line(ctxt: xmlParserCtxtPtr) -> c_int;
     pub fn php_dom_shim_ctxt_col(ctxt: xmlParserCtxtPtr) -> c_int;
     pub fn php_dom_shim_ctxt_input_filename(ctxt: xmlParserCtxtPtr) -> *const c_char;
+    /// `php_libxml_ctx_error_level`'s suffix: owned, free with `libc::free`.
+    pub fn php_dom_shim_ctx_suffix(
+        ctxt: xmlParserCtxtPtr,
+        msg: *const c_char,
+        line: c_int,
+    ) -> *mut c_char;
     pub fn php_dom_shim_ctxt_well_formed(ctxt: xmlParserCtxtPtr) -> c_int;
     pub fn php_dom_shim_ctxt_my_doc(ctxt: xmlParserCtxtPtr) -> xmlDocPtr;
     pub fn php_dom_shim_ctxt_set_my_doc(ctxt: xmlParserCtxtPtr, doc: xmlDocPtr);
 
     pub fn php_dom_shim_set_global_error_handler(cb: Option<ErrorCb>, user: *mut c_void);
+    /// The always-installed handler for messages outside a parse context.
+    pub fn php_dom_shim_set_fallback_error(cb: Option<ErrorCb>, user: *mut c_void);
     pub fn php_dom_shim_clear_global_error_handler();
     pub fn php_dom_shim_push_errors(ctxt: xmlParserCtxtPtr, cb: Option<ErrorCb>, user: *mut c_void);
     /// The same, with a NULL callback context (libxml2 calls back per
@@ -726,6 +753,53 @@ unsafe extern "C" {
         bare: c_int,
     );
     pub fn php_dom_shim_pop_errors(ctxt: xmlParserCtxtPtr);
+    pub fn php_dom_shim_set_structured_errors(cb: Option<StructuredErrorCb>, user: *mut c_void);
+    pub fn php_dom_shim_html_create_ctxt(
+        source: *const c_char,
+        len: c_int,
+        file: *const c_char,
+    ) -> xmlParserCtxtPtr;
+    pub fn php_dom_shim_html_parse(ctxt: xmlParserCtxtPtr, options: c_int);
+    pub fn php_dom_shim_html_take_doc(ctxt: xmlParserCtxtPtr) -> xmlDocPtr;
+    pub fn php_dom_shim_html_free_ctxt(ctxt: xmlParserCtxtPtr);
+    pub fn php_dom_shim_get_last_error(
+        level: *mut c_int,
+        code: *mut c_int,
+        column: *mut c_int,
+        message: *mut *const c_char,
+        file: *mut *const c_char,
+        line: *mut c_int,
+    ) -> c_int;
+    pub fn xmlResetLastError();
+
+    // ---- external entity loader ----
+    pub fn php_dom_shim_validate_document(doc: xmlDocPtr) -> c_int;
+    pub fn php_dom_shim_set_entity_loader(cb: Option<EntityLoaderCb>);
+    pub fn php_dom_shim_call_default_entity_loader(
+        url: *const c_char,
+        id: *const c_char,
+        ctxt: xmlParserCtxtPtr,
+    ) -> *mut c_void;
+    pub fn php_dom_shim_set_io_reader(cb: Option<IoReadCb>);
+    pub fn php_dom_shim_set_io_writer(cb: Option<IoWriteCb>);
+    /// `xmlURIUnescapeString`: owned, free with `php_dom_shim_free`.
+    pub fn php_dom_shim_unescape_uri(uri: *const c_char) -> *mut c_char;
+    /// Wraps libxml2's `xmlFree` pointer, which Rust cannot call directly.
+    pub fn php_dom_shim_free(p: *mut c_void);
+    pub fn xmlNewInputFromFile(ctxt: xmlParserCtxtPtr, filename: *const c_char) -> *mut c_void;
+    /// Takes ownership of `data` (a malloc'd copy) on success.
+    pub fn php_dom_shim_new_input_from_bytes(
+        ctxt: xmlParserCtxtPtr,
+        data: *mut c_char,
+        size: c_int,
+    ) -> *mut c_void;
+    pub fn php_dom_shim_ctxt_subset_names(
+        ctxt: xmlParserCtxtPtr,
+        directory: *mut *const c_char,
+        int_sub_name: *mut *const c_char,
+        ext_sub_uri: *mut *const c_char,
+        ext_sub_system: *mut *const c_char,
+    );
 
     pub fn php_dom_shim_dump_node(
         doc: xmlDocPtr,
@@ -788,7 +862,11 @@ unsafe extern "C" {
         is_file: c_int,
         flags: c_int,
     ) -> c_int;
-    pub fn php_dom_shim_relaxng_validate(doc: xmlDocPtr, source: *const c_char) -> c_int;
+    pub fn php_dom_shim_relaxng_validate(
+        doc: xmlDocPtr,
+        source: *const c_char,
+        is_file: c_int,
+    ) -> c_int;
     pub fn php_dom_shim_save_html(
         doc: xmlDocPtr,
         node: xmlNodePtr,

@@ -253,8 +253,12 @@ pub fn has_percent_nul(src: &[u8]) -> bool {
     src.windows(3).any(|w| w == b"%00")
 }
 
-/// libxml2's report when PHP's IO callback could not open the document.
+/// libxml2's report when PHP's IO callback could not open the document, for
+/// the cases where no error reached the shared list.
 pub fn io_warning(vm: &mut Vm, func: &str, src: &[u8]) {
+    if vm.ext.libxml.internal && !vm.ext.libxml.errors.is_empty() {
+        return;
+    }
     let name = String::from_utf8_lossy(src);
     vm.docref_warning(
         func,

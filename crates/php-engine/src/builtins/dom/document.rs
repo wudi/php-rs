@@ -43,15 +43,42 @@ extern "C" fn validation_error_cb(
     state.entries.push((false, bytes));
 }
 
+/// `validation_error_cb` for `libxml_use_internal_errors(true)`: the same
+/// message goes into `LIBXML(error_list)`.
+extern "C" fn internal_error_cb(
+    _is_warning: c_int,
+    msg: *const c_char,
+    _line: c_int,
+    user: *mut c_void,
+) {
+    if user.is_null() {
+        return;
+    }
+    let vm = unsafe { &mut *(user as *mut Vm) };
+    let bytes = if msg.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes().to_vec()
+    };
+    super::libxml::issue_generic_error(vm, &bytes);
+}
+
 /// Install the global accumulator for schema/RelaxNG validation, which emits
 /// errors outside any parser context.
-pub fn with_validation_errors<T>(f: impl FnOnce() -> T) -> (T, ParseErrors) {
+pub fn with_validation_errors<T>(vm: &mut Vm, f: impl FnOnce() -> T) -> (T, ParseErrors) {
     let mut errors = ParseErrors::default();
     unsafe {
-        ffi::php_dom_shim_set_global_error_handler(
-            Some(validation_error_cb),
-            &mut errors as *mut _ as *mut c_void,
-        );
+        if vm.ext.libxml.internal {
+            ffi::php_dom_shim_set_global_error_handler(
+                Some(internal_error_cb),
+                vm as *mut Vm as *mut c_void,
+            );
+        } else {
+            ffi::php_dom_shim_set_global_error_handler(
+                Some(validation_error_cb),
+                &mut errors as *mut _ as *mut c_void,
+            );
+        }
     }
     let r = f();
     unsafe { ffi::php_dom_shim_clear_global_error_handler() };
@@ -139,23 +166,39 @@ pub fn parse_ex(
     let _ = vm;
 
     if as_html {
-        // html_document.c parses with the HTML SAX2 builder; for an initial
-        // port `htmlReadMemory` is the same parser core and options
-        let url = cstr(b"");
+        // `dom_load_html`: htmlCreate*ParserCtxt, then the same error bridge
         let src = crate::zval::prefix_nul(source).to_vec();
-        let doc = unsafe {
-            ffi::htmlReadMemory(
-                src.as_ptr() as *const std::os::raw::c_char,
+        let ctxt = unsafe {
+            ffi::php_dom_shim_html_create_ctxt(
+                src.as_ptr() as *const c_char,
                 src.len() as c_int,
-                url.as_ptr() as *const c_char,
                 std::ptr::null(),
-                opts,
             )
         };
-        if doc.is_null() {
+        if ctxt.is_null() {
             return (None, errors);
         }
-        return (Some(doc), errors);
+        if modern {
+            // Dom\HTMLDocument (lexbor) decodes UTF-8 by default; the legacy
+            // libxml2 HTML parser would guess Latin-1
+            unsafe {
+                let h = ffi::xmlFindCharEncodingHandler(c"UTF-8".as_ptr());
+                ffi::xmlSwitchToEncoding(ctxt, h);
+            }
+        }
+        unsafe {
+            ffi::php_dom_shim_push_errors_ex(
+                ctxt,
+                Some(parse_error_cb),
+                &mut errors as *mut _ as *mut c_void,
+                0,
+            );
+            ffi::php_dom_shim_html_parse(ctxt, opts);
+        }
+        let doc = unsafe { ffi::php_dom_shim_html_take_doc(ctxt) };
+        unsafe { ffi::php_dom_shim_pop_errors(ctxt) };
+        unsafe { ffi::php_dom_shim_html_free_ctxt(ctxt) };
+        return (if doc.is_null() { None } else { Some(doc) }, errors);
     }
 
     let src = crate::zval::prefix_nul(source).to_vec();
@@ -276,9 +319,54 @@ pub fn parse_file(
     (ret, errors)
 }
 
+/// `dom_load_html`'s file branch: `htmlCreateFileParserCtxt` plus the shared
+/// error bridge.
+pub fn parse_html_file(
+    vm: &mut Vm,
+    props: &DocProps,
+    source: &[u8],
+    options: i64,
+) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
+    let mut errors = ParseErrors::default();
+    let mut opts = options as c_int;
+    if props.validateonparse {
+        opts |= ffi::XML_PARSE_DTDVALID;
+    }
+    if !props.preservewhitespace {
+        opts |= ffi::XML_PARSE_NOBLANKS;
+    }
+    let _ = vm;
+    let src = cstr(source);
+    let ctxt = unsafe {
+        ffi::php_dom_shim_html_create_ctxt(std::ptr::null(), 0, src.as_ptr() as *const c_char)
+    };
+    if ctxt.is_null() {
+        return (None, errors);
+    }
+    unsafe {
+        ffi::php_dom_shim_push_errors_ex(
+            ctxt,
+            Some(parse_error_cb),
+            &mut errors as *mut _ as *mut c_void,
+            0,
+        );
+        ffi::php_dom_shim_html_parse(ctxt, opts);
+    }
+    let doc = unsafe { ffi::php_dom_shim_html_take_doc(ctxt) };
+    unsafe { ffi::php_dom_shim_pop_errors(ctxt) };
+    unsafe { ffi::php_dom_shim_html_free_ctxt(ctxt) };
+    (if doc.is_null() { None } else { Some(doc) }, errors)
+}
+
 /// Report the accumulated parse errors as warnings, as `php_libxml_ctx_error`
 /// does: `<func>(): <msg> in Entity, line: N`.
 pub fn emit_parse_errors(vm: &mut Vm, func: &str, errors: &ParseErrors) {
+    // `php_libxml_internal_error_handler_ex`: no warning when an exception is
+    // already pending (the resolver's failure has been thrown); `die()` in a
+    // resolver bails out of the parse entirely
+    if vm.exception.is_some() || vm.exiting || vm.bailout {
+        return;
+    }
     for (is_warning, msg) in &errors.entries {
         let level = if *is_warning {
             crate::vm::errors::E::NOTICE

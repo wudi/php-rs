@@ -715,7 +715,11 @@ fn parse_into(
     let props = d.props.borrow().clone();
     let func = vm.current_function_name();
     let (parsed, errors) = if mode == LoadMode::File {
-        document::parse_file(vm, &props, source, options)
+        if as_html {
+            document::parse_html_file(vm, &props, source, options)
+        } else {
+            document::parse_file(vm, &props, source, options)
+        }
     } else {
         document::parse(vm, &props, mode, source, options, d.modern.get(), as_html)
     };
@@ -845,7 +849,7 @@ pub fn doc_save_html_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Zval::Str(bytes) = v else {
         return Zval::Bool(false);
     };
-    write_file(&filename, bytes.as_bytes())
+    write_file(vm, &filename, bytes.as_bytes())
 }
 
 pub fn doc_save(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -864,14 +868,24 @@ pub fn doc_save(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(bytes) = super::serialize::save_xml(docp, &props, None, options) else {
         return Zval::Bool(false);
     };
-    write_file(&filename, &bytes)
+    write_file(vm, &filename, &bytes)
 }
 
-fn write_file(filename: &[u8], bytes: &[u8]) -> Zval {
-    let path = String::from_utf8_lossy(filename).into_owned();
-    match std::fs::write(&path, bytes) {
-        Ok(()) => Zval::Long(bytes.len() as i64),
-        Err(_) => Zval::Bool(false),
+/// `dump_doc_to_file`: the bytes go out through PHP's streams (so wrappers,
+/// the libxml stream context and open_basedir apply), not raw stdio.
+fn write_file(vm: &mut Vm, filename: &[u8], bytes: &[u8]) -> Zval {
+    let ctx = match vm.ext.libxml.streams_context.clone() {
+        Some(c) => Some(c),
+        None => Some(crate::builtins::context::default_context(vm)),
+    };
+    let fname = vm.current_function_name();
+    let Some(mut stream) = crate::builtins::streams::open_write(vm, filename, b"wb", &fname, &ctx)
+    else {
+        return Zval::Bool(false);
+    };
+    match stream.write(bytes, vm) {
+        Some(n) => Zval::Long(n as i64),
+        None => Zval::Bool(false),
     }
 }
 
@@ -1257,11 +1271,14 @@ pub fn doc_validate(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     if docp.is_null() {
         return Zval::Bool(false);
     }
-    let dtd = unsafe { ffi::php_dom_shim_doc_int_subset(docp) };
-    if dtd.is_null() {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(unsafe { ffi::xmlValidateDtd(std::ptr::null_mut(), docp, dtd) } == 1)
+    // the validity context's errors go through the global accumulator, like
+    // schema/RelaxNG validation
+    let (ok, errors) = document::with_validation_errors(vm, || unsafe {
+        ffi::php_dom_shim_validate_document(docp)
+    });
+    let fname = vm.current_function_name();
+    document::emit_parse_errors(vm, &fname, &errors);
+    Zval::Bool(ok == 1)
 }
 
 pub fn doc_xinclude(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1295,7 +1312,7 @@ fn schema_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     }
     let flags = arg_long(a, 1) as c_int;
     let src = cstr(&source);
-    let (r, errors) = document::with_validation_errors(|| unsafe {
+    let (r, errors) = document::with_validation_errors(vm, || unsafe {
         ffi::php_dom_shim_schema_validate(
             docp,
             src.as_ptr() as *const std::os::raw::c_char,
@@ -1306,6 +1323,10 @@ fn schema_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     let fname = vm.current_function_name();
     document::emit_parse_errors(vm, &fname, &errors);
     let _ = o;
+    // a resolver that called die() ends the script here
+    if vm.exiting || vm.bailout {
+        return Zval::Bool(false);
+    }
     if r < 0 {
         let fname = vm.current_function_name();
         vm.docref_warning(&fname, b"Invalid Schema");
@@ -1334,27 +1355,22 @@ fn relaxng_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
         return Zval::Null;
     }
     let _ = o;
-    // a file source is read into memory: `xmlRelaxNGNewMemParserCtxt` is the
-    // path php-src uses for `relaxNGValidateSource`
-    let content = if is_file {
-        let path = String::from_utf8_lossy(&source).into_owned();
-        match std::fs::read(&path) {
-            Ok(c) => c,
-            Err(_) => {
-                let fname = vm.current_function_name();
-                vm.docref_warning(&fname, b"Invalid RelaxNG file source");
-                return Zval::Bool(false);
-            }
-        }
-    } else {
-        source
-    };
-    let src = cstr(&content);
-    let (r, errors) = document::with_validation_errors(|| unsafe {
-        ffi::php_dom_shim_relaxng_validate(docp, src.as_ptr() as *const std::os::raw::c_char)
+    // a file source reaches libxml2 as a filename, so its own "failed to load
+    // external entity" error (and any resolver) applies; only a source
+    // string goes through the memory parser
+    let src = cstr(&source);
+    let (r, errors) = document::with_validation_errors(vm, || unsafe {
+        ffi::php_dom_shim_relaxng_validate(
+            docp,
+            src.as_ptr() as *const std::os::raw::c_char,
+            is_file as c_int,
+        )
     });
     let fname = vm.current_function_name();
     document::emit_parse_errors(vm, &fname, &errors);
+    if vm.exiting || vm.bailout {
+        return Zval::Bool(false);
+    }
     if r < 0 {
         let fname = vm.current_function_name();
         vm.docref_warning(&fname, b"Invalid RelaxNG");

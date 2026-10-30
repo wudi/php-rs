@@ -2552,6 +2552,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"mysqli"
             | b"mysqlnd"
             | b"dom"
+            | b"libxml"
             | b"simplexml"
             | b"xmlreader"
             | b"xmlwriter"
@@ -2598,6 +2599,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "pdo_sqlite",
             "mysqli",
             "mysqlnd",
+            "libxml",
             "dom",
             "SimpleXML",
             "xmlreader",
@@ -2701,9 +2703,11 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
-    if n == b"simplexml" || n == b"xmlwriter" {
+    if n == b"simplexml" || n == b"xmlwriter" || n == b"libxml" {
         let funcs = if n == b"simplexml" {
             super::simplexml::FUNCS
+        } else if n == b"libxml" {
+            super::dom::libxml::FUNCS
         } else {
             super::xmlwriter::FUNCS
         };

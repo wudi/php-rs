@@ -55,17 +55,24 @@ pub(crate) fn os_path(b: &[u8]) -> &std::ffi::OsStr {
     std::ffi::OsStr::from_bytes(b)
 }
 
-/// `php_check_open_basedir_ex` (main/fopen_wrappers.c:299): when
-/// open_basedir is set, `path` must resolve inside one of the allowed
-/// prefixes; on violation warn and return true.
-pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
+/// `php_check_open_basedir_ex(path, warn)`: when open_basedir is set, `path`
+/// must resolve inside one of the allowed prefixes; on violation warn when
+/// asked to and return true.
+pub(crate) fn check_open_basedir_ex(vm: &mut Vm, path: &[u8], warn: bool) -> bool {
     match open_basedir_violation(vm, path) {
         Some(msg) => {
-            vm.warn(msg);
+            if warn {
+                vm.warn(msg);
+            }
             true
         }
         None => false,
     }
+}
+
+/// The warn-always form.
+pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
+    check_open_basedir_ex(vm, path, true)
 }
 
 /// The warning `check_open_basedir` would emit, without emitting it (PDO
@@ -1814,12 +1821,12 @@ fn copy_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
     let ctx = super::context::resolve(vm, args, 2, false);
-    // file.c:1424 locate_url_wrapper runs before anything else and warns for
-    // an unknown scheme
+    // file.c:1433 locates the source before the copy, so an unknown scheme
+    // warns once here as well as on each stat and open
     warn_unknown_wrapper(vm, "copy", &from);
     let mut stats = Vec::new();
     for (path, which) in [(&from, "first"), (&to, "second")] {
-        let Some(b) = stat_path_quiet(vm, path, &Some(ctx.clone())) else {
+        let Some(b) = stat_path_quiet(vm, "copy", path, &Some(ctx.clone())) else {
             continue;
         };
         if b.mode & libc::S_IFMT as i64 == libc::S_IFDIR as i64 {
@@ -1919,17 +1926,31 @@ pub(crate) fn unknown_wrapper_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
 
 /// `php_stream_stat_path_ex(path, STREAM_URL_STAT_QUIET, ...)`: the plain
 /// files stat, or a user wrapper's `url_stat`. It must not fill the `stat()`
-/// cache, which only `php_stat` does.
-fn stat_path_quiet(vm: &mut Vm, path: &[u8], ctx: &Option<Zval>) -> Option<StatBuf> {
+/// cache, which only `php_stat` does. ext/libxml calls it before an open.
+pub(crate) fn stat_path_quiet(
+    vm: &mut Vm,
+    fname: &str,
+    path: &[u8],
+    ctx: &Option<Zval>,
+) -> Option<StatBuf> {
     if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
         let mut us = super::userstream::new_wrapper(vm, &class, ctx)?;
         let fields = us.url_stat(vm, path, 2)?;
         return Some(fields_to_stat(&fields));
     }
-    // streams.c:2031: an unknown scheme warns, then the plain-files wrapper
-    // stats the whole URL as a path (and fails)
-    warn_unknown_wrapper(vm, "copy", path);
-    std::fs::metadata(os_path(&abs_path(vm, path)))
+    // streams.c:2088: locate warns for an unknown scheme even for a QUIET stat
+    warn_unknown_wrapper(vm, fname, path);
+    // `php_plain_files_url_stater`: a `file://` prefix is stripped, then
+    // open_basedir is checked silently
+    let bare = if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://") {
+        &path[7..]
+    } else {
+        path
+    };
+    if check_open_basedir_ex(vm, bare, false) {
+        return None;
+    }
+    std::fs::metadata(os_path(&abs_path(vm, bare)))
         .ok()
         .map(|md| stat_of(&md))
 }
