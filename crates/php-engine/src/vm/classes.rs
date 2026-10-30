@@ -351,7 +351,7 @@ impl Vm {
             if tc.flags & cflags::DEPRECATED != 0 {
                 // `zend_use_of_deprecated_trait` (zend_inheritance.c:3545);
                 // the message names the class that uses the trait
-                if let Some((since, message)) = deprecation_suffix(&tc.attrs) {
+                if let Some((since, message)) = deprecation_suffix(self, &tc.attrs, Some(&tc)) {
                     let mut msg = format!(
                         "Trait {} used by {} is deprecated",
                         tc.name.to_string_lossy(),
@@ -1713,12 +1713,22 @@ impl Vm {
 
     /// `zend_deprecated_class_constant` for a `#[\Deprecated]` constant.
     fn deprecated_class_constant(&mut self, c: &ClassConst, name: &[u8]) {
-        let Some((since, message)) = deprecation_suffix(&c.attrs) else {
+        // `zend_deprecated_class_constant` passes c->ce as its scope
+        let ce = class_by_id(c.ce);
+        let quiet = std::mem::replace(&mut self.const_eval_silent, true);
+        let since_message = deprecation_suffix(self, &c.attrs, Some(&ce));
+        self.const_eval_silent = quiet;
+        let Some((since, message)) = since_message else {
             return;
         };
+        let what = if c.flags & acc::CASE != 0 {
+            "Enum case"
+        } else {
+            "Constant"
+        };
         let mut msg = format!(
-            "Constant {}::{} is deprecated",
-            class_by_id(c.ce).name.c_str(),
+            "{what} {}::{} is deprecated",
+            ce.name.c_str(),
             String::from_utf8_lossy(name)
         );
         if !since.is_empty() {
@@ -1946,23 +1956,42 @@ fn _unused(c: &ClassEntry) -> &'static str {
     kind_name_cap(c)
 }
 
-/// `get_deprecation_suffix_from_attribute`: `(since, message)` of a
-/// `#[\Deprecated]` attribute; `None` when the attribute is absent.
-pub(crate) fn deprecation_suffix(attrs: &[crate::func::AttrDecl]) -> Option<(String, String)> {
+/// `get_deprecation_suffix_from_attribute`: `(since, message)` of the
+/// `#[\Deprecated]` attribute, with its arguments evaluated (`name:` binds a
+/// parameter, the rest positionally). `None` when the attribute is missing or
+/// an argument fails to evaluate.
+pub(crate) fn deprecation_suffix(
+    vm: &mut Vm,
+    attrs: &[crate::func::AttrDecl],
+    scope: Option<&Rc<ClassEntry>>,
+) -> Option<(String, String)> {
     let a = attrs
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))?;
-    let mut since = String::new();
+    if a.args.is_empty() {
+        return Some((String::new(), String::new()));
+    }
+    let args = crate::builtins::reflection::eval_attribute_args(vm, a, scope)?;
     let mut message = String::new();
-    for (i, (k, v)) in a.args.iter().enumerate() {
-        let CExpr::Lit(Zval::Str(s)) = v else {
-            continue;
+    let mut since = String::new();
+    // the constructor's slots: $message first, then $since
+    for (i, (k, v)) in args.iter().enumerate() {
+        let Zval::Str(text) = v.deref() else { continue };
+        let positional = match k {
+            crate::array::Key::Int(n) => Some(*n as usize),
+            _ => None,
         };
-        match (k.as_ref().map(|k| k.to_string_lossy()).as_deref(), i) {
-            (Some("since"), _) | (None, 1) => since = s.to_string_lossy(),
-            (Some("message"), _) | (None, 0) => message = s.to_string_lossy(),
-            _ => {}
+        let name = match &k {
+            crate::array::Key::Str(k) => Some(k.to_ascii_lowercase()),
+            _ => None,
+        };
+        if name.as_ref().is_some_and(|n| n.as_bytes() == b"since") || positional == Some(1) {
+            since = text.to_string_lossy();
+        } else if name.as_ref().is_some_and(|n| n.as_bytes() == b"message") || positional == Some(0)
+        {
+            message = text.to_string_lossy();
         }
+        let _ = i;
     }
     Some((since, message))
 }

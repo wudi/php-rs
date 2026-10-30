@@ -701,7 +701,7 @@ impl Vm {
         let (since, message, user) = match &entry {
             // stub constants are registered eagerly, so their attributes come
             // from the stub table rather than the entry
-            Some(c) => match crate::vm::classes::deprecation_suffix(&c.attrs) {
+            Some(c) => match crate::vm::classes::deprecation_suffix(self, &c.attrs, None) {
                 Some((since, message)) => (since, message, !c.internal),
                 // the extension registered the constant without its
                 // #[Deprecated] attribute; the stub table still has it
