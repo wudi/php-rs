@@ -287,8 +287,8 @@ impl crate::vm::Vm {
         let Some(tried) = take_overflow() else {
             return;
         };
-        // shutdown keeps running after the abort; a trip there cannot report
-        if self.in_shutdown || self.bailout {
+        // an exiting request has already aborted; its trip cannot report
+        if self.bailout {
             return;
         }
         // the allocator is out of memory, so buffered output is dropped
