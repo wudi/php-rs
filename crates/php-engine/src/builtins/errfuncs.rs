@@ -1992,6 +1992,9 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
             if ext == b"openssl" {
                 return Zval::from(super::openssl::VERSION);
             }
+            if ext == b"simplexml" {
+                return Zval::from(super::simplexml::VERSION);
+            }
             return Zval::from(super::constants::PHP_VERSION);
         }
         return Zval::Bool(false);
@@ -2523,6 +2526,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"mysqli"
             | b"mysqlnd"
             | b"dom"
+            | b"simplexml"
     ))
 }
 
@@ -2563,6 +2567,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "pdo_sqlite",
             "mysqli",
             "mysqlnd",
+            "SimpleXML",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2661,6 +2666,14 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
+    if n == b"simplexml" {
+        return Zval::arr(
+            super::simplexml::FUNCS
+                .iter()
+                .map(|(name, _)| Zval::Str(ZStr::from(*name)))
+                .collect::<ZArray>(),
+        );
+    }
     if n == b"readline"
         || n == b"calendar"
         || n == b"sodium"
@@ -2690,7 +2703,7 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 ),
                 (
                     "dom\\import_simplexml",
-                    super::dom::dom_import_simplexml as crate::func::BuiltinFn,
+                    super::dom::dom_import_simplexml_modern as crate::func::BuiltinFn,
                 ),
             ]
         } else {

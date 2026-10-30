@@ -181,6 +181,8 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::dom::registry::DOM_NAMESPACE_INFO,
     &super::dom::registry::DOM_IMPLEMENTATION_MODERN,
     &super::dom::registry::DOM_XPATH_MODERN,
+    &super::simplexml::methods::SIMPLE_XML_ELEMENT,
+    &super::simplexml::methods::SIMPLE_XML_ITERATOR,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -409,6 +411,10 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::f
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    // sxe_property_read
+    if let Some(v) = super::simplexml::properties::read_property(vm, o, _name, _is) {
+        return Some(v);
+    }
     // dom_read_property: the dom_prop_handler tables
     if let Some(v) = super::dom::registry::read_property(vm, o, _name) {
         return Some(v);
@@ -442,6 +448,11 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
 
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
 pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+    // sxe_property_get_adr
+    if super::simplexml::is_sxe(o) {
+        let _ = (vm, name);
+        return None;
+    }
     // dom_get_property_ptr_ptr: a handler property has no ptr
     if super::dom::registry::prop_ptr_has_no_slot(o, name) {
         let _ = vm;
@@ -455,6 +466,10 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    // sxe_property_write
+    if let Some(r) = super::simplexml::properties::write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
     if let Some(r) = super::dom::registry::write_property(vm, o, _name, _v) {
         return Some(r);
     }
@@ -502,6 +517,10 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
 
 /// `spl_array_unset_property`: true when the store handled the unset.
 pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    // sxe_property_delete
+    if super::simplexml::properties::unset_property(vm, o, name) {
+        return true;
+    }
     if super::dom::registry::unset_property(vm, o, name) {
         return true;
     }
@@ -544,6 +563,10 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 }
 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    // sxe_property_exists
+    if let Some(r) = super::simplexml::properties::has_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
     if let Some(r) = super::dom::registry::has_property(vm, o, _name, _empty) {
         return Some(r);
     }
@@ -611,6 +634,10 @@ pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> 
     if lc == b"bcmath\\number" && want == NumWant::Bool {
         return Some(Zval::Bool(super::bcmath::number_cast_bool(o)));
     }
+    // sxe_object_cast_ex: the whole node set's text
+    if super::simplexml::is_sxe(o) {
+        return super::simplexml::properties::cast_number(vm, o, want);
+    }
     let _ = vm;
     None
 }
@@ -623,6 +650,9 @@ pub fn object_bool_cast(o: &ZObj) -> bool {
     }
     if lc == b"bcmath\\number" {
         return super::bcmath::number_cast_bool(o);
+    }
+    if super::simplexml::is_sxe(o) {
+        return super::simplexml::properties::cast_bool(o);
     }
     true
 }
@@ -666,6 +696,11 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     }
     if let Some(r) = super::datetime::compare(vm, a, b) {
         return Some(r);
+    }
+    if let (Zval::Obj(x), Zval::Obj(y)) = (a, b) {
+        if let Some(r) = super::simplexml::properties::compare(x, y) {
+            return Some(r);
+        }
     }
     // closures compare by identity only; enums are uncomparable unless identical
     match (a, b) {
@@ -730,6 +765,11 @@ pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> Option<bool> {
 }
 
 pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
+    // sxe_object_cast_ex(IS_STRING)
+    if super::simplexml::is_sxe(_o) {
+        return super::simplexml::properties::cast_string(_vm, _o)
+            .map(|b| Some(ZStr::from_slice(&b)));
+    }
     // gmp_cast_object(IS_STRING): the decimal value
     if _o.ce().lcname.as_bytes() == b"gmp" {
         return super::gmp::cast_object(_o, super::gmp::CastWant::String).map(|v| match v {
@@ -741,10 +781,15 @@ pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
 }
 
 pub fn has_string_cast(o: &ZObj) -> bool {
-    o.ce().lcname.as_bytes() == b"gmp"
+    let lc = o.ce().lcname.as_bytes();
+    lc == b"gmp" || lc == b"simplexmlelement" || lc == b"simplexmliterator"
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    // sxe_get_properties / sxe_get_debug_info
+    if super::simplexml::is_sxe(o) {
+        return super::simplexml::properties::properties_for(vm, o);
+    }
     if for_debug && let Some(v) = super::dom::registry::debug_props(vm, o) {
         let mut a = ZArray::new();
         for (k, val, _) in v {
@@ -807,6 +852,10 @@ pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval
 }
 
 pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
+    // sxe_dimension_read
+    if let Some(v) = super::simplexml::properties::dim_read(vm, o, d, is) {
+        return Some(v);
+    }
     // dom_nodelist / dom_namednodemap read_dimension: `$list[0]`
     if super::dom::nodelist::is_list(o) {
         let Some(index) = crate::vm::ops::zval_to_key_silent(d) else {
@@ -855,6 +904,10 @@ pub fn dim_write_fetch_hook(
     d: Option<&Zval>,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<Zval> {
+    // sxe_dimension_read in a write context
+    if let Some(v) = super::simplexml::properties::dim_write_fetch(vm, o, d, mode) {
+        return Some(v);
+    }
     if super::classobj::is_weakmap(o) {
         // W/RW keeps a reference into the table (`$map[$k][] = ...`)
         return Some(super::classobj::read_dim(vm, o, d, true, false));
@@ -898,6 +951,10 @@ pub fn dim_write_fetch_hook(
 }
 
 pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool {
+    // sxe_dimension_write
+    if super::simplexml::properties::dim_write(vm, o, d, v) {
+        return true;
+    }
     if super::pdo::dim_write(vm, o, d) {
         return true;
     }
@@ -927,6 +984,10 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
 }
 
 pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
+    // sxe_dimension_exists
+    if let Some(r) = super::simplexml::properties::dim_isset(vm, o, d, empty) {
+        return Some(r);
+    }
     if let Some(r) = super::pdo::dim_isset(vm, o, d, empty) {
         return Some(r);
     }
@@ -958,6 +1019,10 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
 }
 
 pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
+    // sxe_dimension_delete
+    if super::simplexml::properties::dim_unset(vm, o, d) {
+        return true;
+    }
     if super::pdo::dim_unset(vm, o) {
         return true;
     }
@@ -979,6 +1044,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(e) = super::simplexml::properties::clone_data(o) {
+        return Some(e);
+    }
     if let Some(e) = super::classobj::clone_data(o) {
         return Some(e);
     }

@@ -73,6 +73,7 @@ pub mod scanf;
 pub mod serialize;
 pub mod session;
 pub mod signature;
+pub mod simplexml;
 pub mod sockets;
 pub mod sockext;
 pub mod sodium;
@@ -466,6 +467,7 @@ pub fn register(vm: &mut Vm) {
     sodium::register(vm);
     gd::register(vm);
     dom::register(vm);
+    simplexml::register(vm);
     intl::register(vm);
 }
 

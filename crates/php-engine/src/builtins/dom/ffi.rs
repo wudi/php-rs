@@ -161,6 +161,12 @@ unsafe extern "C" {
     -> xmlNodePtr;
     pub fn xmlNewCDataBlock(doc: xmlDocPtr, content: *const xmlChar, len: c_int) -> xmlNodePtr;
     pub fn xmlNewDocFragment(doc: xmlDocPtr) -> xmlNodePtr;
+    pub fn xmlNewChild(
+        parent: xmlNodePtr,
+        ns: xmlNsPtr,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> xmlNodePtr;
     pub fn xmlNewReference(doc: *const xmlDoc, name: *const xmlChar) -> xmlNodePtr;
     pub fn xmlNewTextChild(
         parent: xmlNodePtr,
@@ -445,6 +451,12 @@ unsafe extern "C" {
         format: c_int,
         encoding: *const c_char,
     ) -> c_int;
+    pub fn php_dom_shim_dump_doc_to_file(
+        filename: *const c_char,
+        doc: xmlDocPtr,
+        format: c_int,
+        encoding: *const c_char,
+    ) -> c_int;
     pub fn php_dom_shim_set_save_no_empty_tags(v: c_int);
     pub fn php_dom_shim_get_save_no_empty_tags() -> c_int;
 
@@ -494,6 +506,11 @@ unsafe extern "C" {
     ) -> *mut c_char;
     pub fn php_dom_shim_valid_file_path(source: *const c_char) -> *mut c_char;
     pub fn php_dom_shim_getcwd() -> *mut c_char;
+    pub fn php_dom_shim_xpath_set_namespaces(
+        ctxt: xmlXPathContextPtr,
+        ns: *mut xmlNsPtr,
+        nr: c_int,
+    );
     pub fn php_dom_shim_hash_iter(ht: *mut c_void, index: c_int) -> xmlNodePtr;
     pub fn php_dom_shim_create_notation(
         name: *const xmlChar,

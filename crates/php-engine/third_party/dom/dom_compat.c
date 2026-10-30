@@ -32,6 +32,7 @@
 #include <libxml/HTMLparser.h>
 #include <libxml/HTMLtree.h>
 #include <libxml/xmlschemas.h>
+#include <libxml/xpath.h>
 #include <libxml/relaxng.h>
 
 /* ---- node field accessors ---------------------------------------------------------------- */
@@ -1094,4 +1095,24 @@ xmlChar *php_dom_shim_attr_value(const xmlAttr *attr, int *should_free)
 		*should_free = 1;
 		return value;
 	}
+}
+
+/* `sxe->xpath->namespaces` / `nsNr` (xpath.h: xmlXPathContext). SimpleXML
+ * installs the node's in-scope namespaces around a single evaluation, then
+ * clears them; ext/dom never touches these fields, so the accessor lives here
+ * beside the other struct accessors. */
+void php_dom_shim_xpath_set_namespaces(xmlXPathContextPtr ctxt, xmlNsPtr *ns, int nr)
+{
+	if (ctxt == NULL) {
+		return;
+	}
+	ctxt->namespaces = ns;
+	ctxt->nsNr = nr;
+}
+
+/* `php_libxml_default_dump_doc_to_file`: the whole document to a file, with
+ * libxml2's format switch. SimpleXML's `asXML($filename)` uses it. */
+int php_dom_shim_dump_doc_to_file(const char *filename, xmlDocPtr doc, int format, const char *encoding)
+{
+	return (int) xmlSaveFormatFileEnc(filename, doc, encoding, format);
 }

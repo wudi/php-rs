@@ -82,6 +82,10 @@ pub struct DocRef {
     pub props: RefCell<DocProps>,
     /// `php_libxml_ref_obj::class_type`: legacy `DOM*` or the modern `Dom\*`
     pub modern: Cell<bool>,
+    /// `php_libxml_ref_obj::class_type` as the tri-state the
+    /// `*_import_simplexml` lock checks: 0 = unset, 1 = legacy, 2 = modern.
+    /// A document keeps whichever family first claimed it through an import.
+    pub class_type: Cell<u8>,
     /// `dom_document_register_node_class()`: base class lname -> class name
     pub classmap: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
     /// `cache_tag.modification_nr`, bumped by every tree change
@@ -94,6 +98,7 @@ impl DocRef {
             doc: Cell::new(doc),
             props: RefCell::new(DocProps::default()),
             modern: Cell::new(modern),
+            class_type: Cell::new(if modern { 2 } else { 0 }),
             classmap: RefCell::new(Vec::new()),
             modification_nr: Cell::new(1),
         })
@@ -746,15 +751,15 @@ pub fn xpath_docref(o: &ZObj) -> Option<Rc<DocRef>> {
     xpath::xpath_docref(o)
 }
 
-/// The `dom_import_simplexml` / `Dom\import_simplexml` surface: without
-/// SimpleXML there is nothing to import, so the argument check reports the
-/// reference's error.
+/// `dom_import_simplexml` / `Dom\import_simplexml`: hand the SimpleXML view's
+/// `xmlNodePtr` to a dom wrapper around the *same* `Rc<DocRef>`, so both
+/// extensions see one tree.
 pub fn register(vm: &mut crate::vm::Vm) {
     unsafe { ffi::php_dom_shim_init() };
     vm.builtin_fns
         .insert(b"dom_import_simplexml", dom_import_simplexml);
     vm.builtin_fns
-        .insert(b"dom\\import_simplexml", dom_import_simplexml);
+        .insert(b"dom\\import_simplexml", dom_import_simplexml_modern);
     for (name, f) in libxml::FUNCS {
         vm.builtin_fns.insert(name.as_bytes(), *f);
     }
@@ -762,12 +767,59 @@ pub fn register(vm: &mut crate::vm::Vm) {
 }
 
 pub(crate) fn dom_import_simplexml(vm: &mut crate::vm::Vm, a: &mut [Zval]) -> Zval {
+    import_simplexml_common(vm, a, false)
+}
+
+pub(crate) fn dom_import_simplexml_modern(vm: &mut crate::vm::Vm, a: &mut [Zval]) -> Zval {
+    import_simplexml_common(vm, a, true)
+}
+
+/// `dom_import_simplexml_common`: validate the SimpleXML view, claim the
+/// document for this node family, then wrap the node that was already there.
+fn import_simplexml_common(vm: &mut crate::vm::Vm, a: &mut [Zval], modern: bool) -> Zval {
     use crate::builtins::arg;
     let v = arg(a, 0);
-    if !matches!(v, Zval::Obj(_)) {
+    let Zval::Obj(o) = &v else {
         vm.arg_type_error(1, "must be of type object");
         return Zval::Null;
+    };
+    if !crate::builtins::simplexml::is_sxe(o) {
+        vm.arg_type_error(1, "is not a valid node type");
+        return Zval::Null;
     }
-    vm.arg_type_error(1, "is not a valid node type");
-    Zval::Null
+    let raw = crate::builtins::simplexml::node_of(o);
+    if raw.is_null() {
+        vm.arg_type_error(1, "is not a valid node type");
+        return Zval::Null;
+    }
+    // `simplexml_export_node`: the first node of the current iteration
+    let node = crate::builtins::simplexml::first_node(vm, o, raw);
+    let Some(doc) = crate::builtins::simplexml::docref_of(o) else {
+        vm.arg_type_error(1, "is not a valid node type");
+        return Zval::Null;
+    };
+    let t = node_type(node);
+    if node.is_null() || (t != XML_ELEMENT_NODE && t != XML_ATTRIBUTE_NODE) {
+        vm.arg_type_error(1, "is not a valid node type");
+        return Zval::Null;
+    }
+    // Lock the node class type so one document is never represented by both
+    // families at once.
+    let old = doc.class_type.get();
+    let new = if modern { 2 } else { 1 };
+    if old != 0 && old != new {
+        let msg = if modern {
+            "must not be already imported as a DOMNode"
+        } else {
+            "must not be already imported as a Dom\\Node"
+        };
+        vm.arg_type_error(1, msg);
+        return Zval::Null;
+    }
+    doc.class_type.set(new);
+    if new == 2 {
+        // `dom_document_convert_to_modern`: later wrappers use the modern API
+        doc.modern.set(true);
+    }
+    node::create_object_in(vm, node, doc)
 }
