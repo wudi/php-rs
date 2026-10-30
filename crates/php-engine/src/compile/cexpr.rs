@@ -150,7 +150,7 @@ impl<'e> Compiler<'e> {
                 CExpr::Const { name, fallback }
             }
             ExprKind::Magic(m) => match m {
-                MagicConst::Class => match self.class_ctx.last() {
+                MagicConst::Class => match self.attr_scope.as_ref().or(self.class_ctx.last()) {
                     Some(c) if c.is_trait => CExpr::TraitClass,
                     Some(c) => CExpr::Lit(Zval::Str(c.name.clone())),
                     None => {
@@ -193,18 +193,20 @@ impl<'e> Compiler<'e> {
                         };
                         return Ok(match cc {
                             CClass::Named { name, .. } => CExpr::Lit(Zval::Str(name)),
-                            CClass::SelfRef => match self.class_ctx.last() {
-                                Some(ctx)
-                                    if !ctx.is_trait
-                                        && !matches!(
-                                            self.cur_kind(),
-                                            FnKind::Closure | FnKind::Arrow
-                                        ) =>
-                                {
-                                    CExpr::Lit(Zval::Str(ctx.name.clone()))
+                            CClass::SelfRef => {
+                                match self.attr_scope.as_ref().or(self.class_ctx.last()) {
+                                    Some(ctx)
+                                        if !ctx.is_trait
+                                            && !matches!(
+                                                self.cur_kind(),
+                                                FnKind::Closure | FnKind::Arrow
+                                            ) =>
+                                    {
+                                        CExpr::Lit(Zval::Str(ctx.name.clone()))
+                                    }
+                                    _ => CExpr::ClassName(CClass::SelfRef),
                                 }
-                                _ => CExpr::ClassName(CClass::SelfRef),
-                            },
+                            }
                             other => CExpr::ClassName(other),
                         });
                     }

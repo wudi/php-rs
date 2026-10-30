@@ -98,6 +98,9 @@ struct Data {
     /// `attribute_reference.attributes`: the declaration's whole list, for
     /// the repetition check
     attr_list: Option<Rc<Vec<AttrDecl>>>,
+    /// `attribute_reference.scope`: the declaring class an attribute
+    /// argument's `self::`/`parent::` resolves against
+    attr_scope: Option<Rc<ClassEntry>>,
     /// `zend_attribute.validation_error`: an internal validator's error held
     /// back by `#[\DelayedTargetValidation]`, thrown by `newInstance()`
     attr_validation_error: Option<ZStr>,
@@ -358,7 +361,14 @@ pub(crate) fn target_names(flags: u32) -> String {
 
 /// `reflect_attributes`: the `?string $name` / `int $flags` filter of every
 /// `getAttributes()` method, then `reflection_attribute_factory`.
-fn attrs(vm: &mut Vm, args: &[Zval], xs: &[AttrDecl], file: Option<&ZStr>, tgt: u32) -> Zval {
+fn attrs(
+    vm: &mut Vm,
+    args: &[Zval],
+    xs: &[AttrDecl],
+    file: Option<&ZStr>,
+    tgt: u32,
+    scope: Option<&Rc<ClassEntry>>,
+) -> Zval {
     let mut name = match arg(args, 0) {
         Zval::Str(s) => Some(s.to_ascii_lowercase()),
         Zval::Null => None,
@@ -431,6 +441,7 @@ fn attrs(vm: &mut Vm, args: &[Zval], xs: &[AttrDecl], file: Option<&ZStr>, tgt: 
             d.attr_file = file.cloned();
             d.attr_target = tgt;
             d.attr_list = Some(list.clone());
+            d.attr_scope = scope.cloned();
             d.attr_validation_error = a.validation_error.clone();
         });
         out.push(Zval::Obj(o));
@@ -974,7 +985,15 @@ fn rcc_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     // a class constant's attributes use the declaring class's file
     let file = k_with(vm, |ce, _| ce.filename.clone()).flatten();
-    attrs(vm, args, &xs, file.as_ref(), target::CLASS_CONST)
+    let scope = k_with(vm, |ce, _| ce.clone());
+    attrs(
+        vm,
+        args,
+        &xs,
+        file.as_ref(),
+        target::CLASS_CONST,
+        scope.as_ref(),
+    )
 }
 
 fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1291,7 +1310,7 @@ fn rc_is_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn rc_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     get_class(&this(vm)).map_or_else(empty, |ce| {
         let file = ce.filename.clone();
-        attrs(vm, args, &ce.attrs, file.as_ref(), target::CLASS)
+        attrs(vm, args, &ce.attrs, file.as_ref(), target::CLASS, Some(&ce))
     })
 }
 
@@ -1661,7 +1680,8 @@ fn fa_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
             _ => target::FUNCTION,
         };
-        attrs(vm, args, &f.attrs, file.as_ref(), tgt)
+        let scope = f.scope.map(crate::class::class_by_id);
+        attrs(vm, args, &f.attrs, file.as_ref(), tgt, scope.as_ref())
     })
 }
 fn rm_vis(vm: &mut Vm, bit: u32) -> Zval {
@@ -1804,7 +1824,15 @@ fn rp_optional(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn rp_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let file = get_func(&this(vm)).and_then(|f| f.op_array().map(|oa| oa.filename.clone()));
     with_param(vm, |p| p.attrs.clone()).map_or_else(empty, |a| {
-        attrs(vm, args, &a, file.as_ref(), target::PARAMETER)
+        let scope = get_func(&this(vm)).and_then(|f| f.scope.map(crate::class::class_by_id));
+        attrs(
+            vm,
+            args,
+            &a,
+            file.as_ref(),
+            target::PARAMETER,
+            scope.as_ref(),
+        )
     })
 }
 fn rp_declaring_function(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -2274,7 +2302,14 @@ fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn rprop_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     get_prop(&this(vm)).map_or_else(empty, |p| {
         let file = crate::class::class_by_id(p.ce).filename.clone();
-        attrs(vm, args, &p.attrs, file.as_ref(), target::PROPERTY)
+        attrs(
+            vm,
+            args,
+            &p.attrs,
+            file.as_ref(),
+            target::PROPERTY,
+            Some(&ce),
+        )
     })
 }
 /// `reflection_property_get_effective_prop`: an object of a subclass sees its
@@ -2765,8 +2800,9 @@ fn ra_args(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return empty();
     };
     let mut out = ZArray::new();
+    let scope = data(&this(vm), |d| d.attr_scope.clone());
     for (i, (name, e)) in exprs.iter().enumerate() {
-        let Some(v) = vm.eval_const_expr(e, None, None) else {
+        let Some(v) = vm.eval_const_expr(e, scope.as_ref(), None) else {
             return Zval::Null;
         };
         out.set(
@@ -6318,7 +6354,7 @@ fn rconst_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             validation_error: None,
         });
     }
-    attrs(vm, args, &list, c.filename.as_ref(), target::CONST)
+    attrs(vm, args, &list, c.filename.as_ref(), target::CONST, None)
 }
 
 fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {

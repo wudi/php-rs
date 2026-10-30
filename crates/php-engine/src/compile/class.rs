@@ -1995,7 +1995,15 @@ impl<'e> Compiler<'e> {
             enum_backing = td.mask;
             flags |= cflags::BACKED_ENUM;
         }
-        let mut attrs = self.compile_attr_list(&c.attrs)?;
+        let saved_attr_scope = self.attr_scope.replace(ClassCtx {
+            name: name.clone(),
+            is_trait: c.kind == ClassKind::Trait,
+            is_interface: c.kind == ClassKind::Interface,
+            has_parent: parent.is_some(),
+        });
+        let attrs = self.compile_attr_list(&c.attrs);
+        self.attr_scope = saved_attr_scope;
+        let mut attrs = attrs?;
         self.validate_attrs(
             &mut attrs,
             target::CLASS,

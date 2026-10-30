@@ -339,6 +339,10 @@ pub struct Compiler<'e> {
     pub(crate) cur_class_readonly: bool,
     pub(crate) cur_class_props: Vec<ZStr>,
     pub(crate) cur_method_abstract: bool,
+    /// class whose attribute list is being compiled: arguments resolve
+    /// `self::`/`parent::` against it (zend_compile_attributes runs with
+    /// CG(active_class_entry) set)
+    pub(crate) attr_scope: Option<ClassCtx>,
     /// the next statement is a direct child of the file's statement list and
     /// every earlier one is a declare (`zend_is_first_statement`)
     pub(crate) encoding_first: bool,
@@ -423,6 +427,7 @@ impl<'e> Compiler<'e> {
             cur_class_readonly: false,
             cur_class_props: Vec::new(),
             cur_method_abstract: false,
+            attr_scope: None,
             encoding_first: false,
             ticks: 0,
         }

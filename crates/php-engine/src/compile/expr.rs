@@ -1154,8 +1154,13 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn check_class_scope(&self, which: &str, line: u32) -> CResult<()> {
-        // inside a closure/function in a class, or a class body
-        if self.class_ctx.is_empty() {
+        // inside a closure/function in a class, or a class body; an attribute
+        // list of the class being declared has its scope too
+        let class_ctx = match &self.attr_scope {
+            Some(c) => std::slice::from_ref(c),
+            None => self.class_ctx.as_slice(),
+        };
+        if class_ctx.is_empty() {
             let in_closure = self
                 .fns
                 .iter()
@@ -1167,7 +1172,7 @@ impl<'e> Compiler<'e> {
                 );
             }
         } else if which == "parent" {
-            if let Some(c) = self.class_ctx.last() {
+            if let Some(c) = class_ctx.last() {
                 if !c.has_parent
                     && !c.is_trait
                     && !matches!(self.cur_kind(), FnKind::Closure | FnKind::Arrow)
