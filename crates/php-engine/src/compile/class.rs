@@ -1254,7 +1254,10 @@ impl<'e> Compiler<'e> {
             }
             uses.push((ZStr::from_slice(&u.name), u.by_ref));
         }
-        let attrs = self.compile_attrs(&c.attrs, target::FUNCTION, c.kw_line)?;
+        self.attr_in_closure = true;
+        let attrs = self.compile_attrs(&c.attrs, target::FUNCTION, c.kw_line);
+        self.attr_in_closure = false;
+        let attrs = attrs?;
         let mut promoted = Vec::new();
         let mut f = self.compile_function_body(
             FnKind::Closure,
@@ -1311,7 +1314,10 @@ impl<'e> Compiler<'e> {
         walk::arrow_fn_uses(&a.body, &mut names);
         names.retain(|n| !a.params.iter().any(|p| &p.name == n));
         let uses: Vec<(ZStr, bool)> = names.iter().map(|n| (ZStr::from_slice(n), false)).collect();
-        let attrs = self.compile_attrs(&a.attrs, target::FUNCTION, a.kw_line)?;
+        self.attr_in_closure = true;
+        let attrs = self.compile_attrs(&a.attrs, target::FUNCTION, a.kw_line);
+        self.attr_in_closure = false;
+        let attrs = attrs?;
         let mut promoted = Vec::new();
         let mut f = self.compile_function_body(
             FnKind::Arrow,

@@ -1680,7 +1680,11 @@ fn fa_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
             _ => target::FUNCTION,
         };
-        let scope = f.scope.map(crate::class::class_by_id);
+        // a closure's scope is its bound one (`bindTo`), not the compiling scope
+        let scope = match data(&this(vm), |d| d.obj.clone()) {
+            Some(o) => Vm::closure_data(&o, |c| c.scope.clone()).flatten(),
+            None => f.scope.map(crate::class::class_by_id),
+        };
         attrs(vm, args, &f.attrs, file.as_ref(), tgt, scope.as_ref())
     })
 }
@@ -2301,7 +2305,8 @@ fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 fn rprop_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     get_prop(&this(vm)).map_or_else(empty, |p| {
-        let file = crate::class::class_by_id(p.ce).filename.clone();
+        let ce = crate::class::class_by_id(p.ce);
+        let file = ce.filename.clone();
         attrs(
             vm,
             args,
