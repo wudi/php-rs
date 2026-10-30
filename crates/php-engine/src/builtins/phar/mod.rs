@@ -227,7 +227,8 @@ impl PharState {
     }
 
     pub fn insert(&mut self, a: Rc<RefCell<Archive>>) {
-        self.archives.retain(|x| x.borrow().fname != a.borrow().fname);
+        self.archives
+            .retain(|x| x.borrow().fname != a.borrow().fname);
         self.archives.push(a);
     }
 }
@@ -526,7 +527,10 @@ fn parse_pharfile(
 ) -> Result<Archive, String> {
     let mut off = halt_offset;
     // " ?>" / " ?>\r" / " ?>\r\n" after the token are part of the stub
-    if all.len() >= off + 3 && matches!(all[off], b' ' | b'\n') && all[off + 1] == b'?' && all[off + 2] == b'>'
+    if all.len() >= off + 3
+        && matches!(all[off], b' ' | b'\n')
+        && all[off + 1] == b'?'
+        && all[off + 2] == b'>'
     {
         off += 3;
         match all.get(off) {
@@ -545,6 +549,8 @@ fn parse_pharfile(
     if off + 4 > all.len() {
         return Err(err(fname, "(truncated manifest at manifest length)"));
     }
+    // `halt_offset` is the stub's length: the archive's manifest starts there
+    let halt = off;
     let manifest_len = get32(all, off) as usize;
     off += 4;
     if manifest_len > 1048576 * 100 {
@@ -606,7 +612,7 @@ fn parse_pharfile(
     arch.flags = manifest_flags;
     arch.sig_flags = sig_flags;
     arch.signature = signature;
-    arch.halt_offset = off as u64;
+    arch.halt_offset = halt as u64;
     if tmp_len != 0 {
         let implicit = &manifest[p..p + tmp_len];
         if let Some(a) = alias
@@ -631,7 +637,10 @@ fn parse_pharfile(
         arch.is_temporary_alias = true;
     }
     if count as usize > (manifest_len - MANIFEST_FIXED_LEN - tmp_len) / (5 * 4 + 1) {
-        return Err(err(fname, "(too many manifest entries for size of manifest)"));
+        return Err(err(
+            fname,
+            "(too many manifest entries for size of manifest)",
+        ));
     }
     // archive metadata
     if p + 4 > end {
@@ -647,7 +656,9 @@ fn parse_pharfile(
     }
     p += mlen;
 
-    let mut offset = off as u64 + manifest_len as u64 + 4;
+    // `off` already sits after the 4-byte length field (phar.c's
+    // `offset = halt_offset + manifest_len + 4` with halt_offset at the stub)
+    let mut offset = off as u64 + manifest_len as u64;
     for idx in 0..count {
         if p + 28 > end {
             return Err(err(fname, "(truncated manifest entry)"));
@@ -914,10 +925,7 @@ pub fn flush_phar_stub(
         };
         out.extend_from_slice(&s[..pos + HALT.len()]);
         out.extend_from_slice(b" ?>\r\n");
-    } else if arch.halt_offset > 0
-        && !arch.is_brandnew
-        && all.len() >= arch.halt_offset as usize
-    {
+    } else if arch.halt_offset > 0 && !arch.is_brandnew && all.len() >= arch.halt_offset as usize {
         out.extend_from_slice(&all[..arch.halt_offset as usize]);
     } else {
         let stub = objects::default_stub(b"index.php", b"index.php");
@@ -976,11 +984,15 @@ pub fn flush_phar_stub(
     for e in arch.manifest.iter().filter(|e| !e.is_deleted) {
         let name_len = e.filename.len() + usize::from(e.is_dir);
         let md = e.metadata.as_ref().map_or(0, |m| m.len());
+        // 4 (name length) + name + 24 (the six fixed fields) + metadata
         manifest_len += 4 + name_len + 24 + md;
     }
     let mut manifest = Vec::with_capacity(manifest_len);
     put32(&mut manifest, manifest_len as u32);
-    put32(&mut manifest, arch.manifest.iter().filter(|e| !e.is_deleted).count() as u32);
+    put32(
+        &mut manifest,
+        arch.manifest.iter().filter(|e| !e.is_deleted).count() as u32,
+    );
     let ver = if has_dirs {
         PHAR_API_VERSION
     } else {
@@ -996,13 +1008,15 @@ pub fn flush_phar_stub(
         manifest.extend_from_slice(m);
     }
 
-    // entry headers carry the offset that follows the manifest
-    let mut data_offset = halt_offset as u64 + 4 + manifest_len as u64;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
         .unwrap_or(0);
     let mut body = Vec::new();
+    // `manifest_len` counts the 18-byte fixed header, the alias, the metadata
+    // and the entries; the 4-byte length field precedes all of it (phar.c's
+    // `offset = halt_offset + manifest_len + 4`)
+    let mut data_offset = halt_offset as u64 + manifest_len as u64 + 4;
     for e in arch.manifest.iter_mut().filter(|e| !e.is_deleted) {
         let name_len = e.filename.len() + usize::from(e.is_dir);
         put32(&mut manifest, name_len as u32);
@@ -1023,18 +1037,27 @@ pub fn flush_phar_stub(
         if let Some(m) = &md {
             manifest.extend_from_slice(m);
         }
+        // unchanged entries keep the bytes already on disk, which the old
+        // offset still points at, so read them before re-pointing it
+        let pending = if e.is_dir {
+            None
+        } else {
+            Some(match e.content.take() {
+                Some(c) => c,
+                None => entry_content(all, e, &arch.fname)?,
+            })
+        };
         e.offset = data_offset;
         e.header_offset = 0;
         e.is_modified = false;
-        if !e.is_dir {
-            let data = e.content.take().unwrap_or_default();
+        if let Some(data) = pending {
             let stored = compress_for(e.flags, &data);
             e.compressed_filesize = stored.len() as u32;
             data_offset += stored.len() as u64;
             body.extend_from_slice(&stored);
         }
     }
-    debug_assert_eq!(manifest.len(), manifest_len);
+    debug_assert_eq!(manifest.len(), manifest_len + 4);
     out.extend_from_slice(&manifest);
     out.extend_from_slice(&body);
 
@@ -1071,7 +1094,13 @@ pub fn flush_phar_stub(
 /// `phar_check_str` + `phar_analyze_path`: does `ext` (the tail of `fname`)
 /// name a phar archive? `executable` is 0 for PharData, 1 for Phar, 2 for
 /// either.
-fn check_str(fname: &[u8], ext_start: usize, ext_len: usize, executable: i32, for_create: bool) -> bool {
+fn check_str(
+    fname: &[u8],
+    ext_start: usize,
+    ext_len: usize,
+    executable: i32,
+    for_create: bool,
+) -> bool {
     if ext_len >= 50 {
         return false;
     }
@@ -1096,9 +1125,7 @@ fn check_str(fname: &[u8], ext_start: usize, ext_len: usize, executable: i32, fo
     if executable == 0 {
         let phar_match = find(ext, b".phar").is_some_and(|pos| {
             (pos == 0 || ext[pos - 1] != b'/')
-                && ext
-                    .get(pos + 5)
-                    .is_none_or(|&c| c == b'/' || c == b'.')
+                && ext.get(pos + 5).is_none_or(|&c| c == b'/' || c == b'.')
         });
         let one = ext.get(1).is_none_or(|&c| c != b'.' && c != b'/');
         if (!phar_match && one) || (phar_match && one) {
@@ -1255,7 +1282,10 @@ pub fn detect_ext(
                         ok: true,
                     };
                 }
-                pos = fname[p + 1..].iter().position(|&c| c == b'.').map(|j| p + 1 + j);
+                pos = fname[p + 1..]
+                    .iter()
+                    .position(|&c| c == b'.')
+                    .map(|j| p + 1 + j);
                 if pos.is_none() {
                     return fail;
                 }
@@ -1404,10 +1434,7 @@ pub fn open_or_create(
             ));
         }
         if readonly(vm) && !is_data && (a.borrow().is_tar || a.borrow().is_zip) {
-            let has_stub = a
-                .borrow()
-                .find(b".phar/stub.php")
-                .is_some();
+            let has_stub = a.borrow().find(b".phar/stub.php").is_some();
             if !has_stub {
                 return Err(format!(
                     "'{}' is not a phar archive. Use PharData::__construct() for a standard zip or tar archive",
@@ -1443,7 +1470,8 @@ pub fn open_or_create(
         return Err(String::new());
     }
     // brand new archive
-    let full = crate::builtins::fs::expand_filepath(vm, fname, None).unwrap_or_else(|| fname.to_vec());
+    let full =
+        crate::builtins::fs::expand_filepath(vm, fname, None).unwrap_or_else(|| fname.to_vec());
     let mut a = Archive::new(full.clone());
     a.is_writeable = true;
     a.is_brandnew = true;
@@ -1488,9 +1516,9 @@ pub fn flush(vm: &mut Vm, a: &Rc<RefCell<Archive>>) -> Result<(), String> {
     if a.borrow().donotflush {
         return Ok(());
     }
-    write_file(&fname, &out).map_err(|e| format!("unable to open new phar \"{}\" for writing", e))?;
+    write_file(&fname, &out)
+        .map_err(|e| format!("unable to open new phar \"{}\" for writing", e))?;
     a.borrow_mut().is_modified = false;
     let _ = vm;
     Ok(())
 }
-

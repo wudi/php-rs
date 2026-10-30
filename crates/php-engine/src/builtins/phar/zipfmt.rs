@@ -54,7 +54,8 @@ fn u2d_time(time: u32) -> (u16, u16) {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm) };
     if tm.tm_year >= 80 {
-        let ddate = (((tm.tm_year + 1900 - 1980) << 9) + ((tm.tm_mon + 1) << 5) + tm.tm_mday) as u16;
+        let ddate =
+            (((tm.tm_year + 1900 - 1980) << 9) + ((tm.tm_mon + 1) << 5) + tm.tm_mday) as u16;
         let dtime = ((tm.tm_hour << 11) + (tm.tm_min << 5) + (tm.tm_sec >> 1)) as u16;
         (dtime, ddate)
     } else {
@@ -88,12 +89,19 @@ fn find_eocd(all: &[u8]) -> Option<usize> {
 
 /// `phar_parse_zipfile`.
 pub fn parse_zipfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<Archive, String> {
-    let prefix = |m: &str| format!("phar error: {m} in zip-based phar \"{}\"", String::from_utf8_lossy(fname));
+    let prefix = |m: &str| {
+        format!(
+            "phar error: {m} in zip-based phar \"{}\"",
+            String::from_utf8_lossy(fname)
+        )
+    };
     let Some(eocd) = find_eocd(all) else {
         return Err(prefix("end of central directory not found"));
     };
     if get16(all, eocd + 4) != 0 || get16(all, eocd + 6) != 0 {
-        return Err(prefix("split archives spanning multiple zips cannot be processed"));
+        return Err(prefix(
+            "split archives spanning multiple zips cannot be processed",
+        ));
     }
     let counthere = get16(all, eocd + 8);
     let count = get16(all, eocd + 10);
@@ -125,7 +133,9 @@ pub fn parse_zipfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
             return Err(prefix("unable to read central directory entry, truncated"));
         }
         if &all[p..p + 4] != CENTRAL_SIG {
-            return Err(prefix("corrupted central directory entry, no magic signature"));
+            return Err(prefix(
+                "corrupted central directory entry, no magic signature",
+            ));
         }
         let flags16 = get16(all, p + 8);
         let method = get16(all, p + 10);
@@ -140,27 +150,38 @@ pub fn parse_zipfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
         let header_offset = get32(all, p + 42) as usize;
         let name_start = p + 46;
         if name_start + name_len > all.len() {
-            return Err(prefix("unable to read in filename from central directory, truncated"));
+            return Err(prefix(
+                "unable to read in filename from central directory, truncated",
+            ));
         }
         if flags16 & 0x0001 != 0 {
             return Err(prefix("Cannot process encrypted zip files"));
         }
         if name_len == 0 {
-            return Err(prefix("Cannot process zips created from stdin (zero-length filename)"));
+            return Err(prefix(
+                "Cannot process zips created from stdin (zero-length filename)",
+            ));
         }
         let raw_name = &all[name_start..name_start + name_len];
         let is_dir = raw_name.ends_with(b"/");
         let name = if is_dir {
             // a directory keeps its name without the trailing slash
-            if name_len > 1 { &raw_name[..name_len - 1] } else { raw_name }
+            if name_len > 1 {
+                &raw_name[..name_len - 1]
+            } else {
+                raw_name
+            }
         } else {
             raw_name
         };
         // the local header decides where the contents really start
         let offset;
         if !is_dir {
-            if header_offset + 30 > all.len() || &all[header_offset..header_offset + 4] != LOCAL_SIG {
-                return Err(prefix("phar error: internal corruption (cannot read local file header)"));
+            if header_offset + 30 > all.len() || &all[header_offset..header_offset + 4] != LOCAL_SIG
+            {
+                return Err(prefix(
+                    "phar error: internal corruption (cannot read local file header)",
+                ));
             }
             let local_name_len = get16(all, header_offset + 26) as usize;
             let local_extra_len = get16(all, header_offset + 28) as usize;
@@ -220,7 +241,8 @@ pub fn parse_zipfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
         }
         if comment_len != 0 {
             e.metadata = Some(crate::zval::ZStr::from_slice(
-                &all[name_start + name_len + extra_len..name_start + name_len + extra_len + comment_len],
+                &all[name_start + name_len + extra_len
+                    ..name_start + name_len + extra_len + comment_len],
             ));
         }
         // the ASi "nu" extra field carries the unix permissions
@@ -231,21 +253,61 @@ pub fn parse_zipfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
             COMP_NONE => {}
             COMP_DEFLATE => e.flags |= PHAR_ENT_COMPRESSED_GZ,
             COMP_BZIP2 => e.flags |= PHAR_ENT_COMPRESSED_BZ2,
-            1 => return Err(prefix("unsupported compression method (Shrunk) used in this zip")),
-            2..=5 => return Err(prefix("unsupported compression method (Reduce) used in this zip")),
-            6 => return Err(prefix("unsupported compression method (Implode) used in this zip")),
-            7 => return Err(prefix("unsupported compression method (Tokenize) used in this zip")),
-            9 => return Err(prefix("unsupported compression method (Deflate64) used in this zip")),
+            1 => {
+                return Err(prefix(
+                    "unsupported compression method (Shrunk) used in this zip",
+                ));
+            }
+            2..=5 => {
+                return Err(prefix(
+                    "unsupported compression method (Reduce) used in this zip",
+                ));
+            }
+            6 => {
+                return Err(prefix(
+                    "unsupported compression method (Implode) used in this zip",
+                ));
+            }
+            7 => {
+                return Err(prefix(
+                    "unsupported compression method (Tokenize) used in this zip",
+                ));
+            }
+            9 => {
+                return Err(prefix(
+                    "unsupported compression method (Deflate64) used in this zip",
+                ));
+            }
             10 => {
                 return Err(prefix(
                     "unsupported compression method (PKWare Implode/old IBM TERSE) used in this zip",
                 ));
             }
-            14 => return Err(prefix("unsupported compression method (LZMA) used in this zip")),
-            18 => return Err(prefix("unsupported compression method (IBM TERSE) used in this zip")),
-            19 => return Err(prefix("unsupported compression method (IBM LZ77) used in this zip")),
-            97 => return Err(prefix("unsupported compression method (WavPack) used in this zip")),
-            98 => return Err(prefix("unsupported compression method (PPMd) used in this zip")),
+            14 => {
+                return Err(prefix(
+                    "unsupported compression method (LZMA) used in this zip",
+                ));
+            }
+            18 => {
+                return Err(prefix(
+                    "unsupported compression method (IBM TERSE) used in this zip",
+                ));
+            }
+            19 => {
+                return Err(prefix(
+                    "unsupported compression method (IBM LZ77) used in this zip",
+                ));
+            }
+            97 => {
+                return Err(prefix(
+                    "unsupported compression method (WavPack) used in this zip",
+                ));
+            }
+            98 => {
+                return Err(prefix(
+                    "unsupported compression method (PPMd) used in this zip",
+                ));
+            }
             _ => {
                 return Err(prefix(
                     "unsupported compression method (unknown) used in this zip",
@@ -274,12 +336,7 @@ pub fn parse_zipfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
 }
 
 /// The alias/archivename rules shared by the tar and zip parsers.
-fn apply_alias(
-    a: &mut Archive,
-    fname: &[u8],
-    explicit: Option<&[u8]>,
-    actual: Option<Vec<u8>>,
-) {
+fn apply_alias(a: &mut Archive, fname: &[u8], explicit: Option<&[u8]>, actual: Option<Vec<u8>>) {
     match actual {
         Some(al) => {
             a.alias = al;
@@ -350,7 +407,10 @@ pub fn flush_zip_stub(
             upsert_stub(a, &full);
         }
         None if !a.is_data && a.find(b".phar/stub.php").is_none() => {
-            upsert_stub(a, b"<?php // zip-based phar archive stub file\n__HALT_COMPILER();");
+            upsert_stub(
+                a,
+                b"<?php // zip-based phar archive stub file\n__HALT_COMPILER();",
+            );
         }
         None => {}
     }
@@ -371,7 +431,12 @@ pub fn flush_zip_stub(
         a.sig_flags
     };
 
-    let entries: Vec<Entry> = a.manifest.iter().filter(|e| !e.is_deleted).cloned().collect();
+    let entries: Vec<Entry> = a
+        .manifest
+        .iter()
+        .filter(|e| !e.is_deleted)
+        .cloned()
+        .collect();
     for mut e in entries {
         let mut content = match &e.content {
             Some(c) => c.clone(),
@@ -459,7 +524,11 @@ pub fn flush_zip_stub(
     out.extend_from_slice(&count.to_le_bytes());
     put32(&mut out, cdir_size);
     put32(&mut out, cdir_offset);
-    let comment = a.metadata.as_ref().map(|m| m.as_bytes().to_vec()).unwrap_or_default();
+    let comment = a
+        .metadata
+        .as_ref()
+        .map(|m| m.as_bytes().to_vec())
+        .unwrap_or_default();
     out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
     out.extend_from_slice(&comment);
     a.is_brandnew = false;
@@ -545,7 +614,11 @@ fn write_zip_entry(files: &mut Vec<u8>, central: &mut Vec<u8>, e: &Entry, data: 
     put32(&mut cen, e.uncompressed_filesize);
     cen.extend_from_slice(&(name_len as u16).to_le_bytes());
     cen.extend_from_slice(&(extra.len() as u16).to_le_bytes());
-    let comment = e.metadata.as_ref().map(|m| m.as_bytes().to_vec()).unwrap_or_default();
+    let comment = e
+        .metadata
+        .as_ref()
+        .map(|m| m.as_bytes().to_vec())
+        .unwrap_or_default();
     cen.extend_from_slice(&(comment.len() as u16).to_le_bytes());
     cen.extend_from_slice(&0u16.to_le_bytes()); // disk number
     cen.extend_from_slice(&0u16.to_le_bytes()); // internal attributes

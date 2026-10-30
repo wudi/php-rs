@@ -163,8 +163,13 @@ pub fn open(
             return None;
         }
     };
-    let is_write = mode.first() == Some(&b'w') || (mode.first() == Some(&b'r') && mode.get(1) == Some(&b'+'));
-    let path = parsed.path.strip_prefix(b"/").unwrap_or(&parsed.path).to_vec();
+    let is_write =
+        mode.first() == Some(&b'w') || (mode.first() == Some(&b'r') && mode.get(1) == Some(&b'+'));
+    let path = parsed
+        .path
+        .strip_prefix(b"/")
+        .unwrap_or(&parsed.path)
+        .to_vec();
     if !is_write && path.is_empty() && readable {
         // the archive's stub, handed to `include`
         let a = match archive_for(vm, &parsed.arch) {
@@ -429,7 +434,11 @@ fn entrystat(a: &Archive, e: &super::Entry) -> PharStat {
     }
     PharStat {
         mode,
-        size: if e.is_dir { 0 } else { e.uncompressed_filesize as i64 },
+        size: if e.is_dir {
+            0
+        } else {
+            e.uncompressed_filesize as i64
+        },
         mtime: e.timestamp as i64,
         ino: e.inode as i64,
     }
@@ -476,7 +485,11 @@ pub fn stat_buf(vm: &mut Vm, url: &[u8]) -> Option<fs::StatBuf> {
 pub fn read_dir(vm: &mut Vm, url: &[u8]) -> Option<Vec<Vec<u8>>> {
     let parsed = parse_url(vm, url, b"r", true).ok()?;
     let a = archive_for(vm, &parsed.arch).ok()?;
-    let internal = parsed.path.strip_prefix(b"/").unwrap_or(&parsed.path).to_vec();
+    let internal = parsed
+        .path
+        .strip_prefix(b"/")
+        .unwrap_or(&parsed.path)
+        .to_vec();
     if internal.is_empty() {
         return Some(lists_of(&a.borrow(), b""));
     }
@@ -531,7 +544,11 @@ fn lists_of(a: &Archive, prefix: &[u8]) -> Vec<Vec<u8>> {
 /// `phar_wrapper_unlink`.
 pub fn unlink(vm: &mut Vm, url: &[u8]) -> Result<(), String> {
     let parsed = parse_url(vm, url, b"rb", false)?;
-    let path = parsed.path.strip_prefix(b"/").unwrap_or(&parsed.path).to_vec();
+    let path = parsed
+        .path
+        .strip_prefix(b"/")
+        .unwrap_or(&parsed.path)
+        .to_vec();
     let a = archive_for(vm, &parsed.arch)?;
     if readonly(vm) && !a.borrow().is_data {
         return Err(
@@ -560,7 +577,11 @@ pub fn unlink(vm: &mut Vm, url: &[u8]) -> Result<(), String> {
 /// `phar_wrapper_mkdir`.
 pub fn mkdir(vm: &mut Vm, url: &[u8]) -> Result<(), String> {
     let parsed = parse_url(vm, url, b"w", false)?;
-    let path = parsed.path.strip_prefix(b"/").unwrap_or(&parsed.path).to_vec();
+    let path = parsed
+        .path
+        .strip_prefix(b"/")
+        .unwrap_or(&parsed.path)
+        .to_vec();
     let a = archive_for(vm, &parsed.arch)?;
     if readonly(vm) && !a.borrow().is_data {
         return Err(format!(
@@ -595,7 +616,11 @@ pub fn mkdir(vm: &mut Vm, url: &[u8]) -> Result<(), String> {
 /// `phar_wrapper_rmdir`.
 pub fn rmdir(vm: &mut Vm, url: &[u8]) -> Result<(), String> {
     let parsed = parse_url(vm, url, b"w", false)?;
-    let path = parsed.path.strip_prefix(b"/").unwrap_or(&parsed.path).to_vec();
+    let path = parsed
+        .path
+        .strip_prefix(b"/")
+        .unwrap_or(&parsed.path)
+        .to_vec();
     let a = archive_for(vm, &parsed.arch)?;
     if readonly(vm) && !a.borrow().is_data {
         return Err(
@@ -646,7 +671,10 @@ pub fn current_entry(vm: &Vm) -> Option<(Rc<RefCell<Archive>>, Vec<u8>)> {
     let rest = f.strip_prefix(b"phar://")?;
     let a = vm.ext.phar.get(rest)?;
     let fname = a.borrow().fname.clone();
-    let name = rest.strip_prefix(fname.as_slice())?.strip_prefix(b"/")?.to_vec();
+    let name = rest
+        .strip_prefix(fname.as_slice())?
+        .strip_prefix(b"/")?
+        .to_vec();
     Some((a, name))
 }
 

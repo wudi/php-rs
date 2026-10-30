@@ -99,7 +99,10 @@ fn cstr(field: &[u8]) -> &[u8] {
 
 /// `phar_tar_type_has_data`.
 fn type_has_data(t: u8) -> bool {
-    matches!(t, 0 | TAR_FILE | TAR_DIR | TAR_LINK | TAR_SYMLINK | TAR_GLOBAL_HDR | TAR_FILE_HDR)
+    matches!(
+        t,
+        0 | TAR_FILE | TAR_DIR | TAR_LINK | TAR_SYMLINK | TAR_GLOBAL_HDR | TAR_FILE_HDR
+    )
 }
 
 /// `phar_parse_tarfile`.
@@ -232,7 +235,11 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
             )));
         }
         let mode = tar_number(&hdr[100..108]) as u32;
-        let mut tar_type = if old && typeflag == 0 { TAR_FILE } else { typeflag };
+        let mut tar_type = if old && typeflag == 0 {
+            TAR_FILE
+        } else {
+            typeflag
+        };
         if old && tar_type == TAR_FILE && mode & 0o170000 == 0o040000 {
             tar_type = TAR_DIR;
         }

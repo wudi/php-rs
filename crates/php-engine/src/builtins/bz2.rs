@@ -564,7 +564,8 @@ pub fn bunzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
     Some(dest)
 }
 
-fn bzdecompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {    let source = vm.zval_to_bytes_silent(&arg(args, 0));
+fn bzdecompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let source = vm.zval_to_bytes_silent(&arg(args, 0));
     let small = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let src_len = source.len();
     let mut bzs: bz_stream = unsafe { std::mem::zeroed() };
