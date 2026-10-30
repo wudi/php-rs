@@ -295,7 +295,7 @@ reference has it:
 | `ext/dom` + `ext/simplexml` + `ext/xmlreader` + `ext/xmlwriter` + `ext/xsl` | 1,138 | all one prerequisite: the libxml2 tree layer (P0.5) |
 | `ext/soap` | 584 | needs the same tree layer + WSDL |
 | `ext/intl` | 444 | ICU 78 |
-| `ext/phar` | 404 | needs the stream-wrapper registry (P0.6) |
+| `ext/phar` | 404 → 201 | merged; see "phar — what is left" below |
 | `ext/mysqli` | 342 | **in flight** |
 | `ext/ffi`, `ext/ldap`, `ext/ftp`, `ext/tidy`, `ext/dba` | 303 | P2, one dylib each |
 | `sapi/fpm`, `sapi/phpdbg`, `sapi/cgi` | ~240 | different SAPIs; out of scope by construction |
@@ -330,7 +330,7 @@ kind of integration before; follow the existing code rather than inventing a new
 | 2 | `calendar` | 54 | 48 passed / 0 failed | merged; 6 skipped are 32-bit only |
 | 3 | `fileinfo` | 63 | 63 passed / 0 failed | merged; vendored libmagic + embedded data_file.c (static archive, linkage OK). Full green once `phpinfo()` landed |
 | 4 | `sodium` | 31 | 27 passed / 4 failed | merged; links Homebrew libsodium 26/31.0.0; remaining 4: bug78516 needs password_hash, 3 are random_bytes in tests |
-| 5 | `phar` | 574 | — | no new C dependency; needs `hash`, `zlib`, `bz2`, `openssl` signatures, the stream wrapper from P0.6, and `include` through `phar://` |
+| 5 | `phar` | 574 | 201 passed / 201 failed | merged; no new C dependency; remaining work in "`phar` — what is left" below |
 | 6 | `pgsql` + `pdo_pgsql` | 102 + n | pdo_pgsql 69/3 | pdo_pgsql merged over `libpq.5`; the `pgsql` (non-PDO) extension is still unported |
 | 7 | `dom` + `simplexml` + `xmlreader` + `xmlwriter` | 898 + 161 + n | 0/158 (simplexml) | P0.5 |
 | 8 | `gd` | 322 | 277 passed / 0 failed | merged; links `libgd.3` (4.11.0). 60 skips are libgd features the Homebrew dylib is not built with (bundled-GD-only, XPM, GD <= 2.3.2) |
@@ -373,6 +373,46 @@ Open clusters, largest first:
    `compareDocumentPosition`, `.phpt` files that compare `time()`/`uniqid()`
    across the two interpreters, `getElementById` needing `xml:id`, serializer
    details) — each a few tests, none sharing a root cause.
+
+### `phar` — what is left (2026-10-30)
+
+`ext/phar` measures **201 passed / 201 failed / 157 skipped / 16 stale** with
+`scripts/phpt.py`. php-src's own `run-tests.php` on the same binary counts
+**223 passed / 235 failed / 117 skipped**: it does not separate stale tests and
+its SKIPIF/EXPECTF handling differs, so use `scripts/phpt.py` for the bug list.
+
+Merged: `Phar`/`PharData`/`PharFileInfo`/`PharException`, the phar, tar and zip
+containers (parse and flush, per-entry and whole-archive gzip/bzip2), signatures,
+metadata, buffered writes, `phar://` as a real stream-wrapper boundary (fopen,
+file_get_contents, file_put_contents, readfile, stat, opendir, include,
+rename/unlink/mkdir/rmdir), conversions between formats, aliases, chmod,
+filename validation, `setStub` (string and deprecated resource form),
+`phar.readonly` at runtime, and the phpinfo section.
+
+Open clusters, largest first:
+
+1. **`Phar::interceptFileFuncs()` relative paths (~12 tests: `fopen`,
+   `file_get_contents`, `readfile`, `stat`, `opendir`, the three `*_edgecases`,
+   `stat2_5.3`).** Zend's interceptor (`func_interceptors.c`,
+   `phar_get_name_for_relative_paths`) resolves a plain relative path against the
+   archive of the executing script (or include_path when asked) before falling
+   back to the real cwd. php-rs leaves it as a no-op, so `fopen("dir/file1.txt")`
+   inside a phar fails. Needs an `intercepted` flag, a manifest lookup helper, and
+   a hook in `fopen`/`file_get_contents`/`readfile`/`opendir`/`file_put_contents`
+   and the stat family. Not attempted.
+2. **`Phar::mount()` and mounted directories (`phar_mount`, `mounteddir`,
+   `gh23418`, `rename_dir_and_mount`)** — a mount registry plus wrapper
+   resolution; a subsystem of its own.
+3. **`Phar::webPhar()` / front controllers (18 tests, ×phar/tar/zip/cache_list)**
+   — request dispatch and `$_SERVER` munging.
+4. **`Phar::buildFromIterator` / `buildFromDirectory` (~12)** — the iterator
+   protocol (`SplFileInfo`, `RecursiveIteratorIterator`, `RegexIterator`) feeding
+   `addFile`; a few need SplFileInfo behaviour we do not have.
+5. **Copy-on-write / `phar.cache_list` (7)** — persistent cached archives and the
+   copy-on-write split that Zend does on first write.
+6. **`PharFileInfo` extras (`pharfileinfo_compression`, `getcrc32`,
+   `setmetadata`, `construct`) and the `dir`/`rename`/`rmdir`/`unlink` wrapper
+   edge cases** — per-behaviour diffs, no shared root cause.
 
 ## P2 — heavy or niche, do after P1 or on demand
 
