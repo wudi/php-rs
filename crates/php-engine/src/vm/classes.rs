@@ -992,6 +992,11 @@ impl Vm {
         if decl.flags & cflags::INTERNAL == 0 {
             b.consts = own_first(b.consts, |c: &Rc<ClassConst>| c.ce == id);
         }
+        if decl.kind != php_ast::ClassKind::Trait
+            && !self.check_override(decl, &name, id, parent.as_ref(), &traits, &b)
+        {
+            return None;
+        }
         let magic = build_magic(&b.methods);
         let n_slots = b.slots.len();
         let builtin = own_builtin.or(match &parent {
@@ -1098,6 +1103,110 @@ impl Vm {
             );
         }
         Some(ce)
+    }
+
+    /// `zend_inheritance_check_override`: an `#[\Override]` member must
+    /// override or implement something. Zend clears ZEND_ACC_OVERRIDE while
+    /// inheriting; here the same matches are looked up after the fact.
+    fn check_override(
+        &mut self,
+        decl: &ClassDecl,
+        name: &ZStr,
+        id: u32,
+        parent: Option<&Rc<ClassEntry>>,
+        traits: &[Rc<ClassEntry>],
+        b: &Builder,
+    ) -> bool {
+        let cname = name.c_str();
+        for (lc, f) in &b.methods {
+            if f.flags & acc::OVERRIDE == 0 || f.scope != Some(id) {
+                continue;
+            }
+            // `do_inheritance_check_on_method` returns before the reset for a
+            // private parent and for a constructor without an abstract prototype
+            let from_parent = parent.and_then(|p| p.methods.get(lc)).is_some_and(|pf| {
+                if pf.flags & acc::CTOR != 0 {
+                    let mut c = parent.cloned();
+                    while let Some(p) = c {
+                        if p.methods.get(lc).is_some_and(|m| m.is_abstract()) {
+                            return true;
+                        }
+                        c = p.parent.clone();
+                    }
+                    return b.interfaces.iter().any(|i| i.methods.contains_key(lc));
+                }
+                pf.flags & acc::PRIVATE == 0 || pf.is_abstract()
+            });
+            let from_iface = b.interfaces.iter().any(|i| i.methods.contains_key(lc));
+            // a trait's abstract declaration checked against this method
+            let from_trait = traits.iter().any(|t| {
+                t.methods
+                    .get(lc)
+                    .is_some_and(|m| m.is_abstract() && f.trait_scope != Some(t.id))
+            });
+            if !(from_parent || from_iface || from_trait) {
+                let file = f
+                    .op_array()
+                    .map(|o| o.filename.clone())
+                    .unwrap_or(decl.filename.clone());
+                self.error_at(
+                    E::COMPILE_ERROR,
+                    &format!(
+                        "{cname}::{}() has #[\\Override] attribute, but no matching parent method exists",
+                        f.name.to_string_lossy()
+                    ),
+                    file,
+                    f.line_start,
+                );
+                return false;
+            }
+        }
+        // `property_has_operation`
+        let has_op = |p: &PropInfo, kind: usize| {
+            p.flags & acc::VIRTUAL == 0 && (kind == 0 || p.flags & acc::READONLY == 0)
+                || p.hooks[kind].is_some()
+        };
+        for (pn, p) in &b.props {
+            if p.ce != id {
+                continue;
+            }
+            let inherited: Vec<&Rc<PropInfo>> = parent
+                .and_then(|x| x.props.get(pn))
+                .filter(|pp| pp.flags & acc::PRIVATE == 0)
+                .into_iter()
+                .chain(b.interfaces.iter().filter_map(|i| i.props.get(pn)))
+                .collect();
+            if p.flags & acc::OVERRIDE != 0 && inherited.is_empty() {
+                self.link_error(
+                    format!(
+                        "{cname}::${} has #[\\Override] attribute, but no matching parent property exists",
+                        pn.to_string_lossy()
+                    ),
+                    decl,
+                );
+                return false;
+            }
+            for (kind, h) in p.hooks.iter().enumerate() {
+                let Some(h) = h else { continue };
+                if h.flags & acc::OVERRIDE != 0 && !inherited.iter().any(|pp| has_op(pp, kind)) {
+                    let file = h
+                        .op_array()
+                        .map(|o| o.filename.clone())
+                        .unwrap_or(decl.filename.clone());
+                    self.error_at(
+                        E::COMPILE_ERROR,
+                        &format!(
+                            "{cname}::{}() has #[\\Override] attribute, but no matching parent method exists",
+                            h.name.to_string_lossy()
+                        ),
+                        file,
+                        h.line_start,
+                    );
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Trait method collection with precedence/alias rules.

@@ -1750,7 +1750,7 @@ impl<'e> Compiler<'e> {
                 rt.as_ref(),
                 h.by_ref,
                 &body,
-                line,
+                h.line,
                 0,
                 false,
                 &mut promoted,
@@ -1772,7 +1772,7 @@ impl<'e> Compiler<'e> {
                 f.body = FuncBody::None;
             }
             f.hook = Some((prop.clone(), is_set));
-            f.attrs = self.compile_attrs(&h.attrs, target::METHOD, line)?;
+            f.attrs = self.compile_attrs(&h.attrs, target::METHOD, h.line)?;
             f.flags |= attrs_flags(&f.attrs) & (acc::OVERRIDE | acc::DEPRECATED);
             out[is_set as usize] = Some(Rc::new(f));
         }

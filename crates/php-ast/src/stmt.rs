@@ -106,6 +106,8 @@ pub struct PropertyHook {
     pub name: Bytes,
     pub params: Option<Vec<Param>>,
     pub body: HookBody,
+    /// first line of the hook (`zend_ast_decl.start_lineno`)
+    pub line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
