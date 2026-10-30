@@ -1062,6 +1062,18 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
 }
 
 pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
+    // ResourceBundle overrides read_dimension only: zend_std_has_dimension
+    // finds no offsetExists function and reports the object as non-array
+    if super::intl::resourcebundle::is_resourcebundle(o) {
+        vm.throw_error(
+            "Error",
+            format!(
+                "Cannot use object of type {} as array",
+                o.class_name().c_str()
+            ),
+        );
+        return Some(false);
+    }
     // sxe_dimension_exists
     if let Some(r) = super::simplexml::properties::dim_isset(vm, o, d, empty) {
         return Some(r);
@@ -1241,6 +1253,22 @@ pub fn native_iterate(
     it: &ZObj,
     f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool,
 ) -> Option<()> {
+    // ResourceBundle's getIterator() is an InternalIterator with its own cursor
+    if super::intl::resourcebundle::is_rb_iter(it) {
+        super::intl::resourcebundle::iter_call(vm, it, b"rewind");
+        loop {
+            if vm.exception.is_some() || !super::intl::resourcebundle::iter_valid(vm, it) {
+                break;
+            }
+            let k = super::intl::resourcebundle::iter_key(vm, it);
+            let v = super::intl::resourcebundle::iter_current(vm, it);
+            if !f(vm, k, v) {
+                break;
+            }
+            super::intl::resourcebundle::iter_call(vm, it, b"next");
+        }
+        return Some(());
+    }
     if super::spl_dllist::is_dll(it) {
         let (mut cur, mut pos, flags) = super::spl_dllist::iter_start(it)?;
         while let Some(id) = cur {

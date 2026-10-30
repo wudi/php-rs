@@ -378,9 +378,13 @@ pub fn dim_read(vm: &mut Vm, o: &ZObj, d: &Zval, _is: bool) -> Option<Zval> {
     match d.deref() {
         Zval::Long(_) | Zval::Str(_) => Some(array_fetch(vm, o, d, true, 0).unwrap_or(Zval::Undef)),
         v => {
+            // zend_zval_type_name: an object reports its class, bool "bool"
+            let ty = match v {
+                Zval::Obj(ob) => ob.class_name().c_str(),
+                other => other.type_name().to_string(),
+            };
             vm.type_error(format!(
-                "Cannot access offset of type {} on {}",
-                v.type_name(),
+                "Cannot access offset of type {ty} on {}",
                 o.class_name().c_str()
             ));
             Some(Zval::Undef)
@@ -683,8 +687,7 @@ fn iter_read(vm: &mut Vm, it: &ZObj) {
     });
 }
 
-fn iter_rewind(vm: &mut Vm, o: &ZObj) {
-    let _ = vm;
+fn iter_rewind(_vm: &mut Vm, o: &ZObj) {
     o.native(|d: &mut RbIterData| {
         d.i = 0;
         d.current = None;
@@ -692,11 +695,11 @@ fn iter_rewind(vm: &mut Vm, o: &ZObj) {
     });
 }
 
-fn iter_valid(_vm: &mut Vm, o: &ZObj) -> bool {
+pub fn iter_valid(_vm: &mut Vm, o: &ZObj) -> bool {
     o.native(|d: &mut RbIterData| d.i < d.len).unwrap_or(false)
 }
 
-fn iter_current(vm: &mut Vm, o: &ZObj) -> Zval {
+pub fn iter_current(vm: &mut Vm, o: &ZObj) -> Zval {
     if o.native(|d: &mut RbIterData| d.current.is_none())
         .unwrap_or(true)
     {
@@ -707,7 +710,7 @@ fn iter_current(vm: &mut Vm, o: &ZObj) -> Zval {
         .unwrap_or(Zval::Null)
 }
 
-fn iter_key(vm: &mut Vm, o: &ZObj) -> Zval {
+pub fn iter_key(vm: &mut Vm, o: &ZObj) -> Zval {
     if o.native(|d: &mut RbIterData| d.current.is_none())
         .unwrap_or(true)
     {

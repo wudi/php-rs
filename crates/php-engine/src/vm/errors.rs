@@ -533,6 +533,7 @@ impl Vm {
     pub fn current_function_name(&self) -> String {
         match self.frames.last() {
             // an INI handler can run before the first frame exists
+            Some(f) if f.is_user() && f.func.name.is_empty() => "main".to_string(),
             Some(f) => func_display_name(&f.func),
             None => String::new(),
         }
