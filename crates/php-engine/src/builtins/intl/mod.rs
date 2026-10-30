@@ -147,7 +147,7 @@ pub fn set_custom_msg(vm: &mut crate::vm::Vm, msg: &str) {
         } else {
             file
         };
-        vm.error_at(level, msg, file, line);
+        vm.error_at(level, &prefixed, file, line);
     }
     if vm.ext.intl.use_exceptions && vm.exception.is_none() {
         vm.throw_error("IntlException", &prefixed);

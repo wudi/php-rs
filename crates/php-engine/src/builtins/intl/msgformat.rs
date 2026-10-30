@@ -242,13 +242,13 @@ fn utf8_res(s: &[u16]) -> Result<Vec<u8>, i32> {
     Ok(out)
 }
 
-/// `intl_parse_error_to_string` (intl_error.c:222).
-fn parse_error_string(pe: &icu::UParseError) -> String {
-    fn context(buf: &[u16]) -> String {
+/// `intl_parse_error_to_string` (intl_error.c:222); transliterator shares it.
+pub(crate) fn parse_error_string(pe: &icu::UParseError) -> String {
+    fn context(buf: &[u16], which: &str) -> String {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         match utf8_res(&buf[..len]) {
             Ok(v) => String::from_utf8_lossy(&v).into_owned(),
-            Err(_) => "(could not convert parser error context to UTF-8)".to_string(),
+            Err(_) => format!("(could not convert parser error {which}-context to UTF-8)"),
         }
     }
     let mut ret = String::from("parse error ");
@@ -262,7 +262,7 @@ fn parse_error_string(pe: &icu::UParseError) -> String {
         ret.push_str(&format!("offset {}", pe.offset));
         any = true;
     }
-    let pre = context(&pe.pre_context);
+    let pre = context(&pe.pre_context, "pre");
     if !pre.is_empty() {
         if any {
             ret.push_str(", ");
@@ -272,7 +272,7 @@ fn parse_error_string(pe: &icu::UParseError) -> String {
         ret.push('"');
         any = true;
     }
-    let post = context(&pe.post_context);
+    let post = context(&pe.post_context, "post");
     if !post.is_empty() {
         if any {
             ret.push_str(", ");

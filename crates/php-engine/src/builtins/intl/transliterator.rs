@@ -81,7 +81,7 @@ fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
     true
 }
 
-fn utf16_of(b: &[u8]) -> Option<Vec<u16>> {
+fn utf16_of(b: &[u8]) -> Result<Vec<u16>, i32> {
     let mut status: i32 = U_ZERO_ERROR;
     let mut len = 0i32;
     unsafe {
@@ -97,9 +97,9 @@ fn utf16_of(b: &[u8]) -> Option<Vec<u16>> {
     if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
     {
         if !icu::u_failure(status) && len == 0 {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
-        return None;
+        return Err(status);
     }
     let mut out = vec![0u16; len as usize + 1];
     status = U_ZERO_ERROR;
@@ -115,10 +115,10 @@ fn utf16_of(b: &[u8]) -> Option<Vec<u16>> {
         );
     }
     if icu::u_failure(status) {
-        return None;
+        return Err(status);
     }
     out.truncate(got.max(0) as usize);
-    Some(out)
+    Ok(out)
 }
 
 fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
@@ -194,9 +194,10 @@ fn make(vm: &mut Vm, id: &[u8], direction: i64) -> Option<Zval> {
         return None;
     }
     let u = match utf16_of(id) {
-        Some(u) => u,
-        None => {
-            set_error_code(vm, U_ZERO_ERROR);
+        Ok(u) => u,
+        Err(code) => {
+            set_obj(&o, code, None);
+            set_error_code(vm, code);
             set_custom_msg(vm, "String conversion of id to UTF-16 failed");
             return None;
         }
@@ -276,14 +277,17 @@ fn create_from_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let o = vm.instantiate_raw(&ce);
-    let Some(urules) = utf16_of(&rules) else {
-        set_obj(&o, U_ZERO_ERROR, None);
-        set_error_code(vm, U_ZERO_ERROR);
-        set_custom_msg(vm, "String conversion of rules to UTF-16 failed");
-        return Zval::Null;
+    let urules = match utf16_of(&rules) {
+        Ok(u) => u,
+        Err(code) => {
+            set_obj(&o, code, None);
+            check(vm, &o, "String conversion of rules to UTF-16 failed");
+            return Zval::Null;
+        }
     };
     let id: Vec<u16> = "RulesTransPHP".encode_utf16().collect();
     let mut status: i32 = U_ZERO_ERROR;
+    let mut pe = icu::UParseError::default();
     let utrans = unsafe {
         icu::utrans_openU(
             id.as_ptr(),
@@ -295,21 +299,23 @@ fn create_from_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             },
             urules.as_ptr(),
             urules.len() as i32,
-            std::ptr::null_mut(),
+            &mut pe,
             &mut status,
         )
     };
     set_obj(&o, status, None);
     set_error_code(vm, status);
     if icu::u_failure(status) || utrans.is_null() {
-        // no UParseError in the C binding: the message names the failure
-        let msg = "unable to create ICU transliterator from rules (no parse error)";
+        let msg = format!(
+            "unable to create ICU transliterator from rules ({})",
+            super::msgformat::parse_error_string(&pe)
+        );
         set_obj(
             &o,
             status,
             Some(format!("{}(): {msg}", vm.current_function_name())),
         );
-        set_custom_msg(vm, msg);
+        set_custom_msg(vm, &msg);
         return Zval::Null;
     }
     if !object_construct(vm, &o, utrans) {
@@ -378,26 +384,32 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         let s = vm.zval_to_bytes_silent(&arg(a, 0));
         (vm.this(), s, 0)
     } else {
-        let first = arg(a, 0);
+        let first = arg(a, 0).deref();
         let s = vm.zval_to_bytes_silent(&arg(a, 1));
-        match first.deref() {
-            Zval::Obj(o) => (Some(o), s, 1),
-            Zval::Str(id) => {
-                let d = make(vm, id.as_bytes(), FORWARD);
-                match d {
-                    Some(Zval::Obj(o)) => (Some(o), s, 1),
-                    _ => {
+        if let Zval::Obj(o) = &first
+            && o.ce().is_subclass_of_name(b"transliterator")
+        {
+            (Some(o.clone()), s, 1)
+        } else {
+            // Z_PARAM_OBJ_OF_CLASS_OR_STR: anything else is an id, an object
+            // going through __toString
+            let Some(id) = vm.to_zstr(&first) else {
+                return Zval::Null;
+            };
+            match make(vm, id.as_bytes(), FORWARD) {
+                Some(Zval::Obj(o)) => (Some(o), s, 1),
+                _ => {
+                    if vm.exception.is_none() {
                         let msg = super::error_message(vm);
                         vm.warn(format!(
                             "{}(): Could not create transliterator with ID \"{}\" ({msg})",
                             vm.current_function_name(),
                             id.to_string_lossy()
                         ));
-                        return Zval::Bool(false);
                     }
+                    return Zval::Bool(false);
                 }
             }
-            _ => return Zval::Null,
         }
     };
     let start = if has_arg(a, base + 1) {
@@ -434,12 +446,13 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     error_reset(vm);
     set_obj(&o, U_ZERO_ERROR, None);
-    let Some(mut ustr) = utf16_of(&s) else {
-        set_obj(&o, U_ZERO_ERROR, None);
-        if !check(vm, &o, "String conversion of string to UTF-16 failed") {
+    let ustr = match utf16_of(&s) {
+        Ok(u) => u,
+        Err(code) => {
+            set_obj(&o, code, None);
+            check(vm, &o, "String conversion of string to UTF-16 failed");
             return Zval::Bool(false);
         }
-        return Zval::Bool(false);
     };
     if start as usize > ustr.len() || (limit != -1 && limit as usize > ustr.len()) {
         let msg = format!(
@@ -457,8 +470,9 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let p = trans_of(&o).unwrap_or(std::ptr::null_mut());
     let mut capacity = ustr.len() + 1;
     loop {
-        let mut cur = ustr.clone();
-        cur.push(0);
+        // ICU writes into a scratch copy; ustr stays the source for a retry
+        let mut cur = vec![0u16; capacity];
+        cur[..ustr.len()].copy_from_slice(&ustr);
         let mut len = ustr.len() as i32;
         let mut lim = if limit == -1 {
             ustr.len() as i32
@@ -479,55 +493,13 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         if status == super::U_BUFFER_OVERFLOW_ERROR {
             capacity = len.max(0) as usize + 1;
-            ustr = vec![0u16; capacity];
             set_obj(&o, U_ZERO_ERROR, None);
             continue;
         }
-        set_obj(&o, status, None);
         if status == super::U_STRING_NOT_TERMINATED_WARNING {
+            // the output fits, it just has no room for a terminator
             set_obj(&o, U_ZERO_ERROR, None);
-            // the loop's buffer may be shorter than the result
-            let n = len.max(0) as usize;
-            if n > cur.len() {
-                // re-run with the reported capacity
-                capacity = n + 1;
-                let mut bigger = ustr.clone();
-                bigger.resize(capacity, 0);
-                let mut l2 = ustr.len() as i32;
-                let mut lim2 = if limit == -1 {
-                    ustr.len() as i32
-                } else {
-                    limit as i32
-                };
-                let mut s2: i32 = U_ZERO_ERROR;
-                unsafe {
-                    icu::utrans_transUChars(
-                        p,
-                        bigger.as_mut_ptr(),
-                        &mut l2,
-                        capacity as i32,
-                        start as i32,
-                        &mut lim2,
-                        &mut s2,
-                    )
-                };
-                set_obj(&o, s2, None);
-                if icu::u_failure(s2) {
-                    if !check(vm, &o, "transliteration failed") {
-                        return Zval::Bool(false);
-                    }
-                }
-                return match utf8_of(&bigger[..l2.max(0) as usize]) {
-                    Some(v) => Zval::Str(ZStr::new(v)),
-                    None => Zval::Bool(false),
-                };
-            }
-            return match utf8_of(&cur[..len.max(0) as usize]) {
-                Some(v) => Zval::Str(ZStr::new(v)),
-                None => Zval::Bool(false),
-            };
-        }
-        if icu::u_failure(status) {
+        } else if icu::u_failure(status) {
             set_error_code(vm, status);
             let msg = "transliteration failed";
             set_obj(
@@ -537,6 +509,8 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             );
             set_custom_msg(vm, msg);
             return Zval::Bool(false);
+        } else {
+            set_obj(&o, status, None);
         }
         return match utf8_of(&cur[..len.max(0) as usize]) {
             Some(v) => Zval::Str(ZStr::new(v)),
@@ -611,6 +585,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("transliterator_create", create_fn),
     ("transliterator_create_from_rules", create_from_rules),
+    ("transliterator_create_inverse", create_inverse),
     ("transliterator_list_ids", list_ids),
     ("transliterator_transliterate", transliterate),
     ("transliterator_get_error_code", get_error_code),

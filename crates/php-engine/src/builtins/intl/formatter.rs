@@ -517,16 +517,28 @@ fn format_currency(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- parsing ---------------------------------------------------------------------------
 
-/// `intl_convert_utf8_offset_to_utf16`.
-fn utf8_offset_to_utf16(s: &[u8], pos: i32) -> Option<i32> {
+/// `intl_convert_utf8_offset_to_utf16`: `Err(status)` leaves the caller's
+/// error code set, which `INTL_METHOD_CHECK_STATUS` turns into the failure.
+fn utf8_offset_to_utf16(s: &[u8], pos: i32) -> Result<i32, i32> {
     if pos < 0 || pos as usize > s.len() {
-        return Some(pos);
+        return Ok(pos);
     }
-    let u = utf16_of(&s[..pos as usize]);
-    if utf16_failed(&s[..pos as usize]) {
-        return None;
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            s.as_ptr() as *const _,
+            pos,
+            &mut status,
+        );
     }
-    Some(u.len() as i32)
+    if status != super::U_BUFFER_OVERFLOW_ERROR && icu::u_failure(status) {
+        return Err(status);
+    }
+    Ok(len)
 }
 
 /// `intl_convert_utf16_offset_to_utf8`.
@@ -583,8 +595,9 @@ fn parse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     if offset_ref.is_some() {
         match utf8_offset_to_utf16(&s, position) {
-            Some(p) => position = p,
-            None => {
+            Ok(p) => position = p,
+            Err(code) => {
+                set_obj(&o, code, None);
                 if !check(vm, &o, "Invalid UTF-8 offset") {
                     return Zval::Bool(false);
                 }
@@ -667,11 +680,12 @@ fn parse_currency(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let mut position_p: *mut i32 = std::ptr::null_mut();
     if offset_ref.is_some() {
         match utf8_offset_to_utf16(&s, position) {
-            Some(p) => {
+            Ok(p) => {
                 position = p;
                 position_p = &mut position;
             }
-            None => {
+            Err(code) => {
+                set_obj(&o, code, None);
                 if !check(vm, &o, "Invalid UTF-8 offset") {
                     return Zval::Bool(false);
                 }

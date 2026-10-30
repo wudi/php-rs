@@ -415,7 +415,7 @@ unsafe extern "C" {
     icu!(ulistfmt_formatStringsToResult(listfmt: *const UListFormatter, strings: *const *const UChar, stringLengths: *const i32, stringCount: i32, uresult: *mut c_void, status: *mut UErrorCode) -> i32);
 
     // ---- utrans (utrans.h) ----
-    icu!(utrans_openU(id: *const UChar, idLength: i32, dir: i32, rules: *const UChar, rulesLength: i32, parseError: *mut c_void, status: *mut UErrorCode) -> *mut UTransliterator);
+    icu!(utrans_openU(id: *const UChar, idLength: i32, dir: i32, rules: *const UChar, rulesLength: i32, parseError: *mut UParseError, status: *mut UErrorCode) -> *mut UTransliterator);
     icu_v!(utrans_close(trans: *mut UTransliterator));
     icu!(utrans_transUChars(trans: *const UTransliterator, text: *mut UChar, textLength: *mut i32, textCapacity: i32, start: i32, limit: *mut i32, status: *mut UErrorCode) -> i32);
     icu!(utrans_openInverse(trans: *const UTransliterator, status: *mut UErrorCode) -> *mut UTransliterator);

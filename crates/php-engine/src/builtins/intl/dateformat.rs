@@ -235,15 +235,28 @@ fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `intl_convert_utf8_offset_to_utf16`.
-fn utf8_offset_to_utf16(s: &[u8], pos: i32) -> Option<i32> {
+/// `intl_convert_utf8_offset_to_utf16`: `Err(status)` leaves the caller's
+/// error code set, which `INTL_METHOD_CHECK_STATUS` turns into the failure.
+fn utf8_offset_to_utf16(s: &[u8], pos: i32) -> Result<i32, i32> {
     if pos < 0 || pos as usize > s.len() {
-        return Some(pos);
+        return Ok(pos);
     }
-    if utf16_failed(&s[..pos as usize]) {
-        return None;
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            s.as_ptr() as *const _,
+            pos,
+            &mut status,
+        );
     }
-    Some(utf16_of(&s[..pos as usize]).len() as i32)
+    if status != super::U_BUFFER_OVERFLOW_ERROR && icu::u_failure(status) {
+        return Err(status);
+    }
+    Ok(len)
 }
 
 /// `intl_convert_utf16_offset_to_utf8`.
@@ -322,6 +335,11 @@ fn timezone_arg(vm: &mut Vm, v: &Zval, dfo: &ZObj, argno: usize) -> Option<Strin
             return None;
         }
     };
+    // intl_stringFromChar: objects were converted by their own path above
+    if !matches!(v.deref(), Zval::Obj(_)) && utf16_failed(&id) {
+        throw_exc(vm, "Time zone identifier given is not a valid UTF-8 string");
+        return None;
+    }
     if !super::calendar::zone_known(&super::timezone::utf16_of(&id)) {
         let id = String::from_utf8_lossy(&id).into_owned();
         // `timezone_convert_datetimezone` reports ext/date's own ids
@@ -841,8 +859,9 @@ fn internal_parse(
     if !parse_pos.is_null() {
         let cur = unsafe { *parse_pos };
         match utf8_offset_to_utf16(text, cur) {
-            Some(p) => unsafe { *parse_pos = p },
-            None => {
+            Ok(p) => unsafe { *parse_pos = p },
+            Err(code) => {
+                set_obj(o, code, None);
                 if !check(vm, o, "Invalid UTF-8 offset") {
                     return None;
                 }
@@ -887,16 +906,41 @@ fn seconds_value(vm: &mut Vm, ts: f64) -> Zval {
     Zval::Long(secs.trunc() as i64)
 }
 
-/// The shared `?int &$offset` handling of parse/localtime.
+/// `zval_try_get_long`: `None` where Zend sets `failed`.
+fn try_long(vm: &mut Vm, v: &Zval) -> Option<i64> {
+    match v {
+        Zval::Str(s) if crate::vm::ops::is_numeric_str(s.as_bytes(), true).is_none() => None,
+        Zval::Arr(_) | Zval::Resource(_) | Zval::Obj(_) => None,
+        _ => Some(vm.to_long_cast(v)),
+    }
+}
+
+/// The shared `?int &$offset` handling of parse/localtime. parseToCalendar
+/// reads it with `zval_try_get_long`, so a bad type is a TypeError there.
 fn parse_offset_arg(
     vm: &mut Vm,
     a: &[Zval],
     i: usize,
     text_len: usize,
+    strict: bool,
 ) -> Option<(Option<crate::zval::ZRef>, i32)> {
     match a.get(i) {
         Some(Zval::Ref(r)) => {
-            let l = vm.to_long_cast(&r.get());
+            let val = r.get();
+            let l = if strict {
+                match try_long(vm, &val) {
+                    Some(l) => l,
+                    None => {
+                        vm.arg_type_error(
+                            i + 1,
+                            &format!("must be of type int, {} given", val.value_name()),
+                        );
+                        return None;
+                    }
+                }
+            } else {
+                vm.to_long_cast(&val)
+            };
             if l > i32::MAX as i64 || l < i32::MIN as i64 {
                 set_error_code(vm, U_ILLEGAL_ARGUMENT_ERROR);
                 set_custom_msg(vm, "String index is out of valid range.");
@@ -924,7 +968,9 @@ fn parse_common(vm: &mut Vm, a: &mut [Zval], update_calendar: bool) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    let Some((off_ref, mut position)) = parse_offset_arg(vm, a, base + 1, text.len()) else {
+    let Some((off_ref, mut position)) =
+        parse_offset_arg(vm, a, base + 1, text.len(), update_calendar)
+    else {
         return Zval::Bool(false);
     };
     let pos_p: *mut i32 = if off_ref.is_some() {
@@ -948,7 +994,7 @@ fn localtime(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    let Some((off_ref, mut position)) = parse_offset_arg(vm, a, base + 1, text.len()) else {
+    let Some((off_ref, mut position)) = parse_offset_arg(vm, a, base + 1, text.len(), false) else {
         return Zval::Bool(false);
     };
     let pos_p: *mut i32 = if off_ref.is_some() {
@@ -965,8 +1011,9 @@ fn localtime(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let u = utf16_of(&text);
     if !pos_p.is_null() {
         match utf8_offset_to_utf16(&text, position) {
-            Some(p) => position = p,
-            None => {
+            Ok(p) => position = p,
+            Err(code) => {
+                set_obj(&o, code, None);
                 if !check(vm, &o, "Invalid UTF-8 offset") {
                     return Zval::Bool(false);
                 }
