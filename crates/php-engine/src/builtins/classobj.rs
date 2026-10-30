@@ -1021,12 +1021,22 @@ fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn get_declared_traits(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    // walks CG(class_table) like get_declared_classes, so an alias key shows
+    // the same class entry again under its own spelling
     let names: Vec<Zval> = vm
         .class_order
         .iter()
-        .filter_map(|n| vm.classes.get(n))
-        .filter(|c| c.is_trait())
-        .map(|c| Zval::Str(c.name.clone()))
+        .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
+        .filter(|(_, c)| c.is_trait())
+        // the declaring entry keeps its declared spelling; an alias key is
+        // the lowercased name `zend_register_class_alias_ex` stored
+        .map(|(n, c)| {
+            if c.lcname.as_bytes() == n.as_bytes() {
+                Zval::Str(c.name.clone())
+            } else {
+                Zval::Str(n.clone())
+            }
+        })
         .collect();
     Zval::arr(ZArray::from_list(names))
 }
