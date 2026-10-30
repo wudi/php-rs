@@ -2,6 +2,8 @@
 // C++ API. php-src's intl is C++ (TimeZone, MessageFormat); the C surface has
 // no equivalent for these, so call the same classes the reference calls.
 #include <unicode/datefmt.h>
+#include <unicode/rbbi.h>
+#include <unicode/brkiter.h>
 #include <unicode/timezone.h>
 #include <unicode/locid.h>
 #include <unicode/ustring.h>
@@ -27,6 +29,19 @@ static int32_t copy_u(const UnicodeString &s, UChar *out, int32_t cap) {
     if (out != nullptr && cap > 0) {
         int32_t c = n < cap ? n : cap;
         std::memcpy(out, s.getBuffer(), (size_t)c * sizeof(UChar));
+        if (c < cap) {
+            out[c] = 0;
+        }
+    }
+    return n;
+}
+
+// NUL-terminated sibling of copy_u for ICU's char* names.
+static int32_t copy_c(const char *s, char *out, int32_t cap) {
+    int32_t n = (int32_t)std::strlen(s);
+    if (out != nullptr && cap > 0) {
+        int32_t c = n < cap ? n : cap;
+        std::memcpy(out, s, (size_t)c);
         if (c < cap) {
             out[c] = 0;
         }
@@ -419,6 +434,30 @@ int32_t phprs_tz_iana_id(const UChar *id, int32_t len, UChar *out, int32_t cap,
     UnicodeString result;
     TimeZone::getIanaID(UnicodeString(id, len), result, *status);
     return copy_u(result, out, cap);
+}
+
+// BreakIterator::getLocale().getName(): ubrk_getLocaleByType returns the
+// cached id, which spells the root locale "root"; getName() is "".
+int32_t phprs_biter_get_locale(const void *bi, int32_t type, char *out,
+                               int32_t cap, UErrorCode *status) {
+    const icu::BreakIterator *b = static_cast<const icu::BreakIterator *>(bi);
+    const icu::Locale loc = b->getLocale((ULocDataLocaleType)type, *status);
+    return copy_c(loc.getName(), out, cap);
+}
+
+// RuleBasedBreakIterator::getRules() has no C entry point (ubrk_getRules was
+// retired); the rules text only lives in the C++ object. `UBreakIterator` is
+// the opaque C struct, so cast through the C++ base class.
+int32_t phprs_rbbi_get_rules(const void *bi, UChar *out, int32_t cap) {
+    if (bi == nullptr) {
+        return 0;
+    }
+    const icu::RuleBasedBreakIterator *rbbi = dynamic_cast<const icu::RuleBasedBreakIterator *>(
+        static_cast<const icu::BreakIterator *>(bi));
+    if (rbbi == nullptr) {
+        return 0;
+    }
+    return copy_u(rbbi->getRules(), out, cap);
 }
 
 } // extern "C"

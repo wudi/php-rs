@@ -726,6 +726,10 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
         if let Some(r) = super::simplexml::properties::compare(x, y) {
             return Some(r);
         }
+        // BreakIterator objects compare by text, not by (absent) properties
+        if let Some(r) = super::intl::breakiter::compare(x, y) {
+            return Some(r);
+        }
     }
     // closures compare by identity only; enums are uncomparable unless identical
     match (a, b) {
@@ -1143,6 +1147,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(e);
     }
     if let Some(e) = super::intl::transliterator::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::breakiter::clone_data(vm, o) {
         return Some(e);
     }
     Some(match &*o.extra.borrow() {

@@ -205,6 +205,7 @@ pub fn register(vm: &mut crate::vm::Vm) {
     classes::register(vm);
 }
 
+pub mod breakiter;
 pub mod calendar;
 pub mod classes;
 pub mod collator;
@@ -251,6 +252,9 @@ pub fn debug_props(o: &ZObj) -> Option<ZArray> {
     // native debug shape (valid => false when not constructed)
     if o.ce().is_subclass_of_name(b"intltimezone") {
         return Some(timezone::debug_info(o));
+    }
+    if o.ce().is_subclass_of_name(b"intlbreakiterator") {
+        return Some(breakiter::debug_info(o));
     }
     if o.ce().is_subclass_of_name(b"intlcalendar") {
         return Some(calendar::debug_info(o));

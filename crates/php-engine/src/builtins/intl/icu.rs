@@ -275,6 +275,9 @@ unsafe extern "C" {
     icu_v!(ubrk_setText(bi: *mut UBreakIterator, text: *const UChar, textLength: i32, status: *mut UErrorCode));
     icu!(ubrk_getRuleStatus(bi: *mut UBreakIterator) -> i32);
     icu!(ubrk_getLocaleByType(bi: *const UBreakIterator, type_: i32, status: *mut UErrorCode) -> *const c_char);
+    icu!(ubrk_getRuleStatusVec(bi: *mut UBreakIterator, fillInVec: *mut i32, capacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(ubrk_getBinaryRules(bi: *mut UBreakIterator, binaryRules: *mut u8, rulesCapacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(ubrk_openBinaryRules(binaryRules: *const u8, rulesLength: i32, text: *const UChar, textLength: i32, status: *mut UErrorCode) -> *mut UBreakIterator);
 
     // ---- uidna (uidna.h) ----
     icu!(uidna_openUTS46(options: u32, pErrorCode: *mut UErrorCode) -> *mut UIDNA);
@@ -485,6 +488,15 @@ unsafe extern "C" {
         id: *const UChar,
         len: i32,
         out: *mut UChar,
+        cap: i32,
+        status: *mut UErrorCode,
+    ) -> i32;
+    // ---- RuleBasedBreakIterator (shim/intl_shim.cpp) ----
+    pub fn phprs_rbbi_get_rules(bi: *const UBreakIterator, out: *mut UChar, cap: i32) -> i32;
+    pub fn phprs_biter_get_locale(
+        bi: *const UBreakIterator,
+        kind: i32,
+        out: *mut c_char,
         cap: i32,
         status: *mut UErrorCode,
     ) -> i32;
