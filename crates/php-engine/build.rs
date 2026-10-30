@@ -45,6 +45,7 @@ fn module_of(path: &Path) -> String {
     match base.strip_prefix("ext_").and_then(|r| r.split('_').next()) {
         Some("reflection") => "Reflection".into(),
         Some("spl") => "SPL".into(),
+        Some("simplexml") => "SimpleXML".into(),
         // ext/pdo_sqlite is its own module, not part of pdo
         _ if base.starts_with("ext_pdo_sqlite") => "pdo_sqlite".into(),
         _ if base.starts_with("ext_pdo_dblib") => "pdo_dblib".into(),
