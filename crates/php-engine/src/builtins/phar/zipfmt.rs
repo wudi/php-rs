@@ -234,6 +234,7 @@ pub fn parse_zipfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
             is_dir,
             is_zip: true,
             is_crc_checked: true,
+            inode: super::inode_of(fname, name),
             ..Entry::default()
         };
         if is_dir {

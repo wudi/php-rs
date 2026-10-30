@@ -225,7 +225,15 @@ impl PharState {
             return Some(a);
         }
         let full = crate::builtins::fs::abs_path_from(&self.cwd, name);
-        self.lookup_fname(&full)
+        if let Some(a) = self.lookup_fname(&full) {
+            return Some(a);
+        }
+        // `expand_filepath` resolves symlinks (`/tmp` on macOS is
+        // `/private/tmp`), which is how a phar found by one name answers to
+        // the other
+        use std::os::unix::ffi::OsStrExt;
+        let canon = std::fs::canonicalize(std::ffi::OsStr::from_bytes(&full)).ok()?;
+        self.lookup_fname(canon.as_os_str().as_bytes())
     }
 
     pub fn insert(&mut self, a: Rc<RefCell<Archive>>) {
@@ -751,7 +759,7 @@ fn parse_pharfile(
         }
         manifest_flags |= e.flags & PHAR_ENT_COMPRESSION_MASK;
         e.is_crc_checked = manifest_flags & PHAR_HDR_SIGNATURE != 0;
-        e.inode = inode_of(&e.filename);
+        e.inode = inode_of(fname, &e.filename);
         arch.flags = manifest_flags;
         arch.manifest.push(e);
     }
@@ -816,13 +824,22 @@ fn read_signature(all: &[u8], fname: &[u8]) -> Result<(u32, Vec<u8>), String> {
     Ok((sig_flags, digest))
 }
 
-/// `phar_set_inode`: the archive-wide inode number derived from the filename.
-pub fn inode_of(name: &[u8]) -> u16 {
-    let mut ino = 0u16;
-    for &b in name {
-        ino = ino.wrapping_add(b as u16);
+/// `phar_set_inode` (phar_internal.h:413): the low 16 bits of Zend's string
+/// hash over `archive + entry name`.
+pub fn inode_of(fname: &[u8], name: &[u8]) -> u16 {
+    let mut tmp = Vec::with_capacity(fname.len() + name.len());
+    tmp.extend_from_slice(fname);
+    tmp.extend_from_slice(name);
+    zend_hash_func(&tmp) as u16
+}
+
+/// `zend_hash_func`: DJBX33A over the bytes (Zend/zend_hash.h:ZEND_HASH_FUNC).
+pub fn zend_hash_func(s: &[u8]) -> u64 {
+    let mut h: u64 = 5381;
+    for &c in s {
+        h = h.wrapping_mul(33).wrapping_add(c as u64);
     }
-    ino
+    h
 }
 
 /// `mydata->ext_len`: the length of the trailing extension of the basename.

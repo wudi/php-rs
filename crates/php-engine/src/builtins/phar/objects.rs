@@ -1882,6 +1882,8 @@ fn entry_of(vm: &mut Vm) -> Option<(Rc<RefCell<Archive>>, Vec<u8>)> {
     let (arch, entry) = pstream::split_url(vm, &name)?;
     vm.ext.phar.cwd = vm.cwd.as_bytes().to_vec();
     let a = vm.ext.phar.get(&arch)?;
+    // split_fname keeps the URL's leading slash; manifest keys do not have one
+    let entry = entry.strip_prefix(b"/").unwrap_or(&entry).to_vec();
     Some((a, entry))
 }
 

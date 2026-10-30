@@ -254,7 +254,7 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
             is_dir: tar_type == TAR_DIR,
             is_tar: true,
             is_crc_checked: true,
-            inode: super::inode_of(&fname_entry),
+            inode: super::inode_of(fname, &fname_entry),
             ..Entry::default()
         };
         if e.is_dir {

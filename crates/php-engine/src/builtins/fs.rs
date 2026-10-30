@@ -1313,6 +1313,45 @@ pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
                 blocks: -1,
             })
         }
+        // phar_stream_stat (stream.c:535): phar_dostat's fields
+        StreamData::Phar(p) => {
+            let ar = p.archive.borrow();
+            let (mode, size, mtime, ino) = match ar.find(&p.name) {
+                Some(e) => {
+                    let mut mode = (e.flags & super::phar::PHAR_ENT_PERM_MASK) as i64;
+                    mode |= if e.is_dir { 0o040000 } else { 0o100000 };
+                    if !ar.is_writeable {
+                        mode = (mode & 0o555) | (mode & !0o777);
+                    }
+                    (
+                        mode,
+                        if e.is_dir {
+                            0
+                        } else {
+                            e.uncompressed_filesize as i64
+                        },
+                        e.timestamp as i64,
+                        e.inode as i64,
+                    )
+                }
+                None => return None,
+            };
+            Some(StatBuf {
+                dev: 0xc,
+                ino,
+                mode,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: -1,
+                size,
+                atime: mtime,
+                mtime,
+                ctime: mtime,
+                blksize: -1,
+                blocks: -1,
+            })
+        }
         _ => None,
     }
 }
