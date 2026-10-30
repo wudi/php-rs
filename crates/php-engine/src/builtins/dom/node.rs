@@ -660,7 +660,11 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
                 opt_bstr(node_ns_href(nodep))
             }
         }
-        Prefix => opt_bstr(node_prefix(nodep)).empty_to_str(),
+        // the modern reader says NULL, the legacy one an empty string
+        Prefix => match opt_bstr(node_prefix(nodep)) {
+            Zval::Null if !follows_spec(o) => Zval::Str(ZStr::empty()),
+            v => v,
+        },
         LocalName => node_local_name(nodep),
         BaseUri => base_uri(vm, o, nodep),
         FirstElementChild => create_related_opt(vm, first_element_child(nodep), o),

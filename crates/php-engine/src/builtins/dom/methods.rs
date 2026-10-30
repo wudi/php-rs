@@ -1338,10 +1338,14 @@ pub fn doc_create_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
-    let name = arg_bytes(vm, a, 0);
+    let mut name = arg_bytes(vm, a, 0);
     if !valid_name(&name) {
         throw_err(vm, &o, DomErr::InvalidCharacter);
         return Zval::Bool(false);
+    }
+    // an HTML document's spec API lowercases the name
+    if follows_spec(&o) && unsafe { ffi::php_dom_shim_doc_is_html(docp) } != 0 {
+        name.make_ascii_lowercase();
     }
     let n = cstr(&name);
     let node = unsafe { ffi::xmlNewDocProp(docp, n.as_ptr(), std::ptr::null()) };
@@ -2107,15 +2111,39 @@ pub fn element_get_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Str(ZStr::empty());
     };
     let name = arg_bytes(vm, a, 0);
-    // legacy: a `xmlns*` name reads the namespace declaration's href
-    if !follows_spec(&o) {
-        let ns = ns_decl_for(n, &name);
-        if !ns.is_null() {
-            return match ns_href(ns) {
-                Some(h) => Zval::Str(ZStr::from_slice(&h)),
-                None => Zval::Str(ZStr::empty()),
-            };
+    if follows_spec(&o) {
+        // `php_dom_get_attribute_node`: match the qualified name as the spec
+        // defines it (the local name plus the declared prefix), lowercased
+        // first on an HTML element
+        let attr = unsafe {
+            ffi::php_dom_shim_get_attribute_node(
+                n,
+                cstr(&name).as_ptr(),
+                matches!(ffi::php_dom_shim_ns_is_html(n), 1) as c_int,
+            )
+        };
+        if attr.is_null() {
+            return Zval::Null;
         }
+        let mut free = 0;
+        let p = unsafe { ffi::php_dom_shim_attr_value(attr, &mut free) };
+        let v = xmlbytes(p as *const ffi::xmlChar);
+        if free != 0 {
+            unsafe { ffi::php_dom_shim_xml_free(p as *mut _) };
+        }
+        // the spec API returns null, the legacy one an empty string
+        return match v {
+            Some(v) => Zval::Str(ZStr::from_slice(&v)),
+            None => Zval::Null,
+        };
+    }
+    // legacy: a `xmlns*` name reads the namespace declaration's href
+    let ns = ns_decl_for(n, &name);
+    if !ns.is_null() {
+        return match ns_href(ns) {
+            Some(h) => Zval::Str(ZStr::from_slice(&h)),
+            None => Zval::Str(ZStr::empty()),
+        };
     }
     match nodelist::element_attribute(n, &name) {
         Some(v) => Zval::Str(ZStr::from_slice(&v)),
@@ -2358,34 +2386,52 @@ pub fn element_set_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         throw_err(vm, &o, DomErr::InvalidState);
         return Zval::Null;
     }
+    let modern = follows_spec(&o);
+    let parent = unsafe { ffi::php_dom_shim_attr_parent(attr as *mut ffi::xmlAttr) };
     let adoc = unsafe { ffi::php_dom_shim_node_doc(attr) };
     let pdoc = doc_of(&o);
-    if !adoc.is_null() && adoc != pdoc {
+    if modern {
+        // `dom_element_set_attribute_node_common`: an attached attribute
+        // belongs to this element or nothing; a stray one is adopted
+        if !parent.is_null() && parent != n {
+            throw_err(vm, &o, DomErr::InuseAttribute);
+            return Zval::Null;
+        }
+        if !adoc.is_null() && adoc != pdoc && !pdoc.is_null() {
+            unsafe { ffi::xmlSetTreeDoc(attr, pdoc) };
+            if let Some(d) = docref_of(&o) {
+                adopt_docref(attr, &d);
+            }
+        }
+    } else if !adoc.is_null() && adoc != pdoc {
         throw_err(vm, &o, DomErr::WrongDocument);
         return Zval::Null;
     }
-    let name = unsafe { xmlbytes(ffi::php_dom_shim_attr_name(attr as *mut ffi::xmlAttr)) }
-        .unwrap_or_default();
-    let ns = unsafe { ffi::php_dom_shim_attr_ns(attr as *mut ffi::xmlAttr) };
-    let mut free = 0;
-    let val = unsafe { ffi::php_dom_shim_attr_value(attr as *mut ffi::xmlAttr, &mut free) };
-    let value = xmlbytes(val as *const ffi::xmlChar).unwrap_or_default();
-    let cname = cstr(&name);
-    let cval = cstr(&value);
-    unsafe {
-        if ns.is_null() {
-            ffi::xmlSetProp(n, cname.as_ptr(), cval.as_ptr());
-        } else {
-            ffi::xmlSetNsProp(n, ns, cname.as_ptr(), cval.as_ptr());
+    let existing = unsafe { ffi::php_dom_shim_find_existing_attr(n, attr) } as *mut ffi::xmlNode;
+    if !existing.is_null() {
+        if cached_object(existing).is_some_and(|old| node_of(&old) == Some(attr)) {
+            return Zval::Null;
         }
-        if free != 0 {
-            ffi::php_dom_shim_xml_free(val as *mut _);
+        unsafe { ffi::xmlUnlinkNode(existing) };
+    }
+    if !parent.is_null() {
+        unsafe { ffi::xmlUnlinkNode(attr) };
+    }
+    if adoc.is_null() && !pdoc.is_null() {
+        if let Some(d) = docref_of(&o) {
+            adopt_docref(attr, &d);
         }
     }
+    unsafe { ffi::xmlAddChild(n, attr) };
     if let Some(d) = docref_of(&o) {
         d.bump();
     }
-    Zval::Null
+    // returns the attribute it replaced, if any
+    match cached_object(existing) {
+        Some(old) if !existing.is_null() => Zval::Obj(old),
+        _ if !existing.is_null() => create_related(vm, existing, &o),
+        _ => Zval::Null,
+    }
 }
 
 pub fn element_remove_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {

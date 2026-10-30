@@ -858,6 +858,13 @@ unsafe extern "C" {
     );
     pub fn php_dom_shim_free_temp_fragment(node: xmlNodePtr);
     pub fn php_dom_shim_get_nsdecl(node: xmlNodePtr, local_name: *const xmlChar) -> xmlNsPtr;
+    pub fn php_dom_shim_doc_is_html(doc: xmlDocPtr) -> c_int;
+    pub fn php_dom_shim_find_existing_attr(elem: xmlNodePtr, attr: xmlNodePtr) -> xmlAttrPtr;
+    pub fn php_dom_shim_get_attribute_node(
+        elem: xmlNodePtr,
+        name: *const xmlChar,
+        html: c_int,
+    ) -> xmlAttrPtr;
     pub fn php_dom_shim_set_attribute_ns_legacy(
         elem: xmlNodePtr,
         uri: *const xmlChar,

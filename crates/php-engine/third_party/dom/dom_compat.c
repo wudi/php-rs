@@ -20,6 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <strings.h>
+#include <ctype.h>
 #include <sys/param.h>
 
 #include <libxml/parser.h>
@@ -1714,6 +1715,73 @@ void php_dom_shim_free_temp_fragment(xmlNodePtr node)
 	node->children = NULL;
 	node->last = NULL;
 	xmlFreeNode(node);
+}
+
+/* `dom_match_qualified_name_according_to_spec` (php_dom.c): the node's local
+ * name matches `qname`, with the prefix when the node carries one. */
+static bool php_dom_shim_match_qname(const xmlChar *qname, const xmlNode *nodep)
+{
+	const xmlChar *node_local = nodep->name;
+
+	if (nodep->ns != NULL && nodep->ns->prefix != NULL) {
+		const char *prefix = (const char *) nodep->ns->prefix;
+		size_t prefix_len = strlen(prefix);
+		if (strncmp((const char *) qname, prefix, prefix_len) != 0) {
+			return false;
+		}
+		if (qname[prefix_len] != ':') {
+			return false;
+		}
+		return xmlStrEqual(qname + prefix_len + 1, node_local);
+	}
+	return xmlStrEqual(node_local, qname);
+}
+
+int php_dom_shim_doc_is_html(xmlDocPtr doc) { return doc ? doc->type == XML_HTML_DOCUMENT_NODE : 0; }
+
+/* The existing property `setAttributeNode` replaces: same local name, and
+ * the same namespace when the new attribute carries one. */
+xmlAttrPtr php_dom_shim_find_existing_attr(xmlNodePtr elem, xmlNodePtr attr)
+{
+	xmlAttrPtr a = (xmlAttrPtr) attr;
+
+	if (a->ns != NULL) {
+		return xmlHasNsProp(elem, a->name, a->ns->href);
+	}
+	return xmlHasProp(elem, a->name);
+}
+
+/* `php_dom_get_attribute_node` (php_dom.c): the attribute whose qualified
+ * name matches, lowercasing the name first on an HTML element. */
+int php_dom_shim_ns_is_html(const xmlNode *n);
+xmlAttrPtr php_dom_shim_get_attribute_node(xmlNodePtr elem, const xmlChar *name, int html)
+{
+	xmlAttrPtr ret = NULL;
+	xmlChar *processed = NULL;
+	const xmlChar *use = name;
+	xmlAttrPtr attr;
+
+	if (html && php_dom_shim_ns_is_html(elem) != 0) {
+		size_t i, n = strlen((const char *) name);
+		processed = xmlStrdup(name);
+		for (i = 0; processed != NULL && i < n; i++) {
+			processed[i] = (xmlChar) tolower(processed[i]);
+		}
+		if (processed != NULL) {
+			use = processed;
+		}
+	}
+
+	for (attr = elem->properties; attr != NULL; attr = attr->next) {
+		if (php_dom_shim_match_qname(use, (const xmlNode *) attr)) {
+			ret = attr;
+			break;
+		}
+	}
+	if (processed != NULL) {
+		xmlFree(processed);
+	}
+	return ret;
 }
 
 /* `dom_get_nsdecl` (php_dom.c): the element's `xmlns` declaration with this
