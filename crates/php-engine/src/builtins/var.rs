@@ -196,6 +196,9 @@ fn var_dump_into(
                 return;
             }
             vm.ext.dump_objects.push(p);
+            // Zend leaves SimpleXML's views in `sxe->properties`, which dies
+            // when this object's dump ends (see simplexml::dump_mark)
+            let views = crate::builtins::simplexml::dump_mark();
             let props = debug_props(vm, o);
             let count = props
                 .iter()
@@ -256,6 +259,7 @@ fn var_dump_into(
                 pad(out, level - 1);
             }
             out.extend_from_slice(b"}\n");
+            crate::builtins::simplexml::dump_release_to(views);
             vm.ext.dump_objects.pop();
         }
         Zval::Resource(r) => out.extend_from_slice(
