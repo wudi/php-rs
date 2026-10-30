@@ -339,6 +339,11 @@ fn create_uri(vm: &mut Vm, uri: &[u8]) -> Option<(ffi::xmlTextWriterPtr, *mut Wr
 fn open_uri(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     let obj = if off == 0 { this_obj(vm) } else { None };
     let uri = str_arg(vm, args, off, 1);
+    // Z_PARAM_PATH_STR's `p` type rejects a NUL before anything else
+    if uri.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
     if uri.is_empty() {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
