@@ -388,22 +388,24 @@ pub fn prop_handler(kind: NodeKind, name: &[u8]) -> Option<Handler> {
         },
         NodeKind::Modern(m) => match m {
             ModernKind::XMLDocument => &[
-                (Doctype, b"doctype"),
+                // the reference registers the serialisation switches first, so
+                // a `var_dump`/`get_properties` walk lists them first
+                (XmlEncoding, b"xmlEncoding"),
+                (Standalone, b"xmlStandalone"),
+                (Version, b"xmlVersion"),
+                (FormatOutput, b"formatOutput"),
                 (Implementation, b"implementation"),
-                (DocumentElement, b"documentElement"),
                 (DocumentUri, b"URL"),
                 (DocumentUri, b"documentURI"),
                 (Encoding, b"characterSet"),
                 (Encoding, b"charset"),
                 (Encoding, b"inputEncoding"),
+                (Doctype, b"doctype"),
+                (DocumentElement, b"documentElement"),
+                (Children, b"children"),
                 (FirstElementChild, b"firstElementChild"),
                 (LastElementChild, b"lastElementChild"),
                 (ChildElementCount, b"childElementCount"),
-                (Children, b"children"),
-                (XmlEncoding, b"xmlEncoding"),
-                (Standalone, b"xmlStandalone"),
-                (Version, b"xmlVersion"),
-                (FormatOutput, b"formatOutput"),
                 (Body, b"body"),
                 (Head, b"head"),
                 (Title, b"title"),
@@ -914,8 +916,7 @@ fn node_local_name(nodep: *mut ffi::xmlNode) -> Zval {
 }
 
 fn base_uri(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
-    let _ = nodep;
-    // the document's URL, as `dom_node_base_uri_read`
+    // `dom_node_base_uri_read` / `dom_modern_node_base_uri_read`
     let _ = vm;
     let d = docref_of(o)
         .map(|d| d.ptr())
@@ -923,11 +924,20 @@ fn base_uri(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
     if d.is_null() {
         return Zval::Null;
     }
-    let url = unsafe { xmlbytes(ffi::php_dom_shim_doc_url(d)) };
-    match url {
-        Some(u) => bstr(&u),
-        None => Zval::Null,
+    let base = unsafe { ffi::xmlNodeGetBase(d, nodep) };
+    if !base.is_null() {
+        let v = xmlbytes(base);
+        unsafe { ffi::php_dom_shim_xml_free(base as *mut _) };
+        return opt_bstr(v);
     }
+    if follows_spec(o) {
+        // the modern reader falls back to the document URL, then about:blank
+        return match xmlbytes(unsafe { ffi::php_dom_shim_doc_url(d) }) {
+            Some(u) => bstr(&u),
+            None => bstr(b"about:blank"),
+        };
+    }
+    Zval::Null
 }
 
 pub fn doc_prop(o: &ZObj, f: impl Fn(&DocProps) -> bool) -> bool {
@@ -971,7 +981,12 @@ fn doc_uri(o: &ZObj) -> Zval {
     if d.is_null() {
         return Zval::Null;
     }
-    opt_bstr(unsafe { xmlbytes(ffi::php_dom_shim_doc_url(d)) })
+    match xmlbytes(unsafe { ffi::php_dom_shim_doc_url(d) }) {
+        Some(u) => bstr(&u),
+        // `dom_document_document_uri_read`: the spec reader says about:blank
+        None if follows_spec(o) => bstr(b"about:blank"),
+        None => Zval::Null,
+    }
 }
 
 fn v_document_implementation(vm: &mut Vm, o: &ZObj) -> Zval {
@@ -1255,22 +1270,25 @@ pub fn handler_names(kind: NodeKind) -> Vec<&'static [u8]> {
         },
         NodeKind::Modern(m) => match m {
             M::XMLDocument => &[
-                b"doctype",
+                b"xmlEncoding",
+                b"xmlStandalone",
+                b"xmlVersion",
+                b"formatOutput",
                 b"implementation",
-                b"documentElement",
                 b"URL",
                 b"documentURI",
                 b"characterSet",
                 b"charset",
                 b"inputEncoding",
+                b"doctype",
+                b"documentElement",
+                b"children",
                 b"firstElementChild",
                 b"lastElementChild",
                 b"childElementCount",
-                b"children",
-                b"xmlEncoding",
-                b"xmlStandalone",
-                b"xmlVersion",
-                b"formatOutput",
+                b"body",
+                b"head",
+                b"title",
             ],
             M::HTMLDocument => &[
                 b"doctype",

@@ -348,6 +348,7 @@ unsafe extern "C" {
     -> xmlAttrPtr;
     pub fn xmlIsID(doc: xmlDocPtr, elem: xmlNodePtr, attr: xmlAttrPtr) -> c_int;
     pub fn xmlGetID(doc: xmlDocPtr, id: *const xmlChar) -> xmlAttrPtr;
+    pub fn xmlNodeGetBase(doc: xmlDocPtr, cur: xmlNodePtr) -> *mut xmlChar;
     pub fn xmlAddID(
         vctxt: *mut c_void,
         doc: xmlDocPtr,
