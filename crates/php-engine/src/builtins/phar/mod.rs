@@ -1101,15 +1101,19 @@ pub fn flush_phar_stub(
         if let Some(m) = &md {
             manifest.extend_from_slice(m);
         }
-        // unchanged entries keep the bytes already on disk, which the old
-        // offset still points at, so read them before re-pointing it
+        // `phar_flush_ex` reads unchanged entries through the old offsets
+        // before re-pointing them, and the rebuilt image stays live as the
+        // archive's stream, so the contents are kept here too: a buffered
+        // (`donotflush`) flush discards the image it just built
         let pending = if e.is_dir {
             None
         } else {
-            Some(match e.content.take() {
-                Some(c) => c,
+            let data = match &e.content {
+                Some(c) => c.clone(),
                 None => entry_content(all, e, &arch.fname)?,
-            })
+            };
+            e.content = Some(data.clone());
+            Some(data)
         };
         e.offset = data_offset;
         e.header_offset = 0;
