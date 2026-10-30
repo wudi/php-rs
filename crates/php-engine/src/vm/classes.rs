@@ -1984,27 +1984,15 @@ pub(crate) fn deprecation_suffix(
     if a.args.is_empty() {
         return Some((String::new(), String::new()));
     }
-    let args = crate::builtins::reflection::eval_attribute_args(vm, a, scope)?;
-    let mut message = String::new();
-    let mut since = String::new();
-    // the constructor's slots: $message first, then $since
-    for (i, (k, v)) in args.iter().enumerate() {
-        let Zval::Str(text) = v.deref() else { continue };
-        let positional = match k {
-            crate::array::Key::Int(n) => Some(*n as usize),
-            _ => None,
-        };
-        let name = match &k {
-            crate::array::Key::Str(k) => Some(k.to_ascii_lowercase()),
-            _ => None,
-        };
-        if name.as_ref().is_some_and(|n| n.as_bytes() == b"since") || positional == Some(1) {
-            since = text.to_string_lossy();
-        } else if name.as_ref().is_some_and(|n| n.as_bytes() == b"message") || positional == Some(0)
-        {
-            message = text.to_string_lossy();
-        }
-        let _ = i;
-    }
-    Some((since, message))
+    // the arguments go through the real constructor, so a bad one raises its
+    // TypeError exactly as `zend_get_attribute_object` would
+    let o = crate::builtins::reflection::deprecated_object(vm, a, scope)?;
+    let read = |name: &[u8]| match o.ce().props.get(name) {
+        Some(p) => match o.props.borrow().get(p.slot as usize) {
+            Some(Zval::Str(s)) => s.to_string_lossy(),
+            _ => String::new(),
+        },
+        None => String::new(),
+    };
+    Some((read(b"since"), read(b"message")))
 }

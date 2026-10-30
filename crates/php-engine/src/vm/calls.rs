@@ -1057,6 +1057,9 @@ impl Vm {
         unused: bool,
         nested: bool,
     ) -> Option<Zval> {
+        // the __call/__callStatic trampoline's function_name is the requested
+        // method (zend_std_get_method), which the diagnostics report
+        let magic_name = call.magic_name.clone();
         if let Some(name) = call.magic_name.take() {
             // __call / __callStatic trampoline
             let mut arr = ZArray::from_list(
@@ -1074,7 +1077,7 @@ impl Vm {
         }
         let func = call.func.clone();
         if func.flags & (acc::DEPRECATED | acc::NODISCARD) != 0 {
-            self.function_attribute_diagnostics(&func, unused);
+            self.function_attribute_diagnostics(&func, unused, magic_name.as_ref());
             if self.exception.is_some() {
                 return None;
             }
@@ -1292,7 +1295,12 @@ impl Vm {
     }
 
     /// #[\Deprecated] and #[\NoDiscard] handling at call time.
-    fn function_attribute_diagnostics(&mut self, func: &Rc<Func>, unused: bool) {
+    fn function_attribute_diagnostics(
+        &mut self,
+        func: &Rc<Func>,
+        unused: bool,
+        magic_name: Option<&ZStr>,
+    ) {
         // a callback runs without a caller (`zend_deprecated_function` reports
         // "in Unknown on line 0" when the execute_data has no opline)
         let bare = self.exc_handler_call
@@ -1302,33 +1310,42 @@ impl Vm {
                 .is_some_and(|f| f.flags & fflags::EXC_HANDLER != 0);
         if func.flags & acc::DEPRECATED != 0 {
             let (kind, name) = match func.scope {
-                Some(_) => ("Method", super::errors::func_display_name(func)),
+                Some(id) => (
+                    "Method",
+                    format!(
+                        "{}::{}",
+                        crate::class::class_by_id(id).name.c_str(),
+                        magic_name
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_else(|| func.name.to_string_lossy())
+                    ),
+                ),
                 None => ("Function", func.name.to_string_lossy()),
             };
-            let attr = func
-                .attrs
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case(b"Deprecated"));
-            let mut since = String::new();
-            let mut message = String::new();
-            if let Some(a) = attr {
-                for (i, (n, v)) in a.args.iter().enumerate() {
-                    let val = self.eval_const_expr(v, None, None).unwrap_or(Zval::Null);
-                    let s = String::from_utf8_lossy(&self.zval_to_bytes_silent(&val)).into_owned();
-                    let key = n.as_ref().map(|n| n.to_string_lossy());
-                    match (key.as_deref(), i) {
-                        (Some("message"), _) | (None, 0) => message = s,
-                        (Some("since"), _) | (None, 1) => since = s,
-                        _ => {}
-                    }
-                }
+            // the suffix goes through the Deprecated constructor
+            let scope = func.scope.map(crate::class::class_by_id);
+            let was_attr = std::mem::replace(&mut self.deprecating_attr, true);
+            self.attr_suffix_error = false;
+            let suffix = crate::vm::classes::deprecation_suffix(self, &func.attrs, scope.as_ref());
+            self.deprecating_attr = was_attr;
+            let threw = std::mem::replace(&mut self.attr_suffix_error, false);
+            if threw {
+                self.attr_suffix_error = true;
+                return;
             }
+            let (since, message) = suffix.unwrap_or_default();
             let mut msg = format!("{kind} {name}() is deprecated");
             if !since.is_empty() {
                 msg.push_str(&format!(" since {since}"));
             }
             if !message.is_empty() {
                 msg.push_str(&format!(", {message}"));
+            }
+            if self.deprecating_attr {
+                // the suffix is built by the Deprecated constructor; if that
+                // threw, the exception stands and no deprecation is reported
+                self.attr_suffix_error = true;
+                return;
             }
             let level = if func.is_user() {
                 super::E::USER_DEPRECATED
@@ -1344,14 +1361,32 @@ impl Vm {
                 .find(|a| a.name.eq_ignore_ascii_case(b"NoDiscard"));
             let mut message = String::new();
             if let Some(a) = attr {
-                if let Some((_, v)) = a.args.first() {
-                    let val = self.eval_const_expr(v, None, None).unwrap_or(Zval::Null);
-                    message =
-                        String::from_utf8_lossy(&self.zval_to_bytes_silent(&val)).into_owned();
+                let scope = func.scope.map(crate::class::class_by_id);
+                let was_attr = std::mem::replace(&mut self.deprecating_attr, true);
+                self.attr_suffix_error = false;
+                let o = crate::builtins::reflection::nodiscard_object(self, a, scope.as_ref());
+                self.deprecating_attr = was_attr;
+                if std::mem::replace(&mut self.attr_suffix_error, false) || o.is_none() {
+                    return;
+                }
+                if let Some(o) = o
+                    && let Some(p) = o.ce().props.get(b"message".as_slice())
+                    && let Some(Zval::Str(msg)) = o.props.borrow().get(p.slot as usize)
+                {
+                    message = msg.to_string_lossy();
                 }
             }
             let (kind, name) = match func.scope {
-                Some(_) => ("method", super::errors::func_display_name(func)),
+                Some(id) => (
+                    "method",
+                    format!(
+                        "{}::{}",
+                        crate::class::class_by_id(id).name.c_str(),
+                        magic_name
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_else(|| func.name.to_string_lossy())
+                    ),
+                ),
                 None => ("function", func.name.to_string_lossy()),
             };
             let mut msg = format!(

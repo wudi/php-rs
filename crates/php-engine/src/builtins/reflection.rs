@@ -6414,13 +6414,13 @@ pub(crate) fn build_attribute_object(
     attribute_object(vm, name, Zval::arr(a), file, line, tgt, decl)
 }
 
-/// Just the evaluated arguments of `zend_get_attribute_object`, without
-/// constructing the object (the deprecation suffix needs no constructor).
-pub(crate) fn eval_attribute_args(
+/// `zend_get_attribute_object` for a `#[\Deprecated]` already validated at
+/// compile time: no repetition/target checks, and no declaration file.
+pub(crate) fn nodiscard_object(
     vm: &mut Vm,
     decl: &AttrDecl,
     scope: Option<&Rc<ClassEntry>>,
-) -> Option<ZArray> {
+) -> Option<ZObj> {
     let mut a = ZArray::new();
     for (i, (n, e)) in decl.args.iter().enumerate() {
         let v = vm.eval_const_expr(e, scope, None)?;
@@ -6431,7 +6431,43 @@ pub(crate) fn eval_attribute_args(
             v,
         );
     }
-    Some(a)
+    attribute_object_ex(
+        vm,
+        &ZStr::from("NoDiscard"),
+        Zval::arr(a),
+        None,
+        0,
+        target::METHOD | target::FUNCTION,
+        decl,
+        false,
+    )
+}
+
+pub(crate) fn deprecated_object(
+    vm: &mut Vm,
+    decl: &AttrDecl,
+    scope: Option<&Rc<ClassEntry>>,
+) -> Option<ZObj> {
+    let mut a = ZArray::new();
+    for (i, (n, e)) in decl.args.iter().enumerate() {
+        let v = vm.eval_const_expr(e, scope, None)?;
+        a.set(
+            n.as_ref()
+                .map(|n| Key::Str(n.clone()))
+                .unwrap_or(Key::Int(i as i64)),
+            v,
+        );
+    }
+    attribute_object_ex(
+        vm,
+        &ZStr::from("Deprecated"),
+        Zval::arr(a),
+        None,
+        0,
+        127,
+        decl,
+        false,
+    )
 }
 
 fn attribute_object(
