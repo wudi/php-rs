@@ -246,7 +246,17 @@ unsafe extern "C" {
     pub fn xmlAddNextSibling(cur: xmlNodePtr, elem: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlAddPrevSibling(cur: xmlNodePtr, elem: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlUnlinkNode(cur: xmlNodePtr);
+    pub fn xmlSetTreeDoc(tree: xmlNodePtr, doc: xmlDocPtr);
+    pub fn xmlDOMWrapAdoptNode(
+        ctxt: *mut c_void,
+        source_doc: xmlDocPtr,
+        node: xmlNodePtr,
+        dest_doc: xmlDocPtr,
+        dest_parent: xmlNodePtr,
+        options: c_int,
+    ) -> c_int;
     pub fn xmlFreeNode(cur: xmlNodePtr);
+    pub fn xmlFreeProp(cur: xmlAttrPtr);
     pub fn xmlFreeNodeList(cur: xmlNodePtr);
     pub fn xmlReplaceNode(old: xmlNodePtr, cur: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlDocSetRootElement(doc: xmlDocPtr, root: xmlNodePtr) -> xmlNodePtr;
@@ -622,6 +632,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_node_last(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_node_parent(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_node_next(n: *const xmlNode) -> xmlNodePtr;
+    pub fn php_dom_shim_reconcile_docless(node: xmlNodePtr);
     pub fn php_dom_shim_node_prev(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_node_doc(n: *const xmlNode) -> xmlDocPtr;
     pub fn php_dom_shim_node_content(n: *const xmlNode) -> *mut xmlChar;

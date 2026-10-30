@@ -1190,3 +1190,28 @@ int php_dom_shim_dump_doc_to_file(const char *filename, xmlDocPtr doc, int forma
 {
 	return (int) xmlSaveFormatFileEnc(filename, doc, encoding, format);
 }
+
+/* `php_libxml_node_free_list`'s doc-less child arm (ext/libxml/libxml.c): the
+ * node survives through a userland wrapper, so it is unlinked from the parent
+ * and its namespaces are re-declared on itself before the parent is freed.
+ * libxml2 < 2.13 needs the dummy document because xmlReconciliateNs() creates
+ * the declarations through the document; the resulting oldNs are moved to
+ * the node's own nsDef. */
+void php_dom_shim_reconcile_docless(xmlNodePtr node)
+{
+	xmlDoc dummy;
+
+	memset(&dummy, 0, sizeof(dummy));
+	dummy.type = XML_DOCUMENT_NODE;
+	node->doc = &dummy;
+	xmlReconciliateNs(&dummy, node);
+	node->doc = NULL;
+	if (dummy.oldNs != NULL) {
+		xmlNsPtr last = dummy.oldNs;
+		while (last->next != NULL) {
+			last = last->next;
+		}
+		last->next = node->nsDef;
+		node->nsDef = dummy.oldNs;
+	}
+}

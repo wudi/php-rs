@@ -1144,17 +1144,37 @@ pub fn doc_adopt_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let cur = unsafe { ffi::php_dom_shim_node_doc(srcnode) };
     if cur == docp {
+        unsafe { ffi::xmlUnlinkNode(srcnode) };
         return Zval::Obj(src);
-    }
-    unsafe { ffi::xmlUnlinkNode(srcnode) };
-    let cloned = unsafe { ffi::xmlDocCopyNode(srcnode, docp, 1) };
-    if cloned.is_null() {
-        return Zval::Bool(false);
     }
     let Some(d) = docref_of(&o) else {
         return Zval::Bool(false);
     };
-    create_object_in(vm, cloned, d)
+    // `php_dom_adopt_node`: move the node in place and transfer the wrapper's
+    // document reference, so the original object now belongs to this document.
+    if d.modern.get() {
+        unsafe {
+            ffi::xmlUnlinkNode(srcnode);
+            ffi::xmlSetTreeDoc(srcnode, docp);
+            ffi::php_dom_shim_reconcile_ns(docp, srcnode);
+        }
+    } else {
+        let ret = unsafe {
+            ffi::xmlDOMWrapAdoptNode(
+                std::ptr::null_mut(),
+                cur,
+                srcnode,
+                docp,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ret != 0 {
+            return Zval::Bool(false);
+        }
+    }
+    src.native(|nd: &mut NodeData| nd.doc = d);
+    Zval::Obj(src)
 }
 
 pub fn doc_register_node_class(vm: &mut Vm, a: &mut [Zval]) -> Zval {
