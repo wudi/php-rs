@@ -286,6 +286,9 @@ enum Table {
     /// `php_info_print_table_header(1, ...)` with no row after it (the
     /// mbstring licence banner)
     Header(String),
+    /// `php_info_print_box_start(0)` … `php_info_print_box_end()` (Phar's
+    /// credit box)
+    Box(Vec<&'static str>),
 }
 
 /// One `PHP_MINFO_FUNCTION`'s output: its tables, in the order the C function
@@ -517,6 +520,29 @@ auth_plugin_sha256_password"
             ["API Extensions", "mysqli,pdo_mysql"]
         ]
     );
+    // PHP_MINFO_FUNCTION(phar): the rows, then the credit box, then its INI
+    // entries. The reference build has zlib, bz2 and native OpenSSL, so the
+    // "disabled (install ...)" arms are not reachable here.
+    v.push(Section {
+        module: "Phar",
+        tables: vec![
+            Table::Rows(vec![
+                row(&["Phar: PHP Archive support", "enabled"]),
+                row(&["Phar API version", super::phar::API_VERSION]),
+                row(&["Phar-based phar archives", "enabled"]),
+                row(&["Tar-based phar archives", "enabled"]),
+                row(&["ZIP-based phar archives", "enabled"]),
+                row(&["gzip compression", "enabled"]),
+                row(&["bzip2 compression", "enabled"]),
+                row(&["Native OpenSSL support", "enabled"]),
+            ]),
+            Table::Box(vec![
+                "Phar based on pear/PHP_Archive, original concept by Davey Shafik.",
+                "Phar fully realized by Gregory Beaver and Marcus Boerger.",
+                "Portions of tar implementation Copyright (c) 2003-2009 Tim Kientzle.",
+            ]),
+        ],
+    });
     section!("posix", [["POSIX support", "enabled"]]);
     // ext/random has no info_func but a version, so php_info_print_module
     // prints the Version row and then its (empty) INI table
@@ -1196,6 +1222,19 @@ fn print_modules(p: &mut Printer) {
             p.put("</a></h2>\n");
         }
         for table in &s.tables {
+            // `box_start` has its own `table_start` (info.c), so it must not
+            // be wrapped in one
+            if let Table::Box(lines) = table {
+                p.box_start(false);
+                for (i, line) in lines.iter().enumerate() {
+                    if i > 0 {
+                        p.put(if p.text { "\n" } else { "<br />" });
+                    }
+                    p.put(line);
+                }
+                p.box_end();
+                continue;
+            }
             p.table_start();
             match table {
                 Table::Rows(rows) => {
@@ -1204,6 +1243,7 @@ fn print_modules(p: &mut Printer) {
                     }
                 }
                 Table::Header(h) => p.header(&[h]),
+                Table::Box(_) => unreachable!(),
             }
             p.table_end();
         }
