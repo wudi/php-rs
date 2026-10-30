@@ -152,6 +152,7 @@ xmlNodePtr php_dom_shim_attr_parent(const xmlAttr *a) { return a ? a->parent : N
 int php_dom_shim_attr_atype(const xmlAttr *a) { return a ? (int) a->atype : 0; }
 
 /* `dom_compare_value` (ext/dom/attr.c): the attribute's value equals `value`. */
+xmlChar *php_dom_shim_attr_value(const xmlAttr *attr, int *should_free);
 int php_dom_shim_attr_value_eq(const xmlAttr *a, const xmlChar *value)
 {
 	int should_free = 0;

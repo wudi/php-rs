@@ -1450,7 +1450,8 @@ pub fn doc_get_element_by_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         if node_type(node) == XML_ELEMENT_NODE {
             let mut attr = unsafe { ffi::php_dom_shim_node_properties(node) } as *mut ffi::xmlAttr;
             while !attr.is_null() {
-                if unsafe { ffi::php_dom_shim_attr_atype(attr) } == XML_ATTRIBUTE_ID
+                // `XML_ATTRIBUTE_ID` (2) is libxml2's "this attribute is the id"
+                if unsafe { ffi::php_dom_shim_attr_atype(attr) } == 2
                     && unsafe { ffi::php_dom_shim_attr_value_eq(attr, c.as_ptr()) } != 0
                 {
                     return create_related_opt(vm, node, &o);

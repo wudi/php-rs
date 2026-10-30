@@ -936,6 +936,7 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
         let crate::array::Key::Int(i) = index else {
             return Some(Zval::Null);
         };
+        // a W fetch hands back a reference: the item itself, not a copy
         return Some(super::dom::nodelist::list_item(vm, o, i));
     }
     if let Some(v) = super::pdo::dim_read(vm, o, d, is) {
@@ -985,6 +986,18 @@ pub fn dim_write_fetch_hook(
     // sxe_dimension_read in a write context
     if let Some(v) = super::simplexml::properties::dim_write_fetch(vm, o, d, mode) {
         return Some(v);
+    }
+    // `$list[0]->textContent = ...`: a write fetch must not reach the
+    // "Cannot use object of type DOMNodeList as array" error
+    if super::dom::nodelist::is_list(o) {
+        let Some(d) = d else {
+            vm.plain_error("Cannot append to DOMNodeList");
+            return Some(Zval::Undef);
+        };
+        let Some(crate::array::Key::Int(i)) = crate::vm::ops::zval_to_key_silent(d) else {
+            return Some(Zval::Null);
+        };
+        return Some(super::dom::nodelist::list_item(vm, o, i));
     }
     if super::classobj::is_weakmap(o) {
         // W/RW keeps a reference into the table (`$map[$k][] = ...`)
