@@ -2301,7 +2301,8 @@ fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 fn rprop_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     get_prop(&this(vm)).map_or_else(empty, |p| {
-        let file = crate::class::class_by_id(p.ce).filename.clone();
+        let ce = crate::class::class_by_id(p.ce);
+        let file = ce.filename.clone();
         attrs(
             vm,
             args,
