@@ -1192,16 +1192,19 @@ fn array_fill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     // `zend_hash_init(zend_hash_check_size)`: a table over HT_MAX_SIZE aborts
     // before a single bucket is allocated (zend_hash.c:123)
-    let size = if start >= 0 && start < n {
-        start + n
-    } else {
-        n
-    };
+    let packed = start >= 0 && start < n;
+    let size = if packed { start + n } else { n };
     if size as u64 > HT_MAX_SIZE {
         vm.error(
             crate::vm::E::ERROR,
             format!("Possible integer overflow in memory allocation ({size} * 32 + 32)"),
         );
+        return Zval::Null;
+    }
+    // `array_finit_size_packed`/`_mixed` request the whole bucket array before
+    // storing anything (zend_hash.c:152/179), so a limit smaller than that one
+    // request aborts on entry instead of after millions of inserts.
+    if crate::mem::demand(table_request(size as u64, packed)) {
         return Zval::Null;
     }
     let v = arg(args, 2);
@@ -1240,6 +1243,15 @@ fn array_pad(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Arr(a);
     }
     let pad = (size.abs() - n) as usize;
+    // array.c:4895 `array_init_size(return_value, pad_size_abs)`. A negative
+    // size pads first, and a next-index insert turns the fresh table packed;
+    // a positive one copies the input first, so a mixed input stays mixed.
+    if crate::mem::demand(table_request(
+        size.unsigned_abs(),
+        size < 0 || a.is_packed(),
+    )) {
+        return Zval::Null;
+    }
     let mut out = ZArray::new();
     if size < 0 {
         for _ in 0..pad {
@@ -2121,6 +2133,22 @@ fn array_uintersect_uassoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// `HT_MAX_SIZE` on a 64-bit build (zend_types.h:470).
 const HT_MAX_SIZE: u64 = 0x4000_0000;
 
+/// `HT_MIN_SIZE` (zend_types.h:453).
+const HT_MIN_SIZE: u64 = 8;
+
+/// The byte request `zend_hash_real_finit_packed/_mixed` makes for a table of
+/// `n` elements: the size is rounded up to a power of two, then packed tables
+/// take `nTableSize` zvals plus a 8-byte `HT_MIN_MASK` hash slot array, mixed
+/// ones take `nTableSize` 32-byte `Bucket`s plus `nTableSize` hash slots.
+fn table_request(n: u64, packed: bool) -> usize {
+    let entries = n.max(HT_MIN_SIZE).next_power_of_two();
+    if packed {
+        (entries * 16 + 8) as usize
+    } else {
+        (entries * 40) as usize
+    }
+}
+
 const RANGE_LONG: u8 = 4;
 const RANGE_DOUBLE: u8 = 5;
 const RANGE_STRING: u8 = 6;
@@ -2374,6 +2402,10 @@ fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
         let size = (calc + 0.5).floor() as i64;
+        // `array_init_size` + `zend_hash_real_finit_packed` pre-size the table
+        if crate::mem::demand(table_request(size as u64, true)) {
+            return Zval::Null;
+        }
         for i in 0..size {
             let element = if slower {
                 a - i as f64 * step_double
@@ -2425,6 +2457,10 @@ fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             vm.value_error(format!(
                 "The supplied range exceeds the maximum array size by {excess} elements: start={lo}, end={hi}, step={step}. Calculated size: {calc}. Maximum size: {HT_MAX_SIZE}."
             ));
+            return Zval::Null;
+        }
+        // `array_init_size` + `zend_hash_real_finit_packed` pre-size the table
+        if crate::mem::demand(table_request(calc + 1, true)) {
             return Zval::Null;
         }
         for i in 0..=calc {

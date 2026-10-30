@@ -347,6 +347,13 @@ unsafe extern "C" {
     icu!(udat_toPattern(fmt: *const UDateFormat, localized: UBool, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
     icu_v!(udat_applyPattern(format: *mut UDateFormat, localized: UBool, pattern: *const UChar, patternLength: i32));
 
+    // ---- udatpg (udatpg.h) ----
+    icu!(udatpg_open(locale: *const c_char, status: *mut UErrorCode) -> *mut UDateTimePatternGenerator);
+    icu_v!(udatpg_close(dtpg: *mut UDateTimePatternGenerator));
+    icu!(udatpg_clone(dtpg: *const UDateTimePatternGenerator, status: *mut UErrorCode) -> *mut UDateTimePatternGenerator);
+    icu!(udatpg_getBestPattern(dtpg: *mut UDateTimePatternGenerator, skeleton: *const UChar, length: i32, bestPattern: *mut UChar, capacity: i32, status: *mut UErrorCode) -> i32);
+    icu!(udatpg_getSkeleton(dtpg: *mut UDateTimePatternGenerator, pattern: *const UChar, length: i32, skeleton: *mut UChar, capacity: i32, status: *mut UErrorCode) -> i32);
+
     // ---- ucal (ucal.h) ----
     icu!(ucal_clone(cal: *const UCalendar, status: *mut UErrorCode) -> *mut UCalendar);
     icu_v!(ucal_close(cal: *mut UCalendar));

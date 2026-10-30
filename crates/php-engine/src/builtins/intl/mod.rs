@@ -210,6 +210,7 @@ pub mod calendar;
 pub mod classes;
 pub mod collator;
 pub mod dateformat;
+pub mod datepatterngenerator;
 pub mod formatter;
 pub mod grapheme;
 pub mod idn;

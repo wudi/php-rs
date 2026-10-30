@@ -26,6 +26,7 @@ pub static CLASSES: &[&BuiltinClass] = &[
     &super::uchar::INTL_CHAR,
     &super::formatter::NUMBER_FORMATTER,
     &super::dateformat::DATE_FORMATTER,
+    &super::datepatterngenerator::DATE_PATTERN_GENERATOR,
     &super::timezone::TIMEZONE,
     &super::spoofchecker::SPOOFCHECKER,
     &super::listformatter::LIST_FORMATTER,

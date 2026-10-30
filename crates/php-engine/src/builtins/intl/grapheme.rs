@@ -1066,11 +1066,19 @@ fn levenshtein(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
     };
+    // `ZEND_HAS_OOM()`: the conversion's allocation tripped memory_limit, and
+    // the O(n^2) loop below would run to completion before the VM noticed.
+    if crate::mem::overflow_pending() {
+        return Zval::Null;
+    }
     let Some(u2) = utf16_of(&s2) else {
         super::set_error_code(vm, 0);
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
     };
+    if crate::mem::overflow_pending() {
+        return Zval::Null;
+    }
     let Some(bi1) = get_bi() else {
         return Zval::Bool(false);
     };
