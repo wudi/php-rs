@@ -90,6 +90,56 @@ pub type xmlXPathContextPtr = *mut xmlXPathContext;
 
 pub type xmlHashTablePtr = *mut c_void;
 
+#[repr(C)]
+pub struct xmlTextReader {
+    _p: [u8; 0],
+}
+pub type xmlTextReaderPtr = *mut xmlTextReader;
+
+#[repr(C)]
+pub struct xmlTextWriter {
+    _p: [u8; 0],
+}
+pub type xmlTextWriterPtr = *mut xmlTextWriter;
+
+#[repr(C)]
+pub struct xmlRelaxNG {
+    _p: [u8; 0],
+}
+pub type xmlRelaxNGPtr = *mut xmlRelaxNG;
+
+#[repr(C)]
+pub struct xmlRelaxNGParserCtxt {
+    _p: [u8; 0],
+}
+pub type xmlRelaxNGParserCtxtPtr = *mut xmlRelaxNGParserCtxt;
+
+#[repr(C)]
+pub struct xmlParserInputBuffer {
+    _p: [u8; 0],
+}
+pub type xmlParserInputBufferPtr = *mut xmlParserInputBuffer;
+
+#[repr(C)]
+pub struct xmlOutputBuffer {
+    _p: [u8; 0],
+}
+pub type xmlOutputBufferPtr = *mut xmlOutputBuffer;
+
+#[repr(C)]
+pub struct xmlURI {
+    _p: [u8; 0],
+}
+pub type xmlURIPtr = *mut xmlURI;
+
+pub type xmlInputReadCallback = unsafe extern "C" fn(*mut c_void, *mut c_char, c_int) -> c_int;
+pub type xmlInputCloseCallback = unsafe extern "C" fn(*mut c_void) -> c_int;
+pub type xmlOutputWriteCallback = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int;
+pub type xmlOutputCloseCallback = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+/// `xmlCharEncoding`
+pub const XML_CHAR_ENCODING_NONE: c_int = 0;
+
 /// `xmlXPathObjectType`
 pub const XPATH_UNDEFINED: c_int = 0;
 pub const XPATH_NODESET: c_int = 1;
@@ -191,12 +241,22 @@ unsafe extern "C" {
     pub fn xmlUnsetProp(node: xmlNodePtr, name: *const xmlChar) -> c_int;
     pub fn xmlUnsetNsProp(node: xmlNodePtr, ns: xmlNsPtr, name: *const xmlChar) -> c_int;
     pub fn xmlAddChild(parent: xmlNodePtr, cur: xmlNodePtr) -> xmlNodePtr;
+    pub fn xmlSetTreeDoc(cur: xmlNodePtr, doc: xmlDocPtr);
     pub fn xmlAddChildList(parent: xmlNodePtr, cur: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlAddSibling(cur: xmlNodePtr, elem: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlAddNextSibling(cur: xmlNodePtr, elem: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlAddPrevSibling(cur: xmlNodePtr, elem: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlUnlinkNode(cur: xmlNodePtr);
+    pub fn xmlDOMWrapAdoptNode(
+        ctxt: *mut c_void,
+        source_doc: xmlDocPtr,
+        node: xmlNodePtr,
+        dest_doc: xmlDocPtr,
+        dest_parent: xmlNodePtr,
+        options: c_int,
+    ) -> c_int;
     pub fn xmlFreeNode(cur: xmlNodePtr);
+    pub fn xmlFreeProp(cur: xmlAttrPtr);
     pub fn xmlFreeNodeList(cur: xmlNodePtr);
     pub fn xmlReplaceNode(old: xmlNodePtr, cur: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlDocSetRootElement(doc: xmlDocPtr, root: xmlNodePtr) -> xmlNodePtr;
@@ -330,6 +390,225 @@ unsafe extern "C" {
         options: c_int,
     ) -> xmlDocPtr;
 
+    // ---- xmlreader ----
+    pub fn xmlReaderForFile(
+        filename: *const c_char,
+        encoding: *const c_char,
+        options: c_int,
+    ) -> xmlTextReaderPtr;
+    pub fn xmlNewTextReader(input: xmlParserInputBufferPtr, uri: *const c_char)
+    -> xmlTextReaderPtr;
+    pub fn xmlTextReaderSetup(
+        reader: xmlTextReaderPtr,
+        input: xmlParserInputBufferPtr,
+        url: *const c_char,
+        encoding: *const c_char,
+        options: c_int,
+    ) -> c_int;
+    pub fn xmlTextReaderRead(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderNext(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderNodeType(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderConstName(reader: xmlTextReaderPtr) -> *const xmlChar;
+    pub fn xmlTextReaderConstLocalName(reader: xmlTextReaderPtr) -> *const xmlChar;
+    pub fn xmlTextReaderConstValue(reader: xmlTextReaderPtr) -> *const xmlChar;
+    pub fn xmlTextReaderConstBaseUri(reader: xmlTextReaderPtr) -> *const xmlChar;
+    pub fn xmlTextReaderConstNamespaceUri(reader: xmlTextReaderPtr) -> *const xmlChar;
+    pub fn xmlTextReaderConstPrefix(reader: xmlTextReaderPtr) -> *const xmlChar;
+    pub fn xmlTextReaderConstXmlLang(reader: xmlTextReaderPtr) -> *const xmlChar;
+    pub fn xmlTextReaderAttributeCount(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderHasAttributes(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderHasValue(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderIsDefault(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderIsEmptyElement(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderDepth(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderIsValid(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderGetAttribute(
+        reader: xmlTextReaderPtr,
+        name: *const xmlChar,
+    ) -> *mut xmlChar;
+    pub fn xmlTextReaderGetAttributeNo(reader: xmlTextReaderPtr, no: c_int) -> *mut xmlChar;
+    pub fn xmlTextReaderGetAttributeNs(
+        reader: xmlTextReaderPtr,
+        local_name: *const xmlChar,
+        namespace_uri: *const xmlChar,
+    ) -> *mut xmlChar;
+    pub fn xmlTextReaderMoveToAttribute(reader: xmlTextReaderPtr, name: *const xmlChar) -> c_int;
+    pub fn xmlTextReaderMoveToAttributeNo(reader: xmlTextReaderPtr, no: c_int) -> c_int;
+    pub fn xmlTextReaderMoveToAttributeNs(
+        reader: xmlTextReaderPtr,
+        local_name: *const xmlChar,
+        namespace_uri: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextReaderMoveToElement(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderMoveToFirstAttribute(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderMoveToNextAttribute(reader: xmlTextReaderPtr) -> c_int;
+    pub fn xmlTextReaderLookupNamespace(
+        reader: xmlTextReaderPtr,
+        prefix: *const xmlChar,
+    ) -> *mut xmlChar;
+    pub fn xmlTextReaderGetParserProp(reader: xmlTextReaderPtr, prop: c_int) -> c_int;
+    pub fn xmlTextReaderSetParserProp(reader: xmlTextReaderPtr, prop: c_int, value: c_int)
+    -> c_int;
+    pub fn xmlTextReaderReadInnerXml(reader: xmlTextReaderPtr) -> *mut xmlChar;
+    pub fn xmlTextReaderReadOuterXml(reader: xmlTextReaderPtr) -> *mut xmlChar;
+    pub fn xmlTextReaderReadString(reader: xmlTextReaderPtr) -> *mut xmlChar;
+    pub fn xmlTextReaderExpand(reader: xmlTextReaderPtr) -> xmlNodePtr;
+    pub fn xmlTextReaderSchemaValidate(reader: xmlTextReaderPtr, xsd: *const c_char) -> c_int;
+    pub fn xmlReaderForIO(
+        ioread: Option<xmlInputReadCallback>,
+        ioclose: Option<xmlInputCloseCallback>,
+        ioctx: *mut c_void,
+        url: *const c_char,
+        encoding: *const c_char,
+        options: c_int,
+    ) -> xmlTextReaderPtr;
+    pub fn xmlFreeTextReader(reader: xmlTextReaderPtr);
+    pub fn xmlParserInputBufferCreateMem(
+        mem: *const c_char,
+        size: c_int,
+        enc: c_int,
+    ) -> xmlParserInputBufferPtr;
+    pub fn xmlFreeParserInputBuffer(input: xmlParserInputBufferPtr);
+
+    // ---- relaxng ----
+    pub fn xmlRelaxNGNewParserCtxt(url: *const c_char) -> xmlRelaxNGParserCtxtPtr;
+    pub fn xmlRelaxNGNewMemParserCtxt(
+        buffer: *const c_char,
+        size: c_int,
+    ) -> xmlRelaxNGParserCtxtPtr;
+    pub fn xmlRelaxNGParse(ctxt: xmlRelaxNGParserCtxtPtr) -> xmlRelaxNGPtr;
+    pub fn xmlRelaxNGFreeParserCtxt(ctxt: xmlRelaxNGParserCtxtPtr);
+    pub fn xmlRelaxNGFree(schema: xmlRelaxNGPtr);
+    pub fn xmlTextReaderRelaxNGSetSchema(reader: xmlTextReaderPtr, schema: xmlRelaxNGPtr) -> c_int;
+
+    // ---- xmlwriter ----
+    pub fn xmlNewTextWriter(out: xmlOutputBufferPtr) -> xmlTextWriterPtr;
+    pub fn xmlNewTextWriterMemory(buf: xmlBufferPtr, compression: c_int) -> xmlTextWriterPtr;
+    pub fn xmlNewTextWriterFilename(uri: *const c_char, compression: c_int) -> xmlTextWriterPtr;
+    pub fn xmlTextWriterFlush(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlFreeTextWriter(writer: xmlTextWriterPtr);
+    pub fn xmlTextWriterSetIndent(writer: xmlTextWriterPtr, indent: c_int) -> c_int;
+    pub fn xmlTextWriterSetIndentString(writer: xmlTextWriterPtr, s: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterStartDocument(
+        writer: xmlTextWriterPtr,
+        version: *const c_char,
+        encoding: *const c_char,
+        standalone: *const c_char,
+    ) -> c_int;
+    pub fn xmlTextWriterEndDocument(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterStartComment(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterEndComment(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterWriteComment(writer: xmlTextWriterPtr, content: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterStartAttribute(writer: xmlTextWriterPtr, name: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterStartAttributeNS(
+        writer: xmlTextWriterPtr,
+        prefix: *const xmlChar,
+        name: *const xmlChar,
+        namespace_uri: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterEndAttribute(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterWriteAttribute(
+        writer: xmlTextWriterPtr,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterWriteAttributeNS(
+        writer: xmlTextWriterPtr,
+        prefix: *const xmlChar,
+        name: *const xmlChar,
+        namespace_uri: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartElement(writer: xmlTextWriterPtr, name: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterStartElementNS(
+        writer: xmlTextWriterPtr,
+        prefix: *const xmlChar,
+        name: *const xmlChar,
+        namespace_uri: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterEndElement(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterFullEndElement(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterWriteElement(
+        writer: xmlTextWriterPtr,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterWriteElementNS(
+        writer: xmlTextWriterPtr,
+        prefix: *const xmlChar,
+        name: *const xmlChar,
+        namespace_uri: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartPI(writer: xmlTextWriterPtr, target: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterEndPI(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterWritePI(
+        writer: xmlTextWriterPtr,
+        target: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartCDATA(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterEndCDATA(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterWriteCDATA(writer: xmlTextWriterPtr, content: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterWriteRaw(writer: xmlTextWriterPtr, content: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterWriteString(writer: xmlTextWriterPtr, content: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterStartDTD(
+        writer: xmlTextWriterPtr,
+        name: *const xmlChar,
+        pubid: *const xmlChar,
+        sysid: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterEndDTD(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterWriteDTD(
+        writer: xmlTextWriterPtr,
+        name: *const xmlChar,
+        pubid: *const xmlChar,
+        sysid: *const xmlChar,
+        subset: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartDTDElement(writer: xmlTextWriterPtr, name: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterEndDTDElement(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterWriteDTDElement(
+        writer: xmlTextWriterPtr,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartDTDAttlist(writer: xmlTextWriterPtr, name: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterEndDTDAttlist(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterWriteDTDAttlist(
+        writer: xmlTextWriterPtr,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartDTDEntity(
+        writer: xmlTextWriterPtr,
+        pe: c_int,
+        name: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterEndDTDEntity(writer: xmlTextWriterPtr) -> c_int;
+    pub fn xmlTextWriterWriteDTDEntity(
+        writer: xmlTextWriterPtr,
+        pe: c_int,
+        name: *const xmlChar,
+        pubid: *const xmlChar,
+        sysid: *const xmlChar,
+        ndataid: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+
+    // ---- output buffers / uri ----
+    pub fn xmlOutputBufferCreateIO(
+        iowrite: Option<xmlOutputWriteCallback>,
+        ioclose: Option<xmlOutputCloseCallback>,
+        ioctx: *mut c_void,
+        encoder: *mut c_void,
+    ) -> xmlOutputBufferPtr;
+    pub fn xmlOutputBufferClose(out: xmlOutputBufferPtr) -> c_int;
+    pub fn xmlCreateURI() -> xmlURIPtr;
+    pub fn xmlParseURIReference(uri: xmlURIPtr, s: *const c_char) -> c_int;
+    pub fn xmlFreeURI(uri: xmlURIPtr);
+    pub fn xmlURIEscapeStr(s: *const xmlChar, list: *const xmlChar) -> *mut xmlChar;
+
     // ---- xpath ----
     pub fn xmlXPathNewContext(doc: xmlDocPtr) -> xmlXPathContextPtr;
     pub fn xmlXPathFreeContext(ctxt: xmlXPathContextPtr);
@@ -353,6 +632,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_node_last(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_node_parent(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_node_next(n: *const xmlNode) -> xmlNodePtr;
+    pub fn php_dom_shim_reconcile_docless(node: xmlNodePtr);
     pub fn php_dom_shim_node_prev(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_node_doc(n: *const xmlNode) -> xmlDocPtr;
     pub fn php_dom_shim_node_content(n: *const xmlNode) -> *mut xmlChar;
@@ -425,6 +705,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_sanitize_parse_ctxt(ctxt: xmlParserCtxtPtr);
     pub fn php_dom_shim_ctxt_set_directory(ctxt: xmlParserCtxtPtr, dir: *const c_char);
     pub fn php_dom_shim_ctxt_directory(ctxt: xmlParserCtxtPtr) -> *const c_char;
+    pub fn php_dom_shim_doc_inherit_url(doc: xmlDocPtr, ctxt: xmlParserCtxtPtr);
     pub fn php_dom_shim_ctxt_set_filename(ctxt: xmlParserCtxtPtr, filename: *const c_char);
     pub fn php_dom_shim_ctxt_line(ctxt: xmlParserCtxtPtr) -> c_int;
     pub fn php_dom_shim_ctxt_col(ctxt: xmlParserCtxtPtr) -> c_int;
@@ -521,6 +802,10 @@ unsafe extern "C" {
     ) -> *mut c_char;
     pub fn php_dom_shim_valid_file_path(source: *const c_char) -> *mut c_char;
     pub fn php_dom_shim_getcwd() -> *mut c_char;
+    /// `xmlParseURIReference` says whether `source` names a URL scheme.
+    pub fn php_xmlrw_uri_has_scheme(source: *const c_char) -> c_int;
+    /// Silence libxml's generic error output (XMLWriter's I/O errors).
+    pub fn php_xmlrw_quiet_errors(quiet: c_int);
     pub fn php_dom_shim_xpath_set_namespaces(
         ctxt: xmlXPathContextPtr,
         ns: *mut xmlNsPtr,

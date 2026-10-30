@@ -180,17 +180,39 @@ void php_dom_shim_sanitize_parse_ctxt(xmlParserCtxtPtr ctxt)
 	ctxt->options = 0;
 }
 
+/* dom_document_parser: a memory parse's base directory keeps its trailing
+ * slash, so libxslt reports `file <dir>/ line N`. */
 void php_dom_shim_ctxt_set_directory(xmlParserCtxtPtr ctxt, const char *dir)
 {
+	size_t n = strlen(dir);
+	char *with_slash = xmlMalloc(n + 2);
+	if (with_slash == NULL) {
+		return;
+	}
+	memcpy(with_slash, dir, n);
+	if (n == 0 || dir[n - 1] != '/') {
+		with_slash[n++] = '/';
+	}
+	with_slash[n] = '\0';
 	if (ctxt->directory != NULL) {
 		xmlFree((char *) ctxt->directory);
 	}
-	ctxt->directory = (char *) xmlCanonicPath((const xmlChar *) dir);
+	ctxt->directory = (char *) xmlCanonicPath((const xmlChar *) with_slash);
+	xmlFree(with_slash);
 }
 
 const char *php_dom_shim_ctxt_directory(const xmlParserCtxtPtr ctxt)
 {
 	return ctxt ? ctxt->directory : NULL;
+}
+
+/* dom_document_parser: a memory-parsed document takes the parser's
+ * directory as its base URI, which is what libxslt reports as the file. */
+void php_dom_shim_doc_inherit_url(xmlDocPtr doc, const xmlParserCtxtPtr ctxt)
+{
+	if (doc != NULL && doc->URL == NULL && ctxt != NULL && ctxt->directory != NULL) {
+		doc->URL = xmlStrdup((const xmlChar *) ctxt->directory);
+	}
 }
 
 void php_dom_shim_ctxt_set_filename(xmlParserCtxtPtr ctxt, const char *filename)
@@ -392,6 +414,25 @@ void php_dom_shim_clear_global_error_handler(void)
 {
 	php_dom_shim_global_state = NULL;
 	xmlSetGenericErrorFunc(NULL, NULL);
+}
+
+static void php_xmlrw_quiet(void *ctx, const char *msg, ...)
+{
+	(void) ctx;
+	(void) msg;
+}
+
+/* ext/xmlwriter writes through `xmlOutputBufferCreateIO`; libxml 2.14+ reports
+ * a failed write callback through the generic error handler ("I/O error :
+ * flush error"), which the reference build's libxml 2.9 does not do. Silence
+ * it for the duration of one writer call. */
+void php_xmlrw_quiet_errors(int quiet)
+{
+	if (quiet) {
+		xmlSetGenericErrorFunc(NULL, php_xmlrw_quiet);
+	} else {
+		xmlSetGenericErrorFunc(NULL, php_dom_shim_global_state != NULL ? php_dom_shim_global_error : NULL);
+	}
 }
 
 /* Push a parse context's error state on the stack; pop with
@@ -747,6 +788,28 @@ char *php_dom_shim_valid_file_path(const char *source)
 
 	xmlFreeURI(uri);
 	return file_dest;
+}
+
+/* `uri->scheme != NULL` after parsing `source` as ext/xmlreader and
+ * ext/xmlwriter do before resolving a path. */
+int php_xmlrw_uri_has_scheme(const char *source)
+{
+	xmlURI *uri;
+	xmlChar *escsource;
+	int has_scheme;
+
+	uri = xmlCreateURI();
+	if (uri == NULL) {
+		return 0;
+	}
+	escsource = xmlURIEscapeStr(BAD_CAST source, BAD_CAST ":");
+	if (escsource != NULL) {
+		xmlParseURIReference(uri, (char *) escsource);
+		xmlFree(escsource);
+	}
+	has_scheme = uri->scheme != NULL;
+	xmlFreeURI(uri);
+	return has_scheme;
 }
 
 /* `VCWD_GETCWD` for the memory-parser's base directory. */
@@ -1148,4 +1211,29 @@ void php_dom_shim_xpath_set_namespaces(xmlXPathContextPtr ctxt, xmlNsPtr *ns, in
 int php_dom_shim_dump_doc_to_file(const char *filename, xmlDocPtr doc, int format, const char *encoding)
 {
 	return (int) xmlSaveFormatFileEnc(filename, doc, encoding, format);
+}
+
+/* `php_libxml_node_free_list`'s doc-less child arm (ext/libxml/libxml.c): the
+ * node survives through a userland wrapper, so it is unlinked from the parent
+ * and its namespaces are re-declared on itself before the parent is freed.
+ * libxml2 < 2.13 needs the dummy document because xmlReconciliateNs() creates
+ * the declarations through the document; the resulting oldNs are moved to
+ * the node's own nsDef. */
+void php_dom_shim_reconcile_docless(xmlNodePtr node)
+{
+	xmlDoc dummy;
+
+	memset(&dummy, 0, sizeof(dummy));
+	dummy.type = XML_DOCUMENT_NODE;
+	node->doc = &dummy;
+	xmlReconciliateNs(&dummy, node);
+	node->doc = NULL;
+	if (dummy.oldNs != NULL) {
+		xmlNsPtr last = dummy.oldNs;
+		while (last->next != NULL) {
+			last = last->next;
+		}
+		last->next = node->nsDef;
+		node->nsDef = dummy.oldNs;
+	}
 }

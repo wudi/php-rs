@@ -109,6 +109,12 @@ impl DocRef {
     pub fn bump(&self) {
         self.modification_nr.set(self.modification_nr.get() + 1);
     }
+    /// `php_libxml_node_object->document->ptr = NULL`: the document now belongs
+    /// to someone else (libxslt, after `importStylesheet()`), so this reference
+    /// must not free it.
+    pub fn detach(&self) {
+        self.doc.set(std::ptr::null_mut());
+    }
 }
 
 impl Drop for DocRef {
@@ -156,6 +162,73 @@ pub struct NodeData {
     pub doc: Rc<DocRef>,
     /// which `dom_prop_handlers` table the object answers from
     pub kind: NodeKind,
+}
+
+impl Drop for NodeData {
+    fn drop(&mut self) {
+        let n = self.node.get();
+        // A document owns its tree (`DocRef::drop`); only a document-less copy
+        // (XMLReader::expand() without a base node) is owned by its wrapper.
+        if n.is_null()
+            || unsafe { ffi::php_dom_shim_node_type(n) } == XML_NAMESPACE_DECL
+            || !unsafe { ffi::php_dom_shim_node_doc(n) }.is_null()
+        {
+            return;
+        }
+        unsafe {
+            if ffi::php_dom_shim_node_parent(n).is_null() {
+                free_docless_list(ffi::php_dom_shim_node_children(n));
+                if ffi::php_dom_shim_node_type(n) == XML_ELEMENT_NODE {
+                    free_docless_list(ffi::php_dom_shim_node_properties(n));
+                }
+                forget_object(n);
+                ffi::xmlFreeNode(n);
+            } else {
+                forget_object(n);
+            }
+        }
+    }
+}
+
+/// `php_libxml_node_free_list`: a child with a live wrapper is unlinked
+/// instead of freed, and its namespaces are re-declared on itself.
+unsafe fn free_docless_list(mut cur: *mut ffi::xmlNode) {
+    while !cur.is_null() {
+        unsafe {
+            let next = ffi::php_dom_shim_node_next(cur);
+            if cached_object(cur).is_some() {
+                ffi::xmlUnlinkNode(cur);
+                if ffi::php_dom_shim_node_type(cur) == XML_ELEMENT_NODE
+                    && ffi::php_dom_shim_node_doc(cur).is_null()
+                {
+                    ffi::php_dom_shim_reconcile_docless(cur);
+                }
+            } else {
+                match ffi::php_dom_shim_node_type(cur) {
+                    // entity references share their children with the decl
+                    XML_ENTITY_REF_NODE | XML_NOTATION_NODE => {}
+                    XML_ATTRIBUTE_NODE
+                    | XML_ATTRIBUTE_DECL
+                    | XML_DTD_NODE
+                    | XML_DOCUMENT_TYPE_NODE
+                    | XML_NAMESPACE_DECL
+                    | XML_TEXT_NODE => free_docless_list(ffi::php_dom_shim_node_children(cur)),
+                    _ => {
+                        free_docless_list(ffi::php_dom_shim_node_children(cur));
+                        free_docless_list(ffi::php_dom_shim_node_properties(cur));
+                    }
+                }
+                forget_object(cur);
+                ffi::xmlUnlinkNode(cur);
+                if ffi::php_dom_shim_node_type(cur) == XML_ATTRIBUTE_NODE {
+                    ffi::xmlFreeProp(cur as ffi::xmlAttrPtr);
+                } else {
+                    ffi::xmlFreeNode(cur);
+                }
+            }
+            cur = next;
+        }
+    }
 }
 
 /// The node class family a wrapper answers properties from; the C
@@ -396,6 +469,27 @@ pub fn node_of(o: &ZObj) -> Option<*mut ffi::xmlNode> {
 
 pub fn docref_of(o: &ZObj) -> Option<Rc<DocRef>> {
     o.native(|d: &mut NodeData| d.doc.clone())
+}
+
+/// `dom_set_document_ref_pointers`: a subtree moved in from outside a tree
+/// adopts the destination document, so the wrappers keep it alive after the
+/// wrapper they came from dies. (Attribute children are not walked: a wrapper
+/// on one only exists after it was reached through an owning element.)
+pub fn adopt_docref(node: *mut ffi::xmlNode, doc: &Rc<DocRef>) {
+    if node.is_null() {
+        return;
+    }
+    if let Some(o) = cached_object(node)
+        // only a wrapper that had no document adopts one
+        && docref_of(&o).is_some_and(|cur| cur.ptr().is_null())
+    {
+        o.native(|d: &mut NodeData| d.doc = doc.clone());
+    }
+    let mut c = node_children(node);
+    while !c.is_null() {
+        adopt_docref(c, doc);
+        c = node_next(c);
+    }
 }
 
 pub fn kind_of(o: &ZObj) -> NodeKind {

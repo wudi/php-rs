@@ -406,8 +406,19 @@ impl Vm {
                     o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
                 }
                 o.slot_flags.borrow_mut()[i] &= !(SLOT_UNSET | SLOT_REINIT);
-                let slot: *mut Zval = &mut o.props.borrow_mut()[i];
-                Some(self.assign_to_slot(slot, v))
+                // xsl_objects_write_property_with_validation: validate *after*
+                // the typed slot coerced the value, then put the old one back
+                let old = o.props.borrow()[i].clone();
+                // the guard must drop before write_property_rejected re-borrows
+                let r = {
+                    let mut props = o.props.borrow_mut();
+                    self.assign_to_slot(&mut props[i], v)
+                };
+                if crate::builtins::xsl::write_property_rejected(self, o, name, i) {
+                    o.props.borrow_mut()[i] = old;
+                    return None;
+                }
+                Some(r)
             }
             PropLookup::Dynamic => {
                 let exists = o

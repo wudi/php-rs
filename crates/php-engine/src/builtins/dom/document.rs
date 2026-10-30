@@ -175,8 +175,9 @@ pub fn parse_ex(
             &mut errors as *mut _ as *mut c_void,
             bare as std::os::raw::c_int,
         );
-        // the memory parser's base directory, as dom_document_parser sets it
-        if mode == LoadMode::String {
+        // the memory parser's base directory, as dom_document_parser sets it;
+        // SimpleXML calls xmlReadMemory directly (bare) and leaves it NULL
+        if mode == LoadMode::String && !bare {
             let cwd = ffi::php_dom_shim_getcwd();
             if !cwd.is_null() {
                 ffi::php_dom_shim_ctxt_set_directory(ctxt, cwd);
@@ -191,6 +192,8 @@ pub fn parse_ex(
     let mydoc = unsafe { ffi::php_dom_shim_ctxt_my_doc(ctxt) };
     unsafe { ffi::php_dom_shim_pop_errors(ctxt) };
     let ret = if well_formed || recover {
+        // a memory-parsed document's base URI is the parser directory
+        unsafe { ffi::php_dom_shim_doc_inherit_url(mydoc, ctxt) };
         Some(mydoc)
     } else {
         if !mydoc.is_null() {

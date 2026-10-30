@@ -375,20 +375,37 @@ pub fn register(vm: &mut Vm) {
         ("PHP_SHLIB_SUFFIX", "so"),
         ("PHP_SAPI", vm.sapi_name),
         ("PHP_BINARY", php_binary()),
-        ("DEFAULT_INCLUDE_PATH", ".:/usr/share/php"),
-        ("PEAR_INSTALL_DIR", "/usr/share/php"),
-        ("PEAR_EXTENSION_DIR", "/usr/lib/php/20250925"),
-        ("PHP_EXTENSION_DIR", "/usr/lib/php/20250925"),
-        ("PHP_PREFIX", "/usr"),
-        ("PHP_BINDIR", "/usr/bin"),
-        ("PHP_LIBDIR", "/usr/lib/php"),
-        ("PHP_DATADIR", "/usr/share/php"),
-        ("PHP_SYSCONFDIR", "/etc"),
-        ("PHP_LOCALSTATEDIR", "/var"),
-        ("PHP_CONFIG_FILE_PATH", "/etc/php/8.5/cli"),
-        ("PHP_CONFIG_FILE_SCAN_DIR", "/etc/php/8.5/cli/conf.d"),
-        ("PHP_MANDIR", "/usr/share/man"),
-        ("PHP_BUILD_DATE", "Sep 24 2026 14:40:52"),
+        // the install paths of the reference build; phpinfo's CONFIGURE_COMMAND
+        // records the same --prefix/--localstatedir/--sysconfdir/--with-pear
+        (
+            "DEFAULT_INCLUDE_PATH",
+            ".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+        ),
+        (
+            "PEAR_INSTALL_DIR",
+            "/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+        ),
+        (
+            "PEAR_EXTENSION_DIR",
+            "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925",
+        ),
+        (
+            "PHP_EXTENSION_DIR",
+            "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925",
+        ),
+        ("PHP_PREFIX", "/opt/homebrew/Cellar/php/8.5.11"),
+        ("PHP_BINDIR", "/opt/homebrew/Cellar/php/8.5.11/bin"),
+        ("PHP_LIBDIR", "/opt/homebrew/Cellar/php/8.5.11/lib/php"),
+        ("PHP_DATADIR", "/opt/homebrew/Cellar/php/8.5.11/share/php"),
+        ("PHP_SYSCONFDIR", "/opt/homebrew/etc/php/8.5"),
+        ("PHP_LOCALSTATEDIR", "/opt/homebrew/var"),
+        ("PHP_CONFIG_FILE_PATH", "/opt/homebrew/etc/php/8.5"),
+        (
+            "PHP_CONFIG_FILE_SCAN_DIR",
+            "/opt/homebrew/etc/php/8.5/conf.d",
+        ),
+        ("PHP_MANDIR", "/opt/homebrew/Cellar/php/8.5.11/share/man"),
+        ("PHP_BUILD_DATE", "Sep 22 2026 13:32:06"),
         // PCRE_* is live-queried from the linked pcre2 in pcre::register, which
         // runs after this table (constants are first-wins)
         ("ICONV_IMPL", "libiconv"),

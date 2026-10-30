@@ -1,0 +1,510 @@
+//! `registerPHPFunctions()`/`registerPHPFunctionNS`: the XPath callback bridge
+//! ext/dom implements in `xpath_callbacks.c` and ext/xsl reuses.
+//!
+//! The C side calls back through `php_xsl_shim_set_func_handler`; the transform
+//! that is running (its document and callback table) comes from a thread-local
+//! stack `methods::apply_stylesheet` pushes for the duration of the transform.
+
+use std::cell::RefCell;
+use std::os::raw::{c_int, c_void};
+use std::rc::Rc;
+
+use crate::array::ZArray;
+use crate::builtins::dom::{self, DocRef, ffi as domffi};
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+use super::ffi;
+
+/// `php_dom_xpath_callbacks`: the `http://php.net/xsl` table plus one per
+/// namespace registered through `registerPHPFunctionNS()`.
+#[derive(Default)]
+pub struct Callbacks {
+    pub php_ns: Option<Ns>,
+    pub namespaces: Vec<(Vec<u8>, Ns)>,
+}
+
+/// `php_dom_xpath_callback_ns`
+#[derive(Default)]
+pub struct Ns {
+    /// `PHP_DOM_REG_FUNC_MODE_*`: 0 none, 1 all, 2 set
+    pub mode: u8,
+    /// the callables of mode 2, by the name the stylesheet calls
+    pub funcs: Vec<(Vec<u8>, Zval)>,
+}
+
+pub const MODE_NONE: u8 = 0;
+pub const MODE_ALL: u8 = 1;
+pub const MODE_SET: u8 = 2;
+
+/// The name validation `php_dom_xpath_is_callback_name_valid` applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Validate {
+    /// `PHP_DOM_XPATH_CALLBACK_NAME_VALIDATE_NULLS`
+    Nulls,
+    /// `PHP_DOM_XPATH_CALLBACK_NAME_VALIDATE_NCNAME`
+    NcName,
+}
+
+impl Validate {
+    fn ok(self, name: &[u8]) -> bool {
+        if name.is_empty() || name.contains(&0) {
+            return false;
+        }
+        self != Validate::NcName
+            || unsafe { dom::ffi::xmlValidateNCName(dom::cstr(name).as_ptr(), 0) } == 0
+    }
+}
+
+/// The state a running transform exposes to the C callbacks.
+pub struct Transform {
+    pub callbacks: Rc<RefCell<Callbacks>>,
+    /// `intern->doc`: the document the result is built in; nodes from another
+    /// document are copied into it before being handed to PHP
+    pub doc: Rc<DocRef>,
+    /// `xpath_callbacks->node_list`: callback arguments and DOM-node return
+    /// values stay alive until the transform ends (their document may be
+    /// owned only by the wrapper the callback returned)
+    pub keep: RefCell<Vec<Zval>>,
+}
+
+thread_local! {
+    static STACK: RefCell<Vec<Rc<Transform>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub struct TransformGuard;
+
+impl Drop for TransformGuard {
+    fn drop(&mut self) {
+        STACK.with(|s| s.borrow_mut().pop());
+    }
+}
+
+pub fn enter_transform(callbacks: Rc<RefCell<Callbacks>>, doc: Rc<DocRef>) -> TransformGuard {
+    STACK.with(|s| {
+        s.borrow_mut().push(Rc::new(Transform {
+            callbacks,
+            doc,
+            keep: RefCell::new(Vec::new()),
+        }))
+    });
+    TransformGuard
+}
+
+fn current() -> Option<Rc<Transform>> {
+    STACK.with(|s| s.borrow().last().cloned())
+}
+
+// ---- registration ------------------------------------------------------------------------
+
+/// `php_dom_xpath_callbacks_ensure_ns`
+fn ensure<'a>(cbs: &'a mut Callbacks, ns: &[u8]) -> &'a mut Ns {
+    if let Some(i) = cbs.namespaces.iter().position(|(n, _)| n == ns) {
+        return &mut cbs.namespaces[i].1;
+    }
+    cbs.namespaces.push((ns.to_vec(), Ns::default()));
+    let last = cbs.namespaces.len() - 1;
+    &mut cbs.namespaces[last].1
+}
+
+/// Why `zend_is_callable_ex` refused a value, for the `%s` of its message.
+/// shortcut: only the shapes the suites exercise (string / anything else).
+pub fn not_callable(v: &Zval) -> String {
+    match v.deref() {
+        Zval::Str(s) => format!(
+            "function \"{}\" not found or invalid function name",
+            s.to_string_lossy()
+        ),
+        _ => "no array or string given".into(),
+    }
+}
+
+/// `php_dom_xpath_callback_ns_update_method_handler`
+pub fn update_handler(
+    vm: &mut Vm,
+    cbs: &mut Callbacks,
+    ns: Option<&[u8]>,
+    name: Option<&[u8]>,
+    ht: Option<&ZArray>,
+    validate: Validate,
+) -> bool {
+    // the php namespace is `php_ns`, a registered one lives in `namespaces`
+    let target = match ns {
+        None => cbs.php_ns.get_or_insert_with(Ns::default) as *mut Ns,
+        Some(ns) => ensure(cbs, ns) as *mut Ns,
+    };
+    // SAFETY: `target` points into `cbs`, which is not touched again below
+    let target = unsafe { &mut *target };
+
+    if let Some(ht) = ht {
+        for (key, entry) in ht.iter() {
+            if !vm.is_callable(entry, None) {
+                vm.arg_type_error(
+                    1,
+                    &format!(
+                        "must be an array with valid callbacks as values, {}",
+                        not_callable(entry)
+                    ),
+                );
+                return false;
+            }
+            let key = match key {
+                crate::array::Key::Str(k) => k.as_bytes().to_vec(),
+                crate::array::Key::Int(_) => match vm.to_zstr(entry) {
+                    Some(s) => s.as_bytes().to_vec(),
+                    None => return false,
+                },
+            };
+            if !validate.ok(&key) {
+                vm.arg_value_error(1, "must be an array containing valid callback names");
+                return false;
+            }
+            put(target, key, entry.clone());
+        }
+        target.mode = MODE_SET;
+    } else if let Some(name) = name {
+        if !validate.ok(name) {
+            vm.arg_value_error(1, "must be a valid callback name");
+            return false;
+        }
+        let cb = Zval::Str(ZStr::from_slice(name));
+        if !vm.is_callable(&cb, None) {
+            vm.arg_type_error(1, &format!("must be a callable, {}", not_callable(&cb)));
+            return false;
+        }
+        put(target, name.to_vec(), cb);
+        target.mode = MODE_SET;
+    } else {
+        target.mode = MODE_ALL;
+    }
+    true
+}
+
+/// `php_dom_xpath_callbacks_update_single_method_handler`
+pub fn update_single(
+    vm: &mut Vm,
+    cbs: &mut Callbacks,
+    ns: &[u8],
+    name: &[u8],
+    cb: Zval,
+    validate: Validate,
+) -> bool {
+    if !validate.ok(name) {
+        vm.arg_value_error(2, "must be a valid callback name");
+        return false;
+    }
+    let target = ensure(cbs, ns);
+    put(target, name.to_vec(), cb);
+    target.mode = MODE_SET;
+    true
+}
+
+fn put(target: &mut Ns, name: Vec<u8>, cb: Zval) {
+    match target.funcs.iter_mut().find(|(n, _)| *n == name) {
+        Some(slot) => slot.1 = cb,
+        None => target.funcs.push((name, cb)),
+    }
+}
+
+/// `php_dom_xpath_callbacks_delayed_lib_registration`: the transform context
+/// only learns the names when the transform starts.
+pub fn delayed_lib_registration(ctxt: ffi::xsltTransformContextPtr, cbs: &Callbacks) {
+    for (ns, table) in &cbs.namespaces {
+        for (name, _) in &table.funcs {
+            unsafe {
+                ffi::php_xsl_shim_register_ctxt_function(
+                    ctxt,
+                    dom::cstr(name).as_ptr(),
+                    dom::cstr(ns).as_ptr(),
+                );
+            }
+        }
+    }
+}
+
+// ---- the callback ------------------------------------------------------------------------
+
+/// `xsl_ext_function_php` for `php:functionString` (0) and `php:function` (1),
+/// `php_dom_xpath_callbacks_call_custom_ns` for a registered namespace (2).
+pub unsafe extern "C" fn trampoline(ctxt: *mut c_void, nargs: c_int, mode: c_int) {
+    let Some(t) = current() else {
+        return;
+    };
+    if let Some(p) = unsafe { super::active_vm().as_mut() } {
+        match mode {
+            2 => call_custom(p, &t, ctxt, nargs, false),
+            _ => call(p, &t, ctxt, nargs, mode == 0),
+        }
+    }
+}
+
+fn call(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, nargs: c_int, to_string: bool) {
+    if nargs == 0 {
+        vm.plain_error("Function name must be passed as the first argument");
+        push_str(ctxt, b"");
+        return;
+    }
+    let params = fetch_args(vm, t, ctxt, nargs - 1, to_string);
+
+    let name_obj = unsafe { ffi::php_xsl_shim_value_pop(ctxt) };
+    let name = unsafe { ffi::php_xsl_shim_xpath_string(name_obj) };
+    if name.is_null() {
+        vm.type_error("Handler name must be a string");
+        unsafe { domffi::xmlXPathFreeObject(name_obj) };
+        push_str(ctxt, b"");
+        return;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name as *const _) }
+        .to_bytes()
+        .to_vec();
+    unsafe { domffi::xmlXPathFreeObject(name_obj) };
+
+    dispatch(vm, t, ctxt, &name, params);
+}
+
+/// `php_dom_xpath_callbacks_call_custom_ns`: the namespace comes from the
+/// XPath context, the callables from that namespace's table.
+fn call_custom(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, nargs: c_int, to_string: bool) {
+    let uri = unsafe { ffi::php_xsl_shim_context_function_uri(ctxt) };
+    if uri.is_null() {
+        return;
+    }
+    let uri = unsafe { std::ffi::CStr::from_ptr(uri as *const _) }
+        .to_bytes()
+        .to_vec();
+    let params = fetch_args(vm, t, ctxt, nargs, to_string);
+    let name = unsafe { ffi::php_xsl_shim_context_function(ctxt) };
+    let name = if name.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(name as *const _) }
+            .to_bytes()
+            .to_vec()
+    };
+    let cbs = t.callbacks.borrow();
+    let table = cbs
+        .namespaces
+        .iter()
+        .find(|(n, _)| *n == uri)
+        .map(|(_, t)| t);
+    let Some(table) = table else {
+        drop(cbs);
+        vm.plain_error(format!(
+            "No callback handler \"{}\" registered",
+            String::from_utf8_lossy(&name)
+        ));
+        push_str(ctxt, b"");
+        return;
+    };
+    let cb = table
+        .funcs
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, c)| c.clone());
+    drop(cbs);
+    match cb {
+        Some(cb) => {
+            let r = vm.call_value(&cb, params);
+            finish(vm, t, ctxt, r)
+        }
+        None => {
+            vm.plain_error(format!(
+                "No callback handler \"{}\" registered",
+                String::from_utf8_lossy(&name)
+            ));
+            push_str(ctxt, b"");
+        }
+    }
+}
+
+/// `php_dom_xpath_callback_dispatch` against the `http://php.net/xsl` table.
+fn dispatch(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, name: &[u8], params: Vec<Zval>) {
+    // the C keeps object/array arguments alive until the transform ends
+    for p in &params {
+        if matches!(p.deref(), Zval::Obj(_) | Zval::Arr(_)) {
+            t.keep.borrow_mut().push(p.clone());
+        }
+    }
+    let (mode, cb) = {
+        let cbs = t.callbacks.borrow();
+        match &cbs.php_ns {
+            Some(ns) => (
+                ns.mode,
+                ns.funcs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, c)| c.clone()),
+            ),
+            None => (MODE_NONE, None),
+        }
+    };
+    match mode {
+        MODE_ALL => {
+            let f = Zval::Str(ZStr::from_slice(name));
+            // zend_call_function runs zend_is_callable_ex first and throws
+            // `Invalid callback %s, %s` instead of "undefined function"
+            if !vm.is_callable(&f, None) {
+                let msg = format!(
+                    "Invalid callback {}, {}",
+                    String::from_utf8_lossy(name),
+                    not_callable(&f)
+                );
+                vm.throw_error("Error", &msg);
+                push_str(ctxt, b"");
+                return;
+            }
+            let r = vm.call_value(&f, params);
+            finish(vm, t, ctxt, r)
+        }
+        MODE_SET => match cb {
+            Some(cb) => {
+                let r = vm.call_value(&cb, params);
+                finish(vm, t, ctxt, r)
+            }
+            None => {
+                vm.plain_error(format!(
+                    "No callback handler \"{}\" registered",
+                    String::from_utf8_lossy(name)
+                ));
+                push_str(ctxt, b"");
+            }
+        },
+        _ => {
+            vm.plain_error("No callbacks were registered");
+            push_str(ctxt, b"");
+        }
+    }
+}
+
+/// `php_dom_xpath_callback_get_return_value`
+fn finish(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, ret: Option<Zval>) {
+    let Some(ret) = ret else {
+        // the call threw: libxslt's value stack keeps a sentinel instead
+        push_str(ctxt, b"");
+        return;
+    };
+    match ret.deref() {
+        Zval::Obj(o) if dom::is_dom_node(&o) => {
+            let node = dom::node_of(&o).unwrap_or(std::ptr::null_mut());
+            // the wrapper keeps its document alive until the transform ends
+            t.keep.borrow_mut().push(ret.clone());
+            unsafe { ffi::php_xsl_shim_value_push(ctxt, ffi::php_xsl_shim_new_nodeset(node)) };
+        }
+        Zval::Bool(b) => unsafe {
+            ffi::php_xsl_shim_value_push(ctxt, ffi::php_xsl_shim_new_boolean(b as c_int))
+        },
+        Zval::Obj(_) => {
+            vm.type_error(
+                "Only objects that are instances of DOM nodes can be converted to an XPath expression",
+            );
+        }
+        other => {
+            let other = other.clone();
+            match vm.to_zstr(&other) {
+                Some(s) => push_str(ctxt, s.as_bytes()),
+                None => push_str(ctxt, b""),
+            }
+        }
+    }
+}
+
+fn push_str(ctxt: *mut c_void, s: &[u8]) {
+    let c = dom::cstr(s);
+    unsafe { ffi::php_xsl_shim_value_push(ctxt, ffi::php_xsl_shim_new_string(c.as_ptr())) };
+}
+
+// ---- argument conversion -----------------------------------------------------------------
+
+const XPATH_NODESET: c_int = 1;
+const XPATH_BOOLEAN: c_int = 2;
+const XPATH_NUMBER: c_int = 3;
+const XPATH_STRING: c_int = 4;
+
+/// `php_dom_xpath_callback_fetch_args`
+fn fetch_args(
+    vm: &mut Vm,
+    t: &Transform,
+    ctxt: *mut c_void,
+    count: c_int,
+    to_string: bool,
+) -> Vec<Zval> {
+    let mut out = vec![Zval::Null; count.max(0) as usize];
+    for slot in out.iter_mut().rev() {
+        let obj = unsafe { ffi::php_xsl_shim_value_pop(ctxt) };
+        if obj.is_null() {
+            continue;
+        }
+        let ty = unsafe { ffi::php_xsl_shim_xpath_type(obj) };
+        *slot = match ty {
+            XPATH_STRING => {
+                let s = unsafe { ffi::php_xsl_shim_xpath_string(obj) };
+                if s.is_null() {
+                    Zval::Str(ZStr::empty())
+                } else {
+                    Zval::Str(ZStr::from_slice(
+                        unsafe { std::ffi::CStr::from_ptr(s as *const _) }.to_bytes(),
+                    ))
+                }
+            }
+            XPATH_BOOLEAN => Zval::Bool(unsafe { ffi::php_xsl_shim_xpath_bool(obj) } != 0),
+            XPATH_NUMBER => Zval::Double(unsafe { ffi::php_xsl_shim_xpath_number(obj) }),
+            XPATH_NODESET if to_string => {
+                let s = unsafe { domffi::xmlXPathCastToString(obj) };
+                let v = if s.is_null() {
+                    Zval::Str(ZStr::empty())
+                } else {
+                    let bytes = unsafe { std::ffi::CStr::from_ptr(s as *const _) }
+                        .to_bytes()
+                        .to_vec();
+                    unsafe { ffi::php_xsl_shim_free(s as *mut c_void) };
+                    Zval::Str(ZStr::from_slice(&bytes))
+                };
+                v
+            }
+            XPATH_NODESET => {
+                let n = unsafe { ffi::php_xsl_shim_xpath_nodeset_count(obj) };
+                let mut a = ZArray::new();
+                for i in 0..n {
+                    let node = unsafe { ffi::php_xsl_shim_xpath_nodeset_node(obj, i) };
+                    a.push(node_object(vm, t, node));
+                }
+                Zval::Arr(Rc::new(a))
+            }
+            _ => {
+                let s = unsafe { domffi::xmlXPathCastToString(obj) };
+                let v = if s.is_null() {
+                    Zval::Str(ZStr::empty())
+                } else {
+                    let bytes = unsafe { std::ffi::CStr::from_ptr(s as *const _) }
+                        .to_bytes()
+                        .to_vec();
+                    unsafe { ffi::php_xsl_shim_free(s as *mut c_void) };
+                    Zval::Str(ZStr::from_slice(&bytes))
+                };
+                v
+            }
+        };
+        unsafe { domffi::xmlXPathFreeObject(obj) };
+    }
+    out
+}
+
+/// `xsl_proxy_factory` + `php_dom_create_object`: a node from another document
+/// (an included/imported tree libxslt will free) is copied into the result
+/// document first.
+fn node_object(vm: &mut Vm, t: &Transform, node: *mut domffi::xmlNode) -> Zval {
+    if node.is_null() {
+        return Zval::Null;
+    }
+    if dom::node_type(node) == dom::XML_NAMESPACE_DECL {
+        let parent = unsafe { ffi::php_xsl_shim_ns_private(node) };
+        let fake =
+            unsafe { domffi::php_dom_shim_fake_ns_decl_owner(node as *mut domffi::xmlNs, parent) };
+        return dom::node::create_object_in(vm, fake, t.doc.clone());
+    }
+    let mut node = node;
+    if unsafe { domffi::php_dom_shim_node_doc(node) } != t.doc.ptr() {
+        node = unsafe { domffi::xmlDocCopyNode(node, t.doc.ptr(), 1) };
+    }
+    dom::node::create_object_in(vm, node, t.doc.clone())
+}

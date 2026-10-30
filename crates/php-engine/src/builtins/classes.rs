@@ -186,6 +186,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::dom::registry::DOM_XPATH_MODERN,
     &super::simplexml::methods::SIMPLE_XML_ELEMENT,
     &super::simplexml::methods::SIMPLE_XML_ITERATOR,
+    &super::xmlreader::XML_READER,
+    &super::xmlwriter::XML_WRITER,
+    &super::xsl::XSLT_PROCESSOR,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -378,7 +381,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         p.doc = p.doc.take().filter(|d| exposed_doc(d));
         // gen_stub marks @virtual properties with ZEND_ACC_VIRTUAL
         // (BcMath\Number's value/scale have no backing slot)
-        if crate::builtins::stubs::is_virtual_prop(lc, p.name.as_bytes()) {
+        if crate::builtins::stubs::is_virtual_prop(lc, &p.name.as_bytes().to_ascii_lowercase()) {
             p.flags |= crate::func::acc::VIRTUAL;
         }
     }
@@ -433,6 +436,10 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     if let Some(v) = super::bcmath::number_read_property(vm, o, _name, _is) {
         return Some(v);
     }
+    // xmlreader_read_property: the 14 virtual read handlers
+    if let Some(v) = super::xmlreader::read_property(vm, o, _name) {
+        return Some(v);
+    }
     if let Some(v) = super::zip::read_property(vm, o, _name) {
         return Some(v);
     }
@@ -457,7 +464,10 @@ pub(crate) fn property_location_hook(
     name: &ZStr,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<crate::vm::paths::Loc> {
-    super::simplexml::properties::property_location(vm, o, name, mode)
+    if let Some(l) = super::simplexml::properties::property_location(vm, o, name, mode) {
+        return Some(l);
+    }
+    super::xsl::property_location(vm, o, name, mode)
 }
 
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
@@ -499,6 +509,10 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
     if let Some(r) = super::bcmath::number_write_property(vm, o, _name, _v) {
         return Some(r);
     }
+    // xmlreader_write_property: a virtual property is read-only
+    if super::xmlreader::write_property(vm, o, _name) {
+        return Some(None);
+    }
     // php_zip_write_property: a handler property is read-only
     if super::zip::write_property(vm, o, _name) {
         return Some(None);
@@ -538,10 +552,17 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
     if super::dom::registry::unset_property(vm, o, name) {
         return true;
     }
+    if super::xsl::unset_property(vm, o, name) {
+        return true;
+    }
     if super::pdo::unset_property(vm, o, name) {
         return true;
     }
     if super::bcmath::number_unset_property(vm, o, name) {
+        return true;
+    }
+    // xmlreader_unset_property
+    if super::xmlreader::unset_property(vm, o, name) {
         return true;
     }
     if super::datetime::period_unset(vm, o, name) {
@@ -560,6 +581,10 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
         return Some(r);
     }
     if let Some(r) = super::bcmath::number_property_exists(vm, o, name) {
+        return Some(r);
+    }
+    // xmlreader_has_property with ZEND_PROPERTY_EXISTS
+    if let Some(r) = super::xmlreader::property_exists(vm, o, name) {
         return Some(r);
     }
     // php_zip_has_property: a handler property exists even when unreadable
@@ -593,6 +618,10 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
         return Some(r);
     }
     if let Some(r) = super::bcmath::number_isset_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
+    // xmlreader_has_property with ISSET/NOT_EMPTY
+    if let Some(r) = super::xmlreader::has_property(vm, o, _name, _empty) {
         return Some(r);
     }
     if let Some(set) = super::zip::has_property(vm, o, _name, _empty) {
@@ -825,6 +854,10 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
     // sxe_get_properties / sxe_get_debug_info
     if super::simplexml::is_sxe(o) {
         return super::simplexml::properties::properties_for(vm, o);
+    }
+    // xmlreader_get_debug_info: std properties plus the readable virtual ones
+    if for_debug && let Some(a) = super::xmlreader::debug_props(vm, o) {
+        return Some(a);
     }
     if for_debug && let Some(v) = super::dom::registry::debug_props(vm, o) {
         let mut a = ZArray::new();
@@ -1090,6 +1123,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::simplexml::properties::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::dom::registry::clone_data(o) {
         return Some(e);
     }
     if let Some(e) = super::classobj::clone_data(o) {
