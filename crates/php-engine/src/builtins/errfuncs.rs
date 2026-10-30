@@ -2544,6 +2544,8 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"mysqlnd"
             | b"dom"
             | b"simplexml"
+            | b"xmlreader"
+            | b"xmlwriter"
             | b"phar"
     ))
 }
@@ -2588,6 +2590,8 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "mysqlnd",
             "dom",
             "SimpleXML",
+            "xmlreader",
+            "xmlwriter",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2686,9 +2690,14 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
-    if n == b"simplexml" {
-        return Zval::arr(
+    if n == b"simplexml" || n == b"xmlwriter" {
+        let funcs = if n == b"simplexml" {
             super::simplexml::FUNCS
+        } else {
+            super::xmlwriter::FUNCS
+        };
+        return Zval::arr(
+            funcs
                 .iter()
                 .map(|(name, _)| Zval::Str(ZStr::from(*name)))
                 .collect::<ZArray>(),

@@ -5285,7 +5285,7 @@ fn module_version(m: &str) -> Option<&'static str> {
         "Core" | "standard" | "Reflection" | "SPL" | "date" | "pcre" | "json" | "mbstring"
         | "iconv" | "hash" | "random" | "curl" | "sockets" | "filter" | "ctype" | "tokenizer"
         | "uri" | "session" | "bz2" | "pcntl" | "sqlite3" | "fileinfo" | "gettext" | "pgsql"
-        | "SimpleXML" | "Phar" => Some(super::constants::PHP_VERSION),
+        | "SimpleXML" | "Phar" | "xmlreader" | "xmlwriter" => Some(super::constants::PHP_VERSION),
         "zip" => Some(super::zip::VERSION),
         _ => None,
     }

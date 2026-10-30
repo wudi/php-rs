@@ -186,6 +186,8 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::dom::registry::DOM_XPATH_MODERN,
     &super::simplexml::methods::SIMPLE_XML_ELEMENT,
     &super::simplexml::methods::SIMPLE_XML_ITERATOR,
+    &super::xmlreader::XML_READER,
+    &super::xmlwriter::XML_WRITER,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {

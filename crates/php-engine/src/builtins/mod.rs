@@ -99,6 +99,9 @@ pub mod userstream;
 pub mod uuencode;
 pub mod var;
 pub mod xml;
+pub mod xmlreader;
+pub mod xmlrw;
+pub mod xmlwriter;
 pub mod zip;
 pub mod zlib;
 pub mod zlib_ob;
@@ -429,6 +432,8 @@ pub fn register(vm: &mut Vm) {
         posix::FUNCS,
         pcntl::FUNCS,
         xml::FUNCS,
+        xmlreader::FUNCS,
+        xmlwriter::FUNCS,
         zip::FUNCS,
         exif::FUNCS,
         iptc::FUNCS,
@@ -468,6 +473,8 @@ pub fn register(vm: &mut Vm) {
     session::register(vm);
     exif::register(vm);
     xml::register(vm);
+    xmlreader::register(vm);
+    xmlwriter::register(vm);
     openssl::register(vm);
     sodium::register(vm);
     gd::register(vm);

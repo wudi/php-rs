@@ -394,6 +394,25 @@ void php_dom_shim_clear_global_error_handler(void)
 	xmlSetGenericErrorFunc(NULL, NULL);
 }
 
+static void php_xmlrw_quiet(void *ctx, const char *msg, ...)
+{
+	(void) ctx;
+	(void) msg;
+}
+
+/* ext/xmlwriter writes through `xmlOutputBufferCreateIO`; libxml 2.14+ reports
+ * a failed write callback through the generic error handler ("I/O error :
+ * flush error"), which the reference build's libxml 2.9 does not do. Silence
+ * it for the duration of one writer call. */
+void php_xmlrw_quiet_errors(int quiet)
+{
+	if (quiet) {
+		xmlSetGenericErrorFunc(NULL, php_xmlrw_quiet);
+	} else {
+		xmlSetGenericErrorFunc(NULL, php_dom_shim_global_state != NULL ? php_dom_shim_global_error : NULL);
+	}
+}
+
 /* Push a parse context's error state on the stack; pop with
  * `php_dom_shim_pop_errors`.
  *
@@ -747,6 +766,28 @@ char *php_dom_shim_valid_file_path(const char *source)
 
 	xmlFreeURI(uri);
 	return file_dest;
+}
+
+/* `uri->scheme != NULL` after parsing `source` as ext/xmlreader and
+ * ext/xmlwriter do before resolving a path. */
+int php_xmlrw_uri_has_scheme(const char *source)
+{
+	xmlURI *uri;
+	xmlChar *escsource;
+	int has_scheme;
+
+	uri = xmlCreateURI();
+	if (uri == NULL) {
+		return 0;
+	}
+	escsource = xmlURIEscapeStr(BAD_CAST source, BAD_CAST ":");
+	if (escsource != NULL) {
+		xmlParseURIReference(uri, (char *) escsource);
+		xmlFree(escsource);
+	}
+	has_scheme = uri->scheme != NULL;
+	xmlFreeURI(uri);
+	return has_scheme;
 }
 
 /* `VCWD_GETCWD` for the memory-parser's base directory. */

@@ -1133,6 +1133,9 @@ impl Vm {
         want_retval: bool,
         direct: bool,
     ) -> Option<Zval> {
+        // libxml I/O callbacks (XMLWriter's stream output) need the VM while a
+        // native object is freed mid-script, when no builtin guard is active.
+        let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
         // a second script in the same request (the cli-server router followed
         // by its target): the finished router frame leaves its symbol table
         // behind, and the target attaches to it by name
@@ -1599,6 +1602,8 @@ impl Vm {
 
     /// Request shutdown: shutdown functions, destructors, output flush.
     pub fn shutdown(&mut self) {
+        // destructors here free native objects (XMLWriter flushes its stream)
+        let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
         let fatal = self.bailout;
         self.bailout = false;
         self.exiting = false;

@@ -628,6 +628,8 @@ auth_plugin_sha256_password"
             ["libxml2 Version", constant_str(vm, "LIBXML_DOTTED_VERSION")]
         ]
     );
+    section!("xmlreader", [["XMLReader", "enabled"]]);
+    section!("xmlwriter", [["XMLWriter", "enabled"]]);
     v.push(Section {
         module: "zip",
         tables: vec![Table::Rows(zip_rows())],
