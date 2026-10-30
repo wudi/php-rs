@@ -63,6 +63,7 @@ pub mod pdo_mysql;
 pub mod pdo_pgsql;
 pub mod pdo_sqlite;
 pub mod pgsql;
+pub mod phar;
 pub mod phonetic;
 pub mod phpinfo;
 pub mod posix;
@@ -267,6 +268,8 @@ pub struct ExtState {
     pub intl: intl::IntlState,
     /// `PGG(...)`: ext/pgsql's request state
     pub pgsql: pgsql::State,
+    /// `PHAR_G(...)`: the archive cache and the two INI originals
+    pub phar: phar::PharState,
     /// ASSERTG(callback): what assert_options(ASSERT_CALLBACK) / the
     /// assert.callback ini entry set, None = unset
     pub assert_callback: Option<Zval>,
@@ -350,6 +353,7 @@ impl Default for ExtState {
             openssl_errors: std::collections::VecDeque::new(),
             intl: intl::IntlState::default(),
             pgsql: Default::default(),
+            phar: Default::default(),
             assert_callback: None,
             // active, bail, warning, exception (assert.c's ini defaults)
             assert_flags: [true, false, true, true],
@@ -446,6 +450,7 @@ pub fn register(vm: &mut Vm) {
         intl::dateformat::FUNCS,
         intl::transliterator::FUNCS,
         pgsql::FUNCS,
+        phar::objects::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -467,6 +472,7 @@ pub fn register(vm: &mut Vm) {
     gd::register(vm);
     dom::register(vm);
     intl::register(vm);
+    phar::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.

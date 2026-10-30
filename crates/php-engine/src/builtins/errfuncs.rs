@@ -333,6 +333,8 @@ fn ini_module(n: &[u8]) -> &'static str {
         "sqlite3"
     } else if prefix(b"pgsql.") {
         "pgsql"
+    } else if prefix(b"phar.") {
+        "Phar"
     } else {
         "standard"
     }
@@ -392,6 +394,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "sqlite3",
                 "intl",
                 "pgsql",
+                "phar",
             ];
             let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
             if !known.contains(&name.as_str()) {
@@ -445,6 +448,8 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 crate::builtins::session::ini_access(&n)
             } else if n.as_slice() == b"sqlite3.defensive" {
                 1 // PHP_INI_USER
+            } else if n.as_slice() == b"phar.cache_list" {
+                4 // PHP_INI_SYSTEM
             } else if n.as_slice() == b"sqlite3.extension_dir"
                 || n.as_slice() == b"hard_timeout"
                 || crate::builtins::pgsql::is_system_ini(&n)
@@ -603,6 +608,10 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("mysqli.default_socket", "/tmp/mysql.sock"),
     ("mysqli.allow_local_infile", "0"),
     ("mysqli.local_infile_directory", ""),
+    // ext/phar's three directives (phar.c:185)
+    ("phar.readonly", "1"),
+    ("phar.require_hash", "1"),
+    ("phar.cache_list", ""),
     // mysqlnd's statistics switches (both off unless enabled)
     ("mysqlnd.collect_statistics", "0"),
     ("mysqlnd.collect_memory_statistics", "0"),
@@ -2523,6 +2532,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"mysqli"
             | b"mysqlnd"
             | b"dom"
+            | b"phar"
     ))
 }
 
@@ -2557,6 +2567,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "gd",
             "intl",
             "pgsql",
+            "Phar",
             "pdo_dblib",
             "pdo_mysql",
             "pdo_pgsql",

@@ -441,6 +441,20 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8
     open_for_read(vm, path, fname)
 }
 
+/// Read a stream resource to EOF (`php_stream_copy_to_mem(PHP_STREAM_COPY_ALL)`).
+pub(crate) fn read_stream_to_end(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
+    let mut s = crate::resource::stream_of(vm, v)?;
+    let mut out = Vec::new();
+    loop {
+        match s.read_exact_up_to(8192, vm) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => out.extend_from_slice(&b),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
 /// `php_stream_open_wrapper_ex(path, "rb", REPORT_ERRORS, NULL, context)`.
 /// The Stream is handed back directly: these callers read it to the end and
 /// drop it, so no resource reaches PHP -- but the id it registered is still
@@ -865,6 +879,10 @@ pub(crate) fn open_wrapper_ex(
             o.wrapper_type = Some("ZLIB");
             o
         });
+    }
+    // the phar wrapper (ext/phar/stream.c)
+    if lower.starts_with(b"phar://") {
+        return super::phar::stream::open(vm, path, mode, readable, writable, fname);
     }
     // the zip wrapper (zip_stream.c:php_stream_zip_opener): no '#' means the
     // wrapper logs nothing and the caller reports "operation failed"

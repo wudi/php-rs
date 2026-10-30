@@ -114,6 +114,12 @@ pub(crate) fn open_basedir_violation(vm: &mut Vm, path: &[u8]) -> Option<String>
 
 /// PHP resolves relative paths against the VM cwd, not the process cwd.
 pub(crate) fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
+    abs_path_from(&vm.cwd, p)
+}
+
+/// `abs_path` against an explicit cwd (the phar cache is consulted without a
+/// `&Vm`).
+pub(crate) fn abs_path_from(cwd: &[u8], p: &[u8]) -> Vec<u8> {
     // the plain-files wrapper drops a file:// prefix before syscalls
     let p = match p.len() >= 7 && p[..7].eq_ignore_ascii_case(b"file://") {
         true => &p[7..],
@@ -127,7 +133,7 @@ pub(crate) fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
     if p.starts_with(b"/") {
         p.to_vec()
     } else {
-        let mut out = vm.cwd.as_bytes().to_vec();
+        let mut out = cwd.to_vec();
         if !out.ends_with(b"/") {
             out.push(b'/');
         }
@@ -1127,6 +1133,10 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
     let key = (path.to_vec(), follow);
     if let Some(hit) = vm.ext.stat_cache.get(&key) {
         return Some(*hit);
+    }
+    // the phar wrapper answers its own stat (phar_wrapper_stat)
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        return super::phar::stream::stat_buf(vm, path);
     }
     // php_stat locates a wrapper first: a user wrapper's url_stat answers,
     // and only the plain-files wrapper reaches the filesystem
