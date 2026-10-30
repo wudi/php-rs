@@ -453,10 +453,13 @@ pub fn prop_dim_write(
     if member_long.is_some() && it != IterType::AttrList {
         access_mode = AccessMode::Elements;
     }
-    let mut node = match get_node(vm, o) {
-        Some(n) => n,
-        None => return None,
-    };
+    // GET_NODE throws when the object was never initialised, but the C keeps
+    // going with node == NULL: the value's type check still runs and its
+    // TypeError becomes the previous exception (gh12929).
+    let mut node = node_of(o);
+    if node.is_null() {
+        get_node(vm, o);
+    }
     let mut attr: *mut ffi::xmlNode = std::ptr::null_mut();
     let mut test = false;
 
@@ -1076,6 +1079,11 @@ pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> Option<crate::array::
                         crate::array::Key::from_bytes(&name),
                         Zval::Str(ZStr::from_slice(&s)),
                     );
+                    // `ZEND_HAS_OOM()`: the allocator tripped the limit, and
+                    // the walk below would keep building the table to the end
+                    if crate::mem::overflow_pending() {
+                        return Some(crate::array::ZArray::new());
+                    }
                 }
                 attr = attr_next(attr);
             }
@@ -1136,6 +1144,9 @@ pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> Option<crate::array::
             if !content.is_empty() {
                 let s = node_list_string(doc, node);
                 rv.push(Zval::Str(ZStr::from_slice(&s)));
+                if crate::mem::overflow_pending() {
+                    return Some(crate::array::ZArray::new());
+                }
             }
             node = next_in_hash(o, node, use_iter);
             continue;
@@ -1161,6 +1172,11 @@ pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> Option<crate::array::
             break;
         }
         node = next_in_hash(o, node, use_iter);
+        if crate::mem::overflow_pending() {
+            // `ZEND_HAS_OOM()`: return an empty table rather than the partial
+            // one, the reference's `oom:` label cleans `rv` first
+            return Some(crate::array::ZArray::new());
+        }
     }
     if !is_debug {
         with(o, |d| *d.properties.borrow_mut() = Some(rv.clone()));
