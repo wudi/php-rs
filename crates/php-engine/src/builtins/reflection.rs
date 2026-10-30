@@ -95,6 +95,12 @@ struct Data {
     attr_file: Option<ZStr>,
     /// `attribute_reference.target`: `ZEND_ATTRIBUTE_TARGET_*`
     attr_target: u32,
+    /// `attribute_reference.attributes`: the declaration's whole list, for
+    /// the repetition check
+    attr_list: Option<Rc<Vec<AttrDecl>>>,
+    /// `zend_attribute.validation_error`: an internal validator's error held
+    /// back by `#[\DelayedTargetValidation]`, thrown by `newInstance()`
+    attr_validation_error: Option<ZStr>,
     /// `intern->obj`: the closure instance being reflected
     obj: Option<ZObj>,
     /// `intern->ce`: the class a reflected method was looked up on
@@ -418,11 +424,14 @@ fn attrs(vm: &mut Vm, args: &[Zval], xs: &[AttrDecl], file: Option<&ZStr>, tgt: 
         };
         // `reflection_attribute_factory` sets the `name` property
         set_slot(&o, 0, Zval::Str(a.name.clone()));
+        let list = Rc::new(xs.to_vec());
         data(&o, |d| {
             d.attr = Some((a.name.clone(), Rc::new(a.args.clone())));
             d.attr_line = a.line;
             d.attr_file = file.cloned();
             d.attr_target = tgt;
+            d.attr_list = Some(list.clone());
+            d.attr_validation_error = a.validation_error.clone();
         });
         out.push(Zval::Obj(o));
     }
@@ -2732,6 +2741,25 @@ fn ra_construct(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn ra_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     attr_value(vm).map(|x| Zval::Str(x.0)).unwrap_or(Zval::Null)
 }
+fn ra_target(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    Zval::Long(data(&this(vm), |d| d.attr_target) as i64)
+}
+fn ra_is_repeated(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+    Zval::Bool(attr_repeated(&this(vm)).unwrap_or(false))
+}
+/// `zend_is_attribute_repeated` over the declaration's list.
+fn attr_repeated(o: &ZObj) -> Option<bool> {
+    data(o, |d| {
+        let (name, _) = d.attr.as_ref()?;
+        let list = d.attr_list.as_ref()?;
+        Some(
+            list.iter()
+                .filter(|a| a.name.eq_ignore_ascii_case(name))
+                .count()
+                > 1,
+        )
+    })
+}
 fn ra_args(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some((_, exprs)) = attr_value(vm) else {
         return empty();
@@ -3107,6 +3135,8 @@ pub static REFLECTION_ATTRIBUTE: BuiltinClass = BuiltinClass {
         ("getname", ra_name),
         ("getarguments", ra_args),
         ("newinstance", ra_new_instance),
+        ("gettarget", ra_target),
+        ("isrepeated", ra_is_repeated),
         ("__tostring", ra_to_string),
     ],
     create: Some(create),
@@ -6349,6 +6379,26 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             name.to_string_lossy(),
             target_names(tgt),
             target_names(flags)
+        ));
+        return Zval::Null;
+    }
+    // `zend_attribute.validation_error` is set only by
+    // #[\DelayedTargetValidation] on an internal attribute
+    let stored = data(&this(vm), |d| d.attr_validation_error.clone());
+    if let Some(e) = stored {
+        vm.throw_error("Error", e.to_string_lossy());
+        return Zval::Null;
+    }
+    // repetition is checked here only for userland attributes (an internal
+    // one was checked when it was compiled), and not when repeatable
+    const IS_REPEATABLE: u32 = 128;
+    if flags & IS_REPEATABLE == 0
+        && !crate::builtins::classes::is_builtin_class(&name.to_ascii_lowercase())
+        && attr_repeated(&this(vm)) == Some(true)
+    {
+        vm.plain_error(format!(
+            "Attribute \"{}\" must not be repeated",
+            name.to_string_lossy()
         ));
         return Zval::Null;
     }

@@ -1177,6 +1177,7 @@ impl<'e> Compiler<'e> {
             f.line_end = d.end_line;
             f.flags |= attrs_flags(&attrs);
             f.attrs = attrs;
+            self.check_nodiscard_return(&f, false)?;
             Ok(Rc::new(f))
         });
         self.class_ctx = saved_classes;
@@ -1276,6 +1277,7 @@ impl<'e> Compiler<'e> {
             f.flags |= acc::STATIC | acc::STATIC_CLOSURE;
         }
         f.attrs = attrs;
+        self.check_nodiscard_return(&f, false)?;
         let fidx = {
             let fc = self.cur();
             fc.funcs.push(Rc::new(f));
@@ -1332,6 +1334,7 @@ impl<'e> Compiler<'e> {
             f.flags |= acc::STATIC | acc::STATIC_CLOSURE;
         }
         f.attrs = attrs;
+        self.check_nodiscard_return(&f, false)?;
         let fidx = {
             let fc = self.cur();
             fc.funcs.push(Rc::new(f));
@@ -1474,6 +1477,9 @@ impl<'e> Compiler<'e> {
         }
         self.check_magic_method(&lc, m, &disp, flags, line)?;
         let attrs = self.compile_attrs(&m.attrs, target::METHOD, line)?;
+        // `zend_check_magic_method_implementation` runs once the body is
+        // compiled; nodiscard is only needed for its `cannot be #[\NoDiscard]`
+        self.check_magic_nodiscard(&lc, m, &disp, &attrs, line)?;
         self.cur_method_abstract = flags & acc::ABSTRACT != 0;
         let body: Vec<Stmt> = m.body.clone().unwrap_or_default();
         let mut f = self.compile_function_body(
@@ -1504,7 +1510,61 @@ impl<'e> Compiler<'e> {
             f.flags |= acc::CTOR;
         }
         f.attrs = attrs;
+        self.check_nodiscard_return(&f, true)?;
         Ok(Rc::new(f))
+    }
+
+    /// `zend_compile_func_decl` after the body: a void/never return type leaves
+    /// nothing for `#[\NoDiscard]` to require.
+    fn check_nodiscard_return(&self, f: &Func, is_method: bool) -> CResult<()> {
+        let Some(t) = &f.ret_type else { return Ok(()) };
+        if f.hook.is_some() || !(t.is_void() || t.is_never()) {
+            return Ok(());
+        }
+        if f.flags & acc::NODISCARD == 0 {
+            return Ok(());
+        }
+        let what = if is_method { "method" } else { "function" };
+        let kind_word = if t.is_void() {
+            "A void"
+        } else {
+            "A never returning"
+        };
+        err(
+            format!(
+                "{kind_word} {what} does not return a value, but #[\\NoDiscard] requires a return value"
+            ),
+            f.line_start,
+        )
+    }
+
+    /// The nodiscard half of `zend_check_magic_method_implementation`.
+    fn check_magic_nodiscard(
+        &mut self,
+        lc: &[u8],
+        m: &Method,
+        disp: &str,
+        attrs: &[AttrDecl],
+        line: u32,
+    ) -> CResult<()> {
+        if !attrs
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(b"NoDiscard"))
+        {
+            return Ok(());
+        }
+        // the magic methods whose Zend check list expects MAY_BE_VOID (or no
+        // return type at all); `m` keeps the signature for that check only
+        let _ = m;
+        match lc {
+            // `zend_check_magic_method_return_type` raises these as E_COMPILE_ERROR
+            // directly, so they carry a backtrace
+            b"__clone" | b"__set" | b"__unset" | b"__unserialize" | b"__set_state"
+            | b"__construct" | b"__destruct" => {
+                err(format!("Method {disp} cannot be #[\\NoDiscard]"), line)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn check_magic_method(
