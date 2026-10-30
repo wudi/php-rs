@@ -176,8 +176,10 @@ pub(crate) fn closure_invoke_func(o: &ZObj) -> Option<Rc<Func>> {
     let mut inv = (*f).clone();
     inv.name = ZStr::from_slice(b"__invoke");
     inv.scope = Some(ce.id);
-    inv.flags =
-        acc::PUBLIC | (f.flags & (acc::RETURN_REFERENCE | acc::VARIADIC | acc::HAS_RETURN_TYPE));
+    // `keep_flags` in zend_get_closure_invoke_method
+    inv.flags = acc::PUBLIC
+        | (f.flags
+            & (acc::RETURN_REFERENCE | acc::VARIADIC | acc::HAS_RETURN_TYPE | acc::DEPRECATED));
     // `zend_get_closure_invoke_method` sets it for every user closure body
     if f.is_user() {
         inv.flags |= acc::USER_ARG_INFO;
