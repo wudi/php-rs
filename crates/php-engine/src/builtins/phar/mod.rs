@@ -466,9 +466,19 @@ pub fn verify_signature(
 
 // ---- parsing ------------------------------------------------------------------------------
 
-/// `MAPPHAR_FAIL`'s shape: `phar "<fname>" <msg>`.
+/// The `phar "<fname>" <msg>` shape the signature diagnostics use
+/// (phar.c:861-1041).
 fn err(fname: &[u8], msg: &str) -> String {
     format!("phar \"{}\" {msg}", String::from_utf8_lossy(fname))
+}
+
+/// `MAPPHAR_FAIL`'s manifest-corruption shape, which carries no
+/// `phar error: ` prefix: `internal corruption of phar "<fname>" (<why>)`.
+fn map_corrupt(fname: &[u8], why: &str) -> String {
+    format!(
+        "internal corruption of phar \"{}\" ({why})",
+        String::from_utf8_lossy(fname)
+    )
 }
 
 /// `phar_postprocess_file`'s shape:
@@ -521,7 +531,7 @@ pub fn parse(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<Archive, 
 fn parse_uncompressed(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<Archive, String> {
     const TOKEN: &[u8] = b"__HALT_COMPILER();";
     let Some(pos) = find_ci(all, TOKEN) else {
-        return Err(err(fname, "(__HALT_COMPILER(); not found)"));
+        return Err(map_corrupt(fname, "__HALT_COMPILER(); not found"));
     };
     // phar_open_from_fp adds the match's position within the read window
     // (which starts `tokenlen` bytes into the buffer), so this is the offset
@@ -554,11 +564,11 @@ fn parse_pharfile(
     {
         off += 3;
         match all.get(off) {
-            None => return Err(err(fname, "(truncated manifest at stub end)")),
+            None => return Err(map_corrupt(fname, "truncated manifest at stub end")),
             Some(b'\r') => {
                 off += 1;
                 if all.get(off) != Some(&b'\n') {
-                    return Err(err(fname, "(truncated manifest at stub end)"));
+                    return Err(map_corrupt(fname, "truncated manifest at stub end"));
                 }
                 off += 1;
             }
@@ -567,17 +577,20 @@ fn parse_pharfile(
         }
     }
     if off + 4 > all.len() {
-        return Err(err(fname, "(truncated manifest at manifest length)"));
+        return Err(map_corrupt(fname, "truncated manifest at manifest length"));
     }
     // `halt_offset` is the stub's length: the archive's manifest starts there
     let halt = off;
     let manifest_len = get32(all, off) as usize;
     off += 4;
     if manifest_len > 1048576 * 100 {
-        return Err(err(fname, "manifest cannot be larger than 100 MB"));
+        return Err(format!(
+            "manifest cannot be larger than 100 MB in phar \"{}\"",
+            String::from_utf8_lossy(fname)
+        ));
     }
     if manifest_len < MANIFEST_FIXED_LEN || off + manifest_len > all.len() {
-        return Err(err(fname, "(truncated manifest header)"));
+        return Err(map_corrupt(fname, "truncated manifest header"));
     }
     let manifest = &all[off..off + manifest_len];
     let mut p = 0usize;
@@ -618,15 +631,15 @@ fn parse_pharfile(
 
     // alias
     if p + 4 > end {
-        return Err(err(fname, "(truncated manifest header)"));
+        return Err(map_corrupt(fname, "truncated manifest header"));
     }
     let tmp_len = get32(manifest, p) as usize;
     p += 4;
     if p + tmp_len > end {
-        return Err(err(fname, "(buffer overrun)"));
+        return Err(map_corrupt(fname, "buffer overrun"));
     }
     if manifest_len < MANIFEST_FIXED_LEN + tmp_len {
-        return Err(err(fname, "(truncated manifest header)"));
+        return Err(map_corrupt(fname, "truncated manifest header"));
     }
     let mut arch = Archive::new(fname.to_vec());
     arch.flags = manifest_flags;
@@ -657,19 +670,19 @@ fn parse_pharfile(
         arch.is_temporary_alias = true;
     }
     if count as usize > (manifest_len - MANIFEST_FIXED_LEN - tmp_len) / (5 * 4 + 1) {
-        return Err(err(
+        return Err(map_corrupt(
             fname,
-            "(too many manifest entries for size of manifest)",
+            "too many manifest entries for size of manifest",
         ));
     }
     // archive metadata
     if p + 4 > end {
-        return Err(err(fname, "(truncated manifest header)"));
+        return Err(map_corrupt(fname, "truncated manifest header"));
     }
     let mlen = get32(manifest, p) as usize;
     p += 4;
     if mlen > end.saturating_sub(p) {
-        return Err(err(fname, "(trying to read past buffer end)"));
+        return Err(map_corrupt(fname, "trying to read past buffer end"));
     }
     if mlen > 0 {
         arch.metadata = Some(ZStr::from_slice(&manifest[p..p + mlen]));
@@ -681,7 +694,7 @@ fn parse_pharfile(
     let mut offset = off as u64 + manifest_len as u64;
     for idx in 0..count {
         if p + 28 > end {
-            return Err(err(fname, "(truncated manifest entry)"));
+            return Err(map_corrupt(fname, "truncated manifest entry"));
         }
         let filename_len = get32(manifest, p) as usize;
         p += 4;
@@ -692,7 +705,7 @@ fn parse_pharfile(
             ));
         }
         if filename_len > end.saturating_sub(p).saturating_sub(24) {
-            return Err(err(fname, "(truncated manifest entry)"));
+            return Err(map_corrupt(fname, "truncated manifest entry"));
         }
         let raw_name = &manifest[p..p + filename_len];
         let is_dir = ver & PHAR_API_VER_MASK >= 0x1110 && raw_name.ends_with(b"/");
@@ -725,7 +738,7 @@ fn parse_pharfile(
         let elen = get32(manifest, p) as usize;
         p += 4;
         if elen > end.saturating_sub(p) {
-            return Err(err(fname, "(truncated manifest entry)"));
+            return Err(map_corrupt(fname, "truncated manifest entry"));
         }
         if elen > 0 {
             e.metadata = Some(ZStr::from_slice(&manifest[p..p + elen]));
@@ -760,9 +773,9 @@ fn parse_pharfile(
             }
             _ => {
                 if e.uncompressed_filesize != e.compressed_filesize {
-                    return Err(err(
+                    return Err(map_corrupt(
                         fname,
-                        "(compressed and uncompressed size does not match for uncompressed entry)",
+                        "compressed and uncompressed size does not match for uncompressed entry",
                     ));
                 }
             }
