@@ -426,6 +426,20 @@ fn main() {
         .unwrap_or_else(|| "78".into());
     println!("cargo:rustc-env=PHPRS_ICU_SYMSUFFIX=_{icu_major}");
     println!("cargo:rerun-if-changed={icu_dir}/include/unicode/uvernum.h");
+    // TimeZone/MessageFormat have no C entry points; shim/intl_shim.cpp calls
+    // the same C++ classes php-src does.
+    let mut b = cc::Build::new();
+    b.cpp(true)
+        .include(format!("{icu_dir}/include"))
+        .flag_if_supported("-std=c++17")
+        .file("shim/intl_shim.cpp")
+        .warnings(false)
+        .opt_level(2);
+    println!("cargo:rerun-if-changed=shim/intl_shim.cpp");
+    b.compile("intl_shim");
+    if cfg!(target_os = "macos") {
+        println!("cargo:rustc-link-lib=c++");
+    }
     let dir = Path::new("stubs");
     println!("cargo:rerun-if-changed=stubs");
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();

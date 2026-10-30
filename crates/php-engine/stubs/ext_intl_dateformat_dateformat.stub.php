@@ -38,7 +38,7 @@ class IntlDateFormatter
         ?string $locale,
         int $dateType = IntlDateFormatter::FULL,
         int $timeType = IntlDateFormatter::FULL,
-        IntlTimeZone|DateTimeZone|string|null $timezone = null,
+        $timezone = null,
         $calendar = null,
         ?string $pattern = null
     ) {}
@@ -51,7 +51,7 @@ class IntlDateFormatter
         ?string $locale,
         int $dateType = IntlDateFormatter::FULL,
         int $timeType = IntlDateFormatter::FULL,
-        IntlTimeZone|DateTimeZone|string|null $timezone = null,
+        $timezone = null,
         IntlCalendar|int|null $calendar = null,
         ?string $pattern = null
     ): ?IntlDateFormatter {}
@@ -101,7 +101,7 @@ class IntlDateFormatter
     /**
      * @tentative-return-type
      */
-    public function setTimeZone(IntlTimeZone|DateTimeZone|string|null $timezone): bool {}
+    public function setTimeZone($timezone): bool {}
 
     /**
      * @tentative-return-type

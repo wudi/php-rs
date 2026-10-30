@@ -223,11 +223,15 @@ pub fn common_base(vm: &crate::vm::Vm) -> usize {
 
 /// The `get_debug_info` object handlers intl installs (`var_dump` only).
 pub fn debug_props(o: &ZObj) -> Option<ZArray> {
-    match o.ce().lcname.as_bytes() {
-        b"intltimezone" => Some(timezone::debug_info(o)),
-        b"intlcalendar" | b"intlgregoriancalendar" => Some(calendar::debug_info(o)),
-        _ => None,
+    // the handler is inherited: `class A extends IntlTimeZone` keeps the
+    // native debug shape (valid => false when not constructed)
+    if o.ce().is_subclass_of_name(b"intltimezone") {
+        return Some(timezone::debug_info(o));
     }
+    if o.ce().is_subclass_of_name(b"intlcalendar") {
+        return Some(calendar::debug_info(o));
+    }
+    None
 }
 
 /// `get_extension_funcs("intl")`: every procedural function the module

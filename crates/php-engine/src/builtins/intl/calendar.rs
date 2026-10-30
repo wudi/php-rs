@@ -176,7 +176,7 @@ fn dow_ok(vm: &mut Vm, v: i64, argno: usize) -> Option<i32> {
 
 /// `calendar_object_create`: an ICU calendar's C++ class picks the PHP class
 /// (`GregorianCalendar` unless the locale's default calendar differs).
-fn from_cal(vm: &mut Vm, cal: *mut icu::UCalendar) -> Option<Zval> {
+pub(crate) fn from_cal(vm: &mut Vm, cal: *mut icu::UCalendar) -> Option<Zval> {
     let mut status: i32 = U_ZERO_ERROR;
     let mut ty = Vec::new();
     if !cal.is_null() {
@@ -251,7 +251,7 @@ pub fn millis_of(o: &ZObj) -> Option<Result<Option<f64>, i32>> {
 /// TimeZone::getUnknown()` test: it fails exactly for the ids ICU has no zone
 /// for (checked against the reference: "WEST", "utc", "GMT+99:00" fail;
 /// "Etc/Unknown", "PST", "US/Pacific" succeed).
-fn zone_known(id: &[u16]) -> bool {
+pub(crate) fn zone_known(id: &[u16]) -> bool {
     let mut status: i32 = U_ZERO_ERROR;
     let mut buf = vec![0u16; 256];
     let mut sys: i8 = 0;
@@ -269,7 +269,7 @@ fn zone_known(id: &[u16]) -> bool {
 }
 
 /// `timelib`'s `TIMELIB_ZONETYPE_OFFSET`, as `TzRef::kind` reports it.
-const TIMELIB_ZONETYPE_OFFSET: i32 = 1;
+pub(crate) const TIMELIB_ZONETYPE_OFFSET: i32 = 1;
 
 /// `timezone_convert_datetimezone`: the id a `DateTimeZone` object stands for.
 fn datetimezone_id(vm: &mut Vm, ob: &ZObj, outside: Option<&ZObj>) -> Option<Vec<u8>> {
@@ -284,7 +284,7 @@ fn datetimezone_id(vm: &mut Vm, ob: &ZObj, outside: Option<&ZObj>) -> Option<Vec
 }
 
 /// The `TIMELIB_ZONETYPE_OFFSET` branch: `GMT%+03d:%02d`.
-fn offset_zone_id(vm: &mut Vm, offset: i64, outside: Option<&ZObj>) -> Option<Vec<u8>> {
+pub(crate) fn offset_zone_id(vm: &mut Vm, offset: i64, outside: Option<&ZObj>) -> Option<Vec<u8>> {
     let offset_mins = (offset / 60) as i32;
     if offset_mins <= -24 * 60 || offset_mins >= 24 * 60 {
         errors_set(

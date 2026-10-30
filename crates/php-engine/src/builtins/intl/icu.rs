@@ -339,6 +339,7 @@ unsafe extern "C" {
     icu!(ucal_get(cal: *const UCalendar, field: i32, status: *mut UErrorCode) -> i32);
     icu!(ucal_inDaylightTime(cal: *const UCalendar, status: *mut UErrorCode) -> UBool);
     icu!(ucal_getTimeZoneID(cal: *const UCalendar, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
+    icu!(ucal_getDefaultTimeZone(result: *mut UChar, resultCapacity: i32, ec: *mut UErrorCode) -> i32);
 
     // ---- ucal extended (calendar + timezone) ----
     icu!(ucal_open(zoneID: *const UChar, len: i32, locale: *const c_char, type_: i32, status: *mut UErrorCode) -> *mut UCalendar);
@@ -438,4 +439,18 @@ unsafe extern "C" {
     icu_v!(umsg_applyPattern(fmt: *mut UMessageFormat, pattern: *const UChar, patternLength: i32, parseError: *mut c_void, status: *mut UErrorCode));
     icu!(umsg_toPattern(fmt: *const UMessageFormat, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
     icu!(umsg_getLocale(fmt: *const UMessageFormat) -> *const c_char);
+}
+
+// `shim/intl_shim.cpp`: the C++-only TimeZone entry points, called through
+// our own C trampolines (their symbols carry no ICU version suffix).
+unsafe extern "C" {
+    pub fn phprs_tz_region(id: *const UChar, len: i32, out: *mut c_char, cap: i32, status: *mut UErrorCode) -> i32;
+    pub fn phprs_tz_count_equivalent_ids(id: *const UChar, len: i32) -> i32;
+    pub fn phprs_tz_equivalent_id(id: *const UChar, len: i32, index: i32, out: *mut UChar, cap: i32) -> i32;
+    pub fn phprs_tz_display_name(id: *const UChar, len: i32, daylight: i32, type_: i32, locale: *const c_char, out: *mut UChar, cap: i32) -> i32;
+    pub fn phprs_tz_use_daylight_time(id: *const UChar, len: i32) -> i32;
+    pub fn phprs_tz_has_same_rules(a: *const UChar, alen: i32, b: *const UChar, blen: i32) -> i32;
+    pub fn phprs_tz_equals(a: *const UChar, alen: i32, b: *const UChar, blen: i32) -> i32;
+    pub fn phprs_udat_set_time_zone(fmt: *mut UDateFormat, id: *const UChar, len: i32);
+    pub fn phprs_tz_iana_id(id: *const UChar, len: i32, out: *mut UChar, cap: i32, status: *mut UErrorCode) -> i32;
 }

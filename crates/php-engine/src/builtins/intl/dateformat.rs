@@ -52,6 +52,12 @@ fn style_ok(v: i64) -> bool {
         || v == UDAT_SHORT | UDAT_RELATIVE
 }
 
+/// `valid_styles` (dateformat_format_object.cpp:42): `INTL_UDATE_FMT_OK`
+/// without `UDAT_PATTERN`.
+fn object_style_ok(v: i64) -> bool {
+    style_ok(v) && v != UDAT_PATTERN
+}
+
 /// The `IntlDateFormatter_object`.
 pub struct DateFmtData {
     pub udat: *mut icu::UDateFormat,
@@ -113,14 +119,21 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
 /// `INTL_METHOD_CHECK_STATUS`.
 fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
     let code = obj_code(o);
-    set_error_code(vm, code);
     if icu::u_failure(code) {
+        set_error_code(vm, code);
         let full = format!("{}(): {msg}", vm.current_function_name());
         set_obj(o, code, Some(full));
         set_custom_msg(vm, msg);
         return false;
     }
     true
+}
+
+/// `intl_errors_set(err, ...)`: the object's error and the global one.
+fn errors_set(vm: &mut Vm, o: &ZObj, code: i32, msg: &str) {
+    set_obj(o, code, Some(format!("{}(): {msg}", vm.current_function_name())));
+    set_error_code(vm, code);
+    set_custom_msg(vm, msg);
 }
 
 // ---- conversions ------------------------------------------------------------------------
@@ -250,39 +263,77 @@ fn utf16_offset_to_utf8(u: &[u16], pos: i32) -> i32 {
 
 // ---- construction -----------------------------------------------------------------------
 
-/// `timezone_process_timezone_argument` (timezone_class.cpp) for the forms
+/// `timezone_process_timezone_argument` (timezone_class.cpp:123) for the forms
 /// `IntlDateFormatter` accepts: a string ID, a `DateTimeZone` or an
-/// `IntlTimeZone`.
-fn timezone_arg(vm: &mut Vm, v: &Zval) -> Option<String> {
-    match v.deref() {
-        Zval::Null => Some(String::new()),
-        Zval::Str(s) => Some(String::from_utf8_lossy(s.as_bytes()).into_owned()),
+/// `IntlTimeZone`. `dfo` receives the errors a `DateTimeZone`-derived id
+/// raises; a bad plain string id throws `IntlException` (that helper always
+/// throws, whatever `intl.use_exceptions` says).
+fn timezone_arg(vm: &mut Vm, v: &Zval, dfo: &ZObj, argno: usize) -> Option<String> {
+    let throw_exc = |vm: &mut Vm, msg: &str| {
+        let full = format!("{}(): {msg}", vm.current_function_name());
+        vm.throw_error("IntlException", &full);
+    };
+    let id: Vec<u8> = match v.deref() {
+        Zval::Null => vm.ext.date_timezone.clone(),
+        Zval::Str(s) => s.as_bytes().to_vec(),
         Zval::Obj(o) => {
-            let lc = o.ce().lcname.clone();
-            if lc.as_bytes() == b"datetimezone" {
-                match crate::builtins::datetime::zone_name(&o) {
-                    Some(n) => Some(String::from_utf8_lossy(&n).into_owned()),
-                    None => {
-                        vm.throw_error("Error", "DateTimeZone object is unconstructed");
-                        None
+            let ce = o.ce();
+            if ce.is_subclass_of_name(b"intltimezone") {
+                if !super::timezone::is_constructed(&o) {
+                    throw_exc(vm, "passed IntlTimeZone is not properly constructed");
+                    return None;
+                }
+                super::timezone::zone_id(&o)?.into_bytes()
+            } else if ce.is_subclass_of_name(b"datetimezone") {
+                match crate::builtins::datetime::zone_parts(&o) {
+                    Some((kind, name, offset)) => {
+                        if kind == super::calendar::TIMELIB_ZONETYPE_OFFSET {
+                            super::calendar::offset_zone_id(vm, offset, Some(dfo))?
+                        } else {
+                            name
+                        }
                     }
+                    // an unconstructed DateTimeZone has a NULL name in C
+                    None => b"(null)".to_vec(),
                 }
-            } else if lc.as_bytes() == b"intltimezone" {
-                super::timezone::zone_id(&o)
             } else {
-                if vm.exception.is_none() {
-                    vm.arg_type_error(4, "must be of type IntlTimeZone|DateTimeZone|string|null");
-                }
-                None
+                throw_exc(
+                    vm,
+                    &format!(
+                        "Object of class {} could not be converted to string",
+                        String::from_utf8_lossy(ce.name.as_bytes())
+                    ),
+                );
+                return None;
             }
         }
-        _ => {
-            if vm.exception.is_none() {
-                vm.arg_type_error(4, "must be of type IntlTimeZone|DateTimeZone|string|null");
-            }
-            None
+        other => {
+            vm.arg_type_error(
+                argno,
+                &format!(
+                    "must be of type object|string|null, {} given",
+                    other.value_name()
+                ),
+            );
+            return None;
         }
+    };
+    if !super::calendar::zone_known(&super::timezone::utf16_of(&id)) {
+        let id = String::from_utf8_lossy(&id).into_owned();
+        // `timezone_convert_datetimezone` reports ext/date's own ids
+        if matches!(v.deref(), Zval::Obj(_)) {
+            errors_set(
+                vm,
+                dfo,
+                U_ILLEGAL_ARGUMENT_ERROR,
+                &format!("time zone id '{id}' extracted from ext/date DateTimeZone not recognized"),
+            );
+        } else {
+            throw_exc(vm, &format!("No such time zone: \"{id}\""));
+        }
+        return None;
     }
+    Some(String::from_utf8_lossy(&id).into_owned())
 }
 
 /// `datefmt_ctor` (dateformat_create.cpp:56).
@@ -368,19 +419,24 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
     let calendar_v = arg(a, 4);
     let (cal_int, cal_obj): (i64, Option<ZObj>) = match calendar_v.deref() {
         Zval::Null => (UCAL_GREGORIAN, None),
-        Zval::Obj(ob) if ob.ce().lcname.as_bytes() == b"intlcalendar" => (-1, Some(ob)),
-        Zval::Obj(ob) if ob.ce().lcname.as_bytes() == b"intlgregoriancalendar" => (-1, Some(ob)),
+        Zval::Obj(ob) if ob.ce().is_subclass_of_name(b"intlcalendar") => (-1, Some(ob)),
+        Zval::Obj(_) | Zval::Arr(_) => {
+            vm.arg_type_error(
+                5,
+                &format!(
+                    "must be of type IntlCalendar|int|null, {} given",
+                    calendar_v.deref().value_name()
+                ),
+            );
+            return false;
+        }
         other => {
             let v = vm.to_long_cast(&other);
             if v != UCAL_TRADITIONAL && v != UCAL_GREGORIAN {
-                set_obj(
+                errors_set(
+                    vm,
                     o,
                     U_ILLEGAL_ARGUMENT_ERROR,
-                    Some("Invalid value for calendar type; it must be one of IntlDateFormatter::TRADITIONAL (locale's default calendar) or IntlDateFormatter::GREGORIAN. Alternatively, it can be an IntlCalendar object".to_string()),
-                );
-                set_error_code(vm, U_ILLEGAL_ARGUMENT_ERROR);
-                set_custom_msg(
-                    vm,
                     "Invalid value for calendar type; it must be one of IntlDateFormatter::TRADITIONAL (locale's default calendar) or IntlDateFormatter::GREGORIAN. Alternatively, it can be an IntlCalendar object",
                 );
                 return false;
@@ -390,14 +446,17 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
     };
     let tz_v = arg(a, 3);
     let explicit_tz = !matches!(tz_v.deref(), Zval::Null);
-    // an absent timezone is `get_timezone_info()`'s, i.e. date.timezone
-    let tz_id = if explicit_tz {
-        match timezone_arg(vm, &tz_v) {
-            Some(t) => t,
+    // a calendar object brings its own zone through `setCalendar`; otherwise
+    // the zone is `get_timezone_info()`'s, i.e. date.timezone
+    let tz_id: Option<String> = if explicit_tz {
+        match timezone_arg(vm, &tz_v, o, 4) {
+            Some(t) => Some(t),
             None => return false,
         }
+    } else if cal_obj.is_some() {
+        None
     } else {
-        String::from_utf8_lossy(&vm.ext.date_timezone).into_owned()
+        Some(String::from_utf8_lossy(&vm.ext.date_timezone).into_owned())
     };
     let pattern = match arg(a, 5) {
         Zval::Null => Vec::new(),
@@ -412,19 +471,15 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
         }
         spattern = utf16_of(&pattern);
     }
-    let tz_utf16 = utf16_of(tz_id.as_bytes());
+    let tz_utf16 = tz_id.as_deref().map(|t| utf16_of(t.as_bytes()));
     let mut status: i32 = U_ZERO_ERROR;
     let udatf = unsafe {
         icu::udat_open(
             time_type as i32,
             date_type as i32,
             cfl.as_ptr(),
-            if tz_utf16.is_empty() {
-                std::ptr::null()
-            } else {
-                tz_utf16.as_ptr()
-            },
-            tz_utf16.len() as i32,
+            tz_utf16.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()),
+            tz_utf16.as_ref().map_or(0, |t| t.len() as i32),
             if spattern.is_empty() {
                 std::ptr::null()
             } else {
@@ -443,12 +498,51 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
         set_custom_msg(vm, "date formatter creation failed");
         return false;
     }
-    // the calendar argument: an IntlCalendar object is copied into the formatter
-    if cal_obj.is_some() {
-        // an IntlCalendar argument is adopted by the formatter; the calendar
-        // class is not ported yet, so only the object form is accepted
-    } else if cal_int == UCAL_TRADITIONAL {
-        // the locale's default calendar is what udat_open already picked
+    // `datefmt_process_calendar_arg` + `setCalendar` then `adoptTimeZone`
+    let (cal, owned) = match &cal_obj {
+        Some(ob) => match super::calendar::cal_of(&ob) {
+            Some(c) if !c.is_null() => (c, false),
+            _ => {
+                errors_set(
+                    vm,
+                    o,
+                    U_ILLEGAL_ARGUMENT_ERROR,
+                    "Found unconstructed IntlCalendar object",
+                );
+                unsafe { icu::udat_close(udatf) };
+                return false;
+            }
+        },
+        None => {
+            let mut st: i32 = U_ZERO_ERROR;
+            let c = unsafe {
+                icu::ucal_open(
+                    std::ptr::null(),
+                    0,
+                    cfl.as_ptr(),
+                    if cal_int == UCAL_TRADITIONAL { 0 } else { 1 },
+                    &mut st,
+                )
+            };
+            if c.is_null() || icu::u_failure(st) {
+                errors_set(
+                    vm,
+                    o,
+                    U_ILLEGAL_ARGUMENT_ERROR,
+                    "Failure instantiating calendar",
+                );
+                unsafe { icu::udat_close(udatf) };
+                return false;
+            }
+            (c, true)
+        }
+    };
+    unsafe { icu::udat_setCalendar(udatf, cal) };
+    if owned {
+        unsafe { icu::ucal_close(cal) };
+    }
+    if let Some(utf16) = &tz_utf16 {
+        unsafe { icu::phprs_udat_set_time_zone(udatf, utf16.as_ptr(), utf16.len() as i32) };
     }
     o.native(|d: &mut DateFmtData| {
         d.udat = udatf;
@@ -556,22 +650,12 @@ fn array_timestamp(vm: &mut Vm, o: &ZObj, arr: &ZArray) -> Option<f64> {
         let v = v.deref();
         let Zval::Long(l) = v else {
             let msg = format!("parameter array contains a non-integer element for key '{name}'");
-            set_obj(
-                o,
-                U_ILLEGAL_ARGUMENT_ERROR,
-                Some(format!("{}(): {msg}", vm.current_function_name())),
-            );
-            set_custom_msg(vm, &msg);
+            errors_set(vm, o, U_ILLEGAL_ARGUMENT_ERROR, &msg);
             return None;
         };
         if l > i32::MAX as i64 || l < i32::MIN as i64 {
             let msg = format!("value {l} is out of bounds for a 32-bit integer in key '{name}'");
-            set_obj(
-                o,
-                U_ILLEGAL_ARGUMENT_ERROR,
-                Some(format!("{}(): {msg}", vm.current_function_name())),
-            );
-            set_custom_msg(vm, &msg);
+            errors_set(vm, o, U_ILLEGAL_ARGUMENT_ERROR, &msg);
             return None;
         }
         vals[i] = l;
@@ -615,12 +699,7 @@ fn zval_to_millis(vm: &mut Vm, o: &ZObj, v: &Zval) -> Option<f64> {
                     "string '{}' is not numeric, which would be required for it to be a valid date",
                     s.to_string_lossy()
                 );
-                set_obj(
-                    o,
-                    U_ILLEGAL_ARGUMENT_ERROR,
-                    Some(format!("{}(): {msg}", vm.current_function_name())),
-                );
-                set_custom_msg(vm, &msg);
+                errors_set(vm, o, U_ILLEGAL_ARGUMENT_ERROR, &msg);
                 None
             }
         },
@@ -633,17 +712,16 @@ fn zval_to_millis(vm: &mut Vm, o: &ZObj, v: &Zval) -> Option<f64> {
                 match super::calendar::millis_of(&ob) {
                     Some(Ok(Some(m))) => Some(m),
                     Some(Ok(None)) => {
-                        set_obj(
+                        errors_set(
+                            vm,
                             o,
                             U_ILLEGAL_ARGUMENT_ERROR,
-                            Some("IntlCalendar object is not properly constructed".to_string()),
+                            "IntlCalendar object is not properly constructed",
                         );
-                        set_custom_msg(vm, "IntlCalendar object is not properly constructed");
                         None
                     }
                     Some(Err(code)) => {
-                        set_obj(o, code, None);
-                        set_custom_msg(vm, "call to internal Calendar::getTime() has failed");
+                        errors_set(vm, o, code, "call to internal Calendar::getTime() has failed");
                         None
                     }
                     None => None,
@@ -658,13 +736,10 @@ fn zval_to_millis(vm: &mut Vm, o: &ZObj, v: &Zval) -> Option<f64> {
                 let us = crate::builtins::datetime::datetime_micros(&ob).unwrap_or(0);
                 Some(t as f64 * MILLIS_PER_SECOND + us as f64 / 1000.0)
             } else {
-                set_obj(
+                errors_set(
+                    vm,
                     o,
                     U_ILLEGAL_ARGUMENT_ERROR,
-                    Some("invalid object type for date/time (only IntlCalendar and DateTimeInterface permitted)".to_string()),
-                );
-                set_custom_msg(
-                    vm,
                     "invalid object type for date/time (only IntlCalendar and DateTimeInterface permitted)",
                 );
                 None
@@ -672,13 +747,10 @@ fn zval_to_millis(vm: &mut Vm, o: &ZObj, v: &Zval) -> Option<f64> {
         }
         Zval::Ref(r) => zval_to_millis(vm, o, &r.get()),
         _ => {
-            set_obj(
+            errors_set(
+                vm,
                 o,
                 U_ILLEGAL_ARGUMENT_ERROR,
-                Some("Invalid PHP type given for date/time, an IntlCalendar or a DateTimeInterface instance is required.".to_string()),
-            );
-            set_custom_msg(
-                vm,
                 "Invalid PHP type given for date/time, an IntlCalendar or a DateTimeInterface instance is required.",
             );
             None
@@ -971,7 +1043,129 @@ fn get_calendar(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if !check(vm, &o, "Error getting formatter calendar.") {
         return Zval::Bool(false);
     }
-    Zval::Long(o.native(|d: &mut DateFmtData| d.calendar).unwrap_or(0))
+    let calendar = o.native(|d: &mut DateFmtData| d.calendar).unwrap_or(0);
+    if calendar == -1 {
+        // an IntlCalendar was provided to the constructor
+        return Zval::Bool(false);
+    }
+    Zval::Long(calendar)
+}
+
+/// `datefmt_set_calendar` (dateformat_attrcpp.cpp:182).
+fn set_calendar(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let base = super::common_base(vm);
+    let cv = arg(a, base);
+    let (cal_type, cal_obj): (i64, Option<ZObj>) = match cv.deref() {
+        Zval::Null => (UCAL_GREGORIAN, None),
+        Zval::Obj(ob) if ob.ce().is_subclass_of_name(b"intlcalendar") => (-1, Some(ob)),
+        Zval::Obj(_) | Zval::Arr(_) => {
+            vm.arg_type_error(
+                base + 1,
+                &format!(
+                    "must be of type IntlCalendar|int|null, {} given",
+                    cv.deref().value_name()
+                ),
+            );
+            return Zval::Null;
+        }
+        other => (vm.to_long_cast(&other), None),
+    };
+    let Some(o) = fetch(vm, a) else {
+        return Zval::Null;
+    };
+    if cal_type != -1 && cal_type != UCAL_TRADITIONAL && cal_type != UCAL_GREGORIAN {
+        errors_set(
+            vm,
+            &o,
+            U_ILLEGAL_ARGUMENT_ERROR,
+            "Invalid value for calendar type; it must be one of IntlDateFormatter::TRADITIONAL (locale's default calendar) or IntlDateFormatter::GREGORIAN. Alternatively, it can be an IntlCalendar object",
+        );
+        return Zval::Bool(false);
+    }
+    let p = udat_of(&o).unwrap_or(std::ptr::null_mut());
+    let loc = o
+        .native(|d: &mut DateFmtData| d.requested_locale.clone())
+        .unwrap_or_default();
+    let cloc = icu::cstring(loc.as_bytes());
+    let mut status: i32 = U_ZERO_ERROR;
+    let newcal = match &cal_obj {
+        Some(ob) => match super::calendar::cal_of(&ob) {
+            Some(c) if !c.is_null() => unsafe { icu::ucal_clone(c, &mut status) },
+            _ => {
+                errors_set(
+                    vm,
+                    &o,
+                    U_ILLEGAL_ARGUMENT_ERROR,
+                    "Found unconstructed IntlCalendar object",
+                );
+                return Zval::Bool(false);
+            }
+        },
+        None => unsafe {
+            icu::ucal_open(
+                std::ptr::null(),
+                0,
+                cloc.as_ptr(),
+                if cal_type == UCAL_TRADITIONAL { 0 } else { 1 },
+                &mut status,
+            )
+        },
+    };
+    if newcal.is_null() || icu::u_failure(status) {
+        if !newcal.is_null() {
+            unsafe { icu::ucal_close(newcal) };
+        }
+        errors_set(
+            vm,
+            &o,
+            U_ILLEGAL_ARGUMENT_ERROR,
+            "Failure instantiating calendar",
+        );
+        return Zval::Bool(false);
+    }
+    if cal_obj.is_none() {
+        // a calendar type keeps the formatter's timezone
+        let mut idbuf = vec![0u16; 128];
+        status = U_ZERO_ERROR;
+        let mut n = unsafe {
+            icu::ucal_getTimeZoneID(icu::udat_getCalendar(p), idbuf.as_mut_ptr(), 128, &mut status)
+        };
+        if status == super::U_BUFFER_OVERFLOW_ERROR {
+            idbuf = vec![0u16; n as usize + 1];
+            status = U_ZERO_ERROR;
+            n = unsafe {
+                icu::ucal_getTimeZoneID(
+                    icu::udat_getCalendar(p),
+                    idbuf.as_mut_ptr(),
+                    idbuf.len() as i32,
+                    &mut status,
+                )
+            };
+        }
+        status = U_ZERO_ERROR;
+        unsafe { icu::ucal_setTimeZone(newcal, idbuf.as_ptr(), n, &mut status) };
+    }
+    unsafe { icu::udat_setCalendar(p, newcal) };
+    unsafe { icu::ucal_close(newcal) };
+    o.native(|d: &mut DateFmtData| d.calendar = cal_type);
+    Zval::Bool(true)
+}
+
+/// `datefmt_get_calendar_object` (dateformat_attrcpp.cpp:154).
+fn get_calendar_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some(o) = fetch(vm, a) else {
+        return Zval::Null;
+    };
+    let p = udat_of(&o).unwrap_or(std::ptr::null_mut());
+    let mut status: i32 = U_ZERO_ERROR;
+    let cal = unsafe { icu::ucal_clone(icu::udat_getCalendar(p), &mut status) };
+    if cal.is_null() {
+        return Zval::Null;
+    }
+    match super::calendar::from_cal(vm, cal) {
+        Some(v) => v,
+        None => Zval::Bool(false),
+    }
 }
 
 fn get_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1090,6 +1284,310 @@ fn get_timezone_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+/// The formatter's own zone: `datefmt_get_timezone` (dateformat_attrcpp.cpp:59)
+/// clones it, and `IntlTimeZone::createTimeZone(id)` is the same zone.
+fn get_timezone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some(o) = fetch(vm, a) else {
+        return Zval::Null;
+    };
+    let p = udat_of(&o).unwrap_or(std::ptr::null_mut());
+    let cal = unsafe { icu::udat_getCalendar(p) };
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut buf = vec![0u16; 128];
+    let mut len = unsafe { icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), 128, &mut status) };
+    if status == super::U_BUFFER_OVERFLOW_ERROR {
+        buf = vec![0u16; len as usize + 1];
+        status = U_ZERO_ERROR;
+        len =
+            unsafe { icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut status) };
+    }
+    set_obj(&o, status, None);
+    if !check(vm, &o, "Error getting formatter timezone") {
+        return Zval::Bool(false);
+    }
+    let id = utf8_of(&buf[..len.max(0) as usize]).unwrap_or_default();
+    super::timezone::make(vm, &id, false).unwrap_or(Zval::Bool(false))
+}
+
+/// `datefmt_set_timezone` / `IntlDateFormatter::setTimeZone`.
+fn set_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let base = super::common_base(vm);
+    let tz_v = arg(a, base);
+    let Some(o) = fetch(vm, a) else {
+        return Zval::Null;
+    };
+    // the argument is processed after the object is fetched: a bad zone throws
+    let Some(id) = timezone_arg(vm, &tz_v, &o, base + 1) else {
+        return Zval::Bool(false);
+    };
+    let p = udat_of(&o).unwrap_or(std::ptr::null_mut());
+    let u = utf16_of(id.as_bytes());
+    unsafe { icu::phprs_udat_set_time_zone(p, u.as_ptr(), u.len() as i32) };
+    set_obj(&o, U_ZERO_ERROR, None);
+    if !check(vm, &o, "Error setting formatter timezone") {
+        return Zval::Bool(false);
+    }
+    Zval::Bool(true)
+}
+
+/// `udat_format` into UTF-8 (the two-call pattern of `internal_format`).
+fn format_millis(udat: *mut icu::UDateFormat, millis: f64) -> Option<Vec<u8>> {
+    let mut status: i32 = U_ZERO_ERROR;
+    let needed = unsafe {
+        icu::udat_format(
+            udat,
+            millis,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut status,
+        )
+    };
+    if status != super::U_BUFFER_OVERFLOW_ERROR {
+        return None;
+    }
+    let mut buf = vec![0u16; needed.max(0) as usize];
+    status = U_ZERO_ERROR;
+    unsafe {
+        icu::udat_format(
+            udat,
+            millis,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            std::ptr::null_mut(),
+            &mut status,
+        )
+    };
+    if icu::u_failure(status) {
+        return None;
+    }
+    utf8_of(&buf)
+}
+
+/// `datefmt_format_object` (dateformat_format_object.cpp:66).
+fn format_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    error_reset(vm);
+    let obj_v = arg(a, 0);
+    let Zval::Obj(ob) = obj_v.deref() else {
+        vm.arg_type_error(1, "must be of type object");
+        return Zval::Null;
+    };
+    let locale = match arg(a, 2).deref() {
+        Zval::Null => super::default_locale(&vm.ext.intl),
+        other => String::from_utf8_lossy(&vm.zval_to_bytes_silent(&other)).into_owned(),
+    };
+    let bad = |vm: &mut Vm, code: i32, msg: &str| {
+        set_error_code(vm, code);
+        set_custom_msg(vm, msg);
+        Zval::Bool(false)
+    };
+    // `DateFormat::kDefault` is `UDAT_DEFAULT` == `UDAT_MEDIUM`
+    let mut date_style = UDAT_MEDIUM;
+    let mut time_style = UDAT_MEDIUM;
+    let mut pattern: Option<Vec<u8>> = None;
+    match arg(a, 1).deref() {
+        Zval::Null => {}
+        Zval::Arr(arr) => {
+            if arr.len() != 2 {
+                return bad(
+                    vm,
+                    U_ILLEGAL_ARGUMENT_ERROR,
+                    "bad format; if array, it must have two elements",
+                );
+            }
+            for (i, (_, v)) in arr.iter().enumerate() {
+                let Zval::Long(l) = v.deref() else {
+                    return bad(vm, U_ILLEGAL_ARGUMENT_ERROR, if i == 0 {
+                        "bad format; the date format (first element of the array) is not valid"
+                    } else {
+                        "bad format; the time format (second element of the array) is not valid"
+                    });
+                };
+                if !object_style_ok(l) {
+                    return bad(vm, U_ILLEGAL_ARGUMENT_ERROR, if i == 0 {
+                        "bad format; the date format (first element of the array) is not valid"
+                    } else {
+                        "bad format; the time format (second element of the array) is not valid"
+                    });
+                }
+                if i == 0 {
+                    date_style = l;
+                } else {
+                    time_style = l;
+                }
+            }
+        }
+        Zval::Long(l) => {
+            if !object_style_ok(l) {
+                return bad(
+                    vm,
+                    U_ILLEGAL_ARGUMENT_ERROR,
+                    "the date/time format type is invalid",
+                );
+            }
+            date_style = l;
+            time_style = l;
+        }
+        other => {
+            let s = vm.zval_to_bytes_silent(&other);
+            if s.is_empty() {
+                return bad(vm, U_ILLEGAL_ARGUMENT_ERROR, "the format is empty");
+            }
+            pattern = Some(s);
+        }
+    }
+    // there's no support for relative time in ICU yet
+    if time_style != UDAT_NONE {
+        time_style &= !UDAT_RELATIVE;
+    }
+    // the object: an IntlCalendar or a DateTimeInterface
+    let ce = ob.ce();
+    let (millis, tz_id, cal): (f64, String, *mut icu::UCalendar) =
+        if ce.is_subclass_of_name(b"intlcalendar") {
+            let Some(cal) = super::calendar::cal_of(&ob) else {
+                return bad(
+                    vm,
+                    U_ILLEGAL_ARGUMENT_ERROR,
+                    "bad IntlCalendar instance: not initialized properly",
+                );
+            };
+            if cal.is_null() {
+                return bad(
+                    vm,
+                    U_ILLEGAL_ARGUMENT_ERROR,
+                    "bad IntlCalendar instance: not initialized properly",
+                );
+            }
+            let millis = match super::calendar::millis_of(&ob) {
+                Some(Ok(Some(m))) => m,
+                Some(Ok(None)) => {
+                    return bad(
+                        vm,
+                        U_ILLEGAL_ARGUMENT_ERROR,
+                        "bad IntlCalendar instance: not initialized properly",
+                    );
+                }
+                Some(Err(code)) => {
+                    return bad(vm, code, "error obtaining instant from IntlCalendar");
+                }
+                None => return Zval::Bool(false),
+            };
+            let mut status: i32 = U_ZERO_ERROR;
+            let mut buf = vec![0u16; 128];
+            let mut n = unsafe { icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), 128, &mut status) };
+            if status == super::U_BUFFER_OVERFLOW_ERROR {
+                buf = vec![0u16; n as usize + 1];
+                status = U_ZERO_ERROR;
+                n = unsafe {
+                    icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut status)
+                };
+            }
+            let tz = utf8_of(&buf[..n.max(0) as usize]).unwrap_or_default();
+            let mut st: i32 = U_ZERO_ERROR;
+            (millis, String::from_utf8_lossy(&tz).into_owned(), unsafe {
+                icu::ucal_clone(cal, &mut st)
+            })
+        } else if ce.is_subclass_of_name(b"datetimeinterface") {
+            let Some(m) = zval_to_millis(vm, &ob, &obj_v) else {
+                return Zval::Bool(false);
+            };
+            let Some((is_localtime, kind, name, offset)) =
+                crate::builtins::datetime::datetime_zone_parts(&ob)
+            else {
+                let msg = format!(
+                    "the {} object is not properly initialized",
+                    ce.name.to_string_lossy()
+                );
+                return bad(vm, U_ILLEGAL_ARGUMENT_ERROR, &msg);
+            };
+            let tz = if !is_localtime {
+                b"GMT".to_vec()
+            } else if kind == super::calendar::TIMELIB_ZONETYPE_OFFSET {
+                match super::calendar::offset_zone_id(vm, offset, None) {
+                    Some(v) => v,
+                    None => return Zval::Bool(false),
+                }
+            } else {
+                name
+            };
+            if !super::calendar::zone_known(&super::timezone::utf16_of(&tz)) {
+                let msg = format!(
+                    "time zone id '{}' extracted from ext/date DateTimeZone not recognized",
+                    String::from_utf8_lossy(&tz)
+                );
+                return bad(vm, U_ILLEGAL_ARGUMENT_ERROR, &msg);
+            }
+            let mut st: i32 = U_ZERO_ERROR;
+            let cl = icu::cstring(locale.as_bytes());
+            (
+                m,
+                String::from_utf8_lossy(&tz).into_owned(),
+                unsafe { icu::ucal_open(std::ptr::null(), 0, cl.as_ptr(), 1, &mut st) },
+            )
+        } else {
+            return bad(
+                vm,
+                U_ZERO_ERROR,
+                "the passed object must be an instance of either IntlCalendar or DateTimeInterface",
+            );
+        };
+    if cal.is_null() {
+        return bad(vm, U_ZERO_ERROR, "could not create GregorianCalendar");
+    }
+    let cl = icu::cstring(locale.as_bytes());
+    let mut status: i32 = U_ZERO_ERROR;
+    let udatf = match &pattern {
+        Some(p) => {
+            let spattern = utf16_of(p);
+            let u = unsafe {
+                icu::udat_open(
+                    time_style as i32,
+                    date_style as i32,
+                    cl.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    spattern.as_ptr(),
+                    spattern.len() as i32,
+                    &mut status,
+                )
+            };
+            // udat_open keeps the style's pattern; apply the given one (as the
+            // IntlDateFormatter constructor does)
+            if !u.is_null() && !spattern.is_empty() {
+                unsafe { icu::udat_applyPattern(u, 1, spattern.as_ptr(), spattern.len() as i32) };
+            }
+            u
+        }
+        None => unsafe {
+            icu::udat_open(
+                time_style as i32,
+                date_style as i32,
+                cl.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut status,
+            )
+        },
+    };
+    if udatf.is_null() || icu::u_failure(status) {
+        unsafe { icu::ucal_close(cal) };
+        return bad(vm, U_ZERO_ERROR, "could not create DateFormat");
+    }
+    // must be in this order (or have the calendar adopt the timezone)
+    unsafe { icu::udat_setCalendar(udatf, cal) };
+    unsafe { icu::ucal_close(cal) };
+    let tzu = utf16_of(tz_id.as_bytes());
+    unsafe { icu::phprs_udat_set_time_zone(udatf, tzu.as_ptr(), tzu.len() as i32) };
+    let out = format_millis(udatf, millis);
+    unsafe { icu::udat_close(udatf) };
+    match out {
+        Some(v) => Zval::Str(ZStr::new(v)),
+        None => bad(vm, U_ZERO_ERROR, "error converting result to UTF-8"),
+    }
+}
+
 fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
@@ -1160,13 +1658,18 @@ pub static DATE_FORMATTER: BuiltinClass = BuiltinClass {
         ("getdatetype", get_date_type),
         ("gettimetype", get_time_type),
         ("getcalendar", get_calendar),
+        ("setcalendar", set_calendar),
+        ("getcalendarobject", get_calendar_object),
         ("gettimezoneid", get_timezone_id),
+        ("gettimezone", get_timezone),
+        ("settimezone", set_time_zone),
         ("setpattern", set_pattern),
         ("getpattern", get_pattern),
         ("getlocale", get_locale),
         ("setlenient", set_lenient),
         ("islenient", is_lenient),
         ("format", format),
+        ("formatobject", format_object),
         ("parse", parse),
         ("parsetocalendar", parse_to_calendar),
         ("localtime", localtime),
@@ -1186,13 +1689,18 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("datefmt_get_datetype", get_date_type),
     ("datefmt_get_timetype", get_time_type),
     ("datefmt_get_calendar", get_calendar),
+    ("datefmt_set_calendar", set_calendar),
+    ("datefmt_get_calendar_object", get_calendar_object),
     ("datefmt_get_timezone_id", get_timezone_id),
+    ("datefmt_get_timezone", get_timezone),
+    ("datefmt_set_timezone", set_time_zone),
     ("datefmt_set_pattern", set_pattern),
     ("datefmt_get_pattern", get_pattern),
     ("datefmt_get_locale", get_locale),
     ("datefmt_set_lenient", set_lenient),
     ("datefmt_is_lenient", is_lenient),
     ("datefmt_format", format),
+    ("datefmt_format_object", format_object),
     ("datefmt_parse", parse),
     ("datefmt_localtime", localtime),
     ("datefmt_get_error_code", get_error_code),

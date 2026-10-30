@@ -502,12 +502,6 @@ fn tz_object_zone(o: &ZObj) -> Option<TzRef> {
     o.native(|d: &mut TzData| d.zone.clone()).flatten()
 }
 
-/// The zone name a `DateTimeZone` object carries (`getName()`'s value),
-/// for ext/intl's timezone arguments.
-pub(crate) fn zone_name(o: &ZObj) -> Option<Vec<u8>> {
-    tz_object_zone(o).map(|z| z.name())
-}
-
 /// ext/intl's view of a `DateTimeZone`: (zone_type, name, utc offset seconds).
 pub(crate) fn zone_parts(o: &ZObj) -> Option<(c_int, Vec<u8>, i64)> {
     tz_object_zone(o).map(|z| (z.kind, z.name(), z.offset))

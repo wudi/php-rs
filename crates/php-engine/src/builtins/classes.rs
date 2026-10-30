@@ -719,6 +719,9 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     if let Some(r) = super::datetime::compare(vm, a, b) {
         return Some(r);
     }
+    if let Some(r) = super::intl::timezone::compare(vm, a, b) {
+        return Some(r);
+    }
     if let (Zval::Obj(x), Zval::Obj(y)) = (a, b) {
         if let Some(r) = super::simplexml::properties::compare(x, y) {
             return Some(r);
@@ -1122,6 +1125,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(e);
     }
     if let Some(e) = super::intl::calendar::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::timezone::clone_data(vm, o) {
         return Some(e);
     }
     if let Some(e) = super::intl::formatter::clone_data(vm, o) {
