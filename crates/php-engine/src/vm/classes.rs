@@ -1861,7 +1861,12 @@ impl Vm {
             );
             return None;
         }
-        if !silent && !self.const_eval_silent {
+        // while a constant expression is being evaluated a class-constant
+        // read is still reported: `zend_get_constant_ex` calls
+        // zend_deprecated_class_constant before resolving the AST, so the
+        // message's own reads warn too (GH-18461's silence only applies to
+        // evaluating the constant itself)
+        if !silent {
             self.deprecated_class_constant(&c, name);
         }
         self.const_value(ce, &c)
