@@ -226,10 +226,15 @@ unsafe extern "C" fn error_cb(msg: *const c_char, _user: *mut c_void) {
         return;
     }
     let vm = unsafe { &mut *p };
+    let bytes = unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes();
+    // `php_libxml_internal_error_handler_ex`: the list wins over the warning
+    // and is fed even while an exception is pending
+    if super::dom::libxml::issue_generic_error(vm, bytes) {
+        return;
+    }
     if vm.exception.is_some() || vm.bailout {
         return;
     }
-    let bytes = unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes();
     let func = vm.current_function_name();
     vm.docref_message(crate::vm::E::WARNING, &func, bytes);
 }

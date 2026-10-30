@@ -189,6 +189,10 @@ pub const XML_INTERNAL_PREDEFINED_ENTITY: c_int = 6;
 
 pub type ErrorCb = unsafe extern "C" fn(c_int, *const c_char, c_int, *mut c_void);
 
+/// `php_libxml_structured_error_handler`: the fields of one `xmlError`.
+pub type StructuredErrorCb =
+    unsafe extern "C" fn(c_int, c_int, c_int, *const c_char, *const c_char, c_int, *mut c_void);
+
 unsafe extern "C" {
     // ---- tree ----
     pub fn xmlInitParser();
@@ -726,6 +730,16 @@ unsafe extern "C" {
         bare: c_int,
     );
     pub fn php_dom_shim_pop_errors(ctxt: xmlParserCtxtPtr);
+    pub fn php_dom_shim_set_structured_errors(cb: Option<StructuredErrorCb>, user: *mut c_void);
+    pub fn php_dom_shim_get_last_error(
+        level: *mut c_int,
+        code: *mut c_int,
+        column: *mut c_int,
+        message: *mut *const c_char,
+        file: *mut *const c_char,
+        line: *mut c_int,
+    ) -> c_int;
+    pub fn xmlResetLastError();
 
     pub fn php_dom_shim_dump_node(
         doc: xmlDocPtr,

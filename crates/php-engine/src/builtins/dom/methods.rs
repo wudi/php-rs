@@ -1295,7 +1295,7 @@ fn schema_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     }
     let flags = arg_long(a, 1) as c_int;
     let src = cstr(&source);
-    let (r, errors) = document::with_validation_errors(|| unsafe {
+    let (r, errors) = document::with_validation_errors(vm, || unsafe {
         ffi::php_dom_shim_schema_validate(
             docp,
             src.as_ptr() as *const std::os::raw::c_char,
@@ -1350,7 +1350,7 @@ fn relaxng_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
         source
     };
     let src = cstr(&content);
-    let (r, errors) = document::with_validation_errors(|| unsafe {
+    let (r, errors) = document::with_validation_errors(vm, || unsafe {
         ffi::php_dom_shim_relaxng_validate(docp, src.as_ptr() as *const std::os::raw::c_char)
     });
     let fname = vm.current_function_name();

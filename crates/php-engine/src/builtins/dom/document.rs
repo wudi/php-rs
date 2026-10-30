@@ -43,15 +43,42 @@ extern "C" fn validation_error_cb(
     state.entries.push((false, bytes));
 }
 
+/// `validation_error_cb` for `libxml_use_internal_errors(true)`: the same
+/// message goes into `LIBXML(error_list)`.
+extern "C" fn internal_error_cb(
+    _is_warning: c_int,
+    msg: *const c_char,
+    _line: c_int,
+    user: *mut c_void,
+) {
+    if user.is_null() {
+        return;
+    }
+    let vm = unsafe { &mut *(user as *mut Vm) };
+    let bytes = if msg.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes().to_vec()
+    };
+    super::libxml::issue_generic_error(vm, &bytes);
+}
+
 /// Install the global accumulator for schema/RelaxNG validation, which emits
 /// errors outside any parser context.
-pub fn with_validation_errors<T>(f: impl FnOnce() -> T) -> (T, ParseErrors) {
+pub fn with_validation_errors<T>(vm: &mut Vm, f: impl FnOnce() -> T) -> (T, ParseErrors) {
     let mut errors = ParseErrors::default();
     unsafe {
-        ffi::php_dom_shim_set_global_error_handler(
-            Some(validation_error_cb),
-            &mut errors as *mut _ as *mut c_void,
-        );
+        if vm.ext.libxml.internal {
+            ffi::php_dom_shim_set_global_error_handler(
+                Some(internal_error_cb),
+                vm as *mut Vm as *mut c_void,
+            );
+        } else {
+            ffi::php_dom_shim_set_global_error_handler(
+                Some(validation_error_cb),
+                &mut errors as *mut _ as *mut c_void,
+            );
+        }
     }
     let r = f();
     unsafe { ffi::php_dom_shim_clear_global_error_handler() };

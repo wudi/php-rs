@@ -399,6 +399,21 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     );
     section!("json", [["json support", "enabled"]]);
     section!(
+        "libxml",
+        [
+            ["libXML support", "active"],
+            [
+                "libXML Compiled Version",
+                constant_str(vm, "LIBXML_DOTTED_VERSION")
+            ],
+            [
+                "libXML Loaded Version",
+                constant_str(vm, "LIBXML_LOADED_VERSION")
+            ],
+            ["libXML streams", "enabled"]
+        ]
+    );
+    section!(
         "mbstring",
         [
             ["Multibyte Support", "enabled"],

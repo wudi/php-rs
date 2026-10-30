@@ -47,7 +47,9 @@ xmlNodePtr php_dom_shim_node_prev(const xmlNode *n) { return n ? n->prev : NULL;
 xmlDocPtr php_dom_shim_node_doc(const xmlNode *n) { return n ? n->doc : NULL; }
 xmlChar *php_dom_shim_node_content(const xmlNode *n) { return n ? n->content : NULL; }
 xmlNodePtr php_dom_shim_node_properties(const xmlNode *n) { return n ? (xmlNodePtr) n->properties : NULL; }
-int php_dom_shim_node_line(const xmlNode *n) { return n ? (int) n->line : 0; }
+/* `xmlGetLineNo`: with XML_PARSE_BIG_LINES the number can exceed the
+ * `unsigned short line` field. */
+int php_dom_shim_node_line(const xmlNode *n) { return n ? (int) xmlGetLineNo(n) : 0; }
 xmlNsPtr php_dom_shim_node_ns(const xmlNode *n) { return n ? n->ns : NULL; }
 xmlNsPtr php_dom_shim_node_ns_def(const xmlNode *n) { return n ? n->nsDef : NULL; }
 void php_dom_shim_node_set_ns_def(xmlNodePtr n, xmlNsPtr ns) { if (n) n->nsDef = ns; }
@@ -498,6 +500,59 @@ void php_dom_shim_pop_errors(xmlParserCtxtPtr ctxt)
 		free(st->buffer);
 		free(st);
 	}
+}
+
+/* ---- structured errors (libxml_use_internal_errors) ------------------------------------- */
+
+/* `php_libxml_structured_error_handler` (ext/libxml/libxml.c): with internal
+ * errors on, ext/libxml installs this as libxml2's global structured handler.
+ * libxml2 prefers it over a parser context's `sax->error`, which is how the
+ * warning path is silenced and the rich error (level/code/column) is kept. */
+typedef void (*php_dom_shim_structured_cb)(int level, int code, int column,
+	const char *message, const char *file, int line, void *user);
+
+static php_dom_shim_structured_cb php_dom_shim_structured_handler = NULL;
+static void *php_dom_shim_structured_user = NULL;
+
+#if LIBXML_VERSION >= 21200
+static void php_dom_shim_structured(void *user, const xmlError *error)
+#else
+static void php_dom_shim_structured(void *user, xmlErrorPtr error)
+#endif
+{
+	if (php_dom_shim_structured_handler == NULL || error == NULL) {
+		return;
+	}
+	php_dom_shim_structured_handler(error->level, error->code, error->int2,
+		error->message, error->file, error->line, user);
+}
+
+/* NULL installs, NULL clears (`xmlSetStructuredErrorFunc(NULL, NULL)`). */
+void php_dom_shim_set_structured_errors(php_dom_shim_structured_cb cb, void *user)
+{
+	php_dom_shim_structured_handler = cb;
+	php_dom_shim_structured_user = user;
+	xmlSetStructuredErrorFunc(cb != NULL ? user : NULL,
+		cb != NULL ? php_dom_shim_structured : NULL);
+}
+
+/* `xmlGetLastError`: the error `libxml_get_last_error()` reports when the
+ * internal list is not in use. Returns 0 when there is none. */
+int php_dom_shim_get_last_error(int *level, int *code, int *column,
+	const char **message, const char **file, int *line)
+{
+	const xmlError *error = xmlGetLastError();
+
+	if (error == NULL) {
+		return 0;
+	}
+	if (level != NULL) *level = error->level;
+	if (code != NULL) *code = error->code;
+	if (column != NULL) *column = error->int2;
+	if (message != NULL) *message = error->message;
+	if (file != NULL) *file = error->file;
+	if (line != NULL) *line = error->line;
+	return 1;
 }
 
 /* ---- serialisation -------------------------------------------------------------------- */

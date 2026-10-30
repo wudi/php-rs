@@ -275,6 +275,8 @@ pub struct ExtState {
     pub pgsql: pgsql::State,
     /// `PHAR_G(...)`: the archive cache and the two INI originals
     pub phar: phar::PharState,
+    /// `LIBXML(error_list)` and the loader/context settings
+    pub libxml: dom::libxml::LibxmlState,
     /// ASSERTG(callback): what assert_options(ASSERT_CALLBACK) / the
     /// assert.callback ini entry set, None = unset
     pub assert_callback: Option<Zval>,
@@ -359,6 +361,7 @@ impl Default for ExtState {
             intl: intl::IntlState::default(),
             pgsql: Default::default(),
             phar: Default::default(),
+            libxml: Default::default(),
             assert_callback: None,
             // active, bail, warning, exception (assert.c's ini defaults)
             assert_flags: [true, false, true, true],
