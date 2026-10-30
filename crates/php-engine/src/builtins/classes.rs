@@ -186,6 +186,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::dom::registry::DOM_XPATH_MODERN,
     &super::simplexml::methods::SIMPLE_XML_ELEMENT,
     &super::simplexml::methods::SIMPLE_XML_ITERATOR,
+    &super::xsl::XSLT_PROCESSOR,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -457,7 +458,10 @@ pub(crate) fn property_location_hook(
     name: &ZStr,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<crate::vm::paths::Loc> {
-    super::simplexml::properties::property_location(vm, o, name, mode)
+    if let Some(l) = super::simplexml::properties::property_location(vm, o, name, mode) {
+        return Some(l);
+    }
+    super::xsl::property_location(vm, o, name, mode)
 }
 
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
@@ -536,6 +540,9 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
         return true;
     }
     if super::dom::registry::unset_property(vm, o, name) {
+        return true;
+    }
+    if super::xsl::unset_property(vm, o, name) {
         return true;
     }
     if super::pdo::unset_property(vm, o, name) {
@@ -1071,6 +1078,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::simplexml::properties::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::dom::registry::clone_data(o) {
         return Some(e);
     }
     if let Some(e) = super::classobj::clone_data(o) {

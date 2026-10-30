@@ -1554,6 +1554,9 @@ impl Vm {
             };
             defaults[i] = v;
         }
+        // xsltMaxDepth/xsltMaxVars are library globals, so ext/xsl fills the
+        // two XSLTProcessor limits in at object creation instead of the stub
+        crate::builtins::xsl::init_class_defaults(ce, &mut defaults);
         *ce.defaults.borrow_mut() = defaults;
         ce.defaults_ready.set(true);
     }

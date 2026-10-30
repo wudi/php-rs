@@ -99,6 +99,7 @@ pub mod userstream;
 pub mod uuencode;
 pub mod var;
 pub mod xml;
+pub mod xsl;
 pub mod zip;
 pub mod zlib;
 pub mod zlib_ob;
@@ -475,6 +476,7 @@ pub fn register(vm: &mut Vm) {
     simplexml::register(vm);
     intl::register(vm);
     phar::register(vm);
+    xsl::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.

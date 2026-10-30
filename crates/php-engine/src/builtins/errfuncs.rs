@@ -2544,6 +2544,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"mysqlnd"
             | b"dom"
             | b"simplexml"
+            | b"xsl"
             | b"phar"
     ))
 }
@@ -2588,6 +2589,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "mysqlnd",
             "dom",
             "SimpleXML",
+            "xsl",
         ]
         .iter()
         .map(|s| Zval::from(*s))
