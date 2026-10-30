@@ -747,7 +747,17 @@ impl Vm {
                 ));
                 return;
             }
-            let resolved = self.resolve_include_path(fi, &arg);
+            // a wrapper URL is opened through the wrapper directly: its own
+            // opener logs the diagnostics, and include_path only searches
+            // plain paths (php_resolve_path stats a URL first, then falls
+            // through to the wrapper)
+            let wrapper_url = crate::builtins::streams::path_scheme(&arg)
+                .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
+            let resolved = if wrapper_url {
+                Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&arg)))
+            } else {
+                self.resolve_include_path(fi, &arg)
+            };
             // `php_stream_display_wrapper_errors` reports nothing when the
             // lookup already threw (a wrapper's url_stat, say): the exception
             // is what the caller sees

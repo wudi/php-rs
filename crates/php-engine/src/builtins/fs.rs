@@ -1560,6 +1560,15 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if is_zlib_wrapper(&path) {
         return Zval::Bool(false);
     }
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        return match super::phar::stream::mkdir(vm, &path) {
+            Ok(()) => Zval::Bool(true),
+            Err(msg) => {
+                vm.warn(format!("mkdir(): {msg}"));
+                Zval::Bool(false)
+            }
+        };
+    }
     let recursive = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
     let options = (recursive as i64) * 1 | 8; // PHP_STREAM_MKDIR_RECURSIVE | REPORT_ERRORS
     if let Some(ok) = user_meta(
@@ -1608,6 +1617,15 @@ fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if is_zlib_wrapper(&path) {
         return Zval::Bool(false);
     }
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        return match super::phar::stream::rmdir(vm, &path) {
+            Ok(()) => Zval::Bool(true),
+            Err(msg) => {
+                vm.warn(format!("rmdir(): {msg}"));
+                Zval::Bool(false)
+            }
+        };
+    }
     if let Some(ok) = user_meta(
         vm,
         &path,
@@ -1652,6 +1670,19 @@ fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vec![Zval::Str(ZStr::new(path.clone()))],
     ) {
         return Zval::Bool(ok);
+    }
+    // the phar wrapper's unlink removes the entry and rewrites the archive
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        return match super::phar::stream::unlink(vm, &path) {
+            Ok(()) => {
+                vm.ext.stat_cache.clear();
+                Zval::Bool(true)
+            }
+            Err(msg) => {
+                vm.warn(format!("unlink({}): {msg}", String::from_utf8_lossy(&path)));
+                Zval::Bool(false)
+            }
+        };
     }
     match std::fs::remove_file(os_path(&abs_path(vm, &path))) {
         Ok(()) => {
@@ -2490,6 +2521,10 @@ pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std:
             })
             .collect());
     }
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        return super::phar::stream::read_dir(vm, path)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT));
+    }
     let full = abs_path(vm, path);
     let rd = std::fs::read_dir(os_path(&full))?;
     let mut names = vec![b".".to_vec(), b"..".to_vec()];
@@ -2794,6 +2829,15 @@ fn opendir(vm: &mut Vm, args: &mut [Zval], fname: &str) -> Zval {
         Some(t) => Err(t),
         None => dir_entries(vm, &open)
             .map_err(|e| os_error_text(e.raw_os_error().unwrap_or(libc::ENOENT))),
+    };
+    // the phar wrapper answers its own dir_opendir (dirstream.c)
+    let names = if lower.starts_with(b"phar://") {
+        match super::phar::stream::read_dir(vm, &path) {
+            Some(n) => Ok(n),
+            None => Err("phar url is unknown".to_string()),
+        }
+    } else {
+        names
     };
     match names {
         Ok(names) => {

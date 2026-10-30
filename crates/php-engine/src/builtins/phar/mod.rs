@@ -1328,7 +1328,9 @@ pub fn split_fname(
             info.ext_start,
         )
     } else if info.ext_len == -1 {
-        (fname.len(), fname.len())
+        // an alias: the archive name ends where the alias does, and the
+        // entry starts at the separator (ext_len was reset to 0)
+        (info.ext_start, info.ext_start)
     } else {
         return None;
     };
