@@ -29,6 +29,7 @@ pub static CLASSES: &[&BuiltinClass] = &[
     &super::timezone::TIMEZONE,
     &super::spoofchecker::SPOOFCHECKER,
     &super::listformatter::LIST_FORMATTER,
+    &super::msgformat::MESSAGE_FORMATTER,
     &super::transliterator::TRANSLITERATOR,
     &super::calendar::CALENDAR,
     &super::calendar::GREGORIAN_CALENDAR,

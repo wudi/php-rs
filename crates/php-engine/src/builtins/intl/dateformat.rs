@@ -131,7 +131,11 @@ fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
 
 /// `intl_errors_set(err, ...)`: the object's error and the global one.
 fn errors_set(vm: &mut Vm, o: &ZObj, code: i32, msg: &str) {
-    set_obj(o, code, Some(format!("{}(): {msg}", vm.current_function_name())));
+    set_obj(
+        o,
+        code,
+        Some(format!("{}(): {msg}", vm.current_function_name())),
+    );
     set_error_code(vm, code);
     set_custom_msg(vm, msg);
 }
@@ -686,75 +690,84 @@ fn array_timestamp(vm: &mut Vm, o: &ZObj, arr: &ZArray) -> Option<f64> {
     Some(t)
 }
 
-/// `intl_zval_to_millis` (common_date.cpp:155).
-fn zval_to_millis(vm: &mut Vm, o: &ZObj, v: &Zval) -> Option<f64> {
+/// Why `millis_from_zval` failed. `Silent` means a nested call threw and
+/// already set its own error, as `intl_datetime_decompose` returning FAILURE.
+pub(crate) enum MillisErr {
+    Silent,
+    Set(i32, String),
+}
+
+/// `intl_zval_to_millis` (common_date.cpp:155), without the error reporting:
+/// msgformat's kDate path replaces the message with its own before surfacing it.
+pub(crate) fn millis_from_zval(vm: &mut Vm, v: &Zval) -> Result<f64, MillisErr> {
     match v.deref() {
         Zval::Str(s) => match crate::vm::ops::is_numeric_str(s.as_bytes(), false) {
-            Some(info) => match info.num {
-                crate::vm::ops::Num::Double(d) => Some(d * MILLIS_PER_SECOND),
-                crate::vm::ops::Num::Long(l) => Some(l as f64 * MILLIS_PER_SECOND),
-            },
-            None => {
-                let msg = format!(
+            Some(info) => Ok(match info.num {
+                crate::vm::ops::Num::Double(d) => d * MILLIS_PER_SECOND,
+                crate::vm::ops::Num::Long(l) => l as f64 * MILLIS_PER_SECOND,
+            }),
+            None => Err(MillisErr::Set(
+                U_ILLEGAL_ARGUMENT_ERROR,
+                format!(
                     "string '{}' is not numeric, which would be required for it to be a valid date",
                     s.to_string_lossy()
-                );
-                errors_set(vm, o, U_ILLEGAL_ARGUMENT_ERROR, &msg);
-                None
-            }
+                ),
+            )),
         },
-        Zval::Long(l) => Some(l as f64 * MILLIS_PER_SECOND),
-        Zval::Double(d) => Some(d * MILLIS_PER_SECOND),
+        Zval::Long(l) => Ok(l as f64 * MILLIS_PER_SECOND),
+        Zval::Double(d) => Ok(d * MILLIS_PER_SECOND),
         Zval::Obj(ob) => {
             let lc = ob.ce().lcname.clone();
             if lc.as_bytes() == b"intlcalendar" || lc.as_bytes() == b"intlgregoriancalendar" {
                 // `cal->getTime()` on the calendar, or the not-constructed error
                 match super::calendar::millis_of(&ob) {
-                    Some(Ok(Some(m))) => Some(m),
-                    Some(Ok(None)) => {
-                        errors_set(
-                            vm,
-                            o,
-                            U_ILLEGAL_ARGUMENT_ERROR,
-                            "IntlCalendar object is not properly constructed",
-                        );
-                        None
-                    }
-                    Some(Err(code)) => {
-                        errors_set(vm, o, code, "call to internal Calendar::getTime() has failed");
-                        None
-                    }
-                    None => None,
+                    Some(Ok(Some(m))) => Ok(m),
+                    Some(Ok(None)) => Err(MillisErr::Set(
+                        U_ILLEGAL_ARGUMENT_ERROR,
+                        "IntlCalendar object is not properly constructed".to_string(),
+                    )),
+                    Some(Err(code)) => Err(MillisErr::Set(
+                        code,
+                        "call to internal Calendar::getTime() has failed".to_string(),
+                    )),
+                    None => Err(MillisErr::Silent),
                 }
             } else if ob.ce().is_subclass_of_name(b"datetimeinterface") {
                 // getTimestamp() * 1000 plus the object's microseconds
-                let f = ob.ce().methods.get(b"gettimestamp".as_slice()).cloned()?;
+                let Some(f) = ob.ce().methods.get(b"gettimestamp".as_slice()).cloned() else {
+                    return Err(MillisErr::Silent);
+                };
                 let t = match vm.call_method_func(ob.clone(), f, Vec::new()) {
                     Some(Zval::Long(t)) => t,
-                    _ => return None,
+                    _ => return Err(MillisErr::Silent),
                 };
                 let us = crate::builtins::datetime::datetime_micros(&ob).unwrap_or(0);
-                Some(t as f64 * MILLIS_PER_SECOND + us as f64 / 1000.0)
+                Ok(t as f64 * MILLIS_PER_SECOND + us as f64 / 1000.0)
             } else {
-                errors_set(
-                    vm,
-                    o,
+                Err(MillisErr::Set(
                     U_ILLEGAL_ARGUMENT_ERROR,
-                    "invalid object type for date/time (only IntlCalendar and DateTimeInterface permitted)",
-                );
-                None
+                    "invalid object type for date/time (only IntlCalendar and DateTimeInterface permitted)"
+                        .to_string(),
+                ))
             }
         }
-        Zval::Ref(r) => zval_to_millis(vm, o, &r.get()),
-        _ => {
-            errors_set(
-                vm,
-                o,
-                U_ILLEGAL_ARGUMENT_ERROR,
-                "Invalid PHP type given for date/time, an IntlCalendar or a DateTimeInterface instance is required.",
-            );
+        Zval::Ref(r) => millis_from_zval(vm, &r.get()),
+        _ => Err(MillisErr::Set(
+            U_ILLEGAL_ARGUMENT_ERROR,
+            "Invalid PHP type given for date/time, an IntlCalendar or a DateTimeInterface instance is required."
+                .to_string(),
+        )),
+    }
+}
+
+fn zval_to_millis(vm: &mut Vm, o: &ZObj, v: &Zval) -> Option<f64> {
+    match millis_from_zval(vm, v) {
+        Ok(m) => Some(m),
+        Err(MillisErr::Set(code, msg)) => {
+            errors_set(vm, o, code, &msg);
             None
         }
+        Err(MillisErr::Silent) => None,
     }
 }
 
@@ -1128,7 +1141,12 @@ fn set_calendar(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         let mut idbuf = vec![0u16; 128];
         status = U_ZERO_ERROR;
         let mut n = unsafe {
-            icu::ucal_getTimeZoneID(icu::udat_getCalendar(p), idbuf.as_mut_ptr(), 128, &mut status)
+            icu::ucal_getTimeZoneID(
+                icu::udat_getCalendar(p),
+                idbuf.as_mut_ptr(),
+                128,
+                &mut status,
+            )
         };
         if status == super::U_BUFFER_OVERFLOW_ERROR {
             idbuf = vec![0u16; n as usize + 1];
@@ -1298,8 +1316,9 @@ fn get_timezone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if status == super::U_BUFFER_OVERFLOW_ERROR {
         buf = vec![0u16; len as usize + 1];
         status = U_ZERO_ERROR;
-        len =
-            unsafe { icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut status) };
+        len = unsafe {
+            icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut status)
+        };
     }
     set_obj(&o, status, None);
     if !check(vm, &o, "Error getting formatter timezone") {
@@ -1397,18 +1416,26 @@ fn format_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
             for (i, (_, v)) in arr.iter().enumerate() {
                 let Zval::Long(l) = v.deref() else {
-                    return bad(vm, U_ILLEGAL_ARGUMENT_ERROR, if i == 0 {
-                        "bad format; the date format (first element of the array) is not valid"
-                    } else {
-                        "bad format; the time format (second element of the array) is not valid"
-                    });
+                    return bad(
+                        vm,
+                        U_ILLEGAL_ARGUMENT_ERROR,
+                        if i == 0 {
+                            "bad format; the date format (first element of the array) is not valid"
+                        } else {
+                            "bad format; the time format (second element of the array) is not valid"
+                        },
+                    );
                 };
                 if !object_style_ok(l) {
-                    return bad(vm, U_ILLEGAL_ARGUMENT_ERROR, if i == 0 {
-                        "bad format; the date format (first element of the array) is not valid"
-                    } else {
-                        "bad format; the time format (second element of the array) is not valid"
-                    });
+                    return bad(
+                        vm,
+                        U_ILLEGAL_ARGUMENT_ERROR,
+                        if i == 0 {
+                            "bad format; the date format (first element of the array) is not valid"
+                        } else {
+                            "bad format; the time format (second element of the array) is not valid"
+                        },
+                    );
                 }
                 if i == 0 {
                     date_style = l;
@@ -1519,11 +1546,9 @@ fn format_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
             let mut st: i32 = U_ZERO_ERROR;
             let cl = icu::cstring(locale.as_bytes());
-            (
-                m,
-                String::from_utf8_lossy(&tz).into_owned(),
-                unsafe { icu::ucal_open(std::ptr::null(), 0, cl.as_ptr(), 1, &mut st) },
-            )
+            (m, String::from_utf8_lossy(&tz).into_owned(), unsafe {
+                icu::ucal_open(std::ptr::null(), 0, cl.as_ptr(), 1, &mut st)
+            })
         } else {
             return bad(
                 vm,

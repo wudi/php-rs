@@ -5,9 +5,16 @@
 #include <unicode/timezone.h>
 #include <unicode/locid.h>
 #include <unicode/ustring.h>
+#include <unicode/msgfmt.h>
+#include <unicode/messagepattern.h>
+#include <unicode/fmtable.h>
 
+#include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <string>
+#include <vector>
 
 using icu::Locale;
 using icu::TimeZone;
@@ -26,6 +33,48 @@ static int32_t copy_u(const UnicodeString &s, UChar *out, int32_t cap) {
     }
     return n;
 }
+
+// ---- MessageFormatter ------------------------------------------------------
+//
+// msgformat_helpers.cpp derives each argument's Formattable type from the
+// pattern through two private MessageFormat members. ICU keeps the
+// (otherwise unused) friend class MessageFormatAdapter for exactly this, so
+// redeclare it under the same name, as php-src does.
+U_NAMESPACE_BEGIN
+
+class MessageFormatAdapter {
+public:
+    static const Formattable::Type *phpGetArgTypeList(const MessageFormat &m,
+                                                      int32_t &count) {
+        return m.getArgTypeList(count);
+    }
+    static const MessagePattern phpGetMessagePattern(MessageFormat *m) {
+        return m->msgPattern;
+    }
+};
+
+U_NAMESPACE_END
+
+// Tagged values crossing into Rust for format(); mirrors `MsgArg` in
+// intl/msgformat.rs. kind: 0 string, 1 double, 2 long, 3 int64, 4 date.
+typedef struct {
+    const UChar *name;
+    int32_t name_len;
+    int32_t kind;
+    double dbl;
+    int64_t i64;
+    const UChar *str;
+    int32_t str_len;
+} phprs_msgarg;
+
+// Tagged values crossing back for parse(); mirrors `MsgVal`.
+typedef struct {
+    int32_t kind;
+    double dbl;
+    int64_t i64;
+    const UChar *str;
+    int32_t str_len;
+} phprs_msgval;
 
 extern "C" {
 
@@ -76,6 +125,293 @@ int32_t phprs_tz_equals(const UChar *a, int32_t alen, const UChar *b, int32_t bl
 void phprs_udat_set_time_zone(UDateFormat *fmt, const UChar *id, int32_t len) {
     icu::DateFormat *df = reinterpret_cast<icu::DateFormat *>(fmt);
     df->adoptTimeZone(icu::TimeZone::createTimeZone(UnicodeString(id, len)));
+}
+
+struct MsgTypes {
+    std::map<std::u16string, int32_t> by_name;
+    std::map<int32_t, int32_t> by_index;
+};
+
+static void set_errmsg(char *buf, int32_t cap, const char *msg) {
+    if (buf != nullptr && cap > 0) {
+        std::snprintf(buf, (size_t)cap, "%s", msg);
+    }
+}
+
+// Port of umsg_parse_format(): the arg-type table php caches per formatter.
+void *phprs_msgfmt_types(void *mfp, char *errbuf, int32_t errcap,
+                         UErrorCode *status) {
+    icu::MessageFormat *mf = reinterpret_cast<icu::MessageFormat *>(mfp);
+    MsgTypes *t = new MsgTypes();
+    if (!mf->usesNamedArguments()) {
+        int32_t n = 0;
+        const icu::Formattable::Type *types =
+            icu::MessageFormatAdapter::phpGetArgTypeList(*mf, n);
+        for (int32_t i = 0; i < n; i++) {
+            t->by_index[i] = (int32_t)types[i];
+        }
+        return t;
+    }
+    const icu::MessagePattern mp =
+        icu::MessageFormatAdapter::phpGetMessagePattern(mf);
+    int32_t parts_count = mp.countParts();
+    for (int32_t i = 0; i < parts_count - 2 && U_SUCCESS(*status); i++) {
+        icu::MessagePattern::Part p = mp.getPart(i);
+        if (p.getType() != UMSGPAT_PART_TYPE_ARG_START) {
+            continue;
+        }
+        icu::MessagePattern::Part name_part = mp.getPart(++i);
+        int32_t argType;
+        int32_t *stored = nullptr;
+        if (name_part.getType() == UMSGPAT_PART_TYPE_ARG_NAME) {
+            icu::UnicodeString argName = mp.getSubstring(name_part);
+            std::u16string key(argName.getBuffer(), (size_t)argName.length());
+            auto it = t->by_name.find(key);
+            if (it == t->by_name.end()) {
+                it = t->by_name
+                         .insert({key, (int32_t)icu::Formattable::kObject})
+                         .first;
+            }
+            stored = &it->second;
+        } else if (name_part.getType() == UMSGPAT_PART_TYPE_ARG_NUMBER) {
+            int32_t argNumber = name_part.getValue();
+            if (argNumber < 0) {
+                *status = U_INVALID_FORMAT_ERROR;
+                set_errmsg(errbuf, errcap, "Found part with negative number");
+                continue;
+            }
+            auto it = t->by_index.find(argNumber);
+            if (it == t->by_index.end()) {
+                it = t->by_index
+                         .insert({argNumber, (int32_t)icu::Formattable::kObject})
+                         .first;
+            }
+            stored = &it->second;
+        } else {
+            *status = U_INVALID_FORMAT_ERROR;
+            set_errmsg(errbuf, errcap, "Invalid part type encountered");
+            continue;
+        }
+        UMessagePatternArgType at = p.getArgType();
+        if (at == UMSGPAT_ARG_TYPE_NONE) {
+            argType = icu::Formattable::kString;
+        } else if (at == UMSGPAT_ARG_TYPE_SIMPLE) {
+            icu::MessagePattern::Part type_part = mp.getPart(++i);
+            if (type_part.getType() != UMSGPAT_PART_TYPE_ARG_TYPE) {
+                *status = U_PARSE_ERROR;
+                set_errmsg(errbuf, errcap,
+                           "Expected UMSGPAT_PART_TYPE_ARG_TYPE part following "
+                           "UMSGPAT_ARG_TYPE_SIMPLE part");
+                continue;
+            }
+            icu::UnicodeString typeString = mp.getSubstring(type_part);
+            if (typeString == UnicodeString(u"number")) {
+                icu::MessagePattern::Part style_part = mp.getPart(i + 1);
+                if (style_part.getType() == UMSGPAT_PART_TYPE_ARG_STYLE &&
+                    mp.getSubstring(style_part) == UnicodeString(u"integer")) {
+                    argType = icu::Formattable::kInt64;
+                } else {
+                    argType = icu::Formattable::kDouble;
+                }
+            } else if (typeString == UnicodeString(u"date") ||
+                       typeString == UnicodeString(u"time")) {
+                argType = icu::Formattable::kDate;
+            } else if (typeString == UnicodeString(u"spellout") ||
+                       typeString == UnicodeString(u"ordinal") ||
+                       typeString == UnicodeString(u"duration")) {
+                argType = icu::Formattable::kDouble;
+            } else {
+                // a simple type we know nothing about: php leaves the type
+                // uninitialized here; string is what ICU would use
+                argType = icu::Formattable::kString;
+            }
+        } else if (at == UMSGPAT_ARG_TYPE_PLURAL ||
+                   at == UMSGPAT_ARG_TYPE_CHOICE ||
+                   at == UMSGPAT_ARG_TYPE_SELECTORDINAL) {
+            argType = icu::Formattable::kDouble;
+        } else {
+            argType = icu::Formattable::kString;
+        }
+        if (*stored != (int32_t)icu::Formattable::kObject &&
+            *stored != argType) {
+            *status = U_ARGUMENT_TYPE_MISMATCH;
+            set_errmsg(errbuf, errcap,
+                       "Inconsistent types declared for an argument");
+            continue;
+        }
+        *stored = argType;
+    }
+    if (U_FAILURE(*status)) {
+        delete t;
+        return nullptr;
+    }
+    return t;
+}
+
+int32_t phprs_msgfmt_type_index(void *tp, int32_t index) {
+    MsgTypes *t = reinterpret_cast<MsgTypes *>(tp);
+    auto it = t->by_index.find(index);
+    return it == t->by_index.end() ? -1 : it->second;
+}
+
+int32_t phprs_msgfmt_type_name(void *tp, const UChar *name, int32_t len) {
+    MsgTypes *t = reinterpret_cast<MsgTypes *>(tp);
+    std::u16string key((const char16_t *)name, (size_t)len);
+    auto it = t->by_name.find(key);
+    return it == t->by_name.end() ? -1 : it->second;
+}
+
+void phprs_msgfmt_types_free(void *tp) {
+    delete reinterpret_cast<MsgTypes *>(tp);
+}
+
+// umsg_set_timezone(): put date.timezone on every cached DateFormat subformat.
+void phprs_msgfmt_set_timezone(void *mfp, const UChar *id, int32_t len,
+                               UErrorCode *status) {
+    icu::MessageFormat *mf = reinterpret_cast<icu::MessageFormat *>(mfp);
+    int32_t count = 0;
+    const icu::Format **formats = mf->getFormats(count);
+    if (formats == nullptr) {
+        *status = U_MEMORY_ALLOCATION_ERROR;
+        return;
+    }
+    std::unique_ptr<TimeZone> used;
+    for (int32_t i = 0; i < count && U_SUCCESS(*status); i++) {
+        icu::DateFormat *df = dynamic_cast<icu::DateFormat *>(
+            const_cast<icu::Format *>(formats[i]));
+        if (df == nullptr) {
+            continue;
+        }
+        if (!used) {
+            used.reset(TimeZone::createTimeZone(UnicodeString(id, len)));
+        }
+        df->adoptTimeZone(used->clone());
+    }
+}
+
+int32_t phprs_msgfmt_format(void *mfp, const phprs_msgarg *args, int32_t n,
+                            UChar *out, int32_t cap, UErrorCode *status) {
+    icu::MessageFormat *mf = reinterpret_cast<icu::MessageFormat *>(mfp);
+    std::vector<icu::Formattable> fargs((size_t)(n > 0 ? n : 0));
+    std::vector<UnicodeString> names((size_t)(n > 0 ? n : 0));
+    for (int32_t i = 0; i < n; i++) {
+        const phprs_msgarg &a = args[i];
+        names[(size_t)i].setTo(a.name, a.name_len);
+        switch (a.kind) {
+        case 0:
+            fargs[i].setString(UnicodeString(a.str, a.str_len));
+            break;
+        case 1:
+            fargs[i].setDouble(a.dbl);
+            break;
+        case 2:
+            fargs[i].setLong((int32_t)a.i64);
+            break;
+        case 3:
+            fargs[i].setInt64(a.i64);
+            break;
+        case 4:
+            fargs[i].setDate(a.dbl);
+            break;
+        default:
+            break;
+        }
+    }
+    UnicodeString result;
+    mf->format(names.empty() ? nullptr : &names[0],
+               fargs.empty() ? nullptr : &fargs[0], n, result, *status);
+    if (U_FAILURE(*status)) {
+        return 0;
+    }
+    return copy_u(result, out, cap);
+}
+
+struct MsgVals {
+    phprs_msgval *vals = nullptr;
+    int32_t count = 0;
+    std::vector<UnicodeString> strs;
+    icu::Formattable *fargs = nullptr;
+};
+
+void phprs_msgfmt_parse_free(void *h) {
+    if (h == nullptr) {
+        return;
+    }
+    MsgVals *v = reinterpret_cast<MsgVals *>(h);
+    delete[] v->fargs;
+    delete[] v->vals;
+    delete v;
+}
+
+// umsg_parse_helper(): the Formattable array as tagged values.
+void *phprs_msgfmt_parse(void *mfp, const UChar *src, int32_t len,
+                         int32_t *count, UErrorCode *status) {
+    icu::MessageFormat *mf = reinterpret_cast<icu::MessageFormat *>(mfp);
+    UnicodeString source(src, len);
+    int32_t n = 0;
+    icu::Formattable *fargs = mf->parse(source, n, *status);
+    if (U_FAILURE(*status) || fargs == nullptr) {
+        delete[] fargs;
+        return nullptr;
+    }
+    MsgVals *v = new MsgVals();
+    v->fargs = fargs;
+    v->count = n;
+    v->vals = new phprs_msgval[(size_t)(n > 0 ? n : 0)]();
+    v->strs.resize((size_t)(n > 0 ? n : 0));
+    for (int32_t i = 0; i < n; i++) {
+        phprs_msgval &o = v->vals[i];
+        switch (fargs[i].getType()) {
+        case icu::Formattable::kDate:
+            o.kind = 0;
+            o.dbl = fargs[i].getDate();
+            break;
+        case icu::Formattable::kDouble:
+            o.kind = 1;
+            o.dbl = fargs[i].getDouble();
+            break;
+        case icu::Formattable::kLong:
+            o.kind = 2;
+            o.i64 = fargs[i].getLong();
+            break;
+        case icu::Formattable::kInt64:
+            o.kind = 3;
+            o.i64 = fargs[i].getInt64();
+            break;
+        case icu::Formattable::kString:
+            v->strs[(size_t)i] = fargs[i].getString();
+            o.kind = 4;
+            o.str = v->strs[(size_t)i].getBuffer();
+            o.str_len = v->strs[(size_t)i].length();
+            break;
+        default:
+            *status = U_ILLEGAL_ARGUMENT_ERROR;
+            break;
+        }
+        if (U_FAILURE(*status)) {
+            phprs_msgfmt_parse_free(v);
+            return nullptr;
+        }
+    }
+    *count = n;
+    return v;
+}
+
+int32_t phprs_msgfmt_val_kind(void *h, int32_t i) {
+    return reinterpret_cast<MsgVals *>(h)->vals[i].kind;
+}
+
+double phprs_msgfmt_val_double(void *h, int32_t i) {
+    return reinterpret_cast<MsgVals *>(h)->vals[i].dbl;
+}
+
+int64_t phprs_msgfmt_val_i64(void *h, int32_t i) {
+    return reinterpret_cast<MsgVals *>(h)->vals[i].i64;
+}
+
+int32_t phprs_msgfmt_val_str(void *h, int32_t i, UChar *out, int32_t cap) {
+    MsgVals *v = reinterpret_cast<MsgVals *>(h);
+    return copy_u(v->strs[(size_t)i], out, cap);
 }
 
 int32_t phprs_tz_iana_id(const UChar *id, int32_t len, UChar *out, int32_t cap,

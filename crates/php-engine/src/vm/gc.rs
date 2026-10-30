@@ -348,7 +348,8 @@ fn children(k: Key) -> Vec<Key> {
                             d.for_each_zval(&mut |v| zval_key(v, &mut out));
                         }
                         // IntlIterator holds its own object (zoi_with_current)
-                        if let Some(d) = b.downcast_ref::<crate::builtins::intl::iterator::IterData>()
+                        if let Some(d) =
+                            b.downcast_ref::<crate::builtins::intl::iterator::IterData>()
                         {
                             d.for_each_zval(&mut |v| zval_key(v, &mut out));
                         }

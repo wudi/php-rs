@@ -450,6 +450,7 @@ pub fn register(vm: &mut Vm) {
         intl::calendar::FUNCS,
         intl::timezone::FUNCS,
         intl::dateformat::FUNCS,
+        intl::msgformat::FUNCS,
         intl::transliterator::FUNCS,
         pgsql::FUNCS,
         phar::objects::FUNCS,
@@ -517,14 +518,13 @@ pub fn zpp_arg_override(
         // Z_PARAM_OBJ_OR_STR_OR_NULL takes any object and casts it to string
         // afterwards; the stub's IntlTimeZone|DateTimeZone|string|null would
         // reject a plain object with a TypeError instead
-        1
-            if (eq(b"createinstance") || eq(b"settimezone"))
-                && func.scope.is_some_and(|s| {
-                    crate::class::class_by_id(s).lcname.as_bytes() == b"intlcalendar"
-                }) =>
+        1 if (eq(b"createinstance") || eq(b"settimezone"))
+            && func.scope.is_some_and(|s| {
+                crate::class::class_by_id(s).lcname.as_bytes() == b"intlcalendar"
+            }) =>
         {
             mask::OBJECT | mask::STRING | mask::NULL
-        },
+        }
         1 if eq(b"intlcal_create_instance") => mask::OBJECT | mask::STRING | mask::NULL,
         2 if eq(b"intlcal_set_time_zone") => mask::OBJECT | mask::STRING | mask::NULL,
         // Z_PARAM_OBJ_OR_CLASS_NAME (zend_API.h:2615) rejects int/float/bool
@@ -724,7 +724,9 @@ pub fn pre_zpp_deprecation(vm: &mut crate::vm::Vm, func: &crate::func::Func, num
     if num_args <= 2 {
         return;
     }
-    let scope = func.scope.map(|s| crate::class::class_by_id(s).lcname.clone());
+    let scope = func
+        .scope
+        .map(|s| crate::class::class_by_id(s).lcname.clone());
     let name = func.name.as_bytes();
     let in_class = |lc: &[u8]| scope.as_ref().is_some_and(|s| s.as_bytes() == lc);
     if name.eq_ignore_ascii_case(b"set") && in_class(b"intlcalendar") {

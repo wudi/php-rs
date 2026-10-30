@@ -8,10 +8,8 @@
 //! through the object (`<fn>(): <msg>`) and the global error.
 
 use super::icu::{self, U_ZERO_ERROR};
-use super::timezone::{utf16_of, utf8_of};
-use super::{
-    U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_code,
-};
+use super::timezone::{utf8_of, utf16_of};
+use super::{U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_code};
 use crate::array::{Key, ZArray};
 use crate::builtins::{BuiltinClass, arg, has_arg};
 use crate::func::BuiltinFn;
@@ -214,9 +212,8 @@ fn cal_type(cal: *mut icu::UCalendar) -> Vec<u8> {
 fn tz_id(cal: *mut icu::UCalendar) -> Vec<u8> {
     let mut status: i32 = U_ZERO_ERROR;
     let mut buf = vec![0u16; 128];
-    let mut n = unsafe {
-        icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut status)
-    };
+    let mut n =
+        unsafe { icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut status) };
     if status == super::U_BUFFER_OVERFLOW_ERROR {
         buf = vec![0u16; n as usize + 1];
         status = U_ZERO_ERROR;
@@ -233,7 +230,11 @@ fn tz_id(cal: *mut icu::UCalendar) -> Vec<u8> {
 fn take_millis(cal: *mut icu::UCalendar) -> Result<f64, i32> {
     let mut status: i32 = U_ZERO_ERROR;
     let v = unsafe { icu::ucal_getMillis(cal, &mut status) };
-    if icu::u_failure(status) { Err(status) } else { Ok(v) }
+    if icu::u_failure(status) {
+        Err(status)
+    } else {
+        Ok(v)
+    }
 }
 
 /// `intl_zval_to_millis`'s IntlCalendar branch (common_date.cpp:192).
@@ -390,7 +391,13 @@ fn create_instance(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     } else {
         super::default_locale(&vm.ext.intl).into_bytes()
     };
-    open_cal(vm, &id, &locale, UCAL_DEFAULT, "Error creating ICU Calendar object")
+    open_cal(
+        vm,
+        &id,
+        &locale,
+        UCAL_DEFAULT,
+        "Error creating ICU Calendar object",
+    )
 }
 
 /// `Calendar::createInstance` for an id + locale, with `msg` as the failure
@@ -399,7 +406,8 @@ fn open_cal(vm: &mut Vm, id: &[u8], locale: &[u8], kind: i32, msg: &str) -> Zval
     let u = utf16_of(id);
     let loc = icu::cstring(locale);
     let mut status: i32 = U_ZERO_ERROR;
-    let cal = unsafe { icu::ucal_open(u.as_ptr(), u.len() as i32, loc.as_ptr(), kind, &mut status) };
+    let cal =
+        unsafe { icu::ucal_open(u.as_ptr(), u.len() as i32, loc.as_ptr(), kind, &mut status) };
     if cal.is_null() || icu::u_failure(status) {
         if !cal.is_null() {
             unsafe { icu::ucal_close(cal) };
@@ -434,7 +442,9 @@ fn get_available_locales(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let mut out = ZArray::new();
     let n = unsafe { icu::ucal_countAvailable() };
     for i in 0..n {
-        out.push(Zval::Str(ZStr::new(cstr_at(unsafe { icu::ucal_getAvailable(i) }))));
+        out.push(Zval::Str(ZStr::new(cstr_at(unsafe {
+            icu::ucal_getAvailable(i)
+        }))));
     }
     Zval::arr(out)
 }
@@ -518,10 +528,12 @@ fn from_date_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
         Some((false, _, _, _)) => b"GMT".to_vec(),
-        Some((true, TIMELIB_ZONETYPE_OFFSET, _, offset)) => match offset_zone_id(vm, offset, None) {
-            Some(id) => id,
-            None => return Zval::Null,
-        },
+        Some((true, TIMELIB_ZONETYPE_OFFSET, _, offset)) => {
+            match offset_zone_id(vm, offset, None) {
+                Some(id) => id,
+                None => return Zval::Null,
+            }
+        }
         Some((true, _, name, _)) => name,
     };
     // the zone id from ext/date must be one ICU knows
@@ -542,7 +554,13 @@ fn from_date_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     } else {
         super::default_locale(&vm.ext.intl).into_bytes()
     };
-    let v = open_cal(vm, &id, &locale, UCAL_DEFAULT, "error creating ICU Calendar object");
+    let v = open_cal(
+        vm,
+        &id,
+        &locale,
+        UCAL_DEFAULT,
+        "error creating ICU Calendar object",
+    );
     let Zval::Obj(o) = &v else {
         return Zval::Null;
     };
@@ -597,7 +615,11 @@ fn to_date_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         let mut status: i32 = U_ZERO_ERROR;
         let raw = unsafe { icu::ucal_get(cal, FIELD_ZONE_OFFSET, &mut status) };
-        let off = if icu::u_failure(status) { 0 } else { raw as i64 / 1000 };
+        let off = if icu::u_failure(status) {
+            0
+        } else {
+            raw as i64 / 1000
+        };
         z.native(|d: &mut crate::builtins::datetime::TzData| {
             d.zone = Some(crate::builtins::datetime::TzRef {
                 kind: 1, // TIMELIB_ZONETYPE_OFFSET
@@ -666,7 +688,12 @@ fn to_date_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 // ---- field getters ------------------------------------------------------------------------
 
 /// `_php_intlcal_field_uec_ret_in32t_method`: `Calendar::*` taking a status.
-fn field_status_get(vm: &mut Vm, a: &mut [Zval], msg: &str, f: impl FnOnce(*mut icu::UCalendar, i32, &mut i32) -> i32) -> Zval {
+fn field_status_get(
+    vm: &mut Vm,
+    a: &mut [Zval],
+    msg: &str,
+    f: impl FnOnce(*mut icu::UCalendar, i32, &mut i32) -> i32,
+) -> Zval {
     let base = super::common_base(vm);
     let field = to_long(&arg(a, base));
     if !field_ok(vm, field, base + 1) {
@@ -692,9 +719,12 @@ fn get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn get_limit(vm: &mut Vm, a: &mut [Zval], kind: i32) -> Zval {
-    field_status_get(vm, a, "Call to ICU method has failed", move |c, f, s| unsafe {
-        icu::ucal_getLimit(c, f, kind, s)
-    })
+    field_status_get(
+        vm,
+        a,
+        "Call to ICU method has failed",
+        move |c, f, s| unsafe { icu::ucal_getLimit(c, f, kind, s) },
+    )
 }
 
 fn get_actual_maximum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -876,7 +906,12 @@ fn get_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     match super::timezone::make(vm, &id, true) {
         Some(v) => v,
         None => {
-            errors_set(vm, Some(&o), U_ILLEGAL_ARGUMENT_ERROR, "could not clone TimeZone");
+            errors_set(
+                vm,
+                Some(&o),
+                U_ILLEGAL_ARGUMENT_ERROR,
+                "could not clone TimeZone",
+            );
             Zval::Bool(false)
         }
     }
@@ -1414,7 +1449,13 @@ fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
         let loc = icu::cstring(&locale);
         let mut status: i32 = U_ZERO_ERROR;
         let cal = unsafe {
-            icu::ucal_open(u.as_ptr(), u.len() as i32, loc.as_ptr(), UCAL_GREGORIAN, &mut status)
+            icu::ucal_open(
+                u.as_ptr(),
+                u.len() as i32,
+                loc.as_ptr(),
+                UCAL_GREGORIAN,
+                &mut status,
+            )
         };
         if cal.is_null() || icu::u_failure(status) {
             if !cal.is_null() {
@@ -1861,13 +1902,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("intlcal_get_error_code", get_error_code),
     ("intlcal_get_error_message", get_error_message),
     ("intlgregcal_create_instance", greg_create_instance),
-    (
-        "intlgregcal_set_gregorian_change",
-        set_gregorian_change,
-    ),
-    (
-        "intlgregcal_get_gregorian_change",
-        get_gregorian_change,
-    ),
+    ("intlgregcal_set_gregorian_change", set_gregorian_change),
+    ("intlgregcal_get_gregorian_change", get_gregorian_change),
     ("intlgregcal_is_leap_year", is_leap_year),
 ];

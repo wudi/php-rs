@@ -54,7 +54,9 @@ pub fn make(vm: &mut Vm, items: Vec<Zval>) -> Option<Zval> {
 fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
-    if o.native(|d: &mut IterData| d.items.is_none()).unwrap_or(true) {
+    if o.native(|d: &mut IterData| d.items.is_none())
+        .unwrap_or(true)
+    {
         vm.throw_error("Error", "Found unconstructed IntlIterator");
         return None;
     }
@@ -146,4 +148,3 @@ pub fn from_enumeration(vm: &mut Vm, e: *mut super::icu::UEnumeration) -> Zval {
         None => Zval::Bool(false),
     }
 }
-

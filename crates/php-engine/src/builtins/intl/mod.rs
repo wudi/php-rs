@@ -89,6 +89,29 @@ pub fn error_reset(vm: &mut crate::vm::Vm) {
     e.message = None;
 }
 
+/// The `intl_error_reset(NULL)` that opens every ext/intl C function runs
+/// before its argument parsing, so a ZPP failure still clears the last error.
+/// php-rs parses arguments before the body, so repeat it at the error site.
+pub fn zpp_failed(vm: &mut crate::vm::Vm, func: &crate::func::Func) {
+    let in_intl = match func.scope {
+        Some(s) => classes::find(crate::class::class_by_id(s).lcname.as_bytes()).is_some(),
+        // intl_get_error_* and intl_error_name/intl_is_failure read the error
+        None => {
+            !matches!(
+                func.name.as_bytes(),
+                b"intl_get_error_code"
+                    | b"intl_get_error_message"
+                    | b"intl_error_name"
+                    | b"intl_is_failure"
+            ) && crate::builtins::stubs::module_name(func.name.to_ascii_lowercase().as_bytes())
+                == Some("intl")
+        }
+    };
+    if in_intl {
+        error_reset(vm);
+    }
+}
+
 /// `intl_error_set_code(NULL, code)`.
 pub fn set_error_code(vm: &mut crate::vm::Vm, code: UErrorCode) {
     vm.ext.intl.error.code = code;
@@ -192,6 +215,7 @@ pub mod idn;
 pub mod iterator;
 pub mod listformatter;
 pub mod locale;
+pub mod msgformat;
 pub mod normalizer;
 pub mod spoofchecker;
 pub mod timezone;
@@ -249,6 +273,7 @@ pub fn all_funcs() -> Vec<(&'static str, crate::func::BuiltinFn)> {
         calendar::FUNCS,
         timezone::FUNCS,
         dateformat::FUNCS,
+        msgformat::FUNCS,
         transliterator::FUNCS,
     ];
     tables.iter().flat_map(|t| t.iter().copied()).collect()

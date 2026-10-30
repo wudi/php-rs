@@ -69,7 +69,8 @@ pub fn make(vm: &mut Vm, id: &[u8], anonymous: bool) -> Option<Zval> {
     let mut actual = Vec::new();
     let mut buf = vec![0u16; 128];
     let mut st: i32 = U_ZERO_ERROR;
-    let mut n = unsafe { icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut st) };
+    let mut n =
+        unsafe { icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut st) };
     if st == super::U_BUFFER_OVERFLOW_ERROR {
         buf = vec![0u16; n as usize + 1];
         st = U_ZERO_ERROR;
@@ -80,7 +81,11 @@ pub fn make(vm: &mut Vm, id: &[u8], anonymous: bool) -> Option<Zval> {
     }
     o.native(|d: &mut TzData| {
         d.cal = cal;
-        d.id = if actual.is_empty() { id.to_vec() } else { actual };
+        d.id = if actual.is_empty() {
+            id.to_vec()
+        } else {
+            actual
+        };
     });
     Some(Zval::Obj(o))
 }
@@ -348,10 +353,7 @@ fn create_enumeration(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         }
         Zval::Long(l) => {
             if !(i32::MIN as i64..=i32::MAX as i64).contains(&l) {
-                vm.arg_value_error(
-                    1,
-                    &format!("must be between {} and {}", i32::MIN, i32::MAX),
-                );
+                vm.arg_value_error(1, &format!("must be between {} and {}", i32::MIN, i32::MAX));
                 return Zval::Null;
             }
             let off = l as i32;
@@ -663,12 +665,7 @@ fn has_same_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let (ua, ub) = (utf16_of(&a_id), utf16_of(&b_id));
     Zval::Bool(
         unsafe {
-            icu::phprs_tz_has_same_rules(
-                ua.as_ptr(),
-                ua.len() as i32,
-                ub.as_ptr(),
-                ub.len() as i32,
-            )
+            icu::phprs_tz_has_same_rules(ua.as_ptr(), ua.len() as i32, ub.as_ptr(), ub.len() as i32)
         } != 0,
     )
 }
@@ -930,14 +927,8 @@ pub fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     let xi = zone_id(x).unwrap_or_default().into_bytes();
     let yi = zone_id(y).unwrap_or_default().into_bytes();
     let (ux, uy) = (utf16_of(&xi), utf16_of(&yi));
-    let eq = unsafe {
-        icu::phprs_tz_equals(
-            ux.as_ptr(),
-            ux.len() as i32,
-            uy.as_ptr(),
-            uy.len() as i32,
-        )
-    };
+    let eq =
+        unsafe { icu::phprs_tz_equals(ux.as_ptr(), ux.len() as i32, uy.as_ptr(), uy.len() as i32) };
     Some(if eq != 0 { 0 } else { 1 })
 }
 
@@ -958,9 +949,8 @@ pub fn debug_info(o: &ZObj) -> ZArray {
 pub fn debug_of(cal: *mut icu::UCalendar) -> ZArray {
     let mut status: i32 = U_ZERO_ERROR;
     let mut buf = vec![0u16; 128];
-    let mut n = unsafe {
-        icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut status)
-    };
+    let mut n =
+        unsafe { icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut status) };
     if status == super::U_BUFFER_OVERFLOW_ERROR {
         buf = vec![0u16; n as usize + 1];
         status = U_ZERO_ERROR;

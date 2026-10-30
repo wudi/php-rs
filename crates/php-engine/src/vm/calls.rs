@@ -1387,6 +1387,7 @@ impl Vm {
         if func.flags & acc::USER_ARG_INFO == 0 && !own_zpp {
             if n < min_args {
                 let exact = !variadic && min_args == max_args;
+                crate::builtins::intl::zpp_failed(self, func);
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
@@ -1400,6 +1401,7 @@ impl Vm {
             }
             if !variadic && n > max_args {
                 let exact = min_args == max_args;
+                crate::builtins::intl::zpp_failed(self, func);
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
