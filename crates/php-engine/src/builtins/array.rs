@@ -1246,7 +1246,10 @@ fn array_pad(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // array.c:4895 `array_init_size(return_value, pad_size_abs)`. A negative
     // size pads first, and a next-index insert turns the fresh table packed;
     // a positive one copies the input first, so a mixed input stays mixed.
-    if crate::mem::demand(table_request(size.unsigned_abs(), size < 0 || a.is_packed())) {
+    if crate::mem::demand(table_request(
+        size.unsigned_abs(),
+        size < 0 || a.is_packed(),
+    )) {
         return Zval::Null;
     }
     let mut out = ZArray::new();
