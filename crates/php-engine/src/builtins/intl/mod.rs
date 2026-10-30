@@ -182,12 +182,14 @@ pub fn register(vm: &mut crate::vm::Vm) {
     classes::register(vm);
 }
 
+pub mod calendar;
 pub mod classes;
 pub mod collator;
 pub mod dateformat;
 pub mod formatter;
 pub mod grapheme;
 pub mod idn;
+pub mod iterator;
 pub mod listformatter;
 pub mod locale;
 pub mod normalizer;
@@ -223,6 +225,7 @@ pub fn common_base(vm: &crate::vm::Vm) -> usize {
 pub fn debug_props(o: &ZObj) -> Option<ZArray> {
     match o.ce().lcname.as_bytes() {
         b"intltimezone" => Some(timezone::debug_info(o)),
+        b"intlcalendar" | b"intlgregoriancalendar" => Some(calendar::debug_info(o)),
         _ => None,
     }
 }
@@ -239,6 +242,7 @@ pub fn all_funcs() -> Vec<(&'static str, crate::func::BuiltinFn)> {
         grapheme::FUNCS,
         idn::FUNCS,
         formatter::FUNCS,
+        calendar::FUNCS,
         timezone::FUNCS,
         dateformat::FUNCS,
         transliterator::FUNCS,

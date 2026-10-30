@@ -1121,6 +1121,9 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::intl::clone_data(o) {
         return Some(e);
     }
+    if let Some(e) = super::intl::calendar::clone_data(vm, o) {
+        return Some(e);
+    }
     if let Some(e) = super::intl::formatter::clone_data(vm, o) {
         return Some(e);
     }

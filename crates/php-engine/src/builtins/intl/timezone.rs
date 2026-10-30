@@ -115,7 +115,7 @@ fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
     true
 }
 
-fn utf16_of(b: &[u8]) -> Vec<u16> {
+pub(crate) fn utf16_of(b: &[u8]) -> Vec<u16> {
     let mut status: i32 = U_ZERO_ERROR;
     let mut len = 0i32;
     unsafe {
@@ -152,7 +152,7 @@ fn utf16_of(b: &[u8]) -> Vec<u16> {
     out
 }
 
-fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
+pub(crate) fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
     let mut status: i32 = U_ZERO_ERROR;
     let mut len = 0i32;
     unsafe {
@@ -264,24 +264,10 @@ fn get_unknown(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     make(vm, b"Etc/Unknown", false).unwrap_or(Zval::Null)
 }
 
-/// The `IntlIterator` returned by the enumeration functions; ext/intl's
-/// iterator protocol is not ported, so this is a plain array.
+/// The `IntlIterator` returned by the enumeration functions
+/// (`IntlIterator_from_StringEnumeration`).
 fn enumeration_result(vm: &mut Vm, e: *mut icu::UEnumeration) -> Zval {
-    let mut out = ZArray::new();
-    if !e.is_null() {
-        let mut status: i32 = U_ZERO_ERROR;
-        loop {
-            let mut len = 0i32;
-            let p = unsafe { icu::uenum_next(e, &mut len, &mut status) };
-            if p.is_null() {
-                break;
-            }
-            out.push(Zval::Str(ZStr::new(cstr_at(p))));
-        }
-        unsafe { icu::uenum_close(e) };
-    }
-    let _ = vm;
-    Zval::arr(out)
+    super::iterator::from_enumeration(vm, e)
 }
 
 fn create_enumeration(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -844,14 +830,43 @@ fn get_id_for_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `TimeZone_get_debug_info` (timezone_class.cpp:258).
 pub fn debug_info(o: &ZObj) -> ZArray {
-    let mut out = ZArray::new();
     let cal = cal_of(o).unwrap_or(std::ptr::null_mut());
-    let valid = !cal.is_null();
-    out.set(Key::from("valid"), Zval::Bool(valid));
-    if !valid {
+    if cal.is_null() {
+        let mut out = ZArray::new();
+        out.set(Key::from("valid"), Zval::Bool(false));
         return out;
     }
-    out.set(Key::from("id"), Zval::Str(ZStr::from(zone_id(o).unwrap_or_default())));
+    let id = zone_id(o).unwrap_or_default();
+    debug_with_id(cal, id.as_bytes())
+}
+
+/// The `intlcal_get_debug_info` time zone sub-array (calendar_class.cpp:341
+/// builds it from a clone of the calendar, whose zone is the same).
+pub fn debug_of(cal: *mut icu::UCalendar) -> ZArray {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut buf = vec![0u16; 128];
+    let mut n = unsafe {
+        icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut status)
+    };
+    if status == super::U_BUFFER_OVERFLOW_ERROR {
+        buf = vec![0u16; n as usize + 1];
+        status = U_ZERO_ERROR;
+        n = unsafe {
+            icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut status)
+        };
+    }
+    let id = if icu::u_failure(status) || n < 0 {
+        Vec::new()
+    } else {
+        utf8_of(&buf[..n as usize]).unwrap_or_default()
+    };
+    debug_with_id(cal, &id)
+}
+
+fn debug_with_id(cal: *mut icu::UCalendar, id: &[u8]) -> ZArray {
+    let mut out = ZArray::new();
+    out.set(Key::from("valid"), Zval::Bool(true));
+    out.set(Key::from("id"), Zval::Str(ZStr::new(id.to_vec())));
     // getOffset(now, false, ...) on a clone so the object's calendar keeps its state
     let mut status: i32 = U_ZERO_ERROR;
     let mut raw = 0i32;

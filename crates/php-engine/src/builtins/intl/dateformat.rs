@@ -629,14 +629,25 @@ fn zval_to_millis(vm: &mut Vm, o: &ZObj, v: &Zval) -> Option<f64> {
         Zval::Obj(ob) => {
             let lc = ob.ce().lcname.clone();
             if lc.as_bytes() == b"intlcalendar" || lc.as_bytes() == b"intlgregoriancalendar" {
-                let _ = ob;
-                set_obj(
-                    o,
-                    U_ILLEGAL_ARGUMENT_ERROR,
-                    Some("IntlCalendar object is not properly constructed".to_string()),
-                );
-                set_custom_msg(vm, "IntlCalendar object is not properly constructed");
-                None
+                // `cal->getTime()` on the calendar, or the not-constructed error
+                match super::calendar::millis_of(&ob) {
+                    Some(Ok(Some(m))) => Some(m),
+                    Some(Ok(None)) => {
+                        set_obj(
+                            o,
+                            U_ILLEGAL_ARGUMENT_ERROR,
+                            Some("IntlCalendar object is not properly constructed".to_string()),
+                        );
+                        set_custom_msg(vm, "IntlCalendar object is not properly constructed");
+                        None
+                    }
+                    Some(Err(code)) => {
+                        set_obj(o, code, None);
+                        set_custom_msg(vm, "call to internal Calendar::getTime() has failed");
+                        None
+                    }
+                    None => None,
+                }
             } else if ob.ce().is_subclass_of_name(b"datetimeinterface") {
                 // getTimestamp() * 1000 plus the object's microseconds
                 let f = ob.ce().methods.get(b"gettimestamp".as_slice()).cloned()?;
