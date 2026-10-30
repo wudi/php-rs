@@ -274,7 +274,9 @@ fn ctx_error(vm: &mut Vm, ctxt: ffi::xmlParserCtxtPtr, msg: &[u8]) {
     if suffixed.is_null() {
         return;
     }
-    let text = unsafe { std::ffi::CStr::from_ptr(suffixed) }.to_bytes().to_vec();
+    let text = unsafe { std::ffi::CStr::from_ptr(suffixed) }
+        .to_bytes()
+        .to_vec();
     unsafe { libc::free(suffixed as *mut _) };
     let fname = vm.current_function_name();
     vm.docref_warning(&fname, &text);
@@ -350,10 +352,7 @@ unsafe extern "C" fn entity_loader(
             },
         );
     }
-    let retval = vm.call_value(
-        &cb,
-        vec![string(id), string(url), Zval::arr(context)],
-    );
+    let retval = vm.call_value(&cb, vec![string(id), string(url), Zval::arr(context)]);
     // the resolver exited (`die`) or bailed out: nothing more is reported
     if vm.exiting || vm.bailout {
         return std::ptr::null_mut();
@@ -451,7 +450,9 @@ unsafe extern "C" fn streams_io_read(
         if unescaped.is_null() {
             return -1;
         }
-        path = unsafe { std::ffi::CStr::from_ptr(unescaped) }.to_bytes().to_vec();
+        path = unsafe { std::ffi::CStr::from_ptr(unescaped) }
+            .to_bytes()
+            .to_vec();
         unsafe { ffi::php_dom_shim_free(unescaped as *mut c_void) };
     }
     // `php_libxml_get_stream_context`: the set context, else the default one
@@ -466,7 +467,8 @@ unsafe extern "C" fn streams_io_read(
         return -1;
     }
     // the wrapper's own warnings carry the running function's name
-    let Some(o) = crate::builtins::streams::open_wrapper_as(vm, &path, b"rb", true, false, &fname, &ctx)
+    let Some(o) =
+        crate::builtins::streams::open_wrapper_as(vm, &path, b"rb", true, false, &fname, &ctx)
     else {
         return -1;
     };
@@ -553,7 +555,9 @@ unsafe extern "C" fn streams_io_write(
         if unescaped.is_null() {
             return -1;
         }
-        path = unsafe { std::ffi::CStr::from_ptr(unescaped) }.to_bytes().to_vec();
+        path = unsafe { std::ffi::CStr::from_ptr(unescaped) }
+            .to_bytes()
+            .to_vec();
         unsafe { ffi::php_dom_shim_free(unescaped as *mut c_void) };
     }
     let bytes = if data.is_null() || len <= 0 {
@@ -578,7 +582,12 @@ unsafe extern "C" fn streams_io_write(
 
 /// `php_libxml_error_handler` (`PHP_LIBXML_ERROR`): a message libxml2 raises
 /// outside a parse context. `php_error_docref(NULL, E_WARNING, "%s", msg)`.
-extern "C" fn generic_error(_is_warning: c_int, msg: *const c_char, _line: c_int, _user: *mut c_void) {
+extern "C" fn generic_error(
+    _is_warning: c_int,
+    msg: *const c_char,
+    _line: c_int,
+    _user: *mut c_void,
+) {
     let Some(p) = crate::builtins::xmlrw::cb_vm() else {
         return;
     };

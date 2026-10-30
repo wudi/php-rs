@@ -879,8 +879,7 @@ fn write_file(vm: &mut Vm, filename: &[u8], bytes: &[u8]) -> Zval {
         None => Some(crate::builtins::context::default_context(vm)),
     };
     let fname = vm.current_function_name();
-    let Some(mut stream) =
-        crate::builtins::streams::open_write(vm, filename, b"wb", &fname, &ctx)
+    let Some(mut stream) = crate::builtins::streams::open_write(vm, filename, b"wb", &fname, &ctx)
     else {
         return Zval::Bool(false);
     };

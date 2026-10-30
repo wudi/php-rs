@@ -1821,8 +1821,8 @@ fn copy_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
     let ctx = super::context::resolve(vm, args, 2, false);
-    // file.c:1424 locate_url_wrapper runs before anything else and warns for
-    // an unknown scheme
+    // file.c:1433 locates the source before the copy, so an unknown scheme
+    // warns once here as well as on each stat and open
     warn_unknown_wrapper(vm, "copy", &from);
     let mut stats = Vec::new();
     for (path, which) in [(&from, "first"), (&to, "second")] {
@@ -1929,7 +1929,7 @@ pub(crate) fn unknown_wrapper_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
 /// cache, which only `php_stat` does. ext/libxml calls it before an open.
 pub(crate) fn stat_path_quiet(
     vm: &mut Vm,
-    _fname: &str,
+    fname: &str,
     path: &[u8],
     ctx: &Option<Zval>,
 ) -> Option<StatBuf> {
@@ -1938,6 +1938,8 @@ pub(crate) fn stat_path_quiet(
         let fields = us.url_stat(vm, path, 2)?;
         return Some(fields_to_stat(&fields));
     }
+    // streams.c:2088: locate warns for an unknown scheme even for a QUIET stat
+    warn_unknown_wrapper(vm, fname, path);
     // `php_plain_files_url_stater`: a `file://` prefix is stripped, then
     // open_basedir is checked silently
     let bare = if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://") {

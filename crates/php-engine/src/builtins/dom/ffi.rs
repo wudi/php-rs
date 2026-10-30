@@ -201,11 +201,8 @@ pub type EntityLoaderCb = unsafe extern "C" fn(
 ) -> *mut c_void;
 
 /// `php_dom_shim_io_read_cb`: 0 = not handled, -1 = failed, 1 = filled in.
-pub type IoReadCb = unsafe extern "C" fn(
-    url: *const c_char,
-    data: *mut *mut c_char,
-    len: *mut c_int,
-) -> c_int;
+pub type IoReadCb =
+    unsafe extern "C" fn(url: *const c_char, data: *mut *mut c_char, len: *mut c_int) -> c_int;
 
 /// `php_dom_shim_io_write_cb`: 0 = done, -1 = failed.
 pub type IoWriteCb =
@@ -789,10 +786,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_unescape_uri(uri: *const c_char) -> *mut c_char;
     /// Wraps libxml2's `xmlFree` pointer, which Rust cannot call directly.
     pub fn php_dom_shim_free(p: *mut c_void);
-    pub fn xmlNewInputFromFile(
-        ctxt: xmlParserCtxtPtr,
-        filename: *const c_char,
-    ) -> *mut c_void;
+    pub fn xmlNewInputFromFile(ctxt: xmlParserCtxtPtr, filename: *const c_char) -> *mut c_void;
     /// Takes ownership of `data` (a malloc'd copy) on success.
     pub fn php_dom_shim_new_input_from_bytes(
         ctxt: xmlParserCtxtPtr,
