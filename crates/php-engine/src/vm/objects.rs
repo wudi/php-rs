@@ -810,7 +810,9 @@ impl Vm {
                             }
                             _ => {}
                         }
-                    } else if mode == FetchMode::Rw {
+                    } else if mode == FetchMode::Rw || mode == FetchMode::RwQuiet {
+                        // a compound write reads BP_VAR_RW too, so an unset
+                        // plain slot warns as well
                         self.undefined_property(o, name);
                         o.props.borrow_mut()[i] = Zval::Null;
                     }
@@ -876,12 +878,14 @@ impl Vm {
                 if mode == FetchMode::Unset {
                     return Loc::Stop;
                 }
-                if mode == FetchMode::Rw {
-                    self.undefined_property(o, name);
-                }
+                // the creation deprecation comes from the property table insert,
+                // the read warning from the increment that follows it
                 match self.check_dynamic_creation(o, name) {
                     Some(true) => {}
                     _ => return Loc::Err,
+                }
+                if mode == FetchMode::Rw || mode == FetchMode::RwQuiet {
+                    self.undefined_property(o, name);
                 }
                 let p: *mut Zval = {
                     let mut d = o.dyn_props.borrow_mut();
@@ -1061,6 +1065,17 @@ impl Vm {
             }
             Loc::Temp(cur) => {
                 if cur.is_undef() {
+                    // resolve_property falls back to read_property for an
+                    // undefined property, which warns (BP_VAR_RW) and reads
+                    // null; only an uninitialized typed slot refuses
+                    if info.is_none() {
+                        self.undefined_property(o, name);
+                        let r = self.binary_op(code, &Zval::Null, &v);
+                        if self.exception.is_some() {
+                            return None;
+                        }
+                        return self.write_property(fi, o, name, r);
+                    }
                     let decl = info
                         .as_ref()
                         .map(|i| crate::class::class_by_id(i.ce))
