@@ -274,7 +274,10 @@ fn build_xsl() {
     b.include(dir).include(sys_inc).include(&inc);
     b.flag_if_supported("-Wno-deprecated-declarations");
     b.file(dir.join("xsl_compat.c"));
-    println!("cargo:rerun-if-changed={}", dir.join("xsl_compat.c").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("xsl_compat.c").display()
+    );
     b.warnings(false).opt_level(2).compile("php_xsl");
     println!("cargo:rustc-link-lib=xslt");
     println!("cargo:rustc-link-lib=exslt");
@@ -589,14 +592,24 @@ fn main() {
                     if pname.is_empty() {
                         continue;
                     }
-                    // docblock on this line or directly above (skip attribute lines)
+                    // docblock on this line or above (skip attribute lines;
+                    // the docblock may span several lines)
                     let docbed = lines[i + off].contains("@virtual")
                         || (off > 0 && {
                             let mut k = off;
                             while k > 0 && lines[i + k - 1].trim().starts_with("#[") {
                                 k -= 1;
                             }
-                            k > 0 && lines[i + k - 1].contains("@virtual")
+                            let mut found = k > 0 && lines[i + k - 1].contains("@virtual");
+                            if k > 0 && lines[i + k - 1].trim_end().ends_with("*/") {
+                                let mut a = k;
+                                while a > 0 && !lines[i + a - 1].trim_start().starts_with("/**") {
+                                    found |= lines[i + a - 1].contains("@virtual");
+                                    a -= 1;
+                                }
+                                found |= a > 0 && lines[i + a - 1].contains("@virtual");
+                            }
+                            found
                         });
                     if docbed {
                         virtual_props.push((full.to_ascii_lowercase(), pname.to_ascii_lowercase()));

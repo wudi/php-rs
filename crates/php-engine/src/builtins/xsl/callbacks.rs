@@ -9,9 +9,9 @@ use std::cell::RefCell;
 use std::os::raw::{c_int, c_void};
 use std::rc::Rc;
 
+use crate::array::ZArray;
 use crate::builtins::dom::{self, DocRef, ffi as domffi};
 use crate::vm::Vm;
-use crate::array::ZArray;
 use crate::zval::{ZStr, Zval};
 
 use super::ffi;
@@ -62,6 +62,10 @@ pub struct Transform {
     /// `intern->doc`: the document the result is built in; nodes from another
     /// document are copied into it before being handed to PHP
     pub doc: Rc<DocRef>,
+    /// `xpath_callbacks->node_list`: callback arguments and DOM-node return
+    /// values stay alive until the transform ends (their document may be
+    /// owned only by the wrapper the callback returned)
+    pub keep: RefCell<Vec<Zval>>,
 }
 
 thread_local! {
@@ -77,7 +81,13 @@ impl Drop for TransformGuard {
 }
 
 pub fn enter_transform(callbacks: Rc<RefCell<Callbacks>>, doc: Rc<DocRef>) -> TransformGuard {
-    STACK.with(|s| s.borrow_mut().push(Rc::new(Transform { callbacks, doc })));
+    STACK.with(|s| {
+        s.borrow_mut().push(Rc::new(Transform {
+            callbacks,
+            doc,
+            keep: RefCell::new(Vec::new()),
+        }))
+    });
     TransformGuard
 }
 
@@ -244,7 +254,9 @@ fn call(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, nargs: c_int, to_string: 
         push_str(ctxt, b"");
         return;
     }
-    let name = unsafe { std::ffi::CStr::from_ptr(name as *const _) }.to_bytes().to_vec();
+    let name = unsafe { std::ffi::CStr::from_ptr(name as *const _) }
+        .to_bytes()
+        .to_vec();
     unsafe { domffi::xmlXPathFreeObject(name_obj) };
 
     dispatch(vm, t, ctxt, &name, params);
@@ -257,16 +269,24 @@ fn call_custom(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, nargs: c_int, to_s
     if uri.is_null() {
         return;
     }
-    let uri = unsafe { std::ffi::CStr::from_ptr(uri as *const _) }.to_bytes().to_vec();
+    let uri = unsafe { std::ffi::CStr::from_ptr(uri as *const _) }
+        .to_bytes()
+        .to_vec();
     let params = fetch_args(vm, t, ctxt, nargs, to_string);
     let name = unsafe { ffi::php_xsl_shim_context_function(ctxt) };
     let name = if name.is_null() {
         Vec::new()
     } else {
-        unsafe { std::ffi::CStr::from_ptr(name as *const _) }.to_bytes().to_vec()
+        unsafe { std::ffi::CStr::from_ptr(name as *const _) }
+            .to_bytes()
+            .to_vec()
     };
     let cbs = t.callbacks.borrow();
-    let table = cbs.namespaces.iter().find(|(n, _)| *n == uri).map(|(_, t)| t);
+    let table = cbs
+        .namespaces
+        .iter()
+        .find(|(n, _)| *n == uri)
+        .map(|(_, t)| t);
     let Some(table) = table else {
         drop(cbs);
         vm.plain_error(format!(
@@ -276,12 +296,16 @@ fn call_custom(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, nargs: c_int, to_s
         push_str(ctxt, b"");
         return;
     };
-    let cb = table.funcs.iter().find(|(n, _)| *n == name).map(|(_, c)| c.clone());
+    let cb = table
+        .funcs
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, c)| c.clone());
     drop(cbs);
     match cb {
         Some(cb) => {
             let r = vm.call_value(&cb, params);
-            finish(vm, ctxt, r)
+            finish(vm, t, ctxt, r)
         }
         None => {
             vm.plain_error(format!(
@@ -295,12 +319,21 @@ fn call_custom(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, nargs: c_int, to_s
 
 /// `php_dom_xpath_callback_dispatch` against the `http://php.net/xsl` table.
 fn dispatch(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, name: &[u8], params: Vec<Zval>) {
+    // the C keeps object/array arguments alive until the transform ends
+    for p in &params {
+        if matches!(p.deref(), Zval::Obj(_) | Zval::Arr(_)) {
+            t.keep.borrow_mut().push(p.clone());
+        }
+    }
     let (mode, cb) = {
         let cbs = t.callbacks.borrow();
         match &cbs.php_ns {
             Some(ns) => (
                 ns.mode,
-                ns.funcs.iter().find(|(n, _)| n == name).map(|(_, c)| c.clone()),
+                ns.funcs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, c)| c.clone()),
             ),
             None => (MODE_NONE, None),
         }
@@ -308,13 +341,25 @@ fn dispatch(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, name: &[u8], params: 
     match mode {
         MODE_ALL => {
             let f = Zval::Str(ZStr::from_slice(name));
+            // zend_call_function runs zend_is_callable_ex first and throws
+            // `Invalid callback %s, %s` instead of "undefined function"
+            if !vm.is_callable(&f, None) {
+                let msg = format!(
+                    "Invalid callback {}, {}",
+                    String::from_utf8_lossy(name),
+                    not_callable(&f)
+                );
+                vm.throw_error("Error", &msg);
+                push_str(ctxt, b"");
+                return;
+            }
             let r = vm.call_value(&f, params);
-            finish(vm, ctxt, r)
+            finish(vm, t, ctxt, r)
         }
         MODE_SET => match cb {
             Some(cb) => {
                 let r = vm.call_value(&cb, params);
-                finish(vm, ctxt, r)
+                finish(vm, t, ctxt, r)
             }
             None => {
                 vm.plain_error(format!(
@@ -332,7 +377,7 @@ fn dispatch(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, name: &[u8], params: 
 }
 
 /// `php_dom_xpath_callback_get_return_value`
-fn finish(vm: &mut Vm, ctxt: *mut c_void, ret: Option<Zval>) {
+fn finish(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, ret: Option<Zval>) {
     let Some(ret) = ret else {
         // the call threw: libxslt's value stack keeps a sentinel instead
         push_str(ctxt, b"");
@@ -341,6 +386,8 @@ fn finish(vm: &mut Vm, ctxt: *mut c_void, ret: Option<Zval>) {
     match ret.deref() {
         Zval::Obj(o) if dom::is_dom_node(&o) => {
             let node = dom::node_of(&o).unwrap_or(std::ptr::null_mut());
+            // the wrapper keeps its document alive until the transform ends
+            t.keep.borrow_mut().push(ret.clone());
             unsafe { ffi::php_xsl_shim_value_push(ctxt, ffi::php_xsl_shim_new_nodeset(node)) };
         }
         Zval::Bool(b) => unsafe {
@@ -374,7 +421,13 @@ const XPATH_NUMBER: c_int = 3;
 const XPATH_STRING: c_int = 4;
 
 /// `php_dom_xpath_callback_fetch_args`
-fn fetch_args(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, count: c_int, to_string: bool) -> Vec<Zval> {
+fn fetch_args(
+    vm: &mut Vm,
+    t: &Transform,
+    ctxt: *mut c_void,
+    count: c_int,
+    to_string: bool,
+) -> Vec<Zval> {
     let mut out = vec![Zval::Null; count.max(0) as usize];
     for slot in out.iter_mut().rev() {
         let obj = unsafe { ffi::php_xsl_shim_value_pop(ctxt) };
@@ -400,7 +453,9 @@ fn fetch_args(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, count: c_int, to_st
                 let v = if s.is_null() {
                     Zval::Str(ZStr::empty())
                 } else {
-                    let bytes = unsafe { std::ffi::CStr::from_ptr(s as *const _) }.to_bytes().to_vec();
+                    let bytes = unsafe { std::ffi::CStr::from_ptr(s as *const _) }
+                        .to_bytes()
+                        .to_vec();
                     unsafe { ffi::php_xsl_shim_free(s as *mut c_void) };
                     Zval::Str(ZStr::from_slice(&bytes))
                 };
@@ -420,7 +475,9 @@ fn fetch_args(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, count: c_int, to_st
                 let v = if s.is_null() {
                     Zval::Str(ZStr::empty())
                 } else {
-                    let bytes = unsafe { std::ffi::CStr::from_ptr(s as *const _) }.to_bytes().to_vec();
+                    let bytes = unsafe { std::ffi::CStr::from_ptr(s as *const _) }
+                        .to_bytes()
+                        .to_vec();
                     unsafe { ffi::php_xsl_shim_free(s as *mut c_void) };
                     Zval::Str(ZStr::from_slice(&bytes))
                 };
@@ -441,7 +498,8 @@ fn node_object(vm: &mut Vm, t: &Transform, node: *mut domffi::xmlNode) -> Zval {
     }
     if dom::node_type(node) == dom::XML_NAMESPACE_DECL {
         let parent = unsafe { ffi::php_xsl_shim_ns_private(node) };
-        let fake = unsafe { domffi::php_dom_shim_fake_ns_decl_owner(node as *mut domffi::xmlNs, parent) };
+        let fake =
+            unsafe { domffi::php_dom_shim_fake_ns_decl_owner(node as *mut domffi::xmlNs, parent) };
         return dom::node::create_object_in(vm, fake, t.doc.clone());
     }
     let mut node = node;

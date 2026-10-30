@@ -247,7 +247,8 @@ impl DepthGuard<'_> {
 impl Drop for DepthGuard<'_> {
     fn drop(&mut self) {
         with(self.o, |d| {
-            d.transform_depth.set(d.transform_depth.get().saturating_sub(1))
+            d.transform_depth
+                .set(d.transform_depth.get().saturating_sub(1))
         });
     }
 }
@@ -256,7 +257,7 @@ impl Drop for DepthGuard<'_> {
 /// transformation did not run (the caller returns false).
 fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi::xmlDoc> {
     let node = import_node(vm, docp);
-    let doc = match node {
+    let mut doc = match node {
         Some(n) => unsafe { domffi::php_dom_shim_node_doc(n) },
         None => std::ptr::null_mut(),
     };
@@ -288,6 +289,7 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
         if copy.is_null() {
             return None;
         }
+        doc = copy;
         DocRef::new(copy, false)
     } else {
         docref_of_zval(docp)?
@@ -295,7 +297,9 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
 
     let _depth = DepthGuard::enter(this);
     let file = match &profiling {
-        Some(p) => unsafe { ffi::php_xsl_shim_open_profile(dom::cstr(p.as_bytes()).as_ptr() as *const c_char) },
+        Some(p) => unsafe {
+            ffi::php_xsl_shim_open_profile(dom::cstr(p.as_bytes()).as_ptr() as *const c_char)
+        },
         None => std::ptr::null_mut(),
     };
     let ctxt = unsafe { ffi::xsltNewTransformContext(sheet, doc) };
@@ -389,11 +393,7 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
         ffi::xsltFreeTransformContext(ctxt);
         ffi::php_xsl_shim_close_profile(file);
     }
-    if result.is_null() {
-        None
-    } else {
-        Some(result)
-    }
+    if result.is_null() { None } else { Some(result) }
 }
 
 /// `xsl_prop_max_template_depth` / `_vars`: the declared slot, never a bool.
@@ -437,7 +437,10 @@ pub fn transform_to_doc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                     // `Z_PARAM_CLASS_EX(..., check_null)` wording
                     vm.arg_type_error(
                         2,
-                        &format!("must be a valid class name or null, {} given", name.to_string_lossy()),
+                        &format!(
+                            "must be a valid class name or null, {} given",
+                            name.to_string_lossy()
+                        ),
                     );
                     return Zval::Null;
                 }
@@ -503,10 +506,29 @@ pub fn transform_to_uri(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Long(-1);
     };
     let sheet = with(&this, |d| d.sheet()).unwrap_or(std::ptr::null_mut());
-    let path = dom::cstr(&uri);
-    let ret = unsafe { ffi::xsltSaveResultToFilename(path.as_ptr() as *const c_char, newdoc, sheet, 0) };
+    // shortcut: xsltSaveResultToFilename writes through libxml2's output
+    // callbacks, which PHP maps onto its streams (php://output); php-rs has no
+    // libxml2<->PHP stream bridge, so serialize and let file_put_contents
+    // write. Upgrade when the bridge lands (it also fixes xsl:include of
+    // compress.*:// URIs).
+    let mut txt: *mut domffi::xmlChar = std::ptr::null_mut();
+    let mut len: c_int = 0;
+    let ret = unsafe { ffi::xsltSaveResultToString(&mut txt, &mut len, newdoc, sheet) };
     unsafe { domffi::xmlFreeDoc(newdoc) };
-    Zval::Long(ret as i64)
+    if ret < 0 || txt.is_null() {
+        return Zval::Long(-1);
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(txt, len as usize) }.to_vec();
+    unsafe { ffi::php_xsl_shim_free(txt as *mut c_void) };
+    let args = vec![
+        Zval::Str(ZStr::from_slice(&uri)),
+        Zval::Str(ZStr::from_slice(&bytes)),
+    ];
+    match vm.call_value(&Zval::Str(ZStr::from_slice(b"file_put_contents")), args) {
+        Some(Zval::Long(n)) => Zval::Long(n),
+        // xsltSaveResultToFilename's -1 on a failed open
+        _ => Zval::Long(-1),
+    }
 }
 
 pub fn transform_to_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -698,14 +720,7 @@ pub fn register_php_function_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let cbs = with(&this, |d| d.callbacks.clone()).unwrap();
     let mut cbs = cbs.borrow_mut();
-    callbacks::update_single(
-        vm,
-        &mut cbs,
-        &ns,
-        &name,
-        cb,
-        callbacks::Validate::NcName,
-    );
+    callbacks::update_single(vm, &mut cbs, &ns, &name, cb, callbacks::Validate::NcName);
     Zval::Null
 }
 

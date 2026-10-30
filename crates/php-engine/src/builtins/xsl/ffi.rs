@@ -53,12 +53,6 @@ unsafe extern "C" {
         result: xmlDocPtr,
         sheet: xsltStylesheetPtr,
     ) -> c_int;
-    pub fn xsltSaveResultToFilename(
-        filename: *const c_char,
-        result: xmlDocPtr,
-        sheet: xsltStylesheetPtr,
-        compression: c_int,
-    ) -> c_int;
     pub fn xsltNewTransformContext(
         sheet: xsltStylesheetPtr,
         doc: xmlDocPtr,

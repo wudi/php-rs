@@ -191,6 +191,7 @@ unsafe extern "C" {
     pub fn xmlUnsetProp(node: xmlNodePtr, name: *const xmlChar) -> c_int;
     pub fn xmlUnsetNsProp(node: xmlNodePtr, ns: xmlNsPtr, name: *const xmlChar) -> c_int;
     pub fn xmlAddChild(parent: xmlNodePtr, cur: xmlNodePtr) -> xmlNodePtr;
+    pub fn xmlSetTreeDoc(cur: xmlNodePtr, doc: xmlDocPtr);
     pub fn xmlAddChildList(parent: xmlNodePtr, cur: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlAddSibling(cur: xmlNodePtr, elem: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlAddNextSibling(cur: xmlNodePtr, elem: xmlNodePtr) -> xmlNodePtr;
@@ -425,6 +426,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_sanitize_parse_ctxt(ctxt: xmlParserCtxtPtr);
     pub fn php_dom_shim_ctxt_set_directory(ctxt: xmlParserCtxtPtr, dir: *const c_char);
     pub fn php_dom_shim_ctxt_directory(ctxt: xmlParserCtxtPtr) -> *const c_char;
+    pub fn php_dom_shim_doc_inherit_url(doc: xmlDocPtr, ctxt: xmlParserCtxtPtr);
     pub fn php_dom_shim_ctxt_set_filename(ctxt: xmlParserCtxtPtr, filename: *const c_char);
     pub fn php_dom_shim_ctxt_line(ctxt: xmlParserCtxtPtr) -> c_int;
     pub fn php_dom_shim_ctxt_col(ctxt: xmlParserCtxtPtr) -> c_int;
