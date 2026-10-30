@@ -64,6 +64,31 @@ fn throw_phar(vm: &mut Vm, msg: impl AsRef<str>) {
     vm.throw_error("PharException", msg);
 }
 
+/// Read every live entry's contents under its *current* compression flags.
+/// `flush_phar` re-reads an entry through `entry_content`, which decodes with
+/// the flags in force at that moment, so a caller that flips the flags
+/// (`compressFiles`, `decompressFiles`) must snapshot the data first.
+fn cache_contents(ar: &mut Archive, err: &mut Option<String>) {
+    let raw = super::read_file(&ar.fname).unwrap_or_default();
+    let fname = ar.fname.clone();
+    for e in ar
+        .manifest
+        .iter_mut()
+        .filter(|e| !e.is_deleted && !e.is_dir)
+    {
+        if e.content.is_none() {
+            match super::entry_content(&raw, e, &fname) {
+                Ok(c) => e.content = Some(c),
+                Err(m) => {
+                    if err.is_none() {
+                        *err = Some(m);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- construction ------------------------------------------------------------------------
 
 /// `Phar::__construct` / `PharData::__construct`.
@@ -1255,17 +1280,25 @@ fn compress_files(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         throw_bad(vm, msg);
         return Zval::Null;
     }
+    let mut err = None;
     {
         let mut ar = a.borrow_mut();
-        for e in ar
-            .manifest
-            .iter_mut()
-            .filter(|e| !e.is_deleted && !e.is_dir)
-        {
-            e.flags = (e.flags & !PHAR_ENT_COMPRESSION_MASK) | flags;
-            e.is_modified = true;
+        cache_contents(&mut ar, &mut err);
+        if err.is_none() {
+            for e in ar
+                .manifest
+                .iter_mut()
+                .filter(|e| !e.is_deleted && !e.is_dir)
+            {
+                e.flags = (e.flags & !PHAR_ENT_COMPRESSION_MASK) | flags;
+                e.is_modified = true;
+            }
+            ar.is_modified = true;
         }
-        ar.is_modified = true;
+    }
+    if let Some(m) = err {
+        throw_phar(vm, m);
+        return Zval::Null;
     }
     do_flush(vm, &a);
     Zval::Null
@@ -1282,17 +1315,25 @@ fn decompress_files(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     if a.borrow().is_tar {
         return Zval::Bool(true);
     }
+    let mut err = None;
     {
         let mut ar = a.borrow_mut();
-        for e in ar
-            .manifest
-            .iter_mut()
-            .filter(|e| !e.is_deleted && !e.is_dir)
-        {
-            e.flags &= !PHAR_ENT_COMPRESSION_MASK;
-            e.is_modified = true;
+        cache_contents(&mut ar, &mut err);
+        if err.is_none() {
+            for e in ar
+                .manifest
+                .iter_mut()
+                .filter(|e| !e.is_deleted && !e.is_dir)
+            {
+                e.flags &= !PHAR_ENT_COMPRESSION_MASK;
+                e.is_modified = true;
+            }
+            ar.is_modified = true;
         }
-        ar.is_modified = true;
+    }
+    if let Some(m) = err {
+        throw_phar(vm, m);
+        return Zval::Bool(false);
     }
     do_flush(vm, &a);
     Zval::Bool(true)
@@ -2079,15 +2120,16 @@ fn fi_compress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
-    if let Some(e) = a.borrow_mut().find_mut(&n) {
-        if e.is_dir {
-            throw_bad(vm, "Cannot compress directory, no file to compress");
-            return Zval::Null;
-        }
-        e.flags = (e.flags & !PHAR_ENT_COMPRESSION_MASK) | flags;
-        e.is_modified = true;
+    if let Some(e) = a.borrow_mut().find_mut(&n)
+        && e.is_dir
+    {
+        throw_bad(vm, "Cannot compress directory, no file to compress");
+        return Zval::Null;
     }
-    a.borrow_mut().is_modified = true;
+    if let Err(m) = set_entry_compression(&a, &n, Some(flags)) {
+        throw_phar(vm, m);
+        return Zval::Bool(false);
+    }
     do_flush(vm, &a);
     Zval::Bool(true)
 }
@@ -2100,17 +2142,43 @@ fn fi_decompress(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
         throw_bad(vm, "Phar is readonly, cannot change compression");
         return Zval::Null;
     }
-    if let Some(e) = a.borrow_mut().find_mut(&n) {
-        if e.is_dir {
-            throw_bad(vm, "Cannot compress directory, no file to decompress");
-            return Zval::Null;
-        }
-        e.flags &= !PHAR_ENT_COMPRESSION_MASK;
-        e.is_modified = true;
+    if let Some(e) = a.borrow_mut().find_mut(&n)
+        && e.is_dir
+    {
+        throw_bad(vm, "Cannot compress directory, no file to decompress");
+        return Zval::Null;
     }
-    a.borrow_mut().is_modified = true;
+    if let Err(m) = set_entry_compression(&a, &n, None) {
+        throw_phar(vm, m);
+        return Zval::Bool(false);
+    }
     do_flush(vm, &a);
     Zval::Bool(true)
+}
+
+/// `PharFileInfo::compress`/`decompress`: snapshot the entry's contents under
+/// its current flags, then flip them (see `cache_contents`).
+fn set_entry_compression(
+    a: &Rc<RefCell<Archive>>,
+    name: &[u8],
+    flags: Option<u32>,
+) -> Result<(), String> {
+    let mut ar = a.borrow_mut();
+    let raw = super::read_file(&ar.fname).unwrap_or_default();
+    let fname = ar.fname.clone();
+    let Some(e) = ar.find_mut(name) else {
+        return Ok(());
+    };
+    if e.content.is_none() {
+        e.content = Some(super::entry_content(&raw, e, &fname)?);
+    }
+    match flags {
+        Some(f) => e.flags = (e.flags & !PHAR_ENT_COMPRESSION_MASK) | f,
+        None => e.flags &= !PHAR_ENT_COMPRESSION_MASK,
+    }
+    e.is_modified = true;
+    ar.is_modified = true;
+    Ok(())
 }
 
 fn fi_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
