@@ -2182,17 +2182,20 @@ impl Vm {
             _ => return self.find_class(name),
         };
         let scope = scope?;
-        if !suppress {
+        // the deprecation is only reported once the name resolves
+        // (zend_is_callable_check_class checks "parent" first)
+        let resolved = match what {
+            "self" => Some(scope),
+            "parent" => scope.parent.clone(),
+            _ => self.frames[fi].called_scope.clone().or(Some(scope)),
+        };
+        if !suppress && resolved.is_some() {
             self.error(
                 crate::vm::E::DEPRECATED,
                 format!("Use of \"{what}\" in callables is deprecated"),
             );
         }
-        match what {
-            "self" => Some(scope),
-            "parent" => scope.parent.clone(),
-            _ => self.frames[fi].called_scope.clone().or(Some(scope)),
-        }
+        resolved
     }
 
     /// `[$obj, "Parent::method"]`: the member names its own class, which the
