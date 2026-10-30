@@ -170,6 +170,46 @@ int php_dom_shim_entity_etype(const xmlEntity *e) { return e ? (int) e->etype : 
 
 /* ---- parser context -------------------------------------------------------------------- */
 
+void php_dom_shim_sanitize_parse_ctxt(xmlParserCtxtPtr ctxt);
+
+/* `dom_load_html`: htmlCreate*ParserCtxt + the shared error bridge, exactly
+ * like the XML branch (htmlReadMemory installs its own handlers, so the
+ * messages would bypass PHP's accumulators). */
+xmlParserCtxtPtr php_dom_shim_html_create_ctxt(const char *source, int len, const char *file)
+{
+	htmlParserCtxtPtr ctxt = (file != NULL)
+		? htmlCreateFileParserCtxt(file, NULL)
+		: htmlCreateMemoryParserCtxt(source, len);
+	return (xmlParserCtxtPtr) ctxt;
+}
+
+void php_dom_shim_html_parse(xmlParserCtxtPtr ctxt, int options)
+{
+	php_dom_shim_sanitize_parse_ctxt(ctxt);
+	if (options != 0) {
+		htmlCtxtUseOptions(ctxt, options);
+	}
+	htmlParseDocument((htmlParserCtxtPtr) ctxt);
+}
+
+/* `php_dom_finish_loading_document` takes the context's document, so it must
+ * be detached before htmlFreeParserCtxt. */
+xmlDocPtr php_dom_shim_html_take_doc(xmlParserCtxtPtr ctxt)
+{
+	xmlDocPtr doc = ctxt != NULL ? ctxt->myDoc : NULL;
+	if (ctxt != NULL) {
+		ctxt->myDoc = NULL;
+	}
+	return doc;
+}
+
+void php_dom_shim_html_free_ctxt(xmlParserCtxtPtr ctxt)
+{
+	if (ctxt != NULL) {
+		htmlFreeParserCtxt((htmlParserCtxtPtr) ctxt);
+	}
+}
+
 /* `php_libxml_sanitize_parse_ctxt_options` (ext/libxml/php_libxml.h). */
 void php_dom_shim_sanitize_parse_ctxt(xmlParserCtxtPtr ctxt)
 {
@@ -227,6 +267,8 @@ void php_dom_shim_ctxt_set_filename(xmlParserCtxtPtr ctxt, const char *filename)
 	}
 }
 
+/* `php_libxml_ctx_line` and friends read `ctxt->input`, which htmlParserCtxt
+ * shares with xmlParserCtxt. */
 int php_dom_shim_ctxt_line(const xmlParserCtxtPtr ctxt)
 {
 	return (ctxt != NULL && ctxt->input != NULL) ? ctxt->input->line : 0;
@@ -265,6 +307,9 @@ typedef struct {
 	xmlParserCtxtPtr ctxt;
 	/* report every fragment immediately (a NULL libxml2 callback ctx) */
 	int bare;
+	/* the callback ctx is a parser with an input: PHP appends
+	 * " in Entity, line: N" / " in <file>, line: N" (`php_libxml_ctx_error_level`) */
+	int ctx_line;
 } php_dom_shim_error_state;
 
 #define PHP_DOM_SHIM_MAX_DEPTH 16
@@ -323,7 +368,28 @@ static void php_dom_shim_emit(php_dom_shim_error_state *st, int is_warning, cons
 	st->buffer[st->buffer_len] = '\0';
 
 	if (output) {
-		st->cb(is_warning, st->buffer, st->line, st->user);
+		/* `php_libxml_ctx_error_level`: a parser context's message carries
+		 * " in Entity, line: N", or " in <file>, line: N" when it has one. The
+		 * other accumulators (schema, RelaxNG) report the bare message. */
+		if (st->ctx_line) {
+			const char *filename = php_dom_shim_ctxt_input_filename(st->ctxt);
+			const char *where = filename != NULL ? filename : "Entity";
+			char *loc = NULL;
+			int loc_len = snprintf(NULL, 0, "%s in %s, line: %d",
+				st->buffer, where, st->line);
+			if (loc_len >= 0) {
+				loc = malloc((size_t) loc_len + 1);
+				if (loc == NULL) {
+					return;
+				}
+				snprintf(loc, (size_t) loc_len + 1, "%s in %s, line: %d",
+					st->buffer, where, st->line);
+				st->cb(is_warning, loc, st->line, st->user);
+				free(loc);
+			}
+		} else {
+			st->cb(is_warning, st->buffer, st->line, st->user);
+		}
 		st->buffer_len = 0;
 		if (st->buffer != NULL) {
 			st->buffer[0] = '\0';
@@ -460,6 +526,10 @@ void php_dom_shim_push_errors_ex(xmlParserCtxtPtr ctxt, php_dom_shim_error_cb cb
 	st->user = user;
 	st->ctxt = bare ? NULL : ctxt;
 	st->bare = bare;
+	/* `php_libxml_ctx_error_level` only appends a location when the context
+	 * has an input; the schema/RelaxNG accumulators have no context at all,
+	 * and a bare parse reports through the default arm (no suffix) */
+	st->ctx_line = (!bare && ctxt != NULL && ctxt->input != NULL);
 	if (bare) {
 		/* A NULL callback context means libxml2's *global* error function is
 		 * what reports the message fragments (ext/libxml installs one). Point

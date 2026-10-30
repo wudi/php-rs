@@ -715,7 +715,11 @@ fn parse_into(
     let props = d.props.borrow().clone();
     let func = vm.current_function_name();
     let (parsed, errors) = if mode == LoadMode::File {
-        document::parse_file(vm, &props, source, options)
+        if as_html {
+            document::parse_html_file(vm, &props, source, options)
+        } else {
+            document::parse_file(vm, &props, source, options)
+        }
     } else {
         document::parse(vm, &props, mode, source, options, d.modern.get(), as_html)
     };

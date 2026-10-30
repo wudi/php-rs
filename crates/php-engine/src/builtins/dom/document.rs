@@ -166,23 +166,31 @@ pub fn parse_ex(
     let _ = vm;
 
     if as_html {
-        // html_document.c parses with the HTML SAX2 builder; for an initial
-        // port `htmlReadMemory` is the same parser core and options
-        let url = cstr(b"");
+        // `dom_load_html`: htmlCreate*ParserCtxt, then the same error bridge
         let src = crate::zval::prefix_nul(source).to_vec();
-        let doc = unsafe {
-            ffi::htmlReadMemory(
-                src.as_ptr() as *const std::os::raw::c_char,
+        let ctxt = unsafe {
+            ffi::php_dom_shim_html_create_ctxt(
+                src.as_ptr() as *const c_char,
                 src.len() as c_int,
-                url.as_ptr() as *const c_char,
                 std::ptr::null(),
-                opts,
             )
         };
-        if doc.is_null() {
+        if ctxt.is_null() {
             return (None, errors);
         }
-        return (Some(doc), errors);
+        unsafe {
+            ffi::php_dom_shim_push_errors_ex(
+                ctxt,
+                Some(parse_error_cb),
+                &mut errors as *mut _ as *mut c_void,
+                0,
+            );
+            ffi::php_dom_shim_html_parse(ctxt, opts);
+        }
+        let doc = unsafe { ffi::php_dom_shim_html_take_doc(ctxt) };
+        unsafe { ffi::php_dom_shim_pop_errors(ctxt) };
+        unsafe { ffi::php_dom_shim_html_free_ctxt(ctxt) };
+        return (if doc.is_null() { None } else { Some(doc) }, errors);
     }
 
     let src = crate::zval::prefix_nul(source).to_vec();
@@ -301,6 +309,45 @@ pub fn parse_file(
     };
     unsafe { ffi::xmlFreeParserCtxt(ctxt) };
     (ret, errors)
+}
+
+/// `dom_load_html`'s file branch: `htmlCreateFileParserCtxt` plus the shared
+/// error bridge.
+pub fn parse_html_file(
+    vm: &mut Vm,
+    props: &DocProps,
+    source: &[u8],
+    options: i64,
+) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
+    let mut errors = ParseErrors::default();
+    let mut opts = options as c_int;
+    if props.validateonparse {
+        opts |= ffi::XML_PARSE_DTDVALID;
+    }
+    if !props.preservewhitespace {
+        opts |= ffi::XML_PARSE_NOBLANKS;
+    }
+    let _ = vm;
+    let src = cstr(source);
+    let ctxt = unsafe {
+        ffi::php_dom_shim_html_create_ctxt(std::ptr::null(), 0, src.as_ptr() as *const c_char)
+    };
+    if ctxt.is_null() {
+        return (None, errors);
+    }
+    unsafe {
+        ffi::php_dom_shim_push_errors_ex(
+            ctxt,
+            Some(parse_error_cb),
+            &mut errors as *mut _ as *mut c_void,
+            0,
+        );
+        ffi::php_dom_shim_html_parse(ctxt, opts);
+    }
+    let doc = unsafe { ffi::php_dom_shim_html_take_doc(ctxt) };
+    unsafe { ffi::php_dom_shim_pop_errors(ctxt) };
+    unsafe { ffi::php_dom_shim_html_free_ctxt(ctxt) };
+    (if doc.is_null() { None } else { Some(doc) }, errors)
 }
 
 /// Report the accumulated parse errors as warnings, as `php_libxml_ctx_error`

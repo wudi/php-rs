@@ -731,6 +731,14 @@ unsafe extern "C" {
     );
     pub fn php_dom_shim_pop_errors(ctxt: xmlParserCtxtPtr);
     pub fn php_dom_shim_set_structured_errors(cb: Option<StructuredErrorCb>, user: *mut c_void);
+    pub fn php_dom_shim_html_create_ctxt(
+        source: *const c_char,
+        len: c_int,
+        file: *const c_char,
+    ) -> xmlParserCtxtPtr;
+    pub fn php_dom_shim_html_parse(ctxt: xmlParserCtxtPtr, options: c_int);
+    pub fn php_dom_shim_html_take_doc(ctxt: xmlParserCtxtPtr) -> xmlDocPtr;
+    pub fn php_dom_shim_html_free_ctxt(ctxt: xmlParserCtxtPtr);
     pub fn php_dom_shim_get_last_error(
         level: *mut c_int,
         code: *mut c_int,
