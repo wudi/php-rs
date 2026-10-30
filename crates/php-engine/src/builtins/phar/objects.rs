@@ -329,7 +329,8 @@ fn is_valid_phar_filename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         &vm.ext.phar,
         &fname,
         if executable { 1 } else { 0 },
-        true,
+        // 2: check the extension only, do not require the file to exist
+        2,
         true,
     );
     Zval::Bool(info.ok)
@@ -1522,13 +1523,7 @@ fn convert_archive(
         );
         return Zval::Null;
     }
-    let info = super::detect_ext(
-        &vm.ext.phar,
-        &newpath,
-        if is_data { 0 } else { 1 },
-        true,
-        true,
-    );
+    let info = super::detect_ext(&vm.ext.phar, &newpath, if is_data { 0 } else { 1 }, 1, true);
     if !info.ok {
         let msg = if is_data {
             format!(
@@ -2326,7 +2321,14 @@ fn fi_chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let perms = crate::vm::ops::to_long(&arg(args, 0)) as u32;
     if readonly(vm) && !a.borrow().is_data {
-        throw_bad(vm, "Phar is readonly, cannot change file access mode");
+        throw_phar(
+            vm,
+            format!(
+                "Cannot modify permissions for file \"{}\" in phar \"{}\", write operations are prohibited",
+                String::from_utf8_lossy(&n),
+                String::from_utf8_lossy(&a.borrow().fname)
+            ),
+        );
         return Zval::Null;
     }
     if let Some(e) = a.borrow_mut().find_mut(&n) {

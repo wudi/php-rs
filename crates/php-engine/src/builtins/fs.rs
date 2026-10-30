@@ -1475,8 +1475,10 @@ fn is_link(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 /// The FS_IS_R/W/X checks (filestat.c:751): a plain file goes to access(2),
 /// any other wrapper is stat'ed and the mode bits decide.
-fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
-    if crate::builtins::streams::user_wrapper_class(vm, path).is_none() {
+pub(crate) fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
+    // the phar wrapper answers url_stat, so its mode bits decide
+    let phar = path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://");
+    if !phar && crate::builtins::streams::user_wrapper_class(vm, path).is_none() {
         let full = abs_path(vm, path);
         let c = cstring(&full);
         return unsafe { libc::access(c.as_ptr(), which) } == 0;

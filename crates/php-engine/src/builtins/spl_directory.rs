@@ -564,6 +564,10 @@ fn stat_call(vm: &mut Vm, d: &mut FsData, kind: StatKind) -> Zval {
     }
     // IS_ABLE_CHECK: access(2) on the plain-files path, never a stat warning
     if let Some(amode) = kind.access_mode() {
+        // the phar wrapper answers url_stat: its mode bits decide
+        if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+            return Zval::Bool(fs::able_check(vm, path, amode));
+        }
         let full = fs::abs_path(vm, path);
         let c = std::ffi::CString::new(full).unwrap_or_default();
         return Zval::Bool(unsafe { libc::access(c.as_ptr(), amode) } == 0);

@@ -1630,6 +1630,14 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 );
             }
         }
+        // phar_ini_modify_handler: turning phar.readonly off at runtime is
+        // refused when it was on at startup, and every open non-data archive
+        // follows the setting
+        b"phar.readonly" => {
+            if !crate::builtins::phar::ini_handler(vm, ini_parse_bool(vs.as_bytes()), startup) {
+                return Zval::Bool(false);
+            }
+        }
         // OnChangeCallback: the old zval is dropped first, so only a non-empty
         // new value reports; the string is kept as the callback
         b"assert.callback" => {

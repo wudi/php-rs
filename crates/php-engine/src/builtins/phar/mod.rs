@@ -1178,11 +1178,12 @@ pub fn flush_phar_stub(
 /// name a phar archive? `executable` is 0 for PharData, 1 for Phar, 2 for
 /// either.
 fn check_str(
+    state: &PharState,
     fname: &[u8],
     ext_start: usize,
     ext_len: usize,
     executable: i32,
-    for_create: bool,
+    for_create: i32,
 ) -> bool {
     if ext_len >= 50 {
         return false;
@@ -1203,7 +1204,7 @@ fn check_str(
         if !(after.is_empty() || after[0] == b'/' || after[0] == b'.') {
             return false;
         }
-        return analyze_path(fname, ext_start, ext_len, for_create);
+        return analyze_path(state, fname, ext_start, ext_len, for_create);
     }
     if executable == 0 {
         let phar_match = find(ext, b".phar").is_some_and(|pos| {
@@ -1211,14 +1212,14 @@ fn check_str(
                 && ext.get(pos + 5).is_none_or(|&c| c == b'/' || c == b'.')
         });
         let one = ext.get(1).is_none_or(|&c| c != b'.' && c != b'/');
-        if (!phar_match && one) || (phar_match && one) {
-            // data phars need only contain a single non-"." to be valid
-            return analyze_path(fname, ext_start, ext_len, for_create);
+        // data phars need only contain a single non-"." and no ".phar"
+        if !phar_match && one {
+            return analyze_path(state, fname, ext_start, ext_len, for_create);
         }
     } else {
         let one = ext.get(1).is_some_and(|&c| c != b'.' && c != b'/');
         if one {
-            return analyze_path(fname, ext_start, ext_len, for_create);
+            return analyze_path(state, fname, ext_start, ext_len, for_create);
         }
     }
     false
@@ -1231,20 +1232,30 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
-fn analyze_path(fname: &[u8], ext_start: usize, ext_len: usize, for_create: bool) -> bool {
-    let name = &fname[..ext_start + ext_len];
-    if std::fs::metadata(std::ffi::OsStr::new(&bytes_to_str(name))).is_ok() {
-        return !for_create;
+fn analyze_path(
+    state: &PharState,
+    fname: &[u8],
+    ext_start: usize,
+    ext_len: usize,
+    for_create: i32,
+) -> bool {
+    // phar_analyze_path expands the name first, so a bare "boo.phar" is
+    // tested against the cwd
+    let name = crate::builtins::fs::abs_path_from(&state.cwd, &fname[..ext_start + ext_len]);
+    let meta = std::fs::metadata(std::ffi::OsStr::new(&bytes_to_str(&name)));
+    if let Ok(m) = meta {
+        // an existing directory never names an archive
+        if m.is_dir() {
+            return false;
+        }
+        return for_create != 1;
     }
-    if !for_create {
+    if for_create == 0 {
         return false;
     }
     // creating: the directory has to exist
     match name.iter().rposition(|&c| c == b'/') {
-        Some(i) => {
-            let dir = &name[..i];
-            std::fs::metadata(std::ffi::OsStr::new(&bytes_to_str(dir))).is_ok()
-        }
+        Some(i) => std::fs::metadata(std::ffi::OsStr::new(&bytes_to_str(&name[..i]))).is_ok(),
         None => false,
     }
 }
@@ -1265,7 +1276,7 @@ pub fn detect_ext(
     state: &PharState,
     fname: &[u8],
     executable: i32,
-    for_create: bool,
+    for_create: i32,
     is_complete: bool,
 ) -> ExtInfo {
     let fail = ExtInfo {
@@ -1353,12 +1364,12 @@ pub fn detect_ext(
                 return ExtInfo {
                     ext_start: p,
                     ext_len: ext_len as isize,
-                    ok: check_str(fname, p, ext_len, executable, for_create),
+                    ok: check_str(state, fname, p, ext_len, executable, for_create),
                 };
             }
             Some(i) => {
                 let ext_len = i;
-                if check_str(fname, p, ext_len, executable, for_create) {
+                if check_str(state, fname, p, ext_len, executable, for_create) {
                     return ExtInfo {
                         ext_start: p,
                         ext_len: ext_len as isize,
@@ -1392,7 +1403,7 @@ pub fn split_fname(
     if fname.contains(&0) || fname.is_empty() {
         return None;
     }
-    let info = detect_ext(state, fname, executable, for_create, false);
+    let info = detect_ext(state, fname, executable, for_create as i32, false);
     // `ext_len == -1` means an alias matched: the whole string is the archive
     let (arch_len, ext_start) = if info.ok {
         (
@@ -1472,6 +1483,25 @@ pub fn register(vm: &mut Vm) {
     set_require_hash(rh);
 }
 
+/// `phar_ini_modify_handler` for `phar.readonly`: the setting cannot be turned
+/// off at runtime when it was on at startup, and every open non-data archive's
+/// write bit follows it (`phar_set_writeable_bit`).
+pub fn ini_handler(vm: &mut Vm, readonly: bool, startup: bool) -> bool {
+    if startup {
+        vm.ext.phar.readonly_orig = readonly;
+        return true;
+    }
+    if vm.ext.phar.readonly_orig && !readonly {
+        return false;
+    }
+    for a in &vm.ext.phar.archives {
+        if !a.borrow().is_data {
+            a.borrow_mut().is_writeable = !readonly;
+        }
+    }
+    true
+}
+
 /// `phar_open_from_filename`: reuse a cached archive, otherwise parse the file.
 pub fn open_from_filename(
     vm: &mut Vm,
@@ -1504,11 +1534,11 @@ pub fn open_or_create(
 ) -> Result<Rc<RefCell<Archive>>, String> {
     set_require_hash(vm.ini_on(b"phar.require_hash"));
     let is_executable = if is_data { 0 } else { 1 };
-    let info = detect_ext(&vm.ext.phar, fname, is_executable, false, true);
+    let info = detect_ext(&vm.ext.phar, fname, is_executable, 0, true);
     let info = if info.ok {
         info
     } else {
-        let create = detect_ext(&vm.ext.phar, fname, is_executable, true, true);
+        let create = detect_ext(&vm.ext.phar, fname, is_executable, 1, true);
         if !create.ok {
             return Err(if create.ext_len == -2 {
                 format!(
