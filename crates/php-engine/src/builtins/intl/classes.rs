@@ -38,6 +38,7 @@ pub static CLASSES: &[&BuiltinClass] = &[
     &super::breakiter::BREAK_ITERATOR,
     &super::breakiter::RULE_BASED,
     &super::breakiter::CODE_POINT,
+    &super::resourcebundle::RESOURCE_BUNDLE,
 ];
 
 /// Add the intl classes to the engine registry. `classes::REGISTRY` is a

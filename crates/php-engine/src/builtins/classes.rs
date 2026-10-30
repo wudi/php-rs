@@ -908,6 +908,10 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     if let Some(v) = super::pdo::dim_read(vm, o, d, is) {
         return Some(v);
     }
+    // resourcebundle_array_get: read_dimension on a plain (non-ArrayAccess) object
+    if let Some(v) = super::intl::resourcebundle::dim_read(vm, o, d, is) {
+        return Some(v);
+    }
     if super::classobj::is_weakmap(o) {
         // `zend_weakmap_read_dimension`: a missing key in BP_VAR_IS is
         // uninitialized, in BP_VAR_R an error
@@ -940,6 +944,11 @@ pub fn dim_write_fetch_hook(
     d: Option<&Zval>,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<Zval> {
+    if d.is_none() {
+        if let Some(v) = super::intl::resourcebundle::dim_write_none(vm, o) {
+            return Some(v);
+        }
+    }
     // sxe_dimension_read in a write context
     if let Some(v) = super::simplexml::properties::dim_write_fetch(vm, o, d, mode) {
         return Some(v);

@@ -319,6 +319,8 @@ impl Vm {
                     }
                     if crate::builtins::datetime::is_period_iter(&it) {
                         crate::builtins::datetime::period_iter_call(self, &it, b"rewind");
+                    } else if crate::builtins::intl::resourcebundle::is_rb_iter(&it) {
+                        crate::builtins::intl::resourcebundle::iter_call(self, &it, b"rewind");
                     } else if crate::builtins::pdo::is_pdo_iter(&it) {
                         crate::builtins::pdo::iter_call(self, &it, b"rewind");
                     } else if crate::builtins::mysqli::is_result_iter(&it) {
@@ -680,6 +682,9 @@ impl Vm {
                 let call = |vm: &mut Vm, name: &[u8]| {
                     if crate::builtins::datetime::is_period_iter(obj) {
                         return crate::builtins::datetime::period_iter_call(vm, obj, name);
+                    }
+                    if crate::builtins::intl::resourcebundle::is_rb_iter(obj) {
+                        return crate::builtins::intl::resourcebundle::iter_call(vm, obj, name);
                     }
                     if crate::builtins::pdo::is_pdo_iter(obj) {
                         return crate::builtins::pdo::iter_call(vm, obj, name);

@@ -452,6 +452,7 @@ pub fn register(vm: &mut Vm) {
         intl::dateformat::FUNCS,
         intl::msgformat::FUNCS,
         intl::transliterator::FUNCS,
+        intl::resourcebundle::FUNCS,
         pgsql::FUNCS,
         phar::objects::FUNCS,
     ];

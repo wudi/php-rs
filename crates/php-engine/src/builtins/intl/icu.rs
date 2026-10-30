@@ -64,6 +64,10 @@ pub const U_INVALID_STATE_ERROR: UErrorCode = 27;
 pub const U_INTERNAL_PROGRAM_ERROR: UErrorCode = 5;
 pub const U_UNSUPPORTED_ERROR: UErrorCode = 16;
 pub const U_STRING_NOT_TERMINATED_WARNING: UErrorCode = -124;
+/// `U_USING_FALLBACK_WARNING` / `U_USING_DEFAULT_WARNING` (utypes.h): the two
+/// codes ResourceBundle treats as failures when `$fallback` is false.
+pub const U_USING_FALLBACK_WARNING: UErrorCode = -128;
+pub const U_USING_DEFAULT_WARNING: UErrorCode = -127;
 pub const U_AMBIGUOUS_ALIAS_WARNING: UErrorCode = -122;
 
 #[inline]
